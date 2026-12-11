@@ -11,16 +11,16 @@ import plugin.abi_v1.{
     SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
     STATUS_DENIED, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle,
 }
-import plugin.async_io.{AsyncIo, Completion, IoQueue, MemoryTape, host_port, read_request, sandboxed}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_IN_FLIGHT, MemoryTape, host_port, read_request, sandboxed}
 import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
 import server.link.{Link}
-import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir, write}
+import std.fs.{exists, make_dir_all, make_link, remove_dir_all, temp_dir, write}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Event, Net}
+import std.net.{Conn, Event, Net}
 import std.path
 import std.thread.{sleep}
 
@@ -108,6 +108,78 @@ fn checks(dir: String) {
     check(io.socket(mut none_q, String("homes"), 9, String("x:1"), 1).0 == STATUS_BAD_ARGUMENT, String("a socket kind there isn't"))
     check(io.http(mut none_q, String("homes"), [1, 2], 1).0 == STATUS_BAD_ARGUMENT, String("a request that isn't NBT"))
     check(io.sql(mut none_q, String("homes"), String("  "), [], 1).0 == STATUS_BAD_ARGUMENT, String("an empty statement"))
+
+    // Queued region asks count against MAX_IN_FLIGHT.
+    var q_cap: IoQueue? = some(IoQueue.new(1))
+    for _ in 0..MAX_IN_FLIGHT {
+        same(io.file(mut q_cap, String("homes"), FILE_OP_READ, String("inner/f.txt"), [], 1).0, STATUS_OK, "queued within cap")
+    }
+    same(io.file(mut q_cap, String("homes"), FILE_OP_READ, String("inner/f.txt"), [], 1).0, STATUS_DENIED, "queued past MAX_IN_FLIGHT denied")
+
+    // adopt enforces MAX_IN_FLIGHT across multiple region queues, failing overflowed ops cleanly.
+    var io_cap = AsyncIo.new(path.join(dir.copy(), "plugins"), false)
+    var qa: IoQueue? = some(IoQueue.new(2))
+    var qb: IoQueue? = some(IoQueue.new(3))
+    for _ in 0..200 {
+        same(io_cap.file(mut qa, String("homes"), FILE_OP_READ, String("inner/f.txt"), [], 1).0, STATUS_OK, "region 2 queued")
+    }
+    for _ in 0..100 {
+        same(io_cap.file(mut qb, String("homes"), FILE_OP_READ, String("inner/f.txt"), [], 1).0, STATUS_OK, "region 3 queued")
+    }
+    var q2 = qa ?? IoQueue.new(2)
+    var q3 = qb ?? IoQueue.new(3)
+    io_cap.adopt(mut q2)
+    io_cap.adopt(mut q3)
+    var cap_tape = MemoryTape.recording()
+    var cap_failed: usize = 0
+    for c in io_cap.cut(mut cap_tape) {
+        io_cap.deliver(c)
+        var res = List<u8>()
+        _ = io_cap.result(c.plugin, c.op, mut res)
+        if snbt(res).contains("too many operations in flight") {
+            cap_failed += 1
+        }
+    }
+    check(cap_failed == 44, "overflowed ops fail cleanly at cut: {cap_failed}")
+    io_cap.stop()
+
+    // A queued file write whose path turns into a symlink before adopt fails cleanly without writing.
+    var io_sym = AsyncIo.new(path.join(dir.copy(), "plugins"), false)
+    var qs: IoQueue? = some(IoQueue.new(4))
+    same(io_sym.file(mut qs, String("homes"), FILE_OP_WRITE, String("linked/escape.txt"), "bad".to_bytes(), 7).0, STATUS_OK, "queued before symlink")
+    var linked_ok = false
+    if let ok = make_link(dir.copy(), path.join(root.copy(), "linked")) {
+        linked_ok = true
+    }
+    if linked_ok {
+        var q4 = qs ?? IoQueue.new(4)
+        io_sym.adopt(mut q4)
+        var sym_tape = MemoryTape.recording()
+        let sym_done = io_sym.cut(mut sym_tape)
+        check(sym_done.len() == 1, "sandbox failure produces one completion: {sym_done.len()}")
+        io_sym.deliver(sym_done[0])
+        var sym_res = List<u8>()
+        _ = io_sym.result(sym_done[0].plugin, sym_done[0].op, mut sym_res)
+        check(snbt(sym_res).contains("ok:0b") and snbt(sym_res).contains("error:"), "sandbox failure reported: {snbt(sym_res)}")
+        check(not exists(path.join(dir.copy(), "escape.txt")) and not exists(String(".calcite-tmp")), String("nothing written outside sandbox or cwd"))
+    }
+    io_sym.stop()
+
+    // Cancelling an in-flight HTTP request drops it without waiting for a response.
+    var hold_srv = Server.listen(0)!
+    hold_srv.log = false
+    var io_http = AsyncIo.new(path.join(dir.copy(), "plugins"), false)
+    let (hs, hh) = io_http.http(mut none_q, String("homes"), request("GET", "{hold_srv.url()}slow", [], []), 9)
+    same(hs, STATUS_OK, "http started")
+    let held = hold_srv.next(5000) ?? panic("http request did not arrive")
+    same(io_http.cancel(mut none_q, String("homes"), hh), STATUS_OK, "cancel in-flight http")
+    check(io_http.in_flight() == 0, String("cancelled http no longer in flight"))
+    hold_srv.respond(held, Response.new(200, String("text/plain"), "late".to_bytes()))
+    unsafe { sleep(20000000) }
+    var http_tape = MemoryTape.recording()
+    check(io_http.cut(mut http_tape).is_empty(), String("cancelled http yields no completion"))
+    io_http.stop()
+    hold_srv.shutdown(1000)
 }
 
 // What a plugin does, step by step, so a replay does the same: start an operation, send on or
@@ -159,6 +231,7 @@ impl Runner {
             Act.Cancel(i) => same(self.io.cancel(mut none_q, String("homes"), self.ops[i]), STATUS_OK, "a cancel"),
             Act.Cut => {
                 for c in self.io.cut(mut self.tape) {
+                    self.io.deliver(c)
                     var out = List<u8>()
                     let n = self.io.result(c.plugin, c.op, mut out)
                     check(n >= 0, "a completion's result: {n}")
@@ -470,11 +543,101 @@ fn regions_and_link(dir: String) {
     check((CAPS_GRANTED >> u64(CAP_FILES)) & 1 == 1 and (CAPS_GRANTED >> u64(CAP_SQLITE)) & 1 == 1, String("files and SQLite are granted on request"))
 }
 
+// Two socket messages arriving before a single cut must both be observed in order via deliver.
+fn batched_socket_messages(dir: String) {
+    let universe = path.join(dir.copy(), "batched")
+    let plugins = path.join(universe.copy(), "plugins")
+    var h = ServiceHost.new(universe.copy(), plugins.copy(), 1, false, OneWorld {})
+    _ = h.add_plugin(String("homes"), path.join(plugins.copy(), "homes"), CAPS_GRANTED)
+    let g = h.begin(String("homes"), 2, none, false, [])
+    let server = Net.new()!
+    let port = server.listen(String("127.0.0.1"), 0)!
+    var sock = AbiHandle { raw: 0 }
+    same(h.async_socket(g, SOCKET_KIND_TCP, "127.0.0.1:{port}", 44, mut sock), STATUS_OK, "batched tcp open")
+    let net = Net.new()!
+    var link = Link.record(net)
+    var events = List<Event>()
+    var conn: Conn? = none
+    var connected = false
+    for _ in 0..5000 {
+        server.poll(1, mut events)
+        for e in events {
+            if let Event.Accepted(c) = e {
+                conn = some(c)
+            }
+        }
+        for c in h.cut(mut link) {
+            h.deliver(c)
+            var out = List<u8>()
+            _ = h.async_result(g, sock, mut out)
+            if snbt(out).contains("ok:1b") {
+                connected = true
+            }
+        }
+        if conn != none and connected {
+            break
+        }
+        unsafe { sleep(1000000) }
+    }
+    let client = conn ?? panic("batched tcp server did not accept")
+    check(connected, String("batched tcp connected"))
+    // Send "a", let the driver read it, then send "b" before taking a single cut.
+    server.write(client, "a".to_bytes())
+    server.flush()
+    unsafe { sleep(40000000) }
+    server.write(client, "b".to_bytes())
+    server.flush()
+    unsafe { sleep(40000000) }
+    let batch = h.cut(mut link)
+    check(batch.len() == 2, "both messages arrived in one cut: {batch.len()}")
+    var got = List<String>()
+    for c in batch {
+        h.deliver(c)
+        var out = List<u8>()
+        check(h.async_result(g, sock, mut out) > 0, String("batched async_result"))
+        got.push(snbt(out))
+    }
+    check(got[0].contains("data:[B;97B]") and got[1].contains("data:[B;98B]"), "both messages observed in order: {got}")
+    h.io.stop()
+    // Replaying the link produces the exact same two messages in order.
+    let log = link.take_log()
+    var replay = match Link.replay(log) {
+        ok(l) => l,
+        err(e) => panic("batched replay failed: {e}"),
+    }
+    var hr = ServiceHost.new(universe.copy(), plugins.copy(), 1, true, OneWorld {})
+    _ = hr.add_plugin(String("homes"), path.join(plugins.copy(), "homes"), CAPS_GRANTED)
+    let gr = hr.begin(String("homes"), 2, none, false, [])
+    var sock_r = AbiHandle { raw: 0 }
+    same(hr.async_socket(gr, SOCKET_KIND_TCP, "127.0.0.1:{port}", 44, mut sock_r), STATUS_OK, "replay tcp open")
+    var replayed_msgs = List<String>()
+    loop {
+        let cs = hr.cut(mut replay)
+        if cs.is_empty() and replay.report().stopped != none {
+            break
+        }
+        for c in cs {
+            hr.deliver(c)
+            var out = List<u8>()
+            _ = hr.async_result(gr, sock_r, mut out)
+            let s = snbt(out)
+            if s.contains("data:") {
+                replayed_msgs.push(s)
+            }
+        }
+        if replayed_msgs.len() >= 2 {
+            break
+        }
+    }
+    check(replayed_msgs == got, "replay saw the same two batched messages: {replayed_msgs} vs {got}")
+}
+
 pub fn main() {
     let dir = temp_dir()!
     checks(dir.copy())
     recorded_and_replayed(dir.copy())
     regions_and_link(dir.copy())
+    batched_socket_messages(dir.copy())
     remove_dir_all(dir)!
     println("ok")
 }

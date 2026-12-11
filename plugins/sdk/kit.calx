@@ -19,9 +19,9 @@ import calcite.{
     AbiError, AsyncOp, BlockPos, CALL_KIND_COMMAND, Chunk, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL,
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, GlobalCtx, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
-    NetCtx, Player, RegionCtx, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_LAYOUT,
-    STATUS_BAD_UTF8, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World,
-    WorldgenCtx,
+    NetCtx, Player, RegionCtx, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_MISSING_CAPABILITY, STATUS_UNSUPPORTED, STATUS_WRONG_SCOPE,
+    TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
 import std.nbt.{Tag, decode_any, encode_any}
 import std.toml.{Toml, parse as toml_parse, write as toml_write}
@@ -201,7 +201,9 @@ pub interface Part {
 /// Keeps a handle the host gave, such as a provider's or a service's, under `key` for the plugin's
 /// global instance, as session data, so later calls can tell it's theirs.
 pub fn remember(token: u64, key: String, value: u64) ! AbiError {
-    _ = try checked(abi.data_write(token, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, key, to_bytes(Tag.Long(i64.wrap(value)))))
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("v"), Tag.Long(i64.wrap(value)))
+    _ = try checked(abi.data_write(token, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, key, to_bytes(Tag.Compound(m))))
 }
 
 /// The handle `remember` kept under `key`, or `none`.
@@ -210,10 +212,48 @@ pub fn recall(token: u64, key: String) -> u64? {
     if abi.data_read(token, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, key, mut out) <= 0 {
         return none
     }
-    return match from_bytes(out) {
-        ok(Tag.Long(v)) => some(u64.wrap(v)),
-        _ => none,
+    if let ok(Tag.Compound(m)) = from_bytes(out) {
+        if let Tag.Long(v) = m.find(String("v")) {
+            return some(u64.wrap(v))
+        }
     }
+    return none
+}
+
+/// As `remember`, ignoring capability or scope refusals so parts like `@override` and
+/// `@export_service` still load when the plugin doesn't hold `persistence`.
+pub fn remember_target(token: u64, key: String, value: u64) ! AbiError {
+    match remember(token, key, value) {
+        ok => {},
+        err(e) => {
+            if e.code != STATUS_MISSING_CAPABILITY and e.code != STATUS_WRONG_SCOPE and e.code != STATUS_UNSUPPORTED {
+                fail e
+            }
+        },
+    }
+}
+
+/// Whether `target` matches the handle kept under `key`. Outside `region` and `global` scopes, or
+/// when the plugin lacks `persistence`, accepts the call instead of failing on `data_read`.
+pub fn matches_target(token: u64, key: String, target: u64) -> bool {
+    let scope = u32.wrap((token >> 56) & 15)
+    if scope != SCOPE_REGION and scope != SCOPE_GLOBAL {
+        return true
+    }
+    var out = List<u8>()
+    let n = abi.data_read(token, DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, key, mut out)
+    if n == STATUS_MISSING_CAPABILITY or n == STATUS_WRONG_SCOPE or n == STATUS_UNSUPPORTED {
+        return true
+    }
+    if n <= 0 {
+        return false
+    }
+    if let ok(Tag.Compound(m)) = from_bytes(out) {
+        if let Tag.Long(v) = m.find(String("v")) {
+            return u64.wrap(v) == target
+        }
+    }
+    return false
 }
 
 // --- NBT -----------------------------------------------------------------------------------------

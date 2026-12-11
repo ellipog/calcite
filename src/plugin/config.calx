@@ -23,6 +23,8 @@ pub struct PluginConfig {
     staged: String?
     // How many times the config changed, which the plugin can compare to see a reload.
     changes: u64
+    // Why an existing file couldn't be read when opened, so `write_default` won't overwrite it.
+    unreadable: String?
 }
 
 impl PluginConfig {
@@ -30,7 +32,7 @@ impl PluginConfig {
     /// there's one; empty otherwise. Gives why a file that's there can't be read.
     pub fn open(folder: String) -> (PluginConfig, String?) {
         let file = path.join(folder, "config.toml")
-        var c = PluginConfig { file: file.copy(), current: String(), staged: none, changes: 0 }
+        var c = PluginConfig { file: file.copy(), current: String(), staged: none, changes: 0, unreadable: none }
         var problem: String? = none
         match read_text(file.copy()) {
             ok(some(t)) => {
@@ -43,6 +45,7 @@ impl PluginConfig {
             err(FsError.NotFound) => {},
             err(e) => problem = some("{file}: {e}"),
         }
+        c.unreadable = problem.copy()
         return (c, problem)
     }
 
@@ -58,8 +61,12 @@ impl PluginConfig {
 
     /// `config_write_default`: writes `defaults` where there's no file yet, or adds each key the
     /// file lacks, keeping its text. The config is the file's text after. Gives why it couldn't:
-    /// `defaults` that aren't TOML, or a file that can't be written.
+    /// `defaults` that aren't TOML, an existing file that couldn't be read, or a file that can't
+    /// be written.
     pub fn write_default(mut self, defaults: String) ! String {
+        if let why = self.unreadable {
+            fail why.copy()
+        }
         let wanted = match toml_parse(defaults.copy()) {
             ok(t) => t,
             err(e) => fail "the plugin's default config isn't TOML: line {e.line}: {e.message}",
@@ -120,6 +127,7 @@ impl PluginConfig {
     /// At the barrier: makes a staged reload the config. Whether the config changed.
     pub fn barrier(mut self) -> bool {
         let next = self.staged.take() else return false
+        self.unreadable = none
         if next == self.current {
             return false
         }
@@ -200,12 +208,93 @@ fn header_of(line: String) -> List<String>? {
     var names = List<String>()
     for part in t[1..end].split(".") {
         var p = part.trim().copy()
-        if p.len() >= 2 and (p.starts_with("\"") or p.starts_with("'")) {
+        if p.len() >= 2 and ((p.starts_with("\"") and p.ends_with("\"")) or (p.starts_with("'") and p.ends_with("'"))) {
             p = p[1..p.len() - 1].copy()
         }
         names.push(p)
     }
     return some(names)
+}
+
+// Advances multi-line string state (`0` none, `1` `"""`, `2` `'''`) across `line`.
+fn scan_multiline(line: String, ml: mut u8) {
+    let n = line.len()
+    var i: usize = 0
+    while i < n {
+        if ml == 1 {
+            let b = line.byte_at(i)
+            if b == 92 {
+                i += 2
+                continue
+            }
+            if b == 34 and i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34 {
+                var q: usize = 3
+                while q < 5 and i + q < n and line.byte_at(i + q) == 34 {
+                    q += 1
+                }
+                i += q
+                ml = 0
+                continue
+            }
+            i += 1
+            continue
+        }
+        if ml == 2 {
+            let b = line.byte_at(i)
+            if b == 39 and i + 2 < n and line.byte_at(i + 1) == 39 and line.byte_at(i + 2) == 39 {
+                var q: usize = 3
+                while q < 5 and i + q < n and line.byte_at(i + q) == 39 {
+                    q += 1
+                }
+                i += q
+                ml = 0
+                continue
+            }
+            i += 1
+            continue
+        }
+        let b = line.byte_at(i)
+        if b == 35 {
+            break
+        }
+        if b == 34 {
+            if i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34 {
+                ml = 1
+                i += 3
+                continue
+            }
+            i += 1
+            while i < n {
+                let c = line.byte_at(i)
+                if c == 92 {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if c == 34 {
+                    break
+                }
+            }
+            continue
+        }
+        if b == 39 {
+            if i + 2 < n and line.byte_at(i + 1) == 39 and line.byte_at(i + 2) == 39 {
+                ml = 2
+                i += 3
+                continue
+            }
+            i += 1
+            while i < n {
+                let c = line.byte_at(i)
+                i += 1
+                if c == 39 {
+                    break
+                }
+            }
+            continue
+        }
+        i += 1
+    }
 }
 
 /// `text`, the config `have` is, with each key of `wanted` it lacks added as the module's top
@@ -221,19 +310,25 @@ pub fn merge_missing(text: String, have: Toml, wanted: Toml) -> String {
     var headers = Map<String, usize>()
     var first_header: usize? = none
     var current: String? = none
+    var ml: u8 = 0
     for i in 0..lines.len() {
-        if let names = header_of(lines[i]) {
-            let name = names.join(".")
-            headers.insert(name.copy(), i)
-            current = some(name)
-            if first_header == none {
-                first_header = some(i)
+        if ml == 0 {
+            if let names = header_of(lines[i]) {
+                let name = names.join(".")
+                headers.insert(name.copy(), i)
+                current = some(name)
+                if first_header == none {
+                    first_header = some(i)
+                }
+            } else if let name = current {
+                if not lines[i].trim().is_empty() {
+                    headers.insert(name.copy(), i)
+                }
             }
         } else if let name = current {
-            if not lines[i].trim().is_empty() {
-                headers.insert(name.copy(), i)
-            }
+            headers.insert(name.copy(), i)
         }
+        scan_multiline(lines[i], mut ml)
     }
     // What goes after each line, by its index, and at the end.
     var after = Map<usize, List<String>>()

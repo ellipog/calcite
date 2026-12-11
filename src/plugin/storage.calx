@@ -23,7 +23,8 @@ module plugin.storage
 
 import java.uuid.{Uuid}
 import plugin.abi_v1.{
-    LIFETIME_SAVED, LIFETIME_SESSION, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, STATUS_OK,
+    LIFETIME_SAVED, LIFETIME_SESSION, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_IO_ERROR, STATUS_NOT_FOUND,
+    STATUS_OK,
 }
 import std.fs.{read}
 import std.nbt.{NbtFile, Tag, decode_any, encode_any}
@@ -170,6 +171,10 @@ fn record_key(plugin: String, owner: Owner, lifetime: u32, name: String) -> Stri
 pub struct Store {
     // Saved records, by file key, loaded as they're first used.
     files: Map<String, FileData>
+    // Files that failed to decode when loaded, never written over or flushed.
+    broken: Set<String>
+    // Chunk entries still held per region file key, so unloading one chunk keeps the rest.
+    held: Map<String, Set<String>>
     // The files changed since they were last flushed.
     dirty: SortedSet<String>
     // Session records, by plugin, owner, lifetime and name.
@@ -181,7 +186,46 @@ pub struct Store {
 impl Store {
     /// A store with nothing loaded.
     pub fn new() -> Store {
-        return Store { files: Map<String, FileData>(), dirty: SortedSet<String>(), sessions: Map<String, Tag>(), session_owners: Map<String, String>() }
+        return Store {
+            files: Map<String, FileData>(),
+            broken: Set<String>(),
+            held: Map<String, Set<String>>(),
+            dirty: SortedSet<String>(),
+            sessions: Map<String, Tag>(),
+            session_owners: Map<String, String>(),
+        }
+    }
+
+    fn hold(mut self, key: String, owner: Owner) {
+        if let Owner.Chunk(_, _, _) = owner {
+            if not self.held.contains(key) {
+                self.held.insert(key.copy(), Set<String>())
+            }
+            self.held[key].insert(owner.entry())
+        }
+    }
+
+    fn ensure_loaded(mut self, files: dyn DataFiles, plugin: String, owner: Owner) -> bool {
+        let key = owner.file(plugin)
+        self.hold(key, owner)
+        if self.files.contains(key) {
+            return true
+        }
+        if self.broken.contains(key) {
+            return false
+        }
+        var data = FileData { entries: SortedMap<String, SortedMap<String, Tag>>() }
+        if let bytes = files.read_file(key.copy()) {
+            match decode_file(bytes, plugin) {
+                ok(d) => data = d,
+                err(_) => {
+                    self.broken.insert(key)
+                    return false
+                },
+            }
+        }
+        self.files.insert(key, data)
+        return true
     }
 
     /// Loads the file `owner`'s saved records of `plugin` are in, if it isn't already, from
@@ -189,19 +233,25 @@ impl Store {
     /// joins, as a chunk loads, or at the barrier. Gives why a file that's there doesn't read.
     pub fn load(mut self, files: dyn DataFiles, plugin: String, owner: Owner) -> String? {
         let key = owner.file(plugin)
+        self.hold(key, owner)
         if self.files.contains(key) {
             return none
         }
+        if self.broken.contains(key) {
+            return some("{key}: failed to load earlier")
+        }
         var data = FileData { entries: SortedMap<String, SortedMap<String, Tag>>() }
-        var problem: String? = none
         if let bytes = files.read_file(key.copy()) {
             match decode_file(bytes, plugin) {
                 ok(d) => data = d,
-                err(e) => problem = some("{key}: {e}"),
+                err(e) => {
+                    self.broken.insert(key.copy())
+                    return some("{key}: {e}")
+                },
             }
         }
         self.files.insert(key, data)
-        return problem
+        return none
     }
 
     /// As `read`, from a region's tick, whose own writes in `pending` it sees first.
@@ -225,6 +275,9 @@ impl Store {
             return List<u8>()
         }
         let key = owner.file(plugin)
+        if self.broken.contains(key) {
+            return List<u8>()
+        }
         if let data = self.files.find(key) {
             if let records = data.entries.find(owner.entry()) {
                 if let t = records.find(name) {
@@ -249,31 +302,49 @@ impl Store {
     }
 
     /// Writes the record, into `pending` from a region's tick or straight into the store from the
-    /// global phase: `STATUS_OK`, or `bad_layout` where `nbt` isn't one NBT compound, and
-    /// `bad_argument` for a name that's empty or one past `MAX_RECORD` bytes.
-    pub fn write(mut self, pending: mut Pending?, plugin: String, owner: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
+    /// global phase: `STATUS_OK`, `STATUS_IO_ERROR` where an existing file couldn't be decoded,
+    /// `bad_layout` where `nbt` isn't one NBT compound, and `bad_argument` for a name that's empty
+    /// or one past `MAX_RECORD` bytes.
+    pub fn write(mut self, files: dyn DataFiles, pending: mut Pending?, plugin: String, owner: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
         if name.is_empty() or name.len() > 256 or nbt.len() > MAX_RECORD or (lifetime != LIFETIME_SAVED and lifetime != LIFETIME_SESSION) {
             return STATUS_BAD_ARGUMENT
         }
         let tag = compound_of(nbt) else return STATUS_BAD_LAYOUT
         if let p = mut pending {
+            if lifetime == LIFETIME_SAVED and self.broken.contains(owner.file(plugin)) {
+                return STATUS_IO_ERROR
+            }
             p.changes.insert(record_key(plugin, owner, lifetime, name), (plugin.copy(), owner.copy(), lifetime, name.copy(), Change.Write(tag)))
             return STATUS_OK
+        }
+        if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
+            return STATUS_IO_ERROR
         }
         self.put(plugin, owner, lifetime, name, some(tag))
         return STATUS_OK
     }
 
-    /// Removes the record, as `write` writes one: `STATUS_OK`, or `not_found` from the global phase
-    /// where there was none.
-    pub fn remove(mut self, pending: mut Pending?, plugin: String, owner: Owner, lifetime: u32, name: String) -> i32 {
+    /// Removes the record, as `write` writes one: `STATUS_OK`, `STATUS_IO_ERROR` where an existing
+    /// file couldn't be decoded, or `not_found` from the global phase where there was none.
+    pub fn remove(mut self, files: dyn DataFiles, pending: mut Pending?, plugin: String, owner: Owner, lifetime: u32, name: String) -> i32 {
+        if lifetime != LIFETIME_SAVED and lifetime != LIFETIME_SESSION {
+            return STATUS_BAD_ARGUMENT
+        }
         if let p = mut pending {
+            if lifetime == LIFETIME_SAVED and self.broken.contains(owner.file(plugin)) {
+                return STATUS_IO_ERROR
+            }
             p.changes.insert(record_key(plugin, owner, lifetime, name), (plugin.copy(), owner.copy(), lifetime, name.copy(), Change.Remove))
             return STATUS_OK
         }
-        let had = self.has(plugin, owner, lifetime, name)
+        if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
+            return STATUS_IO_ERROR
+        }
+        if not self.has(plugin, owner, lifetime, name) {
+            return STATUS_NOT_FOUND
+        }
         self.put(plugin, owner, lifetime, name, none)
-        return if had { STATUS_OK } else { STATUS_NOT_FOUND }
+        return STATUS_OK
     }
 
     fn has(self, plugin: String, owner: Owner, lifetime: u32, name: String) -> bool {
@@ -322,13 +393,20 @@ impl Store {
 
     /// Applies what a region wrote in its tick, at the barrier, in the order it wrote it. Call it
     /// for each region in ascending region order.
-    pub fn apply(mut self, pending: mut Pending) {
+    pub fn apply(mut self, files: dyn DataFiles, pending: mut Pending) {
         let changes = pending.changes.copy()
         pending.changes.clear()
         for (_, (plugin, owner, lifetime, name, change)) in changes {
+            if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
+                continue
+            }
             match change {
                 Change.Write(t) => self.put(plugin, owner, lifetime, name, some(t.copy())),
-                Change.Remove => self.put(plugin, owner, lifetime, name, none),
+                Change.Remove => {
+                    if self.has(plugin, owner, lifetime, name) {
+                        self.put(plugin, owner, lifetime, name, none)
+                    }
+                },
             }
         }
     }
@@ -354,8 +432,19 @@ impl Store {
     /// any change of them is flushed. Saved records stay on the disk.
     pub fn unload(mut self, plugin: String, owner: Owner) {
         let key = owner.file(plugin)
+        if let Owner.Chunk(_, _, _) = owner {
+            let entry = owner.entry()
+            if let chunks = mut self.held.find(key) {
+                chunks.remove(entry)
+                if not chunks.is_empty() {
+                    return
+                }
+            }
+            _ = self.held.remove(key.copy())
+        }
         if not self.dirty.contains(key) {
-            _ = self.files.remove(key)
+            _ = self.files.remove(key.copy())
+            self.broken.remove(key)
         }
     }
 
@@ -365,6 +454,9 @@ impl Store {
     pub fn flush(mut self) -> List<(String, List<u8>)> {
         var out = List<(String, List<u8>)>()
         for key in self.dirty {
+            if self.broken.contains(key) {
+                continue
+            }
             let data = self.files.find(key) else continue
             let plugin = plugin_of(key)
             out.push((key.copy(), if data.entries.is_empty() { List<u8>() } else { encode_file(data, plugin) }))

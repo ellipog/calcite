@@ -23,7 +23,7 @@ import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache,
 import plugin.service_host.{ServiceHost, World}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, Message, Place, Post, Randoms, Scheduler, Target, mix}
-import plugin.text.{combine, mask_ranges, mask_words, markup, masked, plain}
+import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked, plain}
 import protocol.chat.{FilterMask}
 import protocol.play.{ClientboundCommands, NodeKind}
 import std.bytes
@@ -161,6 +161,39 @@ fn config(dir: String) {
     check(not o.barrier(), String("nothing more at the next barrier"))
     check(o.stage(String("x = 1")) == none and o.barrier() and o.text() == "x = 1", String("a reload staged from elsewhere"))
     check(o.stage(String("x = ")) != none, String("a staged reload must be TOML"))
+
+    // An existing config.toml that fails to parse is never overwritten by write_default.
+    let broken_folder = path.join(dir.copy(), "plugins/broken")
+    let broken_file = path.join(broken_folder.copy(), "config.toml")
+    let broken_text = String("# operator edit\nmax_homes = [\n")
+    make_dir_all(broken_folder.copy())!
+    write_text(broken_file.copy(), broken_text.copy())!
+    let (opened_broken, broken_err) = PluginConfig.open(broken_folder.copy())
+    check(broken_err != none, String("broken file reported on open"))
+    var b = opened_broken
+    match b.write_default(defaults.copy()) {
+        ok => panic("write_default overwrote an unparseable config.toml"),
+        err(_) => {},
+    }
+    check((read_text(broken_file.copy())! ?? String()) == broken_text, String("broken config.toml kept byte for byte"))
+
+    // Multi-line strings containing header-like lines with unmatched quotes and non-ASCII runes
+    // must not panic or confuse merge_missing.
+    let ml_folder = path.join(dir.copy(), "plugins/multiline")
+    let ml_file = path.join(ml_folder.copy(), "config.toml")
+    let ml_text = String("note = \"\"\"\n[\"é]\n[warmup]\n\"\"\"\nlit = '''\n['é]\n'''\nmax_homes = 5\n\n[warmup]\nlabel = \"\"\"\n[\"é]\n\"\"\"\n")
+    make_dir_all(ml_folder.copy())!
+    write_text(ml_file.copy(), ml_text.copy())!
+    let (opened_ml, ml_err) = PluginConfig.open(ml_folder.copy())
+    check(ml_err == none, "multiline config opens: {ml_err}")
+    var ml = opened_ml
+    match ml.write_default(defaults.copy()) {
+        ok => {},
+        err(e) => panic("multiline write_default failed: {e}"),
+    }
+    let ml_merged = ml.text()
+    check(ml_merged.contains("note = \"\"\"\n[\"é]\n[warmup]\n\"\"\"") and ml_merged.contains("lit = '''\n['é]\n'''") and ml_merged.contains("ticks = 60") and ml_merged.contains("worlds = ["), "multiline strings kept and missing keys added:\n{ml_merged}")
+    check(ml.reload() == none, String("merged multiline config parses as valid TOML"))
 }
 
 // --- text ----------------------------------------------------------------------------------------
@@ -181,6 +214,17 @@ fn text() {
     let both = combine(m, mask_ranges(String("hello world"), [(6, 11)]))
     check(masked(String("hello world"), both) == some(String("##llo #####")), String("masks put together"))
     check(combine(FilterMask.PassThrough, FilterMask.FullyFiltered) == FilterMask.FullyFiltered, String("all hidden wins"))
+    // Oversized multi-byte text is truncated on a UTF-8 rune boundary without panicking.
+    var big = String()
+    for _ in 0..40000 {
+        big.push_str("é")
+    }
+    let encoded = component_bytes(markup(big))
+    var at: usize = 0
+    match decode_any(encoded, mut at) {
+        ok(Tag.String(s)) => check(s.len() == 32766 and s.starts_with("é") and s.ends_with("é"), "truncated on a rune boundary: len={s.len()}"),
+        _ => panic("oversized component_bytes did not yield readable NBT string"),
+    }
 }
 
 // --- commands ------------------------------------------------------------------------------------
@@ -230,6 +274,11 @@ impl PlayerFinder for Names {
     fn find(self, written: String) -> u64? {
         return if written == "Steve" { some(pl(1)) } else { none }
     }
+
+    fn origin(self, handle: u64) -> (f64, f64, f64, f32, f32) {
+        _ = handle
+        return (10.0, 64.0, -5.0, 0.0f32, 0.0f32)
+    }
 }
 
 // The literal names under the root of a packet.
@@ -268,9 +317,12 @@ fn commands() {
     same(reg.register(String("homes"), 101, spec(["home"], [("name", "word", true), ("times", "integer", false)], 0, "homes.use", "region")).0, STATUS_OK, "register /home")
     same(reg.register(String("homes"), 102, spec(["home"], [], -1, "", "region")).0, STATUS_CONFLICT, "the same path twice")
     same(reg.register(String("homes"), 103, spec(["homes", "list"], [], -1, "", "global")).0, STATUS_OK, "a subcommand")
+    same(reg.register(String("homes"), 108, spec(["homes", "set"], [], -1, "", "global")).0, STATUS_OK, "a second subcommand under the same root")
+    same(reg.register(String("zeta"), 109, spec(["homes", "other"], [], -1, "", "global")).0, STATUS_OK, "another plugin's subcommand under homes")
     same(reg.register(String("homes"), 104, spec(["give"], [], -1, "", "region")).0, STATUS_OK, "a name vanilla has")
     same(reg.register(String("alpha"), 105, spec(["home"], [], -1, "", "region")).0, STATUS_OK, "another plugin's /home")
     same(reg.register(String("homes"), 106, spec(["visit"], [("who", "entity", false)], -1, "", "region")).0, STATUS_OK, "a player argument")
+    same(reg.register(String("homes"), 110, spec(["mark"], [("pos", "block_pos", false), ("at", "vec3", false)], -1, "", "region")).0, STATUS_OK, "block_pos and vec3 arguments")
     same(reg.register(String("homes"), 107, [1, 2]).0, STATUS_BAD_LAYOUT, "a spec that isn't NBT")
     let v = reg.version()
     let merged = reg.merge(Tree.vanilla())
@@ -304,7 +356,30 @@ fn commands() {
     check(vtag.to_snbt().contains("who:72057598332895233L"), "the player argument: {vtag.to_snbt()}")
     // The console runs only a global command.
     let list_ctx = parsed(merged.tree, String("homes list"), 4)
-    check(merged.call(list_ctx, String("homes list"), Source.Console, Names {}) != none, String("the console runs a global command"))
+    let list_call = merged.call(list_ctx, String("homes list"), Source.Console, Names {}) ?? panic("homes list")
+    check(list_call.plugin == "homes" and list_call.handle == 103, String("bare /homes list runs homes"))
+    let set_ctx = parsed(merged.tree, String("homes set"), 4)
+    let set_call = merged.call(set_ctx, String("homes set"), Source.Console, Names {}) ?? panic("homes set")
+    check(set_call.plugin == "homes" and set_call.handle == 108, String("second subcommand /homes set also reachable bare"))
+    if let ok(_) = finish(parse(merged.tree, String("homes other"), 4, entity_types())) {
+        panic("another plugin's subcommand should not attach under homes's bare root")
+    }
+    let zeta_other_ctx = parsed(merged.tree, String("zeta:homes other"), 4)
+    let zeta_other = merged.call(zeta_other_ctx, String("zeta:homes other"), Source.Console, Names {}) ?? panic("zeta:homes other")
+    check(zeta_other.plugin == "zeta" and zeta_other.handle == 109, String("zeta:homes other reachable qualified"))
+    // block_pos encodes as an IntArray and vec3 as a List of Doubles, resolving relative coords.
+    let place_in = String("mark 1 2 3 ~1 ~-2 ~0.5")
+    let pctx = parsed(merged.tree, place_in, 4)
+    let pcall = merged.call(pctx, place_in, Source.Player(pl(1)), Names {}) ?? panic("mark")
+    var at_p: usize = 0
+    let ptag = decode_any(pcall.input, mut at_p)!
+    check(ptag.to_snbt().contains("pos:[I;1,2,3]") and ptag.to_snbt().contains("at:[11.0d,62.0d,-4.5d]"), "place args: {ptag.to_snbt()}")
+    let rel_in = String("mark ~ ~-1 ~ 1.5 2.5 3.5")
+    let rctx = parsed(merged.tree, rel_in, 4)
+    let rcall = merged.call(rctx, rel_in, Source.Player(pl(1)), Names {}) ?? panic("relative mark")
+    var at_r: usize = 0
+    let rtag = decode_any(rcall.input, mut at_r)!
+    check(rtag.to_snbt().contains("pos:[I;10,63,-5]") and rtag.to_snbt().contains("at:[1.5d,2.5d,3.5d]"), "relative place args: {rtag.to_snbt()}")
     check(merged.call(ctx, input, Source.Console, Names {}) == none, String("not a region's"))
     let vanilla_ctx = parsed(merged.tree, String("list"), 4)
     check(merged.call(vanilla_ctx, String("list"), Source.Console, Names {}) == none, String("vanilla's /list stays vanilla's"))
@@ -326,7 +401,8 @@ fn commands() {
     r.forget(pl(1))
     check(r.due(pl(1), v + 1, 1, 4), String("a player who rejoins is sent it"))
     reg.unregister(String("alpha"))
-    check(reg.version() > v and reg.len() == 4, String("unloading drops a plugin's commands"))
+    reg.unregister(String("zeta"))
+    check(reg.version() > v and reg.len() == 6, String("unloading drops a plugin's commands"))
 }
 
 // --- random, clock, tasks, mail ------------------------------------------------------------------

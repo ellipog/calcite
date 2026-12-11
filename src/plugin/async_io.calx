@@ -743,11 +743,13 @@ struct Op {
     ended: bool
 }
 
-/// A completion to hand to a plugin: the plugin, the operation's handle, its callback.
+/// A completion to hand to a plugin: the plugin, the operation's handle, its callback, and its
+/// result for `async_result`.
 pub struct Completion {
     pub plugin: String
     pub op: u64
     pub callback: u32
+    pub result: List<u8>
 }
 
 /// An operation a region's tick asked for, started at the barrier.
@@ -765,12 +767,13 @@ pub struct IoQueue {
     slot: u32
     count: u32
     asks: List<Ask>
+    queued: Map<String, usize>
 }
 
 impl IoQueue {
     /// The queue of the region whose ID is `region`.
     pub fn new(region: u32) -> IoQueue {
-        return IoQueue { slot: (region % 4095) + 1, count: 0, asks: [] }
+        return IoQueue { slot: (region % 4095) + 1, count: 0, asks: [], queued: Map<String, usize>() }
     }
 
     // The next handle: the region's slot in the top 12 bits of the index, the count below.
@@ -778,6 +781,15 @@ impl IoQueue {
         self.count += 1
         let index = (self.slot << 20) | (self.count & 0xfffff)
         return AbiHandle.make(HANDLE_ASYNC_OP, index, (self.count >> 20) + 1).raw
+    }
+
+    fn queued_of(self, plugin: String) -> usize {
+        return self.queued.get(plugin) ?? 0
+    }
+
+    fn note(mut self, plugin: String) {
+        let n = self.queued_of(plugin) + 1
+        self.queued.insert(plugin.copy(), n)
     }
 }
 
@@ -847,11 +859,16 @@ impl AsyncIo {
             ok(a) => a,
             err(_) => return (STATUS_BAD_ARGUMENT, 0),
         }
-        if self.count_of(plugin) >= MAX_IN_FLIGHT {
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
             return (STATUS_DENIED, 0)
         }
         if let q = mut queue {
             let h = q.mint()
+            q.note(plugin)
             q.asks.push(Ask.Http(h, plugin.copy(), callback, ask))
             return (STATUS_OK, h)
         }
@@ -868,11 +885,16 @@ impl AsyncIo {
         if sandboxed(self.folder(plugin), rel) == none {
             return (STATUS_DENIED, 0)
         }
-        if self.count_of(plugin) >= MAX_IN_FLIGHT {
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
             return (STATUS_DENIED, 0)
         }
         if let q = mut queue {
             let h = q.mint()
+            q.note(plugin)
             q.asks.push(Ask.File(h, plugin.copy(), callback, op, rel.copy(), data.copy()))
             return (STATUS_OK, h)
         }
@@ -899,11 +921,16 @@ impl AsyncIo {
         if statement.trim().is_empty() {
             return (STATUS_BAD_ARGUMENT, 0)
         }
-        if self.count_of(plugin) >= MAX_IN_FLIGHT {
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
             return (STATUS_DENIED, 0)
         }
         if let q = mut queue {
             let h = q.mint()
+            q.note(plugin)
             q.asks.push(Ask.Sql(h, plugin.copy(), callback, statement.copy(), values))
             return (STATUS_OK, h)
         }
@@ -926,11 +953,16 @@ impl AsyncIo {
         } else {
             return (STATUS_BAD_ARGUMENT, 0)
         }
-        if self.count_of(plugin) >= MAX_IN_FLIGHT {
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
             return (STATUS_DENIED, 0)
         }
         if let q = mut queue {
             let h = q.mint()
+            q.note(plugin)
             q.asks.push(Ask.Socket(h, plugin.copy(), callback, kind_of, address.copy()))
             return (STATUS_OK, h)
         }
@@ -1004,9 +1036,16 @@ impl AsyncIo {
     // Lets go of an operation, and of what it waits on.
     fn end(mut self, handle: u64) {
         if let op = self.ops.remove(handle) {
-            if op.socket and not op.ended {
+            if not op.ended {
                 self.tell(Command.Cancel(handle))
             }
+        }
+    }
+
+    /// Makes `c`'s result current for `async_result` while calling the plugin with `c`.
+    pub fn deliver(mut self, c: Completion) {
+        if self.ops.contains(c.op) {
+            self.ops[c.op].last = some(c.result.copy())
         }
     }
 
@@ -1037,13 +1076,38 @@ impl AsyncIo {
     pub fn adopt(mut self, queue: mut IoQueue) {
         let asks = queue.asks.copy()
         queue.asks.clear()
+        queue.queued.clear()
         for a in asks {
             var direct: IoQueue? = none
             match a {
-                Ask.Http(h, plugin, cb, ask) => self.start_http(h, plugin, cb, ask),
-                Ask.File(h, plugin, cb, op, rel, data) => self.start_file(h, plugin, cb, op, rel, data),
-                Ask.Sql(h, plugin, cb, sql, values) => self.start_sql(h, plugin, cb, sql, values),
-                Ask.Socket(h, plugin, cb, k, address) => self.start_socket(h, plugin, cb, k, address),
+                Ask.Http(h, plugin, cb, ask) => {
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                    } else {
+                        self.start_http(h, plugin, cb, ask)
+                    }
+                },
+                Ask.File(h, plugin, cb, op, rel, data) => {
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                    } else {
+                        self.start_file(h, plugin, cb, op, rel, data)
+                    }
+                },
+                Ask.Sql(h, plugin, cb, sql, values) => {
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                    } else {
+                        self.start_sql(h, plugin, cb, sql, values)
+                    }
+                },
+                Ask.Socket(h, plugin, cb, k, address) => {
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, true, String("too many operations in flight"))
+                    } else {
+                        self.start_socket(h, plugin, cb, k, address)
+                    }
+                },
                 Ask.Send(plugin, h, data) => _ = self.send(mut direct, plugin, h, data),
                 Ask.Cancel(plugin, h) => _ = self.cancel(mut direct, plugin, h),
             }
@@ -1054,14 +1118,23 @@ impl AsyncIo {
         self.ops.insert(h, Op { plugin: plugin.copy(), callback: callback, socket: socket, last: none, ended: false })
     }
 
+    fn fail_start(mut self, h: u64, plugin: String, callback: u32, socket: bool, why: String) {
+        self.add(h, plugin, callback, socket)
+        self.ops[h].last = some(failure(why))
+        self.ops[h].ended = true
+    }
+
     fn start_http(mut self, h: u64, plugin: String, callback: u32, ask: HttpAsk) {
         self.add(h, plugin, callback, false)
         self.tell(Command.Http(h, ask.copy()))
     }
 
     fn start_file(mut self, h: u64, plugin: String, callback: u32, op: u32, rel: String, data: List<u8>) {
+        let file = sandboxed(self.folder(plugin), rel) else {
+            self.fail_start(h, plugin, callback, false, String("path outside plugin folder"))
+            return
+        }
         self.add(h, plugin, callback, false)
-        let file = sandboxed(self.folder(plugin), rel) ?? String()
         self.tell(Command.File(h, op, file, data.copy()))
     }
 
@@ -1147,6 +1220,7 @@ impl AsyncIo {
             ok(Tag.List(items)) => items,
             _ => List<Tag>(),
         }
+        var seen = Set<u64>()
         for item in items {
             let m = match item {
                 Tag.Compound(c) => c.copy(),
@@ -1165,14 +1239,17 @@ impl AsyncIo {
             if not self.ops.contains(h) {
                 continue
             }
-            self.ops[h].last = some(result)
+            if not seen.contains(h) {
+                seen.insert(h)
+                self.ops[h].last = some(result.copy())
+            }
             if ends {
                 self.ops[h].ended = true
             }
             if ends or not self.ops[h].socket {
                 self.finished.push(h)
             }
-            out.push(Completion { plugin: self.ops[h].plugin.copy(), op: h, callback: self.ops[h].callback })
+            out.push(Completion { plugin: self.ops[h].plugin.copy(), op: h, callback: self.ops[h].callback, result: result })
         }
         return out
     }

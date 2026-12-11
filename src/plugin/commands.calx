@@ -18,6 +18,7 @@
 module plugin.commands
 
 import command.dispatcher.{Context, Kind, Node, Tree, Value}
+import math.mth.{floor}
 import nbt.snbt.{from_units, units_of}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_OK}
 import protocol.play.{ClientboundCommands, CustomSuggestion}
@@ -352,13 +353,19 @@ impl CommandRegistry {
         }
         var runs = Map<usize, usize>()
         var roots = List<(usize, usize)>()
+        var bare_owners = Map<String, String>()
         let ask = ask_server()
         for at in order {
             let c = self.commands[at].copy()
             var names = List<String>()
             let bare = c.spec.path[0].copy()
             if literal_child(t, 0, bare) == none {
+                bare_owners.insert(bare.copy(), c.plugin.copy())
                 names.push(bare.copy())
+            } else if let owner = bare_owners.find(bare) {
+                if owner == c.plugin {
+                    names.push(bare.copy())
+                }
             }
             names.push("{c.plugin}:{bare}")
             for name in names {
@@ -437,10 +444,17 @@ pub struct Call {
 }
 
 /// Resolves an `entity` or `game_profile` argument as written to a player's handle, as the host
-/// finds players.
+/// finds players, and a player sender's position and rotation for relative or local coordinates.
 pub interface PlayerFinder {
     /// The handle of the one player `written` names, or `none`.
     fn find(self, written: String) -> u64?
+
+    /// The position `(x, y, z)` and rotation `(pitch, yaw)` of the sender `handle` for resolving
+    /// relative (`~`) and local (`^`) coordinates. Defaults to the origin `(0, 0, 0, 0, 0)`.
+    fn origin(self, handle: u64) -> (f64, f64, f64, f32, f32) {
+        _ = handle
+        return (0.0, 0.0, 0.0, 0.0f32, 0.0f32)
+    }
 }
 
 /// A tree with plugins' commands in it, and which of its nodes runs which.
@@ -509,6 +523,10 @@ impl Merged {
                 return none
             },
         }
+        let (ox, oy, oz, pitch, yaw) = match sender {
+            Source.Player(h) => finder.origin(h),
+            _ => (0.0, 0.0, 0.0, 0.0f32, 0.0f32),
+        }
         let units = units_of(input)
         var args = LinkedMap<String, Tag>()
         var raw = LinkedMap<String, Tag>()
@@ -524,6 +542,22 @@ impl Merged {
                 Value.Text(s) => Tag.String(s.copy()),
                 Value.Message(m) => Tag.String(m.text.copy()),
                 Value.Id128(u) => Tag.IntArray(u.ints()),
+                Value.Place(coords) => {
+                    let parser = arg_parser(c.spec, a.name)
+                    let (px, py, pz) = coords.position(ox, oy, oz, pitch, yaw)
+                    if parser == "block_pos" {
+                        Tag.IntArray([floor(px), floor(py), floor(pz)])
+                    } else if parser == "column_pos" {
+                        Tag.IntArray([floor(px), floor(pz)])
+                    } else if parser == "vec2" {
+                        Tag.List([Tag.Double(px), Tag.Double(pz)])
+                    } else if parser == "rotation" {
+                        let (rx, ry) = coords.turn(pitch, yaw)
+                        Tag.List([Tag.Float(rx), Tag.Float(ry)])
+                    } else {
+                        Tag.List([Tag.Double(px), Tag.Double(py), Tag.Double(pz)])
+                    }
+                },
                 Value.Entities(_) | Value.Holder(_) => match finder.find(written) {
                     some(h) => Tag.Long(i64.wrap(h)),
                     none => Tag.String(written.copy()),
@@ -582,6 +616,15 @@ impl Merged {
         m.insert(String("suggest"), Tag.Compound(s))
         return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, input: bytes_of(Tag.Compound(m)) })
     }
+}
+
+fn arg_parser(spec: CommandSpec, name: String) -> String {
+    for a in spec.args {
+        if a.name == name {
+            return a.parser.copy()
+        }
+    }
+    return String()
 }
 
 fn put_sender(m: mut LinkedMap<String, Tag>, sender: Source) {
