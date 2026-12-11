@@ -36,13 +36,15 @@ import world.digging.{Digging}
 
 /// The handoff's format: what a blob of this version holds, field by field. A change to what's
 /// handed over is a new version. Format 4 added each player's block breaking (CAL-1037), format 5
-/// their address (CAL-1056), and format 6 the listening socket's `server-ip` (CAL-964).
-pub const FORMAT: i32 = 6
+/// their address (CAL-1056), format 6 the server's live locale and each player's language override
+/// (CAL-1550), and format 7 the listening socket's `server-ip` (CAL-964).
+pub const FORMAT: i32 = 7
 
-/// The oldest format a child reads: format 5 is format 6 without the listening socket's
-/// `server-ip`, which is then unknown, format 4 is format 5 without each player's address, which
-/// is then their socket's alone, and format 3 is format 4 without each player's block breaking,
-/// which they then have none of, so a server of the builds before can restart into this one.
+/// The oldest format a child reads: format 6 is format 7 without the listening socket's
+/// `server-ip`, which is then unknown, format 5 is format 6 without the server and player locales,
+/// format 4 is format 5 without each player's address, which is then their socket's alone, and
+/// format 3 is format 4 without each player's block breaking, which they then have none of, so a
+/// server of the builds before can restart into this one.
 pub const OLDEST_FORMAT: i32 = 3
 
 /// What a blob starts with.
@@ -68,7 +70,7 @@ pub struct HandedServer {
     pub joins: u64
     pub accepts: u64
     /// The listening socket the child inherits, its port, and the `server-ip` it was bound to
-    /// (empty for every address, or none in format 5 and before where it wasn't sent, CAL-964).
+    /// (empty for every address, or none in format 6 and before where it wasn't sent, CAL-964).
     pub listener: i64
     pub port: u16
     pub ip: String? = none
@@ -77,6 +79,8 @@ pub struct HandedServer {
     /// The restart tokens used, each nonce with when its token runs out, so a token used before
     /// the restart isn't taken again after it (CAL-910).
     pub used_nonces: List<(String, i64)>
+    /// Live server locale setting (`""` = use calcite.properties, `"auto"`, or `"en"`/`"zh"`/`"ja"`/`"es"`/`"pt"`).
+    pub locale: String = String()
 }
 
 /// A player, as their client has them: what the child agrees with exactly.
@@ -154,6 +158,8 @@ pub struct HandedPlayer {
     /// what it said of the client, since the socket the child adopts is the gate's own, which
     /// has no address, so the child's log names them by it and `ban-ip` finds it (CAL-1056).
     pub peer: String = "-"
+    /// Per-player `/calcite language` override (`""` = follow client/server, else `"en"`/`"zh"`/`"ja"`/`"es"`/`"pt"`).
+    pub locale_override: String = String()
 }
 
 fn write_count(w: mut Writer, n: usize) {
@@ -241,6 +247,7 @@ impl HandedPlayer {
         w.i32(self.load_timer)
         w.bool(self.waiting_for_respawn)
         w.string(self.peer, 255)
+        w.string(self.locale_override, 32)
     }
 
     // A player of a blob of the format `format`.
@@ -309,7 +316,11 @@ impl HandedPlayer {
         if format >= 5 {
             peer = try r.string(255)
         }
-        return HandedPlayer { socket: socket, unsent: unsent, decoder: decoder, encoder: encoder, accepted: accepted, transferred: transferred, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer }
+        var locale_override = String()
+        if format >= 6 {
+            locale_override = try r.string(32)
+        }
+        return HandedPlayer { socket: socket, unsent: unsent, decoder: decoder, encoder: encoder, accepted: accepted, transferred: transferred, profile: profile, information: information, keep_alive_challenge: challenge, keep_alive_age: keep_age, keep_alive_pending: pending, latency: latency, times_sent: times_sent, times_read: times_read, entity_id: entity_id, joined: joined, tick_count: tick_count, teleport_id: teleport_id, awaiting: awaiting, awaiting_time: awaiting_time, awaiting_x: ax, awaiting_y: ay, awaiting_z: az, ack: ack, container_counter: counter, menu_state: menu_state, asked: asked, action_age: action_age, sender: sender, session: session, chain: chain, last_seen: last_seen, signatures: signatures, next_chat_index: next_chat_index, entities: entities, bars: bars, cooldowns: cooldowns, secure: secure, digging: digging, load_timer: load_timer, waiting_for_respawn: waiting_for_respawn, peer: peer, locale_override: locale_override }
     }
 }
 
@@ -339,6 +350,7 @@ impl HandedServer {
         for p in self.players {
             p.write(mut w)
         }
+        w.string(self.locale, 32)
         match self.ip {
             some(addr) => {
                 w.bool(true)
@@ -436,9 +448,13 @@ fn read_rest(r: mut Reader, format: i32, listener: i64, port: u16, n: usize) -> 
     for _ in 0..n {
         players.push(try HandedPlayer.read(mut r, format))
     }
-    // Format 5 and before didn't carry the listening socket's `server-ip` (CAL-964).
-    var ip: String? = none
+    var locale = String()
     if format >= 6 {
+        locale = try r.string(32)
+    }
+    // Format 6 and before didn't carry the listening socket's `server-ip` (CAL-964).
+    var ip: String? = none
+    if format >= 7 {
         if try r.bool() {
             ip = some(try r.string(255))
         }
@@ -446,7 +462,7 @@ fn read_rest(r: mut Reader, format: i32, listener: i64, port: u16, n: usize) -> 
     if r.left() != 0 {
         fail DecodeError { message: "{r.left()} bytes after the handoff" }
     }
-    return HandedServer { protocol: protocol, contract: contract, frozen_ms: frozen, entity_ids: ids, joins: joins, accepts: accepts, listener: listener, port: port, ip: ip, players: players, used_nonces: used }
+    return HandedServer { protocol: protocol, contract: contract, frozen_ms: frozen, entity_ids: ids, joins: joins, accepts: accepts, listener: listener, port: port, ip: ip, players: players, used_nonces: used, locale: locale }
 }
 
 /// What differs between the old server's contract and this one's, as `Network.handoff_contract`
@@ -757,7 +773,7 @@ pub fn release_handed_listener(control: mut Control, pending: mut List<String>) 
 
 /// Switches `net`'s listening socket from `(old_ip, old_port)` to `(new_ip, wanted_port)`,
 /// keeping every existing connection open (CAL-964). When `control` is `some` and `old_ip` is
-/// known (format 6+), asks the old server to close its copy of the handed socket too so the old
+/// known (format 7+), asks the old server to close its copy of the handed socket too so the old
 /// address stops accepting right away and wildcard/specific transitions on the same port succeed.
 pub fn switch_listener(net: Net, old_ip: String?, old_port: u16, new_ip: String, wanted_port: u16, control: mut Control?, pending: mut List<String>) -> SwitchResult {
     if old_port == 0 {

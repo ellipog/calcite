@@ -43,8 +43,9 @@ import protocol.login.{ClientboundLoginDisconnect}
 import protocol.state.{State}
 import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, StatusIn}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
-import server.config.{CalciteConfig}
+import server.config.{CRASH_LOOP_MESSAGE, CalciteConfig}
 import server.crash.{CrashReport, ReportKind, crash_file, file_time}
+import server.i18n.{Locale, crash_loop, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
 import server.suppressed.{Suppressed}
 import server.handoff.{Control, SwitchResult, listen_label, signal_line, switch_listener}
 import server.log.{Entry, Level, Log, Look, Style}
@@ -55,6 +56,7 @@ import server.status.{ServerStatus}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.fs.{absolute, is_file, list, make_dir_all, metadata, read_text, write}
+import std.io.{is_terminal}
 import std.net.{Conn, Event, Net, close_socket}
 import std.process.{Child, Command, Status, exit, processors, reap}
 import std.signal.{Signal, handle, take}
@@ -108,6 +110,16 @@ fn settings() -> CalciteConfig {
     }
 }
 
+fn supervisor_locale(config: CalciteConfig) -> (Locale, bool) {
+    let auto = config.language == "auto"
+    if not auto {
+        return (Locale.from_setting(config.language.copy(), Locale.En), false)
+    }
+    let tty = is_terminal() and not config.rig_gate and config.level_random_seed.is_empty()
+    let loc = if tty { Locale.detect_system() } else { Locale.En }
+    return (loc, true)
+}
+
 /// Runs the supervisor, which starts `program` with the command line `all` this program was
 /// started with, till the server stops, or it's told to end while parked. It never returns.
 pub fn supervise(program: String, all: List<String>) -> never {
@@ -127,8 +139,10 @@ pub fn supervise(program: String, all: List<String>) -> never {
     } else if config.console_style == "vanilla" {
         out.set_style(Style.Vanilla)
     }
+    let (loc, _) = supervisor_locale(config.copy())
+    out.set_locale(loc)
     if let err(e) = net.wake_on_signal() {
-        out.log(String(THREAD), Level.Warn, "Signals can't be passed on to the server: {e}")
+        out.log(String(THREAD), Level.Warn, log_supervisor_signals_warn(loc, "{e}"))
     }
     let libc = Libc.open()
     // On Linux the servers a hot restart starts, which its old server leaves as it ends, become
@@ -227,7 +241,8 @@ impl Supervisor {
             none => return,
         }
         if let err(e) = write(path.copy(), "{pid}".to_bytes()) {
-            self.say(Level.Error, "Failed to start the minecraft server: can't write the process ID to {path}: {e}")
+            let loc = self.out.locale()
+            self.say(Level.Error, log_supervisor_pid_failed(loc, path.copy(), "{e}"))
             exit(1)
         }
     }
@@ -244,6 +259,8 @@ impl Supervisor {
         var after: String? = none
         loop {
             self.config = settings()
+            let (loc, _) = supervisor_locale(self.config.copy())
+            self.out.set_locale(loc)
             if not self.start(after.copy()) {
                 exit(1)
             }
@@ -271,7 +288,7 @@ impl Supervisor {
             let report = self.report(status)
             let place = report.copy() ?? String("nowhere, as it couldn't be written")
             if self.stopping or self.stop_asked {
-                self.say(Level.Error, "The server crashed as it stopped ({how}). The crash report is at {place}")
+                self.say(Level.Error, log_supervisor_crashed_stopping(loc, how, place))
                 self.gate_drain()
                 exit(1)
             }
@@ -288,7 +305,7 @@ impl Supervisor {
             let n = self.crashes.len()
             let limit = usize.wrap(self.config.crash_loop_limit)
             let minutes = self.config.crash_loop_minutes
-            self.say(Level.Error, "**** The server crashed ({how}). The crash report is at {place}. That's {n} of the {limit} crashes in {minutes} minutes after which it's left stopped")
+            self.say(Level.Error, log_supervisor_crashed_count(loc, how, place, n, limit, minutes))
             if n >= limit {
                 self.gate_park()
                 self.park()
@@ -300,7 +317,7 @@ impl Supervisor {
             }
             after = report
             self.after_crash = true
-            self.say(Level.Info, String("Starting the server again"))
+            self.say(Level.Info, log_supervisor_starting_again(loc))
         }
     }
 
@@ -327,7 +344,8 @@ impl Supervisor {
         let (control, theirs) = match self.net.pair() {
             ok(p) => p,
             err(e) => {
-                self.say(Level.Error, "Can't start the server: its channel couldn't be made: {e}")
+                let loc = self.out.locale()
+                self.say(Level.Error, log_supervisor_channel_failed(loc, "{e}"))
                 return false
             },
         }
@@ -335,7 +353,8 @@ impl Supervisor {
             ok(p) => p,
             err(e) => {
                 close_socket(theirs)
-                self.say(Level.Error, "Can't start the server: its standard error couldn't be made: {e}")
+                let loc = self.out.locale()
+                self.say(Level.Error, log_supervisor_stderr_failed(loc, "{e}"))
                 return false
             },
         }
@@ -373,7 +392,8 @@ impl Supervisor {
         close_socket(their_errors)
         let child = spawned else {
             let program = self.program.copy()
-            self.say(Level.Error, "Can't start the server: {program} couldn't be started: {failed}")
+            let loc = self.out.locale()
+            self.say(Level.Error, log_supervisor_spawn_failed(loc, program, failed))
             return false
         }
         self.pid = child.id()
@@ -680,7 +700,8 @@ impl Supervisor {
             return
         }
         let players = self.players
-        self.say(Level.Error, "The server hasn't ticked for {since / 1000} seconds with {players} players in play, so it's killed and started again")
+        let loc = self.out.locale()
+        self.say(Level.Error, log_supervisor_hung(loc, since / 1000, usize.wrap(players.max(0))))
         self.kill(3)
         self.quit_at = some(unsafe { Instant.now() })
     }
@@ -693,7 +714,8 @@ impl Supervisor {
         }
         if self.quit_at == none {
             if let path = report_since(self.started_ms) {
-                self.say(Level.Error, "The server wrote its own crash report: {path}")
+                let loc = self.out.locale()
+                self.say(Level.Error, log_supervisor_own_report(loc, path.copy()))
                 return some(path)
             }
         }
@@ -814,6 +836,9 @@ impl Supervisor {
     // What the gate tells clients, as calcite.properties says now (CAL-1042).
     fn gate_messages(mut self) {
         var g = self.proxy.take() else return
+        let (loc, auto) = supervisor_locale(self.config.copy())
+        g.locale = loc
+        g.locale_auto = auto
         g.held_message = if self.config.crash_messages { some(self.config.crash_message_held.copy()) } else { none }
         g.rejoin_message = self.config.crash_message_rejoin.copy()
         self.proxy = some(g)
@@ -834,6 +859,10 @@ impl Supervisor {
         var g = self.proxy.take() else return
         self.gate_held = true
         let now = settings()
+        let (loc, auto) = supervisor_locale(now.copy())
+        self.out.set_locale(loc)
+        g.locale = loc
+        g.locale_auto = auto
         g.held_message = if now.crash_messages { some(now.crash_message_held.copy()) } else { none }
         g.rejoin_message = now.crash_message_rejoin.copy()
         g.server_died()
@@ -855,7 +884,8 @@ impl Supervisor {
         }
         self.dump_looked = some(unsafe { Instant.now() })
         if core_dumping(self.pid) {
-            self.say(Level.Warn, String("The server is writing its core dump, so its players are held now"))
+            let loc = self.out.locale()
+            self.say(Level.Warn, log_supervisor_core_dump(loc))
             self.gate_died()
         }
     }
@@ -898,7 +928,7 @@ impl Supervisor {
         var g = self.proxy.take() else return
         let n = self.crashes.len()
         let minutes = self.config.crash_loop_minutes
-        g.send_all_away(self.config.crash_loop_message.replace("\{count\}", "{n}").replace("\{minutes\}", "{minutes}"))
+        g.send_all_away_loop(self.config.crash_loop_message.copy(), n, minutes)
         g.stop_listening()
         _ = self.net.drain(1000)
         g.forget_all()
@@ -912,7 +942,8 @@ impl Supervisor {
         if g.listen_again(host.copy(), port) {
             self.host = host
         } else {
-            self.say(Level.Warn, "The gate can't listen on port {port} again, so the server's players can't join through it")
+            let loc = self.out.locale()
+            self.say(Level.Warn, log_supervisor_gate_relisten_failed(loc, port))
         }
         self.proxy = some(g)
     }
@@ -921,6 +952,7 @@ impl Supervisor {
     // changed, keeping players already connected through it (CAL-964).
     fn gate_relisten(mut self) {
         var g = self.proxy.take() else return
+        let loc = self.out.locale()
         let old_port = g.port
         let old_host = self.host.copy()
         let (new_host, wanted) = self.address()
@@ -933,27 +965,27 @@ impl Supervisor {
                 g.port = bound
                 self.host = bound_ip.copy()
                 if ip_changed and port_changed {
-                    self.say(Level.Info, "server-ip and server-port changed: listening on {listen_label(bound_ip, bound)} from now on, where it was {old_label}")
+                    self.say(Level.Info, log_restart_ip_port_changed(loc, listen_label(bound_ip, bound), old_label))
                 } else if ip_changed {
-                    self.say(Level.Info, "server-ip changed: listening on {listen_label(bound_ip, bound)} from now on, where it was {old_label}")
+                    self.say(Level.Info, log_restart_ip_changed(loc, listen_label(bound_ip, bound), old_label))
                 } else {
-                    self.say(Level.Info, "server-port changed: listening on {bound} from now on, where it was {old_port}")
+                    self.say(Level.Info, log_restart_port_changed(loc, bound, old_port))
                 }
             },
             SwitchResult.KeptOld { ip: _, port: kept_port, ip_changed: ip_changed, port_changed: port_changed, error: e } => {
                 g.port = kept_port
                 let target_port = if port_changed { wanted } else { old_port }
                 if ip_changed and port_changed {
-                    self.say(Level.Warn, "server-ip and server-port changed to {listen_label(new_host, target_port)}, which can't be listened on ({e}), so the server stays on {old_label}")
+                    self.say(Level.Warn, log_restart_ip_port_change_failed(loc, listen_label(new_host, target_port), "{e}", old_label))
                 } else if ip_changed {
-                    self.say(Level.Warn, "server-ip changed to {listen_label(new_host, target_port)}, which can't be listened on ({e}), so the server stays on {old_label}")
+                    self.say(Level.Warn, log_restart_ip_change_failed(loc, listen_label(new_host, target_port), "{e}", old_label))
                 } else {
-                    self.say(Level.Warn, "server-port changed to {wanted}, which can't be listened on ({e}), so the server stays on {old_port}")
+                    self.say(Level.Warn, log_restart_port_change_failed(loc, wanted, "{e}", old_port))
                 }
             },
             SwitchResult.Lost { error: e, restore_error: e2 } => {
                 g.port = 0
-                self.say(Level.Error, "**** FAILED TO BIND TO PORT after server-ip changed to {listen_label(new_host, old_port)} ({e}), and couldn't listen on {old_label} again ({e2})")
+                self.say(Level.Error, log_restart_ip_change_lost(loc, listen_label(new_host, old_port), "{e}", old_label, "{e2}"))
             },
         }
         self.proxy = some(g)
@@ -963,10 +995,15 @@ impl Supervisor {
     // answered with why, till SIGUSR2 says to try again; SIGTERM, SIGINT or SIGHUP end it with
     // status 1.
     fn park(mut self) {
+        let loc = self.out.locale()
         let n = self.crashes.len()
         let minutes = self.config.crash_loop_minutes
         // `crash-loop-message`: told always, as no one can join, in the admin's words.
-        let message = self.config.crash_loop_message.replace("\{count\}", "{n}").replace("\{minutes\}", "{minutes}")
+        let message = if self.config.crash_loop_message == CRASH_LOOP_MESSAGE {
+            crash_loop(loc, n, minutes)
+        } else {
+            self.config.crash_loop_message.replace("\{count\}", "{n}").replace("\{minutes\}", "{minutes}")
+        }
         let now = unsafe { Timestamp.now() }
         let time = now.date_time(unsafe { now.local_offset() })
         var text = "The server crashed {n} times in {minutes} minutes, so the supervisor stopped starting it again.\n\nCrash reports:\n"
@@ -990,7 +1027,7 @@ impl Supervisor {
             },
             err(_) => String("nowhere"),
         }
-        self.say(Level.Error, "**** The server crashed {n} times in {minutes} minutes, so it's left stopped. The list of reports is at {written}. The server's port answers with why: {message} Send SIGUSR2 to process {pid} to start it again, or SIGTERM to end")
+        self.say(Level.Error, log_supervisor_parked(loc, n, minutes, written, message.copy(), pid))
         var problem: Entry? = none
         let props = match load(String("server.properties"), mut problem) {
             ok(p) => ServerProperties.from(p),
@@ -1010,7 +1047,7 @@ impl Supervisor {
         var listening = false
         match self.net.listen(props.server_ip.copy(), port) {
             ok(_) => listening = true,
-            err(e) => self.say(Level.Warn, "Can't listen on port {port} to say why the server's stopped: {e}"),
+            err(e) => self.say(Level.Warn, log_supervisor_park_listen_failed(loc, port, "{e}")),
         }
         let status = ServerStatus.starting(Component.literal(message.copy()), props.max_players, none).to_json()
         let refusal = Component.literal(message.copy()).to_json()
@@ -1068,11 +1105,11 @@ impl Supervisor {
                         _ = self.net.stop_listening(port)
                     }
                     _ = self.net.drain(1000)
-                    self.say(Level.Info, String("SIGUSR2: starting the server again"))
+                    self.say(Level.Info, log_supervisor_sigusr2_restart(loc))
                     return
                 }
                 if s == Signal.Terminate or s == Signal.Interrupt or s == Signal.Hangup {
-                    self.say(Level.Info, "Ending on {s}, with the server stopped after crashing")
+                    self.say(Level.Info, log_supervisor_ending(loc, "{s}"))
                     _ = self.net.drain(1000)
                     exit(1)
                 }
