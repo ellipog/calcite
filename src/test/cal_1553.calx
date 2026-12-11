@@ -1,0 +1,253 @@
+/// Checks CAL-1553: deduplicating `/restart` while a restart is already queued or prewarming,
+/// and batch pre-flushing dirty chunks with rescue-journal saved-chunk clearing before freeze.
+module test.cal_1553
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.commands.{RestartAsk}
+import server.configuration.{Configuration}
+import server.level.{Level, SPAWN_RADIUS}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.status.{ServerStatus}
+import std.net.{Net}
+import storage.chunk.{ChunkFormat}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.pos.{ChunkPos}
+
+const STONE: u32 = 1
+
+fn check(cond: bool, what: str) {
+    if not cond {
+        panic("cal_1553: {what}")
+    }
+}
+
+fn count_logs(entries: List<Entry>, text: str) -> usize {
+    var n: usize = 0
+    for e in entries {
+        if e.message.contains(text) {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn new_network(net: Net) -> Network {
+    let status = ServerStatus {
+        description: Component.literal("A Minecraft Server"),
+        max_players: 20,
+        online: 0,
+        sample: [],
+        version_name: "26.4",
+        protocol: 778,
+        favicon: none,
+        enforces_secure_chat: false,
+    }
+    let info = StatusInfo { enabled: true, status: status, motd: "A Minecraft Server" }
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    return Network.new(Link.live(net), info, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_chunk() -> FlatChunk {
+    let blocks = FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }
+    var world = FlatWorld.new(blocks, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("no flat chunk")
+    return made
+}
+
+fn opened_level() -> Level {
+    var level = Level.new(6, 6)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    level.journal_chunks()
+    let center = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(center)
+    let reach = SPAWN_RADIUS + 1
+    loop {
+        var any = false
+        for x in -reach..reach + 1 {
+            for z in -reach..reach + 1 {
+                if level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []) {
+                    any = true
+                }
+            }
+        }
+        if not any {
+            break
+        }
+    }
+    return level
+}
+
+fn run_console(server: mut Network, now: mut u64, line: str) {
+    server.command(String(line))
+    now += 50000000
+    server.tick(now)
+}
+
+fn restart_dedup_queued() {
+    let net = Net.new()!
+    var server = new_network(net)
+    var now: u64 = 0
+    check(not server.restart_in_progress(), "fresh server should not have a restart in progress")
+
+    // Two restart commands in the same tick: only the first succeeds and queues RestartAsk.Here.
+    server.command(String("restart"))
+    server.command(String("restart transfer"))
+    now += 50000000
+    server.tick(now)
+    let first_logs = server.take_logs()
+    check(server.restart_in_progress(), "queued restart should report restart_in_progress")
+    check(count_logs(first_logs, "Restarting the server") == 1, "first restart should log once")
+    check(count_logs(first_logs, "already in progress") == 1, "second restart in same tick should fail with already in progress")
+
+    // Another restart command on a later tick while the first is still queued (e.g. during
+    // probation) must also fail cleanly and preserve the original queued RestartAsk.
+    run_console(mut server, mut now, "restart transfer")
+    let second_logs = server.take_logs()
+    check(count_logs(second_logs, "Restarting the server") == 0, "duplicate queued restart must not log Restarting the server")
+    check(count_logs(second_logs, "already in progress") == 1, "duplicate queued restart must log already in progress")
+
+    let taken = server.take_restart()
+    let is_here = match taken {
+        some(RestartAsk.Here) => true,
+        _ => false,
+    }
+    check(is_here, "original queued RestartAsk.Here should be preserved")
+    check(not server.restart_in_progress(), "after take_restart without set_restarting, restart_in_progress should be false")
+    net.free()
+    println("ok restart_dedup_queued")
+}
+
+fn restart_dedup_prewarming() {
+    let net = Net.new()!
+    var server = new_network(net)
+    var now: u64 = 0
+
+    // Simulate main loop taking a restart and Restarter entering --prewarm.
+    run_console(mut server, mut now, "restart")
+    _ = server.take_logs()
+    _ = server.take_restart()
+    server.set_restarting(true)
+    check(server.restart_in_progress(), "prewarming server should report restart_in_progress")
+
+    // Console `/restart`, `/restart transfer`, and `/restart into` during prewarm must all be
+    // rejected without printing "Restarting the server" or re-populating `asked`.
+    run_console(mut server, mut now, "restart")
+    run_console(mut server, mut now, "restart transfer")
+    run_console(mut server, mut now, "restart into /bin/true")
+    let dup_logs = server.take_logs()
+    check(count_logs(dup_logs, "Restarting the server") == 0, "duplicate restarts during prewarm must not log Restarting the server")
+    check(count_logs(dup_logs, "already in progress") == 3, "each duplicate restart during prewarm must fail with already in progress")
+    check(server.take_restart() == none, "duplicate restarts during prewarm must not leave a stale queued restart")
+
+    // SIGUSR2 (`ask_restart`) arriving during prewarm must also not queue a stale second restart.
+    server.ask_restart(RestartAsk.Here)
+    check(server.take_restart() == none, "ask_restart during prewarm must not queue a stale restart")
+
+    // Once prewarm cancels or fails and restarting clears, a new restart is accepted again.
+    server.set_restarting(false)
+    check(not server.restart_in_progress(), "clearing restarting should allow new restarts")
+    run_console(mut server, mut now, "restart")
+    let after_logs = server.take_logs()
+    check(count_logs(after_logs, "Restarting the server") == 1, "restart after clearing should succeed")
+    check(server.take_restart() != none, "restart after clearing should queue")
+    net.free()
+    println("ok restart_dedup_prewarming")
+}
+
+fn preflush_batch_and_journal_clear() {
+    var level = opened_level()
+    let positions: List<ChunkPos> = [
+        ChunkPos { x: 0, z: 0 },
+        ChunkPos { x: 1, z: 0 },
+        ChunkPos { x: -1, z: 0 },
+        ChunkPos { x: 0, z: 1 },
+        ChunkPos { x: 0, z: -1 },
+    ]
+    for p in positions {
+        check(level.set_block(p.x * 16 + 5, -60, p.z * 16 + 5, STONE, UPDATE_ALL), "set_block failed")
+        check(level.is_unsaved(p), "modified chunk should be unsaved")
+    }
+
+    var keys = level.unsaved_keys()
+    check(keys.len() == 5, "unsaved_keys should return all 5 dirty chunks")
+
+    // First batch of 2 chunks: marks those 2 clean while leaving 3 in `keys`.
+    let q1 = level.save_kept_batch(mut keys, 2)
+    check(q1 == 2, "first batch should queue 2 chunks")
+    check(keys.len() == 3, "3 keys should remain after first batch")
+    var clean_pos: ChunkPos? = none
+    var clean_count: usize = 0
+    for p in positions {
+        if not level.is_unsaved(p) {
+            clean_count += 1
+            if clean_pos == none {
+                clean_pos = some(p)
+            }
+        }
+    }
+    check(clean_count == 2, "exactly 2 chunks should be marked clean after first batch")
+
+    // Re-dirty one already-flushed chunk (simulating a live block change during prewarm).
+    let redirtied = clean_pos ?? panic("expected a clean chunk")
+    check(level.set_block(redirtied.x * 16 + 6, -60, redirtied.z * 16 + 5, STONE, UPDATE_ALL), "re-dirty set_block failed")
+    check(level.is_unsaved(redirtied), "re-dirtied chunk must be unsaved again")
+
+    // Drain remaining 3 chunks from the snapshot.
+    let q2 = level.save_kept_batch(mut keys, 10)
+    check(q2 == 3, "second batch should queue remaining 3 chunks")
+    check(keys.is_empty(), "snapshot keys should be empty after second batch")
+
+    // 4 chunks stayed clean and 1 was re-dirtied after its batch.
+    let cleared = level.journal_clear_saved()
+    check(cleared.len() == 4, "journal_clear_saved should clear the 4 untouched saved chunks")
+    check(not cleared.contains(redirtied), "re-dirtied chunk must not be cleared from journal queue")
+    check(level.is_unsaved(redirtied), "re-dirtied chunk must remain unsaved for freeze delta")
+
+    let snaps = level.journal_snapshots()
+    check(snaps.len() == 1 and snaps[0].0 == redirtied and snaps[0].1 != none, "only the re-dirtied chunk should remain in journal_snapshots")
+    println("ok preflush_batch_and_journal_clear")
+}
+
+pub fn main() {
+    restart_dedup_queued()
+    restart_dedup_prewarming()
+    preflush_batch_and_journal_clear()
+    println("ok")
+}

@@ -3922,6 +3922,7 @@ impl ThreadTask for ProgressLoad {
 /// connections it's readying to adopt, with no sockets yet.
 struct HotRestart {
     asked: RestartAsk? = none
+    restarting: bool = false
     update_asked: UpdateAsk? = none
     upgrade_asked: UpgradeAsk? = none
     staged: List<Connection> = List<Connection>()
@@ -4064,11 +4065,23 @@ impl Network {
     }
 
     /// Asks for a restart, as `restart` and SIGUSR2 do (CAL-909). The server's loop takes it
-    /// between ticks, `take_restart`. One asked for while another waits is the same restart.
+    /// between ticks, `take_restart`. One asked for while another waits or is already prewarming
+    /// is the same restart (CAL-1553).
     pub fn ask_restart(mut self, ask: own RestartAsk) {
-        if self.hot.asked == none {
+        if self.hot.asked == none and not self.hot.restarting {
             self.hot.asked = some(ask)
         }
+    }
+
+    /// Whether a restart is already queued or currently prewarming/running (CAL-1553).
+    pub fn restart_in_progress(self) -> bool {
+        return self.hot.asked != none or self.hot.restarting
+    }
+
+    /// Syncs whether the server's `Restarter` is currently prewarming or running a restart
+    /// (CAL-1553), so duplicate `/restart` commands and signals are rejected rather than queued.
+    pub fn set_restarting(mut self, on: bool) {
+        self.hot.restarting = on
     }
 
     /// Configures the built-in profiler from `calcite.properties` (CAL-1546).
@@ -4249,6 +4262,127 @@ impl Network {
         self.flush()
     }
 
+    /// The currently unsaved chunk keys per writable dimension, for pre-flushing dirty chunks
+    /// asynchronously while a hot restart's new process prewarms (CAL-1553).
+    pub fn preflush_dirty_keys(self) -> List<(usize, List<i64>)> {
+        var out = List<(usize, List<i64>)>()
+        for d in self.all_levels() {
+            if self.levels[d].no_save {
+                continue
+            }
+            let keys = self.levels[d].unsaved_keys()
+            if not keys.is_empty() {
+                out.push((d, keys))
+            }
+        }
+        return out
+    }
+
+    /// Queues up to `limit` dirty chunks from `pending` for asynchronous light extraction and
+    /// region-file writing while prewarming, returning how many were queued (CAL-1553).
+    pub fn preflush_chunk_batch(mut self, pending: mut List<(usize, List<i64>)>, limit: usize) -> usize {
+        var queued: usize = 0
+        var left = List<(usize, List<i64>)>()
+        while let (d, keys) = pending.pop() {
+            var dim_keys = keys
+            if queued < limit and d < self.levels.len() and not self.levels[d].no_save {
+                queued += self.levels[d].save_kept_batch(mut dim_keys, limit - queued)
+            }
+            if not dim_keys.is_empty() {
+                left.push((d, dim_keys))
+            }
+        }
+        pending = left
+        if queued > 0 {
+            self.dispatch_all()
+        }
+        return queued
+    }
+
+    /// Flushes dirty points of interest and entity chunks once all pre-flush chunk batches have
+    /// been queued (CAL-1553).
+    pub fn preflush_finish_queuing(mut self) {
+        for d in self.all_levels() {
+            if self.levels[d].no_save {
+                continue
+            }
+            self.levels[d].save_pois()
+            self.save_entity_chunks(d)
+        }
+        self.dispatch_all()
+        self.flush()
+    }
+
+    /// Whether every chunk queued for pre-flush has received its light from the light thread
+    /// and been handed to the chunk savers (CAL-1553).
+    pub fn preflush_lighting_done(mut self) -> bool {
+        self.light_done()
+        self.saves_done()
+        self.dispatch_all()
+        self.flush()
+        for d in self.all_levels() {
+            if not self.levels[d].no_save and self.levels[d].saves_lighting() > 0 {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Asks every writable level's chunk, POI, and entity IO threads to finish encoding and
+    /// writing what they hold, returning non-blocking probes to poll before freezing (CAL-1553).
+    pub fn preflush_io_probes(mut self) -> List<Receiver<bool>> {
+        var probes = List<Receiver<bool>>()
+        for d in self.all_levels() {
+            if self.levels[d].no_save {
+                continue
+            }
+            var mine = self.levels[d].flush_saves_asked()
+            while let r = mine.pop() {
+                probes.push(r)
+            }
+            if d < self.entities.len() and self.entities[d] != none {
+                var es = self.take_entities(d)
+                if let held = es.jobs.take() {
+                    var jobs = held
+                    if let r = jobs.flush_probe() {
+                        probes.push(r)
+                    }
+                    es.jobs = some(jobs)
+                }
+                self.put_entities(d, es)
+            }
+        }
+        return probes
+    }
+
+    /// Once pre-flush IO probes confirm chunks are written to region files, marks those untouched
+    /// chunks as left to their saves in the rescue journal and returns a non-blocking barrier
+    /// probe on the background saver so any in-flight journal batch finishes before the freeze
+    /// begins, without starving on later ticks (CAL-1553).
+    pub fn preflush_mark_journal_saved(mut self) -> Receiver<bool>? {
+        if self.journal_every > 0 {
+            var tombstones = List<Save>()
+            for d in self.all_levels() {
+                if self.levels[d].no_save {
+                    continue
+                }
+                let folder = "{self.dim_folder(d)}/region"
+                for pos in self.levels[d].journal_clear_saved() {
+                    tombstones.push(Save.Chunk(folder.copy(), pos, none))
+                }
+            }
+            if not tombstones.is_empty() {
+                self.journal_snapshot_with(tombstones)
+            }
+        }
+        let saving = self.saving else return none
+        if saving.away() == 0 {
+            return none
+        }
+        var flusher = saving.flusher()
+        return some(flusher.ask())
+    }
+
     /// A hot restart's freeze, once the server ticks no more (CAL-909): each player's screen
     /// closed as their client's close does, so what's on the cursor and in the crafting grid goes
     /// back into their inventory, `close_screens_for_restart` (CAL-910); each connection still
@@ -4311,7 +4445,6 @@ impl Network {
             self.save_entity_chunks(d)
         }
         self.save_level()
-        self.journal_base()
         if let held = self.saving.take() {
             var saving = held
             saving.release()
@@ -7224,10 +7357,14 @@ impl Network {
     // and the saved data that's changed since it was saved, as `save_level` and `save_dimension`
     // would save them, left marked for them. The saver leaves out what's as it last wrote it.
     fn journal_snapshot(mut self) {
+        self.journal_snapshot_with(List<Save>())
+    }
+
+    fn journal_snapshot_with(mut self, extra: own List<Save>) {
         let tick = u64.wrap(self.world.game_time)
         let progress = self.journal_batches % journal_batches_in(JOURNAL_PROGRESS_TICKS, self.journal_every) == 0
         self.journal_batches += 1
-        var saves = List<Save>()
+        var saves = extra
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue
@@ -78034,6 +78171,8 @@ impl Network {
                 }
                 if into and not may_start {
                     done = some(Failure.alone(Component.literal("restart into is for the server's console only: it starts a program as the server's user")))
+                } else if self.restart_in_progress() {
+                    done = some(Failure.alone(Component.literal("A restart is already in progress")))
                 } else {
                     self.success(source, Component.literal(match ask {
                         RestartAsk.Transfer => String("Restarting the server, sending the players to it by transfer"),
