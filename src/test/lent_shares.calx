@@ -8,13 +8,14 @@
 module test.lent_shares
 
 import std.pool.{set_workers, workers}
+import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import server.layout.{Placed}
 import server.lent.{Common, Scored}
 import server.regions.{Actor, Contents, GLOBAL, Owners, Regions, View, Work}
-import world.maps.{MapData, Maps}
+import world.maps.{Carrier, MapData, Maps}
 import world.raids.{Raid, RaidSeeds, Raids}
 import world.scoreboard.{Objective, ScoreSent, Scoreboard}
 import world.spawners.{SpawnRules, SpawnerPlayer, SpawnerView, Spawners, TraderData}
@@ -137,6 +138,20 @@ fn kills_board() -> Scoreboard {
 
 fn blank_map() -> MapData {
     return MapData.fresh(0.0, 0.0, 0, true, false, String("minecraft:overworld"))
+}
+
+fn carried_map() -> MapData {
+    var d = blank_map()
+    let carrier = Carrier { entity: 1, serial: 1, name: String("Steve"), dimension: String("minecraft:overworld"), x: 1.0, z: 1.0, y_rot: 0.0f32, maps: [(String("minecraft:filled_map"), 0)], hidden: false }
+    let stack = match parse(String(#"{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":0}}"#)) {
+        ok(t) => t,
+        err(_) => panic("bad snbt"),
+    }
+    d.tick_carried_by(carrier.copy(), stack, 0, [carrier], 0, none)
+    _ = d.update_for(1, 1)
+    check(d.update_for(1, 1) == none, "carrier's initial send wasn't cleared")
+    d.dirty = false
+    return d
 }
 
 fn common() -> Common {
@@ -677,16 +692,176 @@ fn same_on_any_threads() {
     }
 }
 
+// A region that merges away at the barrier with pending raid asks has them answered to its heir,
+// at its own actor ID's place among the others, with the right IDs and seeds.
+fn raids_merged_away_heir() {
+    var r = Regions<Seen, i64>.new(common())
+    _ = r.barrier([at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)])
+    let play = Play { raids: [(3u32, 0usize, 30u64, (3208, 64, 8)), (2, 0, 20, (1608, 64, 8)), (1, 0, 10, (8, 64, 8))] }
+    r.packet_phase(play)
+    r.world_phase(play)
+    for a in r.actors {
+        for l in a.contents.log {
+            check(l.ends_with(": none"), "actor {a.id} started a raid at once: {l}")
+        }
+    }
+    // Region 2 merges into region 1 at this barrier; its ask is answered to region 1 after region
+    // 1's and before region 3's.
+    let merged: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 2, 0), at(3, 0, 200, 0)]
+    _ = r.barrier(merged.copy())
+    check(r.index_of(2) == none, "region 2 didn't merge away")
+    let one = r.index_of(1) ?? panic("no region 1")
+    let three = r.index_of(3) ?? panic("no region 3")
+    check(r.actors[one].lent.worlds[0].raids.answers == [(10u64, 2i32), (20, 3)], "region 1 was answered {r.actors[one].lent.worlds[0].raids.answers}")
+    check(r.actors[three].lent.worlds[0].raids.answers == [(30u64, 4i32)], "region 3 was answered {r.actors[three].lent.worlds[0].raids.answers}")
+    var seeds = RaidSeeds { seed: 77 }
+    let s1 = seeds.next()
+    let s2 = seeds.next()
+    let s3 = seeds.next()
+    let r1 = r.actors[one].lent.worlds[0].raids.raids.copy() ?? panic("region 1 has no raids")
+    check(raid_facts(r1) == [(2i32, (8i32, 64i32, 8i32), Raid.new(2, (8, 64, 8), 2, s1).random.raw_seed())], "region 1 has {raid_facts(r1)}")
+    let global = r.actors[0].lent.worlds[0].raids.raids.copy() ?? panic("global actor has no raids")
+    check(raid_facts(global) == [(3i32, (1608i32, 64i32, 8i32), Raid.new(3, (1608, 64, 8), 2, s2).random.raw_seed())], "global actor has {raid_facts(global)}")
+    let r3 = r.actors[three].lent.worlds[0].raids.raids.copy() ?? panic("region 3 has no raids")
+    check(raid_facts(r3) == [(4i32, (3208i32, 64i32, 8i32), Raid.new(4, (3208, 64, 8), 2, s3).random.raw_seed())], "region 3 has {raid_facts(r3)}")
+    check(r.view.common.raid_seeds == seeds, "the raid seeds are {r.view.common.raid_seeds}, not {seeds}")
+    _ = r.barrier(merged)
+    check(r.actors[one].lent.worlds[0].raids.answers.is_empty(), "region 1's answers were given twice")
+}
+
+// A region that merges away at the barrier with pending spawn reports has its siege setup and
+// trader result applied at its actor ID's place among the others.
+fn spawners_merged_away_reports() {
+    var w = Regions<Seen, i64>.new(common())
+    let three: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)]
+    let merged: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 2, 0), at(3, 0, 200, 0)]
+    _ = w.barrier(three.copy())
+    let view = spawner_view(3)
+    var drawn1 = LegacyRandom.new(17)
+    _ = drawn1.next_int_below(48)
+    var drawn2 = LegacyRandom.new(31)
+    _ = drawn2.next_int_below(48)
+    var set_up = false
+    for _ in 0..200 {
+        _ = w.order_spawners(0, view, [1, 2, 3])
+        w.world_phase(Play())
+        var asked = false
+        for a in w.actors {
+            if a.contents.log.contains("order 0: SiegeSetUp") {
+                asked = true
+            }
+        }
+        if asked {
+            if let s = mut w.view.common.worlds[0].spawners {
+                s.trader.spawn_chance = 75
+            }
+            let one = w.index_of(1) ?? panic("no region 1")
+            let two = w.index_of(2) ?? panic("no region 2")
+            let three_k = w.index_of(3) ?? panic("no region 3")
+            w.actors[three_k].lent.worlds[0].spawning.siege_set_up(some((3208, 64, 8)), true)
+            w.actors[two].lent.worlds[0].spawning.siege_set_up(some((1608, 64, 8)), true)
+            w.actors[one].lent.worlds[0].spawning.trader_done(drawn1, false)
+            w.actors[two].lent.worlds[0].spawning.trader_done(drawn2, true)
+            set_up = true
+        }
+        for k in 0..w.actors.len() {
+            w.actors[k].contents.log.clear()
+        }
+        _ = w.barrier(if set_up { merged.copy() } else { three.copy() })
+        if set_up {
+            break
+        }
+    }
+    check(set_up, "no siege in 200 nights")
+    check(w.index_of(2) == none, "region 2 didn't merge away")
+    let spawners = w.view.common.worlds[0].spawners.copy() ?? panic("the global actor doesn't have the shared spawners")
+    check(spawners.siege_is_set_up() and spawners.siege_place() == (1608, 64, 8), "the siege is set up at {spawners.siege_place()}, not by merged-away region 2")
+    check(spawners.trader_rng().raw_seed() == drawn2.raw_seed() and spawners.trader.spawn_chance == 25, "merged-away region 2's trader report wasn't applied in actor ID order")
+}
+
+// Map pixel draws go through `MapData.update_color`, both when one actor holds the maps and when
+// several apply edits at the barrier: drawing a pixel's existing color leaves the map not dirty
+// and queues no carrier patch; drawing a new color marks it dirty and grows each carrier's dirty
+// rectangle so `update_for` returns a patch covering the drawn pixels.
+fn maps_dirty_and_carriers() {
+    var c = common()
+    var maps = Maps()
+    maps.set(0, carried_map())
+    var clean = maps.lend(0) ?? panic("no map 0")
+    clean.dirty = false
+    maps.give_back(0, clean)
+    c.map_data = some(maps)
+    var r = Regions<Seen, i64>.new(c)
+    let alone: List<Placed> = [at(1, 0, 0, 0)]
+    let three: List<Placed> = [at(1, 0, 0, 0), at(2, 0, 100, 0), at(3, 0, 200, 0)]
+    _ = r.barrier(alone.copy())
+    let k = r.index_of(1) ?? panic("no region 1")
+    let p1 = 5 + 3 * 128
+    // Solo: drawing the existing color (0) leaves the map clean and sends no carrier patch.
+    r.actors[k].lent.map_data.draw(0, [(p1, 0u8)])
+    var held = r.actors[k].lent.map_data.held.take() ?? panic("region 1 doesn't hold the maps")
+    var d = held.lend(0) ?? panic("no map 0")
+    check(not d.dirty, "no-op solo draw dirtied the map")
+    check(d.update_for(1, 1) == none, "no-op solo draw queued a carrier update")
+    held.give_back(0, d)
+    r.actors[k].lent.map_data.held = some(held)
+    // Solo: drawing a new color dirties the map and reaches the carrier.
+    r.actors[k].lent.map_data.draw(0, [(p1, 30u8)])
+    held = r.actors[k].lent.map_data.held.take() ?? panic("region 1 doesn't hold the maps")
+    d = held.lend(0) ?? panic("no map 0")
+    check(d.dirty, "solo draw of a new color didn't dirty the map")
+    let solo_sent = d.update_for(1, 1) ?? panic("solo draw didn't reach the carrier")
+    let solo_patch = solo_sent.patch ?? panic("solo draw sent no pixel patch")
+    check(solo_patch.x == 5 and solo_patch.y == 3 and solo_patch.width == 1 and solo_patch.height == 1 and solo_patch.colors == [30u8], "solo patch is wrong: {solo_patch}")
+    check(d.update_for(1, 1) == none, "solo carrier update wasn't cleared")
+    d.dirty = false
+    held.give_back(0, d)
+    r.actors[k].lent.map_data.held = some(held)
+    // Shared: drawing existing colors at the barrier leaves the map clean and queues no patch.
+    _ = r.barrier(three.copy())
+    let p2 = 10 + 4 * 128
+    let p3 = 12 + 5 * 128
+    let noop = Play { draws: [(1u32, 0, p1, 30u8), (2, 0, p2, 0u8)] }
+    r.packet_phase(noop)
+    r.world_phase(noop)
+    _ = r.barrier(three.copy())
+    var common_maps = r.view.common.map_data.take() ?? panic("no common maps")
+    d = common_maps.lend(0) ?? panic("no map 0")
+    check(not d.dirty, "no-op shared draw dirtied the map")
+    check(d.update_for(1, 1) == none, "no-op shared draw queued a carrier update")
+    common_maps.give_back(0, d)
+    r.view.common.map_data = some(common_maps)
+    // Shared: drawing new colors at the barrier dirties the map and reaches the carrier with a
+    // patch covering all changed pixels, in actor ID order.
+    let edits = Play { draws: [(3u32, 0, p3, 25u8), (2, 0, p3, 22u8), (1, 0, p2, 12u8)] }
+    r.packet_phase(edits)
+    r.world_phase(edits)
+    _ = r.barrier(three.copy())
+    common_maps = r.view.common.map_data.take() ?? panic("no common maps")
+    d = common_maps.lend(0) ?? panic("no map 0")
+    check(d.dirty, "shared draw of new colors didn't dirty the map")
+    let shared_sent = d.update_for(1, 1) ?? panic("shared draw didn't reach the carrier")
+    let shared_patch = shared_sent.patch ?? panic("shared draw sent no pixel patch")
+    check(shared_patch.x == 10 and shared_patch.y == 4 and shared_patch.width == 3 and shared_patch.height == 2, "shared patch bounds are wrong: {shared_patch}")
+    check(shared_patch.colors[0] == 12u8 and shared_patch.colors[5] == 25u8, "shared patch colors are wrong: {shared_patch.colors}")
+    check(d.update_for(1, 1) == none, "shared carrier update wasn't cleared")
+    common_maps.give_back(0, d)
+    r.view.common.map_data = some(common_maps)
+}
+
 pub fn main() {
     scores_alone_as_vanilla()
     scores_shared_in_actor_order()
     scores_hand_over()
     raids_alone_as_vanilla()
     raids_shared()
+    raids_merged_away_heir()
     raids_follow_their_chunks()
     spawners_alone_as_vanilla()
     spawners_shared_once_a_tick()
+    spawners_merged_away_reports()
     maps_alone_and_shared()
+    maps_dirty_and_carriers()
     same_on_any_threads()
     println("ok")
 }
