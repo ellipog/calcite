@@ -1,0 +1,1108 @@
+/// The WASM plugin runtime (P7.10, CAL-1571, D17, D2274): Wasmtime, opened from its sidecar library
+/// only when the first WASM plugin loads, running plugins over the exact `calcite_v1` ABI native
+/// plugins use. Every import in `plugin.wasm_v1`'s table is linked to `plugin.abi_v1.dispatch`, its
+/// `i32` arguments zero-extended to `u64`, and an import from a newer minor version links to a stub
+/// that returns `STATUS_UNSUPPORTED` (D35). A Calx plugin's optional `calx_panic`, `calx_write` and
+/// `calx_random` hooks are linked too, so a panic's message reaches the fault alert.
+///
+/// - `WasmRuntime` holds the engine and a thread that advances its epoch each millisecond.
+/// - `WasmPlugin` is one compiled plugin, from a standalone `.wasm` file or a `.calcite` bundle's
+///   `plugin.wasm` bytes, with one dedicated `Store` for its global instance and per-worker pools of
+///   `Store` + `Instance` for region and worldgen dispatches, one per worker so no two threads share
+///   a store.
+/// - `WasmInstance` is one `Store` + `Instance`. Each call gets fuel and an epoch deadline for its
+///   budget (10 ms for a tick handler and 500 ms for a worldgen stage by default), the store's linear
+///   memory is capped (64 MiB by default), and the plugin's granted capabilities are checked again
+///   here before `dispatch`, whatever the host's invocation says. A trap, a panic, running out of
+///   fuel or time, or a panic in the host's own code ends the call with a `PluginFault`, leaves the
+///   tick untouched, and poisons the instance; pools replace poisoned instances.
+/// - Hot reload compiles the new module before touching the old one, hands the old global
+///   instance's state to the new one through `invocation_output` and `invocation_input`, and keeps
+///   the old plugin if the new one doesn't load.
+module plugin.wasm
+
+import plugin.abi_v1.{
+    ABI_MAJOR, CALL_KIND_EVENT, CtxToken, FN_COUNT, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, HostV1, Memory,
+    SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT,
+    STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
+}
+import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
+import plugin.wasm_capi.{Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, Wasmtime, null, words}
+import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, library_name, locate}
+import plugin.wasm_v1.{IMPORT_MODULE, WASM_F64, WASM_I32, WASM_I64, valkinds, wasm_exports, wasm_import}
+import server.i18n.{
+    Locale, wasm_export_missing, wasm_import_foreign, wasm_import_shape, wasm_plugin_abi, wasm_plugin_invalid,
+    wasm_sidecar_download_failed, wasm_sidecar_mismatch, wasm_sidecar_missing, wasm_sidecar_no_pin,
+    wasm_sidecar_open_failed, wasm_sidecar_save_failed,
+}
+import std.panic.{isolate_owned}
+import std.text.utf8
+import std.thread.{Task}
+import std.time.{Instant}
+
+/// The place of `calcite_v1_plugin_abi` in `wasm_exports`.
+pub const EXPORT_PLUGIN_ABI: u32 = 0
+/// The place of `calcite_v1_on_load` in `wasm_exports`.
+pub const EXPORT_ON_LOAD: u32 = 1
+/// The place of `calcite_v1_on_unload` in `wasm_exports`.
+pub const EXPORT_ON_UNLOAD: u32 = 2
+/// The place of `calcite_v1_on_call` in `wasm_exports`.
+pub const EXPORT_ON_CALL: u32 = 3
+/// The most of a plugin's `print` output an instance keeps.
+pub const OUTPUT_LIMIT: usize = 65536
+
+// What an import's callback does.
+const HOOK_ABI: u32 = 0
+const HOOK_STUB: u32 = 1
+const HOOK_PANIC: u32 = 2
+const HOOK_WRITE: u32 = 3
+const HOOK_RANDOM: u32 = 4
+
+// The pools, one per scope (`SCOPE_` 1 to 4; slot 0 is unused).
+const POOLS: usize = 5
+
+/// A plugin's budgets and memory cap.
+pub struct WasmLimits {
+    /// A tick handler's budget (region, global and network calls), in milliseconds.
+    pub tick_ms: u32 = 10
+    /// A worldgen chunk stage's budget, in milliseconds.
+    pub worldgen_ms: u32 = 500
+    /// `calcite_v1_on_load`'s and `calcite_v1_on_unload`'s budget, in milliseconds.
+    pub load_ms: u32 = 500
+    /// The fuel a call gets for each millisecond of its budget. Fuel counts WebAssembly
+    /// instructions, so a runaway loop stops at the same instruction on every machine; the epoch
+    /// deadline stops a call that's slow for any other reason.
+    pub fuel_per_ms: u64 = 2000000
+    /// The most linear memory the plugin's store may have, in bytes.
+    pub memory_bytes: u64 = 67108864
+}
+
+impl WasmLimits {
+    /// The budget for a call made with `ctx`, in milliseconds.
+    pub fn budget_ms(self, ctx: CtxToken) -> u32 {
+        if ctx.in_load() {
+            return self.load_ms
+        }
+        return if ctx.scope() == SCOPE_WORLDGEN { self.worldgen_ms } else { self.tick_ms }
+    }
+}
+
+/// Where the runtime finds Wasmtime, and the limits plugins get unless they're given their own.
+pub struct WasmConfig {
+    /// The sidecar library to open, if not the one beside the server.
+    pub library: String? = none
+    /// Whether a server without a sidecar may download the pinned one into `cache` (development).
+    pub allow_download: bool = false
+    /// Where a downloaded sidecar is kept.
+    pub cache: String = "cache"
+    /// The default limits.
+    pub limits: WasmLimits = WasmLimits {}
+}
+
+/// Why the runtime, or a plugin, couldn't load.
+pub enum WasmError {
+    /// No usable sidecar library.
+    Sidecar(SidecarError)
+    /// The sidecar was found but couldn't be opened: its path and why.
+    Library(String, String)
+    /// The plugin's module couldn't be compiled, linked or instantiated: the plugin and Wasmtime's
+    /// words.
+    Invalid(String, String)
+    /// The plugin imports something from a module Calcite doesn't provide: the plugin, the module
+    /// and the name.
+    ForeignImport(String, String, String)
+    /// One of the plugin's imports doesn't have the shape the ABI gives every function: the
+    /// plugin, the module and the name.
+    ImportShape(String, String, String)
+    /// The plugin lacks a required export: the plugin and the export.
+    MissingExport(String, String)
+    /// The plugin was built for another major version of the ABI: the plugin and its version.
+    Abi(String, u32)
+    /// The plugin faulted while it loaded.
+    Fault(PluginFault)
+}
+
+impl WasmError {
+    /// What went wrong, in `loc`'s words.
+    pub fn message(self, loc: Locale) -> String {
+        return match self {
+            Sidecar(e) => match e {
+                Missing(looked) => wasm_sidecar_missing(loc, String(library_name()), looked.join(", ")),
+                Download(url, why) => wasm_sidecar_download_failed(loc, url.copy(), why.copy()),
+                Mismatch(from, sum) => wasm_sidecar_mismatch(loc, from.copy(), sum.copy()),
+                NoPin(target) => wasm_sidecar_no_pin(loc, target.copy()),
+                Save(why) => wasm_sidecar_save_failed(loc, why.copy()),
+            },
+            Library(path, why) => wasm_sidecar_open_failed(loc, path.copy(), why.copy()),
+            Invalid(plugin, why) => wasm_plugin_invalid(loc, plugin.copy(), why.copy()),
+            ForeignImport(plugin, from, name) => wasm_plugin_invalid(loc, plugin.copy(), wasm_import_foreign(loc, from.copy(), name.copy())),
+            ImportShape(plugin, from, name) => wasm_plugin_invalid(loc, plugin.copy(), wasm_import_shape(loc, from.copy(), name.copy())),
+            MissingExport(plugin, name) => wasm_plugin_invalid(loc, plugin.copy(), wasm_export_missing(loc, name.copy())),
+            Abi(plugin, version) => wasm_plugin_invalid(loc, plugin.copy(), wasm_plugin_abi(loc, version >> 16, ABI_MAJOR)),
+            Fault(f) => f.alert(loc),
+        }
+    }
+}
+
+// --- callbacks ------------------------------------------------------------------------------
+
+// What an import's callback is registered with. It's copied out whole on each call.
+struct ImportEnv {
+    api: Api
+    hook: u32
+    id: u32
+    params: u32
+    // Bit k set: parameter k is 64 bits wide (`i64` or `f64`).
+    wide: u64
+}
+
+// What a store keeps between calls, behind Wasmtime's per-store data pointer.
+struct StoreState {
+    host: (dyn HostV1)?
+    granted: u64
+    capture_output: bool
+    handoff_in: List<u8>?
+    handoff_out: List<u8>?
+    panicked: (String, String)?
+    host_panicked: (String, String)?
+    output: String
+    rng: u64
+    host_calls: u64
+}
+
+// A plugin's linear memory, as `dispatch` reaches it: the caller's exported `memory`, found again
+// on every access since the plugin can grow it.
+struct WasmMemory {
+    api: Api
+    ctx: Raw
+    ext: List<u64>
+    found: bool
+}
+
+impl Memory for WasmMemory {
+    fn read(self, ptr: u64, len: u64) -> List<u8>? {
+        if len == 0 {
+            return some(List<u8>())
+        }
+        if not self.fits(ptr, len) {
+            return none
+        }
+        return some(unsafe { self.api.memory_read(self.ctx, self.ext, usize.wrap(ptr), usize.wrap(len)) })
+    }
+
+    fn fits(self, ptr: u64, len: u64) -> bool {
+        if len == 0 {
+            return true
+        }
+        if not self.found {
+            return false
+        }
+        let size = unsafe { self.api.memory_size(self.ctx, self.ext) }
+        return ptr <= size and len <= size - ptr
+    }
+
+    fn write(mut self, ptr: u64, data: List<u8>) -> bool {
+        if not self.fits(ptr, u64(data.len())) {
+            return false
+        }
+        unsafe { self.api.memory_write(self.ctx, self.ext, usize.wrap(ptr), data) }
+        return true
+    }
+}
+
+// One import call, run under `isolate_owned` so a panic in the host's code ends only this call.
+struct ImportCall {
+    host: dyn HostV1
+    mem: dyn Memory
+    id: u32
+    ctx: CtxToken
+    args: List<u64>
+    granted: u64
+    capture_output: bool
+    handoff_in: List<u8>?
+    handoff_out: List<u8>?
+    status: i32
+}
+
+fn run_import(input: own ImportCall) -> ImportCall {
+    var call = input
+    if let info = fn_info(call.id) {
+        if info.capability >= 0 and ((call.granted >> u64.wrap(info.capability)) & 1) == 0 {
+            call.status = STATUS_MISSING_CAPABILITY
+            return call
+        }
+    }
+    if call.id == FN_INVOCATION_OUTPUT and call.capture_output {
+        call.status = handoff_out(mut call)
+    } else if call.id == FN_INVOCATION_INPUT and call.handoff_in != none {
+        call.status = handoff_in(mut call)
+    } else {
+        call.status = dispatch(mut call.host, mut call.mem, call.id, call.ctx, call.args.copy())
+    }
+    return call
+}
+
+// Whether `call` may run now, by the same checks `dispatch` makes.
+fn checked(call: ImportCall) -> i32 {
+    let now = call.host.invocation(call.ctx) else return STATUS_STALE_CONTEXT
+    let status = check_call(call.id, call.ctx, now)
+    if status != STATUS_OK {
+        return status
+    }
+    return if call.args.len() == 2 { STATUS_OK } else { STATUS_BAD_ARGUMENT }
+}
+
+// The state the old instance hands over on reload, which it sets as `on_unload`'s output.
+fn handoff_out(call: mut ImportCall) -> i32 {
+    let status = checked(call)
+    if status != STATUS_OK {
+        return status
+    }
+    let data = call.mem.read(call.args[0], call.args[1]) else return STATUS_BAD_ARGUMENT
+    call.handoff_out = some(data)
+    return STATUS_OK
+}
+
+// The handed-over state, as the new instance's `on_load` input, served as `dispatch` serves any
+// result: written if it fits, else kept for `take_result`.
+fn handoff_in(call: mut ImportCall) -> i32 {
+    let status = checked(call)
+    if status != STATUS_OK {
+        return status
+    }
+    if not call.mem.fits(call.args[0], call.args[1]) {
+        return STATUS_BAD_ARGUMENT
+    }
+    let data = call.handoff_in.copy() ?? List<u8>()
+    let n = u64(data.len())
+    if n == 0 {
+        return 0
+    }
+    if n > call.args[1] {
+        call.host.keep_result(call.ctx, data)
+        return i32.wrap(n)
+    }
+    if not call.mem.write(call.args[0], data) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return i32.wrap(n)
+}
+
+fn splitmix(state: mut u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15
+    var z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+fn lossy(bytes: List<u8>) -> String {
+    return utf8.decode_lossy(bytes, 0, bytes.len())
+}
+
+// The `calx_panic`, `calx_write` and `calx_random` hooks of a Calx module.
+fn run_hook(hook: u32, state: mut StoreState, mem: mut WasmMemory, args: List<u64>) {
+    if hook == HOOK_PANIC and args.len() == 4 {
+        let message = lossy(mem.read(args[0], args[1]) ?? List<u8>())
+        let at = lossy(mem.read(args[2], args[3]) ?? List<u8>())
+        state.panicked = some((message, at))
+    } else if hook == HOOK_WRITE and args.len() == 3 {
+        let text = lossy(mem.read(args[1], args[2]) ?? List<u8>())
+        if state.output.len() + text.len() <= OUTPUT_LIMIT {
+            state.output.push_str(text)
+        }
+    } else if hook == HOOK_RANDOM and args.len() == 2 and mem.fits(args[0], args[1]) {
+        var bytes = List<u8>()
+        while u64(bytes.len()) < args[1] {
+            let word = splitmix(mut state.rng)
+            for k in 0..8u64 {
+                if u64(bytes.len()) < args[1] {
+                    bytes.push(u8.wrap(word >> (k * 8)))
+                }
+            }
+        }
+        _ = mem.write(args[0], bytes)
+    }
+}
+
+@export_c("calcite_wasm_import")
+fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
+    let e = unsafe { env.cast<ImportEnv>().read() }
+    let api = e.api
+    if e.hook == HOOK_STUB {
+        unsafe {
+            raw.cast<i32>().write(STATUS_UNSUPPORTED)
+            return null().p
+        }
+    }
+    var args = List<u64>()
+    for k in 0..e.params {
+        let at = usize(k) * 16
+        args.push(unsafe { if ((e.wide >> u64(k)) & 1) == 1 { raw.add(at).cast<u64>().read() } else { u64(raw.add(at).cast<u32>().read()) } })
+    }
+    let at_caller = unsafe { Raw { p: caller } }
+    let ctx = unsafe { api.context_of_caller(at_caller) }
+    var ext = words(EXTERN_WORDS)
+    let found = unsafe { api.caller_memory(at_caller, mut ext) }
+    var mem = WasmMemory { api: api, ctx: ctx, ext: ext, found: found }
+    var state = unsafe { api.get_data(ctx).p.cast<StoreState>().to_box() }
+    if e.hook != HOOK_ABI {
+        run_hook(e.hook, mut state.value, mut mem, args)
+        unsafe {
+            api.set_data(ctx, Raw { p: state.into_ptr().cast<u8>() })
+            return null().p
+        }
+    }
+    let token = CtxToken { raw: args[0] }
+    let rest: List<u64> = args[1..]
+    let lent = state.value.host.take()
+    if lent == none {
+        unsafe {
+            raw.cast<i32>().write(STATUS_INTERNAL)
+            api.set_data(ctx, Raw { p: state.into_ptr().cast<u8>() })
+            return null().p
+        }
+    }
+    let call = ImportCall {
+        host: lent ?? panic("checked above"),
+        mem: mem,
+        id: e.id,
+        ctx: token,
+        args: rest,
+        granted: state.value.granted,
+        capture_output: state.value.capture_output,
+        handoff_in: state.value.handoff_in.take(),
+        handoff_out: state.value.handoff_out.take(),
+        status: STATUS_INTERNAL,
+    }
+    state.value.host_calls += 1
+    match isolate_owned(call, run_import) {
+        ok(done) => {
+            state.value.host = some(done.host)
+            state.value.handoff_in = done.handoff_in
+            state.value.handoff_out = done.handoff_out
+            unsafe {
+                raw.cast<i32>().write(done.status)
+                api.set_data(ctx, Raw { p: state.into_ptr().cast<u8>() })
+                return null().p
+            }
+        },
+        err(p) => {
+            let name = String(wasm_import(e.id)?.name ?? "?")
+            let text = "host panicked in {name}"
+            state.value.host_panicked = some((name, p.message.copy()))
+            unsafe {
+                api.set_data(ctx, Raw { p: state.into_ptr().cast<u8>() })
+                return api.new_trap(text).p
+            }
+        },
+    }
+}
+
+@export_c("calcite_wasm_env_free")
+fn env_free(p: *u8) {
+    _ = unsafe { p.cast<ImportEnv>().to_box() }
+}
+
+@export_c("calcite_wasm_no_finalizer")
+fn no_finalizer(_p: *u8) {}
+
+// --- the runtime ----------------------------------------------------------------------------
+
+// Advances the engine's epoch once for each millisecond that passes, so an epoch deadline of N
+// ticks is N milliseconds, however coarse the system's sleep is.
+struct Ticker {
+    api: Api
+    engine: Raw
+    stop: Receiver<bool>
+}
+
+impl Task for Ticker {
+    fn run(own self) {
+        var me = self
+        let start = unsafe { Instant.now() }
+        var ticks: u64 = 0
+        loop {
+            if unsafe { me.stop.wait_for(1000000) } != none {
+                return
+            }
+            let ms = unsafe { Instant.now() }.nanos_since(start) / 1000000
+            while ticks < ms {
+                unsafe { me.api.increment_epoch(me.engine) }
+                ticks += 1
+            }
+        }
+    }
+}
+
+/// The pinned Wasmtime version the runtime is built against.
+pub fn wasmtime_version() -> str {
+    return WASMTIME_VERSION
+}
+
+/// Wasmtime, opened and ready to load plugins. Make one when the first WASM plugin loads, and keep
+/// it while any WASM plugin is loaded.
+@handle
+pub struct WasmRuntime {
+    wasmtime: Wasmtime
+    engine: Raw
+    ticker: Thread?
+    stop: Sender<bool>?
+    /// How it was set up.
+    pub config: WasmConfig
+    /// Where the sidecar was opened from.
+    pub library: String
+    /// The URLs it downloaded the sidecar from, for the log.
+    pub downloads: List<String>
+}
+
+impl WasmRuntime {
+    /// Finds and opens the sidecar library, makes an engine with fuel and epoch interruption, and
+    /// starts its epoch ticker. Opening a library runs its code, and the ticker is a thread, so
+    /// it's `unsafe`, as `CLibrary.open` and `Thread.spawn` are.
+    pub unsafe fn open(config: own WasmConfig) -> WasmRuntime ! WasmError {
+        var downloads = List<String>()
+        let path = match locate(config.library.copy(), config.allow_download, config.cache.copy(), mut downloads) {
+            ok(p) => p,
+            err(e) => fail WasmError.Sidecar(e),
+        }
+        let wasmtime = match unsafe { Wasmtime.open(path.copy()) } {
+            ok(w) => w,
+            err(why) => fail WasmError.Library(path, why),
+        }
+        let api = wasmtime.api
+        let engine = unsafe { api.engine_new() }
+        let stops = Receiver<bool>()
+        let stop = stops.sender()
+        let ticker = unsafe { Thread.spawn(Ticker { api: api, engine: engine, stop: stops }) }
+        return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), stop: some(stop), config: config, library: path, downloads: downloads }
+    }
+
+    /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a
+    /// `.calcite` bundle's `plugin.wasm`, with the capabilities it was granted (`CAP_` bits) and
+    /// its limits, and makes its global instance, checking the ABI version it was built for.
+    pub fn load(self, id: String, bytes: List<u8>, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
+        let api = self.wasmtime.api
+        let compiled = match unsafe { api.compile(self.engine, bytes) } {
+            ok(m) => m,
+            err(why) => fail WasmError.Invalid(id.copy(), why),
+        }
+        var plugin = WasmPlugin {
+            api: api,
+            engine: self.engine,
+            compiled: compiled,
+            linker: unsafe { api.new_linker(self.engine) },
+            id: id.copy(),
+            granted: granted,
+            limits: limits,
+            abi_version: 0,
+            stubbed: List<String>(),
+            global: none,
+            pools: List<List<WasmInstance?>>(),
+        }
+        for _ in 0..POOLS {
+            plugin.pools.push(List<WasmInstance?>())
+        }
+        try plugin.link()
+        var global = try plugin.new_instance()
+        var no_host: (dyn HostV1)? = none
+        let version = match global.call_export(mut no_host, EXPORT_PLUGIN_ABI, List<u64>(), limits.load_ms) {
+            ok(v) => u32.wrap(i64(v)),
+            err(f) => fail WasmError.Fault(f),
+        }
+        if version >> 16 != ABI_MAJOR {
+            fail WasmError.Abi(id.copy(), version)
+        }
+        plugin.abi_version = version
+        plugin.global = some(global)
+        return plugin
+    }
+
+    /// Compiles `bytes` as the next version of `old`, with its ID, capabilities and limits, without
+    /// touching `old`: the first half of a hot reload.
+    pub fn prepare_reload(self, old: WasmPlugin, bytes: List<u8>) -> WasmPlugin ! WasmError {
+        return try self.load(old.id.copy(), bytes, old.granted, old.limits)
+    }
+
+    /// Hot-reloads `old` to `bytes`: compiles the new module first, then runs the old global
+    /// instance's `on_unload` with `unload_ctx`, keeping what it sets as its output, and the new
+    /// one's `on_load` with `load_ctx`, which reads that as its input. If the new module doesn't
+    /// compile, the old plugin is given back as it was; if it doesn't load, the old plugin is loaded
+    /// again from the same state, and given back with the error.
+    pub fn reload(self, old: own WasmPlugin, bytes: List<u8>, host: mut (dyn HostV1)?, unload_ctx: CtxToken, load_ctx: CtxToken) -> ReloadResult {
+        var prior = old
+        var next = match self.prepare_reload(prior, bytes) {
+            ok(p) => p,
+            err(e) => return ReloadResult { plugin: prior, error: some(e), status: STATUS_OK },
+        }
+        let state = match prior.unload_for_reload(mut host, unload_ctx) {
+            ok(s) => s,
+            err(f) => return ReloadResult { plugin: prior, error: some(WasmError.Fault(f)), status: STATUS_OK },
+        }
+        return match next.load_after_reload(mut host, load_ctx, state.copy()) {
+            ok(status) => if status >= 0 { ReloadResult { plugin: next, error: none, status: status } } else { rollback(prior, mut host, load_ctx, state, none, status) },
+            err(f) => rollback(prior, mut host, load_ctx, state, some(WasmError.Fault(f)), STATUS_OK),
+        }
+    }
+
+    fn drop(mut self) {
+        if let stop = self.stop.take() {
+            var s = stop
+            s.send(true)
+        }
+        if let t = self.ticker.take() {
+            t.join()
+        }
+        unsafe { self.wasmtime.api.delete_engine(self.engine) }
+    }
+}
+
+// Loads `prior` again from `state` after its next version failed to load.
+fn rollback(prior: own WasmPlugin, host: mut (dyn HostV1)?, load_ctx: CtxToken, state: List<u8>, error: own WasmError?, status: i32) -> ReloadResult {
+    var back = prior
+    back.reset_global()
+    return match back.load_after_reload(mut host, load_ctx, state) {
+        ok(_) => ReloadResult { plugin: back, error: error, status: status },
+        err(f) => ReloadResult { plugin: back, error: some(WasmError.Fault(f)), status: status },
+    }
+}
+
+/// How a hot reload ended: the plugin now loaded, the new one or the old one, and why the new one
+/// didn't take over, if it didn't.
+pub struct ReloadResult {
+    /// The plugin to keep.
+    pub plugin: WasmPlugin
+    /// Why the old plugin was kept, if it was.
+    pub error: WasmError?
+    /// What the new plugin's `on_load` returned, or the negative status it refused with.
+    pub status: i32
+}
+
+// --- plugins --------------------------------------------------------------------------------
+
+/// One compiled WASM plugin: its module and linker, its global instance, and its worker pools.
+@handle
+pub struct WasmPlugin {
+    api: Api
+    engine: Raw
+    compiled: Raw
+    linker: Raw
+    /// The plugin's ID, from its `plugin.toml`.
+    pub id: String
+    /// The capabilities it was granted, one bit per `CAP_` constant.
+    pub granted: u64
+    /// Its budgets and memory cap.
+    pub limits: WasmLimits
+    /// What its `calcite_v1_plugin_abi` export says it was built for.
+    pub abi_version: u32
+    /// The `calcite_v1` imports it has that this host doesn't know, linked to stubs.
+    pub stubbed: List<String>
+    global: WasmInstance?
+    pools: List<List<WasmInstance?>>
+}
+
+// A call's result, held while the instance goes back where it came from.
+enum Outcome {
+    Done(i32)
+    Faulted(PluginFault)
+}
+
+impl Outcome {
+    fn result(own self) -> i32 ! PluginFault {
+        match self {
+            Done(v) => return v,
+            Faulted(f) => fail f,
+        }
+    }
+}
+
+fn wide_mask(kinds: List<u8>) -> u64 {
+    var wide: u64 = 0
+    for (k, kind) in kinds.enumerate() {
+        if kind == WASM_I64 or kind == WASM_F64 {
+            wide |= 1u64 << u64(k)
+        }
+    }
+    return wide
+}
+
+impl WasmPlugin {
+    // Defines `from`.`name` in the plugin's linker, its callback getting `env`.
+    fn define(self, from: String, name: String, params: List<u8>, results: List<u8>, env: ImportEnv) ! WasmError {
+        match unsafe { self.api.define(self.linker, from, name, params, results, import_callback, Raw { p: Box(env).into_ptr().cast<u8>() }, env_free) } {
+            ok => {},
+            err(why) => fail WasmError.Invalid(self.id.copy(), why),
+        }
+    }
+
+    // Links every `calcite_v1` import, a stub for each one this host doesn't know, and the Calx
+    // runtime's hooks, refusing a module that imports anything else.
+    fn link(mut self) ! WasmError {
+        let api = self.api
+        for id in 0..FN_COUNT {
+            let f = wasm_import(id) else continue
+            let params = valkinds(f.params)
+            let env = ImportEnv { api: api, hook: HOOK_ABI, id: id, params: u32.wrap(u64(params.len())), wide: wide_mask(params) }
+            try self.define(String(IMPORT_MODULE), String(f.name), params, valkinds(f.results), env)
+        }
+        for it in unsafe { api.imports_of(self.compiled) } {
+            if not it.is_func {
+                fail WasmError.ImportShape(self.id.copy(), it.from.copy(), it.name.copy())
+            }
+            if it.from == IMPORT_MODULE {
+                if fn_by_name(it.name.copy()) != none {
+                    continue
+                }
+                if it.results != [WASM_I32] {
+                    fail WasmError.ImportShape(self.id.copy(), it.from.copy(), it.name.copy())
+                }
+                let env = ImportEnv { api: api, hook: HOOK_STUB, id: FN_COUNT, params: u32.wrap(u64(it.params.len())), wide: wide_mask(it.params) }
+                try self.define(it.from.copy(), it.name.copy(), it.params.copy(), it.results.copy(), env)
+                self.stubbed.push(it.name.copy())
+                continue
+            }
+            let hook = if it.name == "calx_panic" { HOOK_PANIC } else if it.name == "calx_write" { HOOK_WRITE } else if it.name == "calx_random" { HOOK_RANDOM } else { HOOK_ABI }
+            if hook == HOOK_ABI {
+                fail WasmError.ForeignImport(self.id.copy(), it.from.copy(), it.name.copy())
+            }
+            if not it.results.is_empty() {
+                fail WasmError.ImportShape(self.id.copy(), it.from.copy(), it.name.copy())
+            }
+            let env = ImportEnv { api: api, hook: hook, id: FN_COUNT, params: u32.wrap(u64(it.params.len())), wide: wide_mask(it.params) }
+            try self.define(it.from.copy(), it.name.copy(), it.params.copy(), it.results.copy(), env)
+        }
+    }
+
+    /// A new `Store` + `Instance` of the plugin, its memory capped and its exports found.
+    pub fn new_instance(self) -> WasmInstance ! WasmError {
+        return try WasmInstance.make(self)
+    }
+
+    /// Sizes the pool of worker instances for calls in `scope`, one of the `SCOPE_` constants, to
+    /// `workers`: one slot per worker thread, made when first taken.
+    pub fn size_pool(mut self, scope: u32, workers: usize) {
+        let s = usize(scope) % POOLS
+        while self.pools[s].len() < workers {
+            self.pools[s].push(none)
+        }
+        while self.pools[s].len() > workers {
+            _ = self.pools[s].pop()
+        }
+    }
+
+    /// Takes worker `worker`'s instance for `scope` out of its pool, making it if the slot is empty
+    /// or its last instance was poisoned. Each worker thread takes its own, so no store is shared.
+    pub fn take_worker(mut self, scope: u32, worker: usize) -> WasmInstance ! WasmError {
+        let s = usize(scope) % POOLS
+        if worker >= self.pools[s].len() {
+            self.size_pool(scope, worker + 1)
+        }
+        if let inst = self.pools[s][worker].take() {
+            if not inst.poisoned {
+                return inst
+            }
+        }
+        return try self.new_instance()
+    }
+
+    /// Gives worker `worker`'s instance back to its pool after a dispatch. A poisoned one is
+    /// dropped, and the next `take_worker` makes a fresh one.
+    pub fn give_worker(mut self, scope: u32, worker: usize, inst: own WasmInstance) {
+        let s = usize(scope) % POOLS
+        if worker >= self.pools[s].len() {
+            self.size_pool(scope, worker + 1)
+        }
+        if not inst.poisoned {
+            self.pools[s][worker] = some(inst)
+        }
+    }
+
+    /// How many instances `scope`'s pool holds now.
+    pub fn pooled(self, scope: u32) -> usize {
+        var n: usize = 0
+        for slot in self.pools[usize(scope) % POOLS] {
+            if slot != none {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    /// Whether its global instance is there and not poisoned.
+    pub fn healthy(self) -> bool {
+        return match self.global {
+            some(g) => not g.poisoned,
+            none => false,
+        }
+    }
+
+    fn global_call(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
+        var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        let got = match g.call_export(mut host, export, args, budget_ms) {
+            ok(v) => Outcome.Done(v),
+            err(f) => Outcome.Faulted(f),
+        }
+        self.global = some(g)
+        return try got.result()
+    }
+
+    /// Runs the global instance's `calcite_v1_on_load` with `ctx`.
+    pub fn on_load(mut self, host: mut (dyn HostV1)?, ctx: CtxToken) -> i32 ! PluginFault {
+        let budget = self.limits.budget_ms(ctx)
+        return try self.global_call(mut host, EXPORT_ON_LOAD, [ctx.raw], budget)
+    }
+
+    /// Runs the global instance's `calcite_v1_on_unload` with `ctx`, or gives `STATUS_OK` for a
+    /// plugin without one.
+    pub fn on_unload(mut self, host: mut (dyn HostV1)?, ctx: CtxToken) -> i32 ! PluginFault {
+        let budget = self.limits.budget_ms(ctx)
+        let status = try self.global_call(mut host, EXPORT_ON_UNLOAD, [ctx.raw], budget)
+        return if status == STATUS_UNSUPPORTED { STATUS_OK } else { status }
+    }
+
+    /// Runs `on_unload` for a reload, and gives what the plugin set as its output: the state it
+    /// hands to its next version.
+    pub fn unload_for_reload(mut self, host: mut (dyn HostV1)?, ctx: CtxToken) -> List<u8> ! PluginFault {
+        let budget = self.limits.budget_ms(ctx)
+        var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.set_capture(true)
+        let got = match g.call_export(mut host, EXPORT_ON_UNLOAD, [ctx.raw], budget) {
+            ok(v) => Outcome.Done(v),
+            err(f) => Outcome.Faulted(f),
+        }
+        let state = if g.poisoned { List<u8>() } else { g.take_handoff() }
+        if not g.poisoned {
+            g.set_capture(false)
+        }
+        self.global = some(g)
+        _ = try got.result()
+        return state
+    }
+
+    /// Runs `on_load` after a reload, with `state` from the last version as its input.
+    pub fn load_after_reload(mut self, host: mut (dyn HostV1)?, ctx: CtxToken, state: List<u8>) -> i32 ! PluginFault {
+        let budget = self.limits.budget_ms(ctx)
+        var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
+        g.set_handoff(some(state.copy()))
+        let got = match g.call_export(mut host, EXPORT_ON_LOAD, [ctx.raw], budget) {
+            ok(v) => Outcome.Done(v),
+            err(f) => Outcome.Faulted(f),
+        }
+        if not g.poisoned {
+            g.set_handoff(none)
+        }
+        self.global = some(g)
+        return try got.result()
+    }
+
+    /// Replaces the global instance with a fresh one, dropping its state, as after a fault or
+    /// before a rollback.
+    pub fn reset_global(mut self) {
+        self.global = match self.new_instance() {
+            ok(i) => some(i),
+            err(_) => none,
+        }
+    }
+
+    fn drop(mut self) {
+        self.global = none
+        self.pools = List<List<WasmInstance?>>()
+        unsafe {
+            self.api.delete_linker(self.linker)
+            self.api.delete_module(self.compiled)
+        }
+    }
+}
+
+impl PluginEndpoint for WasmPlugin {
+    fn plugin_id(self) -> String {
+        return self.id.copy()
+    }
+
+    fn runtime(self) -> PluginRuntime {
+        return PluginRuntime.Wasm
+    }
+
+    fn on_call(mut self, host: mut (dyn HostV1)?, call: EndpointCall) -> i32 ! PluginFault {
+        let budget = self.limits.budget_ms(call.ctx)
+        return try self.global_call(mut host, EXPORT_ON_CALL, [call.ctx.raw, u64(call.kind), call.target, u64(call.input_len)], budget)
+    }
+}
+
+// --- instances ------------------------------------------------------------------------------
+
+/// One `Store` + `Instance` of a plugin: its global instance, or a worker's.
+@handle
+pub struct WasmInstance {
+    api: Api
+    store: Raw
+    ctx: Raw
+    plugin: String
+    limits: WasmLimits
+    exports: List<List<u64>>
+    params: List<List<u8>>
+    /// Whether a fault left it unusable.
+    pub poisoned: bool
+    /// The calls it has run.
+    pub calls: u64
+    /// The fuel its last call used.
+    pub last_fuel: u64
+}
+
+impl WasmInstance {
+    fn make(plugin: WasmPlugin) -> WasmInstance ! WasmError {
+        let api = plugin.api
+        var seed: u64 = 0xcbf29ce484222325
+        for b in plugin.id.to_bytes() {
+            seed = (seed ^ u64(b)) * 0x100000001b3
+        }
+        let state = Box(StoreState {
+            host: none,
+            granted: plugin.granted,
+            capture_output: false,
+            handoff_in: none,
+            handoff_out: none,
+            panicked: none,
+            host_panicked: none,
+            output: String(),
+            rng: seed,
+            host_calls: 0,
+        })
+        let store = unsafe { api.new_store(plugin.engine, Raw { p: state.into_ptr().cast<u8>() }, no_finalizer, plugin.limits.memory_bytes) }
+        var inst = WasmInstance {
+            api: api,
+            store: store,
+            ctx: unsafe { api.context_of(store) },
+            plugin: plugin.id.copy(),
+            limits: plugin.limits,
+            exports: List<List<u64>>(),
+            params: List<List<u8>>(),
+            poisoned: false,
+            calls: 0,
+            last_fuel: 0,
+        }
+        inst.arm(plugin.limits.load_ms)
+        var instance = words(INSTANCE_WORDS)
+        match unsafe { api.instantiate(plugin.linker, inst.ctx, plugin.compiled, mut instance) } {
+            ok => {},
+            err(t) => {
+                if t.code == none and inst.take_state_panics() == (none, none) {
+                    fail WasmError.Invalid(plugin.id.copy(), t.message)
+                }
+                fail WasmError.Fault(inst.fault_from(t, plugin.limits.load_ms))
+            },
+        }
+        for f in wasm_exports() {
+            var ext = words(EXTERN_WORDS)
+            let name = String(f.name)
+            if unsafe { api.export_func(inst.ctx, mut instance, name.copy(), mut ext) } {
+                inst.exports.push(ext)
+            } else if f.required {
+                fail WasmError.MissingExport(plugin.id.copy(), name)
+            } else {
+                inst.exports.push(List<u64>())
+            }
+            inst.params.push(valkinds(f.params))
+        }
+        return inst
+    }
+
+    // Gives the store fuel and an epoch deadline for a call of `budget_ms`.
+    fn arm(self, budget_ms: u32) {
+        let ms = if budget_ms == 0 { 1u64 } else { u64(budget_ms) }
+        let fuel = if self.limits.fuel_per_ms > u64.MAX / ms { u64.MAX } else { ms * self.limits.fuel_per_ms }
+        unsafe { self.api.arm(self.ctx, fuel, ms) }
+    }
+
+    // Takes the store's state out of Wasmtime for a moment; `put_state` gives it back. No plugin
+    // code runs in between.
+    fn take_state(self) -> Box<StoreState> {
+        return unsafe { self.api.get_data(self.ctx).p.cast<StoreState>().to_box() }
+    }
+
+    fn put_state(self, state: own Box<StoreState>) {
+        unsafe { self.api.set_data(self.ctx, Raw { p: state.into_ptr().cast<u8>() }) }
+    }
+
+    fn set_capture(self, on: bool) {
+        var s = self.take_state()
+        s.value.capture_output = on
+        self.put_state(s)
+    }
+
+    fn take_handoff(self) -> List<u8> {
+        var s = self.take_state()
+        let out = s.value.handoff_out.take() ?? List<u8>()
+        self.put_state(s)
+        return out
+    }
+
+    fn set_handoff(self, data: List<u8>?) {
+        var s = self.take_state()
+        s.value.handoff_in = data.copy()
+        self.put_state(s)
+    }
+
+    fn take_state_panics(self) -> ((String, String)?, (String, String)?) {
+        var s = self.take_state()
+        let plugin_side = s.value.panicked.take()
+        let host_side = s.value.host_panicked.take()
+        self.put_state(s)
+        return (plugin_side, host_side)
+    }
+
+    /// Takes what the plugin printed so far.
+    pub fn take_output(self) -> String {
+        var s = self.take_state()
+        let out = s.value.output.copy()
+        s.value.output = String()
+        self.put_state(s)
+        return out
+    }
+
+    /// The host calls the plugin has made through this instance.
+    pub fn host_calls(self) -> u64 {
+        let s = self.take_state()
+        let n = s.value.host_calls
+        self.put_state(s)
+        return n
+    }
+
+    fn fault_from(self, t: Trapped, budget_ms: u32) -> PluginFault {
+        let (plugin_side, host_side) = self.take_state_panics()
+        let kind = if let (function, why) = host_side {
+            FaultKind.Host(function, why)
+        } else if t.code == some(TRAP_OUT_OF_FUEL) {
+            FaultKind.Fuel(budget_ms)
+        } else if t.code == some(TRAP_INTERRUPT) {
+            FaultKind.Time(budget_ms)
+        } else if let (why, at) = plugin_side {
+            if at == "<memory>" { FaultKind.Memory(self.limits.memory_bytes) } else { FaultKind.Panic(why, at) }
+        } else {
+            FaultKind.Trap(t.message.copy())
+        }
+        return PluginFault { plugin: self.plugin.copy(), kind: kind }
+    }
+
+    /// Calls export `export` (its place in `wasm_exports`) with `args`, one `u64` per parameter,
+    /// `host` answering the plugin's calls and lent back when it returns, within `budget_ms`.
+    /// Gives what the export returned, `STATUS_UNSUPPORTED` for an optional export the plugin
+    /// doesn't have, or how the call faulted, which poisons the instance.
+    pub fn call_export(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
+        if self.poisoned {
+            fail PluginFault { plugin: self.plugin.copy(), kind: FaultKind.Poisoned }
+        }
+        let at = usize(export)
+        if at >= self.exports.len() or self.exports[at].is_empty() {
+            return STATUS_UNSUPPORTED
+        }
+        let kinds = self.params[at].copy()
+        if kinds.len() != args.len() {
+            return STATUS_BAD_ARGUMENT
+        }
+        var s = self.take_state()
+        s.value.host = host.take()
+        self.put_state(s)
+        self.arm(budget_ms)
+        let start_fuel = unsafe { self.api.fuel_left(self.ctx) }
+        var raw = words(2 * (if kinds.len() > 1 { kinds.len() } else { 1 }))
+        for (k, kind) in kinds.enumerate() {
+            raw[2 * k] = if kind == WASM_I64 or kind == WASM_F64 { args[k] } else { u64(u32.wrap(args[k])) }
+        }
+        var trapped: Trapped? = none
+        match unsafe { self.api.call(self.ctx, mut self.exports[at], mut raw) } {
+            ok => {},
+            err(t) => trapped = some(t),
+        }
+        self.calls += 1
+        self.last_fuel = start_fuel - unsafe { self.api.fuel_left(self.ctx) }
+        var back = self.take_state()
+        host = back.value.host.take()
+        self.put_state(back)
+        if let t = trapped {
+            self.poisoned = true
+            fail self.fault_from(t, budget_ms)
+        }
+        return i32.wrap(i64(u32.wrap(raw[0])))
+    }
+
+    /// Runs `calcite_v1_on_call` within the budget `call.ctx`'s scope gets.
+    pub fn on_call(mut self, host: mut (dyn HostV1)?, call: EndpointCall) -> i32 ! PluginFault {
+        let budget = self.limits.budget_ms(call.ctx)
+        return try self.call_export(mut host, EXPORT_ON_CALL, [call.ctx.raw, u64(call.kind), call.target, u64(call.input_len)], budget)
+    }
+
+    fn drop(mut self) {
+        let data = unsafe { self.api.get_data(self.ctx) }
+        if not data.is_null() {
+            _ = unsafe { data.p.cast<StoreState>().to_box() }
+        }
+        unsafe { self.api.delete_store(self.store) }
+    }
+}
+
+// --- routing --------------------------------------------------------------------------------
+
+/// The plugins an inter-plugin call can reach, by ID, whatever runtime each is in: native plugins
+/// of the loader's type `N` and WASM plugins, called the same way through `PluginEndpoint`.
+pub struct PluginRouter<N: PluginEndpoint> {
+    native: Map<String, N>
+    wasm: Map<String, WasmPlugin>
+}
+
+impl<N: PluginEndpoint> PluginRouter<N> {
+    /// A router with no plugins.
+    pub fn new() -> PluginRouter<N> {
+        return PluginRouter { native: Map<String, N>(), wasm: Map<String, WasmPlugin>() }
+    }
+
+    /// Adds a native plugin, giving back one with the same ID that was there.
+    pub fn add_native(mut self, plugin: own N) -> N? {
+        let id = plugin.plugin_id()
+        let old = self.native.remove(id.copy())
+        self.native.insert(id, plugin)
+        return old
+    }
+
+    /// Adds a WASM plugin, giving back one with the same ID that was there.
+    pub fn add_wasm(mut self, plugin: own WasmPlugin) -> WasmPlugin? {
+        let id = plugin.id.copy()
+        let old = self.wasm.remove(id.copy())
+        self.wasm.insert(id, plugin)
+        return old
+    }
+
+    /// Takes out the native plugin `id`, as a reload or a disable does.
+    pub fn remove_native(mut self, id: String) -> N? {
+        return self.native.remove(id)
+    }
+
+    /// Takes out the WASM plugin `id`, as a reload or a disable does.
+    pub fn remove_wasm(mut self, id: String) -> WasmPlugin? {
+        return self.wasm.remove(id)
+    }
+
+    /// The runtime plugin `id` runs in, if it's here.
+    pub fn runtime_of(self, id: String) -> PluginRuntime? {
+        if self.native.contains(id.copy()) {
+            return some(PluginRuntime.Native)
+        }
+        return if self.wasm.contains(id) { some(PluginRuntime.Wasm) } else { none }
+    }
+
+    /// Calls plugin `id` with `host` answering its calls.
+    pub fn call(mut self, id: String, host: mut (dyn HostV1)?, call: EndpointCall) -> i32 ! PluginFault {
+        if self.native.contains(id.copy()) {
+            return try self.native[id].on_call(mut host, call)
+        }
+        if self.wasm.contains(id.copy()) {
+            return try self.wasm[id].on_call(mut host, call)
+        }
+        fail PluginFault { plugin: id.copy(), kind: FaultKind.UnknownPlugin }
+    }
+}
+
+/// An event call: what a host passes `on_call` for event `event` with `input_len` bytes of input.
+pub fn event_call(ctx: CtxToken, event: u32, input_len: u32) -> EndpointCall {
+    return EndpointCall { ctx: ctx, kind: CALL_KIND_EVENT, target: u64(event), input_len: input_len }
+}

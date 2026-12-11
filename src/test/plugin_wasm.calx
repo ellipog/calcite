@@ -1,0 +1,826 @@
+/// Checks the Wasmtime plugin runtime (P7.10, CAL-1571): the sidecar pins match the release
+/// packer's, every fault has an alert in each of the five languages, and inter-plugin calls route
+/// by plugin ID whatever runtime each plugin is in. Where `calx` and `wasm-ld` are installed, it
+/// builds real Calx `--target wasm32` plugins and runs them through `WasmRuntime` with the pinned
+/// Wasmtime sidecar (downloaded once into cache/ if it isn't beside the test): host imports through
+/// `dispatch`, `take_result` for a result too big for the plugin's buffer, the stub an unknown
+/// import gets, fuel and epoch budgets, the memory cap, capability gating the runtime does itself,
+/// panic and trap containment, per-worker `Store` pools under `parallel for`, hot reload with state
+/// handoff and rollback, Native <-> WASM and WASM <-> WASM calls, and the load errors.
+module test.plugin_wasm
+
+import plugin.abi_v1.{
+    AbiHandle, CALL_KIND_SERVICE, CAPS_GRANTED, CAP_MESSAGING, CAP_PLAYER_ADMIN, CtxToken, FEATURES_ALL, HostV1,
+    Invocation, SCOPE_GLOBAL, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_MISSING_CAPABILITY,
+    STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, status_name,
+}
+import plugin.wasm.{PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, event_call, wasmtime_version}
+import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
+import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, pin_for, pins}
+import server.i18n.{Locale}
+import server.log.{Level}
+import std.env.{script, variable}
+import std.fs.{current_dir, is_file, read, read_text, remove_dir_all, temp_dir, write_text}
+import std.path
+import std.process.{Command, Output, which}
+import std.time.{Instant}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn same(got: i32, want: i32, what: String) {
+    if got != want {
+        panic("{what}: got {got} ({status_name(got)}), want {want} ({status_name(want)})")
+    }
+}
+
+// --- a host -------------------------------------------------------------------------------
+
+const SERVICE: u64 = 0x0D00000100000001
+
+/// A host that answers from what it was made with. Its invocations are its live tokens, by slot.
+struct MockHost {
+    live: List<CtxToken>
+    granted: u64
+    tick: i64
+    input: List<u8>
+    output: List<u8>?
+    kept: List<u8>?
+    peer: (dyn PluginEndpoint)?
+}
+
+fn mock(live: own List<CtxToken>) -> MockHost {
+    return MockHost { live: live, granted: CAPS_GRANTED, tick: 1234, input: [], output: none, kept: none, peer: none }
+}
+
+/// The context token the bridge uses to ask a mock host for the output its plugin set.
+const OUTPUT_PROBE: u64 = 0
+
+impl HostV1 for MockHost {
+    fn invocation(self, ctx: CtxToken) -> Invocation? {
+        for t in self.live {
+            if t.slot() == ctx.slot() {
+                return some(Invocation { token: t, granted: self.granted, features: FEATURES_ALL })
+            }
+        }
+        return none
+    }
+
+    fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
+        self.kept = some(data.copy())
+    }
+
+    fn take_kept(mut self, ctx: CtxToken) -> List<u8>? {
+        if ctx.raw == OUTPUT_PROBE {
+            return self.output.take()
+        }
+        return self.kept.take()
+    }
+
+    fn log(mut self, ctx: CtxToken, level: u32, message: String) -> i32 {
+        return if message == "loaded" { i32.wrap(level) } else { -1 }
+    }
+
+    fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        out = self.tick
+        return STATUS_OK
+    }
+
+    fn player_name(mut self, ctx: CtxToken, player: AbiHandle, out: mut String) -> i32 {
+        out = if player.index() == 7 { String("Alexandria") } else { String("Steve") }
+        return STATUS_OK
+    }
+
+    fn player_set_game_mode(mut self, ctx: CtxToken, player: AbiHandle, mode: u32) -> i32 {
+        return 70 + i32.wrap(mode)
+    }
+
+    fn invocation_input(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        out = self.input.copy()
+        return STATUS_OK
+    }
+
+    fn invocation_output(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
+        self.output = some(data.copy())
+        return STATUS_OK
+    }
+
+    fn service_call(mut self, ctx: CtxToken, service: AbiHandle, function: u32, input: List<u8>, out: mut List<u8>) -> i32 {
+        if service.raw != SERVICE {
+            return STATUS_NOT_FOUND
+        }
+        var peer = self.peer.take() else return STATUS_NOT_FOUND
+        let callee = CtxToken.make(SCOPE_GLOBAL, false, ctx.serial() + 1, 40)
+        var callee_host: (dyn HostV1)? = some(MockHost { live: [callee], granted: CAPS_GRANTED, tick: 0, input: input.copy(), output: none, kept: none, peer: none })
+        let status = match peer.on_call(mut callee_host, EndpointCall { ctx: callee, kind: CALL_KIND_SERVICE, target: u64(function), input_len: u32.wrap(u64(input.len())) }) {
+            ok(s) => s,
+            err(_) => -99,
+        }
+        self.peer = some(peer)
+        if let h = callee_host.take() {
+            var back = h
+            out = back.take_kept(CtxToken { raw: OUTPUT_PROBE }) ?? List<u8>()
+        }
+        return status
+    }
+}
+
+/// A native plugin's entry point: it upper-cases its input into its output.
+struct NativeUpper {
+    id: String
+}
+
+impl PluginEndpoint for NativeUpper {
+    fn plugin_id(self) -> String {
+        return self.id.copy()
+    }
+
+    fn runtime(self) -> PluginRuntime {
+        return PluginRuntime.Native
+    }
+
+    fn on_call(mut self, host: mut (dyn HostV1)?, call: EndpointCall) -> i32 ! PluginFault {
+        var h = host.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Busy }
+        var input: List<u8> = []
+        _ = h.invocation_input(call.ctx, mut input)
+        var upper: List<u8> = []
+        for b in input {
+            upper.push(if b >= 97 and b <= 122 { b - 32 } else { b })
+        }
+        let status = h.invocation_output(call.ctx, upper)
+        host = some(h)
+        return status
+    }
+}
+
+fn output_of(slot: mut (dyn HostV1)?) -> List<u8> {
+    if let h = slot.take() {
+        var back = h
+        let out = back.take_kept(CtxToken { raw: OUTPUT_PROBE }) ?? List<u8>()
+        slot = some(back)
+        return out
+    }
+    return []
+}
+
+// --- checks without Wasmtime ---------------------------------------------------------------
+
+fn pins_match_the_packer(root: String) {
+    check(WASMTIME_VERSION == wasmtime_version(), "the runtime and the pins name one Wasmtime")
+    let packer = read_text(path.join(root, "tools/wasmtime_sidecar.calx"))! ?? panic("tools/wasmtime_sidecar.calx isn't UTF-8")
+    check(packer.contains("\"{WASMTIME_VERSION}\""), "the packer pins Wasmtime {WASMTIME_VERSION}")
+    var targets = Set<String>()
+    for p in pins() {
+        targets.insert(String(p.target))
+        for part in [p.asset, p.asset_sha256, p.library, p.library_sha256] {
+            check(packer.contains(part), "the packer and src/plugin/wasm_sidecar.calx agree on {p.target}'s {part}")
+        }
+        check(String(p.asset).contains(WASMTIME_VERSION) and p.member().ends_with("/lib/{p.library}"), "{p.target}'s asset and member")
+    }
+    for t in ["linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-arm64"] {
+        check(targets.contains(String(t)) and pin_for(String(t)) != none, "a pinned sidecar for {t}")
+    }
+    check(pin_for(String("plan9-x64")) == none, "no pin for a target Calcite doesn't release")
+}
+
+fn alerts_in_every_language() {
+    let kinds = [
+        FaultKind.Panic(String("boom"), String("p.calx:1:1")),
+        FaultKind.Fuel(10),
+        FaultKind.Time(500),
+        FaultKind.Memory(67108864),
+        FaultKind.Trap(String("unreachable")),
+        FaultKind.Host(String("log"), String("oops")),
+        FaultKind.Poisoned,
+        FaultKind.Busy,
+        FaultKind.UnknownPlugin,
+    ]
+    for kind in kinds {
+        let f = PluginFault { plugin: String("homes"), kind: kind.copy() }
+        var seen = Set<String>()
+        for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+            let alert = f.alert(loc)
+            check(alert.contains("homes") and not alert.contains("—"), "{loc.code()} alert: {alert}")
+            seen.insert(alert)
+        }
+        check(seen.len() == 5, "each language words {f.what(Locale.En)} its own way")
+    }
+    check(PluginFault { plugin: String("x"), kind: FaultKind.Memory(67108864) }.what(Locale.En).contains("64 MiB"), "the memory cap in MiB")
+    let entry = PluginFault { plugin: String("homes"), kind: FaultKind.Fuel(10) }.log_entry(Locale.Es)
+    check(entry.level == Level.Error and entry.message.contains("homes") and entry.message.contains("10 ms"), "the alert as a log line: {entry.message}")
+    check(not PluginFault { plugin: String("x"), kind: FaultKind.Busy }.poisons() and PluginFault { plugin: String("x"), kind: FaultKind.Fuel(1) }.poisons(), "which faults poison")
+    let l = WasmLimits {}
+    check(l.tick_ms == 10 and l.worldgen_ms == 500 and l.memory_bytes == 64 * 1024 * 1024, "the default budgets and cap")
+    check(l.budget_ms(CtxToken.make(SCOPE_REGION, false, 1, 1)) == 10 and l.budget_ms(CtxToken.make(SCOPE_WORLDGEN, false, 1, 1)) == 500 and l.budget_ms(CtxToken.make(SCOPE_GLOBAL, true, 1, 1)) == l.load_ms, "each scope's budget")
+    let missing = WasmError.Sidecar(SidecarError.Missing([String("/srv/libwasmtime.so")]))
+    for loc in [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt] {
+        check(missing.message(loc).contains("/srv/libwasmtime.so"), "the missing sidecar's message in {loc.code()}")
+    }
+}
+
+fn native_routing() {
+    var router = PluginRouter<NativeUpper>.new()
+    check(router.add_native(NativeUpper { id: String("upper") }) == none, "a native plugin joins the router")
+    check(router.runtime_of(String("upper")) == some(PluginRuntime.Native), "a native plugin in the router")
+    let ctx = CtxToken.make(SCOPE_GLOBAL, false, 3, 9)
+    var h = mock([ctx])
+    h.input = "abc".to_bytes()
+    var slot: (dyn HostV1)? = some(h)
+    match router.call(String("upper"), mut slot, EndpointCall { ctx: ctx, kind: CALL_KIND_SERVICE, target: 1, input_len: 3 }) {
+        ok(s) => same(s, STATUS_OK, "native -> native"),
+        err(f) => panic("native -> native faulted: {f.alert(Locale.En)}"),
+    }
+    check(output_of(mut slot) == "ABC".to_bytes(), "the native plugin's output")
+    match router.call(String("nobody"), mut slot, EndpointCall { ctx: ctx, kind: CALL_KIND_SERVICE, target: 1, input_len: 0 }) {
+        ok(_) => panic("a call to a plugin that isn't there"),
+        err(f) => check(f.kind == FaultKind.UnknownPlugin and slot != none, "an unknown plugin leaves the host in its slot"),
+    }
+    check(router.remove_native(String("upper")) != none and router.runtime_of(String("upper")) == none, "removing a plugin")
+}
+
+// --- building plugins ----------------------------------------------------------------------
+
+fn repo_root() -> String {
+    let here = match current_dir() {
+        ok(d) => d,
+        err(_) => String("."),
+    }
+    var dir = script() ?? here
+    loop {
+        if is_file(path.join(dir.copy(), "oracle/versions.json")) {
+            return dir
+        }
+        let up = path.parent_dir(dir.copy()) ?? panic("no oracle/versions.json above {dir}")
+        if up == dir {
+            panic("no oracle/versions.json above {dir}")
+        }
+        dir = up
+    }
+}
+
+fn calx_path() -> String? {
+    if let given = variable("CALX") {
+        if not given.is_empty() {
+            return some(given)
+        }
+    }
+    return which("calx")
+}
+
+fn run(calx: String, args: List<String>, dir: String) -> Output {
+    return match Command.new(calx).args(args).dir(dir).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output() {
+        ok(o) => o,
+        err(e) => panic("running calx: {e}"),
+    }
+}
+
+const PLUGIN: str = #"
+@import_module("calcite_v1", "log")
+extern "C" fn calcite_v1_log(ctx: u64, level: u32, message_ptr: *const u8, message_len: usize) -> i32
+@import_module("calcite_v1", "player_name")
+extern "C" fn calcite_v1_player_name(ctx: u64, player: u64, out_ptr: *u8, out_cap: usize) -> i32
+@import_module("calcite_v1", "take_result")
+extern "C" fn calcite_v1_take_result(ctx: u64, out_ptr: *u8, out_cap: usize) -> i32
+@import_module("calcite_v1", "player_set_game_mode")
+extern "C" fn calcite_v1_player_set_game_mode(ctx: u64, player: u64, mode: u32) -> i32
+@import_module("calcite_v1", "invocation_input")
+extern "C" fn calcite_v1_invocation_input(ctx: u64, out_ptr: *u8, out_cap: usize) -> i32
+@import_module("calcite_v1", "invocation_output")
+extern "C" fn calcite_v1_invocation_output(ctx: u64, data_ptr: *const u8, data_len: usize) -> i32
+@import_module("calcite_v1", "service_call")
+extern "C" fn calcite_v1_service_call(ctx: u64, service: u64, function: u32, input_ptr: *const u8, input_len: usize, out_ptr: *u8, out_cap: usize) -> i32
+@import_module("calcite_v1", "server_tick")
+extern "C" fn calcite_v1_server_tick(ctx: u64, out: *i64) -> i32
+@import_module("calcite_v1", "teleport_galaxy")
+extern "C" fn calcite_v1_teleport_galaxy(ctx: u64, x: u32) -> i32
+extern "C" fn calx_panic(msg: *const u8, msg_len: usize, loc: *const u8, loc_len: usize)
+
+const VERSION: i32 = @VERSION@
+const ABI: u32 = @ABI@
+const PLAYER: u64 = 0x0100000100000007
+const SERVICE: u64 = 0x0D00000100000001
+
+@export_c("calcite_v1_plugin_abi")
+fn plugin_abi() -> u32 {
+    return ABI
+}
+
+fn read_input(ctx: u64) -> List<u8> {
+    var buf = List<u8>()
+    buf.reserve(64)
+    unsafe {
+        var n = calcite_v1_invocation_input(ctx, buf.as_mut_ptr(), buf.capacity())
+        if n < 0 {
+            return List<u8>()
+        }
+        let need = usize(u32.wrap(n))
+        if need > buf.capacity() {
+            buf.reserve(need)
+            n = calcite_v1_take_result(ctx, buf.as_mut_ptr(), buf.capacity())
+            if n < 0 {
+                return List<u8>()
+            }
+        }
+        buf.set_len(need)
+    }
+    return buf
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    let m = String("loaded")
+    let logged = unsafe { calcite_v1_log(ctx, 2, m.as_ptr(), m.len()) }
+    if logged != 2 {
+        return -50
+    }
+    let input = read_input(ctx)
+    if VERSION == 3 {
+        return -10
+    }
+    return i32.wrap(u64(u32.wrap(u64(input.len()))))
+}
+
+@export_c("calcite_v1_on_unload")
+fn on_unload(ctx: u64) -> i32 {
+    let s = "handoff-from-v{VERSION}"
+    return unsafe { calcite_v1_invocation_output(ctx, s.as_ptr(), s.len()) }
+}
+
+fn spin(seed: u64) -> i32 {
+    var x = seed | 1
+    while x != 0 {
+        x = x * 6364136223846793005 + 1442695040888963407
+    }
+    return i32.wrap(x)
+}
+
+fn leak(mib: u32) -> i32 {
+    var big = List<u8>()
+    big.reserve(usize(mib) * 1048576)
+    big.push(1)
+    let kept = Box(big)
+    unsafe {
+        _ = kept.into_ptr()
+    }
+    return 0
+}
+
+fn name_via_take_result(ctx: u64) -> i32 {
+    var small = List<u8>()
+    small.reserve(2)
+    let n = unsafe { calcite_v1_player_name(ctx, PLAYER, small.as_mut_ptr(), 2) }
+    if n != 10 {
+        return -100 - n
+    }
+    var big = List<u8>()
+    big.reserve(64)
+    let m = unsafe { calcite_v1_take_result(ctx, big.as_mut_ptr(), 64) }
+    if m != 10 {
+        return -200 - m
+    }
+    unsafe {
+        big.set_len(10)
+    }
+    return if String.from_utf8(big) == some(String("Alexandria")) { m } else { -300 }
+}
+
+fn call_service(ctx: u64) -> i32 {
+    let ping = String("ping")
+    var out = List<u8>()
+    out.reserve(64)
+    let n = unsafe { calcite_v1_service_call(ctx, SERVICE, 8, ping.as_ptr(), ping.len(), out.as_mut_ptr(), 64) }
+    if n <= 0 {
+        return n
+    }
+    unsafe {
+        out.set_len(usize(u32.wrap(n)))
+    }
+    return n * 1000 + i32(out[0])
+}
+
+fn echo_reversed(ctx: u64) -> i32 {
+    let input = read_input(ctx)
+    var out = List<u8>()
+    var i = input.len()
+    while i > 0 {
+        i -= 1
+        out.push(input[i])
+    }
+    return unsafe { calcite_v1_invocation_output(ctx, out.as_ptr(), out.len()) }
+}
+
+fn out_of_bounds() -> i32 {
+    let xs: List<u8> = [1]
+    return unsafe { i32(xs.as_ptr().add(2000000000).read()) }
+}
+
+fn log_past_memory(ctx: u64) -> i32 {
+    let xs: List<u8> = [1]
+    return unsafe { calcite_v1_log(ctx, 2, xs.as_ptr().add(2000000000), 5) }
+}
+
+fn tick(ctx: u64) -> i32 {
+    var t: List<i64> = [0]
+    let status = unsafe { calcite_v1_server_tick(ctx, t.as_mut_ptr()) }
+    return if status == 0 { i32.wrap(t[0]) } else { status }
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, _kind: u32, target: u64, input_len: u32) -> i32 {
+    return match target {
+        1 => name_via_take_result(ctx),
+        2 => unsafe { calcite_v1_player_set_game_mode(ctx, PLAYER, 1) },
+        3 => spin(target),
+        4 => leak(input_len),
+        5 => panic("boom"),
+        6 => unsafe { calcite_v1_teleport_galaxy(ctx, 5) },
+        7 => call_service(ctx),
+        8 => echo_reversed(ctx),
+        9 => tick(ctx),
+        10 => out_of_bounds(),
+        11 => log_past_memory(ctx),
+        12 => VERSION,
+        _ => 0,
+    }
+}
+"#
+
+const NO_ON_CALL: str = #"
+@export_c("calcite_v1_plugin_abi")
+fn plugin_abi() -> u32 {
+    return 0x10000
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(_ctx: u64) -> i32 {
+    return 0
+}
+"#
+
+const FOREIGN: str = #"
+extern "C" fn host_magic() -> i32
+
+@export_c("calcite_v1_plugin_abi")
+fn plugin_abi() -> u32 {
+    return 0x10000
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(_ctx: u64) -> i32 {
+    return unsafe { host_magic() }
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
+    return 0
+}
+"#
+
+fn build(calx: String, dir: String, name: str, source: String) -> List<u8> {
+    write_text(path.join(dir.copy(), "{name}.calx"), source)!
+    let out = run(calx, [String("build"), String("--target"), String("wasm32"), "{name}.calx", String("-o"), "{name}.wasm"], dir.copy())
+    check(out.status.success(), "{name}.calx builds for wasm32:\n{out.text()}{out.error_text()}")
+    return read(path.join(dir, "{name}.wasm"))!
+}
+
+fn plugin_source(version: i32, abi: u32) -> String {
+    return String(PLUGIN).replace("@VERSION@", "{version}").replace("@ABI@", "{abi}")
+}
+
+// --- running plugins -----------------------------------------------------------------------
+
+const GLOBAL_SLOT: u32 = 2
+const LOAD_SLOT: u32 = 3
+const REGION_SLOT: u32 = 4
+
+fn global_ctx() -> CtxToken {
+    return CtxToken.make(SCOPE_GLOBAL, false, 7, GLOBAL_SLOT)
+}
+
+fn load_ctx() -> CtxToken {
+    return CtxToken.make(SCOPE_GLOBAL, true, 7, LOAD_SLOT)
+}
+
+fn region_ctx() -> CtxToken {
+    return CtxToken.make(SCOPE_REGION, false, 7, REGION_SLOT)
+}
+
+fn tokens() -> List<CtxToken> {
+    return [global_ctx(), load_ctx(), region_ctx()]
+}
+
+fn region_call(target: u64, input_len: u32) -> EndpointCall {
+    return EndpointCall { ctx: region_ctx(), kind: CALL_KIND_SERVICE, target: target, input_len: input_len }
+}
+
+fn ok_call(inst: mut WasmInstance, slot: mut (dyn HostV1)?, target: u64, input_len: u32, what: str) -> i32 {
+    return match inst.on_call(mut slot, region_call(target, input_len)) {
+        ok(v) => v,
+        err(f) => panic("{what} faulted: {f.alert(Locale.En)}"),
+    }
+}
+
+fn fault_of(inst: mut WasmInstance, slot: mut (dyn HostV1)?, target: u64, input_len: u32, what: str) -> FaultKind {
+    return match inst.on_call(mut slot, region_call(target, input_len)) {
+        ok(v) => panic("{what} returned {v}, but should have faulted"),
+        err(f) => f.kind,
+    }
+}
+
+fn load(rt: WasmRuntime, id: str, bytes: List<u8>, granted: u64, limits: WasmLimits) -> WasmPlugin {
+    return match rt.load(String(id), bytes, granted, limits) {
+        ok(p) => p,
+        err(e) => panic("{id} loads: {e.message(Locale.En)}"),
+    }
+}
+
+fn worker(p: mut WasmPlugin, scope: u32, at: usize) -> WasmInstance {
+    return match p.take_worker(scope, at) {
+        ok(i) => i,
+        err(e) => panic("a worker instance: {e.message(Locale.En)}"),
+    }
+}
+
+fn imports_and_results(rt: WasmRuntime, bytes: List<u8>) {
+    var p = load(rt, "basic", bytes.copy(), (CAPS_GRANTED & ~(1u64 << u64(CAP_PLAYER_ADMIN))) | (1u64 << u64(CAP_MESSAGING)), WasmLimits {})
+    check(p.abi_version == 0x10000 and p.healthy(), "the plugin's ABI version")
+    check(p.stubbed == [String("teleport_galaxy")], "an import from a newer minor version is stubbed: {p.stubbed}")
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    match p.on_load(mut slot, load_ctx()) {
+        ok(n) => same(n, 0, "on_load logs through dispatch and reads no input"),
+        err(f) => panic("on_load faulted: {f.alert(Locale.En)}"),
+    }
+    check(slot != none, "the host is back in its slot after the call")
+    var inst = worker(mut p, SCOPE_REGION, 0)
+    same(ok_call(mut inst, mut slot, 1, 0, "player_name"), 10, "player_name over capacity, then take_result into a bigger buffer")
+    same(ok_call(mut inst, mut slot, 6, 0, "an unknown import"), STATUS_UNSUPPORTED, "the stub an unknown import gets")
+    same(ok_call(mut inst, mut slot, 9, 0, "server_tick"), 1234, "server_tick's out pointer in linear memory")
+    same(ok_call(mut inst, mut slot, 11, 0, "a message past the memory"), STATUS_BAD_ARGUMENT, "a pointer past linear memory is refused, not read")
+    same(ok_call(mut inst, mut slot, 2, 0, "player_set_game_mode"), STATUS_MISSING_CAPABILITY, "player_set_game_mode without player_admin")
+    check(inst.calls == 5 and inst.host_calls() == 5 and inst.last_fuel > 0, "the instance counts calls, host calls and fuel: {inst.calls} {inst.host_calls()} {inst.last_fuel}")
+    p.give_worker(SCOPE_REGION, 0, inst)
+    check(p.pooled(SCOPE_REGION) == 1, "a healthy worker goes back to its pool")
+
+    var admin = load(rt, "admin", bytes.copy(), CAPS_GRANTED | (1u64 << u64(CAP_PLAYER_ADMIN)), WasmLimits {})
+    var a = worker(mut admin, SCOPE_REGION, 0)
+    same(ok_call(mut a, mut slot, 2, 0, "player_set_game_mode with player_admin"), 71, "player_set_game_mode with player_admin reaches the host")
+
+    var stingy = load(rt, "stingy", bytes.copy(), CAPS_GRANTED & ~(1u64 << u64(CAP_PLAYER_ADMIN)), WasmLimits {})
+    var s = worker(mut stingy, SCOPE_REGION, 0)
+    var generous = mock(tokens())
+    generous.granted = 0xFFFFFFFFFFFFFFFF
+    var generous_slot: (dyn HostV1)? = some(generous)
+    same(ok_call(mut s, mut generous_slot, 2, 0, "a host that grants everything"), STATUS_MISSING_CAPABILITY, "the runtime gates capabilities whatever the host's invocation grants")
+}
+
+fn faults_and_budgets(rt: WasmRuntime, bytes: List<u8>) {
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+
+    var fuel = load(rt, "fuel", bytes.copy(), CAPS_GRANTED, WasmLimits { fuel_per_ms: 1000 })
+    var f = worker(mut fuel, SCOPE_REGION, 0)
+    check(fault_of(mut f, mut slot, 3, 0, "a runaway loop") == FaultKind.Fuel(10), "a runaway loop runs out of fuel within the 10 ms tick budget")
+    check(f.poisoned and slot != none, "the fault poisons the instance and gives the host back")
+    check(fault_of(mut f, mut slot, 12, 0, "a poisoned instance") == FaultKind.Poisoned, "a poisoned instance refuses calls")
+    fuel.give_worker(SCOPE_REGION, 0, f)
+    check(fuel.pooled(SCOPE_REGION) == 0, "a poisoned worker isn't pooled")
+    var fresh = worker(mut fuel, SCOPE_REGION, 0)
+    same(ok_call(mut fresh, mut slot, 12, 0, "a fresh worker"), 1, "the pool makes a fresh instance after a fault")
+
+    var slow = load(rt, "slow", bytes.copy(), CAPS_GRANTED, WasmLimits { tick_ms: 30, fuel_per_ms: 1000000000000 })
+    var t = worker(mut slow, SCOPE_REGION, 0)
+    let start = unsafe { Instant.now() }
+    check(fault_of(mut t, mut slot, 3, 0, "a runaway loop with fuel to spare") == FaultKind.Time(30), "the epoch deadline stops a call past its budget")
+    let ms = unsafe { Instant.now() }.nanos_since(start) / 1000000
+    check(ms >= 25 and ms < 5000, "the epoch deadline fired near its 30 ms budget: {ms} ms")
+
+    var boom = worker(mut slow, SCOPE_REGION, 1)
+    match fault_of(mut boom, mut slot, 5, 0, "a panic") {
+        Panic(message, at) => check(message == "boom" and at.contains("basic.calx"), "the panic's message and place: {message} at {at}"),
+        other => panic("a panic gave {other}"),
+    }
+    var stray = worker(mut slow, SCOPE_REGION, 2)
+    match fault_of(mut stray, mut slot, 10, 0, "a read past linear memory") {
+        Trap(message) => check(message.contains("out of bounds"), "the trap's message: {message}"),
+        other => panic("a read past linear memory gave {other}"),
+    }
+
+    let capped = WasmLimits { memory_bytes: 8 * 1024 * 1024 }
+    var mem = load(rt, "mem", bytes.copy(), CAPS_GRANTED, capped)
+    var m = worker(mut mem, SCOPE_REGION, 0)
+    check(fault_of(mut m, mut slot, 4, 16, "16 MiB under an 8 MiB cap") == FaultKind.Memory(8 * 1024 * 1024), "the memory cap stops a plugin that grows past it")
+    var tiny = load(rt, "tiny", bytes.copy(), CAPS_GRANTED, WasmLimits { memory_bytes: 3 * 1024 * 1024 })
+    var each = worker(mut tiny, SCOPE_REGION, 0)
+    same(ok_call(mut each, mut slot, 4, 1, "1 MiB"), 0, "1 MiB fits a 3 MiB cap")
+    var faulted = false
+    for _ in 0..4 {
+        match each.on_call(mut slot, region_call(4, 1)) {
+            ok(_) => {},
+            err(e) => {
+                faulted = e.kind == FaultKind.Memory(3 * 1024 * 1024)
+                break
+            },
+        }
+    }
+    check(faulted, "memory one store kept adds up to its cap")
+    for w in 1..4usize {
+        var other = worker(mut tiny, SCOPE_REGION, w)
+        same(ok_call(mut other, mut slot, 4, 1, "1 MiB in another worker's store"), 0, "worker {w}'s store has a memory of its own")
+        tiny.give_worker(SCOPE_REGION, w, other)
+    }
+}
+
+struct Job {
+    inst: WasmInstance
+    host: (dyn HostV1)?
+    want: i32
+    got: i32
+}
+
+fn worker_pools(rt: WasmRuntime, bytes: List<u8>) {
+    var p = load(rt, "pooled", bytes, CAPS_GRANTED, WasmLimits {})
+    p.size_pool(SCOPE_REGION, 4)
+    var jobs = List<Job>()
+    var want = 100
+    for w in 0..4usize {
+        var h = mock(tokens())
+        h.tick = i64(want)
+        jobs.push(Job { inst: worker(mut p, SCOPE_REGION, w), host: some(h), want: want, got: 0 })
+        want += 1
+    }
+    parallel for job in mut jobs {
+        job.got = match job.inst.on_call(mut job.host, region_call(9, 0)) {
+            ok(v) => v,
+            err(_) => -1,
+        }
+    }
+    var w = jobs.len()
+    while let job = jobs.pop() {
+        w -= 1
+        same(job.got, job.want, "worker {w}'s own store and host")
+        check(job.host != none, "worker {w}'s host is back")
+        p.give_worker(SCOPE_REGION, w, job.inst)
+    }
+    check(p.pooled(SCOPE_REGION) == 4, "each worker's instance is back in its slot")
+    let again = worker(mut p, SCOPE_REGION, 2)
+    check(again.calls == 1, "a worker gets its own instance back")
+    p.give_worker(SCOPE_REGION, 2, again)
+    let wgen = worker(mut p, SCOPE_WORLDGEN, 0)
+    check(wgen.calls == 0 and p.pooled(SCOPE_REGION) == 4, "worldgen's pool is apart from the regions'")
+    p.give_worker(SCOPE_WORLDGEN, 0, wgen)
+}
+
+fn hot_reload(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
+    let v2 = build(calx.copy(), dir.copy(), "v2", plugin_source(2, 0x10000))
+    let v3 = build(calx, dir, "v3", plugin_source(3, 0x10000))
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    var p = load(rt, "reload", v1, CAPS_GRANTED, WasmLimits {})
+    match p.on_load(mut slot, load_ctx()) {
+        ok(n) => same(n, 0, "version 1 loads with no handoff"),
+        err(f) => panic("version 1's on_load: {f.alert(Locale.En)}"),
+    }
+
+    let broken = rt.reload(p, [0u8, 97, 115, 109], mut slot, global_ctx(), load_ctx())
+    check(broken.error != none and broken.plugin.healthy(), "a module that doesn't compile leaves the old plugin as it was")
+    p = broken.plugin
+    match p.on_call(mut slot, region_call(12, 0)) {
+        ok(v) => same(v, 1, "still version 1"),
+        err(f) => panic("version 1 after a failed reload: {f.alert(Locale.En)}"),
+    }
+
+    let refused = rt.reload(p, v3, mut slot, global_ctx(), load_ctx())
+    check(refused.error == none and refused.status == -10, "the new version's on_load refused: {refused.status}")
+    p = refused.plugin
+    match p.on_call(mut slot, region_call(12, 0)) {
+        ok(v) => same(v, 1, "a refused reload rolls back to version 1"),
+        err(f) => panic("version 1 after a rollback: {f.alert(Locale.En)}"),
+    }
+
+    let done = rt.reload(p, v2, mut slot, global_ctx(), load_ctx())
+    check(done.error == none, "the reload to version 2")
+    same(done.status, i32.wrap(u64("handoff-from-v1".len())), "version 2's on_load read version 1's handoff")
+    p = done.plugin
+    match p.on_call(mut slot, region_call(12, 0)) {
+        ok(v) => same(v, 2, "version 2 answers after the reload"),
+        err(f) => panic("version 2: {f.alert(Locale.En)}"),
+    }
+    match p.on_unload(mut slot, global_ctx()) {
+        ok(s) => same(s, STATUS_OK, "on_unload"),
+        err(f) => panic("on_unload: {f.alert(Locale.En)}"),
+    }
+}
+
+fn cross_runtime(rt: WasmRuntime, bytes: List<u8>) {
+    let granted = CAPS_GRANTED | (1u64 << u64(CAP_MESSAGING))
+    var p = load(rt, "caller", bytes.copy(), granted, WasmLimits {})
+
+    var to_native = mock(tokens())
+    to_native.peer = some(NativeUpper { id: String("upper") })
+    var slot: (dyn HostV1)? = some(to_native)
+    match p.on_call(mut slot, region_call(7, 0)) {
+        ok(v) => same(v, 4 * 1000 + 80, "WASM -> native: service_call's output is PING"),
+        err(f) => panic("WASM -> native: {f.alert(Locale.En)}"),
+    }
+
+    var router = PluginRouter<NativeUpper>.new()
+    check(router.add_wasm(load(rt, "wasm-echo", bytes.copy(), granted, WasmLimits {})) == none, "a WASM plugin joins the router")
+    check(router.add_wasm(load(rt, "wasm-caller", bytes, granted, WasmLimits {})) == none, "a second WASM plugin joins the router")
+    check(router.add_native(NativeUpper { id: String("upper") }) == none, "a native plugin joins the router")
+    check(router.runtime_of(String("wasm-echo")) == some(PluginRuntime.Wasm) and router.runtime_of(String("upper")) == some(PluginRuntime.Native), "each plugin's runtime")
+    let ctx = global_ctx()
+    var h = mock(tokens())
+    h.input = "abc".to_bytes()
+    var rslot: (dyn HostV1)? = some(h)
+    match router.call(String("wasm-echo"), mut rslot, EndpointCall { ctx: ctx, kind: CALL_KIND_SERVICE, target: 8, input_len: 3 }) {
+        ok(s) => same(s, STATUS_OK, "native -> WASM"),
+        err(f) => panic("native -> WASM: {f.alert(Locale.En)}"),
+    }
+    let reversed = output_of(mut rslot)
+    check(reversed == "cba".to_bytes(), "the WASM plugin's output through the router")
+
+    var next = mock(tokens())
+    next.input = reversed
+    var nslot: (dyn HostV1)? = some(next)
+    match router.call(String("upper"), mut nslot, EndpointCall { ctx: ctx, kind: CALL_KIND_SERVICE, target: 1, input_len: 3 }) {
+        ok(s) => same(s, STATUS_OK, "WASM's output -> native"),
+        err(f) => panic("WASM's output -> native: {f.alert(Locale.En)}"),
+    }
+    check(output_of(mut nslot) == "CBA".to_bytes(), "the native plugin read the WASM plugin's output")
+
+    var chain = mock(tokens())
+    chain.peer = some(NativeUpper { id: String("upper") })
+    var cslot: (dyn HostV1)? = some(chain)
+    match router.call(String("wasm-caller"), mut cslot, region_call(7, 0)) {
+        ok(v) => same(v, 4 * 1000 + 80, "native -> WASM -> native in one call"),
+        err(f) => panic("native -> WASM -> native: {f.alert(Locale.En)}"),
+    }
+    check(router.remove_wasm(String("wasm-echo")) != none and router.runtime_of(String("wasm-echo")) == none, "a WASM plugin leaves the router")
+    check(event_call(ctx, 3, 0).target == 3, "an event call's target is its event")
+}
+
+fn load_errors(rt: WasmRuntime, calx: String, dir: String) {
+    match rt.load(String("junk"), [1u8, 2, 3], CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => panic("junk bytes loaded"),
+        err(e) => check(e.message(Locale.En).contains("junk"), "junk bytes: {e.message(Locale.En)}"),
+    }
+    let abi2 = build(calx.copy(), dir.copy(), "abi2", plugin_source(1, 0x20000))
+    match rt.load(String("abi2"), abi2, CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => panic("a calcite_v2 plugin loaded"),
+        err(e) => check(e.message(Locale.En).contains("calcite_v2"), "a calcite_v2 plugin: {e.message(Locale.En)}"),
+    }
+    let missing = build(calx.copy(), dir.copy(), "no_on_call", String(NO_ON_CALL))
+    match rt.load(String("no_on_call"), missing, CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => panic("a plugin without calcite_v1_on_call loaded"),
+        err(e) => check(e.message(Locale.En).contains("calcite_v1_on_call"), "a missing export: {e.message(Locale.En)}"),
+    }
+    let foreign = build(calx, dir, "foreign", String(FOREIGN))
+    match rt.load(String("foreign"), foreign, CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => panic("a plugin importing from env loaded"),
+        err(e) => check(e.message(Locale.En).contains("host_magic") and e.message(Locale.Ja).contains("host_magic"), "a foreign import: {e.message(Locale.En)}"),
+    }
+    match rt.load(String("tiny"), [0u8], CAPS_GRANTED, WasmLimits {}) {
+        ok(_) => panic("one byte loaded"),
+        err(_) => {},
+    }
+}
+
+fn with_wasmtime(calx: String, root: String) {
+    if which("wasm-ld") == none {
+        println("no wasm-ld, so the WASM plugin checks are skipped")
+        return
+    }
+    let in_ci = variable("CI") != none
+    let rt = match unsafe { WasmRuntime.open(WasmConfig { allow_download: true, cache: path.join(root.copy(), "cache") }) } {
+        ok(r) => r,
+        err(e) => {
+            check(not in_ci, "Wasmtime's sidecar: {e.message(Locale.En)}")
+            println("no Wasmtime sidecar ({e.message(Locale.En)}), so the WASM plugin checks are skipped")
+            return
+        },
+    }
+    check(rt.library.contains("wasmtime"), "the sidecar's path: {rt.library}")
+    let dir = temp_dir()!
+    let basic = build(calx.copy(), dir.copy(), "basic", plugin_source(1, 0x10000))
+    imports_and_results(rt, basic.copy())
+    faults_and_budgets(rt, basic.copy())
+    worker_pools(rt, basic.copy())
+    hot_reload(rt, calx.copy(), dir.copy(), basic.copy())
+    cross_runtime(rt, basic)
+    load_errors(rt, calx, dir.copy())
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    let root = repo_root()
+    pins_match_the_packer(root.copy())
+    alerts_in_every_language()
+    native_routing()
+    if let calx = calx_path() {
+        with_wasmtime(calx, root)
+    } else {
+        println("no calx, so the WASM plugin checks are skipped")
+    }
+    println("ok")
+}

@@ -1,0 +1,116 @@
+/// What native and WASM plugins share so either can call the other (P7.10, D2274): a plugin's
+/// entry point as one interface, `PluginEndpoint`, which the native loader and the Wasmtime runtime
+/// both implement and `plugin.wasm.PluginRouter` routes inter-plugin calls (`service_call`, a
+/// plugin event, a message) through by plugin ID, and `PluginFault`, how a call that didn't return
+/// ended, with its localized alert for the log and for operators.
+module plugin.wasm_bridge
+
+import plugin.abi_v1.{CtxToken, HostV1}
+import server.log.{Entry}
+import server.i18n.{
+    Locale, plugin_fault_alert, plugin_fault_busy, plugin_fault_fuel, plugin_fault_host, plugin_fault_memory,
+    plugin_fault_panic, plugin_fault_poisoned, plugin_fault_time, plugin_fault_trap, plugin_fault_unknown_plugin,
+}
+
+/// The runtime a plugin runs in.
+pub enum PluginRuntime {
+    /// A native shared library built with `calx build --plugin`.
+    Native
+    /// A WebAssembly module run by Wasmtime.
+    Wasm
+}
+
+/// How a plugin's call ended without returning.
+pub enum FaultKind {
+    /// It panicked: the message and where.
+    Panic(String, String)
+    /// It ran out of fuel: the budget it had, in milliseconds.
+    Fuel(u32)
+    /// It ran out of time: the budget it had, in milliseconds.
+    Time(u32)
+    /// It needed more memory than its cap, in bytes.
+    Memory(u64)
+    /// It trapped some other way: the trap's message.
+    Trap(String)
+    /// The host panicked inside one of its calls: the function and the message.
+    Host(String, String)
+    /// An earlier fault left it unusable until it's made again.
+    Poisoned
+    /// It was already running a call, so this one would have re-entered it.
+    Busy
+    /// No plugin has that ID.
+    UnknownPlugin
+}
+
+/// A plugin's call that didn't return, which leaves the host and the tick as they were.
+pub struct PluginFault {
+    /// The plugin's ID.
+    pub plugin: String
+    /// How it ended.
+    pub kind: FaultKind
+}
+
+impl PluginFault {
+    /// What happened, in `loc`'s words, without the plugin's name.
+    pub fn what(self, loc: Locale) -> String {
+        return match self.kind {
+            Panic(message, at) => plugin_fault_panic(loc, message.copy(), at.copy()),
+            Fuel(ms) => plugin_fault_fuel(loc, ms),
+            Time(ms) => plugin_fault_time(loc, ms),
+            Memory(bytes) => plugin_fault_memory(loc, bytes / (1024 * 1024)),
+            Trap(message) => plugin_fault_trap(loc, message.copy()),
+            Host(function, message) => plugin_fault_host(loc, function.copy(), message.copy()),
+            Poisoned => plugin_fault_poisoned(loc),
+            Busy => plugin_fault_busy(loc),
+            UnknownPlugin => plugin_fault_unknown_plugin(loc),
+        }
+    }
+
+    /// The alert for the log and for operators in game, in `loc`'s words.
+    pub fn alert(self, loc: Locale) -> String {
+        return plugin_fault_alert(loc, self.plugin.copy(), self.what(loc))
+    }
+
+    /// The alert as an error line for the server log.
+    pub fn log_entry(self, loc: Locale) -> Entry {
+        return Entry.error(self.alert(loc))
+    }
+
+    /// Whether the plugin can't take another call until it's made again.
+    pub fn poisons(self) -> bool {
+        return match self.kind {
+            Busy => false,
+            UnknownPlugin => false,
+            _ => true,
+        }
+    }
+}
+
+/// One call into a plugin: the host's context token for the invocation, then what
+/// `calcite_v1_on_call` is passed. The callee pulls its input with `invocation_input` and sets its
+/// output with `invocation_output`, so the host moves the bytes and neither runtime reaches into
+/// the other's memory.
+pub struct EndpointCall {
+    /// The invocation's context token, minted by the host for the callee.
+    pub ctx: CtxToken
+    /// What's being called, a `CALL_KIND_` constant.
+    pub kind: u32
+    /// The handler, event, service or handle it's for.
+    pub target: u64
+    /// The input's length in bytes.
+    pub input_len: u32
+}
+
+/// A plugin as the host calls it, native or WASM alike.
+pub interface PluginEndpoint {
+    /// The plugin's ID.
+    fn plugin_id(self) -> String
+
+    /// The runtime it runs in.
+    fn runtime(self) -> PluginRuntime
+
+    /// Runs `calcite_v1_on_call` with `host` answering the plugin's calls, and gives what it
+    /// returned, or how it faulted. `host` is lent to the call: it's back in the slot when this
+    /// returns, unless the host itself panicked.
+    fn on_call(mut self, host: mut (dyn HostV1)?, call: EndpointCall) -> i32 ! PluginFault
+}
