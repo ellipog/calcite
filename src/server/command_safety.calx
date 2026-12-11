@@ -27,13 +27,14 @@
 /// command block minecarts and advancement reward functions.
 module server.command_safety
 
+import chat.component.{Argument, Component, Contents as TextContents, HoverEvent}
 import command.coordinates.{Coordinates}
 import command.dispatcher.{Holder}
-import command.selector.{Selector, Sorting}
+import command.selector.{Selector, Sorting, Test}
 import java.uuid.{Uuid}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.commands.{ComputeFrom, Condition, DamageFrom, DataAction, DataSource, DataTarget, DialogAction, ExecuteEnd, ExecuteStep, Facing, FunctionArgs, ItemAction, ItemFrom, ItemTarget, LootSource, LootTarget, Parsed, ParticleGiven, PostEffectAction, ScoreboardAction, StoreTarget}
+import server.commands.{Condition, DamageFrom, DataAction, DataSource, DataTarget, DialogAction, ExecuteEnd, ExecuteStep, Facing, FunctionArgs, ItemAction, ItemFrom, ItemTarget, NumberFormatGiven, Parsed, ParticleGiven, PostEffectAction, ScoreboardAction, StoreTarget, TitleAction}
 import server.functions.{Function}
 import server.regions.{Actor, Contents, Owners}
 
@@ -373,8 +374,10 @@ struct ExecState {
     pos_bounded: bool = true
     pos_exact: bool = true
     rot_exact: bool = true
+    anchored_eyes: bool = false
     entity_exact: (f64, f64, f64)? = none
     entity_box: (f64, f64, f64, f64)? = none
+    entity_rot: (f32, f32)? = none
 }
 
 impl ExecState {
@@ -395,8 +398,10 @@ impl ExecState {
             pos_bounded: finite,
             pos_exact: finite,
             rot_exact: rot_ok,
+            anchored_eyes: false,
             entity_exact: if finite { some((o.x, o.y, o.z)) } else { none },
             entity_box: if finite { some((o.x, o.x, o.z, o.z)) } else { none },
+            entity_rot: if rot_ok { some((o.x_rot, o.y_rot)) } else { none },
         }
     }
 }
@@ -488,9 +493,17 @@ fn check_parsed<Q: LocalQuery>(cmd: Parsed, state: ExecState, scope: RegionScope
         Parsed.Enchant(target, _, _) => check_selector(target, state, scope, owners, local),
         Parsed.Recipe(_, target, _) => check_selector(target, state, scope, owners, local),
         Parsed.Attribute(target, _, _) => check_selector(target, state, scope, owners, local),
-        Parsed.Advancement(_, target, _, _, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Advancement(grant, target, _, _, _) => if grant {
+            Verdict.Escalate(Reason.AlwaysGlobal)
+        } else {
+            check_selector(target, state, scope, owners, local)
+        },
         Parsed.Tag(target, _, _) => check_selector(target, state, scope, owners, local),
-        Parsed.Title(target, _) => check_selector(target, state, scope, owners, local),
+        Parsed.Title(target, action) => if title_action_is_static(action) {
+            check_selector(target, state, scope, owners, local)
+        } else {
+            Verdict.Escalate(Reason.AlwaysGlobal)
+        },
         Parsed.Swing(target, _, _, _) => check_opt_selector(target, state, scope, owners, local),
         Parsed.Ride(target, vehicle) => combine(check_selector(target, state, scope, owners, local), check_opt_selector(vehicle, state, scope, owners, local)),
         Parsed.Rotate(target, _, facing) => combine(check_selector(target, state, scope, owners, local), check_opt_facing(facing, state, scope, owners, local)),
@@ -515,8 +528,8 @@ fn check_parsed<Q: LocalQuery>(cmd: Parsed, state: ExecState, scope: RegionScope
         Parsed.Scoreboard(action) => check_scoreboard(action, state, scope, owners, local),
         Parsed.Data(action) => check_data_action(action, state, scope, owners, local),
         Parsed.Item(action) => check_item_action(action, state, scope, owners, local),
-        Parsed.Loot(target, source) => combine(check_loot_target(target, state, scope, owners, local), check_loot_source(source, state, scope, owners, local)),
-        Parsed.Compute(from, _, _, _) => check_compute_from(from, state, scope, owners, local),
+        Parsed.Loot(_, _) => Verdict.Escalate(Reason.AlwaysGlobal),
+        Parsed.Compute(_, _, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
         Parsed.Function(id, is_tag, args) => check_function_call(id, is_tag, args, state, scope, owners, functions, local),
         Parsed.Execute(steps, end) => check_execute(steps, end, state, scope, owners, functions, local),
     }
@@ -604,8 +617,22 @@ fn check_scoreboard<Q: LocalQuery>(action: ScoreboardAction, state: ExecState, s
         ScoreboardAction.Change(_, h, _, _) => check_holder(h, state, scope, owners, local),
         ScoreboardAction.Reset(h, _) => check_holder(h, state, scope, owners, local),
         ScoreboardAction.Enable(h, _) => check_holder(h, state, scope, owners, local),
-        ScoreboardAction.ScoreName(h, _, _) => check_holder(h, state, scope, owners, local),
-        ScoreboardAction.ScoreFormat(h, _, _) => check_holder(h, state, scope, owners, local),
+        ScoreboardAction.ScoreName(h, _, name) => {
+            let name_ok = match name {
+                some(c) => component_is_static(c),
+                none => true,
+            }
+            if name_ok {
+                check_holder(h, state, scope, owners, local)
+            } else {
+                Verdict.Escalate(Reason.AlwaysGlobal)
+            }
+        },
+        ScoreboardAction.ScoreFormat(h, _, format) => if number_format_is_static(format) {
+            check_holder(h, state, scope, owners, local)
+        } else {
+            Verdict.Escalate(Reason.AlwaysGlobal)
+        },
         ScoreboardAction.Operation(target, _, _, source, _) => combine(check_holder(target, state, scope, owners, local), check_holder(source, state, scope, owners, local)),
     }
 }
@@ -644,7 +671,7 @@ fn check_data_source<Q: LocalQuery>(source: DataSource, state: ExecState, scope:
         DataSource.From(t, _) => check_data_target(t, state, scope, owners, local),
         DataSource.Text(t, _, _, _) => check_data_target(t, state, scope, owners, local),
         DataSource.Value(_) => Verdict.Safe,
-        DataSource.Compute(from, _, _) => check_compute_from(from, state, scope, owners, local),
+        DataSource.Compute(_, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
     }
 }
 
@@ -670,38 +697,14 @@ fn check_item_action<Q: LocalQuery>(action: ItemAction, state: ExecState, scope:
             let first = check_item_target(target, state, scope, owners, local)
             let second = match from {
                 ItemFrom.With(_, _) => Verdict.Safe,
-                ItemFrom.From(src, _, _) => check_item_target(src, state, scope, owners, local),
+                ItemFrom.From(src, _, modifier) => match modifier {
+                    some(_) => Verdict.Escalate(Reason.AlwaysGlobal),
+                    none => check_item_target(src, state, scope, owners, local),
+                },
             }
             combine(first, second)
         },
-        ItemAction.Modify(target, _, _) => check_item_target(target, state, scope, owners, local),
-    }
-}
-
-fn check_loot_target<Q: LocalQuery>(target: LootTarget, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
-    return match target {
-        LootTarget.Give(s) => check_selector(s, state, scope, owners, local),
-        LootTarget.Spawn(c) => check_coords(c, state, scope, owners),
-        LootTarget.Insert(c) => check_coords(c, state, scope, owners),
-        LootTarget.Block(c, _, _) => check_coords(c, state, scope, owners),
-        LootTarget.Entity(s, _, _) => check_selector(s, state, scope, owners, local),
-    }
-}
-
-fn check_loot_source<Q: LocalQuery>(source: LootSource, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
-    return match source {
-        LootSource.Table(_) => Verdict.Safe,
-        LootSource.Kill(s) => check_selector(s, state, scope, owners, local),
-        LootSource.Mine(c, _) => check_coords(c, state, scope, owners),
-        LootSource.Fish(_, c, _) => check_coords(c, state, scope, owners),
-    }
-}
-
-fn check_compute_from<Q: LocalQuery>(from: ComputeFrom, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> Verdict {
-    return match from {
-        ComputeFrom.Default => Verdict.Safe,
-        ComputeFrom.Block(c) => check_coords(c, state, scope, owners),
-        ComputeFrom.Entity(s) => check_selector(s, state, scope, owners, local),
+        ItemAction.Modify(_, _, _) => Verdict.Escalate(Reason.AlwaysGlobal),
     }
 }
 
@@ -758,9 +761,9 @@ fn check_blocks_region(begin: Coordinates, end: Coordinates, dest: Coordinates, 
         return src_v
     }
     let d = resolve_coords_box(state, dest) else return Verdict.Escalate(Reason.UnknownPosition)
-    let span_x = sx1 - sx0
-    let span_z = sz1 - sz0
-    return check_block_box(d.0, d.1 + span_x, d.2, d.3 + span_z, state.dim, scope, owners)
+    let span_x = sx1.floor() - sx0.floor()
+    let span_z = sz1.floor() - sz0.floor()
+    return check_block_box(d.0.floor(), d.1.floor() + span_x, d.2.floor(), d.3.floor() + span_z, state.dim, scope, owners)
 }
 
 fn check_execute<Q: LocalQuery>(steps: List<ExecuteStep>, end: ExecuteEnd, start: ExecState, scope: RegionScope, owners: Owners, functions: FunctionSafety, local: Q) -> Verdict {
@@ -775,6 +778,7 @@ fn check_execute<Q: LocalQuery>(steps: List<ExecuteStep>, end: ExecuteEnd, start
                 if not s.current {
                     state.entity_exact = none
                     state.entity_box = sel_box
+                    state.entity_rot = none
                 }
             },
             ExecuteStep.At(s) => {
@@ -793,6 +797,13 @@ fn check_execute<Q: LocalQuery>(steps: List<ExecuteStep>, end: ExecuteEnd, start
                         state.max_z = ez
                         state.pos_bounded = true
                         state.pos_exact = true
+                        if let (rx, ry) = state.entity_rot {
+                            state.x_rot = rx
+                            state.y_rot = ry
+                            state.rot_exact = true
+                        } else {
+                            state.rot_exact = false
+                        }
                     } else if let b = state.entity_box {
                         state.min_x = b.0
                         state.max_x = b.1
@@ -895,7 +906,15 @@ fn check_execute<Q: LocalQuery>(steps: List<ExecuteStep>, end: ExecuteEnd, start
                 if not v.is_safe() {
                     return v
                 }
-                if not s.current {
+                if s.current {
+                    if let (rx, ry) = state.entity_rot {
+                        state.x_rot = rx
+                        state.y_rot = ry
+                        state.rot_exact = true
+                    } else {
+                        state.rot_exact = false
+                    }
+                } else {
                     state.rot_exact = false
                 }
             },
@@ -926,7 +945,9 @@ fn check_execute<Q: LocalQuery>(steps: List<ExecuteStep>, end: ExecuteEnd, start
                     }
                 }
             },
-            ExecuteStep.Anchored(_) => {},
+            ExecuteStep.Anchored(eyes) => {
+                state.anchored_eyes = eyes
+            },
             ExecuteStep.In(id) => {
                 if local.dim_index(id) != some(state.dim) {
                     return Verdict.Escalate(Reason.OtherDimension)
@@ -954,6 +975,7 @@ fn check_execute<Q: LocalQuery>(steps: List<ExecuteStep>, end: ExecuteEnd, start
                 }
                 state.entity_exact = none
                 state.entity_box = none
+                state.entity_rot = none
             },
             ExecuteStep.Summon(_) => {
                 let v = check_current_pos(state, scope, owners)
@@ -962,6 +984,7 @@ fn check_execute<Q: LocalQuery>(steps: List<ExecuteStep>, end: ExecuteEnd, start
                 }
                 state.entity_exact = if state.pos_exact { some((state.x, state.y, state.z)) } else { none }
                 state.entity_box = if state.pos_bounded { some((state.min_x, state.max_x, state.min_z, state.max_z)) } else { none }
+                state.entity_rot = none
             },
         }
     }
@@ -981,7 +1004,7 @@ fn check_condition<Q: LocalQuery>(cond: Condition, state: ExecState, scope: Regi
         Condition.Data(t, _) => check_data_target(t, state, scope, owners, local),
         Condition.Dimension(_) => Verdict.Safe,
         Condition.Loaded(c) => check_coords(c, state, scope, owners),
-        Condition.Predicate(_) => check_current_pos(state, scope, owners),
+        Condition.Predicate(_) => Verdict.Escalate(Reason.AlwaysGlobal),
         Condition.Items(target, _, _) => check_item_target(target, state, scope, owners, local),
         Condition.Slots(target, _) => check_item_target(target, state, scope, owners, local),
         Condition.Biome(c, _, _) => check_coords(c, state, scope, owners),
@@ -1011,6 +1034,9 @@ fn check_selector<Q: LocalQuery>(s: Selector, state: ExecState, scope: RegionSco
 // Checks a selector and, when proven safe with a horizontal bound wholly inside the region, also
 // returns that horizontal box `(min_x, max_x, min_z, max_z)` for subsequent `execute at` steps.
 fn check_selector_with_box<Q: LocalQuery>(s: Selector, state: ExecState, scope: RegionScope, owners: Owners, local: Q) -> (Verdict, (f64, f64, f64, f64)?) {
+    if selector_has_predicate(s) {
+        return (Verdict.Escalate(Reason.AlwaysGlobal), none)
+    }
     // `@s`: only the executing entity itself, always owned by this region.
     if s.current {
         return (Verdict.Safe, state.entity_box)
@@ -1039,7 +1065,20 @@ fn check_selector_with_box<Q: LocalQuery>(s: Selector, state: ExecState, scope: 
             let min_z = origin_box.2 + z0 - ENTITY_QUERY_MARGIN
             let max_z = origin_box.3 + z1 + ENTITY_QUERY_MARGIN
             if check_block_box(min_x, max_x, min_z, max_z, state.dim, scope, owners).is_safe() {
-                return (Verdict.Safe, some((origin_box.0 + x0, origin_box.1 + x1, origin_box.2 + z0, origin_box.3 + z1)))
+                let sel_box: (f64, f64, f64, f64)? = match s.distance {
+                    some(d) => match d.max {
+                        some(far) => if far.is_finite() and far >= 0.0 {
+                            some((origin_box.0 - far, origin_box.1 + far, origin_box.2 - far, origin_box.3 + far))
+                        } else if s.entities {
+                            some((min_x, max_x, min_z, max_z))
+                        } else {
+                            none
+                        },
+                        none => if s.entities { some((min_x, max_x, min_z, max_z)) } else { none },
+                    },
+                    none => if s.entities { some((min_x, max_x, min_z, max_z)) } else { none },
+                }
+                return (Verdict.Safe, sel_box)
             }
             // If this isn't a bounded `sort=nearest` selector, crossing outside owned chunks escalates.
             if s.order != Sorting.Nearest or s.most <= 0 or s.most >= UNBOUNDED_LIMIT {
@@ -1140,6 +1179,7 @@ fn selector_exact_origin(s: Selector, state: ExecState) -> (f64, f64, f64)? {
 
 fn apply_positioned(state: ExecState, c: Coordinates) -> ExecState {
     var next = state
+    next.anchored_eyes = false
     match c {
         Coordinates.World(cx, cy, cz) => {
             if not (cx.value.is_finite() and cy.value.is_finite() and cz.value.is_finite()) {
@@ -1213,7 +1253,7 @@ fn apply_positioned(state: ExecState, c: Coordinates) -> ExecState {
                     next.min_z = nz
                     next.max_z = nz
                     next.pos_bounded = true
-                    next.pos_exact = true
+                    next.pos_exact = not state.anchored_eyes
                     return next
                 }
             }
@@ -1250,7 +1290,7 @@ fn apply_positioned(state: ExecState, c: Coordinates) -> ExecState {
                     next.min_z = nz
                     next.max_z = nz
                     next.pos_bounded = true
-                    next.pos_exact = true
+                    next.pos_exact = not state.anchored_eyes
                     return next
                 }
             }
@@ -1317,6 +1357,79 @@ fn check_block_box(min_x: f64, max_x: f64, min_z: f64, max_z: f64, dim: usize, s
     return Verdict.Escalate(Reason.OutsideRegion)
 }
 
+fn selector_has_predicate(s: Selector) -> bool {
+    for t in s.tests {
+        match t {
+            Test.Predicate(_, _) => return true,
+            _ => {},
+        }
+    }
+    return false
+}
+
+fn component_is_static(c: Component) -> bool {
+    let contents_ok = match c.contents {
+        TextContents.Text(_) => true,
+        TextContents.Keybind(_) => true,
+        TextContents.Score(_) => false,
+        TextContents.Selector(_) => false,
+        TextContents.Nbt(_) => false,
+        TextContents.Translatable(t) => {
+            var args_ok = true
+            for a in t.args {
+                match a {
+                    Argument.Text(x) => if not component_is_static(x) {
+                        args_ok = false
+                        break
+                    },
+                    _ => {},
+                }
+            }
+            args_ok
+        },
+        TextContents.Object(o) => match o.fallback {
+            some(f) => component_is_static(f.value),
+            none => true,
+        },
+    }
+    if not contents_ok {
+        return false
+    }
+    for sibling in c.extra {
+        if not component_is_static(sibling) {
+            return false
+        }
+    }
+    match c.style.hover_event {
+        some(HoverEvent.ShowText(t)) => if not component_is_static(t.value) {
+            return false
+        },
+        some(HoverEvent.ShowEntity(e)) => if let n = e.name {
+            if not component_is_static(n.value) {
+                return false
+            }
+        },
+        _ => {},
+    }
+    return true
+}
+
+fn title_action_is_static(action: TitleAction) -> bool {
+    return match action {
+        TitleAction.Title(c) => component_is_static(c),
+        TitleAction.Subtitle(c) => component_is_static(c),
+        TitleAction.ActionBar(c) => component_is_static(c),
+        _ => true,
+    }
+}
+
+fn number_format_is_static(format: NumberFormatGiven?) -> bool {
+    return match format {
+        some(NumberFormatGiven.Fixed(c)) => component_is_static(c),
+        _ => true,
+    }
+}
+
 // --- Static function analysis (run once per `/reload`) ---
 
 struct StaticState {
@@ -1330,25 +1443,25 @@ fn static_coords_safe(c: Coordinates, state: StaticState) -> bool {
     }
     return match c {
         Coordinates.World(cx, _, cz) => cx.relative and cx.value == 0.0 and cz.relative and cz.value == 0.0,
-        Coordinates.Local(left, _, forwards) => left == 0.0 and forwards == 0.0,
+        Coordinates.Local(left, up, forwards) => left == 0.0 and up == 0.0 and forwards == 0.0,
         Coordinates.LocalXZ(left, forwards) => left == 0.0 and forwards == 0.0,
     }
 }
 
 fn static_selector_safe(s: Selector) -> bool {
-    return s.current
+    return s.current and not selector_has_predicate(s)
 }
 
 fn static_opt_selector_safe(sel: Selector?) -> bool {
     return match sel {
-        some(s) => s.current,
+        some(s) => static_selector_safe(s),
         none => true,
     }
 }
 
 fn static_holder_safe(holder: Holder) -> bool {
     return match holder {
-        Holder.Picked(s) => s.current,
+        Holder.Picked(s) => static_selector_safe(s),
         Holder.Named(_) => false,
     }
 }
@@ -1366,7 +1479,7 @@ fn static_data_source_safe(source: DataSource, state: StaticState) -> bool {
         DataSource.From(t, _) => static_data_target_safe(t, state),
         DataSource.Text(t, _, _, _) => static_data_target_safe(t, state),
         DataSource.Value(_) => true,
-        DataSource.Compute(from, _, _) => static_compute_from_safe(from, state),
+        DataSource.Compute(_, _, _) => false,
     }
 }
 
@@ -1374,14 +1487,6 @@ fn static_item_target_safe(target: ItemTarget, state: StaticState) -> bool {
     return match target {
         ItemTarget.Block(c) => static_coords_safe(c, state),
         ItemTarget.Entity(s) => static_selector_safe(s),
-    }
-}
-
-fn static_compute_from_safe(from: ComputeFrom, state: StaticState) -> bool {
-    return match from {
-        ComputeFrom.Default => true,
-        ComputeFrom.Block(c) => static_coords_safe(c, state),
-        ComputeFrom.Entity(s) => static_selector_safe(s),
     }
 }
 
@@ -1471,9 +1576,9 @@ fn static_command_in(cmd: Parsed, state: StaticState, deps: mut List<(Identifier
         Parsed.Enchant(target, _, _) => static_selector_safe(target),
         Parsed.Recipe(_, target, _) => static_selector_safe(target),
         Parsed.Attribute(target, _, _) => static_selector_safe(target),
-        Parsed.Advancement(_, target, _, _, _) => static_selector_safe(target),
+        Parsed.Advancement(grant, target, _, _, _) => not grant and static_selector_safe(target),
         Parsed.Tag(target, _, _) => static_selector_safe(target),
-        Parsed.Title(target, _) => static_selector_safe(target),
+        Parsed.Title(target, action) => static_selector_safe(target) and title_action_is_static(action),
         Parsed.Swing(target, _, _, _) => static_opt_selector_safe(target),
         Parsed.Ride(target, vehicle) => static_selector_safe(target) and static_opt_selector_safe(vehicle),
         Parsed.Rotate(target, _, facing) => {
@@ -1537,8 +1642,11 @@ fn static_command_in(cmd: Parsed, state: StaticState, deps: mut List<(Identifier
             ScoreboardAction.Change(_, h, _, _) => static_holder_safe(h),
             ScoreboardAction.Reset(h, _) => static_holder_safe(h),
             ScoreboardAction.Enable(h, _) => static_holder_safe(h),
-            ScoreboardAction.ScoreName(h, _, _) => static_holder_safe(h),
-            ScoreboardAction.ScoreFormat(h, _, _) => static_holder_safe(h),
+            ScoreboardAction.ScoreName(h, _, name) => static_holder_safe(h) and match name {
+                some(c) => component_is_static(c),
+                none => true,
+            },
+            ScoreboardAction.ScoreFormat(h, _, format) => static_holder_safe(h) and number_format_is_static(format),
             ScoreboardAction.Operation(target, _, _, source, _) => static_holder_safe(target) and static_holder_safe(source),
         },
         Parsed.Data(action) => match action {
@@ -1551,29 +1659,14 @@ fn static_command_in(cmd: Parsed, state: StaticState, deps: mut List<(Identifier
             ItemAction.Set(_, target, _, from) => {
                 let from_ok = match from {
                     ItemFrom.With(_, _) => true,
-                    ItemFrom.From(src, _, _) => static_item_target_safe(src, state),
+                    ItemFrom.From(src, _, modifier) => modifier == none and static_item_target_safe(src, state),
                 }
                 static_item_target_safe(target, state) and from_ok
             },
-            ItemAction.Modify(target, _, _) => static_item_target_safe(target, state),
+            ItemAction.Modify(_, _, _) => false,
         },
-        Parsed.Loot(target, source) => {
-            let t_ok = match target {
-                LootTarget.Give(s) => static_selector_safe(s),
-                LootTarget.Spawn(c) => static_coords_safe(c, state),
-                LootTarget.Insert(c) => static_coords_safe(c, state),
-                LootTarget.Block(c, _, _) => static_coords_safe(c, state),
-                LootTarget.Entity(s, _, _) => static_selector_safe(s),
-            }
-            let s_ok = match source {
-                LootSource.Table(_) => true,
-                LootSource.Kill(s) => static_selector_safe(s),
-                LootSource.Mine(c, _) => static_coords_safe(c, state),
-                LootSource.Fish(_, c, _) => static_coords_safe(c, state),
-            }
-            t_ok and s_ok
-        },
-        Parsed.Compute(from, _, _, _) => static_compute_from_safe(from, state),
+        Parsed.Loot(_, _) => false,
+        Parsed.Compute(_, _, _, _) => false,
         Parsed.Function(id, is_tag, args) => {
             let args_ok = match args {
                 FunctionArgs.None => true,
@@ -1603,6 +1696,7 @@ fn static_execute_safe(steps: List<ExecuteStep>, end: ExecuteEnd, start: StaticS
                 if not static_selector_safe(s) {
                     return false
                 }
+                state.at_origin = false
             },
             ExecuteStep.Positioned(c) => {
                 if not static_coords_safe(c, state) {
@@ -1613,6 +1707,7 @@ fn static_execute_safe(steps: List<ExecuteStep>, end: ExecuteEnd, start: StaticS
                 if not static_selector_safe(s) {
                     return false
                 }
+                state.at_origin = false
             },
             ExecuteStep.Over(_) => {
                 if not state.at_origin {
@@ -1678,7 +1773,7 @@ fn static_condition_safe(cond: Condition, state: StaticState, deps: mut List<(Id
         Condition.Data(t, _) => static_data_target_safe(t, state),
         Condition.Dimension(_) => true,
         Condition.Loaded(c) => static_coords_safe(c, state),
-        Condition.Predicate(_) => state.at_origin,
+        Condition.Predicate(_) => false,
         Condition.Items(t, _, _) => static_item_target_safe(t, state),
         Condition.Slots(t, _) => static_item_target_safe(t, state),
         Condition.Biome(c, _, _) => static_coords_safe(c, state),
