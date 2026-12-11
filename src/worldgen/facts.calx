@@ -11,7 +11,7 @@ import world.block_flags.{AIR, BLOCK_ENTITY, COLLISION_TOP_FULL, LARGE_COLLISION
 import world.chunk.{BlockStates}
 import world.block_facts.{block_sound_set_keys, destroy_speeds, explosion_resistances, state_place_sounds}
 import world.state_shapes.{ShapeTable}
-import world.fluid_faces.{COVER_WORDS, FACE_FLOOR, FACE_UNIT, FLUID_FACE_BITS, face_rects, face_starts, fluid_covers, moving_boxes, moving_grids, moving_starts, moving_states, offset_blocks, state_fluid_faces}
+import world.fluid_faces.{COVER_WORDS, FACE_FLOOR, FACE_UNIT, FLUID_FACES, FLUID_FACE_BITS, face_rects, face_starts, fluid_covers, moving_boxes, moving_grids, moving_starts, moving_states, offset_blocks, state_fluid_faces}
 import world.movement_shapes.{shape_boxes as move_shape_boxes, shape_starts as move_shape_starts, state_shapes as move_state_shapes}
 import world.states.{Prop, StateCodec}
 import worldgen.interval.{Thrown}
@@ -596,8 +596,9 @@ struct Tables {
     entity_names: List<String>
     // Each state's six fluid faces, as an index into the different sets of them; for each face
     // the faces it and a fluid can't pass between, and its rectangles (D327).
-    fluid_face_sets: List<u64>
-    fluid_face_of: List<u16>
+    fluid_face_sets: List<u32>
+    fluid_face_of: List<u32>
+    extra_faces: List<List<f64>> = List<List<f64>>()
     fluid_covers: List<u64>
     face_starts: List<u16>
     face_rects: List<u8>
@@ -885,7 +886,19 @@ impl Facts {
             poi.insert(pairs[i], i32.wrap(pairs[i + 1]))
             i += 2
         }
-        let (face_sets, face_of) = state_fluid_faces()
+        // Expand the packed vanilla palette once. Custom faces need more than eight bits.
+        let (packed_faces, face_indices) = state_fluid_faces()
+        var face_sets = List<u32>()
+        for packed in packed_faces {
+            for d in 0u32..6 {
+                face_sets.push(u32.wrap((packed >> u64(FLUID_FACE_BITS * d)) & 255))
+            }
+        }
+        var face_of = List<u32>()
+        face_of.reserve(face_indices.len())
+        for index in face_indices {
+            face_of.push(u32(index) * 6)
+        }
         var instruments = List<u8>()
         for v in block_instruments() {
             instruments.push(u8.wrap(v))
@@ -1139,6 +1152,7 @@ impl Facts {
         var count = self.block_count
         let keys = block_sound_set_keys()
         var shape_ids = Map<List<u64>, u32>()
+        var coverage = Map<u32, (u32, u32)>()
         t.unbreakable = t.unbreakable.widened(count + u32.wrap(extra.len()))
         for b in extra {
             if b.template >= self.block_count {
@@ -1219,7 +1233,18 @@ impl Facts {
                 if let own_rule = self.t.value.own_suffocation.get(s.template) {
                     t.own_suffocation.insert(state, own_rule)
                 }
-                if s.collision == none {
+                t.movement.append(s.template, s.collision, mut shape_ids)
+                if let boxes = s.collision {
+                    let shape = t.movement.shapes[usize(state)]
+                    if not coverage.contains(shape) {
+                        let row = t.add_coverage(state, boxes)
+                        coverage.insert(shape, row)
+                    }
+                    let (start, mask) = coverage[shape]
+                    t.fluid_face_of.push(start)
+                    t.wall_covers.insert(state, mask)
+                } else {
+                    t.fluid_face_of.push(t.fluid_face_of[at])
                     if let mask = self.t.value.wall_covers.get(s.template) {
                         t.wall_covers.insert(state, mask)
                     }
@@ -1229,8 +1254,6 @@ impl Facts {
                 t.turns.push(0)
                 t.mirrors_left_right.push(0)
                 t.mirrors_front_back.push(0)
-                t.fluid_face_of.push(t.fluid_face_of[at])
-                t.movement.append(s.template, s.collision, mut shape_ids)
                 t.sounds.push(sound ?? t.sounds[at])
                 t.multiface_faces.push(0)
                 for d in 0..6usize {
@@ -1301,13 +1324,23 @@ impl Facts {
     /// The face of the state's collision shape toward `d` a fluid sees, as `world.fluid_faces`
     /// numbers them: 0 empty, 1 whole. A state that moves has its face before it's offset here.
     pub fn fluid_face(self, state: u32, d: i32) -> u32 {
-        let set = self.t.value.fluid_face_sets[usize(self.t.value.fluid_face_of[usize(state)])]
-        return u32.wrap((set >> u64(FLUID_FACE_BITS * u32.wrap(d))) & 255)
+        return self.t.value.fluid_face_sets[usize(self.t.value.fluid_face_of[usize(state)] + u32.wrap(d))]
     }
 
     /// Whether the faces `a` and `b` cover a face of a block between them, as
     /// `Shapes.mergedFaceOccludes` says of two faces of the same side.
     pub fn faces_cover(self, a: u32, b: u32) -> bool {
+        // Keep the generated bit matrix for vanilla pairs. Growing it quadratically for
+        // arbitrary plugin shapes would make the registry size depend on every pair.
+        if a >= FLUID_FACES or b >= FLUID_FACES {
+            if a <= 1 or b <= 1 {
+                return a == 1 or b == 1
+            }
+            var rects = List<f64>()
+            self.append_face(mut rects, a)
+            self.append_face(mut rects, b)
+            return covers_face(rects)
+        }
         let word = self.t.value.fluid_covers[usize(a * COVER_WORDS + b / 64)]
         return (word >> u64(b & 63)) & 1 != 0
     }
@@ -1365,9 +1398,53 @@ impl Facts {
     pub fn has_offset_collision(self, state: u32) -> bool {
         return self.moves(state)
     }
+}
 
-    fn move_coord(self, at: usize) -> f64 {
-        return self.t.value.movement.boxes[at]
+impl Tables {
+    fn add_coverage(mut self, state: u32, boxes: List<List<f64>>) -> (u32, u32) {
+        let start = u32.wrap(self.fluid_face_sets.len())
+        for d in 0..6 {
+            let rects = Tables.fluid_rects(boxes, d)
+            if rects.is_empty() {
+                self.fluid_face_sets.push(0)
+            } else if covers_face(rects) {
+                self.fluid_face_sets.push(1)
+            } else {
+                self.fluid_face_sets.push(FLUID_FACES + u32.wrap(self.extra_faces.len()))
+                self.extra_faces.push(rects)
+            }
+        }
+        return (start, Tables.wall_mask(self.pieces_face_rects([(state, 0.0, 0.0, 0.0)], DOWN)))
+    }
+
+    // Unlike wall support, fluid flow uses the outermost slice only when the shape
+    // ends at the block boundary. A box extending past that boundary has no such face.
+    fn fluid_rects(boxes: List<List<f64>>, d: i32) -> List<f64> {
+        var rects = List<f64>()
+        if boxes.is_empty() {
+            return rects
+        }
+        let axis: usize = if d >= WEST { 0 } else if d >= NORTH { 2 } else { 1 }
+        let positive = d % 2 == 1
+        let side = if positive { axis + 3 } else { axis }
+        var edge = boxes[0][side]
+        for b in boxes {
+            edge = if positive { edge.max(b[side]) } else { edge.min(b[side]) }
+        }
+        if (edge - (if positive { 1.0 } else { 0.0 })).abs() > 1.0e-7 {
+            return rects
+        }
+        let u: usize = if axis == 0 { 1 } else { 0 }
+        let v: usize = if axis == 2 { 1 } else { 2 }
+        for b in boxes {
+            if b[side] == edge {
+                rects.push(b[u])
+                rects.push(b[v])
+                rects.push(b[u + 3])
+                rects.push(b[v + 3])
+            }
+        }
+        return rects
     }
 
     // `getFaceShape(d)` of a union of shifted state collision shapes (`pieces`), as 2D rectangles
@@ -1377,15 +1454,15 @@ impl Facts {
         let c = if d % 2 == 1 { 0.9999999 } else { 1.0e-7 }
         var rects = List<f64>()
         for (s, dx, dy, dz) in pieces {
-            let shape = usize(self.t.value.movement.shapes[usize(s)])
-            for i in usize(self.t.value.movement.starts[shape])..usize(self.t.value.movement.starts[shape + 1]) {
+            let shape = usize(self.movement.shapes[usize(s)])
+            for i in usize(self.movement.starts[shape])..usize(self.movement.starts[shape + 1]) {
                 let at = i * 6
-                let x0 = self.move_coord(at) + dx
-                let y0 = self.move_coord(at + 1) + dy
-                let z0 = self.move_coord(at + 2) + dz
-                let x1 = self.move_coord(at + 3) + dx
-                let y1 = self.move_coord(at + 4) + dy
-                let z1 = self.move_coord(at + 5) + dz
+                let x0 = self.movement.boxes[at] + dx
+                let y0 = self.movement.boxes[at + 1] + dy
+                let z0 = self.movement.boxes[at + 2] + dz
+                let x1 = self.movement.boxes[at + 3] + dx
+                let y1 = self.movement.boxes[at + 4] + dy
+                let z1 = self.movement.boxes[at + 5] + dz
                 if d == DOWN or d == UP {
                     if y0 <= c and y1 > c {
                         rects.push(x0)
@@ -1410,22 +1487,24 @@ impl Facts {
         }
         return rects
     }
+}
 
+impl Facts {
     /// `Block.isFaceFull(shape, d)` for a union of shifted state collision shapes (CAL-1451).
     pub fn pieces_face_full(self, pieces: List<(u32, f64, f64, f64)>, d: i32) -> bool {
-        let rects = self.pieces_face_rects(pieces, d)
+        let rects = self.t.value.pieces_face_rects(pieces, d)
         return not rects.is_empty() and rects_cover(rects, 0.0, 0.0, 1.0, 1.0)
     }
 
     /// `!shape.getFaceShape(d).isEmpty()` for a union of shifted state collision shapes (CAL-1451).
     pub fn pieces_face_non_empty(self, pieces: List<(u32, f64, f64, f64)>, d: i32) -> bool {
-        return not self.pieces_face_rects(pieces, d).is_empty()
+        return not self.t.value.pieces_face_rects(pieces, d).is_empty()
     }
 
     /// `SupportType.isSupporting` of a union of shifted state collision shapes toward `d` for
     /// `support` (`FULL`, `CENTER`, or `RIGID`) (CAL-1451).
     pub fn pieces_face_sturdy(self, pieces: List<(u32, f64, f64, f64)>, d: i32, support: i32) -> bool {
-        let rects = self.pieces_face_rects(pieces, d)
+        let rects = self.t.value.pieces_face_rects(pieces, d)
         if rects.is_empty() {
             return false
         }
@@ -1457,7 +1536,12 @@ impl Facts {
     /// `WallBlock`'s 5-bit bottom face cover mask (`POST`, `NORTH`, `EAST`, `SOUTH`, `WEST`) for
     /// a union of shifted state collision shapes (CAL-1451).
     pub fn pieces_wall_cover(self, pieces: List<(u32, f64, f64, f64)>) -> u32 {
-        let rects = self.pieces_face_rects(pieces, DOWN)
+        return Tables.wall_mask(self.t.value.pieces_face_rects(pieces, DOWN))
+    }
+}
+
+impl Tables {
+    fn wall_mask(rects: List<f64>) -> u32 {
         if rects.is_empty() {
             return 0u32
         }
@@ -1471,6 +1555,22 @@ impl Facts {
         }
         return cover
     }
+}
+
+impl Facts {
+    fn append_face(self, rects: mut List<f64>, face: u32) {
+        if face >= FLUID_FACES {
+            for c in self.t.value.extra_faces[usize(face - FLUID_FACES)] {
+                rects.push(c)
+            }
+            return
+        }
+        let from = usize(self.t.value.face_starts[usize(face)])
+        let to = usize(self.t.value.face_starts[usize(face) + 1])
+        for i in from * 4..to * 4 {
+            rects.push(units(self.t.value.face_rects[i]))
+        }
+    }
 
     // The rectangles of the state's face toward `d`, four numbers each, from u, v to u, v: its
     // face's, or, if it moves, those of its boxes that reach its grid's end that way, moved by its
@@ -1478,14 +1578,7 @@ impl Facts {
     // `mergedFaceOccludes` asks, `DoubleMath.fuzzyEquals` within 1e-7.
     fn face_rects_at(self, rects: mut List<f64>, state: u32, d: i32, x: i32, z: i32, moves: bool, face: u32) {
         if not moves {
-            let from = usize(self.t.value.face_starts[usize(face)])
-            let to = usize(self.t.value.face_starts[usize(face) + 1])
-            for r in from..to {
-                rects.push(units(self.t.value.face_rects[4 * r]))
-                rects.push(units(self.t.value.face_rects[4 * r + 1]))
-                rects.push(units(self.t.value.face_rects[4 * r + 2]))
-                rects.push(units(self.t.value.face_rects[4 * r + 3]))
-            }
+            self.append_face(mut rects, face)
             return
         }
         let m = self.t.value.moving[state]
@@ -1700,7 +1793,7 @@ impl Facts {
     /// every time rather than the state's cache (CAL-747).
     pub fn lidded(self, state: u32) -> bool {
         let block = self.block(state)
-        return self.dynamic_shape(block) and self.is_a(block, "ShulkerBoxBlock")
+        return self.dynamic_shape(block) and self.is_a(block, "ShulkerBoxBlock") and not self.table.overrides_collision(state)
     }
 
     /// `isFaceSturdy` toward `d` of the shulker box `state` while its lid isn't closed, any
