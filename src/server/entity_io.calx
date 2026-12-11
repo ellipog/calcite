@@ -17,8 +17,9 @@ import server.log.{Entry}
 import std.net.{Waker}
 import std.thread.{Task}
 import std.time.{Timestamp}
+import storage.entities.{EntityChunk}
 import storage.region.{Compression, External, Stored}
-import storage.regions.{ChunkRead, RegionStorage, encode_tag}
+import storage.regions.{ChunkRead, RegionStorage, encode_tag, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
 import world.poi.{PoiSource}
 import world.pos.{ChunkPos}
@@ -60,10 +61,50 @@ enum Ask {
     Unseal
 }
 
+/// Result of decoding an entity chunk's NBT off the server thread (CAL-898).
+pub enum DecodedEntityChunk {
+    /// Chunk absent or root wasn't a compound, with any lines logged during unpack.
+    Absent(List<Entry>)
+    /// Unpack or read failed before `EntityChunk.read`, with any logged lines and reason string.
+    Failed(List<Entry>, String)
+    /// Decoded `EntityChunk` (which may have `failed == true` if datafix threw), with any lines
+    /// logged by `unpack_root` and `EntityChunk.read`.
+    Chunk(List<Entry>, EntityChunk)
+}
+
+/// Decodes a raw `ChunkRead` for an entity chunk into `DecodedEntityChunk`: runs `unpack_root`
+/// and `EntityChunk.read` without touching server state or entity IDs (CAL-898).
+pub fn decode_entity_chunk(pos: ChunkPos, got: ChunkRead) -> DecodedEntityChunk {
+    var lines = List<Entry>()
+    var root: Tag? = none
+    var failed: String? = none
+    match got {
+        ChunkRead.Absent => {},
+        ChunkRead.Stored(stored) => match unpack_root(pos, stored, mut lines) {
+            ok(tag) => root = tag,
+            err(e) => failed = some("{e.exception}: {e.message}"),
+        },
+        ChunkRead.Failed(e) => failed = some("{e.exception}: {e.message}"),
+    }
+    if let why = failed {
+        return DecodedEntityChunk.Failed(lines, why)
+    }
+    match root {
+        some(Tag.Compound(m)) => {
+            let chunk = EntityChunk.read(pos, m, mut lines)
+            return DecodedEntityChunk.Chunk(lines, chunk)
+        },
+        _ => return DecodedEntityChunk.Absent(lines),
+    }
+}
+
 /// What the thread hands back.
 pub enum EntityDone {
     /// What it read of the chunk, with what it logged.
     Read(ChunkPos, List<Entry>, ChunkRead)
+    /// What it read and decoded of an entity chunk off the server thread, with what IO logged
+    /// and the raw `ChunkRead` only when recording needs it (CAL-898).
+    Decoded(ChunkPos, List<Entry>, DecodedEntityChunk, ChunkRead?)
     /// What writing logged, which it hands back only if it logged something.
     Wrote(List<Entry>)
     /// That it's closed the files, with what closing logged.
@@ -73,6 +114,8 @@ pub enum EntityDone {
 struct EntityIoThread {
     storage: RegionStorage
     compression: Compression
+    decode_entities: bool
+    keep_raw: bool
     asks: Receiver<Ask>
     done: Sender<EntityDone>
     waker: Waker
@@ -187,8 +230,7 @@ impl Task for EntityIoThread {
                             }
                         }
                         if let m = mem {
-                            done.send(EntityDone.Read(pos, List<Entry>(), m))
-                            self.waker.wake()
+                            send_read_done(pos, List<Entry>(), m, self.decode_entities, self.keep_raw, mut done, self.waker)
                             continue
                         }
                     }
@@ -196,8 +238,7 @@ impl Task for EntityIoThread {
                     let read = storage.read_chunk(pos, mut logged)
                     var lines = List<Entry>()
                     on_io(logged, mut lines)
-                    done.send(EntityDone.Read(pos, lines, read))
-                    self.waker.wake()
+                    send_read_done(pos, lines, read, self.decode_entities, self.keep_raw, mut done, self.waker)
                 },
                 Ask.Recorded(to) => {
                     if not writes.is_empty() {
@@ -400,6 +441,19 @@ fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>
     waker.wake()
 }
 
+// Sends a completed chunk read back to the server thread, decoding entity chunk NBT off the
+// server thread when `decode_entities` is enabled (CAL-898).
+fn send_read_done(pos: ChunkPos, lines: own List<Entry>, read: own ChunkRead, decode_entities: bool, keep_raw: bool, done: mut Sender<EntityDone>, waker: Waker) {
+    if decode_entities {
+        let raw: ChunkRead? = if keep_raw { some(read.copy()) } else { none }
+        let decoded = decode_entity_chunk(pos, read)
+        done.send(EntityDone.Decoded(pos, lines, decoded, raw))
+    } else {
+        done.send(EntityDone.Read(pos, lines, read))
+    }
+    waker.wake()
+}
+
 // What the thread logged, on vanilla's IO thread.
 fn on_io(from: List<Entry>, to: mut List<Entry>) {
     for e in from {
@@ -442,6 +496,8 @@ impl PoiSource for PoiJobsReader {
 pub struct EntityJobs {
     storage: RegionStorage?
     compression: Compression
+    decode_entities: bool = false
+    keep_raw: bool = true
     waker: Waker
     asks: Receiver<Ask>
     to_asks: Sender<Ask>
@@ -461,7 +517,18 @@ impl EntityJobs {
         let to_asks = asks.sender()
         let done = Receiver<EntityDone>()
         let to_done = done.sender()
-        return EntityJobs { storage: some(RegionStorage.new(folder, sync)), compression: compression, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
+        return EntityJobs { storage: some(RegionStorage.new(folder, sync)), compression: compression, decode_entities: false, keep_raw: true, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
+    }
+
+    /// Like `new`, for `entities/` folders: decodes entity chunk NBT (`unpack_root` and
+    /// `EntityChunk.read`) on the IO thread instead of the server thread (CAL-898). Keeps raw
+    /// `ChunkRead` bytes only when `keep_raw` is true (recording mode).
+    pub fn new_entities(folder: String, compression: Compression, waker: Waker, sync: bool, keep_raw: bool) -> EntityJobs {
+        let asks = Receiver<Ask>()
+        let to_asks = asks.sender()
+        let done = Receiver<EntityDone>()
+        let to_done = done.sender()
+        return EntityJobs { storage: some(RegionStorage.new(folder, sync)), compression: compression, decode_entities: true, keep_raw: keep_raw, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
     }
 
     /// Asks for what's saved of the chunk at `pos`.
@@ -615,7 +682,7 @@ impl EntityJobs {
         var back = Deque<EntityDone>()
         while let d = self.done.next() {
             match d {
-                EntityDone.Read(_, _, _) => self.away -= 1,
+                EntityDone.Read(_, _, _) | EntityDone.Decoded(_, _, _, _) => self.away -= 1,
                 EntityDone.Wrote(_) => {},
                 EntityDone.Closed(_) => self.closing_away -= 1,
             }
@@ -627,6 +694,6 @@ impl EntityJobs {
     // Starts the thread, if it hasn't.
     fn start(mut self) {
         let storage = self.storage.take() else return
-        _ = unsafe { Thread.spawn(EntityIoThread { storage: storage, compression: self.compression, asks: self.asks.share(), done: self.to_done.share(), waker: self.waker }) }
+        _ = unsafe { Thread.spawn(EntityIoThread { storage: storage, compression: self.compression, decode_entities: self.decode_entities, keep_raw: self.keep_raw, asks: self.asks.share(), done: self.to_done.share(), waker: self.waker }) }
     }
 }

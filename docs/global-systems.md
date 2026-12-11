@@ -114,12 +114,12 @@ In a single region, every command is region-safe: there's nothing outside.
 
 | System | Home | Difference |
 | --- | --- | --- |
-| Player tickets (view distance) and other tickets | Region that owns the chunk. A ticket for a chunk outside the region becomes a load request at the barrier, and the loaded chunk joins a region through the layout (D22, D47) | None |
+| Player tickets (simulation and view distance) and other tickets | Simulation-distance tickets belong to the region that owns the ticking footprint; a ticket outside the region becomes a load request at the barrier and joins a region through the layout (D22, D47, D2272). View-only chunks outside every region's simulation footprint do not tick and may overlap across regions as read-only chunks served to players | None |
 | Forced chunks (`/forceload`, `TicketStorage`) | Global, saved. The layout reads them | None |
 | Ender pearls: they load chunks as they fly, and are saved with their owner when the owner logs out | Region that owns the pearl. A pearl that lands in another region from its owner hands the owner over at the barrier. The owner keeps handles to their pearls, and logout and login remove and restore them by message | Multi-region: the owner arrives one tick late |
 | Nether portals, end portals, end gateways | Handoff to the destination world's region, which finds or creates the portal, loading chunks while it waits as vanilla does | Multi-region (always, since another world is another region): arrival is one tick later |
 | `/tp`, `/teleport`, `/spreadplayers`, plugin teleports | Escalated commands, so the global phase moves entities directly. From a command block, one tick late | Follows the command rows |
-| Entities walking or flying into another region's chunks | Can't happen: regions merge before that (D47) | None |
+| Entities walking or flying into another region's ticking chunks | Can't happen: regions merge when simulation footprints come within the merge distance (D47, D2272) | None |
 | Vehicles with passengers, leashed mobs | Hand over together | None |
 
 ## Counters and randomness
@@ -140,7 +140,7 @@ In a single region, every command is region-safe: there's nothing outside.
 ## What this means for the design
 
 - **The global actor owns:** tick rate, clocks and time, weather, the world border, command storage, scoreboard objectives and teams and non-entity scores, custom boss bars, the player list, forced chunks, wandering trader data, the structure-start index, the lodestone set, map data with several regions, the spawners with several regions, and the server-wide counters and random sequences when they aren't lent.
-- **Merge distance (D53).** Regions must be far enough apart that every bounded vanilla query is answered inside one region. The longest are mob despawning and local mob caps at 128 blocks, so the merge distance is at least 9 chunks. Phase 5 picks the final value.
+- **Merge distance (D53, D2272).** Regions merge when two players' simulation footprints come within `MERGE_DISTANCE` (9 chunks: `sim_a + sim_b + 9`) in the same dimension, so every bounded vanilla query (up to 128 blocks for mob despawning and local mob caps) is answered inside one region. View-loaded chunks outside every simulation footprint do not tick and can be shared read-only across regions when `view-distance` exceeds `simulation-distance`.
 - **Single-region runs are exact, and the rig tests them that way (D52).** Everything marked "multi-region" is the price of running regions in parallel, and it's all deterministic. The rig has a separate multi-region suite that checks determinism across thread counts, not equality with vanilla.
 
 ## Checks for the rig

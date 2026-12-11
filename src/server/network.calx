@@ -95,7 +95,7 @@ import server.sending.{Outbox, Sending, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
 import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
-import server.entity_io.{EntityDone, EntityJobs}
+import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
@@ -114,12 +114,12 @@ import std.thread.{Task as ThreadTask}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.time.{Instant, Timestamp}
 import std.panic.{pop_context, push_context_values}
-import storage.entities.{EntityChunk, logger as entity_logger, write_entities}
+import storage.entities.{logger as entity_logger, write_entities}
 import storage.problems.{Problems, Step}
 import storage.level.{LevelData, MINECART_IMPROVEMENTS, REDSTONE_EXPERIMENTS, Spawn, VANILLA_FEATURES}
 import storage.chunk.{piece_box}
 import storage.region.{Compression}
-import storage.regions.{ChunkRead, StartsScan, unpack_root}
+import storage.regions.{ChunkRead, StartsScan}
 import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
@@ -3218,7 +3218,7 @@ pub struct Network {
     // The entity chunks each dimension's entities' IO thread has read and handed back, in the
     // order it read them, which come in, made into their entities with their IDs, only as the
     // next tick starts, `entities_taken` (CAL-1267).
-    reads_waiting: Deque<(usize, ChunkPos, List<Entry>, ChunkRead)> = Deque<(usize, ChunkPos, List<Entry>, ChunkRead)>()
+    reads_waiting: Deque<(usize, ChunkPos, List<Entry>, DecodedEntityChunk, ChunkRead?)> = Deque<(usize, ChunkPos, List<Entry>, DecodedEntityChunk, ChunkRead?)>()
     // The hot restart asked for, and in a new process the players it readies (CAL-909).
     hot: HotRestart = HotRestart()
     // The last ID given an entity a chunk's generation made, from a count of its own, as the
@@ -8150,9 +8150,9 @@ impl Network {
                 }
                 // And the light of the chunks whose blocks tick, which their random ticks read,
                 // as vanilla's chunks have theirs once they're full (D320).
-                let ticking = self.levels[d].block_ticking_chunks()
-                self.levels[d].keep_light(ticking.copy())
-                if not self.levels[d].has_light(ticking) {
+                let ticking = self.levels[d].block_ticking_chunks_shared()
+                self.levels[d].keep_tick_light(true, [])
+                if not self.levels[d].has_light(ticking.value) {
                     return false
                 }
             }
@@ -14149,26 +14149,24 @@ impl Network {
         shuffle(mut chunks, mut self.levels[d])
         self.levels[d].set_random_site(String("spawning"))
         var place: SpawnPlace? = none
-        var kept = List<ChunkPos>()
         let ready = self.world.natural_ready()
+        // The chunks whose blocks tick, whose light random ticks may read too (D318).
+        let speed = self.world.random_tick_speed
+        let keep_ticking = ready and speed > 0
+        let ticking = self.levels[d].block_ticking_chunks_shared()
+        var extra = List<ChunkPos>()
         if not spawning.is_empty() and ready {
             for pos in chunks {
                 if self.levels[d].entities_tick(pos.x, pos.z) {
-                    kept.push(pos)
+                    if not keep_ticking or not self.levels[d].in_entity_ticking_range(pos) {
+                        extra.push(pos)
+                    }
                 }
             }
             place = some(self.spawn_place(d, players.copy(), spawning))
             self.making = some(self.level_making(d))
         }
-        // The chunks whose blocks tick, whose light random ticks may read too (D318).
-        let speed = self.world.random_tick_speed
-        let ticking = self.levels[d].block_ticking_chunks()
-        if ready and speed > 0 {
-            for pos in ticking {
-                kept.push(pos)
-            }
-        }
-        self.levels[d].keep_light(kept)
+        self.levels[d].keep_tick_light(keep_ticking, extra)
         let p_sp_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         for pos in chunks {
             let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
@@ -14184,7 +14182,7 @@ impl Network {
         self.making = none
         let p_rt_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         let taping = self.levels[d].taping()
-        for pos in ticking {
+        for pos in ticking.value {
             if taping {
                 self.levels[d].set_random_site("tickChunk:{pos.x},{pos.z}")
             }
@@ -14970,7 +14968,7 @@ impl Network {
         var index: usize = 0
         if let (min_y, sec_count, initial_mask) = self.levels[d].ticking_chunk_mask(pos) {
             var mask = initial_mask
-            while index < sec_count {
+            while index < sec_count and (mask >> u64(index)) != 0u64 {
                 if (mask & (1u64 << u64(index))) == 0u64 {
                     index += 1
                     continue
@@ -16043,8 +16041,8 @@ impl Network {
         self.close(mut con)
     }
 
-    // Works out the regions from where each player in the world is, and how far they see, as the
-    // barrier does before the world phase (D22, D283), with each player's slot.
+    // Works out the regions from where each player in the world is and their simulation footprint,
+    // as the barrier does before the world phase (D22, D283), with each player's slot.
     fn lay_out(mut self) {
         var placed = List<Placed>()
         for i in 0..self.connections.len() {
@@ -16052,7 +16050,12 @@ impl Network {
                 continue
             }
             if let c = self.connections[i] {
-                placed.push(Placed { player: c.player.entity_id, dim: c.player.dim, x: c.player.center_x, z: c.player.center_z, view: c.player.view, slot: i })
+                let sim = if c.player.dim < self.levels.len() {
+                    self.levels[c.player.dim].dm.simulation_distance()
+                } else {
+                    self.world.settings.simulation_distance
+                }
+                placed.push(Placed { player: c.player.entity_id, dim: c.player.dim, x: c.player.center_x, z: c.player.center_z, simulation: sim.max(0), slot: i })
             }
         }
         _ = self.layout.update(placed)
@@ -25200,7 +25203,11 @@ impl Network {
         // tracker in the new level (D577).
         con.player.carried_path = self.tracker_path(from, con.player.entity_id)
         // `ChunkMap.removeEntity`: the items they saw are taken from their client (CAL-148).
-        for gone in self.untrack_player(from, con.player.entity_id) {
+        for (gone, bar) in self.untrack_player(from, con.player.entity_id) {
+            // A wither's bar taken from them first, `stopSeenByPlayer` (CAL-401).
+            if let b = bar {
+                self.send(mut con, ClientboundBossEvent { bar: Uuid.new(b.0, b.1), operation: BossOperation.Remove }, State.Play)
+            }
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [gone] }, State.Play)
         }
         self.leave_sections(from, con.player.entity_id)
@@ -48501,9 +48508,9 @@ impl Network {
     // whose entity they saw, an item's or another player's (CAL-174), which this gives, in the
     // trackers' order, for their client to be told; then their own tracker goes, and those who
     // saw them are told they're gone, `broadcastRemoved`.
-    fn untrack_player(mut self, d: usize, id: i32) -> List<i32> {
+    fn untrack_player(mut self, d: usize, id: i32) -> List<(i32, (i64, i64)?)> {
         var es = self.take_entities(d)
-        var out = List<i32>()
+        var out = List<(i32, (i64, i64)?)>()
         var others = List<i32>()
         for (other, _) in es.tracked {
             if other != id {
@@ -48525,9 +48532,10 @@ impl Network {
                 }
             }
             if saw {
+                let bar = es.trackers[other].bar
                 es.trackers[other].seen_by = kept
                 es.trackers[other].seen_set.remove(id)
-                out.push(other)
+                out.push((other, bar))
             }
         }
         let theirs = es.trackers.remove(id)
@@ -50147,7 +50155,7 @@ impl Network {
             match self.link.waker() {
                 ok(waker) => {
                     var es = self.take_entities(d)
-                    es.jobs = some(EntityJobs.new(folders[d].copy(), compression, waker, self.world.settings.sync_chunk_writes))
+                    es.jobs = some(EntityJobs.new_entities(folders[d].copy(), compression, waker, self.world.settings.sync_chunk_writes, self.link.recording()))
                     self.put_entities(d, es)
                     opened = true
                 },
@@ -50222,6 +50230,7 @@ impl Network {
                         self.level_lines()
                         any = true
                     },
+                    EntityDone.Decoded(_, _, _, _) => {},
                     EntityDone.Wrote(lines) => {
                         self.link.saved(lines)
                         var failed = false
@@ -50265,8 +50274,16 @@ impl Network {
             self.entities[d] = some(es)
             while let x = done.pop_first() {
                 match x {
+                    EntityDone.Decoded(pos, io, decoded, raw) => {
+                        self.reads_waiting.push_last((d, pos, io, decoded, raw))
+                        if self.halted {
+                            self.entities_taken()
+                        }
+                    },
                     EntityDone.Read(pos, io, got) => {
-                        self.reads_waiting.push_last((d, pos, io, got))
+                        let raw: ChunkRead? = if self.link.recording() { some(got.copy()) } else { none }
+                        let decoded = decode_entity_chunk(pos, got)
+                        self.reads_waiting.push_last((d, pos, io, decoded, raw))
                         if self.halted {
                             self.entities_taken()
                         }
@@ -50294,26 +50311,33 @@ impl Network {
     }
 
     // The entity chunks read that wait, `reads_waiting`, each recorded and made into its entities,
-    // `entity_chunk_read`, in the order the IO thread read them (CAL-1267); a server stopping saves
-    // what each brings, as each comes.
+    // `entity_chunk_apply`, in the order the IO thread read them (CAL-1267, CAL-898); a server
+    // stopping saves what each brings, as each comes.
     fn entities_taken(mut self) {
-        while let (d, pos, io, got) = self.reads_waiting.pop_first() {
-            self.link.entities_read(d, pos, io, got)
-            _ = self.entity_chunk_read(d, pos, io, got)
+        while let (d, pos, io, decoded, raw) = self.reads_waiting.pop_first() {
+            if let got = raw {
+                self.link.entities_read(d, pos, io, got)
+            }
+            _ = self.entity_chunk_apply(d, pos, io, decoded)
             if self.halted {
                 self.stop_entities(d)
             }
         }
     }
 
-    // What the entities' IO thread read of the entity chunk at `pos` of the level `d`, with what
-    // it logged, `io`, made into its entities as `loadEntities` makes them, to come in at the
-    // level's next tick (CAL-148): none for a chunk that isn't there, which is known to have none;
-    // each `minecraft:item` an item, as `world.item_entity` loads it, with the next entity ID, and
-    // the rest kept as they were, but those with no type, which vanilla skips. A read that
-    // failed logs vanilla's lines, and the chunk waits for its entities ever after, as vanilla's
-    // does. `false` if the chunk's entities weren't asked for.
+    // Decodes and applies a raw `ChunkRead` (used by `--replay` on `Input.Entities`, CAL-898).
     fn entity_chunk_read(mut self, d: usize, pos: ChunkPos, io: List<Entry>, got: ChunkRead) -> bool {
+        return self.entity_chunk_apply(d, pos, io, decode_entity_chunk(pos, got))
+    }
+
+    // What the entities' IO thread read and decoded of the entity chunk at `pos` of the level `d`,
+    // with what IO logged, `io`, made into its entities as `loadEntities` makes them, to come in
+    // at the level's next tick (CAL-148, CAL-898): none for a chunk that isn't there, which is
+    // known to have none; each `minecraft:item` an item, as `world.item_entity` loads it, with
+    // the next entity ID, and the rest kept as they were, but those with no type, which vanilla
+    // skips. A read that failed logs vanilla's lines, and the chunk waits for its entities ever
+    // after, as vanilla's does. `false` if the chunk's entities weren't asked for.
+    fn entity_chunk_apply(mut self, d: usize, pos: ChunkPos, io: List<Entry>, decoded: own DecodedEntityChunk) -> bool {
         let k = pos.pack()
         var es = self.take_entities(d)
         if es.reading > 0 {
@@ -50328,75 +50352,69 @@ impl Network {
             self.logs.push(e.copy())
         }
         var lines = List<Entry>()
-        var root: Tag? = none
-        var failed: String? = none
-        match got {
-            ChunkRead.Absent => {},
-            ChunkRead.Stored(stored) => match unpack_root(pos, stored, mut lines) {
-                ok(tag) => root = tag,
-                err(e) => failed = some("{e.exception}: {e.message}"),
-            },
-            ChunkRead.Failed(e) => failed = some("{e.exception}: {e.message}"),
-        }
-        if let why = failed {
-            for e in lines {
-                self.logs.push(e.copy())
-            }
-            self.logs.push(Entry.error("Failed to load entity chunk [{pos.x}, {pos.z}]: {why}"))
-            self.logs.push(Entry.error("Failed to read chunk [{pos.x}, {pos.z}]: {why}"))
-            var failed_at = self.take_entities(d)
-            failed_at.unreadable.insert(k)
-            self.put_entities(d, failed_at)
-            return true
-        }
         var entities = List<ReadEntity>()
         var nothing = true
-        var compound: JavaHashMap<String, Tag>? = none
-        match root {
-            some(Tag.Compound(m)) => compound = some(m.copy()),
-            _ => {},
-        }
-        // Those the chunk added of its own as it came to be full aren't added again.
-        var known = self.take_entities(d)
-        let added = known.added_own.remove(k) ?? List<(i64, i64)>()
-        self.put_entities(d, known)
-        if let m = compound {
-            nothing = false
-            let chunk = EntityChunk.read(pos, m, mut lines)
-            // One whose fixes threw waits for its entities ever after, as one that couldn't be
-            // read does (CAL-1075).
-            if chunk.failed {
-                for e in lines {
+        match decoded {
+            DecodedEntityChunk.Failed(decode_lines, why) => {
+                for e in decode_lines {
                     self.logs.push(e.copy())
                 }
+                self.logs.push(Entry.error("Failed to load entity chunk [{pos.x}, {pos.z}]: {why}"))
+                self.logs.push(Entry.error("Failed to read chunk [{pos.x}, {pos.z}]: {why}"))
                 var failed_at = self.take_entities(d)
                 failed_at.unreadable.insert(k)
                 self.put_entities(d, failed_at)
                 return true
-            }
-            // Each read under the chunk's reporter for it, `Entities[i]`, so what its reading
-            // reports is logged with the chunk's problems (CAL-853).
-            self.read_problems = some(chunk.problems.copy())
-            for saved in chunk.entities {
-                // One that crashed the server is kept out, quarantined (CAL-1045).
-                if self.quarantined_entity(d, saved.tag) {
-                    continue
+            },
+            DecodedEntityChunk.Absent(decode_lines) => {
+                // Those the chunk added of its own as it came to be full aren't added again.
+                var known = self.take_entities(d)
+                _ = known.added_own.remove(k)
+                self.put_entities(d, known)
+                lines = decode_lines
+            },
+            DecodedEntityChunk.Chunk(decode_lines, chunk) => {
+                // Those the chunk added of its own as it came to be full aren't added again.
+                var known = self.take_entities(d)
+                let added = known.added_own.remove(k) ?? List<(i64, i64)>()
+                self.put_entities(d, known)
+                nothing = false
+                lines = decode_lines
+                // One whose fixes threw waits for its entities ever after, as one that couldn't be
+                // read does (CAL-1075).
+                if chunk.failed {
+                    for e in lines {
+                        self.logs.push(e.copy())
+                    }
+                    var failed_at = self.take_entities(d)
+                    failed_at.unreadable.insert(k)
+                    self.put_entities(d, failed_at)
+                    return true
                 }
-                if let u = uuid_of(saved.tag, "UUID") {
-                    if added.contains(u) {
+                // Each read under the chunk's reporter for it, `Entities[i]`, so what its reading
+                // reports is logged with the chunk's problems (CAL-853).
+                self.read_problems = some(chunk.problems.copy())
+                for saved in chunk.entities {
+                    // One that crashed the server is kept out, quarantined (CAL-1045).
+                    if self.quarantined_entity(d, saved.tag) {
                         continue
                     }
+                    if let u = uuid_of(saved.tag, "UUID") {
+                        if added.contains(u) {
+                            continue
+                        }
+                    }
+                    self.reading_at = saved.reporter ?? 0
+                    for e in self.entities_with_riders(d, saved.tag.copy(), mut lines) {
+                        entities.push(e.copy())
+                    }
                 }
-                self.reading_at = saved.reporter ?? 0
-                for e in self.entities_with_riders(d, saved.tag.copy(), mut lines) {
-                    entities.push(e.copy())
+                self.reading_at = 0
+                let problems = self.read_problems.take() ?? chunk.problems.copy()
+                if let line = problems.close(entity_logger()) {
+                    lines.push(line)
                 }
-            }
-            self.reading_at = 0
-            let problems = self.read_problems.take() ?? chunk.problems.copy()
-            if let line = problems.close(entity_logger()) {
-                lines.push(line)
-            }
+            },
         }
         for e in lines {
             self.logs.push(e.copy())
@@ -111743,7 +111761,11 @@ impl Network {
             self.levels[d].remove_player(ChunkPos { x: con.player.section_x, z: con.player.section_z }, con.player.entity_id)
         }
         self.levels[d].forget_player(con.player.entity_id)
-        for gone in self.untrack_player(d, con.player.entity_id) {
+        for (gone, bar) in self.untrack_player(d, con.player.entity_id) {
+            // A wither's bar taken from them first, `stopSeenByPlayer` (CAL-401).
+            if let b = bar {
+                self.send(mut con, ClientboundBossEvent { bar: Uuid.new(b.0, b.1), operation: BossOperation.Remove }, State.Play)
+            }
             self.send(mut con, ClientboundRemoveEntities { entity_ids: [gone] }, State.Play)
         }
         self.leave_sections(d, con.player.entity_id)

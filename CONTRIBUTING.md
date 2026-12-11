@@ -11,7 +11,7 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 - Use a short, imperative title. Squash-merged PR titles feed directly into the nightly changelog (`Optimize`, `Speed up`, `Cut` and `Reduce` group under Performance; `Add`, `Implement`, `Support` and `Upgrade` under Features; others under Fixes).
 - Start `## Summary` with a short plain-English explanation of what changed for players, server operators or developers, without symbol names or file paths. Put the code-level breakdown (files, functions, vanilla classes/methods, decision IDs, packet/RNG counts) under `## Details`.
 - Add or update tests for every behavior change, and run existing tests before opening a PR so nothing regresses.
-- For performance changes (tick time, throughput, memory or startup), include a `## Performance` section with before/after measurements and an embedded chart in Calcite's site style rendered with `cd site && bun run chart`. Host chart PNGs on the `media` branch under `<branch>/` (or on your fork's `media` branch, or attach them directly to the PR on GitHub); never commit PR chart PNGs to `main`. Ready PRs with `## Performance` (or `## Benchmark(s)`) fail `PR standards` CI without an embedded image.
+- For performance changes (tick time, throughput, memory or startup), include a `## Performance` section with before/after measurements and an embedded chart in Calcite's site style rendered with `cd site && bun run chart`. Host chart PNGs on the `media` branch under `charts/<area>/<slug>/` (using `calx tools/publish_media.calx`, or on your fork's `media` branch, or attach them directly to the PR on GitHub); never commit PR chart PNGs to `main`. Ready PRs with `## Performance` (or `## Benchmark(s)`) fail `PR standards` CI without an embedded image, and links to `ellipog/calcite`'s `media` branch must follow the organized layout below.
 - List the checks you ran (and anything you didn't run, such as the Java oracle rig) in the PR description.
 - Keep all five supported languages (`en`, `zh`, `ja`, `es`, `pt`) in sync whenever you add or change Calcite commands, in-game messages, Calcite-styled console/server logs, `calcite.properties` keys, website strings, or translated docs (`docs/i18n/{zh-CN,ja,es,pt-BR}/`). Write natural, native-sounding phrasing for each language rather than literal English translations.
 - CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, embedded performance chart on performance PRs, `## Verification`, and `## Checklist`; `Format` runs `calx fmt --check` on changed Calx files; `i18n parity` runs `calx tools/check_i18n.calx` across server translations, `calcite.properties` descriptions, console `Look.Words` logs, and translated docs; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
@@ -22,6 +22,7 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 
 ```sh
 cd site
+bun run chart -- path/to/spec.json --both --out chart.png
 bun run chart -- path/to/spec.json --out chart.png
 bun run chart -- path/to/spec.json --invert --out chart-dark.png
 bun run chart -- --csv results.csv --type line --title "Scaling" --out scaling.png
@@ -30,12 +31,26 @@ bun run chart -- --type compare --title "Warm boot" --unit ms --better lower \
 bun run chart -- --help
 ```
 
-To support both light and dark GitHub themes, render a second inverted PNG with `--invert`, push both under `<branch>/` on the `media` branch, and embed them with `<picture>`:
+To support both light and dark GitHub themes, pass `--both` (writes `<name>.png` and `<name>-dark.png` together) or run a second pass with `--invert`.
+
+The `media` branch is organized by asset type and subsystem so the root stays clean:
+
+- `charts/<area>/<slug>/<file>.png` where `<area>` is one of `tick`, `worldgen`, `storage`, `memory`, `startup`, `network`, `light`, or `other`
+- `screenshots/<surface>/<slug>/<file>.png` where `<surface>` is one of `console`, `site`, or `game`
+- `posts/<slug>/<file>` for social and release graphics from `site/scripts/post.tsx`
+
+Use a short lowercase kebab-case `<slug>` (2-4 words, prefixed with the Acta card ID when one exists, for example `cal-72-chunk-io`). Publish files directly to `media` without switching branches or creating worktrees, and print the ready-to-paste `<picture>` block, with:
+
+```sh
+calx tools/publish_media.calx --area tick --slug cal-1556-tick-mspt tick-mspt.png tick-mspt-dark.png
+```
+
+Embed light and dark charts with `<picture>`:
 
 ```html
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ellipog/calcite/media/<branch>/chart-dark.png">
-  <img alt="Chart description" src="https://raw.githubusercontent.com/ellipog/calcite/media/<branch>/chart.png" width="900">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ellipog/calcite/media/charts/<area>/<slug>/chart-dark.png">
+  <img alt="Chart description" src="https://raw.githubusercontent.com/ellipog/calcite/media/charts/<area>/<slug>/chart.png" width="900">
 </picture>
 ```
 

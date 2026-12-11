@@ -2,8 +2,8 @@
 // Bricolage Grotesque + DM Mono, square corners, 2x2 dot grid) for PRs, issues and benchmarks.
 //
 // Run from site/:
-//   bun run chart -- spec.json [--out out.png] [--width 1200] [--invert] [--frame solid|dotted|none]
-//   bun run chart -- a.json b.json --out-dir ./out
+//   bun run chart -- spec.json [--out out.png] [--width 1200] [--invert | --both] [--frame solid|dotted|none]
+//   bun run chart -- a.json b.json --out-dir ./out [--both]
 //   bun run chart -- --type compare --title "Warm boot" --unit ms --better lower \
 //     --series "main,This PR" --row "Done:664.8,34.3" --row "First list:766.3,139.1" --out boot.png
 //   bun run chart -- --csv data.csv --type line --title "Scaling" --out scaling.png
@@ -419,9 +419,13 @@ function panelFromCsv(
 // ---- CLI ----
 
 const HELP = `Usage:
-  bun run chart -- spec.json [--out out.png] [--width N] [--height N] [--invert] [--frame solid|dotted|none] [--no-mark]
-  bun run chart -- a.json b.json ... [--out-dir dir/]
-  bun run chart -- --csv data.csv --type line|compare|bar|columns|heatmap|histogram|table --title "..." --out out.png
+  bun run chart -- spec.json [--out out.png] [--width N] [--height N] [--invert | --both] [--frame solid|dotted|none] [--no-mark]
+  bun run chart -- a.json b.json ... [--out-dir dir/] [--both]
+  bun run chart -- --csv data.csv --type line|compare|bar|columns|heatmap|histogram|table --title "..." --out out.png [--both]
+
+Options:
+  --both     Render both light (<name>.png) and inverted dark (<name>-dark.png) PNGs
+  --invert   Render only the inverted dark theme PNG
 
 Quick inline mode (no JSON file needed):
   bun run chart -- --type compare --title "Warm boot" --unit ms --better lower \\
@@ -450,6 +454,25 @@ interface Job {
 	outPath: string;
 }
 
+function darkVariantPath(lightPath: string): string {
+	const ext = extname(lightPath) || '.png';
+	const stem = basename(lightPath, ext);
+	if (stem.endsWith('-dark')) {
+		throw new Error(`--both expects the light output path without a -dark suffix (got ${lightPath})`);
+	}
+	return join(dirname(lightPath), `${stem}-dark${ext}`);
+}
+
+function expandThemeJobs(jobs: Job[], both: boolean): Job[] {
+	if (!both) return jobs;
+	const expanded: Job[] = [];
+	for (const job of jobs) {
+		expanded.push({ spec: { ...job.spec, invert: false }, outPath: job.outPath });
+		expanded.push({ spec: { ...job.spec, invert: true }, outPath: darkVariantPath(job.outPath) });
+	}
+	return expanded;
+}
+
 function parseCLI(argv: string[]): Job[] {
 	const specFiles: string[] = [];
 	let outPath: string | undefined;
@@ -466,6 +489,7 @@ function parseCLI(argv: string[]): Job[] {
 	let height: number | undefined;
 	let bins: number | undefined;
 	let invert = false;
+	let both = false;
 	let mark = true;
 	let frame: FrameStyle | undefined;
 	let normalize = false;
@@ -499,6 +523,7 @@ function parseCLI(argv: string[]): Job[] {
 		else if (a === '--height') height = Number(next());
 		else if (a === '--bins') bins = Number(next());
 		else if (a === '--invert') invert = true;
+		else if (a === '--both') both = true;
 		else if (a === '--theme') invert = next() === 'invert';
 		else if (a === '--frame') frame = next() as FrameStyle;
 		else if (a === '--no-mark') mark = false;
@@ -513,6 +538,10 @@ function parseCLI(argv: string[]): Job[] {
 		else throw new Error(`unknown argument: ${a}`);
 	}
 
+	if (both && invert) {
+		throw new Error('cannot combine --both with --invert');
+	}
+
 	const overrides = {
 		...(width !== undefined ? { width } : {}),
 		...(height !== undefined ? { height } : {}),
@@ -522,13 +551,16 @@ function parseCLI(argv: string[]): Job[] {
 	};
 
 	if (specFiles.length > 0) {
-		return specFiles.map((file) => {
-			const abs = resolve(file);
-			const loaded = JSON.parse(readFileSync(abs, 'utf8')) as ChartSpec;
-			const stem = basename(abs, extname(abs));
-			const target = outPath && specFiles.length === 1 ? resolve(outPath) : outDir ? resolve(join(outDir, `${stem}.png`)) : resolve(join(dirname(abs), `${stem}.png`));
-			return { spec: { ...loaded, ...overrides }, outPath: target };
-		});
+		return expandThemeJobs(
+			specFiles.map((file) => {
+				const abs = resolve(file);
+				const loaded = JSON.parse(readFileSync(abs, 'utf8')) as ChartSpec;
+				const stem = basename(abs, extname(abs));
+				const target = outPath && specFiles.length === 1 ? resolve(outPath) : outDir ? resolve(join(outDir, `${stem}.png`)) : resolve(join(dirname(abs), `${stem}.png`));
+				return { spec: { ...loaded, ...overrides }, outPath: target };
+			}),
+			both,
+		);
 	}
 
 	const stats: StatTile[] | undefined =
@@ -552,7 +584,7 @@ function parseCLI(argv: string[]): Job[] {
 	if (csvFile) {
 		const panel = panelFromCsv(csvFile, type, { unit, better, deltaMode, normalize, xScale, yScale, refs, bins });
 		const target = outPath ? resolve(outPath) : resolve(join(dirname(resolve(csvFile)), `${basename(csvFile, extname(csvFile))}.png`));
-		return [{ spec: { ...base, ...panel }, outPath: target }];
+		return expandThemeJobs([{ spec: { ...base, ...panel }, outPath: target }], both);
 	}
 
 	if (!title || rawRows.length === 0) {
@@ -668,7 +700,7 @@ function parseCLI(argv: string[]): Job[] {
 		};
 	}
 
-	return [{ spec: { ...base, ...panel }, outPath: resolve(outPath ?? 'chart.png') }];
+	return expandThemeJobs([{ spec: { ...base, ...panel }, outPath: resolve(outPath ?? 'chart.png') }], both);
 }
 
 const SCRIPT_FILE = fileURLToPath(import.meta.url);

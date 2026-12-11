@@ -1,0 +1,366 @@
+module tools.publish_media
+
+// Publishes PR charts, screenshots, or post assets onto the `media` branch without switching
+// branches or creating a worktree, enforcing the organized directory layout (CAL-1576).
+//
+//     calx tools/publish_media.calx --area tick --slug cal-1556-tick-mspt tick-mspt.png tick-mspt-dark.png
+//     calx tools/publish_media.calx --kind screenshots --area console --slug startup shot.png
+//     calx tools/publish_media.calx --kind posts --slug phase-6 post.png post.mp4
+
+import std.cli.{cli}
+import std.fs.{is_file, real_path, remove_dir_all, temp_dir, write_text}
+import std.path
+import std.process.{Command}
+import std.regex.{Regex}
+import tools.media_layout.{is_valid_filename, media_dir_for, validate_media_rel_path}
+import tools.repo.{die, root}
+
+pub struct StagedFile {
+    src: String
+    name: String
+    dest_rel: String
+}
+
+/// Publishes validated media assets directly to the `media` branch and prints PR embed markup.
+@cli(name: "publish_media")
+struct Args {
+    /// Asset kind: charts (default), screenshots, or posts.
+    kind: String?
+    /// Subsystem area (charts: tick, worldgen, storage, memory, startup, network, light, other; screenshots: console, site, game).
+    area: String?
+    /// Short lowercase kebab-case folder slug (e.g. cal-72-chunk-io).
+    slug: String
+    /// Commit message (defaults to "Add <dest_dir> media").
+    message: String?
+    /// Alt text used in the printed <picture> or Markdown image snippet.
+    alt: String?
+    /// Git remote to fetch from and push to (default: origin).
+    remote: String?
+    /// Target branch name (default: media).
+    branch: String?
+    /// GitHub owner/repo for printed raw URLs (auto-detected from remote when omitted).
+    repo_slug: String?
+    /// Pin printed raw URLs to the commit SHA instead of the branch name.
+    pin: bool = false
+    /// Update local refs/heads/<branch> without fetching or pushing to the remote.
+    no_push: bool = false
+    /// Validate paths and print target paths and embed markup without modifying git.
+    dry_run: bool = false
+    /// Local files to publish.
+    @positional
+    files: List<String>
+}
+
+fn git_run(dir: String, args: List<String>, index_file: String?) -> (bool, String, String) {
+    var cmd = Command.new("git").args(args).dir(dir)
+    if let idx = index_file {
+        cmd = cmd.env(String("GIT_INDEX_FILE"), idx)
+    }
+    let out = match cmd.output() {
+        ok(o) => o,
+        err(e) => die("publish_media: running git: {e}"),
+    }
+    return (out.status.success(), out.text().trim(), out.error_text().trim())
+}
+
+fn git_ok(dir: String, args: List<String>, index_file: String?) -> String {
+    let (passed, stdout, stderr) = git_run(dir, args.copy(), index_file)
+    if not passed {
+        let joined = args.join(" ")
+        die("publish_media: `git {joined}` failed: {stderr}")
+    }
+    return stdout
+}
+
+fn parse_github_repo_slug(remote_url: String) -> String? {
+    var re = match Regex.new(String(#"(?i)github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"#)) {
+        ok(r) => r,
+        err(_) => return none,
+    }
+    if let c = re.captures(remote_url.trim()) {
+        return c.get(1)
+    }
+    return none
+}
+
+fn is_image_ext(lower_name: String) -> bool {
+    return lower_name.ends_with(".png") or lower_name.ends_with(".jpg") or lower_name.ends_with(".jpeg") or lower_name.ends_with(".webp") or lower_name.ends_with(".gif") or lower_name.ends_with(".svg")
+}
+
+fn dark_variant_name(name: String) -> String? {
+    let parts = name.split(".")
+    if parts.len() < 2 {
+        return none
+    }
+    let ext = parts[parts.len() - 1].copy()
+    let stem = name[..name.len() - ext.len() - 1].copy()
+    if stem.ends_with("-dark") {
+        return none
+    }
+    return some("{stem}-dark.{ext}")
+}
+
+/// Formats `<picture>` HTML for light + `-dark` image pairs and Markdown/URL lines for the rest.
+pub fn format_embed_snippet(repo_slug: String, ref_name: String, dest_dir: String, names: List<String>, alt: String) -> String {
+    var name_set = Set<String>()
+    for n in names {
+        name_set.insert(n.copy())
+    }
+    var paired_darks = Set<String>()
+    for n in names {
+        if let dark = dark_variant_name(n.copy()) {
+            if name_set.contains(dark.copy()) {
+                paired_darks.insert(dark)
+            }
+        }
+    }
+
+    let base = "https://raw.githubusercontent.com/{repo_slug}/{ref_name}/{dest_dir}"
+    var blocks: List<String> = []
+    for n in names {
+        if paired_darks.contains(n.copy()) {
+            continue
+        }
+        let lower = n.to_lower_root()
+        if let dark = dark_variant_name(n.copy()) {
+            if paired_darks.contains(dark.copy()) and is_image_ext(lower.copy()) {
+                blocks.push(
+                    "<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"{base}/{dark}\">\n  <img alt=\"{alt}\" src=\"{base}/{n}\" width=\"900\">\n</picture>",
+                )
+                continue
+            }
+        }
+        if is_image_ext(lower) {
+            blocks.push("![{alt}]({base}/{n})")
+        } else {
+            blocks.push("{base}/{n}")
+        }
+    }
+    return blocks.join("\n\n")
+}
+
+/// Commits `staged` files onto `branch` inside `repo_dir` using an isolated temporary index file,
+/// without touching the working tree or main index. Returns `(commit_sha, changed)`.
+pub fn commit_media_files(
+    repo_dir: String,
+    staged: List<StagedFile>,
+    parent_sha: String?,
+    message: String,
+) -> (String, bool) {
+    let tmp = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("publish_media: creating temp dir: {e}"),
+    }
+    let idx = path.join(tmp.copy(), "index")
+
+    if let p = parent_sha {
+        _ = git_ok(repo_dir.copy(), [String("read-tree"), p.copy()], some(idx.copy()))
+    }
+
+    for f in staged {
+        let blob = git_ok(repo_dir.copy(), [String("hash-object"), String("-w"), String("--"), f.src.copy()], none)
+        _ = git_ok(
+            repo_dir.copy(),
+            [String("update-index"), String("--add"), String("--cacheinfo"), "100644,{blob},{f.dest_rel}"],
+            some(idx.copy()),
+        )
+    }
+
+    let tree = git_ok(repo_dir.copy(), [String("write-tree")], some(idx))
+    if let err(_) = remove_dir_all(tmp) {}
+
+    if let p = parent_sha {
+        let tree_suffix = #"^{tree}"#
+        let parent_tree = git_ok(repo_dir.copy(), [String("rev-parse"), "{p}{tree_suffix}"], none)
+        if parent_tree == tree {
+            return (p.copy(), false)
+        }
+    }
+
+    var commit_args: List<String> = [String("commit-tree"), tree]
+    if let p = parent_sha {
+        commit_args.push(String("-p"))
+        commit_args.push(p.copy())
+    }
+    commit_args.push(String("-m"))
+    commit_args.push(message.copy())
+    let commit_sha = git_ok(repo_dir, commit_args, none)
+    return (commit_sha, true)
+}
+
+fn resolve_parent(repo_dir: String, remote: String, branch: String, no_push: bool) -> String? {
+    if not no_push {
+        let (fetched, _, _) = git_run(repo_dir.copy(), [String("fetch"), remote.copy(), branch.copy()], none)
+        if fetched {
+            let (found, sha, _) = git_run(repo_dir, [String("rev-parse"), String("--verify"), String("FETCH_HEAD")], none)
+            if found and not sha.is_empty() {
+                return some(sha)
+            }
+        }
+        return none
+    }
+    let (found_local, sha_local, _) = git_run(repo_dir.copy(), [String("rev-parse"), String("--verify"), "refs/heads/{branch}"], none)
+    if found_local and not sha_local.is_empty() {
+        return some(sha_local)
+    }
+    let (found_remote, sha_remote, _) = git_run(repo_dir, [String("rev-parse"), String("--verify"), "refs/remotes/{remote}/{branch}"], none)
+    if found_remote and not sha_remote.is_empty() {
+        return some(sha_remote)
+    }
+    return none
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.files.is_empty() {
+        die(String("publish_media: pass at least one file to publish"))
+    }
+
+    let kind = args.kind ?? String("charts")
+    let remote = args.remote ?? String("origin")
+    let branch = args.branch ?? String("media")
+
+    let dest_dir = match media_dir_for(kind, args.area, args.slug.copy()) {
+        ok(d) => d,
+        err(e) => die("publish_media: {e}"),
+    }
+
+    var staged: List<StagedFile> = []
+    var names: List<String> = []
+    var seen_names = Set<String>()
+    for raw in args.files {
+        if not is_file(raw.copy()) {
+            die("publish_media: file not found: {raw}")
+        }
+        let abs = match real_path(raw.copy()) {
+            ok(p) => p,
+            err(e) => die("publish_media: resolving {raw}: {e}"),
+        }
+        let name = path.file_name(abs.copy()) ?? die("publish_media: invalid file path: {raw}")
+        if not is_valid_filename(name.copy()) {
+            die("publish_media: invalid filename '{name}'; use ASCII letters, digits, hyphens, underscores, and dots")
+        }
+        if seen_names.contains(name.copy()) {
+            die("publish_media: duplicate filename '{name}'")
+        }
+        seen_names.insert(name.copy())
+        let dest_rel = "{dest_dir}/{name}"
+        if let reason = validate_media_rel_path(dest_rel.copy()) {
+            die("publish_media: {reason}")
+        }
+        staged.push(StagedFile { src: abs, name: name.copy(), dest_rel })
+        names.push(name)
+    }
+
+    let repo_dir = root()
+    let repo_slug = if let s = args.repo_slug {
+        s.copy()
+    } else {
+        let (ok_url, remote_url, _) = git_run(repo_dir.copy(), [String("remote"), String("get-url"), remote.copy()], none)
+        if ok_url {
+            parse_github_repo_slug(remote_url) ?? String("ellipog/calcite")
+        } else {
+            String("ellipog/calcite")
+        }
+    }
+    let alt = args.alt ?? args.slug.copy()
+
+    if args.dry_run {
+        println("dry run: would publish {staged.len()} file(s) to {remote}/{branch}:")
+        for f in staged {
+            println("  {f.dest_rel}")
+        }
+        println("")
+        println(format_embed_snippet(repo_slug, branch, dest_dir, names, alt))
+        return
+    }
+
+    let parent_sha = resolve_parent(repo_dir.copy(), remote.copy(), branch.copy(), args.no_push)
+    let message = args.message ?? "Add {dest_dir} media"
+    let (commit_sha, changed) = commit_media_files(repo_dir.copy(), staged.copy(), parent_sha, message)
+
+    if args.no_push {
+        if changed {
+            _ = git_ok(repo_dir, [String("update-ref"), "refs/heads/{branch}", commit_sha.copy()], none)
+            println("committed {staged.len()} file(s) locally to refs/heads/{branch} ({commit_sha[..10]})")
+        } else {
+            println("already up to date on refs/heads/{branch} ({commit_sha[..10]})")
+        }
+    } else if changed {
+        _ = git_ok(repo_dir.copy(), [String("push"), remote.copy(), "{commit_sha}:refs/heads/{branch}"], none)
+        _ = git_run(repo_dir, [String("fetch"), remote.copy(), branch.copy()], none)
+        println("pushed {staged.len()} file(s) to {remote}/{branch} ({commit_sha[..10]})")
+    } else {
+        println("already up to date on {remote}/{branch} ({commit_sha[..10]})")
+    }
+
+    let ref_for_url = if args.pin { commit_sha } else { branch }
+    println("")
+    println(format_embed_snippet(repo_slug, ref_for_url, dest_dir, names, alt))
+}
+
+@test
+fn parses_github_remote_urls() {
+    assert(parse_github_repo_slug(String("https://github.com/ellipog/calcite.git")) == some(String("ellipog/calcite")), "https .git")
+    assert(parse_github_repo_slug(String("https://github.com/ellipog/calcite")) == some(String("ellipog/calcite")), "https bare")
+    assert(parse_github_repo_slug(String("git@github.com:some-user/calcite.git")) == some(String("some-user/calcite")), "ssh")
+    assert(parse_github_repo_slug(String("https://example.com/foo/bar.git")) == none, "non-github")
+}
+
+@test
+fn formats_picture_and_markdown_snippets() {
+    let snippet = format_embed_snippet(
+        String("ellipog/calcite"),
+        String("media"),
+        String("charts/tick/cal-1556-tick-mspt"),
+        [String("tick-mspt.png"), String("tick-mspt-dark.png"), String("summary.png")],
+        String("Tick MSPT"),
+    )
+    assert(snippet.contains("<picture>"), "should pair light/dark in <picture>: {snippet}")
+    assert(snippet.contains("srcset=\"https://raw.githubusercontent.com/ellipog/calcite/media/charts/tick/cal-1556-tick-mspt/tick-mspt-dark.png\""), "dark srcset: {snippet}")
+    assert(snippet.contains("src=\"https://raw.githubusercontent.com/ellipog/calcite/media/charts/tick/cal-1556-tick-mspt/tick-mspt.png\""), "light src: {snippet}")
+    assert(snippet.contains("![Tick MSPT](https://raw.githubusercontent.com/ellipog/calcite/media/charts/tick/cal-1556-tick-mspt/summary.png)"), "unpaired png: {snippet}")
+}
+
+@test
+fn commits_orphan_and_incremental_media_without_touching_worktree() {
+    let dir = temp_dir()!
+    _ = git_ok(dir.copy(), [String("init"), String("-q")], none)
+    _ = git_ok(dir.copy(), [String("config"), String("user.name"), String("Test")], none)
+    _ = git_ok(dir.copy(), [String("config"), String("user.email"), String("test@example.com")], none)
+
+    let a_path = path.join(dir.copy(), "a.png")
+    let b_path = path.join(dir.copy(), "b.png")
+    write_text(a_path.copy(), String("PNG-A"))!
+    write_text(b_path.copy(), String("PNG-B"))!
+
+    let (sha1, ch1) = commit_media_files(
+        dir.copy(),
+        [StagedFile { src: a_path.copy(), name: String("a.png"), dest_rel: String("charts/tick/demo/a.png") }],
+        none,
+        String("Add demo a"),
+    )
+    assert(ch1, "first commit should record change")
+    let files1 = git_ok(dir.copy(), [String("ls-tree"), String("-r"), String("--name-only"), sha1.copy()], none)
+    assert(files1 == "charts/tick/demo/a.png", "tree1 files: {files1}")
+
+    let (sha_same, ch_same) = commit_media_files(
+        dir.copy(),
+        [StagedFile { src: a_path, name: String("a.png"), dest_rel: String("charts/tick/demo/a.png") }],
+        some(sha1.copy()),
+        String("No-op"),
+    )
+    assert(not ch_same and sha_same == sha1, "identical content should not make a new commit")
+
+    let (sha2, ch2) = commit_media_files(
+        dir.copy(),
+        [StagedFile { src: b_path, name: String("b.png"), dest_rel: String("charts/storage/other/b.png") }],
+        some(sha1),
+        String("Add demo b"),
+    )
+    assert(ch2, "second commit should record change")
+    let files2 = git_ok(dir.copy(), [String("ls-tree"), String("-r"), String("--name-only"), sha2], none)
+    assert(files2.contains("charts/tick/demo/a.png") and files2.contains("charts/storage/other/b.png"), "tree2 keeps both files: {files2}")
+
+    remove_dir_all(dir)!
+}

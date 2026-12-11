@@ -8,7 +8,7 @@
 
 ## Performance
 
-<!-- Required for performance PRs (speed, tick time, memory, or startup; enforced by PR standards CI): include before/after measurements and an embedded chart rendered with `cd site && bun run chart` (host PNGs on the `media` branch under `<branch>/`, your fork's `media` branch, or attach to the PR; see CONTRIBUTING.md). Remove this section if not applicable. -->
+<!-- Required for performance PRs (speed, tick time, memory, or startup; enforced by PR standards CI): include before/after measurements and an embedded chart rendered with `cd site && bun run chart -- spec.json --both --out name.png` (publish to the `media` branch under `charts/<area>/<slug>/` with `calx tools/publish_media.calx`, use your fork's `media` branch, or attach to the PR; see CONTRIBUTING.md). Remove this section if not applicable. -->
 
 ## Verification
 
