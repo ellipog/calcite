@@ -3788,7 +3788,8 @@ const JOURNAL_PROGRESS_TICKS: i32 = 600
 
 // How often the rescue journal's batches hold every entity chunk, not just those around the
 // players and those entities moved between, in ticks: every 10 seconds; and how far around each
-// player, in chunks (CAL-1040).
+// player, in chunks (CAL-1040). The batches of those 10 seconds share the work, each holding the
+// chunks of one share, `journal_entity_share`, so no one batch holds them all (D2270).
 const JOURNAL_ENTITIES_TICKS: i32 = 200
 const JOURNAL_ENTITY_REACH: i32 = 2
 
@@ -3796,6 +3797,21 @@ const JOURNAL_ENTITY_REACH: i32 = 2
 fn journal_batches_in(ticks: i32, every: i32) -> u64 {
     let n = if every <= 0 { 1 } else { ticks / every }
     return if n < 1 { 1 } else { u64.wrap(n) }
+}
+
+/// The share of the rescue journal's entity chunks that the chunk `k`, packed, is in, of
+/// `shares`: the batch numbered `b` holds the chunks of the share `b % shares`, so each chunk
+/// with entities is in one batch of any `shares` in a row, as it was when every `shares`-th
+/// batch held them all. Its place is mixed first, as fastutil's `HashCommon.mix` mixes a long,
+/// so the chunks next to each other, where a farm or a village keeps its entities, fall in
+/// different shares.
+pub fn journal_entity_share(k: i64, shares: u64) -> u64 {
+    if shares <= 1 {
+        return 0
+    }
+    let h = k.wrapping_mul(-7046029254386353131)
+    let a = h ^ i64.wrap(u64.wrap(h) >> 32)
+    return u64.wrap(a ^ i64.wrap(u64.wrap(a) >> 16)) % shares
 }
 
 /// The blow that killed, as an advancement's `killing_blow` tests it, `DamageSourcePredicate`:
@@ -7496,7 +7512,9 @@ impl Network {
         self.journal_level_saves(mut saves)
         // The chunks changed in play and the entity chunks, the same tick's (CAL-1040).
         let saver_busy = if let sv = self.saving { sv.busy() } else { false }
-        let sweep = self.journal_batches % journal_batches_in(JOURNAL_ENTITIES_TICKS, self.journal_every) == 0
+        // This batch's share of every entity chunk, so each is in one batch of every 10 seconds.
+        let shares = journal_batches_in(JOURNAL_ENTITIES_TICKS, self.journal_every)
+        let share = self.journal_batches % shares
         for d in self.all_levels() {
             let folder = self.dim_folder(d)
             if not saver_busy {
@@ -7505,7 +7523,7 @@ impl Network {
                     saves.push(Save.Chunk("{folder}/region", pos, whole))
                 }
             }
-            self.journal_entities(d, sweep, "{folder}/entities", mut saves)
+            self.journal_entities(d, share, shares, "{folder}/entities", mut saves)
         }
         // A batch after an autosave, the chunk and entity threads asked to say once they've
         // written what it handed them, so the journal can let go of its chunks of then.
@@ -7542,9 +7560,10 @@ impl Network {
     // `store_entity_chunk` would save it, changing nothing: those an entity came into or went out
     // of since the last batch, so an entity that moves is in one of them and not both; those
     // around each player in the level, whose entities they touch, name, feed, ride, drop and pick
-    // up; and, with `sweep`, every one with entities, so the others are kept too. Only those whose
-    // saved entities have been read in, which a save could otherwise write over.
-    fn journal_entities(mut self, d: usize, sweep: bool, folder: String, out: mut List<Save>) {
+    // up; and those with entities in the share `share` of `shares`, `journal_entity_share`, so
+    // the others are kept too, each once in `shares` batches. Only those whose saved entities
+    // have been read in, which a save could otherwise write over.
+    fn journal_entities(mut self, d: usize, share: u64, shares: u64, folder: String, out: mut List<Save>) {
         if d >= self.entities.len() or self.entities[d] == none {
             return
         }
@@ -7577,13 +7596,11 @@ impl Network {
                 wanted.push(k)
             }
         }
-        if sweep {
-            for pos in es.list.chunks() {
-                let k = pos.pack()
-                if not seen.contains(k) {
-                    seen.insert(k)
-                    wanted.push(k)
-                }
+        for pos in es.list.chunks() {
+            let k = pos.pack()
+            if journal_entity_share(k, shares) == share and not seen.contains(k) {
+                seen.insert(k)
+                wanted.push(k)
             }
         }
         for k in wanted {

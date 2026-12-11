@@ -1,0 +1,205 @@
+/// The rescue journal's batches share the work of keeping every entity chunk (CAL-1040): each
+/// chunk with entities is journaled once in any 40 batches in a row at the default quarter second,
+/// as when every 40th batch held them all, but no one batch holds them all, which took the
+/// server's tick about 7.5 ms every 10 seconds on a world of 2,500 entities.
+///
+/// - `shares_cover_and_spread`: `journal_entity_share` puts each chunk in one share, one share
+///   where there's one, and spreads a square of chunks evenly over 40.
+/// - `journal_spreads_and_restores`: a server with 64 items, one in each chunk of a forced 8 by 8
+///   square away from any player, journals each chunk's entities within the 40 batches after its
+///   journal opens, no batch holding more than a few of them; and the journal, put back into a
+///   world as a crash's next start puts it back, brings back each chunk's entities as the server's
+///   own save writes them.
+module test.journal_shares
+
+import server.log.{Entry}
+import server.network.{journal_entity_share}
+import std.crypto.{RsaKey}
+import std.fs.{copy, is_dir, list, make_dir_all, read, remove_dir_all, write}
+import std.net.{Net}
+import storage.players.{PlayerFiles}
+import storage.regions.{RegionStorage}
+import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover, spatial_key}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server}
+import world.pos.{ChunkPos}
+
+// The batches of 10 seconds at the default quarter second, and the forced square's first chunk
+// and side, far from the spawn, where no player is.
+const SHARES: u64 = 40
+const FIRST: i32 = 10
+const SIDE: i32 = 8
+
+// The overworld's entity folder, as the journal's keys name it.
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+
+fn shares_cover_and_spread() {
+    // One share, or none, puts every chunk in the first: every batch holds them all.
+    for k in [0i64, 1i64, -1i64, ChunkPos { x: 17, z: -3 }.pack()] {
+        assert(journal_entity_share(k, 1) == 0 and journal_entity_share(k, 0) == 0, "one share holds every chunk")
+    }
+    // A square of 100 by 100 chunks about the origin, each in one of the 40 shares, each share
+    // within 40 % of its even part.
+    var counts = List<u64>()
+    for _ in 0..SHARES {
+        counts.push(0)
+    }
+    for x in -50..50 {
+        for z in -50..50 {
+            let k = ChunkPos { x: x, z: z }.pack()
+            let s = journal_entity_share(k, SHARES)
+            assert(s < SHARES, "chunk {x}, {z} is in share {s} of {SHARES}")
+            assert(journal_entity_share(k, SHARES) == s, "chunk {x}, {z} keeps its share")
+            counts[usize.wrap(s)] += 1
+        }
+    }
+    let even: u64 = 10000 / SHARES
+    for s in 0..counts.len() {
+        assert(counts[s] * 10 >= even * 6 and counts[s] * 10 <= even * 14, "share {s} holds {counts[s]} of 10000 chunks, not about {even}")
+    }
+    println("ok shares_cover_and_spread")
+}
+
+// The entity chunk at `pos` in the region files in `folder`, as SNBT, or `none`.
+fn saved_snbt(folder: String, pos: ChunkPos) -> String {
+    var storage = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    let found = storage.read(pos, mut lines)!
+    storage.close()!
+    let t = found else return String("none")
+    return t.to_snbt()
+}
+
+// The game time, the number in what `time query gametime` answers: "The game time is 54 tick(s)".
+fn game_time(rig: mut Rig) -> u64 {
+    let reply = answer(mut rig, String("time query gametime"))
+    for word in reply.split(" ") {
+        if let t = i64.parse(word.copy()) {
+            assert(t > 0, "time query gametime answers {reply}")
+            return u64.wrap(t)
+        }
+    }
+    panic("time query gametime answers {reply}")
+}
+
+fn fresh(folder: String) {
+    if is_dir(folder.copy()) {
+        remove_dir_all(folder.copy())!
+    }
+    make_dir_all(folder)!
+}
+
+fn journal_spreads_and_restores(v: Vanilla, rsa: RsaKey) {
+    let folder = "{WORLDS}/journal-shares"
+    let rescue = "{WORLDS}/journal-shares-rescue"
+    let crashed = "{WORLDS}/journal-shares-crashed"
+    let restored = "{WORLDS}/journal-shares-restored"
+    fresh(rescue.copy())
+    fresh(crashed.copy())
+    fresh(restored.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.tick_n(5)
+    // The square forced, then an item in the middle of each of its chunks, each its own count, so
+    // each chunk's is its own; none ages, falls, merges or is picked up, so what's saved of it
+    // stays as it is.
+    let low = FIRST * 16
+    let high = (FIRST + SIDE) * 16 - 1
+    rig.console("forceload add {low} {low} {high} {high}")
+    rig.tick_n(40)
+    var n = 0
+    for cx in FIRST..FIRST + SIDE {
+        for cz in FIRST..FIRST + SIDE {
+            n += 1
+            rig.console("summon minecraft:item {cx * 16 + 8} -60 {cz * 16 + 8} \{Item:\{id:\"minecraft:stone\",count:{n}\},Age:-32768s,PickupDelay:32767s,NoGravity:1b,Motion:[0.0d,0.0d,0.0d]\}")
+        }
+    }
+    rig.tick_n(10)
+    let count = answer(mut rig, String("execute if entity @e[type=minecraft:item]"))
+    assert(count.ends_with(": {SIDE * SIDE}"), "the square holds an item in each chunk: {count}")
+    // The journal opened now, its world's level.dat one it knows, so the items are in it only as
+    // the batches that keep every entity chunk bring them: none moves.
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    let opened = game_time(mut rig)
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("5a"), started_ms: 0, prefix: String("journal") }, 5)
+    rig.tick_n(i32.wrap(SHARES) * 5 + 2)
+    var waits = 0
+    while rig.server.saves_away() > 0 and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    // The journal as a crash would leave it, before anything else is saved.
+    for name in list(rescue.copy())! {
+        copy("{rescue}/{name}", "{crashed}/{name}")!
+    }
+    // Each chunk of the square in the journal once, within the 40 batches after it opened, and
+    // spread over them: no batch holds more than a quarter of the square.
+    var first_tick = Map<String, u64>()
+    var per_batch = Map<u64, i32>()
+    for (_, file) in journal_files(rescue.copy(), String("journal")) {
+        let r = read_journal(read(file.copy())!)
+        assert(r.problem == none, "the journal reads back: {r.problem}")
+        for b in r.batches {
+            for rec in b.records {
+                if not rec.key.starts_with("{ENTITIES}/") {
+                    continue
+                }
+                if not first_tick.contains(rec.key) {
+                    first_tick.insert(rec.key.copy(), rec.tick)
+                }
+                per_batch.insert(rec.tick, (per_batch.get(rec.tick) ?? 0) + 1)
+            }
+        }
+    }
+    for cx in FIRST..FIRST + SIDE {
+        for cz in FIRST..FIRST + SIDE {
+            let key = spatial_key(String(ENTITIES), ChunkPos { x: cx, z: cz })
+            let at = first_tick.get(key.copy()) ?? panic("{key} isn't in the journal")
+            assert(at > opened and at <= opened + SHARES * 5, "{key} is journaled at tick {at}, not within the 40 batches after {opened}")
+        }
+    }
+    var most = 0
+    for (_, c) in per_batch {
+        if c > most {
+            most = c
+        }
+    }
+    assert(per_batch.len() >= 8, "the square's chunks are journaled in {per_batch.len()} batches, not spread over them")
+    assert(most <= SIDE * SIDE / 4, "one batch holds {most} of the square's {SIDE * SIDE} chunks")
+    // The server's own save of each chunk, once it's stopped, and the journal put back into a
+    // world with the same level.dat, as the next start after a crash puts it back: the same
+    // entities.
+    rig.console(String("save-all flush"))
+    rig.server.halt()
+    waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut lines) {
+        Recovery.Done(d) => assert(d.entities >= usize.wrap(SIDE * SIDE), "the journal brings back {d.entities} entity chunks"),
+        Recovery.Refused(why) => panic("the journal was refused: {why}"),
+        _ => panic("the journal brought nothing back"),
+    }
+    for cx in FIRST..FIRST + SIDE {
+        for cz in FIRST..FIRST + SIDE {
+            let pos = ChunkPos { x: cx, z: cz }
+            let saved = saved_snbt("{folder}/dim0/entities", pos)
+            let back = saved_snbt("{restored}/{ENTITIES}", pos)
+            assert(saved.contains("minecraft:stone"), "the save holds the item at {cx}, {cz}: {saved}")
+            assert(back == saved, "the journal brings back chunk {cx}, {cz} as saved:\n  journal {back}\n  saved   {saved}")
+        }
+    }
+    println("ok journal_spreads_and_restores ({per_batch.len()} batches, at most {most} chunks in one)")
+}
+
+pub fn main() {
+    shares_cover_and_spread()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    journal_spreads_and_restores(v, rsa)
+}
