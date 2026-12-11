@@ -63,6 +63,13 @@ calx fmt --check <files>
 calx tools/check_i18n.calx --base origin/main
 ```
 
+Plugin ABI: after editing `plugins/api/v1/calcite_v1.toml`, regenerate the host module, SDK and reference docs, and commit what it writes (`--check` fails on drift):
+
+```sh
+calx tools/gen_plugin_abi.calx
+calx tools/gen_plugin_abi.calx --check
+```
+
 Single test:
 
 ```sh
