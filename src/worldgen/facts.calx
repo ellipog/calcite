@@ -7,7 +7,7 @@ module worldgen.facts
 import random.source.{position_seed}
 import registry.registry.{Registry}
 import world.block_facts.{COLLISION_EMPTY, COLLISION_FACE_SHIFT, COLLISION_FULL_BLOCK, COLLISION_TOP_ANY, FLUID_SOURCE, IGNITED_BY_LAVA, LIQUID, REDSTONE_CONDUCTOR, REPLACEABLE, SOLID, STURDY_CENTER_SHIFT, STURDY_FULL_SHIFT, STURDY_RIGID_SHIFT, analog_classes, block_classes, block_entity_blocks, direct_signal_classes, has_analog_classes, own_signal_classes, signal_classes, signal_source_classes, block_entity_names, block_instruments, class_names, instrument_names, instruments_above, wall_cover, own_suffocation, class_parents, dynamic_shape_blocks, fire_odds, flammable_blocks, outline_differs, liquid_containers, neighbour_classes, place_classes, place_on_classes, poi_states, precipitation_classes, push_reactions, toggle_sound_blocks, toggle_sounds_off, toggle_sounds_on, button_tick_blocks, button_ticks, plate_weight_blocks, plate_weights, unbreakable_blocks, random_tick_classes, removal_classes, shape_classes, small_stack_items, small_stack_sizes, tick_classes, state_facts, state_fluids, state_mirrors_front_back, state_mirrors_left_right, state_occlusion, state_turns, survive_classes, waterloggable_blocks}
-import world.block_flags.{AIR, BLOCK_ENTITY, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, SOLID_RENDER, state_flags}
+import world.block_flags.{AIR, BLOCK_ENTITY, COLLISION_TOP_FULL, LARGE_COLLISION, LIGHT_DAMPENING_SHIFT, LIGHT_EMISSION_SHIFT, OFFSET, RANDOMLY_TICKING, SOLID_RENDER, state_flags}
 import world.chunk.{BlockStates}
 import world.collision_shapes.{BOX_FLOOR, BOX_UNIT}
 import world.fluid_faces.{COVER_WORDS, FACE_FLOOR, FACE_UNIT, FLUID_FACE_BITS, face_rects, face_starts, fluid_covers, moving_boxes, moving_grids, moving_starts, moving_states, offset_blocks, state_fluid_faces}
@@ -488,6 +488,15 @@ impl BlockSet {
         return self.words[w] & (1u64 << u64(block & 63)) != 0
     }
 
+    /// The set with room for `blocks` blocks, holding what it held.
+    pub fn widened(self, blocks: u32) -> BlockSet {
+        var words = self.words.copy()
+        while words.len() < usize((blocks + 63) / 64) {
+            words.push(0)
+        }
+        return BlockSet { words: words }
+    }
+
     pub unsafe fn words_ptr(self) -> *const u64 {
         unsafe { return self.words.as_ptr() }
     }
@@ -773,6 +782,33 @@ pub struct Known {
     pub sculk_shrieker_summon_wl: u32
     pub sculk_sensor_state: u32
     pub sculk_sensor_wl: u32
+}
+
+/// A plugin's custom block as `Facts.with_blocks` adds it (CAL-1565): the vanilla block whose
+/// classes, reactions, sounds and instrument it takes, so the world's code treats it as that
+/// block, and each of its states in order.
+pub struct ExtraBlockFacts {
+    pub template: u32
+    pub states: List<ExtraStateFacts>
+}
+
+/// One of a custom block's states: the vanilla state whose flags, facts, fluid, occlusion and
+/// shapes it starts from, and what it has of its own in their place.
+pub struct ExtraStateFacts {
+    pub template: u32
+    /// The light it gives and takes away, each from 0 to 15.
+    pub light: i32? = none
+    pub opacity: i32? = none
+    pub block_entity: bool? = none
+    pub random_ticks: bool? = none
+    pub replaceable: bool? = none
+    pub conductor: bool? = none
+    /// Its collision shape, as boxes of `[x0, y0, z0, x1, y1, z1]` in blocks, from which its
+    /// legacy solidity, sturdy faces, full faces and top are worked out.
+    pub collision: List<List<f64>>? = none
+    /// Its weak and strong signal toward each direction, 6 each in `Direction` order.
+    pub weak: List<u8>? = none
+    pub strong: List<u8>? = none
 }
 
 impl Facts {
@@ -1069,6 +1105,99 @@ impl Facts {
     pub fn retagged(self, blocks: Registry, fluids: Registry) -> Facts {
         var out = self.copy()
         out.tags = Shared(TagTables.of(blocks, fluids, self.block_count))
+        return out
+    }
+
+    /// These facts with plugins' custom blocks after vanilla's (CAL-1565), `codec` these facts'
+    /// codec with the same blocks added by `StateCodec.with_blocks` and `table` the heightmaps'
+    /// view with their states, `BlockStates.with_states`. Each block and state gets a row in every
+    /// table, so a custom state is looked up exactly as a vanilla one, by its ID, with no other
+    /// check: it's its template's but for what it has of its own. Facts with no custom blocks are
+    /// these. Panics if `codec` doesn't have the blocks' states after these facts' own, or a
+    /// template isn't a vanilla block or state.
+    @track_caller
+    pub fn with_blocks(self, codec: own StateCodec, table: own BlockStates, extra: List<ExtraBlockFacts>) -> Facts {
+        if extra.is_empty() {
+            return self.copy()
+        }
+        let vanilla_states = u32.wrap(self.t.value.blocks_of.len())
+        var t = self.t.value.copy()
+        var count = self.block_count
+        for b in extra {
+            if b.template >= self.block_count {
+                panic("custom block {count}'s template {b.template} isn't a vanilla block")
+            }
+            if codec.state_count(count) != u32.wrap(b.states.len()) {
+                panic("custom block {count} has {b.states.len()} states, and its codec {codec.state_count(count)}")
+            }
+            let from = usize(b.template)
+            t.classes.push(t.classes[from])
+            t.survive.push(t.survive[from])
+            t.place_on.push(t.place_on[from])
+            t.shapes.push(t.shapes[from])
+            t.neighbours.push(t.neighbours[from])
+            t.places.push(t.places[from])
+            t.removals.push(t.removals[from])
+            t.ticks.push(t.ticks[from])
+            t.random_ticks.push(t.random_ticks[from])
+            t.precipitation.push(t.precipitation[from])
+            t.signal_kinds.push(t.signal_kinds[from])
+            t.analogs.push(t.analogs[from])
+            t.push_reactions.push(t.push_reactions[from])
+            t.ignite.push(t.ignite[from])
+            t.burn.push(t.burn[from])
+            t.instruments.push(t.instruments[from])
+            t.multiface_has_faces.push(0)
+            t.multiface_slot.push(0xFFFF)
+            for s in b.states {
+                if s.template >= vanilla_states {
+                    panic("custom block {count}'s state template {s.template} isn't a vanilla state")
+                }
+                let at = usize(s.template)
+                t.blocks_of.push(u16.wrap(count))
+                t.flag_bits.push(extra_state_flags(t.flag_bits[at], s))
+                t.facts.push(extra_facts(t.facts[at], s))
+                t.fluids.push(t.fluids[at])
+                t.occlusion.push(t.occlusion[at])
+                t.turns.push(0)
+                t.mirrors_left_right.push(0)
+                t.mirrors_front_back.push(0)
+                t.fluid_face_of.push(t.fluid_face_of[at])
+                t.move_shapes.push(t.move_shapes[at])
+                t.multiface_faces.push(0)
+                for d in 0..6usize {
+                    let weak = match s.weak {
+                        some(w) => w[d],
+                        none => t.weak_signals[at * 6 + d],
+                    }
+                    let strong = match s.strong {
+                        some(w) => w[d],
+                        none => t.strong_signals[at * 6 + d],
+                    }
+                    t.weak_signals.push(weak)
+                    t.strong_signals.push(strong)
+                }
+            }
+            count += 1
+        }
+        if codec.total() != u32.wrap(t.blocks_of.len()) {
+            panic("the codec has {codec.total()} states, and the facts {t.blocks_of.len()}")
+        }
+        // The sets a block is in, as its template is.
+        t.signal_sources = widened_like(t.signal_sources, extra, self.block_count, count)
+        t.analog_blocks = widened_like(t.analog_blocks, extra, self.block_count, count)
+        t.unbreakable = widened_like(t.unbreakable, extra, self.block_count, count)
+        t.flammable = widened_like(t.flammable, extra, self.block_count, count)
+        t.waterlogged_blocks = widened_like(t.waterlogged_blocks, extra, self.block_count, count)
+        t.containers = widened_like(t.containers, extra, self.block_count, count)
+        t.dynamic = widened_like(t.dynamic, extra, self.block_count, count)
+        t.is_multiface = t.is_multiface.widened(count)
+        t.is_sculk_vein_class = t.is_sculk_vein_class.widened(count)
+        var out = self.copy()
+        out.codec = codec
+        out.table = table
+        out.block_count = count
+        out.t = Shared(t)
         return out
     }
 
@@ -2159,6 +2288,145 @@ fn block_ids(blocks: List<u32>) -> List<i32> {
         out.push(i32.wrap(b))
     }
     return out
+}
+
+// `set` with room for `count` blocks, and each of `extra`'s, numbered from `first`, in it where
+// its template is.
+fn widened_like(set: BlockSet, extra: List<ExtraBlockFacts>, first: u32, count: u32) -> BlockSet {
+    var out = set.widened(count)
+    for i in 0..extra.len() {
+        if set.contains(extra[i].template) {
+            out.add(first + u32.wrap(i))
+        }
+    }
+    return out
+}
+
+/// A custom state's flags, as `world.block_flags` names them: its template's, `template`, with
+/// its own light, opacity, block entity, random ticks and collision shape in their place. A
+/// custom state isn't offset by where it is, since the offsets are by vanilla block (CAL-1565).
+pub fn extra_state_flags(template: u32, s: ExtraStateFacts) -> u32 {
+    var f = template & ~OFFSET
+    if let light = s.light {
+        f = (f & ~(15u32 << LIGHT_EMISSION_SHIFT)) | (u32.wrap(light & 15) << LIGHT_EMISSION_SHIFT)
+    }
+    if let opacity = s.opacity {
+        f = (f & ~(15u32 << LIGHT_DAMPENING_SHIFT)) | (u32.wrap(opacity & 15) << LIGHT_DAMPENING_SHIFT)
+    }
+    if let be = s.block_entity {
+        f = if be { f | BLOCK_ENTITY } else { f & ~BLOCK_ENTITY }
+    }
+    if let ticks = s.random_ticks {
+        f = if ticks { f | RANDOMLY_TICKING } else { f & ~RANDOMLY_TICKING }
+    }
+    if let boxes = s.collision {
+        f &= ~(COLLISION_TOP_FULL | LARGE_COLLISION)
+        if face_covered(boxes, UP, 0, 16) {
+            f |= COLLISION_TOP_FULL
+        }
+        for b in boxes {
+            if b[0] < 0.0 or b[1] < 0.0 or b[2] < 0.0 or b[3] > 1.0 or b[4] > 1.0 or b[5] > 1.0 {
+                f |= LARGE_COLLISION
+            }
+        }
+    }
+    return f
+}
+
+// A custom state's facts, as `world.block_facts` names them: its template's, `template`, with its
+// own replaceability, conduction and collision shape in their place. Its legacy solidity is
+// `calculateSolid`'s: a shape whose bounds average at least 0.7291666666666666 on a side, or
+// reach a block's height. A face is sturdy as `isFaceSturdy` has it of a shape on sixteenths:
+// `FULL` where the face is covered, `CENTER` its middle 4 by 4, and `RIGID` its ring 2 wide.
+fn extra_facts(template: u32, s: ExtraStateFacts) -> u32 {
+    var f = template
+    if let r = s.replaceable {
+        f = if r { f | REPLACEABLE } else { f & ~REPLACEABLE }
+    }
+    if let c = s.conductor {
+        f = if c { f | REDSTONE_CONDUCTOR } else { f & ~REDSTONE_CONDUCTOR }
+    }
+    let boxes = s.collision else return f
+    let faces = 63u32
+    f &= ~(SOLID | COLLISION_EMPTY | COLLISION_FULL_BLOCK | COLLISION_TOP_ANY | (faces << STURDY_FULL_SHIFT) | (faces << STURDY_CENTER_SHIFT) | (faces << STURDY_RIGID_SHIFT) | (faces << COLLISION_FACE_SHIFT))
+    if boxes.is_empty() {
+        return f | COLLISION_EMPTY
+    }
+    var low: List<f64> = [boxes[0][0], boxes[0][1], boxes[0][2]]
+    var high: List<f64> = [boxes[0][3], boxes[0][4], boxes[0][5]]
+    for b in boxes {
+        for a in 0..3usize {
+            low[a] = if b[a] < low[a] { b[a] } else { low[a] }
+            high[a] = if b[a + 3] > high[a] { b[a + 3] } else { high[a] }
+        }
+    }
+    let size = ((high[0] - low[0]) + (high[1] - low[1]) + (high[2] - low[2])) / 3.0
+    if size >= 0.7291666666666666 or high[1] - low[1] >= 1.0 {
+        f |= SOLID
+    }
+    if high[1] >= 1.0 {
+        f |= COLLISION_TOP_ANY
+    }
+    var full_faces: u32 = 0
+    for d in 0..6 {
+        let bit = 1u32 << u32.wrap(d)
+        if face_covered(boxes, d, 0, 16) {
+            full_faces |= bit
+            f |= (bit << STURDY_FULL_SHIFT) | (bit << COLLISION_FACE_SHIFT)
+        }
+        if face_covered(boxes, d, 6, 10) {
+            f |= bit << STURDY_CENTER_SHIFT
+        }
+        if ring_covered(boxes, d) {
+            f |= bit << STURDY_RIGID_SHIFT
+        }
+    }
+    if full_faces == faces {
+        f |= COLLISION_FULL_BLOCK
+    }
+    return f
+}
+
+// Whether `boxes` cover their block's face toward `d` from sixteenth `from` to `to` on both of
+// the face's axes, each sixteenth by its middle.
+fn face_covered(boxes: List<List<f64>>, d: i32, from: i32, to: i32) -> bool {
+    for u in from..to {
+        for v in from..to {
+            if not cell_covered(boxes, d, u, v) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Whether `boxes` cover the ring 2 sixteenths wide round the face toward `d`.
+fn ring_covered(boxes: List<List<f64>>, d: i32) -> bool {
+    for u in 0..16 {
+        for v in 0..16 {
+            if (u < 2 or u >= 14 or v < 2 or v >= 14) and not cell_covered(boxes, d, u, v) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Whether a box touching the face toward `d` covers its sixteenth `u`, `v` there.
+fn cell_covered(boxes: List<List<f64>>, d: i32, u: i32, v: i32) -> bool {
+    let cu = (f64(u) + 0.5) / 16.0
+    let cv = (f64(v) + 0.5) / 16.0
+    // The axis the face is across, and the two along it.
+    let across = if d <= UP { 1usize } else if d <= SOUTH { 2usize } else { 0usize }
+    let (a, b) = if across == 1 { (0usize, 2usize) } else if across == 2 { (0usize, 1usize) } else { (2usize, 1usize) }
+    let positive = d == UP or d == SOUTH or d == EAST
+    for x in boxes {
+        let touches = if positive { x[across + 3] >= 1.0 } else { x[across] <= 0.0 }
+        if touches and x[a] <= cu and cu <= x[a + 3] and x[b] <= cv and cv <= x[b + 3] {
+            return true
+        }
+    }
+    return false
 }
 
 // A table of how far states are from others, as u32s that wrap, as small signed numbers.

@@ -1,0 +1,1620 @@
+/// Plugins' custom registry entries (P7.13a, CAL-1565, D2274): the blocks with their states,
+/// items, data component types, block entity types, entity types, fluids, menus, particles,
+/// sounds, recipe types and serializers, command argument types, mob effects, enchantments and
+/// the rest of `calcite_v1`'s `Registry` values, which `registry_register` and
+/// `block_states_register` add while plugins load, before the world does.
+///
+/// Every registry is append-only: an entry's runtime numeric ID is its vanilla registry's size
+/// plus its place among the custom ones, so a vanilla ID is never moved and code that reads a
+/// table by ID reads a vanilla entry exactly as it did. Once loading is over the entries are
+/// frozen, and the custom blocks' states are added after vanilla's to the state codec, the
+/// heightmaps' table and the world's block facts, one row each, so a custom state is read, saved
+/// and looked up exactly as a vanilla one, with no check in the hot path. A server with no custom
+/// entries keeps vanilla's tables as they are.
+///
+/// Saves name every entry by its namespaced ID, as vanilla's do: a chunk's palette names a custom
+/// block's state as `{id: "create:cogwheel", properties: {...}}`, and an item, entity or block
+/// entity by its `id`, so a world keeps its custom content across plugin updates that renumber
+/// it, and a world with none is vanilla's format byte for byte.
+///
+/// A definition is an NBT compound in network form (`NbtIo.writeAnyTag`), its keys per registry
+/// as each `*Def` here reads them. Keys a definition doesn't have take their defaults, and keys
+/// this host doesn't know are kept in `Entry.definition` for the plugin or a later host.
+module plugin.registries
+
+import chat.component.{Component}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
+import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
+import protocol.wire.{DecodeError, Reader, Writer}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import world.chunk.{BlockStates, MOTION_BLOCKING}
+import world.pos.{BlockPos}
+import world.states.{ExtraBlock, StateCodec}
+import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, extra_state_flags}
+
+/// How many registries `calcite_v1`'s `Registry` enum has.
+pub const REGISTRY_COUNT: u32 = 25
+
+/// A custom block's callbacks, a bit each in `BlockDef.callbacks`: which of vanilla's block
+/// methods its plugin handles for it, `neighborChanged`, `tick`, `randomTick`, `useWithoutItem`
+/// and `useItemOn`, `playerDestroy` and `onPlace`.
+pub const BLOCK_NEIGHBOR: u32 = 1
+pub const BLOCK_TICK: u32 = 2
+pub const BLOCK_RANDOM_TICK: u32 = 4
+pub const BLOCK_USE: u32 = 8
+pub const BLOCK_BREAK: u32 = 16
+pub const BLOCK_PLACE: u32 = 32
+
+/// A custom entity's callbacks, a bit each in `EntityDef.callbacks`: its tick, its movement and
+/// physics, its collision with other entities, a player's interaction with it and its hurt.
+pub const ENTITY_TICK: u32 = 1
+pub const ENTITY_PHYSICS: u32 = 2
+pub const ENTITY_COLLIDE: u32 = 4
+pub const ENTITY_INTERACT: u32 = 8
+pub const ENTITY_HURT: u32 = 16
+
+// The most states one custom block can have, as vanilla's state IDs fit in a `VarInt` and its
+// palettes in 31 bits.
+const MAX_BLOCK_STATES: u32 = 65536
+
+/// A value's shape on the wire and in NBT, which a custom data component type, particle,
+/// recipe serializer or argument type gives for its values (`DataComponentType`'s
+/// `StreamCodec` and `Codec`). In a definition it's a string, `"int"` and so on, or a compound,
+/// `{type: "list", of: ...}`, `{type: "optional", of: ...}` or `{type: "record", fields: [{name,
+/// type}, ...]}`. An optional is only a record's field, which NBT leaves out when it's empty.
+pub enum Codec {
+    Unit
+    Bool
+    Byte
+    Short
+    Int
+    Long
+    Float
+    Double
+    VarInt
+    VarLong
+    Str
+    Id
+    Nbt
+    Uuid
+    BlockPos
+    List(Box<Codec>)
+    Optional(Box<Codec>)
+    Record(List<(String, Codec)>)
+}
+
+impl Codec {
+    /// The shape `tag` gives, or why it isn't one.
+    pub fn parse(tag: Tag) -> Codec ! String {
+        match tag {
+            Tag.Str(name) => return try simple_codec(name),
+            Tag.Compound(m) => {
+                let kind = try str_key(m, "type")
+                if kind == "list" or kind == "optional" {
+                    if not m.contains("of") {
+                        fail "a {kind} codec has no `of`"
+                    }
+                    let inner = try Codec.parse(m["of"])
+                    return if kind == "list" { Codec.List(Box(inner)) } else { Codec.Optional(Box(inner)) }
+                }
+                if kind == "record" {
+                    if not m.contains("fields") {
+                        fail "a record codec has no `fields`"
+                    }
+                    let Tag.List(fields) = m["fields"] else fail "a record codec's `fields` isn't a list"
+                    var out = List<(String, Codec)>()
+                    for f in fields {
+                        let Tag.Compound(fm) = f else fail "a record's field isn't a compound"
+                        let name = try str_key(fm, "name")
+                        if not fm.contains("type") {
+                            fail "the record field {name} has no `type`"
+                        }
+                        for (seen, _) in out {
+                            if seen == name {
+                                fail "the record has two fields named {name}"
+                            }
+                        }
+                        out.push((name, try Codec.parse(fm["type"])))
+                    }
+                    return Codec.Record(out)
+                }
+                return try simple_codec(kind)
+            },
+            _ => fail "a codec is a string or a compound, not {tag.type_name()}",
+        }
+    }
+
+    /// Writes `tag`, a value of this shape as NBT holds it, as the wire carries it, or says why
+    /// it isn't one.
+    pub fn write(self, tag: Tag, w: mut Writer) ! String {
+        match self {
+            Codec.Unit => {},
+            Codec.Bool => {
+                let v = tag.number_bool() else fail "not a bool: {tag.to_snbt()}"
+                w.bool(v)
+            },
+            Codec.Byte => {
+                let Tag.Byte(v) = tag else fail "not a byte: {tag.to_snbt()}"
+                w.i8(v)
+            },
+            Codec.Short => {
+                let Tag.Short(v) = tag else fail "not a short: {tag.to_snbt()}"
+                w.i16(v)
+            },
+            Codec.Int => {
+                let Tag.Int(v) = tag else fail "not an int: {tag.to_snbt()}"
+                w.i32(v)
+            },
+            Codec.VarInt => {
+                let Tag.Int(v) = tag else fail "not an int: {tag.to_snbt()}"
+                w.varint(v)
+            },
+            Codec.Long => {
+                let Tag.Long(v) = tag else fail "not a long: {tag.to_snbt()}"
+                w.i64(v)
+            },
+            Codec.VarLong => {
+                let Tag.Long(v) = tag else fail "not a long: {tag.to_snbt()}"
+                w.varlong(v)
+            },
+            Codec.Float => {
+                let Tag.Float(v) = tag else fail "not a float: {tag.to_snbt()}"
+                w.f32(v)
+            },
+            Codec.Double => {
+                let Tag.Double(v) = tag else fail "not a double: {tag.to_snbt()}"
+                w.f64(v)
+            },
+            Codec.Str => {
+                let Tag.Str(v) = tag else fail "not a string: {tag.to_snbt()}"
+                w.string(v, 32767)
+            },
+            Codec.Id => {
+                let Tag.Str(v) = tag else fail "not an ID: {tag.to_snbt()}"
+                let id = try Identifier.parse(v)
+                w.string(id.to_string(), 32767)
+            },
+            Codec.Nbt => w.nbt(tag),
+            Codec.Uuid => {
+                let Tag.IntArray(v) = tag else fail "not a UUID: {tag.to_snbt()}"
+                if v.len() != 4 {
+                    fail "a UUID has 4 ints, not {v.len()}"
+                }
+                for x in v {
+                    w.i32(x)
+                }
+            },
+            Codec.BlockPos => {
+                let Tag.IntArray(v) = tag else fail "not a block position: {tag.to_snbt()}"
+                if v.len() != 3 {
+                    fail "a block position has 3 ints, not {v.len()}"
+                }
+                w.i64(pack_pos(v[0], v[1], v[2]))
+            },
+            Codec.List(of) => {
+                let Tag.List(items) = tag else fail "not a list: {tag.to_snbt()}"
+                w.varint(i32.wrap(items.len()))
+                for item in items {
+                    try of.value.write(item, mut w)
+                }
+            },
+            Codec.Optional(of) => {
+                // A value that's there; a field that isn't is written by its record.
+                w.bool(true)
+                try of.value.write(tag, mut w)
+            },
+            Codec.Record(fields) => {
+                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
+                for (name, codec) in fields {
+                    match codec {
+                        Codec.Optional(_) => if not m.contains(name) {
+                            w.bool(false)
+                            continue
+                        },
+                        _ => if not m.contains(name) {
+                            fail "no field {name} in {tag.to_snbt()}"
+                        },
+                    }
+                    try codec.write(m[name], mut w)
+                }
+            },
+        }
+    }
+
+    /// Reads a value of this shape off the wire, as NBT holds it, or says why it doesn't read.
+    pub fn read(self, r: mut Reader) -> Tag ! DecodeError {
+        return match self {
+            Codec.Unit => Tag.Compound(JavaHashMap<String, Tag>()),
+            Codec.Bool => Tag.Byte(if (try r.bool()) { 1 } else { 0 }),
+            Codec.Byte => Tag.Byte(try r.i8()),
+            Codec.Short => Tag.Short(try r.i16()),
+            Codec.Int => Tag.Int(try r.i32()),
+            Codec.VarInt => Tag.Int(try r.varint()),
+            Codec.Long => Tag.Long(try r.i64()),
+            Codec.VarLong => Tag.Long(try r.varlong()),
+            Codec.Float => Tag.Float(try r.f32()),
+            Codec.Double => Tag.Double(try r.f64()),
+            Codec.Str => Tag.Str(try r.string(32767)),
+            Codec.Id => {
+                let text = try r.string(32767)
+                match Identifier.parse(text) {
+                    ok(id) => Tag.Str(id.to_string()),
+                    err(e) => fail DecodeError { message: e },
+                }
+            },
+            Codec.Nbt => try r.nbt(Accounter.new(2097152, 512)),
+            Codec.Uuid => {
+                var v = List<i32>()
+                for _ in 0..4 {
+                    v.push(try r.i32())
+                }
+                Tag.IntArray(v)
+            },
+            Codec.BlockPos => {
+                let packed = try r.i64()
+                Tag.IntArray([i32.wrap(packed >> 38), i32.wrap((packed << 52) >> 52), i32.wrap((packed << 26) >> 38)])
+            },
+            Codec.List(of) => {
+                let n = try r.varint()
+                if n < 0 or usize.wrap(n) > r.left() {
+                    fail DecodeError { message: "a list of {n} values is longer than what's left" }
+                }
+                var items = List<Tag>()
+                for _ in 0..n {
+                    items.push(try of.value.read(mut r))
+                }
+                Tag.List(items)
+            },
+            Codec.Optional(of) => {
+                if not (try r.bool()) {
+                    fail DecodeError { message: "an optional value that isn't there has no value" }
+                }
+                try of.value.read(mut r)
+            },
+            Codec.Record(fields) => {
+                var m = JavaHashMap<String, Tag>()
+                for (name, codec) in fields {
+                    match codec {
+                        Codec.Optional(of) => {
+                            if try r.bool() {
+                                m.insert(name.copy(), try of.value.read(mut r))
+                            }
+                        },
+                        _ => m.insert(name.copy(), try codec.read(mut r)),
+                    }
+                }
+                Tag.Compound(m)
+            },
+        }
+    }
+
+    /// Whether `tag` is a value of this shape as NBT holds it, or why not: what saving and
+    /// reading a custom component checks.
+    pub fn check(self, tag: Tag) ! String {
+        var w = Writer.new()
+        try self.write(tag, mut w)
+    }
+}
+
+/// A custom block, from its definition: `template` (default `minecraft:stone`), the vanilla
+/// block whose behavior the world's code gives it; `hardness` and `resistance`; `sound`, a
+/// `minecraft:block_sound_set`; `light` and `opacity`, from 0 to 15; `collision` and `outline`,
+/// lists of boxes `[x0, y0, z0, x1, y1, z1]` in sixteenths; `weak` and `strong`, its redstone
+/// signal toward every side, or `conductor`; `replaceable`, `random_ticks`; `callbacks`, a list
+/// of `neighbor`, `tick`, `random_tick`, `use`, `break` and `place`; `block_entity`, its block
+/// entity type; `item`, its block item; and its states, `properties`, `default` and `states`, as
+/// `block_states_register` reads them.
+pub struct BlockDef {
+    pub template: String = "minecraft:stone"
+    pub hardness: f32 = 1.5f32
+    pub resistance: f32 = 6.0f32
+    pub sound: String = "minecraft:stone"
+    pub base: StateSettings = StateSettings()
+    pub callbacks: u32 = 0
+    pub block_entity: String? = none
+    pub item: String? = none
+    /// Its properties in name order, each with its values, its default state's offset, and its
+    /// states' settings, one for each, with the overrides `states` gives applied.
+    pub properties: List<(String, List<String>)> = List<(String, List<String>)>()
+    pub default_offset: u32 = 0
+    pub states: List<StateSettings> = List<StateSettings>()
+    /// Its first state's ID, once its states are numbered.
+    pub first_state: u32 = 0
+    pub numbered: bool = false
+}
+
+/// What one of a custom block's states has of its own: its light and opacity, its shapes, its
+/// redstone signal, and whether it's replaceable, ticks randomly or conducts.
+pub struct StateSettings {
+    pub light: i32? = none
+    pub opacity: i32? = none
+    pub collision: List<List<f64>>? = none
+    pub outline: List<List<f64>>? = none
+    pub weak: List<u8>? = none
+    pub strong: List<u8>? = none
+    pub conductor: bool? = none
+    pub replaceable: bool? = none
+    pub random_ticks: bool? = none
+}
+
+/// A custom item: `max_stack`, from 1 to 99 (default 64), `components`, the components every
+/// stack of it has unless it says otherwise, and `block`, the block it places.
+pub struct ItemDef {
+    pub max_stack: i32 = 64
+    pub components: Tag? = none
+    pub block: String? = none
+}
+
+/// A custom data component type: `codec`, its value's shape on the wire and in NBT; `persistent`
+/// (default true), whether a stack's saved with it; `synced` (default true), whether clients are
+/// sent it.
+pub struct ComponentDef {
+    pub codec: Codec
+    pub persistent: bool = true
+    pub synced: bool = true
+}
+
+/// A custom block entity type: `blocks`, the blocks it can be at; `ticks`, whether it ticks; and
+/// `sync`, whether a change is sent to its chunk's players as `block_entity_data`.
+pub struct BlockEntityDef {
+    pub blocks: List<String> = List<String>()
+    pub ticks: bool = false
+    pub sync: bool = true
+}
+
+/// A custom entity type: `width`, `height` and `eye_height`; `category`, the mob category it
+/// spawns in (default `misc`); `tracking_range` in chunks and `update_interval` in ticks, as
+/// `EntityType.Builder` has them; `fire_immune`; `summonable`; its own synced data, `data`, a
+/// list of `{name, index, serializer, codec, default}` after its base's; and `callbacks`, a list
+/// of `tick`, `physics`, `collide`, `interact` and `hurt`.
+pub struct EntityDef {
+    pub width: f32 = 0.6f32
+    pub height: f32 = 1.8f32
+    pub eye_height: f32 = 1.53f32
+    pub category: String = "misc"
+    pub tracking_range: i32 = 5
+    pub update_interval: i32 = 3
+    pub fire_immune: bool = false
+    pub summonable: bool = true
+    pub data: List<DataSlot> = List<DataSlot>()
+    pub callbacks: u32 = 0
+}
+
+/// One of a custom entity's `SynchedEntityData` slots: its name, its index in the entity's data,
+/// the `EntityDataSerializers` ID its client reads it with, its value's shape and its default.
+pub struct DataSlot {
+    pub name: String
+    pub index: u8
+    pub serializer: i32
+    pub codec: Codec
+    pub default: Tag
+}
+
+/// A custom fluid: `block`, its fluid block; `bucket`, its bucket item; `tick_rate`; `spread`,
+/// how far it flows on flat ground; `source_conversion`, whether two sources make a third; and
+/// `falling`, whether it has falling states.
+pub struct FluidDef {
+    pub block: String? = none
+    pub bucket: String? = none
+    pub tick_rate: i32 = 5
+    pub spread: i32 = 4
+    pub source_conversion: bool = true
+}
+
+/// A custom menu type, which `open_screen` opens: `slots`, how many it has, and `screen`, the
+/// vanilla menu type a client without the mod is shown, if any.
+pub struct MenuDef {
+    pub slots: i32 = 0
+    pub screen: String? = none
+}
+
+/// A custom particle type: `always_show`, whether it shows at any distance, and `codec`, its
+/// options' shape, `unit` for none.
+pub struct ParticleDef {
+    pub always_show: bool = false
+    pub codec: Codec
+}
+
+/// A custom sound event: `range`, the fixed distance it's heard at, or none for its volume's.
+pub struct SoundDef {
+    pub range: f32? = none
+}
+
+/// A custom recipe serializer: `codec`, its recipes' shape on the wire and in data packs.
+pub struct SerializerDef {
+    pub codec: Codec
+}
+
+/// A custom command argument type: `codec`, its properties' shape in `commands`, and
+/// `fallback`, the vanilla argument type a client without the mod is sent in its place (default
+/// `brigadier:string`).
+pub struct ArgumentDef {
+    pub codec: Codec
+    pub fallback: String = "brigadier:string"
+}
+
+/// A custom mob effect: `category`, `beneficial`, `harmful` or `neutral`; `color`, its particles'
+/// color as `0xRRGGBB`; and `instant`.
+pub struct EffectDef {
+    pub category: String = "neutral"
+    pub color: i32 = 0
+    pub instant: bool = false
+}
+
+/// What a custom entry is, as its registry reads its definition.
+pub enum Def {
+    Block(BlockDef)
+    Item(ItemDef)
+    Component(ComponentDef)
+    BlockEntity(BlockEntityDef)
+    Entity(EntityDef)
+    Fluid(FluidDef)
+    Menu(MenuDef)
+    Particle(ParticleDef)
+    Sound(SoundDef)
+    Serializer(SerializerDef)
+    Argument(ArgumentDef)
+    Effect(EffectDef)
+    /// An entry Calcite keeps as its definition says, such as a recipe type, an enchantment with
+    /// its effects, a biome or a damage type, whose data pack contents are its definition.
+    Data
+}
+
+/// One custom entry.
+pub struct Entry {
+    /// Its registry, a `calcite_v1` `Registry` value.
+    pub registry: u32
+    /// Its namespaced ID, such as `create:cogwheel`.
+    pub name: String
+    /// Its runtime numeric ID, after its vanilla registry's.
+    pub id: u32
+    /// The plugin that registered it, by the host's number for it.
+    pub plugin: u32
+    pub definition: Tag
+    pub def: Def
+}
+
+/// A table of network IDs for one connection, or for every connection, that numbers a
+/// registry's entries as a client's mods do, `registry_remap`'s. A registry with no table keeps
+/// the server's IDs, so a client with no remapping costs one check per registry.
+pub struct RemapTable {
+    // Each registry's map, from the server's ID to the client's, by `Registry` value.
+    maps: List<Map<u32, u32>?> = List<Map<u32, u32>?>()
+    // How many registries have one.
+    pub count: u32 = 0
+}
+
+impl RemapTable {
+    /// Sets the registry's map to `mapping`, little-endian `u32` pairs: the server's ID, then
+    /// the client's. An empty mapping takes the registry's away. Gives `bad_argument` for a
+    /// registry that isn't one, a mapping that isn't whole pairs, or one that maps two IDs to
+    /// one.
+    pub fn set(mut self, registry: u32, mapping: List<u8>) -> i32 {
+        if registry >= REGISTRY_COUNT or mapping.len() % 8 != 0 {
+            return STATUS_BAD_ARGUMENT
+        }
+        while self.maps.len() < usize(REGISTRY_COUNT) {
+            self.maps.push(none)
+        }
+        var map = Map<u32, u32>()
+        var seen = Set<u32>()
+        var at: usize = 0
+        while at < mapping.len() {
+            let from = le_u32(mapping, at)
+            let to = le_u32(mapping, at + 4)
+            if map.contains(from) or seen.contains(to) {
+                return STATUS_BAD_ARGUMENT
+            }
+            map.insert(from, to)
+            seen.insert(to)
+            at += 8
+        }
+        let had = self.maps[usize(registry)] != none
+        if map.is_empty() {
+            self.maps[usize(registry)] = none
+            if had {
+                self.count -= 1
+            }
+        } else {
+            self.maps[usize(registry)] = some(map)
+            if not had {
+                self.count += 1
+            }
+        }
+        return STATUS_OK
+    }
+
+    /// The client's ID for the server's `id` in the registry, `id` itself where nothing maps it.
+    pub fn apply(self, registry: u32, id: u32) -> u32 {
+        if self.count == 0 or usize(registry) >= self.maps.len() {
+            return id
+        }
+        if let map = self.maps[usize(registry)] {
+            return map.get(id) ?? id
+        }
+        return id
+    }
+
+    /// Whether the registry has a map.
+    pub fn has(self, registry: u32) -> bool {
+        return usize(registry) < self.maps.len() and self.maps[usize(registry)] != none
+    }
+}
+
+/// Every plugin's custom entries.
+pub struct PluginRegistries {
+    // Each registry's vanilla size, by `Registry` value, which its custom IDs go on from.
+    bases: List<u32>
+    // Each registry's entries, by `Registry` value, and every entry's place by registry and
+    // name.
+    entries: List<List<Entry>>
+    by_name: List<Map<String, u32>>
+    // Vanilla's block states, which custom blocks' go on from, and how many there are now.
+    vanilla_states: u32
+    states: u32
+    frozen: bool = false
+    /// The IDs every connection's client is sent, `remap` for all.
+    pub server_remap: RemapTable = RemapTable()
+    /// Why the last call that failed did, for `last_error`.
+    pub last_error: String = String()
+}
+
+impl PluginRegistries {
+    /// Registries whose vanilla sizes are `bases`, by `Registry` value, with vanilla's states
+    /// numbering `states`; a registry past `bases` has no vanilla entries.
+    pub fn new(bases: List<u32>, states: u32) -> PluginRegistries {
+        var b = bases.copy()
+        while b.len() < usize(REGISTRY_COUNT) {
+            b.push(0)
+        }
+        var entries = List<List<Entry>>()
+        var by_name = List<Map<String, u32>>()
+        for _ in 0..REGISTRY_COUNT {
+            entries.push(List<Entry>())
+            by_name.push(Map<String, u32>())
+        }
+        return PluginRegistries { bases: b, entries: entries, by_name: by_name, vanilla_states: states, states: states }
+    }
+
+    /// Registries over the server's `registries`, each `Registry` value's vanilla size the size
+    /// of the registry it names, with `states` vanilla's block states.
+    pub fn of(registries: Registries, states: u32) -> PluginRegistries {
+        var bases = List<u32>()
+        for r in 0..REGISTRY_COUNT {
+            bases.push(vanilla_size(registries, r))
+        }
+        return PluginRegistries.new(bases, states)
+    }
+
+    /// Whether any plugin added an entry.
+    pub fn is_empty(self) -> bool {
+        for list in self.entries {
+            if not list.is_empty() {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Whether loading is over, so nothing more can be added.
+    pub fn is_frozen(self) -> bool {
+        return self.frozen
+    }
+
+    /// Ends loading: a custom block with no states given has one, and nothing more can be added.
+    pub fn freeze(mut self) {
+        if self.frozen {
+            return
+        }
+        self.number_last_block()
+        self.frozen = true
+    }
+
+    /// The vanilla size of the registry, which its custom IDs go on from.
+    pub fn base(self, registry: u32) -> u32 {
+        return if registry < REGISTRY_COUNT { self.bases[usize(registry)] } else { 0 }
+    }
+
+    /// The registry's custom entries, in ID order.
+    pub fn custom(self, registry: u32) -> List<Entry> {
+        if registry >= REGISTRY_COUNT {
+            return List<Entry>()
+        }
+        return self.entries[usize(registry)].copy()
+    }
+
+    /// How many custom entries the registry has.
+    pub fn custom_count(self, registry: u32) -> u32 {
+        return if registry < REGISTRY_COUNT { u32.wrap(self.entries[usize(registry)].len()) } else { 0 }
+    }
+
+    /// `registry_register`: adds `name`, for the plugin numbered `plugin` whose namespace is
+    /// `namespace`, to the registry, as `definition` says, giving its status and its handle. A
+    /// name without a namespace is in the plugin's. Gives `wrong_phase` once loading is over,
+    /// `bad_argument` for a registry that isn't one, a name in another namespace or one that isn't
+    /// an ID, or a definition that doesn't read, and `conflict` for a name that's taken.
+    pub fn register(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>) -> (i32, AbiHandle) {
+        if self.frozen {
+            return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
+        }
+        if registry >= REGISTRY_COUNT {
+            return self.failed(STATUS_BAD_ARGUMENT, "{registry} isn't a registry")
+        }
+        let full = if name.find(":") == none { "{namespace}:{name}" } else { name.copy() }
+        let id = match Identifier.parse(full) {
+            ok(i) => i,
+            err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{full} isn't an ID: {e}"),
+        }
+        if id.namespace != namespace {
+            return self.failed(STATUS_BAD_ARGUMENT, "{full} isn't in the namespace {namespace}")
+        }
+        let key = id.to_string()
+        if self.by_name[usize(registry)].contains(key) {
+            return self.failed(STATUS_CONFLICT, "{key} is already registered")
+        }
+        let tag = match read_definition(definition) {
+            ok(t) => t,
+            err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
+        }
+        let def = match read_def(registry, tag) {
+            ok(d) => d,
+            err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
+        }
+        if registry == REGISTRY_BLOCK {
+            self.number_last_block()
+        }
+        let index = u32.wrap(self.entries[usize(registry)].len())
+        let runtime = self.bases[usize(registry)] + index
+        self.by_name[usize(registry)].insert(key.copy(), index)
+        self.entries[usize(registry)].push(Entry { registry: registry, name: key.copy(), id: runtime, plugin: plugin, definition: tag, def: def })
+        // A block whose definition gives its properties is numbered now.
+        if registry == REGISTRY_BLOCK {
+            if let Tag.Compound(m) = self.entries[usize(registry)][usize(index)].definition.copy() {
+                if m.contains("properties") {
+                    let (status, _) = self.number_block(usize(index), Tag.Compound(m))
+                    // A block whose states don't read isn't added.
+                    if status != STATUS_OK {
+                        _ = self.entries[usize(registry)].pop()
+                        _ = self.by_name[usize(registry)].remove(key)
+                        return (status, AbiHandle { raw: 0 })
+                    }
+                }
+            }
+        }
+        return (STATUS_OK, entry_handle(registry, runtime))
+    }
+
+    /// `block_states_register`: numbers the custom `block`'s states as `properties` says, a
+    /// compound of `properties`, each a list of its values, `default`, the default state's
+    /// values, and `states`, a list of `{when: {property: value, ...}, ...}` with the settings a
+    /// `BlockDef` reads for the states that match, giving its status and its first state. Each
+    /// block's states go on from the last block's, so a block's states are given before the next
+    /// block is registered; a block given none has one. Gives `bad_handle` for a handle that isn't
+    /// a custom block, `wrong_phase` once loading is over or for a block whose states are
+    /// numbered, and `bad_argument` for properties that don't read.
+    pub fn block_states(mut self, block: AbiHandle, properties: List<u8>) -> (i32, u32) {
+        if self.frozen {
+            let (s, _) = self.failed(STATUS_WRONG_PHASE, String("custom blocks' states are given while plugins load"))
+            return (s, 0)
+        }
+        let (registry, id) = entry_of(block) else {
+            let (s, _) = self.failed(STATUS_BAD_HANDLE, String("not a registry entry"))
+            return (s, 0)
+        }
+        let base = self.bases[usize(REGISTRY_BLOCK)]
+        if registry != REGISTRY_BLOCK or id < base or usize(id - base) >= self.entries[usize(REGISTRY_BLOCK)].len() {
+            let (s, _) = self.failed(STATUS_BAD_HANDLE, String("not a custom block"))
+            return (s, 0)
+        }
+        let index = usize(id - base)
+        let tag = match read_definition(properties) {
+            ok(t) => t,
+            err(e) => {
+                let (s, _) = self.failed(STATUS_BAD_ARGUMENT, "the block's properties: {e}")
+                return (s, 0)
+            },
+        }
+        return self.number_block(index, tag)
+    }
+
+    /// The runtime ID of the custom entry `name` in the registry, or none: what `id_resolve`
+    /// gives after vanilla's own entries.
+    pub fn resolve(self, registry: u32, name: String) -> u32? {
+        if registry >= REGISTRY_COUNT {
+            return none
+        }
+        let key = if name.find(":") == none { "minecraft:{name}" } else { name.copy() }
+        let index = self.by_name[usize(registry)].get(key) else return none
+        return some(self.bases[usize(registry)] + index)
+    }
+
+    /// The custom entry with the runtime ID `id` in the registry, or none for a vanilla ID or
+    /// one past the last: `if id < VANILLA_COUNT { vanilla } else { custom }`.
+    pub fn entry(self, registry: u32, id: u32) -> Entry? {
+        if registry >= REGISTRY_COUNT {
+            return none
+        }
+        let base = self.bases[usize(registry)]
+        if id < base {
+            return none
+        }
+        let at = usize(id - base)
+        return if at < self.entries[usize(registry)].len() { some(self.entries[usize(registry)][at].copy()) } else { none }
+    }
+
+    /// The custom entry named `name` in the registry, or none.
+    pub fn named(self, registry: u32, name: String) -> Entry? {
+        let id = self.resolve(registry, name) else return none
+        return self.entry(registry, id)
+    }
+
+    /// Whether `name` is a custom entry of the registry, as saves are read: an item, entity or
+    /// block entity whose `id` is one is kept as it was saved.
+    pub fn is_custom(self, registry: u32, name: String) -> bool {
+        return self.resolve(registry, name) != none
+    }
+
+    /// The custom block whose state `state` is, with the state's settings, or none for a
+    /// vanilla state.
+    pub fn block_state(self, state: u32) -> (Entry, StateSettings)? {
+        if state < self.vanilla_states {
+            return none
+        }
+        for e in self.entries[usize(REGISTRY_BLOCK)] {
+            let Def.Block(b) = e.def else continue
+            if b.numbered and state >= b.first_state and state < b.first_state + u32.wrap(b.states.len()) {
+                return some((e.copy(), b.states[usize(state - b.first_state)].copy()))
+            }
+        }
+        return none
+    }
+
+    /// How many block states there are, vanilla's and every custom block's.
+    pub fn state_total(self) -> u32 {
+        return self.states
+    }
+
+    /// The custom blocks as the state codec numbers them, in ID order. Only once frozen.
+    pub fn extra_blocks(self) -> List<ExtraBlock> {
+        var out = List<ExtraBlock>()
+        for e in self.entries[usize(REGISTRY_BLOCK)] {
+            let Def.Block(b) = e.def else continue
+            out.push(ExtraBlock { name: e.name.copy(), properties: b.properties.copy(), default_offset: b.default_offset })
+        }
+        return out
+    }
+
+    /// `codec` with the custom blocks' states after vanilla's, which every saved palette is read
+    /// and written with. `codec` itself where there are none.
+    pub fn states_codec(self, codec: StateCodec) -> StateCodec {
+        return codec.with_blocks(self.extra_blocks())
+    }
+
+    /// The heightmaps' `table` with the custom blocks' states, each its template's flags with its
+    /// own in their place.
+    pub fn states_table(self, table: BlockStates, codec: StateCodec) -> BlockStates {
+        var firsts = List<u32>()
+        var flags = List<u32>()
+        var motion = List<bool>()
+        for e in self.entries[usize(REGISTRY_BLOCK)] {
+            let Def.Block(b) = e.def else continue
+            let template = template_state(codec, b.template, self.vanilla_states)
+            firsts.push(b.first_state)
+            var blocks = table.counts_in(MOTION_BLOCKING, template)
+            for s in b.states {
+                flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b.block_entity != none)))
+                if let boxes = s.collision {
+                    blocks = not boxes.is_empty() and not (s.replaceable ?? false)
+                }
+            }
+            motion.push(blocks)
+        }
+        return table.with_states(firsts, flags, motion)
+    }
+
+    /// `facts` with the custom blocks after vanilla's, `codec` and `table` their codec and
+    /// heightmaps' table with them, `states_codec` and `states_table`.
+    pub fn world_facts(self, facts: Facts, codec: StateCodec, table: BlockStates) -> Facts {
+        var extra = List<ExtraBlockFacts>()
+        for e in self.entries[usize(REGISTRY_BLOCK)] {
+            let Def.Block(b) = e.def else continue
+            let template = template_state(codec, b.template, self.vanilla_states)
+            var states = List<ExtraStateFacts>()
+            for s in b.states {
+                states.push(state_facts(template, s, b.block_entity != none))
+            }
+            extra.push(ExtraBlockFacts { template: codec.block_of(template), states: states })
+        }
+        return facts.with_blocks(codec.copy(), table.copy(), extra)
+    }
+
+    /// What a custom block entity's change at `pos` sends its chunk's players, `block_entity_data`
+    /// with its type's ID and `tag`, its update tag; none for a type that isn't custom, or one
+    /// whose definition says it isn't synced.
+    pub fn block_entity_update(self, kind: u32, pos: BlockPos, tag: Tag) -> ClientboundBlockEntityData? {
+        let e = self.entry(REGISTRY_BLOCK_ENTITY_TYPE, kind) else return none
+        let Def.BlockEntity(be) = e.def else return none
+        if not be.sync {
+            return none
+        }
+        return some(ClientboundBlockEntityData { pos: pos, kind: i32.wrap(kind), tag: tag.copy() })
+    }
+
+    /// The `open_screen` that opens the custom menu `menu` as container `container`, titled
+    /// `title`, or why it can't: the menu isn't a custom one.
+    pub fn open_screen(self, container: i32, menu: u32, title: Component) -> ClientboundOpenScreen ! String {
+        let e = self.entry(REGISTRY_MENU, menu) else fail "{menu} isn't a custom menu"
+        let Def.Menu(_) = e.def else fail "{e.name} isn't a menu"
+        return ClientboundOpenScreen { container_id: container, menu_type: i32.wrap(menu), title: title.copy() }
+    }
+
+    /// The `set_entity_data` items of the custom entity type `kind` with `values`, by slot name,
+    /// in `SynchedEntityData.DataValue` form: each slot's index, its serializer and its value,
+    /// those `values` leaves out at their defaults where `all`, and an end of `0xFF`. Or why
+    /// not: the type isn't custom, or a value isn't its slot's shape.
+    pub fn entity_data(self, kind: u32, values: JavaHashMap<String, Tag>, all: bool) -> List<u8> ! String {
+        let e = self.entry(REGISTRY_ENTITY_TYPE, kind) else fail "{kind} isn't a custom entity type"
+        let Def.Entity(en) = e.def else fail "{e.name} isn't an entity type"
+        for (key, _) in values {
+            var known = false
+            for s in en.data {
+                known = known or s.name == key
+            }
+            if not known {
+                fail "{e.name} has no data slot {key}"
+            }
+        }
+        var w = Writer.new()
+        for s in en.data {
+            if not values.contains(s.name) and not all {
+                continue
+            }
+            w.u8(s.index)
+            w.varint(s.serializer)
+            if values.contains(s.name) {
+                try s.codec.write(values[s.name], mut w)
+            } else {
+                try s.codec.write(s.default, mut w)
+            }
+        }
+        w.u8(0xFF)
+        return w.into_bytes()
+    }
+
+    // Numbers the custom block at `index` from `tag`'s properties, defaults and states.
+    fn number_block(mut self, index: usize, tag: Tag) -> (i32, u32) {
+        if index + 1 != self.entries[usize(REGISTRY_BLOCK)].len() {
+            let (s, _) = self.failed(STATUS_WRONG_PHASE, String("a block's states are given before the next block is registered"))
+            return (s, 0)
+        }
+        var e = self.entries[usize(REGISTRY_BLOCK)][index].copy()
+        let Def.Block(b) = e.def.copy() else return (STATUS_BAD_HANDLE, 0)
+        if b.numbered {
+            let (s, _) = self.failed(STATUS_WRONG_PHASE, "{e.name}'s states are already given")
+            return (s, 0)
+        }
+        var def = b
+        match read_states(mut def, tag) {
+            ok => {},
+            err(message) => {
+                let (s, _) = self.failed(STATUS_BAD_ARGUMENT, "{e.name}'s states: {message}")
+                return (s, 0)
+            },
+        }
+        def.first_state = self.states
+        def.numbered = true
+        self.states += u32.wrap(def.states.len())
+        let first = def.first_state
+        e.def = Def.Block(def)
+        self.entries[usize(REGISTRY_BLOCK)][index] = e
+        return (STATUS_OK, first)
+    }
+
+    // Gives the last custom block its one state if it has none yet.
+    fn number_last_block(mut self) {
+        let n = self.entries[usize(REGISTRY_BLOCK)].len()
+        if n == 0 {
+            return
+        }
+        let numbered = match self.entries[usize(REGISTRY_BLOCK)][n - 1].def {
+            Def.Block(b) => b.numbered,
+            _ => true,
+        }
+        if not numbered {
+            _ = self.number_block(n - 1, Tag.Compound(JavaHashMap<String, Tag>()))
+        }
+    }
+
+    fn failed(mut self, status: i32, message: own String) -> (i32, AbiHandle) {
+        self.last_error = message
+        return (status, AbiHandle { raw: 0 })
+    }
+}
+
+/// The `registry_entry` handle of the entry `id` of the registry, which carries the registry in
+/// its generation bits, since entries live for the whole run.
+pub fn entry_handle(registry: u32, id: u32) -> AbiHandle {
+    return AbiHandle.make(HANDLE_REGISTRY_ENTRY, id, registry + 1)
+}
+
+/// The registry and runtime ID a `registry_entry` handle names, or none for another handle.
+pub fn entry_of(h: AbiHandle) -> (u32, u32)? {
+    if h.kind() != HANDLE_REGISTRY_ENTRY or h.generation() == 0 or h.generation() > REGISTRY_COUNT {
+        return none
+    }
+    return some((h.generation() - 1, h.index()))
+}
+
+// The vanilla size of the registry `r` is in `registries`: the registry it names, or 0 where the
+// server hasn't it.
+fn vanilla_size(registries: Registries, r: u32) -> u32 {
+    let (name, kind) = registry_name(r)
+    let at: usize? = match kind {
+        0 => registries.find_builtin(name),
+        1 => registries.find(name),
+        _ => registries.find_world(name),
+    }
+    let i = at else return 0
+    return match kind {
+        0 => u32.wrap(registries.builtin[i].entries.len()),
+        1 => u32.wrap(registries.synced[i].entries.len()),
+        _ => u32.wrap(registries.world[i].entries.len()),
+    }
+}
+
+// The registry `r` names, and whether it's built in (0), synchronized (1) or a world one (2).
+fn registry_name(r: u32) -> (String, i32) {
+    if r == REGISTRY_BLOCK {
+        return (String("block"), 0)
+    } else if r == REGISTRY_ITEM {
+        return (String("item"), 0)
+    } else if r == REGISTRY_ENTITY_TYPE {
+        return (String("entity_type"), 0)
+    } else if r == REGISTRY_BLOCK_ENTITY_TYPE {
+        return (String("block_entity_type"), 0)
+    } else if r == REGISTRY_FLUID {
+        return (String("fluid"), 0)
+    } else if r == REGISTRY_BIOME {
+        return (String("worldgen/biome"), 1)
+    } else if r == REGISTRY_DIMENSION_TYPE {
+        return (String("dimension_type"), 1)
+    } else if r == REGISTRY_SOUND_EVENT {
+        return (String("sound_event"), 0)
+    } else if r == REGISTRY_PARTICLE_TYPE {
+        return (String("particle_type"), 0)
+    } else if r == REGISTRY_MOB_EFFECT {
+        return (String("mob_effect"), 0)
+    } else if r == REGISTRY_ENCHANTMENT {
+        return (String("enchantment"), 1)
+    } else if r == REGISTRY_DATA_COMPONENT_TYPE {
+        return (String("data_component_type"), 0)
+    } else if r == REGISTRY_MENU {
+        return (String("menu"), 0)
+    } else if r == REGISTRY_RECIPE_TYPE {
+        return (String("recipe_type"), 0)
+    } else if r == REGISTRY_RECIPE_SERIALIZER {
+        return (String("recipe_serializer"), 0)
+    } else if r == REGISTRY_COMMAND_ARGUMENT_TYPE {
+        return (String("command_argument_type"), 0)
+    } else if r == REGISTRY_DAMAGE_TYPE {
+        return (String("damage_type"), 1)
+    } else if r == REGISTRY_POTION {
+        return (String("potion"), 0)
+    } else if r == REGISTRY_ATTRIBUTE {
+        return (String("attribute"), 0)
+    } else if r == REGISTRY_GAME_EVENT {
+        return (String("game_event"), 0)
+    } else if r == REGISTRY_DENSITY_FUNCTION {
+        return (String("worldgen/density_function"), 2)
+    } else if r == REGISTRY_STRUCTURE {
+        return (String("worldgen/structure"), 2)
+    } else if r == REGISTRY_VILLAGER_PROFESSION {
+        return (String("villager_profession"), 0)
+    }
+    // Loot tables and dimensions are loaded with the world, not numbered.
+    return (String(), 3)
+}
+
+// The definition `bytes` holds, a compound in network form, or why it doesn't read. No bytes is
+// an empty compound.
+fn read_definition(bytes: List<u8>) -> Tag ! String {
+    if bytes.is_empty() {
+        return Tag.Compound(JavaHashMap<String, Tag>())
+    }
+    var at: usize = 0
+    var accounter = Accounter.new(2097152, 512)
+    let tag = match read_any(bytes, mut at, mut accounter) {
+        ok(t) => t,
+        err(e) => fail e.message,
+    }
+    if at != bytes.len() {
+        fail "{bytes.len() - at} bytes after its compound"
+    }
+    let Tag.Compound(_) = tag else fail "not a compound but {tag.type_name()}"
+    return tag
+}
+
+// What `tag` defines in the registry, or why it doesn't read.
+fn read_def(registry: u32, tag: Tag) -> Def ! String {
+    let Tag.Compound(m) = tag else fail "not a compound"
+    if registry == REGISTRY_BLOCK {
+        var b = BlockDef()
+        b.template = try id_or(m, "template", b.template)
+        b.hardness = try float_or(m, "hardness", b.hardness)
+        b.resistance = try float_or(m, "resistance", b.resistance)
+        b.sound = try id_or(m, "sound", b.sound)
+        b.base = try read_settings(m)
+        b.callbacks = try flags_of(m, "callbacks", ["neighbor", "tick", "random_tick", "use", "break", "place"])
+        b.block_entity = try opt_id(m, "block_entity")
+        b.item = try opt_id(m, "item")
+        return Def.Block(b)
+    } else if registry == REGISTRY_ITEM {
+        var i = ItemDef()
+        i.max_stack = try int_or(m, "max_stack", i.max_stack)
+        if i.max_stack < 1 or i.max_stack > 99 {
+            fail "max_stack {i.max_stack} isn't from 1 to 99"
+        }
+        if m.contains("components") {
+            let Tag.Compound(_) = m["components"] else fail "components isn't a compound"
+            i.components = some(m["components"].copy())
+        }
+        i.block = try opt_id(m, "block")
+        return Def.Item(i)
+    } else if registry == REGISTRY_DATA_COMPONENT_TYPE {
+        var c = ComponentDef { codec: Codec.Nbt }
+        if m.contains("codec") {
+            c.codec = try Codec.parse(m["codec"])
+        }
+        c.persistent = try bool_or(m, "persistent", c.persistent)
+        c.synced = try bool_or(m, "synced", c.synced)
+        return Def.Component(c)
+    } else if registry == REGISTRY_BLOCK_ENTITY_TYPE {
+        var be = BlockEntityDef()
+        be.blocks = try ids_of(m, "blocks")
+        be.ticks = try bool_or(m, "ticks", be.ticks)
+        be.sync = try bool_or(m, "sync", be.sync)
+        return Def.BlockEntity(be)
+    } else if registry == REGISTRY_ENTITY_TYPE {
+        var en = EntityDef()
+        en.width = try float_or(m, "width", en.width)
+        en.height = try float_or(m, "height", en.height)
+        en.eye_height = try float_or(m, "eye_height", en.height * 0.85f32)
+        if en.width <= 0.0f32 or en.height <= 0.0f32 {
+            fail "an entity's width and height are more than 0"
+        }
+        en.category = try str_or(m, "category", en.category)
+        en.tracking_range = try int_or(m, "tracking_range", en.tracking_range)
+        en.update_interval = try int_or(m, "update_interval", en.update_interval)
+        if en.tracking_range < 0 or en.update_interval < 1 {
+            fail "tracking_range is at least 0 and update_interval at least 1"
+        }
+        en.fire_immune = try bool_or(m, "fire_immune", en.fire_immune)
+        en.summonable = try bool_or(m, "summonable", en.summonable)
+        en.data = try read_slots(m)
+        en.callbacks = try flags_of(m, "callbacks", ["tick", "physics", "collide", "interact", "hurt"])
+        return Def.Entity(en)
+    } else if registry == REGISTRY_FLUID {
+        var f = FluidDef()
+        f.block = try opt_id(m, "block")
+        f.bucket = try opt_id(m, "bucket")
+        f.tick_rate = try int_or(m, "tick_rate", f.tick_rate)
+        f.spread = try int_or(m, "spread", f.spread)
+        f.source_conversion = try bool_or(m, "source_conversion", f.source_conversion)
+        if f.tick_rate < 1 or f.spread < 1 or f.spread > 8 {
+            fail "tick_rate is at least 1 and spread from 1 to 8"
+        }
+        return Def.Fluid(f)
+    } else if registry == REGISTRY_MENU {
+        var menu = MenuDef()
+        menu.slots = try int_or(m, "slots", menu.slots)
+        if menu.slots < 0 {
+            fail "a menu has at least 0 slots"
+        }
+        menu.screen = try opt_id(m, "screen")
+        return Def.Menu(menu)
+    } else if registry == REGISTRY_PARTICLE_TYPE {
+        var p = ParticleDef { codec: Codec.Unit }
+        p.always_show = try bool_or(m, "always_show", p.always_show)
+        if m.contains("codec") {
+            p.codec = try Codec.parse(m["codec"])
+        }
+        return Def.Particle(p)
+    } else if registry == REGISTRY_SOUND_EVENT {
+        var s = SoundDef()
+        if m.contains("range") {
+            s.range = some(try float_or(m, "range", 16.0f32))
+        }
+        return Def.Sound(s)
+    } else if registry == REGISTRY_RECIPE_SERIALIZER {
+        var s = SerializerDef { codec: Codec.Nbt }
+        if m.contains("codec") {
+            s.codec = try Codec.parse(m["codec"])
+        }
+        return Def.Serializer(s)
+    } else if registry == REGISTRY_COMMAND_ARGUMENT_TYPE {
+        var a = ArgumentDef { codec: Codec.Unit }
+        if m.contains("codec") {
+            a.codec = try Codec.parse(m["codec"])
+        }
+        a.fallback = try str_or(m, "fallback", a.fallback)
+        return Def.Argument(a)
+    } else if registry == REGISTRY_MOB_EFFECT {
+        var ef = EffectDef()
+        ef.category = try str_or(m, "category", ef.category)
+        if ef.category != "beneficial" and ef.category != "harmful" and ef.category != "neutral" {
+            fail "category {ef.category} isn't beneficial, harmful or neutral"
+        }
+        ef.color = try int_or(m, "color", ef.color)
+        ef.instant = try bool_or(m, "instant", ef.instant)
+        return Def.Effect(ef)
+    }
+    return Def.Data
+}
+
+// A block's states from `tag`'s `properties`, `default` and `states`, into `b`.
+fn read_states(b: mut BlockDef, tag: Tag) ! String {
+    let Tag.Compound(m) = tag else fail "not a compound"
+    var props = List<(String, List<String>)>()
+    if m.contains("properties") {
+        let Tag.Compound(pm) = m["properties"] else fail "properties isn't a compound"
+        var names = List<String>()
+        for (name, _) in pm {
+            names.push(name.copy())
+        }
+        // In name order, as vanilla's are, the last changing fastest.
+        names.sort()
+        for name in names {
+            let Tag.List(vs) = pm[name] else fail "the property {name} isn't a list of values"
+            if vs.is_empty() {
+                fail "the property {name} has no values"
+            }
+            var values = List<String>()
+            for v in vs {
+                let text = match v {
+                    Tag.Str(s) => s.copy(),
+                    Tag.Int(i) => "{i}",
+                    Tag.Byte(i) => if i != 0 { String("true") } else { String("false") },
+                    _ => fail "a value of {name} isn't a string",
+                }
+                for seen in values {
+                    if seen == text {
+                        fail "the property {name} has {text} twice"
+                    }
+                }
+                values.push(text)
+            }
+            props.push((name.copy(), values))
+        }
+    }
+    var count: u32 = 1
+    for (_, values) in props {
+        count *= u32.wrap(values.len())
+        if count > MAX_BLOCK_STATES {
+            fail "more than {MAX_BLOCK_STATES} states"
+        }
+    }
+    var default_offset: u32 = 0
+    if m.contains("default") {
+        let Tag.Compound(dm) = m["default"] else fail "default isn't a compound"
+        default_offset = try offset_of(props, dm)
+    }
+    var states = List<StateSettings>()
+    for _ in 0..count {
+        states.push(b.base.copy())
+    }
+    if m.contains("states") {
+        let Tag.List(overrides) = m["states"] else fail "states isn't a list"
+        for o in overrides {
+            let Tag.Compound(om) = o else fail "a state override isn't a compound"
+            var when = JavaHashMap<String, Tag>()
+            if om.contains("when") {
+                let Tag.Compound(wm) = om["when"] else fail "when isn't a compound"
+                when = wm.copy()
+            }
+            let settings = try read_settings(om)
+            for s in 0..count {
+                if try matches(props, s, when) {
+                    states[usize(s)] = merged(states[usize(s)], settings)
+                }
+            }
+        }
+    }
+    b.properties = props
+    b.default_offset = default_offset
+    b.states = states
+}
+
+// The state offset whose values `values` names, each property it leaves out at its first value.
+fn offset_of(props: List<(String, List<String>)>, values: JavaHashMap<String, Tag>) -> u32 ! String {
+    for (key, _) in values {
+        var known = false
+        for (name, _) in props {
+            known = known or name == key
+        }
+        if not known {
+            fail "there's no property {key}"
+        }
+    }
+    var offset: u32 = 0
+    for (name, choices) in props {
+        var index: u32 = 0
+        if values.contains(name) {
+            let text = try value_text(values[name])
+            var found: usize? = none
+            for j in 0..choices.len() {
+                if choices[j] == text {
+                    found = some(j)
+                }
+            }
+            let at = found else fail "{text} isn't a value of {name}"
+            index = u32.wrap(at)
+        }
+        offset = offset * u32.wrap(choices.len()) + index
+    }
+    return offset
+}
+
+// Whether the state at `offset` has every value `when` names.
+fn matches(props: List<(String, List<String>)>, offset: u32, when: JavaHashMap<String, Tag>) -> bool ! String {
+    var rest = offset
+    var i = props.len()
+    var values = Map<String, String>()
+    while i > 0 {
+        i -= 1
+        let (name, choices) = props[i]
+        let n = u32.wrap(choices.len())
+        values.insert(name.copy(), choices[usize(rest % n)].copy())
+        rest /= n
+    }
+    for (key, value) in when {
+        let want = try value_text(value)
+        let have = values.find(key) else fail "there's no property {key}"
+        if have != want {
+            return false
+        }
+    }
+    return true
+}
+
+fn value_text(tag: Tag) -> String ! String {
+    return match tag {
+        Tag.Str(s) => s.copy(),
+        Tag.Int(i) => "{i}",
+        Tag.Byte(i) => if i != 0 { String("true") } else { String("false") },
+        _ => fail "a property's value isn't a string",
+    }
+}
+
+// `base` with what `over` has in place of its own.
+fn merged(base: StateSettings, over: StateSettings) -> StateSettings {
+    var out = base.copy()
+    if over.light != none {
+        out.light = over.light
+    }
+    if over.opacity != none {
+        out.opacity = over.opacity
+    }
+    if over.collision != none {
+        out.collision = over.collision.copy()
+    }
+    if over.outline != none {
+        out.outline = over.outline.copy()
+    }
+    if over.weak != none {
+        out.weak = over.weak.copy()
+    }
+    if over.strong != none {
+        out.strong = over.strong.copy()
+    }
+    if over.conductor != none {
+        out.conductor = over.conductor
+    }
+    if over.replaceable != none {
+        out.replaceable = over.replaceable
+    }
+    if over.random_ticks != none {
+        out.random_ticks = over.random_ticks
+    }
+    return out
+}
+
+// The settings `m` gives a state.
+fn read_settings(m: JavaHashMap<String, Tag>) -> StateSettings ! String {
+    var s = StateSettings()
+    if m.contains("light") {
+        s.light = some(try level_of(m, "light"))
+    }
+    if m.contains("opacity") {
+        s.opacity = some(try level_of(m, "opacity"))
+    }
+    if m.contains("collision") {
+        s.collision = some(try boxes_of(m["collision"], "collision"))
+    }
+    if m.contains("outline") {
+        s.outline = some(try boxes_of(m["outline"], "outline"))
+    }
+    if m.contains("weak") {
+        s.weak = some(try signal_of(m["weak"], "weak"))
+    }
+    if m.contains("strong") {
+        s.strong = some(try signal_of(m["strong"], "strong"))
+    }
+    if m.contains("conductor") {
+        s.conductor = some(try bool_or(m, "conductor", false))
+    }
+    if m.contains("replaceable") {
+        s.replaceable = some(try bool_or(m, "replaceable", false))
+    }
+    if m.contains("random_ticks") {
+        s.random_ticks = some(try bool_or(m, "random_ticks", false))
+    }
+    return s
+}
+
+fn level_of(m: JavaHashMap<String, Tag>, key: str) -> i32 ! String {
+    let v = try int_or(m, key, 0)
+    if v < 0 or v > 15 {
+        fail "{key} {v} isn't from 0 to 15"
+    }
+    return v
+}
+
+// A shape's boxes, from a list of `[x0, y0, z0, x1, y1, z1]` in sixteenths, in blocks.
+fn boxes_of(tag: Tag, what: str) -> List<List<f64>> ! String {
+    let Tag.List(items) = tag else fail "{what} isn't a list of boxes"
+    var out = List<List<f64>>()
+    for item in items {
+        let values = item.doubles() ?? match item {
+            Tag.IntArray(v) => {
+                var d = List<f64>()
+                for x in v {
+                    d.push(f64(x))
+                }
+                d
+            },
+            _ => fail "a box of {what} isn't a list of 6 numbers",
+        }
+        if values.len() != 6 {
+            fail "a box of {what} has {values.len()} numbers, not 6"
+        }
+        var b = List<f64>()
+        for v in values {
+            b.push(v / 16.0)
+        }
+        if b[0] > b[3] or b[1] > b[4] or b[2] > b[5] {
+            fail "a box of {what} ends before it starts"
+        }
+        out.push(b)
+    }
+    return out
+}
+
+// A signal toward each side: a number for every side, or a list of 6 in `Direction` order.
+fn signal_of(tag: Tag, what: str) -> List<u8> ! String {
+    if let v = tag.number_int() {
+        if v < 0 or v > 15 {
+            fail "{what} {v} isn't from 0 to 15"
+        }
+        return [u8.wrap(v); 6]
+    }
+    let sides = match tag {
+        Tag.IntArray(v) => v.copy(),
+        Tag.ByteArray(v) => {
+            var out = List<i32>()
+            for x in v {
+                out.push(i32(x))
+            }
+            out
+        },
+        Tag.List(items) => {
+            var out = List<i32>()
+            for x in items {
+                let v = x.number_int() else fail "a side of {what} isn't a number"
+                out.push(v)
+            }
+            out
+        },
+        _ => fail "{what} isn't a number or 6 of them",
+    }
+    if sides.len() != 6 {
+        fail "{what} has {sides.len()} sides, not 6"
+    }
+    var out = List<u8>()
+    for v in sides {
+        if v < 0 or v > 15 {
+            fail "{what} {v} isn't from 0 to 15"
+        }
+        out.push(u8.wrap(v))
+    }
+    return out
+}
+
+// An entity's synced data slots, `data`.
+fn read_slots(m: JavaHashMap<String, Tag>) -> List<DataSlot> ! String {
+    var out = List<DataSlot>()
+    if not m.contains("data") {
+        return out
+    }
+    let Tag.List(items) = m["data"] else fail "data isn't a list"
+    for item in items {
+        let Tag.Compound(sm) = item else fail "a data slot isn't a compound"
+        let name = try str_key(sm, "name")
+        let index = try int_or(sm, "index", -1)
+        if index < 0 or index > 254 {
+            fail "the data slot {name}'s index {index} isn't from 0 to 254"
+        }
+        let serializer = try int_or(sm, "serializer", -1)
+        if serializer < 0 {
+            fail "the data slot {name} has no serializer"
+        }
+        if not sm.contains("codec") or not sm.contains("default") {
+            fail "the data slot {name} has no codec or no default"
+        }
+        let codec = try Codec.parse(sm["codec"])
+        let default = sm["default"].copy()
+        match codec.check(default) {
+            ok => {},
+            err(e) => fail "the data slot {name}'s default: {e}",
+        }
+        for s in out {
+            if s.index == u8.wrap(index) or s.name == name {
+                fail "two data slots are named {name} or at {index}"
+            }
+        }
+        out.push(DataSlot { name: name, index: u8.wrap(index), serializer: serializer, codec: codec, default: default })
+    }
+    return out
+}
+
+// The bits of the names `m[key]` lists, each the bit of its place in `names`.
+fn flags_of(m: JavaHashMap<String, Tag>, key: str, names: List<str>) -> u32 ! String {
+    if not m.contains(key) {
+        return 0
+    }
+    let Tag.List(items) = m[key] else fail "{key} isn't a list"
+    var bits: u32 = 0
+    for item in items {
+        let Tag.Str(name) = item else fail "{key} lists something that isn't a name"
+        var found = false
+        for i in 0..names.len() {
+            if name == names[i] {
+                bits |= 1u32 << u32.wrap(i)
+                found = true
+            }
+        }
+        if not found {
+            fail "{name} isn't one of the {key}"
+        }
+    }
+    return bits
+}
+
+fn str_key(m: JavaHashMap<String, Tag>, key: str) -> String ! String {
+    if not m.contains(key) {
+        fail "no {key}"
+    }
+    let Tag.Str(v) = m[key] else fail "{key} isn't a string"
+    return v.copy()
+}
+
+fn str_or(m: JavaHashMap<String, Tag>, key: str, fallback: String) -> String ! String {
+    if not m.contains(key) {
+        return fallback.copy()
+    }
+    return try str_key(m, key)
+}
+
+fn id_or(m: JavaHashMap<String, Tag>, key: str, fallback: String) -> String ! String {
+    if not m.contains(key) {
+        return fallback.copy()
+    }
+    let text = try str_key(m, key)
+    return (try Identifier.parse(text)).to_string()
+}
+
+fn opt_id(m: JavaHashMap<String, Tag>, key: str) -> String? ! String {
+    if not m.contains(key) {
+        return none
+    }
+    return some(try id_or(m, key, String()))
+}
+
+fn ids_of(m: JavaHashMap<String, Tag>, key: str) -> List<String> ! String {
+    var out = List<String>()
+    if not m.contains(key) {
+        return out
+    }
+    let Tag.List(items) = m[key] else fail "{key} isn't a list"
+    for item in items {
+        let Tag.Str(text) = item else fail "{key} lists something that isn't an ID"
+        out.push((try Identifier.parse(text)).to_string())
+    }
+    return out
+}
+
+fn int_or(m: JavaHashMap<String, Tag>, key: str, fallback: i32) -> i32 ! String {
+    if not m.contains(key) {
+        return fallback
+    }
+    let v = m[key].number_int() else fail "{key} isn't a number"
+    return v
+}
+
+fn float_or(m: JavaHashMap<String, Tag>, key: str, fallback: f32) -> f32 ! String {
+    if not m.contains(key) {
+        return fallback
+    }
+    let v = m[key].number_float() else fail "{key} isn't a number"
+    return v
+}
+
+fn bool_or(m: JavaHashMap<String, Tag>, key: str, fallback: bool) -> bool ! String {
+    if not m.contains(key) {
+        return fallback
+    }
+    let v = m[key].number_bool() else fail "{key} isn't a bool"
+    return v
+}
+
+fn simple_codec(name: String) -> Codec ! String {
+    return match name {
+        "unit" => Codec.Unit,
+        "bool" => Codec.Bool,
+        "byte" => Codec.Byte,
+        "short" => Codec.Short,
+        "int" => Codec.Int,
+        "long" => Codec.Long,
+        "float" => Codec.Float,
+        "double" => Codec.Double,
+        "varint" => Codec.VarInt,
+        "varlong" => Codec.VarLong,
+        "string" => Codec.Str,
+        "id" => Codec.Id,
+        "nbt" => Codec.Nbt,
+        "uuid" => Codec.Uuid,
+        "block_pos" => Codec.BlockPos,
+        _ => fail "{name} isn't a codec",
+    }
+}
+
+// A block position as `BlockPos.asLong` packs it: x in the top 26 bits, z in the next 26, y in
+// the low 12.
+fn pack_pos(x: i32, y: i32, z: i32) -> i64 {
+    return ((i64(x) & 0x3FFFFFF) << 38) | ((i64(z) & 0x3FFFFFF) << 12) | (i64(y) & 0xFFF)
+}
+
+fn le_u32(b: List<u8>, at: usize) -> u32 {
+    return u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+}
+
+// The default state of the vanilla block `name`, below `vanilla`, which a custom block's states
+// start from, or stone's where it isn't one.
+fn template_state(codec: StateCodec, name: String, vanilla: u32) -> u32 {
+    let stone = match codec.blocks.parse("minecraft:stone") {
+        ok(b) => codec.default_state(b),
+        err(_) => 1,
+    }
+    return match codec.blocks.parse(name) {
+        ok(b) => if codec.default_state(b) < vanilla { codec.default_state(b) } else { stone },
+        err(_) => stone,
+    }
+}
+
+// The facts a custom state starts from: `template`'s, with its own settings, and a block entity
+// where its block has one.
+fn state_facts(template: u32, s: StateSettings, block_entity: bool) -> ExtraStateFacts {
+    return ExtraStateFacts {
+        template: template,
+        block_entity: some(block_entity),
+        light: s.light,
+        opacity: s.opacity,
+        random_ticks: s.random_ticks,
+        replaceable: s.replaceable,
+        conductor: s.conductor,
+        collision: s.collision.copy(),
+        weak: s.weak.copy(),
+        strong: s.strong.copy(),
+    }
+}

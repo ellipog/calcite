@@ -1,0 +1,386 @@
+/// Checks `plugin.registries` (CAL-1565): plugins' custom blocks with mixed-radix states, items,
+/// data component types and their codecs, block entity types, entity types with their synced
+/// data, fluids, menus, particles, sounds, recipe types and serializers, argument types, mob
+/// effects and enchantments, each numbered after vanilla's; the state codec, the heightmaps'
+/// table and the world's facts with custom states after vanilla's, which leave every vanilla
+/// lookup as it was; registry remapping; and chunks and entity chunks saved and read again with
+/// custom string IDs, byte for byte as before where there are none.
+module test.plugin_registries
+
+import chat.component.{Component}
+import nbt.snbt.{parse, parse_compound}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
+import plugin.registries.{Codec, Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
+import protocol.wire.{Reader, Writer}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import storage.chunk.{ChunkData, ChunkFormat}
+import storage.entities.{EntityChunk, write_entities}
+import world.block_flags.{BLOCK_ENTITY, LIGHT_EMISSION_SHIFT}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates, MOTION_BLOCKING}
+import world.pos.{BlockPos, ChunkPos}
+import world.states.{StateCodec}
+import worldgen.facts.{Facts, UP}
+
+fn check(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn yes(cond: bool, what: String) {
+    if not cond {
+        panic("failed: {what}")
+    }
+}
+
+// The built-in registries, and plains and desert as the biomes.
+fn registries() -> Registries {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    biomes.add(Identifier { namespace: "minecraft", path: "desert" }, some(0))
+    return Registries { synced: [biomes], builtin: builtin_registries() }
+}
+
+fn builtin(r: Registries, name: str) -> Registry {
+    let at = r.find_builtin(String(name)) else panic("no {name} registry")
+    return r.builtin[at].copy()
+}
+
+// A definition, from SNBT, in network form.
+fn def(snbt: str) -> List<u8> {
+    var out = List<u8>()
+    parse(String(snbt))!.write_any(mut out)!
+    return out
+}
+
+fn register(r: mut PluginRegistries, registry: u32, name: str, snbt: str) -> AbiHandle {
+    let (status, h) = r.register(7, "testmod", registry, String(name), def(snbt))
+    check("{status}", "0", "registering {name}: {r.last_error}")
+    return h
+}
+
+fn status_of(r: mut PluginRegistries, registry: u32, name: str, snbt: str) -> i32 {
+    let (status, _) = r.register(7, "testmod", registry, String(name), def(snbt))
+    return status
+}
+
+fn wire_round_trip(c: Codec, snbt: str) -> String {
+    let tag = parse(String(snbt))!
+    var w = Writer.new()
+    c.write(tag, mut w)!
+    var r = Reader.new(w.into_bytes())
+    let back = c.read(mut r)!
+    check("{r.left()}", "0", "all of {snbt} read")
+    return back.to_snbt()
+}
+
+// What's added with no plugins leaves vanilla's tables as they are.
+fn vanilla_paths(regs: Registries) {
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    r.freeze()
+    yes(r.is_empty(), "no custom entries")
+    let codec = StateCodec.new(builtin(regs, "block"))
+    let same = r.states_codec(codec)
+    check("{same.total()} {same.blocks.len()}", "{STATE_COUNT} {codec.blocks.len()}", "the codec without custom blocks")
+    for s in [0u32, 1, 86, 2030, STATE_COUNT - 1] {
+        check(same.encode(s).to_snbt(), codec.encode(s).to_snbt(), "state {s} written")
+    }
+    yes(r.entry(REGISTRY_BLOCK, 1) == none and r.entry(REGISTRY_ITEM, 5) == none, "a vanilla ID isn't custom")
+    yes(r.resolve(REGISTRY_BLOCK, String("minecraft:stone")) == none, "a vanilla name isn't custom")
+    yes(r.block_state(1) == none, "a vanilla state isn't custom")
+    let remap = RemapTable()
+    check("{remap.apply(REGISTRY_BLOCK, 42)}", "42", "nothing remapped")
+}
+
+fn codecs() {
+    let record = Codec.parse(parse(String("\{type: \"record\", fields: [\{name: \"speed\", type: \"varint\"\}, \{name: \"owner\", type: \{type: \"optional\", of: \"uuid\"\}\}, \{name: \"gears\", type: \{type: \"list\", of: \"id\"\}\}, \{name: \"at\", type: \"block_pos\"\}]\}"))!)!
+    check(wire_round_trip(record, "\{speed: 300, gears: [\"testmod:cog\", \"testmod:shaft\"], at: [I; -5, 70, 123456]\}"), "\{at:[I;-5,70,123456],gears:[\"testmod:cog\",\"testmod:shaft\"],speed:300\}", "a record without its optional")
+    check(wire_round_trip(record, "\{speed: 1, owner: [I; 1, 2, 3, 4], gears: [], at: [I; 0, -64, 0]\}"), "\{at:[I;0,-64,0],gears:[],owner:[I;1,2,3,4],speed:1\}", "a record with its optional")
+    yes(fails(record, "\{speed: 1b, gears: [], at: [I; 0, 0, 0]\}"), "a byte isn't a varint")
+    yes(fails(record, "\{speed: 1, at: [I; 0, 0, 0]\}"), "a field that isn't optional is there")
+    let unknown = match Codec.parse(Tag.Str(String("quaternion"))) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    yes(unknown, "an unknown codec")
+    check(wire_round_trip(Codec.Nbt, "\{a: 1b, b: [1, 2]\}"), "\{a:1b,b:[1,2]\}", "NBT")
+    check(wire_round_trip(Codec.Float, "1.5f"), "1.5f", "a float")
+}
+
+pub fn main() {
+    let regs = registries()
+    vanilla_paths(regs)
+    codecs()
+
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    let block_base = r.base(REGISTRY_BLOCK)
+    let codec = StateCodec.new(builtin(regs, "block"))
+    check("{block_base}", "{codec.blocks.len()}", "custom blocks go on from vanilla's")
+
+    // A block whose definition gives its properties, which are put in name order, the last
+    // changing fastest: axis (3) then powered (2), 6 states.
+    let cog = register(mut r, REGISTRY_BLOCK, "cogwheel", "\{template: \"minecraft:stone\", hardness: 2.0f, light: 3, collision: [[0, 0, 0, 16, 16, 16]], callbacks: [\"use\", \"tick\"], block_entity: \"testmod:gearbox\", properties: \{powered: [\"true\", \"false\"], axis: [\"x\", \"y\", \"z\"]\}, default: \{axis: \"y\", powered: \"false\"\}, states: [\{when: \{powered: \"true\"\}, light: 9, weak: 15\}]\}")
+    let (kind, cog_id) = entry_of(cog) else panic("not an entry handle")
+    check("{kind} {cog_id}", "{REGISTRY_BLOCK} {block_base}", "the cogwheel's handle")
+    check("{cog == entry_handle(REGISTRY_BLOCK, block_base)}", "true", "the handle carries the registry")
+    let cog_entry = r.entry(REGISTRY_BLOCK, cog_id) else panic("no cogwheel")
+    let Def.Block(cog_def) = cog_entry.def else panic("not a block")
+    check("{cog_def.first_state} {cog_def.states.len()} {cog_def.default_offset} {cog_def.callbacks}", "{STATE_COUNT} 6 3 10", "the cogwheel's states")
+    check("{cog_def.properties[0].0} {cog_def.properties[1].0}", "axis powered", "properties in name order")
+    // axis=x powered=true is offset 0, which the override lit.
+    check("{cog_def.states[0].light} {cog_def.states[1].light}", "some(9) some(3)", "per-state settings")
+
+    // A block whose states are given after it's registered, while it's the last.
+    let casing = register(mut r, REGISTRY_BLOCK, "testmod:casing", "\{opacity: 15, collision: [[0, 0, 0, 16, 8, 16]]\}")
+    let (s1, first) = r.block_states(casing, def("\{properties: \{level: [0, 1, 2, 3]\}, default: \{level: 2\}\}"))
+    check("{s1} {first}", "0 {STATE_COUNT + 6}", "the casing's states")
+    let (again, _) = r.block_states(casing, def("\{\}"))
+    check("{again}", "{STATUS_WRONG_PHASE}", "states given twice")
+    let shaft = register(mut r, REGISTRY_BLOCK, "shaft", "\{replaceable: 1b, collision: []\}")
+    let (late, _) = r.block_states(casing, def("\{\}"))
+    check("{late}", "{STATUS_WRONG_PHASE}", "states given once the next block is registered")
+    let (bad, _) = r.block_states(AbiHandle { raw: 5 }, def("\{\}"))
+    check("{bad}", "{STATUS_BAD_HANDLE}", "a handle that isn't a block")
+
+    // What isn't let in.
+    check("{status_of(mut r, REGISTRY_BLOCK, "cogwheel", "\{\}")}", "{STATUS_CONFLICT}", "a name that's taken")
+    check("{status_of(mut r, REGISTRY_BLOCK, "othermod:thing", "\{\}")}", "{STATUS_BAD_ARGUMENT}", "another plugin's namespace")
+    check("{status_of(mut r, REGISTRY_COUNT, "thing", "\{\}")}", "{STATUS_BAD_ARGUMENT}", "a registry that isn't one")
+    check("{status_of(mut r, REGISTRY_ITEM, "big", "\{max_stack: 100\}")}", "{STATUS_BAD_ARGUMENT}", "a stack over 99")
+    check("{status_of(mut r, REGISTRY_BLOCK, "dim", "\{light: 16\}")}", "{STATUS_BAD_ARGUMENT}", "light over 15")
+    check("{status_of(mut r, REGISTRY_BLOCK, "hollow", "\{properties: \{side: []\}\}")}", "{STATUS_BAD_ARGUMENT}", "a property with no values")
+    yes(r.resolve(REGISTRY_BLOCK, String("testmod:hollow")) == none, "a block whose states don't read isn't kept")
+    check("{status_of(mut r, REGISTRY_MOB_EFFECT, "odd", "\{category: \"weird\"\}")}", "{STATUS_BAD_ARGUMENT}", "an effect's category")
+    let (not_nbt, _) = r.register(7, "testmod", REGISTRY_ITEM, String("broken"), [10u8, 1, 0])
+    check("{not_nbt}", "{STATUS_BAD_ARGUMENT}", "a definition that doesn't read")
+
+    // Items, components, block entities, entities and the rest, each after vanilla's.
+    let wrench = register(mut r, REGISTRY_ITEM, "wrench", "\{max_stack: 1, components: \{\"minecraft:rarity\": \"rare\"\}\}")
+    let (_, wrench_id) = entry_of(wrench) else panic("no wrench")
+    check("{wrench_id}", "{r.base(REGISTRY_ITEM)}", "the wrench's ID")
+    let speed = register(mut r, REGISTRY_DATA_COMPONENT_TYPE, "speed", "\{codec: \"varint\", synced: 0b\}")
+    let gearbox = register(mut r, REGISTRY_BLOCK_ENTITY_TYPE, "gearbox", "\{blocks: [\"testmod:cogwheel\"], ticks: 1b\}")
+    let quiet = register(mut r, REGISTRY_BLOCK_ENTITY_TYPE, "quiet", "\{sync: 0b\}")
+    let contraption = register(mut r, REGISTRY_ENTITY_TYPE, "contraption", "\{width: 1.0f, height: 1.0f, tracking_range: 10, update_interval: 1, callbacks: [\"physics\", \"interact\"], data: [\{name: \"angle\", index: 8, serializer: 3, codec: \"float\", default: 0.0f\}, \{name: \"mode\", index: 9, serializer: 1, codec: \"varint\", default: 0\}]\}")
+    check("{status_of(mut r, REGISTRY_ENTITY_TYPE, "dupe", "\{data: [\{name: \"a\", index: 8, serializer: 1, codec: \"varint\", default: 0\}, \{name: \"b\", index: 8, serializer: 1, codec: \"varint\", default: 0\}]\}")}", "{STATUS_BAD_ARGUMENT}", "two data slots at one index")
+    _ = register(mut r, REGISTRY_FLUID, "honey", "\{tick_rate: 20, spread: 2, block: \"testmod:honey\"\}")
+    let crafter = register(mut r, REGISTRY_MENU, "crafter", "\{slots: 27\}")
+    _ = register(mut r, REGISTRY_PARTICLE_TYPE, "spark", "\{always_show: 1b, codec: \"float\"\}")
+    _ = register(mut r, REGISTRY_SOUND_EVENT, "whirr", "\{range: 24.0f\}")
+    _ = register(mut r, REGISTRY_RECIPE_TYPE, "pressing", "\{\}")
+    _ = register(mut r, REGISTRY_RECIPE_SERIALIZER, "pressing", "\{codec: \{type: \"record\", fields: [\{name: \"ingredient\", type: \"id\"\}, \{name: \"result\", type: \"id\"\}]\}\}")
+    _ = register(mut r, REGISTRY_COMMAND_ARGUMENT_TYPE, "schematic", "\{codec: \"unit\", fallback: \"brigadier:string\"\}")
+    _ = register(mut r, REGISTRY_MOB_EFFECT, "spinning", "\{category: \"harmful\", color: 16711680\}")
+    _ = register(mut r, REGISTRY_ENCHANTMENT, "torque", "\{description: \"Torque\", max_level: 3\}")
+    for (name, registry) in [("wrench", REGISTRY_ITEM), ("speed", REGISTRY_DATA_COMPONENT_TYPE), ("gearbox", REGISTRY_BLOCK_ENTITY_TYPE), ("contraption", REGISTRY_ENTITY_TYPE), ("honey", REGISTRY_FLUID), ("crafter", REGISTRY_MENU), ("spark", REGISTRY_PARTICLE_TYPE), ("whirr", REGISTRY_SOUND_EVENT), ("pressing", REGISTRY_RECIPE_TYPE), ("pressing", REGISTRY_RECIPE_SERIALIZER), ("schematic", REGISTRY_COMMAND_ARGUMENT_TYPE), ("spinning", REGISTRY_MOB_EFFECT), ("torque", REGISTRY_ENCHANTMENT)] {
+        let id = r.resolve(registry, "testmod:{name}") else panic("{name} isn't found")
+        yes(id >= r.base(registry), "{name} is after vanilla's")
+        let e = r.entry(registry, id) else panic("{name} has no entry")
+        check(e.name, "testmod:{name}", "{name}'s entry")
+    }
+    let speed_entry = r.named(REGISTRY_DATA_COMPONENT_TYPE, String("testmod:speed")) else panic("no speed")
+    let Def.Component(component) = speed_entry.def else panic("not a component")
+    check("{component.synced} {component.persistent}", "false true", "the component's flags")
+    check(wire_round_trip(component.codec, "77"), "77", "the component on the wire")
+    let enchantment = r.named(REGISTRY_ENCHANTMENT, String("testmod:torque")) else panic("no torque")
+    check(enchantment.definition.to_snbt(), "\{description:\"Torque\",max_level:3\}", "an enchantment keeps its definition")
+    yes(r.is_custom(REGISTRY_ENTITY_TYPE, String("testmod:contraption")), "the contraption is custom")
+    yes(not r.is_custom(REGISTRY_ENTITY_TYPE, String("minecraft:pig")), "a pig isn't")
+    _ = speed
+
+    // Block entity sync, menus and synced entity data, as their packets carry them.
+    let (_, gearbox_id) = entry_of(gearbox) else panic("no gearbox")
+    let (_, quiet_id) = entry_of(quiet) else panic("no quiet")
+    let update = r.block_entity_update(gearbox_id, BlockPos { x: 1, y: 2, z: 3 }, parse(String("\{Speed: 32\}"))!) else panic("the gearbox isn't synced")
+    check("{update.kind} {update.pos.y} {update.tag.to_snbt()}", "{gearbox_id} 2 \{Speed:32\}", "the gearbox's update")
+    yes(r.block_entity_update(quiet_id, BlockPos { x: 0, y: 0, z: 0 }, Tag.End) == none, "a block entity that isn't synced")
+    yes(r.block_entity_update(3, BlockPos { x: 0, y: 0, z: 0 }, Tag.End) == none, "a vanilla block entity isn't the plugins'")
+    let (_, crafter_id) = entry_of(crafter) else panic("no crafter")
+    let screen = r.open_screen(4, crafter_id, Component.literal(String("Crafter")))!
+    check("{screen.container_id} {screen.menu_type}", "4 {crafter_id}", "the crafter's screen")
+    let vanilla_menu = match r.open_screen(4, 2, Component.literal(String("x"))) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    yes(vanilla_menu, "a vanilla menu isn't the plugins'")
+    let (_, contraption_id) = entry_of(contraption) else panic("no contraption")
+    var values = JavaHashMap<String, Tag>()
+    values.insert("mode", Tag.Int(2))
+    let changed = r.entity_data(contraption_id, values, false)!
+    check("{changed}", "[9, 1, 2, 255]", "the contraption's changed data")
+    let all = r.entity_data(contraption_id, values, true)!
+    check("{all}", "[8, 3, 0, 0, 0, 0, 9, 1, 2, 255]", "the contraption's data in full")
+    var wrong = JavaHashMap<String, Tag>()
+    wrong.insert("spin", Tag.Int(1))
+    let unknown_slot = match r.entity_data(contraption_id, wrong, false) {
+        ok(_) => false,
+        err(_) => true,
+    }
+    yes(unknown_slot, "a slot it hasn't")
+
+    // Once frozen nothing more comes in, and the last block has its one state.
+    r.freeze()
+    check("{status_of(mut r, REGISTRY_ITEM, "late", "\{\}")}", "{STATUS_WRONG_PHASE}", "after loading")
+    let (_, shaft_id) = entry_of(shaft) else panic("no shaft")
+    let shaft_entry = r.entry(REGISTRY_BLOCK, shaft_id) else panic("no shaft entry")
+    let Def.Block(shaft_def) = shaft_entry.def else panic("not a block")
+    check("{shaft_def.first_state} {shaft_def.states.len()} {r.state_total()}", "{STATE_COUNT + 10} 1 {STATE_COUNT + 11}", "the shaft's one state")
+
+    // The codec: a custom state is read and written by its name, as vanilla's are.
+    let ext = r.states_codec(codec)
+    check("{ext.total()} {ext.blocks.len()}", "{STATE_COUNT + 11} {codec.blocks.len() + 3}", "the codec with custom blocks")
+    check(ext.encode(STATE_COUNT + 3).to_snbt(), "\"testmod:cogwheel\"", "the cogwheel's default state")
+    check(ext.encode(STATE_COUNT).to_snbt(), "\{id:\"testmod:cogwheel\",properties:\{axis:\"x\",powered:\"true\"\}\}", "axis x, powered")
+    for s in STATE_COUNT..ext.total() {
+        check("{ext.decode(ext.encode(s))!}", "{s}", "state {s} read again")
+    }
+    let axis = ext.prop(ext.block_of(STATE_COUNT + 5), String("axis")) else panic("no axis")
+    check(ext.value_name(axis, axis.get(STATE_COUNT + 5)), "z", "a custom property's value")
+    check("{ext.decode(Tag.Str(String("testmod:casing")))!}", "{STATE_COUNT + 8}", "the casing's default")
+    check("{ext.decode(parse(String("\{id: \"testmod:casing\", properties: \{level: \"1\"\}\}"))!)!}", "{STATE_COUNT + 7}", "the casing's level 1")
+    for s in [0u32, 1, 86, 2030, STATE_COUNT - 1] {
+        check(ext.encode(s).to_snbt(), codec.encode(s).to_snbt(), "vanilla state {s} written")
+        check("{ext.block_of(s)}", "{codec.block_of(s)}", "vanilla state {s}'s block")
+    }
+
+    // The heightmaps' table and the world's facts: a row each, and vanilla's as they were.
+    let table = BlockStates.new([], [], 2)
+    let ext_table = r.states_table(table, ext)
+    check("{ext_table.len()}", "{STATE_COUNT + 11}", "the table's states")
+    check("{(ext_table.flags(STATE_COUNT) >> LIGHT_EMISSION_SHIFT) & 15} {(ext_table.flags(STATE_COUNT + 1) >> LIGHT_EMISSION_SHIFT) & 15}", "9 3", "light by state")
+    yes(ext_table.flags(STATE_COUNT) & BLOCK_ENTITY != 0, "the cogwheel has a block entity")
+    yes(ext_table.counts_in(MOTION_BLOCKING, STATE_COUNT), "the cogwheel blocks motion")
+    yes(not ext_table.counts_in(MOTION_BLOCKING, STATE_COUNT + 10), "the shaft doesn't")
+    check("{ext_table.block_of(STATE_COUNT + 7)}", "{block_base + 1}", "the table's block of a custom state")
+    for s in 0..STATE_COUNT {
+        if ext_table.entry(s) != table.entry(s) {
+            panic("vanilla state {s}'s table entry changed")
+        }
+    }
+    let facts = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), table.copy())!
+    let ext_facts = r.world_facts(facts, ext, ext_table)
+    check("{ext_facts.block(STATE_COUNT + 2)} {ext_facts.block(STATE_COUNT + 10)} {ext_facts.block_count}", "{block_base} {block_base + 2} {block_base + 3}", "the facts' blocks")
+    check("{ext_facts.light_emission(STATE_COUNT)} {ext_facts.light_emission(STATE_COUNT + 1)} {ext_facts.light_dampening(STATE_COUNT + 6)}", "9 3 15", "light and opacity")
+    yes(ext_facts.collision_full_block(STATE_COUNT) and ext_facts.sturdy(STATE_COUNT, UP, 0) and ext_facts.is_solid(STATE_COUNT), "a full cube")
+    yes(not ext_facts.collision_full_block(STATE_COUNT + 6) and not ext_facts.sturdy(STATE_COUNT + 6, UP, 0) and ext_facts.sturdy(STATE_COUNT + 6, 0, 0), "a bottom slab's faces")
+    yes(ext_facts.replaceable(STATE_COUNT + 10) and not ext_facts.is_solid(STATE_COUNT + 10), "the shaft is replaceable and not solid")
+    check("{ext_facts.weak_signal(STATE_COUNT, 2)} {ext_facts.weak_signal(STATE_COUNT + 1, 2)}", "15 0", "the cogwheel's signal while powered")
+    yes(ext_facts.is(STATE_COUNT + 4, block_base), "a custom state is its block's")
+    for s in 0..STATE_COUNT {
+        if ext_facts.flags(s) != facts.flags(s) or ext_facts.block(s) != facts.block(s) or ext_facts.is_solid(s) != facts.is_solid(s) {
+            panic("vanilla state {s}'s facts changed")
+        }
+    }
+    let unchanged = PluginRegistries.of(regs, STATE_COUNT).world_facts(facts, codec, table)
+    check("{unchanged.block_count}", "{facts.block_count}", "facts with no custom blocks")
+
+    // Remapping: the server's IDs to a client's, per registry.
+    var remap = RemapTable()
+    var mapping = List<u8>()
+    for v in [cog_id, 5000u32, cog_id + 1, 5001] {
+        mapping.push(u8.wrap(v))
+        mapping.push(u8.wrap(v >> 8))
+        mapping.push(u8.wrap(v >> 16))
+        mapping.push(u8.wrap(v >> 24))
+    }
+    check("{remap.set(REGISTRY_BLOCK, mapping)}", "{STATUS_OK}", "a mapping")
+    check("{remap.apply(REGISTRY_BLOCK, cog_id)} {remap.apply(REGISTRY_BLOCK, cog_id + 1)} {remap.apply(REGISTRY_BLOCK, 3)} {remap.apply(REGISTRY_ITEM, cog_id)}", "5000 5001 3 {cog_id}", "remapped IDs")
+    check("{remap.set(REGISTRY_BLOCK, [1u8, 2, 3])}", "{STATUS_BAD_ARGUMENT}", "a mapping that isn't whole pairs")
+    check("{remap.set(REGISTRY_BLOCK, [1u8, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0])}", "{STATUS_BAD_ARGUMENT}", "two IDs to one")
+    check("{remap.set(REGISTRY_BLOCK, List<u8>())} {remap.count}", "{STATUS_OK} 0", "a mapping taken away")
+
+    anvil(regs, r, ext)
+    entity_chunks(r)
+    println("ok")
+}
+
+// A chunk with custom states in its palette and a custom block entity, read, written and read
+// again with the custom blocks' codec; and a vanilla chunk written the same with or without it.
+fn anvil(regs: Registries, r: PluginRegistries, ext: StateCodec) {
+    let vanilla = ChunkFormat.new(regs)!
+    var custom = ChunkFormat.new(regs)!
+    custom.states = ext.copy()
+    // Four values of 4 bits in the first long: the first three blocks are the palette's 1, 2, 3.
+    var data = String("[L;801L")
+    for _ in 1..256 {
+        data.push_str(",0L")
+    }
+    data.push_str("]")
+    let snbt = "\{status: \"minecraft:full\", xPos: 0, zPos: 0, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:air\", \"testmod:cogwheel\", \{id: \"testmod:cogwheel\", properties: \{axis: \"x\", powered: \"true\"\}\}, \{id: \"testmod:casing\", properties: \{level: \"0\"\}\}], data: {data}\}, biomes: \{palette: [\"minecraft:plains\"]\}\}], block_entities: [\{id: \"testmod:gearbox\", x: 0, y: 0, z: 0, Speed: 32\}]\}"
+    var lines = List<Entry>()
+    let read = ChunkData.parse(custom, -4, 24, root(snbt), mut lines)! else panic("no chunk")
+    check("{lines.len()}", "0", "nothing logged")
+    check(first_blocks(read), "{STATE_COUNT + 3} {STATE_COUNT} {STATE_COUNT + 6} 0", "custom states read")
+    let written = read.write(custom)!.to_snbt()
+    yes(written.contains("testmod:gearbox") and written.contains("\"testmod:cogwheel\"") and written.contains("testmod:casing"), "custom IDs written by name: {written}")
+    let again = ChunkData.parse(custom, -4, 24, root(written), mut lines)! else panic("no chunk again")
+    check(first_blocks(again), "{STATE_COUNT + 3} {STATE_COUNT} {STATE_COUNT + 6} 0", "custom states read again")
+    let again_tag = again.write(custom)!
+    check(again_tag.to_snbt(), written, "written again")
+    var direct = List<u8>()
+    let third = ChunkData.parse(custom, -4, 24, root(written), mut lines)! else panic("no chunk a third time")
+    third.write_bytes(custom, mut direct)!
+    var tree = List<u8>()
+    again_tag.write_unnamed(mut tree)
+    yes(direct == tree, "written straight to bytes the same")
+
+    // A vanilla chunk is written byte for byte the same with the custom blocks' codec.
+    let plain = "\{status: \"minecraft:full\", xPos: 3, zPos: -2, sections: [\{Y: 0b, block_states: \{palette: [\"minecraft:air\", \{id: \"minecraft:oak_log\", properties: \{axis: \"x\"\}\}, \"stone\", \"minecraft:dirt\"], data: {data}\}, biomes: \{palette: [\"minecraft:desert\"]\}\}]\}"
+    var a = List<u8>()
+    var b = List<u8>()
+    let plain_a = ChunkData.parse(vanilla, -4, 24, root(plain), mut lines)! else panic("no vanilla chunk")
+    plain_a.write_bytes(vanilla, mut a)!
+    let plain_b = ChunkData.parse(custom, -4, 24, root(plain), mut lines)! else panic("no vanilla chunk with custom blocks")
+    plain_b.write_bytes(custom, mut b)!
+    yes(a == b, "a vanilla chunk is the same with custom blocks registered")
+    check("{lines.len()}", "0", "nothing logged reading them")
+    yes(r.is_custom(REGISTRY_BLOCK_ENTITY_TYPE, String("testmod:gearbox")), "the gearbox is custom")
+}
+
+// An entity chunk with a custom entity, read and written again by its string ID.
+fn entity_chunks(r: PluginRegistries) {
+    let pos = ChunkPos { x: 3, z: -2 }
+    var lines = List<Entry>()
+    let snbt = "\{DataVersion: 5136, Position: [I; 3, -2], Entities: [\{id: \"testmod:contraption\", Pos: [48.5d, 64.0d, -31.5d], UUID: [I; 1, 2, 3, 4], Blocks: [\{state: \"testmod:cogwheel\", pos: [I; 0, 0, 0]\}]\}, \{id: \"minecraft:pig\", Pos: [50.0d, 64.0d, -30.0d]\}]\}"
+    let chunk = EntityChunk.read(pos, root(snbt), mut lines)
+    check("{chunk.entities.len()} {lines.len()}", "2 0", "the entity chunk read")
+    let id = match chunk.entities[0].tag["id"] {
+        Tag.Str(s) => s.copy(),
+        _ => panic("no id"),
+    }
+    yes(r.is_custom(REGISTRY_ENTITY_TYPE, id), "the contraption is a custom entity")
+    var saved = List<Tag>()
+    for e in chunk.entities {
+        saved.push(Tag.Compound(e.tag.copy()))
+    }
+    let written = write_entities(pos, some(saved)) else panic("nothing written")
+    let again = EntityChunk.read(pos, root(written.to_snbt()), mut lines)
+    check(Tag.Compound(again.entities[0].tag.copy()).to_snbt(), Tag.Compound(chunk.entities[0].tag.copy()).to_snbt(), "the contraption read again")
+    check("{lines.len()}", "0", "nothing logged again")
+}
+
+fn root(snbt: String) -> JavaHashMap<String, Tag> {
+    return match parse_compound(snbt)! {
+        Tag.Compound(tags) => tags,
+        _ => panic("not a compound"),
+    }
+}
+
+// Whether `snbt` isn't a value of `c`'s shape.
+fn fails(c: Codec, snbt: str) -> bool {
+    return match c.check(parse(String(snbt))!) {
+        ok => false,
+        err(_) => true,
+    }
+}
+
+// The first four blocks of the chunk's first section, by state ID.
+fn first_blocks(data: ChunkData) -> String {
+    let blocks = data.sections[0].blocks else panic("no blocks")
+    return "{blocks.get_at(0)} {blocks.get_at(1)} {blocks.get_at(2)} {blocks.get_at(3)}"
+}
