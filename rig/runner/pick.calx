@@ -1,0 +1,2137 @@
+module rig.runner.pick
+
+// Picks the minimal set of protocol sessions affected by a git diff using the function-level
+// touch map recorded by rig/runner/touch_map.calx (CAL-669).
+//
+//     calx rig/runner/pick.calx [BASE..HEAD] [--map PATH] [--threshold FLOAT] [--json] [--out PATH]
+//
+// Inspects `git diff -U0` (for BASE..HEAD, or working tree vs HEAD when omitted):
+// - Maps modified/added/deleted `.calx` files under `src/` (excluding `src/test/` and `src/rig/`)
+//   to their modified canonical function names (`fn_name`, `Type.method`, `Type.Trait.method`),
+//   with a file-level fallback for top-level struct/const/enum/import edits.
+// - Detects sessions directly added or edited in `src/rig/session.calx`,
+//   `rig/runner/session_configs.calx`, and `rig/fixtures/*.txt`.
+// - Looks up touched functions and files in `build/rig/touch-map.json`.
+// - Escalates to the full session set with a clear `full: ...` reason when shared core code is
+//   changed, an unmapped `src/` file is changed, shared harness/config helpers are changed, or
+//   the matched share of mapped sessions exceeds `--threshold` (default 0.5).
+
+import std.cli.{cli}
+import std.fs.{exists, is_file, make_dir_all, read_text, write_text}
+import std.json
+import std.json.{Json}
+import std.path
+import std.process.{Command}
+import rig.runner.session_configs.{configs}
+import rig.runner.sessions.{mate_scenario}
+import tools.pyjson.{compact, indented}
+import tools.repo.{die, root, under}
+
+/// A function's 1-based inclusive line span in a `.calx` file.
+pub struct FnSpan {
+    pub name: String
+    pub start_line: usize
+    pub end_line: usize
+}
+
+/// Compact inverse touch map mapping repo-relative `src/**/*.calx` files and canonical function
+/// names to sorted indices into `sessions`.
+pub struct TouchMap {
+    pub version: i64
+    pub commit: String
+    pub sessions: List<String>
+    pub files: LinkedMap<String, LinkedMap<String, List<usize>>>
+}
+
+/// One unified-diff hunk parsed from `git diff -U0`.
+pub struct DiffHunk {
+    pub old_start: usize
+    pub old_count: usize
+    pub new_start: usize
+    pub new_count: usize
+    pub removed_lines: List<String>
+    pub added_lines: List<String>
+}
+
+/// One file entry parsed from `git diff -U0`.
+pub struct FileDiff {
+    pub path: String
+    pub old_path: String
+    pub status: String
+    pub hunks: List<DiffHunk>
+}
+
+/// Functions (and optional file-level fallback) touched by a diff in one `src/` file.
+pub struct TouchedFile {
+    pub path: String
+    pub functions: List<String>
+    pub file_level: bool
+}
+
+/// Directly edited scenario/config names from `src/rig/session.calx` or
+/// `rig/runner/session_configs.calx`.
+pub struct SessionEdits {
+    pub names: List<String>
+    pub shared: bool
+}
+
+/// Final session selection produced by `pick_from_diff`.
+pub struct PickResult {
+    pub mode: String
+    pub reason: String
+    pub sessions: List<String>
+    pub direct_sessions: List<String>
+    pub code_sessions: List<String>
+    pub touched: List<TouchedFile>
+    pub unmatched_functions: List<String>
+}
+
+// ---- Byte helpers ----
+
+fn is_ident_start(b: u8) -> bool {
+    return (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 95u8
+}
+
+fn is_ident_char(b: u8) -> bool {
+    return is_ident_start(b) or (b >= 48u8 and b <= 57u8)
+}
+
+fn is_space(b: u8) -> bool {
+    return b == 32u8 or b == 9u8 or b == 13u8 or b == 10u8
+}
+
+fn slice_str(bytes: List<u8>, start: usize, end: usize) -> String {
+    var out: List<u8> = []
+    for k in start..end {
+        out.push(bytes[k])
+    }
+    return String.from_utf8(out) ?? String("")
+}
+
+fn is_blank_or_comment(line: String) -> bool {
+    let t = line.trim()
+    return t.is_empty() or t.starts_with("//")
+}
+
+/// Strips generic parameters `<...>` and module qualification `a.b.Type` -> `Type`.
+fn clean_type_name(raw: String) -> String {
+    let bytes = raw.to_bytes()
+    var out: List<u8> = []
+    var angle: i32 = 0
+    for b in bytes {
+        if b == 60u8 {
+            angle += 1
+        } else if b == 62u8 {
+            if angle > 0 {
+                angle -= 1
+            }
+        } else if angle == 0 {
+            out.push(b)
+        }
+    }
+    var cleaned = (String.from_utf8(out) ?? String("")).trim().copy()
+    if let where_idx = cleaned.find(" where ") {
+        cleaned = cleaned[..where_idx].trim().copy()
+    }
+    if let dot = cleaned.find_last(".") {
+        cleaned = cleaned[dot + 1..].trim().copy()
+    }
+    // Keep only leading identifier characters.
+    let cb = cleaned.to_bytes()
+    var end: usize = 0
+    while end < cb.len() and is_ident_char(cb[end]) {
+        end += 1
+    }
+    return slice_str(cb, 0, end)
+}
+
+/// Parses an `impl` header (the text after `impl` up to `{`) into a canonical type prefix:
+/// `impl Foo<T>` -> `Foo`, `impl<T> Trait<T> for Foo<T>` -> `Foo.Trait`.
+fn parse_impl_prefix(header: String) -> String {
+    let bytes = header.to_bytes()
+    var i: usize = 0
+    while i < bytes.len() and is_space(bytes[i]) {
+        i += 1
+    }
+    // Skip leading generic parameter list `<...>` on `impl<T> ...`.
+    if i < bytes.len() and bytes[i] == 60u8 {
+        var angle: i32 = 0
+        while i < bytes.len() {
+            if bytes[i] == 60u8 {
+                angle += 1
+            } else if bytes[i] == 62u8 {
+                angle -= 1
+                if angle == 0 {
+                    i += 1
+                    break
+                }
+            }
+            i += 1
+        }
+    }
+    let rest = slice_str(bytes, i, bytes.len()).trim()
+    // Find top-level ` for ` outside `<...>`.
+    let rb = rest.to_bytes()
+    var angle: i32 = 0
+    var for_pos: usize? = none
+    var k: usize = 0
+    while k + 3 <= rb.len() {
+        let b = rb[k]
+        if b == 60u8 {
+            angle += 1
+        } else if b == 62u8 {
+            if angle > 0 {
+                angle -= 1
+            }
+        } else if angle == 0 and b == 102u8 and rb[k + 1] == 111u8 and rb[k + 2] == 114u8 {
+            let left_ok = k > 0 and is_space(rb[k - 1])
+            let right_ok = k + 3 < rb.len() and is_space(rb[k + 3])
+            if left_ok and right_ok {
+                for_pos = some(k)
+                break
+            }
+        }
+        k += 1
+    }
+    if let fp = for_pos {
+        let trait_part = clean_type_name(slice_str(rb, 0, fp))
+        let type_part = clean_type_name(slice_str(rb, fp + 3, rb.len()))
+        if not type_part.is_empty() and not trait_part.is_empty() {
+            return "{type_part}.{trait_part}"
+        }
+        return type_part
+    }
+    return clean_type_name(rest)
+}
+
+/// Scans a `.calx` source file into top-level and `impl` function line spans.
+/// Handles line/block comments, raw strings `#"..."#`, char literals, and nested `{...}`
+/// interpolations inside string literals without miscounting braces.
+pub fn index_source(text: String) -> List<FnSpan> {
+    let bytes = text.to_bytes()
+    let n = bytes.len()
+    var spans: List<FnSpan> = []
+
+    var i: usize = 0
+    var line: usize = 1
+    var code_depth: i32 = 0
+    var paren_depth: i32 = 0
+    var bracket_depth: i32 = 0
+
+    var in_str = false
+    var str_stack: List<i32> = []
+
+    var impl_prefix = String("")
+    var in_interface = false
+
+    var pending_impl = false
+    var pending_impl_buf: List<u8> = []
+    var pending_interface = false
+
+    var pending_fn = false
+    var pending_fn_name = String("")
+    var pending_fn_line: usize = 0
+    var pending_fn_base_depth: i32 = 0
+
+    var active_fn = false
+    var active_fn_name = String("")
+    var active_fn_start: usize = 0
+    var active_fn_base_depth: i32 = 0
+
+    while i < n {
+        let b = bytes[i]
+        if in_str {
+            if b == 92u8 {
+                // Escape sequence inside string.
+                i += 1
+                if i < n {
+                    if bytes[i] == 10u8 {
+                        line += 1
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if b == 34u8 {
+                in_str = false
+                i += 1
+                continue
+            }
+            if b == 123u8 {
+                // Start of `{...}` interpolation inside string.
+                str_stack.push(0)
+                in_str = false
+                i += 1
+                continue
+            }
+            if b == 10u8 {
+                line += 1
+            }
+            i += 1
+            continue
+        }
+
+        // Line comment `// ...`
+        if b == 47u8 and i + 1 < n and bytes[i + 1] == 47u8 {
+            i += 2
+            while i < n and bytes[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+
+        // Block comment `/* ... */` (nested)
+        if b == 47u8 and i + 1 < n and bytes[i + 1] == 42u8 {
+            var cdepth: i32 = 1
+            i += 2
+            while i < n and cdepth > 0 {
+                if bytes[i] == 47u8 and i + 1 < n and bytes[i + 1] == 42u8 {
+                    cdepth += 1
+                    i += 2
+                } else if bytes[i] == 42u8 and i + 1 < n and bytes[i + 1] == 47u8 {
+                    cdepth -= 1
+                    i += 2
+                } else {
+                    if bytes[i] == 10u8 {
+                        line += 1
+                    }
+                    i += 1
+                }
+            }
+            continue
+        }
+
+        // Raw string `#"..."#` (or `##"..."##`)
+        if b == 35u8 {
+            var hashes: usize = 0
+            while i + hashes < n and bytes[i + hashes] == 35u8 {
+                hashes += 1
+            }
+            if i + hashes < n and bytes[i + hashes] == 34u8 {
+                i += hashes + 1
+                while i < n {
+                    if bytes[i] == 10u8 {
+                        line += 1
+                    }
+                    if bytes[i] == 34u8 {
+                        var closing: usize = 0
+                        while i + 1 + closing < n and closing < hashes and bytes[i + 1 + closing] == 35u8 {
+                            closing += 1
+                        }
+                        if closing == hashes {
+                            i += 1 + hashes
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                continue
+            }
+        }
+
+        // String literal `"..."`
+        if b == 34u8 {
+            in_str = true
+            i += 1
+            continue
+        }
+
+        // Char literal `'...'`
+        if b == 39u8 {
+            i += 1
+            if i < n and bytes[i] == 92u8 {
+                i += 2
+            } else if i < n and bytes[i] != 10u8 {
+                i += 1
+            }
+            if i < n and bytes[i] == 39u8 {
+                i += 1
+            }
+            continue
+        }
+
+        // Inside string interpolation `{ ... }`: track local braces only.
+        if not str_stack.is_empty() {
+            if b == 123u8 {
+                let last = str_stack.len() - 1
+                str_stack[last] += 1
+            } else if b == 125u8 {
+                let last = str_stack.len() - 1
+                if str_stack[last] == 0 {
+                    _ = str_stack.pop()
+                    in_str = true
+                } else {
+                    str_stack[last] -= 1
+                }
+            } else if b == 10u8 {
+                line += 1
+            }
+            i += 1
+            continue
+        }
+
+        // Real code outside strings and comments.
+        if b == 10u8 {
+            line += 1
+            if pending_impl {
+                pending_impl_buf.push(32u8)
+            }
+            i += 1
+            continue
+        }
+
+        if b == 40u8 {
+            paren_depth += 1
+            if pending_impl {
+                pending_impl_buf.push(b)
+            }
+            i += 1
+            continue
+        }
+        if b == 41u8 {
+            if paren_depth > 0 {
+                paren_depth -= 1
+            }
+            if pending_impl {
+                pending_impl_buf.push(b)
+            }
+            i += 1
+            continue
+        }
+        if b == 91u8 {
+            bracket_depth += 1
+            if pending_impl {
+                pending_impl_buf.push(b)
+            }
+            i += 1
+            continue
+        }
+        if b == 93u8 {
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+            if pending_impl {
+                pending_impl_buf.push(b)
+            }
+            i += 1
+            continue
+        }
+
+        if b == 123u8 {
+            if paren_depth == 0 and bracket_depth == 0 {
+                if pending_fn and code_depth == pending_fn_base_depth {
+                    active_fn = true
+                    active_fn_name = pending_fn_name.copy()
+                    active_fn_start = pending_fn_line
+                    active_fn_base_depth = pending_fn_base_depth
+                    pending_fn = false
+                } else if pending_impl and code_depth == 0 {
+                    let hdr = String.from_utf8(pending_impl_buf) ?? String("")
+                    impl_prefix = parse_impl_prefix(hdr)
+                    pending_impl = false
+                    pending_impl_buf = []
+                } else if pending_interface and code_depth == 0 {
+                    in_interface = true
+                    pending_interface = false
+                }
+            }
+            code_depth += 1
+            i += 1
+            continue
+        }
+
+        if b == 125u8 {
+            if code_depth > 0 {
+                code_depth -= 1
+            }
+            if active_fn and code_depth == active_fn_base_depth {
+                spans.push(FnSpan { name: active_fn_name.copy(), start_line: active_fn_start, end_line: line })
+                active_fn = false
+            }
+            if pending_fn and code_depth < pending_fn_base_depth {
+                pending_fn = false
+            }
+            if code_depth == 0 {
+                impl_prefix = String("")
+                in_interface = false
+                pending_impl = false
+                pending_impl_buf = []
+                pending_interface = false
+            }
+            i += 1
+            continue
+        }
+
+        // Identifiers / keywords at declaration depth.
+        if is_ident_start(b) {
+            let start = i
+            while i < n and is_ident_char(bytes[i]) {
+                i += 1
+            }
+            let word = slice_str(bytes, start, i)
+            if pending_impl {
+                for k in start..i {
+                    pending_impl_buf.push(bytes[k])
+                }
+                continue
+            }
+            if paren_depth == 0 and bracket_depth == 0 and not active_fn {
+                let can_decl_fn = (code_depth == 0) or (code_depth == 1 and not impl_prefix.is_empty() and not in_interface)
+                if code_depth == 0 and word == "impl" {
+                    pending_impl = true
+                    pending_impl_buf = []
+                    pending_fn = false
+                    pending_interface = false
+                    continue
+                }
+                if code_depth == 0 and word == "interface" {
+                    pending_interface = true
+                    pending_fn = false
+                    continue
+                }
+                if can_decl_fn and word == "fn" {
+                    // Must be followed by whitespace and a function name identifier (not `fn(`).
+                    var j = i
+                    while j < n and is_space(bytes[j]) {
+                        j += 1
+                    }
+                    if j > i and j < n and is_ident_start(bytes[j]) {
+                        let name_start = j
+                        while j < n and is_ident_char(bytes[j]) {
+                            j += 1
+                        }
+                        let raw_name = slice_str(bytes, name_start, j)
+                        let full_name = if code_depth == 1 and not impl_prefix.is_empty() {
+                            "{impl_prefix}.{raw_name}"
+                        } else {
+                            raw_name
+                        }
+                        pending_fn = true
+                        pending_fn_name = full_name
+                        pending_fn_line = line
+                        pending_fn_base_depth = code_depth
+                        i = j
+                        continue
+                    }
+                }
+                // Any other declaration keyword cancels a bodyless `extern fn` or signature.
+                if pending_fn and code_depth == pending_fn_base_depth {
+                    if word == "struct" or word == "enum" or word == "const" or word == "import" or word == "type" or word == "module" {
+                        pending_fn = false
+                    }
+                }
+            }
+            continue
+        }
+
+        if pending_impl {
+            pending_impl_buf.push(b)
+        }
+        i += 1
+    }
+
+    return spans
+}
+
+/// Returns the canonical function name enclosing 1-based `line`, or none if outside all functions.
+pub fn fn_for_line(spans: List<FnSpan>, line: usize) -> String? {
+    for s in spans {
+        if line >= s.start_line and line <= s.end_line {
+            return some(s.name.copy())
+        }
+    }
+    return none
+}
+
+/// Fallback canonical name derived from a C linkage symbol when a hit PC's `#line` lies outside
+/// parsed `fn` spans (for example `@packet` / `@wire` macro-generated methods on a struct line).
+/// Skips C entry `main` and compiler-generated `cx_*` helpers.
+pub fn canonical_from_linkage(linkage: String, rel_file: String) -> String? {
+    if linkage.is_empty() or linkage == "main" or linkage == "??" {
+        return none
+    }
+    if linkage.starts_with("cx_") or linkage.starts_with("__") {
+        return none
+    }
+    var rel = rel_file.replace("\\", "/")
+    if rel.starts_with("src/") {
+        rel = rel[4..].copy()
+    }
+    if rel.ends_with(".calx") {
+        rel = rel[..rel.len() - 5].copy()
+    }
+    let mod_prefix = "{rel.replace("/", "_")}__"
+    var name = linkage.copy()
+    if name.starts_with(mod_prefix.copy()) {
+        name = name[mod_prefix.len()..].copy()
+    } else if let sep = name.find("__") {
+        name = name[sep + 2..].copy()
+    }
+    if let cl = name.find("__closure") {
+        name = name[..cl].copy()
+    }
+    if name.is_empty() {
+        return none
+    }
+    return some(name.replace("__", "."))
+}
+
+// ---- TouchMap JSON serialization & merging ----
+
+/// Empty touch map.
+pub fn empty_touch_map() -> TouchMap {
+    return TouchMap {
+        version: 1,
+        commit: String(""),
+        sessions: [],
+        files: LinkedMap<String, LinkedMap<String, List<usize>>>(),
+    }
+}
+
+/// Parses a `TouchMap` from JSON text.
+pub fn touch_map_from_json(text: String) -> TouchMap ! String {
+    let root_val = match json.parse(text) {
+        ok(v) => v,
+        err(e) => fail "invalid touch-map JSON: {e}",
+    }
+    let Json.Object(_) = root_val else fail "touch-map root must be a JSON object"
+    let version = (root_val.get(String("version")) ?? Json.Int(1)).as_i64() ?? 1
+    let commit = (root_val.get(String("commit")) ?? Json.Str(String(""))).as_str() ?? String("")
+    var sessions: List<String> = []
+    if let Json.Array(arr) = root_val.get(String("sessions")) ?? Json.Array([]) {
+        for item in arr {
+            if let s = item.as_str() {
+                sessions.push(s)
+            }
+        }
+    }
+    var files = LinkedMap<String, LinkedMap<String, List<usize>>>()
+    if let Json.Object(fobj) = root_val.get(String("files")) ?? Json.Object(LinkedMap<String, Json>()) {
+        for (file_path, fval) in fobj {
+            if let Json.Object(fnobj) = fval {
+                var fns = LinkedMap<String, List<usize>>()
+                for (fn_name, sarr) in fnobj {
+                    var idxs: List<usize> = []
+                    if let Json.Array(arr) = sarr {
+                        for idx_v in arr {
+                            if let n = idx_v.as_u64() {
+                                let idx = usize.wrap(n)
+                                if idx < sessions.len() {
+                                    idxs.push(idx)
+                                }
+                            }
+                        }
+                    }
+                    fns.insert(fn_name.copy(), idxs)
+                }
+                files.insert(file_path.copy(), fns)
+            }
+        }
+    }
+    return TouchMap { version: version, commit: commit, sessions: sessions, files: files }
+}
+
+/// Serializes `m` as compact, deterministic JSON.
+pub fn touch_map_to_json(m: TouchMap) -> String {
+    var root_obj = LinkedMap<String, Json>()
+    root_obj.insert(String("version"), Json.Int(m.version))
+    if not m.commit.is_empty() {
+        root_obj.insert(String("commit"), Json.Str(m.commit.copy()))
+    }
+    var sess_arr: List<Json> = []
+    for s in m.sessions {
+        sess_arr.push(Json.Str(s.copy()))
+    }
+    root_obj.insert(String("sessions"), Json.Array(sess_arr))
+
+    var file_keys: List<String> = []
+    for (k, _) in m.files {
+        file_keys.push(k.copy())
+    }
+    file_keys.sort()
+
+    var files_obj = LinkedMap<String, Json>()
+    for fk in file_keys {
+        let fns = m.files[fk.copy()].copy()
+        var fn_keys: List<String> = []
+        for (fn_name, _) in fns {
+            fn_keys.push(fn_name.copy())
+        }
+        fn_keys.sort()
+        var fns_obj = LinkedMap<String, Json>()
+        for fn_k in fn_keys {
+            var idxs = fns[fn_k.copy()].copy()
+            idxs.sort()
+            var arr: List<Json> = []
+            var prev: usize? = none
+            for idx in idxs {
+                if prev != some(idx) {
+                    arr.push(Json.Int(i64.wrap(idx)))
+                    prev = some(idx)
+                }
+            }
+            fns_obj.insert(fn_k.copy(), Json.Array(arr))
+        }
+        files_obj.insert(fk.copy(), Json.Object(fns_obj))
+    }
+    root_obj.insert(String("files"), Json.Object(files_obj))
+    return "{compact(Json.Object(root_obj))}\n"
+}
+
+/// Merges newly recorded per-session coverage `updates` (`session -> file -> functions`) into
+/// `base`, replacing prior entries for any session present in `updates` and preserving untouched
+/// sessions.
+pub fn merge_touch_maps(base: TouchMap, updates: LinkedMap<String, LinkedMap<String, List<String>>>, commit: String) -> TouchMap {
+    // Expand `base` into `session -> file -> Set<fn>` for every session NOT replaced by `updates`.
+    var per_session = LinkedMap<String, LinkedMap<String, Set<String>>>()
+    for s in base.sessions {
+        if not updates.contains(s.copy()) {
+            per_session.insert(s.copy(), LinkedMap<String, Set<String>>())
+        }
+    }
+    for (file_path, fns) in base.files {
+        for (fn_name, idxs) in fns {
+            for idx in idxs {
+                if idx >= base.sessions.len() {
+                    continue
+                }
+                let s = base.sessions[idx].copy()
+                if updates.contains(s.copy()) {
+                    continue
+                }
+                if not per_session[s.copy()].contains(file_path.copy()) {
+                    per_session[s.copy()].insert(file_path.copy(), Set<String>())
+                }
+                per_session[s.copy()][file_path.copy()].insert(fn_name.copy())
+            }
+        }
+    }
+    // Insert updated sessions.
+    for (s, file_map) in updates {
+        var copied = LinkedMap<String, Set<String>>()
+        for (file_path, fn_list) in file_map {
+            var set = Set<String>()
+            for fn_name in fn_list {
+                set.insert(fn_name.copy())
+            }
+            copied.insert(file_path.copy(), set)
+        }
+        per_session.insert(s.copy(), copied)
+    }
+
+    // Build sorted session list and index lookup.
+    var sessions: List<String> = []
+    for (s, _) in per_session {
+        sessions.push(s.copy())
+    }
+    sessions.sort()
+    var session_idx = Map<String, usize>()
+    for idx in 0..sessions.len() {
+        session_idx.insert(sessions[idx].copy(), idx)
+    }
+
+    // Build inverse index `file -> fn -> sorted session indices`.
+    var files = LinkedMap<String, LinkedMap<String, List<usize>>>()
+    for idx in 0..sessions.len() {
+        let s = sessions[idx].copy()
+        for (file_path, fn_set) in per_session[s.copy()] {
+            if not files.contains(file_path.copy()) {
+                files.insert(file_path.copy(), LinkedMap<String, List<usize>>())
+            }
+            for fn_name in fn_set {
+                if not files[file_path.copy()].contains(fn_name.copy()) {
+                    files[file_path.copy()].insert(fn_name.copy(), [])
+                }
+                files[file_path.copy()][fn_name.copy()].push(idx)
+            }
+        }
+    }
+
+    let final_commit = if commit.is_empty() { base.commit.copy() } else { commit.copy() }
+    return TouchMap { version: 1, commit: final_commit, sessions: sessions, files: files }
+}
+
+// ---- Unified diff parser ----
+
+fn strip_git_prefix(raw: String) -> String {
+    var s = raw.trim().copy()
+    if s.starts_with("\"") and s.ends_with("\"") and s.len() >= 2 {
+        s = s[1..s.len() - 1].copy()
+    }
+    // Strip standard `a/` / `b/` and `diff.mnemonicPrefix` (`c/`, `i/`, `w/`, `o/`).
+    if s.len() >= 2 {
+        let bytes = s.to_bytes()
+        let c = bytes[0]
+        if bytes[1] == 47u8 and (c == 97u8 or c == 98u8 or c == 99u8 or c == 105u8 or c == 111u8 or c == 119u8) {
+            return s[2..].copy()
+        }
+    }
+    return s
+}
+
+fn parse_hunk_range(part: String) -> (usize, usize) {
+    let s = if part.starts_with("-") or part.starts_with("+") { part[1..].copy() } else { part.copy() }
+    if let comma = s.find(",") {
+        let start = usize.parse(s[..comma].copy()) ?? 0usize
+        let count = usize.parse(s[comma + 1..].copy()) ?? 0usize
+        return (start, count)
+    }
+    let start = usize.parse(s) ?? 0usize
+    return (start, 1usize)
+}
+
+/// Parses `git diff -U0` output into per-file diffs and hunks.
+pub fn parse_diff(diff_text: String) -> List<FileDiff> {
+    var out: List<FileDiff> = []
+    var cur: FileDiff? = none
+    var cur_hunk: DiffHunk? = none
+
+    for raw in diff_text.lines() {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].copy() } else { raw.copy() }
+        if line.starts_with("diff --git ") {
+            if let h = cur_hunk {
+                if let c = cur {
+                    var updated = c
+                    updated.hunks.push(h)
+                    cur = some(updated)
+                }
+                cur_hunk = none
+            }
+            if let c = cur {
+                out.push(c)
+            }
+            // Extract `<prefix><old> <prefix><new>` (a/b or mnemonic c/i/w/o).
+            let rest = line[11..].copy()
+            var old_p = String("")
+            var new_p = String("")
+            var split_at: usize? = none
+            for marker in [" b/", " w/", " i/", " c/", " o/"] {
+                if let sep = rest.find(marker) {
+                    split_at = some(sep)
+                    break
+                }
+            }
+            if let sep = split_at {
+                old_p = strip_git_prefix(rest[..sep].copy())
+                new_p = strip_git_prefix(rest[sep + 1..].copy())
+            } else {
+                let parts = rest.split(" ")
+                if parts.len() >= 2 {
+                    old_p = strip_git_prefix(parts[0].copy())
+                    new_p = strip_git_prefix(parts[parts.len() - 1].copy())
+                }
+            }
+            cur = some(FileDiff { path: new_p, old_path: old_p, status: String("modified"), hunks: [] })
+            continue
+        }
+        let some_cur = cur.copy() else continue
+        var f = some_cur
+        if line.starts_with("new file mode ") {
+            f.status = String("added")
+            cur = some(f)
+            continue
+        }
+        if line.starts_with("deleted file mode ") {
+            f.status = String("deleted")
+            cur = some(f)
+            continue
+        }
+        if line.starts_with("rename from ") {
+            f.old_path = line[12..].copy()
+            f.status = String("renamed")
+            cur = some(f)
+            continue
+        }
+        if line.starts_with("rename to ") {
+            f.path = line[10..].copy()
+            f.status = String("renamed")
+            cur = some(f)
+            continue
+        }
+        if line.starts_with("--- ") {
+            let p = line[4..].copy()
+            if p != "/dev/null" {
+                f.old_path = strip_git_prefix(p)
+                if f.path.is_empty() {
+                    f.path = f.old_path.copy()
+                }
+                cur = some(f)
+            }
+            continue
+        }
+        if line.starts_with("+++ ") {
+            let p = line[4..].copy()
+            if p != "/dev/null" {
+                f.path = strip_git_prefix(p)
+                cur = some(f)
+            } else if f.path.is_empty() {
+                f.path = f.old_path.copy()
+                cur = some(f)
+            }
+            continue
+        }
+        if line.starts_with("@@ ") {
+            if let h = cur_hunk {
+                f.hunks.push(h)
+                cur = some(f)
+            }
+            // Format: `@@ -old_s[,old_c] +new_s[,new_c] @@...`
+            let rest = line[3..].copy()
+            let end_hdr = rest.find(" @@") ?? rest.len()
+            let parts = rest[..end_hdr].trim().split(" ")
+            var old_s: usize = 0
+            var old_c: usize = 0
+            var new_s: usize = 0
+            var new_c: usize = 0
+            if parts.len() >= 2 {
+                let (os, oc) = parse_hunk_range(parts[0].copy())
+                let (ns, nc) = parse_hunk_range(parts[1].copy())
+                old_s = os
+                old_c = oc
+                new_s = ns
+                new_c = nc
+            }
+            cur_hunk = some(DiffHunk { old_start: old_s, old_count: old_c, new_start: new_s, new_count: new_c, removed_lines: [], added_lines: [] })
+            continue
+        }
+        if let h = cur_hunk.copy() {
+            var uh = h
+            if line.starts_with("+") {
+                uh.added_lines.push(line[1..].copy())
+                cur_hunk = some(uh)
+            } else if line.starts_with("-") {
+                uh.removed_lines.push(line[1..].copy())
+                cur_hunk = some(uh)
+            }
+        }
+    }
+
+    if let h = cur_hunk {
+        if let c = cur {
+            var updated = c
+            updated.hunks.push(h)
+            cur = some(updated)
+        }
+    }
+    if let c = cur {
+        out.push(c)
+    }
+    return out
+}
+
+// ---- Source diff -> modified functions ----
+
+fn sorted_unique(items: Set<String>) -> List<String> {
+    var out: List<String> = []
+    for x in items {
+        out.push(x.copy())
+    }
+    out.sort()
+    return out
+}
+
+/// Maps a diff on a Calcite `src/` file to the exact modified function names, setting
+/// `file_level = true` when a non-comment top-level declaration (struct, const, enum, import)
+/// or whole-file addition/deletion is present.
+pub fn extract_touched_src(diff: FileDiff, new_text: String?, old_text: String?) -> TouchedFile {
+    var fns = Set<String>()
+    var file_level = diff.status == "added" or diff.status == "deleted"
+
+    let new_spans = if let t = new_text.copy() { index_source(t) } else { [] }
+    let old_spans = if let t = old_text.copy() { index_source(t) } else { [] }
+    let new_lines = if let t = new_text.copy() { t.lines() } else { [] }
+
+    if diff.status == "deleted" {
+        for sp in old_spans {
+            fns.insert(sp.name.copy())
+        }
+        return TouchedFile { path: diff.path.copy(), functions: sorted_unique(fns), file_level: true }
+    }
+
+    for h in diff.hunks {
+        if h.new_count > 0 {
+            for off in 0..h.new_count {
+                let ln = h.new_start + off
+                if let name = fn_for_line(new_spans.copy(), ln) {
+                    fns.insert(name)
+                } else {
+                    let text_line = if off < h.added_lines.len() {
+                        h.added_lines[off].copy()
+                    } else if ln >= 1 and ln <= new_lines.len() {
+                        new_lines[ln - 1].copy()
+                    } else {
+                        String("")
+                    }
+                    if not is_blank_or_comment(text_line) {
+                        file_level = true
+                    }
+                }
+            }
+        }
+        if h.old_count > 0 {
+            if old_text != none {
+                for off in 0..h.old_count {
+                    let ln = h.old_start + off
+                    if let name = fn_for_line(old_spans.copy(), ln) {
+                        fns.insert(name)
+                    } else {
+                        let text_line = if off < h.removed_lines.len() {
+                            h.removed_lines[off].copy()
+                        } else {
+                            String("")
+                        }
+                        if not is_blank_or_comment(text_line) {
+                            file_level = true
+                        }
+                    }
+                }
+            } else if h.new_count == 0 {
+                // Pure deletion with no old_text: use the anchor line in new_text.
+                if h.new_start > 0 {
+                    if let name = fn_for_line(new_spans.copy(), h.new_start) {
+                        fns.insert(name)
+                    } else {
+                        for rl in h.removed_lines {
+                            if not is_blank_or_comment(rl.copy()) {
+                                file_level = true
+                            }
+                        }
+                    }
+                } else {
+                    for rl in h.removed_lines {
+                        if not is_blank_or_comment(rl.copy()) {
+                            file_level = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return TouchedFile { path: diff.path.copy(), functions: sorted_unique(fns), file_level: file_level }
+}
+
+// ---- Direct session edit detection ----
+
+/// Extracts every `"NAME"` from `scenario == "NAME"` or `self.scenario == "NAME"` in `line`.
+fn scenario_eq_names(line: String) -> List<String> {
+    var out: List<String> = []
+    let needle = "scenario == \""
+    var pos: usize = 0
+    while pos < line.len() {
+        let rest = line[pos..].copy()
+        let found = rest.find(needle) else break
+        let start = pos + found + needle.len()
+        let tail = line[start..].copy()
+        let close = tail.find("\"") else break
+        let name = tail[..close].copy()
+        if not name.is_empty() and not out.contains(name.copy()) {
+            out.push(name)
+        }
+        pos = start + close + 1
+    }
+    return out
+}
+
+/// Extracts all double-quoted string literals from `line`.
+fn quoted_strings(line: String) -> Set<String> {
+    var out = Set<String>()
+    let bytes = line.to_bytes()
+    var i: usize = 0
+    while i < bytes.len() {
+        if bytes[i] == 34u8 {
+            i += 1
+            let start = i
+            while i < bytes.len() and bytes[i] != 34u8 {
+                if bytes[i] == 92u8 {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if i > start and i < bytes.len() {
+                out.insert(slice_str(bytes, start, i))
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+/// Extracts identifiers followed by `(` in `line` (excluding common generic wrappers).
+fn called_functions(line: String) -> List<String> {
+    let bytes = line.to_bytes()
+    var out: List<String> = []
+    var i: usize = 0
+    while i < bytes.len() {
+        if is_ident_start(bytes[i]) {
+            let start = i
+            while i < bytes.len() and is_ident_char(bytes[i]) {
+                i += 1
+            }
+            if i < bytes.len() and bytes[i] == 40u8 {
+                let is_method = start > 0 and bytes[start - 1] == 46u8
+                if not is_method {
+                    let name = slice_str(bytes, start, i)
+                    if name != "if" and name != "while" and name != "for" and name != "return" and name != "talks" and name != "talks_named" and name != "talk_marks" and name != "String" and name != "List" and name != "some" {
+                        out.push(name)
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    return out
+}
+
+struct StepsBranch {
+    start_line: usize
+    end_line: usize
+    scenarios: List<String>
+}
+
+/// Scans `steps_of` in `src/rig/session.calx` to learn:
+/// 1) each `if scenario == "..."` branch's line span -> scenario names, and
+/// 2) each helper function called inside a branch -> scenario names.
+fn analyze_steps_of(text: String, spans: List<FnSpan>) -> (List<StepsBranch>, Map<String, List<String>>) {
+    var branches: List<StepsBranch> = []
+    var fn_to_scenarios = Map<String, List<String>>()
+
+    var steps_span: FnSpan? = none
+    for sp in spans {
+        if sp.name == "steps_of" {
+            steps_span = some(sp.copy())
+            break
+        }
+    }
+    let span = steps_span else return (branches, fn_to_scenarios)
+    let lines = text.lines()
+    var cur_scenarios: List<String> = []
+    var cur_start: usize = 0
+    var cur_depth: i32 = 0
+
+    let last = span.end_line.min(lines.len())
+    for ln in span.start_line..=last {
+        let raw = lines[ln - 1].copy()
+        let trimmed = raw.trim()
+        if trimmed.starts_with("//") {
+            continue
+        }
+        let eqs = scenario_eq_names(trimmed.copy())
+        if not eqs.is_empty() and cur_depth == 0 {
+            cur_scenarios = eqs
+            cur_start = ln
+        }
+        if not cur_scenarios.is_empty() {
+            for callee in called_functions(trimmed.copy()) {
+                if not fn_to_scenarios.contains(callee.copy()) {
+                    fn_to_scenarios.insert(callee.copy(), [])
+                }
+                for sc in cur_scenarios {
+                    if not fn_to_scenarios[callee.copy()].contains(sc.copy()) {
+                        fn_to_scenarios[callee.copy()].push(sc.copy())
+                    }
+                }
+            }
+            // Count simple braces on this line (sufficient for `steps_of` dispatch blocks).
+            for b in trimmed.to_bytes() {
+                if b == 123u8 {
+                    cur_depth += 1
+                } else if b == 125u8 and cur_depth > 0 {
+                    cur_depth -= 1
+                }
+            }
+            if cur_depth == 0 {
+                branches.push(StepsBranch { start_line: cur_start, end_line: ln, scenarios: cur_scenarios.copy() })
+                cur_scenarios = []
+            }
+        }
+    }
+    return (branches, fn_to_scenarios)
+}
+
+fn is_scenario_list_fn(name: String) -> bool {
+    return name == "known_scenario" or name == "has_mate" or name == "lurks" or name == "Bot.watching" or name == "Bot.hunted"
+}
+
+/// Detects scenario names added or edited in `src/rig/session.calx`, setting `shared = true`
+/// when shared protocol-bot harness code is changed.
+pub fn extract_session_calx_edits(diff: FileDiff, new_text: String?, old_text: String?) -> SessionEdits {
+    var names = Set<String>()
+    var shared = false
+
+    let new_spans = if let t = new_text.copy() { index_source(t) } else { [] }
+    let old_spans = if let t = old_text.copy() { index_source(t) } else { [] }
+    let (new_branches, new_fn_map) = if let t = new_text.copy() {
+        analyze_steps_of(t, new_spans.copy())
+    } else {
+        (List<StepsBranch>(), Map<String, List<String>>())
+    }
+    let (old_branches, old_fn_map) = if let t = old_text.copy() {
+        analyze_steps_of(t, old_spans.copy())
+    } else {
+        (List<StepsBranch>(), Map<String, List<String>>())
+    }
+
+    for h in diff.hunks {
+        var hunk_fns = Set<String>()
+        var non_comment_outside_fn = false
+
+        if h.new_count > 0 {
+            for off in 0..h.new_count {
+                let ln = h.new_start + off
+                if let fn_name = fn_for_line(new_spans.copy(), ln) {
+                    hunk_fns.insert(fn_name)
+                } else if off < h.added_lines.len() and not is_blank_or_comment(h.added_lines[off].copy()) {
+                    non_comment_outside_fn = true
+                }
+            }
+        }
+        if h.old_count > 0 and old_text != none {
+            for off in 0..h.old_count {
+                let ln = h.old_start + off
+                if let fn_name = fn_for_line(old_spans.copy(), ln) {
+                    hunk_fns.insert(fn_name)
+                } else if off < h.removed_lines.len() and not is_blank_or_comment(h.removed_lines[off].copy()) {
+                    non_comment_outside_fn = true
+                }
+            }
+        } else if h.new_count == 0 and h.new_start > 0 {
+            if let fn_name = fn_for_line(new_spans.copy(), h.new_start) {
+                hunk_fns.insert(fn_name)
+            } else {
+                for rl in h.removed_lines {
+                    if not is_blank_or_comment(rl.copy()) {
+                        non_comment_outside_fn = true
+                    }
+                }
+            }
+        }
+
+        if non_comment_outside_fn {
+            shared = true
+        }
+
+        for fn_name in hunk_fns {
+            if fn_name == "steps_of" {
+                var matched_branch = false
+                if h.new_count > 0 {
+                    for off in 0..h.new_count {
+                        let ln = h.new_start + off
+                        for br in new_branches {
+                            if ln >= br.start_line and ln <= br.end_line {
+                                for sc in br.scenarios {
+                                    names.insert(sc.copy())
+                                    matched_branch = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if h.old_count > 0 and old_text != none {
+                    for off in 0..h.old_count {
+                        let ln = h.old_start + off
+                        for br in old_branches {
+                            if ln >= br.start_line and ln <= br.end_line {
+                                for sc in br.scenarios {
+                                    names.insert(sc.copy())
+                                    matched_branch = true
+                                }
+                            }
+                        }
+                    }
+                }
+                for al in h.added_lines {
+                    for sc in scenario_eq_names(al.copy()) {
+                        names.insert(sc.copy())
+                        matched_branch = true
+                    }
+                }
+                for rl in h.removed_lines {
+                    for sc in scenario_eq_names(rl.copy()) {
+                        names.insert(sc.copy())
+                        matched_branch = true
+                    }
+                }
+                if not matched_branch {
+                    var has_code = false
+                    for al in h.added_lines {
+                        if not is_blank_or_comment(al.copy()) {
+                            has_code = true
+                        }
+                    }
+                    for rl in h.removed_lines {
+                        if not is_blank_or_comment(rl.copy()) {
+                            has_code = true
+                        }
+                    }
+                    if has_code {
+                        shared = true
+                    }
+                }
+            } else if is_scenario_list_fn(fn_name.copy()) {
+                // Symmetric difference of quoted strings between removed and added lines.
+                var rem_q = Set<String>()
+                var add_q = Set<String>()
+                for rl in h.removed_lines {
+                    for s in quoted_strings(rl.copy()) {
+                        rem_q.insert(s.copy())
+                    }
+                }
+                for al in h.added_lines {
+                    for s in quoted_strings(al.copy()) {
+                        add_q.insert(s.copy())
+                    }
+                }
+                var found_any = false
+                for s in add_q {
+                    if not rem_q.contains(s.copy()) {
+                        names.insert(s.copy())
+                        found_any = true
+                    }
+                }
+                for s in rem_q {
+                    if not add_q.contains(s.copy()) {
+                        names.insert(s.copy())
+                        found_any = true
+                    }
+                }
+                if not found_any {
+                    for al in h.added_lines {
+                        for sc in scenario_eq_names(al.copy()) {
+                            names.insert(sc.copy())
+                            found_any = true
+                        }
+                    }
+                    for rl in h.removed_lines {
+                        for sc in scenario_eq_names(rl.copy()) {
+                            names.insert(sc.copy())
+                            found_any = true
+                        }
+                    }
+                }
+                if not found_any {
+                    shared = true
+                }
+            } else if new_fn_map.contains(fn_name.copy()) or old_fn_map.contains(fn_name.copy()) {
+                if new_fn_map.contains(fn_name.copy()) {
+                    for sc in new_fn_map[fn_name.copy()] {
+                        names.insert(sc.copy())
+                    }
+                }
+                if old_fn_map.contains(fn_name.copy()) {
+                    for sc in old_fn_map[fn_name.copy()] {
+                        names.insert(sc.copy())
+                    }
+                }
+            } else {
+                // Check if every non-comment changed line is scoped to explicit `scenario == "..."` checks.
+                var all_scoped = true
+                var found_any = false
+                for al in h.added_lines {
+                    if is_blank_or_comment(al.copy()) {
+                        continue
+                    }
+                    let eqs = scenario_eq_names(al.copy())
+                    if eqs.is_empty() {
+                        all_scoped = false
+                    } else {
+                        for sc in eqs {
+                            names.insert(sc.copy())
+                            found_any = true
+                        }
+                    }
+                }
+                for rl in h.removed_lines {
+                    if is_blank_or_comment(rl.copy()) {
+                        continue
+                    }
+                    let eqs = scenario_eq_names(rl.copy())
+                    if eqs.is_empty() {
+                        all_scoped = false
+                    } else {
+                        for sc in eqs {
+                            names.insert(sc.copy())
+                            found_any = true
+                        }
+                    }
+                }
+                if not all_scoped or not found_any {
+                    // Pure comment/blank edit inside a shared fn does not force full.
+                    var has_code = false
+                    for al in h.added_lines {
+                        if not is_blank_or_comment(al.copy()) {
+                            has_code = true
+                        }
+                    }
+                    for rl in h.removed_lines {
+                        if not is_blank_or_comment(rl.copy()) {
+                            has_code = true
+                        }
+                    }
+                    if has_code {
+                        shared = true
+                    }
+                }
+            }
+        }
+    }
+
+    return SessionEdits { names: sorted_unique(names), shared: shared }
+}
+
+/// Extracts `NAME` from `out.insert(String("NAME"), ...)` if present on `line`.
+fn insert_config_name(line: String) -> String? {
+    let needle = "out.insert(String(\""
+    let pos = line.find(needle) else return none
+    let tail = line[pos + needle.len()..].copy()
+    let close = tail.find("\"") else return none
+    let name = tail[..close].copy()
+    if name.is_empty() {
+        return none
+    }
+    return some(name)
+}
+
+/// Extracts the variable name defined or mutated by a line like `var foo = ...` or `foo.bar = ...`.
+fn leading_var_name(line: String) -> String? {
+    let t = line.trim()
+    var rest = t.copy()
+    if rest.starts_with("var ") {
+        rest = rest[4..].trim().copy()
+    } else if rest.starts_with("let ") {
+        rest = rest[4..].trim().copy()
+    }
+    let bytes = rest.to_bytes()
+    if bytes.is_empty() or not is_ident_start(bytes[0]) {
+        return none
+    }
+    var end: usize = 0
+    while end < bytes.len() and is_ident_char(bytes[end]) {
+        end += 1
+    }
+    let ident = slice_str(bytes, 0, end)
+    if ident == "out" or ident == "if" or ident == "for" or ident == "return" {
+        return none
+    }
+    // Check followed by whitespace/`=`/`.`.
+    if end < bytes.len() and (bytes[end] == 46u8 or bytes[end] == 61u8 or is_space(bytes[end])) {
+        return some(ident)
+    }
+    return none
+}
+
+fn contains_ident(text: String, ident: String) -> bool {
+    let tb = text.to_bytes()
+    let ib = ident.to_bytes()
+    if ib.is_empty() or tb.len() < ib.len() {
+        return false
+    }
+    var i: usize = 0
+    while i + ib.len() <= tb.len() {
+        var matched = true
+        for k in 0..ib.len() {
+            if tb[i + k] != ib[k] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let left_ok = i == 0 or not is_ident_char(tb[i - 1])
+            let right_ok = i + ib.len() == tb.len() or not is_ident_char(tb[i + ib.len()])
+            if left_ok and right_ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn is_registry_fn(name: String, lines: List<String>, span: FnSpan) -> bool {
+    let last = span.end_line.min(lines.len())
+    for ln in span.start_line..=last {
+        if lines[ln - 1].contains("out.insert(String(\"") {
+            return true
+        }
+    }
+    return name == "configs" or name == "more_configs" or name == "end_configs" or name == "preset_configs" or name == "flat_configs"
+}
+
+fn resolve_config_line(lines: List<String>, span: FnSpan, ln: usize, out: mut Set<String>) -> bool {
+    if ln < 1 or ln > lines.len() {
+        return false
+    }
+    let line = lines[ln - 1].copy()
+    if is_blank_or_comment(line.copy()) {
+        return true
+    }
+    if let name = insert_config_name(line.copy()) {
+        out.insert(name)
+        return true
+    }
+    let last = span.end_line.min(lines.len())
+    // If this line defines/mutates a local variable `v`, find every `out.insert` in the same
+    // function after `ln` whose value references `v` (or another variable derived from `v`).
+    if let v = leading_var_name(line.copy()) {
+        var vars = Set<String>()
+        vars.insert(v)
+        var matched = false
+        for k in ln + 1..=last {
+            let candidate = lines[k - 1].copy()
+            if let cname = insert_config_name(candidate.copy()) {
+                if let comma = candidate.find(",") {
+                    let rhs = candidate[comma + 1..].copy()
+                    for vn in vars {
+                        if contains_ident(rhs.copy(), vn.copy()) {
+                            out.insert(cname.copy())
+                            matched = true
+                            break
+                        }
+                    }
+                }
+            } else if let other = leading_var_name(candidate.copy()) {
+                if let eq = candidate.find("=") {
+                    let rhs = candidate[eq + 1..].copy()
+                    for vn in vars.copy() {
+                        if contains_ident(rhs.copy(), vn.copy()) {
+                            vars.insert(other.copy())
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    // Fallback within a registry function: scan forward to the next `out.insert(String("..."))`.
+    for k in ln..=last {
+        if let name = insert_config_name(lines[k - 1].copy()) {
+            out.insert(name)
+            return true
+        }
+    }
+    return false
+}
+
+/// Detects session config names added or edited in `rig/runner/session_configs.calx`, setting
+/// `shared = true` when shared config helpers (`base`, `fx`, `Config`, etc.) are changed.
+pub fn extract_session_configs_edits(diff: FileDiff, new_text: String?, old_text: String?) -> SessionEdits {
+    var names = Set<String>()
+    var shared = false
+
+    let new_spans = if let t = new_text.copy() { index_source(t) } else { [] }
+    let old_spans = if let t = old_text.copy() { index_source(t) } else { [] }
+    let new_lines = if let t = new_text.copy() { t.lines() } else { [] }
+    let old_lines = if let t = old_text.copy() { t.lines() } else { [] }
+
+    for h in diff.hunks {
+        if h.new_count > 0 {
+            for off in 0..h.new_count {
+                let ln = h.new_start + off
+                let line_text = if off < h.added_lines.len() { h.added_lines[off].copy() } else { String("") }
+                if is_blank_or_comment(line_text.copy()) {
+                    continue
+                }
+                if let cname = insert_config_name(line_text.copy()) {
+                    names.insert(cname)
+                    continue
+                }
+                var found_span: FnSpan? = none
+                for sp in new_spans {
+                    if ln >= sp.start_line and ln <= sp.end_line {
+                        found_span = some(sp.copy())
+                        break
+                    }
+                }
+                if let sp = found_span {
+                    if is_registry_fn(sp.name.copy(), new_lines.copy(), sp.copy()) {
+                        if not resolve_config_line(new_lines.copy(), sp, ln, mut names) {
+                            shared = true
+                        }
+                    } else {
+                        shared = true
+                    }
+                } else {
+                    shared = true
+                }
+            }
+        }
+        if h.old_count > 0 {
+            for off in 0..h.old_count {
+                let line_text = if off < h.removed_lines.len() { h.removed_lines[off].copy() } else { String("") }
+                if is_blank_or_comment(line_text.copy()) {
+                    continue
+                }
+                if let cname = insert_config_name(line_text.copy()) {
+                    names.insert(cname)
+                    continue
+                }
+                if old_text != none {
+                    let ln = h.old_start + off
+                    var found_span: FnSpan? = none
+                    for sp in old_spans {
+                        if ln >= sp.start_line and ln <= sp.end_line {
+                            found_span = some(sp.copy())
+                            break
+                        }
+                    }
+                    if let sp = found_span {
+                        if is_registry_fn(sp.name.copy(), old_lines.copy(), sp.copy()) {
+                            if not resolve_config_line(old_lines.copy(), sp, ln, mut names) {
+                                shared = true
+                            }
+                        } else {
+                            shared = true
+                        }
+                    } else {
+                        shared = true
+                    }
+                }
+            }
+        }
+    }
+
+    return SessionEdits { names: sorted_unique(names), shared: shared }
+}
+
+// ---- Shared core classification ----
+
+/// Files whose changes always affect the full session suite.
+pub fn is_shared_core_file(rel: String) -> bool {
+    for core in [
+        "src/calcite.calx",
+        "src/protocol/wire.calx",
+        "src/protocol/codec.calx",
+        "src/protocol/state.calx",
+        "src/protocol/ids.calx",
+        "src/server/gate.calx",
+        "src/server/properties.calx",
+        "src/server/config.calx",
+        "src/server/boot.calx",
+    ] {
+        if rel == core {
+            return true
+        }
+    }
+    return false
+}
+
+/// Specific core tick-loop and packet-dispatch functions in `src/server/network.calx` that
+/// every session depends on (narrow feature handlers in `network.calx` still use the touch map).
+pub fn is_shared_core_fn(rel: String, fn_name: String) -> bool {
+    if rel != "src/server/network.calx" {
+        return false
+    }
+    for core in [
+        "Network.new",
+        "Network.handle",
+        "Network.handled",
+        "Network.tick",
+        "Network.ticked",
+        "Network.tick_children",
+        "Network.tick_level",
+        "Network.tick_chunks",
+        "Network.tick_chunk",
+        "Network.tick_connections",
+        "Network.tick_player_list",
+        "Network.tick_login",
+        "Network.tick_configuration",
+        "Network.read_arrived",
+        "Network.start_spawn",
+        "Network.stop",
+        "Network.stop_if_due",
+        "Network.flush_level_work",
+        "Network.broadcast_changes",
+        "Network.broadcast_in",
+    ] {
+        if fn_name == core {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_server_src(rel: String) -> bool {
+    if not rel.starts_with("src/") or not rel.ends_with(".calx") {
+        return false
+    }
+    if rel.starts_with("src/test/") or rel.starts_with("src/rig/") {
+        return false
+    }
+    return true
+}
+
+// ---- Core session picker ----
+
+fn full_result(all_sessions: List<String>, reason: own String, direct: own List<String>, code: own List<String>, touched: own List<TouchedFile>, unmatched: own List<String>) -> PickResult {
+    var all = all_sessions.copy()
+    all.sort()
+    return PickResult {
+        mode: String("full"),
+        reason: reason,
+        sessions: all,
+        direct_sessions: direct,
+        code_sessions: code,
+        touched: touched,
+        unmatched_functions: unmatched,
+    }
+}
+
+/// Computes the affected session set from parsed diffs, an optional touch map, full session list,
+/// scenario/fixture mappings, and source texts for modified files.
+pub fn pick_from_diff(
+    diffs: List<FileDiff>,
+    map: TouchMap?,
+    all_sessions: List<String>,
+    scenario_to_configs: Map<String, List<String>>,
+    fixture_to_configs: Map<String, List<String>>,
+    new_files: Map<String, String>,
+    old_files: Map<String, String>,
+    threshold: f64,
+) -> PickResult {
+    var direct = Set<String>()
+    var code = Set<String>()
+    var touched_list: List<TouchedFile> = []
+    var unmatched_list: List<String> = []
+    var full_reason: String? = none
+
+    var known_set = Set<String>()
+    for s in all_sessions {
+        known_set.insert(s.copy())
+    }
+
+    for d in diffs {
+        let rel = d.path.replace("\\", "/")
+
+        // Direct fixture edit `rig/fixtures/<name>.txt`.
+        if rel.starts_with("rig/fixtures/") and rel.ends_with(".txt") {
+            let fname = rel["rig/fixtures/".len()..rel.len() - 4].copy()
+            if fixture_to_configs.contains(fname.copy()) {
+                for cfg in fixture_to_configs[fname.copy()] {
+                    direct.insert(cfg.copy())
+                }
+            }
+            continue
+        }
+
+        // Direct protocol bot edit `src/rig/session.calx`.
+        if rel == "src/rig/session.calx" {
+            let nt = if new_files.contains(rel.copy()) { some(new_files[rel.copy()].copy()) } else { none }
+            let ot = if old_files.contains(rel.copy()) { some(old_files[rel.copy()].copy()) } else { none }
+            let edits = extract_session_calx_edits(d.copy(), nt, ot)
+            if edits.shared and full_reason == none {
+                full_reason = some(String("shared protocol bot code in src/rig/session.calx"))
+            }
+            for sc in edits.names {
+                var mapped = false
+                if scenario_to_configs.contains(sc.copy()) {
+                    for cfg in scenario_to_configs[sc.copy()] {
+                        direct.insert(cfg.copy())
+                        mapped = true
+                    }
+                }
+                if sc.ends_with("-mate") {
+                    let base_sc = sc[..sc.len() - 5].copy()
+                    if scenario_to_configs.contains(base_sc.copy()) {
+                        for cfg in scenario_to_configs[base_sc.copy()] {
+                            direct.insert(cfg.copy())
+                            mapped = true
+                        }
+                    }
+                }
+                if not mapped and known_set.contains(sc.copy()) {
+                    direct.insert(sc.copy())
+                }
+            }
+            continue
+        }
+
+        // Direct session config edit `rig/runner/session_configs.calx`.
+        if rel == "rig/runner/session_configs.calx" {
+            let nt = if new_files.contains(rel.copy()) { some(new_files[rel.copy()].copy()) } else { none }
+            let ot = if old_files.contains(rel.copy()) { some(old_files[rel.copy()].copy()) } else { none }
+            let edits = extract_session_configs_edits(d.copy(), nt, ot)
+            if edits.shared and full_reason == none {
+                full_reason = some(String("shared config helper in rig/runner/session_configs.calx"))
+            }
+            for cfg in edits.names {
+                direct.insert(cfg.copy())
+            }
+            continue
+        }
+
+        // Shared rig harness files imported by every session bot run.
+        if rel == "src/rig/tick_clock.calx" or rel == "src/rig/command_list.calx" {
+            if full_reason == none {
+                full_reason = some("shared rig bot module {rel}")
+            }
+            continue
+        }
+
+        // Server code under `src/` (excluding `src/test/` and `src/rig/`).
+        if not is_server_src(rel.copy()) {
+            continue
+        }
+
+        let nt = if new_files.contains(rel.copy()) { some(new_files[rel.copy()].copy()) } else { none }
+        let ot = if old_files.contains(rel.copy()) { some(old_files[rel.copy()].copy()) } else { none }
+        let tf = extract_touched_src(d.copy(), nt, ot)
+        if tf.functions.is_empty() and not tf.file_level {
+            // Comment or whitespace-only change.
+            continue
+        }
+        touched_list.push(tf.copy())
+
+        if is_shared_core_file(rel.copy()) {
+            if full_reason == none {
+                full_reason = some("shared core file {rel}")
+            }
+            continue
+        }
+        if rel == "src/server/network.calx" and tf.file_level {
+            if full_reason == none {
+                full_reason = some(String("top-level change in shared core file src/server/network.calx"))
+            }
+            continue
+        }
+        for fn_name in tf.functions {
+            if is_shared_core_fn(rel.copy(), fn_name.copy()) {
+                if full_reason == none {
+                    full_reason = some("shared core function {rel}::{fn_name}")
+                }
+            }
+        }
+    }
+
+    if let why = full_reason {
+        return full_result(all_sessions, why, sorted_unique(direct), sorted_unique(code), touched_list, unmatched_list)
+    }
+
+    // Look up touched `src/` files and functions in the touch map.
+    if not touched_list.is_empty() {
+        let tm = map else {
+            return full_result(all_sessions, String("touch map not found"), sorted_unique(direct), sorted_unique(code), touched_list, unmatched_list)
+        }
+        if tm.sessions.is_empty() {
+            return full_result(all_sessions, String("touch map has no recorded sessions"), sorted_unique(direct), sorted_unique(code), touched_list, unmatched_list)
+        }
+        for tf in touched_list {
+            if not tm.files.contains(tf.path.copy()) {
+                return full_result(all_sessions, "unmapped src/ file {tf.path}", sorted_unique(direct), sorted_unique(code), touched_list.copy(), unmatched_list)
+            }
+            let fn_map = tm.files[tf.path.copy()].copy()
+            if tf.file_level {
+                for (_, idxs) in fn_map {
+                    for idx in idxs {
+                        if idx < tm.sessions.len() {
+                            code.insert(tm.sessions[idx].copy())
+                        }
+                    }
+                }
+            } else {
+                for fn_name in tf.functions {
+                    if fn_map.contains(fn_name.copy()) {
+                        for idx in fn_map[fn_name.copy()] {
+                            if idx < tm.sessions.len() {
+                                code.insert(tm.sessions[idx].copy())
+                            }
+                        }
+                    } else {
+                        unmatched_list.push("{tf.path}::{fn_name}")
+                    }
+                }
+            }
+        }
+
+        // Check threshold against the share of mapped sessions hit by server code changes.
+        let mapped_total = tm.sessions.len()
+        let code_count = code.len()
+        let share = f64.nearest(code_count) / f64.nearest(mapped_total)
+        if code_count > 0 and share > threshold {
+            let pct = share * 100.0
+            let why = "matched {code_count}/{mapped_total} ({pct:.1}%) mapped sessions, exceeding threshold {threshold:.2}"
+            return full_result(all_sessions, why, sorted_unique(direct), sorted_unique(code), touched_list, unmatched_list)
+        }
+    }
+
+    var combined = Set<String>()
+    for s in direct {
+        combined.insert(s.copy())
+    }
+    for s in code {
+        combined.insert(s.copy())
+    }
+    let sessions = sorted_unique(combined)
+    let direct_sorted = sorted_unique(direct)
+    let code_sorted = sorted_unique(code)
+
+    if sessions.is_empty() {
+        let why = if unmatched_list.is_empty() {
+            String("no session-relevant changes")
+        } else {
+            "edited functions not reached by any mapped session ({unmatched_list.len()})"
+        }
+        return PickResult {
+            mode: String("none"),
+            reason: why,
+            sessions: [],
+            direct_sessions: direct_sorted,
+            code_sessions: code_sorted,
+            touched: touched_list,
+            unmatched_functions: unmatched_list,
+        }
+    }
+
+    let why = "matched {sessions.len()} session(s)"
+    return PickResult {
+        mode: String("subset"),
+        reason: why,
+        sessions: sessions,
+        direct_sessions: direct_sorted,
+        code_sessions: code_sorted,
+        touched: touched_list,
+        unmatched_functions: unmatched_list,
+    }
+}
+
+// ---- Git helpers for CLI ----
+
+fn git_read(git_args: List<String>) -> String? {
+    let out = match Command.new(String("git")).args(git_args).dir(root()).output() {
+        ok(o) => o,
+        err(_) => return none,
+    }
+    if not out.status.success() {
+        return none
+    }
+    return some(out.text())
+}
+
+fn resolve_base_head(range: String?) -> (String, String?) {
+    let r = range else return (String("HEAD"), none)
+    if let dots3 = r.find("...") {
+        let left = if dots3 == 0 { String("HEAD") } else { r[..dots3].copy() }
+        let right = if dots3 + 3 >= r.len() { String("HEAD") } else { r[dots3 + 3..].copy() }
+        let base = if let mb = git_read([String("merge-base"), left.copy(), right.copy()]) {
+            mb.trim().copy()
+        } else {
+            left
+        }
+        return (base, some(right))
+    }
+    if let dots2 = r.find("..") {
+        let left = if dots2 == 0 { String("HEAD") } else { r[..dots2].copy() }
+        let right = if dots2 + 2 >= r.len() { String("HEAD") } else { r[dots2 + 2..].copy() }
+        return (left, some(right))
+    }
+    return (r.copy(), none)
+}
+
+fn git_file_at(rev: String, rel: String) -> String? {
+    return git_read([String("show"), "{rev}:{rel}"])
+}
+
+fn format_result_json(r: PickResult) -> String {
+    var obj = LinkedMap<String, Json>()
+    obj.insert(String("mode"), Json.Str(r.mode.copy()))
+    obj.insert(String("reason"), Json.Str(r.reason.copy()))
+    var sess: List<Json> = []
+    for s in r.sessions {
+        sess.push(Json.Str(s.copy()))
+    }
+    obj.insert(String("sessions"), Json.Array(sess))
+    var dir: List<Json> = []
+    for s in r.direct_sessions {
+        dir.push(Json.Str(s.copy()))
+    }
+    obj.insert(String("direct_sessions"), Json.Array(dir))
+    var cd: List<Json> = []
+    for s in r.code_sessions {
+        cd.push(Json.Str(s.copy()))
+    }
+    obj.insert(String("code_sessions"), Json.Array(cd))
+    var touched: List<Json> = []
+    for tf in r.touched {
+        var t = LinkedMap<String, Json>()
+        t.insert(String("file"), Json.Str(tf.path.copy()))
+        var fns: List<Json> = []
+        for f in tf.functions {
+            fns.push(Json.Str(f.copy()))
+        }
+        t.insert(String("functions"), Json.Array(fns))
+        t.insert(String("file_level"), Json.Bool(tf.file_level))
+        touched.push(Json.Object(t))
+    }
+    obj.insert(String("touched"), Json.Array(touched))
+    var unm: List<Json> = []
+    for u in r.unmatched_functions {
+        unm.push(Json.Str(u.copy()))
+    }
+    obj.insert(String("unmatched_functions"), Json.Array(unm))
+    return "{indented(Json.Object(obj), false)}\n"
+}
+
+/// Picks protocol sessions affected by a git diff using a recorded touch map.
+@cli(name: "pick")
+struct Args {
+    /// Optional git diff range (such as BASE..HEAD or origin/main...HEAD). Defaults to working tree vs HEAD.
+    @positional
+    range: String?
+    /// Path to the touch map JSON produced by rig/runner/touch_map.calx.
+    map: String = "build/rig/touch-map.json"
+    /// Escalate to the full session set when matched mapped sessions exceed this share (0.0 to 1.0).
+    threshold: f64 = 0.5
+    /// Output machine-readable JSON instead of plain lines.
+    json: bool = false
+    /// Optional file to write the selected session names (compatible with sessions.calx --config-file).
+    out: String?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let diff_cmd: List<String> = if let r = args.range.copy() {
+        [String("diff"), String("--no-ext-diff"), String("--src-prefix=a/"), String("--dst-prefix=b/"), String("-U0"), r].to_list()
+    } else {
+        [String("diff"), String("--no-ext-diff"), String("--src-prefix=a/"), String("--dst-prefix=b/"), String("-U0"), String("HEAD")].to_list()
+    }
+    let diff_text = git_read(diff_cmd) ?? die("pick: running git diff failed")
+    var diffs = parse_diff(diff_text)
+
+    // When diffing the working tree, also include untracked `.calx` files under `src/`.
+    if args.range == none {
+        if let untracked = git_read([String("ls-files"), String("--others"), String("--exclude-standard"), String("--"), String("src")]) {
+            for line in untracked.lines() {
+                let rel = line.trim().replace("\\", "/")
+                if is_server_src(rel.copy()) {
+                    diffs.push(FileDiff { path: rel.copy(), old_path: rel, status: String("added"), hunks: [] })
+                }
+            }
+        }
+    }
+
+    let (base_rev, head_rev) = resolve_base_head(args.range.copy())
+    var new_files = Map<String, String>()
+    var old_files = Map<String, String>()
+    for d in diffs {
+        let rel = d.path.replace("\\", "/")
+        let needs_src = is_server_src(rel.copy()) or rel == "src/rig/session.calx" or rel == "rig/runner/session_configs.calx"
+        if not needs_src {
+            continue
+        }
+        if d.status != "deleted" {
+            let new_t: String? = if let hr = head_rev.copy() {
+                git_file_at(hr, rel.copy())
+            } else {
+                let p = under(rel.copy())
+                if is_file(p.copy()) {
+                    match read_text(p) {
+                        ok(t) => t,
+                        err(_) => none,
+                    }
+                } else {
+                    none
+                }
+            }
+            if let t = new_t {
+                new_files.insert(rel.copy(), t)
+            }
+        }
+        if d.status != "added" {
+            let old_rel = if d.old_path.is_empty() { rel.copy() } else { d.old_path.replace("\\", "/") }
+            if let t = git_file_at(base_rev.copy(), old_rel) {
+                old_files.insert(rel.copy(), t)
+            }
+        }
+    }
+
+    // Load session catalog from session_configs.
+    let all_cfgs = configs()
+    var all_sessions: List<String> = []
+    var scenario_to_configs = Map<String, List<String>>()
+    var fixture_to_configs = Map<String, List<String>>()
+    for (name, cfg) in all_cfgs {
+        all_sessions.push(name.copy())
+        for sc in cfg.scenarios {
+            if not scenario_to_configs.contains(sc.copy()) {
+                scenario_to_configs.insert(sc.copy(), [])
+            }
+            scenario_to_configs[sc.copy()].push(name.copy())
+            if let m = mate_scenario(sc.copy()) {
+                if not scenario_to_configs.contains(m.copy()) {
+                    scenario_to_configs.insert(m.copy(), [])
+                }
+                scenario_to_configs[m.copy()].push(name.copy())
+            }
+        }
+        if let fx = cfg.fixture {
+            if not fixture_to_configs.contains(fx.copy()) {
+                fixture_to_configs.insert(fx.copy(), [])
+            }
+            fixture_to_configs[fx.copy()].push(name.copy())
+        }
+    }
+    all_sessions.sort()
+
+    // Load touch map if present.
+    let map_path = if exists(args.map.copy()) { args.map.copy() } else { under(args.map.copy()) }
+    var loaded_map: TouchMap? = none
+    if is_file(map_path.copy()) {
+        let text = match read_text(map_path.copy()) {
+            ok(t) => t ?? String(""),
+            err(e) => die("pick: reading {map_path}: {e}"),
+        }
+        loaded_map = match touch_map_from_json(text) {
+            ok(m) => some(m),
+            err(e) => die("pick: {map_path}: {e}"),
+        }
+    }
+
+    let result = pick_from_diff(
+        diffs,
+        loaded_map,
+        all_sessions,
+        scenario_to_configs,
+        fixture_to_configs,
+        new_files,
+        old_files,
+        args.threshold,
+    )
+
+    if let out_path = args.out {
+        if let parent = path.parent_dir(out_path.copy()) {
+            if not parent.is_empty() {
+                if let err(e) = make_dir_all(parent) {
+                    die("pick: making {parent}: {e}")
+                }
+            }
+        }
+        var lines: List<String> = []
+        if result.mode == "full" {
+            lines.push("# full: {result.reason}")
+        }
+        for s in result.sessions {
+            lines.push(s.copy())
+        }
+        let body = if lines.is_empty() { String("") } else { "{lines.join("\n")}\n" }
+        if let err(e) = write_text(out_path.copy(), body) {
+            die("pick: writing {out_path}: {e}")
+        }
+    }
+
+    if args.json {
+        print(format_result_json(result))
+    } else if result.mode == "full" {
+        println("# full: {result.reason}")
+        for s in result.sessions {
+            println(s)
+        }
+    } else {
+        for s in result.sessions {
+            println(s)
+        }
+    }
+}
