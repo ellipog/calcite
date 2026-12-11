@@ -70,7 +70,7 @@ import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
-import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_mgmt_tls_unsupported, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_mgmt_tls_unsupported, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty}
 import server.updater.{UpdateEvent, UpdateMsg, Updater, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
@@ -90,7 +90,7 @@ import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
-import server.handoff.{Control, hold}
+import server.handoff.{Control, SwitchResult, hold, listen_label}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
@@ -2546,6 +2546,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // A hot restart's program takes the old server's listening socket over instead, once it lets go
     // (CAL-909).
     restarter.port = port
+    restarter.ip = some(props.server_ip.copy())
     // Behind the gate, which listens on the port and offers each client on the supervisor's
     // channel, the server listens nowhere itself (CAL-1041).
     let gate_socket = flag(arguments, "--gate-socket")
@@ -2558,6 +2559,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         match network.listen(props.server_ip, port) {
             ok(bound) => {
                 restarter.port = bound
+                restarter.ip = some(props.server_ip.copy())
                 network.set_listen_port(bound)
             },
             err(e) => {
@@ -2683,31 +2685,76 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // Settings the management server can't start with fail the restart before the players
         // are taken, as the old server, whose own runs, carries on.
         let unmanageable = if managed { management_problem(written) } else { none }
-        restarter.port = taking.port()
+        if gate_socket == none {
+            restarter.port = taking.port()
+            restarter.ip = taking.ip()
+        } else {
+            // Behind the supervisor gate, keep the port/host the old server last knew until the
+            // supervisor replies with `gate-listen` after `gate_relisten` on our first beat.
+            if taking.port() != 0 {
+                restarter.port = taking.port()
+                network.set_listen_port(taking.port())
+            }
+            if let carried_ip = taking.ip() {
+                restarter.ip = some(carried_ip)
+            }
+        }
         if let n = net {
             let back = if config.restart_messages { config.restart_message_back.copy() } else { String() }
             let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.server_ip.copy(), restarter.test_once(), mut out)
             if listening != 0 {
                 restarter.port = listening
+                restarter.ip = taking.ip()
             }
-            // server-port changed: the players here keep their connections, and what connects
-            // from now on comes to the new port, as a start would listen there.
+            // server-ip or server-port changed: the players here keep their connections, and what
+            // connects from now on comes to the new address and port, as a start would listen
+            // there (CAL-909, CAL-964).
             let wanted = u16.try_from(props.server_port) ?? 0
-            if listening != 0 and wanted != 0 and wanted != listening {
-                match network.listen(props.server_ip.copy(), wanted) {
-                    ok(bound) => {
-                        network.stop_listening_on(listening)
-                        restarter.port = bound
-                        network.set_listen_port(bound)
-                        say(mut out, Level.Info, log_restart_port_changed(server_locale, bound, listening), Look.Plain)
-                    },
-                    err(e) => say(mut out, Level.Warn, log_restart_port_change_failed(server_locale, wanted, bind_words(e), listening), Look.Plain),
-                }
+            let relisten_loc = out.locale()
+            let old_ip = taking.ip()
+            let old_label = listen_label(old_ip.copy() ?? String(), listening)
+            match taking.relisten(n, listening, props.server_ip.copy(), wanted) {
+                SwitchResult.Unchanged => {},
+                SwitchResult.UnknownOldIp => {
+                    say(mut out, Level.Warn, log_restart_ip_unknown(relisten_loc, listen_label(props.server_ip.copy(), listening)), Look.Plain)
+                },
+                SwitchResult.Switched { ip: bound_ip, port: bound, ip_changed: ip_changed, port_changed: port_changed } => {
+                    restarter.port = bound
+                    restarter.ip = some(bound_ip.copy())
+                    network.set_listen_port(bound)
+                    if ip_changed and port_changed {
+                        say(mut out, Level.Info, log_restart_ip_port_changed(relisten_loc, listen_label(bound_ip, bound), old_label), Look.Plain)
+                    } else if ip_changed {
+                        say(mut out, Level.Info, log_restart_ip_changed(relisten_loc, listen_label(bound_ip, bound), old_label), Look.Plain)
+                    } else {
+                        say(mut out, Level.Info, log_restart_port_changed(relisten_loc, bound, listening), Look.Plain)
+                    }
+                },
+                SwitchResult.KeptOld { ip: kept_ip, port: kept_port, ip_changed: ip_changed, port_changed: port_changed, error: e } => {
+                    restarter.port = kept_port
+                    restarter.ip = kept_ip.copy()
+                    network.set_listen_port(kept_port)
+                    let target_port = if port_changed { wanted } else { listening }
+                    if ip_changed and port_changed {
+                        say(mut out, Level.Warn, log_restart_ip_port_change_failed(relisten_loc, listen_label(props.server_ip.copy(), target_port), bind_words(e), old_label), Look.Plain)
+                    } else if ip_changed {
+                        say(mut out, Level.Warn, log_restart_ip_change_failed(relisten_loc, listen_label(props.server_ip.copy(), target_port), bind_words(e), old_label), Look.Plain)
+                    } else {
+                        say(mut out, Level.Warn, log_restart_port_change_failed(relisten_loc, wanted, bind_words(e), listening), Look.Plain)
+                    }
+                },
+                SwitchResult.Lost { error: e, restore_error: e2 } => {
+                    restarter.port = 0
+                    restarter.ip = none
+                    network.set_listen_port(0)
+                    say(mut out, Level.Error, log_restart_ip_change_lost(relisten_loc, listen_label(props.server_ip.copy(), listening), bind_words(e), old_label, bind_words(e2)), Look.Plain)
+                },
             }
         }
         // The control channel, which the server's loop says `running` on once it has run a while,
         // which lets the old server go.
-        restarter.took_over_with(taking.into_control(), unsafe { Instant.now() })
+        let pending = taking.take_pending()
+        restarter.took_over_with(taking.into_control(), unsafe { Instant.now() }, pending)
         // The old server's management and RCON listeners close as it says go, a moment before
         // this program listens there, so they're waited for.
         if managed {
@@ -2812,11 +2859,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
     }
     let bar = out.dashboard()
-    var management_thread: Thread? = none
     var jobs: Receiver<Job>? = none
     if let m = management.take() {
         let Managing { thread: t, jobs: j, to: _, waker: _ } = m
-        management_thread = some(t)
+        restarter.management = some(t)
         jobs = some(j)
     }
     // The world's lock is the restarter's while the server runs, as a hot restart hands it on
@@ -2871,7 +2917,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if let q = query.take() {
         q.stop(mut out)
     }
-    if let t = management_thread.take() {
+    if let t = restarter.management.take() {
         network.close_management()
         t.join()
     }
@@ -3083,6 +3129,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     var rpc_jobs = jobs
     var bar = dashboard
     var waiting_empty_update: String? = none
+    var waiting_restart_update: String? = none
     var update_restart_pending = false
     var timed = match bar {
         some(_) => true,
@@ -3129,6 +3176,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         if wait == 0 and not network.stopping() and network.gate_shut(before) {
             wait = 10
         }
+        if restarter.prewarming() and wait > 5 {
+            wait = 5
+        }
         net.poll(wait, mut events)
         // A hot restart's program says it's running once it has run a while, and takes a stop signal
         // the old server had (CAL-909).
@@ -3174,6 +3224,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             // The clients the gate offered, new or held through a crash (CAL-1041, CAL-1042).
             for o in restarter.take_offers() {
                 network.gate_offer(o.copy(), now)
+            }
+            if let gp = restarter.take_gate_port() {
+                network.set_listen_port(gp)
             }
             serve_rcon(mut rcon, mut network)
             for input in handed_input {
@@ -3244,6 +3297,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             } else if auto and auto_update_when == "empty" and network.players_online() > 0 {
                                 waiting_empty_update = some(tag.copy())
                                 say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), true), Look.Plain)
+                            } else if network.restart_in_progress() {
+                                waiting_restart_update = some(tag.copy())
                             } else {
                                 update_restart_pending = true
                                 network.ask_restart(RestartAsk.Here)
@@ -3257,7 +3312,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
                 updater = some(up)
             }
-            if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 {
+            if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 and (os() == "windows" or not network.restart_in_progress()) {
                 let tag = waiting_empty_update.take() ?? String()
                 let loc = out.locale()
                 if os() == "windows" {
@@ -3270,6 +3325,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     network.ask_restart(RestartAsk.Here)
                 }
             }
+            if waiting_restart_update != none and not network.stopping() and not network.restart_in_progress() {
+                _ = waiting_restart_update.take()
+                update_restart_pending = true
+                network.ask_restart(RestartAsk.Here)
+            }
             // A hot restart asked for runs between ticks, the watchdog told it's no stuck tick; where
             // the server runs on after it, its next tick's a tick from then (CAL-909). One asked for
             // while this server is still the new process of the last, and the old one is still there
@@ -3277,6 +3337,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             // One that stops before the new process warming for its restart is warm lets it go.
             if network.stopping() and restarter.prewarming() {
                 restarter.cancel_prewarm()
+                network.preflush_clear()
+                network.set_restarting(false)
             }
             if network.stopping() or not restarter.can_restart() {
                 // Kept asked for.
@@ -3300,7 +3362,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
             // A new process warming for a restart asked for, which ran on till it's warm: the restart
             // runs now, between ticks as one asked for does (CAL-909).
-            if restarter.prewarm_ready() {
+            if restarter.prewarm_ready(mut network) {
                 if let w = watch.take() {
                     var s = w
                     s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
@@ -3421,6 +3483,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         // A stopping server's rescue journal removed once everything else is written (CAL-1040).
         if network.stopping() {
+            if restarter.prewarming() {
+                restarter.cancel_prewarm()
+                network.preflush_clear()
+                network.set_restarting(false)
+            }
             network.settle_journal()
         }
         if network.stopping() and network.saves_away() == 0 and (network.closing() == 0 or now >= deadline) {

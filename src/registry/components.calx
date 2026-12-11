@@ -51,7 +51,58 @@ fn make_patch(c: mut Codecs) -> Codec {
     let map_key = c.add(Codec.Custom(read_map_key))
     let map = c.add(Codec.Dispatched(Dispatched { key: map_key, values: exact }))
     c.name(String("component map"), map)
-    return Codec.Dispatched(Dispatched { key: key, values: values })
+    let raw = c.add(Codec.Dispatched(Dispatched { key: key, values: values }))
+    c.name(String("component patch record"), raw)
+    return Codec.Nested(read_patch)
+}
+
+// `DataComponentPatch.CODEC`: reads the dispatched map into a patch keyed by component type, so a
+// later entry for the same type overwrites the earlier in place, keeping the first entry's place
+// as vanilla's `Reference2ObjectArrayMap` does.
+fn read_patch(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
+    let at = c.find(String("component patch record")) else return Read.bad(String("there's no component patch codec"))
+    var got = c.read(at, value, r, mut refs)
+    let read = got.value.take() else return got
+    let Tag.Compound(patch) = read else {
+        got.value = some(read)
+        return got
+    }
+    if patch.is_empty() {
+        got.value = some(Tag.Compound(patch))
+        return got
+    }
+    let Json.Object(given) = value else {
+        got.value = some(Tag.Compound(patch))
+        return got
+    }
+    var entries = List<(String, Tag)>()
+    var at_of = JavaHashMap<String, usize>()
+    var seen_keys = JavaHashMap<String, bool>()
+    for m in given {
+        let k = match read_key(c, Json.Str(m.key.copy()), r).value {
+            some(Tag.Str(s)) => s,
+            _ => continue,
+        }
+        if not patch.contains(k.copy()) or seen_keys.contains(k.copy()) {
+            continue
+        }
+        seen_keys.insert(k.copy(), true)
+        let name = if k.starts_with("!") { k[1..].copy() } else { k.copy() }
+        let v = patch[k.copy()].copy()
+        if let idx = at_of.find(name.copy()) {
+            entries[idx] = (k, v)
+        } else {
+            at_of.insert(name, entries.len())
+            entries.push((k, v))
+        }
+    }
+    var collapsed = JavaHashMap<String, Tag>()
+    collapsed.keep_order()
+    for (k, v) in entries {
+        collapsed.insert(k.copy(), v.copy())
+    }
+    got.value = some(Tag.Compound(collapsed))
+    return got
 }
 
 // `DataComponentType.PERSISTENT_CODEC`: a type by its ID, which must be one that's saved.
@@ -163,7 +214,7 @@ fn read_slotted_stack(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> 
     let at = c.find(String("item stack with slot record")) else return Read.bad(String("there's no item stack with slot codec"))
     var got = c.read(at, value, r, mut refs)
     let read = got.value.take() else return got
-    got.value = some(against_defaults(c, read, value, r))
+    got.value = some(against_defaults(c, read, r))
     return got
 }
 
@@ -185,6 +236,10 @@ pub struct ItemCodecs {
     offers_at: usize
     effects_at: usize
     format_at: usize
+    // The effect components each enchantment has effects of, by its ID in the `enchantment`
+    // registry, read once with the codecs, `effect_components`. Shared so copying `ItemCodecs`
+    // stays O(1).
+    enchantment_effects: Shared<List<List<String>>> = Shared(List<List<String>>())
 }
 
 /// An item's components and a dialog in a text component's JSON written as their codecs write
@@ -193,6 +248,41 @@ impl HeldJson for ItemCodecs {
     fn write_held(self, w: mut JsonWriter, tag: Tag, components: bool) {
         self.codecs.write_held(mut w, tag, components)
     }
+}
+
+// The effect components each enchantment of `registries`' `enchantment` registry has effects
+// of, by its ID: those of its definition's `effects` that are a list holding a compound, as an
+// enchantment's effects of one are read; none for one whose definition doesn't read, as
+// `named_enchantments` leaves it out.
+fn effect_components(registries: Registries) -> List<List<String>> {
+    var out = List<List<String>>()
+    let place = registries.find(String("minecraft:enchantment")) else return out
+    for i in 0..registries.synced[place].contents.len() {
+        var kinds = List<String>()
+        var at: usize = 0
+        var accounter = Accounter.unlimited()
+        let read = match read_any(registries.synced[place].contents[i], mut at, mut accounter) {
+            ok(t) => t,
+            err(_) => Tag.End,
+        }
+        if let Tag.Compound(m) = read {
+            if m.contains("effects") {
+                if let Tag.Compound(effects) = m["effects"] {
+                    for (name, v) in effects {
+                        let Tag.List(list) = v else continue
+                        for each in list {
+                            if let Tag.Compound(_) = each {
+                                kinds.push(name.copy())
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(kinds)
+    }
+    return out
 }
 
 impl ItemCodecs {
@@ -221,6 +311,7 @@ impl ItemCodecs {
         block_entity_fields(mut c)
         _ = predicate_types(mut c)
         c.share_defs()
+        let enchantment_effects = Shared(effect_components(registries.value))
         return ItemCodecs {
             codecs: c,
             registries: registries,
@@ -234,6 +325,7 @@ impl ItemCodecs {
             offers_at: offers,
             effects_at: effects,
             format_at: format,
+            enchantment_effects: enchantment_effects,
         }
     }
 
@@ -1031,6 +1123,38 @@ impl ItemCodecs {
         return out
     }
 
+    /// Whether one of `stack`'s `enchantments`, as `named_enchantments` finds them, has list
+    /// effects (a list containing a compound, as `world.loot`'s `effects_of` reads) of the
+    /// component `component`, such as `minecraft:tick`, in its definition, without decoding any:
+    /// where none has, their effects of it are none, as a mob's tick asks every tick of what it
+    /// wears. Unlike `has_enchantment_effect`, this returns `false` for unit or non-list
+    /// components such as `minecraft:prevent_armor_change`.
+    pub fn has_enchantment_effects(self, stack: Tag, component: str) -> bool {
+        let found = self.component(stack, String("minecraft:enchantments")) else return false
+        let Tag.Compound(levels) = found else return false
+        if levels.is_empty() {
+            return false
+        }
+        let place = self.registries.value.find(String("minecraft:enchantment")) else return false
+        for (k, _) in levels {
+            let key = match Identifier.parse(k.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            let n = self.registries.value.synced[place].id(key) else continue
+            let i = usize.wrap(n)
+            if i >= self.enchantment_effects.value.len() {
+                continue
+            }
+            for each in self.enchantment_effects.value[i] {
+                if each == component {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// The world's jukebox songs, `JukeboxSong` (CAL-143): each in the `jukebox_song` registry,
     /// with its ID, and its length and comparator output as its contents have them; and each item
     /// whose own `jukebox_playable` names one, as music discs' do.
@@ -1249,11 +1373,11 @@ fn read_item_stack(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Rea
     let at = c.find(String("item stack record")) else return Read.bad(String("there's no item stack codec"))
     var got = c.read(at, value, r, mut refs)
     let read = got.value.take() else return got
-    got.value = some(against_defaults(c, read, value, r))
+    got.value = some(against_defaults(c, read, r))
     return got
 }
 
-fn against_defaults(c: Codecs, value: Tag, json: Json, r: Registries) -> Tag {
+fn against_defaults(c: Codecs, value: Tag, r: Registries) -> Tag {
     var fields = match value {
         Tag.Compound(m) => m.copy(),
         _ => return value.copy(),
@@ -1270,27 +1394,15 @@ fn against_defaults(c: Codecs, value: Tag, json: Json, r: Registries) -> Tag {
         Tag.Compound(m) => m.copy(),
         _ => return value.copy(),
     }
-    let given = match field_of(json, "components") {
-        some(Json.Object(m)) => m,
-        _ => return value.copy(),
-    }
     var kept = JavaHashMap<String, Tag>()
     kept.keep_order()
-    for m in given {
-        let k = match read_key(c, Json.Str(m.key.copy()), r).value {
-            some(Tag.Str(s)) => s,
-            _ => continue,
-        }
-        if not patch.contains(k.copy()) or kept.contains(k.copy()) {
-            continue
-        }
-        let v = patch[k.copy()].copy()
+    for (k, v) in patch {
         if k.starts_with("!") {
             if defaults.contains(k[1..].copy()) {
-                kept.insert(k.copy(), v)
+                kept.insert(k.copy(), v.copy())
             }
         } else if not defaults.contains(k.copy()) or not same(defaults[k.copy()], v) {
-            kept.insert(k.copy(), v)
+            kept.insert(k.copy(), v.copy())
         }
     }
     if kept.is_empty() {
@@ -2505,6 +2617,7 @@ fn memory_codecs() -> List<(str, str)> {
         ("play_dead_ticks", "int"), ("temptation_cooldown_ticks", "int"), ("gaze_cooldown_ticks", "int"),
         ("long_jump_cooling_down", "int"), ("has_hunting_cooldown", "bool"), ("ram_cooldown_ticks", "int"),
         ("is_in_water", "unit"), ("is_pregnant", "unit"), ("is_panicking", "bool"),
+        ("visited_block_positions", "positions"), ("unreachable_transport_block_positions", "positions"),
         ("charge_cooldown_ticks", "int"), ("attack_target_cooldown", "int"), ("angry_at", "uuid"),
         ("universal_anger", "bool"), ("admiring_item", "bool"), ("admiring_disabled", "bool"),
         ("hunted_recently", "bool"), ("recent_projectile", "unit"), ("is_sniffing", "unit"),

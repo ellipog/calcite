@@ -1168,6 +1168,68 @@ pub struct Primed {
     pub dispensed: bool = false
 }
 
+// Compact per-region chunk bitset (128 bytes per 32x32 region = 0.125 bytes/chunk) replacing
+// unbounded per-chunk `OpenHashSet<i64>` tables for `known_starts` / `known_starts_made` (CAL-593).
+struct ChunkBitset {
+    regions: OpenHashMap<i64, List<u64>> = OpenHashMap<i64, List<u64>>()
+}
+
+impl ChunkBitset {
+    fn is_empty(self) -> bool {
+        return self.regions.is_empty()
+    }
+
+    fn insert(mut self, k: i64) {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = ChunkPos { x: x >> 5, z: z >> 5 }.pack()
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        let mask = 1u64 << u64.wrap(bit & 63)
+        if self.regions.contains(rk) {
+            self.regions[rk][word] |= mask
+            return
+        }
+        var words: List<u64> = [0u64; 16]
+        words[word] = mask
+        self.regions.insert(rk, words)
+    }
+
+    fn contains(self, k: i64) -> bool {
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = ChunkPos { x: x >> 5, z: z >> 5 }.pack()
+        let words = self.regions.find(rk) else return false
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        return (words[word] & (1u64 << u64.wrap(bit & 63))) != 0u64
+    }
+
+    fn any_in_box(self, min_x: i32, max_x: i32, min_z: i32, max_z: i32) -> bool {
+        if self.regions.is_empty() {
+            return false
+        }
+        for rz in (min_z >> 5)..(max_z >> 5) + 1 {
+            for rx in (min_x >> 5)..(max_x >> 5) + 1 {
+                let words = self.regions.find(ChunkPos { x: rx, z: rz }.pack()) else continue
+                let lx0 = (min_x - (rx << 5)).max(0)
+                let lx1 = (max_x - (rx << 5)).min(31)
+                let lz0 = (min_z - (rz << 5)).max(0)
+                let lz1 = (max_z - (rz << 5)).min(31)
+                let row_mask = ((1u64 << u64.wrap(lx1 - lx0 + 1)) - 1u64) << u64.wrap(lx0)
+                for lz in lz0..lz1 + 1 {
+                    let word = usize.wrap(lz >> 1)
+                    let shift = u64.wrap((lz & 1) * 32)
+                    if (words[word] & (row_mask << shift)) != 0u64 {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+}
+
 pub struct Level {
     /// The tickets and players, and the chunks' holders.
     pub dm: DistanceManager
@@ -1284,6 +1346,7 @@ pub struct Level {
     // they're here.
     poi_jobs: EntityJobs? = none
     poi_reads: bool = false
+    poi_evict: bool = false
     poi_loader_set: bool = false
     poi_format: PoiFormat? = none
     poi_asked: Set<i64> = Set<i64>()
@@ -1405,6 +1468,10 @@ pub struct Level {
     // went, how many each has waiting, and the reads of them that wait for those saves.
     saving: Deque<(i64, Whole)> = Deque<(i64, Whole)>()
     saves_waiting: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
+    light_save_sent: u64 = 0
+    light_save_done: u64 = 0
+    preflush_light_target: u64 = 0
+    preflushed: OpenHashSet<i64> = OpenHashSet<i64>()
     parked: List<i64> = List<i64>()
     // The holders whose chunks are to tick their entities once the 5×5 around them is loaded,
     // each with its place on the level's `clock` as it came to wait; and those that may have
@@ -1491,9 +1558,10 @@ pub struct Level {
     // Those back before their points of interest, held till they're read too (CAL-526).
     proto_held: Map<i64, (List<Entry>, Proto, List<Entry>)> = Map<i64, (List<Entry>, Proto, List<Entry>)>()
     // The chunks come to `STRUCTURE_STARTS` this run, whose starts `StructureCheck` knows,
-    // `loadedChunks` (CAL-526).
-    known_starts: OpenHashSet<i64> = OpenHashSet<i64>()
-    known_starts_made: OpenHashSet<i64> = OpenHashSet<i64>()
+    // `loadedChunks` (CAL-526), stored as per-region bitsets (CAL-593).
+    known_starts: ChunkBitset = ChunkBitset()
+    known_starts_made: ChunkBitset = ChunkBitset()
+    known_full: ChunkBitset = ChunkBitset()
     loaded_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     // Single-lookup mirror of `full(pos)` when `opened` (`loaded_chunks` & `full_level`).
     full_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -3021,10 +3089,19 @@ impl Level {
             self.check_pois(k, chunk.copy(), proto.listed.copy(), false)
         }
         if self.dm.chunk_level(k, false) > PROTO_LEVEL or self.columns.slots.contains(k) {
+            if self.dm.chunk_level(k, false) > PROTO_LEVEL and not self.columns.slots.contains(k) {
+                self.evict_poi(k)
+            }
             return true
         }
         if proto.started {
-            self.starts_came(k, false, proto_index(proto))
+            if proto.fresh {
+                // Freshly generated proto starts do not come from disk, so only record
+                // `known_starts` without inserting them into `loaded_starts` (CAL-593).
+                self.known_starts.insert(k)
+            } else {
+                self.starts_came(k, false, proto_index(proto))
+            }
         }
         _ = self.fetched_starts.remove(k)
         self.protos.insert(k, proto)
@@ -3066,6 +3143,7 @@ impl Level {
         self.make_generator(mut lines)
         var g = self.generator.take() else {
             p.started = true
+            p.fresh = true
             return p
         }
         p.starts = match g.starts_at(pos.x, pos.z) {
@@ -3078,6 +3156,7 @@ impl Level {
         g.problems.clear()
         self.generator = some(g)
         p.started = true
+        p.fresh = true
         return p
     }
 
@@ -3117,14 +3196,7 @@ impl Level {
         if self.known_starts_made.is_empty() {
             return false
         }
-        for x in pos.x - 11..pos.x + 12 {
-            for z in pos.z - 11..pos.z + 12 {
-                if self.known_starts_made.contains(ChunkPos { x: x, z: z }.pack()) {
-                    return true
-                }
-            }
-        }
-        return false
+        return self.known_starts_made.any_in_box(pos.x - 11, pos.x + 11, pos.z - 11, pos.z + 11)
     }
 
     // What `StructureCheck` knows of chunks' starts other than by making them, for a search to
@@ -3763,6 +3835,7 @@ impl Level {
         for pos in shown {
             out.push((pos, FullChange.Shown))
         }
+        self.full_seen.clear()
         return out
     }
 
@@ -10565,6 +10638,9 @@ impl Level {
             let (io_held, proto, made) = held
             _ = self.proto_read(pos, io_held, proto, made)
         }
+        if self.dm.holder(k) == none {
+            self.evict_poi(k)
+        }
         return true
     }
 
@@ -10615,6 +10691,54 @@ impl Level {
         self.give_back_pois(pois)
     }
 
+    /// Enables evicting clean unloaded chunks from `Pois` when backed by `poi/` disk storage
+    /// (disabled during recording/replay so recorded `Input.Poi` streams stay unchanged, CAL-593).
+    pub fn set_poi_evict(mut self, enabled: bool) {
+        self.poi_evict = enabled
+    }
+
+    /// Whether the chunk at `k` currently has a body held in `columns` (CAL-593).
+    pub fn has_column(self, k: i64) -> bool {
+        return self.columns.slots.contains(k)
+    }
+
+    /// Counts for memory diagnostics and tests (CAL-593).
+    pub fn blending_count(self) -> usize {
+        return self.blendings.len()
+    }
+
+    pub fn loaded_starts_count(self) -> usize {
+        return self.loaded_starts.len()
+    }
+
+    pub fn poi_loaded_count(self) -> usize {
+        return match self.pois {
+            some(p) => p.loaded_count(),
+            none => 0,
+        }
+    }
+
+    pub fn poi_stored_count(self) -> usize {
+        return match self.pois {
+            some(p) => p.held(),
+            none => 0,
+        }
+    }
+
+    // Evicts clean unloaded chunks from `Pois` once flushed to `poi/` on disk (CAL-593).
+    fn evict_poi(mut self, k: i64) {
+        if not self.poi_evict or self.poi_jobs == none or self.starts_from_log {
+            return
+        }
+        if self.columns.slots.contains(k) or self.protos.contains(k) or self.poi_asked.contains(k) or self.poi_held.contains(k) or self.proto_held.contains(k) {
+            return
+        }
+        self.flush_pois(k)
+        var pois = self.lend_pois()
+        _ = pois.unload(unpacked(k))
+        self.give_back_pois(pois)
+    }
+
     /// `PoiManager.tick`'s saving, and `flushAll`'s: each chunk whose points of interest changed
     /// written, in the order they did.
     pub fn save_pois(mut self) {
@@ -10627,15 +10751,25 @@ impl Level {
         }
         let held = self.poi_jobs.take() else return
         var jobs = held
+        var saved_positions = List<ChunkPos>()
         let some_format = self.poi_format.copy()
         if let format = some_format {
             var pois = self.lend_pois()
             for pos in pois.take_dirty() {
                 jobs.write(pos, some(pois.chunk(pos).write(format)))
+                saved_positions.push(pos)
             }
             self.give_back_pois(pois)
         }
         self.poi_jobs = some(jobs)
+        if self.poi_evict {
+            for pos in saved_positions {
+                let k = pos.pack()
+                if self.dm.holder(k) == none {
+                    self.evict_poi(k)
+                }
+            }
+        }
     }
 
     /// `SectionStorage.flush` of the chunk at `k`, as `ChunkMap.save` begins as it's saved or
@@ -10787,6 +10921,61 @@ impl Level {
         var jobs = self.jobs.take() else return
         jobs.close_io()
         self.jobs = some(jobs)
+    }
+
+    /// The packed keys of every chunk currently marked unsaved in this level, for pre-flushing
+    /// dirty chunks in batches while a hot restart's new process prewarms (CAL-1553).
+    pub fn unsaved_keys(self) -> List<i64> {
+        var keys = List<i64>()
+        if not self.opened {
+            return keys
+        }
+        for k in self.unsaved {
+            keys.push(k)
+        }
+        return keys
+    }
+
+    /// Saves up to `limit` chunks from `keys` that are still unsaved, keeping them loaded as
+    /// `save_all_kept` does, for pre-flushing dirty chunks during hot-restart prewarm (CAL-1553).
+    pub fn save_kept_batch(mut self, keys: mut List<i64>, limit: usize) -> usize {
+        if not self.opened {
+            keys.clear()
+            return 0
+        }
+        var queued: usize = 0
+        while queued < limit {
+            let k = keys.pop() else break
+            if not self.unsaved.contains(k) {
+                continue
+            }
+            let whole = self.snapshot(k) else continue
+            self.unsaved.remove(k)
+            self.eager.remove(k)
+            _ = self.next_save.remove(k)
+            self.preflushed.insert(k)
+            self.save_lit(k, whole, false)
+            queued += 1
+        }
+        return queued
+    }
+
+    /// Snapshots the FIFO light-save sequence after pre-flush queuing finishes so unrelated later
+    /// saves cannot starve `preflush_lighting_done` (CAL-1553).
+    pub fn mark_preflush_light_target(mut self) {
+        self.preflush_light_target = self.light_save_sent
+    }
+
+    /// Whether every chunk queued for pre-flush has received its light and been handed to the
+    /// chunk savers (CAL-1553).
+    pub fn preflush_lighting_done(self) -> bool {
+        return self.light_save_done >= self.preflush_light_target
+    }
+
+    /// Clears tracked pre-flushed keys and light target on freeze, cancel, or timeout (CAL-1553).
+    pub fn clear_preflushed(mut self) {
+        self.preflushed.clear()
+        self.preflush_light_target = 0
     }
 
     /// Saves every chunk changed since it was last saved, the generator's too, as `close_chunks`
@@ -12473,6 +12662,7 @@ impl Level {
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
         self.starts_came(k, saved.fresh, saved_index(saved))
+        self.known_full.insert(k)
         // Its block entities as `accept` takes them, so the markers the generator left wait in
         // the full chunk till it's sent or ticks, `pendingBlockEntities` (CAL-921, CAL-1133).
         var waiting = JavaHashMap<BlockPos, Tag>()
@@ -12791,11 +12981,14 @@ impl Level {
         // or below, its decoration is what reads them.
         if level <= reach {
             self.refs_made.remove(k)
-        } else if self.opened and self.gen != none and level <= REFERENCES_LEVEL and not self.columns.slots.contains(k) {
+        } else if self.opened and self.gen != none and level <= REFERENCES_LEVEL and not self.columns.slots.contains(k) and not self.known_full.contains(k) {
             self.refs_made.insert(k)
         } else if level > PROTO_LEVEL and self.refs_made.contains(k) {
             self.refs_made.remove(k)
             self.asks.push(Ask.RefsSaved(unpacked(k)))
+        }
+        if level > PROTO_LEVEL and not self.columns.slots.contains(k) {
+            self.evict_poi(k)
         }
         // Past 34 and at 44 or below, its holder has its chunk at `STRUCTURE_STARTS` or past it,
         // `ChunkLevel.generationStatus`: read from its region file with its points of interest,
@@ -13156,6 +13349,8 @@ impl Level {
                 self.set_removed(kind, pos, state)
             }
         }
+        _ = self.blendings.remove(k)
+        self.evict_poi(k)
         _ = self.spawn_due.remove(k)
         self.sync_loaded(k)
         self.spawn_next.remove(k)
@@ -13252,6 +13447,7 @@ impl Level {
         }
         self.send_light(if went { LightAsk.Went { k: k, save: true } } else { LightAsk.Save(k) })
         self.saving.push_last((k, whole))
+        self.light_save_sent += 1
         self.saves_waiting.insert(k, (self.saves_waiting.get(k) ?? 0) + 1)
     }
 
@@ -13616,6 +13812,7 @@ impl Level {
             return
         }
         self.unsaved.insert(k)
+        self.preflushed.remove(k)
         self.save_soon(k)
         if self.journaling and not self.journal_dirty.contains(k) {
             self.journal_dirty.insert(k)
@@ -13627,6 +13824,7 @@ impl Level {
     /// still held is unsaved again, and saved at the next save (CAL-1046).
     pub fn not_saved(mut self, pos: ChunkPos) {
         let k = pos.pack()
+        self.preflushed.remove(k)
         if self.saves_whole(k) {
             self.unsaved.insert(k)
         }
@@ -13673,6 +13871,7 @@ impl Level {
     // unloads and as the server stops (D258).
     fn marked_unsaved(mut self, k: i64) {
         self.unsaved.insert(k)
+        self.preflushed.remove(k)
         if self.eager_all and (self.full_told.contains(k) or self.full_hidden.contains(k)) {
             self.save_soon(k)
         }
@@ -13808,6 +14007,33 @@ impl Level {
             out.push((unpacked(k), some(whole)))
         }
         return out
+    }
+
+    /// Clears chunks from the rescue journal's dirty queue that were pre-flushed to disk and not
+    /// modified since, returning their positions so the journal can mark them left to their saves
+    /// without re-encoding them during hot-restart freeze. Chunks saved outside pre-flush (whose
+    /// region writes may still be in flight) are kept in the journal queue (CAL-1553).
+    pub fn journal_clear_saved(mut self) -> List<ChunkPos> {
+        var cleared = List<ChunkPos>()
+        if not self.journaling or self.journal_order.is_empty() or self.preflushed.is_empty() {
+            self.preflushed.clear()
+            return cleared
+        }
+        var still = Deque<i64>()
+        while let k = self.journal_order.pop_first() {
+            if not self.journal_dirty.contains(k) {
+                continue
+            }
+            if self.preflushed.contains(k) and not self.unsaved.contains(k) {
+                self.journal_dirty.remove(k)
+                cleared.push(unpacked(k))
+            } else {
+                still.push_last(k)
+            }
+        }
+        self.journal_order = still
+        self.preflushed.clear()
+        return cleared
     }
 
     /// How this level's chunks are saved, for the rescue journal (CAL-1040).
@@ -14187,6 +14413,9 @@ impl Level {
                     self.finish_asked.remove(k)
                 }
                 self.starts_came(k, saved.fresh, saved_index(saved))
+                if not saved.init_only {
+                    self.known_full.insert(k)
+                }
                 var waiting = JavaHashMap<BlockPos, Tag>()
                 if not saved.fresh {
                     waiting = self.load_block_entities(k, mut saved)
@@ -14696,6 +14925,7 @@ impl Level {
             let light = saves[i].light.take()
             let on = saves[i].on
             let gone = self.saving.pop_first() else break
+            self.light_save_done += 1
             let (k, whole) = gone
             self.save_now(k, whole, light, on)
         }

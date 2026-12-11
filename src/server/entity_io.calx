@@ -26,6 +26,9 @@ import worldgen.references.{chunk_key}
 
 // The most chunks the thread holds to write together.
 const WRITE_BATCH: usize = 256
+const IDLE_TRIM_NANOS: u64 = 2000000000
+
+extern "C" fn cx_alloc_idle()
 
 // What the thread's asked: a chunk to read, a chunk's NBT to write, or none to clear it, every
 // saved chunk with a record in it (CAL-450), and to close the files.
@@ -92,6 +95,7 @@ impl Task for EntityIoThread {
         // since, which waits, in order, till they aren't (CAL-1054).
         var sealed = false
         var deferred = Deque<Ask>()
+        var dirty_mem = false
         loop {
             var got: Ask? = none
             if not sealed {
@@ -103,11 +107,22 @@ impl Task for EntityIoThread {
             if got == none {
                 if not sealed and not writes.is_empty() {
                     write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
+                    dirty_mem = true
                     continue
                 }
-                got = asks.wait()
+                if dirty_mem {
+                    got = unsafe { asks.wait_for(IDLE_TRIM_NANOS) }
+                    if got == none {
+                        dirty_mem = false
+                        unsafe { cx_alloc_idle() }
+                        got = asks.wait()
+                    }
+                } else {
+                    got = asks.wait()
+                }
             }
             let ask = got else return
+            dirty_mem = true
             if sealed {
                 // The server's thread, frozen, asks nothing it waits for; what comes anyway is
                 // answered as though nothing were saved, rather than waiting for the seal that

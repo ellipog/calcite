@@ -1,0 +1,463 @@
+/// Two per-tick costs of a mob's tick, cut without changing what they come to:
+///
+/// 1. Whether a mob may be pushed, `isPushable`, as each mob that pushes it asks: a mob standing
+///    in a climbable block or a trapdoor has that block read once, not again for what it climbs,
+///    `onClimbable`. Each kind of block is asked of a mob alone and of a crowd, against `pushable`
+///    asked of a copy, with as many reads; and two mobs on trapdoors ticked are pushed apart.
+/// 2. A mob's enchantments' tick effects, `EnchantmentHelper.tickEffects`: the effect components
+///    each enchantment has are read once with the item codecs, so a stack none of whose
+///    enchantments has `tick` effects has none decoded. Each vanilla enchantment's `tick`,
+///    `location_changed` and `post_piercing_attack` effects in each slot are what a stack with all
+///    of them, which decodes them all, gives of it; only soul speed has `tick` effects; and only a
+///    mob wearing it is one whose tick effects are looked at.
+///
+/// The blocks and enchantments are read from the vanilla data pack in the server jar at
+/// oracle/jars/, so it's run from the repository's root.
+module test.mob_tick_costs
+
+import nbt.tag.{Tag}
+import random.source.{RandomSource}
+import registry.registries.{Registries}
+import rig.registries.{load_vanilla}
+import server.play.{block_states}
+import world.attributes.{Wearing, slot_names}
+import world.body.{BodyFacts, EntitySound}
+import world.collision.{Aabb, CollisionBlocks}
+import world.entities.{Entities, EntityTicking, StackSizes}
+import world.experience_orb.{Follower}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.living.{LivingFacts, Warding}
+import world.loot.{LocatedEntry, Loot, LootParams, location_entries, piercing_entries, tick_entries}
+import world.mob.{Mob, MobLight, ZOMBIE}
+import world.movement.{MovementStates}
+import world.navigation.{NavLevel, SentBlock}
+import world.pos.{BlockPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("mob_tick_costs: {msg}")
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), table)!
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let registries = Shared(loaded.registries.copy())
+    let f = facts_from_registries(registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    pushing_alone(f, lf, mf)
+    pushing_crowd(f, lf, mf)
+    pushed_apart_on_trapdoors(f, lf, mf)
+
+    let loot = Loot.new(registries.copy())
+    effects_by_enchantment(loot)
+    tick_effects_worn(loot, lf, mf)
+
+    println("ok")
+}
+
+// How many blocks a world's been asked for, counted through `self` alone, as its reads are.
+@handle
+struct Reads {
+    buf: List<i64>
+    p: *i64
+}
+
+impl Reads {
+    fn new() -> Reads {
+        var buf = List<i64>()
+        buf.push(0)
+        return unsafe { Reads { p: buf.as_mut_ptr(), buf: buf } }
+    }
+
+    fn add(self) {
+        unsafe {
+            self.p.write(self.p.read() + 1)
+        }
+    }
+
+    fn count(self) -> i64 {
+        return unsafe { self.p.read() }
+    }
+
+    fn reset(self) {
+        unsafe {
+            self.p.write(0)
+        }
+    }
+}
+
+// A world of air over stone at y 63 and below, with the blocks `placed` where they are, which
+// counts each block read of it.
+struct World {
+    stone: u32
+    placed: List<(BlockPos, u32)>
+    reads: Reads
+}
+
+impl CollisionBlocks for World {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        self.reads.add()
+        for (at, state) in self.placed {
+            if at.x == x and at.y == y and at.z == z {
+                return some(state)
+            }
+        }
+        return some(if y <= 63 { self.stone } else { 0 })
+    }
+}
+
+impl EntityTicking for World {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+}
+
+impl MobLight for World {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 { _ = (x, y, z); return 0.0f32 }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return true }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? { _ = (x, y, z); return none }
+    fn bright_outside(self) -> bool { return false }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl NavLevel for World {
+    fn level_time(self) -> i64 { return 0 }
+    fn top_y(self) -> i32 { return 319 }
+    fn sent_first(self) -> u64 { return 0 }
+    fn sent_total(self) -> u64 { return 0 }
+    fn sent_at(self, i: u64) -> SentBlock { return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 } }
+}
+
+impl Rain for World {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl Warding for World {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = (worn.len(), params.this_entity)
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = (worn.len(), params.this_entity)
+        return (false, List<String>())
+    }
+}
+
+impl Gateways for World {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit { _ = (x, y, z); return GatewayExit.Nowhere }
+    fn gateways_allowed(self) -> bool { return false }
+    fn end_leads_within(self) -> bool { return false }
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? { return none }
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+struct EmptyWear {}
+
+impl StackSizes for EmptyWear {
+    fn stack_most(self, stack: Tag) -> i32 { return if stack == Tag.End { 0 } else { 64 } }
+}
+
+impl Wearing for EmptyWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> { _ = set; return List<i32>() }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> { _ = stack; return List<(i32, JavaHashMap<String, Tag>)>() }
+}
+
+fn block_state(f: Facts, block: str) -> u32 {
+    return f.default_state(f.block_named("minecraft:{block}")!)
+}
+
+// An oak trapdoor facing `facing`, open where `open`.
+fn trapdoor(f: Facts, facing: str, open: bool) -> u32 {
+    let faced = f.with_name(block_state(f, "oak_trapdoor"), String("facing"), String(facing))!
+    return f.with_bool(faced, String("open"), open)!
+}
+
+fn ladder(f: Facts, facing: str) -> u32 {
+    return f.with_name(block_state(f, "ladder"), String("facing"), String(facing))!
+}
+
+// The blocks a mob stands in, each with the block under it: what it is, the block, the one under
+// it, none for stone, and whether a mob in it climbs, `onClimbable`.
+fn cases(f: Facts) -> List<(str, u32, u32?, bool)> {
+    return [
+        ("air", 0u32, none, false),
+        ("a carpet", block_state(f, "white_carpet"), none, false),
+        ("a closed trapdoor", trapdoor(f, "north", false), none, false),
+        ("a closed trapdoor over a ladder", trapdoor(f, "north", false), some(ladder(f, "north")), false),
+        ("a ladder", ladder(f, "north"), none, true),
+        ("a vine", block_state(f, "vine"), none, true),
+        ("an open trapdoor over stone", trapdoor(f, "north", true), none, false),
+        ("an open trapdoor over a ladder facing its way", trapdoor(f, "north", true), some(ladder(f, "north")), true),
+        ("an open trapdoor over a ladder facing another way", trapdoor(f, "north", true), some(ladder(f, "east")), false),
+    ]
+}
+
+// The world with each block `at` its place, and what's under it.
+fn world_of(f: Facts, blocks: List<(BlockPos, u32, u32?)>) -> World {
+    var placed = List<(BlockPos, u32)>()
+    for (at, s, under) in blocks {
+        placed.push((at, s))
+        if let u = under {
+            placed.push((BlockPos { x: at.x, y: at.y - 1, z: at.z }, u))
+        }
+    }
+    return World { stone: block_state(f, "stone"), placed: placed, reads: Reads.new() }
+}
+
+// What `pushable` gives a copy of the mob `id`, the block it last climbed after, and how many
+// blocks it read.
+fn reference(es: Entities, id: i32, lf: LivingFacts, f: Facts, w: World) -> (bool, (i32, i32, i32)?, i64) {
+    var copy = es.mob(id)
+    w.reads.reset()
+    let may = copy.pushable(lf, f, w, true)
+    return (may, copy.living.last_climbable, w.reads.count())
+}
+
+// 1. A mob alone in each kind of block, as a player's push finds it, `getPushableEntities`: found
+//    where `pushable` says it may be pushed, its last climbed block where it climbs, with as many
+//    blocks read as `pushable` reads, one, and the one under an open trapdoor.
+fn pushing_alone(f: Facts, lf: LivingFacts, mf: MobFacts) {
+    for (what, s, under, climbs) in cases(f) {
+        let w = world_of(f, [(BlockPos { x: 0, y: 64, z: 0 }, s, under)])
+        var es = Entities.new()
+        es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 1, 1i64, 0.5, 64.0, 0.5))
+        let (may, climbed, reads) = reference(es, 1, lf, f, w)
+        check(may == not climbs, "pushable in {what}: {may}")
+        w.reads.reset()
+        let player = Aabb { min_x: 0.2, min_y: 64.0, min_z: 0.2, max_x: 0.8, max_y: 65.8, max_z: 0.8 }
+        let found = es.pushed_by_player(99, 0.5, 0.5, player, false, false, none, lf, f, w, List<i32>())
+        check(found == (if may { 1usize } else { 0usize }), "found in {what}: {found}")
+        check(es.mob(1).living.last_climbable == climbed, "last climbed in {what}")
+        check((climbed != none) == climbs, "climbed in {what}")
+        check(w.reads.count() == reads, "blocks read for {what}: {w.reads.count()}, pushable reads {reads}")
+    }
+}
+
+// The same of a crowd, each in a block of its own, found by one push: each's own block read once,
+// as each is asked, never another's.
+fn pushing_crowd(f: Facts, lf: LivingFacts, mf: MobFacts) {
+    let all = cases(f)
+    var blocks = List<(BlockPos, u32, u32?)>()
+    for i in 0..all.len() {
+        let (_, s, under, _) = all[i]
+        blocks.push((BlockPos { x: i32.wrap(i % 3), y: 64, z: i32.wrap(i / 3) }, s, under))
+    }
+    let w = world_of(f, blocks)
+    var es = Entities.new()
+    for i in 0..all.len() {
+        let n = i32.wrap(i)
+        es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 10 + n, i64(10 + n), f64(n % 3) + 0.5, 64.0, f64(n / 3) + 0.5))
+    }
+    var mays = 0usize
+    var reads = 0i64
+    var climbed = List<(i32, i32, i32)?>()
+    for i in 0..all.len() {
+        let (may, c, n) = reference(es, 10 + i32.wrap(i), lf, f, w)
+        if may {
+            mays += 1
+        }
+        climbed.push(c)
+        reads += n
+    }
+    w.reads.reset()
+    let player = Aabb { min_x: 0.0, min_y: 64.0, min_z: 0.0, max_x: 3.0, max_y: 65.8, max_z: 3.0 }
+    let found = es.pushed_by_player(99, 1.5, 1.5, player, false, false, none, lf, f, w, List<i32>())
+    check(found == mays, "found of the crowd: {found}, pushable {mays}")
+    check(w.reads.count() == reads, "blocks read for the crowd: {w.reads.count()}, pushable reads {reads}")
+    for i in 0..all.len() {
+        let (what, _, _, _) = all[i]
+        check(es.mob(10 + i32.wrap(i)).living.last_climbable == climbed[i], "last climbed in the crowd in {what}")
+    }
+}
+
+// Two mobs overlapping on closed trapdoors, ticked, push each other apart, each found pushable
+// with its own trapdoor read once; one on a ladder beside one on a trapdoor isn't pushed by it,
+// and has the ladder as the block it last climbed.
+fn pushed_apart_on_trapdoors(f: Facts, lf: LivingFacts, mf: MobFacts) {
+    let closed = trapdoor(f, "north", false)
+    let w = world_of(f, [(BlockPos { x: 0, y: 64, z: 0 }, closed, none), (BlockPos { x: 1, y: 64, z: 0 }, closed, none)])
+    var es = Entities.new()
+    es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 1, 1i64, 0.8, 64.1875, 0.5))
+    es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 2, 2i64, 1.1, 64.1875, 0.5))
+    es.begin_tick()
+    let ms = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    var sounds = List<EntitySound>()
+    while es.tick_next(u64.MAX, f, ms, bf, lf, EmptyWear {}, w, -64, false, List<Follower>(), mut sounds) {}
+    check(es.mob(1).living.body.vx < 0.0 and es.mob(2).living.body.vx > 0.0, "mobs on trapdoors pushed apart: {es.mob(1).living.body.vx} {es.mob(2).living.body.vx}")
+
+    let w2 = world_of(f, [(BlockPos { x: 0, y: 64, z: 0 }, closed, none), (BlockPos { x: 1, y: 64, z: 0 }, ladder(f, "north"), none)])
+    var es2 = Entities.new()
+    es2.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 1, 1i64, 0.8, 64.1875, 0.5))
+    es2.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 2, 2i64, 1.1, 64.0, 0.5))
+    es2.begin_tick()
+    var sounds2 = List<EntitySound>()
+    while es2.tick_next(u64.MAX, f, ms, bf, lf, EmptyWear {}, w2, -64, false, List<Follower>(), mut sounds2) {}
+    check(es2.mob(2).living.last_climbable == some((1, 64, 0)), String("the mob on the ladder climbed it"))
+    check(es2.mob(2).living.body.vx <= 0.0, "the mob on the ladder isn't pushed away: {es2.mob(2).living.body.vx}")
+}
+
+// A stack of `item` with each of `enchantments` at level 1.
+fn enchanted(item: str, enchantments: List<String>) -> Tag {
+    var levels = JavaHashMap<String, Tag>()
+    for e in enchantments {
+        levels.insert(e.copy(), Tag.Int(1))
+    }
+    var components = JavaHashMap<String, Tag>()
+    components.insert(String("minecraft:enchantments"), Tag.Compound(levels))
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str("minecraft:{item}"))
+    m.insert(String("count"), Tag.Int(1))
+    m.insert(String("components"), Tag.Compound(components))
+    return Tag.Compound(m)
+}
+
+// An effect of an enchantment, written out to be compared: its enchantment, place among its
+// effects, level, whether it has requirements and how many things it does.
+fn entry_line(e: LocatedEntry) -> String {
+    let required = e.requirements != none
+    return "{e.enchantment} {e.index} {e.lv} {required} {e.what.len()}"
+}
+
+// Each of a stack's effects of a component in a slot, written out.
+fn written(entries: List<LocatedEntry>) -> List<String> {
+    var out = List<String>()
+    for e in entries {
+        out.push(entry_line(e))
+    }
+    return out
+}
+
+fn same(a: List<String>, b: List<String>) -> bool {
+    return a.join("|") == b.join("|")
+}
+
+// Those of `entries` of the enchantment `name`.
+fn of_enchantment(entries: List<LocatedEntry>, name: String) -> List<String> {
+    var out = List<String>()
+    for e in entries {
+        if e.enchantment == name {
+            out.push(entry_line(e))
+        }
+    }
+    return out
+}
+
+// Whether the enchantment definition `definition` has effects of `component`, as its effects are
+// read: a list holding a compound.
+fn has_effects(definition: JavaHashMap<String, Tag>, component: String) -> bool {
+    if not definition.contains("effects") {
+        return false
+    }
+    let Tag.Compound(effects) = definition["effects"] else return false
+    if not effects.contains(component.copy()) {
+        return false
+    }
+    let Tag.List(list) = effects[component] else return false
+    for each in list {
+        if let Tag.Compound(_) = each {
+            return true
+        }
+    }
+    return false
+}
+
+// 2. Each vanilla enchantment's effects of each component, as `has_enchantment_effects` reads them
+//    without decoding, are those its definition has; and its `tick`, `location_changed` and
+//    `post_piercing_attack` effects in each slot alone are what a stack with every enchantment,
+//    which decodes them all, gives of it. Only soul speed has `tick` effects.
+fn effects_by_enchantment(loot: Loot) {
+    let items = loot.items.copy()
+    var names = List<String>()
+    for i in loot.enchanting.all() {
+        names.push(loot.enchanting.name(i))
+    }
+    check(names.len() > 30, "vanilla's enchantments: {names.len()}")
+    // Every effect component, `EnchantmentEffectComponents`, each vanilla enchantment's effects
+    // among them.
+    let components: List<str> = ["minecraft:damage_protection", "minecraft:damage_immunity", "minecraft:damage", "minecraft:smash_damage_per_fallen_block", "minecraft:knockback", "minecraft:armor_effectiveness", "minecraft:post_attack", "minecraft:post_piercing_attack", "minecraft:hit_block", "minecraft:item_damage", "minecraft:attributes", "minecraft:equipment_drops", "minecraft:location_changed", "minecraft:tick", "minecraft:ammo_use", "minecraft:projectile_piercing", "minecraft:projectile_spawned", "minecraft:projectile_spread", "minecraft:projectile_count", "minecraft:trident_return_acceleration", "minecraft:fishing_time_reduction", "minecraft:fishing_luck_bonus", "minecraft:block_experience", "minecraft:mob_experience", "minecraft:repair_with_xp", "minecraft:crossbow_charge_time", "minecraft:crossbow_charging_sounds", "minecraft:trident_sound", "minecraft:prevent_equipment_drop", "minecraft:prevent_armor_change", "minecraft:trident_spin_attack_strength"]
+    var listed = 0usize
+    for name in names {
+        let definition = items.enchantment_definition(name.copy()) ?? panic("no definition of {name}")
+        if definition.contains("effects") {
+            if let Tag.Compound(effects) = definition["effects"] {
+                for (c, _) in effects {
+                    check(components.any(|k| c == k), "{name}'s effect component {c} is one of them")
+                    listed += 1
+                }
+            }
+        }
+    }
+    check(listed > 30, "vanilla's enchantments' effects: {listed}")
+    var ticking = List<String>()
+    for name in names {
+        let definition = items.enchantment_definition(name.copy())!
+        let alone = enchanted("diamond_boots", [name.copy()])
+        for c in components {
+            let has = items.has_enchantment_effects(alone, c)
+            check(has == has_effects(definition.copy(), String(c)), "{name}'s {c} effects read as {has}")
+        }
+        if items.has_enchantment_effects(alone, "minecraft:tick") {
+            ticking.push(name.copy())
+        }
+    }
+    check(ticking.join("|") == "minecraft:soul_speed", "the enchantments with tick effects: {ticking.join("|")}")
+
+    let every = enchanted("diamond_boots", names.copy())
+    for slot in 0..slot_names().len() {
+        let all_ticks = tick_entries(loot, every, slot)
+        let all_located = location_entries(loot, every, slot)
+        for name in names {
+            let alone = enchanted("diamond_boots", [name.copy()])
+            check(same(written(tick_entries(loot, alone, slot)), of_enchantment(all_ticks.copy(), name.copy())), "{name}'s tick effects in slot {slot}")
+            check(same(written(location_entries(loot, alone, slot)), of_enchantment(all_located.copy(), name.copy())), "{name}'s location effects in slot {slot}")
+        }
+    }
+    let all_piercing = piercing_entries(loot, every)
+    for name in names {
+        let alone = enchanted("diamond_boots", [name.copy()])
+        check(same(written(piercing_entries(loot, alone)), of_enchantment(all_piercing.copy(), name.copy())), "{name}'s piercing effects")
+    }
+    check(not tick_entries(loot, enchanted("diamond_boots", [String("minecraft:soul_speed")]), 2).is_empty(), "soul speed's tick effects on the feet")
+    check(tick_entries(loot, enchanted("diamond_sword", [String("minecraft:sharpness")]), 0).is_empty(), "sharpness has no tick effects")
+    check(not items.has_enchantment_effects(enchanted("diamond_boots", [String("minecraft:not_an_enchantment")]), "minecraft:tick"), "an unknown enchantment has none")
+    check(not items.has_enchantment_effects(Tag.End, "minecraft:tick"), "an empty stack has none")
+}
+
+// Only a mob that wears or holds something with soul speed is one whose tick effects are looked
+// at; one with only other enchantments, though it wears something enchanted, isn't.
+fn tick_effects_worn(loot: Loot, lf: LivingFacts, mf: MobFacts) {
+    let items = loot.items.copy()
+    var es = Entities.new()
+    es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 1, 1i64, 0.5, 64.0, 0.5))
+    var sharp = Mob.made(lf, mf, ZOMBIE, 1u32, 2, 2i64, 2.5, 64.0, 0.5)
+    sharp.living.equipment[0] = some(enchanted("diamond_sword", [String("minecraft:sharpness"), String("minecraft:unbreaking")]))
+    sharp.living.equipment[4] = some(enchanted("diamond_chestplate", [String("minecraft:protection")]))
+    es.add_mob(sharp)
+    var soul = Mob.made(lf, mf, ZOMBIE, 1u32, 3, 3i64, 4.5, 64.0, 0.5)
+    soul.living.equipment[0] = some(enchanted("diamond_sword", [String("minecraft:sharpness")]))
+    soul.living.equipment[2] = some(enchanted("diamond_boots", [String("minecraft:protection"), String("minecraft:soul_speed")]))
+    es.add_mob(soul)
+    check(not es.mob_wears_effects(1, items, "minecraft:tick"), "a bare mob has no tick effects")
+    check(es.mob_wears_enchanted(2, items) and not es.mob_wears_effects(2, items, "minecraft:tick"), "a mob with sharpness and protection has none")
+    check(es.mob_wears_effects(3, items, "minecraft:tick"), "a mob with soul speed boots has them")
+    check(not es.mob_wears_effects(99, items, "minecraft:tick"), "no mob has none")
+}

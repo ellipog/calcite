@@ -1,0 +1,392 @@
+/// Checks the menus of the blocks that work on items against what vanilla's do with clicks
+/// (CAL-338): a grindstone's, a loom's, a stonecutter's, an enchanting table's and an anvil's.
+/// Each result as its inputs change, taken with a click, shift-clicked, or dragged into its
+/// inputs; what taking it does to the inputs, the cursor and the effects it tells; where a
+/// shift-click goes, into a menu slot or between the inventory and the hotbar; and a result
+/// that may not be taken. The items and recipes are read against the vanilla data pack's
+/// registries, from the server jar.
+module test.menu_stations
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import registry.components.{ItemCodecs}
+import registry.streams.{Streams}
+import rig.registries.{load_vanilla}
+import server.log.{Entry}
+import world.inventory.{Inventory}
+import world.menu.{ANVIL_MENU, Clicker, ENCHANTMENT_MENU, Effect, GRINDSTONE_MENU, LOOM_MENU, Menu, PICKUP, QUICK_CRAFT, QUICK_MOVE, Slots, STONECUTTER_MENU, click_button}
+import world.recipes.{Recipes}
+
+fn check(got: String, want: str, what: String) {
+    if got != String(want) {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn check_s(got: String, want: String, what: String) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn stack(text: str) -> Tag? {
+    return some(parse(String(text))!)
+}
+
+fn snbt(text: str) -> String {
+    return shown(stack(text))
+}
+
+fn shown(t: Tag?) -> String {
+    return match t {
+        some(x) => x.to_snbt(),
+        none => String("-"),
+    }
+}
+
+fn empty_slots(n: usize) -> List<Tag?> {
+    var out = List<Tag?>()
+    for _ in 0..n {
+        out.push(none)
+    }
+    return out
+}
+
+fn effects(fx: List<Effect>) -> String {
+    var out = String()
+    for e in fx {
+        let part = match e {
+            Effect.Ground(n) => "ground {n}",
+            Effect.Enchanting => String("enchanting"),
+            Effect.Anvil => String("anvil"),
+            Effect.Anviled(n, _) => "anviled {n}",
+            Effect.Woven => String("woven"),
+            Effect.Cut => String("cut"),
+            Effect.Made(item, count) => "made {item} {count}",
+            Effect.Crafted(holding, grid) => "crafted {holding.id} of {grid.len()}",
+            Effect.Warned(line) => "warned {line}",
+            _ => String("other"),
+        }
+        if not out.is_empty() {
+            out.push_str("; ")
+        }
+        out.push_str(part)
+    }
+    return out
+}
+
+// How many layers a banner stack has, its `banner_patterns`.
+fn layers(t: Tag?) -> usize {
+    let s = t else return 0
+    let Tag.Compound(m) = s else return 0
+    if not m.contains("components") {
+        return 0
+    }
+    let Tag.Compound(components) = m["components"].copy() else return 0
+    if not components.contains("minecraft:banner_patterns") {
+        return 0
+    }
+    let Tag.List(l) = components["minecraft:banner_patterns"].copy() else return 0
+    return l.len()
+}
+
+// A grindstone (CAL-338): the result its inputs make, taking it, and what its shift-clicks and
+// drags do.
+fn grindstone(items: ItemCodecs, who: Clicker) {
+    let sword = "\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:damage\":10\}\}"
+    let other = "\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:damage\":20\}\}"
+    var g = Slots { inv: Inventory.empty(), container: empty_slots(3), kind: GRINDSTONE_MENU }
+    g.inv.set_menu_slot(36, stack(sword))
+    g.inv.set_menu_slot(37, stack(other))
+    var menu = Menu.of(g.count())
+    var fx = List<Effect>()
+    // The hotbar's sword shift-clicks into the first input, one alone making nothing.
+    _ = menu.click(mut g, items, who, 30, 0, QUICK_MOVE, mut fx)
+    check_s(shown(g.container[0]), snbt(sword), "into the first input")
+    check(shown(g.inv.menu_slot(36)), "-", "out of the hotbar")
+    check(shown(g.container[2]), "-", "one alone makes nothing")
+    check(effects(fx), "", "no effect")
+    // The second mends it, the damage gone, and both mended into one.
+    _ = menu.click(mut g, items, who, 31, 0, QUICK_MOVE, mut fx)
+    check_s(shown(g.container[1]), snbt(other), "into the second input")
+    check(shown(g.container[2]), "\{count:1,id:\"minecraft:diamond_sword\"\}", "both mended")
+    // Taking it empties both inputs and tells the experience, none for none.
+    fx = List<Effect>()
+    _ = menu.click(mut g, items, who, 2, 0, PICKUP, mut fx)
+    check(shown(menu.carried), "\{count:1,id:\"minecraft:diamond_sword\"\}", "the result taken")
+    check("{shown(g.container[0])} {shown(g.container[1])} {shown(g.container[2])}", "- - -", "the inputs emptied")
+    check(effects(fx), "ground 0", "the experience told")
+    // A shift-click of the result goes to the hotbar's last, and empties the inputs too.
+    g.inv.set_menu_slot(36, stack(sword))
+    g.inv.set_menu_slot(37, stack(other))
+    _ = menu.click(mut g, items, who, 30, 0, QUICK_MOVE, mut fx)
+    _ = menu.click(mut g, items, who, 31, 0, QUICK_MOVE, mut fx)
+    fx = List<Effect>()
+    _ = menu.click(mut g, items, who, 2, 0, QUICK_MOVE, mut fx)
+    check(shown(g.inv.menu_slot(44)), "\{count:1,id:\"minecraft:diamond_sword\"\}", "shift-clicked to the hotbar")
+    check("{shown(g.container[0])} {shown(g.container[1])} {shown(g.container[2])}", "- - -", "both used up")
+    check(effects(fx), "ground 0", "the experience told again")
+    // With the inventory full, a shift-clicked result stays.
+    var full = Slots { inv: Inventory.empty(), container: empty_slots(3), kind: GRINDSTONE_MENU }
+    for k in 9..45 {
+        full.inv.set_menu_slot(usize.wrap(k), stack("\{id:\"minecraft:stone\",count:64\}"))
+    }
+    full.container[0] = stack(sword)
+    full.container[1] = stack(other)
+    full.container[2] = stack("\{id:\"minecraft:diamond_sword\",count:1\}")
+    var full_menu = Menu.of(full.count())
+    fx = List<Effect>()
+    _ = full_menu.click(mut full, items, who, 2, 0, QUICK_MOVE, mut fx)
+    check(shown(full.container[2]), "\{count:1,id:\"minecraft:diamond_sword\"\}", "no room, nothing moved")
+    check_s("{shown(full.container[0])} {shown(full.container[1])}", "{snbt(sword)} {snbt(other)}", "inputs kept when full")
+    check(effects(fx), "", "no take")
+    // A lone enchanted sword with a curse: non-curses stripped, curse kept, repair cost raised,
+    // and non-zero experience told on take.
+    var dis = Slots { inv: Inventory.empty(), container: empty_slots(3), kind: GRINDSTONE_MENU }
+    dis.inv.set_menu_slot(36, stack("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":3,\"minecraft:vanishing_curse\":1\}\}\}"))
+    dis.inv.set_menu_slot(37, stack("\{id:\"minecraft:dirt\",count:1\}"))
+    var dis_menu = Menu.of(dis.count())
+    fx = List<Effect>()
+    _ = dis_menu.click(mut dis, items, who, 31, 0, QUICK_MOVE, mut fx)
+    check(shown(dis.container[0]), "-", "dirt refused by grindstone")
+    check(shown(dis.inv.menu_slot(37)), "\{count:1,id:\"minecraft:dirt\"\}", "dirt stays in hotbar")
+    _ = dis_menu.click(mut dis, items, who, 30, 0, QUICK_MOVE, mut fx)
+    check(shown(dis.container[2]), "\{components:\{\"minecraft:enchantments\":\{\"minecraft:vanishing_curse\":1\},\"minecraft:repair_cost\":1\},count:1,id:\"minecraft:diamond_sword\"\}", "curse kept and repair cost raised")
+    fx = List<Effect>()
+    _ = dis_menu.click(mut dis, items, who, 2, 0, PICKUP, mut fx)
+    check(shown(dis_menu.carried), "\{components:\{\"minecraft:enchantments\":\{\"minecraft:vanishing_curse\":1\},\"minecraft:repair_cost\":1\},count:1,id:\"minecraft:diamond_sword\"\}", "cursed result taken")
+    check(effects(fx), "ground 23", "sharpness III experience told, curse skipped")
+    // An enchanted book with no curses becomes a plain book and tells its experience.
+    dis_menu.carried = none
+    dis.inv.set_menu_slot(36, stack("\{id:\"minecraft:enchanted_book\",count:1,components:\{\"minecraft:stored_enchantments\":\{\"minecraft:sharpness\":1\}\}\}"))
+    _ = dis_menu.click(mut dis, items, who, 30, 0, QUICK_MOVE, mut fx)
+    check(shown(dis.container[2]), "\{count:1,id:\"minecraft:book\"\}", "enchanted book becomes plain book")
+    fx = List<Effect>()
+    _ = dis_menu.click(mut dis, items, who, 2, 0, PICKUP, mut fx)
+    check(shown(dis_menu.carried), "\{count:1,id:\"minecraft:book\"\}", "plain book taken")
+    check(effects(fx), "ground 1", "sharpness I experience told")
+    // A left drag over both inputs puts one in each, one of three left.
+    var d = Slots { inv: Inventory.empty(), container: empty_slots(3), kind: GRINDSTONE_MENU }
+    var drag = Menu.of(d.count())
+    drag.carried = stack("\{id:\"minecraft:book\",count:3,components:\{\"minecraft:stored_enchantments\":\{\"minecraft:sharpness\":1\}\}\}")
+    _ = drag.click(mut d, items, who, -999, 0, QUICK_CRAFT, mut fx)
+    _ = drag.click(mut d, items, who, 0, 1, QUICK_CRAFT, mut fx)
+    _ = drag.click(mut d, items, who, 1, 1, QUICK_CRAFT, mut fx)
+    _ = drag.click(mut d, items, who, -999, 2, QUICK_CRAFT, mut fx)
+    let book = "\{components:\{\"minecraft:stored_enchantments\":\{\"minecraft:sharpness\":1\}\},count:1,id:\"minecraft:book\"\}"
+    check_s("{shown(d.container[0])} {shown(d.container[1])}", "{book} {book}", "one dragged into each")
+    check(shown(d.container[2]), "\{components:\{\"minecraft:stored_enchantments\":\{\"minecraft:sharpness\":1\}\},count:2,id:\"minecraft:book\"\}", "identical stackable books merge to two")
+    check(shown(drag.carried), "\{components:\{\"minecraft:stored_enchantments\":\{\"minecraft:sharpness\":1\}\},count:1,id:\"minecraft:book\"\}", "one left")
+}
+
+// A loom (CAL-338): the patterns its banner and dye allow, the layer it weaves, taking it, and a
+// seventh layer picked by its button.
+fn loom(items: ItemCodecs, who: Clicker) {
+    let banner = "\{id:\"minecraft:white_banner\",count:1\}"
+    var l = Slots { inv: Inventory.empty(), container: empty_slots(4), kind: LOOM_MENU }
+    l.inv.set_menu_slot(36, stack(banner))
+    l.inv.set_menu_slot(37, stack("\{id:\"minecraft:red_dye\",count:2\}"))
+    l.inv.set_menu_slot(38, stack("\{id:\"minecraft:creeper_banner_pattern\",count:1\}"))
+    var menu = Menu.of(l.count())
+    var fx = List<Effect>()
+    // A banner, then a dye: no pattern to pick without a pattern item, 32 of them, so none picked.
+    _ = menu.click(mut l, items, who, 31, 0, QUICK_MOVE, mut fx)
+    check_s(shown(l.container[0]), snbt(banner), "the banner")
+    check("{l.patterns.len()} {l.selected}", "0 -1", "no patterns yet")
+    _ = menu.click(mut l, items, who, 32, 0, QUICK_MOVE, mut fx)
+    check(shown(l.container[1]), "\{count:2,id:\"minecraft:red_dye\"\}", "the dye")
+    check("{l.patterns.len()} {l.selected}", "32 -1", "the patterns without a pattern item")
+    check(shown(l.container[3]), "-", "nothing woven")
+    // A pattern item: its one pattern picked and woven in the dye's color.
+    _ = menu.click(mut l, items, who, 33, 0, QUICK_MOVE, mut fx)
+    check("{l.patterns.len()} {l.selected}", "1 0", "the only pattern picked")
+    check(shown(l.container[3]), "\{components:\{\"minecraft:banner_patterns\":[\{color:\"red\",pattern:\"minecraft:creeper\"\}]\},count:1,id:\"minecraft:white_banner\"\}", "woven")
+    // Taking it takes one banner and one dye, and picks no pattern once the banner is gone.
+    fx = List<Effect>()
+    _ = menu.click(mut l, items, who, 3, 0, PICKUP, mut fx)
+    check(shown(menu.carried), "\{components:\{\"minecraft:banner_patterns\":[\{color:\"red\",pattern:\"minecraft:creeper\"\}]\},count:1,id:\"minecraft:white_banner\"\}", "the woven banner taken")
+    check("{shown(l.container[0])} {shown(l.container[1])} {shown(l.container[2])}", "- \{count:1,id:\"minecraft:red_dye\"\} \{count:1,id:\"minecraft:creeper_banner_pattern\"\}", "one of each used")
+    check("{l.selected} {shown(l.container[3])}", "-1 -", "nothing picked, nothing woven")
+    check(effects(fx), "woven", "the sound told")
+    // Six layers: no pattern is picked, and nothing woven, but a button still picks and weaves a
+    // seventh.
+    var six = Slots { inv: Inventory.empty(), container: empty_slots(4), kind: LOOM_MENU }
+    six.container[0] = stack("\{id:\"minecraft:white_banner\",count:1,components:\{\"minecraft:banner_patterns\":[\{pattern:\"minecraft:base\",color:\"white\"\},\{pattern:\"minecraft:base\",color:\"white\"\},\{pattern:\"minecraft:base\",color:\"white\"\},\{pattern:\"minecraft:base\",color:\"white\"\},\{pattern:\"minecraft:base\",color:\"white\"\},\{pattern:\"minecraft:base\",color:\"white\"\}]\}\}")
+    six.container[1] = stack("\{id:\"minecraft:red_dye\",count:1\}")
+    six.inv.set_menu_slot(36, stack("\{id:\"minecraft:creeper_banner_pattern\",count:1\}"))
+    var six_menu = Menu.of(six.count())
+    _ = six_menu.click(mut six, items, who, 31, 0, QUICK_MOVE, mut fx)
+    check("{six.patterns.len()} {six.selected} {shown(six.container[3])}", "1 -1 -", "no seventh layer as the slots change")
+    check("{click_button(mut six, -1, items, mut fx)} {click_button(mut six, 1, items, mut fx)}", "false false", "out-of-range loom buttons ignored")
+    let picked = click_button(mut six, 0, items, mut fx)
+    check("{picked} {six.selected} {layers(six.container[3])}", "true 0 7", "a seventh layer by the button")
+    fx = List<Effect>()
+    _ = six_menu.click(mut six, items, who, 3, 0, QUICK_MOVE, mut fx)
+    check("{layers(six.inv.menu_slot(44))} {shown(six.container[0])} {shown(six.container[1])} {six.selected}", "7 - - -1", "seventh layer shift-clicked to hotbar")
+    check(effects(fx), "woven", "shift-click tells woven")
+}
+
+// A stonecutter (CAL-338): the recipes its input lists, the one picked, what taking it uses and
+// remakes, and where its shift-clicks go.
+fn stonecutter(items: ItemCodecs, who: Clicker, recipes: Shared<Recipes>) {
+    var c = Slots { inv: Inventory.empty(), container: empty_slots(2), kind: STONECUTTER_MENU, recipes: some(recipes.copy()) }
+    c.inv.set_menu_slot(36, stack("\{id:\"minecraft:stone\",count:3\}"))
+    var menu = Menu.of(c.count())
+    var fx = List<Effect>()
+    // Stone shift-clicks into the input, listing its recipes with none picked.
+    _ = menu.click(mut c, items, who, 29, 0, QUICK_MOVE, mut fx)
+    check(shown(c.container[0]), "\{count:3,id:\"minecraft:stone\"\}", "the input")
+    check("{c.selected} {c.cut} {shown(c.container[1])}", "-1 minecraft:stone -", "no recipe picked")
+    check("{c.broadcast}", "true", "its changes broadcast")
+    // The first recipe picked makes its result, and picking it again does nothing.
+    fx = List<Effect>()
+    let took = click_button(mut c, 0, items, mut fx)
+    check("{took} {c.selected}", "true 0", "the first recipe picked")
+    check(shown(c.container[1]), "\{count:1,id:\"minecraft:chiseled_stone_bricks\"\}", "its result")
+    let used = match c.used {
+        some(u) => u.id.copy(),
+        none => String("-"),
+    }
+    check(used, "minecraft:chiseled_stone_bricks_from_stone_stonecutting", "the recipe used")
+    let again = click_button(mut c, 0, items, mut fx)
+    check("{again}", "false", "picked again")
+    // Taking it uses one input and makes the result again.
+    fx = List<Effect>()
+    _ = menu.click(mut c, items, who, 1, 0, PICKUP, mut fx)
+    check(shown(menu.carried), "\{count:1,id:\"minecraft:chiseled_stone_bricks\"\}", "the result taken")
+    check(shown(c.container[0]), "\{count:2,id:\"minecraft:stone\"\}", "one input used")
+    check(shown(c.container[1]), "\{count:1,id:\"minecraft:chiseled_stone_bricks\"\}", "the result made again")
+    check(effects(fx), "made minecraft:chiseled_stone_bricks 1; crafted minecraft:chiseled_stone_bricks_from_stone_stonecutting of 1; cut", "what it tells")
+    // A shift-click of the result goes to the hotbar, the result made again, and each craft told.
+    fx = List<Effect>()
+    _ = menu.click(mut c, items, who, 1, 0, QUICK_MOVE, mut fx)
+    check(shown(c.inv.menu_slot(44)), "\{count:2,id:\"minecraft:chiseled_stone_bricks\"\}", "shift-clicked to the hotbar, twice")
+    check("{shown(c.container[0])} {shown(c.container[1])}", "- -", "the input used up")
+    check(effects(fx), "made minecraft:air 0; crafted minecraft:chiseled_stone_bricks_from_stone_stonecutting of 1; cut; made minecraft:air 0; crafted minecraft:chiseled_stone_bricks_from_stone_stonecutting of 1; cut", "each shift-click craft told")
+    // An input shift-clicks back into the inventory.
+    var back = Slots { inv: Inventory.empty(), container: empty_slots(2), kind: STONECUTTER_MENU, recipes: some(recipes.copy()) }
+    back.container[0] = stack("\{id:\"minecraft:stone\",count:2\}")
+    var back_menu = Menu.of(back.count())
+    _ = back_menu.click(mut back, items, who, 0, 0, QUICK_MOVE, mut fx)
+    check("{shown(back.container[0])} {shown(back.inv.menu_slot(9))}", "- \{count:2,id:\"minecraft:stone\"\}", "the input back")
+}
+
+// An enchanting table (CAL-338): a stack put in one at a time, its lapis, and a full item slot.
+fn enchanting(items: ItemCodecs, who: Clicker) {
+    var e = Slots { inv: Inventory.empty(), container: empty_slots(2), kind: ENCHANTMENT_MENU }
+    e.inv.set_menu_slot(36, stack("\{id:\"minecraft:book\",count:5\}"))
+    e.inv.set_menu_slot(37, stack("\{id:\"minecraft:lapis_lazuli\",count:5\}"))
+    var menu = Menu.of(e.count())
+    var fx = List<Effect>()
+    // One book of the five goes in, the item slot holding one.
+    _ = menu.click(mut e, items, who, 29, 0, QUICK_MOVE, mut fx)
+    check("{shown(e.container[0])} {shown(e.inv.menu_slot(36))}", "\{count:1,id:\"minecraft:book\"\} \{count:4,id:\"minecraft:book\"\}", "one book in")
+    check(effects(fx), "enchanting", "its offers told")
+    check("{e.broadcast}", "true", "its changes broadcast")
+    // The lapis goes whole into its slot, telling its offers twice, as both setChanged calls do.
+    fx = List<Effect>()
+    _ = menu.click(mut e, items, who, 30, 0, QUICK_MOVE, mut fx)
+    check("{shown(e.container[1])} {shown(e.inv.menu_slot(37))}", "\{count:5,id:\"minecraft:lapis_lazuli\"\} -", "the lapis in")
+    check(effects(fx), "enchanting; enchanting", "its offers told twice")
+    // With the item slot full, nothing else goes in.
+    e.inv.set_menu_slot(38, stack("\{id:\"minecraft:diamond_sword\",count:1\}"))
+    fx = List<Effect>()
+    _ = menu.click(mut e, items, who, 31, 0, QUICK_MOVE, mut fx)
+    check(shown(e.inv.menu_slot(38)), "\{count:1,id:\"minecraft:diamond_sword\"\}", "a full item slot takes nothing")
+    check(effects(fx), "", "nothing told")
+}
+
+// An anvil (CAL-338): its inputs from a shift-click, and its result taken only for a cost and
+// the levels for it.
+fn anvil(items: ItemCodecs, who: Clicker) {
+    var a = Slots { inv: Inventory.empty(), container: empty_slots(3), kind: ANVIL_MENU }
+    a.inv.set_menu_slot(36, stack("\{id:\"minecraft:iron_sword\",count:1\}"))
+    var menu = Menu.of(a.count())
+    var fx = List<Effect>()
+    // The sword shift-clicks into the first input, telling its result twice, as the two
+    // setChanged calls do.
+    _ = menu.click(mut a, items, who, 30, 0, QUICK_MOVE, mut fx)
+    check(shown(a.container[0]), "\{count:1,id:\"minecraft:iron_sword\"\}", "into the first input")
+    check(effects(fx), "anvil; anvil", "its result told twice")
+    check("{a.broadcast}", "true", "its changes broadcast")
+    // A result of cost 5: not taken without the levels for it, taken with them.
+    a.container[2] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.anvil.cost = 5
+    let poor = Clicker { infinite: false, creative: false, selected: 0, levels: 3 }
+    fx = List<Effect>()
+    _ = menu.click(mut a, items, poor, 2, 0, PICKUP, mut fx)
+    check(shown(menu.carried), "-", "no levels, nothing taken")
+    check(shown(a.container[2]), "\{count:1,id:\"minecraft:iron_sword\"\}", "the result stays")
+    check(effects(fx), "", "nothing told")
+    fx = List<Effect>()
+    _ = menu.click(mut a, items, who, 2, 0, PICKUP, mut fx)
+    check(shown(menu.carried), "\{count:1,id:\"minecraft:iron_sword\"\}", "taken with the levels")
+    check("{shown(a.container[0])} {shown(a.container[1])} {shown(a.container[2])} {a.anvil.cost}", "- - - 0", "the inputs and cost gone")
+    check(effects(fx), "anvil; anvil; anviled 5", "its result made again, then taken")
+    // A zero cost can't be taken even with infinite materials; a positive cost can with zero levels.
+    let creative = Clicker { infinite: true, creative: true, selected: 0, levels: 0 }
+    menu.carried = none
+    a.container[0] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.container[2] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.anvil.cost = 0
+    fx = List<Effect>()
+    _ = menu.click(mut a, items, creative, 2, 0, PICKUP, mut fx)
+    check(shown(menu.carried), "-", "zero cost not taken even in creative")
+    check(effects(fx), "", "no effect for zero cost")
+    a.anvil.cost = 5
+    fx = List<Effect>()
+    _ = menu.click(mut a, items, creative, 2, 0, PICKUP, mut fx)
+    check(shown(menu.carried), "\{count:1,id:\"minecraft:iron_sword\"\}", "taken with infinite materials")
+    check(effects(fx), "anvil; anvil; anviled 5", "creative take tells cost")
+    // Repairing consumes only `repair_count` from slot 1; renaming alone leaves slot 1 untouched.
+    menu.carried = none
+    a.container[0] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.container[1] = stack("\{id:\"minecraft:iron_ingot\",count:5\}")
+    a.container[2] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.anvil.cost = 2
+    a.anvil.repair_count = 2
+    fx = List<Effect>()
+    _ = menu.click(mut a, items, who, 2, 0, PICKUP, mut fx)
+    check("{shown(a.container[0])} {shown(a.container[1])} {shown(a.container[2])} {a.anvil.cost}", "- \{count:3,id:\"minecraft:iron_ingot\"\} - 0", "only repair_count consumed from slot 1")
+    check(effects(fx), "anvil; anvil; anviled 2", "repair take")
+    menu.carried = none
+    a.container[0] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.container[1] = stack("\{id:\"minecraft:stone\",count:3\}")
+    a.container[2] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.anvil.cost = 1
+    a.anvil.repair_count = 0
+    a.anvil.only_renaming = true
+    fx = List<Effect>()
+    _ = menu.click(mut a, items, who, 2, 0, PICKUP, mut fx)
+    check("{shown(a.container[0])} {shown(a.container[1])} {shown(a.container[2])} {a.anvil.cost}", "- \{count:3,id:\"minecraft:stone\"\} - 0", "only_renaming keeps slot 1")
+    check(effects(fx), "anvil; anviled 1", "rename take only clears slot 0")
+    // Shift-clicking the result checks levels too and moves it to the hotbar's last slot.
+    a.container[0] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.container[1] = none
+    a.container[2] = stack("\{id:\"minecraft:iron_sword\",count:1\}")
+    a.anvil.cost = 5
+    a.anvil.only_renaming = false
+    fx = List<Effect>()
+    _ = menu.click(mut a, items, poor, 2, 0, QUICK_MOVE, mut fx)
+    check(shown(a.container[2]), "\{count:1,id:\"minecraft:iron_sword\"\}", "shift-click refused without levels")
+    check(effects(fx), "", "no effect on refused shift-click")
+    fx = List<Effect>()
+    _ = menu.click(mut a, items, who, 2, 0, QUICK_MOVE, mut fx)
+    check(shown(a.inv.menu_slot(44)), "\{count:1,id:\"minecraft:iron_sword\"\}", "result shift-clicked to hotbar")
+    check("{shown(a.container[0])} {shown(a.container[2])} {a.anvil.cost}", "- - 0", "shift-click empties anvil")
+    check(effects(fx), "anvil; anvil; anviled 5", "shift-click take")
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let items = loaded.items.value.copy()
+    let who = Clicker { infinite: false, creative: false, selected: 0, levels: 10 }
+    var logs = List<Entry>()
+    let recipes = Shared(Recipes.of(loaded.registries, Streams.new(), mut logs))
+    grindstone(items, who)
+    loom(items, who)
+    stonecutter(items, who, recipes)
+    enchanting(items, who)
+    anvil(items, who)
+    println("ok")
+}

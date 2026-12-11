@@ -1,0 +1,640 @@
+/// Regression & behavioral-parity tests for CAL-589 (zero-move entity storage & per-tick hot paths):
+/// 1. `Brain.take_runs` / `give_back_runs` optional-list ownership round-trip
+/// 2. `Living.on_climbable_peek` & `Mob.pushable_peek` parity with `pushable`
+/// 3. `Mob.prey_wants_species`, `Mob.pinned_prey`, `Mob.living_sensor_due`, `Mob.watched_items`
+/// 4. In-place `Entities.track_living_send` (Mob + ArmorStand) & `Entities.track_item_send`
+/// 5. Full two-player server ticks exercising boxed `Entities.all`, zero-move `tick_mob_box`,
+///    `tick_stand_box`, `tick_item_box`/`item_rest` merging, `brain_near`/`items_for` across sensor
+///    cadences, `prey_near` targeting, boat/minecart riding & pushing (`SeatBase`, `position_rider`,
+///    `ride_tick`, `ride_done`, `boat_push`, `cart_pushed`, `put_body`), `send_entity_changes`,
+///    `send_to_seen`/`send_bytes_slot`, `send_heard`/`hear_slot`, hoisted `tick_items`, and
+///    slow-path fallback on enchanted equipment, item pickup, and entity removal.
+module test.cal_589
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import random.legacy.{LegacyRandom}
+import random.source.{RandomSource}
+import registry.registries.{Registries}
+import server.play.{block_states}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
+import world.attributes.{Wearing}
+import world.body.{BodyFacts, EntitySound}
+import world.brain.{Activity, Brain, MEMORY_HURT_BY_ENTITY, SENSOR_ARMADILLO_SCARE, SENSOR_AXOLOTL_ATTACKABLES, SENSOR_BREEZE_ATTACK, SENSOR_FOOD_TEMPTATIONS, SENSOR_FROG_ATTACKABLES, SENSOR_GOLEM_DETECTED, SENSOR_HOGLIN, SENSOR_HURT_BY, SENSOR_IS_IN_WATER, SENSOR_NEAREST_ADULT, SENSOR_NEAREST_ADULT_ANY, SENSOR_NEAREST_BED, SENSOR_NEAREST_ITEMS, SENSOR_NEAREST_LIVING, SENSOR_NEAREST_PLAYERS, SENSOR_PIGLIN, SENSOR_PIGLIN_BRUTE, SENSOR_SECONDARY_POIS, SENSOR_VILLAGER_BABIES, SENSOR_VILLAGER_HOSTILES, SENSOR_WARDEN_ENTITY}
+import world.collision.{Aabb, CollisionBlocks}
+import world.damage.{Damage}
+import world.entities.{Entities, EntityTicking, StackSizes}
+import world.entity_data.{Value}
+import world.experience_orb.{Follower}
+import world.goals.{Avoid, FLAG_LOOK, FLAG_MOVE, Goal, LOOK_MOBS, LookAtPlayer}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.item_entity.{ItemEntity}
+import world.item_tracker.{Sent, Tracker as ItemTracker}
+import world.leash.{Held, Leash}
+import world.living.{ArmorStand, LivingFacts, Warding}
+import world.loot.{LootParams}
+import world.mob.{ALLAY, BREEZE, CAT, CHICKEN, COW, CREEPER, IRON_GOLEM, LLAMA, Mob, MobLight, OWN, PIG, PIGLIN, PILLAGER, SHEEP, SKELETON, TRADER_LLAMA, VILLAGER, VINDICATOR, WANDERING_TRADER, WOLF, ZOMBIE}
+import world.movement.{MovementStates}
+import world.navigation.{NavLevel, SentBlock}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+pub struct FlatStone {
+    stone: u32
+    ladder: u32
+}
+
+impl CollisionBlocks for FlatStone {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if x == 5 and y == 64 and z == 5 {
+            return some(self.ladder)
+        }
+        return some(if y <= 63 { self.stone } else { 0u32 })
+    }
+}
+
+impl EntityTicking for FlatStone {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        return chunk_x >= -8 and chunk_x <= 8 and chunk_z >= -8 and chunk_z <= 8
+    }
+
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        return self.ticks_entities(chunk_x, chunk_z)
+    }
+}
+
+impl Rain for FlatStone {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Gateways for FlatStone {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+
+    fn end_leads_within(self) -> bool {
+        return false
+    }
+
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? {
+        return none
+    }
+
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl MobLight for FlatStone {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 {
+        _ = x + y + z
+        return 0.0f32
+    }
+
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return true
+    }
+
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? {
+        _ = x + y + z
+        return none
+    }
+
+    fn bright_outside(self) -> bool {
+        return true
+    }
+
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+impl Warding for FlatStone {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (0.0f32, List<String>())
+    }
+
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = worn.len()
+        _ = params.this_entity
+        return (false, List<String>())
+    }
+}
+
+impl NavLevel for FlatStone {
+    fn level_time(self) -> i64 {
+        return 0
+    }
+
+    fn top_y(self) -> i32 {
+        return 319
+    }
+
+    fn sent_first(self) -> u64 {
+        return 0
+    }
+
+    fn sent_total(self) -> u64 {
+        return 0
+    }
+
+    fn sent_at(self, i: u64) -> SentBlock {
+        return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 }
+    }
+}
+
+struct NoItems {}
+
+impl StackSizes for NoItems {
+    fn stack_most(self, stack: Tag) -> i32 {
+        return if stack == Tag.End { 0 } else { 64 }
+    }
+}
+
+impl Wearing for NoItems {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("cal_589: {msg}")
+    }
+}
+
+fn facts_from_registries(registries: Registries) -> Facts {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let table = block_states(registries)!
+    return Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), table)!
+}
+
+fn test_unit_helpers(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    let ladder = f.default_state(f.block_named(String("minecraft:ladder"))!)
+    let blocks = FlatStone { stone: stone, ladder: ladder }
+    check(blocks.collision_state(5, 64, 5) == some(ladder), String("FlatStone must return ladder"))
+
+    // 1. `Brain.take_runs` / `give_back_runs` / `alive` on optional `runs`
+    var villager = Mob.made(lf, mf, VILLAGER, 0u32, 10, 10i64, 0.5, 64.0, 0.5)
+    check(villager.brain != none, String("villager should have a brain"))
+    if let b = mut villager.brain {
+        let taken = b.take_runs()
+        check(not taken.is_empty(), String("villager brain should have initial behavior runs"))
+        let count = taken.len()
+        check(b.take_runs().is_empty(), String("second take_runs while taken must be empty"))
+        check(b.alive(), String("brain.alive() must remain true with memories/sensors"))
+        b.give_back_runs(taken)
+        let again = b.take_runs()
+        check(again.len() == count, String("give_back_runs must preserve exact run count"))
+        b.give_back_runs(again)
+    }
+
+    // 2. `Mob.pushable_peek` matches `Mob.pushable` without mutating `last_climbable`
+    var pig = Mob.made(lf, mf, PIG, 0u32, 11, 11i64, 1.5, 64.0, 1.5)
+    let peek_before = pig.pushable_peek(lf, f, blocks, true)
+    let last_before = pig.living.last_climbable
+    let mut_res = pig.pushable(lf, f, blocks, true)
+    check(peek_before == mut_res, String("pushable_peek must match pushable on solid ground"))
+    check(last_before == none, String("pushable_peek must not mutate last_climbable"))
+    check(not pig.pushable_peek(lf, f, blocks, false), String("pushable_peek must return false when not ticking"))
+    // On a ladder: neither pushable_peek nor pushable allows pushing, and peek does not set last_climbable
+    var climber = Mob.made(lf, mf, ZOMBIE, 0u32, 111, 111i64, 5.5, 64.0, 5.5)
+    let peek_ladder = climber.pushable_peek(lf, f, blocks, true)
+    check(climber.living.last_climbable == none, String("pushable_peek on ladder must not mutate last_climbable"))
+    let mut_ladder = climber.pushable(lf, f, blocks, true)
+    check(peek_ladder == mut_ladder and not peek_ladder, String("pushable_peek must match pushable on ladder"))
+
+    // 3. `prey_wants_species` & `pinned_prey`
+    let wolf = Mob.made(lf, mf, WOLF, 0u32, 12, 12i64, 2.5, 64.0, 2.5)
+    check(wolf.prey_wants_species(SHEEP), String("wild wolf should want sheep as prey"))
+    check(not wolf.prey_wants_species(PIG), String("wild wolf should not want pig as prey"))
+    let zombie = Mob.made(lf, mf, ZOMBIE, 0u32, 120, 120i64, 2.5, 64.0, 2.5)
+    check(zombie.prey_wants_species(VILLAGER), String("zombie should want villager as prey"))
+    check(not zombie.prey_wants_species(PIG), String("zombie should not want pig as prey"))
+    var golem = Mob.made(lf, mf, IRON_GOLEM, 0u32, 13, 13i64, 3.5, 64.0, 3.5)
+    check(golem.prey_wants_species(ZOMBIE), String("iron golem should want zombie as prey"))
+    golem.target = some(999)
+    check(golem.pinned_prey().contains(999), String("pinned_prey must include current target id"))
+
+    // 4. `living_sensor_due` & `watched_items`
+    let allay = Mob.made(lf, mf, ALLAY, 0u32, 14, 14i64, 4.5, 64.0, 4.5)
+    check(allay.watched_items().is_empty(), String("fresh allay has no watched item memories"))
+    _ = allay.living_sensor_due()
+    check(not pig.living_sensor_due(), String("non-brain mob living_sensor_due must be false"))
+
+    // 5. In-place `track_living_send` (Mob + ArmorStand) and `track_item_send`
+    var es = Entities {}
+    var tracked_mob = Mob.made(lf, mf, ZOMBIE, 0u32, 20, 20i64, 10.5, 64.0, 10.5)
+    var mob_tr = ItemTracker.of_stand(tracked_mob.living.body, 0.0f32, none)
+    mob_tr.seen_by.push(1)
+    tracked_mob.living.body.x = 11.5
+    tracked_mob.living.body.needs_sync = true
+    es.add_mob(tracked_mob)
+    let lf_opt: LivingFacts? = some(lf.copy())
+    var sent = List<Sent>()
+    let (mob_ok, _, _) = es.track_living_send(20, mut mob_tr, lf_opt, true, mut sent)
+    check(mob_ok, String("track_living_send must handle Mob in place"))
+    check(not sent.is_empty(), String("track_living_send must emit movement update when Mob moved"))
+    check(not es.has_post_tick_work(), String("fresh Entities must have no post_tick_work"))
+
+    var stand = ArmorStand.new(lf, 0u32, 21, 21i64, 12.5, 64.0, 12.5)
+    var stand_tr = ItemTracker.of_stand(stand.living.body, 0.0f32, none)
+    stand_tr.seen_by.push(1)
+    stand.living.body.y = 63.5
+    stand.living.body.needs_sync = true
+    es.add_stand(stand)
+    sent.clear()
+    let (stand_ok, _, _) = es.track_living_send(21, mut stand_tr, lf_opt, true, mut sent)
+    check(stand_ok, String("track_living_send must handle ArmorStand in place"))
+    check(not sent.is_empty(), String("track_living_send must emit movement update when ArmorStand moved"))
+
+    let bread = parse_compound(#"{id:"minecraft:bread",count:1}"#)!
+    var item = ItemEntity.new(22, 22i64, 14.5, 64.0, 14.5, bread.copy())
+    var item_tr = ItemTracker.new(item.body, bread)
+    item_tr.seen_by.push(1)
+    item.body.x = 15.0
+    item.body.needs_sync = true
+    es.add(item)
+    sent.clear()
+    let item_ok = es.track_item_send(22, mut item_tr, true, mut sent)
+    check(item_ok, String("track_item_send must handle ItemEntity in place"))
+    check(not sent.is_empty(), String("track_item_send must emit movement update when ItemEntity moved"))
+    check(es.entity_kind(20) == 4u8 and es.entity_kind(21) == 3u8 and es.entity_kind(22) == 1u8, String("boxed Entities.entity_kind must preserve kind tags"))
+
+    // Verify boxed `Entities` spatial lookup (`find` for items) and `add_mob` with jockey
+    var chicken = Mob.made(lf, mf, CHICKEN, 0u32, 23, 23i64, 16.5, 64.0, 16.5)
+    chicken.jockey = true
+    es.add_mob(chicken)
+    let box = Aabb { min_x: 13.0, min_y: 63.0, min_z: 13.0, max_x: 17.0, max_y: 66.0, max_z: 17.0 }
+    check(es.find(box, -1).contains(22), String("boxed Entities.find must return ItemEntity in box"))
+    println("ok 1 unit helpers (Brain.take_runs, pushable_peek, prey_near, track_*_send, boxed Entities)")
+}
+
+fn has_follower(list: List<Follower>, id: i32) -> bool {
+    for p in list {
+        if p.id == id {
+            return true
+        }
+    }
+    return false
+}
+
+fn test_prey_near_parity(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+
+    // 1. `TRADER_LLAMA` sees zombies, illagers (pillager/vindicator), AND a non-monster mob that
+    //    hurt its wandering trader in `prey_near`; regular `LLAMA` still filters to wolves.
+    var es = Entities {}
+    let cow = Mob.made(lf, mf, COW, 0u32, 305, 305i64, 2.5, 64.0, 0.5)
+    let cow_uuid = cow.living.body.uuid
+    var trader = Mob.made(lf, mf, WANDERING_TRADER, 0u32, 301, 301i64, 1.5, 64.0, 0.5)
+    let trader_uuid = trader.living.body.uuid
+    trader.living.hurt_by_mob = some(cow_uuid)
+    var trader_llama = Mob.made(lf, mf, TRADER_LLAMA, 0u32, 300, 300i64, 0.5, 64.0, 0.5)
+    trader_llama.leash = some(Leash { holder: some(Held { id: 301, uuid: trader_uuid }) })
+    let zombie = Mob.made(lf, mf, ZOMBIE, 0u32, 302, 302i64, 3.5, 64.0, 0.5)
+    let pillager = Mob.made(lf, mf, PILLAGER, 0u32, 303, 303i64, 4.5, 64.0, 0.5)
+    let vindicator = Mob.made(lf, mf, VINDICATOR, 0u32, 304, 304i64, 5.5, 64.0, 0.5)
+    let llama = Mob.made(lf, mf, LLAMA, 0u32, 306, 306i64, 0.5, 64.0, 2.5)
+    let wild_wolf = Mob.made(lf, mf, WOLF, 0u32, 307, 307i64, 1.5, 64.0, 2.5)
+    let creeper = Mob.made(lf, mf, CREEPER, 0u32, 308, 308i64, 2.5, 64.0, 2.5)
+    let sheep = Mob.made(lf, mf, SHEEP, 0u32, 309, 309i64, 3.5, 64.0, 2.5)
+    var tame_wolf = Mob.made(lf, mf, WOLF, 0u32, 310, 310i64, 0.5, 64.0, 3.5)
+    tame_wolf.living.data.set(OWN, Value.Byte(4i8))
+    check(tame_wolf.is_tame(), String("tamed wolf must report is_tame()"))
+
+    es.add_mob(trader_llama.copy())
+    es.add_mob(trader)
+    es.add_mob(zombie)
+    es.add_mob(pillager)
+    es.add_mob(vindicator)
+    es.add_mob(cow)
+    es.add_mob(llama.copy())
+    es.add_mob(wild_wolf.copy())
+    es.add_mob(creeper)
+    es.add_mob(sheep)
+    es.add_mob(tame_wolf.copy())
+
+    check(trader_llama.prey_wants_species(ZOMBIE), String("TRADER_LLAMA must want ZOMBIE"))
+    check(trader_llama.prey_wants_species(PILLAGER), String("TRADER_LLAMA must want PILLAGER"))
+    check(trader_llama.prey_wants_species(VINDICATOR), String("TRADER_LLAMA must want VINDICATOR"))
+    check(trader_llama.prey_wants_species(COW), String("TRADER_LLAMA must want non-monster mob for defend_trader"))
+    check(llama.prey_wants_species(WOLF) and not llama.prey_wants_species(COW), String("regular LLAMA must keep WOLF filter"))
+
+    let tl_prey = es.prey_near(trader_llama, lf)
+    check(has_follower(tl_prey, 301), String("TRADER_LLAMA prey_near must include wandering trader"))
+    check(has_follower(tl_prey, 302), String("TRADER_LLAMA prey_near must include zombie (SEEK_ZOMBIE)"))
+    check(has_follower(tl_prey, 303), String("TRADER_LLAMA prey_near must include pillager (SEEK_ILLAGER)"))
+    check(has_follower(tl_prey, 304), String("TRADER_LLAMA prey_near must include vindicator (SEEK_ILLAGER)"))
+    check(has_follower(tl_prey, 305), String("TRADER_LLAMA prey_near must include non-monster attacker cow (defend_trader)"))
+
+    let ll_prey = es.prey_near(llama, lf)
+    check(has_follower(ll_prey, 307), String("regular LLAMA prey_near must include wolf"))
+    check(not has_follower(ll_prey, 305), String("regular LLAMA prey_near should skip unrelated cow"))
+
+    // 2. Tamed `WOLF` sees zombie and creeper in `prey_near` (for `OwnerHurt`), while wild `WOLF`
+    //    still filters to its prey/avoid/skeleton species.
+    check(tame_wolf.prey_wants_species(ZOMBIE) and tame_wolf.prey_wants_species(CREEPER) and tame_wolf.prey_wants_species(COW), String("tamed WOLF must allow any species for OwnerHurt"))
+    check(not wild_wolf.prey_wants_species(ZOMBIE) and not wild_wolf.prey_wants_species(CREEPER) and wild_wolf.prey_wants_species(SHEEP) and wild_wolf.prey_wants_species(TRADER_LLAMA), String("wild WOLF must keep species filter"))
+
+    let tw_prey = es.prey_near(tame_wolf, lf)
+    check(has_follower(tw_prey, 302), String("tamed WOLF prey_near must include zombie"))
+    check(has_follower(tw_prey, 308), String("tamed WOLF prey_near must include creeper"))
+    let ww_prey = es.prey_near(wild_wolf, lf)
+    check(has_follower(ww_prey, 309), String("wild WOLF prey_near must include sheep"))
+    check(has_follower(ww_prey, 300), String("wild WOLF prey_near must include trader llama"))
+    check(not has_follower(ww_prey, 302) and not has_follower(ww_prey, 308), String("wild WOLF prey_near must exclude unrelated zombie/creeper"))
+
+    // 3. Out-of-`wide` range semantics in `prey_near`: do NOT pull out-of-range `Avoid` /
+    //    `LookAtPlayer` goal IDs, while still pulling out-of-range `target` and `hurt_by_mob`.
+    let far_cat = Mob.made(lf, mf, CAT, 0u32, 321, 321i64, 120.5, 64.0, 0.5)
+    let far_cat_uuid = far_cat.living.body.uuid
+    let far_pig = Mob.made(lf, mf, PIG, 0u32, 322, 322i64, 125.5, 64.0, 0.5)
+    es.add_mob(far_cat)
+    es.add_mob(far_pig)
+    var range_creeper = Mob.made(lf, mf, CREEPER, 0u32, 320, 320i64, 0.5, 64.0, 0.5)
+    range_creeper.goals.add(3, FLAG_MOVE, false, Goal.Avoid(Avoid { max_dist: 6.0f32, walk: 1.0, sprint: 1.2, species: CAT, to_avoid: some(321) }))
+    range_creeper.goals.add(6, FLAG_LOOK, false, Goal.LookAtPlayer(LookAtPlayer { distance: 8.0f32, of: LOOK_MOBS, look_at: some(322) }))
+    let rc_prey = es.prey_near(range_creeper, lf)
+    check(not has_follower(rc_prey, 321), String("prey_near must not pull out-of-wide Avoid.to_avoid"))
+    check(not has_follower(rc_prey, 322), String("prey_near must not pull out-of-wide LookAtPlayer.look_at"))
+
+    range_creeper.target = some(322)
+    let rc_target_prey = es.prey_near(range_creeper, lf)
+    check(has_follower(rc_target_prey, 322), String("prey_near must pull out-of-wide target"))
+    check(not has_follower(rc_target_prey, 321), String("prey_near must still not pull out-of-wide Avoid.to_avoid"))
+
+    range_creeper.living.hurt_by_mob = some(far_cat_uuid)
+    let rc_hurt_prey = es.prey_near(range_creeper, lf)
+    check(has_follower(rc_hurt_prey, 321), String("prey_near must pull out-of-wide hurt_by_mob"))
+    println("ok 2 prey_near parity (TRADER_LLAMA, tame/wild WOLF, out-of-wide range semantics)")
+}
+
+fn test_brain_near_and_hurt_by_parity(v: Vanilla) {
+    let f = facts_from_registries(v.registries.value)
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let lf = LivingFacts.new(f)
+    let mf = MobFacts.vanilla(4, [1], [2])
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    let ladder = f.default_state(f.block_named(String("minecraft:ladder"))!)
+    let blocks = FlatStone { stone: stone, ladder: ladder }
+
+    // 1. Every sensor that reads `near` / `near_of` triggers `living_sensor_due()` and runs the
+    //    area scan in `brain_near`, while the 5 non-`near` sensors do not.
+    var scan_es = Entities {}
+    let neighbor = Mob.made(lf, mf, ZOMBIE, 0u32, 401, 401i64, 2.5, 64.0, 0.5)
+    scan_es.add_mob(neighbor)
+
+    let near_sensors: List<i32> = [
+        SENSOR_NEAREST_LIVING,
+        SENSOR_HURT_BY,
+        SENSOR_NEAREST_ADULT,
+        SENSOR_ARMADILLO_SCARE,
+        SENSOR_NEAREST_PLAYERS,
+        SENSOR_VILLAGER_HOSTILES,
+        SENSOR_VILLAGER_BABIES,
+        SENSOR_GOLEM_DETECTED,
+        SENSOR_HOGLIN,
+        SENSOR_PIGLIN_BRUTE,
+        SENSOR_PIGLIN,
+        SENSOR_NEAREST_ADULT_ANY,
+        SENSOR_FROG_ATTACKABLES,
+        SENSOR_AXOLOTL_ATTACKABLES,
+        SENSOR_BREEZE_ATTACK,
+        SENSOR_WARDEN_ENTITY,
+    ]
+    for sensor_kind in near_sensors {
+        var probe = Mob.made(lf, mf, VILLAGER, 0u32, 400, 400i64, 0.5, 64.0, 0.5)
+        var rng = LegacyRandom.new(1i64)
+        var b = Brain.made([sensor_kind], List<Activity>(), mut rng)
+        b.sensors[0].time_to_tick = 1
+        probe.brain = some(b)
+        check(probe.living_sensor_due(), "living_sensor_due must be true for sensor {sensor_kind} when time_to_tick == 1")
+        let near = scan_es.brain_near(probe, lf, List<Follower>())
+        var saw_neighbor = false
+        for n in near {
+            if n.id == 401 {
+                saw_neighbor = true
+            }
+        }
+        check(saw_neighbor, "brain_near must scan area when sensor {sensor_kind} is due")
+        if let pb = mut probe.brain {
+            pb.sensors[0].time_to_tick = 2
+        }
+        check(not probe.living_sensor_due(), "living_sensor_due must be false for sensor {sensor_kind} when time_to_tick == 2")
+    }
+
+    let non_near_sensors: List<i32> = [
+        SENSOR_FOOD_TEMPTATIONS,
+        SENSOR_NEAREST_ITEMS,
+        SENSOR_NEAREST_BED,
+        SENSOR_SECONDARY_POIS,
+        SENSOR_IS_IN_WATER,
+    ]
+    for sensor_kind in non_near_sensors {
+        var probe = Mob.made(lf, mf, VILLAGER, 0u32, 402, 402i64, 0.5, 64.0, 0.5)
+        var rng = LegacyRandom.new(1i64)
+        var b = Brain.made([sensor_kind], List<Activity>(), mut rng)
+        b.sensors[0].time_to_tick = 1
+        probe.brain = some(b)
+        check(not probe.living_sensor_due(), "living_sensor_due must be false for non-near sensor {sensor_kind}")
+    }
+
+    // 2. Villager, Piglin, and Breeze hurt by an attacker keep `MEMORY_HURT_BY_ENTITY` when
+    //    `SENSOR_HURT_BY` fires on a tick where `SENSOR_NEAREST_LIVING` is NOT due, and keep
+    //    finding the attacker on subsequent ticks when NO sensor is due (even if out of follow_range).
+    for (species, label, attacker_x) in [(VILLAGER, "villager", 3.5), (PIGLIN, "piglin", 3.5), (BREEZE, "breeze", 3.5), (PIGLIN, "piglin-far-attacker", 80.5)] {
+        var es = Entities {}
+        es.game_time = 100
+        let attacker = Mob.made(lf, mf, SKELETON, 0u32, 501, 501i64, attacker_x, 64.0, 0.5)
+        let attacker_uuid = attacker.living.body.uuid
+        var victim = Mob.made(lf, mf, species, 0u32, 500, 500i64, 0.5, 64.0, 0.5)
+        // Set every sensor far from due EXCEPT `SENSOR_HURT_BY` (due on the very next tick).
+        if let vb = mut victim.brain {
+            for i in 0..vb.sensors.len() {
+                vb.sensors[i].time_to_tick = if vb.sensors[i].kind == SENSOR_HURT_BY { 1 } else { 20 }
+            }
+        }
+        victim.living.last_damage = some(Damage { kind: 0, cause: 501, direct: 501, living_cause: true, mob: some(attacker_uuid) })
+        victim.living.last_damage_stamp = 100
+        victim.living.hurt_by_mob = some(attacker_uuid)
+        victim.living.hurt_by_mob_stamp = victim.living.body.tick_count
+        victim.living.hurt_by_mob_live = true
+
+        es.add_mob(victim)
+        es.add_mob(attacker)
+
+        // Tick 1: `SENSOR_HURT_BY` fires while `SENSOR_NEAREST_LIVING` is NOT due (time_to_tick=20).
+        es.begin_tick()
+        var sounds = List<EntitySound>()
+        while es.tick_next(u64.MAX, f, m, t, lf, NoItems {}, blocks, -64, false, List<Follower>(), mut sounds) {}
+        es.end_tick()
+
+        let after1 = es.lend_mob(500) ?? panic("cal_589: {label} disappeared after tick 1")
+        let b1 = after1.brain.copy() ?? panic("cal_589: {label} lost brain")
+        check(b1.entity(MEMORY_HURT_BY_ENTITY) == some(501), "{label} must keep MEMORY_HURT_BY_ENTITY=501 when SENSOR_HURT_BY fires off SENSOR_NEAREST_LIVING cadence")
+        es.give_back_mob(after1)
+
+        // Tick 2: NO sensor is due (`SENSOR_HURT_BY` reset to 20, others at 19). `brain_near` must
+        // still resolve the attacker via `watched()` + `hurt_by_mob` / `last_damage`.
+        let peek2 = es.lend_mob(500) ?? panic("cal_589: {label} missing before tick 2")
+        check(not peek2.living_sensor_due(), "{label} should have no living sensor due on tick 2")
+        let near2 = es.brain_near(peek2, lf, List<Follower>())
+        var has_attacker = false
+        for n in near2 {
+            if n.id == 501 and n.alive {
+                has_attacker = true
+            }
+        }
+        check(has_attacker, "{label} brain_near must retain alive attacker 501 on non-sensor ticks")
+        es.give_back_mob(peek2)
+    }
+
+    println("ok 3 brain_near & SENSOR_HURT_BY parity (all 21 sensors + villager/piglin/breeze hurt retention)")
+}
+
+fn test_two_player_multi_entity_tick(v: Vanilla, rsa: RsaKey) {
+    let (made, c1) = one_player(v, rsa, String("cal589-test"), String("Alice"))
+    var rig = made
+    let c2 = rig.join(String("Bob"))
+
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamerule advance_time false"))
+    rig.console(String("gamerule advance_weather false"))
+    rig.console(String("time set 6000"))
+    rig.console(String("tp Alice 0 -60 0"))
+    rig.console(String("tp Bob 10 -60 10"))
+    rig.tick_n(5)
+
+    // Spawn diverse entities exercising every refactored hot path:
+    // - Brain mobs: villagers + allays (brain_near, items_for, listeners, debug_listeners_moved)
+    // - Goal/target mobs: wolf + sheep, iron golem + zombie, panda, chicken, pig, cow
+    // - Enchanted mob (triggers tick_items -> tick_one slow path cleanly)
+    // - Two adjacent bread items (triggers tick_item_box + item_rest merge)
+    // - Armor stands + boats + minecarts + arrow (tick_stand_box, boat_push, cart_pushed, riding)
+    rig.console(String("summon minecraft:villager 2 -60 2"))
+    rig.console(String("summon minecraft:villager 3 -60 2"))
+    rig.console(String("summon minecraft:allay 4 -59 4"))
+    rig.console(String("summon minecraft:wolf 5 -60 0"))
+    rig.console(String("summon minecraft:sheep 6 -60 0"))
+    rig.console(String("summon minecraft:iron_golem -4 -60 2"))
+    rig.console(String("summon minecraft:zombie -3 -60 2"))
+    rig.console(String("summon minecraft:panda 0 -60 6"))
+    rig.console(String("summon minecraft:pig 1 -60 6"))
+    rig.console(String("summon minecraft:cow 2 -60 6"))
+    rig.console(String("summon minecraft:chicken 3 -60 6"))
+    rig.console(String(#"summon minecraft:zombie -6 -60 -6 {equipment:{feet:{id:"minecraft:iron_boots",count:1,components:{"minecraft:enchantments":{"minecraft:frost_walker":1}}}}}"#))
+    rig.console(String("summon minecraft:armor_stand 8 -58 0"))
+    rig.console(String("summon minecraft:oak_boat 8 -60 2"))
+    rig.console(String("summon minecraft:minecart 8 -60 0.2"))
+    rig.console(String("summon minecraft:pig 8 -60 2.1"))
+    rig.console(String("summon minecraft:arrow 5 -58 5"))
+
+    // Drain initial spawn packets, then spawn two adjacent bread items right before listening so
+    // we observe their `item_rest` merge / `remove_entities` live during the 45-tick window.
+    rig.tick()
+    let s1 = answer(mut rig, String(#"summon minecraft:item 2.2 -60 2.2 {Item:{id:"minecraft:bread",count:2}}"#))
+    let s2 = answer(mut rig, String(#"summon minecraft:item 2.3 -60 2.2 {Item:{id:"minecraft:bread",count:3}}"#))
+    check(s1.contains("Summoned") and s2.contains("Summoned"), "summon bread failed: {s1} / {s2}")
+
+    var alice_updates = 0
+    var bob_updates = 0
+    var saw_remove = false
+    for _ in 0..45 {
+        rig.clients[c1].heard = List<String>()
+        rig.clients[c1].listening = true
+        rig.clients[c2].heard = List<String>()
+        rig.clients[c2].listening = true
+        rig.tick()
+        rig.clients[c1].listening = false
+        rig.clients[c2].listening = false
+        for p in rig.clients[c1].heard {
+            if p == "move_entity_pos" or p == "move_entity_pos_rot" or p == "move_entity_rot" or p == "entity_position_sync" or p == "rotate_head" or p == "set_entity_data" {
+                alice_updates += 1
+            }
+            if p == "remove_entities" {
+                saw_remove = true
+            }
+        }
+        for p in rig.clients[c2].heard {
+            if p == "move_entity_pos" or p == "move_entity_pos_rot" or p == "move_entity_rot" or p == "entity_position_sync" or p == "rotate_head" or p == "set_entity_data" {
+                bob_updates += 1
+            }
+        }
+    }
+    let items_left = answer(mut rig, String("execute if entity @e[type=minecraft:item]"))
+    check(alice_updates > 0, String("Alice must receive tracked entity updates via in-place send_entity_changes + send_bytes_slot"))
+    check(bob_updates > 0, String("Bob must receive tracked entity updates via in-place send_entity_changes + send_bytes_slot"))
+    check(saw_remove, "Item merge / pickup / combat must emit remove_entities through hoisted tick_items -> finish_tick_one (items_left={items_left})")
+
+    // Verify all expected surviving entities remain queryable (Entities.all / at / sections consistent)
+    let stand_reply = answer(mut rig, String("execute if entity @e[type=minecraft:armor_stand]"))
+    check(stand_reply.contains("passed"), "armor stand must remain alive and indexed after 45 ticks, got: {stand_reply}")
+    let boat_reply = answer(mut rig, String("execute if entity @e[type=minecraft:oak_boat]"))
+    check(boat_reply.contains("passed"), "boat must remain alive and indexed after 45 ticks, got: {boat_reply}")
+
+    // Kill all non-player entities cleanly (exercises remove, dismount, cleanup, zero leaks)
+    rig.console(String("kill @e[type=!minecraft:player]"))
+    rig.tick_n(2)
+    stopped(mut rig)
+    println("ok 4 two-player multi-entity tick parity (alice_updates={alice_updates} bob_updates={bob_updates})")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    test_unit_helpers(v)
+    test_prey_near_parity(v)
+    test_brain_near_and_hurt_by_parity(v)
+    let rsa = RsaKey.generate(1024)
+    test_two_player_multi_entity_tick(v, rsa)
+    println("ok")
+}
