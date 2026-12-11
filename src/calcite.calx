@@ -98,7 +98,8 @@ import server.handoff.{Control, SwitchResult, hold, listen_label}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
-import server.crash.{CrashReport, ReportKind, crash_file}
+import server.crash.{CrashReport, ReportKind, crash_file, culprit_of, frames_in}
+import server.quarantine.{QUARANTINE_FILE, Quarantine}
 import server.supervisor.{supervise, supervises}
 import server.watchdog.{Watch, Watchdog}
 import server.text_filter.{TextFilter, from_config as text_filter_of}
@@ -106,7 +107,7 @@ import std.bytes.{hex}
 import std.crypto.{random_bytes}
 import std.c.{CLibrary}
 import std.env.{args, os, variable}
-import std.fs.{absolute, append, is_file, make_dir_all, read, write}
+import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
@@ -1638,6 +1639,21 @@ fn absolute_path(path: String) -> String {
 // returns only if it can't start, or once it's replayed an input log. `arguments` are Calcite's
 // own options, and `given` the rest, vanilla's, which are read as vanilla's `Main` reads them.
 fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: mut Log) ! String {
+    // Pack discovery needs loaded plugins. Unload them even if a later boot step fails.
+    var plugins = PluginHost.empty()
+    let problem: String? = match serve_with_plugins(arguments, given, replaying, mut out, mut plugins) {
+        ok => none,
+        err(e) => some(e),
+    }
+    if not plugins.load_order.is_empty() {
+        plugins.shutdown()
+    }
+    if let e = problem {
+        fail e
+    }
+}
+
+fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: String?, out: mut Log, plugins: mut PluginHost) ! String {
     let options = match parse(given) {
         ok(o) => o,
         err(e) => {
@@ -2083,8 +2099,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
     }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
-    let plugin_packs = find_packs(join(universe.copy(), String("plugins"))).packs
-    let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags, plugins: plugin_packs }
+    plugins = PluginHost.start(plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash"))), [])
+    let plugin_packs = find_packs(plugins)
+    for issue in plugin_packs.problems {
+        out.log("ServerMain", Level.Warn, issue.copy())
+    }
+    let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags, plugins: plugin_packs.packs }
     // The generator's settings level.dat held as the boot read it, which a pre-warmed hot restart's
     // new process checks are the same once the old server's frozen (CAL-909).
     let booted_gen = older_gen.copy()
@@ -2713,8 +2733,6 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
     // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
     // recording had meanwhile.
-    // Plugins load before the world, so what they register is there as it loads (CAL-1563).
-    var plugins = PluginHost.start(plugin_settings(config, arguments.contains("--dev"), network), [])
     plugin_notices(mut plugins, mut network, mut out)
     say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
     let level_from = unsafe { Instant.now() }.nanos_since(start)
@@ -3746,9 +3764,28 @@ fn same_gen(a: own JavaHashMap<String, Tag>?, b: own JavaHashMap<String, Tag>?) 
     }
 }
 
+// Read only the plugin holds before packs load. Network.load_quarantine still
+// resolves world-dependent frames, persists the report and logs the holds.
+pub fn held_plugins(after: String?) -> List<String> {
+    var q = match Quarantine.load(String(QUARANTINE_FILE)) {
+        ok(held) => held,
+        err(_) => Quarantine(),
+    }
+    if let report = after {
+        if let ok(some(text)) = read_text(report.copy()) {
+            if let c = culprit_of(frames_in(text)) {
+                if c.kind == "plugin" {
+                    _ = q.add(c, String(), String(), report.copy(), String())
+                }
+            }
+        }
+    }
+    return q.plugins()
+}
+
 /// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
 /// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
-pub fn plugin_settings(config: CalciteConfig, dev: bool, network: Network) -> Settings {
+pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>) -> Settings {
     var s = Settings {}
     s.compile_source = config.compile_source_plugins or dev
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
@@ -3761,7 +3798,7 @@ pub fn plugin_settings(config: CalciteConfig, dev: bool, network: Network) -> Se
             s.calx = calx
         }
     }
-    s.quarantined = network.quarantined_plugins()
+    s.quarantined = held.copy()
     return s
 }
 
