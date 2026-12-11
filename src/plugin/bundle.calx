@@ -29,9 +29,10 @@ module plugin.bundle
 
 import std.bytes.{hex}
 import std.env.{arch, os}
-import std.fs.{is_dir, is_file, list, make_dir_all, read, read_text, rename, write}
+import std.fs.{is_dir, is_file, list, make_dir, make_dir_all, read, read_text, remove_dir_all, rename, write}
 import std.hash.{sha256}
 import std.path.{file_name, join, parent_dir}
+import std.uuid.{Uuid}
 import std.zip.{Zip}
 
 /// The manifest's name, in a bundle and in a source plugin's folder.
@@ -138,14 +139,32 @@ pub fn id_from_file(file: String) -> String {
     return out
 }
 
-// Whether an archive's entry name stays inside the archive: not absolute, no drive, no `..`, no
-// backslashes.
+// Win32 opens these as devices even under a directory and with a file extension.
+fn device_name(part: String) -> bool {
+    let base = if let dot = part.find(".") { part[..dot].trim().to_lower_root() } else { part.to_lower_root() }
+    for name in ["con", "prn", "aux", "nul", "conin$", "conout$"] {
+        if base == name {
+            return true
+        }
+    }
+    if base.starts_with("com") or base.starts_with("lpt") {
+        for digit in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"] {
+            if base[3..] == digit {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A directory record has one trailing slash. Windows also strips trailing dots and spaces.
 fn safe_entry(name: String) -> bool {
-    if name.is_empty() or name.starts_with("/") or name.contains("\\") or name.contains(":") {
+    if name.is_empty() or name.starts_with("/") or name.contains("//") or name.contains("\\") or name.contains(":") or name.to_bytes().contains(0u8) {
         return false
     }
-    for part in name.split("/") {
-        if part == ".." {
+    let path = if name.ends_with("/") { name[..name.len() - 1].copy() } else { name.copy() }
+    for part in path.split("/") {
+        if part.is_empty() or part.ends_with(".") or part.ends_with(" ") or device_name(part) {
             return false
         }
     }
@@ -256,18 +275,44 @@ pub fn extract_tree(a: Artifact, prefix: str, to: String) ! String {
         ok(z) => z,
         err(e) => fail "{a.path}: not a zip archive: {e}",
     }
-    let staging = "{to}.part"
+    if let parent = parent_dir(to.copy()) {
+        if let err(m) = make_dir_all(parent.copy()) {
+            fail "{parent}: {m}"
+        }
+    }
+    // Never follow links or inherit files from an interrupted extraction.
+    let staging = "{to}.{Uuid.random()}.part"
+    if let err(m) = make_dir(staging.copy()) {
+        fail "{staging}: {m}"
+    }
+    if let err(m) = unpack(zip, a.path.copy(), prefix, staging.copy()) {
+        if let err(_) = remove_dir_all(staging) {}
+        fail m
+    }
+    if let err(m) = rename(staging.copy(), to.copy()) {
+        if let err(_) = remove_dir_all(staging) {}
+        fail "{to}: {m}"
+    }
+}
+
+fn unpack(zip: Zip, path: String, prefix: str, staging: String) ! String {
     for e in zip.entries() {
-        if e.is_dir() or not e.name.starts_with(prefix) or not safe_entry(e.name.copy()) {
+        if not e.name.starts_with(prefix) {
             continue
         }
         let rel = e.name[prefix.len()..].copy()
-        if rel.is_empty() {
+        if rel.is_empty() and e.is_dir() {
+            continue
+        }
+        if not safe_entry(rel.copy()) {
+            fail "{path}: the entry `{e.name}` would land outside the plugin"
+        }
+        if e.is_dir() {
             continue
         }
         let data = match zip.read_named(e.name.copy()) {
             ok(d) => d,
-            err(m) => fail "{a.path}: {m}",
+            err(m) => fail "{path}: {m}",
         }
         let out = join(staging.copy(), rel)
         if let parent = parent_dir(out.copy()) {
@@ -278,9 +323,6 @@ pub fn extract_tree(a: Artifact, prefix: str, to: String) ! String {
         if let err(m) = write(out.copy(), data) {
             fail "{out}: {m}"
         }
-    }
-    if let err(m) = rename(staging.copy(), to.copy()) {
-        fail "{to}: {m}"
     }
 }
 

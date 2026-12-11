@@ -33,8 +33,10 @@ import plugin.isolation.{Budget, Fault, Guard, Outcome}
 import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.source_compiler.{Request, calx_version, compile}
+import protocol.ids.{PROTOCOL_VERSION}
+import server.crash.{push_plugin_context}
 import std.fs.{is_dir, list, remove_dir_all}
-import std.panic.{pop_context, push_context}
+import std.panic.{pop_context}
 import std.path.{join}
 import std.plugin.{Stop}
 import std.time.{Instant}
@@ -105,6 +107,8 @@ pub enum Problem {
     Duplicate(String)
     /// It was built for this `calcite_v1` major and minor version.
     Api(u32, u32)
+    /// Its declared protocols don't include the server's.
+    Protocol(List<i64>)
     /// A plugin it needs, and the requirement, isn't there.
     Missing(String, String)
     /// A plugin it needs is there at a version the requirement doesn't take: the plugin, the
@@ -365,20 +369,13 @@ fn spread(ms: List<Manifest>, hard: List<List<usize>>, problem: mut List<Problem
 }
 
 /// The manifest for an artifact without a `plugin.toml`: a loose library, named for its file,
-/// asking for the capabilities granted on request, at the version its descriptor gives.
+/// asking for the capabilities granted on request. Inspect its version only after quarantine.
 pub fn made_manifest(a: Artifact) -> Manifest {
-    var version = Version { major: 0, minor: 0, patch: 0 }
-    if a.kind == Kind.Native {
-        if let ok(some(d)) = peek(a.path.copy()) {
-            if let ok(v) = Version.parse(d.version.copy()) {
-                version = v
-            }
-        }
-    }
+    let id = id_from_file(a.path.copy())
     return Manifest {
-        id: id_from_file(a.path.copy()),
-        name: id_from_file(a.path.copy()),
-        version: version,
+        id: id.copy(),
+        name: id,
+        version: Version { major: 0, minor: 0, patch: 0 },
         api_major: ABI_MAJOR,
         api_minor: ABI_MINOR,
         capabilities: capability_names(CAPS_GRANTED),
@@ -469,7 +466,7 @@ impl PluginHost {
         var out: List<Candidate> = []
         var seen = Map<String, String>()
         for a in found {
-            let m = match a.manifest.copy() {
+            var m = match a.manifest.copy() {
                 some(text) => match Manifest.parse(text) {
                     ok(m) => m,
                     err(e) => {
@@ -500,6 +497,18 @@ impl PluginHost {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.Api(major, minor)))
                 refused += 1
                 continue
+            }
+            if not m.protocol.is_empty() and not m.protocol.contains(i64(PROTOCOL_VERSION)) {
+                self.notices.push(Notice.Refused(m.id.copy(), Problem.Protocol(m.protocol.copy())))
+                refused += 1
+                continue
+            }
+            if a.kind == Kind.Native and a.manifest == none {
+                if let ok(some(d)) = peek(a.path.copy(), m.id.copy()) {
+                    if let ok(v) = Version.parse(d.version.copy()) {
+                        m.version = v
+                    }
+                }
             }
             let d = policy.decide(m.id.copy(), m.capabilities.copy())
             if not d.denied.is_empty() or not d.unknown.is_empty() {
@@ -926,7 +935,7 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, handler: String, entry
             if p.guard.disabled or ms <= 0 {
                 Outcome { status: none, fault: none, micros: 0 }
             } else {
-                push_context("plugin:{p.manifest.id}:{handler}")
+                push_plugin_context(p.manifest.id, handler)
                 let start = unsafe { Instant.now() }
                 var returned: i32? = none
                 var stop: Stop? = none
