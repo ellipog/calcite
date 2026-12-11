@@ -88,7 +88,6 @@ import server.flat_settings.{FlatSettings}
 import server.play.{World, WorldState, level_random_seed, noise_settings_of, parse_seed, random_seed}
 import server.pregen.{Task as PregenTask, saved_id as pregen_id, saved_tasks}
 import server.properties.{ServerProperties, load, new_secret, settled}
-import server.quarantine.{QUARANTINE_FILE, Quarantine}
 import server.eula.{EULA_LINK, read_eula}
 import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
@@ -2712,7 +2711,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
     // recording had meanwhile.
     // Plugins load before the world, so what they register is there as it loads (CAL-1563).
-    var plugins = PluginHost.start(plugin_settings(config, arguments.contains("--dev")), [])
+    var plugins = PluginHost.start(plugin_settings(config, arguments.contains("--dev"), network), [])
     plugin_notices(mut plugins, mut network, mut out)
     say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
     let level_from = unsafe { Instant.now() }.nanos_since(start)
@@ -2886,7 +2885,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     }
 
     if let path = replaying {
-        try replay(mut network, path, mut out)
+        try replay(mut network, mut plugins, path, mut out)
         if let saved = network.finish_cli_profile() {
             info(mut out, "Wrote replay profile to {saved}")
         }
@@ -3022,15 +3021,16 @@ fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
     return mine
 }
 
-// Replays the rest of the input log at `path`, logging what the server logs, then what the replay
-// found. A replay that went another way than the recording fails, with where it first did.
-fn replay(network: mut Network, path: String, out: mut Log) ! String {
+/// Replays the remaining input, unloading plugins before reporting any divergence.
+pub fn replay(network: mut Network, plugins: mut PluginHost, path: String, out: mut Log) ! String {
     while network.replay_step() {
         for e in network.take_logs() {
             out.entry("Server thread", e)
         }
     }
     let report = network.report()
+    plugins.shutdown()
+    plugin_notices(mut plugins, mut network, mut out)
     if not report.same() {
         fail "the replay of {path} went another way: {report.to_string()}"
     }
@@ -3743,9 +3743,9 @@ fn same_gen(a: own JavaHashMap<String, Tag>?, b: own JavaHashMap<String, Tag>?) 
     }
 }
 
-// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
-// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
-fn plugin_settings(config: CalciteConfig, dev: bool) -> Settings {
+/// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
+/// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
+pub fn plugin_settings(config: CalciteConfig, dev: bool, network: Network) -> Settings {
     var s = Settings {}
     s.compile_source = config.compile_source_plugins or dev
     s.trusted = parse_trusted(config.trusted_plugins.copy())
@@ -3757,9 +3757,7 @@ fn plugin_settings(config: CalciteConfig, dev: bool) -> Settings {
             s.calx = calx
         }
     }
-    if let ok(q) = Quarantine.load(String(QUARANTINE_FILE)) {
-        s.quarantined = q.plugins()
-    }
+    s.quarantined = network.quarantined_plugins()
     return s
 }
 

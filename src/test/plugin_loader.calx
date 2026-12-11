@@ -14,15 +14,15 @@ module test.plugin_loader
 import plugin.abi_v1.{
     ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, CAP_COMMANDS, CAP_CONSOLE, CAP_EVENTS, CAP_FILES, CAP_MODDED_CLIENTS,
     CAP_NET_HTTP, CAP_REGISTRIES, CtxToken, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_LAST_ERROR, FN_LOG, FN_PLUGIN_ID,
-    FN_TAKE_RESULT, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_OK, STATUS_STALE_CONTEXT,
+    FN_TAKE_RESULT, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT,
 }
-import plugin.bundle.{Artifact, Kind, discover, extract_tree, id_from_file, native_ext, read_bundle_bytes, target}
+import plugin.bundle.{Artifact, ExtractError, Kind, discover, extract_entry, extract_tree, id_from_file, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
-import plugin.host.{HostBox}
+import plugin.host.{HostBox, LOG_BYTES, LOG_LINES, route}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
-import plugin.native.{NativeLib, OpenError, peek}
+import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeLib, OpenError, peek, read_descriptor}
 import plugin.native_v1.{TABLE_BYTES, TABLE_WORDS, table}
 import plugin.notices.{entries, ops_chat, took, why}
 import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
@@ -30,11 +30,14 @@ import protocol.ids.{PROTOCOL_VERSION}
 import server.crash.{culprit_of, frames_in, panic_report, push_plugin_context}
 import server.i18n.{Locale}
 import server.quarantine.{Held, Quarantine, describe_in}
+import std.bytes.{hex}
+import std.c.{CLibrary}
 import std.env.{os, script, variable}
 import std.fs.{copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.hash.{sha256}
 import std.panic.{Context, Panic, context, pop_context}
 import std.path.{join, parent_dir}
-import std.plugin.{Stop, memory}
+import std.plugin.{Heap, Stop, memory}
 import std.process.{Command, Output, current_exe, which}
 import std.toml
 import std.zip.{Writer}
@@ -271,13 +274,28 @@ fn bundles(scratch: String) {
     let archive = join(scratch.copy(), "tree.calcite")
     let to = join(scratch.copy(), "tree")
     let tree = zip_of([(String("plugin.toml"), List<u8>()), (String("src/"), List<u8>()), (String("src/sub/"), List<u8>()), (String("src/sub/file"), [7u8])])
-    let source = read_bundle_bytes(archive.copy(), tree.copy())!
-    // Extraction reopens the archive. Even if it changed, never join an absolute suffix.
+    write(archive.copy(), tree.copy())!
+    let source = read_bundle(archive.copy())!
+    let entry = join(scratch.copy(), "entry")
+    write(archive.copy(), zip_of([(String("plugin.toml"), List<u8>()), (String("src/sub/file"), [8u8])]))!
+    check(read_bundle(archive.copy())!.hash != source.hash, "a different valid archive")
+    match extract_entry(source, String("src/sub/file"), entry.copy()) {
+        err(ExtractError.Changed) => {},
+        _ => panic("extracted a replacement entry"),
+    }
+    match extract_tree(source, "src/", to.copy()) {
+        err(ExtractError.Changed) => {},
+        _ => panic("extracted a replacement tree"),
+    }
+    check(not is_file(entry) and not is_dir(to.copy()), "replacement bytes never reach the cache")
+    // Supply a matching hash to exercise unpack's own containment check.
     let escaped = join(scratch.copy(), "escaped")
-    write(archive.copy(), zip_of([("src/{escaped.replace("\\", "/")}", [1u8])]))!
-    match extract_tree(source.copy(), "src/", to.copy()) {
-        ok => panic("an absolute suffix escaped staging"),
-        err(e) => check(e.contains("outside") and not is_file(escaped) and not is_dir(to.copy()), "unsafe suffix: {e}"),
+    let bad = zip_of([("src/{escaped.replace("\\", "/")}", [1u8])])
+    write(archive.copy(), bad)!
+    let unsafe_tree = Artifact { kind: Kind.Bundle, path: archive.copy(), hash: hex(sha256(bad)) }
+    match extract_tree(unsafe_tree, "src/", to.copy()) {
+        err(ExtractError.Failed(e)) => check(e.contains("outside") and not is_file(escaped) and not is_dir(to.copy()), "unsafe suffix: {e}"),
+        _ => panic("an absolute suffix wasn't rejected by unpack"),
     }
     write(archive, tree)!
     make_dir_all("{to}.part")!
@@ -407,6 +425,75 @@ fn bytes_at(xs: List<u8>) -> u64 {
     return unsafe { u64(xs.as_ptr().addr()) }
 }
 
+fn short_descriptor() {
+    let header: [u32; 2] = [CALX_PLUGIN_ABI_VERSION, 8]
+    match unsafe { read_descriptor(header.as_ptr().cast<u8>()) } {
+        ok(_) => panic("accepted an eight-byte plugin descriptor"),
+        err(e) => check(e.contains("8 bytes, too small"), "short descriptor: {e}"),
+    }
+    // A stack overread could go unnoticed. Put the header against an inaccessible page too.
+    if os() == "linux" {
+        unsafe {
+            let libc = match CLibrary.open("libc.so.6") {
+                ok(lib) => lib,
+                err(_) => return,
+            }
+            let page = usize.wrap(libc.symbol("getpagesize").to_fn<extern "C" fn() -> i32>()())
+            let protect = libc.symbol("mprotect").to_fn<extern "C" fn(*u8, usize, i32) -> i32>()
+            var storage = List<u8>()
+            storage.reserve(3 * page)
+            let base = storage.as_mut_ptr()
+            let offset = 2 * page - base.addr() % page
+            let p = base.add(offset - 8)
+            p.cast<u32>().write(header[0])
+            p.add(4).cast<u32>().write(header[1])
+            check(protect(base.add(offset), page, 0) == 0, "guard the descriptor")
+            let refused = match read_descriptor(p) { ok(_) => false, err(_) => true }
+            check(protect(base.add(offset), page, 3) == 0 and refused, "reject a guarded header")
+            libc.close()
+        }
+    }
+}
+
+fn log_budget() {
+    var h = HostBox.new(String("logs"), 0, 1)
+    let heap = Heap.new(1048576)
+    let at = h.addr()
+    let ctx = h.begin_load()
+    let line = String("x").repeat(1024).to_bytes()
+    let ptr = bytes_at(line)
+    let huge = String("x").repeat(heap.limit()).to_bytes()
+    let big_ptr = bytes_at(huge)
+    let big_len = u64(huge.len())
+    check(heap.run(|| route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), big_ptr, big_len]))! == STATUS_BUDGET_EXCEEDED, "reject oversized logs before copying")
+    let status = heap.run(|| {
+        for _ in 0usize..LOG_BYTES / 1024 {
+            check(route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), ptr, 1024]) == STATUS_OK, "within the byte budget")
+        }
+        route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), ptr, 1])
+    })!
+    check(status == STATUS_BUDGET_EXCEEDED and heap.used() == 0, "cumulative log byte budget")
+    var error = String(" ").repeat(64).to_bytes()
+    let n = h.dispatch(FN_LAST_ERROR, ctx, [bytes_at(error), 64])
+    error.truncate(usize.wrap(n))
+    check(String.from_utf8(error)! == "log: budget_exceeded", "log budget updates last_error")
+    h.end()
+    let logs = h.take_logs()
+    check(logs.len() == LOG_BYTES / 1024 and logs.all(|l| l.text.to_bytes() == line), "only complete lines survive the plugin heap")
+    let next = h.begin_load()
+    check(h.dispatch(FN_LAST_ERROR, next, [0, 0]) == 0, "next invocation clears the log error")
+    for _ in 0usize..LOG_LINES {
+        check(h.dispatch(FN_LOG, next, [u64(LOG_LEVEL_INFO), 0, 0]) == STATUS_OK, "empty lines count")
+    }
+    check(h.dispatch(FN_LOG, next, [u64(LOG_LEVEL_INFO), 0, 0]) == STATUS_BUDGET_EXCEEDED, "line limit")
+    h.end()
+    check(h.dispatch(FN_LOG, next, [u64(LOG_LEVEL_INFO), 0, 0]) == STATUS_STALE_CONTEXT, "stale context takes precedence over a spent budget")
+    let last = h.begin_load()
+    check(h.dispatch(FN_LOG, last, [u64(LOG_LEVEL_INFO), ptr, 1024]) == STATUS_OK, "fresh budget with undrained lines")
+    h.end()
+    check(h.take_logs().len() == LOG_LINES + 1, "no extra log on overflow")
+}
+
 fn core_host() {
     var h = HostBox.new(String("demo"), 1u64 << u64(CAP_CONSOLE), 1)
     let t = table(h.addr(), 1)
@@ -466,7 +553,7 @@ fn notice_texts() {
         Problem.Version(String("d"), String("^1"), String("2.0.0")), Problem.Cycle([String("a"), String("b")]), Problem.DependencyFailed(String("d")),
         Problem.Untrusted(String("w")), Problem.NoRuntime(String("wasm")), Problem.CompileDisabled, Problem.CompileFailed(String("e")),
         Problem.LoadFailed(String("e")), Problem.OnLoad(-7), Problem.OnLoadFault(String("e")), Problem.Quarantined,
-        Problem.Policy(String("e")), Problem.Protocol([1i64]),
+        Problem.Policy(String("e")), Problem.Protocol([1i64]), Problem.BundleChanged(String("a.calcite")),
     ]
     for loc in Locale.all() {
         for n in all {
@@ -682,7 +769,11 @@ impl Runtime for FakeRuntime {
     }
 }
 
-fn drain_events(rx: mut Receiver<String>) -> List<String> {
+pub fn fake_runtime(log: own Sender<String>) -> dyn Runtime {
+    return FakeRuntime { log: log }
+}
+
+pub fn drain_events(rx: mut Receiver<String>) -> List<String> {
     var out: List<String> = []
     while let ev = rx.next() {
         out.push(ev)
@@ -702,6 +793,22 @@ fn summary_of(ns: List<Notice>) -> (usize, usize)? {
 fn policy_fail_closed(scratch: String) {
     let dir = join(scratch.copy(), "bad_policy")
     make_dir_all(join(dir.copy(), "src_p"))!
+    let absent = join(dir.copy(), "absent.toml")
+    check(Policy.load(absent, [], Budgets { tick_ms: 17 })!.defaults.tick_ms == 17, "missing policy uses defaults")
+    for path in [dir.copy(), "{dir}/bad\0path"] {
+        if let ok(_) = Policy.load(path, [], Budgets {}) {
+            panic("an unreadable policy or failed lookup used defaults")
+        }
+    }
+    let link = join(dir.copy(), "dangling.toml")
+    match make_link(absent, link.copy()) {
+        ok => {
+            if let ok(_) = Policy.load(link, [], Budgets {}) {
+                panic("a dangling policy link used defaults")
+            }
+        },
+        err(e) => check(os() == "windows", "making the policy link: {e}"),
+    }
     write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.a]\ngrant = [\"flying\"]\n"))!
     write(join(dir.copy(), "wasmy.wasm"), [0u8, 97, 115, 109])!
     write_text(join(dir.copy(), "src_p/plugin.toml"), String("id = \"src_p\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
@@ -1220,7 +1327,9 @@ pub fn main() {
     fault_window()
     guards(scratch.copy())
     attribution()
+    short_descriptor()
     core_host()
+    log_budget()
     notice_texts()
     source_hashes(scratch.copy())
     policy_fail_closed(scratch.copy())

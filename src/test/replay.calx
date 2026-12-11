@@ -6,9 +6,11 @@
 module test.replay
 
 import auth.services.{Services}
+import calcite.{plugin_settings, replay}
 import chat.component.{Component}
 import chat.language.{Language}
 import java.uuid.{Uuid}
+import plugin.loader.{PluginHost}
 import protocol.codec.{Codec}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{game_version}
@@ -16,16 +18,20 @@ import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.state.{State}
 import protocol.wire.{Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries}
+import server.config.{CalciteConfig}
 import server.configuration.{Configuration}
 import server.link.{InPass, Input, Link}
-import server.log.{Entry}
+import server.log.{Entry, Log}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
+import server.quarantine.{QUARANTINE_FILE, Quarantine}
 import server.status.{ServerStatus}
+import std.fs.{current_dir, make_dir_all, remove_dir_all, set_current_dir, temp_dir, write, write_text}
 import std.net.{Net, Conn, Event}
 import std.time.{Timestamp}
 import storage.region.{External, Stored}
 import storage.regions.{ChunkRead}
+import test.plugin_loader.{drain_events, fake_runtime}
 import world.pos.{ChunkPos}
 
 fn check(got: String, want: String) {
@@ -132,8 +138,44 @@ fn refusal(log: own List<u8>) -> String {
     }
 }
 
+// Exercise the server's plugin settings and both replay exits, not just Network.replay_all.
+fn replay_plugins(log: List<u8>) {
+    let previous = current_dir()!
+    let dir = temp_dir()!
+    set_current_dir(dir.copy())!
+    make_dir_all("{QUARANTINE_FILE}.tmp")!
+    write_text("crash.txt", "while: plugin:crashed:on_load\n")!
+    make_dir_all("plugins")!
+    write("plugins/crashed.wasm", [0u8])!
+    write("plugins/healthy.wasm", [0u8])!
+    // The recording has no crash notices, so load the quarantine on a live link.
+    var startup = server(Link.live(Net.new()!), login(256, false))
+    startup.load_quarantine(some(String("crash.txt")))
+    check("{Quarantine.load(String(QUARANTINE_FILE))!.plugins().len()}", "0")
+    let settings = plugin_settings(CalciteConfig.defaults(), false, startup)
+    check(settings.quarantined.join(","), "crashed")
+    for threshold in [256, -1] {
+        var s = server(Link.replay(log.copy())!, login(threshold, false))
+        var rx = Receiver<String>()
+        var host = PluginHost.start(settings.copy(), [fake_runtime(rx.sender())])
+        check(host.load_order.join(","), "healthy")
+        host.post_listen()
+        _ = host.take_notices()
+        var out = Log.console()
+        match replay(mut s, mut host, String("test"), mut out) {
+            ok => check("{threshold}", "256"),
+            err(e) => check("{threshold} {e.contains("went another way")}", "-1 true"),
+        }
+        out.close()
+        check(drain_events(mut rx).join(","), "load:1,unload_entry:1,unload:1")
+    }
+    set_current_dir(previous)!
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
     let log = session(256)
+    replay_plugins(log)
 
     // The same server replays it: the compression and the profile, configuration's first three
     // packets, and the two lines logged as Steve left.

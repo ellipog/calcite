@@ -13,13 +13,16 @@
 /// then they give `STATUS_UNSUPPORTED`, as `HostV1`'s defaults do.
 module plugin.host
 
-import plugin.abi_v1.{ABI_VERSION, CtxToken, HostV1, Invocation, Memory, SCOPE_GLOBAL, STATUS_OK, STATUS_STALE_CONTEXT, dispatch, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, CtxToken, FN_LOG, HostV1, Invocation, Memory, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT, check_call, dispatch, fn_info, status_name}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
 /// How many bytes each of a plugin's call buffers holds before its first call, so a callback's
 /// first append grows a block of the host's rather than making one in the plugin's heap.
 pub const BUFFER_RESERVE: usize = 4096
+/// Per invocation, excluding the five-byte framing of each log line.
+pub const LOG_BYTES: usize = 65536
+pub const LOG_LINES: usize = 128
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -86,6 +89,8 @@ pub struct CoreState {
     error: List<u8> = List<u8>()
     // Each line logged: its level, its length as 4 bytes little-endian, then its UTF-8.
     logs: List<u8> = List<u8>()
+    log_bytes: usize = 0
+    log_lines: usize = 0
 }
 
 impl CoreState {
@@ -96,7 +101,6 @@ impl CoreState {
         s.out.reserve(BUFFER_RESERVE)
         s.kept.reserve(BUFFER_RESERVE)
         s.error.reserve(BUFFER_RESERVE)
-        s.logs.reserve(BUFFER_RESERVE)
         return s
     }
 
@@ -115,6 +119,10 @@ impl CoreState {
         self.kept.clear()
         self.kept_set = false
         self.error.clear()
+        // Keep undrained lines, but reserve this call's entire allowance outside its heap.
+        self.logs.reserve(LOG_BYTES + 5 * LOG_LINES)
+        self.log_bytes = 0
+        self.log_lines = 0
         return token
     }
 
@@ -237,14 +245,18 @@ impl HostV1 for CoreHost {
 
     fn log(mut self, ctx: CtxToken, level: u32, message: String) -> i32 {
         _ = ctx
-        let n = message.len()
+        // Finish any plugin-heap allocation before writing even the line header.
+        let bytes = message.to_bytes()
+        let n = bytes.len()
         var s = unsafe { state_at(self.state) }
+        s.value.log_lines += 1
+        s.value.log_bytes += n
         s.value.logs.push(u8.wrap(level))
         s.value.logs.push(u8.wrap(n))
         s.value.logs.push(u8.wrap(n >> 8))
         s.value.logs.push(u8.wrap(n >> 16))
         s.value.logs.push(u8.wrap(n >> 24))
-        s.value.logs.extend(message.to_bytes())
+        s.value.logs.extend(bytes)
         unsafe {
             _ = s.into_ptr()
         }
@@ -288,8 +300,24 @@ pub struct NativeCtx {
 }
 
 impl NativeCtx {
+    // Reject excess before dispatch copies the message into the plugin's heap.
+    fn over_log_budget(self, len: u64) -> bool {
+        let s = unsafe { state_at(self.state) }
+        let over = s.value.log_lines >= LOG_LINES or len > u64(LOG_BYTES - s.value.log_bytes)
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return over
+    }
+
     fn call(mut self, id: u32, ctx: CtxToken, args: List<u64>) -> i32 {
-        let status = dispatch(mut self.host, mut self.mem, id, ctx, args)
+        let status = if id == FN_LOG and args.len() == 3 and self.over_log_budget(args[2]) {
+            let now = self.host.invocation(ctx) else return STATUS_STALE_CONTEXT
+            let checked = check_call(id, ctx, now)
+            if checked == STATUS_OK { STATUS_BUDGET_EXCEEDED } else { checked }
+        } else {
+            dispatch(mut self.host, mut self.mem, id, ctx, args)
+        }
         if status < 0 and status != STATUS_STALE_CONTEXT {
             let name = if let info = fn_info(id) { info.name } else { "unknown" }
             let message = "{name}: {status_name(status)}"
