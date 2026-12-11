@@ -10,15 +10,16 @@ module test.plugin_abi
 
 import plugin.abi_v1.{
     ABI_MAJOR, ABI_MINOR, ABI_NAME, ABI_VERSION, AbiHandle, BLOCK_POS_SIZE, BlockBox, BlockPos, CAPS_GRANTED, CAP_EVENTS,
-    CAP_PLAYER_ADMIN, CAP_PROVIDERS, CAP_RAW_PACKETS, CHUNK_SECTION_SIZE, ChunkSection, CtxToken, ENTITY_SNAPSHOT_SIZE,
-    EVENT_COUNT, EVENT_PLAYER_MOVE_BLOCK, EntitySnapshot, FEATURES_ALL, FEATURE_CORE, FEATURE_DYNAMIC_WORLDS,
-    FEATURE_RAW_PACKETS, FN_COUNT, FN_ENTITIES_IN_BOX, FN_EVENT_SUBSCRIBE, FN_LOG, FN_PLAYER_NAME, FN_PLAYER_SEND,
-    FN_PLAYER_SET_GAME_MODE, FN_SERVER_NOW_MILLIS, FN_SERVER_TICK, FN_WORLD_CREATE, FN_WORLD_NAME, HANDLE_ENTITY,
-    HANDLE_PLAYER, HANDLE_WORLD, HostV1, Invocation, LOG_LEVEL_INFO, Memory, PLAYER_INFO_SIZE, PlayerInfo, SCOPE_GLOBAL,
-    SCOPE_NET, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8,
-    STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE,
-    check_call, dispatch, event_info, fn_by_name, fn_info, provider_info, scope_bit, status_name, valid_block_update,
-    valid_event, valid_log_level,
+    CAP_MODDED_CLIENTS, CAP_PLAYER_ADMIN, CAP_PROVIDERS, CAP_RAW_PACKETS, CHUNK_SECTION_SIZE, ChunkSection, CtxToken,
+    ENTITY_SNAPSHOT_SIZE, EVENT_COUNT, EVENT_PLAYER_MOVE_BLOCK, EntitySnapshot, FEATURES_ALL, FEATURE_CORE,
+    FEATURE_DYNAMIC_WORLDS, FEATURE_RAW_PACKETS, FN_CHANNEL_REGISTER, FN_CONFIG_TASK_FINISH, FN_CONFIG_TASK_REGISTER,
+    FN_COUNT, FN_CUSTOM_PAYLOAD_SEND, FN_ENTITIES_IN_BOX, FN_EVENT_SUBSCRIBE, FN_LOG, FN_PLAYER_NAME, FN_PLAYER_SEND,
+    FN_PLAYER_SET_GAME_MODE, FN_REGISTRY_REMAP, FN_SERVER_NOW_MILLIS, FN_SERVER_TICK, FN_TAKE_RESULT, FN_WORLD_CREATE,
+    FN_WORLD_NAME, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, Invocation, LOG_LEVEL_INFO, Memory,
+    PLAYER_INFO_SIZE, PlayerInfo, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT,
+    STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK,
+    STATUS_STALE_CONTEXT, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, check_call, dispatch, event_info,
+    fn_by_name, fn_info, provider_info, scope_bit, status_name, valid_block_update, valid_event, valid_log_level,
 }
 import plugin.wasm_v1.{IMPORT_MODULE, WASM_F64, WASM_I32, WASM_I64, valkinds, wasm_exports, wasm_import}
 import std.bytes
@@ -75,18 +76,34 @@ impl Memory for ListMemory {
 
 /// A host whose answers say what it was given, since a `dyn HostV1` can't be looked inside.
 struct MockHost {
-    serial: u32
+    token: CtxToken
     granted: u64
     features: u64
     calls: i64
+    kept: List<u8>?
 }
 
 impl HostV1 for MockHost {
     fn invocation(self, ctx: CtxToken) -> Invocation? {
-        if ctx.slot() != 1 {
+        if ctx.slot() != self.token.slot() {
             return none
         }
-        return some(Invocation { serial: self.serial, granted: self.granted, features: self.features })
+        return some(Invocation { token: self.token, granted: self.granted, features: self.features })
+    }
+
+    fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
+        if ctx.raw == self.token.raw {
+            self.kept = some(data.copy())
+        }
+    }
+
+    fn take_kept(mut self, ctx: CtxToken) -> List<u8>? {
+        if ctx.raw != self.token.raw {
+            return none
+        }
+        let got = self.kept.copy()
+        self.kept = none
+        return got
     }
 
     fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
@@ -162,7 +179,11 @@ fn versions_and_tables() {
     check(valid_block_update(3) and valid_block_update(0) and not valid_block_update(128), "BlockUpdate is a bit set")
     check((FEATURES_ALL & (1u64 << u64(FEATURE_CORE))) != 0, "core is a feature")
     check((CAPS_GRANTED >> u64(CAP_EVENTS)) & 1 == 1, "events are granted on request")
-    check((CAPS_GRANTED >> u64(CAP_PROVIDERS)) & 1 == 0 and (CAPS_GRANTED >> u64(CAP_RAW_PACKETS)) & 1 == 0, "providers and raw packets need the operator")
+    check((CAPS_GRANTED >> u64(CAP_PROVIDERS)) & 1 == 0 and (CAPS_GRANTED >> u64(CAP_RAW_PACKETS)) & 1 == 0 and (CAPS_GRANTED >> u64(CAP_MODDED_CLIENTS)) & 1 == 0, "providers, raw packets and modded_clients need the operator")
+    for id in [FN_CHANNEL_REGISTER, FN_CUSTOM_PAYLOAD_SEND, FN_CONFIG_TASK_REGISTER, FN_CONFIG_TASK_FINISH, FN_REGISTRY_REMAP] {
+        let info = fn_info(id) ?? panic("modded_clients function {id} is missing")
+        check(info.capability == i32.wrap(CAP_MODDED_CLIENTS), "{info.name} requires modded_clients")
+    }
     check(valkinds("IifF") == [WASM_I64, WASM_I32, 2u8, WASM_F64], "value kinds")
     var exports: List<String> = []
     for x in wasm_exports() {
@@ -202,25 +223,45 @@ fn handles_tokens_and_records() {
 }
 
 fn gating() {
-    let all = Invocation { serial: 5, granted: CAPS_GRANTED, features: FEATURES_ALL }
-    same(check_call(FN_PLAYER_SEND, region(5), all), STATUS_OK, "player_send from a region")
-    same(check_call(FN_PLAYER_SEND, CtxToken.make(SCOPE_GLOBAL, false, 5, 1), all), STATUS_WRONG_SCOPE, "player_send from the global phase")
-    same(check_call(FN_PLAYER_SEND, CtxToken.make(SCOPE_WORLDGEN, false, 5, 1), all), STATUS_WRONG_SCOPE, "player_send from worldgen")
-    same(check_call(FN_PLAYER_SEND, region(4), all), STATUS_STALE_CONTEXT, "a token from an ended invocation")
-    same(check_call(FN_LOG, CtxToken.make(SCOPE_WORLDGEN, false, 5, 1), all), STATUS_OK, "log from worldgen")
-    same(check_call(FN_EVENT_SUBSCRIBE, CtxToken.make(SCOPE_GLOBAL, false, 5, 1), all), STATUS_WRONG_PHASE, "event_subscribe after the load")
-    same(check_call(FN_EVENT_SUBSCRIBE, CtxToken.make(SCOPE_GLOBAL, true, 5, 1), all), STATUS_OK, "event_subscribe during the load")
-    let no_admin = Invocation { serial: 5, granted: CAPS_GRANTED & ~(1u64 << u64(CAP_PLAYER_ADMIN)), features: FEATURES_ALL }
-    same(check_call(FN_PLAYER_SET_GAME_MODE, region(5), no_admin), STATUS_MISSING_CAPABILITY, "player_set_game_mode without player_admin")
-    let core_only = Invocation { serial: 5, granted: 0xFFFFFFFFFFFFFFFF, features: 1u64 << u64(FEATURE_CORE) }
-    same(check_call(FN_WORLD_CREATE, CtxToken.make(SCOPE_GLOBAL, false, 5, 1), core_only), STATUS_UNSUPPORTED, "world_create on a host without dynamic worlds")
-    let worlds = Invocation { serial: 5, granted: 0xFFFFFFFFFFFFFFFF, features: core_only.features | (1u64 << u64(FEATURE_DYNAMIC_WORLDS)) }
-    same(check_call(FN_WORLD_CREATE, CtxToken.make(SCOPE_GLOBAL, false, 5, 1), worlds), STATUS_OK, "world_create on a host with dynamic worlds")
-    same(check_call(FN_COUNT, region(5), all), STATUS_UNSUPPORTED, "a function from a newer minor version")
+    let reg = region(5)
+    let glob = CtxToken.make(SCOPE_GLOBAL, false, 5, 1)
+    let glob_load = CtxToken.make(SCOPE_GLOBAL, true, 5, 1)
+    let wgen = CtxToken.make(SCOPE_WORLDGEN, false, 5, 1)
+    let all_reg = Invocation { token: reg, granted: CAPS_GRANTED, features: FEATURES_ALL }
+    let all_glob = Invocation { token: glob, granted: CAPS_GRANTED, features: FEATURES_ALL }
+    let all_load = Invocation { token: glob_load, granted: CAPS_GRANTED, features: FEATURES_ALL }
+    let all_wgen = Invocation { token: wgen, granted: CAPS_GRANTED, features: FEATURES_ALL }
+
+    same(check_call(FN_PLAYER_SEND, reg, all_reg), STATUS_OK, "player_send from a region")
+    same(check_call(FN_PLAYER_SEND, glob, all_glob), STATUS_WRONG_SCOPE, "player_send from the global phase")
+    same(check_call(FN_PLAYER_SEND, wgen, all_wgen), STATUS_WRONG_SCOPE, "player_send from worldgen")
+    same(check_call(FN_PLAYER_SEND, region(4), all_reg), STATUS_STALE_CONTEXT, "a token from an ended invocation")
+    same(check_call(FN_EVENT_SUBSCRIBE, glob_load, all_reg), STATUS_STALE_CONTEXT, "forged scope and load bits on a live region token")
+    same(check_call(FN_PLAYER_SEND, reg, all_glob), STATUS_STALE_CONTEXT, "forged scope bits on a live global token")
+    same(check_call(FN_EVENT_SUBSCRIBE, glob_load, all_glob), STATUS_STALE_CONTEXT, "forged load flag on a live global token")
+    same(check_call(FN_PLAYER_SEND, CtxToken { raw: reg.raw | (1u64 << 61) }, all_reg), STATUS_STALE_CONTEXT, "forged flag bit on a live token")
+    let hi = CtxToken.make(SCOPE_REGION, false, 0x1000005, 1)
+    let hi_inv = Invocation { token: hi, granted: CAPS_GRANTED, features: FEATURES_ALL }
+    same(check_call(FN_PLAYER_SEND, hi, hi_inv), STATUS_OK, "a host serial counter above 0xFFFFFF works")
+    same(check_call(FN_PLAYER_SEND, CtxToken.make(SCOPE_REGION, false, 0x1000006, 1), hi_inv), STATUS_STALE_CONTEXT, "a different serial above 0xFFFFFF is stale")
+    same(check_call(FN_LOG, wgen, all_wgen), STATUS_OK, "log from worldgen")
+    same(check_call(FN_EVENT_SUBSCRIBE, glob, all_glob), STATUS_WRONG_PHASE, "event_subscribe after the load")
+    same(check_call(FN_EVENT_SUBSCRIBE, glob_load, all_load), STATUS_OK, "event_subscribe during the load")
+    let no_admin = Invocation { token: reg, granted: CAPS_GRANTED & ~(1u64 << u64(CAP_PLAYER_ADMIN)), features: FEATURES_ALL }
+    same(check_call(FN_PLAYER_SET_GAME_MODE, reg, no_admin), STATUS_MISSING_CAPABILITY, "player_set_game_mode without player_admin")
+    same(check_call(FN_CUSTOM_PAYLOAD_SEND, reg, all_reg), STATUS_MISSING_CAPABILITY, "custom_payload_send without modded_clients")
+    let with_modded = Invocation { token: reg, granted: CAPS_GRANTED | (1u64 << u64(CAP_MODDED_CLIENTS)), features: FEATURES_ALL }
+    same(check_call(FN_CUSTOM_PAYLOAD_SEND, reg, with_modded), STATUS_OK, "custom_payload_send with modded_clients")
+    let core_only = Invocation { token: glob, granted: 0xFFFFFFFFFFFFFFFF, features: 1u64 << u64(FEATURE_CORE) }
+    same(check_call(FN_WORLD_CREATE, glob, core_only), STATUS_UNSUPPORTED, "world_create on a host without dynamic worlds")
+    let worlds = Invocation { token: glob, granted: 0xFFFFFFFFFFFFFFFF, features: core_only.features | (1u64 << u64(FEATURE_DYNAMIC_WORLDS)) }
+    same(check_call(FN_WORLD_CREATE, glob, worlds), STATUS_OK, "world_create on a host with dynamic worlds")
+    same(check_call(FN_COUNT, reg, all_reg), STATUS_UNSUPPORTED, "a function from a newer minor version")
 }
 
 fn dispatching() {
-    var host: dyn HostV1 = MockHost { serial: 5, granted: CAPS_GRANTED, features: FEATURES_ALL, calls: 0 }
+    let ctx = region(5)
+    var host: dyn HostV1 = MockHost { token: ctx, granted: CAPS_GRANTED, features: FEATURES_ALL, calls: 0, kept: none }
     var start: List<u8> = [0u8; 512]
     for i in 0..5usize {
         start[64 + i] = "hello".to_bytes()[i]
@@ -231,7 +272,6 @@ fn dispatching() {
         start[100 + i] = pos[i]
     }
     var mem: dyn Memory = ListMemory { bytes: start }
-    let ctx = region(5)
     let player = AbiHandle.make(HANDLE_PLAYER, 7, 1).raw
 
     same(dispatch(mut host, mut mem, FN_SERVER_TICK, ctx, [8]), STATUS_OK, "server_tick")
@@ -240,10 +280,19 @@ fn dispatching() {
     same(dispatch(mut host, mut mem, FN_SERVER_NOW_MILLIS, ctx, [16]), STATUS_OK, "server_now_millis")
     check(u64_at(mem, 16) == 1, "the host isn't called when the out pointer doesn't fit")
 
+    same(dispatch(mut host, mut mem, FN_TAKE_RESULT, ctx, [200, 16]), STATUS_NOT_FOUND, "take_result when nothing is kept")
     same(dispatch(mut host, mut mem, FN_PLAYER_NAME, ctx, [player, 200, 2]), 4, "player_name into too small a buffer gives the length")
     check(mem.read(200, 4) == some([0u8; 4]), "and writes nothing")
-    same(dispatch(mut host, mut mem, FN_PLAYER_NAME, ctx, [player, 200, 16]), 4, "player_name")
-    check(mem.read(200, 4) == some("Alex".to_bytes()), "player_name writes the name")
+    same(dispatch(mut host, mut mem, FN_SERVER_NOW_MILLIS, ctx, [16]), STATUS_OK, "call count after over-capacity player_name")
+    check(u64_at(mem, 16) == 2, "player_name ran once")
+    same(dispatch(mut host, mut mem, FN_TAKE_RESULT, ctx, [200, 2]), 4, "take_result into too small a buffer keeps the bytes")
+    check(mem.read(200, 4) == some([0u8; 4]), "and still writes nothing")
+    same(dispatch(mut host, mut mem, FN_TAKE_RESULT, ctx, [510, 16]), STATUS_BAD_ARGUMENT, "take_result into out-of-bounds memory fails without dropping kept bytes")
+    same(dispatch(mut host, mut mem, FN_TAKE_RESULT, ctx, [200, 16]), 4, "take_result reads the kept bytes")
+    check(mem.read(200, 4) == some("Alex".to_bytes()), "take_result writes the full name")
+    same(dispatch(mut host, mut mem, FN_SERVER_NOW_MILLIS, ctx, [16]), STATUS_OK, "call count after take_result")
+    check(u64_at(mem, 16) == 2, "take_result did not re-run player_name")
+    same(dispatch(mut host, mut mem, FN_TAKE_RESULT, ctx, [200, 16]), STATUS_NOT_FOUND, "a second take_result gives not_found")
     same(dispatch(mut host, mut mem, FN_PLAYER_NAME, ctx, [AbiHandle.make(HANDLE_ENTITY, 7, 1).raw, 200, 16]), STATUS_BAD_HANDLE, "player_name with an entity handle")
     same(dispatch(mut host, mut mem, FN_PLAYER_NAME, ctx, [player, 200]), STATUS_BAD_ARGUMENT, "a call with an argument missing")
 
@@ -256,13 +305,19 @@ fn dispatching() {
 
     same(dispatch(mut host, mut mem, FN_PLAYER_SEND, ctx, [player, 64, 5, 1]), 1005, "player_send gets its text and overlay")
     same(dispatch(mut host, mut mem, FN_PLAYER_SEND, ctx, [player, 64, 5, 2]), STATUS_BAD_ARGUMENT, "a bool that's neither 0 nor 1")
-    same(dispatch(mut host, mut mem, FN_PLAYER_SEND, CtxToken.make(SCOPE_GLOBAL, false, 5, 1), [player, 64, 5, 1]), STATUS_WRONG_SCOPE, "player_send through dispatch from the global phase")
+    same(dispatch(mut host, mut mem, FN_PLAYER_SEND, CtxToken.make(SCOPE_GLOBAL, false, 5, 1), [player, 64, 5, 1]), STATUS_STALE_CONTEXT, "forged global scope on a live region slot")
+    let gctx = CtxToken.make(SCOPE_GLOBAL, false, 5, 1)
+    var ghost: dyn HostV1 = MockHost { token: gctx, granted: CAPS_GRANTED, features: FEATURES_ALL, calls: 0, kept: none }
+    same(dispatch(mut ghost, mut mem, FN_PLAYER_SEND, gctx, [player, 64, 5, 1]), STATUS_WRONG_SCOPE, "player_send through dispatch from the global phase")
 
     let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
     same(dispatch(mut host, mut mem, FN_ENTITIES_IN_BOX, ctx, [world, 100, 23, 300, 200]), STATUS_BAD_LAYOUT, "a box one byte short")
-    same(dispatch(mut host, mut mem, FN_ENTITIES_IN_BOX, ctx, [world, 100, 24, 300, 200]), 192, "entities_in_box gives two snapshots' length")
+    same(dispatch(mut host, mut mem, FN_ENTITIES_IN_BOX, ctx, [world, 999999, 23, 300, 200]), STATUS_BAD_LAYOUT, "wrong layout length is rejected before mem.read")
+    same(dispatch(mut host, mut mem, FN_ENTITIES_IN_BOX, ctx, [world, 100, 24, 300, 64]), 192, "entities_in_box over capacity keeps the snapshots")
+    same(dispatch(mut host, mut mem, FN_TAKE_RESULT, ctx, [300, 200]), 192, "take_result reads the two kept snapshots")
     let got = EntitySnapshot.decode_all(mem.read(300, 192) ?? []) ?? panic("entities_in_box's snapshots decode")
     check(got.len() == 2 and got[0].x == -4.0 and got[0].health == 20.0f32 and got[1].y == 70.0, "entities_in_box's snapshots")
+    same(dispatch(mut host, mut mem, FN_TAKE_RESULT, ctx, [300, 200]), STATUS_NOT_FOUND, "kept snapshots are cleared after take_result")
     same(dispatch(mut host, mut mem, FN_WORLD_NAME, ctx, [world, 0, 0]), STATUS_UNSUPPORTED, "a function the host doesn't implement")
 }
 
@@ -285,24 +340,24 @@ fn repo_root() -> String {
     }
 }
 
-fn calx_path() -> String {
+fn calx_path() -> String? {
     if let given = variable("CALX") {
         if not given.is_empty() {
-            return given
+            return some(given)
         }
     }
-    return which("calx") ?? panic("no calx: set CALX or put calx on PATH")
+    return which("calx")
 }
 
-fn run(args: List<String>, dir: String) -> Output {
-    return match Command.new(calx_path()).args(args).dir(dir).timeout(600000).output() {
+fn run(calx: String, args: List<String>, dir: String) -> Output {
+    return match Command.new(calx).args(args).dir(dir).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output() {
         ok(o) => o,
         err(e) => panic("running calx: {e}"),
     }
 }
 
-fn schema_and_generator(root: String, scratch: String) {
-    let checked = run([String("tools/gen_plugin_abi.calx"), String("--check")], root.copy())
+fn schema_and_generator(calx: String, root: String, scratch: String) {
+    let checked = run(calx.copy(), [String("tools/gen_plugin_abi.calx"), String("--check")], root.copy())
     check(checked.status.success() and checked.text().contains("match the schema"), "the generated files match the schema:\n{checked.text()}{checked.error_text()}")
 
     let schema = read_text(path.join(root.copy(), "plugins/api/v1/calcite_v1.toml"))! ?? panic("the schema isn't UTF-8")
@@ -313,13 +368,63 @@ fn schema_and_generator(root: String, scratch: String) {
         (#"{ name = "cause", type = "enum:MoveCause", doc = "Why they moved." }"#, #"{ name = "cause", type = "enum:MoveCause", doc = " " }"#),
         (#"{ name = "z", type = "i32", offset = 8, doc = "Z." }"#, #"{ name = "z", type = "i32", offset = 9, doc = "Z." }"#),
         ("id = 134\nname = \"auth_complete\"", "id = 135\nname = \"auth_complete\""),
+        ("name = \"net\"\nbit = 3", "name = \"net\"\nbit = 4"),
     ] {
         check(bad.contains(from), "the schema no longer has `{from}`; update this test")
         bad = bad.replace(from, to)
     }
+    bad.push_str(#"
+
+[[enum]]
+name = "LogLevel"
+doc = "Duplicate enum."
+values = [
+    { name = "dup", value = 0, doc = "Duplicate." },
+]
+
+[[layout]]
+name = "BlockPos"
+size = 4
+align = 4
+doc = "Duplicate layout."
+fields = [
+    { name = "x", type = "i32", offset = 0, doc = "X." },
+]
+
+[[layout]]
+name = "ZeroLayout"
+size = 0
+align = 1
+doc = "Empty layout."
+fields = []
+
+[[layout]]
+name = "DupField"
+size = 8
+align = 4
+doc = "Layout with duplicate field."
+fields = [
+    { name = "x", type = "i32", offset = 0, doc = "First x." },
+    { name = "x", type = "i32", offset = 4, doc = "Second x." },
+]
+
+[[group]]
+name = "core"
+title = "Duplicate"
+doc = "Duplicate group."
+
+[[export]]
+name = "on_load"
+symbol = "calcite_v1_on_load"
+returns = "Zero."
+doc = "Duplicate export."
+params = [
+    { name = "ctx", type = "u64", doc = "Context." },
+]
+"#)
     let bad_file = path.join(scratch.copy(), "missing_docs.toml")
     write_text(bad_file.copy(), bad)!
-    let refused = run([String("tools/gen_plugin_abi.calx"), String("--check"), String("--schema"), bad_file], root.copy())
+    let refused = run(calx, [String("tools/gen_plugin_abi.calx"), String("--check"), String("--schema"), bad_file], root.copy())
     let said = refused.error_text()
     check(not refused.status.success(), "a schema with missing docs is refused")
     for want in [
@@ -328,13 +433,20 @@ fn schema_and_generator(root: String, scratch: String) {
         "D41: event player_move_block field cause has no doc comment",
         "layout BlockPos field z: offset 9 should be 8",
         "function auth_complete: id 135 should be 134",
+        "scope net: bit 4 must be unique in 0..3",
+        "enum LogLevel: named twice",
+        "layout BlockPos: named twice",
+        "layout ZeroLayout: size must be at least 1",
+        "layout DupField field x: named twice",
+        "group core: named twice",
+        "export on_load: named twice",
         "nothing was generated",
     ] {
         check(said.contains(want), "the generator says `{want}`:\n{said}")
     }
 }
 
-fn sdk_builds(root: String, scratch: String) {
+fn sdk_builds(calx: String, root: String, scratch: String) {
     let plugin = path.join(scratch.copy(), "sample")
     make_dir_all(plugin.copy())!
     let sdk = path.join(root.copy(), "plugins/sdk").replace("\\", "/")
@@ -375,10 +487,10 @@ fn on_call(token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 }
 "#))!
     let lib = if os() == "windows" { "out/sample.dll" } else if os() == "macos" { "out/libsample.dylib" } else { "out/libsample.so" }
-    let native = run([String("build"), String("--plugin"), String("sample.calx"), String("-o"), String(lib)], plugin.copy())
+    let native = run(calx.copy(), [String("build"), String("--plugin"), String("sample.calx"), String("-o"), String(lib)], plugin.copy())
     check(native.status.success() and is_file(path.join(plugin.copy(), lib)), "the sample plugin builds as a native --plugin:\n{native.text()}{native.error_text()}")
     if which("wasm-ld") != none {
-        let wasm = run([String("build"), String("--target"), String("wasm32"), String("sample.calx"), String("-o"), String("out/sample.wasm")], plugin.copy())
+        let wasm = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("sample.calx"), String("-o"), String("out/sample.wasm")], plugin.copy())
         check(wasm.status.success() and is_file(path.join(plugin.copy(), "out/sample.wasm")), "the sample plugin builds for wasm32:\n{wasm.text()}{wasm.error_text()}")
     } else {
         println("no wasm-ld, so the wasm32 build is left out")
@@ -400,7 +512,7 @@ fn send(ctx: GlobalCtx) ! AbiError {
     try ctx.player_send(Player { raw: 1 }, [], false)
 }
 "#))!
-    let wrong = run([String("check"), String("--plugin"), String("wrong_scope.calx")], plugin.copy())
+    let wrong = run(calx.copy(), [String("check"), String("--plugin"), String("wrong_scope.calx")], plugin.copy())
     check(not wrong.status.success() and "{wrong.text()}{wrong.error_text()}".contains("has no method `player_send`"), "a region function called from a global context doesn't compile:\n{wrong.text()}{wrong.error_text()}")
 
     let unblessed = path.join(scratch.copy(), "unblessed")
@@ -414,7 +526,7 @@ fn on_load(token: u64) -> i32 {
     return if token == 0 { STATUS_OK } else { 1 }
 }
 "#))!
-    let refused = run([String("check"), String("--plugin"), String("unblessed.calx")], unblessed.copy())
+    let refused = run(calx, [String("check"), String("--plugin"), String("unblessed.calx")], unblessed.copy())
     check(not refused.status.success() and "{refused.text()}{refused.error_text()}".contains("--allow-unsafe-module calcite.abi"), "a --plugin build refuses the SDK's glue until it's blessed:\n{refused.text()}{refused.error_text()}")
 }
 
@@ -423,10 +535,14 @@ pub fn main() {
     handles_tokens_and_records()
     gating()
     dispatching()
-    let root = repo_root()
-    let scratch = temp_dir()!
-    schema_and_generator(root.copy(), scratch.copy())
-    sdk_builds(root, scratch.copy())
-    remove_dir_all(scratch)!
+    if let calx = calx_path() {
+        let root = repo_root()
+        let scratch = temp_dir()!
+        schema_and_generator(calx.copy(), root.copy(), scratch.copy())
+        sdk_builds(calx, root, scratch.copy())
+        remove_dir_all(scratch)!
+    } else {
+        println("no calx, so the generator and SDK build checks are skipped")
+    }
     println("ok")
 }

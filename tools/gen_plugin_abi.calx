@@ -21,7 +21,7 @@ const SCHEMA: str = "plugins/api/v1/calcite_v1.toml"
 const WRAP: usize = 100
 
 // The statuses the generated code itself returns, which every schema must define.
-const NEEDED_STATUSES: [str; 11] = ["ok", "bad_argument", "bad_handle", "unsupported", "wrong_scope", "wrong_phase", "missing_capability", "stale_context", "bad_utf8", "bad_layout", "internal"]
+const NEEDED_STATUSES: [str; 12] = ["ok", "bad_argument", "bad_handle", "unsupported", "wrong_scope", "wrong_phase", "missing_capability", "stale_context", "not_found", "bad_utf8", "bad_layout", "internal"]
 
 // Words a generated name can't be: Calx's and C's keywords, and the names the generated code
 // gives its own variables and modules.
@@ -782,6 +782,9 @@ fn validate(sch: Schema) -> List<String> {
         }
     }
 
+    if sch.scope.is_empty() {
+        c.wrong(String("scope: at least one scope is required"))
+    }
     var bits = Set<u32>()
     for s in sch.scope {
         let what = "scope {s.name}"
@@ -790,8 +793,8 @@ fn validate(sch: Schema) -> List<String> {
         if not is_pascal(s.ctx.copy()) or not s.ctx.ends_with("Ctx") {
             c.wrong("{what}: ctx `{s.ctx}` should be a PascalCase name ending in `Ctx`")
         }
-        if bits.contains(s.bit) or u64(s.bit) + 1 >= (1u64 << u64(x.scope_bits)) {
-            c.wrong("{what}: bit {s.bit} is used twice or doesn't fit the context token's scope field")
+        if bits.contains(s.bit) or u64(s.bit) >= u64(sch.scope.len()) or s.bit >= 32 or u64(s.bit) + 1 >= (1u64 << u64(x.scope_bits)) {
+            c.wrong("{what}: bit {s.bit} must be unique in 0..{sch.scope.len() - 1} and fit the context token's scope field")
         }
         bits.insert(s.bit)
         c.claim(what.copy(), "SCOPE_{upper(s.name)}")
@@ -840,11 +843,18 @@ fn validate(sch: Schema) -> List<String> {
         c.claim(what.copy(), pascal(k.name.copy()))
     }
 
+    var enum_names = Set<String>()
     for e in sch.enums {
         let what = "enum {e.name}"
         c.doc(what.copy(), e.doc.copy())
         if not is_pascal(e.name.copy()) {
             c.wrong("{what}: `{e.name}` isn't a PascalCase name")
+        }
+        if enum_names.contains(e.name.copy()) {
+            c.wrong("{what}: named twice")
+        } else {
+            enum_names.insert(e.name.copy())
+            c.claim(what.copy(), "valid_{snake(e.name.copy())}")
         }
         if e.values.is_empty() {
             c.wrong("{what}: has no values")
@@ -878,20 +888,34 @@ fn validate(sch: Schema) -> List<String> {
         }
     }
 
+    var layout_names = Set<String>()
     for l in sch.layout {
         let what = "layout {l.name}"
         c.doc(what.copy(), l.doc.copy())
         if not is_pascal(l.name.copy()) {
             c.wrong("{what}: `{l.name}` isn't a PascalCase name")
         }
-        c.claim(what.copy(), l.name.copy())
-        c.claim(what.copy(), "{upper(snake(l.name.copy()))}_SIZE")
+        if layout_names.contains(l.name.copy()) {
+            c.wrong("{what}: named twice")
+        } else {
+            layout_names.insert(l.name.copy())
+            c.claim(what.copy(), l.name.copy())
+            c.claim(what.copy(), "{upper(snake(l.name.copy()))}_SIZE")
+        }
+        if l.size == 0 {
+            c.wrong("{what}: size must be at least 1")
+        }
+        var fnames = Set<String>()
         var at: u32 = 0
         var align: u32 = 1
         for f in l.fields {
             let fw = "{what} field {f.name}"
             c.doc(fw.copy(), f.doc.copy())
             c.ident(fw.copy(), f.name.copy())
+            if fnames.contains(f.name.copy()) {
+                c.wrong("{fw}: named twice")
+            }
+            fnames.insert(f.name.copy())
             let shape = field_shape(f.ty.copy()) else {
                 c.wrong("{fw}: `{f.ty}` isn't a field type")
                 continue
@@ -916,15 +940,20 @@ fn validate(sch: Schema) -> List<String> {
         if at != l.size {
             c.wrong("{what}: the fields add up to {at} bytes, not its size {l.size}")
         }
-        if align != l.align or l.size % l.align != 0 {
+        if l.align == 0 or align != l.align or l.size % l.align != 0 {
             c.wrong("{what}: align {l.align} should be {align}, the largest field's, and divide the size")
         }
     }
 
+    var group_names = Set<String>()
     for g in sch.group {
         let what = "group {g.name}"
         c.doc(what.copy(), g.doc.copy())
         c.name(what.copy(), g.name.copy())
+        if group_names.contains(g.name.copy()) {
+            c.wrong("{what}: named twice")
+        }
+        group_names.insert(g.name.copy())
         if g.title.trim().is_empty() {
             c.wrong("{what}: has no title")
         }
@@ -937,8 +966,8 @@ fn validate(sch: Schema) -> List<String> {
         c.doc(what.copy(), f.doc.copy())
         c.ident(what.copy(), f.name.copy())
         c.since(what.copy(), f.since.copy(), sch)
-        if f.name == "invocation" {
-            c.wrong("{what}: `invocation` is the host interface's own method")
+        if f.name == "invocation" or f.name == "keep_result" or f.name == "take_kept" {
+            c.wrong("{what}: `{f.name}` is the host interface's own method")
         }
         if f.id != index {
             c.wrong("{what}: id {f.id} should be {index}; ids are dense and in order")
@@ -993,6 +1022,19 @@ fn validate(sch: Schema) -> List<String> {
         if f.ret == "count" {
             c.doc("{what} returns", f.returns.copy())
         }
+    }
+    var has_take_result = false
+    for f in sch.function {
+        if f.name == "take_result" and f.params.is_empty() {
+            if let r = f.result.copy() {
+                if r.ty == "bytes" {
+                    has_take_result = true
+                }
+            }
+        }
+    }
+    if not has_take_result {
+        c.wrong(String("function: the ABI needs `take_result` with no parameters and a `bytes` result"))
     }
 
     last_since = 0
@@ -1065,19 +1107,29 @@ fn validate(sch: Schema) -> List<String> {
         }
     }
 
+    var export_names = Set<String>()
     for e in sch.export {
         let what = "export {e.name}"
         c.doc(what.copy(), e.doc.copy())
         c.doc("{what} returns", e.returns.copy())
         c.name(what.copy(), e.name.copy())
         c.since(what.copy(), e.since.copy(), sch)
+        if export_names.contains(e.name.copy()) {
+            c.wrong("{what}: named twice")
+        }
+        export_names.insert(e.name.copy())
         if e.symbol != "{a.c_prefix}{e.name}" {
             c.wrong("{what}: symbol `{e.symbol}` should be `{a.c_prefix}{e.name}`")
         }
+        var pnames = Set<String>()
         for p in e.params {
             let pw = "{what} param {p.name}"
             c.doc(pw.copy(), p.doc.copy())
             c.name(pw.copy(), p.name.copy())
+            if pnames.contains(p.name.copy()) {
+                c.wrong("{pw}: named twice")
+            }
+            pnames.insert(p.name.copy())
             c.ty(pw.copy(), p.ty.copy(), sch, false, true)
         }
     }
@@ -1479,7 +1531,7 @@ fn gen_host(sch: Schema) -> String {
     lines.push("pub const CTX_FLAG_LOAD: u32 = 1")
     lines.push(String(""))
     lines.push(String(#"impl CtxToken {"#))
-    doc_lines(mut lines, String("The token for invocation `slot` at `serial` in `scope`, one of the `SCOPE_` constants, with the load flag if `load`."), 4)
+    doc_lines(mut lines, "The token for invocation `slot` at `serial` (keeping its low {cl.serial_bits} bits) in `scope`, one of the `SCOPE_` constants, with the load flag if `load`.", 4)
     lines.push(String(#"    pub fn make(scope: u32, load: bool, serial: u32, slot: u32) -> CtxToken {"#))
     lines.push(String(#"        let flags: u64 = if load { u64(CTX_FLAG_LOAD) } else { 0 }"#))
     lines.push("        let s = u64(scope) & {hex(mask_bits(cl.scope_bits))}")
@@ -1659,24 +1711,24 @@ fn gen_host(sch: Schema) -> String {
     // check_call.
     lines.push(String("/// What the host knows of the invocation a context token names, for `check_call`."))
     lines.push(String(#"pub struct Invocation {"#))
-    lines.push(String("    /// The serial the token's slot holds now. A token with another serial is stale."))
-    lines.push(String("    pub serial: u32"))
+    lines.push(String("    /// The exact context token the host minted for this slot. Any other bits are stale."))
+    lines.push(String("    pub token: CtxToken"))
     lines.push(String("    /// The capabilities granted to the plugin, one bit per `CAP_` constant."))
     lines.push(String("    pub granted: u64"))
     lines.push(String("    /// The features this host provides, one bit per `FEATURE_` constant."))
     lines.push(String("    pub features: u64"))
     lines.push(String(#"}"#))
     lines.push(String(""))
-    doc_lines(mut lines, "Whether the plugin may call function `id` with `ctx` now: `STATUS_OK`, or why not. Checks in order that the function exists, the token is current, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and its capability.", 0)
+    doc_lines(mut lines, "Whether the plugin may call function `id` with `ctx` now: `STATUS_OK`, or why not. Checks in order that the function exists, `ctx` matches the exact token the host minted for the invocation, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and its capability.", 0)
     lines.push(String(#"pub fn check_call(id: u32, ctx: CtxToken, now: Invocation) -> i32 {"#))
     lines.push(String("    let info = fn_info(id) else return STATUS_UNSUPPORTED"))
-    lines.push(String(#"    if ctx.serial() != now.serial {"#))
+    lines.push(String(#"    if ctx.raw != now.token.raw {"#))
     lines.push(String("        return STATUS_STALE_CONTEXT"))
     lines.push(String(#"    }"#))
-    lines.push(String(#"    if (info.scopes & scope_bit(ctx.scope())) == 0 {"#))
+    lines.push(String(#"    if (info.scopes & scope_bit(now.token.scope())) == 0 {"#))
     lines.push(String("        return STATUS_WRONG_SCOPE"))
     lines.push(String(#"    }"#))
-    lines.push(String(#"    if info.load_only and not ctx.in_load() {"#))
+    lines.push(String(#"    if info.load_only and not now.token.in_load() {"#))
     lines.push(String("        return STATUS_WRONG_PHASE"))
     lines.push(String(#"    }"#))
     lines.push(String(#"    if ((now.features >> u64(info.feature)) & 1) == 0 {"#))
@@ -1702,11 +1754,20 @@ fn gen_host(sch: Schema) -> String {
     lines.push(String("    fn write(mut self, ptr: u64, data: List<u8>) -> bool"))
     lines.push(String(#"}"#))
     lines.push(String(""))
-    doc_lines(mut lines, "What the host implements, one method per ABI function, each given checked and decoded arguments. A method's result goes in `out`; it returns a status, or what its function's `ret` says. Every method but `invocation` defaults to `STATUS_UNSUPPORTED`, so a host implements the features it advertises and nothing more.", 0)
+    doc_lines(mut lines, "What the host implements, one method per ABI function (other than `take_result`, which `dispatch` serves through `keep_result` and `take_kept`), each given checked and decoded arguments. A method's result goes in `out`; it returns a status, or what its function's `ret` says. `invocation`, `keep_result` and `take_kept` are required; every other method defaults to `STATUS_UNSUPPORTED`, so a host implements the features it advertises and nothing more.", 0)
     lines.push(String(#"pub interface HostV1 {"#))
     lines.push(String("    /// The invocation `ctx` names, or none if it has ended."))
     lines.push(String("    fn invocation(self, ctx: CtxToken) -> Invocation?"))
+    lines.push(String(""))
+    doc_lines(mut lines, String("Keeps an over-capacity result for `ctx` until `take_result` reads it, replacing any kept before. Kept bytes belong to the invocation and are dropped when it ends."), 4)
+    lines.push(String("    fn keep_result(mut self, ctx: CtxToken, data: List<u8>)"))
+    lines.push(String(""))
+    lines.push(String("    /// Takes and clears the bytes kept for `ctx`, or gives none when nothing is kept."))
+    lines.push(String("    fn take_kept(mut self, ctx: CtxToken) -> List<u8>?"))
     for f in sch.function {
+        if f.name == "take_result" {
+            continue
+        }
         lines.push(String(""))
         doc_lines(mut lines, f.doc.copy(), 4)
         lines.push("    {host_signature(f.copy())} \{")
@@ -1729,7 +1790,7 @@ fn gen_host(sch: Schema) -> String {
         lines.push(String(#"}"#))
         lines.push(String(""))
     }
-    lines.push(String(#"fn give(mem: mut dyn Memory, status: i32, ptr: u64, cap: u64, data: List<u8>) -> i32 {"#))
+    lines.push(String(#"fn give(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, status: i32, ptr: u64, cap: u64, data: List<u8>) -> i32 {"#))
     lines.push(String(#"    if status < 0 {"#))
     lines.push(String("        return status"))
     lines.push(String(#"    }"#))
@@ -1737,7 +1798,14 @@ fn gen_host(sch: Schema) -> String {
     lines.push(String(#"    if n > 0x7FFFFFFF {"#))
     lines.push(String("        return STATUS_INTERNAL"))
     lines.push(String(#"    }"#))
-    lines.push(String(#"    if n > 0 and n <= cap and not mem.write(ptr, data) {"#))
+    lines.push(String(#"    if n == 0 {"#))
+    lines.push(String("        return 0"))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    if n > cap {"#))
+    lines.push(String("        host.keep_result(ctx, data)"))
+    lines.push(String("        return i32.wrap(n)"))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    if not mem.write(ptr, data) {"#))
     lines.push(String("        return STATUS_BAD_ARGUMENT"))
     lines.push(String(#"    }"#))
     lines.push(String("    return i32.wrap(n)"))
@@ -1811,6 +1879,15 @@ fn call_args_of(f: FunctionSpec) -> List<String> {
 
 fn emit_call(lines: mut List<String>, f: FunctionSpec) {
     lines.push("fn call_{f.name}({call_params_of(f.copy()).join(", ")}) -> i32 \{")
+    if f.name == "take_result" {
+        lines.push(String(#"    if not mem.fits(args[0], args[1]) {"#))
+        lines.push(String("        return STATUS_BAD_ARGUMENT"))
+        lines.push(String(#"    }"#))
+        lines.push(String("    let data = host.take_kept(ctx) else return STATUS_NOT_FOUND"))
+        lines.push(String("    return give(mut host, mut mem, ctx, STATUS_OK, args[0], args[1], data)"))
+        lines.push(String(#"}"#))
+        return
+    }
     var i: usize = 0
     var call_args: List<String> = [String("ctx")]
     for p in f.params {
@@ -1873,11 +1950,19 @@ fn emit_call(lines: mut List<String>, f: FunctionSpec) {
                 i += 2
             },
             Ty.Layout(l) => {
+                let sz = "{upper(snake(l.copy()))}_SIZE"
+                lines.push("    if args[{i + 1}] != u64({sz}) \{")
+                lines.push(String("        return STATUS_BAD_LAYOUT"))
+                lines.push(String(#"    }"#))
                 lines.push("    let {n}_bytes = mem.read(args[{i}], args[{i + 1}]) else return STATUS_BAD_ARGUMENT")
                 lines.push("    let {n} = {l}.decode({n}_bytes) else return STATUS_BAD_LAYOUT")
                 i += 2
             },
             Ty.Layouts(l) => {
+                let sz = "{upper(snake(l.copy()))}_SIZE"
+                lines.push("    if args[{i + 1}] % u64({sz}) != 0 \{")
+                lines.push(String("        return STATUS_BAD_LAYOUT"))
+                lines.push(String(#"    }"#))
                 lines.push("    let {n}_bytes = mem.read(args[{i}], args[{i + 1}]) else return STATUS_BAD_ARGUMENT")
                 lines.push("    let {n} = {l}.decode_all({n}_bytes) else return STATUS_BAD_LAYOUT")
                 i += 2
@@ -1939,7 +2024,7 @@ fn emit_call(lines: mut List<String>, f: FunctionSpec) {
             }
             lines.push("    {decl}")
             lines.push("    let status = {call}, mut out)")
-            lines.push("    return give(mut mem, status, args[{i}], args[{i + 1}], {data})")
+            lines.push("    return give(mut host, mut mem, ctx, status, args[{i}], args[{i + 1}], {data})")
         },
     }
     lines.push(String(#"}"#))
@@ -1968,7 +2053,7 @@ fn wasm_sig(ws: List<Wire>) -> String {
 
 fn gen_wasm(sch: Schema) -> String {
     var lines: List<String> = ["// {GENERATED}", String("//")]
-    comment_lines(mut lines, "The tables the Wasmtime runtime links a WASM plugin with (P7.10, D2274): one import per ABI function in the module `calcite_v1`, with its value types as Wasmtime's C API names them, and the exports the host looks up. Each import's callback widens its arguments to `u64` and calls `plugin.abi_v1.dispatch` with the import's function ID. An import in `calcite_v1` that isn't in the table, from a newer minor version, links to a stub that returns `STATUS_UNSUPPORTED`, so the plugin still instantiates (D35).", 0)
+    comment_lines(mut lines, "The tables the Wasmtime runtime links a WASM plugin with (P7.10, D2274): one import per ABI function in the module `calcite_v1`, with its value types as Wasmtime's C API names them, and the exports the host looks up. Each import's callback widens its arguments to `u64`, zero-extending `i32` pointer and length arguments (and all other `i32` values) rather than sign-extending them, and calls `plugin.abi_v1.dispatch` with the import's function ID. An import in `calcite_v1` that isn't in the table, from a newer minor version, links to a stub that returns `STATUS_UNSUPPORTED`, so the plugin still instantiates (D35).", 0)
     lines.push(String("module plugin.wasm_v1"))
     lines.push(String(""))
     lines.push(String(#"import plugin.abi_v1.{STATUS_UNSUPPORTED}"#))
@@ -2141,23 +2226,30 @@ fn gen_sdk_abi(sch: Schema) -> String {
         ps.push("out: mut {sdk_abi_result_type(rt.copy())}")
         lines.push("pub fn {f.name}({ps.join(", ")}) -> i32 \{")
         if is_buffer(rt.copy()) {
-            var first: usize = 256
-            if let Ty.Layout(l) = rt.copy() {
-                if let ls = find_layout(sch, l) {
-                    first = usize(ls.size)
-                }
-            }
             var bargs = cargs.copy()
             bargs.push(String("out.as_mut_ptr()"))
             bargs.push(String("out.capacity()"))
             lines.push(String("    out.clear()"))
-            lines.push("    if out.capacity() < {first} \{")
-            lines.push("        out.reserve({first})")
-            lines.push(String(#"    }"#))
+            if f.name == "random_bytes" {
+                lines.push(String("    let first = usize(len)"))
+                lines.push(String(#"    if out.capacity() < first {"#))
+                lines.push(String("        out.reserve(first)"))
+                lines.push(String(#"    }"#))
+            } else {
+                var first: usize = 256
+                if let Ty.Layout(l) = rt.copy() {
+                    if let ls = find_layout(sch, l) {
+                        first = usize(ls.size)
+                    }
+                }
+                lines.push("    if out.capacity() < {first} \{")
+                lines.push("        out.reserve({first})")
+                lines.push(String(#"    }"#))
+            }
             lines.push("    var n = unsafe \{ {raw}({bargs.join(", ")}) \}")
             lines.push(String(#"    if n > 0 and usize.wrap(n) > out.capacity() {"#))
             lines.push(String("        out.reserve(usize.wrap(n))"))
-            lines.push("        n = unsafe \{ {raw}({bargs.join(", ")}) \}")
+            lines.push("        n = unsafe \{ {a.c_prefix}take_result(ctx, out.as_mut_ptr(), out.capacity()) \}")
             lines.push(String(#"    }"#))
             lines.push(String("    return filled(mut out, n)"))
         } else {
@@ -2412,6 +2504,14 @@ fn gen_c_header(sch: Schema) -> String {
     lines.push("#define {cp}IMPORT(name)")
     lines.push(String("#endif"))
     lines.push(String(""))
+    lines.push("#ifndef {cp}EXPORT")
+    lines.push(String("#if defined(_WIN32) && !defined(__wasm__)"))
+    lines.push("#define {cp}EXPORT __declspec(dllexport)")
+    lines.push(String("#else"))
+    lines.push("#define {cp}EXPORT __attribute__((visibility(\"default\")))")
+    lines.push(String("#endif"))
+    lines.push(String("#endif"))
+    lines.push(String(""))
     lines.push("#define {cp}ABI_MAJOR {a.major}u")
     lines.push("#define {cp}ABI_MINOR {a.minor}u")
     lines.push("#define {cp}ABI_VERSION {hex(u64((a.major << 16) | a.minor))}u")
@@ -2471,7 +2571,7 @@ fn gen_c_header(sch: Schema) -> String {
         }
         lines.push(String(""))
     }
-    c_doc(mut lines, "The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order, and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count` before calling a slot past the ones its version has, as the SDK's shim does.", 0)
+    c_doc(mut lines, "The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order, and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`, `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.", 0)
     lines.push(String(#"typedef struct CalciteHostV1 {"#))
     lines.push(String("    uint32_t abi_major;"))
     lines.push(String("    uint32_t abi_minor;"))
@@ -2492,7 +2592,7 @@ fn gen_c_header(sch: Schema) -> String {
     for x in sch.export {
         c_doc(mut lines, "{x.doc} Returns {x.returns}", 0)
         let ret = if x.name == "plugin_abi" or x.name == "bind" { "uint32_t" } else { "int32_t" }
-        lines.push("{ret} {x.symbol}({c_params(export_wires(x.copy()), [])});")
+        lines.push("{cp}EXPORT {ret} {x.symbol}({c_params(export_wires(x.copy()), [])});")
     }
     lines.push(String(""))
     lines.push(String("#ifdef __cplusplus"))
@@ -2512,16 +2612,16 @@ fn gen_c_shim(sch: Schema) -> String {
     lines.push(String(""))
     lines.push(String("#include \"calcite_v1.h\""))
     lines.push(String(""))
-    lines.push(String("#if defined(_WIN32)"))
-    lines.push("#define {cp}EXPORT __declspec(dllexport)")
-    lines.push(String("#else"))
-    lines.push("#define {cp}EXPORT __attribute__((visibility(\"default\")))")
-    lines.push(String("#endif"))
-    lines.push(String(""))
     lines.push(String("static const CalciteHostV1* calcite_v1_table;"))
     lines.push(String(""))
+    let first_fn = sch.function[0].name.copy()
     lines.push("{cp}EXPORT uint32_t {a.c_prefix}bind(const CalciteHostV1* host) \{")
-    lines.push("    if (host == NULL || host->abi_major != {cp}ABI_MAJOR || host->struct_size < offsetof(CalciteHostV1, {sch.function[0].name})) \{")
+    lines.push("    const size_t header = offsetof(CalciteHostV1, {first_fn});")
+    lines.push("    if (host == NULL || host->abi_major != {cp}ABI_MAJOR || (size_t)host->struct_size < header) \{")
+    lines.push(String("        return 0u;"))
+    lines.push(String(#"    }"#))
+    lines.push("    const size_t covered = host->fn_count < {cp}FN_COUNT ? (size_t)host->fn_count : (size_t){cp}FN_COUNT;")
+    lines.push("    if (((size_t)host->struct_size - header) / sizeof(host->{first_fn}) < covered) \{")
     lines.push(String("        return 0u;"))
     lines.push(String(#"    }"#))
     lines.push(String("    calcite_v1_table = host;"))
@@ -2536,7 +2636,7 @@ fn gen_c_shim(sch: Schema) -> String {
         }
         lines.push("int32_t {a.c_prefix}{f.name}({c_params(ws, [String("uint64_t ctx")])}) \{")
         lines.push(String("    const CalciteHostV1* t = calcite_v1_table;"))
-        lines.push("    if (t == NULL || t->fn_count <= {f.id}u) \{")
+        lines.push("    if (t == NULL || t->fn_count <= {f.id}u || (size_t)t->struct_size < offsetof(CalciteHostV1, {f.name}) + sizeof(t->{f.name}) || t->{f.name} == NULL) \{")
         lines.push("        return {cp}STATUS_UNSUPPORTED;")
         lines.push(String(#"    }"#))
         lines.push("    return t->{f.name}({call.join(", ")});")
@@ -2587,16 +2687,16 @@ fn gen_docs(sch: Schema) -> List<Gen> {
     r.push(String("- Every function takes the context token first and returns an `i32`. A negative value is a [status](#statuses). Zero or more is success: 0, a count, a bool, or the length of a result in bytes, as the function says."))
     r.push(String("- A `bool` is a `u32` 0 or 1, an enum is a `u32`, and handles and context tokens are `u64`."))
     r.push(String("- A `str`, `bytes` or layout argument is a pointer and a length into the plugin's own memory. A `str` is UTF-8. A layout is its record's little-endian bytes, and `layouts:` is several records one after another."))
-    r.push(String("- A scalar result is written to an out pointer passed last. A `str`, `bytes` or layout result is written to a buffer passed last as a pointer and a capacity: the function returns the result's whole length, and writes nothing if that's more than the capacity, so the caller grows the buffer and calls again. The SDK does this itself."))
+    r.push(String("- A scalar result is written to an out pointer passed last. A `str`, `bytes` or layout result is written to a buffer passed last as a pointer and a capacity: the function returns the result's whole length, and if that's more than the capacity it writes nothing and the host keeps the bytes for this invocation (dropping them when it ends), so the caller grows the buffer and reads them with `take_result` without running the call again. The SDK does this itself."))
     r.push("- Native plugins call through the `CalciteHostV1` table handed to `{a.c_prefix}bind`, whose slots are in function ID order and take the table's `host` pointer first. WASM plugins import each function from the module `{a.import_module}` under its name. The SDK's `calcite.abi` module calls `{a.c_prefix}<name>` either way: its native shim defines them over the table, and on `wasm32` they're the imports.")
     r.push(String("- The host calls a plugin only through its [exports](#exports), and the plugin pulls each call's input with `invocation_input`, so the host never writes into plugin memory uninvited."))
-    r.push(String("- Every call is checked the same way for native and WASM plugins: the token is current, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and the capability it needs."))
+    r.push(String("- Every call is checked the same way for native and WASM plugins: the token matches the exact token the host minted for a live invocation, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and the capability it needs."))
     r.push(String(""))
     r.push(String("## Versioning"))
     r.push(String(""))
     r.push(String("- A plugin built against major version N loads on any host of major version N (D35). The host reads `calcite_v1_plugin_abi` first and refuses another major version with a clear message."))
     r.push(String("- A minor version only appends: functions, events, providers, enum values, statuses, features and capabilities, each marked with the version that added it. Function IDs are dense and never reused."))
-    r.push(String("- A plugin checks `has_feature` before relying on any feature but `core`. A function from a newer minor version returns `unsupported` on an older host: the native shim checks the table's slot count, and the host links an unknown WASM import to a stub that returns it."))
+    r.push(String("- A plugin checks `has_feature` before relying on any feature but `core`. A function from a newer minor version returns `unsupported` on an older host: the native shim checks the table's `fn_count`, `struct_size` and non-NULL slot pointers, and the host links an unknown WASM import to a stub that returns it."))
     r.push(String("- Functions marked protocol-pinned read or write raw packets. A plugin using them declares its `protocol` range in `plugin.toml`, and when the server's protocol is outside it the host refuses to load it and `/upgrade` refuses to go on by default. Everything else is version-resilient: IDs are resolved by name at load, never baked into the plugin."))
     r.push(String(""))
     r.push(String("## Pages"))

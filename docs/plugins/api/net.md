@@ -135,7 +135,7 @@ Registers a custom payload channel, announced in `minecraft:register`. Payloads 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 129 | 1.0 | global, load phase only | none | `modded_clients` | version-resilient |
+| 129 | 1.0 | global, load phase only | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t states);
@@ -154,7 +154,7 @@ Sends a custom payload on a registered channel.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 130 | 1.0 | region, global, net | none | `modded_clients` | version-resilient |
+| 130 | 1.0 | region, global, net | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -174,7 +174,7 @@ Registers a configuration task, which every connection runs before configuration
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 131 | 1.0 | global, load phase only | none | `modded_clients` | version-resilient |
+| 131 | 1.0 | global, load phase only | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_config_task_register(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint64_t* out);
@@ -192,7 +192,7 @@ Finishes a configuration task for a connection, letting configuration go on or d
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 132 | 1.0 | net | none | `modded_clients` | version-resilient |
+| 132 | 1.0 | net | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_config_task_finish(uint64_t ctx, uint64_t connection, uint64_t task, uint32_t accept, const uint8_t* reason_ptr, size_t reason_len);
@@ -213,7 +213,7 @@ Remaps a registry's network IDs for one connection, for a client whose mods numb
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 133 | 1.0 | net | none | `modded_clients` | version-resilient |
+| 133 | 1.0 | net | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);

@@ -23,10 +23,18 @@ extern "C" {
 #define CALCITE_V1_IMPORT(name)
 #endif
 
+#ifndef CALCITE_V1_EXPORT
+#if defined(_WIN32) && !defined(__wasm__)
+#define CALCITE_V1_EXPORT __declspec(dllexport)
+#else
+#define CALCITE_V1_EXPORT __attribute__((visibility("default")))
+#endif
+#endif
+
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 135u
+#define CALCITE_V1_FN_COUNT 136u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -55,7 +63,9 @@ extern "C" {
 #define CALCITE_V1_STATUS_WRONG_PHASE (-6)
 /* The plugin wasn't granted the capability the function needs. */
 #define CALCITE_V1_STATUS_MISSING_CAPABILITY (-7)
-/* The context token belongs to an invocation that has ended, so its views are gone. */
+/* The context token doesn't match a live invocation, or belongs to one that has ended, so its
+ * views are gone.
+ */
 #define CALCITE_V1_STATUS_STALE_CONTEXT (-8)
 /* The named thing doesn't exist: an ID, a world, a player, a service or a stored record. */
 #define CALCITE_V1_STATUS_NOT_FOUND (-9)
@@ -119,6 +129,7 @@ extern "C" {
 #define CALCITE_V1_CAP_SOCKETS 14u
 #define CALCITE_V1_CAP_RAW_PACKETS 15u
 #define CALCITE_V1_CAP_AUTH 16u
+#define CALCITE_V1_CAP_MODDED_CLIENTS 17u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -535,8 +546,8 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1StageInfo, stage) == 32, "CalciteV1St
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1StageInfo, reserved) == 36, "CalciteV1StageInfo.reserved is at 36");
 
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
- * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`
- * before calling a slot past the ones its version has, as the SDK's shim does.
+ * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
+ * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
  */
 typedef struct CalciteHostV1 {
     uint32_t abi_major;
@@ -553,7 +564,7 @@ typedef struct CalciteHostV1 {
     int32_t (*plugin_id)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*invocation_input)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*invocation_output)(void* host, uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
-    int32_t (*scratch_read)(void* host, uint64_t ctx, uint64_t buffer, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*scratch_read)(void* host, uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*scratch_free)(void* host, uint64_t ctx, uint64_t buffer);
     int32_t (*server_tick)(void* host, uint64_t ctx, int64_t* out);
     int32_t (*server_now_millis)(void* host, uint64_t ctx, int64_t* out);
@@ -680,6 +691,7 @@ typedef struct CalciteHostV1 {
     int32_t (*config_task_finish)(void* host, uint64_t ctx, uint64_t connection, uint64_t task, uint32_t accept, const uint8_t* reason_ptr, size_t reason_len);
     int32_t (*registry_remap)(void* host, uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
     int32_t (*auth_complete)(void* host, uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
+    int32_t (*take_result)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -704,8 +716,10 @@ CALCITE_V1_IMPORT("invocation_input") int32_t calcite_v1_invocation_input(uint64
  * result, or a command's suggestions. (ID 7)
  */
 CALCITE_V1_IMPORT("invocation_output") int32_t calcite_v1_invocation_output(uint64_t ctx, const uint8_t* data_ptr, size_t data_len);
-/* Reads part of a scratch buffer, for results too large to compute twice. (ID 8) */
-CALCITE_V1_IMPORT("scratch_read") int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+/* Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in
+ * parts. (ID 8)
+ */
+CALCITE_V1_IMPORT("scratch_read") int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
 /* Frees a scratch buffer before the invocation ends, which would free it anyway. (ID 9) */
 CALCITE_V1_IMPORT("scratch_free") int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
 /* Ticks since the world was created, vanilla's game time. (ID 10) */
@@ -1010,31 +1024,38 @@ CALCITE_V1_IMPORT("config_task_finish") int32_t calcite_v1_config_task_finish(ui
 CALCITE_V1_IMPORT("registry_remap") int32_t calcite_v1_registry_remap(uint64_t ctx, uint64_t connection, uint32_t registry, const uint8_t* mapping_ptr, size_t mapping_len);
 /* Decides a login as the claimed authentication provider. (ID 134) */
 CALCITE_V1_IMPORT("auth_complete") int32_t calcite_v1_auth_complete(uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
+/* The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer
+ * than its buffer, which the host kept, so the caller reads it without running the call again.
+ * Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are cleared once a
+ * call fits them, stay kept if this call's buffer is too small, and are dropped when the
+ * invocation ends. (ID 135)
+ */
+CALCITE_V1_IMPORT("take_result") int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
  * minor`.
  */
-uint32_t calcite_v1_plugin_abi(void);
+CALCITE_V1_EXPORT uint32_t calcite_v1_plugin_abi(void);
 /* Native plugins only. Hands the plugin the host table, which the SDK's native shim keeps and
  * calls through. The host calls it once, after `calx_init` and before `on_load`. Returns The
- * plugin's ABI version on success, or 0 if the table's major version differs.
+ * plugin's ABI version on success, or 0 if the table is invalid or its major version differs.
  */
-uint32_t calcite_v1_bind(const CalciteHostV1* host);
+CALCITE_V1_EXPORT uint32_t calcite_v1_bind(const CalciteHostV1* host);
 /* The plugin's load, in a global context in the load phase: register commands, permissions,
  * events, registries, providers and services here. Returns Zero or more on success; a negative
  * status fails the load, and the host logs it.
  */
-int32_t calcite_v1_on_load(uint64_t ctx);
+CALCITE_V1_EXPORT int32_t calcite_v1_on_load(uint64_t ctx);
 /* The plugin's unload, in a global context, before a reload, a hot restart's handoff or shutdown.
  * Host-owned data stays with the host. Returns Zero or more on success.
  */
-int32_t calcite_v1_on_unload(uint64_t ctx);
+CALCITE_V1_EXPORT int32_t calcite_v1_on_unload(uint64_t ctx);
 /* Every other call from the host to the plugin: events, commands, tasks, messages, provider
  * operations, services, async completions, packets and configuration tasks. Returns Zero or more
  * on success; a negative status counts as a fault toward auto-disable (D25).
  */
-int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len);
+CALCITE_V1_EXPORT int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len);
 
 #ifdef __cplusplus
 }

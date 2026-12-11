@@ -43,7 +43,8 @@ doc = """
 The context token is a `u64` minted by the host for each invocation: the invocation slot in bits \
 0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net) in bits \
 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it \
-first. A token from an invocation that has ended gives `stale_context`.\
+first. A token that doesn't match the exact token the host minted for a live invocation gives \
+`stale_context`.\
 """
 
 # Statuses. A function returns an `i32`: a negative value is one of these, and zero or more is
@@ -92,7 +93,7 @@ doc = "The plugin wasn't granted the capability the function needs."
 [[status]]
 name = "stale_context"
 code = -8
-doc = "The context token belongs to an invocation that has ended, so its views are gone."
+doc = "The context token doesn't match a live invocation, or belongs to one that has ended, so its views are gone."
 
 [[status]]
 name = "not_found"
@@ -314,13 +315,13 @@ doc = "Run commands as the console."
 name = "net_http"
 bit = 13
 granted = false
-doc = "Make HTTP and WebSocket requests to other hosts."
+doc = "Make HTTP and HTTPS requests to other hosts."
 
 [[capability]]
 name = "sockets"
 bit = 14
 granted = false
-doc = "Open TCP and UDP sockets."
+doc = "Open TCP, UDP and WebSocket connections."
 
 [[capability]]
 name = "raw_packets"
@@ -333,6 +334,12 @@ name = "auth"
 bit = 16
 granted = false
 doc = "Decide logins as the authentication provider."
+
+[[capability]]
+name = "modded_clients"
+bit = 17
+granted = false
+doc = "Register custom payload channels and configuration tasks, send custom payloads, and remap registry IDs per connection."
 
 # Handle kinds. `storable` handles can be kept across ticks, saved in session data and sent in
 # messages (D24, D43); the others are only valid in the invocation that produced them.
@@ -383,7 +390,7 @@ doc = "A scheduled task."
 name = "scratch"
 kind = 8
 storable = false
-doc = "A host-owned scratch buffer holding a large result, read in parts with `scratch_read`."
+doc = "A host-owned scratch buffer holding a large result, read in slices from an offset with `scratch_read` and released with `scratch_free` (or when the invocation ends)."
 
 [[handle]]
 name = "connection"
@@ -869,7 +876,7 @@ doc = "Read before anything else. A plugin whose major version differs from the 
 name = "bind"
 symbol = "calcite_v1_bind"
 native_only = true
-returns = "The plugin's ABI version on success, or 0 if the table's major version differs."
+returns = "The plugin's ABI version on success, or 0 if the table is invalid or its major version differs."
 doc = "Native plugins only. Hands the plugin the host table, which the SDK's native shim keeps and calls through. The host calls it once, after `calx_init` and before `on_load`."
 params = [
     { name = "host", type = "host_table", doc = "The `CalciteHostV1` table, valid until the plugin is unloaded." },
@@ -1106,12 +1113,13 @@ id = 8
 name = "scratch_read"
 group = "core"
 scopes = ["any"]
-doc = "Reads part of a scratch buffer, for results too large to compute twice."
+doc = "Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in parts."
 params = [
     { name = "buffer", type = "handle:scratch", doc = "The buffer." },
     { name = "offset", type = "u64", doc = "The first byte to read." },
+    { name = "len", type = "u32", doc = "Maximum number of bytes to read." },
 ]
-result = { type = "bytes", doc = "The bytes from `offset` to the end of the buffer." }
+result = { type = "bytes", doc = "At most `len` bytes from `offset`, or empty when `offset` is at or past the end." }
 
 [[function]]
 id = 9
@@ -2598,6 +2606,7 @@ group = "net"
 scopes = ["global"]
 load_only = true
 feature = "modded_clients"
+capability = "modded_clients"
 doc = "Registers a custom payload channel, announced in `minecraft:register`. Payloads on it arrive as invocation input."
 params = [
     { name = "channel", type = "str", doc = "The channel's ID." },
@@ -2610,6 +2619,7 @@ name = "custom_payload_send"
 group = "net"
 scopes = ["region", "global", "net"]
 feature = "modded_clients"
+capability = "modded_clients"
 doc = "Sends a custom payload on a registered channel."
 params = [
     { name = "connection", type = "handle:connection", doc = "The connection." },
@@ -2624,6 +2634,7 @@ group = "net"
 scopes = ["global"]
 load_only = true
 feature = "modded_clients"
+capability = "modded_clients"
 doc = "Registers a configuration task, which every connection runs before configuration finishes: mod detection, version gating or registry sync."
 params = [
     { name = "name", type = "str", doc = "The task's name, in the plugin's namespace." },
@@ -2636,6 +2647,7 @@ name = "config_task_finish"
 group = "net"
 scopes = ["net"]
 feature = "modded_clients"
+capability = "modded_clients"
 doc = "Finishes a configuration task for a connection, letting configuration go on or disconnecting the client."
 params = [
     { name = "connection", type = "handle:connection", doc = "The connection." },
@@ -2650,6 +2662,7 @@ name = "registry_remap"
 group = "net"
 scopes = ["net"]
 feature = "modded_clients"
+capability = "modded_clients"
 doc = "Remaps a registry's network IDs for one connection, for a client whose mods number entries differently."
 params = [
     { name = "connection", type = "handle:connection", doc = "The connection." },
@@ -2670,6 +2683,15 @@ params = [
     { name = "accept", type = "bool", doc = "Let them in." },
     { name = "profile", type = "bytes", doc = "An NBT compound: `uuid`, `name` and `properties`, or the refusal's text component under `reason`." },
 ]
+
+[[function]]
+id = 135
+name = "take_result"
+group = "core"
+scopes = ["any"]
+since = "1.0"
+doc = "The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer than its buffer, which the host kept, so the caller reads it without running the call again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped when the invocation ends."
+result = { type = "bytes", doc = "The kept result bytes." }
 
 # Events. A handler gets its fields as an NBT compound keyed by field name (read with
 # `invocation_input`) and changes `mutable` ones with `event_set_field`. Field types map to NBT as:

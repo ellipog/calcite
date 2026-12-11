@@ -16,16 +16,16 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 - Every function takes the context token first and returns an `i32`. A negative value is a [status](#statuses). Zero or more is success: 0, a count, a bool, or the length of a result in bytes, as the function says.
 - A `bool` is a `u32` 0 or 1, an enum is a `u32`, and handles and context tokens are `u64`.
 - A `str`, `bytes` or layout argument is a pointer and a length into the plugin's own memory. A `str` is UTF-8. A layout is its record's little-endian bytes, and `layouts:` is several records one after another.
-- A scalar result is written to an out pointer passed last. A `str`, `bytes` or layout result is written to a buffer passed last as a pointer and a capacity: the function returns the result's whole length, and writes nothing if that's more than the capacity, so the caller grows the buffer and calls again. The SDK does this itself.
+- A scalar result is written to an out pointer passed last. A `str`, `bytes` or layout result is written to a buffer passed last as a pointer and a capacity: the function returns the result's whole length, and if that's more than the capacity it writes nothing and the host keeps the bytes for this invocation (dropping them when it ends), so the caller grows the buffer and reads them with `take_result` without running the call again. The SDK does this itself.
 - Native plugins call through the `CalciteHostV1` table handed to `calcite_v1_bind`, whose slots are in function ID order and take the table's `host` pointer first. WASM plugins import each function from the module `calcite_v1` under its name. The SDK's `calcite.abi` module calls `calcite_v1_<name>` either way: its native shim defines them over the table, and on `wasm32` they're the imports.
 - The host calls a plugin only through its [exports](#exports), and the plugin pulls each call's input with `invocation_input`, so the host never writes into plugin memory uninvited.
-- Every call is checked the same way for native and WASM plugins: the token is current, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and the capability it needs.
+- Every call is checked the same way for native and WASM plugins: the token matches the exact token the host minted for a live invocation, its scope is one the function accepts, the load phase if the function needs it, the function's feature, and the capability it needs.
 
 ## Versioning
 
 - A plugin built against major version N loads on any host of major version N (D35). The host reads `calcite_v1_plugin_abi` first and refuses another major version with a clear message.
 - A minor version only appends: functions, events, providers, enum values, statuses, features and capabilities, each marked with the version that added it. Function IDs are dense and never reused.
-- A plugin checks `has_feature` before relying on any feature but `core`. A function from a newer minor version returns `unsupported` on an older host: the native shim checks the table's slot count, and the host links an unknown WASM import to a stub that returns it.
+- A plugin checks `has_feature` before relying on any feature but `core`. A function from a newer minor version returns `unsupported` on an older host: the native shim checks the table's `fn_count`, `struct_size` and non-NULL slot pointers, and the host links an unknown WASM import to a stub that returns it.
 - Functions marked protocol-pinned read or write raw packets. A plugin using them declares its `protocol` range in `plugin.toml`, and when the server's protocol is outside it the host refuses to load it and `/upgrade` refuses to go on by default. Everything else is version-resilient: IDs are resolved by name at load, never baked into the plugin.
 
 ## Pages
@@ -71,7 +71,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 | `wrong_scope` | -5 | The function can't be called from the scope of this context token, such as a region function from a worldgen worker. |
 | `wrong_phase` | -6 | The function is only valid while the plugin loads, before the world does, and the load has finished. |
 | `missing_capability` | -7 | The plugin wasn't granted the capability the function needs. |
-| `stale_context` | -8 | The context token belongs to an invocation that has ended, so its views are gone. |
+| `stale_context` | -8 | The context token doesn't match a live invocation, or belongs to one that has ended, so its views are gone. |
 | `not_found` | -9 | The named thing doesn't exist: an ID, a world, a player, a service or a stored record. |
 | `denied` | -10 | The host refused the request, such as a teleport another plugin cancelled or a permission the player lacks. |
 | `out_of_region` | -11 | A position or entity is outside the chunks the calling region owns. Send a message to reach it instead. |
@@ -95,7 +95,7 @@ The stable, flat ABI between Calcite and its plugins. Native plugins reach it th
 
 ## Context tokens
 
-The context token is a `u64` minted by the host for each invocation: the invocation slot in bits 0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net) in bits 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it first. A token from an invocation that has ended gives `stale_context`.
+The context token is a `u64` minted by the host for each invocation: the invocation slot in bits 0 to 31, its serial in bits 32 to 55, the scope (1 region, 2 global, 3 worldgen, 4 net) in bits 56 to 59, and flags in bits 60 to 63, where bit 60 marks the load phase. Every function takes it first. A token that doesn't match the exact token the host minted for a live invocation gives `stale_context`.
 
 ## Handles
 
@@ -110,7 +110,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `inventory` | 5 | no | A container's or player's inventory, or a virtual container. |
 | `registry_entry` | 6 | yes | An entry resolved by namespaced ID, valid for this server run. Its index is the entry's runtime numeric ID. |
 | `task` | 7 | yes | A scheduled task. |
-| `scratch` | 8 | no | A host-owned scratch buffer holding a large result, read in parts with `scratch_read`. |
+| `scratch` | 8 | no | A host-owned scratch buffer holding a large result, read in slices from an offset with `scratch_read` and released with `scratch_free` (or when the invocation ends). |
 | `connection` | 9 | no | A client connection, from the handshake on. |
 | `config_task` | 10 | yes | A configuration task the plugin registered. |
 | `virtual_object` | 11 | yes | A packet-only object shown to chosen players. |
@@ -154,17 +154,18 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `providers` | 10 | no | Wrap or replace a game system. |
 | `dynamic_worlds` | 11 | no | Create and unload worlds. |
 | `console` | 12 | no | Run commands as the console. |
-| `net_http` | 13 | no | Make HTTP and WebSocket requests to other hosts. |
-| `sockets` | 14 | no | Open TCP and UDP sockets. |
+| `net_http` | 13 | no | Make HTTP and HTTPS requests to other hosts. |
+| `sockets` | 14 | no | Open TCP, UDP and WebSocket connections. |
 | `raw_packets` | 15 | no | Read, change, cancel and send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
+| `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, and remap registry IDs per connection. |
 
 ## Exports
 
 | Symbol | C signature | Returns | Does |
 | --- | --- | --- | --- |
 | `calcite_v1_plugin_abi` | `uint32_t calcite_v1_plugin_abi(void)` | The ABI version the plugin was built against, as `major << 16 \| minor`. | Read before anything else. A plugin whose major version differs from the host's is refused with a clear message (D35). |
-| `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | The plugin's ABI version on success, or 0 if the table's major version differs. | Native plugins only. Hands the plugin the host table, which the SDK's native shim keeps and calls through. The host calls it once, after `calx_init` and before `on_load`. Native only. |
+| `calcite_v1_bind` | `uint32_t calcite_v1_bind(const CalciteHostV1* host)` | The plugin's ABI version on success, or 0 if the table is invalid or its major version differs. | Native plugins only. Hands the plugin the host table, which the SDK's native shim keeps and calls through. The host calls it once, after `calx_init` and before `on_load`. Native only. |
 | `calcite_v1_on_load` | `int32_t calcite_v1_on_load(uint64_t ctx)` | Zero or more on success; a negative status fails the load, and the host logs it. | The plugin's load, in a global context in the load phase: register commands, permissions, events, registries, providers and services here. |
 | `calcite_v1_on_unload` | `int32_t calcite_v1_on_unload(uint64_t ctx)` | Zero or more on success. | The plugin's unload, in a global context, before a reload, a hot restart's handoff or shutdown. Host-owned data stays with the host. |
 | `calcite_v1_on_call` | `int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t input_len)` | Zero or more on success; a negative status counts as a fault toward auto-disable (D25). | Every other call from the host to the plugin: events, commands, tasks, messages, provider operations, services, async completions, packets and configuration tasks. |

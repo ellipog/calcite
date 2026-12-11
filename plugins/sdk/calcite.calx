@@ -20,7 +20,7 @@ pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 135
+pub const FN_COUNT: u32 = 136
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 47
 /// How many providers the ABI defines.
@@ -47,7 +47,8 @@ pub const STATUS_WRONG_SCOPE: i32 = -5
 pub const STATUS_WRONG_PHASE: i32 = -6
 /// The plugin wasn't granted the capability the function needs.
 pub const STATUS_MISSING_CAPABILITY: i32 = -7
-/// The context token belongs to an invocation that has ended, so its views are gone.
+/// The context token doesn't match a live invocation, or belongs to one that has ended, so its
+/// views are gone.
 pub const STATUS_STALE_CONTEXT: i32 = -8
 /// The named thing doesn't exist: an ID, a world, a player, a service or a stored record.
 pub const STATUS_NOT_FOUND: i32 = -9
@@ -156,15 +157,18 @@ pub const CAP_PROVIDERS: u32 = 10
 pub const CAP_DYNAMIC_WORLDS: u32 = 11
 /// The `console` capability's bit. Run commands as the console.
 pub const CAP_CONSOLE: u32 = 12
-/// The `net_http` capability's bit. Make HTTP and WebSocket requests to other hosts.
+/// The `net_http` capability's bit. Make HTTP and HTTPS requests to other hosts.
 pub const CAP_NET_HTTP: u32 = 13
-/// The `sockets` capability's bit. Open TCP and UDP sockets.
+/// The `sockets` capability's bit. Open TCP, UDP and WebSocket connections.
 pub const CAP_SOCKETS: u32 = 14
 /// The `raw_packets` capability's bit. Read, change, cancel and send raw packets, and change
 /// handshakes.
 pub const CAP_RAW_PACKETS: u32 = 15
 /// The `auth` capability's bit. Decide logins as the authentication provider.
 pub const CAP_AUTH: u32 = 16
+/// The `modded_clients` capability's bit. Register custom payload channels and configuration tasks,
+/// send custom payloads, and remap registry IDs per connection.
+pub const CAP_MODDED_CLIENTS: u32 = 17
 /// The capabilities granted on request, without the operator, as a bit set.
 pub const CAPS_GRANTED: u64 = 0x1ff
 
@@ -183,8 +187,9 @@ pub const HANDLE_INVENTORY: u32 = 5
 pub const HANDLE_REGISTRY_ENTRY: u32 = 6
 /// The `task` handle kind. A scheduled task.
 pub const HANDLE_TASK: u32 = 7
-/// The `scratch` handle kind. A host-owned scratch buffer holding a large result, read in parts
-/// with `scratch_read`.
+/// The `scratch` handle kind. A host-owned scratch buffer holding a large result, read in slices
+/// from an offset with `scratch_read` and released with `scratch_free` (or when the invocation
+/// ends).
 pub const HANDLE_SCRATCH: u32 = 8
 /// The `connection` handle kind. A client connection, from the handshake on.
 pub const HANDLE_CONNECTION: u32 = 9
@@ -818,8 +823,9 @@ pub struct Task {
     pub raw: u64
 }
 
-/// A host-owned scratch buffer holding a large result, read in parts with `scratch_read`. A
-/// `scratch` handle, valid only in the invocation that gave it.
+/// A host-owned scratch buffer holding a large result, read in slices from an offset with
+/// `scratch_read` and released with `scratch_free` (or when the invocation ends). A `scratch`
+/// handle, valid only in the invocation that gave it.
 pub struct Scratch {
     /// The handle's bits.
     pub raw: u64
@@ -1691,9 +1697,9 @@ fn do_invocation_output(token: u64, data: List<u8>) ! AbiError {
     }
 }
 
-fn do_scratch_read(token: u64, buffer: Scratch, offset: u64) -> List<u8> ! AbiError {
+fn do_scratch_read(token: u64, buffer: Scratch, offset: u64, len: u32) -> List<u8> ! AbiError {
     var out: List<u8> = []
-    let status = abi.scratch_read(token, buffer.raw, offset, mut out)
+    let status = abi.scratch_read(token, buffer.raw, offset, len, mut out)
     if status < 0 {
         fail AbiError { code: status }
     }
@@ -2772,6 +2778,15 @@ fn do_auth_complete(token: u64, connection: Connection, accept: bool, profile: L
     }
 }
 
+fn do_take_result(token: u64) -> List<u8> ! AbiError {
+    var out: List<u8> = []
+    let status = abi.take_result(token, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -2816,9 +2831,10 @@ impl RegionCtx {
         try do_invocation_output(self.token, data)
     }
 
-    /// Reads part of a scratch buffer, for results too large to compute twice.
-    pub fn scratch_read(self, buffer: Scratch, offset: u64) -> List<u8> ! AbiError {
-        return try do_scratch_read(self.token, buffer, offset)
+    /// Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in
+    /// parts.
+    pub fn scratch_read(self, buffer: Scratch, offset: u64, len: u32) -> List<u8> ! AbiError {
+        return try do_scratch_read(self.token, buffer, offset, len)
     }
 
     /// Frees a scratch buffer before the invocation ends, which would free it anyway.
@@ -3307,6 +3323,15 @@ impl RegionCtx {
     pub fn custom_payload_send(self, connection: Connection, channel: String, payload: List<u8>) ! AbiError {
         try do_custom_payload_send(self.token, connection, channel, payload)
     }
+
+    /// The whole result of this invocation's last call whose `str`, `bytes` or layout result was
+    /// longer than its buffer, which the host kept, so the caller reads it without running the call
+    /// again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are
+    /// cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped
+    /// when the invocation ends.
+    pub fn take_result(self) -> List<u8> ! AbiError {
+        return try do_take_result(self.token)
+    }
 }
 
 impl GlobalCtx {
@@ -3353,9 +3378,10 @@ impl GlobalCtx {
         try do_invocation_output(self.token, data)
     }
 
-    /// Reads part of a scratch buffer, for results too large to compute twice.
-    pub fn scratch_read(self, buffer: Scratch, offset: u64) -> List<u8> ! AbiError {
-        return try do_scratch_read(self.token, buffer, offset)
+    /// Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in
+    /// parts.
+    pub fn scratch_read(self, buffer: Scratch, offset: u64, len: u32) -> List<u8> ! AbiError {
+        return try do_scratch_read(self.token, buffer, offset, len)
     }
 
     /// Frees a scratch buffer before the invocation ends, which would free it anyway.
@@ -3722,6 +3748,15 @@ impl GlobalCtx {
     pub fn config_task_register(self, name: String) -> ConfigTask ! AbiError {
         return try do_config_task_register(self.token, name)
     }
+
+    /// The whole result of this invocation's last call whose `str`, `bytes` or layout result was
+    /// longer than its buffer, which the host kept, so the caller reads it without running the call
+    /// again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are
+    /// cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped
+    /// when the invocation ends.
+    pub fn take_result(self) -> List<u8> ! AbiError {
+        return try do_take_result(self.token)
+    }
 }
 
 impl WorldgenCtx {
@@ -3768,9 +3803,10 @@ impl WorldgenCtx {
         try do_invocation_output(self.token, data)
     }
 
-    /// Reads part of a scratch buffer, for results too large to compute twice.
-    pub fn scratch_read(self, buffer: Scratch, offset: u64) -> List<u8> ! AbiError {
-        return try do_scratch_read(self.token, buffer, offset)
+    /// Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in
+    /// parts.
+    pub fn scratch_read(self, buffer: Scratch, offset: u64, len: u32) -> List<u8> ! AbiError {
+        return try do_scratch_read(self.token, buffer, offset, len)
     }
 
     /// Frees a scratch buffer before the invocation ends, which would free it anyway.
@@ -3917,6 +3953,15 @@ impl WorldgenCtx {
     pub fn worldgen_density(self, function: RegistryEntry, x: i32, y: i32, z: i32) -> f64 ! AbiError {
         return try do_worldgen_density(self.token, function, x, y, z)
     }
+
+    /// The whole result of this invocation's last call whose `str`, `bytes` or layout result was
+    /// longer than its buffer, which the host kept, so the caller reads it without running the call
+    /// again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are
+    /// cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped
+    /// when the invocation ends.
+    pub fn take_result(self) -> List<u8> ! AbiError {
+        return try do_take_result(self.token)
+    }
 }
 
 impl NetCtx {
@@ -3963,9 +4008,10 @@ impl NetCtx {
         try do_invocation_output(self.token, data)
     }
 
-    /// Reads part of a scratch buffer, for results too large to compute twice.
-    pub fn scratch_read(self, buffer: Scratch, offset: u64) -> List<u8> ! AbiError {
-        return try do_scratch_read(self.token, buffer, offset)
+    /// Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in
+    /// parts.
+    pub fn scratch_read(self, buffer: Scratch, offset: u64, len: u32) -> List<u8> ! AbiError {
+        return try do_scratch_read(self.token, buffer, offset, len)
     }
 
     /// Frees a scratch buffer before the invocation ends, which would free it anyway.
@@ -4178,5 +4224,14 @@ impl NetCtx {
     /// Decides a login as the claimed authentication provider.
     pub fn auth_complete(self, connection: Connection, accept: bool, profile: List<u8>) ! AbiError {
         try do_auth_complete(self.token, connection, accept, profile)
+    }
+
+    /// The whole result of this invocation's last call whose `str`, `bytes` or layout result was
+    /// longer than its buffer, which the host kept, so the caller reads it without running the call
+    /// again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are
+    /// cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped
+    /// when the invocation ends.
+    pub fn take_result(self) -> List<u8> ! AbiError {
+        return try do_take_result(self.token)
     }
 }

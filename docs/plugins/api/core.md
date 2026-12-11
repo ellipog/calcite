@@ -140,22 +140,23 @@ Returns 0 on success.
 
 ## scratch_read
 
-Reads part of a scratch buffer, for results too large to compute twice.
+Reads up to `len` bytes of a scratch buffer starting at `offset`, for large results read in parts.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
 | 8 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_scratch_read(uint64_t ctx, uint64_t buffer, uint64_t offset, uint32_t len, uint8_t* out_ptr, size_t out_cap);
 ```
 
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `buffer` | [`handle:scratch`](README.md#handles) | The buffer. |
 | `offset` | `u64` | The first byte to read. |
+| `len` | `u32` | Maximum number of bytes to read. |
 
-Result: `bytes`. The bytes from `offset` to the end of the buffer.
+Result: `bytes`. At most `len` bytes from `offset`, or empty when `offset` is at or past the end.
 
 ## scratch_free
 
@@ -174,3 +175,17 @@ int32_t calcite_v1_scratch_free(uint64_t ctx, uint64_t buffer);
 | `buffer` | [`handle:scratch`](README.md#handles) | The buffer. |
 
 Returns 0 on success.
+
+## take_result
+
+The whole result of this invocation's last call whose `str`, `bytes` or layout result was longer than its buffer, which the host kept, so the caller reads it without running the call again. Gives `not_found` when nothing is kept. Kept bytes belong to the invocation, are cleared once a call fits them, stay kept if this call's buffer is too small, and are dropped when the invocation ends.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 135 | 1.0 | region, global, worldgen, net | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. The kept result bytes.
