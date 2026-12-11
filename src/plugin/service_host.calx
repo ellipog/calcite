@@ -1,0 +1,785 @@
+/// The host services of P7.7, P7.8 and P7.14 behind `plugin.abi_v1.HostV1` (CAL-1564): stored data,
+/// config, permissions, commands, text, random streams, the tick clock, tasks, messages and async
+/// I/O, each ABI function's method checked and answered here, for native and WASM plugins alike.
+///
+/// The loader (CAL-1563) owns plugins, their invocations and the rest of the ABI; it hands these
+/// functions to a `ServiceHost`, `begin`s and `end`s each invocation with it, and calls `tick`,
+/// `cut` and `barrier` where the tick loop has them (D50): `tick` as a tick starts, with its
+/// recorded wall clock; `cut` right after, which hands back the async completions to call plugins
+/// with; and `barrier` between ticks, which applies each region's writes and I/O in region order
+/// and hands back the messages to deliver. What a region's tick changes waits in that region's own
+/// state till the barrier, so regions running in parallel never touch one another's.
+module plugin.service_host
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{
+    ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
+    DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_TASK,
+    HANDLE_WORLD, HostV1, Invocation, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
+    MESSAGE_TARGET_PLAYER, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE,
+    STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
+    TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
+}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape}
+import plugin.commands.{CommandRegistry}
+import plugin.config.{PluginConfig}
+import plugin.permissions.{PermissionProvider, Permissions, RegionCache}
+import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Post, Randoms, Scheduler, Target}
+import plugin.storage.{DiskFiles, Owner, Pending, Store}
+import plugin.text.{component_bytes, markup as parse_markup, plain, read_component}
+import server.saving.{Save, Saving}
+
+/// What the services ask of the world about the handles plugins pass.
+pub interface World {
+    /// The UUID of the player `handle` names, or `none` where it's stale.
+    fn player_uuid(self, handle: u64) -> Uuid?
+
+    /// The operator level of the player `handle` names, 0 for none.
+    fn op_level(self, handle: u64) -> i32
+
+    /// The UUID of the entity `handle` names, or `none`.
+    fn entity_uuid(self, handle: u64) -> Uuid?
+
+    /// The world and place of the chunk `handle` names, or `none`.
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)?
+
+    /// The name of the world `handle` names, or `none`.
+    fn world_name(self, handle: u64) -> String?
+}
+
+// A plugin as the services know it: its folder, config and granted capabilities.
+struct Plugin {
+    folder: String
+    config: PluginConfig
+    granted: u64
+    targets: List<u8> = []
+}
+
+/// An invocation: its token, its plugin, the region it runs in (`none` for the global phase), its
+/// input, and what it gave back: its output and its command replies.
+pub struct Call {
+    pub token: CtxToken
+    pub plugin: String
+    pub region: u32?
+    pub input: List<u8>
+    pub output: List<u8>
+    pub replies: List<(List<u8>, bool)>
+    kept: List<u8>?
+}
+
+/// The services, behind `HostV1`.
+pub struct ServiceHost {
+    pub store: Store
+    pub permissions: Permissions
+    pub commands: CommandRegistry
+    pub randoms: Randoms
+    pub clock: Clock
+    pub scheduler: Scheduler
+    pub post: Post
+    pub io: AsyncIo
+    /// Lines plugins logged: the plugin, the level and the line.
+    pub logs: List<(String, u32, String)>
+    /// Commands plugins asked to run as the console, run at the barrier.
+    pub console: List<String>
+    files: DiskFiles
+    world: dyn World
+    provider: dyn PermissionProvider?
+    plugins: Map<String, Plugin>
+    calls: Map<u32, Call>
+    serial: u32
+    next_slot: u32
+    next_command: u32
+    pending: SortedMap<u32, Pending>
+    queues: SortedMap<u32, IoQueue>
+    caches: Map<u32, RegionCache>
+    features: u64
+}
+
+// The region key the global phase's permission answers are cached under.
+const GLOBAL_CACHE: u32 = 4294967295
+
+impl ServiceHost {
+    /// The services of a server whose world's folder is in `universe`, plugins in `plugins`, with
+    /// the world's `seed`, asking `world` about handles; `replays` for a `--replay`.
+    pub fn new(universe: String, plugins: String, seed: i64, replays: bool, world: own dyn World) -> ServiceHost {
+        return ServiceHost {
+            store: Store.new(),
+            permissions: Permissions.new(),
+            commands: CommandRegistry.new(),
+            randoms: Randoms.new(seed),
+            clock: Clock(),
+            scheduler: Scheduler.new(),
+            post: Post.new(),
+            io: AsyncIo.new(plugins.copy(), replays),
+            logs: [],
+            console: [],
+            files: DiskFiles { root: universe.copy() },
+            world: world,
+            provider: none,
+            plugins: Map<String, Plugin>(),
+            calls: Map<u32, Call>(),
+            serial: 0,
+            next_slot: 1,
+            next_command: 1,
+            pending: SortedMap<u32, Pending>(),
+            queues: SortedMap<u32, IoQueue>(),
+            caches: Map<u32, RegionCache>(),
+            features: FEATURES_ALL,
+        }
+    }
+
+    /// Adds plugin `id`, whose folder is `folder` and capabilities `granted`, reading its config:
+    /// why its config can't be read, if it can't, and its global data loaded.
+    pub fn add_plugin(mut self, id: String, folder: String, granted: u64) -> String? {
+        let (config, problem) = PluginConfig.open(folder.copy())
+        self.plugins.insert(id.copy(), Plugin { folder: folder.copy(), config: config, granted: granted })
+        let loaded = self.store.load(self.files, id, Owner.Global)
+        return problem ?? loaded
+    }
+
+    /// Drops plugin `id` as it unloads: its commands, nodes, tasks, mail, I/O and streams. Its
+    /// saved data stays with the host.
+    pub fn remove_plugin(mut self, id: String) {
+        _ = self.plugins.remove(id.copy())
+        self.commands.unregister(id)
+        self.permissions.unregister(id)
+        self.scheduler.drop_plugin(id)
+        self.post.drop_plugin(id)
+        for queue in mut self.queues.values() {
+            queue.drop_plugin(id)
+        }
+        self.io.drop_plugin(id)
+        self.randoms.forget(id)
+    }
+
+    /// Loads what every plugin keeps for `owner`, as a player joins or a chunk loads: why a file
+    /// that's there didn't read, for each that didn't.
+    pub fn joined(mut self, owner: Owner) -> List<String> {
+        var problems = List<String>()
+        var ids = List<String>()
+        for (id, _) in self.plugins {
+            ids.push(id.copy())
+        }
+        ids.sort()
+        for id in ids {
+            if let p = self.store.load(self.files, id, owner) {
+                problems.push(p)
+            }
+        }
+        return problems
+    }
+
+    /// Lets go of `owner` as it goes away, a player logging out, an entity removed or a chunk
+    /// unloading: its session records and tasks are dropped, and its saved records unloaded once
+    /// they're flushed.
+    pub fn left(mut self, owner: Owner) {
+        self.store.end_session(owner)
+        for pending in mut self.pending.values() {
+            pending.end_session(owner)
+        }
+        let follows = match owner {
+            Owner.Player(id) => some(Follows.Player(id)),
+            Owner.Entity(id) => some(Follows.Entity(id)),
+            Owner.Chunk(w, x, z) => some(Follows.Chunk(w.copy(), x, z)),
+            _ => none,
+        }
+        if let f = follows {
+            self.scheduler.drop_owner(f)
+        }
+        var ids = List<String>()
+        for (id, _) in self.plugins {
+            ids.push(id.copy())
+        }
+        for id in ids {
+            self.store.unload(id, owner)
+        }
+    }
+
+    /// Hand changed files to the saver in key order.
+    pub fn flush(mut self, saving: mut Saving) {
+        for (key, bytes, receipt) in self.store.flush() {
+            saving.save(Save.Plugin(key.copy(), bytes.copy(), receipt.copy()))
+        }
+    }
+
+    /// Stops async I/O's thread, as the server stops.
+    pub fn stop(mut self) {
+        self.io.stop()
+    }
+
+    /// Makes `provider` the permission provider, as a plugin claims `permissions`, or none.
+    pub fn set_provider(mut self, provider: own dyn PermissionProvider?) {
+        self.provider = provider
+        self.permissions.changed()
+        for c in mut self.caches.values() {
+            c.clear()
+        }
+    }
+
+    /// Limits the features this host gives, as `has_feature` and `check_call` see them.
+    pub fn set_features(mut self, features: u64) {
+        self.features = features
+    }
+
+    /// Starts an invocation of `plugin` in `scope`, in region `region` for a region's, during its
+    /// load if `load`, with `input`: the token to call it with.
+    pub fn begin(mut self, plugin: String, scope: u32, region: u32?, load: bool, input: List<u8>) -> CtxToken {
+        self.serial += 1
+        let slot = self.next_slot
+        self.next_slot += 1
+        let token = CtxToken.make(scope, load, self.serial, slot)
+        self.calls.insert(slot, Call { token: token, plugin: plugin.copy(), region: region, input: input.copy(), output: [], replies: [], kept: none })
+        return token
+    }
+
+    /// Ends the invocation `token` names: what it gave back, or `none` for one that's ended.
+    pub fn end(mut self, token: CtxToken) -> Call? {
+        let call = self.calls.remove(token.slot()) else return none
+        if call.token.raw != token.raw {
+            self.calls.insert(token.slot(), call)
+            return none
+        }
+        if token.in_load() {
+            if let p = mut self.plugins.find(call.plugin) {
+                p.targets = call.output.copy()
+            }
+        }
+        return some(call)
+    }
+
+    /// Starts tick `tick`, whose wall clock, as the input log has it, is `now_ms`: what's due of the
+    /// plugins' tasks, to call them with in order.
+    pub fn tick(mut self, tick: i64, now_ms: i64) -> List<Firing> {
+        self.store.collect()
+        self.clock.begin(tick, now_ms)
+        for c in mut self.caches.values() {
+            c.begin(u64.wrap(tick))
+        }
+        return self.scheduler.due(tick)
+    }
+
+    /// The tick's cut: the async completions since the last, through `tape`, the input log.
+    pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
+        return self.io.cut(mut tape)
+    }
+
+    /// Makes `c`'s result current for `async_result` while calling the plugin with `c`.
+    pub fn deliver(mut self, c: Completion) {
+        self.io.deliver(c)
+    }
+
+    /// The barrier: each region's writes and I/O applied in ascending region order, reloaded
+    /// configs made current, and the plugins' messages handed over where `finder` finds their
+    /// targets.
+    pub fn barrier(mut self, finder: dyn Finder) -> List<Delivery> {
+        var regions = List<u32>()
+        for (r, _) in self.pending {
+            regions.push(r)
+        }
+        for r in regions {
+            self.store.apply(self.files, mut self.pending[r])
+        }
+        var io_regions = List<u32>()
+        for (r, _) in self.queues {
+            io_regions.push(r)
+        }
+        for r in io_regions {
+            self.io.adopt(mut self.queues[r])
+        }
+        for p in mut self.plugins.values() {
+            _ = p.config.barrier()
+        }
+        return self.post.deliver(finder)
+    }
+
+    /// Stages a reload of `plugin`'s config for the barrier: `none`, or why it's refused.
+    pub fn reload_config(mut self, plugin: String) -> String? {
+        if not self.plugins.contains(plugin) {
+            return some("there's no plugin {plugin}")
+        }
+        return self.plugins[plugin].config.reload()
+    }
+
+    // The invocation `ctx` names, which `dispatch` has checked is live.
+    fn call(self, ctx: CtxToken) -> Call? {
+        let c = self.calls.find(ctx.slot()) else return none
+        if c.token.raw != ctx.raw {
+            return none
+        }
+        return some(c.copy())
+    }
+
+    fn plugin_of(self, ctx: CtxToken) -> String {
+        if let c = self.calls.find(ctx.slot()) {
+            return c.plugin.copy()
+        }
+        return String()
+    }
+
+    fn region_of(self, ctx: CtxToken) -> u32? {
+        if ctx.scope() != SCOPE_REGION {
+            return none
+        }
+        if let c = self.calls.find(ctx.slot()) {
+            return c.region
+        }
+        return none
+    }
+
+    // The owner a data call's `owner` and `key` name, or the status of why not.
+    fn owner_of(self, owner: u32, key: u64) -> Owner ! i32 {
+        let h = AbiHandle { raw: key }
+        if owner == DATA_OWNER_GLOBAL {
+            if key != 0 {
+                fail STATUS_BAD_ARGUMENT
+            }
+            return Owner.Global
+        }
+        if owner == DATA_OWNER_PLAYER {
+            if not h.is(HANDLE_PLAYER) {
+                fail STATUS_BAD_HANDLE
+            }
+            let id = self.world.player_uuid(key) else fail STATUS_STALE_HANDLE
+            return Owner.Player(id)
+        }
+        if owner == DATA_OWNER_ENTITY {
+            if not h.is(HANDLE_ENTITY) {
+                fail STATUS_BAD_HANDLE
+            }
+            let id = self.world.entity_uuid(key) else fail STATUS_STALE_HANDLE
+            return Owner.Entity(id)
+        }
+        if owner == DATA_OWNER_CHUNK {
+            if not h.is(HANDLE_CHUNK) {
+                fail STATUS_BAD_HANDLE
+            }
+            let (w, x, z) = self.world.chunk_at(key) else fail STATUS_STALE_HANDLE
+            return Owner.Chunk(w, x, z)
+        }
+        if owner == DATA_OWNER_WORLD {
+            if not h.is(HANDLE_WORLD) {
+                fail STATUS_BAD_HANDLE
+            }
+            let w = self.world.world_name(key) else fail STATUS_STALE_HANDLE
+            return Owner.World(w)
+        }
+        fail STATUS_BAD_ARGUMENT
+    }
+
+    // What a task's `owner` and `key` follow, or the status of why not.
+    fn follows_of(self, owner: u32, key: u64) -> Follows ! i32 {
+        if owner == TASK_OWNER_GLOBAL {
+            return Follows.Global
+        }
+        let o = try self.owner_of(if owner == TASK_OWNER_PLAYER { DATA_OWNER_PLAYER } else if owner == TASK_OWNER_ENTITY { DATA_OWNER_ENTITY } else if owner == TASK_OWNER_CHUNK { DATA_OWNER_CHUNK } else { 99 }, key)
+        return match o {
+            Owner.Player(id) => Follows.Player(id),
+            Owner.Entity(id) => Follows.Entity(id),
+            Owner.Chunk(w, x, z) => Follows.Chunk(w, x, z),
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+    }
+
+    // Where a message's `target` and `key` go, or the status of why not.
+    fn target_of(self, target: u32, key: u64) -> Target ! i32 {
+        if target == MESSAGE_TARGET_GLOBAL {
+            return Target.Global
+        }
+        let o = try self.owner_of(if target == MESSAGE_TARGET_PLAYER { DATA_OWNER_PLAYER } else if target == MESSAGE_TARGET_ENTITY { DATA_OWNER_ENTITY } else if target == MESSAGE_TARGET_CHUNK { DATA_OWNER_CHUNK } else { 99 }, key)
+        return match o {
+            Owner.Player(id) => Target.Player(id),
+            Owner.Entity(id) => Target.Entity(id),
+            Owner.Chunk(w, x, z) => Target.Chunk(w, x, z),
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+    }
+
+    fn place_of(self, ctx: CtxToken) -> String {
+        return match self.region_of(ctx) {
+            some(r) => "region {r}",
+            none => String("global"),
+        }
+    }
+}
+
+fn handle_of(kind: u32, id: u64) -> AbiHandle {
+    return AbiHandle.make(kind, u32.wrap(id), u32.wrap(id >> 32) + 1)
+}
+
+fn id_of(h: AbiHandle) -> u64 {
+    return (u64(h.generation() - 1) << 32) | u64(h.index())
+}
+
+impl HostV1 for ServiceHost {
+    fn invocation(self, ctx: CtxToken) -> Invocation? {
+        let c = self.calls.find(ctx.slot()) else return none
+        var granted: u64 = 0
+        if let p = self.plugins.find(c.plugin) {
+            granted = p.granted
+        }
+        return some(Invocation { token: c.token, granted: granted, features: self.features })
+    }
+
+    fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
+        if let c = mut self.calls.find(ctx.slot()) {
+            if c.token.raw == ctx.raw {
+                c.kept = some(data.copy())
+            }
+        }
+    }
+
+    fn take_kept(mut self, ctx: CtxToken) -> List<u8>? {
+        if let c = mut self.calls.find(ctx.slot()) {
+            if c.token.raw == ctx.raw {
+                return c.kept.take()
+            }
+        }
+        return none
+    }
+
+    fn abi_version(mut self, ctx: CtxToken, out: mut u32) -> i32 {
+        out = ABI_VERSION
+        return STATUS_OK
+    }
+
+    fn has_feature(mut self, ctx: CtxToken, feature: u32) -> i32 {
+        return if feature < 64 and (self.features >> u64(feature)) & 1 == 1 { 1 } else { 0 }
+    }
+
+    fn has_capability(mut self, ctx: CtxToken, capability: u32) -> i32 {
+        let granted = match self.invocation(ctx) {
+            some(i) => i.granted,
+            none => 0,
+        }
+        return if capability < 64 and (granted >> u64(capability)) & 1 == 1 { 1 } else { 0 }
+    }
+
+    fn log(mut self, ctx: CtxToken, level: u32, message: String) -> i32 {
+        self.logs.push((self.plugin_of(ctx), level, message.copy()))
+        return STATUS_OK
+    }
+
+    fn plugin_id(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        out = self.plugin_of(ctx)
+        return STATUS_OK
+    }
+
+    fn invocation_input(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let c = self.call(ctx) else return STATUS_INTERNAL
+        out = c.input.copy()
+        return STATUS_OK
+    }
+
+    fn invocation_output(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
+        if let c = mut self.calls.find(ctx.slot()) {
+            c.output = data.copy()
+        }
+        return STATUS_OK
+    }
+
+    // Scratch slot 0, generation 1 is the SDK load result, private to this plugin.
+    // It changes only at load and is discarded with the plugin on unload.
+    fn scratch_read(mut self, ctx: CtxToken, buffer: AbiHandle, offset: u64, len: u32, out: mut List<u8>) -> i32 {
+        if buffer.raw != 0x0800000100000000 {
+            return STATUS_BAD_HANDLE
+        }
+        let c = self.calls.find(ctx.slot()) else return STATUS_INTERNAL
+        if c.token.raw != ctx.raw {
+            return STATUS_INTERNAL
+        }
+        let p = self.plugins.find(c.plugin) else return STATUS_NOT_FOUND
+        out.clear()
+        if offset < u64(p.targets.len()) {
+            let end = (offset + u64(len)).min(u64(p.targets.len()))
+            out = p.targets[usize.wrap(offset)..usize.wrap(end)].copy()
+        }
+        return STATUS_OK
+    }
+
+    fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        out = self.clock.tick
+        return STATUS_OK
+    }
+
+    fn server_now_millis(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        out = self.clock.now_ms
+        return STATUS_OK
+    }
+
+    fn random_u64(mut self, ctx: CtxToken, out: mut u64) -> i32 {
+        out = self.randoms.next(self.plugin_of(ctx), self.place_of(ctx))
+        return STATUS_OK
+    }
+
+    fn random_bytes(mut self, ctx: CtxToken, len: u32, out: mut List<u8>) -> i32 {
+        if len > 65536 {
+            return STATUS_BAD_ARGUMENT
+        }
+        out = self.randoms.bytes(self.plugin_of(ctx), self.place_of(ctx), usize(len))
+        return STATUS_OK
+    }
+
+    fn text_parse(mut self, ctx: CtxToken, markup: String, out: mut List<u8>) -> i32 {
+        out = component_bytes(parse_markup(markup))
+        return STATUS_OK
+    }
+
+    fn text_plain(mut self, ctx: CtxToken, text: List<u8>, out: mut String) -> i32 {
+        let c = match read_component(text) {
+            ok(c) => c,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        out = plain(c)
+        return STATUS_OK
+    }
+
+    fn command_register(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let h = handle_of(HANDLE_COMMAND, u64(self.next_command))
+        let (status, why) = self.commands.register(plugin, h.raw, spec)
+        if status != STATUS_OK {
+            if let w = why {
+                self.logs.push((plugin, 3, w))
+            }
+            return status
+        }
+        self.next_command += 1
+        out = h
+        return STATUS_OK
+    }
+
+    fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {
+        if let err(_) = read_component(text) {
+            return STATUS_BAD_ARGUMENT
+        }
+        if let c = mut self.calls.find(ctx.slot()) {
+            c.replies.push((text.copy(), failure))
+        }
+        return STATUS_OK
+    }
+
+    fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {
+        if line.is_empty() or line.contains("\n") {
+            return STATUS_BAD_ARGUMENT
+        }
+        self.console.push(line.copy())
+        return STATUS_OK
+    }
+
+    fn permission_register(mut self, ctx: CtxToken, node: String, granted_to: u32) -> i32 {
+        return self.permissions.register(self.plugin_of(ctx), node, granted_to)
+    }
+
+    fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
+        if not player.is(HANDLE_PLAYER) {
+            return STATUS_BAD_HANDLE
+        }
+        let id = self.world.player_uuid(player.raw) else return STATUS_STALE_HANDLE
+        let level = self.world.op_level(player.raw)
+        let key = self.region_of(ctx) ?? GLOBAL_CACHE
+        var cache = self.caches.remove(key) ?? RegionCache.new()
+        cache.begin(u64.wrap(self.clock.tick))
+        let has = self.permissions.check(mut cache, mut self.provider, player.raw, id, level, node)
+        self.caches.insert(key, cache)
+        return if has { 1 } else { 0 }
+    }
+
+    fn data_read(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
+        let o = match self.owner_of(owner, key) {
+            ok(v) => v,
+            err(s) => return s,
+        }
+        let plugin = self.plugin_of(ctx)
+        if let r = self.region_of(ctx) {
+            if let p = self.pending.find(r) {
+                out = self.store.read_through(p, self.files, plugin, o, lifetime, name)
+                return i32.wrap(u64(out.len()))
+            }
+        }
+        out = self.store.read(self.files, plugin, o, lifetime, name)
+        return i32.wrap(u64(out.len()))
+    }
+
+    fn data_write(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
+        let o = match self.owner_of(owner, key) {
+            ok(v) => v,
+            err(s) => return s,
+        }
+        let plugin = self.plugin_of(ctx)
+        if let r = self.region_of(ctx) {
+            var p: Pending? = some(self.pending.remove(r) ?? Pending.new())
+            let status = self.store.write(self.files, mut p, plugin, o, lifetime, name, nbt)
+            self.pending.insert(r, p ?? Pending.new())
+            return status
+        }
+        var direct: Pending? = none
+        return self.store.write(self.files, mut direct, plugin, o, lifetime, name, nbt)
+    }
+
+    fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
+        let o = match self.owner_of(owner, key) {
+            ok(v) => v,
+            err(s) => return s,
+        }
+        let plugin = self.plugin_of(ctx)
+        if let r = self.region_of(ctx) {
+            var p: Pending? = some(self.pending.remove(r) ?? Pending.new())
+            let status = self.store.remove(self.files, mut p, plugin, o, lifetime, name)
+            self.pending.insert(r, p ?? Pending.new())
+            return status
+        }
+        var direct: Pending? = none
+        return self.store.remove(self.files, mut direct, plugin, o, lifetime, name)
+    }
+
+    fn config_read(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let p = self.plugins.find(plugin) else return STATUS_NOT_FOUND
+        out = p.config.text()
+        return STATUS_OK
+    }
+
+    fn config_write_default(mut self, ctx: CtxToken, toml: String) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        if not self.plugins.contains(plugin) {
+            return STATUS_NOT_FOUND
+        }
+        return match self.plugins[plugin].config.write_default(toml) {
+            ok => STATUS_OK,
+            err(e) => {
+                self.logs.push((plugin, 4, e.copy()))
+                if e.contains("isn't TOML") { STATUS_BAD_ARGUMENT } else { STATUS_IO_ERROR }
+            },
+        }
+    }
+
+    fn task_schedule(mut self, ctx: CtxToken, owner: u32, key: u64, delay: u32, period: u32, callback: u32, captures: List<u8>, out: mut AbiHandle) -> i32 {
+        let follows = match self.follows_of(owner, key) {
+            ok(f) => f,
+            err(s) => return s,
+        }
+        if captures.len() > 65536 {
+            return STATUS_BAD_ARGUMENT
+        }
+        let (status, id) = self.scheduler.schedule(self.plugin_of(ctx), follows, self.clock.tick, delay, period, callback, captures)
+        if status != STATUS_OK {
+            return status
+        }
+        out = handle_of(HANDLE_TASK, id)
+        return STATUS_OK
+    }
+
+    fn task_cancel(mut self, ctx: CtxToken, task: AbiHandle) -> i32 {
+        if not task.is(HANDLE_TASK) {
+            return STATUS_BAD_HANDLE
+        }
+        let status = self.scheduler.cancel(self.plugin_of(ctx), id_of(task))
+        return if status == STATUS_NOT_FOUND { STATUS_STALE_HANDLE } else { status }
+    }
+
+    fn message_send(mut self, ctx: CtxToken, target: u32, key: u64, channel: u32, payload: List<u8>, flags: u32) -> i32 {
+        let to = match self.target_of(target, key) {
+            ok(t) => t,
+            err(s) => return s,
+        }
+        if flags > 3 or payload.len() > 1048576 {
+            return STATUS_BAD_ARGUMENT
+        }
+        let plugin = self.plugin_of(ctx)
+        let from = self.region_of(ctx) ?? 0
+        self.post.send(from, Message { plugin: plugin.copy(), from_plugin: plugin, target: to, channel: channel, payload: payload.copy(), flags: flags })
+        return STATUS_OK
+    }
+
+    fn message_send_plugin(mut self, ctx: CtxToken, plugin: String, channel: u32, payload: List<u8>) -> i32 {
+        if not self.plugins.contains(plugin) {
+            return STATUS_NOT_FOUND
+        }
+        if payload.len() > 1048576 {
+            return STATUS_BAD_ARGUMENT
+        }
+        let from = self.region_of(ctx) ?? 0
+        self.post.send(from, Message { plugin: plugin.copy(), from_plugin: self.plugin_of(ctx), target: Target.Global, channel: channel, payload: payload.copy(), flags: 0 })
+        return STATUS_OK
+    }
+
+    fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        var q = self.queue_for(ctx)
+        let (status, h) = self.io.http(mut q, plugin, request, callback)
+        self.put_queue(ctx, q)
+        out = AbiHandle { raw: h }
+        return status
+    }
+
+    fn async_file(mut self, ctx: CtxToken, op: u32, path: String, data: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        var q = self.queue_for(ctx)
+        let (status, h) = self.io.file(mut q, plugin, op, path, data, callback)
+        self.put_queue(ctx, q)
+        out = AbiHandle { raw: h }
+        return status
+    }
+
+    fn async_sql(mut self, ctx: CtxToken, sql: String, params: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        var q = self.queue_for(ctx)
+        let (status, h) = self.io.sql(mut q, plugin, sql, params, callback)
+        self.put_queue(ctx, q)
+        out = AbiHandle { raw: h }
+        return status
+    }
+
+    fn async_socket(mut self, ctx: CtxToken, kind: u32, address: String, callback: u32, out: mut AbiHandle) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        var q = self.queue_for(ctx)
+        let (status, h) = self.io.socket(mut q, plugin, kind, address, callback)
+        self.put_queue(ctx, q)
+        out = AbiHandle { raw: h }
+        return status
+    }
+
+    fn async_send(mut self, ctx: CtxToken, op: AbiHandle, data: List<u8>) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        var q = self.queue_for(ctx)
+        let status = self.io.send(mut q, plugin, op.raw, data)
+        self.put_queue(ctx, q)
+        return status
+    }
+
+    fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
+        return self.io.result(self.plugin_of(ctx), op.raw, mut out)
+    }
+
+    fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        var q = self.queue_for(ctx)
+        let status = self.io.cancel(mut q, plugin, op.raw)
+        self.put_queue(ctx, q)
+        return status
+    }
+}
+
+impl ServiceHost {
+    // The I/O queue of the region `ctx` runs in, taken out to use, or `none` for the global phase.
+    fn queue_for(mut self, ctx: CtxToken) -> IoQueue? {
+        let r = self.region_of(ctx) else return none
+        return some(self.queues.remove(r) ?? IoQueue.new(r))
+    }
+
+    // Puts a region's queue back.
+    fn put_queue(mut self, ctx: CtxToken, q: own IoQueue?) {
+        let r = self.region_of(ctx) else return
+        if let queue = q {
+            self.queues.insert(r, queue)
+        }
+    }
+
+    /// Takes a capability back from `plugin`, as the operator does: its calls that need it fail with
+    /// `missing_capability` from then on.
+    pub fn revoke(mut self, plugin: String, capability: u32) {
+        if capability < 64 and self.plugins.contains(plugin) {
+            self.plugins[plugin].granted = self.plugins[plugin].granted & ~(1u64 << u64(capability))
+        }
+    }
+}

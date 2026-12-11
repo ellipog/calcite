@@ -1,0 +1,428 @@
+/// Plugins' configs (CAL-1564): `plugins/<id>/config.toml`, which a plugin reads with
+/// `config_read` and writes its defaults to with `config_write_default` as it loads; the SDK's
+/// `@config` decodes it, with `@derived` fields set after.
+///
+/// - **Defaults.** On the first run the defaults are written as they are, comments and all. An
+///   older file keeps its text, comments and values, and gets each key it lacks added: a top-level
+///   one before the first table, one of a table the file has after that table's header, and the
+///   rest under their tables at the end.
+/// - **Live reload.** `reload` reads the file again and checks it's TOML; one that isn't is
+///   refused, the old config kept, and why returned. A good one is staged, and `barrier` makes it
+///   the config, so every region and the global phase see the same text for a whole tick.
+module plugin.config
+
+import std.fs.{FsError, make_dir_all, read_text, write_text}
+import std.path
+import std.toml.{Toml, parse as toml_parse, write as toml_write}
+
+/// A plugin's config: the text in force this tick, and a reload waiting for the barrier.
+pub struct PluginConfig {
+    /// The file, `plugins/<id>/config.toml`.
+    pub file: String
+    current: String
+    staged: String?
+    // How many times the config changed, which the plugin can compare to see a reload.
+    changes: u64
+    // Why an existing file couldn't be read when opened, so `write_default` won't overwrite it.
+    unreadable: String?
+}
+
+impl PluginConfig {
+    /// The config of the plugin whose folder is `folder`, `plugins/<id>`, read from its file if
+    /// there's one; empty otherwise. Gives why a file that's there can't be read.
+    pub fn open(folder: String) -> (PluginConfig, String?) {
+        let file = path.join(folder, "config.toml")
+        var c = PluginConfig { file: file.copy(), current: String(), staged: none, changes: 0, unreadable: none }
+        var problem: String? = none
+        match read_text(file.copy()) {
+            ok(some(t)) => {
+                match toml_parse(t.copy()) {
+                    ok(_) => c.current = t,
+                    err(e) => problem = some("{file}:{e.line}:{e.column}: {e.message}"),
+                }
+            },
+            ok(none) => problem = some("{file} isn't UTF-8"),
+            err(FsError.NotFound) => {},
+            err(e) => problem = some("{file}: {e}"),
+        }
+        c.unreadable = problem.copy()
+        return (c, problem)
+    }
+
+    /// The config's text this tick, what `config_read` gives.
+    pub fn text(self) -> String {
+        return self.current.copy()
+    }
+
+    /// How many times the config changed since it was opened.
+    pub fn generation(self) -> u64 {
+        return self.changes
+    }
+
+    /// `config_write_default`: writes `defaults` where there's no file yet, or adds each key the
+    /// file lacks, keeping its text. The config is the file's text after. Gives why it couldn't:
+    /// `defaults` that aren't TOML, an existing file that couldn't be read, or a file that can't
+    /// be written.
+    pub fn write_default(mut self, defaults: String) ! String {
+        if let why = self.unreadable {
+            fail why.copy()
+        }
+        let wanted = match toml_parse(defaults.copy()) {
+            ok(t) => t,
+            err(e) => fail "the plugin's default config isn't TOML: line {e.line}: {e.message}",
+        }
+        var out = self.current.copy()
+        if out.trim().is_empty() {
+            out = defaults.copy()
+        } else {
+            let have = match toml_parse(out.copy()) {
+                ok(t) => t,
+                err(e) => fail "{self.file}:{e.line}: {e.message}",
+            }
+            out = merge_missing(out, have, wanted)
+            let merged = match toml_parse(out.copy()) {
+                ok(t) => t,
+                err(e) => fail "{self.file}:{e.line}: {e.message}",
+            }
+            var absent = List<(KeyPath, Toml)>()
+            missing_keys(merged, wanted, [], mut absent)
+            if not absent.is_empty() {
+                fail "{self.file}: missing default {absent[0].0.name}"
+            }
+        }
+        if out == self.current {
+            return
+        }
+        if let err(e) = make_dir_all(path.parent_dir(self.file.copy()) ?? String(".")) {
+            fail "{self.file}: {e}"
+        }
+        if let err(e) = write_text(self.file.copy(), out.copy()) {
+            fail "{self.file}: {e}"
+        }
+        self.current = out
+        self.changes += 1
+    }
+
+    /// Reads the file again for a live reload, staging it for `barrier`: `none`, or why it's
+    /// refused, keeping the config as it is: a file that's gone, isn't UTF-8 or isn't TOML.
+    pub fn reload(mut self) -> String? {
+        let text = match read_text(self.file.copy()) {
+            ok(some(t)) => t,
+            ok(none) => return some("{self.file} isn't UTF-8"),
+            err(e) => return some("{self.file}: {e}"),
+        }
+        if let err(e) = toml_parse(text.copy()) {
+            return some("{self.file}:{e.line}:{e.column}: {e.message}")
+        }
+        self.staged = some(text)
+        return none
+    }
+
+    /// Stages `text` as the next config, as a reload from elsewhere does, such as the management
+    /// API, where it's TOML: `none`, or why not.
+    pub fn stage(mut self, text: String) -> String? {
+        if let err(e) = toml_parse(text.copy()) {
+            return some("line {e.line}:{e.column}: {e.message}")
+        }
+        self.staged = some(text.copy())
+        return none
+    }
+
+    /// Whether a reload is waiting for the barrier.
+    pub fn pending(self) -> bool {
+        return self.staged != none
+    }
+
+    /// At the barrier: makes a staged reload the config. Whether the config changed.
+    pub fn barrier(mut self) -> bool {
+        let next = self.staged.take() else return false
+        self.unreadable = none
+        if next == self.current {
+            return false
+        }
+        self.current = next
+        self.changes += 1
+        return true
+    }
+}
+
+// A key's place: its tables, then its name.
+struct KeyPath {
+    tables: List<String>
+    name: String
+}
+
+// Each scalar or array key `wanted` has that `have` doesn't, in `wanted`'s order. A table `have`
+// lacks whole counts as one missing key.
+fn missing_keys(have: Toml, wanted: Toml, at: List<String>, out: mut List<(KeyPath, Toml)>) {
+    let w = match wanted {
+        Toml.Table(m) => m.copy(),
+        _ => return,
+    }
+    for (k, v) in w {
+        var theirs: Toml? = none
+        if let Toml.Table(h) = have {
+            if let found = h.find(k.copy()) {
+                theirs = some(found.copy())
+            }
+        }
+        match theirs {
+            some(t) => {
+                match v {
+                    Toml.Table(_) => {
+                        var deeper = at.copy()
+                        deeper.push(k.copy())
+                        missing_keys(t, v, deeper, mut out)
+                    },
+                    _ => {},
+                }
+            },
+            none => out.push((KeyPath { tables: at.copy(), name: k.copy() }, v.copy())),
+        }
+    }
+}
+
+// `key = value` as TOML writes it, for a value that isn't a table; a table as its own section.
+fn key_line(name: String, value: Toml) -> String {
+    var m = LinkedMap<String, Toml>()
+    m.insert(name.copy(), value.copy())
+    return toml_write(Toml.Table(m))
+}
+
+// A table the config lacks whole, at the end: its keys under its header, then its own tables.
+fn append_table(name: String, t: LinkedMap<String, Toml>, out: mut List<String>) {
+    if not out.is_empty() and not out[out.len() - 1].trim().is_empty() {
+        out.push(String())
+    }
+    out.push("[{name}]")
+    var inner = List<(String, LinkedMap<String, Toml>)>()
+    for (k, v) in t {
+        match v {
+            Toml.Table(sub) => inner.push(("{name}.{k}", sub.copy())),
+            _ => out.push(key_line(k, v).trim_end().copy()),
+        }
+    }
+    for (n, sub) in inner {
+        append_table(n, sub, mut out)
+    }
+}
+
+// The table a header line names, as dotted names, or `none` for a line that isn't one.
+fn header_of(line: String) -> List<String>? {
+    let t = line.trim()
+    if not t.starts_with("[") or t.starts_with("[[") {
+        return none
+    }
+    let end = t.find("]") else return none
+    var names = List<String>()
+    for part in t[1..end].split(".") {
+        var p = part.trim().copy()
+        if p.len() >= 2 and ((p.starts_with("\"") and p.ends_with("\"")) or (p.starts_with("'") and p.ends_with("'"))) {
+            p = p[1..p.len() - 1].copy()
+        }
+        names.push(p)
+    }
+    return some(names)
+}
+
+// Advances multi-line string state (`0` none, `1` `"""`, `2` `'''`) across `line`.
+fn scan_multiline(line: String, ml: mut u8) {
+    let n = line.len()
+    var i: usize = 0
+    while i < n {
+        if ml == 1 {
+            let b = line.byte_at(i)
+            if b == 92 {
+                i += 2
+                continue
+            }
+            if b == 34 and i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34 {
+                var q: usize = 3
+                while q < 5 and i + q < n and line.byte_at(i + q) == 34 {
+                    q += 1
+                }
+                i += q
+                ml = 0
+                continue
+            }
+            i += 1
+            continue
+        }
+        if ml == 2 {
+            let b = line.byte_at(i)
+            if b == 39 and i + 2 < n and line.byte_at(i + 1) == 39 and line.byte_at(i + 2) == 39 {
+                var q: usize = 3
+                while q < 5 and i + q < n and line.byte_at(i + q) == 39 {
+                    q += 1
+                }
+                i += q
+                ml = 0
+                continue
+            }
+            i += 1
+            continue
+        }
+        let b = line.byte_at(i)
+        if b == 35 {
+            break
+        }
+        if b == 34 {
+            if i + 2 < n and line.byte_at(i + 1) == 34 and line.byte_at(i + 2) == 34 {
+                ml = 1
+                i += 3
+                continue
+            }
+            i += 1
+            while i < n {
+                let c = line.byte_at(i)
+                if c == 92 {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if c == 34 {
+                    break
+                }
+            }
+            continue
+        }
+        if b == 39 {
+            if i + 2 < n and line.byte_at(i + 1) == 39 and line.byte_at(i + 2) == 39 {
+                ml = 2
+                i += 3
+                continue
+            }
+            i += 1
+            while i < n {
+                let c = line.byte_at(i)
+                i += 1
+                if c == 39 {
+                    break
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+/// `text`, the config `have` is, with each key of `wanted` it lacks added as the module's top
+/// says, and its other lines left as they are.
+pub fn merge_missing(text: String, have: Toml, wanted: Toml) -> String {
+    var missing = List<(KeyPath, Toml)>()
+    missing_keys(have, wanted, [], mut missing)
+    if missing.is_empty() {
+        return text.copy()
+    }
+    let lines = text.split("\n")
+    // The last line of each table's section, by its dotted name: its header, or its last key.
+    var headers = Map<String, usize>()
+    var first_header: usize? = none
+    var current: String? = none
+    var ml: u8 = 0
+    for i in 0..lines.len() {
+        if ml == 0 {
+            if lines[i].trim().starts_with("[[") {
+                current = none
+                if first_header == none {
+                    first_header = some(i)
+                }
+            } else if let names = header_of(lines[i]) {
+                let name = names.join(".")
+                headers.insert(name.copy(), i)
+                current = some(name)
+                if first_header == none {
+                    first_header = some(i)
+                }
+            } else if let name = current {
+                if not lines[i].trim().is_empty() {
+                    headers.insert(name.copy(), i)
+                }
+            }
+        } else if let name = current {
+            headers.insert(name.copy(), i)
+        }
+        scan_multiline(lines[i], mut ml)
+    }
+    // What goes after each line, by its index, and at the end.
+    var after = Map<usize, List<String>>()
+    var top = List<String>()
+    var tail = Map<String, List<String>>()
+    var tail_order = List<String>()
+    var tables = List<(String, LinkedMap<String, Toml>)>()
+    for (kp, v) in missing {
+        if let Toml.Table(t) = v {
+            var full = kp.tables.copy()
+            full.push(kp.name.copy())
+            tables.push((full.join("."), t.copy()))
+            continue
+        }
+        let line = key_line(kp.name, v).trim_end().copy()
+        if kp.tables.is_empty() {
+            top.push(line)
+            continue
+        }
+        let name = kp.tables.join(".")
+        if let at = headers.find(name) {
+            var list = after.remove(at) ?? List<String>()
+            list.push(line)
+            after.insert(at, list)
+        } else {
+            if not tail.contains(name) {
+                tail.insert(name.copy(), List<String>())
+                tail_order.push(name.copy())
+            }
+            tail[name].push(line)
+        }
+    }
+    var out = List<String>()
+    // Top-level keys go after the last line before the first table that isn't empty.
+    var top_at = first_header ?? lines.len()
+    while top_at > 0 and lines[top_at - 1].trim().is_empty() {
+        top_at -= 1
+    }
+    let tables_start = first_header ?? lines.len()
+    for i in 0..lines.len() {
+        if i == top_at and tables_start < lines.len() {
+            for l in top {
+                out.push(l.copy())
+            }
+        }
+        out.push(lines[i].copy())
+        if let extra = after.find(i) {
+            for l in extra {
+                out.push(l.copy())
+            }
+        }
+    }
+    if tables_start == lines.len() {
+        // No tables: the new keys go at the end, before any trailing empty line.
+        var trailing = List<String>()
+        while not out.is_empty() and out[out.len() - 1].trim().is_empty() {
+            trailing.push(out.pop() ?? String())
+        }
+        for l in top {
+            out.push(l.copy())
+        }
+        for l in trailing {
+            out.push(l.copy())
+        }
+    }
+    for name in tail_order {
+        if not out.is_empty() and not out[out.len() - 1].trim().is_empty() {
+            out.push(String())
+        }
+        out.push("[{name}]")
+        for l in tail[name] {
+            out.push(l.copy())
+        }
+    }
+    for (name, t) in tables {
+        append_table(name, t, mut out)
+    }
+    var joined = out.join("\n")
+    if not joined.ends_with("\n") {
+        joined.push('\n')
+    }
+    return joined
+}

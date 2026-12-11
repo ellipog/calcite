@@ -73,8 +73,9 @@ Tracked on `aaen-studios/clx`. Quarry ([CLX-75](https://acta.aaenz.no/aaen-studi
    - **Semantic vs. protocol-pinned API split:**
      - **Version-resilient semantic API:** plugins resolve blocks, items, entities, biomes, sounds, and particles by namespaced `Identifier` at load into runtime handles (never baking raw vanilla numeric IDs into compiled binaries). High-level virtual/packet-display APIs (fake blocks, fake entities/displays, holograms, scoreboards, boss bars, tab lists, dialogs, virtual chest GUIs) also live here. Plugins using only the semantic layer survive Minecraft drops (e.g. 26.4 -> 26.5) without recompiling.
      - **Protocol-pinned raw packet API:** plugins inspecting or synthesizing raw packets (`NetCtx`) declare their supported `protocol` version(s) in `plugin.toml` so Calcite catches protocol mismatches cleanly at load and during `/upgrade`.
-2. **Layer 2: Ergonomic `calcite` SDK (`plugins/sdk/`).**
-   - Compiled into the plugin on top of `calcite_v1` using today's Calx and `@attribute` codegen for `@plugin`, `@config`, `@permission`, `@save`, `@session`, `@message`, `@command`, `@on`, `@override`, `@item`, `@entity`, `@block`, `@export_service`, and `@event`.
+2. **Layer 2: Ergonomic `calcite` SDK (`plugins/sdk/`, `CAL-1564`).**
+   - Compiled into the plugin on top of `calcite_v1` using today's Calx and `@attribute` codegen (`calcite.attrs`) for `@plugin`, `@config`, `@permission`, `@save`, `@session`, `@message`, `@command`, `@on`, `@override`, `@item`, `@entity`, `@block`, `@export_service`, and `@event`, plus `@nbt`, `@every`, `@task`, `@io` and `@migrate`, and the field attributes `@was` and `@derived`. The code they generate builds on `calcite.kit`, the SDK's hand-written runtime.
+   - Attributes can't keep state between declarations, so each attributed declaration is a part (a function's part is a struct named after it in UpperCamelCase), and the `@plugin` struct lists them as fields: its generated `calcite_v1_on_load` registers each part in field order, and `calcite_v1_on_call` hands each call to the part it's for.
 
 ### 4.2 Single-source generator
 
@@ -87,56 +88,71 @@ One machine-readable API definition, `plugins/api/v1/calcite_v1.toml`, drives a 
 ### 4.3 Example plugin in today's Calx
 
 ```calx
-module homes
-
-import calcite.{Location, MoveCause, Permission, Player, PlayerMoveBlock, RegionCtx, Task, Text, command, config, on, permission, plugin, save, session}
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{Owner, command, config, on, permission, plugin, save, session}
+import calcite.kit.{Event, Place, Source, Text, tell}
 
 @plugin(id: "homes", name: "Homes", version: "0.1.0", api: "1.0")
-pub struct HomesPlugin {}
+pub struct HomesPlugin {
+    config: Config
+    use_homes: UseHomes
+    data: HomesData
+    pending: PendingTeleport
+    sethome: Sethome
+    on_move: OnMove
+}
 
 @config
 pub struct Config {
+    /// How many homes a player may set.
     pub max_homes: i32 = 3
     pub warmup_ticks: i32 = 60
     pub cancel_on_move: bool = true
 }
 
-@permission("homes.use", default: Permission.Everyone)
-pub const USE: str = "homes.use"
+@permission("homes.use")
+pub struct UseHomes {}
 
-@save(per: Player)
+@save(per: Owner.Player, version: 2, migrator: "migrate_homes")
 pub struct HomesData {
-    pub homes: SortedMap<String, Location> = SortedMap<String, Location>()
+    @was("places")
+    pub homes: SortedMap<String, Place> = SortedMap<String, Place>()
 }
 
-@session(per: Player)
+@session(per: Owner.Player)
 pub struct PendingTeleport {
-    pub warmup: Task? = none
+    pub ticks_left: i32 = 0
 }
 
-@command("sethome", permission: USE)
-pub fn sethome(ctx: mut RegionCtx, p: mut Player, name: String = String("home")) ! Text {
-    let cfg = ctx.config<Config>()
-    var data = p.data<HomesData>()
-    if data.homes.len() >= usize(cfg.max_homes) and not data.homes.contains(name) {
+@command("sethome", requires: "homes.use")
+pub fn sethome(ctx: RegionCtx, src: Source, name: String = "home") ! Text {
+    let p = src.player() else fail Text.parse(String("<red>Only players have homes."))
+    let cfg = try Config.get(ctx)
+    var data = try HomesData.of(ctx, p)
+    if data.homes.len() >= (usize.try_from(cfg.max_homes) ?? 0) and not data.homes.contains(name) {
         fail Text.parse("<red>You already have {cfg.max_homes} homes.")
     }
-    data.homes.insert(name.copy(), p.location())
-    p.send(Text.parse("<green>Home <white>{name}</white> set."))
+    data.homes.insert(name.copy(), Place())
+    try data.put(ctx, p)
+    try tell(ctx, p, Text.parse("<green>Home <white>{name}</white> set."))
 }
 
-@on(PlayerMoveBlock)
-pub fn on_move(ctx: mut RegionCtx, e: mut PlayerMoveBlock) {
-    if not ctx.config<Config>().cancel_on_move or e.cause != MoveCause.Walk {
+@on("player_move_block")
+pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    if not (try Config.get(ctx)).cancel_on_move {
         return
     }
-    var pending = e.player.data<PendingTeleport>()
-    if let task = pending.warmup.take() {
-        task.cancel()
-        e.player.send(Text.parse("<red>Teleport cancelled because you moved."))
+    var pending = try PendingTeleport.of(ctx, p)
+    if pending.ticks_left > 0 {
+        pending.ticks_left = 0
+        try pending.put(ctx, p)
+        try tell(ctx, p, Text.parse(String("<red>Teleport cancelled because you moved.")))
     }
 }
 ```
+
+(`migrate_homes` is the record's `@migrate` function, `fn(from: i32, m: mut LinkedMap<String, Tag>) ! String`.)
 
 ## 5. Four-tier extensibility surface
 

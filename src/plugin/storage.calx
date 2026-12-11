@@ -1,0 +1,677 @@
+/// Plugins' stored data (D36, CAL-1564): the records a plugin keeps through `data_read`,
+/// `data_write` and `data_remove`, by what owns them, the plugin's global instance, a player or
+/// an entity by UUID, a chunk by its world and place, or a world by name, saved or kept for the
+/// session. The host owns the bytes, each record an NBT compound the plugin encodes, so they move
+/// with their owner across regions and survive reloads; the SDK's `@save` and `@session` read
+/// them back through their versions, `@was` names and `@migrate` functions.
+///
+/// **Where.** `plugins-data/` beside the world's folder, never in it, so the world's files stay
+/// vanilla's: `plugins-data/<plugin>/global.dat`, `players/<uuid>.dat`, `entities/<uuid>.dat`,
+/// `worlds/<world>.dat`, and a chunk's in its region's file, `chunks/<world>/r.<x>.<z>.dat`, as a
+/// region file holds 32 by 32 chunks. Each file is gzipped NBT: `CalcitePluginData` (the format),
+/// `plugin`, and `entries`, a compound per owner, `""` or a chunk's `<x>.<z>`, of its records by
+/// name.
+///
+/// **Determinism.** Regions tick in parallel, so a region's writes go into its own `Pending`, which
+/// reads in that region see, and the barrier applies each region's in ascending region order
+/// (D50), as `std.mail` delivers letters. The global phase writes to the store itself.
+///
+/// **Saving.** `flush` gives each file changed since the last as the bytes to write, which the
+/// saver writes crash-safely beside the world, through the rescue journal first (`server.saving`,
+/// `storage.rescue`), so a hard crash never leaves plugin data out of step with the world.
+module plugin.storage
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{
+    LIFETIME_SAVED, LIFETIME_SESSION, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_IO_ERROR, STATUS_NOT_FOUND,
+    STATUS_OK,
+}
+import std.fs.{FsError, read}
+import std.nbt.{NbtFile, Tag, decode_any, encode_any}
+import std.path
+
+/// The folder plugins' data is in, beside the world's.
+pub const FOLDER: str = "plugins-data"
+
+/// The format of a plugin data file, its `CalcitePluginData`.
+pub const FORMAT: i32 = 1
+
+/// The most bytes one record may take, its NBT as the plugin encoded it.
+pub const MAX_RECORD: usize = 1048576
+
+/// What a record belongs to, by a key that's the same in every server run.
+pub enum Owner {
+    /// The plugin's global instance.
+    Global
+    /// A player, by UUID.
+    Player(Uuid)
+    /// An entity, by UUID.
+    Entity(Uuid)
+    /// A chunk: its world's name and its place.
+    Chunk(String, i32, i32)
+    /// A world, by name.
+    World(String)
+}
+
+impl Owner {
+    /// The file of plugin `plugin` this owner's saved records are in, as a key from the folder the
+    /// world's folder is in: `plugins-data/<plugin>/...`.
+    pub fn file(self, plugin: String) -> String {
+        let base = "{FOLDER}/{plugin}"
+        return match self {
+            Owner.Global => "{base}/global.dat",
+            Owner.Player(id) => "{base}/players/{id.to_string()}.dat",
+            Owner.Entity(id) => "{base}/entities/{id.to_string()}.dat",
+            Owner.Chunk(world, x, z) => "{base}/chunks/{slug(world)}/r.{x >> 5}.{z >> 5}.dat",
+            Owner.World(world) => "{base}/worlds/{slug(world)}.dat",
+        }
+    }
+
+    /// The owner's entry in its file: a chunk's `<x>.<z>`, or `""` for one alone in its file.
+    pub fn entry(self) -> String {
+        return match self {
+            Owner.Chunk(_, x, z) => "{x}.{z}",
+            _ => String(),
+        }
+    }
+
+    // The key a session record of this owner is kept under.
+    fn session_key(self) -> String {
+        return match self {
+            Owner.Global => String("global"),
+            Owner.Player(id) => "player {id.to_string()}",
+            Owner.Entity(id) => "entity {id.to_string()}",
+            Owner.Chunk(world, x, z) => "chunk {world} {x} {z}",
+            Owner.World(world) => "world {world}",
+        }
+    }
+}
+
+/// Escape each byte outside lowercase letters, digits and hyphens as `_xx`, including `_` itself.
+pub fn slug(name: String) -> String {
+    if name.is_empty() {
+        return String("_")
+    }
+    let digits = "0123456789abcdef".to_bytes()
+    var out = List<u8>()
+    for b in name.to_bytes() {
+        if (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 {
+            out.push(b)
+        } else {
+            out.push(95)
+            out.push(digits[usize(b) >> 4])
+            out.push(digits[usize(b) & 15])
+        }
+    }
+    return String.from_utf8(out) ?? panic("non-ASCII world slug")
+}
+
+/// Whether `id` can name a plugin's folder: lowercase letters, digits, `_` and `-`, as a
+/// `plugin.toml`'s `id` is.
+pub fn valid_plugin(id: String) -> bool {
+    if id.is_empty() or id.len() > 64 {
+        return false
+    }
+    for b in id.to_bytes() {
+        let fine = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45
+        if not fine {
+            return false
+        }
+    }
+    return true
+}
+
+// The records in one file: each owner's entry, by name.
+struct FileData {
+    entries: SortedMap<String, SortedMap<String, Tag>>
+}
+
+/// Where plugin data files are read from: the disk, or what a replay gives back.
+pub interface DataFiles {
+    /// The bytes of the file `key`, from the folder the world's is in, or `none` if there's none.
+    fn read_file(self, key: String) -> List<u8>? ! String
+}
+
+/// The plugin data files beside a world, in the folder `root`, the one the world's folder is in.
+pub struct DiskFiles {
+    pub root: String
+}
+
+impl DataFiles for DiskFiles {
+    fn read_file(self, key: String) -> List<u8>? ! String {
+        return match read(path.join(self.root.copy(), key.copy())) {
+            ok(b) => some(b),
+            err(FsError.NotFound) => none,
+            err(e) => fail "{e}",
+        }
+    }
+}
+
+/// A change made in a region's tick, applied at the barrier.
+enum Change {
+    Write(Tag)
+    Remove
+}
+
+/// What one region wrote this tick, in order, which reads in that region see first.
+pub struct Pending {
+    changes: LinkedMap<String, (String, Owner, u32, String, Change)>
+}
+
+impl Pending {
+    /// Nothing yet.
+    pub fn new() -> Pending {
+        return Pending { changes: LinkedMap<String, (String, Owner, u32, String, Change)>() }
+    }
+
+    /// Whether it holds nothing.
+    pub fn is_empty(self) -> bool {
+        return self.changes.is_empty()
+    }
+
+    /// Discard writes and removals from a session that ended before the barrier.
+    pub fn end_session(mut self, owner: Owner) {
+        var gone = List<String>()
+        for (k, (_, who, lifetime, _, _)) in self.changes {
+            if lifetime == LIFETIME_SESSION and who == owner {
+                gone.push(k.copy())
+            }
+        }
+        for k in gone {
+            _ = self.changes.remove(k)
+        }
+    }
+}
+
+fn record_key(plugin: String, owner: Owner, lifetime: u32, name: String) -> String {
+    return "{plugin}\u{0}{owner.session_key()}\u{0}{lifetime}\u{0}{name}"
+}
+
+/// The writer's acknowledgement for a single generation of a file.
+pub struct Receipt {
+    generation: u64
+    done: Sender<(String, u64, bool)>
+}
+
+impl Receipt {
+    pub fn finish(own self, key: own String, written: bool) {
+        var to = self.done
+        to.send((key, self.generation, written))
+    }
+}
+
+/// Every plugin's stored records.
+pub struct Store {
+    // Saved records, by file key, loaded as they're first used.
+    files: Map<String, FileData>
+    // Files that failed to decode when loaded, never written over or flushed.
+    broken: Set<String>
+    // Chunk entries still held per region file key, so unloading one chunk keeps the rest.
+    held: Map<String, Set<String>>
+    // The files changed since they were last flushed.
+    dirty: SortedSet<String>
+    generation: u64
+    saving: Map<String, u64>
+    done: Shared<Receiver<(String, u64, bool)>>
+    departed: Set<String>
+    // Session records, by plugin, owner, lifetime and name.
+    sessions: Map<String, Tag>
+    // The owner of each session record, by its key, so an owner going drops its records.
+    session_owners: Map<String, String>
+}
+
+impl Store {
+    /// A store with nothing loaded.
+    pub fn new() -> Store {
+        return Store {
+            files: Map<String, FileData>(),
+            broken: Set<String>(),
+            held: Map<String, Set<String>>(),
+            dirty: SortedSet<String>(),
+            generation: 0,
+            saving: Map<String, u64>(),
+            done: Shared(Receiver<(String, u64, bool)>()),
+            departed: Set<String>(),
+            sessions: Map<String, Tag>(),
+            session_owners: Map<String, String>(),
+        }
+    }
+
+    fn hold(mut self, key: String, owner: Owner) {
+        self.departed.remove(key.copy())
+        if let Owner.Chunk(_, _, _) = owner {
+            if not self.held.contains(key) {
+                self.held.insert(key.copy(), Set<String>())
+            }
+            self.held[key].insert(owner.entry())
+        }
+    }
+
+    fn ensure_loaded(mut self, files: dyn DataFiles, plugin: String, owner: Owner) -> bool {
+        return self.load(files, plugin, owner) == none
+    }
+
+    /// Loads the file `owner`'s saved records of `plugin` are in, if it isn't already, from
+    /// `files`. Call it where only one thread changes the store: as the plugin loads, as a player
+    /// joins, as a chunk loads, or at the barrier. Gives why a file that's there doesn't read.
+    pub fn load(mut self, files: dyn DataFiles, plugin: String, owner: Owner) -> String? {
+        let key = owner.file(plugin)
+        self.hold(key, owner)
+        if self.files.contains(key) {
+            return none
+        }
+        if self.broken.contains(key) {
+            return some("{key}: failed to load earlier")
+        }
+        var data = FileData { entries: SortedMap<String, SortedMap<String, Tag>>() }
+        let contents = match files.read_file(key.copy()) {
+            ok(b) => b,
+            err(e) => {
+                self.broken.insert(key.copy())
+                return some("{key}: {e}")
+            },
+        }
+        if let bytes = contents {
+            match decode_file(bytes, plugin) {
+                ok(d) => data = d,
+                err(e) => {
+                    self.broken.insert(key.copy())
+                    return some("{key}: {e}")
+                },
+            }
+        }
+        self.files.insert(key, data)
+        return none
+    }
+
+    /// As `read`, from a region's tick, whose own writes in `pending` it sees first.
+    pub fn read_through(self, pending: Pending, files: dyn DataFiles, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8> {
+        if let (_, _, _, _, change) = pending.changes.find(record_key(plugin, owner, lifetime, name)) {
+            return match change {
+                Change.Write(t) => to_bytes(t),
+                Change.Remove => List<u8>(),
+            }
+        }
+        return self.read(files, plugin, owner, lifetime, name)
+    }
+
+    /// The record `name` of `plugin` that `owner` has, saved or for the session: its NBT, or empty
+    /// where there's none.
+    pub fn read(self, files: dyn DataFiles, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8> {
+        if lifetime == LIFETIME_SESSION {
+            if let t = self.sessions.find(record_key(plugin, owner, lifetime, name)) {
+                return to_bytes(t)
+            }
+            return List<u8>()
+        }
+        let key = owner.file(plugin)
+        if self.broken.contains(key) {
+            return List<u8>()
+        }
+        if let data = self.files.find(key) {
+            if let records = data.entries.find(owner.entry()) {
+                if let t = records.find(name) {
+                    return to_bytes(t)
+                }
+            }
+            return List<u8>()
+        }
+        // Not loaded where only one thread may load it: read straight from the file, as loading it
+        // would, without keeping it.
+        let ok(some(bytes)) = files.read_file(key) else return List<u8>()
+        let data = match decode_file(bytes, plugin) {
+            ok(d) => d,
+            err(_) => return List<u8>(),
+        }
+        if let records = data.entries.find(owner.entry()) {
+            if let t = records.find(name) {
+                return to_bytes(t)
+            }
+        }
+        return List<u8>()
+    }
+
+    /// Writes the record, into `pending` from a region's tick or straight into the store from the
+    /// global phase: `STATUS_OK`, `STATUS_IO_ERROR` where an existing file couldn't be decoded,
+    /// `bad_layout` where `nbt` isn't one NBT compound, and `bad_argument` for a name that's empty
+    /// or one past `MAX_RECORD` bytes.
+    pub fn write(mut self, files: dyn DataFiles, pending: mut Pending?, plugin: String, owner: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
+        if name.is_empty() or name.len() > 256 or nbt.len() > MAX_RECORD or (lifetime != LIFETIME_SAVED and lifetime != LIFETIME_SESSION) {
+            return STATUS_BAD_ARGUMENT
+        }
+        let tag = compound_of(nbt) else return STATUS_BAD_LAYOUT
+        // The file wraps each record in the root, entries and owner's compounds.
+        if lifetime == LIFETIME_SAVED and not fits_depth(tag, 512 - 3) {
+            return STATUS_BAD_LAYOUT
+        }
+        if let p = mut pending {
+            if lifetime == LIFETIME_SAVED and self.broken.contains(owner.file(plugin)) {
+                return STATUS_IO_ERROR
+            }
+            p.changes.insert(record_key(plugin, owner, lifetime, name), (plugin.copy(), owner.copy(), lifetime, name.copy(), Change.Write(tag)))
+            return STATUS_OK
+        }
+        if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
+            return STATUS_IO_ERROR
+        }
+        self.put(plugin, owner, lifetime, name, some(tag))
+        return STATUS_OK
+    }
+
+    /// Removes the record, as `write` writes one: `STATUS_OK`, `STATUS_IO_ERROR` where an existing
+    /// file couldn't be decoded, or `not_found` from the global phase where there was none.
+    pub fn remove(mut self, files: dyn DataFiles, pending: mut Pending?, plugin: String, owner: Owner, lifetime: u32, name: String) -> i32 {
+        if lifetime != LIFETIME_SAVED and lifetime != LIFETIME_SESSION {
+            return STATUS_BAD_ARGUMENT
+        }
+        if let p = mut pending {
+            if lifetime == LIFETIME_SAVED and self.broken.contains(owner.file(plugin)) {
+                return STATUS_IO_ERROR
+            }
+            p.changes.insert(record_key(plugin, owner, lifetime, name), (plugin.copy(), owner.copy(), lifetime, name.copy(), Change.Remove))
+            return STATUS_OK
+        }
+        if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
+            return STATUS_IO_ERROR
+        }
+        if not self.has(plugin, owner, lifetime, name) {
+            return STATUS_NOT_FOUND
+        }
+        self.put(plugin, owner, lifetime, name, none)
+        return STATUS_OK
+    }
+
+    fn has(self, plugin: String, owner: Owner, lifetime: u32, name: String) -> bool {
+        if lifetime == LIFETIME_SESSION {
+            return self.sessions.contains(record_key(plugin, owner, lifetime, name))
+        }
+        if let data = self.files.find(owner.file(plugin)) {
+            if let records = data.entries.find(owner.entry()) {
+                return records.contains(name)
+            }
+        }
+        return false
+    }
+
+    // Puts a record in, or takes it out for `none`, marking its file changed.
+    fn put(mut self, plugin: String, owner: Owner, lifetime: u32, name: String, tag: own Tag?) {
+        if lifetime == LIFETIME_SESSION {
+            let key = record_key(plugin, owner, lifetime, name)
+            match tag {
+                some(t) => {
+                    self.sessions.insert(key.copy(), t)
+                    self.session_owners.insert(key, owner.session_key())
+                },
+                none => {
+                    _ = self.sessions.remove(key.copy())
+                    _ = self.session_owners.remove(key)
+                },
+            }
+            return
+        }
+        let file = owner.file(plugin)
+        if not self.files.contains(file) {
+            self.files.insert(file.copy(), FileData { entries: SortedMap<String, SortedMap<String, Tag>>() })
+        }
+        let entry = owner.entry()
+        var records = self.files[file].entries.remove(entry.copy()) ?? SortedMap<String, Tag>()
+        match tag {
+            some(t) => records.insert(name.copy(), t),
+            none => _ = records.remove(name.copy()),
+        }
+        if not records.is_empty() {
+            self.files[file].entries.insert(entry, records)
+        }
+        self.dirty.insert(file)
+    }
+
+    /// Applies what a region wrote in its tick, at the barrier, in the order it wrote it. Call it
+    /// for each region in ascending region order.
+    pub fn apply(mut self, files: dyn DataFiles, pending: mut Pending) {
+        let changes = pending.changes.copy()
+        pending.changes.clear()
+        for (_, (plugin, owner, lifetime, name, change)) in changes {
+            if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
+                continue
+            }
+            match change {
+                Change.Write(t) => self.put(plugin, owner, lifetime, name, some(t.copy())),
+                Change.Remove => {
+                    if self.has(plugin, owner, lifetime, name) {
+                        self.put(plugin, owner, lifetime, name, none)
+                    }
+                },
+            }
+        }
+    }
+
+    /// Drops the session records `owner` has, of every plugin, as it goes away: a player logging
+    /// out, an entity removed, a chunk unloading.
+    pub fn end_session(mut self, owner: Owner) {
+        let who = owner.session_key()
+        var gone = List<String>()
+        for (k, v) in self.session_owners {
+            if v == who {
+                gone.push(k.copy())
+            }
+        }
+        gone.sort()
+        for k in gone {
+            _ = self.sessions.remove(k.copy())
+            _ = self.session_owners.remove(k)
+        }
+    }
+
+    /// Forgets the loaded files of `owner`, which a player who left no longer needs in memory, once
+    /// any change of them is flushed. Saved records stay on the disk.
+    pub fn unload(mut self, plugin: String, owner: Owner) {
+        let key = owner.file(plugin)
+        if let Owner.Chunk(_, _, _) = owner {
+            let entry = owner.entry()
+            if let chunks = mut self.held.find(key) {
+                chunks.remove(entry)
+                if not chunks.is_empty() {
+                    return
+                }
+            }
+            _ = self.held.remove(key.copy())
+        }
+        if self.dirty.contains(key) or self.saving.contains(key) {
+            self.departed.insert(key)
+        } else {
+            _ = self.files.remove(key.copy())
+            self.broken.remove(key)
+        }
+    }
+
+    /// Only the latest write can release a departed owner's snapshot, including an empty one.
+    pub fn collect(mut self) {
+        if self.saving.is_empty() {
+            return
+        }
+        var replies = self.done.value.share()
+        while let (key, generation, written) = replies.next() {
+            if self.saving.get(key) != some(generation) {
+                continue
+            }
+            _ = self.saving.remove(key.copy())
+            if not written {
+                self.dirty.insert(key)
+            } else if self.departed.contains(key) and not self.dirty.contains(key) {
+                self.departed.remove(key.copy())
+                _ = self.files.remove(key)
+            }
+        }
+    }
+
+    /// Each file changed since the last flush, by its key from the folder the world's is in, and
+    /// the bytes to write it with, in key order: an empty file for one whose records are all gone,
+    /// which the saver removes. The writer returns the receipt after writing the file.
+    pub fn flush(mut self) -> List<(String, List<u8>, Receipt)> {
+        self.collect()
+        var out = List<(String, List<u8>, Receipt)>()
+        for key in self.dirty {
+            if self.broken.contains(key) {
+                continue
+            }
+            let bytes = if self.files[key].entries.is_empty() { List<u8>() } else { encode_file(self.files[key], plugin_of(key)) }
+            self.generation += 1
+            self.saving.insert(key.copy(), self.generation)
+            let receipt = Receipt { generation: self.generation, done: self.done.value.sender() }
+            out.push((key.copy(), bytes, receipt))
+        }
+        self.dirty.clear()
+        return out
+    }
+
+    /// Whether anything changed since the last flush.
+    pub fn changed(self) -> bool {
+        return not self.dirty.is_empty()
+    }
+
+    /// The session records, as a hot restart's handoff carries them, in key order.
+    pub fn session_records(self) -> List<(String, List<u8>)> {
+        var keys = List<String>()
+        for (k, _) in self.sessions {
+            keys.push(k.copy())
+        }
+        keys.sort()
+        var out = List<(String, List<u8>)>()
+        for k in keys {
+            out.push((k.copy(), to_bytes(self.sessions[k])))
+        }
+        return out
+    }
+}
+
+// The plugin a file key is of: `plugins-data/<plugin>/...`.
+fn plugin_of(key: String) -> String {
+    let parts = key.split("/")
+    return if parts.len() >= 2 { parts[1].copy() } else { String() }
+}
+
+fn to_bytes(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    encode_any(t, mut out)
+    return out
+}
+
+// The compound `nbt` holds, all of it, or `none`.
+fn compound_of(nbt: List<u8>) -> Tag? {
+    var at: usize = 0
+    let t = match decode_any(nbt, mut at) {
+        ok(t) => t,
+        err(_) => return none,
+    }
+    if at != nbt.len() {
+        return none
+    }
+    return match t {
+        Tag.Compound(_) => some(t),
+        _ => none,
+    }
+}
+
+// std.nbt counts containers only, including empty lists and compounds.
+fn fits_depth(t: Tag, remaining: i32) -> bool {
+    match t {
+        Tag.Compound(m) => {
+            if remaining == 0 {
+                return false
+            }
+            for (_, child) in m {
+                if not fits_depth(child, remaining - 1) {
+                    return false
+                }
+            }
+        },
+        Tag.List(items) => {
+            if remaining == 0 {
+                return false
+            }
+            var mixed = false
+            for child in items {
+                if child.id() != items[0].id() {
+                    mixed = true
+                    break
+                }
+            }
+            for child in items {
+                // std.nbt unwraps these on read. Ordinary compounds are never wrapped.
+                let wrapped = match child {
+                    Tag.Compound(m) => m.len() == 1 and m.contains(""),
+                    _ => mixed,
+                }
+                let cost = if wrapped { 2 } else { 1 }
+                if remaining < cost or not fits_depth(child, remaining - cost) {
+                    return false
+                }
+            }
+        },
+        _ => {},
+    }
+    return true
+}
+
+// A file's bytes: gzipped NBT with its format, plugin and entries.
+fn encode_file(data: FileData, plugin: String) -> List<u8> {
+    var entries = LinkedMap<String, Tag>()
+    for (e, records) in data.entries {
+        var r = LinkedMap<String, Tag>()
+        for (name, t) in records {
+            r.insert(name.copy(), t.copy())
+        }
+        entries.insert(e.copy(), Tag.Compound(r))
+    }
+    var root = LinkedMap<String, Tag>()
+    root.insert(String("CalcitePluginData"), Tag.Int(FORMAT))
+    root.insert(String("plugin"), Tag.String(plugin.copy()))
+    root.insert(String("entries"), Tag.Compound(entries))
+    return NbtFile.new(Tag.Compound(root)).encode()
+}
+
+/// Why `bytes` aren't a data file of plugin `plugin`, or `none` where they are: the rescue
+/// journal checks each record so before it writes it back.
+pub fn file_problem(bytes: List<u8>, plugin: String) -> String? {
+    return match decode_file(bytes, plugin) {
+        ok(_) => none,
+        err(e) => some(e),
+    }
+}
+
+fn decode_file(bytes: List<u8>, plugin: String) -> FileData ! String {
+    let file = match NbtFile.decode(bytes) {
+        ok(f) => f,
+        err(e) => fail "doesn't read as NBT: {e}",
+    }
+    let format = file.root.get(String("CalcitePluginData")) else fail String("has no CalcitePluginData")
+    if format != Tag.Int(FORMAT) {
+        fail "is of format {format.to_snbt()}, not {FORMAT}"
+    }
+    if file.root.get(String("plugin")) != some(Tag.String(plugin.copy())) {
+        fail "isn't plugin {plugin}'s"
+    }
+    var data = FileData { entries: SortedMap<String, SortedMap<String, Tag>>() }
+    let entries = file.root.get(String("entries")) else return data
+    match entries {
+        Tag.Compound(m) => {
+            for (e, records) in m {
+                var r = SortedMap<String, Tag>()
+                match records {
+                    Tag.Compound(rm) => {
+                        for (name, t) in rm {
+                            match t {
+                                Tag.Compound(_) => r.insert(name.copy(), t.copy()),
+                                _ => fail "{e}.{name} isn't a compound",
+                            }
+                        }
+                    },
+                    _ => fail "entry {e} isn't a compound",
+                }
+                data.entries.insert(e.copy(), r)
+            }
+        },
+        _ => fail String("its entries aren't a compound"),
+    }
+    return data
+}

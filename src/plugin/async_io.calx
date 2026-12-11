@@ -1,0 +1,1558 @@
+/// Plugins' async I/O (P7.14, D21, CAL-1564): HTTP and HTTPS requests, files in the plugin's own
+/// folder, the plugin's own SQLite database, and TCP, UDP and WebSocket connections, run off the
+/// tick, whose results enter it as recorded inputs, so `--replay` gives every plugin the same
+/// results at the same ticks with no network, disk or database.
+///
+/// - **Off the tick.** A driver started on first use polls requests and sockets. File and SQL
+///   work, TCP hostname lookups and WebSocket close handshakes run on separate threads.
+/// - **Starting.** The global phase starts an operation at once. A region's tick queues it in its
+///   `IoQueue`, with a handle the queue makes from the region's ID, and the barrier starts each
+///   region's in ascending region order, so handles and order don't depend on threads.
+/// - **The cut.** As a tick starts, `cut` collects what completed since the last from the driver:
+///   each HTTP response, file or SQL result, socket message or close, in operation order. That
+///   batch goes through the tape, the input log: recording, it's kept; replaying, the log's batch
+///   is taken instead and nothing outside is asked. Each completion is then a call to its plugin
+///   (`CallKind.async`, its callback, the operation's handle as input), and `async_result` gives
+///   the result while it lasts: until the next cut for a one-off, until the next message for a
+///   socket.
+/// - **Results.** An NBT compound: `ok`; an HTTP response's `status`, `headers` and `body`; a
+///   file's `data`, a folder's names as lines; a query's `rows`, each value a compound of `int`,
+///   `real`, `text` or `blob`, or empty for null, and `last_insert_id`; a socket message's `data`;
+///   or `error`.
+/// - **Sandbox.** File paths are relative to `plugins/<id>/`, and can't climb out of it, be
+///   absolute, or pass through a symbolic link. The database is `plugins/<id>/plugin.sqlite`.
+///   UDP addresses are IP literals or `localhost`, so no name is looked up on the tick.
+module plugin.async_io
+
+import plugin.abi_v1.{
+    AbiHandle, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, HANDLE_ASYNC_OP,
+    SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT,
+    STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE,
+}
+import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT}
+import server.link.{Link}
+import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, remove_file, rename}
+import std.http.{Header, Request, request}
+import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.net.{Address, Conn, Event, Ip, Net, Udp, resolve}
+import std.path
+import std.sqlite.{Value}
+import std.text.mutf8
+import std.thread.{Task}
+
+/// The most operations a plugin may have in flight at once.
+pub const MAX_IN_FLIGHT: usize = 256
+
+/// The most bytes an HTTP response's body, a file read or a socket message may be.
+pub const MAX_BYTES: usize = 16777216
+
+/// How long an HTTP request may take, in milliseconds.
+pub const HTTP_TIMEOUT_MS: u32 = 30000
+
+// --- the tape --------------------------------------------------------------------------------------
+
+/// Where each cut's completions are recorded and replayed from: the input log.
+pub interface IoTape {
+    /// Recording, keeps `live`, the cut's completions, and gives them back; replaying, gives the
+    /// log's in their place; live, gives `live`.
+    fn tape_pass(mut self, live: own List<u8>) -> List<u8>
+
+    /// Whether completions come from the log, so nothing outside is asked.
+    fn tape_replays(self) -> bool
+}
+
+impl IoTape for Link {
+    fn tape_pass(mut self, live: own List<u8>) -> List<u8> {
+        return self.plugin_io(live)
+    }
+
+    fn tape_replays(self) -> bool {
+        return self.replaying()
+    }
+}
+
+/// A tape in memory, for tests and tools: recording into `kept`, or replaying `batches`.
+pub struct MemoryTape {
+    replays: bool
+    batches: Deque<List<u8>>
+    /// What a recording kept, a batch per cut.
+    pub kept: List<List<u8>>
+}
+
+impl MemoryTape {
+    /// A tape that records.
+    pub fn recording() -> MemoryTape {
+        return MemoryTape { replays: false, batches: Deque<List<u8>>(), kept: [] }
+    }
+
+    /// A tape that replays `batches`, a batch per cut.
+    pub fn replaying(batches: List<List<u8>>) -> MemoryTape {
+        var d = Deque<List<u8>>()
+        for b in batches {
+            d.push_last(b.copy())
+        }
+        return MemoryTape { replays: true, batches: d, kept: [] }
+    }
+}
+
+impl IoTape for MemoryTape {
+    fn tape_pass(mut self, live: own List<u8>) -> List<u8> {
+        if self.replays {
+            return self.batches.pop_first() ?? List<u8>()
+        }
+        self.kept.push(live.copy())
+        return live
+    }
+
+    fn tape_replays(self) -> bool {
+        return self.replays
+    }
+}
+
+// --- results -------------------------------------------------------------------------------------
+
+fn tag_at(m: LinkedMap<String, Tag>, key: str) -> Tag? {
+    if let v = m.find(String(key)) {
+        return some(v.copy())
+    }
+    return none
+}
+
+fn nbt_bytes(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    encode_any(t, mut out)
+    return out
+}
+
+fn signed(b: List<u8>) -> List<i8> {
+    var out = List<i8>()
+    out.reserve(b.len())
+    for x in b {
+        out.push(i8.wrap(x))
+    }
+    return out
+}
+
+fn unsigned(b: List<i8>) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(b.len())
+    for x in b {
+        out.push(u8.wrap(x))
+    }
+    return out
+}
+
+/// A failed operation's result.
+pub fn failure(why: String) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(0))
+    m.insert(String("error"), Tag.String(if mutf8.encoded_len(why) > 65535 { String("error message too long") } else { why.copy() }))
+    return nbt_bytes(Tag.Compound(m))
+}
+
+/// A result that holds `data`, or nothing more.
+pub fn success(data: List<u8>?) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(1))
+    if let d = data {
+        m.insert(String("data"), Tag.ByteArray(signed(d)))
+    }
+    return nbt_bytes(Tag.Compound(m))
+}
+
+fn sql_value(t: Tag) -> Value {
+    if let Tag.Compound(m) = t {
+        if let v = m.find(String("int")) {
+            if let Tag.Long(n) = v {
+                return Value.Int(n)
+            }
+        }
+        if let v = m.find(String("real")) {
+            if let Tag.Double(n) = v {
+                return Value.Real(n)
+            }
+        }
+        if let v = m.find(String("text")) {
+            if let Tag.String(s) = v {
+                return Value.Text(s.copy())
+            }
+        }
+        if let v = m.find(String("blob")) {
+            if let Tag.ByteArray(b) = v {
+                return Value.Blob(unsigned(b))
+            }
+        }
+    }
+    return Value.Null
+}
+
+fn value_tag(v: Value) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    match v {
+        Value.Null => {},
+        Value.Int(n) => m.insert(String("int"), Tag.Long(n)),
+        Value.Real(r) => m.insert(String("real"), Tag.Double(r)),
+        Value.Text(s) => m.insert(String("text"), Tag.String(s.copy())),
+        Value.Blob(b) => m.insert(String("blob"), Tag.ByteArray(signed(b))),
+    }
+    return Tag.Compound(m)
+}
+
+// --- the sandbox ---------------------------------------------------------------------------------
+
+// Admission must give the same answer on replay, without consulting the filesystem.
+fn valid_relative(rel: String) -> bool {
+    if rel.is_empty() or rel.len() > 512 or rel.starts_with("/") or rel.contains("\\") or rel.contains(":") or rel.contains("\u{0}") {
+        return false
+    }
+    for part in rel.split("/") {
+        if part.is_empty() or part == "." or part == ".." {
+            return false
+        }
+    }
+    return true
+}
+
+/// Resolves a live request, refusing links and metadata failures along the path.
+pub fn sandboxed(root: String, rel: String) -> String? {
+    if not valid_relative(rel) {
+        return none
+    }
+    var at = root.copy()
+    match kind(root) {
+        ok(some(Kind.Dir)) => {},
+        ok(none) => {},
+        _ => return none,
+    }
+    for part in rel.split("/") {
+        at = path.join(at, part.copy())
+        match kind(at.copy()) {
+            ok(some(Kind.Link)) => return none,
+            ok(_) => {},
+            err(_) => return none,
+        }
+    }
+    return some(at)
+}
+
+// --- requests ------------------------------------------------------------------------------------
+
+fn token_byte(b: u8) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+}
+
+/// An HTTP request a plugin asked for, checked so the host never panics on it.
+pub struct HttpAsk {
+    pub method: String
+    pub url: String
+    pub headers: List<Header>
+    pub body: List<u8>
+}
+
+/// The request `nbt` holds, `method`, `url`, `headers` and `body`, or why it can't be sent: a URL
+/// that isn't `http://` or `https://`, a method or header HTTP doesn't allow, a header the host
+/// sets itself, or a body on a `GET` or `HEAD`.
+pub fn read_request(nbt: List<u8>) -> HttpAsk ! String {
+    var at: usize = 0
+    let tag = match decode_any(nbt, mut at) {
+        ok(t) => t,
+        err(e) => fail "isn't NBT: {e}",
+    }
+    let m = match tag {
+        Tag.Compound(c) => c,
+        _ => fail String("isn't a compound"),
+    }
+    var ask = HttpAsk { method: String("GET"), url: String(), headers: [], body: [] }
+    if let Tag.String(s) = tag_at(m, "method") ?? Tag.End {
+        ask.method = s.to_upper_root()
+    }
+    if let Tag.String(s) = tag_at(m, "url") ?? Tag.End {
+        ask.url = s.copy()
+    }
+    if not ask.url.starts_with("http://") and not ask.url.starts_with("https://") {
+        fail "the URL `{ask.url}` isn't http:// or https://"
+    }
+    for i in 0..ask.url.len() {
+        let b = ask.url.byte_at(i)
+        if b <= 32 or b >= 127 {
+            fail String("the URL has a space or a byte that isn't printable ASCII")
+        }
+    }
+    if ask.method.is_empty() or ask.method == "CONNECT" {
+        fail "the method `{ask.method}` can't be sent"
+    }
+    for i in 0..ask.method.len() {
+        if not token_byte(ask.method.byte_at(i)) {
+            fail "the method `{ask.method}` isn't one"
+        }
+    }
+    if let Tag.ByteArray(b) = tag_at(m, "body") ?? Tag.End {
+        ask.body = unsigned(b)
+    }
+    if (ask.method == "GET" or ask.method == "HEAD") and not ask.body.is_empty() {
+        fail "a {ask.method} has no body"
+    }
+    if let Tag.List(hs) = tag_at(m, "headers") ?? Tag.End {
+        for h in hs {
+            let hm = match h {
+                Tag.Compound(c) => c.copy(),
+                _ => fail String("a header isn't a compound"),
+            }
+            let name = match tag_at(hm, "name") {
+                some(Tag.String(s)) => s,
+                _ => fail String("a header has no name"),
+            }
+            let value = match tag_at(hm, "value") {
+                some(Tag.String(s)) => s,
+                _ => String(),
+            }
+            if name.is_empty() {
+                fail String("a header's name is empty")
+            }
+            for i in 0..name.len() {
+                if not token_byte(name.byte_at(i)) {
+                    fail "the header name `{name}` isn't one"
+                }
+            }
+            let lower = name.to_lower_root()
+            if lower == "host" or lower == "content-length" or lower == "transfer-encoding" or lower == "connection" {
+                fail "the host sets the {name} header itself"
+            }
+            for i in 0..value.len() {
+                let b = value.byte_at(i)
+                if b == 13 or b == 10 or b == 0 {
+                    fail "the header {name}'s value has a line break or a zero byte"
+                }
+            }
+            ask.headers.push(Header { name: name, value: value })
+        }
+    }
+    return ask
+}
+
+/// The host and port `host:port` names, a bracketed IPv6 address too, or `none`.
+pub fn host_port(address: String) -> (String, u16)? {
+    let colon = address.find_last(":") else return none
+    var host = address[..colon].copy()
+    let port = u16.parse(address[colon + 1..].copy()) else return none
+    if host.starts_with("[") and host.ends_with("]") {
+        host = host[1..host.len() - 1].copy()
+    }
+    if host.is_empty() or port == 0 {
+        return none
+    }
+    return some((host, port))
+}
+
+// Dual-stack sockets may report an IPv4 peer as an IPv4-mapped IPv6 address.
+fn peer_ip(ip: Ip) -> Ip {
+    if let Ip.V6(b, scope) = ip {
+        if scope == 0 and b[10] == 255 and b[11] == 255 {
+            for i in 0..10usize {
+                if b[i] != 0 {
+                    return ip
+                }
+            }
+            return Ip.V4([b[12], b[13], b[14], b[15]])
+        }
+    }
+    return ip
+}
+
+// --- the driver ----------------------------------------------------------------------------------
+
+// What the driver thread is asked: to start an operation, by its handle, to send on a socket, to
+// cancel one, to hand over what's completed, or to stop.
+enum Command {
+    Http(u64, HttpAsk)
+    Work(Job)
+    CloseDb(String)
+    Socket(u64, u32, String)
+    Send(u64, List<u8>)
+    Cancel(u64)
+    Collect(Sender<List<(u64, List<u8>, bool)>>)
+    Stop(Sender<bool>)
+}
+
+// What an operation waits on, live, on the driver.
+enum Live {
+    Http(Request, bool)
+    Resolving(u16, List<u8>)
+    Tcp(Conn)
+    Udp(Udp, Address)
+    Ws(WebSocket)
+}
+
+// A file operation or a statement for the worker, with its operation's handle.
+enum Job {
+    File(u64, u32, String, String, List<u8>, Receiver<bool>)
+    Sql(u64, String, String, List<Value>, Receiver<bool>)
+    CloseDb(String)
+}
+
+// How long the driver waits for a command while something's in flight, before it looks again.
+const POLL_NS: u64 = 1000000
+
+// The thread that runs what can block, file operations and statements on each plugin's database,
+// in the order it's given them, and hands each result back to the driver.
+struct Worker {
+    jobs: Receiver<Job>
+    back: Sender<(u64, List<u8>)>
+}
+
+impl Task for Worker {
+    fn run(own self) {
+        var me = self
+        var dbs = Map<String, Database>()
+        while let job = me.jobs.wait() {
+            match job {
+                Job.CloseDb(file) => {
+                    if let db = dbs.remove(file) {
+                        db.close()
+                    }
+                },
+                Job.File(h, op, root, rel, data, cancel) => {
+                    var signal = cancel
+                    me.back.send((h, if signal.next() == none { file_job(op, root, rel, data) } else { List<u8>() }))
+                },
+                Job.Sql(h, db, sql, params, cancel) => {
+                    var signal = cancel
+                    if signal.next() != none {
+                        me.back.send((h, []))
+                        continue
+                    }
+                    if not dbs.contains(db) {
+                        match Database.open(db.copy()) {
+                            ok(d) => dbs.insert(db.copy(), d),
+                            err(e) => {
+                                me.back.send((h, failure("the database can't be opened: {e}")))
+                                continue
+                            },
+                        }
+                    }
+                    me.back.send((h, sql_job(dbs[db], sql, params, signal)))
+                },
+            }
+        }
+        var paths = List<String>()
+        for (file, _) in dbs {
+            paths.push(file.copy())
+        }
+        for file in paths {
+            if let db = dbs.remove(file.copy()) {
+                db.close()
+            }
+        }
+    }
+}
+
+// The thread that holds everything outside the tick: HTTP requests, sockets, and the worker. It
+// keeps each result, with its operation's handle and whether it ends the operation, as it comes,
+// and hands them over when the cut collects them; the cut puts them in order. It never blocks on
+// anything but its commands, so a collect is answered at once.
+struct Driver {
+    commands: Receiver<Command>
+}
+
+// WebSocket.close waits for the peer. Transfer sole ownership to a closer so
+// neither a cut nor the file/SQL worker waits for that handshake.
+struct CloseSocket {
+    socket: WebSocket
+    handle: u64
+    closed: Sender<u64>
+}
+
+impl Task for CloseSocket {
+    fn run(own self) {
+        var me = self
+        me.socket.close()
+        me.closed.send(me.handle)
+    }
+}
+
+// Net.connect looks up names synchronously. Only pass numeric addresses to it,
+// keeping the system's first choice and buffering early writes in stream order.
+struct Lookup {
+    host: String
+    handle: u64
+    back: Sender<(u64, Ip?)>
+}
+
+impl Task for Lookup {
+    fn run(own self) {
+        var me = self
+        let ip: Ip? = match resolve(me.host) {
+            ok(ips) => if ips.is_empty() { none } else { some(ips[0]) },
+            err(_) => none,
+        }
+        me.back.send((me.handle, ip))
+    }
+}
+
+// The driver's state.
+struct DriverState {
+    live: SortedMap<u64, Live>
+    requests: usize = 0
+    lookups: Map<u64, Thread> = Map<u64, Thread>()
+    resolved: Receiver<(u64, Ip?)>
+    websockets: usize = 0
+    closing: Map<u64, Thread>
+    closed: Receiver<u64>
+    net: Net?
+    conns: Map<u32, u64>
+    done: List<(u64, List<u8>, bool)>
+    jobs: Sender<Job>?
+    worker: Thread? = none
+    job_results: Receiver<(u64, List<u8>)>?
+    jobs_out: usize
+}
+
+impl Task for Driver {
+    fn run(own self) {
+        var me = self
+        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: none, jobs_out: 0 }
+        loop {
+            let busy = not s.live.is_empty() or s.jobs_out > 0 or not s.closing.is_empty() or not s.lookups.is_empty()
+            let next = if busy { unsafe { me.commands.wait_for(POLL_NS) } } else { me.commands.wait() }
+            if let c = next {
+                match c {
+                    Command.Stop(reply) => {
+                        s.stop()
+                        var to = reply
+                        to.send(true)
+                        return
+                    },
+                    Command.Collect(reply) => {
+                        s.poll()
+                        var to = reply
+                        to.send(s.done.copy())
+                        s.done.clear()
+                    },
+                    other => s.start(other),
+                }
+            } else if not busy {
+                // Every sender is gone: the host stopped.
+                s.stop()
+                return
+            }
+            s.poll()
+        }
+    }
+}
+
+impl DriverState {
+    fn job(mut self, j: own Job) {
+        if self.jobs == none {
+            let jobs = Receiver<Job>()
+            let results = Receiver<(u64, List<u8>)>()
+            self.jobs = some(jobs.sender())
+            self.worker = some(unsafe { Thread.spawn(Worker { jobs: jobs, back: results.sender() }) })
+            self.job_results = some(results)
+        }
+        if let to = mut self.jobs {
+            to.send(j)
+            self.jobs_out += 1
+        }
+    }
+
+    fn start(mut self, c: own Command) {
+        match c {
+            Command.Http(h, ask) => {
+                // A canceled request still owns a native slot until wait frees it.
+                if self.requests >= MAX_IN_FLIGHT {
+                    self.done.push((h, failure(String("too many HTTP requests")), true))
+                    return
+                }
+                self.requests += 1
+                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES), false))
+            },
+            Command.Work(job) => self.job(job),
+            Command.CloseDb(file) => {
+                // Ordered with statements, but no completion or worker startup.
+                if let to = mut self.jobs {
+                    to.send(Job.CloseDb(file))
+                }
+            },
+            Command.Socket(h, k, address) => self.open(h, k, address),
+            Command.Send(h, data) => self.send(h, data),
+            Command.Cancel(h) => {
+                // A response may already be queued. With no other operations
+                // the tick won't collect, so discard it here, before the tape.
+                self.done.retain(|item| item.0 != h)
+                self.close(h)
+            },
+            _ => {},
+        }
+    }
+
+    fn open(mut self, h: u64, k: u32, address: String) {
+        if k == SOCKET_KIND_WEBSOCKET {
+            // Reserve a close slot until the thread is joined, even across cancel/reopen.
+            if self.websockets >= MAX_IN_FLIGHT {
+                self.done.push((h, failure(String("too many WebSockets")), true))
+                return
+            }
+            self.websockets += 1
+            self.live.insert(h, Live.Ws(ws_open(address, [], HTTP_TIMEOUT_MS, MAX_BYTES)))
+            return
+        }
+        if self.net == none {
+            match Net.new() {
+                ok(n) => self.net = some(n),
+                err(e) => {
+                    self.done.push((h, failure("{e}"), true))
+                    return
+                },
+            }
+        }
+        let n = self.net else return
+        let (host, port) = host_port(address) ?? (String(), 0u16)
+        if k == SOCKET_KIND_TCP {
+            if let ip = Ip.parse(host) {
+                self.connect(h, ip, port, [])
+            } else if self.lookups.len() >= MAX_IN_FLIGHT {
+                self.done.push((h, failure(String("too many address lookups")), true))
+            } else {
+                let task = Lookup { host: host, handle: h, back: self.resolved.sender() }
+                self.lookups.insert(h, unsafe { Thread.spawn(task) })
+                self.live.insert(h, Live.Resolving(port, []))
+            }
+            return
+        }
+        let ip = if host == "localhost" { Ip.V4([127, 0, 0, 1]) } else { peer_ip(Ip.parse(host) ?? Ip.V4([127, 0, 0, 1])) }
+        match n.bind_udp(if ip.is_v4() { String("0.0.0.0") } else { String("::") }, 0) {
+            ok(u) => self.live.insert(h, Live.Udp(u, Address { ip: ip, port: port })),
+            err(e) => self.done.push((h, failure("{e}"), true)),
+        }
+    }
+
+    fn connect(mut self, h: u64, ip: Ip, port: u16, pending: List<u8>) {
+        let n = self.net else return
+        match n.connect(ip.to_string(), port) {
+            ok(conn) => {
+                self.conns.insert(conn.id(), h)
+                self.live.insert(h, Live.Tcp(conn))
+                if not pending.is_empty() {
+                    n.write(conn, pending)
+                    n.flush()
+                }
+            },
+            err(e) => self.done.push((h, failure("{e}"), true)),
+        }
+    }
+
+    fn send(mut self, h: u64, data: List<u8>) {
+        var failed: String? = none
+        if let l = mut self.live.find(h) {
+            match mut l {
+                Live.Tcp(conn) => {
+                    if let n = self.net {
+                        n.write(conn, data)
+                        n.flush()
+                    }
+                },
+                Live.Udp(u, to) => {
+                    if let err(e) = u.send_to(data, to) {
+                        failed = some("{e}")
+                    }
+                },
+                Live.Ws(ws) => {
+                    if let err(e) = ws.send_binary(data) {
+                        failed = some("{e}")
+                    }
+                },
+                Live.Resolving(_, pending) => {
+                    if data.len() > MAX_BYTES - pending.len() {
+                        failed = some(String("pending TCP writes too large"))
+                    } else {
+                        pending.extend(data)
+                    }
+                },
+                Live.Http(_, _) => {},
+            }
+        }
+        if let why = failed {
+            self.done.push((h, failure(why), false))
+        }
+    }
+
+    fn close(mut self, h: u64, stopping: bool = false) {
+        match self.live.remove(h) {
+            some(Live.Tcp(conn)) => {
+                if let n = self.net {
+                    n.close(conn, 0)
+                }
+                _ = self.conns.remove(conn.id())
+            },
+            some(Live.Udp(u, _)) => u.close(),
+            some(Live.Ws(ws)) => self.close_ws(h, ws),
+            some(Live.Http(req, _)) => {
+                if stopping {
+                    var taken = req
+                    if let err(_) = taken.wait() {}
+                } else {
+                    self.live.insert(h, Live.Http(req, true))
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn close_ws(mut self, h: u64, ws: own WebSocket) {
+        let task = CloseSocket { socket: ws, handle: h, closed: self.closed.sender() }
+        self.closing.insert(h, unsafe { Thread.spawn(task) })
+    }
+
+    fn joined(mut self, h: u64) {
+        if let thread = self.closing.remove(h) {
+            thread.join()
+            self.websockets -= 1
+        }
+    }
+
+    fn stop(mut self) {
+        var hs = List<u64>()
+        for (h, _) in self.live {
+            hs.push(h)
+        }
+        for h in hs {
+            self.close(h, true)
+        }
+        while not self.lookups.is_empty() {
+            let (h, _) = self.resolved.wait() else break
+            if let thread = self.lookups.remove(h) {
+                thread.join()
+            }
+        }
+        self.jobs = none
+        if let thread = self.worker.take() {
+            thread.join()
+        }
+        while not self.closing.is_empty() {
+            let h = self.closed.wait() else break
+            self.joined(h)
+        }
+    }
+
+    // Keeps what came since the last look: the worker's results, HTTP responses, WebSocket
+    // messages, and what the sockets got.
+    fn poll(mut self) {
+        while let (h, ip) = self.resolved.next() {
+            if let thread = self.lookups.remove(h) {
+                thread.join()
+            }
+            if let Live.Resolving(port, pending) = self.live.remove(h) {
+                if let address = ip {
+                    self.connect(h, address, port, pending)
+                } else {
+                    self.done.push((h, failure(String("could not resolve TCP address")), true))
+                }
+            }
+        }
+        while let h = self.closed.next() {
+            self.joined(h)
+        }
+        if let r = mut self.job_results {
+            while let (h, bytes) = r.next() {
+                if not bytes.is_empty() {
+                    self.done.push((h, bytes, true))
+                }
+                self.jobs_out -= 1
+            }
+        }
+        var finished = List<u64>()
+        for (h, l) in self.live {
+            match l {
+                Live.Http(req, _) => {
+                    if req.done() {
+                        finished.push(h)
+                    }
+                },
+                Live.Ws(ws) => {
+                    loop {
+                        match ws.receive(0) {
+                            ok(some(message)) => {
+                                let bytes = match message {
+                                    WsMessage.Text(t) => t.to_bytes(),
+                                    WsMessage.Binary(b) => b,
+                                }
+                                if bytes.len() > MAX_BYTES {
+                                    self.done.push((h, failure(String("WebSocket message too large")), true))
+                                    finished.push(h)
+                                    break
+                                }
+                                self.done.push((h, success(some(bytes)), false))
+                            },
+                            ok(none) => break,
+                            err(e) => {
+                                self.done.push((h, failure("{e}"), true))
+                                finished.push(h)
+                                break
+                            },
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        for h in finished {
+            match self.live.remove(h) {
+                some(Live.Http(req, canceled)) => {
+                    var taken = req
+                    self.requests -= 1
+                    if canceled {
+                        if let err(_) = taken.wait() {}
+                    } else {
+                        self.done.push((h, response_of(mut taken), true))
+                    }
+                },
+                some(Live.Ws(ws)) => self.close_ws(h, ws),
+                _ => {},
+            }
+        }
+        let n = self.net else return
+        var events = List<Event>()
+        n.poll(0, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    if let h = self.conns.find(c.id()) {
+                        var buf = List<u8>()
+                        _ = n.read(c, mut buf)
+                        var at: usize = 0
+                        while at < buf.len() {
+                            let end = at + MAX_BYTES.min(buf.len() - at)
+                            self.done.push((h, success(some(buf[at..end].copy())), false))
+                            at = end
+                        }
+                    }
+                },
+                Event.Connected(c) => {
+                    if let h = self.conns.find(c.id()) {
+                        self.done.push((h, success(none), false))
+                    }
+                },
+                Event.Closed(c) => {
+                    if let h = self.conns.remove(c.id()) {
+                        _ = self.live.remove(h)
+                        self.done.push((h, failure(String("closed")), true))
+                    }
+                },
+                Event.Datagram(u) => {
+                    var owner: (u64, Address)? = none
+                    for (h, l) in self.live {
+                        if let Live.Udp(sock, peer) = l {
+                            if sock.id() == u.id() {
+                                owner = some((h, peer))
+                                break
+                            }
+                        }
+                    }
+                    while let d = u.receive_from() {
+                        if let (h, peer) = owner {
+                            if d.from.port == peer.port and peer_ip(d.from.ip) == peer.ip {
+                                self.done.push((h, success(some(d.bytes)), false))
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn response_of(req: mut Request) -> List<u8> {
+    return match req.wait() {
+        ok(resp) => http_result(resp.status, resp.headers, resp.body),
+        err(e) => failure("{e}"),
+    }
+}
+
+/// An HTTP response as a result: `ok`, `status`, `headers` and `body`, or why it can't be encoded.
+pub fn http_result(status: u32, headers: List<Header>, body: List<u8>) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(1))
+    m.insert(String("status"), Tag.Int(i32.wrap(status)))
+    var hl = List<Tag>()
+    for hd in headers {
+        if mutf8.encoded_len(hd.name) > 65535 or mutf8.encoded_len(hd.value) > 65535 {
+            return failure(String("HTTP response header too long"))
+        }
+        var hm = LinkedMap<String, Tag>()
+        hm.insert(String("name"), Tag.String(hd.name.copy()))
+        hm.insert(String("value"), Tag.String(hd.value.copy()))
+        hl.push(Tag.Compound(hm))
+    }
+    m.insert(String("headers"), Tag.List(hl))
+    m.insert(String("body"), Tag.ByteArray(signed(body)))
+    return nbt_bytes(Tag.Compound(m))
+}
+
+fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
+    let file = sandboxed(root, rel) else return failure(String("path outside plugin folder"))
+    if op == FILE_OP_READ or op == FILE_OP_APPEND {
+        match kind(file) {
+            ok(some(Kind.File)) => {},
+            ok(none) => if op == FILE_OP_READ { return failure(String("file not found")) },
+            ok(_) => return failure(String("not a regular file")),
+            err(e) => return failure("{e}"),
+        }
+    }
+    if op == FILE_OP_READ {
+        return match read_part(file, 0, MAX_BYTES + 1) {
+            ok(b) => if b.len() > MAX_BYTES { failure(String("the file is too big to read")) } else { success(some(b)) },
+            err(e) => failure("{e}"),
+        }
+    }
+    if op == FILE_OP_LIST {
+        return match list(file) {
+            ok(names) => {
+                var sorted = names.copy()
+                sorted.sort()
+                success(some(sorted.join("\n").to_bytes()))
+            },
+            err(e) => failure("{e}"),
+        }
+    }
+    if op == FILE_OP_DELETE {
+        return match remove_file(file) {
+            ok => success(none),
+            err(e) => failure("{e}"),
+        }
+    }
+    if let err(e) = make_dir_all(path.parent_dir(file.copy()) ?? String(".")) {
+        return failure("{e}")
+    }
+    if op == FILE_OP_APPEND {
+        return match append(file, data) {
+            ok => success(none),
+            err(e) => failure("{e}"),
+        }
+    }
+    // Replaced whole: written beside it, then moved over it.
+    let temp = "{file}.calcite-tmp"
+    let handle = match create_new(temp.copy(), 0o600) {
+        ok(f) => f,
+        err(e) => return failure("{e}"),
+    }
+    if let err(e) = finish_write(handle, temp, file, data) {
+        if let err(_) = remove_file(temp) {}
+        return failure("{e}")
+    }
+    return success(none)
+}
+
+fn finish_write(handle: own File, temp: String, file: String, data: List<u8>) ! FsError {
+    if let err(e) = handle.write_parts([(0u64, data.copy())], false) {
+        if let err(_) = handle.close() {}
+        fail e
+    }
+    try handle.close()
+    try rename(temp, file)
+}
+
+fn sql_job(db: Database, sql: String, params: List<Value>, cancel: own Receiver<bool>) -> List<u8> {
+    let rows = match db.query(sql, params, cancel, MAX_BYTES) {
+        ok(r) => r,
+        err(e) => return failure(e),
+    }
+    var table = List<Tag>()
+    for row in rows {
+        var values = List<Tag>()
+        for v in row {
+            values.push(value_tag(v))
+        }
+        table.push(Tag.List(values))
+    }
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("ok"), Tag.Byte(1))
+    m.insert(String("rows"), Tag.List(table))
+    m.insert(String("last_insert_id"), Tag.Long(db.last_insert_id()))
+    return nbt_bytes(Tag.Compound(m))
+}
+
+// --- operations ----------------------------------------------------------------------------------
+
+// An operation: its plugin, callback and kind, and its last result.
+struct Op {
+    plugin: String
+    callback: u32
+    socket: bool
+    last: List<u8>?
+    start_failure: List<u8>? = none
+    cancel: Sender<bool>? = none
+    submitted: u64 = 0
+    // Whether it's ended: a one-off with its result, or a socket closed.
+    ended: bool
+}
+
+/// A completion to hand to a plugin: the plugin, the operation's handle, its callback, and its
+/// result for `async_result`.
+pub struct Completion {
+    pub plugin: String
+    pub op: u64
+    pub callback: u32
+    pub result: List<u8>
+}
+
+/// An operation a region's tick asked for, started at the barrier.
+enum Ask {
+    Http(u64, String, u32, HttpAsk)
+    File(u64, String, u32, u32, String, List<u8>)
+    Sql(u64, String, u32, String, List<Value>)
+    Socket(u64, String, u32, u32, String)
+    Send(String, u64, List<u8>)
+    Cancel(String, u64)
+}
+
+/// What a region's tick asked of async I/O, started at the barrier in region order.
+pub struct IoQueue {
+    slot: u32
+    count: u32
+    asks: List<Ask>
+    queued: Map<String, usize>
+}
+
+impl IoQueue {
+    /// The queue of the region whose ID is `region`.
+    pub fn new(region: u32) -> IoQueue {
+        return IoQueue { slot: region, count: 0, asks: [], queued: Map<String, usize>() }
+    }
+
+    // The full region ID is the index. Reserve the last generation for global calls.
+    fn mint(mut self) -> u64? {
+        if self.count == 0xfffffe {
+            return none
+        }
+        self.count += 1
+        return some(AbiHandle.make(HANDLE_ASYNC_OP, self.slot, self.count).raw)
+    }
+
+    fn queued_of(self, plugin: String) -> usize {
+        return self.queued.get(plugin) ?? 0
+    }
+
+    /// Forget requests and quota, but never reuse handles across a reload.
+    pub fn drop_plugin(mut self, plugin: String) {
+        _ = self.queued.remove(plugin.copy())
+        self.asks.retain(|a| match a {
+            Ask.Http(_, p, _, _) => p != plugin,
+            Ask.File(_, p, _, _, _, _) => p != plugin,
+            Ask.Sql(_, p, _, _, _) => p != plugin,
+            Ask.Socket(_, p, _, _, _) => p != plugin,
+            Ask.Send(p, _, _) => p != plugin,
+            Ask.Cancel(p, _) => p != plugin,
+        })
+    }
+
+    fn note(mut self, plugin: String) {
+        let n = self.queued_of(plugin) + 1
+        self.queued.insert(plugin.copy(), n)
+    }
+}
+
+/// Every plugin's async operations.
+pub struct AsyncIo {
+    // The folder plugins' folders are in, `plugins`.
+    plugins: String
+    ops: SortedMap<u64, Op>
+    count: u32
+    replays: bool
+    to: Sender<Command>?
+    submitted: u64 = 0
+    // One-offs that completed at the last cut, dropped at the next.
+    finished: List<u64>
+}
+
+impl AsyncIo {
+    /// Async I/O for the plugins whose folders are in `plugins`. `replays`, for a replay, starts
+    /// nothing outside: results come from the input log.
+    pub fn new(plugins: own String, replays: bool) -> AsyncIo {
+        return AsyncIo { plugins: plugins, ops: SortedMap<u64, Op>(), count: 0, replays: replays, to: none, finished: [] }
+    }
+
+    /// How many operations are in flight or holding a result.
+    pub fn in_flight(self) -> usize {
+        return self.ops.len()
+    }
+
+    fn count_of(self, plugin: String) -> usize {
+        var n: usize = 0
+        for (_, op) in self.ops {
+            if op.plugin == plugin {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    fn mint(mut self) -> u64? {
+        if self.count == 0xffffffff {
+            return none
+        }
+        self.count += 1
+        return some(AbiHandle.make(HANDLE_ASYNC_OP, self.count, 0xffffff).raw)
+    }
+
+    fn folder(self, plugin: String) -> String {
+        return path.join(self.plugins.copy(), plugin.copy())
+    }
+
+    // Asks the driver, started the first time it's needed. Nothing is asked in a replay.
+    fn tell(mut self, c: own Command) {
+        if self.replays {
+            return
+        }
+        if self.to == none {
+            let commands = Receiver<Command>()
+            self.to = some(commands.sender())
+            _ = unsafe { Thread.spawn(Driver { commands: commands }) }
+        }
+        if let t = mut self.to {
+            t.send(c)
+        }
+    }
+
+    /// `async_http` from the global phase, or into `queue` from a region's: the operation's handle,
+    /// or why not.
+    pub fn http(mut self, queue: mut IoQueue?, plugin: String, nbt: List<u8>, callback: u32) -> (i32, u64) {
+        let ask = match read_request(nbt) {
+            ok(a) => a,
+            err(_) => return (STATUS_BAD_ARGUMENT, 0),
+        }
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
+            return (STATUS_DENIED, 0)
+        }
+        if let q = mut queue {
+            let h = q.mint() else return (STATUS_DENIED, 0)
+            q.note(plugin)
+            q.asks.push(Ask.Http(h, plugin.copy(), callback, ask))
+            return (STATUS_OK, h)
+        }
+        let h = self.mint() else return (STATUS_DENIED, 0)
+        self.start_http(h, plugin, callback, ask)
+        return (STATUS_OK, h)
+    }
+
+    /// `async_file`: as `http`, for a file in the plugin's folder.
+    pub fn file(mut self, queue: mut IoQueue?, plugin: String, op: u32, rel: String, data: List<u8>, callback: u32) -> (i32, u64) {
+        if op > FILE_OP_LIST or data.len() > MAX_BYTES {
+            return (STATUS_BAD_ARGUMENT, 0)
+        }
+        if not valid_relative(rel) {
+            return (STATUS_DENIED, 0)
+        }
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
+            return (STATUS_DENIED, 0)
+        }
+        if let q = mut queue {
+            let h = q.mint() else return (STATUS_DENIED, 0)
+            q.note(plugin)
+            q.asks.push(Ask.File(h, plugin.copy(), callback, op, rel.copy(), data.copy()))
+            return (STATUS_OK, h)
+        }
+        let h = self.mint() else return (STATUS_DENIED, 0)
+        self.start_file(h, plugin, callback, op, rel, data)
+        return (STATUS_OK, h)
+    }
+
+    /// `async_sql`: as `http`, for a statement on the plugin's database.
+    pub fn sql(mut self, queue: mut IoQueue?, plugin: String, statement: String, params: List<u8>, callback: u32) -> (i32, u64) {
+        if statement.len() > MAX_STATEMENT or params.len() > MAX_BYTES {
+            return (STATUS_BAD_ARGUMENT, 0)
+        }
+        var values = List<Value>()
+        if not params.is_empty() {
+            var at: usize = 0
+            match decode_any(params, mut at) {
+                ok(Tag.List(items)) => {
+                    if items.len() > MAX_PARAMS {
+                        return (STATUS_BAD_ARGUMENT, 0)
+                    }
+                    for i in items {
+                        values.push(sql_value(i))
+                    }
+                },
+                ok(Tag.End) => {},
+                _ => return (STATUS_BAD_LAYOUT, 0),
+            }
+        }
+        if statement.trim().is_empty() {
+            return (STATUS_BAD_ARGUMENT, 0)
+        }
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
+            return (STATUS_DENIED, 0)
+        }
+        if let q = mut queue {
+            let h = q.mint() else return (STATUS_DENIED, 0)
+            q.note(plugin)
+            q.asks.push(Ask.Sql(h, plugin.copy(), callback, statement.copy(), values))
+            return (STATUS_OK, h)
+        }
+        let h = self.mint() else return (STATUS_DENIED, 0)
+        self.start_sql(h, plugin, callback, statement, values)
+        return (STATUS_OK, h)
+    }
+
+    /// `async_socket`: as `http`, for a TCP, UDP or WebSocket connection to `address`.
+    pub fn socket(mut self, queue: mut IoQueue?, plugin: String, kind_of: u32, address: String, callback: u32) -> (i32, u64) {
+        if kind_of == SOCKET_KIND_WEBSOCKET {
+            if not address.starts_with("ws://") and not address.starts_with("wss://") {
+                return (STATUS_BAD_ARGUMENT, 0)
+            }
+        } else if kind_of == SOCKET_KIND_TCP or kind_of == SOCKET_KIND_UDP {
+            let (host, _) = host_port(address) else return (STATUS_BAD_ARGUMENT, 0)
+            if kind_of == SOCKET_KIND_UDP and host != "localhost" and Ip.parse(host) == none {
+                return (STATUS_BAD_ARGUMENT, 0)
+            }
+        } else {
+            return (STATUS_BAD_ARGUMENT, 0)
+        }
+        let queued = match queue {
+            some(q) => q.queued_of(plugin),
+            none => 0,
+        }
+        if self.count_of(plugin) + queued >= MAX_IN_FLIGHT {
+            return (STATUS_DENIED, 0)
+        }
+        if let q = mut queue {
+            let h = q.mint() else return (STATUS_DENIED, 0)
+            q.note(plugin)
+            q.asks.push(Ask.Socket(h, plugin.copy(), callback, kind_of, address.copy()))
+            return (STATUS_OK, h)
+        }
+        let h = self.mint() else return (STATUS_DENIED, 0)
+        self.start_socket(h, plugin, callback, kind_of, address)
+        return (STATUS_OK, h)
+    }
+
+    // The status of `plugin`'s operation `handle`: ok, or why it's no handle of its.
+    fn owned(self, plugin: String, handle: u64) -> i32 {
+        let given = AbiHandle { raw: handle }
+        if not given.is(HANDLE_ASYNC_OP) {
+            return STATUS_BAD_HANDLE
+        }
+        let op = self.ops.find(handle) else return STATUS_STALE_HANDLE
+        return if op.plugin == plugin { STATUS_OK } else { STATUS_NOT_FOUND }
+    }
+
+    /// `async_send`: bytes on `plugin`'s open socket.
+    pub fn send(mut self, queue: mut IoQueue?, plugin: String, handle: u64, data: List<u8>) -> i32 {
+        let status = self.owned(plugin, handle)
+        if let q = mut queue {
+            // One a region started this tick isn't in the table till the barrier.
+            if status != STATUS_OK and status != STATUS_STALE_HANDLE {
+                return status
+            }
+            q.asks.push(Ask.Send(plugin.copy(), handle, data.copy()))
+            return STATUS_OK
+        }
+        if status != STATUS_OK {
+            return status
+        }
+        if not self.ops[handle].socket or self.ops[handle].ended {
+            return STATUS_BAD_HANDLE
+        }
+        self.tell(Command.Send(handle, data.copy()))
+        return STATUS_OK
+    }
+
+    /// `async_result`: the result of `plugin`'s operation, as the input log recorded it, into
+    /// `out`: its length, or `pending` before it completes.
+    pub fn result(self, plugin: String, handle: u64, out: mut List<u8>) -> i32 {
+        let status = self.owned(plugin, handle)
+        if status != STATUS_OK {
+            return status
+        }
+        let got = self.ops[handle].last.copy() else return STATUS_PENDING
+        out.clear()
+        out.extend(got)
+        return i32.wrap(u64(out.len()))
+    }
+
+    /// `async_cancel`: stops `plugin`'s operation, or closes its socket. A result that comes for it
+    /// afterwards is dropped.
+    pub fn cancel(mut self, queue: mut IoQueue?, plugin: String, handle: u64) -> i32 {
+        let status = self.owned(plugin, handle)
+        if let q = mut queue {
+            if status != STATUS_OK and status != STATUS_STALE_HANDLE {
+                return status
+            }
+            q.asks.push(Ask.Cancel(plugin.copy(), handle))
+            return STATUS_OK
+        }
+        if status != STATUS_OK {
+            return status
+        }
+        self.end(handle)
+        return STATUS_OK
+    }
+
+    // Lets go of an operation, and of what it waits on.
+    fn end(mut self, handle: u64) {
+        if let op = self.ops.remove(handle) {
+            if not op.ended {
+                if let cancel = op.cancel {
+                    var signal = cancel.copy()
+                    signal.send(true)
+                } else {
+                    self.tell(Command.Cancel(handle))
+                }
+            }
+        }
+    }
+
+    /// Makes `c`'s result current for `async_result` while calling the plugin with `c`.
+    pub fn deliver(mut self, c: Completion) {
+        if self.ops.contains(c.op) {
+            self.ops[c.op].last = some(c.result.copy())
+        }
+    }
+
+    // Cancel queued work before interrupting the running query, so it can't
+    // advance the worker into a second operation from the same unloaded plugin.
+    fn cancel_all(mut self, plugin: String?) {
+        var gone = List<(u64, u64)>()
+        for (h, op) in self.ops {
+            if let id = plugin {
+                if op.plugin != id {
+                    continue
+                }
+            }
+            gone.push((op.submitted, h))
+        }
+        gone.sort()
+        while let (_, h) = gone.pop() {
+            self.end(h)
+        }
+    }
+
+    /// Stops the driver thread and lets go of every connection, as the server stops.
+    pub fn stop(mut self) {
+        self.cancel_all(none)
+        if let t = mut self.to {
+            var stopped = Receiver<bool>()
+            t.send(Command.Stop(stopped.sender()))
+            _ = stopped.wait()
+        }
+        self.to = none
+    }
+
+    /// Drops every operation `plugin` has, as it unloads.
+    pub fn drop_plugin(mut self, plugin: String) {
+        self.cancel_all(some(plugin.copy()))
+        let file = path.join(self.folder(plugin), "plugin.sqlite")
+        if let to = mut self.to {
+            to.send(Command.CloseDb(file))
+        }
+    }
+
+    /// At the barrier: starts what each region's tick asked for, in the order it asked. Call it for
+    /// each region in ascending region order.
+    pub fn adopt(mut self, queue: mut IoQueue) {
+        let asks = queue.asks.copy()
+        queue.asks.clear()
+        queue.queued.clear()
+        for a in asks {
+            var direct: IoQueue? = none
+            match a {
+                Ask.Http(h, plugin, cb, ask) => {
+                    if self.ops.contains(h) {
+                        continue
+                    }
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                    } else {
+                        self.start_http(h, plugin, cb, ask)
+                    }
+                },
+                Ask.File(h, plugin, cb, op, rel, data) => {
+                    if self.ops.contains(h) {
+                        continue
+                    }
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                    } else {
+                        self.start_file(h, plugin, cb, op, rel, data)
+                    }
+                },
+                Ask.Sql(h, plugin, cb, sql, values) => {
+                    if self.ops.contains(h) {
+                        continue
+                    }
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, false, String("too many operations in flight"))
+                    } else {
+                        self.start_sql(h, plugin, cb, sql, values)
+                    }
+                },
+                Ask.Socket(h, plugin, cb, k, address) => {
+                    if self.ops.contains(h) {
+                        continue
+                    }
+                    if self.count_of(plugin) >= MAX_IN_FLIGHT {
+                        self.fail_start(h, plugin, cb, true, String("too many operations in flight"))
+                    } else {
+                        self.start_socket(h, plugin, cb, k, address)
+                    }
+                },
+                Ask.Send(plugin, h, data) => _ = self.send(mut direct, plugin, h, data),
+                Ask.Cancel(plugin, h) => _ = self.cancel(mut direct, plugin, h),
+            }
+        }
+    }
+
+    fn add(mut self, h: u64, plugin: String, callback: u32, socket: bool) {
+        self.submitted += 1
+        self.ops.insert(h, Op { plugin: plugin.copy(), callback: callback, socket: socket, last: none, ended: false, submitted: self.submitted })
+    }
+
+    fn fail_start(mut self, h: u64, plugin: String, callback: u32, socket: bool, why: String) {
+        self.add(h, plugin, callback, socket)
+        self.ops[h].start_failure = some(failure(why))
+    }
+
+    fn start_http(mut self, h: u64, plugin: String, callback: u32, ask: HttpAsk) {
+        self.add(h, plugin, callback, false)
+        self.tell(Command.Http(h, ask.copy()))
+    }
+
+    fn start_file(mut self, h: u64, plugin: String, callback: u32, op: u32, rel: String, data: List<u8>) {
+        if self.replays {
+            self.add(h, plugin, callback, false)
+            return
+        }
+        let root = self.folder(plugin)
+        self.add(h, plugin, callback, false)
+        let cancel = Receiver<bool>()
+        self.ops[h].cancel = some(cancel.sender())
+        self.tell(Command.Work(Job.File(h, op, root, rel.copy(), data.copy(), cancel)))
+    }
+
+    fn start_sql(mut self, h: u64, plugin: String, callback: u32, statement: String, values: List<Value>) {
+        self.add(h, plugin, callback, false)
+        if self.replays {
+            return
+        }
+        let folder = self.folder(plugin)
+        let cancel = Receiver<bool>()
+        self.ops[h].cancel = some(cancel.sender())
+        self.tell(Command.Work(Job.Sql(h, path.join(folder, "plugin.sqlite"), statement.copy(), values.copy(), cancel)))
+    }
+
+    fn start_socket(mut self, h: u64, plugin: String, callback: u32, kind_of: u32, address: String) {
+        self.add(h, plugin, callback, true)
+        self.tell(Command.Socket(h, kind_of, address.copy()))
+    }
+
+    // What completed outside since the last cut, in the order of the operations, then of arrival:
+    // each with its result and whether it ends the operation.
+    fn gather(mut self) -> List<(u64, List<u8>, bool)> {
+        var out = List<(u64, List<u8>, bool)>()
+        // Ones that failed as they started.
+        for (h, op) in self.ops {
+            if let bytes = op.start_failure {
+                out.push((h, bytes.copy(), true))
+            }
+        }
+        if let t = mut self.to {
+            var reply = Receiver<List<(u64, List<u8>, bool)>>()
+            t.send(Command.Collect(reply.sender()))
+            for got in reply.wait() ?? List<(u64, List<u8>, bool)>() {
+                out.push(got.copy())
+            }
+        }
+        var sorted = List<(u64, usize)>()
+        for i in 0..out.len() {
+            sorted.push((out[i].0, i))
+        }
+        sorted.sort()
+        var ordered = List<(u64, List<u8>, bool)>()
+        for (_, i) in sorted {
+            ordered.push(out[i].copy())
+        }
+        return ordered
+    }
+
+    /// The cut, as the tick starts: what completed since the last, live or from the input log, each
+    /// a call to hand its plugin, in operation order. Nothing is recorded when nothing is in
+    /// flight, so a server whose plugins use no I/O logs nothing.
+    pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
+        for h in self.finished.copy() {
+            var gone = false
+            if let op = self.ops.find(h) {
+                gone = not op.socket or op.ended
+            }
+            if gone {
+                _ = self.ops.remove(h)
+            }
+        }
+        self.finished = []
+        if self.ops.is_empty() {
+            return []
+        }
+        var live = List<Tag>()
+        if not tape.tape_replays() and not self.replays {
+            for (h, bytes, ends) in self.gather() {
+                var m = LinkedMap<String, Tag>()
+                m.insert(String("op"), Tag.Long(i64.wrap(h)))
+                m.insert(String("result"), Tag.ByteArray(signed(bytes)))
+                m.insert(String("end"), Tag.Byte(if ends { 1 } else { 0 }))
+                live.push(Tag.Compound(m))
+            }
+        }
+        let batch = tape.tape_pass(nbt_bytes(Tag.List(live)))
+        var out = List<Completion>()
+        var at: usize = 0
+        let items = match decode_any(batch, mut at) {
+            ok(Tag.List(items)) => items,
+            _ => List<Tag>(),
+        }
+        var seen = Set<u64>()
+        for item in items {
+            let m = match item {
+                Tag.Compound(c) => c.copy(),
+                _ => continue,
+            }
+            let h = match tag_at(m, "op") {
+                some(Tag.Long(v)) => u64.wrap(v),
+                _ => continue,
+            }
+            let result = match tag_at(m, "result") {
+                some(Tag.ByteArray(b)) => unsigned(b),
+                _ => continue,
+            }
+            let ends = tag_at(m, "end") == some(Tag.Byte(1))
+            // One cancelled since is dropped.
+            if not self.ops.contains(h) {
+                continue
+            }
+            if not seen.contains(h) {
+                seen.insert(h)
+                self.ops[h].last = some(result.copy())
+            }
+            if ends {
+                self.ops[h].ended = true
+            }
+            if ends or not self.ops[h].socket {
+                self.finished.push(h)
+            }
+            out.push(Completion { plugin: self.ops[h].plugin.copy(), op: h, callback: self.ops[h].callback, result: result })
+        }
+        return out
+    }
+}

@@ -10,6 +10,11 @@
 /// The world's packs are checked for symbolic links as vanilla checks them, against
 /// `allowed_symlinks.txt` (`storage.symlinks`). `fingerprint` names everything the packs are
 /// read from, for the boot cache (D190).
+///
+/// Plugins' data packs come after the world's (CAL-1564): each plugin folder in `Setup.plugins`,
+/// `plugins/<id>`, whose `data/` holds the pack's data, as `plugin/<id>`, with the folder's
+/// `pack.mcmeta` where it has one. They load as a world's packs do, in ID order, and are in the
+/// fingerprint, so a plugin's data changing makes the next boot read the packs again.
 module pack.repository
 
 import chat.component.{Component}
@@ -177,6 +182,15 @@ pub struct Setup {
     /// packs that load must need no more than, and which the feature packs that give them are
     /// forced on for. A new world's are vanilla's.
     pub features: u32
+    /// The plugins' data packs, in the order the plugins load (CAL-1564).
+    pub plugins: List<PluginPack> = []
+}
+
+/// A plugin's data pack: the plugin's ID, and its folder, `plugins/<id>`, whose `data/` holds the
+/// pack's data (CAL-1564).
+pub struct PluginPack {
+    pub plugin: String
+    pub root: String
 }
 
 /// The packs picked, as `configurePackRepository` leaves them.
@@ -236,6 +250,7 @@ pub fn discover(vanilla: own Zip, setup: Setup, allow: mut AllowList, logs: mut 
     var archives = List<Zip>()
     archives.push(vanilla)
     world_packs(setup, mut allow, mut packs, mut archives, mut logs)
+    plugin_packs(setup, mut packs, mut logs)
     packs.sort()
     return Repository { packs: packs, archives: archives }
 }
@@ -301,7 +316,7 @@ pub fn rebuild_selected(selected: List<String>, found: List<Found>) -> List<Stri
 
 /// `ReloadCommand.discoverNewPacks`: the packs `current` had on before they were found again,
 /// then each of those `found` that's neither among them nor `disabled`, in the repository's
-/// order (D572, CAL-1178).
+/// order, with plugin packs kept last (D572, CAL-1178).
 pub fn new_packs(current: List<String>, found: List<Found>, disabled: List<String>) -> List<String> {
     var names = current.copy()
     for p in found {
@@ -309,7 +324,23 @@ pub fn new_packs(current: List<String>, found: List<Found>, disabled: List<Strin
             names.push(p.id.copy())
         }
     }
-    return names
+    return plugins_last(names)
+}
+
+// Automatic discovery can add world packs after saved plugins. Preserve the
+// order within each group, leaving explicit /datapack selections alone.
+fn plugins_last(names: List<String>) -> List<String> {
+    var ordered = List<String>()
+    var plugins = List<String>()
+    for id in names {
+        if id.starts_with("plugin/") {
+            plugins.push(id.copy())
+        } else {
+            ordered.push(id.copy())
+        }
+    }
+    ordered.extend(plugins)
+    return ordered
 }
 
 // An archive with nothing in it: only its end of central directory.
@@ -413,6 +444,34 @@ fn world_packs(setup: Setup, allow: mut AllowList, packs: mut List<Found>, archi
             },
             err(thrown) => logs.push(Entry.warn("Failed to read properties of '{content}', ignoring\n{thrown}")),
         }
+    }
+}
+
+/// Whether `id` names a pack owned by the world or a plugin, rather than vanilla's built-in packs.
+pub fn is_owned_pack(id: String) -> bool {
+    return id.starts_with("file/") or id.starts_with("plugin/")
+}
+
+// The plugins' packs, each `plugin/<id>`, with the folder's `pack.mcmeta` where it has one, and
+// otherwise as a pack of this version named after the plugin. A plugin with no `data/` has none.
+fn plugin_packs(setup: Setup, packs: mut List<Found>, logs: mut List<Entry>) {
+    for p in setup.plugins {
+        match kind(resolve(p.root, String("data"))) {
+            ok(some(Kind.Dir)) => {},
+            _ => continue,
+        }
+        let id = "plugin/{p.plugin}"
+        let file = resolve(p.root, String("pack.mcmeta"))
+        let bytes: List<u8>? = match read(file) {
+            ok(b) => some(b),
+            err(_) => none,
+        }
+        var meta = PackMeta { description: Component.literal("Plugin {p.plugin}"), compatibility: Compatibility.Compatible, features: 0, overlays: [] }
+        if bytes != none {
+            let read_one = read_meta(id, bytes.copy(), mut logs) else continue
+            meta = read_one
+        }
+        packs.push(Found { id: id.copy(), source: Source.World, meta: meta, place: Place.Folder(p.root.copy()), mcmeta: bytes })
     }
 }
 
@@ -555,7 +614,7 @@ impl Repository {
             logs.push(Entry.info("No datapacks selected, forcing vanilla"))
             selected.push(String("vanilla"))
         }
-        return self.selection(selected, forced, true, mut logs)
+        return self.selection(plugins_last(selected), forced, true, mut logs)
     }
 
     /// The packs `names` pick, as `/reload` and `/datapack` load them (D572): those there, in that
@@ -731,6 +790,52 @@ pub fn fingerprint(setup: Setup) -> String? {
             }
         },
         _ => return none,
+    }
+    for p in setup.plugins {
+        d.add_text("plugin {p.plugin.len()}:{p.plugin}{p.root.len()}:{p.root}")
+        match kind(p.root) {
+            ok(some(Kind.Dir)) => {
+                var names: List<String> = [String("pack.mcmeta"), String("data")]
+                let file = resolve(p.root, String("pack.mcmeta"))
+                match kind(file) {
+                    ok(some(Kind.File)) => {
+                        let bytes = match read(file) {
+                            ok(b) => b,
+                            err(_) => return none,
+                        }
+                        var logs = List<Entry>()
+                        let meta = read_meta("plugin/{p.plugin}", some(bytes), mut logs) else return none
+                        for overlay in meta.overlays {
+                            names.push(overlay.copy())
+                        }
+                    },
+                    ok(none) => {},
+                    _ => return none,
+                }
+                for name in names {
+                    let at = resolve(p.root, name)
+                    match kind(at) {
+                        ok(some(Kind.Dir)) => {
+                            d.add_text("d{name}")
+                            if not stamp(mut d, at, 0) {
+                                return none
+                            }
+                        },
+                        ok(some(Kind.File)) => {
+                            let m = match metadata(at) {
+                                ok(m) => m,
+                                err(_) => return none,
+                            }
+                            d.add_text("f{name}{m.size}/{m.modified.unix_ms}/")
+                        },
+                        ok(none) => d.add_text("-{name}"),
+                        _ => return none,
+                    }
+                }
+            },
+            ok(none) => d.add_text("missing"),
+            _ => return none,
+        }
     }
     return some(hex(d.finish()))
 }

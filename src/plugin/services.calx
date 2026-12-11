@@ -1,0 +1,403 @@
+/// The host services that keep plugins deterministic (D21, D44, D50, CAL-1564): each plugin's own
+/// random streams, the tick's wall clock, tasks on the global instance or on what they follow, and
+/// messages delivered at the barrier, so a run replays the same from its input log and a region
+/// split doesn't change what any plugin sees.
+///
+/// - **Random.** A plugin's streams are seeded from the world's seed, the plugin's ID and where the
+///   stream is, `global`, a region's ID or a chunk stage's key, so no plugin's draws move
+///   another's, or vanilla's.
+/// - **Clock.** `server.now()` is the wall clock read once as the tick starts and recorded in the
+///   input log (`Link.clock`), so every caller in a tick sees one time, and `--replay` sees it too.
+/// - **Tasks.** A task follows its owner, the global instance, a player, an entity or a chunk, and
+///   fires in whichever region holds it then, in the order of the tick it's due and then the order
+///   it was scheduled; an owner going away drops its tasks.
+/// - **Mail.** A message goes into its sender's outbox, and the barrier hands every outbox over in
+///   ascending sender ID, then send order (`std.mail`). One for a player who's offline is kept till
+///   they join where it asks to be (`offline: keep`), and one for a chunk that isn't loaded waits
+///   for it to load where it asks for that (`region_at(load: true)`); otherwise both are dropped.
+module plugin.services
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK}
+import std.mail.{Mail, Outbox}
+import std.random.{Random}
+
+// --- random --------------------------------------------------------------------------------------
+
+/// FNV-1a over `text`, then SplitMix64's finalizer, so nearby keys seed unrelated streams.
+pub fn mix(seed: u64, text: String) -> u64 {
+    var h: u64 = 14695981039346656037 ^ seed
+    for b in text.to_bytes() {
+        h = (h ^ u64(b)) * 1099511628211
+    }
+    h = (h ^ (h >> 30)) * 13787848793156543417
+    h = (h ^ (h >> 27)) * 10723151780598845931
+    return h ^ (h >> 31)
+}
+
+/// Every plugin's random streams.
+pub struct Randoms {
+    seed: u64
+    streams: Map<String, Random>
+}
+
+impl Randoms {
+    /// The streams of a world whose seed is `seed`.
+    pub fn new(seed: i64) -> Randoms {
+        return Randoms { seed: u64.wrap(seed), streams: Map<String, Random>() }
+    }
+
+    /// The next value of `plugin`'s stream at `place`: `global`, `region <id>`, or a chunk stage's
+    /// key.
+    pub fn next(mut self, plugin: String, place: String) -> u64 {
+        let key = "{plugin}\u{0}{place}"
+        if not self.streams.contains(key) {
+            self.streams.insert(key.copy(), Random.new(mix(self.seed, key)))
+        }
+        return self.streams[key].next_u64()
+    }
+
+    /// `n` bytes of the same stream, eight to each value, low bytes first.
+    pub fn bytes(mut self, plugin: String, place: String, n: usize) -> List<u8> {
+        var out = List<u8>()
+        while out.len() < n {
+            let v = self.next(plugin, place)
+            var i: u64 = 0
+            while i < 8 and out.len() < n {
+                out.push(u8.wrap(v >> (i * 8)))
+                i += 1
+            }
+        }
+        return out
+    }
+
+    /// Drops a plugin's streams as it unloads, so a reload starts them again.
+    pub fn forget(mut self, plugin: String) {
+        var gone = List<String>()
+        for (k, _) in self.streams {
+            if k.starts_with("{plugin}\u{0}") {
+                gone.push(k.copy())
+            }
+        }
+        for k in gone {
+            _ = self.streams.remove(k)
+        }
+    }
+}
+
+// --- clock ---------------------------------------------------------------------------------------
+
+/// The tick as plugins see it: its number and the wall clock as it started.
+pub struct Clock {
+    pub tick: i64 = 0
+    pub now_ms: i64 = 0
+}
+
+impl Clock {
+    /// Starts tick `tick`, whose wall clock, as the input log has it, is `now_ms`.
+    pub fn begin(mut self, tick: i64, now_ms: i64) {
+        self.tick = tick
+        self.now_ms = now_ms
+    }
+}
+
+// --- tasks ---------------------------------------------------------------------------------------
+
+/// What a task follows, by a key that's the same across regions.
+pub enum Follows {
+    Global
+    Player(Uuid)
+    Entity(Uuid)
+    /// A chunk: its world and place.
+    Chunk(String, i32, i32)
+}
+
+/// A task that's due: its plugin, its ID, what it follows, the callback the plugin's `on_call`
+/// gets, and its captures.
+pub struct Firing {
+    pub plugin: String
+    pub id: u64
+    pub follows: Follows
+    pub callback: u32
+    pub captures: List<u8>
+}
+
+// A scheduled task.
+struct Scheduled {
+    plugin: String
+    follows: Follows
+    due: i64
+    period: u32
+    callback: u32
+    captures: List<u8>
+}
+
+/// Every plugin's tasks.
+pub struct Scheduler {
+    next_id: u64
+    tasks: SortedMap<u64, Scheduled>
+}
+
+/// The most tasks one plugin may have scheduled at once.
+pub const MAX_TASKS: usize = 65536
+
+impl Scheduler {
+    /// None yet.
+    pub fn new() -> Scheduler {
+        return Scheduler { next_id: 1, tasks: SortedMap<u64, Scheduled>() }
+    }
+
+    /// Schedules `plugin`'s task to fire `delay` ticks after tick `now`, at least one, then every
+    /// `period` ticks unless it's 0: its ID, or `bad_argument` where the plugin has
+    /// `MAX_TASKS` already.
+    pub fn schedule(mut self, plugin: String, follows: Follows, now: i64, delay: u32, period: u32, callback: u32, captures: List<u8>) -> (i32, u64) {
+        if self.count(plugin) >= MAX_TASKS {
+            return (STATUS_BAD_ARGUMENT, 0)
+        }
+        let id = self.next_id
+        self.next_id += 1
+        let wait: i64 = if delay == 0 { 1 } else { i64(delay) }
+        self.tasks.insert(id, Scheduled { plugin: plugin.copy(), follows: follows.copy(), due: now + wait, period: period, callback: callback, captures: captures.copy() })
+        return (STATUS_OK, id)
+    }
+
+    /// Cancels `plugin`'s task `id`: `STATUS_OK`, or `not_found` where it has none by that ID.
+    pub fn cancel(mut self, plugin: String, id: u64) -> i32 {
+        var mine = false
+        if let t = self.tasks.find(id) {
+            mine = t.plugin == plugin
+        }
+        if not mine {
+            return STATUS_NOT_FOUND
+        }
+        _ = self.tasks.remove(id)
+        return STATUS_OK
+    }
+
+    /// How many tasks `plugin` has.
+    pub fn count(self, plugin: String) -> usize {
+        var n: usize = 0
+        for (_, t) in self.tasks {
+            if t.plugin == plugin {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    /// The tasks due at tick `tick`, in the order they're due and then scheduled. A repeating one
+    /// is due again `period` ticks on; the rest are done.
+    pub fn due(mut self, tick: i64) -> List<Firing> {
+        var hits = List<(i64, u64)>()
+        for (id, t) in self.tasks {
+            if t.due <= tick {
+                hits.push((t.due, id))
+            }
+        }
+        hits.sort()
+        var out = List<Firing>()
+        for (_, id) in hits {
+            let t = self.tasks.remove(id) else continue
+            out.push(Firing { plugin: t.plugin.copy(), id: id, follows: t.follows.copy(), callback: t.callback, captures: t.captures.copy() })
+            if t.period > 0 {
+                var again = t
+                again.due = tick + i64(again.period)
+                self.tasks.insert(id, again)
+            }
+        }
+        return out
+    }
+
+    /// Drops the tasks that follow `follows`, as it goes away.
+    pub fn drop_owner(mut self, follows: Follows) {
+        var gone = List<u64>()
+        for (id, t) in self.tasks {
+            if t.follows == follows {
+                gone.push(id)
+            }
+        }
+        for id in gone {
+            _ = self.tasks.remove(id)
+        }
+    }
+
+    /// Drops every task `plugin` has, as it unloads.
+    pub fn drop_plugin(mut self, plugin: String) {
+        var gone = List<u64>()
+        for (id, t) in self.tasks {
+            if t.plugin == plugin {
+                gone.push(id)
+            }
+        }
+        for id in gone {
+            _ = self.tasks.remove(id)
+        }
+    }
+}
+
+// --- mail ----------------------------------------------------------------------------------------
+
+/// Where a message goes.
+pub enum Target {
+    /// A plugin's global instance: the sender's own, or another plugin's.
+    Global
+    /// The region holding a player.
+    Player(Uuid)
+    /// The region holding an entity.
+    Entity(Uuid)
+    /// The region holding a chunk.
+    Chunk(String, i32, i32)
+}
+
+/// A message's flag: keep it for an offline player until they join.
+pub const KEEP_OFFLINE: u32 = 1
+/// A message's flag: load the target's chunk if it isn't loaded.
+pub const LOAD_CHUNK: u32 = 2
+
+/// A message between a plugin's instances, or to another plugin's global instance.
+pub struct Message {
+    /// The plugin it's for.
+    pub plugin: String
+    /// The plugin that sent it.
+    pub from_plugin: String
+    pub target: Target
+    pub channel: u32
+    pub payload: List<u8>
+    pub flags: u32
+}
+
+/// Where the barrier finds a message's target now.
+pub enum Place {
+    /// The global phase.
+    Global
+    /// The region with this ID.
+    Region(u32)
+    /// A player who's offline.
+    Offline
+    /// A chunk that isn't loaded.
+    Unloaded
+    /// Nowhere: an entity that's gone.
+    Gone
+}
+
+/// What the host knows of where things are, at the barrier.
+pub interface Finder {
+    /// Where `target` is now.
+    fn place_of(self, target: Target) -> Place
+}
+
+/// A message handed over at the barrier: where it goes, the sender's ID, and the message.
+pub struct Delivery {
+    pub to: Place
+    pub from: u32
+    pub message: Message
+}
+
+/// The plugins' mail: each sender's outbox for the tick, and the messages kept for an offline
+/// player or a chunk that's to load.
+pub struct Post {
+    outboxes: SortedMap<u32, Outbox<u32, Message>>
+    kept: List<(u32, Message)>
+    /// How many messages were dropped, as their targets were nowhere they could reach.
+    pub dropped: u64
+}
+
+impl Post {
+    /// No mail yet.
+    pub fn new() -> Post {
+        return Post { outboxes: SortedMap<u32, Outbox<u32, Message>>(), kept: [], dropped: 0 }
+    }
+
+    /// Sends `message` from the sender `from`, a region's ID or 0 for the global phase. Only the
+    /// region itself or the global phase sends from an ID, so each outbox has one writer.
+    pub fn send(mut self, from: u32, message: own Message) {
+        if not self.outboxes.contains(from) {
+            self.outboxes.insert(from, Outbox<u32, Message>.new())
+        }
+        self.outboxes[from].send(0, message)
+    }
+
+    /// How many messages wait in the outboxes and are kept.
+    pub fn waiting(self) -> usize {
+        var n = self.kept.len()
+        for (_, o) in self.outboxes {
+            n += o.len()
+        }
+        return n
+    }
+
+    /// The barrier's delivery: each message kept that can reach its target now, then each outbox,
+    /// in ascending sender ID and send order, each to where `finder` finds its target. One that
+    /// can't be reached is kept where its flags ask, or dropped.
+    pub fn deliver(mut self, finder: dyn Finder) -> List<Delivery> {
+        var out = List<Delivery>()
+        let before = self.kept.copy()
+        self.kept = []
+        for (from, m) in before {
+            self.route(finder, from, m.copy(), mut out)
+        }
+        var mail = self.collect()
+        while let letter = mail.next() {
+            self.route(finder, letter.from, letter.message, mut out)
+        }
+        return out
+    }
+
+    fn collect(mut self) -> Mail<u32, Message> {
+        var mail = Mail<u32, Message>.new()
+        var ids = List<u32>()
+        for (id, _) in self.outboxes {
+            ids.push(id)
+        }
+        for id in ids {
+            mail.collect(id, mut self.outboxes[id])
+        }
+        return mail
+    }
+
+    fn route(mut self, finder: dyn Finder, from: u32, m: own Message, out: mut List<Delivery>) {
+        let place = finder.place_of(m.target)
+        match place {
+            Place.Offline => {
+                if m.flags & KEEP_OFFLINE != 0 {
+                    self.kept.push((from, m))
+                } else {
+                    self.dropped += 1
+                }
+            },
+            Place.Unloaded => {
+                if m.flags & LOAD_CHUNK != 0 {
+                    self.kept.push((from, m))
+                } else {
+                    self.dropped += 1
+                }
+            },
+            Place.Gone => self.dropped += 1,
+            _ => out.push(Delivery { to: place, from: from, message: m }),
+        }
+    }
+
+    /// The chunks kept messages wait on, which the host loads for them (`region_at(load: true)`).
+    pub fn chunks_to_load(self) -> List<(String, i32, i32)> {
+        var out = List<(String, i32, i32)>()
+        for (_, m) in self.kept {
+            if let Target.Chunk(w, x, z) = m.target {
+                if m.flags & LOAD_CHUNK != 0 and not out.contains((w.copy(), x, z)) {
+                    out.push((w.copy(), x, z))
+                }
+            }
+        }
+        return out
+    }
+
+    /// Drops every message for or from `plugin`, as it unloads.
+    pub fn drop_plugin(mut self, plugin: String) {
+        self.kept.retain(|item| item.1.plugin != plugin and item.1.from_plugin != plugin)
+        var mail = self.collect()
+        while let letter = mail.next() {
+            if letter.message.plugin != plugin and letter.message.from_plugin != plugin {
+                self.send(letter.from, letter.message)
+            }
+        }
+    }
+}

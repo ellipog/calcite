@@ -1,0 +1,763 @@
+/// Checks the calcite SDK's attributes and runtime (CAL-1564), `plugins/sdk/attrs.calx` and
+/// `plugins/sdk/kit.calx`: a plugin using every attribute builds as a native `--plugin`, and for
+/// `wasm32` where `wasm-ld` is installed; attributes used wrongly are refused with what to write;
+/// and the code they generate runs against a host table, through the SDK's own native shim: the
+/// load registers each part, commands, events, tasks, messages and suggestions reach their
+/// functions, stored records come back through their versions, `@was` names and `@migrate`, and
+/// the command specs it sends read as the host reads them (`plugin.commands`).
+module test.plugin_sdk
+
+import plugin.commands.{CommandSpec}
+import std.env.{os, script, variable}
+import std.fs.{current_dir, is_file, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path
+import std.process.{Command, Output, which}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+/// The repository's root: the nearest folder holding oracle/versions.json, from this test up.
+fn repo_root() -> String {
+    let here = match current_dir() {
+        ok(d) => d,
+        err(_) => String("."),
+    }
+    var dir = script() ?? here
+    loop {
+        if is_file(path.join(dir.copy(), "oracle/versions.json")) {
+            return dir
+        }
+        let up = path.parent_dir(dir.copy()) ?? panic("no oracle/versions.json above {dir}")
+        if up == dir {
+            panic("no oracle/versions.json above {dir}")
+        }
+        dir = up
+    }
+}
+
+fn calx_path() -> String? {
+    if let given = variable("CALX") {
+        if not given.is_empty() {
+            return some(given)
+        }
+    }
+    return which("calx")
+}
+
+fn run(calx: String, args: List<String>, dir: String) -> Output {
+    return match Command.new(calx).args(args).dir(dir).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output() {
+        ok(o) => o,
+        err(e) => panic("running calx: {e}"),
+    }
+}
+
+// The plugin, using every attribute.
+fn plugin_source() -> String {
+    return String(#"
+import calcite.{AbiError, GlobalCtx, Player, RegionCtx}
+import calcite.attrs.{Access, Owner, Priority, block, command, config, entity, every, event, export_service, io, item, message, migrate, nbt, on, override, permission, plugin, save, session, task}
+import calcite.kit.{Argument, Delivery, Event, IoResult, Place, Source, Text, To, reply, tell}
+import std.nbt.{Tag}
+
+@plugin(id: "homes", name: "Homes", version: "0.2.0")
+pub struct HomesPlugin {
+    config: Config
+    use_perm: UseHomes
+    admin: AdminHomes
+    data: HomesData
+    pending: PendingTeleport
+    sethome: Sethome
+    home: Home
+    on_move: OnMove
+    tick: Tick
+    warmup: Warmup
+    got: Got
+    ping: Ping
+    zombies: Zombies
+    skeletons: Skeletons
+    lookup: Lookup
+    count: CountHomes
+    set_event: HomeSet
+    scroll: Scroll
+    ghost: Ghost
+    marker: Marker
+}
+
+/// The plugin's settings.
+@config
+pub struct Config {
+    /// How many homes a player may set.
+    pub max_homes: i32 = 3
+    /// Ticks before a teleport.
+    pub warmup_ticks: i32 = 60
+    pub cancel_on_move: bool = true
+    pub greeting: String = "Welcome home"
+    pub worlds: List<String> = []
+    @derived
+    pub warmup_seconds: f64 = 0.0
+}
+
+impl Config {
+    fn derive(mut self) {
+        self.warmup_seconds = f64(self.warmup_ticks) / 20.0
+    }
+}
+
+@permission("homes.use")
+pub struct UseHomes {}
+
+@permission("homes.admin", default: Access.Op, level: 3)
+pub struct AdminHomes {}
+
+@nbt
+pub struct Visit {
+    pub at: i64 = 0
+    pub who: String = ""
+}
+
+@save(per: Owner.Player, version: 2, migrator: "migrate_homes")
+pub struct HomesData {
+    @was("places")
+    pub homes: SortedMap<String, Place> = SortedMap<String, Place>()
+    pub visits: List<Visit> = []
+    pub last: String? = none
+    pub count: i32 = 0
+}
+
+@migrate
+fn migrate_homes(from: i32, m: mut LinkedMap<String, Tag>) ! String {
+    if from < 2 {
+        m.insert(String("count"), Tag.Int(100))
+    }
+}
+
+@session(per: Owner.Player)
+pub struct PendingTeleport {
+    pub ticks_left: i32 = 0
+}
+
+pub struct HomeName {
+    pub name: String
+}
+
+impl Argument for HomeName {
+    const READS = "word"
+
+    fn parse_arg(raw: String) -> HomeName ! String {
+        if raw == "bad" {
+            fail "a home can't be called bad"
+        }
+        return HomeName { name: raw.copy() }
+    }
+
+    fn suggest_arg(partial: String) -> List<String> {
+        return ["{partial}home", "{partial}base"]
+    }
+}
+
+@command("sethome", requires: "homes.use")
+pub fn sethome(ctx: RegionCtx, src: Source, name: String = "home") ! Text {
+    let p = src.player() else fail Text.parse(String("<red>Only players have homes."))
+    let cfg = try Config.get(ctx)
+    var data = try HomesData.of(ctx, p)
+    if data.homes.len() >= (usize.try_from(cfg.max_homes) ?? 0) and not data.homes.contains(name) {
+        fail Text.parse("<red>You already have {cfg.max_homes} homes.")
+    }
+    data.homes.insert(name.copy(), Place { y: f64(cfg.warmup_ticks) })
+    data.count += 1
+    data.last = some(name.copy())
+    data.visits.push(Visit { at: 5, who: name.copy() })
+    try data.put(ctx, p)
+    try tell(ctx, p, Text.parse("<green>Home <white>{name}</white> set."))
+}
+
+@command("home", aliases: "h")
+pub fn home(ctx: GlobalCtx, which: HomeName, times: i32 = 1) -> Text {
+    _ = ctx
+    return Text.parse("going to {which.name} x{times}")
+}
+
+@on("player_move_block", priority: Priority.Late)
+pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    var pending = try PendingTeleport.of(ctx, p)
+    pending.ticks_left += 7
+    try pending.put(ctx, p)
+}
+
+@every(ticks: 20)
+pub fn tick(ctx: GlobalCtx) ! AbiError {
+    try reply(ctx, Text.plain(String("tick")), false)
+}
+
+@task
+pub fn warmup(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    try tell(ctx, Player { raw: u64(captures.len()) }, Text.parse(String("<green>Teleporting.")))
+}
+
+@io
+pub fn got(ctx: GlobalCtx, r: IoResult) {
+    _ = ctx
+    _ = r
+}
+
+@message(region: "ping_region", global: "ping_global")
+pub struct Ping {
+    pub from: String = ""
+    pub hops: i32 = 0
+}
+
+fn ping_region(ctx: RegionCtx, m: Ping) ! AbiError {
+    var next = m.copy()
+    next.hops += 1
+    try next.send(ctx, To.Global, Delivery { offline_keep: true })
+}
+
+fn ping_global(ctx: GlobalCtx, m: Ping) ! AbiError {
+    _ = ctx
+    _ = m
+}
+
+@override("mob_ai", target: "minecraft:zombie")
+pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    _ = ctx
+    _ = op
+    return input.copy()
+}
+
+@override("mob_ai", target: "minecraft:skeleton")
+pub fn skeletons(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    _ = ctx
+    _ = op
+    _ = input
+    return [1, 2, 3]
+}
+
+@export_service("homes.count", version: "1.2.0")
+pub fn count_homes(ctx: GlobalCtx, input: List<u8>) -> List<u8> {
+    _ = ctx
+    _ = input
+    return [1, 2, 3, 4]
+}
+
+@export_service("homes.lookup", version: "1.2.0")
+pub fn lookup(ctx: GlobalCtx, input: List<u8>) -> List<u8> {
+    _ = ctx
+    return input.copy()
+}
+
+@event("homes:home_set")
+pub struct HomeSet {
+    pub player: u64 = 0
+    pub name: String = ""
+}
+
+@item("homes:scroll")
+pub struct Scroll {
+    pub uses: i32 = 3
+}
+
+@entity("homes:ghost", base: "minecraft:vex")
+pub struct Ghost {
+    pub glow: bool = true
+}
+
+@block("homes:marker")
+pub struct Marker {
+    pub light: i32 = 7
+}
+"#)
+}
+
+// A host table in C, for the runtime check: each slot it fills notes the call, and keeps what a
+// plugin stores and the specs it registers, so the program can look.
+fn host_source() -> String {
+    return String(#"
+#include "calcite_v1.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+static CalciteHostV1 table;
+static char notes[1 << 16];
+static size_t notes_len;
+static uint8_t input[1 << 14];
+static size_t input_len;
+static uint8_t output[1 << 14];
+static size_t output_len;
+static uint8_t config[1 << 14];
+static size_t config_len;
+static uint8_t kept[1 << 16];
+static size_t kept_len;
+static char specs[1 << 16];
+static size_t specs_len;
+static uint64_t next_handle = 0x1000000000000001ull;
+static int allow_persistence = 1;
+
+#define RECORDS 32
+static char rec_name[RECORDS][64];
+static uint64_t rec_key[RECORDS];
+static uint32_t rec_life[RECORDS];
+static uint8_t rec_data[RECORDS][4096];
+static size_t rec_len[RECORDS];
+static int rec_used[RECORDS];
+
+static void note(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(notes + notes_len, sizeof(notes) - notes_len, fmt, ap);
+    va_end(ap);
+    if (n > 0 && notes_len + (size_t)n + 1 < sizeof(notes)) {
+        notes_len += (size_t)n;
+        notes[notes_len++] = '\n';
+    }
+}
+
+static int32_t give(const uint8_t* data, size_t len, uint8_t* out, size_t cap) {
+    if (len > cap) {
+        memcpy(kept, data, len);
+        kept_len = len;
+        return (int32_t)len;
+    }
+    memcpy(out, data, len);
+    return (int32_t)len;
+}
+
+static int find(uint64_t key, uint32_t life, const uint8_t* name, size_t name_len) {
+    for (int i = 0; i < RECORDS; i++) {
+        if (rec_used[i] && rec_key[i] == key && rec_life[i] == life && strlen(rec_name[i]) == name_len && memcmp(rec_name[i], name, name_len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int32_t h_log(void* h, uint64_t ctx, uint32_t level, const uint8_t* m, size_t n) { note("log %u %.*s", level, (int)n, m); return 0; }
+static int32_t h_plugin_id(void* h, uint64_t ctx, uint8_t* out, size_t cap) { return give((const uint8_t*)"homes", 5, out, cap); }
+static int32_t h_input(void* h, uint64_t ctx, uint8_t* out, size_t cap) { return give(input, input_len, out, cap); }
+static uint8_t targets[4096];
+static size_t targets_len;
+static int32_t h_output(void* h, uint64_t ctx, const uint8_t* d, size_t n) {
+    if (ctx >> 60 == 1) {
+        if (n > sizeof(targets)) return -1;
+        memcpy(targets, d, n); targets_len = n; return 0;
+    }
+    memcpy(output, d, n); output_len = n; note("output %zu", n); return 0;
+}
+static int32_t h_scratch(void* h, uint64_t ctx, uint64_t buffer, uint64_t off, uint32_t len, uint8_t* out, size_t cap) {
+    if (buffer != 0x0800000100000000ull || off || len < targets_len) return -1;
+    return give(targets, targets_len, out, cap);
+}
+static int32_t h_fire(void* h, uint64_t ctx, uint32_t ev, const uint8_t* data, size_t n) { note("fire %u", ev); return 0; }
+static int32_t h_text_parse(void* h, uint64_t ctx, const uint8_t* m, size_t n, uint8_t* out, size_t cap) { note("text %.*s", (int)n, m); return give(m, n, out, cap); }
+static int32_t h_player_send(void* h, uint64_t ctx, uint64_t p, const uint8_t* t, size_t n, uint32_t overlay) { note("send %llu %.*s", (unsigned long long)(p & 0xffffffffull), (int)n, t); return 0; }
+static int32_t h_subscribe(void* h, uint64_t ctx, uint32_t ev, uint32_t prio, uint64_t* out) { note("subscribe %u %u", ev, prio); *out = next_handle++; return 0; }
+static int32_t h_define(void* h, uint64_t ctx, const uint8_t* n, size_t nl, const uint8_t* s, size_t sl, uint32_t* out) { note("define %.*s", (int)nl, n); *out = 65536; return 0; }
+static int32_t h_command_register(void* h, uint64_t ctx, const uint8_t* spec, size_t len, uint64_t* out) {
+    note("command %zu", len);
+    for (size_t i = 0; i < len && specs_len + 3 < sizeof(specs); i++) {
+        specs_len += (size_t)snprintf(specs + specs_len, sizeof(specs) - specs_len, "%02x", spec[i]);
+    }
+    specs[specs_len++] = '\n';
+    *out = next_handle++;
+    return 0;
+}
+static int32_t h_reply(void* h, uint64_t ctx, const uint8_t* t, size_t n, uint32_t failure) { note("reply %u %.*s", failure, (int)n, t); return 0; }
+static int32_t h_permission_register(void* h, uint64_t ctx, const uint8_t* n, size_t len, uint32_t to) { note("permission %.*s %u", (int)len, n, to); return 0; }
+static int32_t h_data_read(void* h, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t life, const uint8_t* name, size_t name_len, uint8_t* out, size_t cap) {
+    if (!allow_persistence) { return CALCITE_V1_STATUS_MISSING_CAPABILITY; }
+    uint32_t scope = (uint32_t)((ctx >> 56) & 15u);
+    if (scope != 1u && scope != 2u) { return CALCITE_V1_STATUS_WRONG_SCOPE; }
+    int i = find(key, life, name, name_len);
+    if (i < 0) { return 0; }
+    return give(rec_data[i], rec_len[i], out, cap);
+}
+static int32_t h_data_write(void* h, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t life, const uint8_t* name, size_t name_len, const uint8_t* data, size_t len) {
+    if (!allow_persistence) { return CALCITE_V1_STATUS_MISSING_CAPABILITY; }
+    uint32_t scope = (uint32_t)((ctx >> 56) & 15u);
+    if (scope != 1u && scope != 2u) { return CALCITE_V1_STATUS_WRONG_SCOPE; }
+    if (len == 0 || data[0] != 10) { return CALCITE_V1_STATUS_BAD_LAYOUT; }
+    int i = find(key, life, name, name_len);
+    for (int j = 0; i < 0 && j < RECORDS; j++) {
+        if (!rec_used[j]) { i = j; }
+    }
+    if (i < 0 || len > sizeof(rec_data[0]) || name_len >= sizeof(rec_name[0])) { return -1; }
+    rec_used[i] = 1; rec_key[i] = key; rec_life[i] = life; rec_len[i] = len;
+    memcpy(rec_name[i], name, name_len); rec_name[i][name_len] = 0;
+    memcpy(rec_data[i], data, len);
+    note("write %u %llu %u %.*s %zu", owner, (unsigned long long)(key & 0xffffffffull), life, (int)name_len, name, len);
+    return 0;
+}
+static int32_t h_config_read(void* h, uint64_t ctx, uint8_t* out, size_t cap) { return give(config, config_len, out, cap); }
+static int32_t h_config_default(void* h, uint64_t ctx, const uint8_t* t, size_t n) { memcpy(config, t, n); config_len = n; note("config %zu", n); return 0; }
+static int32_t h_task(void* h, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t cb, const uint8_t* c, size_t cl, uint64_t* out) { note("task %u %u %u %u", owner, delay, period, cb); *out = next_handle++; return 0; }
+static int32_t h_message(void* h, uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* p, size_t n, uint32_t flags) { note("message %u %u %zu %u", target, channel, n, flags); return 0; }
+static int32_t h_service(void* h, uint64_t ctx, const uint8_t* n, size_t nl, const uint8_t* v, size_t vl, uint64_t* out) { note("service %.*s %.*s", (int)nl, n, (int)vl, v); *out = nl == 12 ? 99 : 100; return 0; }
+static int32_t h_registry(void* h, uint64_t ctx, uint32_t r, const uint8_t* n, size_t nl, const uint8_t* d, size_t dl, uint64_t* out) { note("registry %u %.*s", r, (int)nl, n); *out = next_handle++; return 0; }
+static int32_t h_provider(void* h, uint64_t ctx, uint32_t p, const uint8_t* t, size_t tl, uint32_t mode, int32_t prio, uint64_t* out) { note("provider %u %.*s %u", p, (int)tl, t, mode); *out = tl == 16 ? 0x0f00000100000007ull : 0x0f00000100000008ull; return 0; }
+static int32_t h_take(void* h, uint64_t ctx, uint8_t* out, size_t cap) {
+    if (kept_len > cap) { return (int32_t)kept_len; }
+    memcpy(out, kept, kept_len);
+    int32_t n = (int32_t)kept_len;
+    kept_len = 0;
+    return n;
+}
+
+void test_host_bind(void) {
+    table.abi_major = CALCITE_V1_ABI_MAJOR;
+    table.abi_minor = CALCITE_V1_ABI_MINOR;
+    table.struct_size = (uint32_t)sizeof(table);
+    table.fn_count = CALCITE_V1_FN_COUNT;
+    table.log = h_log;
+    table.plugin_id = h_plugin_id;
+    table.invocation_input = h_input;
+    table.invocation_output = h_output;
+    table.scratch_read = h_scratch;
+    table.event_fire = h_fire;
+    table.text_parse = h_text_parse;
+    table.player_send = h_player_send;
+    table.event_subscribe = h_subscribe;
+    table.event_define = h_define;
+    table.command_register = h_command_register;
+    table.command_reply = h_reply;
+    table.permission_register = h_permission_register;
+    table.data_read = h_data_read;
+    table.data_write = h_data_write;
+    table.config_read = h_config_read;
+    table.config_write_default = h_config_default;
+    table.task_schedule = h_task;
+    table.message_send = h_message;
+    table.service_export = h_service;
+    table.registry_register = h_registry;
+    table.provider_claim = h_provider;
+    table.take_result = h_take;
+    calcite_v1_bind(&table);
+}
+
+void test_host_persistence(int allow) { allow_persistence = allow; }
+void test_host_input(const uint8_t* p, size_t n) { memcpy(input, p, n); input_len = n; }
+size_t test_host_notes(uint8_t* out, size_t cap) { size_t n = notes_len < cap ? notes_len : cap; memcpy(out, notes, n); notes_len = 0; return n; }
+size_t test_host_specs(uint8_t* out, size_t cap) { size_t n = specs_len < cap ? specs_len : cap; memcpy(out, specs, n); return n; }
+size_t test_host_output(uint8_t* out, size_t cap) { size_t n = output_len < cap ? output_len : cap; memcpy(out, output, n); return n; }
+"#)
+}
+
+// The program that runs the plugin's generated code against the C host, printing what happens.
+fn runner_source() -> String {
+    return String(#"
+import calcite.{CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_PLAYER_MOVE_BLOCK}
+import calcite.kit.{Configured, Nbt, Part, decode_record, encode_record, publish_targets, to_bytes}
+import std.nbt.{decode_any}
+
+extern "C" fn test_host_bind()
+extern "C" fn test_host_persistence(allow: i32)
+extern "C" fn test_host_input(p: *const u8, n: usize)
+extern "C" fn test_host_notes(out: *u8, cap: usize) -> usize
+extern "C" fn test_host_specs(out: *u8, cap: usize) -> usize
+extern "C" fn test_host_output(out: *u8, cap: usize) -> usize
+
+const REGION: u64 = 0x0100000000000001
+const GLOBAL: u64 = 0x0200000000000001
+const WORLDGEN: u64 = 0x0300000000000001
+const LOAD: u64 = 0x1200000000000001
+const STEVE: u64 = 0x0100000100000001
+const PROVIDER_HANDLE: u64 = 0x0f00000100000007
+
+fn give(bytes: List<u8>) {
+    unsafe { test_host_input(bytes.as_ptr(), bytes.len()) }
+}
+
+fn grab(which: i32) -> String {
+    var buf: List<u8> = [0u8; 65536]
+    let n = unsafe { if which == 0 { test_host_notes(buf.as_mut_ptr(), buf.len()) } else if which == 1 { test_host_specs(buf.as_mut_ptr(), buf.len()) } else { test_host_output(buf.as_mut_ptr(), buf.len()) } }
+    buf.truncate(n)
+    if which == 2 {
+        var at: usize = 0
+        return match decode_any(buf, mut at) {
+            ok(t) => t.to_snbt(),
+            err(_) => String("<none>"),
+        }
+    }
+    return String.from_utf8(buf) ?? String("<not utf-8>")
+}
+
+fn command_input(name: str, sender: str, args: List<(str, Tag)>, suggest: (str, str)?) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("command"), Tag.String(String(name)))
+    m.insert(String("sender"), Tag.String(String(sender)))
+    m.insert(String("player"), Tag.Long(i64.wrap(STEVE)))
+    var a = LinkedMap<String, Tag>()
+    for (k, v) in args {
+        a.insert(String(k), v.copy())
+    }
+    m.insert(String("args"), Tag.Compound(a))
+    if let (arg, partial) = suggest {
+        var s = LinkedMap<String, Tag>()
+        s.insert(String("arg"), Tag.String(String(arg)))
+        s.insert(String("partial"), Tag.String(String(partial)))
+        m.insert(String("suggest"), Tag.Compound(s))
+    }
+    return to_bytes(Tag.Compound(m))
+}
+
+fn call(token: u64, kind: u32, target: u64, input: List<u8>) -> i32 {
+    give(input.copy())
+    return calcite_v1_on_call(token, kind, target, u32.wrap(u64(input.len())))
+}
+
+fn main() {
+    unsafe { test_host_bind() }
+    println("load {calcite_v1_on_load(LOAD)}")
+    println(grab(0))
+    println("SPECS")
+    print(grab(1))
+    println("END")
+    // A v1 record stored before `count` and with `homes` called `places`.
+    var old = LinkedMap<String, Tag>()
+    var places = LinkedMap<String, Tag>()
+    places.insert(String("spawn"), Place().to_nbt())
+    old.insert(String("places"), Tag.Compound(places))
+    old.insert(String("calcite:version"), Tag.Int(1))
+    let v1 = decode_record<HomesData>(to_bytes(Tag.Compound(old.copy())))!
+    println("migrated {v1.homes.len()} {v1.homes.contains("spawn")} {v1.count} {v1.last == none}")
+    var newer = old.copy()
+    newer.insert(String("calcite:version"), Tag.Int(3))
+    match decode_record<HomesData>(to_bytes(Tag.Compound(newer))) {
+        ok(_) => println("newer read"),
+        err(e) => println("newer refused: {e}"),
+    }
+    let back = decode_record<HomesData>(encode_record(v1))!
+    println("round trip {back.homes.len()} {back.count}")
+    let cfg = Config.config_from_text(String("max_homes = 5\nwarmup_ticks = 40\nworlds = [\"a\", \"b\"]\n"))!
+    println("config {cfg.max_homes} {cfg.warmup_ticks} {cfg.warmup_seconds} {cfg.cancel_on_move} {cfg.greeting} {cfg.worlds}")
+    match Config.config_from_text(String("max_homes = \"x\"")) {
+        ok(_) => println("bad config read"),
+        err(e) => println("bad config: {e}"),
+    }
+    print(Config.config_default_text())
+    println("manifest {HomesPlugin.manifest().replace("\n", "|")}")
+    // A command from Steve: his record, read, changed and stored, then told.
+    println("sethome {call(REGION, CALL_KIND_COMMAND, 7, command_input("sethome", "player", [("name", Tag.String(String("base")))], none))}")
+    println(grab(0))
+    println("sethome again {call(REGION, CALL_KIND_COMMAND, 7, command_input("sethome", "player", [], none))}")
+    println(grab(0))
+    println("console sethome {call(REGION, CALL_KIND_COMMAND, 7, command_input("sethome", "console", [], none))}")
+    println(grab(0))
+    println("home {call(GLOBAL, CALL_KIND_COMMAND, 8, command_input("h", "console", [("which", Tag.String(String("base"))), ("times", Tag.Int(2))], none))}")
+    println(grab(0))
+    println("home bad {call(GLOBAL, CALL_KIND_COMMAND, 8, command_input("home", "console", [("which", Tag.String(String("bad")))], none))}")
+    println(grab(0))
+    println("home missing {call(GLOBAL, CALL_KIND_COMMAND, 8, command_input("home", "console", [], none))}")
+    println(grab(0))
+    println("suggest {call(GLOBAL, CALL_KIND_COMMAND, 8, command_input("home", "player", [], some(("which", "ba"))))}")
+    println("suggested {grab(2)}")
+    _ = grab(0)
+    var moved = LinkedMap<String, Tag>()
+    moved.insert(String("player"), Tag.Long(i64.wrap(STEVE)))
+    println("move {call(REGION, CALL_KIND_EVENT, u64(EVENT_PLAYER_MOVE_BLOCK), to_bytes(Tag.Compound(moved.copy())))}")
+    println("move {call(REGION, CALL_KIND_EVENT, u64(EVENT_PLAYER_MOVE_BLOCK), to_bytes(Tag.Compound(moved)))}")
+    println(grab(0))
+    println("tick {call(GLOBAL, CALL_KIND_TASK, u64(Tick.callback()), [])}")
+    println("warmup {call(REGION, CALL_KIND_TASK, u64(Warmup.callback()), [1, 2, 3])}")
+    println(grab(0))
+    println("ping {call(REGION, CALL_KIND_MESSAGE, u64(Ping.channel()), to_bytes(Ping { from: String("a"), hops: 1 }.to_nbt()))}")
+    println(grab(0))
+    // The load result stays available in scopes without access to stored records.
+    println("provider_hit {call(REGION, CALL_KIND_PROVIDER, PROVIDER_HANDLE, [1u8, 0, 0, 0, 9, 8])}")
+    println(grab(0))
+    println("provider_wg {call(WORLDGEN, CALL_KIND_PROVIDER, PROVIDER_HANDLE, [1u8, 0, 0, 0, 7])}")
+    println(grab(0))
+    unsafe { test_host_persistence(0) }
+    println("load_nopersist {calcite_v1_on_load(LOAD)}")
+    _ = grab(0)
+    for scope in [WORLDGEN, 0x0400000000000001u64, REGION] {
+        for (kind, first, second, size) in [(CALL_KIND_PROVIDER, PROVIDER_HANDLE, PROVIDER_HANDLE + 1, 3), (CALL_KIND_SERVICE, 99u64, 100u64, 4)] {
+            for (handle, want) in [(second, "output {size}"), (first, String("output 2")), (777u64, String())] {
+                let status = call(scope, kind, handle, [0u8, 0, 0, 0, 4, 3])
+                let called = grab(0)
+                if status != 0 or called.trim() != want {
+                    panic("wrong callback for {handle}: {called}")
+                }
+            }
+        }
+    }
+    println("provider_nopersist {call(REGION, CALL_KIND_PROVIDER, PROVIDER_HANDLE, [1u8, 0, 0, 0, 6, 5])}")
+    println(grab(0))
+    println("service_nopersist {call(GLOBAL, CALL_KIND_SERVICE, 99, [0u8, 0, 0, 0, 4, 3])}")
+    println(grab(0))
+    // An event-only load replaces the previous registrations without using data_read/write.
+    var events = LinkedMap<String, u64>()
+    HomeSet.part_target(GlobalCtx { token: LOAD }, mut events)!
+    _ = publish_targets(GlobalCtx { token: LOAD }, events)
+    HomeSet().fire(GlobalCtx { token: GLOBAL })!
+    println(grab(0))
+    _ = call(GLOBAL, CALL_KIND_SERVICE, 99, [0u8, 0, 0, 0])
+    if not grab(0).is_empty() {
+        panic("a service survived a new load")
+    }
+    unsafe { test_host_persistence(1) }
+    println("nobody's {call(GLOBAL, 9, 1, [])}")
+}
+"#)
+}
+
+fn sdk_package(dir: String, sdk: String, name: str, c: bool) -> String {
+    let at = path.join(dir, name)
+    make_dir_all(at.copy())!
+    var toml = "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n"
+    if c {
+        toml.push_str("\n[c]\nsources = [\"host.c\"]\ninclude = ['{sdk}/include']\n")
+    }
+    write_text(path.join(at.copy(), "calx.toml"), toml)!
+    return at
+}
+
+fn builds(calx: String, sdk: String, scratch: String) {
+    let p = sdk_package(scratch.copy(), sdk, "homes", false)
+    write_text(path.join(p.copy(), "homes.calx"), plugin_source())!
+    let lib = if os() == "windows" { "out/homes.dll" } else if os() == "macos" { "out/libhomes.dylib" } else { "out/libhomes.so" }
+    let native = run(calx.copy(), [String("build"), String("--plugin"), String("homes.calx"), String("-o"), String(lib)], p.copy())
+    check(native.status.success() and is_file(path.join(p.copy(), lib)), "a plugin using every attribute builds as a native --plugin:\n{native.text()}{native.error_text()}")
+    if which("wasm-ld") != none {
+        let wasm = run(calx.copy(), [String("build"), String("--target"), String("wasm32"), String("homes.calx"), String("-o"), String("out/homes.wasm")], p.copy())
+        check(wasm.status.success() and is_file(path.join(p.copy(), "out/homes.wasm")), "and for wasm32:\n{wasm.text()}{wasm.error_text()}")
+    } else {
+        println("no wasm-ld, so the wasm32 build is left out")
+    }
+    let expanded = run(calx.copy(), [String("expand"), String("homes.calx")], p.copy())
+    let shown = expanded.text()
+    check(expanded.status.success() and shown.contains("@export_c(\"calcite_v1_on_load\")") and shown.contains("impl Stored for HomesData") and shown.contains("impl Configured for Config"), "calx expand shows the generated code:\n{shown}{expanded.error_text()}")
+}
+
+fn refusals(calx: String, sdk: String, scratch: String) {
+    let p = sdk_package(scratch.copy(), sdk, "wrong", false)
+    let head = String("import calcite.[[GlobalCtx, RegionCtx]]\nimport calcite.attrs.[[Access, command, config, migrate, permission, plugin, save]]\nimport calcite.kit.[[Text]]\nimport std.nbt.[[Tag]]\n\n")
+    let cases: List<(str, str)> = [
+        ("@save\npub struct S [[\n    pub a: i32\n]]\n", "so `a` needs one"),
+        ("@config\npub struct C [[\n    pub when: Tag = Tag.End\n]]\n", "mark it `@derived`"),
+        ("@permission(\"x y\")\npub struct P [[]]\n", "a node without spaces"),
+        ("@permission(\"x.y\", default: Access.Op, level: 7)\npub struct P [[]]\n", "operator level is 1 to 4"),
+        ("@plugin(id: \"Bad\")\npub struct P [[]]\n", "lowercase letters"),
+        ("@command(\"go\")\npub fn go(ctx: RegionCtx, a: i32 = 1, b: i32) ! Text [[\n    _ = ctx\n    _ = a\n    _ = b\n]]\n", "comes after an optional one"),
+        ("@command(\"go\")\npub fn go(n: i32) [[\n    _ = n\n]]\n", "a context"),
+        ("@command(\"go\")\npub fn go(ctx: GlobalCtx) -> i32 [[\n    _ = ctx\n    return 1\n]]\n", "returns nothing or `Text`"),
+        ("@migrate\nfn m(x: String) [[\n    _ = x\n]]\n", "goes on `fn m(from: i32"),
+    ]
+    // The cases are written with `[[` and `]]` for braces, which a string here would read.
+    for (written, want) in cases {
+        let body = String(written).replace("[[", "\{").replace("]]", "\}")
+        write_text(path.join(p.copy(), "wrong.calx"), "{head.replace("[[", "\{").replace("]]", "\}")}{body}")!
+        let out = run(calx.copy(), [String("check"), String("--plugin"), String("wrong.calx")], p.copy())
+        let said = "{out.text()}{out.error_text()}"
+        check(not out.status.success() and said.contains(want), "refused with `{want}`:\n{body}\n{said}")
+    }
+}
+
+// The plugin's generated code against the C host: what each call does, as the host saw it.
+fn runs(calx: String, sdk: String, scratch: String) {
+    let p = sdk_package(scratch.copy(), sdk, "runner", true)
+    write_text(path.join(p.copy(), "host.c"), host_source())!
+    write_text(path.join(p.copy(), "runner.calx"), "{plugin_source()}\n{runner_source()}")!
+    let out = run(calx.copy(), [String("run"), String("runner.calx")], p.copy())
+    let said = out.text()
+    check(out.status.success(), "the runner runs:\n{said}{out.error_text()}")
+    for want in [
+        // The load: every part registered, in field order.
+        "load 0",
+        "config ",
+        "permission homes.use 0",
+        "permission homes.admin 3",
+        "command ",
+        "subscribe 6 2",
+        "task 0 0 20 ",
+        "provider 2 minecraft:zombie 0",
+        "service homes.lookup 1.2.0",
+        "define homes:home_set",
+        "registry 1 homes:scroll",
+        "registry 2 homes:ghost",
+        "registry 0 homes:marker",
+        // Records through their versions, renamed fields and migrations.
+        "migrated 1 true 100 true",
+        "newer refused: HomesData was stored at version 3, newer than this plugin's 2",
+        "round trip 1 100",
+        "config 5 40 2.0 true Welcome home [a, b]",
+        "bad config: `max_homes` should be an integer",
+        "# How many homes a player may set.\nmax_homes = 3\n# Ticks before a teleport.\nwarmup_ticks = 60\ncancel_on_move = true\ngreeting = \"Welcome home\"\nworlds = []\n",
+        "manifest id = \"homes\"|name = \"Homes\"|version = \"0.2.0\"|api_version = \"1.0\"|",
+        // Commands, from a player and the console, with their arguments, defaults and failures.
+        "sethome 0",
+        "write 1 1 0 HomesData ",
+        "send 1 <green>Home <white>base</white> set.",
+        "sethome again 0",
+        "send 1 <green>Home <white>home</white> set.",
+        "console sethome 0",
+        "reply 1 <red>Only players have homes.",
+        "reply 0 going to base x2",
+        "reply 1 a home can't be called bad",
+        "reply 1 missing argument which",
+        "suggested [\"bahome\",\"babase\"]",
+        // An event, a timer, a task and a message.
+        "write 1 1 1 PendingTeleport ",
+        "reply 0 tick",
+        "send 3 <green>Teleporting.",
+        "message 0 ",
+        "provider_hit 0",
+        "output 2",
+        "provider_wg 0",
+        "output 1",
+        "load_nopersist 0",
+        "fire 65536",
+        "provider_nopersist 0\noutput 2",
+        "service_nopersist 0\noutput 2",
+        "nobody's 0",
+    ] {
+        check(said.contains(want), "the runner said `{want}`:\n{said}")
+    }
+    check(said.contains("ping 0") and said.contains("tick 0") and said.contains("warmup 0") and said.contains("move 0"), "each call handled:\n{said}")
+    // Each command spec the SDK sent reads as the host reads it.
+    let specs_at = said.find("SPECS\n") ?? panic("no specs")
+    let end = said.find("END") ?? panic("no end of specs")
+    var n: usize = 0
+    for line in said[specs_at + 6..end].split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        var bytes = List<u8>()
+        var i: usize = 0
+        while i + 1 < line.len() {
+            bytes.push(u8.parse_radix(line[i..i + 2].copy(), 16) ?? panic("not hex"))
+            i += 2
+        }
+        match CommandSpec.read(bytes) {
+            ok(s) => {
+                n += 1
+                if s.path[0] == "sethome" {
+                    check(s.args.len() == 1 and s.args[0].parser == "word" and s.optional_from == 0 and s.permission == "homes.use" and not s.global, String("sethome's spec"))
+                }
+                if s.path[0] == "home" or s.path[0] == "h" {
+                    check(s.args.len() == 2 and s.args[0].ask_server and s.args[1].parser == "integer" and s.optional_from == 1 and s.global, String("home's spec"))
+                }
+            },
+            err(e) => panic("a spec the SDK sent doesn't read: {e}"),
+        }
+    }
+    check(n == 3, "three specs: sethome, home and its alias h: {n}")
+}
+
+pub fn main() {
+    if let calx = calx_path() {
+        let root = repo_root()
+        let sdk = path.join(root.copy(), "plugins/sdk").replace("\\", "/")
+        let scratch = temp_dir()!
+        builds(calx.copy(), sdk.copy(), scratch.copy())
+        refusals(calx.copy(), sdk.copy(), scratch.copy())
+        runs(calx, sdk, scratch.copy())
+        remove_dir_all(scratch)!
+    } else {
+        println("no calx, so the SDK checks are skipped")
+    }
+    println("ok")
+}

@@ -1,0 +1,203 @@
+/// Plugins' permission nodes (P7.8, CAL-1564): each node a plugin registers with
+/// `permission_register` as it loads, such as `homes.use`, with who has it by default: every
+/// player, the operators of a level and up, or no one until granted. A plugin that claims the
+/// `permissions` provider answers checks instead, granting, denying or leaving a node to its
+/// default; its answers are cached per region for the tick, so a node checked many times in a
+/// tick asks it once, and every region sees the same answer for the tick it asked in.
+///
+/// `version` goes up whenever what a player may use could change, so the command tree each
+/// player was sent can be sent again (`plugin.commands`).
+module plugin.permissions
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{
+    PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_4, STATUS_BAD_ARGUMENT,
+    STATUS_CONFLICT, STATUS_OK,
+}
+
+/// What a permission provider says about a node.
+pub enum Answer {
+    Granted
+    Denied
+    /// No opinion: the node's default decides.
+    Default
+}
+
+impl Answer {
+    /// The answer a provider's `check` op gives as its one byte: 1 granted, 0 denied, 2 no
+    /// opinion; anything else is no opinion too.
+    pub fn of_byte(b: u8) -> Answer {
+        return match b {
+            1 => Answer.Granted,
+            0 => Answer.Denied,
+            _ => Answer.Default,
+        }
+    }
+}
+
+/// Where permission checks are answered when a plugin claims the `permissions` provider.
+pub interface PermissionProvider {
+    /// Whether the player whose handle is `player` and UUID `uuid` has `node`.
+    fn answer(mut self, player: u64, uuid: Uuid, node: String) -> Answer
+}
+
+// A node: the plugin that registered it, and who has it by default.
+struct Node {
+    plugin: String
+    granted_to: u32
+}
+
+/// Whether `node` can be a permission node: dot-separated names of lowercase letters, digits, `_`
+/// and `-`, such as `homes.use` or `homes.admin.reload`.
+pub fn valid_node(node: String) -> bool {
+    if node.is_empty() or node.len() > 128 or node.starts_with(".") or node.ends_with(".") or node.contains("..") {
+        return false
+    }
+    for b in node.to_bytes() {
+        let fine = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 45 or b == 46
+        if not fine {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether a player whose operator level is `op_level` (0 for none) has a node whose default is
+/// `granted_to`, a `PermissionDefault`.
+pub fn default_allows(granted_to: u32, op_level: i32) -> bool {
+    if granted_to == PERMISSION_DEFAULT_EVERYONE {
+        return true
+    }
+    if granted_to == PERMISSION_DEFAULT_NOBODY {
+        return false
+    }
+    return op_level >= i32.wrap(granted_to)
+}
+
+/// The permission nodes plugins registered.
+pub struct Permissions {
+    nodes: SortedMap<String, Node>
+    changes: u64
+}
+
+impl Permissions {
+    /// None yet.
+    pub fn new() -> Permissions {
+        return Permissions { nodes: SortedMap<String, Node>(), changes: 0 }
+    }
+
+    /// How many times what players may use changed: nodes registered or dropped, a provider
+    /// claimed, or `changed` called for an operator added or removed.
+    pub fn version(self) -> u64 {
+        return self.changes
+    }
+
+    /// Notes that what players may use changed outside the nodes, such as an operator's level.
+    pub fn changed(mut self) {
+        self.changes += 1
+    }
+
+    /// `permission_register` for `plugin`: `STATUS_OK`, `bad_argument` for a node that isn't one
+    /// or a default `PermissionDefault` hasn't, or `conflict` for a node another plugin has.
+    /// Registering a node again changes its default.
+    pub fn register(mut self, plugin: String, node: String, granted_to: u32) -> i32 {
+        if not valid_node(node) or granted_to > PERMISSION_DEFAULT_NOBODY {
+            return STATUS_BAD_ARGUMENT
+        }
+        if let n = self.nodes.find(node) {
+            if n.plugin != plugin {
+                return STATUS_CONFLICT
+            }
+            if n.granted_to == granted_to {
+                return STATUS_OK
+            }
+        }
+        self.nodes.insert(node.copy(), Node { plugin: plugin.copy(), granted_to: granted_to })
+        self.changes += 1
+        return STATUS_OK
+    }
+
+    /// Drops every node `plugin` registered, as it unloads.
+    pub fn unregister(mut self, plugin: String) {
+        var gone = List<String>()
+        for (k, n) in self.nodes {
+            if n.plugin == plugin {
+                gone.push(k.copy())
+            }
+        }
+        for k in gone {
+            _ = self.nodes.remove(k)
+        }
+        self.changes += 1
+    }
+
+    /// Who has `node` by default, a `PermissionDefault`: the plugin's choice, or for a node no
+    /// plugin registered, operators of level 4 alone.
+    pub fn default_of(self, node: String) -> u32 {
+        if let n = self.nodes.find(node) {
+            return n.granted_to
+        }
+        return PERMISSION_DEFAULT_OP_LEVEL_4
+    }
+
+    /// The nodes, each with its plugin and default, in node order.
+    pub fn registered(self) -> List<(String, String, u32)> {
+        var out = List<(String, String, u32)>()
+        for (k, n) in self.nodes {
+            out.push((k.copy(), n.plugin.copy(), n.granted_to))
+        }
+        return out
+    }
+
+    /// `permission_check`: whether the player has `node`, by `provider` if one is claimed and has
+    /// an opinion, else by its default and their operator level; the answer cached in `cache` for
+    /// the tick.
+    pub fn check(self, cache: mut RegionCache, provider: mut dyn PermissionProvider?, player: u64, uuid: Uuid, op_level: i32, node: String) -> bool {
+        let key = "{player} {node}"
+        if let known = cache.answers.find(key) {
+            cache.hits += 1
+            return known
+        }
+        var answer = Answer.Default
+        if let p = mut provider {
+            answer = p.answer(player, uuid, node)
+            cache.asked += 1
+        }
+        let has = match answer {
+            Answer.Granted => true,
+            Answer.Denied => false,
+            Answer.Default => default_allows(self.default_of(node), op_level),
+        }
+        cache.answers.insert(key, has)
+        return has
+    }
+}
+
+/// A region's permission answers for the tick, which the next tick starts again.
+pub struct RegionCache {
+    tick: u64
+    answers: Map<String, bool>
+    /// How many checks the provider answered, and how many the cache did.
+    pub asked: u64
+    pub hits: u64
+}
+
+impl RegionCache {
+    /// An empty cache.
+    pub fn new() -> RegionCache {
+        return RegionCache { tick: 0, answers: Map<String, bool>(), asked: 0, hits: 0 }
+    }
+
+    /// Starts tick `tick`: answers from an earlier one are dropped.
+    pub fn begin(mut self, tick: u64) {
+        if tick != self.tick {
+            self.tick = tick
+            self.answers.clear()
+        }
+    }
+
+    /// Drops every answer, as an operator's level or the provider changed mid-tick.
+    pub fn clear(mut self) {
+        self.answers.clear()
+    }
+}
