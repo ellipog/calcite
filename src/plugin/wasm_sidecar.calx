@@ -1,0 +1,247 @@
+/// Where the Wasmtime sidecar library comes from (P7.10, D17, Option B). Release archives ship
+/// `libwasmtime.so`, `wasmtime.dll` or `libwasmtime.dylib` beside `calcite`, and it's opened only
+/// when the first WASM plugin loads. A development build without one can, when its configuration
+/// allows it, download the pinned Wasmtime C API release once into `cache/`, checking the archive
+/// and the library against the SHA-256 sums pinned here. `tools/wasmtime_sidecar.calx` packs the
+/// same pinned builds into the release archives, and `test.plugin_wasm` checks the two agree.
+module plugin.wasm_sidecar
+
+import std.env.{arch, os, variable}
+import std.fs.{is_file, make_dir_all, read, rename, write}
+import std.hash.{sha256}
+import std.http.{get as http_get}
+import std.path
+import std.process.{current_exe}
+import std.tar.{Tar}
+import std.xz
+import std.zip.{Zip}
+
+/// The pinned Wasmtime release, the 48 LTS line.
+pub const WASMTIME_VERSION: str = "48.0.11"
+
+/// One target's pinned Wasmtime C API build.
+pub struct SidecarPin {
+    /// Calcite's name for the target, as its release archives are named: `linux-x64` and so on.
+    pub target: str
+    /// The release asset's file name.
+    pub asset: str
+    /// The asset's SHA-256, in lowercase hex.
+    pub asset_sha256: str
+    /// The shared library inside it, and beside `calcite`.
+    pub library: str
+    /// The library's SHA-256, in lowercase hex.
+    pub library_sha256: str
+}
+
+impl SidecarPin {
+    /// Where GitHub serves the asset.
+    pub fn url(self) -> String {
+        return "https://github.com/bytecodealliance/wasmtime/releases/download/v{WASMTIME_VERSION}/{self.asset}"
+    }
+
+    /// The library's path inside the asset.
+    pub fn member(self) -> String {
+        let stem = if String(self.asset).ends_with(".zip") { String(self.asset).trim_suffix(".zip") } else { String(self.asset).trim_suffix(".tar.xz") }
+        return "{stem}/lib/{self.library}"
+    }
+}
+
+/// The pinned build for each of Calcite's five release targets.
+pub fn pins() -> List<SidecarPin> {
+    return [
+        SidecarPin {
+            target: "linux-x64",
+            asset: "wasmtime-v48.0.11-x86_64-linux-c-api.tar.xz",
+            asset_sha256: "e19c436df3926a5e7010fd2540e21e6d6d6e4542278bb4e8a332c8020844b8b6",
+            library: "libwasmtime.so",
+            library_sha256: "dbddebf759fa4779d4ea07529ff296d62c00f2e3ae492afeb462fab6e596c974",
+        },
+        SidecarPin {
+            target: "linux-arm64",
+            asset: "wasmtime-v48.0.11-aarch64-linux-c-api.tar.xz",
+            asset_sha256: "38131da38244a637381e984a5423272f0049a89c0153cfd5e13ceee057d017b4",
+            library: "libwasmtime.so",
+            library_sha256: "aff769bf6c3ab6c0b78c57650cb1cbe180917e322d13399928d9b1914998fe1e",
+        },
+        SidecarPin {
+            target: "windows-x64",
+            asset: "wasmtime-v48.0.11-x86_64-windows-c-api.zip",
+            asset_sha256: "ac85fed2dc7cfed8daab447afc436968e1ac18028a03ae39fd4d33ebd4c4c06d",
+            library: "wasmtime.dll",
+            library_sha256: "54975813f53efd4d9ea744be207a4fb35af7e84ac521e8ef89017a72f3a74f1e",
+        },
+        SidecarPin {
+            target: "windows-arm64",
+            asset: "wasmtime-v48.0.11-aarch64-windows-c-api.zip",
+            asset_sha256: "69a49641f11a9df159439e337b55ad152160ba7d75212a7bdb99cb16268d4091",
+            library: "wasmtime.dll",
+            library_sha256: "7a50407a8dd649946f670e749671c936acefd9b95e10855fbe45f418d8d4985f",
+        },
+        SidecarPin {
+            target: "macos-arm64",
+            asset: "wasmtime-v48.0.11-aarch64-macos-c-api.tar.xz",
+            asset_sha256: "b9136e7a23ba1755546630808ebee3a23492f27acfdf9eb0630a582738bcede4",
+            library: "libwasmtime.dylib",
+            library_sha256: "9045171a837bf4003e9c21e3c33fa91157eeb11989de6bd5e40c71198abc37e3",
+        },
+    ]
+}
+
+/// The target this build runs on, as `pins` names targets.
+pub fn this_target() -> String {
+    let cpu = if arch() == "aarch64" { "arm64" } else { "x64" }
+    return "{os()}-{cpu}"
+}
+
+/// The pinned build for `target`, if it's one of the five.
+pub fn pin_for(target: String) -> SidecarPin? {
+    for p in pins() {
+        if p.target == target {
+            return some(p)
+        }
+    }
+    return none
+}
+
+/// The sidecar library's file name on this system.
+pub fn library_name() -> str {
+    return if os() == "windows" { "wasmtime.dll" } else if os() == "macos" { "libwasmtime.dylib" } else { "libwasmtime.so" }
+}
+
+/// The folder `calcite` runs from, where release archives put the sidecar.
+pub fn beside_server() -> String {
+    return path.parent_dir(current_exe()) ?? String(".")
+}
+
+/// Why no usable sidecar was found.
+pub enum SidecarError {
+    /// No library at any place looked, which are listed.
+    Missing(List<String>)
+    /// The download failed, with why.
+    Download(String, String)
+    /// What was downloaded or kept isn't the pinned build: where it came from, and its SHA-256.
+    Mismatch(String, String)
+    /// This target has no pinned build, so there's nothing to download.
+    NoPin(String)
+    /// The library couldn't be saved, with why.
+    Save(String)
+}
+
+fn hex(bytes: List<u8>) -> String {
+    var out = String()
+    for b in bytes {
+        out.push_str("{b:02x}")
+    }
+    return out
+}
+
+/// The sidecar to open: `explicit` if given, else `CALCITE_WASMTIME`, else the library beside the
+/// server, else, when `allow_download`, the pinned build kept in (or downloaded to) `cache`.
+/// `notes` gets a line for a download.
+pub fn locate(explicit: String?, allow_download: bool, cache: String, notes: mut List<String>) -> String ! SidecarError {
+    var looked = List<String>()
+    if let p = explicit {
+        if is_file(p.copy()) {
+            return p.copy()
+        }
+        looked.push(p.copy())
+    }
+    if let p = variable("CALCITE_WASMTIME") {
+        if not p.is_empty() {
+            if is_file(p.copy()) {
+                return p
+            }
+            looked.push(p)
+        }
+    }
+    let beside = path.join(beside_server(), library_name())
+    if is_file(beside.copy()) {
+        return beside
+    }
+    looked.push(beside)
+    if not allow_download {
+        fail SidecarError.Missing(looked)
+    }
+    return try fetch_pinned(this_target(), cache, mut notes)
+}
+
+/// The pinned library for `target` in `cache`, downloaded, checked and kept there first if it
+/// isn't already. A kept library is checked against its pinned SHA-256 each time.
+pub fn fetch_pinned(target: String, cache: String, notes: mut List<String>) -> String ! SidecarError {
+    let pin = pin_for(target.copy()) else fail SidecarError.NoPin(target.copy())
+    let dir = path.join(cache, "wasmtime-{WASMTIME_VERSION}-{pin.target}")
+    let dest = path.join(dir.copy(), pin.library)
+    if is_file(dest.copy()) {
+        match read(dest.copy()) {
+            ok(kept) => {
+                if hex(sha256(kept)) == pin.library_sha256 {
+                    return dest
+                }
+            },
+            err(_) => {},
+        }
+    }
+    let library = try download_library(pin, mut notes)
+    match make_dir_all(dir.copy()) {
+        ok => {},
+        err(e) => fail SidecarError.Save("{dir}: {e}"),
+    }
+    let part = "{dest}.part"
+    match write(part.copy(), library) {
+        ok => {},
+        err(e) => fail SidecarError.Save("{part}: {e}"),
+    }
+    match rename(part, dest.copy()) {
+        ok => {},
+        err(e) => fail SidecarError.Save("{dest}: {e}"),
+    }
+    return dest
+}
+
+/// Downloads `pin`'s asset, checks it, and gives the library inside it, checked too.
+pub fn download_library(pin: SidecarPin, notes: mut List<String>) -> List<u8> ! SidecarError {
+    let url = pin.url()
+    notes.push(url.copy())
+    // Five minutes is long enough for the largest asset, 28 MB, on a slow line.
+    var request = http_get(url.copy(), [], 300000, 64 * 1024 * 1024)
+    let response = match request.wait() {
+        ok(r) => r,
+        err(e) => fail SidecarError.Download(url, "{e}"),
+    }
+    if response.status != 200 {
+        fail SidecarError.Download(url, "HTTP {response.status}")
+    }
+    let got = hex(sha256(response.body))
+    if got != pin.asset_sha256 {
+        fail SidecarError.Mismatch(url, got)
+    }
+    let member = pin.member()
+    let library = if String(pin.asset).ends_with(".zip") {
+        let zip = match Zip.open(response.body) {
+            ok(z) => z,
+            err(e) => fail SidecarError.Download(url, e),
+        }
+        match zip.read_named(member.copy()) {
+            ok(b) => b,
+            err(e) => fail SidecarError.Download(url, e),
+        }
+    } else {
+        let tar_bytes = match xz.decompress(response.body) {
+            ok(b) => b,
+            err(e) => fail SidecarError.Download(url, "{e}"),
+        }
+        let tar = match Tar.open(tar_bytes) {
+            ok(t) => t,
+            err(e) => fail SidecarError.Download(url, e),
+        }
+        match tar.read_named(member.copy()) {
+            ok(b) => b,
+            err(e) => fail SidecarError.Download(url, e),
+        }
+    }
+    let lib_sum = hex(sha256(library))
+    if lib_sum != pin.library_sha256 {
+        fail SidecarError.Mismatch("{url}#{member}", lib_sum)
+    }
+    return library
+}
