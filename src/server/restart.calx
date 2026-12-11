@@ -31,13 +31,14 @@ import server.config.{CalciteConfig}
 import server.console.{ConsoleInput}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
-import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent}
+import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent, updater_handoff_forwarding}
 import server.proxy.{Offer, split_offers}
 import server.log.{Entry, Level, Log, Look}
 import server.network.{Network, RestartHotbar}
 import server.properties.{load}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
+import server.updater.{StagedUpdate, UpdateEvent, Updater, decode_pending_update, encode_pending_update}
 import std.c.{CLibrary}
 import std.env.{os, started_as}
 import std.fs.{absolute, is_file, read, read_text, remove_file}
@@ -152,6 +153,9 @@ struct Prewarm {
     preflush_initial: usize = 0
     preflush_passes: usize = 0
     preflushed_chunks: usize = 0
+    // True when this prewarmed child was spawned from `update_exe` after a staged update was
+    // already swapped onto disk, so it does not need a follow-up restart forwarded (CAL-1559).
+    child_has_update: bool = false
 }
 
 // What a new process warming for a restart has said: nothing yet; that it's warm; something else,
@@ -231,6 +235,12 @@ pub struct Restarter {
     failed_text: String = String()
     // The new process warming for a restart begun, till `prewarm_ready` says it's to run.
     prewarm: Prewarm? = none
+    // Canonical executable path written by the self-updater, and any staged update waiting on this
+    // process or inherited from the old server over the control channel (CAL-1559).
+    update_exe: String = String()
+    pending_update: StagedUpdate? = none
+    inherited_update: StagedUpdate? = none
+    last_child_had_update: bool = false
 }
 
 fn count_dirty(dims: List<(usize, List<i64>)>) -> usize {
@@ -477,6 +487,42 @@ impl Restarter {
         }
     }
 
+    /// Sets the canonical executable path written by the self-updater (CAL-1559).
+    pub fn set_update_exe(mut self, exe: String) {
+        self.update_exe = exe.copy()
+    }
+
+    /// Updates the deferred staged update tracked for hot-restart handoff (CAL-1559).
+    pub fn set_pending_update(mut self, update: StagedUpdate?) {
+        self.pending_update = update.copy()
+    }
+
+    /// Takes any deferred staged update left on `Restarter` (e.g. drained from the updater while a
+    /// hot restart was in flight and then failed, CAL-1559).
+    pub fn take_pending_update(mut self) -> StagedUpdate? {
+        return self.pending_update.take()
+    }
+
+    /// Takes a staged update forwarded by the previous server over the control channel (CAL-1559).
+    pub fn take_inherited_update(mut self) -> StagedUpdate? {
+        return self.inherited_update.take()
+    }
+
+    /// Whether the currently prewarming child was already spawned from the staged update binary.
+    pub fn prewarm_has_update(self) -> bool {
+        if let pw = self.prewarm {
+            return pw.child_has_update
+        }
+        return false
+    }
+
+    /// Whether the most recently completed (failed) child attempt was spawned from the staged update.
+    pub fn take_last_child_had_update(mut self) -> bool {
+        let v = self.last_child_had_update
+        self.last_child_had_update = false
+        return v
+    }
+
     /// Clean user command-line arguments without internal hot-restart / supervisor flags.
     pub fn clean_args(self) -> List<String> {
         return self.arguments.copy()
@@ -543,7 +589,7 @@ impl Restarter {
     /// Lets go of a new process warming for a restart, as the server stops before it's warm.
     pub fn cancel_prewarm(mut self) {
         if let pw = self.prewarm.take() {
-            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _, preflush: _, preflush_dims: _, preflush_probes: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: _ } = pw
+            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _, preflush: _, preflush_dims: _, preflush_probes: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: _, child_has_update: _ } = pw
             let_go(control, child)
         }
     }
@@ -781,7 +827,7 @@ impl Restarter {
         var told = List<ConsoleInput>()
         if not self.handed_lines.is_empty() {
             for line in self.handed_lines {
-                apply_control_line(line.copy(), mut told, mut out)
+                apply_control_line(line.copy(), mut told, mut self.inherited_update, mut out)
             }
             self.handed_lines.clear()
         }
@@ -797,7 +843,7 @@ impl Restarter {
             match control.next(0) {
                 Heard.Said(m) => {
                     let line = String.from_utf8(m) ?? String()
-                    apply_control_line(line, mut told, mut out)
+                    apply_control_line(line, mut told, mut self.inherited_update, mut out)
                 },
                 Heard.Closed => {
                     control.free()
@@ -881,7 +927,8 @@ impl Restarter {
         let started = unsafe { Instant.now() }
         let dirty = network.preflush_dirty_keys()
         let initial = count_dirty(dirty)
-        var pw = Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: started, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, preflush: Preflush.Queuing, preflush_dims: dirty, preflush_started: started, preflush_initial: initial }
+        let child_has_update = self.pending_update != none and not self.update_exe.is_empty() and program == self.update_exe
+        var pw = Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: started, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, preflush: Preflush.Queuing, preflush_dims: dirty, preflush_started: started, preflush_initial: initial, child_has_update: child_has_update }
         step_preflush(mut pw, mut network)
         self.prewarm = some(pw)
         return true
@@ -893,9 +940,10 @@ impl Restarter {
     /// isn't warm, or a player joined as it warmed, it's let go, and the restart runs as one
     /// without, its new process started once the server's frozen; where its time ran out, the
     /// restart fails, and the server runs on.
-    pub fn restart_prewarmed(mut self, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+    pub fn restart_prewarmed(mut self, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
         let pw = self.prewarm.take() else return
-        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state, preflush: _, preflush_dims: _, preflush_probes: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: preflushed_chunks } = pw
+        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state, preflush: _, preflush_dims: _, preflush_probes: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: preflushed_chunks, child_has_update: child_has_update } = pw
+        self.last_child_had_update = child_has_update
         if state == Warming.Late {
             let_go(control, child)
             network.preflush_clear()
@@ -909,7 +957,7 @@ impl Restarter {
         if state != Warming.Warm or self.holder_gone or not holds_all(players, network.in_world_sockets(net)) {
             let_go(control, child)
             network.preflush_clear()
-            self.restart_with(program, false, config, false, save_ms, theirs_once, net, mut network, mut rcon, mut query, start, mut console, mut out)
+            self.restart_with(program, false, config, false, save_ms, theirs_once, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
             network.set_restarting(false)
             return
         }
@@ -926,7 +974,7 @@ impl Restarter {
         // or a list or setting the new process read as it started was written since, it's let go.
         if not holds_all(players, network.in_world_sockets(net)) or not unchanged(files) {
             let_go(control, child)
-            self.hand_over(program, false, config, false, theirs_once, fz, net, mut network, mut rcon, mut query, start, mut console, mut out)
+            self.hand_over(program, false, config, false, theirs_once, fz, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
             network.set_restarting(false)
             return
         }
@@ -951,7 +999,7 @@ impl Restarter {
         let loc = out.locale()
         say(mut out, Level.Info, log_restart_handed(loc, handed.players.len(), queued, child.id()))
         flush_logs(mut network, mut out)
-        self.complete_handoff(control, child, false, config, i64(config.restart_timeout) * 1000, listener, holder_mine, fz.frozen, fz.refreshed, net, mut network, mut rcon, mut query, start, mut console, mut out)
+        self.complete_handoff(control, child, false, config, i64(config.restart_timeout) * 1000, listener, holder_mine, fz.frozen, fz.refreshed, child_has_update, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
         network.set_restarting(false)
     }
 
@@ -959,7 +1007,8 @@ impl Restarter {
     /// on: the restart couldn't start, or the new program failed and the server's taken back, or
     /// it stopped by transfer; and doesn't where the new program runs, as this one ends or holds
     /// its place.
-    pub fn restart(mut self, ask: own RestartAsk, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+    pub fn restart(mut self, ask: own RestartAsk, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
+        self.last_child_had_update = false
         network.set_restarting(true)
         let config = self.config(mut out)
         // What the players are told, as calcite.properties says now (CAL-1047).
@@ -1019,15 +1068,15 @@ impl Restarter {
                 return
             }
         }
-        self.restart_with(program, transfer, config, bad_format, save_ms, theirs_once, net, mut network, mut rcon, mut query, start, mut console, mut out)
+        self.restart_with(program, transfer, config, bad_format, save_ms, theirs_once, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
         network.set_restarting(false)
     }
 
     // The restart, once it's begun: the server frozen and saved, then handed to `program`, started
     // now.
-    fn restart_with(mut self, program: String, transfer: bool, config: CalciteConfig, bad_format: bool, save_ms: i64, theirs_once: List<String>, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+    fn restart_with(mut self, program: String, transfer: bool, config: CalciteConfig, bad_format: bool, save_ms: i64, theirs_once: List<String>, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
         let frozen = self.freeze(program, config, save_ms, net, mut network, start, mut out) else return
-        self.hand_over(program, transfer, config, bad_format, theirs_once, frozen, net, mut network, mut rcon, mut query, start, mut console, mut out)
+        self.hand_over(program, transfer, config, bad_format, theirs_once, frozen, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
     }
 
     // The server frozen for a restart into `program`, its world saved and sealed, its lock let go,
@@ -1081,11 +1130,13 @@ impl Restarter {
 
     // The frozen server handed to `program`, started now with the listener, the players' sockets,
     // the holder's channel and the control channel, which the handoff's sent on (CAL-909).
-    fn hand_over(mut self, program: String, transfer: bool, config: CalciteConfig, bad_format: bool, theirs_once: List<String>, fz: Frozen, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+    fn hand_over(mut self, program: String, transfer: bool, config: CalciteConfig, bad_format: bool, theirs_once: List<String>, fz: Frozen, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
         let ready_ms = i64(config.restart_timeout) * 1000
         let frozen_ms = fz.frozen_ms
         let frozen = fz.frozen
         let refreshed = fz.refreshed
+        let child_has_update = self.pending_update != none and not self.update_exe.is_empty() and program == self.update_exe
+        self.last_child_had_update = child_has_update
         let listener = net.listen_socket(self.port) ?? -1
         let control_net = match Net.new() {
             ok(n) => n,
@@ -1173,12 +1224,12 @@ impl Restarter {
         let loc = out.locale()
         say(mut out, Level.Info, log_restart_handed(loc, players, queued, child.id()))
         flush_logs(mut network, mut out)
-        self.complete_handoff(control, child, transfer, config, ready_ms, listener, holder_mine, frozen, refreshed, net, mut network, mut rcon, mut query, start, mut console, mut out)
+        self.complete_handoff(control, child, transfer, config, ready_ms, listener, holder_mine, frozen, refreshed, child_has_update, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when, mut out)
     }
 
     // The handoff sent on `raw_control` to the new process, `child`: its answer waited for, or its
     // end, or the time running out, then the server let go of, or taken back where it failed.
-    fn complete_handoff(mut self, raw_control: own Control, child: own Child, transfer: bool, config: CalciteConfig, ready_ms: i64, listener: i64, holder_mine: i64, frozen: Instant, refreshed: Instant, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+    fn complete_handoff(mut self, raw_control: own Control, child: own Child, transfer: bool, config: CalciteConfig, ready_ms: i64, listener: i64, holder_mine: i64, frozen: Instant, refreshed: Instant, child_has_update: bool, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, out: mut Log) {
         var control = raw_control
         // Its answer, or its end, or the time running out: `restart-timeout`, or what's left of
         // the clients' 30 seconds, whichever comes first.
@@ -1221,6 +1272,9 @@ impl Restarter {
             control.say(String("go"))
             // What was typed into the console from the freeze on is the new program's to run.
             self.forward_console(control, mut console)
+            var has_update = child_has_update
+            var sent_update = false
+            self.forward_pending_update(control, mut updater, auto_update_when.copy(), mut has_update, mut sent_update, mut out)
             control.drain(2000)
             let took = i64.wrap(unsafe { Instant.now() }.nanos_since(frozen) / 1000000)
             let loc = out.locale()
@@ -1230,15 +1284,15 @@ impl Restarter {
             match self.wait_running(net, mut control, running, mut network, false, mut console, mut released, mut out) {
                 Waited.Running => {
                     say(mut out, Level.Info, log_restart_new_running(loc, running.id()))
-                    self.let_go(net, control, holder_mine, mut network, mut console, mut out)
+                    self.let_go(net, control, holder_mine, mut network, mut console, mut updater, auto_update_when, has_update, sent_update, mut out)
                 },
                 Waited.Stopping => {
                     say(mut out, Level.Info, log_restart_new_stopping(loc, running.id()))
-                    self.let_go(net, control, holder_mine, mut network, mut console, mut out)
+                    self.let_go(net, control, holder_mine, mut network, mut console, mut updater, auto_update_when, has_update, sent_update, mut out)
                 },
                 Waited.Failed(gone) => {
                     if not self.take_back(net, mut network, some(running), mut rcon, mut query, true, released, config.restart_messages, gone, mut out) {
-                        self.let_go(net, control, holder_mine, mut network, mut console, mut out)
+                        self.let_go(net, control, holder_mine, mut network, mut console, mut updater, auto_update_when, has_update, sent_update, mut out)
                     }
                     control.free()
                     return
@@ -1253,6 +1307,9 @@ impl Restarter {
             self.stop_listeners(mut network, mut rcon, mut query, mut out)
             control.say(String("cold"))
             self.forward_console(control, mut console)
+            var has_update = child_has_update
+            var sent_update = false
+            self.forward_pending_update(control, mut updater, auto_update_when.copy(), mut has_update, mut sent_update, mut out)
             control.drain(2000)
             // The players stay here till it runs: what was taken off their queues goes back, as
             // the new program writes nothing to them.
@@ -1267,21 +1324,21 @@ impl Restarter {
                     _ = net.drain(5000)
                     self.see_off(net, mut network, start, mut out)
                     say(mut out, Level.Info, log_restart_transfer_sent(loc, sent, running.id()))
-                    self.let_go(net, control, holder_mine, mut network, mut console, mut out)
+                    self.let_go(net, control, holder_mine, mut network, mut console, mut updater, auto_update_when, has_update, sent_update, mut out)
                 },
                 Waited.Stopping => {
                     // The server's to stop: this one, which has the players still, stops with them.
                     if self.take_back(net, mut network, some(running), mut rcon, mut query, false, released, false, String("it was asked to stop before it ran, so this one stops too"), mut out) {
                         network.halt()
                     } else {
-                        self.let_go(net, control, holder_mine, mut network, mut console, mut out)
+                        self.let_go(net, control, holder_mine, mut network, mut console, mut updater, auto_update_when, has_update, sent_update, mut out)
                     }
                     control.free()
                     return
                 },
                 Waited.Failed(gone) => {
                     if not self.take_back(net, mut network, some(running), mut rcon, mut query, false, released, config.restart_messages, gone, mut out) {
-                        self.let_go(net, control, holder_mine, mut network, mut console, mut out)
+                        self.let_go(net, control, holder_mine, mut network, mut console, mut updater, auto_update_when, has_update, sent_update, mut out)
                     }
                     control.free()
                     return
@@ -1323,6 +1380,40 @@ impl Restarter {
             }
         }
         return out
+    }
+
+    // Drains any updater events that completed while this hot restart was in flight and forwards
+    // a staged update to the new process when that child was started before the update was staged
+    // (CAL-1559).
+    fn forward_pending_update(mut self, control: Control, updater: mut Updater?, auto_update_when: String, child_has_update: mut bool, forwarded: mut bool, out: mut Log) {
+        if let u = updater.take() {
+            var up = u
+            while let ev = up.next_event() {
+                match ev {
+                    UpdateEvent.Log(level, msg) => say(mut out, level, msg),
+                    UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
+                        self.pending_update = some(StagedUpdate {
+                            tag: tag,
+                            commit: commit,
+                            wait_empty: auto and auto_update_when == "empty",
+                        })
+                        child_has_update = false
+                        forwarded = false
+                    },
+                    UpdateEvent.ReadyColdUpgrade { target_version: _, tag: _, reason: _ } => {},
+                }
+            }
+            updater = some(up)
+        }
+        if forwarded or child_has_update {
+            return
+        }
+        if let u = self.pending_update.copy() {
+            let loc = out.locale()
+            say(mut out, Level.Info, updater_handoff_forwarding(loc, u.tag.copy()))
+            control.say(encode_pending_update(u))
+            forwarded = true
+        }
     }
 
     // What was typed into the console and this server hasn't run, sent to the new program to run,
@@ -1482,7 +1573,7 @@ impl Restarter {
     // holder in its place with the channel `mine`. A stop signal that came meanwhile, as `docker
     // stop` sends one, goes on to the new program over `control`, which it takes as its own; and
     // one that comes after waits, held, through the exec, for the holder, which passes it on.
-    fn let_go(mut self, net: Net, control: Control, mine: i64, network: mut Network, console: mut Receiver<ConsoleInput>, out: mut Log) -> never {
+    fn let_go(mut self, net: Net, control: Control, mine: i64, network: mut Network, console: mut Receiver<ConsoleInput>, updater: mut Updater?, auto_update_when: String, child_has_update: bool, forwarded: bool, out: mut Log) -> never {
         if let t = self.management.take() {
             network.close_management()
             t.join()
@@ -1512,6 +1603,9 @@ impl Restarter {
             }
         }
         self.forward_console(control, mut console)
+        var has_update = child_has_update
+        var sent_update = forwarded
+        self.forward_pending_update(control, mut updater, auto_update_when, mut has_update, mut sent_update, mut out)
         control.drain(2000)
         out.flush()
         if mine >= 0 {
@@ -1645,12 +1739,14 @@ fn detail_part(text: String) -> String {
 }
 
 // Applies one control line from the old server during or just before probation: a forwarded
-// console command, a halt, or a stop signal it received before letting go.
-fn apply_control_line(line: String, told: mut List<ConsoleInput>, out: mut Log) {
+// console command, a halt, a deferred staged update, or a stop signal it received before letting go.
+fn apply_control_line(line: String, told: mut List<ConsoleInput>, inherited: mut StagedUpdate?, out: mut Log) {
     if line.starts_with("console ") {
         told.push(ConsoleInput.Line(line[8..]))
     } else if line == "halt" {
         told.push(ConsoleInput.Halt)
+    } else if let pending = decode_pending_update(line.copy()) {
+        inherited = some(pending)
     }
     for s in [Signal.Interrupt, Signal.Terminate, Signal.Hangup] {
         if line == "signal {s}" {
