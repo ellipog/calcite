@@ -19,7 +19,7 @@ import plugin.source_compiler.{Compiled}
 import server.crash.{push_plugin_context}
 import std.c.{CLibrary}
 import std.panic.{pop_context}
-import std.plugin.{bind}
+import std.plugin.{Heap, bind}
 
 extern "C" fn strlen(s: *const u8) -> usize
 
@@ -67,6 +67,16 @@ impl Display for OpenError {
             OpenError.Failed(why) => print(why),
         }
     }
+}
+
+/// An open library, before either the Calx runtime or the SDK has been bound.
+pub struct MappedLib {
+    lib: CLibrary
+    path: String
+    id: String
+    trusted: bool
+    open_heap: Heap
+    bind_entry: u64
 }
 
 /// A native plugin's library, bound and handed its table, with the addresses of its entry
@@ -205,13 +215,10 @@ fn inspect(file: String, trusted: bool) -> Descriptor? ! String {
     }
 }
 
-impl NativeLib {
-    /// Opens `input` for plugin `id`, granted `granted`, on a host with `features`,
-    /// trusted to run `unsafe` code if `trusted`: checked, bound, started and handed its table,
-    /// ready for `on_load`.
-    pub fn open(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool, trusted_source: bool = false) -> NativeLib ! OpenError {
+impl MappedLib {
+    pub fn open(input: NativeInput, id: String, trusted: bool, trusted_source: bool = false) -> MappedLib ! OpenError {
         push_plugin_context(id, "open")
-        let result = match NativeLib.open_inner(input, id, granted, features, trusted, trusted_source) {
+        let result = match MappedLib.open_inner(input, id, trusted, trusted_source) {
             ok(lib) => lib,
             err(e) => {
                 pop_context()
@@ -222,9 +229,37 @@ impl NativeLib {
         return result
     }
 
-    fn open_inner(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool, trusted_source: bool) -> NativeLib ! OpenError {
+    fn open_inner(input: NativeInput, id: String, trusted: bool, trusted_source: bool) -> MappedLib ! OpenError {
         let open_heap = native_heap(1048576) else fail OpenError.HeapUnavailable
         let (lib, path) = try map_library(input, trusted, trusted_source)
+        let entry = symbol_addr(lib, "calcite_v1_bind")
+        if entry == 0 {
+            fail OpenError.Failed(String("it has no calcite_v1_bind"))
+        }
+        return MappedLib { lib: lib, path: path, id: id.copy(), trusted: trusted, open_heap: open_heap, bind_entry: entry }
+    }
+
+    /// Aliases of one mapping share this entry and the SDK's static table pointer.
+    pub fn bind_address(self) -> u64 {
+        return self.bind_entry
+    }
+
+    pub fn start(own self, granted: u64, features: u64) -> NativeLib ! OpenError {
+        push_plugin_context(self.id, "open")
+        let result = match self.start_inner(granted, features) {
+            ok(lib) => lib,
+            err(e) => {
+                pop_context()
+                fail e
+            },
+        }
+        pop_context()
+        return result
+    }
+
+    fn start_inner(own self, granted: u64, features: u64) -> NativeLib ! OpenError {
+        let lib = self.lib
+        let trusted = self.trusted
         var descriptor: Descriptor? = none
         if lib.has(String("calx_plugin_info")) {
             let d = match descriptor_of(symbol_addr(lib, "calx_plugin_info")) {
@@ -254,7 +289,7 @@ impl NativeLib {
             fail OpenError.Failed(String("it has no calcite_v1_plugin_abi, so it isn't a Calcite plugin"))
         }
         let abi_entry = symbol_addr(lib, "calcite_v1_plugin_abi")
-        let abi = match open_heap.run(|| run_plugin_abi(abi_entry), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
+        let abi = match self.open_heap.run(|| run_plugin_abi(abi_entry), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
             ok(a) => a,
             err(stop) => fail OpenError.Failed("calcite_v1_plugin_abi stopped: {stop}"),
         }
@@ -262,16 +297,16 @@ impl NativeLib {
         if major != ABI_MAJOR {
             fail OpenError.Api(major, minor)
         }
-        for name in ["calcite_v1_bind", "calcite_v1_on_load", "calcite_v1_on_call"] {
+        for name in ["calcite_v1_on_load", "calcite_v1_on_call"] {
             if not lib.has(String(name)) {
                 fail OpenError.Failed("it has no {name}")
             }
         }
-        let host = HostBox.new(id.copy(), granted, features)
+        let host = HostBox.new(self.id, granted, features)
         let t = table(host.addr(), features)
-        let bind_entry = symbol_addr(lib, "calcite_v1_bind")
+        let bind_entry = self.bind_entry
         let table_addr = unsafe { u64(t.as_ptr().addr()) }
-        let bound = match open_heap.run(|| run_bind(bind_entry, table_addr), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
+        let bound = match self.open_heap.run(|| run_bind(bind_entry, table_addr), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
             ok(b) => b,
             err(stop) => fail OpenError.Failed("calcite_v1_bind stopped: {stop}"),
         }
@@ -283,7 +318,7 @@ impl NativeLib {
         let on_unload = symbol_addr(lib, "calcite_v1_on_unload")
         return NativeLib {
             lib: lib,
-            path: path.copy(),
+            path: self.path,
             descriptor: descriptor,
             abi: abi,
             host: host,
@@ -292,6 +327,14 @@ impl NativeLib {
             on_call: on_call,
             on_unload: on_unload,
         }
+    }
+}
+
+impl NativeLib {
+    /// Opens a single library outside the loader's batch, ready for `on_load`.
+    pub fn open(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool, trusted_source: bool = false) -> NativeLib ! OpenError {
+        let mapped = try MappedLib.open(input, id, trusted, trusted_source)
+        return try mapped.start(granted, features)
     }
 
     /// The address of `calcite_v1_on_load`, for `run_load`.

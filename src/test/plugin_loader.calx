@@ -634,7 +634,7 @@ fn notice_texts() {
         Notice.Faulted(f.copy()),
     ]
     let problems = [
-        Problem.Unreadable(String("x")), Problem.Duplicate(String("p")), Problem.Api(2, 0), Problem.Missing(String("d"), String("^1")),
+        Problem.Unreadable(String("x")), Problem.Duplicate(String("p")), Problem.DuplicateLibrary(String("other")), Problem.Api(2, 0), Problem.Missing(String("d"), String("^1")),
         Problem.Version(String("d"), String("^1"), String("2.0.0")), Problem.Cycle([String("a"), String("b")]), Problem.DependencyFailed(String("d")),
         Problem.UntrustedBinary, Problem.UntrustedSource, Problem.HeapUnavailable, Problem.Untrusted(String("w")), Problem.NoRuntime(String("wasm")), Problem.CompileDisabled, Problem.CompileFailed(String("e")),
         Problem.LoadFailed(String("e")), Problem.OnLoad(-7), Problem.OnLoadFault(String("e")), Problem.Quarantined,
@@ -757,6 +757,23 @@ other = { path = "x" }
         err(e) => check(e.contains("running __no_such_calx__"), "trusted build allows nested manifest and proceeds to calx: {e}"),
     }
     check(not is_dir(join(join(nested_cache.copy(), "build"), trusted_k)), "staging is removed when running calx fails")
+    let original = join(trusted_req.dir.copy(), "calx.toml")
+    let before = read(original.copy())!
+    var linked = trusted_req.copy()
+    linked.dir = join(scratch.copy(), "linked_manifest")
+    make_dir_all(linked.dir.copy())!
+    match make_link(original.copy(), join(linked.dir.copy(), "calx.toml")) {
+        ok => {
+            let staged = join(join(nested_cache.copy(), "build"), key(linked)!)
+            match compile(linked) {
+                ok(_) => panic("trusted build accepted a linked manifest"),
+                err(e) => check(e.contains("calx.toml must be a regular file"), "linked manifest: {e}"),
+            }
+            check(read(original)! == before, "the original manifest is unchanged")
+            check(not is_dir(staged), "staging is removed after refusing a linked manifest")
+        },
+        err(e) => check(os() == "windows", "making the manifest link: {e}"),
+    }
     let bad_c_dir = join(scratch.copy(), "bad_c")
     make_dir_all(bad_c_dir.copy())!
     write_text(join(bad_c_dir.copy(), "calx.toml"), String("[package]\nname = \"p\"\nversion = \"0.1.0\"\n[c]\nsources = [\"a.c\"]\n"))!
@@ -1287,6 +1304,45 @@ fn heap_exhaustion(scratch: String) {
     recovered.disable()
 }
 
+fn native_aliases(scratch: String, demo: String) {
+    let dir = join(scratch.copy(), "aliases")
+    make_dir_all(dir.copy())!
+    let primary = join(dir.copy(), "primary.{native_ext()}")
+    copy(demo, primary.copy())!
+    if let err(e) = make_link(primary.copy(), join(dir.copy(), "alias.{native_ext()}")) {
+        check(os() == "windows", "making the library link: {e}")
+        return
+    }
+    // Discovery sees alias first, but its dependency must win in load order.
+    write_text(join(dir.copy(), "alias.toml"), String("id = \"alias\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n[dependencies]\nprimary = \"*\"\n"))!
+    var refused = 1usize
+    if os() == "linux" {
+        let link = Command.new("ln").args([primary, join(dir.copy(), "twin.{native_ext()}")]).output()!
+        check(link.status.success(), "making the hard link: {link.error_text()}")
+        refused += 1
+    }
+    var host = PluginHost.start(Settings { dir: dir, trusted: [String("alias"), String("primary"), String("twin")] }, [])
+    let ns = host.take_notices()
+    check(host.plugins.len() == 1 and host.load_order == [String("primary")], "one SDK instance: {host.load_order}")
+    check(summary_of(ns) == some((1usize, refused)), "each alias is counted once")
+    let duplicate = some(Problem.DuplicateLibrary(String("primary")))
+    check(refusal(ns, "alias") == duplicate, "the symlink shares primary's mapping")
+    if os() == "linux" {
+        check(refusal(ns, "twin") == duplicate, "the hard link shares primary's mapping")
+    }
+    var loads = 0
+    for n in ns {
+        if let Notice.Log(_, _, _) = n {
+            loads += 1
+        }
+    }
+    check(loads == 1 and has_log(ns, "primary", "hello primary"), "on_load sees only primary's host table")
+    check(host.call(0, String("echo"), SCOPE_GLOBAL, Budget.Tick, 2, 0, [42u8]).status == some(0) and host.output(0) == [42u8], "calls still use primary's table")
+    host.shutdown()
+    let stopped = host.take_notices()
+    check(stopped.len() == 1 and has_log(stopped, "primary", "bye"), "only primary unloads, once")
+}
+
 fn end_to_end(calx: String, root: String, scratch: String) {
     source_trust(calx.copy(), root.copy(), scratch.copy())
     let server = join(scratch.copy(), "server")
@@ -1444,6 +1500,7 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     // The same sources are cached: built again, nothing is.
     let again = compile(demo_request)!
     check(again.cached and again.is_safe_only(), "an unchanged source plugin retains its safe build")
+    native_aliases(scratch.copy(), again.library_path())
 
     // A bundle and a loose library made from demo's build load in parallel, in ID order.
     let second = join(scratch.copy(), "second/plugins")

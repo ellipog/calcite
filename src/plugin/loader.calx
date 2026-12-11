@@ -13,7 +13,8 @@
 ///    propagate failures or cause a cycle to fail.
 /// 4. **Prepare**, in parallel: a bundle's library for this system is extracted to
 ///    `cache/plugins/bundles/<hash>/`, a source plugin compiled (`plugin.source_compiler`), and
-///    each native library opened, checked, bound and handed its table (`plugin.native`).
+///    each native library opened. Only the first plugin in load order for each mapping is
+///    bound and handed its table (`plugin.native`).
 /// 5. **Load**, in order: each plugin's `on_load`, in its heap with the load budget. Each plugin's
 ///    time to get ready and load is logged, and one slower than `SLOW_LOAD_MS` is called out.
 /// 6. **After listening**: work deferred until the server is up (`defer`, `post_listen`), such as
@@ -31,7 +32,7 @@ import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names
 import plugin.host.{LogLine}
 import plugin.isolation.{Budget, Fault, Guard, Outcome}
 import plugin.manifest.{Manifest, Version, id_problem}
-import plugin.native.{NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
+import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.source_compiler.{Request, calx_version, compile}
 import protocol.ids.{PROTOCOL_VERSION}
 import server.crash.{push_plugin_context}
@@ -111,6 +112,8 @@ pub enum Problem {
     DuplicateEntry(String, String)
     /// Another plugin, at this path, has its ID.
     Duplicate(String)
+    /// Another plugin, by ID, uses the same native library mapping.
+    DuplicateLibrary(String)
     /// It was built for this `calcite_v1` major and minor version.
     Api(u32, u32)
     /// Its declared protocols don't include the server's.
@@ -212,6 +215,7 @@ struct Candidate {
     trusted: bool
     granted: u64
     // Filled in by `prepare`.
+    mapped: MappedLib? = none
     native: NativeLib? = none
     compiled: (bool, u64)? = none
     foreign: bool = false
@@ -478,7 +482,7 @@ impl PluginHost {
         for (i, p) in ordered.failed {
             candidates[i].problem = some(p.copy())
         }
-        host.prepare(mut candidates)
+        host.prepare(mut candidates, ordered.order)
         for c in candidates {
             if let p = c.problem.copy() {
                 host.notices.push(Notice.Refused(c.manifest.id.copy(), p))
@@ -567,7 +571,7 @@ impl PluginHost {
     }
 
     // Step 4: each candidate's library ready, in parallel.
-    fn prepare(self, candidates: mut List<Candidate>) {
+    fn prepare(self, candidates: mut List<Candidate>, load_order: List<usize>) {
         var needs_compiler = false
         for c in mut candidates {
             for r in self.runtimes {
@@ -593,6 +597,33 @@ impl PluginHost {
                 let start = unsafe { Instant.now() }
                 prepare_one(mut c, s, calx_text)
                 c.micros = unsafe { Instant.now() }.nanos_since(start) / 1000
+            }
+        }
+        // Resolve aliases in load order, never in worker completion order. Binding even
+        // once more would replace the winning plugin's host table for all its calls.
+        var owners = Map<u64, String>()
+        for i in load_order {
+            let mapped = candidates[i].mapped.take() else continue
+            let address = mapped.bind_address()
+            if let owner = owners.find(address) {
+                candidates[i].problem = some(Problem.DuplicateLibrary(owner.copy()))
+                continue
+            }
+            owners.insert(address, candidates[i].manifest.id.copy())
+            candidates[i].mapped = some(mapped)
+        }
+        if owners.is_empty() {
+            return
+        }
+        let features = s.features | (1u64 << u64(FEATURE_CORE))
+        parallel for c in mut candidates {
+            if let mapped = c.mapped.take() {
+                let start = unsafe { Instant.now() }
+                match mapped.start(c.granted, features) {
+                    ok(lib) => c.native = some(lib),
+                    err(e) => c.problem = some(open_problem(e)),
+                }
+                c.micros += unsafe { Instant.now() }.nanos_since(start) / 1000
             }
         }
     }
@@ -914,12 +945,18 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
             }
         },
     }
-    match NativeLib.open(input, id, c.granted, s.features | (1u64 << u64(FEATURE_CORE)), c.trusted, s.trusted_source.contains(id.copy())) {
-        ok(lib) => c.native = some(lib),
-        err(OpenError.HeapUnavailable) => c.problem = some(Problem.HeapUnavailable),
-        err(OpenError.Untrusted(why)) => c.problem = some(Problem.Untrusted(why)),
-        err(OpenError.Api(major, minor)) => c.problem = some(Problem.Api(major, minor)),
-        err(OpenError.Failed(why)) => c.problem = some(Problem.LoadFailed(why)),
+    match MappedLib.open(input, id, c.trusted, s.trusted_source.contains(id.copy())) {
+        ok(lib) => c.mapped = some(lib),
+        err(e) => c.problem = some(open_problem(e)),
+    }
+}
+
+fn open_problem(e: own OpenError) -> Problem {
+    return match e {
+        OpenError.HeapUnavailable => Problem.HeapUnavailable,
+        OpenError.Untrusted(why) => Problem.Untrusted(why),
+        OpenError.Api(major, minor) => Problem.Api(major, minor),
+        OpenError.Failed(why) => Problem.LoadFailed(why),
     }
 }
 
