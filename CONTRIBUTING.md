@@ -11,9 +11,9 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 - Use a short, imperative title. Squash-merged PR titles feed directly into the nightly changelog (`Optimize`, `Speed up`, `Cut` and `Reduce` group under Performance; `Add`, `Implement`, `Support` and `Upgrade` under Features; others under Fixes).
 - Start `## Summary` with a short plain-English explanation of what changed for players, server operators or developers, without symbol names or file paths. Put the code-level breakdown (files, functions, vanilla classes/methods, decision IDs, packet/RNG counts) under `## Details`.
 - Add or update tests for every behavior change, and run existing tests before opening a PR so nothing regresses.
-- For performance changes (tick time, throughput, memory or startup), include before/after measurements and, when possible, a chart in Calcite's site style rendered with `cd site && bun run chart` (attach the PNG to the PR on GitHub or put it on the `media` branch; don't commit PR chart PNGs to `main`).
+- For performance changes (tick time, throughput, memory or startup), include a `## Performance` section with before/after measurements and an embedded chart in Calcite's site style rendered with `cd site && bun run chart`. Host chart PNGs on the `media` branch under `<branch>/` (or on your fork's `media` branch, or attach them directly to the PR on GitHub); never commit PR chart PNGs to `main`. Ready PRs with `## Performance` (or `## Benchmark(s)`) fail `PR standards` CI without an embedded image.
 - List the checks you ran (and anything you didn't run, such as the Java oracle rig) in the PR description.
-- CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, `## Verification`, and `## Checklist`; `Format` runs `calx fmt --check` on changed Calx files; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
+- CI enforces these standards on every PR before merge: `PR standards` checks the title, plain-English `## Summary`, embedded performance chart on performance PRs, `## Verification`, and `## Checklist`; `Format` runs `calx fmt --check` on changed Calx files; `Site` runs website typecheck, lint, and build when site or site-consumed docs/data change; and `Rig gate` runs affected tests and parity probes.
 
 ## Performance charts
 
@@ -22,10 +22,20 @@ Plugins aren't contributions to Calcite. They use the MIT plugin API, can have a
 ```sh
 cd site
 bun run chart -- path/to/spec.json --out chart.png
+bun run chart -- path/to/spec.json --invert --out chart-dark.png
 bun run chart -- --csv results.csv --type line --title "Scaling" --out scaling.png
 bun run chart -- --type compare --title "Warm boot" --unit ms --better lower \
   --series "main,This PR" --row "Done:664.8,34.3" --row "First list:766.3,139.1" --out boot.png
 bun run chart -- --help
+```
+
+To support both light and dark GitHub themes, render a second inverted PNG with `--invert`, push both under `<branch>/` on the `media` branch, and embed them with `<picture>`:
+
+```html
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ellipog/calcite/media/<branch>/chart-dark.png">
+  <img alt="Chart description" src="https://raw.githubusercontent.com/ellipog/calcite/media/<branch>/chart.png" width="900">
+</picture>
 ```
 
 ## Running checks

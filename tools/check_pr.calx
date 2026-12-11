@@ -28,6 +28,60 @@ fn is_fence(trimmed: String) -> bool {
     return trimmed.starts_with("```") or trimmed.starts_with("~~~")
 }
 
+fn strip_fences(text: String) -> String {
+    var kept: List<String> = []
+    var in_fence = false
+    for raw in text.lines() {
+        let trimmed = raw.trim()
+        if is_fence(trimmed.copy()) {
+            in_fence = not in_fence
+            continue
+        }
+        if not in_fence {
+            kept.push(raw.copy())
+        }
+    }
+    return kept.join("\n")
+}
+
+fn has_embedded_image(body: String) -> bool {
+    let cleaned = strip_fences(strip_html_comments(body.replace("\r\n", "\n")))
+    var md_img_re = regex(String(#"!\[[^\]]*\]\([^)\s]+(?:\s+[^)]*)?\)"#))
+    if md_img_re.is_match(cleaned.copy()) {
+        return true
+    }
+    var html_img_re = regex(String(#"(?i)<img\b[^>]*\bsrc\s*=\s*["'][^"']+["']"#))
+    return html_img_re.is_match(cleaned)
+}
+
+fn is_perf_title(title: String) -> bool {
+    var perf_verb_re = regex(String(#"^(Optimize|Speed up|Cut|Reduce)\b"#))
+    return perf_verb_re.is_match(title.trim())
+}
+
+fn has_perf_measurements(body: String) -> bool {
+    let cleaned = strip_fences(strip_html_comments(body.replace("\r\n", "\n")))
+    var metric_re = regex(String(#"(?i)\b\d+(?:[.,]\d+)?\s*(?:ms/tick|mspt|chunks/s|chunks\s+(?:a|per)\s+second|tps)\b"#))
+    if metric_re.is_match(cleaned.copy()) {
+        return true
+    }
+    var delta_re = regex(String(#"(?i)\b\d+(?:[.,]\d+)?\s*(?:ms|s|mib|mb|gib|gb|kb|kib)\s*(?:->|→|to)\s*\d+(?:[.,]\d+)?\s*(?:ms|s|mib|mb|gib|gb|kb|kib)\b"#))
+    if delta_re.is_match(cleaned.copy()) {
+        return true
+    }
+    var from_to_re = regex(String(#"(?i)\bfrom\s+(?:about\s+)?\d+(?:[.,]\d+)?(?:[-–]\d+(?:[.,]\d+)?)?\s*(?:ms|s|mib|mb|gib|gb|tps)\s+to\s+(?:about\s+)?\d+(?:[.,]\d+)?(?:[-–]\d+(?:[.,]\d+)?)?\s*(?:ms|s|mib|mb|gib|gb|tps)\b"#))
+    return from_to_re.is_match(cleaned)
+}
+
+fn perf_section_name(sections: Map<String, String>) -> String? {
+    for name in [String("performance"), String("benchmarks"), String("benchmark")] {
+        if sections.contains(name.copy()) {
+            return some(name.copy())
+        }
+    }
+    return none
+}
+
 /// Parses level-2 Markdown headings (`## Name`) outside fenced code blocks into a map of
 /// lowercased section names to their trimmed body text.
 fn parse_sections(body: String) -> Map<String, String> {
@@ -178,7 +232,7 @@ fn check_summary(summary: String) -> List<String> {
     return errors
 }
 
-fn check_checklist(checklist: String) -> List<String> {
+fn check_checklist(checklist: String, has_perf_section: bool) -> List<String> {
     var errors: List<String> = []
     var unchecked_re = regex(String(#"^\s*[-*]\s+\[\s\]\s*(.*)$"#))
     var checked_re = regex(String(#"(?i)^\s*[-*]\s+\[x\]\s*(.*)$"#))
@@ -186,6 +240,7 @@ fn check_checklist(checklist: String) -> List<String> {
     var checked = 0usize
     var has_summary_item = false
     var has_mojang_item = false
+    var chart_marked_na = false
 
     for line in checklist.lines() {
         if unchecked_re.is_match(line.copy()) {
@@ -198,6 +253,9 @@ fn check_checklist(checklist: String) -> List<String> {
             }
             if item.contains("mojang") {
                 has_mojang_item = true
+            }
+            if has_perf_section and item.contains("chart") and item.contains("n/a") and not item.contains("or n/a") {
+                chart_marked_na = true
             }
         }
     }
@@ -214,13 +272,36 @@ fn check_checklist(checklist: String) -> List<String> {
         if not has_mojang_item {
             errors.push(String("`## Checklist` must confirm clean-room code (`- [x] No Mojang code or assets included`)."))
         }
+        if chart_marked_na {
+            errors.push(String("`## Checklist` marks the performance chart as N/A, but this PR has a performance section."))
+        }
+    }
+    return errors
+}
+
+fn check_performance(title: String, body: String, sections: Map<String, String>, draft: bool) -> List<String> {
+    var errors: List<String> = []
+    if let sec = perf_section_name(sections) {
+        let content = sections[sec].trim()
+        if content.len() < 10 {
+            errors.push("`## {sec}` is empty; add before/after measurements and a chart rendered with `cd site && bun run chart`, or remove the section if not applicable.")
+            return errors
+        }
+        if not draft and not has_embedded_image(body) {
+            errors.push(String("Performance PRs must embed a chart rendered with `cd site && bun run chart` (put the PNG on the `media` branch under `<branch>/`, your fork's `media` branch, or attach it to the PR; see CONTRIBUTING.md)."))
+        }
+        return errors
+    }
+    if not draft and is_perf_title(title) and has_perf_measurements(body.copy()) and not has_embedded_image(body) {
+        errors.push(String("Performance PR reports before/after measurements without a chart; add `## Performance` with a chart rendered with `cd site && bun run chart` (see CONTRIBUTING.md)."))
     }
     return errors
 }
 
 pub fn validate_pr(title: String, body: String, draft: bool) -> List<String> {
-    var errors = check_title(title, draft)
-    let sections = parse_sections(body)
+    var errors = check_title(title.copy(), draft)
+    let sections = parse_sections(body.copy())
+    let has_perf_section = perf_section_name(sections) != none
 
     if sections.contains(String("summary")) {
         for e in check_summary(sections[String("summary")].copy()) {
@@ -228,6 +309,10 @@ pub fn validate_pr(title: String, body: String, draft: bool) -> List<String> {
         }
     } else {
         errors.push(String("PR description is missing a `## Summary` section (see `.github/PULL_REQUEST_TEMPLATE.md`)."))
+    }
+
+    for e in check_performance(title, body, sections, draft) {
+        errors.push(e.copy())
     }
 
     if sections.contains(String("verification")) {
@@ -240,7 +325,7 @@ pub fn validate_pr(title: String, body: String, draft: bool) -> List<String> {
     }
 
     if sections.contains(String("checklist")) {
-        for e in check_checklist(sections[String("checklist")].copy()) {
+        for e in check_checklist(sections[String("checklist")].copy(), has_perf_section) {
             errors.push(e.copy())
         }
     } else {
@@ -295,7 +380,7 @@ pub fn main() {
         }
         var md = "{existing}### PR Standards Check\n\n"
         if errors.is_empty() {
-            md.push_str("All PR title, plain-English summary, verification, and checklist checks passed.\n\n")
+            md.push_str("All PR title, plain-English summary, performance chart, verification, and checklist checks passed.\n\n")
         } else {
             md.push_str("Please update the PR title/description to match `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`:\n\n")
             for e in errors {
@@ -403,4 +488,61 @@ fn ignores_headings_inside_fenced_code_blocks() {
     )
     let errs = validate_pr(String("Speed up saved world startup"), body, false)
     assert(errs.is_empty(), "fenced heading should be ignored: {errs}")
+}
+
+@test
+fn requires_chart_on_performance_sections() {
+    let table_only = String(
+        "## Summary\n\nCuts per-tick mob copying so crowded farms stay at 20 TPS.\n\n## Performance\n\n| Build | ms/tick |\n|---|---:|\n| main | 84.1 |\n| PR | 48.2 |\n\n## Verification\n\n- Ran release unit suite: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let ready_errs = validate_pr(String("Cut per-tick mob copying on the server thread"), table_only.copy(), false)
+    assert(ready_errs.any(|e| e.contains("bun run chart")), "ready perf PR without chart must fail: {ready_errs}")
+
+    let draft_errs = validate_pr(String("Cut per-tick mob copying on the server thread"), table_only, true)
+    assert(draft_errs.is_empty(), "draft perf PR without chart should pass: {draft_errs}")
+
+    let with_md_img = String(
+        "## Summary\n\nCuts per-tick mob copying so crowded farms stay at 20 TPS.\n\n## Performance\n\n![Tick time](https://raw.githubusercontent.com/ellipog/calcite/media/perf/tick.png)\n\n| Build | ms/tick |\n|---|---:|\n| main | 84.1 |\n| PR | 48.2 |\n\n## Verification\n\n- Ran release unit suite: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] Performance chart rendered with `cd site && bun run chart` (or N/A for non-performance changes)\n- [x] No Mojang code or assets included\n",
+    )
+    let md_errs = validate_pr(String("Cut per-tick mob copying on the server thread"), with_md_img, false)
+    assert(md_errs.is_empty(), "perf PR with markdown image should pass: {md_errs}")
+
+    let with_picture = String(
+        "## Summary\n\nCuts per-tick mob copying so crowded farms stay at 20 TPS.\n\n## Benchmarks\n\n<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://example.com/dark.png\"><img alt=\"Tick time\" src=\"https://example.com/light.png\" width=\"900\"></picture>\n\n## Verification\n\n- Ran release unit suite: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let pic_errs = validate_pr(String("Cut per-tick mob copying on the server thread"), with_picture, false)
+    assert(pic_errs.is_empty(), "benchmarks PR with html img/picture should pass: {pic_errs}")
+
+    let empty_perf = String(
+        "## Summary\n\nAdds a new config option for operators.\n\n## Performance\n\n<!-- placeholder -->\n\n## Verification\n\n- Ran unit tests: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let empty_errs = validate_pr(String("Add new operator config option"), empty_perf, false)
+    assert(empty_errs.any(|e| e.contains("is empty")), "empty performance section should fail: {empty_errs}")
+
+    let fenced_img_only = String(
+        "## Summary\n\nCuts per-tick mob copying so crowded farms stay at 20 TPS.\n\n## Performance\n\n```md\n![fake](https://example.com/fake.png)\n```\n\n## Verification\n\n- Ran unit tests: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let fenced_errs = validate_pr(String("Cut per-tick mob copying on the server thread"), fenced_img_only, false)
+    assert(fenced_errs.any(|e| e.contains("bun run chart")), "fenced image example must not satisfy chart check: {fenced_errs}")
+
+    let na_checklist = String(
+        "## Summary\n\nCuts per-tick mob copying so crowded farms stay at 20 TPS.\n\n## Performance\n\n![Tick time](https://example.com/tick.png)\n\n## Verification\n\n- Ran unit tests: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] Performance chart (N/A)\n- [x] No Mojang code or assets included\n",
+    )
+    let na_errs = validate_pr(String("Cut per-tick mob copying on the server thread"), na_checklist, false)
+    assert(na_errs.any(|e| e.contains("marks the performance chart as N/A")), "marking chart N/A with perf section must fail: {na_errs}")
+}
+
+@test
+fn catches_perf_measurements_without_performance_section() {
+    let body = String(
+        "## Summary\n\nTick time fell from 85 ms to 48 ms on the live server (11.6 to 20.0 TPS).\n\n## Verification\n\n- Ran release suite: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let errs = validate_pr(String("Cut per-tick mob copying on the server thread"), body, false)
+    assert(errs.any(|e| e.contains("bun run chart")), "perf title + measurements without chart must fail: {errs}")
+
+    let non_perf = String(
+        "## Summary\n\nRemoves duplicated parsing helpers across the command argument readers.\n\n## Verification\n\n- Ran unit suite: passed.\n\n## Checklist\n\n- [x] Plain-English summary at the top\n- [x] No Mojang code or assets included\n",
+    )
+    let non_perf_errs = validate_pr(String("Reduce duplicate command parser helpers"), non_perf, false)
+    assert(non_perf_errs.is_empty(), "non-perf Reduce PR without measurements must pass: {non_perf_errs}")
 }
