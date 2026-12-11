@@ -6688,6 +6688,7 @@ impl Network {
         // Calcite saves what's loaded as `saveAllChunks` would, as its players are still in the
         // distance manager here.
         for d in self.all_levels() {
+            self.flush_unloaded_generated(d)
             self.levels[d].deactivate_tickets_on_closing()
         }
         // `saveAllChunks`, which the management server's clients hear of as it starts and ends
@@ -6910,6 +6911,7 @@ impl Network {
                 run.task.step(mut self.levels[d], now, give_way)
             }
             self.levels[d].pump()
+            self.flush_unloaded_generated(d)
             if run.task.finished() {
                 self.levels[d].set_gen_bulk(false)
                 let line = run.done_line()
@@ -48814,7 +48816,9 @@ impl Network {
                     err(_) => {},
                 }
             }
+            let evict = jobs != none and not self.link.recording() and not self.link.replaying()
             self.levels[d].open_pois(jobs, self.entities_logged, format.copy())
+            self.levels[d].set_poi_evict(evict)
         }
     }
 
@@ -51619,6 +51623,45 @@ impl Network {
             }
             self.put_entities(d, es)
         }
+        self.flush_unloaded_generated(d)
+    }
+
+    // Flushes `es.generated` entries whose chunks unloaded before `entity_visibility` processed
+    // `FullChange.Came` (e.g. fast pregen refill unloading a newly spawned chunk immediately),
+    // saving their generated mobs to `entities/` and freeing the NBT tags (CAL-593).
+    fn flush_unloaded_generated(mut self, d: usize) {
+        if d >= self.entities.len() or self.entities[d] == none or d >= self.levels.len() {
+            return
+        }
+        var es = self.take_entities(d)
+        if es.generated.is_empty() {
+            self.put_entities(d, es)
+            return
+        }
+        var gone = List<i64>()
+        for (k, _) in es.generated {
+            if not self.levels[d].has_column(k) and not es.visible.contains(k) and not es.loads.contains(k) {
+                gone.push(k)
+            }
+        }
+        if not gone.is_empty() {
+            let replaying = self.link.replaying()
+            var jobs = es.jobs.take()
+            for k in gone {
+                let tags = es.generated.remove(k) else continue
+                if not replaying and not tags.is_empty() {
+                    if let held = jobs.take() {
+                        var j = held
+                        let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+                        es.empty.remove(k)
+                        j.write_at(pos, write_entities(pos, some(tags)), u64.wrap(self.world.game_time))
+                        jobs = some(j)
+                    }
+                }
+            }
+            es.jobs = jobs
+        }
+        self.put_entities(d, es)
     }
 
     // The chunks of the level `d` that stopped being full in the distance manager's run just now,

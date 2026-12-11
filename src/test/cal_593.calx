@@ -1,0 +1,421 @@
+/// Verifies CAL-593 memory retention fixes:
+/// - `piece_changed` treats immutable jigsaw/monument pieces as unchanged and detects real mutations.
+/// - `Scheduler.renewed()` drops finished/empty `starts_to_park`, `changed`, `carried`, and
+///   `refs_read` entries while preserving exact chunk parity across parking and renewal.
+/// - `Pois.unload()` evicts clean unloaded chunks (both empty and non-center POI sections) while
+///   protecting dirty chunks and active village centers, and transparently reloads evicted POIs.
+/// - `Level` evicts `blendings` on chunk unload and tracks `known_starts`/`known_starts_made`
+///   exactly across region boundaries with compact region bitsets.
+/// - `LightService.quiet()` releases idle freelist buffers and lights subsequent chunks cleanly.
+module test.cal_593
+
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
+import server.level.{Level}
+import server.light_service.{LightAsk, LightBody, LightService}
+import server.log.{Entry}
+import server.play.{block_states}
+import storage.chunk.{Blending, ChunkData, ChunkFormat, ChunkRest, PackedRest}
+import storage.poi.{PoiFormat, PoiRecord}
+import world.chunk.{BlockStates, Chunk}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.light.{SkySources}
+import world.poi.{BEE_NEST, HOME, PoiSource, Pois, types_of}
+import world.pos.{BlockPos, ChunkPos}
+import world.tickets.{Ticket, TicketType}
+import worldgen.generator.{GenSetup, Worker, parked_data, started_data}
+import worldgen.pieces.{Flag, JigsawPiece, Piece, PieceData, TemplateKind, TemplatePiece, bool_field, piece_changed}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Saved, Scheduler, scheduler_for}
+import worldgen.template.{Bounds}
+
+fn check(cond: bool, msg: String) {
+    if not cond {
+        panic("cal_593: {msg}")
+    }
+}
+
+fn full_id(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn test_registries() -> Registries {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full_id(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    return Registries { synced: [biomes], builtin: builtin }
+}
+
+fn test_piece_changed() {
+    let bb = Bounds { min_x: 0, min_y: 60, min_z: 0, max_x: 15, max_y: 70, max_z: 15 }
+    let jigsaw = Piece {
+        kind: String("minecraft:jigsaw"),
+        bb: bb,
+        orientation: 0,
+        gen_depth: 0,
+        data: PieceData.Jigsaw(JigsawPiece { x: 0, y: 60, z: 0, ground: 0, element: Tag.End, rotation: 0, junctions: [], ignore_waterlogging: false, pool: 0, index: 0, pool_id: String("minecraft:empty"), rigid: true }),
+    }
+    check(not piece_changed(jigsaw, jigsaw), String("jigsaw piece must be treated as immutable"))
+
+    let omb = Piece { kind: String("minecraft:omb"), bb: bb, orientation: 0, gen_depth: 0, data: PieceData.Plain }
+    check(not piece_changed(omb, omb), String("monument piece must be treated as immutable"))
+
+    let hut_a = Piece {
+        kind: String("minecraft:tesh"),
+        bb: bb,
+        orientation: 0,
+        gen_depth: 0,
+        data: PieceData.Scattered { width: 7, height: 7, depth: 9, hpos: -1, flags: [Flag { name: String("Witch"), value: false }] },
+    }
+    let hut_b = Piece {
+        kind: String("minecraft:tesh"),
+        bb: bb,
+        orientation: 0,
+        gen_depth: 0,
+        data: PieceData.Scattered { width: 7, height: 7, depth: 9, hpos: 64, flags: [Flag { name: String("Witch"), value: true }] },
+    }
+    check(not piece_changed(hut_a, hut_a), String("unchanged scattered piece must report false"))
+    check(piece_changed(hut_a, hut_b), String("mutated scattered piece must report true"))
+
+    let ms_a = Piece { kind: String("minecraft:mscorridor"), bb: bb, orientation: 0, gen_depth: 0, data: PieceData.Fields([bool_field("hps", false)]) }
+    let ms_b = Piece { kind: String("minecraft:mscorridor"), bb: bb, orientation: 0, gen_depth: 0, data: PieceData.Fields([bool_field("hps", true)]) }
+    check(not piece_changed(ms_a, ms_a), String("unchanged mineshaft piece must report false"))
+    check(piece_changed(ms_a, ms_b), String("mutated mineshaft piece must report true"))
+
+    let pyr_a = Piece { kind: String("minecraft:tedp"), bb: bb, orientation: 0, gen_depth: 0, data: PieceData.Plain }
+    var pyr_b = pyr_a.copy()
+    pyr_b.kept.push(4)
+    check(piece_changed(pyr_a, pyr_b), String("mutated kept list must report true"))
+
+    let tpl_a = Piece {
+        kind: String("minecraft:shipwreck"),
+        bb: bb,
+        orientation: 0,
+        gen_depth: 0,
+        data: PieceData.Template(TemplatePiece { name: String("minecraft:shipwreck/with_mast"), template: 0, x: 0, y: 60, z: 0, rotation: 0, mirror: 0, pivot_x: 0, pivot_y: 0, pivot_z: 0, kind: TemplateKind.Shipwreck { beached: false, adjusted: false } }),
+    }
+    let tpl_b = Piece {
+        kind: String("minecraft:shipwreck"),
+        bb: bb,
+        orientation: 0,
+        gen_depth: 0,
+        data: PieceData.Template(TemplatePiece { name: String("minecraft:shipwreck/with_mast"), template: 0, x: 0, y: 58, z: 0, rotation: 0, mirror: 0, pivot_x: 0, pivot_y: 0, pivot_z: 0, kind: TemplateKind.Shipwreck { beached: false, adjusted: true } }),
+    }
+    check(not piece_changed(tpl_a, tpl_a), String("unchanged template piece must report false"))
+    check(piece_changed(tpl_a, tpl_b), String("mutated template piece must report true"))
+    println("ok piece_changed")
+}
+
+fn blocks_hash(c: Chunk) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    for i in 0..c.section_count() {
+        let s = c.section(i)
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    h = (h ^ u64(s.block(x, y, z))).wrapping_mul(1099511628211u64)
+                }
+            }
+        }
+    }
+    return h
+}
+
+fn starts_of(structures: Tag) -> Tag? {
+    let Tag.Compound(m) = structures else return none
+    let t = m.find("starts") else return none
+    return some(t.copy())
+}
+
+fn finish_in(s: mut Scheduler, w: mut Worker, x: i32, z: i32, disk: Map<i64, ChunkData>, full: mut Map<i64, Tag>, format: ChunkFormat, hashes: mut Map<i64, u64>) {
+    s.want(x, z)
+    while not s.is_finished(x, z) {
+        if let spot = s.next_peek() {
+            let (px, pz) = spot
+            let key = chunk_key(px, pz)
+            var saved = Saved.Nothing
+            var starts: Tag? = none
+            if let st = full.find(key) {
+                saved = Saved.Full
+                starts = starts_of(st)
+            } else if let data = disk.find(key) {
+                starts = if format.has_starts(data.status) { starts_of(data.structures) } else { none }
+                if format.has_terrain(data.status) {
+                    saved = if format.has_features(data.status) { Saved.Decorated(data.copy()) } else { Saved.Terrain(data.copy()) }
+                }
+            }
+            s.peeked_with(px, pz, saved, starts)
+            continue
+        }
+        let job = s.next() else panic("scheduler stalled on {x}, {z}")
+        s.take(w.run(job))
+    }
+    while let (fx, fz, chunk, rest) = s.take_finished() {
+        let k = chunk_key(fx, fz)
+        hashes.insert(k, blocks_hash(chunk))
+        full.insert(k, rest.structures)
+    }
+}
+
+fn test_scheduler_renewal_eviction() {
+    let loaded = load_vanilla()!
+    let zip = Data.of_zip(vanilla_jar(String("oracle/jars/server-26.4.jar"))!)
+    let b = loaded.registries.find_builtin(String("block")) ?? panic("no block registry")
+    let f = loaded.registries.find_builtin(String("fluid")) ?? panic("no fluid registry")
+    let bi = loaded.registries.find(String("worldgen/biome")) ?? panic("no biome registry")
+    let table = block_states(loaded.registries)!
+    let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
+    let setup = GenSetup { settings: String("minecraft:overworld"), blocks: loaded.registries.builtin[b].copy(), fluids: loaded.registries.builtin[f].copy(), biomes: loaded.registries.synced[bi].copy(), table: table, uncarvable: uncarvable, seed: 570 }
+    let format = ChunkFormat.new(loaded.registries)!
+    var worker = Worker.new(zip.copy(), setup.copy())!
+    let gen_table = worker.table()
+
+    // Baseline uninterrupted scheduler over a 5x5 block of chunks.
+    var kept_sched = scheduler_for(zip.copy(), setup.copy())!
+    var kept_hashes = Map<i64, u64>()
+    var kept_full = Map<i64, Tag>()
+    let empty_disk = Map<i64, ChunkData>()
+    for z in -2..3 {
+        for x in -2..3 {
+            finish_in(mut kept_sched, mut worker, x, z, empty_disk, mut kept_full, format, mut kept_hashes)
+        }
+    }
+
+    // Renewing scheduler that exercises starts_tag(keep=true), refs_saved on finished chunks,
+    // parking, and renewal mid-way and at the end.
+    var sched = scheduler_for(zip, setup)!
+    var disk = Map<i64, ChunkData>()
+    var full = Map<i64, Tag>()
+    var hashes = Map<i64, u64>()
+    for z in -2..1 {
+        for x in -2..3 {
+            sched.want_starts(x, z)
+            finish_in(mut sched, mut worker, x, z, disk, mut full, format, mut hashes)
+            // Simulate level-35..44 proto reads and late refs_saved after chunk finished.
+            _ = sched.starts_tag(x, z, true)
+            sched.refs_saved(x, z)
+        }
+    }
+    check(sched.refs_read_count() == 0, "refs_saved on finished chunks must not leak into refs_read (got {sched.refs_read_count()})")
+
+    for (sx, sz, tag) in sched.parked_starts() {
+        disk.insert(chunk_key(sx, sz), started_data(format, gen_table, sx, sz, -4, 24, tag.copy()))
+    }
+    var own_terrain = Map<i64, bool>()
+    for p in sched.parked() {
+        let key = chunk_key(p.x, p.z)
+        if not p.decorated {
+            own_terrain.insert(key, true)
+        }
+        disk.insert(key, parked_data(format, gen_table, p.copy()))
+    }
+    var fresh = sched.renewed()
+    fresh.own_terrain = own_terrain
+    for (k, _) in full {
+        fresh.peeked(i32.wrap(k), i32.wrap(k >> 32), Saved.Full)
+    }
+    // Empty/finished chunks requested via starts_tag(..., true) must not be pinned across renewal.
+    check(fresh.changed_count() < 10, "renewed scheduler retained too many changed starts: {fresh.changed_count()}")
+    check(fresh.starts_count() == fresh.changed_count(), "renewed starts_count must match changed_count")
+
+    // Finish the remaining rows on the renewed scheduler and verify bit-identical blocks.
+    for z in 1..3 {
+        for x in -2..3 {
+            finish_in(mut fresh, mut worker, x, z, disk, mut full, format, mut hashes)
+            _ = fresh.starts_tag(x, z, true)
+        }
+    }
+    for z in -2..3 {
+        for x in -2..3 {
+            let k = chunk_key(x, z)
+            check(hashes.get(k) == kept_hashes.get(k), "chunk {x}, {z} blocks diverged across renewal")
+        }
+    }
+
+    // Final park + renewal: empty/finished chunks must not bloat changed or carried.
+    for (sx, sz, tag) in fresh.parked_starts() {
+        disk.insert(chunk_key(sx, sz), started_data(format, gen_table, sx, sz, -4, 24, tag.copy()))
+    }
+    _ = fresh.parked()
+    let after = fresh.renewed()
+    check(after.changed_count() < 10, "final renewed changed_count too high: {after.changed_count()}")
+    check(after.starts_count() == after.changed_count(), "final renewed starts_count must match changed_count")
+    check(after.refs_read_count() == 0, "final renewed refs_read_count must be 0, got {after.refs_read_count()}")
+    println("ok scheduler_renewal_eviction")
+}
+
+struct MockPoiSource {
+    saved: Map<i64, Tag>
+}
+
+impl PoiSource for MockPoiSource {
+    fn read_chunks(mut self, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
+        var out = List<(ChunkPos, Tag)>()
+        for c in chunks {
+            let k = c.pack()
+            if self.saved.contains(k) {
+                out.push((c, self.saved[k].copy()))
+            }
+        }
+        return out
+    }
+}
+
+fn test_poi_unload_and_reload() {
+    let registries = test_registries()
+    let fmt = PoiFormat.new(registries)!
+    var disk = Map<i64, Tag>()
+    var pois = Pois.new(-4, 24)
+    var lines = List<Entry>()
+
+    // Load 200 chunks: 197 empty, 1 with a bee nest, 1 dirty home bed, 1 occupied village center.
+    for i in 0..200 {
+        pois.load(ChunkPos { x: i, z: 0 }, none)
+    }
+    let nest_pos = BlockPos { x: 16 * 5 + 3, y: 66, z: 4 }
+    check(pois.add(nest_pos, BEE_NEST, mut lines), String("add bee nest"))
+    let bed_pos = BlockPos { x: 16 * 10 + 2, y: 64, z: 2 }
+    check(pois.add(bed_pos, HOME, mut lines), String("add bed"))
+    let center_pos = BlockPos { x: 16 * 15 + 1, y: 64, z: 1 }
+    check(pois.add(center_pos, HOME, mut lines), String("add center bed"))
+    // Occupy the center bed so chunk (15, 0) becomes a village center.
+    let taken = pois.take(types_of(1u32 << u32.wrap(HOME)), some(center_pos), center_pos, 4)
+    check(taken == some(center_pos), String("occupy village center bed"))
+
+    // Dirty chunks must not be evicted before flush.
+    check(not pois.unload(ChunkPos { x: 5, z: 0 }), String("dirty bee nest chunk must not unload"))
+    check(not pois.unload(ChunkPos { x: 10, z: 0 }), String("dirty bed chunk must not unload"))
+
+    // Flush dirty chunks to our mock disk.
+    for pos in pois.take_dirty() {
+        disk.insert(pos.pack(), pois.chunk(pos).write(fmt))
+    }
+    pois.set_loader(some(MockPoiSource { saved: disk }), false, some(fmt))
+
+    // Active village center chunk must stay pinned; all other 199 chunks must evict cleanly.
+    check(not pois.unload(ChunkPos { x: 15, z: 0 }), String("active village center chunk must not unload"))
+    for i in 0..200 {
+        if i != 15 {
+            check(pois.unload(ChunkPos { x: i, z: 0 }), "clean chunk ({i}, 0) must unload")
+        }
+    }
+    check(pois.loaded_count() == 1, "only village center should remain loaded, got {pois.loaded_count()}")
+    check(pois.held() == 1, "only village center section should remain stored, got {pois.held()}")
+
+    // Querying evicted bee nest chunk transparently reloads it from disk.
+    let reloaded = pois.record_at(nest_pos)
+    check(reloaded != none, String("evicted bee nest must reload on demand"))
+    let r = reloaded ?? PoiRecord { pos: nest_pos, kind: 0u32, free_tickets: 0 }
+    check(r.kind == u32.wrap(BEE_NEST), String("reloaded bee nest kind matches"))
+    println("ok poi_unload_and_reload")
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("no flat chunk")
+    return made
+}
+
+fn test_level_blending_and_known_starts() {
+    var level = Level.new(10, 10)
+    let flat = flat_chunk()
+    let pos = ChunkPos { x: 3, z: -2 }
+    let k = pos.pack()
+    level.blended(pos, Blending { min_section: -4, max_section: 20, heights: some([64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0, 64.0]) })
+    check(level.blending_count() == 1, String("blending entry recorded"))
+    _ = level.dm.add_ticket(k, Ticket.with_radius(TicketType.Pregen, 0))
+    level.pump()
+    check(level.has_column(k), String("chunk column loaded"))
+    _ = level.dm.remove_ticket(k, Ticket.with_radius(TicketType.Pregen, 0))
+    level.pump()
+    level.tick()
+    check(not level.has_column(k), String("chunk column unloaded"))
+    check(level.blending_count() == 0, "blending must be removed on chunk unload, got {level.blending_count()}")
+
+    // Compact ChunkBitset `starts_known` across negative and positive region boundaries.
+    let registries = test_registries()
+    let format = ChunkFormat.new(registries)!
+    let ctx = ChunkContext { format: format, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+    var level2 = Level.new(10, 10)
+    level2.ground(flat.copy())
+    level2.open(none, ctx, none)
+    let made_pos = ChunkPos { x: -32, z: 31 }
+    let mk = made_pos.pack()
+    _ = level2.dm.add_ticket(mk, Ticket.with_radius(TicketType.Pregen, 0))
+    level2.pump()
+    let saved = SavedChunk { chunk: Shared(flat.chunk.copy()), sources: some(SkySources.new(-64)), sky: [], block: [], lighted: true, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(24))) }
+    check(level2.read_chunk(made_pos, [], Loaded.Saved(saved), []), String("read fresh chunk"))
+    check(level2.starts_known(made_pos), String("fresh chunk must be starts_known"))
+    check(level2.starts_known(ChunkPos { x: -32 + 11, z: 31 + 11 }), String("chunk at +11,+11 across region boundary must be starts_known"))
+    check(level2.starts_known(ChunkPos { x: -32 - 11, z: 31 - 11 }), String("chunk at -11,-11 across region boundary must be starts_known"))
+    check(not level2.starts_known(ChunkPos { x: -32 + 12, z: 31 }), String("chunk at +12,0 must not be starts_known"))
+    check(not level2.starts_known(ChunkPos { x: -32, z: 31 - 12 }), String("chunk at 0,-12 must not be starts_known"))
+    println("ok level_blending_and_known_starts")
+}
+
+fn test_light_idle_release() {
+    let flat = flat_chunk()
+    var svc = LightService.new(-4, 24, true, flat)
+    var asks = Deque<LightAsk>()
+    for x in -1..2 {
+        for z in -1..2 {
+            let k = ChunkPos { x: x, z: z }.pack()
+            asks.push_last(LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false })
+            if x == 0 and z == 0 {
+                asks.push_last(LightAsk.Full { k: k, full: true })
+            }
+        }
+    }
+    let done1 = svc.step(mut asks, 64)
+    check(done1 != none, String("first light step produced output"))
+    for x in -1..2 {
+        for z in -1..2 {
+            let k = ChunkPos { x: x, z: z }.pack()
+            asks.push_last(LightAsk.Full { k: k, full: false })
+            asks.push_last(LightAsk.Went { k: k, save: false })
+        }
+    }
+    _ = svc.step(mut asks, 64)
+    svc.quiet()
+
+    // Re-light after idle freelist reset must still work identically.
+    for x in 4..7 {
+        for z in 4..7 {
+            let k = ChunkPos { x: x, z: z }.pack()
+            asks.push_last(LightAsk.Came { k: k, body: LightBody.Flat, sky: [], block: [], lighted: false })
+            if x == 5 and z == 5 {
+                asks.push_last(LightAsk.Full { k: k, full: true })
+            }
+        }
+    }
+    let done2 = svc.step(mut asks, 64) else panic("second light step returned none")
+    check(done2.lit.contains(ChunkPos { x: 5, z: 5 }.pack()), String("chunk (5, 5) lit after quiet() freelist reset"))
+    println("ok light_idle_release")
+}
+
+pub fn main() {
+    test_piece_changed()
+    test_poi_unload_and_reload()
+    test_level_blending_and_known_starts()
+    test_light_idle_release()
+    test_scheduler_renewal_eviction()
+    println("ok")
+}
