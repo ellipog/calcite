@@ -1,0 +1,179 @@
+/// Checks `restart into` from RCON (CAL-925): refused by default (`restart-into-from-rcon=false`),
+/// allowed when `restart-into-from-rcon=true`, while plain `restart` from RCON works either way,
+/// and stopping RCON closes active clients cleanly and frees its listening port at once.
+module test.restart_rcon
+
+import auth.services.{Services}
+import chat.component.{Component}
+import chat.language.{Language}
+import registry.registries.{Registries}
+import server.access.{Access}
+import server.commands.{RestartAsk}
+import server.configuration.{Configuration}
+import server.link.{Link}
+import server.log.{Log}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.rcon.{Rcon, int_le, packet}
+import server.status.{ServerStatus}
+import server.users.{UserCache}
+import std.net.{Conn, Event, Net}
+
+fn check(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn new_server(net: Net) -> Network {
+    let status = ServerStatus { description: Component.literal("A Minecraft Server"), max_players: 20, online: 0, sample: [], version_name: "26.4", protocol: 778, favicon: none, enforces_secure_chat: false }
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var network = Network.new(Link.live(net), StatusInfo { enabled: true, status: status, motd: "A Minecraft Server" }, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    network.set_access(Access.empty(false))
+    network.set_users(UserCache.empty())
+    return network
+}
+
+fn request(id: i32, kind: i32, text: str) -> List<u8> {
+    return packet(id, kind, text.to_bytes())
+}
+
+fn complete(got: List<u8>) -> usize {
+    var at: usize = 0
+    while at + 4 <= got.len() {
+        let length = usize.wrap(i64(int_le(got, at, got.len())))
+        if at + 4 + length > got.len() {
+            break
+        }
+        at += 4 + length
+    }
+    return at
+}
+
+fn first_packet(bytes: List<u8>) -> (i32, i32, String) {
+    let length = usize.wrap(i64(int_le(bytes, 0, bytes.len())))
+    let id = int_le(bytes, 4, bytes.len())
+    let kind = int_le(bytes, 8, bytes.len())
+    let text = String.from_utf8(bytes[12..length + 2])!
+    return (id, kind, text)
+}
+
+fn run_command(net: Net, c: Conn, r: mut Rcon, network: mut Network, id: i32, kind: i32, cmd: str) -> (i32, i32, String) {
+    net.write(c, request(id, kind, cmd))
+    var got = List<u8>()
+    var events = List<Event>()
+    var turns = 0
+    loop {
+        net.poll(200, mut events)
+        for e in events {
+            match e {
+                Event.Received(k) => {
+                    if k == c {
+                        _ = net.read(c, mut got)
+                    }
+                },
+                Event.Closed(k) => assert(k != c, "RCON client closed unexpectedly during `{cmd}`"),
+                _ => {},
+            }
+        }
+        // Serve RCON commands on the server thread, mirroring calcite.calx's `serve_rcon`.
+        loop {
+            if r.is_running() {
+                if network.rcon_waiting() {
+                    break
+                }
+                r.reply(network.rcon_reply())
+            }
+            let line = r.next_command() else break
+            network.rcon(line)
+        }
+        let whole = complete(got)
+        if whole > 0 {
+            return first_packet(got[0..whole])
+        }
+        turns += 1
+        assert(turns < 50, "no RCON reply for `{cmd}`")
+    }
+}
+
+pub fn main() {
+    let net = Net.new()!
+    var network = new_server(net)
+    var out = Log.console()
+    var threads = 0
+    var port: i32 = 47910
+    var started: Rcon? = none
+    loop {
+        port += 1
+        assert(port < 48050, "no port to listen on for RCON")
+        if let r = Rcon.start(String("127.0.0.1"), port, String("rcon-secret"), net.waker()!, mut threads, mut out) {
+            started = some(r)
+            break
+        }
+    }
+    var r = started!
+
+    let c = net.connect("127.0.0.1", u16.wrap(port))!
+    var events = List<Event>()
+    var connected = false
+    var turns = 0
+    while not connected {
+        net.poll(200, mut events)
+        for e in events {
+            if e == Event.Connected(c) {
+                connected = true
+            }
+        }
+        turns += 1
+        assert(turns < 50, "RCON client never connected")
+    }
+
+    // Authenticate.
+    let (auth_id, auth_kind, _) = run_command(net, c, mut r, mut network, 1, 3, "rcon-secret")
+    check("{auth_id} {auth_kind}", "1 2", "RCON auth")
+
+    // Default (`restart-into-from-rcon=false`): `restart into` from RCON is refused.
+    let (id1, kind1, reply1) = run_command(net, c, mut r, mut network, 2, 2, "restart into /bin/true")
+    check("{id1} {kind1}", "2 0", "refused restart into packet")
+    assert(reply1.contains("console only"), "expected refusal, got: {reply1}")
+    assert(network.take_restart() == none, "refused `restart into` from RCON shouldn't queue a restart")
+
+    // Plain `restart` from RCON is allowed even with `restart-into-from-rcon=false`.
+    let (id2, kind2, reply2) = run_command(net, c, mut r, mut network, 3, 2, "restart")
+    check("{id2} {kind2} {reply2}", "3 0 Restarting the server", "plain restart from RCON")
+    match network.take_restart() {
+        some(RestartAsk.Here) => {},
+        _ => panic("plain `restart` from RCON didn't queue RestartAsk.Here"),
+    }
+
+    // With `restart-into-from-rcon=true`, `restart into <path>` from RCON succeeds.
+    network.set_restart_into_from_rcon(true)
+    let (id3, kind3, reply3) = run_command(net, c, mut r, mut network, 4, 2, "restart into /opt/calcite-next")
+    check("{id3} {kind3} {reply3}", "4 0 Restarting the server", "allowed restart into from RCON")
+    match network.take_restart() {
+        some(RestartAsk.Into(path)) => check(path, "/opt/calcite-next", "restart into path"),
+        _ => panic("`restart into` from RCON with restart-into-from-rcon=true didn't queue RestartAsk.Into"),
+    }
+
+    // Stopping RCON (as `Restarter.stop_listeners` does before `go`) closes the active client and
+    // frees the listening port immediately.
+    r.stop()
+    var closed = false
+    turns = 0
+    while not closed {
+        net.poll(200, mut events)
+        for e in events {
+            if e == Event.Closed(c) {
+                closed = true
+            }
+        }
+        turns += 1
+        assert(turns < 50, "RCON client wasn't closed by r.stop()")
+    }
+    let probe = Net.new()!
+    let rebound = probe.listen("127.0.0.1", u16.wrap(port))!
+    assert(rebound == u16.wrap(port), "RCON port wasn't free immediately after r.stop()")
+    probe.free()
+    println("ok")
+}

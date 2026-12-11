@@ -250,8 +250,142 @@ fn units() {
     check("{long[..4]}", "[129, 126, 1, 44]")
 }
 
+// Server-initiated stop (`restart_stopping_notes` + `close_management` + `thread.join`, as a hot
+// restart runs it before `go`, CAL-925): flushes `server/stopping` to both an idle WebSocket
+// client and one with a pending RPC job (whose notifications were held), closes both cleanly, and
+// frees the listening port for immediate rebind.
+fn stop_closes_clients() {
+    let snet = Net.new()!
+    let mnet = Net.new()!
+    let port = mnet.listen("127.0.0.1", 0)!
+    let told = Receiver<ToManagement>()
+    let to = told.sender()
+    var jobs = Receiver<Job>()
+    let waker = mnet.waker()!
+    let thread = unsafe { Thread.spawn(Management { net: mnet, secret: String(SECRET), origins: [], heartbeat: 0, log: Log.console(), jobs: jobs.sender(), game: snet.waker()!, told: told, threads: 4, port: port }) }
+    var network = new_server(snet)
+    network.set_management(some(to), some(waker), 0, GameType.Survival)
+
+    let cnet = Net.new()!
+    let idle = cnet.connect("127.0.0.1", port)!
+    let busy = cnet.connect("127.0.0.1", port)!
+    var idle_open = false
+    var busy_open = false
+    var idle_buf = List<u8>()
+    var busy_buf = List<u8>()
+    var idle_closed = false
+    var busy_closed = false
+    var events = List<Event>()
+    var turns = 0
+    while not idle_open or not busy_open {
+        cnet.poll(200, mut events)
+        for e in events {
+            if e == Event.Connected(idle) {
+                idle_open = true
+            } else if e == Event.Connected(busy) {
+                busy_open = true
+            }
+        }
+        turns += 1
+        assert(turns < 50, "management stop test clients never connected")
+    }
+    let req = upgrade("Authorization: Bearer {SECRET}\r\n")
+    cnet.write(idle, req.copy())
+    cnet.write(busy, req)
+    turns = 0
+    var idle_upgraded = false
+    var busy_upgraded = false
+    while not idle_upgraded or not busy_upgraded {
+        cnet.poll(200, mut events)
+        for e in events {
+            if let Event.Received(c) = e {
+                if c == idle {
+                    _ = cnet.read(c, mut idle_buf)
+                } else if c == busy {
+                    _ = cnet.read(c, mut busy_buf)
+                }
+            }
+        }
+        if not idle_upgraded {
+            let text = String.from_utf8(idle_buf.copy()) ?? String()
+            if let end = text.find("\r\n\r\n") {
+                assert(text[..end].starts_with("HTTP/1.1 101 "), "idle upgrade failed: {text[..end]}")
+                idle_buf = idle_buf[end + 4..].copy()
+                idle_upgraded = true
+            }
+        }
+        if not busy_upgraded {
+            let text = String.from_utf8(busy_buf.copy()) ?? String()
+            if let end = text.find("\r\n\r\n") {
+                assert(text[..end].starts_with("HTTP/1.1 101 "), "busy upgrade failed: {text[..end]}")
+                busy_buf = busy_buf[end + 4..].copy()
+                busy_upgraded = true
+            }
+        }
+        turns += 1
+        assert(turns < 50, "management stop test clients never upgraded")
+    }
+
+    // Queue an RPC job on `busy` without answering it so `busy.pending != none` on the management
+    // thread when `restart_stopping_notes` and `close_management` run.
+    cnet.write(busy, masked(1, String("\{\"id\":1,\"method\":\"allowlist\"\}").to_bytes()))
+    cnet.flush()
+    let pending_job = jobs.wait()
+    assert(pending_job != none, "busy client's RPC job never reached server thread")
+
+    network.restart_stopping_notes()
+    network.close_management()
+
+    turns = 0
+    while not idle_closed or not busy_closed {
+        cnet.poll(200, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    if c == idle {
+                        _ = cnet.read(c, mut idle_buf)
+                    } else if c == busy {
+                        _ = cnet.read(c, mut busy_buf)
+                    }
+                },
+                Event.Closed(c) => {
+                    if c == idle {
+                        idle_closed = true
+                    } else if c == busy {
+                        busy_closed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        turns += 1
+        assert(turns < 50, "management stop test clients never closed")
+    }
+    thread.join()
+
+    let want = String("1:\{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:notification/server/stopping\"\}")
+    let (idle_op, idle_payload, idle_used) = next_frame(idle_buf)!
+    check("{idle_op}:{String.from_utf8(idle_payload) ?? String()}", want.copy())
+    assert(idle_used == idle_buf.len(), "idle client had extra trailing bytes after stopping note")
+    let (busy_op, busy_payload, busy_used) = next_frame(busy_buf)!
+    check("{busy_op}:{String.from_utf8(busy_payload) ?? String()}", want)
+    assert(busy_used == busy_buf.len(), "busy client had extra trailing bytes after stopping note")
+
+    // The listening port is free as soon as the management thread stops.
+    let probe = Net.new()!
+    let rebound = probe.listen("127.0.0.1", port)!
+    assert(rebound == port, "management port {port} wasn't free after stop")
+    probe.free()
+    cnet.free()
+
+    // Further calls after close_management are safe no-ops (e.g. after take_back).
+    network.management_turn()
+    network.close_management()
+}
+
 pub fn main() {
     units()
+    stop_closes_clients()
     let net = Net.new()!
     let mnet = Net.new()!
     let port = mnet.listen("127.0.0.1", 0)!
