@@ -1,0 +1,194 @@
+/// Compiling source plugins (P7.2, CAL-1563), for development: a folder in `plugins/` with a
+/// `plugin.toml` and a `calx.toml`, or a bundle's `src/` where it has no library for this system.
+/// Off unless `compile-source-plugins` is on, or the server runs with `--dev`.
+///
+/// The source tree, the local `calcite` SDK in `plugins/sdk/`, the `calx` that builds it, whether
+/// the plugin is trusted, and this system are hashed together, and the library is kept in
+/// `cache/plugins/<hash>/`, so a start whose sources haven't changed builds nothing. A build copies
+/// the sources to `cache/plugins/build/<hash>/`, points their `calcite` dependency at the local SDK,
+/// and runs `calx build --plugin --release`, with `--safe-only`, or `--allow-unsafe` for a plugin in
+/// `trusted-plugins`.
+module plugin.source_compiler
+
+import plugin.bundle.{native_ext, target}
+import std.bytes.{hex}
+import std.fs.{Kind, absolute, copy_dir_all, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, rename, walk, write_text}
+import std.hash.{sha256}
+import std.path.{join}
+import std.process.{Command}
+import std.time.{Instant}
+import std.toml
+import std.toml.{Toml}
+
+/// How long one build may take, in milliseconds.
+pub const BUILD_TIMEOUT_MS: u64 = 600000
+
+/// What to build.
+pub struct Request {
+    pub id: String
+    /// The folder with its calx.toml.
+    pub dir: String
+    /// Its main file, relative to `dir`.
+    pub main: String
+    pub trusted: bool
+    /// The `calx` to build with.
+    pub calx: String
+    /// What `calx --version` says, which goes in the hash.
+    pub calx_version: String
+    /// The local SDK's folder.
+    pub sdk: String
+    /// `cache/plugins`.
+    pub cache: String
+}
+
+/// What a build made.
+pub struct Compiled {
+    /// The library.
+    pub path: String
+    /// The hash it's kept under.
+    pub hash: String
+    /// Whether it was in the cache already.
+    pub cached: bool
+    /// How long it took, in milliseconds.
+    pub millis: u64
+}
+
+// Whether a name in a source tree is something a build makes, which isn't hashed.
+fn skipped(rel: String) -> bool {
+    for part in rel.replace("\\", "/").split("/") {
+        if part == ".git" or part == "out" or part == "target" or part == ".calx" {
+            return true
+        }
+    }
+    return rel.ends_with(".so") or rel.ends_with(".dll") or rel.ends_with(".dylib") or rel.ends_with(".wasm") or rel.ends_with(".lib") or rel.ends_with(".pdb") or rel.ends_with(".h")
+}
+
+/// The SHA-256 of the source tree at `dir`, in hex: each file's path from `dir`, with `/`
+/// between its names, its length and its bytes, in the order `walk` finds them.
+pub fn tree_hash(dir: String) -> String ! String {
+    let entries = match walk(dir.copy()) {
+        ok(e) => e,
+        err(e) => fail "{dir}: {e}",
+    }
+    var all: List<u8> = []
+    for e in entries {
+        if e.kind != Kind.File {
+            continue
+        }
+        var rel = e.path[dir.len()..].replace("\\", "/")
+        while rel.starts_with("/") {
+            rel = rel[1..].copy()
+        }
+        if skipped(rel.copy()) {
+            continue
+        }
+        let bytes = match read(e.path.copy()) {
+            ok(b) => b,
+            err(m) => fail "{e.path}: {m}",
+        }
+        all.extend(rel.to_bytes())
+        all.push(0)
+        all.extend("{bytes.len()}".to_bytes())
+        all.push(0)
+        all.extend(bytes)
+    }
+    return hex(sha256(all))
+}
+
+/// The hash `r` is kept under.
+pub fn key(r: Request) -> String ! String {
+    let src = try tree_hash(r.dir.copy())
+    let sdk = try tree_hash(r.sdk.copy())
+    let text = "calcite-plugin-v1\n{r.id}\n{r.main}\n{src}\n{sdk}\n{r.calx_version}\n{r.trusted}\n{target()}\n"
+    return hex(sha256(text.to_bytes()))
+}
+
+/// What `calx --version` says, or none where `calx` doesn't run.
+pub fn calx_version(calx: String) -> String? {
+    return match Command.new(calx).arg(String("--version")).timeout(60000).output() {
+        ok(o) => if o.status.success() { some(o.text().trim()) } else { none },
+        err(_) => none,
+    }
+}
+
+/// The calx.toml `text` with its `calcite` dependency pointing at `sdk`.
+pub fn point_at_sdk(text: String, sdk: String) -> String ! String {
+    let doc = match toml.parse(text) {
+        ok(d) => d,
+        err(e) => fail "calx.toml: {e}",
+    }
+    var top = match doc {
+        Toml.Table(t) => t.copy(),
+        _ => fail "calx.toml isn't a table",
+    }
+    var deps = LinkedMap<String, Toml>()
+    if top.contains(String("dependencies")) {
+        deps = match top[String("dependencies")] {
+            Toml.Table(d) => d.copy(),
+            _ => fail "calx.toml: [dependencies] is a table",
+        }
+    }
+    var path_table = LinkedMap<String, Toml>()
+    path_table.insert(String("path"), Toml.Str(sdk.replace("\\", "/")))
+    deps.insert(String("calcite"), Toml.Table(path_table))
+    top.insert(String("dependencies"), Toml.Table(deps))
+    return toml.write(Toml.Table(top))
+}
+
+/// Builds `r`, or finds it in the cache.
+pub fn compile(r: Request) -> Compiled ! String {
+    let start = unsafe { Instant.now() }
+    if not is_dir(r.sdk.copy()) {
+        fail "there's no calcite SDK at {r.sdk}"
+    }
+    let cache = match absolute(r.cache.copy()) {
+        ok(c) => c,
+        err(e) => fail "{r.cache}: {e}",
+    }
+    let sdk = match absolute(r.sdk.copy()) {
+        ok(s) => s,
+        err(e) => fail "{r.sdk}: {e}",
+    }
+    let k = try key(r)
+    let dir = join(cache.copy(), k.copy())
+    let out = join(dir.copy(), "{r.id}.{native_ext()}")
+    if is_file(out.copy()) {
+        return Compiled { path: out, hash: k, cached: true, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
+    }
+    let staging = join(join(cache.copy(), "build"), k.copy())
+    if is_dir(staging.copy()) {
+        if let err(e) = remove_dir_all(staging.copy()) {
+            fail "{staging}: {e}"
+        }
+    }
+    if let err(e) = copy_dir_all(r.dir.copy(), staging.copy()) {
+        fail "{r.dir}: {e}"
+    }
+    let manifest = join(staging.copy(), "calx.toml")
+    let text = match read_text(manifest.copy()) {
+        ok(some(t)) => t,
+        ok(none) => fail "{r.dir}: calx.toml isn't UTF-8",
+        err(e) => fail "{r.dir}: calx.toml: {e}",
+    }
+    if let err(e) = write_text(manifest.copy(), try point_at_sdk(text, sdk)) {
+        fail "{manifest}: {e}"
+    }
+    if let err(e) = make_dir_all(dir.copy()) {
+        fail "{dir}: {e}"
+    }
+    let part = join(join(dir.copy(), "part"), "{r.id}.{native_ext()}")
+    let mode = if r.trusted { "--allow-unsafe" } else { "--safe-only" }
+    let built = match Command.new(r.calx.copy()).args([String("build"), String("--plugin"), String("--release"), String(mode), r.main.copy(), String("-o"), part.copy()]).dir(staging.copy()).timeout(BUILD_TIMEOUT_MS).output() {
+        ok(o) => o,
+        err(e) => fail "running {r.calx}: {e}",
+    }
+    if let err(_) = remove_dir_all(staging) {}
+    if not built.status.success() {
+        fail "calx build --plugin failed:\n{built.error_text().trim()}{built.text().trim()}"
+    }
+    if let err(e) = rename(part.copy(), out.copy()) {
+        fail "{out}: {e}"
+    }
+    if let err(_) = remove_dir_all(join(dir, "part")) {}
+    return Compiled { path: out, hash: k, cached: false, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
+}

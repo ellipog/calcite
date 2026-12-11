@@ -1,0 +1,861 @@
+/// The plugin host's loader (P7.2, P7.3, P7.4, CAL-1563): finds the plugins in `plugins/`,
+/// reads their manifests, refuses what can't load, orders the rest by their dependencies, gets
+/// each one's library ready in parallel, loads them one after another in that order, and runs
+/// every later call into them through their `Guard`.
+///
+/// 1. **Discover** (`plugin.bundle`): `.calcite` bundles, loose libraries and source folders, read
+///    in parallel, in the order of their names.
+/// 2. **Check**: each manifest parses, its ID is unique and not quarantined, and its
+///    `api_version` is one this host has (D35). Capabilities are decided (`plugin.capabilities`).
+/// 3. **Order**: a hard dependency must be there at a version its requirement takes; a soft one
+///    goes first where it is. Plugins load in dependency order, and among those ready at once by
+///    their IDs, so the same plugins always load in the same order. A plugin in a cycle, or that
+///    depends on one that failed, fails too.
+/// 4. **Prepare**, in parallel: a bundle's library for this system is extracted to
+///    `cache/plugins/bundles/<hash>/`, a source plugin compiled (`plugin.source_compiler`), and
+///    each native library opened, checked, bound and handed its table (`plugin.native`).
+/// 5. **Load**, in order: each plugin's `on_load`, in its heap with the load budget. Each plugin's
+///    time to get ready and load is logged, and one slower than `SLOW_LOAD_MS` is called out.
+/// 6. **After listening**: work deferred until the server is up (`defer`, `post_listen`), such as
+///    clearing old builds out of the cache, runs once the server is listening, so it doesn't hold
+///    up the start.
+///
+/// Native plugins are built in. Other kinds, such as WASM (CAL-1571), come from a `Runtime`
+/// handed to `start`, which loads the plugins it `accepts` behind a handle and runs their calls;
+/// their budgets, faults, reports and auto-disable go through the same `Guard`.
+module plugin.loader
+
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, FEATURE_CORE, SCOPE_GLOBAL}
+import plugin.bundle.{Artifact, Kind, discover, extract_entry, extract_tree, id_from_file, native_ext, target}
+import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
+import plugin.host.{LogLine}
+import plugin.isolation.{Budget, Fault, Guard, Outcome}
+import plugin.manifest.{Manifest, Version, id_problem}
+import plugin.native.{NativeLib, OpenError, peek, run_call, run_entry}
+import plugin.source_compiler.{Request, calx_version, compile}
+import std.fs.{is_dir, list, remove_dir_all}
+import std.path.{join}
+import std.plugin.{Stop}
+import std.time.{Instant}
+
+/// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
+/// slow.
+pub const SLOW_LOAD_MS: u64 = 250
+
+/// What the loader is told.
+pub struct Settings {
+    /// The plugins' folder.
+    pub dir: String = "plugins"
+    /// Where extracted libraries and builds go.
+    pub cache: String = "cache/plugins"
+    /// Where fault reports go.
+    pub reports: String = "crash-reports"
+    /// `compile-source-plugins`, or `--dev`.
+    pub compile_source: bool = false
+    /// `trusted-plugins`.
+    pub trusted: List<String> = List<String>()
+    /// `plugin-tick-budget-ms`, `plugin-worldgen-budget-ms` and `plugin-heap-mb`.
+    pub budgets: Budgets = Budgets {}
+    /// `plugin-fault-limit` and `plugin-fault-window-seconds`.
+    pub fault_limit: i32 = 5
+    pub fault_window_seconds: i32 = 60
+    /// The `calx` that builds source plugins.
+    pub calx: String = "calx"
+    /// The features this host provides, one bit each.
+    pub features: u64 = 1
+    /// Plugins `/quarantine` holds, which don't load.
+    pub quarantined: List<String> = List<String>()
+}
+
+/// Which export a `Runtime` calls.
+pub enum Entry {
+    Load
+    Unload
+    Call
+}
+
+/// A runtime for plugins that aren't native, such as WASM (CAL-1571). It loads each plugin it
+/// accepts behind a handle and runs its calls with its own isolation, such as Wasmtime's fuel and
+/// memory limit; the loader times them and counts their faults as it does a native plugin's.
+pub interface Runtime {
+    /// Its name in logs, such as `wasm`.
+    fn name(self) -> String
+
+    /// Whether it loads `a`: a loose module, or a bundle with a build it runs.
+    fn accepts(self, a: Artifact) -> bool
+
+    /// Loads `a` as plugin `m`, granted `granted`, with `budgets`: the handle its calls take.
+    fn load(mut self, a: Artifact, m: Manifest, granted: u64, budgets: Budgets) -> u64 ! String
+
+    /// Calls `entry` of the plugin at `handle` in `scope` with `budget_ms`, `kind` and `subject` (the
+    /// call's target), handed `input`: what it
+    /// returned, or why it stopped.
+    fn call(mut self, handle: u64, entry: Entry, scope: u32, kind: u32, subject: u64, input: List<u8>, budget_ms: i64) -> i32 ! Stop
+
+    /// Unloads the plugin at `handle`.
+    fn unload(mut self, handle: u64)
+}
+
+/// Why a plugin didn't load.
+pub enum Problem {
+    /// Its file or manifest can't be read, in words.
+    Unreadable(String)
+    /// Another plugin, at this path, has its ID.
+    Duplicate(String)
+    /// It was built for this `calcite_v1` major and minor version.
+    Api(u32, u32)
+    /// A plugin it needs, and the requirement, isn't there.
+    Missing(String, String)
+    /// A plugin it needs is there at a version the requirement doesn't take: the plugin, the
+    /// requirement, and the version there.
+    Version(String, String, String)
+    /// It's in a dependency cycle with these plugins.
+    Cycle(List<String>)
+    /// A plugin it needs didn't load.
+    DependencyFailed(String)
+    /// It needs trust it hasn't, and why.
+    Untrusted(String)
+    /// Nothing here runs it: no library for this system, and no runtime for what it has.
+    NoRuntime(String)
+    /// It's source, and `compile-source-plugins` is off.
+    CompileDisabled
+    /// Its build failed, with what calx said.
+    CompileFailed(String)
+    /// Its library didn't open, in words.
+    LoadFailed(String)
+    /// Its `on_load` returned this status.
+    OnLoad(i32)
+    /// Its `on_load` faulted, in words.
+    OnLoadFault(String)
+    /// `/quarantine` holds it.
+    Quarantined
+}
+
+/// What the loader has to say: what the server logs, and tells the operators.
+pub enum Notice {
+    /// A plugin loaded: its ID, version, runtime and the microseconds it took.
+    Loaded(String, String, String, u64)
+    /// It took longer than `SLOW_LOAD_MS`: its ID and microseconds.
+    Slow(String, u64)
+    /// How many loaded, how many didn't, and the microseconds it all took.
+    Summary(usize, usize, u64)
+    /// A source plugin was built, or found built: its ID, whether it was cached, and milliseconds.
+    Compiled(String, bool, u64)
+    /// A plugin, by its ID or path, didn't load, and why.
+    Refused(String, Problem)
+    /// Capabilities a plugin asked for and wasn't granted, and names that aren't capabilities.
+    Denied(String, List<String>, List<String>)
+    /// A line a plugin logged: its ID, level and text.
+    Log(String, u32, String)
+    /// A fault in a plugin's call.
+    Faulted(Fault)
+    /// Deferred work ran after the server started listening: its name and microseconds.
+    Deferred(String, u64)
+}
+
+/// Work put off until the server is listening.
+pub enum Work {
+    /// Removes builds and extracted libraries in the cache that this start didn't use.
+    PruneCache
+    /// Calls plugin `usize`'s `on_call` with this kind and target, in the global scope.
+    Call(usize, u32, u64)
+}
+
+// What runs a loaded plugin.
+enum Backend {
+    None
+    Native(NativeLib)
+    Foreign(usize, u64)
+}
+
+/// A plugin the loader found and, where it could, loaded.
+pub struct Plugin {
+    pub manifest: Manifest
+    pub artifact: Artifact
+    /// `native`, or a runtime's name.
+    pub runtime: String
+    pub trusted: bool
+    /// The capabilities it's granted.
+    pub granted: u64
+    /// Whether it loaded and hasn't been disabled.
+    pub enabled: bool
+    /// The microseconds it took to get ready and to load.
+    pub ready_micros: u64
+    pub load_micros: u64
+    pub guard: Guard
+    backend: Backend
+    // The cache entry its library came from, kept by `PruneCache`.
+    cache_entry: String
+}
+
+// A plugin on its way through the checks, before it's loaded.
+struct Candidate {
+    manifest: Manifest
+    artifact: Artifact
+    trusted: bool
+    granted: u64
+    // Filled in by `prepare`.
+    native: NativeLib? = none
+    compiled: (bool, u64)? = none
+    foreign: bool = false
+    cache_entry: String = String()
+    problem: Problem? = none
+    micros: u64 = 0
+}
+
+/// Where each plugin goes in the load order: the order, as places in `ms`, and why each plugin
+/// left out was left out.
+pub struct Ordered {
+    pub order: List<usize>
+    pub failed: List<(usize, Problem)>
+}
+
+/// The load order of the plugins `ms`, and those that can't load by their dependencies (step 3).
+pub fn order(ms: List<Manifest>) -> Ordered {
+    let n = ms.len()
+    var at = Map<String, usize>()
+    for i in 0..n {
+        at.insert(ms[i].id.copy(), i)
+    }
+    var problem: List<Problem?> = []
+    var before: List<List<usize>> = []
+    var hard: List<List<usize>> = []
+    for _ in 0..n {
+        problem.push(none)
+        before.push([])
+        hard.push([])
+    }
+    for i in 0..n {
+        for d in ms[i].depends {
+            match at.get(d.id.copy()) {
+                some(j) => {
+                    if not d.req.matches(ms[j].version.copy()) {
+                        if not d.soft and problem[i] == none {
+                            problem[i] = some(Problem.Version(d.id.copy(), d.req.text.copy(), "{ms[j].version}"))
+                        }
+                        continue
+                    }
+                    before[i].push(j)
+                    if not d.soft {
+                        hard[i].push(j)
+                    }
+                },
+                none => {
+                    if not d.soft and problem[i] == none {
+                        problem[i] = some(Problem.Missing(d.id.copy(), d.req.text.copy()))
+                    }
+                },
+            }
+        }
+    }
+    spread(ms, hard, mut problem)
+    var done: List<bool> = []
+    for _ in 0..n {
+        done.push(false)
+    }
+    var out: List<usize> = []
+    loop {
+        var pick: usize? = none
+        for i in 0..n {
+            if done[i] or problem[i] != none {
+                continue
+            }
+            var ready = true
+            for j in before[i] {
+                if not done[j] and problem[j] == none {
+                    ready = false
+                }
+            }
+            if ready and (pick == none or ms[i].id < ms[pick!].id) {
+                pick = some(i)
+            }
+        }
+        let i = pick else break
+        done[i] = true
+        out.push(i)
+    }
+    var stuck: List<String> = []
+    for i in 0..n {
+        if not done[i] and problem[i] == none {
+            stuck.push(ms[i].id.copy())
+        }
+    }
+    stuck.sort()
+    for i in 0..n {
+        if not done[i] and problem[i] == none {
+            problem[i] = some(Problem.Cycle(stuck.copy()))
+        }
+    }
+    var failed: List<(usize, Problem)> = []
+    for i in 0..n {
+        if let p = problem[i].copy() {
+            failed.push((i, p))
+        }
+    }
+    return Ordered { order: out, failed: failed }
+}
+
+// Fails each plugin a hard dependency of which failed, until there's none more.
+fn spread(ms: List<Manifest>, hard: List<List<usize>>, problem: mut List<Problem?>) {
+    loop {
+        var changed = false
+        for i in 0..ms.len() {
+            if problem[i] != none {
+                continue
+            }
+            for j in hard[i] {
+                if problem[j] != none {
+                    problem[i] = some(Problem.DependencyFailed(ms[j].id.copy()))
+                    changed = true
+                    break
+                }
+            }
+        }
+        if not changed {
+            return
+        }
+    }
+}
+
+/// The manifest for an artifact without a `plugin.toml`: a loose library, named for its file,
+/// asking for the capabilities granted on request, at the version its descriptor gives.
+pub fn made_manifest(a: Artifact) -> Manifest {
+    var version = Version { major: 0, minor: 0, patch: 0 }
+    if a.kind == Kind.Native {
+        if let ok(some(d)) = peek(a.path.copy()) {
+            if let ok(v) = Version.parse(d.version.copy()) {
+                version = v
+            }
+        }
+    }
+    return Manifest {
+        id: id_from_file(a.path.copy()),
+        name: id_from_file(a.path.copy()),
+        version: version,
+        api_major: ABI_MAJOR,
+        api_minor: ABI_MINOR,
+        capabilities: capability_names(CAPS_GRANTED),
+    }
+}
+
+/// The plugins, loaded or not, and everything else the host keeps about them.
+pub struct PluginHost {
+    pub settings: Settings
+    pub plugins: List<Plugin>
+    /// Plugin IDs in the order they loaded.
+    pub load_order: List<String> = List<String>()
+    runtimes: List<dyn Runtime> = List<dyn Runtime>()
+    notices: List<Notice> = List<Notice>()
+    deferred: List<Work> = List<Work>()
+}
+
+impl PluginHost {
+    /// Finds, checks, orders, prepares and loads the plugins in `settings.dir`, with `runtimes`
+    /// for those that aren't native.
+    pub fn start(settings: own Settings, runtimes: own List<dyn Runtime>) -> PluginHost {
+        let began = unsafe { Instant.now() }
+        var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes }
+        let (found, unreadable) = discover(host.settings.dir.copy())
+        for u in unreadable {
+            host.notices.push(Notice.Refused(host.settings.dir.copy(), Problem.Unreadable(u.copy())))
+        }
+        let policy = match Policy.load(join(host.settings.dir.copy(), CAPABILITIES_FILE), host.settings.trusted.copy(), host.settings.budgets) {
+            ok(p) => p,
+            err(e) => {
+                host.notices.push(Notice.Refused(String(CAPABILITIES_FILE), Problem.Unreadable(e)))
+                Policy { trusted: host.settings.trusted.copy(), defaults: host.settings.budgets }
+            },
+        }
+        var candidates = host.check(found, policy)
+        var manifests: List<Manifest> = []
+        for c in candidates {
+            manifests.push(c.manifest.copy())
+        }
+        let ordered = order(manifests)
+        for (i, p) in ordered.failed {
+            candidates[i].problem = some(p.copy())
+        }
+        host.prepare(mut candidates)
+        var refused = 0usize
+        for c in candidates {
+            if let p = c.problem.copy() {
+                host.notices.push(Notice.Refused(c.manifest.id.copy(), p))
+                refused += 1
+            }
+        }
+        for i in ordered.order {
+            if candidates[i].problem != none {
+                continue
+            }
+            var c = candidates[i].copy_out()
+            if host.load_one(mut c, policy) {
+                continue
+            }
+            refused += 1
+        }
+        host.deferred.push(Work.PruneCache)
+        let took = unsafe { Instant.now() }.nanos_since(began) / 1000
+        host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
+        return host
+    }
+
+    // Step 2: each artifact's manifest parsed and checked, its ID unique and not quarantined, and
+    // its capabilities decided.
+    fn check(mut self, found: List<Artifact>, policy: Policy) -> List<Candidate> {
+        var out: List<Candidate> = []
+        var seen = Map<String, String>()
+        for a in found {
+            let m = match a.manifest.copy() {
+                some(text) => match Manifest.parse(text) {
+                    ok(m) => m,
+                    err(e) => {
+                        self.notices.push(Notice.Refused(a.path.copy(), Problem.Unreadable(e)))
+                        continue
+                    },
+                },
+                none => made_manifest(a.copy()),
+            }
+            if let p = id_problem(m.id.copy()) {
+                self.notices.push(Notice.Refused(a.path.copy(), Problem.Unreadable(p)))
+                continue
+            }
+            if seen.contains(m.id.copy()) {
+                self.notices.push(Notice.Refused(m.id.copy(), Problem.Duplicate(seen[m.id.copy()].copy())))
+                continue
+            }
+            seen.insert(m.id.copy(), a.path.copy())
+            if self.settings.quarantined.contains(m.id.copy()) {
+                self.notices.push(Notice.Refused(m.id.copy(), Problem.Quarantined))
+                continue
+            }
+            if let (major, minor) = m.api_problem() {
+                self.notices.push(Notice.Refused(m.id.copy(), Problem.Api(major, minor)))
+                continue
+            }
+            let d = policy.decide(m.id.copy(), m.capabilities.copy())
+            if not d.denied.is_empty() or not d.unknown.is_empty() {
+                self.notices.push(Notice.Denied(m.id.copy(), d.denied.copy(), d.unknown.copy()))
+            }
+            out.push(Candidate { manifest: m.copy(), artifact: a.copy(), trusted: policy.is_trusted(m.id.copy()), granted: d.granted })
+        }
+        return out
+    }
+
+    // Step 4: each candidate's library ready, in parallel.
+    fn prepare(self, candidates: mut List<Candidate>) {
+        var calx_text = String()
+        if self.settings.compile_source {
+            calx_text = calx_version(self.settings.calx.copy()) ?? String()
+        }
+        var wants_foreign: List<bool> = []
+        for c in candidates {
+            var w = false
+            for r in self.runtimes {
+                if r.accepts(c.artifact.copy()) {
+                    w = true
+                }
+            }
+            wants_foreign.push(w)
+        }
+        for i in 0..candidates.len() {
+            candidates[i].foreign = wants_foreign[i]
+        }
+        let s = self.settings.copy()
+        parallel for c in mut candidates {
+            if c.problem == none {
+                let start = unsafe { Instant.now() }
+                prepare_one(mut c, s, calx_text)
+                c.micros = unsafe { Instant.now() }.nanos_since(start) / 1000
+            }
+        }
+    }
+
+    // Step 5 for one candidate: its runtime's load, its guard and its `on_load`. Whether it loaded.
+    fn load_one(mut self, c: mut Candidate, policy: Policy) -> bool {
+        let id = c.manifest.id.copy()
+        for d in c.manifest.depends {
+            if d.soft {
+                continue
+            }
+            if not self.load_order.contains(d.id.copy()) {
+                self.notices.push(Notice.Refused(id.copy(), Problem.DependencyFailed(d.id.copy())))
+                return false
+            }
+        }
+        if let (cached, ms) = c.compiled {
+            self.notices.push(Notice.Compiled(id.copy(), cached, ms))
+        }
+        let budgets = policy.budgets(id.copy())
+        var guard = Guard.new(id.copy(), budgets, self.settings.fault_limit, self.settings.fault_window_seconds)
+        guard.reports = self.settings.reports.copy()
+        var backend = Backend.None
+        var runtime = String("native")
+        if let lib = c.native.take() {
+            backend = Backend.Native(lib)
+        } else if c.foreign {
+            var loaded = false
+            for r in 0..self.runtimes.len() {
+                if not self.runtimes[r].accepts(c.artifact.copy()) {
+                    continue
+                }
+                runtime = self.runtimes[r].name()
+                match self.runtimes[r].load(c.artifact.copy(), c.manifest.copy(), c.granted, budgets) {
+                    ok(handle) => {
+                        backend = Backend.Foreign(r, handle)
+                        loaded = true
+                    },
+                    err(e) => {
+                        self.notices.push(Notice.Refused(id.copy(), Problem.LoadFailed(e)))
+                        return false
+                    },
+                }
+                break
+            }
+            if not loaded {
+                self.notices.push(Notice.Refused(id.copy(), Problem.NoRuntime(String(c.artifact.kind.name()))))
+                return false
+            }
+        } else {
+            self.notices.push(Notice.Refused(id.copy(), Problem.NoRuntime(String(c.artifact.kind.name()))))
+            return false
+        }
+        var p = Plugin {
+            manifest: c.manifest.copy(),
+            artifact: c.artifact.copy(),
+            runtime: runtime.copy(),
+            trusted: c.trusted,
+            granted: c.granted,
+            enabled: false,
+            ready_micros: c.micros,
+            load_micros: 0,
+            guard: guard,
+            backend: backend,
+            cache_entry: c.cache_entry.copy(),
+        }
+        let out = invoke(mut p, mut self.runtimes, String("on_load"), Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        p.load_micros = out.micros
+        self.drain_logs(mut p)
+        var ok_load = false
+        if let f = out.fault {
+            self.notices.push(Notice.Faulted(f.copy()))
+            self.notices.push(Notice.Refused(id.copy(), Problem.OnLoadFault(f.message.copy())))
+        } else if out.code() < 0 {
+            self.notices.push(Notice.Refused(id.copy(), Problem.OnLoad(out.code())))
+        } else {
+            ok_load = true
+        }
+        if ok_load {
+            p.enabled = true
+            let total = p.ready_micros + p.load_micros
+            self.notices.push(Notice.Loaded(id.copy(), "{p.manifest.version}", runtime, total))
+            if total / 1000 > SLOW_LOAD_MS {
+                self.notices.push(Notice.Slow(id.copy(), total))
+            }
+            self.load_order.push(id.copy())
+        } else {
+            p.guard.disable()
+        }
+        self.plugins.push(p)
+        return ok_load
+    }
+
+    /// The plugin with ID `id`, by its place, or none.
+    pub fn find(self, id: String) -> usize? {
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].manifest.id == id {
+                return some(i)
+            }
+        }
+        return none
+    }
+
+    /// Calls plugin `i`'s `on_call` with `kind`, `subject` (its target) and `input`, in `scope` on `budget`, as
+    /// `handler` in its context frame and reports: the outcome. A disabled plugin isn't called.
+    /// A fault, and any line it logs, is a notice; too many faults disable it.
+    pub fn call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+        if i >= self.plugins.len() or not self.plugins[i].enabled {
+            return Outcome { status: none, fault: none, micros: 0 }
+        }
+        let out = invoke(mut self.plugins[i], mut self.runtimes, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        var p = self.plugins.remove(i)
+        self.drain_logs(mut p)
+        if let f = out.fault {
+            if f.disabled {
+                p.enabled = false
+            }
+            self.notices.push(Notice.Faulted(f.copy()))
+        }
+        self.plugins.insert(i, p)
+        return out
+    }
+
+    /// The output plugin `i`'s last call set.
+    pub fn output(self, i: usize) -> List<u8> {
+        return match self.plugins[i].backend {
+            Backend.Native(lib) => lib.output(),
+            _ => [],
+        }
+    }
+
+    /// Starts a new tick for every plugin's tick budget.
+    pub fn new_tick(mut self) {
+        for p in mut self.plugins {
+            p.guard.new_tick()
+        }
+    }
+
+    /// Puts `work` off until the server is listening.
+    pub fn defer(mut self, work: Work) {
+        self.deferred.push(work)
+    }
+
+    /// Runs the work put off until the server is listening, once it is.
+    pub fn post_listen(mut self) {
+        let work = self.deferred.copy()
+        self.deferred.clear()
+        for w in work {
+            let start = unsafe { Instant.now() }
+            let name = match w {
+                Work.PruneCache => {
+                    self.prune_cache()
+                    String("prune_cache")
+                },
+                Work.Call(i, kind, subject) => {
+                    _ = self.call(i, String("post_listen"), SCOPE_GLOBAL, Budget.Load, kind, subject, [])
+                    "call:{i}"
+                },
+            }
+            self.notices.push(Notice.Deferred(name, unsafe { Instant.now() }.nanos_since(start) / 1000))
+        }
+    }
+
+    // Removes cache entries, by their hash, that no plugin loaded this start came from.
+    fn prune_cache(self) {
+        var keep = Set<String>()
+        for p in self.plugins {
+            if not p.cache_entry.is_empty() {
+                keep.insert(p.cache_entry.copy())
+            }
+        }
+        for sub in [String(""), String("bundles"), String("src")] {
+            let dir = if sub.is_empty() { self.settings.cache.copy() } else { join(self.settings.cache.copy(), sub.copy()) }
+            if not is_dir(dir.copy()) {
+                continue
+            }
+            let names = match list(dir.copy()) {
+                ok(n) => n,
+                err(_) => continue,
+            }
+            for name in names {
+                if name.len() != 64 or keep.contains(name.copy()) {
+                    continue
+                }
+                let stale = join(dir.copy(), name)
+                if let err(_) = remove_dir_all(stale) {}
+            }
+        }
+    }
+
+    /// Unloads every plugin, in the reverse of the order they loaded: each one's `on_unload`, then
+    /// its runtime's unload.
+    pub fn shutdown(mut self) {
+        var at = self.load_order.len()
+        while at > 0 {
+            at -= 1
+            let i = self.find(self.load_order[at].copy()) else continue
+            if self.plugins[i].enabled {
+                let out = invoke(mut self.plugins[i], mut self.runtimes, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                if let f = out.fault {
+                    self.notices.push(Notice.Faulted(f.copy()))
+                }
+                var p = self.plugins.remove(i)
+                self.drain_logs(mut p)
+                p.enabled = false
+                p.guard.disable()
+                self.plugins.insert(i, p)
+            }
+            match self.plugins[i].backend {
+                Backend.Foreign(r, handle) => self.runtimes[r].unload(handle),
+                _ => {},
+            }
+        }
+        self.load_order.clear()
+    }
+
+    /// Whether there are notices to take.
+    pub fn has_notices(self) -> bool {
+        return not self.notices.is_empty()
+    }
+
+    /// The notices since this was last asked, oldest first.
+    pub fn take_notices(mut self) -> List<Notice> {
+        let out = self.notices.copy()
+        self.notices.clear()
+        return out
+    }
+
+    // Each line `p` logged, as a notice.
+    fn drain_logs(mut self, p: mut Plugin) {
+        let lines: List<LogLine> = match mut p.backend {
+            Backend.Native(lib) => lib.take_logs(),
+            _ => [],
+        }
+        for l in lines {
+            self.notices.push(Notice.Log(p.manifest.id.copy(), l.level, l.text.copy()))
+        }
+    }
+}
+
+impl Candidate {
+    // A copy, with its native library moved out of this one, which keeps none.
+    fn copy_out(mut self) -> Candidate {
+        return Candidate {
+            manifest: self.manifest.copy(),
+            artifact: self.artifact.copy(),
+            trusted: self.trusted,
+            granted: self.granted,
+            native: self.native.take(),
+            compiled: self.compiled,
+            foreign: self.foreign,
+            cache_entry: self.cache_entry.copy(),
+            problem: self.problem.copy(),
+            micros: self.micros,
+        }
+    }
+}
+
+// Step 4 for one candidate: its library extracted, built or opened, or its problem.
+fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
+    let a = c.artifact.copy()
+    let id = c.manifest.id.copy()
+    var lib_path = String()
+    match a.kind {
+        Kind.Native => lib_path = a.path.copy(),
+        Kind.Wasm => {
+            if not c.foreign {
+                c.problem = some(Problem.NoRuntime(String("wasm")))
+            }
+            return
+        },
+        Kind.Bundle => {
+            if not a.native_entry.is_empty() {
+                let to = join(join(join(s.cache.copy(), "bundles"), a.hash.copy()), "{target()}.{native_ext()}")
+                if let err(e) = extract_entry(a.copy(), a.native_entry.copy(), to.copy()) {
+                    c.problem = some(Problem.LoadFailed(e))
+                    return
+                }
+                c.cache_entry = a.hash.copy()
+                lib_path = to
+            } else if c.foreign {
+                return
+            } else if a.source {
+                if not s.compile_source {
+                    c.problem = some(Problem.CompileDisabled)
+                    return
+                }
+                let src = join(join(s.cache.copy(), "src"), a.hash.copy())
+                if let err(e) = extract_tree(a.copy(), "src/", src.copy()) {
+                    c.problem = some(Problem.CompileFailed(e))
+                    return
+                }
+                match build(mut c, s, calx_text, src) {
+                    some(p) => lib_path = p,
+                    none => return,
+                }
+            } else {
+                c.problem = some(Problem.NoRuntime("{a.targets.join(", ")}"))
+                return
+            }
+        },
+        Kind.Source => {
+            if not s.compile_source {
+                c.problem = some(Problem.CompileDisabled)
+                return
+            }
+            match build(mut c, s, calx_text, a.path.copy()) {
+                some(p) => lib_path = p,
+                none => return,
+            }
+        },
+    }
+    match NativeLib.open(lib_path, id, c.granted, s.features | (1u64 << u64(FEATURE_CORE)), c.trusted) {
+        ok(lib) => c.native = some(lib),
+        err(OpenError.Untrusted(why)) => c.problem = some(Problem.Untrusted(why)),
+        err(OpenError.Api(major, minor)) => c.problem = some(Problem.Api(major, minor)),
+        err(OpenError.Failed(why)) => c.problem = some(Problem.LoadFailed(why)),
+    }
+}
+
+// Builds the source plugin `c` in `dir`: its library's path, or none with its problem set.
+fn build(c: mut Candidate, s: Settings, calx_text: String, dir: String) -> String? {
+    if calx_text.is_empty() {
+        c.problem = some(Problem.CompileFailed("can't run {s.calx}"))
+        return none
+    }
+    let main = if c.manifest.main.is_empty() { "{c.manifest.id}.calx" } else { c.manifest.main.copy() }
+    let r = Request {
+        id: c.manifest.id.copy(),
+        dir: dir.copy(),
+        main: main,
+        trusted: c.trusted,
+        calx: s.calx.copy(),
+        calx_version: calx_text.copy(),
+        sdk: join(s.dir.copy(), "sdk"),
+        cache: s.cache.copy(),
+    }
+    return match compile(r) {
+        ok(got) => {
+            c.compiled = some((got.cached, got.millis))
+            c.cache_entry = got.hash.copy()
+            some(got.path)
+        },
+        err(e) => {
+            c.problem = some(Problem.CompileFailed(e))
+            none
+        },
+    }
+}
+
+/// Runs `entry` of plugin `p` through its guard: an invocation begun in `scope` (the load flag if
+/// `load`), its call in its heap on `budget`, then the invocation ended.
+fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+    let status_faults = entry == Entry.Call
+    return match mut p.backend {
+        Backend.Native(lib) => {
+            let token = lib.begin(scope, load, input.copy()).raw
+            let n = u32.wrap(input.len())
+            let out = match entry {
+                Entry.Load => {
+                    let at = lib.load_entry()
+                    p.guard.run(handler, budget, status_faults, || run_entry(at, token))
+                },
+                Entry.Unload => {
+                    let at = lib.unload_entry()
+                    if at == 0 {
+                        Outcome { status: some(0), fault: none, micros: 0 }
+                    } else {
+                        p.guard.run(handler, budget, status_faults, || run_entry(at, token))
+                    }
+                },
+                Entry.Call => {
+                    let at = lib.call_entry()
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n))
+                },
+            }
+            lib.end()
+            out
+        },
+        Backend.Foreign(r, handle) => {
+            let ms = p.guard.budget_ms(budget)
+            let start = unsafe { Instant.now() }
+            var returned: i32? = none
+            var stop: Stop? = none
+            match runtimes[r].call(handle, entry, scope, kind, subject, input, ms) {
+                ok(s) => returned = some(s),
+                err(e) => stop = some(e),
+            }
+            p.guard.settle(handler, budget, status_faults, ms, returned, stop, unsafe { Instant.now() }.nanos_since(start))
+        },
+        Backend.None => Outcome { status: none, fault: none, micros: 0 },
+    }
+}

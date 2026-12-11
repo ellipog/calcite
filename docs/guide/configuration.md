@@ -98,3 +98,27 @@ Calcite separates same-version updates from cross-version Minecraft upgrades:
 - `upgrade` (or `upgrade <version>`) upgrades to a newer Minecraft version (refusing downgrades). By default it snapshots the world folder into `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` skips this), includes plugin upgrades once the plugin store is available (`--no-plugins` skips them), disconnects players with the new version notice, and launches the upgraded binary. Use `upgrade check` to list newer Minecraft versions.
 
 Release discovery reads `https://calcitemc.com/api/releases.json` so servers on shared hosting IPs avoid GitHub's API rate limit, while all archives and checksums are downloaded directly from GitHub Releases. Set `auto-update=off|check|apply` (`check` by default), `auto-update-when=anytime|empty`, and `auto-upgrade=false` in `calcite.properties`.
+
+## Plugins
+
+Plugins go in `plugins/`, beside `server.properties`:
+
+| What | Loads as |
+| --- | --- |
+| `name.calcite` | A bundle: a zip with `plugin.toml`, `native/<system>.so`, `.dll` or `.dylib`, and optionally `plugin.wasm`, `src/`, `data/` and `assets/` |
+| `name.so`, `name.dll`, `name.dylib` | A native library, with its `plugin.toml` as `name.toml` beside it where it has one |
+| A folder with `plugin.toml` and `calx.toml` | Source, built when `compile-source-plugins` is on or the server runs with `--dev`, and cached in `cache/plugins/` |
+
+They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server and writes `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat.
+
+Capabilities a plugin can't get on request are granted in `plugins/capabilities.toml`, which can also give a plugin its own budgets:
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+Native code built with `unsafe` or `extern`, or not written in Calx, loads only for plugins listed in `trusted-plugins`. A crash in such a plugin that takes the server down is quarantined like anything else that does, so the plugin doesn't load again until `quarantine release <id>`.

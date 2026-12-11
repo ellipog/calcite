@@ -1,0 +1,405 @@
+/// Finding plugins in `plugins/` (P7.2, CAL-1563): `.calcite` bundles, loose native and WASM
+/// libraries for development, and source plugins.
+///
+/// A `.calcite` bundle is a zip archive:
+///
+/// ```text
+/// myplugin.calcite
+/// ├── plugin.toml              # the manifest (plugin.manifest)
+/// ├── native/
+/// │   ├── linux-x64.so
+/// │   ├── linux-arm64.so
+/// │   ├── windows-x64.dll
+/// │   ├── windows-arm64.dll
+/// │   └── macos-arm64.dylib
+/// ├── plugin.wasm              # optional universal WASM build
+/// ├── src/                     # optional source and calx.toml
+/// ├── data/                    # optional data pack
+/// └── assets/                  # optional resource pack entries
+/// ```
+///
+/// A loose `.so`, `.dll` or `.dylib` in `plugins/` is a native plugin, with its manifest in a
+/// `<name>.toml` beside it, or made from the library's descriptor where there's none. A loose
+/// `.wasm` is a WASM plugin, with the same sidecar. A folder with a `plugin.toml` and a
+/// `calx.toml` is a source plugin, which loads only with `compile-source-plugins`.
+///
+/// Discovery reads every bundle in parallel and gives the plugins in the order of their file
+/// names, so the same folder always finds the same list.
+module plugin.bundle
+
+import std.bytes.{hex}
+import std.env.{arch, os}
+import std.fs.{is_dir, is_file, list, make_dir_all, read, read_text, rename, write}
+import std.hash.{sha256}
+import std.path.{file_name, join, parent_dir}
+import std.zip.{Zip}
+
+/// The manifest's name, in a bundle and in a source plugin's folder.
+pub const MANIFEST: str = "plugin.toml"
+/// A bundle's WASM build.
+pub const WASM_ENTRY: str = "plugin.wasm"
+/// The extension of a bundle.
+pub const BUNDLE_EXT: str = ".calcite"
+/// The most bytes a bundle may be, 512 MiB, read whole to open it.
+pub const BUNDLE_MAX: u64 = 536870912
+
+/// What a plugin found in `plugins/` is.
+pub enum Kind {
+    /// A `.calcite` zip archive.
+    Bundle
+    /// A loose native library.
+    Native
+    /// A loose WASM module.
+    Wasm
+    /// A folder of Calx source with a `plugin.toml`.
+    Source
+}
+
+impl Kind {
+    /// Its name in logs.
+    pub fn name(self) -> str {
+        return match self {
+            Kind.Bundle => "bundle",
+            Kind.Native => "native",
+            Kind.Wasm => "wasm",
+            Kind.Source => "source",
+        }
+    }
+}
+
+/// A plugin found in `plugins/`, before it's loaded.
+pub struct Artifact {
+    pub kind: Kind
+    /// The file or folder.
+    pub path: String
+    /// Its `plugin.toml`, where it has one: in the bundle, in the folder, or beside the library.
+    pub manifest: String? = none
+    /// A bundle's native library for this system, its entry name, such as `native/linux-x64.so`,
+    /// or empty where it has none.
+    pub native_entry: String = String()
+    /// The systems a bundle has native libraries for, such as `linux-x64`.
+    pub targets: List<String> = List<String>()
+    /// Whether a bundle has `plugin.wasm`.
+    pub wasm: bool = false
+    /// Whether a bundle has `src/`.
+    pub source: bool = false
+    /// A bundle's data pack and resource pack entries.
+    pub data: List<String> = List<String>()
+    pub assets: List<String> = List<String>()
+    /// The SHA-256 of a bundle's or loose library's bytes, in hex, which names what's extracted
+    /// from it in the cache. Empty for a source plugin, whose hash is its source tree's.
+    pub hash: String = String()
+}
+
+/// This system's name in a bundle's `native/`: `linux-x64`, `linux-arm64`, `windows-x64`,
+/// `windows-arm64`, `macos-arm64` or `macos-x64`.
+pub fn target() -> String {
+    let o = os()
+    let a = if arch() == "aarch64" { "arm64" } else { "x64" }
+    return "{o}-{a}"
+}
+
+/// A native library's extension on this system: `so`, `dll` or `dylib`.
+pub fn native_ext() -> str {
+    let o = os()
+    return if o == "windows" { "dll" } else if o == "macos" { "dylib" } else { "so" }
+}
+
+/// Whether `name` is a native library's file name, for any system.
+pub fn is_native_name(name: String) -> bool {
+    return name.ends_with(".so") or name.ends_with(".dll") or name.ends_with(".dylib")
+}
+
+// `name` without its extension, and on Unix without `lib` in front, as a plugin's ID from a loose
+// library's name.
+fn stem(name: String) -> String {
+    var s = name.copy()
+    if let dot = s.find_last(".") {
+        s = s[..dot].copy()
+    }
+    if s.starts_with("lib") and s.len() > 3 and os() != "windows" {
+        s = s[3..].copy()
+    }
+    return s
+}
+
+/// A plugin ID for a loose library at `path` without a manifest: its file name without its
+/// extension and `lib`, in lowercase, with anything but letters, digits, `_` and `-` as `_`.
+pub fn id_from_file(file: String) -> String {
+    let name = file_name(file.copy()) ?? file.copy()
+    var out = String()
+    for b in stem(name).to_lower_root().to_bytes() {
+        let keep = (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-'
+        out.push(if keep { rune(b) } else { '_' })
+    }
+    if out.is_empty() or out.to_bytes()[0] < b'a' or out.to_bytes()[0] > b'z' {
+        out = "p{out}"
+    }
+    return out
+}
+
+// Whether an archive's entry name stays inside the archive: not absolute, no drive, no `..`, no
+// backslashes.
+fn safe_entry(name: String) -> bool {
+    if name.is_empty() or name.starts_with("/") or name.contains("\\") or name.contains(":") {
+        return false
+    }
+    for part in name.split("/") {
+        if part == ".." {
+            return false
+        }
+    }
+    return true
+}
+
+/// The bundle in `bytes`, from `path`: its manifest, which native libraries it has, and its
+/// optional parts. Fails for an archive that isn't a zip, has an entry outside itself, has no
+/// `plugin.toml`, or has a native library with a name that isn't a system's.
+pub fn read_bundle_bytes(path: String, bytes: own List<u8>) -> Artifact ! String {
+    let hash = hex(sha256(bytes.copy()))
+    let zip = match Zip.open(bytes) {
+        ok(z) => z,
+        err(e) => fail "{path}: not a zip archive: {e}",
+    }
+    var a = Artifact { kind: Kind.Bundle, path: path.copy(), hash: hash }
+    let want = "native/{target()}.{native_ext()}"
+    for e in zip.entries() {
+        let name = e.name.copy()
+        if not safe_entry(name.copy()) {
+            fail "{path}: the entry `{name}` would land outside the plugin"
+        }
+        if e.is_dir() {
+            continue
+        }
+        if name == MANIFEST {
+            let raw = match zip.read_named(name.copy()) {
+                ok(b) => b,
+                err(m) => fail "{path}: {m}",
+            }
+            let text = String.from_utf8(raw) else fail "{path}: plugin.toml isn't UTF-8"
+            a.manifest = some(text)
+        } else if name == WASM_ENTRY {
+            a.wasm = true
+        } else if name.starts_with("native/") {
+            let file = name[7..].copy()
+            if file.contains("/") or not is_native_name(file.copy()) {
+                fail "{path}: `{name}` isn't a native library named for a system, such as native/linux-x64.so"
+            }
+            a.targets.push(stem_plain(file))
+            if name == want {
+                a.native_entry = name.copy()
+            }
+        } else if name.starts_with("src/") {
+            a.source = true
+        } else if name.starts_with("data/") {
+            a.data.push(name.copy())
+        } else if name.starts_with("assets/") {
+            a.assets.push(name.copy())
+        }
+    }
+    if a.manifest == none {
+        fail "{path}: the bundle has no plugin.toml"
+    }
+    return a
+}
+
+// A file name without its extension, keeping a `lib` in front.
+fn stem_plain(name: String) -> String {
+    return if let dot = name.find_last(".") { name[..dot].copy() } else { name.copy() }
+}
+
+/// The bundle at `path`.
+pub fn read_bundle(path: String) -> Artifact ! String {
+    let bytes = match read(path.copy()) {
+        ok(b) => b,
+        err(e) => fail "{path}: {e}",
+    }
+    if u64(bytes.len()) > BUNDLE_MAX {
+        fail "{path}: the bundle is over {BUNDLE_MAX / 1048576} MiB"
+    }
+    return try read_bundle_bytes(path, bytes)
+}
+
+/// Writes a bundle's entry `entry` to `to`, unless a file is there already, which, as the cache
+/// is named by the bundle's hash, holds the same bytes. Written beside and moved over, so a file
+/// half written is never found.
+pub fn extract_entry(a: Artifact, entry: String, to: String) ! String {
+    if is_file(to.copy()) {
+        return
+    }
+    let bytes = match read(a.path.copy()) {
+        ok(b) => b,
+        err(e) => fail "{a.path}: {e}",
+    }
+    let zip = match Zip.open(bytes) {
+        ok(z) => z,
+        err(e) => fail "{a.path}: not a zip archive: {e}",
+    }
+    let data = match zip.read_named(entry.copy()) {
+        ok(d) => d,
+        err(e) => fail "{a.path}: {e}",
+    }
+    try write_whole(to, data)
+}
+
+/// Writes every entry of a bundle under `prefix`, such as `src/`, into the folder `to`, without
+/// the prefix, unless `to` is there already.
+pub fn extract_tree(a: Artifact, prefix: str, to: String) ! String {
+    if is_dir(to.copy()) {
+        return
+    }
+    let bytes = match read(a.path.copy()) {
+        ok(b) => b,
+        err(e) => fail "{a.path}: {e}",
+    }
+    let zip = match Zip.open(bytes) {
+        ok(z) => z,
+        err(e) => fail "{a.path}: not a zip archive: {e}",
+    }
+    let staging = "{to}.part"
+    for e in zip.entries() {
+        if e.is_dir() or not e.name.starts_with(prefix) or not safe_entry(e.name.copy()) {
+            continue
+        }
+        let rel = e.name[prefix.len()..].copy()
+        if rel.is_empty() {
+            continue
+        }
+        let data = match zip.read_named(e.name.copy()) {
+            ok(d) => d,
+            err(m) => fail "{a.path}: {m}",
+        }
+        let out = join(staging.copy(), rel)
+        if let parent = parent_dir(out.copy()) {
+            if let err(m) = make_dir_all(parent.copy()) {
+                fail "{parent}: {m}"
+            }
+        }
+        if let err(m) = write(out.copy(), data) {
+            fail "{out}: {m}"
+        }
+    }
+    if let err(m) = rename(staging.copy(), to.copy()) {
+        fail "{to}: {m}"
+    }
+}
+
+/// Writes `data` to `to` whole: to a file beside it, then moved over it.
+pub fn write_whole(to: String, data: List<u8>) ! String {
+    if let parent = parent_dir(to.copy()) {
+        if let err(e) = make_dir_all(parent.copy()) {
+            fail "{parent}: {e}"
+        }
+    }
+    let part = "{to}.part"
+    if let err(e) = write(part.copy(), data) {
+        fail "{part}: {e}"
+    }
+    if let err(e) = rename(part, to.copy()) {
+        fail "{to}: {e}"
+    }
+}
+
+// What a name in `plugins/` is, or none for what isn't a plugin: the SDK, the operator's
+// capabilities.toml, a sidecar manifest, a header, an import library, a debug file, or a hidden one.
+fn kind_of(dir: String, name: String) -> Kind? {
+    if name.starts_with(".") or name == "sdk" {
+        return none
+    }
+    let full = join(dir, name.copy())
+    if is_dir(full.copy()) {
+        return if is_file(join(full, MANIFEST)) { some(Kind.Source) } else { none }
+    }
+    if name.ends_with(BUNDLE_EXT) {
+        return some(Kind.Bundle)
+    }
+    if name.ends_with(".wasm") {
+        return some(Kind.Wasm)
+    }
+    if is_native_name(name) {
+        return some(Kind.Native)
+    }
+    return none
+}
+
+/// What `plugins/` at `dir` holds, in the order of the names, read in parallel, and why each one
+/// that couldn't be read couldn't. A folder that isn't there holds nothing.
+pub fn discover(dir: String) -> (List<Artifact>, List<String>) {
+    var found: List<(Kind, String)> = []
+    if is_dir(dir.copy()) {
+        let names = match list(dir.copy()) {
+            ok(n) => n,
+            err(e) => return ([], ["{dir}: {e}"]),
+        }
+        for name in names {
+            if let k = kind_of(dir.copy(), name.copy()) {
+                found.push((k, join(dir.copy(), name)))
+            }
+        }
+    }
+    var slots: List<Slot> = []
+    for (k, p) in found {
+        slots.push(Slot { kind: k, path: p.copy() })
+    }
+    parallel for s in mut slots {
+        match read_one(s.kind, s.path.copy()) {
+            ok(a) => s.found = some(a),
+            err(e) => s.problem = some(e),
+        }
+    }
+    var out: List<Artifact> = []
+    var problems: List<String> = []
+    for s in slots {
+        if let a = s.found.copy() {
+            out.push(a)
+        }
+        if let e = s.problem.copy() {
+            problems.push(e)
+        }
+    }
+    return (out, problems)
+}
+
+// One name to read in `discover`, and what reading it found.
+struct Slot {
+    kind: Kind
+    path: String
+    found: Artifact? = none
+    problem: String? = none
+}
+
+// What's at `p`, found as `kind`.
+fn read_one(kind: Kind, p: String) -> Artifact ! String {
+    return match kind {
+        Kind.Bundle => try read_bundle(p),
+        Kind.Source => {
+            let text = match read_text(join(p.copy(), MANIFEST)) {
+                ok(some(t)) => t,
+                ok(none) => fail "{p}: plugin.toml isn't UTF-8",
+                err(e) => fail "{p}: {e}",
+            }
+            Artifact { kind: Kind.Source, path: p.copy(), manifest: some(text) }
+        },
+        _ => {
+            let bytes = match read(p.copy()) {
+                ok(b) => b,
+                err(e) => fail "{p}: {e}",
+            }
+            Artifact { kind: kind, path: p.copy(), manifest: try sidecar(p), hash: hex(sha256(bytes)) }
+        },
+    }
+}
+
+// The manifest beside a loose library, `<name>.toml`, where there's one.
+fn sidecar(p: String) -> String? ! String {
+    let base = if let dot = p.find_last(".") { p[..dot].copy() } else { p.copy() }
+    let file = "{base}.toml"
+    if not is_file(file.copy()) {
+        return none
+    }
+    return match read_text(file.copy()) {
+        ok(some(t)) => some(t),
+        ok(none) => fail "{file} isn't UTF-8",
+        err(e) => fail "{file}: {e}",
+    }
+}

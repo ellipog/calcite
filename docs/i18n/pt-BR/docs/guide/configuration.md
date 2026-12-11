@@ -98,3 +98,27 @@ O Calcite separa atualizações dentro da mesma versão de upgrades para versõe
 - `upgrade` (ou `upgrade <version>`) faz upgrade para uma versão mais nova do Minecraft (recusando downgrades). Por padrão faz backup da pasta do mundo em `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` pula isso), inclui upgrades de plugins quando a loja estiver disponível (`--no-plugins` pula), desconecta os jogadores com o aviso da nova versão e inicia o binário atualizado. Use `upgrade check` para listar versões mais novas do Minecraft.
 
 A descoberta de releases lê `https://calcitemc.com/api/releases.json` para evitar limite de API do GitHub em IPs compartilhados de hospedagem, enquanto os arquivos e checksums são baixados diretamente do GitHub Releases. Configure `auto-update=off|check|apply` (`check` por padrão), `auto-update-when=anytime|empty` e `auto-upgrade=false` no `calcite.properties`.
+
+## Plugins {#plugins}
+
+Os plugins ficam em `plugins/`, ao lado de `server.properties`:
+
+| O quê | Carrega como |
+| --- | --- |
+| `name.calcite` | Um pacote: um zip com `plugin.toml`, `native/<sistema>.so`, `.dll` ou `.dylib`, e opcionalmente `plugin.wasm`, `src/`, `data/` e `assets/` |
+| `name.so`, `name.dll`, `name.dylib` | Uma biblioteca nativa, com seu `plugin.toml` como `name.toml` ao lado, se tiver |
+| Uma pasta com `plugin.toml` e `calx.toml` | Código-fonte, compilado quando `compile-source-plugins` está ativado ou o servidor inicia com `--dev`, e guardado em `cache/plugins/` |
+
+Eles são lidos em paralelo quando o servidor inicia e carregados na ordem que suas dependências exigem, e o console mostra quanto tempo cada um levou. Um plugin que entra em pânico ou estoura `plugin-tick-budget-ms` é interrompido sem parar o servidor e grava `crash-reports/plugin-<hora>-<id>.txt`. Depois de `plugin-fault-limit` falhas assim em `plugin-fault-window-seconds`, ele é desativado e os operadores são avisados no chat.
+
+Capacidades que um plugin não recebe só por pedir são concedidas em `plugins/capabilities.toml`, que também pode dar orçamentos próprios a um plugin:
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+Código nativo compilado com `unsafe` ou `extern`, ou não escrito em Calx, só carrega para plugins listados em `trusted-plugins`. Se um desses plugins derrubar o servidor, ele fica em quarentena como qualquer outra coisa que o derrube, e não volta a carregar até `quarantine release <id>`.

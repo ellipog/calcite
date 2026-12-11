@@ -2124,6 +2124,81 @@ fn gen_wasm(sch: Schema) -> String {
 }
 
 // ----------------------------------------------------------------------------------------------
+// The native host table: src/plugin/native_v1.calx
+
+// A trampoline parameter's C argument widened to `u64`, as `dispatch` takes it: pointers as their
+// addresses, floats as their bits, and `i32` values zero-extended, as the WASM imports widen them.
+fn native_widen(w: Wire) -> String {
+    let n = w.name.copy()
+    return match w.kind {
+        "u64" => n,
+        "u32" => "u64({n})",
+        "i32" => "u64(u32.wrap({n}))",
+        "i64" => "u64.wrap({n})",
+        "f32" => "u64({n}.to_bits())",
+        "f64" => "{n}.to_bits()",
+        "len" => "u64({n})",
+        _ => "u64({n}.addr())",
+    }
+}
+
+fn gen_native(sch: Schema) -> String {
+    var lines: List<String> = ["// {GENERATED}", String("//")]
+    comment_lines(mut lines, "The native host table (P7.2, CAL-1563, D2274): one `@export_c` trampoline per ABI function, in the slot `CalciteHostV1` gives it, and `table`, which lays the table out for `calcite_v1_bind`. Each trampoline widens its C arguments to `u64`, pointers as their addresses and floats as their bits, and calls `plugin.host.route` with the function's ID and the `host` pointer the table carries, which checks and runs the call through `plugin.abi_v1.dispatch`, as the Wasmtime runtime's imports do.", 0)
+    lines.push(String("module plugin.native_v1"))
+    lines.push(String(""))
+    lines.push(String(#"import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, FN_COUNT}"#))
+    lines.push(String(#"import plugin.host.{route}"#))
+    lines.push(String(""))
+    lines.push(String("/// The table's header: its version, size, function count, features and `host` pointer, in words."))
+    lines.push(String("pub const TABLE_HEADER_WORDS: usize = 4"))
+    lines.push(String("/// The table's words, its header and then one function pointer a slot."))
+    lines.push("pub const TABLE_WORDS: usize = {4 + sch.function.len()}")
+    lines.push(String("/// The table's size in bytes, its `struct_size`."))
+    lines.push("pub const TABLE_BYTES: u32 = {(4 + sch.function.len()) * 8}")
+    lines.push(String(""))
+    for f in sch.function {
+        let ws = fn_wires(f.copy())
+        var params: List<String> = [String("host: *u8"), String("ctx: u64")]
+        var widened: List<String> = []
+        for w in ws {
+            params.push("{w.name}: {calx_wire_type(w.kind.copy())}")
+            widened.push(native_widen(w.copy()))
+        }
+        lines.push("/// `{f.name}`'s slot (ID {f.id}).")
+        lines.push("@export_c(\"calcite_host_v1_{f.name}\")")
+        lines.push("fn host_{f.name}({params.join(", ")}) -> i32 \{")
+        lines.push("    return unsafe \{ route(u64(host.addr()), {f.id}, ctx, [{widened.join(", ")}]) \}")
+        lines.push(String(#"}"#))
+        lines.push(String(""))
+    }
+    doc_lines(mut lines, String("The `CalciteHostV1` table for the plugin whose host state is at the address `host`, with the features `features`: the header, then each trampoline in ID order, `TABLE_WORDS` words in all, which the host keeps for as long as the plugin is loaded. The header packs two `u32`s a word, little-endian, as every system Calcite runs on is."), 0)
+    lines.push(String(#"pub fn table(host: u64, features: u64) -> List<u64> {"#))
+    lines.push(String("    var t: List<u64> = []"))
+    lines.push(String("    t.reserve(TABLE_WORDS)"))
+    lines.push(String("    t.push(u64(ABI_MAJOR) | (u64(ABI_MINOR) << 32))"))
+    lines.push(String("    t.push(u64(TABLE_BYTES) | (u64(FN_COUNT) << 32))"))
+    lines.push(String("    t.push(features)"))
+    lines.push(String("    t.push(host)"))
+    lines.push(String(#"    while t.len() < TABLE_WORDS {"#))
+    lines.push(String("        t.push(0)"))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    unsafe {"#))
+    lines.push(String("        let slots = t.as_mut_ptr().add(TABLE_HEADER_WORDS)"))
+    for f in sch.function {
+        var types: List<String> = [String("*u8"), String("u64")]
+        for w in fn_wires(f.copy()) {
+            types.push(calx_wire_type(w.kind.copy()))
+        }
+        lines.push("        slots.add({f.id}).cast<extern \"C\" fn({types.join(", ")}) -> i32>().write(host_{f.name})")
+    }
+    lines.push(String(#"    }"#))
+    lines.push(String("    return t"))
+    lines.push(String(#"}"#))
+    return "{lines.join("\n")}\n"
+}
+
+// ----------------------------------------------------------------------------------------------
 // The SDK's glue: plugins/sdk/abi.calx
 
 fn sdk_abi_param_type(t: Ty) -> String {
@@ -2906,6 +2981,7 @@ fn generate(sch: Schema) -> List<Gen> {
     var out: List<Gen> = [
         Gen { rel: String("src/plugin/abi_v1.calx"), text: gen_host(sch), calx: true },
         Gen { rel: String("src/plugin/wasm_v1.calx"), text: gen_wasm(sch), calx: true },
+        Gen { rel: String("src/plugin/native_v1.calx"), text: gen_native(sch), calx: true },
         Gen { rel: String("plugins/sdk/calx.toml"), text: gen_sdk_toml(sch), calx: false },
         Gen { rel: String("plugins/sdk/calcite.calx"), text: gen_sdk_root(sch), calx: true },
         Gen { rel: String("plugins/sdk/abi.calx"), text: gen_sdk_abi(sch), calx: true },

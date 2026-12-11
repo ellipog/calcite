@@ -98,3 +98,27 @@ Calcite では同一 Minecraft バージョン内の更新と、新しい Minecr
 - `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へバックアップし（`--no-backup` で省略可）、プラグインストア公開後はプラグイン更新も含みます（`--no-plugins` で省略可）。プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。利用可能な新バージョン一覧は `upgrade check` で確認できます。
 
 リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。`calcite.properties` で `auto-update=off|check|apply`（既定 `check`）、`auto-update-when=anytime|empty`、`auto-upgrade=false` を設定できます。
+
+## プラグイン {#plugins}
+
+プラグインは `server.properties` と同じ場所の `plugins/` に置きます：
+
+| 置くもの | 読み込まれ方 |
+| --- | --- |
+| `name.calcite` | バンドル：`plugin.toml`、`native/<システム>.so`、`.dll` または `.dylib` と、必要に応じて `plugin.wasm`、`src/`、`data/`、`assets/` を含む zip |
+| `name.so`、`name.dll`、`name.dylib` | ネイティブライブラリ。`plugin.toml` がある場合は隣に `name.toml` として置きます |
+| `plugin.toml` と `calx.toml` のあるフォルダー | ソース。`compile-source-plugins` が有効か `--dev` で起動したときにビルドされ、`cache/plugins/` にキャッシュされます |
+
+サーバーの起動時にプラグインは並列に読み込まれ、依存関係に必要な順番でロードされます。それぞれにかかった時間はコンソールに表示されます。パニックしたり `plugin-tick-budget-ms` を超えたりしたプラグインは、サーバーを止めずにそのプラグインだけが停止され、`crash-reports/plugin-<時刻>-<id>.txt` が書き出されます。`plugin-fault-window-seconds` 以内にこうした障害が `plugin-fault-limit` 回起きると無効化され、OP にチャットで通知されます。
+
+要求だけでは得られない権限は `plugins/capabilities.toml` で付与します。プラグインごとの予算もここで設定できます：
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+`unsafe` や `extern` を使ってビルドされた、または Calx 以外で書かれたネイティブコードは、`trusted-plugins` に記載したプラグインだけが読み込まれます。そのようなプラグインがサーバーをクラッシュさせた場合は、ほかのクラッシュ原因と同じように隔離され、`quarantine release <id>` を実行するまで再び読み込まれません。

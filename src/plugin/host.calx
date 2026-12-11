@@ -1,0 +1,362 @@
+/// The host side of one native plugin's calls into Calcite (P7.2, CAL-1563): `CoreHost`, which
+/// keeps the plugin's live invocation and serves the ABI's core functions through
+/// `plugin.abi_v1.HostV1`, `NativeMemory`, the plugin's memory as the process's own, and `route`,
+/// which the generated trampolines in `plugin.native_v1` call with the `host` pointer of the
+/// plugin's `CalciteHostV1` table.
+///
+/// A plugin's call runs in its own heap (`std.plugin`), and the host's code a trampoline runs is
+/// inside that call, so whatever it allocates is in the plugin's heap and is freed when the call
+/// ends (CLX-631). So `CoreHost` keeps nothing it makes during a call: what lasts past one, such as
+/// a log line or a call's output, is appended to a buffer the host made before the call, which
+/// stays the host's as it grows, and the host reads it once the call is over. Functions beyond the
+/// core group come from the providers and events that implement them (CAL-1566 and on); until
+/// then they give `STATUS_UNSUPPORTED`, as `HostV1`'s defaults do.
+module plugin.host
+
+import plugin.abi_v1.{ABI_VERSION, CtxToken, HostV1, Invocation, Memory, SCOPE_GLOBAL, STATUS_OK, STATUS_STALE_CONTEXT, dispatch}
+
+extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+
+/// How many bytes each of a plugin's call buffers holds before its first call, so a callback's
+/// first append grows a block of the host's rather than making one in the plugin's heap.
+pub const BUFFER_RESERVE: usize = 4096
+
+/// A plugin's memory as a native plugin has it: the process's own, read and written in place.
+/// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
+/// around, is refused.
+pub struct NativeMemory {}
+
+impl Memory for NativeMemory {
+    fn read(self, ptr: u64, len: u64) -> List<u8>? {
+        if len == 0 {
+            return some([])
+        }
+        if not self.fits(ptr, len) {
+            return none
+        }
+        let n = usize.wrap(len)
+        var out: List<u8> = []
+        out.reserve(n)
+        unsafe {
+            let cell: [u64; 1] = [ptr]
+            let from = cell.as_ptr().cast<*const u8>().read()
+            _ = memcpy(out.as_mut_ptr(), from, n)
+            out.set_len(n)
+        }
+        return some(out)
+    }
+
+    fn fits(self, ptr: u64, len: u64) -> bool {
+        return len == 0 or (ptr != 0 and ptr + len > ptr)
+    }
+
+    fn write(mut self, ptr: u64, data: List<u8>) -> bool {
+        if not self.fits(ptr, u64(data.len())) {
+            return false
+        }
+        if data.is_empty() {
+            return true
+        }
+        unsafe {
+            let cell: [u64; 1] = [ptr]
+            let to = cell.as_ptr().cast<*u8>().read()
+            _ = memcpy(to, data.as_ptr(), data.len())
+        }
+        return true
+    }
+}
+
+/// One line a plugin logged during a call.
+pub struct LogLine {
+    /// Its `LOG_LEVEL_` value.
+    pub level: u32
+    pub text: String
+}
+
+/// What a plugin's calls change between and during its invocations: the live invocation and the
+/// buffers made before each call, which callbacks only append to (CLX-631).
+pub struct CoreState {
+    // The token of the invocation running now, or 0 between calls.
+    live: u64 = 0
+    serial: u32 = 0
+    input: List<u8> = List<u8>()
+    out: List<u8> = List<u8>()
+    kept: List<u8> = List<u8>()
+    kept_set: bool = false
+    error: List<u8> = List<u8>()
+    // Each line logged: its level, its length as 4 bytes little-endian, then its UTF-8.
+    logs: List<u8> = List<u8>()
+}
+
+impl CoreState {
+    /// A state with its buffers made.
+    pub fn new() -> CoreState {
+        var s = CoreState {}
+        s.input.reserve(BUFFER_RESERVE)
+        s.out.reserve(BUFFER_RESERVE)
+        s.kept.reserve(BUFFER_RESERVE)
+        s.error.reserve(BUFFER_RESERVE)
+        s.logs.reserve(BUFFER_RESERVE)
+        return s
+    }
+
+    /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
+    /// the plugin's call is given. Called outside the plugin's heap, before its call.
+    pub fn begin(mut self, scope: u32, load: bool, input: List<u8>) -> CtxToken {
+        self.serial = (self.serial + 1) & 0xffffff
+        if self.serial == 0 {
+            self.serial = 1
+        }
+        let token = CtxToken.make(scope, load, self.serial, 0)
+        self.live = token.raw
+        self.input.clear()
+        self.input.extend(input)
+        self.out.clear()
+        self.kept.clear()
+        self.kept_set = false
+        self.error.clear()
+        return token
+    }
+
+    /// Ends the invocation, so its token is stale from now on.
+    pub fn end(mut self) {
+        self.live = 0
+        self.kept.clear()
+        self.kept_set = false
+    }
+
+    /// What the last call set as its output with `invocation_output`.
+    pub fn output(self) -> List<u8> {
+        return self.out.copy()
+    }
+
+    /// The lines logged since this was last asked, oldest first.
+    pub fn take_logs(mut self) -> List<LogLine> {
+        var lines: List<LogLine> = []
+        var at: usize = 0
+        let b = self.logs.copy()
+        while at + 5 <= b.len() {
+            let level = u32(b[at])
+            let n = usize(b[at + 1]) | (usize(b[at + 2]) << 8) | (usize(b[at + 3]) << 16) | (usize(b[at + 4]) << 24)
+            at += 5
+            if at + n > b.len() {
+                break
+            }
+            var raw: List<u8> = []
+            raw.extend(b[at..at + n])
+            lines.push(LogLine { level: level, text: String.from_utf8(raw) ?? String("?") })
+            at += n
+        }
+        self.logs.clear()
+        return lines
+    }
+}
+
+// The state at `addr`, borrowed from its box, which the caller hands back with `into_ptr`.
+unsafe fn state_at(addr: u64) -> Box<CoreState> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*CoreState>().read().to_box() }
+}
+
+/// The core functions for one plugin: its ID, grants and features, and the address of its
+/// `CoreState`, which a `HostBox` owns.
+pub struct CoreHost {
+    /// The plugin's ID.
+    pub id: String
+    /// The capabilities it's granted, one bit each.
+    pub granted: u64
+    /// The features this host provides.
+    pub features: u64
+    state: u64
+}
+
+impl HostV1 for CoreHost {
+    fn invocation(self, ctx: CtxToken) -> Invocation? {
+        let s = unsafe { state_at(self.state) }
+        let live = s.value.live
+        unsafe {
+            _ = s.into_ptr()
+        }
+        if live == 0 or ctx.raw != live {
+            return none
+        }
+        return some(Invocation { token: ctx, granted: self.granted, features: self.features })
+    }
+
+    fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
+        _ = ctx
+        var s = unsafe { state_at(self.state) }
+        s.value.kept.clear()
+        s.value.kept.extend(data)
+        s.value.kept_set = true
+        unsafe {
+            _ = s.into_ptr()
+        }
+    }
+
+    fn take_kept(mut self, ctx: CtxToken) -> List<u8>? {
+        _ = ctx
+        var s = unsafe { state_at(self.state) }
+        var got: List<u8>? = none
+        if s.value.kept_set {
+            got = some(s.value.kept.copy())
+            s.value.kept.clear()
+            s.value.kept_set = false
+        }
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return got
+    }
+
+    fn abi_version(mut self, ctx: CtxToken, out: mut u32) -> i32 {
+        _ = ctx
+        out = ABI_VERSION
+        return STATUS_OK
+    }
+
+    fn has_feature(mut self, ctx: CtxToken, feature: u32) -> i32 {
+        _ = ctx
+        return if feature < 64 and ((self.features >> u64(feature)) & 1) != 0 { 1 } else { 0 }
+    }
+
+    fn has_capability(mut self, ctx: CtxToken, capability: u32) -> i32 {
+        _ = ctx
+        return if capability < 64 and ((self.granted >> u64(capability)) & 1) != 0 { 1 } else { 0 }
+    }
+
+    fn last_error(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        _ = ctx
+        let s = unsafe { state_at(self.state) }
+        out.push_str(String.from_utf8(s.value.error.copy()) ?? String())
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return STATUS_OK
+    }
+
+    fn log(mut self, ctx: CtxToken, level: u32, message: String) -> i32 {
+        _ = ctx
+        let n = message.len()
+        var s = unsafe { state_at(self.state) }
+        s.value.logs.push(u8.wrap(level))
+        s.value.logs.push(u8.wrap(n))
+        s.value.logs.push(u8.wrap(n >> 8))
+        s.value.logs.push(u8.wrap(n >> 16))
+        s.value.logs.push(u8.wrap(n >> 24))
+        s.value.logs.extend(message.to_bytes())
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return STATUS_OK
+    }
+
+    fn plugin_id(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        _ = ctx
+        out.push_str(self.id)
+        return STATUS_OK
+    }
+
+    fn invocation_input(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        _ = ctx
+        let s = unsafe { state_at(self.state) }
+        out.extend(s.value.input.copy())
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return STATUS_OK
+    }
+
+    fn invocation_output(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
+        _ = ctx
+        var s = unsafe { state_at(self.state) }
+        s.value.out.clear()
+        s.value.out.extend(data)
+        unsafe {
+            _ = s.into_ptr()
+        }
+        return STATUS_OK
+    }
+}
+
+/// A native plugin's host and memory, which its table's `host` pointer points at, made before
+/// its first call, as a `dyn` is a box of its own.
+pub struct NativeCtx {
+    pub host: dyn HostV1
+    pub mem: dyn Memory
+}
+
+/// Runs ABI function `id` for the plugin whose `NativeCtx` is at the address `host`, with `ctx`
+/// and the call's arguments widened to `u64`: what the generated trampolines call. The context is
+/// borrowed from its box for the call and handed back, never freed here.
+pub fn route(host: u64, id: u32, ctx: u64, args: List<u64>) -> i32 {
+    if host == 0 {
+        return STATUS_STALE_CONTEXT
+    }
+    unsafe {
+        let cell: [u64; 1] = [host]
+        var b = cell.as_ptr().cast<*NativeCtx>().read().to_box()
+        let status = dispatch(mut b.value.host, mut b.value.mem, id, CtxToken { raw: ctx }, args)
+        _ = b.into_ptr()
+        return status
+    }
+}
+
+/// One native plugin's host state, in boxes of their own so their addresses stay put for its
+/// table, freed when it's dropped.
+pub struct HostBox {
+    ctx: Box<NativeCtx>
+    state: Box<CoreState>
+    at: u64
+}
+
+impl HostBox {
+    /// The core host for plugin `id`, granted `granted`, on a host with `features`.
+    pub fn new(id: own String, granted: u64, features: u64) -> HostBox {
+        unsafe {
+            let sp = Box(CoreState.new()).into_ptr()
+            let state_addr = u64(sp.addr())
+            let state = sp.to_box()
+            let core = CoreHost { id: id, granted: granted, features: features, state: state_addr }
+            let cp = Box(NativeCtx { host: core, mem: NativeMemory {} }).into_ptr()
+            let at = u64(cp.addr())
+            return HostBox { ctx: cp.to_box(), state: state, at: at }
+        }
+    }
+
+    /// The address the table's `host` pointer holds.
+    pub fn addr(self) -> u64 {
+        return self.at
+    }
+
+    /// Starts an invocation, as `CoreState.begin` does.
+    pub fn begin(mut self, scope: u32, load: bool, input: List<u8>) -> CtxToken {
+        return self.state.value.begin(scope, load, input)
+    }
+
+    /// The token for the plugin's load, in the global scope.
+    pub fn begin_load(mut self) -> CtxToken {
+        return self.state.value.begin(SCOPE_GLOBAL, true, [])
+    }
+
+    /// Ends the invocation.
+    pub fn end(mut self) {
+        self.state.value.end()
+    }
+
+    /// The last call's output.
+    pub fn output(self) -> List<u8> {
+        return self.state.value.output()
+    }
+
+    /// The lines logged since this was last asked.
+    pub fn take_logs(mut self) -> List<LogLine> {
+        return self.state.value.take_logs()
+    }
+
+    /// Runs ABI function `id` with the plugin's host and memory, as a trampoline does, for tests
+    /// and for the host's own calls through the ABI.
+    pub fn dispatch(mut self, id: u32, ctx: CtxToken, args: List<u64>) -> i32 {
+        return dispatch(mut self.ctx.value.host, mut self.ctx.value.mem, id, ctx, args)
+    }
+}
