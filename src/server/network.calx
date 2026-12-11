@@ -224,6 +224,7 @@ import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, L
 import world.lent_world.{LentWorld}
 import world.containers.{chest_connected_pos}
 import worldgen.generator.{GenTime, setup_data, start_template_service}
+import worldgen.debug_gen.{MOB_BABY_Y, MOB_Y, debug_entity_index}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
 import worldgen.features.{FeatureCheck}
@@ -5319,8 +5320,6 @@ impl Network {
             level.entities_load = true
             level.the_end = given.dims[d].id.namespace == "minecraft" and given.dims[d].id.path == String("the_end")
             level.sea = given.dims[d].sea_level
-            // Every level of the debug world is, as its Overworld's generator makes it (CAL-499).
-            level.debug = given.dims[0].debug
             if let flat = given.dims[d].ground.take_chunk() {
                 level.ground(flat)
             }
@@ -6004,6 +6003,11 @@ impl Network {
                 self.levels[d].light_as_recorded()
             }
         }
+        // `MinecraftServer.createLevels` (CAL-1541): a debug world opens frozen on every load,
+        // whether or not it has already been initialized.
+        if not self.world.dims.is_empty() and self.world.dims[0].debug {
+            self.tick_rate.frozen = true
+        }
         var chosen = true
         if let d = self.level_data {
             chosen = d.initialized
@@ -6025,9 +6029,10 @@ impl Network {
         }
     }
 
-    // `setupDebugLevel`, as a new debug world is made (CAL-499): its difficulty locked, no
-    // weather, the Overworld's clock at noon, and players in spectator. It's made peaceful too,
-    // but `loadLevel` then runs `forceDifficulty`, `setDifficulty(properties', true)`, so it keeps
+    // `setupDebugLevel`, as a new debug world is made (CAL-499, CAL-1541): its difficulty locked,
+    // `advance_weather`, `advance_time`, `spawn_wandering_traders` and `tnt_explodes` false, the
+    // Overworld's clock at noon, and players in spectator. Vanilla sets difficulty to normal too,
+    // then `loadLevel` runs `forceDifficulty`, `setDifficulty(properties', true)`, so it keeps
     // the difficulty Calcite forced as it started (CAL-1128).
     fn setup_debug_level(mut self) {
         if let kept = self.level_data.take() {
@@ -6039,6 +6044,22 @@ impl Network {
         self.world.settings.game_type = GameType.Spectator
         self.world.game_rules.set(String("advance_weather"), 0)
         self.world.advance_weather = false
+        self.world.game_rules.set(String("advance_time"), 0)
+        self.world.advance_time = false
+        self.world.game_rules.set(String("spawn_wandering_traders"), 0)
+        self.world.spawn_rules.traders = false
+        self.world.game_rules.set(String("tnt_explodes"), 0)
+        self.world.explosions.tnt_explodes = false
+        for d in 0..self.levels.len() {
+            self.levels[d].tnt_explodes = false
+        }
+        for d in 0..self.entities.len() {
+            if let had = self.entities[d].take() {
+                var es = had
+                es.list.tnt_explodes = false
+                self.entities[d] = some(es)
+            }
+        }
         if let r = self.world.registries.copy() {
             if let c = r.value.find(String("world_clock")) {
                 if let id = r.value.synced[c].id(Identifier { namespace: "minecraft", path: "overworld" }) {
@@ -9663,12 +9684,10 @@ impl Network {
         // time's moved on (D322): each block's tick as its class has it (D335), and water and
         // lava flow (D328).
         // The item codecs lent for what a crafter crafts (CAL-338).
-        // None in the debug world, `isDebug` (CAL-499).
-        let debug = self.world.dims[0].debug
         // What an exploration map rolled in the level's tick draws as water (CAL-899).
         let watery = self.watery_biomes()
         let p_bt_0 = self.profiler.clock_ns()
-        if runs and not debug {
+        if runs {
             self.levels[d].items = self.items.take()
             let shared = if let set = self.commands { set.tree.items.copy() } else { none }
             self.levels[d].shared_items = shared
@@ -9788,7 +9807,7 @@ impl Network {
         }
         self.make_drops(d)
         self.send_level_events(d)
-        // The chunk source's tick: its tickets, then `tickChunks`, none in the debug world, with
+        // The chunk source's tick: its tickets, then `tickChunks`, with
         // the blocks set as the chunks ticked broadcast after (D321), then what unloads.
         let p_chk_0 = self.profiler.clock_ns()
         self.levels[d].tick_tickets_with(runs)
@@ -9797,7 +9816,7 @@ impl Network {
         // What stopped being full in that run stops being tracked there and then, before the
         // chunks tick and the chunk map's tick sends what changed (CAL-934).
         self.entity_drops(d)
-        if runs and not debug {
+        if runs {
             self.lend_loot(d)
             self.maps_to(d, watery)
             self.tick_chunks(d)
@@ -16528,15 +16547,21 @@ impl Network {
     }
 
     // Starts the search for where a player new to the world, or respawning without a bed,
-    // goes, in the level `d`, about `origin`, `PlayerSpawnFinder.findSpawn`: in adventure mode
-    // `origin`, moved up or down to where they fit in what's loaded and what may be collided
-    // with, `spawn_colliders` (CAL-1135); otherwise from a random candidate around it, which goes on as each candidate's chunk loads (D428). How far around
-    // it goes is held to the distance to the level's own border (CAL-705).
+    // goes, in the level `d`, about `origin`, `PlayerSpawnFinder.findSpawn`: in spectator mode
+    // `origin`'s bottom centre directly (CAL-1541); in adventure mode `origin`, moved up or down
+    // to where they fit in what's loaded and what may be collided with, `spawn_colliders`
+    // (CAL-1135); otherwise from a random candidate around it, which goes on as each candidate's
+    // chunk loads (D428). How far around it goes is held to the distance to the level's own border
+    // (CAL-705).
     fn search_new_spawn(mut self, con: mut Connection, d: usize, origin: BlockPos) {
         if self.collisions == none {
             self.collisions = some(CollisionStates.new())
         }
         con.prepare.dim = d
+        if self.world.settings.game_type == GameType.Spectator {
+            con.prepare.place(f64(origin.x) + 0.5, f64(origin.y), f64(origin.z) + 0.5)
+            return
+        }
         if self.world.settings.game_type == GameType.Adventure {
             var y = origin.y
             if let states = self.collisions {
@@ -50959,6 +50984,10 @@ impl Network {
         if ready.is_empty() {
             return
         }
+        if self.world.dims[d].debug {
+            self.debug_generation_spawns(d, ready)
+            return
+        }
         // The random sequences with it, as what spawns may roll its gear.
         self.sequences_to(d)
         if not self.world.spawn_rules.mobs or not self.world.natural_ready() or not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
@@ -51039,6 +51068,110 @@ impl Network {
         self.entity_seeds = maker.seeds
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
+        if not generated_batch.is_empty() {
+            var es = self.take_entities(d)
+            while let (k, made) = generated_batch.pop() {
+                es.generated.insert(k, made)
+            }
+            self.put_entities(d, es)
+        }
+    }
+
+    // `DebugLevelSource.spawnOriginalMobs` (CAL-1541): for each chunk in `ready`, walks x in
+    // 0..16, z in 0..16 and spawns the entity at `debug_entity_index(count, wx, wz)` at y 70
+    // (plus an age-locked baby at y 76 for `AgeableMob`s whose `canBeABaby()` is true). Each
+    // entity is serialized into `es.generated` just as `ProtoChunk.addEntity` saves it, so
+    // `add_generated` loads it via `postLoadProtoChunk` when the chunk comes full.
+    fn debug_generation_spawns(mut self, d: usize, ready: List<(ChunkPos, bool)>) {
+        let paths = builtin_entries(7)
+        let count = u32.wrap(paths.len())
+        let facts_table = type_facts()
+        let peaceful = self.world.settings.difficulty == Difficulty.Peaceful
+        let can_mobs = self.living_ready(d) and self.mob_facts_ready()
+        let lf = if can_mobs { self.living_facts.take() } else { none }
+        let mf = if can_mobs { self.mob_facts.take() } else { none }
+        let base = self.entity_base
+        var generated_batch = List<(i64, List<Tag>)>()
+        for (pos, _) in ready {
+            var made = List<Tag>()
+            let xo = pos.x * 16
+            let zo = pos.z * 16
+            for x in 0..16 {
+                for z in 0..16 {
+                    let wx = xo + x
+                    let wz = zo + z
+                    let idx = debug_entity_index(count, wx, wz) else continue
+                    let i = usize(idx)
+                    let path = paths[i].copy()
+                    let full_id = "minecraft:{path}"
+                    if full_id == "minecraft:player" {
+                        continue
+                    }
+                    if peaceful and i < facts_table.len() and facts_table[i].flags & PEACEFUL == 0 {
+                        continue
+                    }
+                    // `EntityTypes` marked `.noSave()`: `Entity.save` returns false, leaving an
+                    // empty compound in `ProtoChunk.entities` which `postLoadProtoChunk` skips.
+                    if full_id == "minecraft:leash_knot" or full_id == "minecraft:lightning_bolt" or full_id == "minecraft:fishing_bobber" {
+                        made.push(Tag.Compound(JavaHashMap<String, Tag>()))
+                        continue
+                    }
+                    if let species = species_named(full_id.copy()) {
+                        if let l = lf {
+                            if let m = mf {
+                                let px = if species == SHULKER { f64(wx) + 0.5 } else { f64(wx) }
+                                let pz = if species == SHULKER { f64(wz) + 0.5 } else { f64(wz) }
+                                let adult_seed = if let b = base {
+                                    debug_entity_uuid_seed(b, wx, MOB_Y, wz, idx)
+                                } else {
+                                    self.entity_seeds += 1
+                                    mix_stafford13(self.entity_seeds)
+                                }
+                                var adult = Mob.made(l, m, species, idx, 0, adult_seed, px, f64(MOB_Y), pz)
+                                adult.prepare_debug_spawn(path.copy(), false)
+                                if let b = base {
+                                    adult.seed_added(debug_entity_uuid_seed(b, wx, MOB_Y, wz, idx))
+                                }
+                                let baby_ok = adult.can_be_a_baby()
+                                made.push(adult.saved())
+                                if baby_ok {
+                                    let baby_seed = if let b = base {
+                                        debug_entity_uuid_seed(b, wx, MOB_BABY_Y, wz, idx)
+                                    } else {
+                                        self.entity_seeds += 1
+                                        mix_stafford13(self.entity_seeds)
+                                    }
+                                    var baby = Mob.made(l, m, species, idx, 0, baby_seed, px, f64(MOB_BABY_Y), pz)
+                                    baby.prepare_debug_spawn(path.copy(), true)
+                                    if let b = base {
+                                        baby.seed_added(debug_entity_uuid_seed(b, wx, MOB_BABY_Y, wz, idx))
+                                    }
+                                    made.push(baby.saved())
+                                }
+                                continue
+                            }
+                        }
+                    }
+                    let non_mob_seed = if let b = base {
+                        debug_non_mob_uuid_seed(b, full_id.copy(), wx, MOB_Y, wz, idx)
+                    } else {
+                        self.entity_seeds += 1
+                        mix_stafford13(self.entity_seeds)
+                    }
+                    made.push(debug_non_mob_tag(full_id, path, wx, MOB_Y, wz, non_mob_seed))
+                }
+            }
+            self.levels[d].spawned(pos)
+            if not made.is_empty() {
+                generated_batch.push((pos.pack(), made))
+            }
+        }
+        if lf != none {
+            self.living_facts = lf
+        }
+        if mf != none {
+            self.mob_facts = mf
+        }
         if not generated_batch.is_empty() {
             var es = self.take_entities(d)
             while let (k, made) = generated_batch.pop() {
@@ -84958,10 +85091,6 @@ impl Network {
         if not self.chunks_loaded(fd, x0, z0, x1, z1) or not self.chunks_loaded(td, dx, dz, to_x, to_z) {
             fail Failure.alone(Component.translatable("argument.pos.unloaded", []))
         }
-        // Nothing's set in the debug world (CAL-499).
-        if self.levels[td].debug {
-            fail Failure.alone(Component.translatable("commands.clone.failed", []))
-        }
         let shared = self.levels[td].shared_env() else fail Failure.alone(Component.literal(cmd_cant_set_blocks(self.active_cmd_locale)))
         let Env { facts: f, .. } = shared.value
         let air = f.ids.air_state
@@ -92954,10 +93083,6 @@ impl Network {
 
     fn setblock_command(mut self, source: Source, at: own Coordinates, input: own BlockInput, mode: own String) -> i32 ! Failure {
         let (x, y, z, d) = try self.held_pos(source, at)
-        // Nothing's set in the debug world (CAL-499).
-        if self.levels[d].debug {
-            fail Failure.alone(Component.translatable("commands.setblock.failed", []))
-        }
         // The block's chunk read where it's still loading, as its first read waits (CAL-1250).
         try self.chunk_read_now(d, x, z)
         let shared = self.levels[d].shared_env() else fail Failure.alone(Component.literal(cmd_cant_set_blocks(self.active_cmd_locale)))
@@ -93766,10 +93891,6 @@ impl Network {
         let limit = self.world.max_block_modifications
         if area > i64(limit) {
             fail Failure.alone(Component.translatable_args("commands.fill.toobig", [Argument.Number(Tag.Int(limit)), Argument.Number(Tag.Long(area))]))
-        }
-        // Nothing's set in the debug world (CAL-499).
-        if self.levels[d].debug {
-            fail Failure.alone(Component.translatable("commands.fill.failed", []))
         }
         let shared = self.levels[d].shared_env() else fail Failure.alone(Component.literal(cmd_cant_set_blocks(self.active_cmd_locale)))
         let Env { facts: f, .. } = shared.value
@@ -116619,6 +116740,54 @@ fn generated_uuid(base: i64, data: mut JavaHashMap<String, Tag>) {
     var random = LegacyRandom.new(mix_stafford13(base ^ packed))
     let (most, least) = insecure_uuid(mut random)
     data.insert("UUID", Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
+}
+
+// Deterministic UUID seed for a `DebugLevelSource.spawnOriginalMobs` entity at block `(wx, wy, wz)`
+// of registry type `type_id`, matching the rig agent's `Entities.generated` (CAL-1541).
+fn debug_entity_uuid_seed(base: i64, wx: i32, wy: i32, wz: i32, type_id: u32) -> i64 {
+    let at = BlockPos { x: wx, y: wy, z: wz }.pack()
+    return mix_stafford13(mix_stafford13(base ^ at) + i64(type_id))
+}
+
+fn debug_non_mob_uuid_seed(base: i64, full_id: String, wx: i32, wy: i32, wz: i32, type_id: u32) -> i64 {
+    if full_id == "minecraft:end_crystal" {
+        let packed = (i64(wx) & 4294967295) | (i64(wz) << 32)
+        return mix_stafford13(base ^ packed)
+    }
+    if full_id.ends_with("minecart") {
+        let packed = BlockPos { x: wx, y: wy, z: wz }.pack()
+        return mix_stafford13(base ^ packed)
+    }
+    return debug_entity_uuid_seed(base, wx, wy, wz, type_id)
+}
+
+// Serialized `ProtoChunk.addEntity` tag for a non-mob `DebugLevelSource.spawnOriginalMobs` entity
+// (CAL-1541): position `(wx, wy, wz)`, `yRot = 0`, `Invulnerable: 1b`, translatable `CustomName`,
+// deterministic `UUID` from `seed`, and `BlockAttachedEntity` defaults where `load_onto` needs
+// them (`block_pos` and default south facing).
+fn debug_non_mob_tag(full_id: String, path: String, wx: i32, wy: i32, wz: i32, seed: i64) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(full_id.copy()))
+    m.insert(String("Pos"), Tag.List([Tag.Double(f64(wx)), Tag.Double(f64(wy)), Tag.Double(f64(wz))]))
+    m.insert(String("Rotation"), Tag.List([Tag.Float(0.0f32), Tag.Float(0.0f32)]))
+    m.insert(String("Invulnerable"), Tag.Byte(1i8))
+    var name = JavaHashMap<String, Tag>()
+    name.insert(String("translate"), Tag.Str("entity.minecraft.{path}"))
+    m.insert(String("CustomName"), Tag.Compound(name))
+    var random = LegacyRandom.new(seed)
+    let (most, least) = insecure_uuid(mut random)
+    m.insert(String("UUID"), Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
+    if full_id == "minecraft:item_frame" or full_id == "minecraft:glow_item_frame" {
+        m.insert(String("block_pos"), Tag.IntArray([wx, wy, wz]))
+        m.insert(String("Facing"), Tag.Byte(3i8))
+        m.insert(String("ItemDropChance"), Tag.Float(1.0f32))
+    } else if full_id == "minecraft:painting" {
+        m.insert(String("block_pos"), Tag.IntArray([wx, wy, wz]))
+        m.insert(String("facing"), Tag.Byte(0i8))
+    } else if full_id == "minecraft:cushion" {
+        m.insert(String("block_pos"), Tag.IntArray([wx, wy, wz]))
+    }
+    return Tag.Compound(m)
 }
 
 // The block a minecart saved as `data` is in, `BlockPos.asLong`; none for anything else.
