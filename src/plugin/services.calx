@@ -124,6 +124,7 @@ pub struct Firing {
 
 // A scheduled task.
 struct Scheduled {
+    order: u64 = 0
     plugin: String
     follows: Follows
     due: i64
@@ -132,9 +133,17 @@ struct Scheduled {
     captures: List<u8>
 }
 
+struct RegionalTasks {
+    serial: u64 = 0
+    pending: List<(u64, Scheduled)> = []
+    canceled: Set<u64> = Set<u64>()
+}
+
 /// Every plugin's tasks.
 pub struct Scheduler {
     next_id: u64
+    order: u64 = 0
+    regions: SortedMap<u32, RegionalTasks> = SortedMap<u32, RegionalTasks>()
     tasks: SortedMap<u64, Scheduled>
 }
 
@@ -150,19 +159,82 @@ impl Scheduler {
     /// Schedules `plugin`'s task to fire `delay` ticks after tick `now`, at least one, then every
     /// `period` ticks unless it's 0: its ID, or `bad_argument` where the plugin has
     /// `MAX_TASKS` already.
-    pub fn schedule(mut self, plugin: String, follows: Follows, now: i64, delay: u32, period: u32, callback: u32, captures: List<u8>) -> (i32, u64) {
-        if self.count(plugin) >= MAX_TASKS {
+    pub fn schedule(mut self, plugin: String, follows: Follows, now: i64, delay: u32, period: u32, callback: u32, captures: List<u8>, region: u32? = none) -> (i32, u64) {
+        let active = self.count(plugin)
+        if active >= MAX_TASKS {
+            return (STATUS_BAD_ARGUMENT, 0)
+        }
+        let wait: i64 = if delay == 0 { 1 } else { i64(delay) }
+        var task = Scheduled { plugin: plugin.copy(), follows: follows.copy(), due: now + wait, period: period, callback: callback, captures: captures.copy() }
+        if let r = region {
+            if not self.regions.contains(r) {
+                self.regions.insert(r, RegionalTasks {})
+            }
+            var queued = 0usize
+            for (_, t) in self.regions[r].pending {
+                if t.plugin == plugin {
+                    queued += 1
+                }
+            }
+            if active + queued >= MAX_TASKS or self.regions[r].serial == 0xfffffe {
+                return (STATUS_BAD_ARGUMENT, 0)
+            }
+            // The low word identifies the region, generation one is global.
+            self.regions[r].serial += 1
+            let id = (self.regions[r].serial << 32) | u64(r)
+            self.regions[r].pending.push((id, task))
+            return (STATUS_OK, id)
+        }
+        if self.next_id > 0xffffffff {
             return (STATUS_BAD_ARGUMENT, 0)
         }
         let id = self.next_id
         self.next_id += 1
-        let wait: i64 = if delay == 0 { 1 } else { i64(delay) }
-        self.tasks.insert(id, Scheduled { plugin: plugin.copy(), follows: follows.copy(), due: now + wait, period: period, callback: callback, captures: captures.copy() })
+        self.order += 1
+        task.order = self.order
+        self.tasks.insert(id, task)
         return (STATUS_OK, id)
     }
 
+    /// Commit cancellations and then schedules in region and submission order.
+    pub fn barrier(mut self) {
+        for q in mut self.regions.values() {
+            for id in q.canceled {
+                _ = self.tasks.remove(id)
+            }
+            q.canceled = Set<u64>()
+        }
+        var counts = Map<String, usize>()
+        for (_, t) in self.tasks {
+            counts.insert(t.plugin.copy(), (counts.get(t.plugin) ?? 0) + 1)
+        }
+        for q in mut self.regions.values() {
+            for (id, t) in q.pending {
+                let n = counts.get(t.plugin) ?? 0
+                if n < MAX_TASKS {
+                    counts.insert(t.plugin.copy(), n + 1)
+                    self.order += 1
+                    var task = t.copy()
+                    task.order = self.order
+                    self.tasks.insert(id, task)
+                }
+            }
+            q.pending.clear()
+        }
+    }
+
     /// Cancels `plugin`'s task `id`: `STATUS_OK`, or `not_found` where it has none by that ID.
-    pub fn cancel(mut self, plugin: String, id: u64) -> i32 {
+    pub fn cancel(mut self, plugin: String, id: u64, region: u32? = none) -> i32 {
+        if let r = region {
+            if not self.regions.contains(r) {
+                self.regions.insert(r, RegionalTasks {})
+            }
+            let before = self.regions[r].pending.len()
+            self.regions[r].pending.retain(|item| item.0 != id or item.1.plugin != plugin)
+            if before != self.regions[r].pending.len() {
+                return STATUS_OK
+            }
+        }
         var mine = false
         if let t = self.tasks.find(id) {
             mine = t.plugin == plugin
@@ -170,7 +242,14 @@ impl Scheduler {
         if not mine {
             return STATUS_NOT_FOUND
         }
-        _ = self.tasks.remove(id)
+        if let r = region {
+            if self.regions[r].canceled.contains(id) {
+                return STATUS_NOT_FOUND
+            }
+            self.regions[r].canceled.insert(id)
+        } else {
+            _ = self.tasks.remove(id)
+        }
         return STATUS_OK
     }
 
@@ -188,15 +267,15 @@ impl Scheduler {
     /// The tasks due at tick `tick`, in the order they're due and then scheduled. A repeating one
     /// is due again `period` ticks on; the rest are done.
     pub fn due(mut self, tick: i64) -> List<Firing> {
-        var hits = List<(i64, u64)>()
+        var hits = List<(i64, u64, u64)>()
         for (id, t) in self.tasks {
             if t.due <= tick {
-                hits.push((t.due, id))
+                hits.push((t.due, t.order, id))
             }
         }
         hits.sort()
         var out = List<Firing>()
-        for (_, id) in hits {
+        for (_, _, id) in hits {
             let t = self.tasks.remove(id) else continue
             out.push(Firing { plugin: t.plugin.copy(), id: id, follows: t.follows.copy(), callback: t.callback, captures: t.captures.copy() })
             if t.period > 0 {
@@ -210,6 +289,9 @@ impl Scheduler {
 
     /// Drops the tasks that follow `follows`, as it goes away.
     pub fn drop_owner(mut self, follows: Follows) {
+        for q in mut self.regions.values() {
+            q.pending.retain(|item| item.1.follows != follows)
+        }
         var gone = List<u64>()
         for (id, t) in self.tasks {
             if t.follows == follows {
@@ -223,6 +305,9 @@ impl Scheduler {
 
     /// Drops every task `plugin` has, as it unloads.
     pub fn drop_plugin(mut self, plugin: String) {
+        for q in mut self.regions.values() {
+            q.pending.retain(|item| item.1.plugin != plugin)
+        }
         var gone = List<u64>()
         for (id, t) in self.tasks {
             if t.plugin == plugin {
@@ -289,15 +374,21 @@ pub interface Finder {
 /// A message handed over at the barrier: where it goes, the sender's ID, and the message.
 pub struct Delivery {
     pub to: Place
-    pub from: u32
+    pub from: u32?
     pub message: Message
 }
+
+/// Oldest messages win when a target stays unavailable.
+pub const MAX_RETAINED: usize = 1024
+const MAX_RETAINED_BYTES: usize = 8388608
 
 /// The plugins' mail: each sender's outbox for the tick, and the messages kept for an offline
 /// player or a chunk that's to load.
 pub struct Post {
     outboxes: SortedMap<u32, Outbox<u32, Message>>
-    kept: List<(u32, Message)>
+    global: List<Message> = []
+    kept: List<(u32?, Message)>
+    retained_bytes: usize = 0
     /// How many messages were dropped, as their targets were nowhere they could reach.
     pub dropped: u64
 }
@@ -308,18 +399,22 @@ impl Post {
         return Post { outboxes: SortedMap<u32, Outbox<u32, Message>>(), kept: [], dropped: 0 }
     }
 
-    /// Sends `message` from the sender `from`, a region's ID or 0 for the global phase. Only the
+    /// Sends `message` from the sender `from`, a region's ID or none for the global phase. Only the
     /// region itself or the global phase sends from an ID, so each outbox has one writer.
-    pub fn send(mut self, from: u32, message: own Message) {
-        if not self.outboxes.contains(from) {
-            self.outboxes.insert(from, Outbox<u32, Message>.new())
+    pub fn send(mut self, from: u32?, message: own Message) {
+        let r = from else {
+            self.global.push(message)
+            return
         }
-        self.outboxes[from].send(0, message)
+        if not self.outboxes.contains(r) {
+            self.outboxes.insert(r, Outbox<u32, Message>.new())
+        }
+        self.outboxes[r].send(0, message)
     }
 
     /// How many messages wait in the outboxes and are kept.
     pub fn waiting(self) -> usize {
-        var n = self.kept.len()
+        var n = self.kept.len() + self.global.len()
         for (_, o) in self.outboxes {
             n += o.len()
         }
@@ -333,12 +428,17 @@ impl Post {
         var out = List<Delivery>()
         let before = self.kept.copy()
         self.kept = []
+        self.retained_bytes = 0
         for (from, m) in before {
             self.route(finder, from, m.copy(), mut out)
         }
+        for m in self.global.copy() {
+            self.route(finder, none, m.copy(), mut out)
+        }
+        self.global.clear()
         var mail = self.collect()
         while let letter = mail.next() {
-            self.route(finder, letter.from, letter.message, mut out)
+            self.route(finder, some(letter.from), letter.message, mut out)
         }
         return out
     }
@@ -355,18 +455,13 @@ impl Post {
         return mail
     }
 
-    fn route(mut self, finder: dyn Finder, from: u32, m: own Message, out: mut List<Delivery>) {
+    fn route(mut self, finder: dyn Finder, from: u32?, m: own Message, out: mut List<Delivery>) {
         let place = finder.place_of(m.target)
         match place {
-            Place.Offline => {
-                if m.flags & KEEP_OFFLINE != 0 {
-                    self.kept.push((from, m))
-                } else {
-                    self.dropped += 1
-                }
-            },
-            Place.Unloaded => {
-                if m.flags & LOAD_CHUNK != 0 {
+            Place.Offline | Place.Unloaded => {
+                let flag = if place == Place.Offline { KEEP_OFFLINE } else { LOAD_CHUNK }
+                if m.flags & flag != 0 and self.kept.len() < MAX_RETAINED and m.payload.len() <= MAX_RETAINED_BYTES - self.retained_bytes {
+                    self.retained_bytes += m.payload.len()
                     self.kept.push((from, m))
                 } else {
                     self.dropped += 1
@@ -393,10 +488,11 @@ impl Post {
     /// Drops every message for or from `plugin`, as it unloads.
     pub fn drop_plugin(mut self, plugin: String) {
         self.kept.retain(|item| item.1.plugin != plugin and item.1.from_plugin != plugin)
+        self.global.retain(|m| m.plugin != plugin and m.from_plugin != plugin)
         var mail = self.collect()
         while let letter = mail.next() {
             if letter.message.plugin != plugin and letter.message.from_plugin != plugin {
-                self.send(letter.from, letter.message)
+                self.send(some(letter.from), letter.message)
             }
         }
     }
