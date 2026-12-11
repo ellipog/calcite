@@ -50,6 +50,10 @@ Calcite's own commands come after vanilla's:
 | Command | What it does |
 | --- | --- |
 | `gmc`, `gms`, `gma`, `gmsp` `[<player>]` | Short for `gamemode creative`, `survival`, `adventure` and `spectator` |
+| `tps` | Live TPS (5s, 10s, 1m, 5m, 15m), 10s MSPT, CPU, and RAM |
+| `mspt` | Tick time percentiles (avg, p50, p95, p99, max) over 10s, 1m, and 5m, plus top tick phases |
+| `health` (or `calcite health`) | Server health snapshot: TPS, MSPT, CPU, RAM, per-dimension counts, worker queues, and spikes |
+| `profile ...` (or `calcite profile ...`) | Built-in profiler: `start`, `stop`, `status`, `cancel`, `spikes`, `entities`, `chunks`, `monitor`, `open`, `share` ([Profiling](profiling.md)) |
 | `pregen ...` | Generates an area ahead of time ([Pregenerating chunks](../pregen.md)) |
 | `calcite flyspeed [<speed>]` | A player's flying speed as a multiple of vanilla's, up to 1,000, for testing. While they fly, how far a move may go before it's too quick grows with it, so a fast flight isn't sent back |
 | `calcite dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |

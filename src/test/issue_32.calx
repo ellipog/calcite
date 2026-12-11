@@ -3,18 +3,38 @@
 /// 2. `RestStore.has_block_entities` & `Columns.ensure_block_entities` one-shot NBT hydration
 /// 3. `CartLoot.table: Shared<String>`, `Minecart.detector_output` unlooted fast path,
 ///    `Entities.hopper_world_back_carts`, and `Entities.cart_output_of`
+/// 4. `RestStore.block_entity_at`, one block entity read out of a held rest by its place
+/// 5. `ItemCodecs.shared_default`, an item's default components found from the shared ones
+/// 6. `ItemCodecs.has_enchantments` & `Entities.mob_wears_enchanted`
+/// 7. `Entities.fast_hard_boxes` collider fast path (0, 1, 2+, >64, dead/hidden/riding)
+/// 8. In-place mob pushing (`push_pair`, `mob_pushable`, `pushed_by_player`)
 module test.issue_32
 
+import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
+import random.source.{RandomSource}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import server.log.{Entry}
 import server.play.{block_states}
+import storage.chunk.{ChunkRest, PackedRest, RestStore}
 import test.support.hostile.{load_vanilla_data}
-import world.entities.{Entities}
+import world.attributes.{Wearing}
+import world.block_entity_updates.{place_of}
+import world.boat.{Boat}
+import world.body.{BodyFacts, EntitySound}
+import world.collision.{Aabb, CollisionBlocks}
+import world.entities.{Entities, EntityTicking, StackSizes}
+import world.experience_orb.{Follower}
 import world.hopper_reach.{HopperWorld, ReachedBox}
-import world.living.{LivingFacts, Listening}
+import world.inside.{GatewayExit, Gateways, Rain}
+import world.living.{LivingFacts, Listening, Warding}
+import world.loot.{LootParams}
 import world.minecart.{Minecart}
-import world.mob.{ALLAY, Mob}
+import world.mob.{ALLAY, HAPPY_GHAST, Mob, MobLight, SHULKER, ZOMBIE}
+import world.movement.{MovementStates}
+import world.navigation.{NavLevel, SentBlock}
+import world.pos.{BlockPos, ChunkPos}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
 
@@ -85,5 +105,323 @@ pub fn main() {
     let after = es.cart_output_of(20, f) ?? panic("cart_output_of after update missing")
     check(after.n > 0 and after.loot == none, String("cart_output_of reflects unpacked items and cleared loot_table"))
 
+    block_entity_lookup()
+    item_defaults(v.registries)
+    enchantment_checks(v.registries, lf, mf)
+    collider_fast_path(lf, mf)
+    in_place_pushing(f, lf, mf)
+
     println("ok")
+}
+
+// The block entity at `pos` in the chunk at `k`'s rest as reading all of them and keeping the
+// last whose `x`, `y` and `z` are `pos`'s finds it, as a level looked a held one up before #32.
+fn read_all_at(store: RestStore, k: i64, pos: BlockPos) -> Tag? {
+    var found: Tag? = none
+    for t in store.block_entities(k) {
+        if place_of(t) == some(pos) {
+            found = some(t.copy())
+        }
+    }
+    return found
+}
+
+// 4. `RestStore.block_entity_at` finds the same block entity as reading all of a rest's: the last
+//    at a place where two are, only by the ints `x`, `y` and `z` at its top, whatever else it
+//    holds, and none where none is or the chunk has none, whether the rest came with where its
+//    block entities start or not.
+fn block_entity_lookup() {
+    var rest = ChunkRest.empty(24)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:chest\",x:1,y:2,z:3,Items:[\{Slot:0b,id:\"minecraft:stone\",count:5\}],CustomName:\"x\"\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:spawner\",x:-20,y:-64,z:-1,SpawnData:\{entity:\{id:\"minecraft:zombie\",x:1,y:2,z:3\}\},Delay:20s,b:[B;1b,2b],i:[I;7,8],l:[L;9L],f:1.5f,d:2.5d,n:[[1,2],[]],e:[]\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:hopper\",z:3,TransferCooldown:0,y:2,x:1\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:barrel\",x:7s,y:8,z:9\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:sign\",xx:5,y:5,z:6,x:4,zz:\"z\"\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:furnace\",x:10,y:11\}")!)
+    rest.block_entities.push(parse_compound("\{id:\"minecraft:beehive\",x:2147483647,y:-2147483648,z:65536,bees:[]\}")!)
+    rest.block_entities.push(Tag.Int(5))
+    let places = [BlockPos { x: 1, y: 2, z: 3 }, BlockPos { x: -20, y: -64, z: -1 }, BlockPos { x: 7, y: 8, z: 9 }, BlockPos { x: 4, y: 5, z: 6 }, BlockPos { x: 5, y: 5, z: 6 }, BlockPos { x: 10, y: 11, z: 0 }, BlockPos { x: 2147483647, y: -2147483648, z: 65536 }, BlockPos { x: 3, y: 2, z: 1 }, BlockPos { x: 0, y: 0, z: 0 }]
+    var store = RestStore()
+    store.put(3, PackedRest.of(rest))
+    store.put(4, PackedRest.of(ChunkRest.empty(24)).with_block_entities(rest.block_entities))
+    store.put(5, PackedRest.of(ChunkRest.empty(24)))
+    store.put(6, PackedRest.of(ChunkRest.empty(24)).with_block_entities(List<Tag>()))
+    for k in [3i64, 4i64, 5i64, 6i64, 7i64] {
+        for p in places {
+            let want = read_all_at(store, k, p)
+            if store.block_entity_at(k, p.x, p.y, p.z) != want {
+                panic("issue_32: block_entity_at in chunk {k} at {p.x},{p.y},{p.z} isn't what reading all of them finds")
+            }
+        }
+    }
+    let Tag.Compound(last) = store.block_entity_at(3, 1, 2, 3) ?? Tag.End else panic("issue_32: block_entity_at found nothing at 1,2,3")
+    check(last["id"] == Tag.Str(String("minecraft:hopper")), String("block_entity_at isn't the last of two at a place"))
+    check(store.block_entity_at(3, -20, -64, -1) != none and store.block_entity_at(4, 4, 5, 6) != none, String("block_entity_at missed one"))
+    check(store.block_entity_at(3, 7, 8, 9) == none and store.block_entity_at(4, 10, 11, 0) == none, String("block_entity_at found one with no int place"))
+    check(store.has_block_entities(4) and not store.has_block_entities(6), String("RestStore.put caches be_offs/no_be_keys for non-meta_ready rests"))
+}
+
+// 5. Once `bind_defaults` has read the default components every item shares and what each item's
+//    patch names, each item's default component is the one its defaults' JSON reads as, for every
+//    item and every component any item has by default, and one none has; and a stack's component,
+//    its own or its item's, is as it is without them read.
+fn item_defaults(registries: Shared<Registries>) {
+    var items = ItemCodecs.new(registries.copy())
+    items.bind_defaults()
+    let plain = ItemCodecs.new(registries.copy())
+    let b = registries.value.find_builtin(String("item")) ?? panic("issue_32: no item registry")
+    var ids = List<String>()
+    for e in registries.value.builtin[b].entries {
+        ids.push(e.to_string())
+    }
+    check(ids.len() > 1000, String("too few items"))
+    var all = List<JavaHashMap<String, Tag>>()
+    var names = List<String>()
+    names.push(String("minecraft:custom_name"))
+    for id in ids {
+        let d = items.default_components(id.copy())
+        for (n, _) in d {
+            if not names.contains(n) {
+                names.push(n.copy())
+            }
+        }
+        all.push(d)
+    }
+    check(names.contains(String("minecraft:enchantments")) and names.contains(String("minecraft:max_damage")), String("too few default components"))
+    for i in 0..ids.len() {
+        for n in names {
+            let want: Tag? = if all[i].contains(n.copy()) { some(all[i][n].copy()) } else { none }
+            if items.default_component(ids[i].copy(), n.copy()) != want {
+                panic("issue_32: {ids[i]}'s default {n} isn't as its defaults read it")
+            }
+        }
+    }
+    let stacks = [
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":3\},\"minecraft:damage\":4\}\}")!,
+        parse_compound("\{id:\"minecraft:elytra\",count:1,components:\{\"!minecraft:max_damage\":\{\}\}\}")!,
+        parse_compound("\{id:\"minecraft:carved_pumpkin\",count:1\}")!,
+        parse_compound("\{id:\"minecraft:player_head\",count:1\}")!,
+        parse_compound("\{id:\"minecraft:stone\",count:64\}")!,
+        parse_compound("\{id:\"minecraft:potion\",count:1\}")!,
+    ]
+    let asked = ["minecraft:enchantments", "minecraft:max_damage", "minecraft:damage", "minecraft:max_stack_size", "minecraft:equippable", "minecraft:custom_name", "minecraft:item_model", "minecraft:item_name", "minecraft:rarity", "minecraft:potion_contents"]
+    for s in stacks {
+        for n in asked {
+            if items.component(s.copy(), String(n)) != plain.component(s.copy(), String(n)) {
+                panic("issue_32: a stack's {n} isn't as it is without the shared defaults read")
+            }
+        }
+    }
+}
+
+// 6. `ItemCodecs.has_enchantments` matches `not enchantments(stack).is_empty()` across stack shapes
+//    and `Entities.mob_wears_enchanted` checks mob equipment in place.
+fn enchantment_checks(registries: Shared<Registries>, lf: LivingFacts, mf: MobFacts) {
+    var items = ItemCodecs.new(registries.copy())
+    items.bind_defaults()
+    let stacks = [
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":3\}\}\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"sharpness\":1\}\}\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\}\}\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:not_an_enchantment\":1\}\}\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"!minecraft:enchantments\":\{\}\}\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:damage\":4\}\}")!,
+        parse_compound("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:enchantments\":5\}\}")!,
+        Tag.End,
+    ]
+    for i in 0..stacks.len() {
+        let fast = items.has_enchantments(stacks[i])
+        let full = not items.enchantments(stacks[i]).is_empty()
+        check(fast == full, "has_enchantments mismatch on stack {i}: fast={fast} full={full}")
+    }
+    check(not items.has_enchantments(stacks[0]), String("plain sword must not be enchanted"))
+    check(items.has_enchantments(stacks[1]) and items.has_enchantments(stacks[2]), String("sharpness sword must be enchanted"))
+    check(not items.has_enchantments(stacks[3]) and not items.has_enchantments(stacks[4]), String("empty or unknown enchantment must be false"))
+
+    var es = Entities.new()
+    let bare = Mob.made(lf, mf, ZOMBIE, 1u32, 100, 100i64, 0.5, 64.0, 0.5)
+    es.add_mob(bare)
+    check(not es.mob_wears_enchanted(100, items), String("bare mob must not wear enchanted"))
+
+    var plain_mob = Mob.made(lf, mf, ZOMBIE, 1u32, 101, 101i64, 0.5, 64.0, 0.5)
+    plain_mob.living.equipment[0] = some(stacks[0].copy())
+    es.add_mob(plain_mob)
+    check(not es.mob_wears_enchanted(101, items), String("mob with unenchanted sword must not wear enchanted"))
+
+    var ench_mob = Mob.made(lf, mf, ZOMBIE, 1u32, 102, 102i64, 0.5, 64.0, 0.5)
+    ench_mob.living.equipment[2] = some(stacks[1].copy())
+    es.add_mob(ench_mob)
+    check(es.mob_wears_enchanted(102, items), String("mob with enchanted gear must report enchanted"))
+    check(not es.mob_wears_enchanted(999, items), String("missing entity must not report enchanted"))
+}
+
+// 7. `Entities.fast_hard_boxes` matches `found` across 0, 1, 2+, >64 colliders, dead shulkers,
+//    non-solid happy ghasts, riding vehicles, and hidden chunks.
+fn collider_fast_path(lf: LivingFacts, mf: MobFacts) {
+    var es = Entities.new()
+    es.begin_tick()
+    let probe = Mob.made(lf, mf, ZOMBIE, 1u32, 1, 1i64, 0.5, 64.0, 0.5)
+    check(es.hard_boxes_about(probe).is_empty(), String("empty world has no hard boxes"))
+
+    var dead_shulker = Mob.made(lf, mf, SHULKER, 2u32, 2, 2i64, 1.0, 64.0, 0.5)
+    dead_shulker.living.set_health(lf, 0.0f32)
+    es.add_mob(dead_shulker)
+    check(es.hard_boxes_about(probe).is_empty(), String("dead shulker must not collide"))
+
+    var soft_ghast = Mob.made(lf, mf, HAPPY_GHAST, 3u32, 3, 3i64, 1.0, 64.0, 0.5)
+    soft_ghast.still_timeout = 0
+    es.add_mob(soft_ghast)
+    check(es.hard_boxes_about(probe).is_empty(), String("non-solid happy ghast must not collide"))
+
+    es.add_boat(Boat.placed(10, 10i64, 100.5, 64.0, 100.5, 0.0f32, String("minecraft:oak_boat")))
+    check(es.hard_boxes_about(probe).is_empty(), String("far boat must not collide"))
+
+    es.add_boat(Boat.placed(11, 11i64, 1.5, 64.0, 0.5, 0.0f32, String("minecraft:oak_boat")))
+    check(es.hard_boxes_about(probe).len() == 1, String("single near boat must match in fast path"))
+
+    // Riding the boat excludes its own root vehicle.
+    let rider = Mob.made(lf, mf, ZOMBIE, 1u32, 12, 12i64, 1.5, 64.0, 0.5)
+    es.add_mob(rider)
+    check(es.start_riding(12, 11, true), String("rider failed to board boat"))
+    let mounted = es.mob(12)
+    check(es.hard_boxes_about(mounted).is_empty(), String("boat rider must not collide with its own boat"))
+
+    // Hiding the boat's chunk hides it from collision checks.
+    es.set_accessible(ChunkPos { x: 0, z: 0 }.pack(), false)
+    check(es.hard_boxes_about(probe).is_empty(), String("boat in hidden chunk must not collide"))
+    es.set_accessible(ChunkPos { x: 0, z: 0 }.pack(), true)
+
+    // 2+ matching colliders fall back to `found`.
+    es.add_boat(Boat.placed(13, 13i64, 0.5, 64.0, 1.5, 0.0f32, String("minecraft:oak_boat")))
+    check(es.hard_boxes_about(probe).len() == 2, String("two near boats must both be returned"))
+
+    // >64 colliders fall back to `found` and still find the near ones.
+    es.remove(13)
+    for i in 0..66 {
+        let bid = 200 + i
+        es.add_boat(Boat.placed(bid, i64(bid), 200.5 + f64(i) * 4.0, 64.0, 200.5, 0.0f32, String("minecraft:oak_boat")))
+    }
+    check(es.hard_boxes_about(probe).len() == 1, String(">64 colliders fallback must find the 1 near boat"))
+}
+
+struct PushWorld {
+    stone: u32
+    ladder: u32
+    ladder_at: BlockPos
+}
+
+impl CollisionBlocks for PushWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if x == self.ladder_at.x and y == self.ladder_at.y and z == self.ladder_at.z {
+            return some(self.ladder)
+        }
+        return some(if y <= 63 { self.stone } else { 0 })
+    }
+}
+
+impl EntityTicking for PushWorld {
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool { _ = (chunk_x, chunk_z); return true }
+}
+
+impl MobLight for PushWorld {
+    fn magic_light(self, x: i32, y: i32, z: i32) -> f32 { _ = (x, y, z); return 0.0f32 }
+    fn monsters_burn(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn sees_sky(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return true }
+    fn villager_activities_at(self, x: i32, y: i32, z: i32) -> (i32, i32)? { _ = (x, y, z); return none }
+    fn bright_outside(self) -> bool { return false }
+    fn zombifies(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl NavLevel for PushWorld {
+    fn level_time(self) -> i64 { return 0 }
+    fn top_y(self) -> i32 { return 319 }
+    fn sent_first(self) -> u64 { return 0 }
+    fn sent_total(self) -> u64 { return 0 }
+    fn sent_at(self, i: u64) -> SentBlock { return SentBlock { x: i32.wrap(i), y: 0, z: 0, old: 0, now: 0 } }
+}
+
+impl Rain for PushWorld {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+impl Warding for PushWorld {
+    fn protection<R: RandomSource, V: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R, theirs: mut V) -> (f32, List<String>) {
+        _ = (worn.len(), params.this_entity)
+        return (0.0f32, List<String>())
+    }
+    fn immune<R: RandomSource>(self, worn: List<Tag?>, params: LootParams, random: mut R) -> (bool, List<String>) {
+        _ = (worn.len(), params.this_entity)
+        return (false, List<String>())
+    }
+}
+
+impl Gateways for PushWorld {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit { _ = (x, y, z); return GatewayExit.Nowhere }
+    fn gateways_allowed(self) -> bool { return false }
+    fn end_leads_within(self) -> bool { return false }
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? { return none }
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool { _ = (x, y, z); return false }
+}
+
+struct EmptyWear {}
+
+impl StackSizes for EmptyWear {
+    fn stack_most(self, stack: Tag) -> i32 { return if stack == Tag.End { 0 } else { 64 } }
+}
+
+impl Wearing for EmptyWear {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        _ = stack
+        _ = name
+        return none
+    }
+    fn worn_types(self, set: Tag) -> List<i32> { _ = set; return List<i32>() }
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> { _ = stack; return List<(i32, JavaHashMap<String, Tag>)>() }
+}
+
+// 8. In-place mob pushing (`push_pair`, `mob_pushable`, `pushed_by_player`) pushes velocity and
+//    updates `last_climbable` in place without lending.
+fn in_place_pushing(f: Facts, lf: LivingFacts, mf: MobFacts) {
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    let ladder = f.default_state(f.block_named(String("minecraft:ladder"))!)
+    let w = PushWorld { stone: stone, ladder: ladder, ladder_at: BlockPos { x: 5, y: 64, z: 5 } }
+
+    var es = Entities.new()
+    es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 1, 1i64, 0.5, 64.0, 0.5))
+    es.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 2, 2i64, 5.5, 64.0, 5.5))
+
+    // Player pushes the open-air zombie in place.
+    let pbox1 = Aabb { min_x: 0.3, min_y: 64.0, min_z: 0.2, max_x: 0.9, max_y: 65.8, max_z: 0.8 }
+    let n1 = es.pushed_by_player(99, 0.6, 0.5, pbox1, true, true, none, lf, f, w, List<i32>())
+    check(n1 == 1, String("pushed_by_player must find the open-air zombie"))
+    let z1 = es.mob(1)
+    check(z1.living.body.vx < 0.0, String("open-air zombie must be pushed away in -x"))
+    let pushes = es.take_player_pushes()
+    check(pushes.len() == 1 and pushes[0].1 > 0.0, String("player must receive opposing +x push"))
+
+    // Zombie standing in a ladder is unpushable and records `last_climbable` in place.
+    let pbox2 = Aabb { min_x: 5.3, min_y: 64.0, min_z: 5.2, max_x: 5.9, max_y: 65.8, max_z: 5.8 }
+    let n2 = es.pushed_by_player(99, 5.6, 5.5, pbox2, true, true, none, lf, f, w, List<i32>())
+    check(n2 == 0, String("zombie on ladder must not be pushable"))
+    let z2 = es.mob(2)
+    check(z2.living.body.vx == 0.0, String("zombie on ladder must not receive push velocity"))
+    check(z2.living.last_climbable == some((5, 64, 5)), String("mob_pushable must update last_climbable in place"))
+
+    // Overlapping mob pair ticked via `tick_next` pushes both apart via `push_pair`.
+    var es2 = Entities.new()
+    es2.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 10, 10i64, 0.5, 64.0, 0.5))
+    es2.add_mob(Mob.made(lf, mf, ZOMBIE, 1u32, 11, 11i64, 0.7, 64.0, 0.5))
+    es2.begin_tick()
+    let ms = MovementStates.new(f)
+    let bf = BodyFacts.new(f)
+    var sounds = List<EntitySound>()
+    while es2.tick_next(u64.MAX, f, ms, bf, lf, EmptyWear {}, w, -64, false, List<Follower>(), mut sounds) {}
+    let a_after = es2.mob(10)
+    let b_after = es2.mob(11)
+    check(a_after.living.body.vx < 0.0 and b_after.living.body.vx > 0.0, String("push_pair must push overlapping mobs apart in place"))
 }

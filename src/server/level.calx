@@ -77,6 +77,7 @@ import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
 import std.fs.{is_file, read as read_file}
 import std.panic.{pop_context, push_context_values}
+import std.time.{Instant}
 import storage.poi.{PoiChunk, PoiFormat, PoiRecord}
 import storage.problems.{Problems, Step}
 import storage.regions.{ChunkRead, StartsScan, region_of, unpack_root}
@@ -1938,6 +1939,10 @@ pub struct Level {
     /// entity came into it from another, `resetEmptyTime`, its fight, entities and block entities
     /// ticking only while it's under `EMPTY_TICKS` (D621).
     pub empty_time: i32 = 0
+    /// Whether per-block-entity profiling timings are collected during this tick (CAL-1546).
+    pub profile_be: bool = false
+    be_origin: Instant? = none
+    be_samples: List<(i32, i32, i32, u64)>? = none
 }
 
 /// How many ticks a level may go without a ticket that keeps it ticking before its fight,
@@ -2269,6 +2274,87 @@ impl Level {
     /// players.
     pub fn chunk_count(self) -> (usize, usize) {
         return (self.columns.slots.len(), self.far.len())
+    }
+
+    /// Number of currently entity-ticking chunks in this level (CAL-1546).
+    pub fn ticking_chunk_count(self) -> usize {
+        return self.dm.entity_ticking_chunks().len()
+    }
+
+    /// Accumulates active ticking block entity counts by `"{dim}|{type}"` and `"{dim}|{cx},{cz}"`
+    /// (CAL-1546).
+    pub fn profile_be_counts(self, dim: String, by_type: mut Map<String, i64>, by_chunk: mut Map<String, i64>) -> usize {
+        let shared = self.env.copy() else return self.tickers.len()
+        let Env { facts: f, .. } = shared.value
+        var n: usize = 0
+        for t in self.tickers {
+            let p = t.pos.pack()
+            if (self.ticker_ids.get(p) ?? 0) != t.id {
+                continue
+            }
+            n += 1
+            let name = f.block_entity_name(t.kind)
+            let tk = "{dim}|{name}"
+            by_type.insert(tk.copy(), (by_type.get(tk) ?? 0) + 1)
+            let ck = "{dim}|{t.pos.x >> 4},{t.pos.z >> 4}"
+            by_chunk.insert(ck.copy(), (by_chunk.get(ck) ?? 0) + 1)
+        }
+        return n
+    }
+
+    /// Active block entity count (CAL-1546).
+    pub fn active_be_count(self) -> usize {
+        return self.ticker_ids.len()
+    }
+
+    /// Type ID of the block entity ticking at `(x, y, z)`, or -1 (CAL-1546).
+    pub fn ticker_type_at(self, x: i32, y: i32, z: i32) -> i32 {
+        let shared = self.env.copy() else return -1
+        let Env { facts: f, .. } = shared.value
+        if let state = self.block_state(x, y, z) {
+            return f.block_entity_type(f.block(state))
+        }
+        return -1
+    }
+
+    /// Resolves a block entity type ID `kind` to its Minecraft ID (CAL-1546).
+    pub fn block_entity_name_of(self, kind: i32) -> String {
+        if kind < 0 {
+            return String("minecraft:block_entity")
+        }
+        let shared = self.env.copy() else return String("minecraft:block_entity")
+        let Env { facts: f, .. } = shared.value
+        return f.block_entity_name(kind)
+    }
+
+    /// Takes per-block-entity timing samples collected this tick in O(1) (CAL-1546).
+    pub fn take_be_samples(mut self) -> List<(i32, i32, i32, u64)> {
+        return self.be_samples.take() ?? List<(i32, i32, i32, u64)>()
+    }
+
+    fn be_now(mut self) -> u64 {
+        if not self.profile_be {
+            return 0
+        }
+        if self.be_origin == none {
+            self.be_origin = some(unsafe { Instant.now() })
+        }
+        let base = self.be_origin else return 0
+        return unsafe { Instant.now() }.nanos_since(base)
+    }
+
+    fn be_done(mut self, t0: u64, kind: i32, pos: BlockPos) {
+        if not self.profile_be {
+            return
+        }
+        let t1 = self.be_now()
+        let dt = if t1 >= t0 { t1 - t0 } else { 0 }
+        let sample = (kind, pos.x >> 4, pos.z >> 4, dt)
+        if let list = mut self.be_samples {
+            list.push(sample)
+        } else {
+            self.be_samples = some([sample])
+        }
     }
 
     /// How many chunks being read the generator's been told nothing wants, and not handed back
@@ -7514,6 +7600,7 @@ impl Level {
             // O(1) map lookups instead of re-decoding packed NBT every tick (Issue #32).
             self.columns.ensure_block_entities(t.pos.chunk().pack())
             let ticker = self.ticker_kinds.get(p) ?? NO_TICKER
+            let be_t0 = self.be_now()
             if ticker == FURNACE_TICKER {
                 // `AbstractFurnaceBlockEntity.serverTick` (CAL-336), apart from the other tickers
                 // as it needs the world's loot and recipes.
@@ -7521,6 +7608,7 @@ impl Level {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
+                self.be_done(be_t0, t.kind, t.pos)
                 continue
             }
             if ticker == COOKING_TICKER or ticker == COOLING_TICKER {
@@ -7531,6 +7619,7 @@ impl Level {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
+                self.be_done(be_t0, t.kind, t.pos)
                 // Its `BLOCK_CHANGE` as it cooked something heard by an entity's listener, told it
                 // then (CAL-1017), and cooked items dropped synchronously before later block
                 // entities tick (CAL-1468).
@@ -7560,6 +7649,7 @@ impl Level {
                         self.hoppers = some(hoppers)
                         self.hopper_resume = some((t.pos.x, t.pos.y, t.pos.z, state, e))
                         self.stopped_for_drops = self.dropped.len() > had or self.events.len() > heard_before
+                        self.be_done(be_t0, t.kind, t.pos)
                         self.ticker_at = i
                         self.tickers_kept = kept
                         return some((t.pos.x, t.pos.y, t.pos.z))
@@ -7570,6 +7660,7 @@ impl Level {
                     }
                 }
                 self.hoppers = some(hoppers)
+                self.be_done(be_t0, t.kind, t.pos)
                 if self.dropped.len() > had or self.hearing_waits() {
                     self.stopped_for_drops = self.dropped.len() > had
                     self.ticker_at = i
@@ -7607,6 +7698,7 @@ impl Level {
                     ok(after) => self.brewing.insert(p, after),
                     err(thrown) => self.report(thrown.message),
                 }
+                self.be_done(be_t0, t.kind, t.pos)
                 // Crafting remainder items dropped by brewing spawn synchronously before later
                 // block entities tick (CAL-1468).
                 if self.dropped.len() > had or self.hearing_waits() {
@@ -7625,6 +7717,7 @@ impl Level {
                     ok => {},
                     err(thrown) => self.report(thrown.message),
                 }
+                self.be_done(be_t0, t.kind, t.pos)
                 // A shulker box's lid's push moved in its tick (CAL-1108).
                 self.stopped_for_push = self.pushes.len() > pushed_before
                 // A conduit that pulsed has its server give its effects, hunt and sound in its
@@ -7666,6 +7759,7 @@ impl Level {
                 },
                 err(thrown) => self.report(thrown.message),
             }
+            self.be_done(be_t0, t.kind, t.pos)
             if self.pushes.len() > pushed_before {
                 self.stopped_for_push = true
                 self.ticker_at = i
@@ -9341,13 +9435,9 @@ impl Level {
             }
             return none
         }
-        var found: Tag? = none
-        for t in self.columns.rests.block_entities(k) {
-            if place_of(t) == some(pos) {
-                found = some(t.copy())
-            }
-        }
-        return found
+        // Only the one at `pos` read from the rest, not all the chunk's, as each ticking block
+        // entity looks for its own every tick (#32).
+        return self.columns.rests.block_entity_at(k, pos.x, pos.y, pos.z)
     }
 
     // The block entity at `pos` in the chunk at `k`, as it saves, if it has one, where what reads

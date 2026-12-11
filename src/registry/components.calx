@@ -243,6 +243,35 @@ impl ItemCodecs {
     /// it was where they don't read.
     pub fn bind_defaults(mut self) {
         self.codecs.item_defaults = Shared(read_item_defaults_best_effort(self.codecs, self.registries.value))
+        // And the components every item shares, with what each item's own patch names, so a
+        // default the patch leaves as it's shared, as every item's `enchantments` is, is found
+        // without reading the item's defaults' JSON again each time a tick asks for it (#32).
+        self.codecs.shared_defaults = some(Shared(read_shared_defaults(self.codecs, self.registries.value)))
+        self.codecs.patch_keys = Shared(read_patch_keys(self.registries.value))
+    }
+
+    // The default component `name` of the item `item_id`, both whole IDs, where `bind_defaults`
+    // has read the shared ones and what each item's patch names, and the item's patch neither
+    // names it nor takes it away: the shared one, or none where none is shared, as
+    // `defaults_at` would read it from the item's defaults' JSON, which leaves it as it's shared
+    // (#32). Whether that could be said, with it; not for `item_model` and `item_name`, which
+    // each item's defaults set by its name, nor for an item that isn't known.
+    fn shared_default(self, item_id: String, name: String) -> (bool, Tag?) {
+        if name == "minecraft:item_model" or name == "minecraft:item_name" {
+            return (false, none)
+        }
+        let read = self.codecs.shared_defaults else return (false, none)
+        let Tag.Compound(shared) = read.value else return (false, none)
+        let keys = self.codecs.patch_keys.value.find(item_id) else return (false, none)
+        for k in keys {
+            if k == name {
+                return (false, none)
+            }
+        }
+        if shared.contains(name.copy()) {
+            return (true, some(shared[name].copy()))
+        }
+        return (true, none)
     }
 
     /// `ComponentSerialization.CODEC` of `t`, a block entity's name, written back, or `none`
@@ -868,6 +897,40 @@ impl ItemCodecs {
         return false
     }
 
+    /// Whether `stack` has any enchantment present in the world's `minecraft:enchantment`
+    /// registry, matching `not self.enchantments(stack).is_empty()` without copying defaults or
+    /// decoding enchantment definitions (#32).
+    pub fn has_enchantments(self, stack: Tag) -> bool {
+        let Tag.Compound(m) = stack else return false
+        if not m.contains("components") {
+            return false
+        }
+        let Tag.Compound(patch) = m["components"] else return false
+        if not patch.contains("minecraft:enchantments") {
+            return false
+        }
+        let Tag.Compound(levels) = patch["minecraft:enchantments"] else return false
+        if levels.is_empty() {
+            return false
+        }
+        let place = self.registries.value.find(String("minecraft:enchantment")) else return false
+        for (k, _) in levels {
+            let key = match Identifier.parse(k.copy()) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            let n = self.registries.value.synced[place].id(key) else continue
+            let i = usize.wrap(n)
+            if i >= self.registries.value.synced[place].contents.len() {
+                continue
+            }
+            if not self.registries.value.synced[place].contents[i].is_empty() and self.registries.value.synced[place].contents[i][0] == 10 {
+                return true
+            }
+        }
+        return false
+    }
+
     /// `stack`'s `enchantments`, as `EnchantmentHelper.runIterationOnItem` visits them: each one
     /// the world's registries have, with its level and its definition as their contents have it,
     /// in the order its component has them (D375).
@@ -943,6 +1006,9 @@ impl ItemCodecs {
         var out = List<(String, i32, JavaHashMap<String, Tag>)>()
         let found = self.component(stack, String("minecraft:enchantments")) else return out
         let Tag.Compound(levels) = found else return out
+        if levels.is_empty() {
+            return out
+        }
         let place = self.registries.value.find(String("minecraft:enchantment")) else return out
         for (k, v) in levels {
             let key = match Identifier.parse(k.copy()) {
@@ -1042,6 +1108,10 @@ impl ItemCodecs {
                 _ => none,
             }
         }
+        let (known, shared) = self.shared_default(item_id, name)
+        if known {
+            return shared
+        }
         if not item_may_have_default(self.registries.value, item_id.copy(), name.copy()) {
             return none
         }
@@ -1088,6 +1158,10 @@ impl ItemCodecs {
                 Tag.Compound(d) => if d.contains(name.copy()) { some(d[name].copy()) } else { none },
                 _ => none,
             }
+        }
+        let (known, shared) = self.shared_default(given, name)
+        if known {
+            return shared
         }
         if not item_may_have_default(self.registries.value, given.copy(), name.copy()) {
             return none
@@ -1433,6 +1507,42 @@ pub fn read_item_defaults(c: Codecs, r: Registries) -> Map<String, Tag> ! String
         }
         let defaults = try defaults_at(c, at, r, names[i].copy(), patches[i], shared, block_named)
         out.insert(names[i].to_string(), defaults)
+    }
+    return out
+}
+
+// The default components every item shares, `shared_components`, read with the component map as
+// `defaults_at` reads them with an item's own, `Tag.End` where they don't read (#32).
+fn read_shared_defaults(c: Codecs, r: Registries) -> Tag {
+    let at = c.find(String("component map")) else return Tag.End
+    let shared = match parse(String(shared_components())) {
+        some(Json.Object(m)) => m,
+        _ => return Tag.End,
+    }
+    let input = if c.nbt { Tag.from_json(Json.Object(shared)).to_typed_json() } else { Json.Object(shared) }
+    var refs = Refs.new()
+    var got = c.read(at, input, r, mut refs)
+    if let _ = got.error.take() {
+        return Tag.End
+    }
+    return got.value.take() ?? Tag.End
+}
+
+// The components each item's own patch of the shared ones names, by the item's ID, with any
+// leading `!` stripped (#32). An item whose patch doesn't read as a JSON object isn't there.
+fn read_patch_keys(r: Registries) -> Map<String, List<String>> {
+    var out = Map<String, List<String>>()
+    let b = r.find_builtin(String("item")) else return out
+    let names = r.builtin[b].entries.copy()
+    let patches = item_patches()
+    for i in 0..names.len().min(patches.len()) {
+        let Json.Object(members) = parse(String(patches[i])) ?? Json.Null else continue
+        var keys = List<String>()
+        for m in members {
+            let key = if m.key.starts_with("!") { m.key[1..].copy() } else { m.key.copy() }
+            keys.push(key)
+        }
+        out.insert(names[i].to_string(), keys)
     }
     return out
 }

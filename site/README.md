@@ -27,6 +27,7 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `bun run tiles` | Redraws the Bayer tiles in `src/styles/tiles.css` and the icons in `src/app/` |
 | `bun run banner` | Redraws the repo README's banner, `assets/logo/calcite-banner.png` |
 | `bun run chart` | Renders Calcite-styled PNG charts (12 panel types, multi-panel/custom grids, CSV & CLI modes) for PRs and benchmarks |
+| `bun run post` | Renders a 1600 × 900 social post PNG and 30 fps MP4 from a JSON spec in `scripts/posts/` into `build/posts/` |
 
 ## Where each page comes from
 
@@ -146,6 +147,8 @@ Each page also says what it is in structured data, a JSON-LD script from `src/li
 
 The repo README's banner, drawn by `scripts/banner.tsx`, is the home page's first screen, 1600 by 704: the kicker and the name on the left, the lead (`SITE.lead`) on the right, and under them the hero's own flight, its first frame over the world `BANNER_SEED` makes (`firstFrame()` in `src/lib/brand/hero.ts`), which shares the hero's look, so a change to the hero shows in the banner the next time it's drawn. The lead is set in Bricolage's regular weight, from `src/app/fonts/BricolageGrotesque-Regular.woff`, Google Fonts' Latin subset. The brand guide draws the same header live.
 
+Social status posts (`scripts/post.tsx`) share the same fonts, Bayer dither, chart reveal, progress bar and voxel flight. Pass a JSON spec from `scripts/posts/` (`bun run post -- scripts/posts/phase-6.json`, with `--png`, `--mp4`, or `--out <prefix>` optional) to write a 1600 × 900 PNG and a 30 fps H.264 MP4 into `build/posts/`.
+
 ## How it's laid out
 
 ```text
@@ -155,7 +158,7 @@ src/app/               the root layout, icons, the site's card, robots.txt and t
 src/components/ui/     the components, each drawn in the brand's dither
 src/components/site/   pieces of the public pages: the header, the footer and its ground, the strip of steps, the tick band, the charts, the page and docs navs
 src/lib/               the brand's math and tiles, the Markdown parser, what's read from the repo
-scripts/               data.ts, tiles.ts and banner.tsx
+scripts/               data.ts, tiles.ts, banner.tsx, chart.tsx, post.tsx and posts/
 ```
 
 The internal pages' files end in `.internal.tsx`, which `next.config.ts` only counts as a page extension under `next dev` or with `CALCITE_INTERNAL=1`. A production build doesn't see them at all.
@@ -196,7 +199,7 @@ Every page also sends `Strict-Transport-Security` for the domain and its subdoma
 The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Next.js 16 works.
 
 - **What it needs:** the whole repo checked out, since the site reads `../docs`, `../bench`, `../cases`, `../plugins`, `../rig` and `../src` as it builds. Then `bun install` and `bun run build` in `site/`, and `next start` to serve it.
-- **Environment:** nothing. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included.
+- **Environment:** `CALCITE_PROFILES_DIR` (optional; defaults to `os.tmpdir()/calcite-profiles`). Set it to a persistent shared directory on the VPS (for example `/var/lib/calcite-profiles`) so uploaded profiles survive blue-green deploys. Also keep the origin locked to Cloudflare (upload rate limiting trusts `cf-connecting-ip`) and cap `/api/profiles` request bodies to 4 MiB at the reverse proxy. The site's address, `https://calcitemc.com`, is `SITE.url` in `src/lib/site.ts`; canonical links, the sitemap, robots.txt and the cards' addresses use it from every build, local ones included.
 - **When it deploys:** the VPS checks main every minute and builds only when something the site is built from changed since the last deploy: `site/`, or what it reads of the rest of the repo, the table above's sources. `docs/decisions.md`, which nearly every commit adds to, isn't among them, since it only names the decisions a page cites, and a page that cites a new one changes itself. Nor need `src/rig/session.calx` be, which most Phase 6 commits change: the home page reads only a count from it, rounded down to a hundred. A new build starts beside the running one and takes over only once it answers, so a deploy has no downtime, and a build that fails leaves the live site as it was.
 
 Every page is static except `/download`, which is regenerated in the background when it's more than an hour old.

@@ -5,6 +5,7 @@ export const CLIENT_JA: ClientDict = {
 		docs: 'ドキュメント',
 		benchmarks: 'ベンチマーク',
 		plugins: 'プラグイン',
+		profiler: 'プロファイラ',
 		download: 'ダウンロード',
 		homeAria: 'calcite ホーム',
 		siteAria: 'サイトナビゲーション',

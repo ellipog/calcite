@@ -5,6 +5,7 @@ export interface ClientDict {
 		docs: string;
 		benchmarks: string;
 		plugins: string;
+		profiler: string;
 		download: string;
 		homeAria: string;
 		siteAria: string;
@@ -273,6 +274,7 @@ export const CLIENT_EN: ClientDict = {
 		docs: 'Docs',
 		benchmarks: 'Benchmarks',
 		plugins: 'Plugins',
+		profiler: 'Profiler',
 		download: 'Download',
 		homeAria: 'calcite, home',
 		siteAria: 'Site',

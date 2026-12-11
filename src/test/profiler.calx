@@ -1,0 +1,217 @@
+/// Unit tests for the built-in server profiler and always-on flight recorder (CAL-1546).
+module test.profiler
+
+import server.profiler.{CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, DimSnapshot, FLAG_AUTOSAVE, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, ProfileOptions, Profiler, ServerSnapshot, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload}
+import server.profiler_ui.{format_health_lines, format_monitor_line, format_mspt_lines, format_profile_summary, format_tps_lines, format_upload_done, parse_start_options, parse_stop_options}
+import std.http.server.{Response, Server}
+import std.json.{Json, parse}
+import std.zlib.{Format, decompress}
+import world.entity_classes.{entity_type_index}
+
+fn check(got: String, want: String, label: str) {
+    if got != want {
+        panic("{label}: got `{got}`, want `{want}`")
+    }
+}
+
+pub fn main() {
+    // Duration parsing
+    check("{parse_duration_ns(String("30")) ?? 0}", "30000000000", "plain seconds")
+    check("{parse_duration_ns(String("15s")) ?? 0}", "15000000000", "seconds suffix")
+    check("{parse_duration_ns(String("2m")) ?? 0}", "120000000000", "minutes suffix")
+    check("{parse_duration_ns(String("500ms")) ?? 0}", "500000000", "millis suffix")
+    check("{parse_duration_ns(String("1h")) ?? 0}", "3600000000000", "hours suffix")
+    check("{parse_duration_ns(String("0s")) == none}", "true", "zero rejected")
+    check("{parse_duration_ns(String("abc")) == none}", "true", "garbage rejected")
+
+    // MSPT stats
+    let st = compute_mspt_stats([1000000, 2000000, 3000000, 4000000, 50000000])
+    check("{st.count}", "5", "mspt count")
+    check("{st.min_ns}", "1000000", "mspt min")
+    check("{st.p50_ns}", "3000000", "mspt p50")
+    check("{st.max_ns}", "50000000", "mspt max")
+    check("{st.mean_ns}", "12000000", "mspt mean")
+
+    // Always-on flight recorder: TPS, MSPT, and automatic spike capture (zero-alloc dim_idx path)
+    var p = Profiler.new()
+    var now: u64 = 1000000000
+    for i in 0..40 {
+        p.begin_tick(i + 1, now, 1700000000000 + i64(i) * 50)
+        let ent_ns: u64 = if i == 25 { 55000000 } else { 2000000 }
+        let total: u64 = if i == 25 { 64000000 } else { 4000000 }
+        p.add_dim_phase(0, PHASE_ENTITIES, ent_ns)
+        p.add_dim_phase(0, PHASE_CHUNKS, 1000000)
+        p.add_phase(PHASE_NETWORK, 500000)
+        if i == 25 {
+            p.mark_flag(FLAG_AUTOSAVE)
+            p.add_phase(PHASE_PERSISTENCE, 5000000)
+        }
+        _ = p.end_tick(total)
+        now += 50000000
+    }
+
+    let tps_5s = p.tps(now, 5, 20.0) ?? 0.0
+    if tps_5s < 19.5 or tps_5s > 20.01 {
+        panic("expected ~20 TPS, got {tps_5s}")
+    }
+    let sp = p.spikes()
+    check("{sp.len()}", "1", "one auto spike")
+    check("{sp[0].tick}", "26", "spike tick number")
+    check(sp[0].dominant.copy(), "entities", "spike dominant phase")
+    check("{sp[0].flags & FLAG_AUTOSAVE != 0}", "true", "spike keeps autosave flag")
+
+    // Deep profiling session with integer entity/BE/chunk keys + negative chunk coords + JSON & vanilla dump
+    let villager_id = entity_type_index("minecraft:villager")
+    let zombie_id = entity_type_index("minecraft:zombie")
+    let hopper_be_id = 17
+    let started = p.start(now, 1700000002000, 41, ProfileOptions { limit_ns: 0, share: false, local_only: true, from_cli: false })
+    check("{started}", "true", "started session")
+    check("{p.active}", "true", "active flag set")
+    for k in 0..10 {
+        p.begin_tick(41 + k, now, 1700000002000 + i64(k) * 50)
+        p.add_dim_phase(0, PHASE_ENTITIES, 6000000)
+        p.record_actor(false, 0, villager_id, -12, -4, 4200000)
+        p.record_actor(false, 0, zombie_id, -12, -4, 1200000)
+        p.add_dim_phase(0, PHASE_BLOCK_ENTITIES, 3000000)
+        p.record_actor(true, 0, hopper_be_id, -12, -4, 2600000)
+        p.add_dim_phase(0, PHASE_CHUNKS, 2000000)
+        p.add_chunk_sub(0, CHUNK_SUB_SPAWNING, 1100000)
+        p.add_chunk_sub(0, CHUNK_SUB_RANDOM, 700000)
+        p.record_chunk_work(0, -12, -4, 1800000)
+        p.add_phase(PHASE_FUNCTIONS, 800000)
+        p.record_function(String("pack:tick"), 750000)
+        _ = p.end_tick(12500000)
+        now += 50000000
+    }
+
+    var snap = ServerSnapshot { mc_version: String("26.4"), calcite_commit: String("abc1234"), calcite_tag: String("nightly"), tick_rate: 20.0, view_distance: 10, sim_distance: 10, chunk_workers: 8, players: 3, max_players: 20, uptime_ms: 5000 }
+    snap.dimensions.push(DimSnapshot { id: String("minecraft:overworld"), loaded_chunks: 100, ticking_chunks: 49, entities: 32, block_entities: 18 })
+    snap.be_names.insert(hopper_be_id, String("minecraft:hopper"))
+    snap.entity_counts.insert(String("minecraft:overworld|minecraft:villager"), 14)
+    snap.be_counts.insert(String("minecraft:overworld|minecraft:hopper"), 18)
+    snap.chunk_entity_counts.insert(String("minecraft:overworld|-12,-4"), 12)
+    snap.chunk_be_counts.insert(String("minecraft:overworld|-12,-4"), 18)
+
+    let res = p.finish(now, snap, none, none) else panic("expected ProfileResult")
+    check("{res.tick_count}", "10", "session tick count")
+    check("{p.active}", "false", "active flag cleared")
+    check("{res.top_chunks[0].1},{res.top_chunks[0].2}", "-12,-4", "negative chunk coords unpacked")
+
+    // Verify JSON parses cleanly with std.json
+    let parsed = match parse(res.json.copy()) {
+        ok(j) => j,
+        err(e) => panic("profile JSON invalid: {e}"),
+    }
+    let Json.Object(root) = parsed else panic("root not object")
+    if let v = root.find(String("format")) {
+        if let Json.Str(fmt) = v {
+            check(fmt.copy(), "calcite-profile", "format field")
+        } else {
+            panic("format not string")
+        }
+    } else {
+        panic("missing format")
+    }
+    if not res.vanilla_dump.contains("level:minecraft:overworld") or not res.vanilla_dump.contains("minecraft:villager") or not res.vanilla_dump.contains("minecraft:hopper") {
+        panic("vanilla dump missing expected hierarchy:\n{res.vanilla_dump}")
+    }
+
+    // Long profile (> 6000 ticks) computes whole-run stats via histogram & keeps newest 6000 ticks
+    var lp = Profiler.new()
+    var lnow: u64 = 1000000000
+    _ = lp.start(lnow, 1700000000000, 1, ProfileOptions { local_only: true })
+    for i in 0..6100 {
+        lp.begin_tick(i + 1, lnow, 1700000000000 + i64(i) * 50)
+        // Put one 120 ms spike at tick 5 (outside newest 6000) to verify whole-run max & histogram.
+        let ns: u64 = if i == 4 { 120000000 } else { 10000000 }
+        _ = lp.end_tick(ns)
+        lnow += 50000000
+    }
+    let lres = lp.finish(lnow, ServerSnapshot { mc_version: String("26.4") }, none, none) else panic("expected long result")
+    check("{lres.tick_count}", "6100", "long session total ticks")
+    if lres.mspt_max < 119.5 {
+        panic("long session missed early spike in whole-run max: {lres.mspt_max}")
+    }
+    if lres.mspt_p95 < 9.0 or lres.mspt_p95 > 11.0 {
+        panic("long session histogram p95 out of range: {lres.mspt_p95}")
+    }
+    check("{lres.spike_count}", "1", "long session whole-run spike count")
+
+    // Monitor rate limiting (at most 1 alert/sec, reporting coalesced skipped count)
+    var mp = Profiler.new()
+    mp.monitor_threshold_ns = some(20000000)
+    mp.begin_tick(1, 1000000000, 1000)
+    let first_alert = mp.end_tick(30000000)
+    check("{first_alert != none}", "true", "first monitor alert emitted")
+    mp.begin_tick(2, 1050000000, 1050)
+    let second_alert = mp.end_tick(35000000)
+    check("{second_alert == none}", "true", "second monitor alert rate-limited")
+    mp.begin_tick(3, 2100000000, 2100)
+    let third_alert = mp.end_tick(40000000) else panic("expected third monitor alert after 1s")
+    check("{third_alert.1}", "1", "coalesced skipped alert count")
+    _ = format_monitor_line(third_alert.0, third_alert.1)
+
+    // Upload response parsing (including edit_token)
+    let up_ok = parse_upload_response(201u32, String(#"{"id":"abc123456789","url":"https://calcitemc.com/profile/abc123456789","mode":"ephemeral","expires_at":1700000900000,"edit_token":"tok123"}"#).to_bytes())
+    check("{up_ok.ok}", "true", "upload ok")
+    check(up_ok.id, "abc123456789", "upload id")
+    check(up_ok.url, "https://calcitemc.com/profile/abc123456789", "upload url")
+    check(up_ok.mode, "ephemeral", "upload mode")
+    check(up_ok.edit_token, "tok123", "upload edit_token")
+
+    let up_err = parse_upload_response(429u32, String(#"{"error":"rate limit exceeded"}"#).to_bytes())
+    check("{up_err.ok}", "false", "upload err")
+    check(up_err.error, "HTTP 429: rate limit exceeded", "upload err message")
+
+    // Command option parsers & chat UI formatters
+    let sopt = parse_start_options(String("30s --share"))!
+    check("{sopt.limit_ns}", "30000000000", "start duration")
+    check("{sopt.share}", "true", "start share")
+    check("{sopt.local_only}", "false", "start not local")
+
+    let (ov_share, ov_local) = parse_stop_options(String("--local"))!
+    check("{ov_share == none}", "true", "stop share unset")
+    check("{ov_local ?? false}", "true", "stop local set")
+
+    let tps_lines = format_tps_lines(some(20.0), some(20.0), some(19.9), some(20.0), some(20.0), 20.0, false, false, st, 12.5, 256 * 1048576, 16384 * 1048576)
+    check("{tps_lines.len()}", "2", "tps output lines")
+    let mspt_lines = format_mspt_lines(st, st, st, p.recent_phases(100), 20.0)
+    check("{mspt_lines.len() >= 4}", "true", "mspt output lines")
+    let health_lines = format_health_lines(some(20.0), some(20.0), some(20.0), some(20.0), 20.0, st, 12.5, 8, 256 * 1048576, 0, 2, 20, 120000, [DimSnapshot { id: String("minecraft:overworld"), loaded_chunks: 100, ticking_chunks: 49, entities: 20, block_entities: 10 }], 1, 1, false)
+    check("{health_lines.len() >= 5}", "true", "health output lines")
+    let sum_lines = format_profile_summary(res.copy(), some(String("debug/profiling/test.json")), true, false, String("https://example.test"))
+    check("{sum_lines.len() >= 3}", "true", "profile summary lines")
+    _ = format_upload_done(up_err, String("debug/profiling/test.json"), String("https://example.test"))
+
+    // Live background gzipped HTTP upload round-trip against a local server
+    var srv = Server.listen(0)!
+    srv.log = false
+    var up_rx = start_upload(srv.url(), res.json.copy(), false)
+    let req = srv.next(5000) else panic("mock upload server did not receive POST")
+    check(req.path.copy(), "/api/profiles", "upload path")
+    var got_mode = String()
+    for h in req.headers {
+        if h.name.to_lower_root() == "x-calcite-mode" {
+            got_mode = h.value.copy()
+        }
+    }
+    check(got_mode, "ephemeral", "live upload mode header")
+    let raw_body = match decompress(req.body.copy(), Format.Gzip, 4194304) {
+        ok(b) => String.from_utf8(b) ?? String(),
+        err(_) => String.from_utf8(req.body.copy()) ?? String(),
+    }
+    if not raw_body.contains("\"format\":\"calcite-profile\"") {
+        panic("uploaded gzipped JSON body mismatch")
+    }
+    srv.respond(req, Response.json(String(#"{"id":"test12345678","url":"https://calcitemc.com/profile/test12345678","mode":"ephemeral","expires_at":1700000900000}"#)))
+    let uploaded = up_rx.wait() else panic("upload channel closed without result")
+    check("{uploaded.ok}", "true", "live upload ok")
+    check(uploaded.id, "test12345678", "live upload id")
+
+    // Default-constructed Profiler ignores end_tick when begin_tick never ran
+    var bare = Profiler {}
+    _ = bare.end_tick(12_000_000)
+    check("{bare.mspt(10).count}", "0", "unstarted end_tick ignored")
+
+    print("ok")
+}
