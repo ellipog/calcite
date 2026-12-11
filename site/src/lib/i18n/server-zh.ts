@@ -119,7 +119,7 @@ export const SERVER_ZH: ServerDict = {
 			inProgress: '进行中',
 			notBuiltYet: '尚未实现',
 			features: [
-				{ title: '用满每个核心', text: '世界按区域拆分并在各核心上锁步并行执行 tick。高负载服务器可充分利用整机性能，且单线程与 32 线程产出完全一致。', phase: 5 },
+				{ title: '用满每个核心', text: '世界生成、光照、区块 I/O、数据包编码、压缩与存盘在 tick 线程之外跨核心并行运行，且单线程与 32 线程产出完全一致。模拟 tick 本身仍在单线程运行，锁步并行区域 tick 仍在规划中。', phase: 8, pending: '区域并行 tick 尚未实现' },
 				{ title: '原汁原味的生存', text: '生物与 AI、繁殖与自然生成、红石、流体、战斗、合成、附魔、酿造、交易、袭击、末影龙与凋灵。', phase: 6 },
 				{ title: '完全相同的文件', text: '沿用原版的 server.properties、ops、白名单和封禁列表，位置与命令都和原版一致。迁移服务器只需在同一目录启动新程序。', phase: 4 },
 				{ title: '存档与数据包', text: '使用原版格式保存世界并支持双向互通。Terralith 等数据包与原版生成一致，函数、战利品表、配方和 /reload 均可正常工作。', phase: 5 },
@@ -132,7 +132,7 @@ export const SERVER_ZH: ServerDict = {
 		},
 		performance: {
 			title: '性能',
-			lead: '每个 tick 中，世界各区域在所有核心上并行运行。主 tick 绝不等待磁盘或网络：编码、压缩与存盘全部在其他线程完成。以下数据均在一台配备 {threads} 线程 {cpu}、运行 {os} 的机器上实测记录。',
+			lead: '世界生成、光照、区块 I/O、编码、压缩与存盘均在主 tick 之外的其他线程上跨核心运行，避免占用主 tick。区域并行 tick 尚未实现。以下数据均在一台配备 {threads} 线程 {cpu}、运行 {os} 的机器上实测记录。',
 			moreLink: '查看测试方法与对比数据',
 			stat100Label: '100 名玩家',
 			stat100Note: '平均 tick 耗时（100 人加入、向外走动并聊天）；每个 tick 上限 50 ms',
