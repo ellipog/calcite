@@ -563,9 +563,53 @@ struct Nowhere {}
 impl Finder for Nowhere {
     fn place_of(self, target: Target) -> Place {
         return match target {
+            Target.Global => Place.Global,
             _ => Place.Gone,
         }
     }
+}
+
+fn unload_before_barrier(dir: String) {
+    let plugins = path.join(dir.copy(), "unload")
+    var h = ServiceHost.new(dir.copy(), plugins.copy(), 1, false, OneWorld {})
+    let p = String("homes")
+    let other = String("away")
+    _ = h.add_plugin(p, path.join(plugins.copy(), p.copy()), CAPS_GRANTED)
+    _ = h.add_plugin(other, path.join(plugins.copy(), other.copy()), CAPS_GRANTED)
+    let live = h.begin(other, SCOPE_REGION, some(1), false, [])
+    var op = AbiHandle { raw: 0 }
+    same(h.async_file(live, FILE_OP_WRITE, String("kept"), [1], 1, mut op), STATUS_OK, "other plugin queues a write")
+    same(h.message_send_plugin(live, p, 1, []), STATUS_OK, "mail to unloading plugin")
+    same(h.message_send_plugin(live, other, 2, []), STATUS_OK, "unrelated mail")
+    for region in [1, 2] {
+        let old = h.begin(p, SCOPE_REGION, some(u32.wrap(region)), false, [])
+        for _ in 0..MAX_IN_FLIGHT {
+            same(h.async_file(old, FILE_OP_WRITE, String("stale"), [2], 2, mut op), STATUS_OK, "fill old quota")
+        }
+        same(h.message_send_plugin(old, other, 3, []), STATUS_OK, "mail from unloading plugin")
+        _ = h.end(old)
+    }
+    h.remove_plugin(p)
+    _ = h.add_plugin(p, path.join(plugins.copy(), p.copy()), CAPS_GRANTED)
+    let fresh = h.begin(p, SCOPE_REGION, some(2), false, [])
+    let previous = op.raw
+    same(h.async_file(fresh, FILE_OP_WRITE, String("fresh"), [3], 3, mut op), STATUS_OK, "quota resets on reload")
+    check(op.raw != previous, String("reload keeps handle generations"))
+    same(h.message_send_plugin(fresh, other, 4, []), STATUS_OK, "new instance sends")
+    let delivered = h.barrier(Nowhere {})
+    check(delivered.len() == 2 and delivered[0].message.channel == 2 and delivered[1].message.channel == 4, String("only unrelated and new mail"))
+    check(h.io.in_flight() == 2, String("only unrelated and new writes started"))
+    var tape = MemoryTape.recording()
+    var completed = 0
+    for _ in 0..5000 {
+        completed += i32.wrap(h.cut(mut tape).len())
+        if completed == 2 {
+            break
+        }
+        unsafe { sleep(1000000) }
+    }
+    h.io.stop()
+    check(completed == 2 and exists(path.join(plugins.copy(), "away/kept")) and exists(path.join(plugins.copy(), "homes/fresh")) and not exists(path.join(plugins.copy(), "homes/stale")), String("no stale file after reload"))
 }
 
 // A region's I/O waits for the barrier, which starts it in region order; then the cut hands its
@@ -737,6 +781,7 @@ pub fn main() {
     checks(dir.copy())
     recorded_and_replayed(dir.copy())
     regions_and_link(dir.copy())
+    unload_before_barrier(dir.copy())
     batched_socket_messages(dir.copy())
     remove_dir_all(dir)!
     println("ok")
