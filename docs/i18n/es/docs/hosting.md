@@ -122,8 +122,7 @@ Estos ajustes no notifican nada a los clientes y se aplican desde el arranque de
 | `white-list`, `enforce-whitelist` | No se expulsa a nadie ya conectado |
 | `gamemode`, `force-gamemode` | Nada: se aplican cuando entran los jugadores |
 | `enable-code-of-conduct` y sus textos | Nada: se aplican cuando entran los jugadores |
-| `server-port` | Permanecen; las conexiones nuevas van al puerto nuevo |
-| `server-ip` | Permanecen. El proceso nuevo sigue escuchando en el socket recibido, y la dirección nueva se aplica al detener e iniciar de nuevo |
+| `server-ip`, `server-port` | Permanecen; las conexiones nuevas van a la dirección y al puerto nuevos |
 | El par de claves del servidor, generado en cada arranque | Cada uno mantiene el cifrado ya establecido |
 | La marca (brand), que identifica la compilación | Aparece en la pantalla de depuración de los jugadores que entren después o sean reconfigurados |
 

@@ -30,8 +30,8 @@ import server.commands.{RestartAsk}
 import server.config.{CalciteConfig}
 import server.console.{ConsoleInput}
 import server.crash.{system_details}
-import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, needs_configuring}
-import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent}
+import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
+import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent}
 import server.proxy.{Offer, split_offers}
 import server.log.{Entry, Level, Log, Look}
 import server.network.{Network, RestartHotbar}
@@ -182,6 +182,9 @@ pub struct Restarter {
     program: String
     arguments: List<String>
     pub port: u16 = 0
+    /// The `server-ip` the server currently listens on, empty for every address, or none where
+    /// it inherited a listening socket from a handoff format that didn't carry it (CAL-964).
+    pub ip: String? = none
     pub folder: WorldFolder? = none
     /// The management server's thread, joined before a hot restart lets go (CAL-925).
     pub management: Thread? = none
@@ -192,6 +195,8 @@ pub struct Restarter {
     holder_gone: bool = false
     // The clients the gate offered, not yet taken (CAL-1041).
     offers: List<Offer> = List<Offer>()
+    // Updated gate port sent by the supervisor after `gate_relisten` (CAL-964).
+    gate_port_update: u16? = none
     slow_save_ms: i64 = 0
     test_files: bool = false
     once: List<String> = List<String>()
@@ -200,6 +205,8 @@ pub struct Restarter {
     adopted: Control? = none
     took_at: Instant? = none
     said_running: bool = false
+    // Control lines from the old server read while switching the listener, before `probation`.
+    handed_lines: List<String> = List<String>()
     // The console's dashboard setting, where this program reads the console once the old server
     // has gone, and whether it has.
     console_due: String? = none
@@ -587,6 +594,13 @@ impl Restarter {
                 // The clients the gate offers, where the server runs behind one (CAL-1041).
                 let offered = split_offers(mut self.holder_buf)
                 self.offers.extend(offered)
+                // The gate's actual bound port and host after a hot-restart relisten (CAL-964).
+                for (gport, ghost) in split_gate_listen(mut self.holder_buf) {
+                    self.port = gport
+                    self.ip = if gport != 0 { some(ghost.copy()) } else { none }
+                    self.set_gate_port_arg(gport)
+                    self.gate_port_update = some(gport)
+                }
                 for s in holder_signals(mut self.holder_buf) {
                     self.signals.push(s)
                 }
@@ -613,6 +627,25 @@ impl Restarter {
             out.push(self.offers.remove(0))
         }
         return out
+    }
+
+    /// The gate's updated listening port reported by the supervisor after a hot restart, if any
+    /// (CAL-964).
+    pub fn take_gate_port(mut self) -> u16? {
+        return self.gate_port_update.take()
+    }
+
+    // Keeps `--gate-port` in `self.arguments` aligned with the gate's actual port so future hot
+    // restarts inherit it accurately (CAL-964).
+    fn set_gate_port_arg(mut self, port: u16) {
+        var i: usize = 0
+        while i + 1 < self.arguments.len() {
+            if self.arguments[i] == "--gate-port" {
+                self.arguments[i + 1] = "{port}"
+                return
+            }
+            i += 1
+        }
     }
 
     /// The signals the holder passed on since this was last asked.
@@ -731,10 +764,12 @@ impl Restarter {
     }
 
     /// In a program a restart started, once it has taken over at `at`: the control channel the
-    /// old server waits on for `running`.
-    pub fn took_over_with(mut self, control: own Control, at: Instant) {
+    /// old server waits on for `running`, and any lines already read on it while switching the
+    /// listener.
+    pub fn took_over_with(mut self, control: own Control, at: Instant, pending: own List<String> = []) {
         self.adopted = some(control)
         self.took_at = some(at)
+        self.handed_lines = pending
     }
 
     /// Run by the server's loop in a program a restart started: once it has run `PROBATION_MS`
@@ -744,6 +779,12 @@ impl Restarter {
     /// channel's let go once the old server has.
     pub fn probation(mut self, out: mut Log) -> List<ConsoleInput> {
         var told = List<ConsoleInput>()
+        if not self.handed_lines.is_empty() {
+            for line in self.handed_lines {
+                apply_control_line(line.copy(), mut told, mut out)
+            }
+            self.handed_lines.clear()
+        }
         var control = self.adopted.take() else return told
         if not self.said_running {
             let at = self.took_at ?? unsafe { Instant.now() }
@@ -756,18 +797,7 @@ impl Restarter {
             match control.next(0) {
                 Heard.Said(m) => {
                     let line = String.from_utf8(m) ?? String()
-                    if line.starts_with("console ") {
-                        told.push(ConsoleInput.Line(line[8..]))
-                    } else if line == "halt" {
-                        told.push(ConsoleInput.Halt)
-                    }
-                    for s in [Signal.Interrupt, Signal.Terminate, Signal.Hangup] {
-                        if line == "signal {s}" {
-                            let loc = out.locale()
-                            say(mut out, Level.Info, log_restart_old_signal(loc, "{s}"))
-                            _ = raise(s)
-                        }
-                    }
+                    apply_control_line(line, mut told, mut out)
                 },
                 Heard.Closed => {
                     control.free()
@@ -901,7 +931,7 @@ impl Restarter {
             return
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
-        let handed = network.handed(net, listener, self.port, fz.frozen_ms, now)
+        let handed = network.handed(net, listener, self.port, self.ip.copy(), fz.frozen_ms, now)
         var queued: usize = 0
         var kept = List<i64>()
         for p in handed.players {
@@ -1095,7 +1125,7 @@ impl Restarter {
             }
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
-        let handed = network.handed(net, listener, self.port, frozen_ms, now)
+        let handed = network.handed(net, listener, self.port, self.ip.copy(), frozen_ms, now)
         let players = handed.players.len()
         var queued: usize = 0
         for p in handed.players {
@@ -1196,7 +1226,8 @@ impl Restarter {
             let loc = out.locale()
             say(mut out, Level.Info, log_restart_new_has_players(loc, running.id(), took))
             flush_logs(mut network, mut out)
-            match self.wait_running(mut control, running, mut network, false, mut console, mut out) {
+            var released = false
+            match self.wait_running(net, mut control, running, mut network, false, mut console, mut released, mut out) {
                 Waited.Running => {
                     say(mut out, Level.Info, log_restart_new_running(loc, running.id()))
                     self.let_go(net, control, holder_mine, mut network, mut console, mut out)
@@ -1206,7 +1237,7 @@ impl Restarter {
                     self.let_go(net, control, holder_mine, mut network, mut console, mut out)
                 },
                 Waited.Failed(gone) => {
-                    if not self.take_back(net, mut network, some(running), mut rcon, mut query, true, config.restart_messages, gone, mut out) {
+                    if not self.take_back(net, mut network, some(running), mut rcon, mut query, true, released, config.restart_messages, gone, mut out) {
                         self.let_go(net, control, holder_mine, mut network, mut console, mut out)
                     }
                     control.free()
@@ -1227,7 +1258,8 @@ impl Restarter {
             // the new program writes nothing to them.
             network.requeue_unsent(net)
             flush_logs(mut network, mut out)
-            match self.wait_running(mut control, running, mut network, true, mut console, mut out) {
+            var released = false
+            match self.wait_running(net, mut control, running, mut network, true, mut console, mut released, mut out) {
                 Waited.Running => {
                     say(mut out, Level.Info, log_restart_transfer_running(loc, running.id()))
                     // Only it accepts from here on: the players come back to it.
@@ -1239,7 +1271,7 @@ impl Restarter {
                 },
                 Waited.Stopping => {
                     // The server's to stop: this one, which has the players still, stops with them.
-                    if self.take_back(net, mut network, some(running), mut rcon, mut query, false, false, String("it was asked to stop before it ran, so this one stops too"), mut out) {
+                    if self.take_back(net, mut network, some(running), mut rcon, mut query, false, released, false, String("it was asked to stop before it ran, so this one stops too"), mut out) {
                         network.halt()
                     } else {
                         self.let_go(net, control, holder_mine, mut network, mut console, mut out)
@@ -1248,7 +1280,7 @@ impl Restarter {
                     return
                 },
                 Waited.Failed(gone) => {
-                    if not self.take_back(net, mut network, some(running), mut rcon, mut query, false, config.restart_messages, gone, mut out) {
+                    if not self.take_back(net, mut network, some(running), mut rcon, mut query, false, released, config.restart_messages, gone, mut out) {
                         self.let_go(net, control, holder_mine, mut network, mut console, mut out)
                     }
                     control.free()
@@ -1322,8 +1354,10 @@ impl Restarter {
 
     // Waits up to `RUNNING_MS` for the new program to say it's running, or that it's stopping, or
     // why it didn't, as it ended or stopped answering. Where `fresh`, the players, still this
-    // server's, are told the time every `FRESH_MS` meanwhile.
-    fn wait_running(self, control: mut Control, child: Child, network: mut Network, fresh: bool, console: mut Receiver<ConsoleInput>, out: mut Log) -> Waited {
+    // server's, are told the time every `FRESH_MS` meanwhile. If the new program changed its
+    // listening address and asks `release-listener`, this process closes its copy of the old
+    // listener and answers `released` (CAL-964).
+    fn wait_running(self, net: Net, control: mut Control, child: Child, network: mut Network, fresh: bool, console: mut Receiver<ConsoleInput>, released: mut bool, out: mut Log) -> Waited {
         let began = unsafe { Instant.now() }
         var told = began
         loop {
@@ -1344,6 +1378,14 @@ impl Restarter {
                     }
                     if said == "stopping" {
                         return Waited.Stopping
+                    }
+                    if said == "release-listener" {
+                        if not released {
+                            _ = net.stop_listening(self.port)
+                            released = true
+                        }
+                        control.say(String("released"))
+                        control.drain(1000)
                     }
                 },
                 Heard.Closed => {
@@ -1516,7 +1558,7 @@ impl Restarter {
     // the world's lock can't be taken back, another process has the world, as a restart the new
     // program began has handed it on: this one takes nothing back, and gives false, for the
     // caller to let go.
-    fn take_back(mut self, net: Net, network: mut Network, child: own Child?, rcon: mut Rcon?, query: mut Query?, went: bool, tell: bool, why: String, out: mut Log) -> bool {
+    fn take_back(mut self, net: Net, network: mut Network, child: own Child?, rcon: mut Rcon?, query: mut Query?, went: bool, released: bool, tell: bool, why: String, out: mut Log) -> bool {
         if let c = child {
             var running = c
             running.kill()
@@ -1534,7 +1576,25 @@ impl Restarter {
         if went {
             dropped = network.drop_handed(net)
         }
-        _ = net.resume_listening(self.port)
+        if released {
+            let host = self.ip.copy() ?? String()
+            let began = unsafe { Instant.now() }
+            loop {
+                match network.listen(host.copy(), self.port) {
+                    ok(_) => break,
+                    err(e) => {
+                        if i64.wrap(unsafe { Instant.now() }.nanos_since(began) / 1000000) >= RELISTEN_MS {
+                            let loc = out.locale()
+                            say(mut out, Level.Error, log_restart_relisten_after_fail(loc, listen_label(host, self.port), "{e}"))
+                            break
+                        }
+                        unsafe { thread.sleep(50000000) }
+                    },
+                }
+            }
+        } else {
+            _ = net.resume_listening(self.port)
+        }
         self.start_listeners(net, mut rcon, mut query, mut out)
         let players = if went { "its players' connections closed, as their streams went on in the new process ({dropped} of them); they can join again" } else { String("its players kept") }
         let loc = out.locale()
@@ -1584,6 +1644,23 @@ fn detail_part(text: String) -> String {
     return text.replace("\n", " ").replace("\r", " ").replace("\u{1F}", " ").replace("\u{1E}", " ")
 }
 
+// Applies one control line from the old server during or just before probation: a forwarded
+// console command, a halt, or a stop signal it received before letting go.
+fn apply_control_line(line: String, told: mut List<ConsoleInput>, out: mut Log) {
+    if line.starts_with("console ") {
+        told.push(ConsoleInput.Line(line[8..]))
+    } else if line == "halt" {
+        told.push(ConsoleInput.Halt)
+    }
+    for s in [Signal.Interrupt, Signal.Terminate, Signal.Hangup] {
+        if line == "signal {s}" {
+            let loc = out.locale()
+            say(mut out, Level.Info, log_restart_old_signal(loc, "{s}"))
+            _ = raise(s)
+        }
+    }
+}
+
 // Logs a line on the server thread.
 fn say(out: mut Log, level: Level, message: own String) {
     out.write("Server thread", level, message, Look.Plain)
@@ -1620,9 +1697,11 @@ fn die_for_check(kind: String, out: mut Log) -> never {
 /// What a program started to take a hot restart's handoff has of it (CAL-909): the control
 /// channel, what the blob held, and the holder's channel, -1 for none.
 pub struct Adoption {
-    control: Control
+    control: Control?
     pub received: Received
     pub holder: i64
+    bound_ip: String? = none
+    pending: List<String> = List<String>()
 }
 
 /// The control channel `fd` a pre-warmed hot restart's new process was started with, `--handoff FD
@@ -1659,7 +1738,7 @@ pub fn receive_prewarmed(raw_control: own Control, holder: i64) -> (Adoption, Li
                     }
                     continue
                 }
-                return some((Adoption { control: control, received: from_blob(msg), holder: holder }, dropped))
+                return some((Adoption { control: some(control), received: from_blob(msg), holder: holder }, dropped))
             },
             _ => {
                 control.free()
@@ -1674,7 +1753,7 @@ pub fn receive_prewarmed(raw_control: own Control, holder: i64) -> (Adoption, Li
 pub fn receive(fd: i64, holder: i64) -> Adoption? {
     var control = Control.adopt(fd) else return none
     return match control.next(ANSWER_MS) {
-        Heard.Said(blob) => some(Adoption { control: control, received: from_blob(blob), holder: holder }),
+        Heard.Said(blob) => some(Adoption { control: some(control), received: from_blob(blob), holder: holder }),
         _ => {
             control.free()
             none
@@ -1691,6 +1770,18 @@ impl Adoption {
         }
     }
 
+    /// The `server-ip` the old server listened on (empty for every address), or none where the
+    /// handoff didn't carry it (format 6 and before, or a refusal, CAL-964).
+    pub fn ip(self) -> String? {
+        if let b = self.bound_ip {
+            return some(b.copy())
+        }
+        return match self.received {
+            Received.Handed(s) => s.ip.copy(),
+            Received.Refused(_) => none,
+        }
+    }
+
     /// The handed server, where the blob read, which the network goes on counting from before
     /// anything's loaded.
     pub fn handed(self) -> HandedServer? {
@@ -1703,13 +1794,47 @@ impl Adoption {
     /// This program can't take over, for `why`, which it tells the old server, which runs on
     /// with the players, before anything's written. It ends after.
     pub fn give_up(self, why: String) {
-        self.control.say("fail {why}")
-        self.control.drain(2000)
+        if let c = self.control {
+            c.say("fail {why}")
+            c.drain(2000)
+        }
+    }
+
+    /// Resolves the inherited listening socket's local IP via `getsockname` when the handoff
+    /// didn't carry it (format 6 and earlier, or a refusal, CAL-964).
+    pub fn resolve_bound_ip(mut self, fd: i64) {
+        if self.ip() == none and fd >= 0 {
+            self.bound_ip = socket_local_ip(fd)
+        }
+    }
+
+    // Whether the old server's handoff format understands `"release-listener"` (format 7+).
+    fn supports_release(self) -> bool {
+        return match self.received {
+            Received.Handed(s) => s.format >= 7,
+            Received.Refused(_) => false,
+        }
+    }
+
+    /// Switches the adopted listening socket to `(new_ip, wanted_port)` if `server-ip` or
+    /// `server-port` changed, asking the old server to release its copy too (CAL-964).
+    pub fn relisten(mut self, net: Net, old_port: u16, new_ip: String, wanted_port: u16) -> SwitchResult {
+        let old_ip = self.ip()
+        let can_release = self.supports_release()
+        return switch_listener(net, old_ip, old_port, new_ip, wanted_port, mut self.control, mut self.pending, can_release)
+    }
+
+    /// Control lines read from the old server while switching the listener, to pass to
+    /// `Restarter.took_over_with`.
+    pub fn take_pending(mut self) -> List<String> {
+        let out = self.pending.copy()
+        self.pending.clear()
+        return out
     }
 
     /// The control channel, which the server's loop says `running` on, `Restarter.took_over_with`.
     pub fn into_control(own self) -> Control {
-        return self.control
+        return self.control!
     }
 
     /// The world's loaded: the players readied, then `ready` said, or `refuse` where they can't be
@@ -1814,12 +1939,23 @@ impl Adoption {
                         fd_net = some(n)
                     }
                 }
-                self.control.say("refuse {why}")
+                if let c = self.control {
+                    c.say("refuse {why}")
+                }
             },
-            none => self.control.say(String("ready")),
+            none => {
+                if let c = self.control {
+                    c.say(String("ready"))
+                }
+            },
         }
         flush_logs(mut network, mut out)
-        let answer = self.control.next_line(ANSWER_MS) ?? String()
+        var answer = String()
+        if let c = self.control.take() {
+            var ctrl = c
+            answer = ctrl.next_line(ANSWER_MS) ?? String()
+            self.control = some(ctrl)
+        }
         if answer != "go" and answer != "cold" {
             // The old server runs on: this program goes without a trace.
             out.flush()
@@ -1828,7 +1964,10 @@ impl Adoption {
         var port: u16 = 0
         if listener >= 0 {
             match net.adopt_listener(listener) {
-                ok(p) => port = p,
+                ok(p) => {
+                    port = p
+                    self.resolve_bound_ip(listener)
+                },
                 err(e) => {
                     say(mut out, Level.Error, log_restart_adopt_listener_failed(loc, "{e}"))
                     close_socket(listener)
@@ -1888,7 +2027,10 @@ impl Adoption {
         }
         let wanted = self.port()
         if port == 0 and listener >= 0 and wanted != 0 {
-            port = self.listen_again(network, ip, wanted, mut out)
+            port = self.listen_again(network, ip.copy(), wanted, mut out)
+            if port != 0 {
+                self.bound_ip = some(ip.copy())
+            }
         }
         if port != 0 {
             network.set_listen_port(port)

@@ -45,9 +45,9 @@ import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, Stat
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import server.config.{CRASH_LOOP_MESSAGE, CalciteConfig}
 import server.crash.{CrashReport, ReportKind, crash_file, file_time}
-import server.i18n.{Locale, crash_loop, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
+import server.i18n.{Locale, crash_loop, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
 import server.suppressed.{Suppressed}
-import server.handoff.{signal_line}
+import server.handoff.{Control, SwitchResult, gate_listen_line, listen_label, signal_line, switch_listener}
 import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
@@ -522,9 +522,11 @@ impl Supervisor {
             let first = not self.ticked
             let pid = u32.parse(words[1]) ?? self.pid
             if pid != self.pid {
-                // A hot restart's new process: what it writes from here is its own.
+                // A hot restart's new process: what it writes from here is its own, and the gate
+                // switches to any changed server-ip or server-port (CAL-964).
                 self.pid = pid
                 self.mark = self.tail.len()
+                self.gate_relisten()
             }
             self.ticked = true
             self.beat_at = some(unsafe { Instant.now() })
@@ -810,7 +812,7 @@ impl Supervisor {
             ok(p) => ServerProperties.from(p),
             err(_) => ServerProperties.from(Properties.new()),
         }
-        var port = u16.wrap(props.server_port)
+        var port = u16.try_from(props.server_port) ?? 0
         let parts = split(self.arguments.copy())
         if let ok(o) = parse(parts.vanilla) {
             if let ok(some(p)) = o.value("port") {
@@ -937,9 +939,61 @@ impl Supervisor {
     fn gate_unpark(mut self) {
         var g = self.proxy.take() else return
         let (host, port) = self.address()
-        if not g.listen_again(host, port) {
+        if g.listen_again(host.copy(), port) {
+            self.host = host
+        } else {
             let loc = self.out.locale()
             self.say(Level.Warn, log_supervisor_gate_relisten_failed(loc, port))
+        }
+        self.proxy = some(g)
+    }
+
+    // A hot restart's new process: switch the gate's listener if server-ip or server-port
+    // changed, keeping players already connected through it (CAL-964).
+    fn gate_relisten(mut self) {
+        var g = self.proxy.take() else return
+        let loc = self.out.locale()
+        let old_port = g.port
+        let old_host = self.host.copy()
+        let (new_host, wanted) = self.address()
+        let old_label = listen_label(old_host.copy(), old_port)
+        var no_control: Control? = none
+        var no_pending = List<String>()
+        match switch_listener(g.net, some(old_host.copy()), old_port, new_host.copy(), wanted, mut no_control, mut no_pending) {
+            SwitchResult.Unchanged => {},
+            SwitchResult.UnknownOldIp => {},
+            SwitchResult.Switched { ip: bound_ip, port: bound, ip_changed: ip_changed, port_changed: port_changed } => {
+                g.port = bound
+                self.host = bound_ip.copy()
+                if ip_changed and port_changed {
+                    self.say(Level.Info, log_restart_ip_port_changed(loc, listen_label(bound_ip, bound), old_label))
+                } else if ip_changed {
+                    self.say(Level.Info, log_restart_ip_changed(loc, listen_label(bound_ip, bound), old_label))
+                } else {
+                    self.say(Level.Info, log_restart_port_changed(loc, bound, old_port))
+                }
+            },
+            SwitchResult.KeptOld { ip: _, port: kept_port, ip_changed: ip_changed, port_changed: port_changed, error: e } => {
+                g.port = kept_port
+                let target_port = if port_changed { wanted } else { old_port }
+                if ip_changed and port_changed {
+                    self.say(Level.Warn, log_restart_ip_port_change_failed(loc, listen_label(new_host, target_port), "{e}", old_label))
+                } else if ip_changed {
+                    self.say(Level.Warn, log_restart_ip_change_failed(loc, listen_label(new_host, target_port), "{e}", old_label))
+                } else {
+                    self.say(Level.Warn, log_restart_port_change_failed(loc, wanted, "{e}", old_port))
+                }
+            },
+            SwitchResult.Lost { error: e, restore_error: e2 } => {
+                g.port = 0
+                self.say(Level.Error, log_restart_ip_change_lost(loc, listen_label(new_host, old_port), "{e}", old_label, "{e2}"))
+            },
+        }
+        // Tell the new server process the gate's actual bound port and host so `restarter.port`
+        // and `--gate-port` stay accurate whether the switch succeeded, kept old, or lost (CAL-964).
+        if let c = self.control {
+            self.net.write(c, gate_listen_line(g.port, self.host.copy()))
+            self.net.flush()
         }
         self.proxy = some(g)
     }

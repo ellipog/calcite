@@ -122,8 +122,7 @@ Estas não avisam nada aos clientes e valem a partir do início do novo processo
 | `white-list`, `enforce-whitelist` | Ninguém conectado é mandado embora |
 | `gamemode`, `force-gamemode` | Nada: valem conforme os jogadores entram |
 | `enable-code-of-conduct` e seus textos | Nada: valem conforme os jogadores entram |
-| `server-port` | Eles ficam; as novas conexões vão para a nova porta |
-| `server-ip` | Eles ficam. O novo processo continua escutando onde recebeu o socket, e o novo endereço só vale na próxima vez que o servidor for parado e iniciado |
+| `server-ip`, `server-port` | Eles ficam; as novas conexões vão para o novo endereço e porta |
 | O par de chaves do servidor, gerado a cada inicialização | Cada um mantém a criptografia que configurou |
 | A marca (brand), que dá nome à build | Aparece na tela de debug dos jogadores que entram depois, ou que são configurados de novo |
 
