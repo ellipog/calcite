@@ -9,7 +9,7 @@ module test.plugin_io
 import plugin.abi_v1.{
     CAPS_GRANTED, CAP_FILES, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
     FN_ASYNC_FILE, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
-    STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle, check_call,
+    STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle, CtxToken, check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_IN_FLIGHT, MemoryTape, host_port, read_request, sandboxed}
 import plugin.service_host.{ServiceHost, World}
@@ -178,6 +178,21 @@ fn checks(dir: String) {
     unsafe { sleep(20000000) }
     var http_tape = MemoryTape.recording()
     check(io_http.cut(mut http_tape).is_empty(), String("cancelled http yields no completion"))
+    for (name, value) in [("x".repeat(65536), String("v")), (String("X-Test"), "\u{1f600}".repeat(11000))] {
+        same(io_http.http(mut none_q, String("homes"), request("GET", hold_srv.url(), [], []), 10).0, STATUS_OK, "header request")
+        let req = hold_srv.next(5000) ?? panic("header request did not arrive")
+        hold_srv.respond(req, Response.new(200, String("text/plain"), []).with_header(name, value))
+        var result = String()
+        for _ in 0..5000 {
+            let batch = io_http.cut(mut http_tape)
+            if not batch.is_empty() {
+                result = snbt(batch[0].result)
+                break
+            }
+            unsafe { sleep(1000000) }
+        }
+        check(result.len() < 128 and result.contains("ok:0b") and result.contains("HTTP response header too long"), String("bounded response header failure"))
+    }
     io_http.stop()
     hold_srv.shutdown(1000)
 }
@@ -318,6 +333,20 @@ fn worker_failures(dir: String) {
     r.io.stop()
 }
 
+fn sql_result(host: mut ServiceHost, ctx: CtxToken, sql: String) -> String {
+    var op = AbiHandle { raw: 0 }
+    same(host.async_sql(ctx, sql, [], 33, mut op), STATUS_OK, "SQL submitted")
+    var tape = MemoryTape.recording()
+    for _ in 0..5000 {
+        let batch = host.cut(mut tape)
+        if not batch.is_empty() {
+            return snbt(batch[0].result)
+        }
+        unsafe { sleep(1000000) }
+    }
+    panic("no SQL result for {sql}")
+}
+
 fn confined_sql(dir: String) {
     let plugins = "{dir}/sql"
     let outside = "{dir}/outside.sqlite"
@@ -327,21 +356,27 @@ fn confined_sql(dir: String) {
     let active = host.invocation(ctx) ?? panic("missing SQL context")
     same(check_call(FN_ASYNC_FILE, ctx, active), STATUS_MISSING_CAPABILITY, "no file access")
     same(check_call(FN_ASYNC_SQL, ctx, active), STATUS_OK, "SQLite only")
-    var tape = MemoryTape.recording()
     for (sql, expected) in [("ATTACH DATABASE '{outside}' AS other", "ok:0b"), ("VACUUM INTO '{outside}'", "ok:0b"), (String("PRAGMA writable_schema = ON"), "ok:0b"), (String("SELECT 'ATTACH', 'VACUUM INTO'"), "ok:1b")] {
-        var op = AbiHandle { raw: 0 }
-        same(host.async_sql(ctx, sql, [], 33, mut op), STATUS_OK, "SQL submitted")
-        var result = String()
-        for _ in 0..5000 {
-            let batch = host.cut(mut tape)
-            if not batch.is_empty() {
-                result = snbt(batch[0].result)
-                break
-            }
-            unsafe { sleep(1000000) }
-        }
+        let result = sql_result(mut host, ctx, sql)
         check(result.contains(expected) and not exists(outside), "SQL confinement: {sql}: {result}")
     }
+    _ = host.add_plugin(String("away"), "{plugins}/away", CAPS_GRANTED)
+    let other = host.begin(String("away"), SCOPE_GLOBAL, none, false, [])
+    for call in [ctx, other] {
+        for statement in ["CREATE TABLE t(x)", "BEGIN", "INSERT INTO t VALUES (1)"] {
+            check(sql_result(mut host, call, String(statement)).contains("ok:1b"), "transaction: {statement}")
+        }
+    }
+    var tape = MemoryTape.recording()
+    _ = host.cut(mut tape)
+    check(host.io.in_flight() == 0, String("all statements finished before unload"))
+    _ = host.end(ctx)
+    host.remove_plugin(String("homes"))
+    _ = host.add_plugin(String("homes"), "{plugins}/homes", CAPS_GRANTED)
+    let fresh = host.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    let count = String("SELECT count(*) FROM t")
+    check(sql_result(mut host, fresh, count).contains("int:0L"), String("reload rolls back the old transaction"))
+    check(sql_result(mut host, other, count).contains("int:1L"), String("unrelated transaction stays open"))
     host.stop()
     let links = "{dir}/links"
     make_dir_all("{links}/homes")!

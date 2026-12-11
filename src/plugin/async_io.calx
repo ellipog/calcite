@@ -353,6 +353,7 @@ enum Command {
     Http(u64, HttpAsk)
     File(u64, u32, String, String, List<u8>)
     Sql(u64, String, String, List<Value>)
+    CloseDb(String)
     Socket(u64, u32, String)
     Send(u64, List<u8>)
     Cancel(u64)
@@ -372,6 +373,7 @@ enum Live {
 enum Job {
     File(u64, u32, String, String, List<u8>)
     Sql(u64, String, String, List<Value>)
+    CloseDb(String)
 }
 
 // How long the driver waits for a command while something's in flight, before it looks again.
@@ -390,6 +392,11 @@ impl Task for Worker {
         var dbs = Map<String, Database>()
         while let job = me.jobs.wait() {
             match job {
+                Job.CloseDb(file) => {
+                    if let db = dbs.remove(file) {
+                        db.close()
+                    }
+                },
                 Job.File(h, op, root, rel, data) => me.back.send((h, file_job(op, root, rel, data))),
                 Job.Sql(h, db, sql, params) => {
                     if not dbs.contains(db) {
@@ -487,6 +494,12 @@ impl DriverState {
             Command.Http(h, ask) => self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES))),
             Command.File(h, op, root, rel, data) => self.job(Job.File(h, op, root, rel, data)),
             Command.Sql(h, db, sql, params) => self.job(Job.Sql(h, db, sql, params)),
+            Command.CloseDb(file) => {
+                // Ordered with statements, but no completion or worker startup.
+                if let to = mut self.jobs {
+                    to.send(Job.CloseDb(file))
+                }
+            },
             Command.Socket(h, k, address) => self.open(h, k, address),
             Command.Send(h, data) => self.send(h, data),
             Command.Cancel(h) => self.close(h),
@@ -680,6 +693,9 @@ fn response_of(req: mut Request) -> List<u8> {
             m.insert(String("status"), Tag.Int(i32.wrap(resp.status)))
             var hl = List<Tag>()
             for hd in resp.headers {
+                if mutf8.encoded_len(hd.name) > 65535 or mutf8.encoded_len(hd.value) > 65535 {
+                    return failure(String("HTTP response header too long"))
+                }
                 var hm = LinkedMap<String, Tag>()
                 hm.insert(String("name"), Tag.String(hd.name.copy()))
                 hm.insert(String("value"), Tag.String(hd.value.copy()))
@@ -1128,6 +1144,10 @@ impl AsyncIo {
         }
         for h in gone {
             self.end(h)
+        }
+        let file = path.join(self.folder(plugin), "plugin.sqlite")
+        if let to = mut self.to {
+            to.send(Command.CloseDb(file))
         }
     }
 
