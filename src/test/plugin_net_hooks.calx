@@ -14,13 +14,13 @@ import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE}
-import plugin.net_hooks.{ConnHooks, Finish, NetActions, NetHooks, NetPlugins, Outgoing, TaskStep, body, split_channels, split_host}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.net_hooks.{ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, NetActions, NetHooks, NetPlugins, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, split_channels, split_host}
 import protocol.codec.{Codec}
-import protocol.common.{ServerboundCustomPayload}
+import protocol.common.{ServerboundCustomPayload, ServerboundKeepAlive}
 import protocol.configuration.{ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
-import protocol.ids.{packet_names}
+import protocol.ids.{game_version, packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.state.{State, Bound}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
@@ -167,6 +167,13 @@ fn registration() {
     check("{ok1} {dupe} {h.task_index(t1) == some(0)}", "{STATUS_OK} {STATUS_CONFLICT} true", "tasks")
     check("{h.task_index(AbiHandle { raw: t1.raw + 1 }) == none}", "true", "a task handle that isn't one")
     check("{h.intercept_handshake(1, AbiHandle { raw: 7 }, PRIORITY_EARLY)}", "{STATUS_BAD_HANDLE}", "an interception without a subscription")
+    check("{h.intercept_handshake(1, AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1), PRIORITY_OBSERVE + 1)}", "{STATUS_BAD_ARGUMENT}", "an interception past observe")
+    // Consecutive accepts on one slot get distinct non-zero generations.
+    let h0 = connection_handle(0, 0)
+    let h1 = connection_handle(0, 1)
+    let h2 = connection_handle(0, 2)
+    let h3 = connection_handle(0, 3)
+    yes(h0.kind() == HANDLE_CONNECTION and h0.raw != h1.raw and h2.raw != h3.raw and h0.generation() != 0 and h2.generation() != 0, "distinct connection handles")
     yes(h.active() and h.has_tasks(), "active with hooks")
     h.freeze()
     check("{h.register_channel(1, String("late:one"), open)}", "{STATUS_WRONG_PHASE}", "a channel after loading")
@@ -230,22 +237,22 @@ fn tasks() {
     h.begin_configuration(mut con)
     check(outbox(mut con), "3:minecraft:register:testmod:handshake|", "the channels announced")
     // The task starts: its plugin sends its question and waits.
-    let started = h.next_task(mut con)
-    check("{started == TaskStep.Waiting} {con.running(h) ?? String()}", "true testmod:detect", "the task waits")
+    let started = h.next_task(mut con, 1000)
+    check("{started == TaskStep.Waiting} {con.running(h) ?? String()} {con.task_started_at == some(1000)}", "true testmod:detect true", "the task waits")
     check(outbox(mut con), "3:testmod:handshake:hello|", "the task's question")
     check("{con.network_id(h, REGISTRY_BLOCK, 5)} {con.network_id(h, REGISTRY_BLOCK, 6)} {con.network_id(h, REGISTRY_ITEM, 5)}", "9 6 5", "the connection's remapping")
     // A payload on a channel nobody has is dropped; the client's answer finishes the task.
-    check("{h.payload(mut con, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "other", path: "x" }, bytes("ok")) == none}", "true", "a channel nobody has")
-    let done = h.payload(mut con, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "testmod", path: "handshake" }, bytes("ok"))
-    check("{done == some(TaskStep.Done)} {con.running(h) == none}", "true true", "the task's done")
+    check("{h.payload(mut con, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "other", path: "x" }, bytes("ok"), 1050) == none}", "true", "a channel nobody has")
+    let done = h.payload(mut con, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "testmod", path: "handshake" }, bytes("ok"), 1100)
+    check("{done == some(TaskStep.Done)} {con.running(h) == none} {con.task_started_at == none}", "true true true", "the task's done")
     check(outbox(mut con), "", "nothing more to send")
 
     // A client without the mod is refused, with the plugin's reason.
     var other = hooks(Scripted())
     var c2 = ConnHooks()
     other.begin_configuration(mut c2)
-    _ = other.next_task(mut c2)
-    let refused = other.payload(mut c2, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "testmod", path: "handshake" }, bytes("no"))
+    _ = other.next_task(mut c2, 2000)
+    let refused = other.payload(mut c2, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "testmod", path: "handshake" }, bytes("no"), 2100)
     check("{refused == some(TaskStep.Refused(refusal()))}", "true", "a refused client")
 
     // The server-wide table numbers every connection's IDs where it has none of its own.
@@ -253,6 +260,67 @@ fn tasks() {
     _ = shared.server_remap.set(REGISTRY_ITEM, [1u8, 0, 0, 0, 2, 0, 0, 0])
     let plain = ConnHooks()
     check("{plain.network_id(shared, REGISTRY_ITEM, 1)} {plain.network_id(shared, REGISTRY_BLOCK, 1)}", "2 1", "the server-wide remapping")
+
+    // Task start input carries the channels the client announced so far, NUL-joined; and another
+    // plugin's message call cannot finish or refuse this plugin's running task.
+    task_start_and_ownership()
+}
+
+// Checks the input handed to a task start call and lets plugin B try to finish plugin A's task.
+struct TwoPlugins {
+    task_a: AbiHandle
+    expect_start: String? = none
+}
+
+impl NetPlugins for TwoPlugins {
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        var out = NetActions()
+        if plugin == 1 and kind == CALL_KIND_CONFIG_TASK {
+            if let want = self.expect_start {
+                let got = String.from_utf8(input.copy()) ?? String("?")
+                let matched = got == want
+                out.finished.push(Finish { task: AbiHandle { raw: target }, accept: matched, reason: if matched { List<u8>() } else { refusal() } })
+            }
+        } else if plugin == 2 and kind == CALL_KIND_MESSAGE {
+            // Plugin 2 tries to finish and refuse plugin 1's task.
+            out.finished.push(Finish { task: self.task_a, accept: true, reason: List<u8>() })
+            out.finished.push(Finish { task: self.task_a, accept: false, reason: refusal() })
+        }
+        _ = connection
+        return out
+    }
+}
+
+fn task_start_and_ownership() {
+    var h = NetHooks()
+    let open = 1u32 << PROTOCOL_STATE_CONFIGURATION
+    check("{h.register_channel(1, String("moda:ch"), open)}", "{STATUS_OK}", "moda channel")
+    check("{h.register_channel(2, String("modb:ch"), open)}", "{STATUS_OK}", "modb channel")
+    let (status, task_a) = h.register_task(1, String("moda"), String("check"))
+    check("{status}", "{STATUS_OK}", "moda task")
+    h.plugins = TwoPlugins { task_a: task_a }
+    h.freeze()
+
+    var con = ConnHooks { handle: 11 }
+    h.begin_configuration(mut con)
+    _ = h.payload(mut con, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "minecraft", path: "register" }, bytes("moda:ch\u{0}fabric:sync"), 100)
+    let step = h.next_task(mut con, 200)
+    check("{step == TaskStep.Waiting} {con.running(h) ?? String()}", "true moda:check", "task A starts and waits")
+    // Plugin B's message returning Finish for plugin A's task must not end it.
+    let intruder = h.payload(mut con, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "modb", path: "ch" }, bytes("steal"), 250)
+    check("{intruder == none} {con.running(h) ?? String()}", "true moda:check", "plugin B cannot finish plugin A's task")
+
+    // Task start receives the client's announced channels NUL-joined, letting the plugin accept immediately.
+    var h2 = NetHooks()
+    _ = h2.register_channel(1, String("moda:ch"), open)
+    let (_, task_a2) = h2.register_task(1, String("moda"), String("check"))
+    h2.plugins = TwoPlugins { task_a: task_a2, expect_start: some(String("fabric:sync\u{0}moda:ch")) }
+    h2.freeze()
+    var con2 = ConnHooks { handle: 12 }
+    h2.begin_configuration(mut con2)
+    _ = h2.payload(mut con2, PROTOCOL_STATE_CONFIGURATION, Identifier { namespace: "minecraft", path: "register" }, bytes("moda:ch\u{0}fabric:sync"), 300)
+    let immediate = h2.next_task(mut con2, 350)
+    check("{immediate == TaskStep.Done} {con2.running(h2) == none}", "true true", "task start input carries announced channels")
 }
 
 fn channels() {
@@ -261,21 +329,37 @@ fn channels() {
     h.begin_play(mut con)
     check(outbox(mut con), "4:minecraft:register:testmod:handshake|", "play's channels")
     check("{h.can_send(con, PROTOCOL_STATE_PLAY, String("testmod:handshake"))}", "{STATUS_DENIED}", "a client that didn't announce the channel")
-    _ = h.payload(mut con, PROTOCOL_STATE_PLAY, Identifier { namespace: "minecraft", path: "register" }, bytes("testmod:handshake\u{0}other:thing\u{0}"))
-    check("{con.client_channels}", "[testmod:handshake, other:thing]", "the client's channels")
+    _ = h.payload(mut con, PROTOCOL_STATE_PLAY, Identifier { namespace: "minecraft", path: "register" }, bytes("testmod:handshake\u{0}other:thing\u{0}"), 0)
+    check("{con.client_channel_list()}", "[other:thing, testmod:handshake]", "the client's channels")
     check("{h.can_send(con, PROTOCOL_STATE_PLAY, String("testmod:handshake"))}", "{STATUS_OK}", "a client that announced it")
-    _ = h.payload(mut con, PROTOCOL_STATE_PLAY, Identifier { namespace: "minecraft", path: "unregister" }, bytes("other:thing"))
-    check("{con.client_channels}", "[testmod:handshake]", "a channel taken back")
+    _ = h.payload(mut con, PROTOCOL_STATE_PLAY, Identifier { namespace: "minecraft", path: "unregister" }, bytes("other:thing"), 0)
+    check("{con.client_channel_list()}", "[testmod:handshake]", "a channel taken back")
     // A play payload goes to its plugin as a message, and its answer is queued.
-    yes(h.payload(mut con, PROTOCOL_STATE_PLAY, Identifier { namespace: "testmod", path: "handshake" }, bytes("ping")) == none, "a play payload moves no task")
+    yes(h.payload(mut con, PROTOCOL_STATE_PLAY, Identifier { namespace: "testmod", path: "handshake" }, bytes("ping"), 0) == none, "a play payload moves no task")
     check(outbox(mut con), "4:testmod:handshake:echo:3/0/ping|", "the plugin's answer to its message")
     check("{split_channels(bytes("a:b\u{0}\u{0}Bad Name\u{0}c"))}", "[a:b, minecraft:c]", "channel lists")
+
+    // Channels past MAX_CLIENT_CHANNELS or longer than MAX_CHANNEL_NAME are dropped without error.
+    var flood = ConnHooks()
+    var names = String("mod:")
+    for _ in 0..MAX_CHANNEL_NAME {
+        names.push('a')
+    }
+    for i in 0..(MAX_CLIENT_CHANNELS + 40) {
+        names.push('\u{0}')
+        names.push_str("m:c{i}")
+    }
+    _ = h.payload(mut flood, PROTOCOL_STATE_PLAY, Identifier { namespace: "minecraft", path: "register" }, names.to_bytes(), 0)
+    check("{flood.client_channels.len()}", "{MAX_CLIENT_CHANNELS}", "client channels capped")
+    yes(not flood.client_has("m:c{MAX_CLIENT_CHANNELS + 10}"), "channels past the cap are dropped")
 
     // In login a send is a query with its own transaction, whose answer goes to the plugin.
     var login = ConnHooks()
     var a = NetActions()
     check("{a.send(h, PROTOCOL_STATE_LOGIN, String("testmod:handshake"), bytes("v1"))}", "{STATUS_OK}", "a login query")
-    _ = h.apply(mut login, PROTOCOL_STATE_LOGIN, a)
+    // A login send on an unregistered channel is skipped rather than defaulting to index 0.
+    a.sends.push(Outgoing { state: PROTOCOL_STATE_LOGIN, channel: String("unknown:chan"), payload: bytes("x") })
+    _ = h.apply(mut login, 3, PROTOCOL_STATE_LOGIN, a)
     let sent = login.take_outbox()
     check("{sent.len()} {sent[0].transaction >= 0x40000000}", "1 true", "the query's transaction")
     yes(h.login_answer(mut login, sent[0].transaction, some(bytes("v1"))), "the answer is the plugin's")
@@ -435,20 +519,64 @@ fn over_tcp() {
     check(modded.client.next(), "nothing", "configuration waits for the task")
     modded.tick(50)
     check(modded.client.next(), "nothing", "configuration still waits for the task")
+    // Find the live connection's handle (accepted 0) and check plugin_send handle validation.
+    var live_slot: usize = 0
+    for slot in 0..16usize {
+        if modded.server.plugin_send(connection_handle(slot, 0).raw, String("nobody:ch"), bytes("x")) == STATUS_NOT_FOUND {
+            live_slot = slot
+            break
+        }
+    }
+    let live = connection_handle(live_slot, 0).raw
+    check("{modded.server.plugin_send(live, String("nobody:ch"), bytes("x"))}", "{STATUS_NOT_FOUND}", "live handle found in configuration")
+    check("{modded.server.plugin_send(AbiHandle.make(HANDLE_SUBSCRIPTION, 0, 1).raw, String("testmod:handshake"), bytes("x"))}", "{STATUS_BAD_HANDLE}", "non-connection handle")
+    check("{modded.server.plugin_send(connection_handle(99, 0).raw, String("testmod:handshake"), bytes("x"))}", "{STATUS_STALE_HANDLE}", "slot past connections")
+    check("{modded.server.plugin_send(connection_handle(live_slot, 1).raw, String("testmod:handshake"), bytes("x"))}", "{STATUS_STALE_HANDLE}", "mismatched generation")
     modded.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("ok") }, State.Configuration))
     modded.tick(50)
     check(modded.client.next(), "3:", "configuration ends once the task's done")
     yes(not modded.client.closed, "the modded client stays")
+    // Between FinishConfiguration being sent and the client's acknowledgement, sends are rejected
+    // and any plugin response queued by a late configuration payload is dropped.
+    check("{modded.server.plugin_send(live, String("testmod:handshake"), bytes("late"))}", "{STATUS_WRONG_PHASE}", "plugin_send during FinishConfiguration switch")
+    modded.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("late") }, State.Configuration))
+    check(modded.client.next(), "nothing", "payload queued after FinishConfiguration is dropped")
 
-    // A client without the mod is refused with the plugin's reason.
+    // A client without the mod is refused with the plugin's reason; a second packet pipelined
+    // after the refusal in the same TCP write is not decoded or answered.
     var vanilla = joined(some(hooks(Scripted())))
     opening(mut vanilla, some(String("testmod:handshake")))
     _ = vanilla.client.next()
-    vanilla.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("no") }, State.Configuration))
+    var batch = vanilla.client.codec.encode(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("no") }, State.Configuration))!
+    let extra = vanilla.client.codec.encode(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("after") }, State.Configuration))!
+    for b in extra {
+        batch.push(b)
+    }
+    vanilla.net.write(vanilla.client.conn, batch)
+    vanilla.settle()
     let reason = "Install the mod"
     check(vanilla.client.next(), "{clientbound_id(State.Configuration, "disconnect")}:08{hex([0u8, u8.wrap(reason.len())])}{hex(String(reason).to_bytes())}", "the refusal")
     vanilla.tick(50)
     check(vanilla.client.next(), "closed", "the refused client's closed")
+
+    // A vanilla client that never answers the plugin's configuration task is disconnected after
+    // PLUGIN_TASK_TIMEOUT_MS with multiplayer.disconnect.incompatible, even if it answers keep-alives.
+    var silent = joined(some(hooks(Scripted())))
+    opening(mut silent, some(String("testmod:handshake")))
+    _ = silent.client.next()
+    silent.tick(16000)
+    let ka_id = "{clientbound_id(State.Configuration, "keep_alive")}:"
+    let ka = silent.client.next()
+    check(ka[..ka_id.len()], ka_id, "keep-alive sent at 16s")
+    let challenge = i64.wrap(silent.now / 1000000)
+    silent.send(packet(ServerboundKeepAlive { challenge: challenge }, State.Configuration))
+    silent.tick(u64.wrap(PLUGIN_TASK_TIMEOUT_MS) - 15500)
+    let disc_id = "{clientbound_id(State.Configuration, "disconnect")}:"
+    let timed_out = silent.client.next()
+    check(timed_out[..disc_id.len()], disc_id, "timeout disconnects")
+    yes(timed_out.contains(hex(String("multiplayer.disconnect.incompatible").to_bytes())) and timed_out.contains(hex(game_version().to_bytes())), "incompatible disconnect reason")
+    silent.tick(50)
+    check(silent.client.next(), "closed", "the timed-out client's closed")
 }
 
 pub fn main() {

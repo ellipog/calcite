@@ -24,6 +24,16 @@ import resources.identifier.{Identifier}
 /// allows.
 pub const MAX_PAYLOAD: usize = 1048576
 
+/// The most custom payload channels one client can register in `minecraft:register`.
+pub const MAX_CLIENT_CHANNELS: usize = 256
+
+/// The longest channel name accepted in `minecraft:register`, in bytes.
+pub const MAX_CHANNEL_NAME: usize = 128
+
+/// How long a plugin configuration task may wait on a client before the server refuses it, in
+/// milliseconds.
+pub const PLUGIN_TASK_TIMEOUT_MS: i64 = 30000
+
 /// The channels a client and server announce theirs on, as Fabric's and NeoForge's networking
 /// reads them: channel IDs joined by NUL bytes.
 pub const REGISTER: str = "minecraft:register"
@@ -193,17 +203,23 @@ pub enum TaskStep {
     Refused(List<u8>)
 }
 
-/// What the hooks keep of one connection.
+/// What the hooks keep of one connection. `client_channels` holds the channels the client
+/// announced in `minecraft:register` (up to `MAX_CLIENT_CHANNELS`, each at most
+/// `MAX_CHANNEL_NAME` bytes); when a configuration task starts, those names NUL-joined are
+/// passed as its call's input, and `task_started_at` records when it started.
 pub struct ConnHooks {
     /// The connection's handle, as plugins see it.
     pub handle: u64 = 0
     pub handshake: HandshakeInfo? = none
     /// The channels its client announced in `minecraft:register`, less those it took back.
-    pub client_channels: List<String> = List<String>()
+    pub client_channels: Set<String> = Set<String>()
     /// The IDs its client is sent, where its mods number a registry's entries differently.
     pub remap: RemapTable = RemapTable()
     /// What the network is to send it, in order.
     pub outbox: List<Outgoing> = List<Outgoing>()
+    /// When the running configuration task started, in milliseconds on the network's clock, or
+    /// none.
+    pub task_started_at: i64? = none
     // The configuration tasks to come, by their place, and the one running.
     pending: List<usize> = List<usize>()
     current: usize? = none
@@ -224,12 +240,32 @@ impl ConnHooks {
 
     /// Whether its client announced the channel.
     pub fn client_has(self, channel: String) -> bool {
+        return self.client_channels.contains(channel)
+    }
+
+    /// The channels its client announced so far, sorted by name.
+    pub fn client_channel_list(self) -> List<String> {
+        var out = List<String>()
         for c in self.client_channels {
-            if c == channel {
-                return true
+            out.push(c.copy())
+        }
+        out.sort()
+        return out
+    }
+
+    /// The channels its client announced so far, NUL-joined as `minecraft:register` writes them,
+    /// empty if none.
+    pub fn announced_channels(self) -> List<u8> {
+        var out = List<u8>()
+        for c in self.client_channel_list() {
+            if not out.is_empty() {
+                out.push(0)
+            }
+            for b in c.to_bytes() {
+                out.push(b)
             }
         }
-        return false
+        return out
     }
 
     /// Takes what the network is to send it.
@@ -353,14 +389,17 @@ impl NetHooks {
 
     /// `packet_intercept` on the handshake for the plugin numbered `plugin`: each handshake is
     /// handed to it, in `priority` order, as a `packet` call with `subscription` its target.
-    /// Gives `wrong_phase` once loading is over and `bad_handle` for a handle that isn't a
-    /// subscription.
+    /// Gives `wrong_phase` once loading is over, `bad_handle` for a handle that isn't a
+    /// subscription, and `bad_argument` for a priority past `PRIORITY_OBSERVE`.
     pub fn intercept_handshake(mut self, plugin: u32, subscription: AbiHandle, priority: u32) -> i32 {
         if self.frozen {
             return STATUS_WRONG_PHASE
         }
-        if subscription.kind() != HANDLE_SUBSCRIPTION or priority > PRIORITY_OBSERVE {
+        if subscription.kind() != HANDLE_SUBSCRIPTION {
             return STATUS_BAD_HANDLE
+        }
+        if priority > PRIORITY_OBSERVE {
+            return STATUS_BAD_ARGUMENT
         }
         self.handshakes.push(HandshakeHook { plugin: plugin, subscription: subscription, priority: priority })
         return STATUS_OK
@@ -427,6 +466,7 @@ impl NetHooks {
             con.pending.push(i)
         }
         con.current = none
+        con.task_started_at = none
     }
 
     /// Play starts for `con`: its client is told the channels open in play.
@@ -434,45 +474,51 @@ impl NetHooks {
         self.announce(mut con, PROTOCOL_STATE_PLAY)
     }
 
-    /// Starts `con`'s next configuration task, or says every one is done: its plugin's call has an
-    /// empty input. A task its plugin finishes in that call is over, and the next starts.
-    pub fn next_task(mut self, con: mut ConnHooks) -> TaskStep {
+    /// Starts `con`'s next configuration task, or says every one is done: its plugin's call gets
+    /// the channels the client announced so far, NUL-joined as `minecraft:register` writes them
+    /// (empty if none), so the plugin can finish or refuse right away, and `now_ms` records when
+    /// the running task started. A task its plugin finishes in that call is over, and the next
+    /// starts.
+    pub fn next_task(mut self, con: mut ConnHooks, now_ms: i64) -> TaskStep {
         while not con.pending.is_empty() {
             let at = con.pending.remove(0)
             con.current = some(at)
+            con.task_started_at = some(now_ms)
             let task = self.tasks[at].copy()
-            let actions = self.plugins.call(task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, List<u8>())
-            match self.apply(mut con, PROTOCOL_STATE_CONFIGURATION, actions) {
+            let actions = self.plugins.call(task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, con.announced_channels())
+            match self.apply(mut con, task.plugin, PROTOCOL_STATE_CONFIGURATION, actions) {
                 some(TaskStep.Refused(reason)) => return TaskStep.Refused(reason),
                 some(TaskStep.Done) => continue,
                 _ => return TaskStep.Waiting,
             }
         }
         con.current = none
+        con.task_started_at = none
         return TaskStep.Done
     }
 
     /// A custom payload `con`'s client sent in `state` on `channel`. `minecraft:register` and
-    /// `minecraft:unregister` change the channels it has. While a configuration task runs, a
-    /// payload on its plugin's channel goes to the task, as a `config_task` call whose input is
-    /// the channel as a string, then the payload; any other registered channel open in the state
-    /// goes to its plugin as a `message` call whose target is the channel's place and input the
-    /// payload. Anything else is dropped, as vanilla drops it. Gives where the tasks are when it
-    /// moved them on, and none otherwise.
-    pub fn payload(mut self, con: mut ConnHooks, state: u32, channel: Identifier, payload: List<u8>) -> TaskStep? {
+    /// `minecraft:unregister` change the channels it has, dropping names past `MAX_CHANNEL_NAME`
+    /// or `MAX_CLIENT_CHANNELS`. While a configuration task runs, a payload on its plugin's
+    /// channel goes to the task, as a `config_task` call whose input is the channel as a string,
+    /// then the payload; any other registered channel open in the state goes to its plugin as a
+    /// `message` call whose target is the channel's place and input the payload. Anything else is
+    /// dropped, as vanilla drops it. Gives where the tasks are when it moved them on, and none
+    /// otherwise.
+    pub fn payload(mut self, con: mut ConnHooks, state: u32, channel: Identifier, payload: List<u8>, now_ms: i64) -> TaskStep? {
         let name = channel.to_string()
         if name == REGISTER or name == UNREGISTER {
             for c in split_channels(payload) {
-                var kept = List<String>()
-                for have in con.client_channels {
-                    if have != c {
-                        kept.push(have.copy())
-                    }
+                if c.len() > MAX_CHANNEL_NAME {
+                    continue
                 }
-                if name == REGISTER {
-                    kept.push(c.copy())
+                if name == UNREGISTER {
+                    con.client_channels.remove(c)
+                } else if con.client_channels.len() < MAX_CLIENT_CHANNELS {
+                    con.client_channels.insert(c.copy())
+                } else {
+                    break
                 }
-                con.client_channels = kept
             }
             return none
         }
@@ -495,16 +541,16 @@ impl NetHooks {
                     w.string(name, 32767)
                     w.raw(payload)
                     let actions = self.plugins.call(task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, w.into_bytes())
-                    return match self.apply(mut con, state, actions) {
-                        some(TaskStep.Done) => some(self.next_task(mut con)),
+                    return match self.apply(mut con, task.plugin, state, actions) {
+                        some(TaskStep.Done) => some(self.next_task(mut con, now_ms)),
                         other => other,
                     }
                 }
             }
         }
         let actions = self.plugins.call(c.plugin, CALL_KIND_MESSAGE, u64(index), con.handle, payload.copy())
-        return match self.apply(mut con, state, actions) {
-            some(TaskStep.Done) => some(self.next_task(mut con)),
+        return match self.apply(mut con, c.plugin, state, actions) {
+            some(TaskStep.Done) => some(self.next_task(mut con, now_ms)),
             other => other,
         }
     }
@@ -519,27 +565,29 @@ impl NetHooks {
         _ = con.queries.remove(transaction)
         let c = self.channels[index].copy()
         let actions = self.plugins.call(c.plugin, CALL_KIND_MESSAGE, u64(index), con.handle, payload.copy() ?? List<u8>())
-        _ = self.apply(mut con, PROTOCOL_STATE_LOGIN, actions)
+        _ = self.apply(mut con, c.plugin, PROTOCOL_STATE_LOGIN, actions)
         return true
     }
 
-    /// Applies what a plugin's call asked for to `con`, in `state`: its sends go in the outbox,
-    /// its remappings in the connection's table, and the running task's end, if it ended, is
-    /// given back. A task can't end another that isn't running.
-    pub fn apply(self, con: mut ConnHooks, state: u32, actions: NetActions) -> TaskStep? {
+    /// Applies what the plugin numbered `plugin`'s call asked for to `con`, in `state`: its sends
+    /// go in the outbox, its remappings in the connection's table, and the running task's end, if
+    /// it ended, is given back. A plugin can only finish its own running task, and only in
+    /// configuration.
+    pub fn apply(self, con: mut ConnHooks, plugin: u32, state: u32, actions: NetActions) -> TaskStep? {
         for o in actions.sends {
-            // A send made for another state than the connection's goes in its own.
+            // A send made for another state than the connection's is dropped.
             if o.state != state {
                 continue
             }
             var out = o.copy()
             if state == PROTOCOL_STATE_LOGIN {
-                var index: usize = 0
+                var found: usize? = none
                 for i in 0..self.channels.len() {
                     if self.channels[i].name == o.channel {
-                        index = i
+                        found = some(i)
                     }
                 }
+                let index = found else continue
                 out.transaction = con.next_query
                 con.queries.insert(con.next_query, index)
                 con.next_query += 1
@@ -549,12 +597,19 @@ impl NetHooks {
         for (registry, mapping) in actions.remaps {
             _ = con.remap.set(registry, mapping)
         }
+        if state != PROTOCOL_STATE_CONFIGURATION {
+            return none
+        }
         let running = con.current else return none
+        if self.tasks[running].plugin != plugin {
+            return none
+        }
         for f in actions.finished {
             if self.task_index(f.task) != some(running) {
                 continue
             }
             con.current = none
+            con.task_started_at = none
             if not f.accept {
                 con.pending.clear()
                 return some(TaskStep.Refused(f.reason.copy()))
@@ -604,7 +659,7 @@ impl NetHooks {
 /// The `connection` handle of the connection in slot `slot`, the `accepted`th the server took,
 /// whose low bits are its generation, so a handle to a slot used again is stale.
 pub fn connection_handle(slot: usize, accepted: u64) -> AbiHandle {
-    return AbiHandle.make(HANDLE_CONNECTION, u32.wrap(slot), u32.wrap((accepted & 0xFFFFFF) | 1))
+    return AbiHandle.make(HANDLE_CONNECTION, u32.wrap(slot), u32.wrap(accepted % 0xFFFFFF) + 1)
 }
 
 /// The handshake's body as the client sent it: its fields, without its length or ID.
@@ -629,16 +684,18 @@ pub fn split_host(host: String) -> (String, List<String>) {
 }
 
 /// The channels a `minecraft:register` or `minecraft:unregister` payload lists, its NUL-joined
-/// IDs, those that aren't IDs left out.
+/// IDs, those that aren't IDs or exceed `MAX_CHANNEL_NAME` left out.
 pub fn split_channels(payload: List<u8>) -> List<String> {
     var out = List<String>()
     var start: usize = 0
     for i in 0..=payload.len() {
         if i == payload.len() or payload[i] == 0 {
-            if i > start {
+            if i > start and i - start <= MAX_CHANNEL_NAME {
                 if let text = String.from_utf8(payload[start..i]) {
                     if let id = full_id(text) {
-                        out.push(id)
+                        if id.len() <= MAX_CHANNEL_NAME {
+                            out.push(id)
+                        }
                     }
                 }
             }

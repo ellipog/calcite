@@ -52,8 +52,8 @@ import pack.repository.{Found, Repository, Source as PackSource, default_place, 
 import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
-import plugin.abi_v1.{PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE}
-import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, TaskStep, connection_handle}
+import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
@@ -416,6 +416,18 @@ fn is(t: Task?, want: Task) -> bool {
         return task == want
     }
     return false
+}
+
+// The protocol state a plugin may send to `con` in, or none during handshake, status or a
+// protocol switch (CAL-1565).
+fn plugin_state(con: Connection) -> u32? {
+    return match con.phase {
+        Phase.Handshake => none,
+        Phase.Status => none,
+        Phase.Login => if con.login != LoginState.ProtocolSwitching { some(PROTOCOL_STATE_LOGIN) } else { none },
+        Phase.Configuration => if con.closed_at == none and con.outbound == State.Configuration { some(PROTOCOL_STATE_CONFIGURATION) } else { none },
+        Phase.Play => if con.outbound == State.Play and not con.carried.reconfiguring { some(PROTOCOL_STATE_PLAY) } else { none },
+    }
 }
 
 /// Where a login is, vanilla's `ServerLoginPacketListenerImpl.State`.
@@ -16981,7 +16993,8 @@ impl Network {
                 self.send_bytes(mut con, offer)
             },
             Task.Plugins => {
-                let step = self.net_hooks.next_task(mut con.hooks)
+                let now_ms = millis(self.handed_at)
+                let step = self.net_hooks.next_task(mut con.hooks, now_ms)
                 self.plugin_step(mut con, step)
             },
             Task.CodeOfConduct => {
@@ -17021,6 +17034,16 @@ impl Network {
     fn tick_configuration(mut self, con: mut Connection, now: u64) {
         if not self.keep_alive(mut con, now) {
             return
+        }
+        if is(con.task, Task.Plugins) {
+            if let started = con.hooks.task_started_at {
+                if millis(now) - started >= PLUGIN_TASK_TIMEOUT_MS {
+                    con.hooks.task_started_at = none
+                    self.disconnect(mut con, Component.translatable("multiplayer.disconnect.incompatible", [Component.literal(game_version())]))
+                    self.close(mut con)
+                    return
+                }
+            }
         }
         // Once the player's place is found, the spawn ticket loads the chunks 3 around it, and
         // the place is ready once they're full, which in a flat world, or one whose chunks are
@@ -17348,9 +17371,9 @@ impl Network {
             // actions are for plugins, so far.
             ConfigurationIn.CustomPayload(c) => {
                 if self.net_hooks.active() {
-                    self.plugin_payload(mut con, PROTOCOL_STATE_CONFIGURATION, c)
+                    self.plugin_payload(mut con, PROTOCOL_STATE_CONFIGURATION, c, millis(now))
                 }
-                return true
+                return not con.closing
             },
             ConfigurationIn.Pong(_) => return true,
             ConfigurationIn.CustomClickAction(_) => return true,
@@ -17441,29 +17464,39 @@ impl Network {
     }
 
     /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
-    /// connection `connection`, a `connection` handle, in its state. Gives `bad_handle` or
-    /// `stale_handle` for a handle that doesn't name a connection, and what
+    /// connection `connection`, a `connection` handle, in its state. Gives `bad_handle` for a
+    /// non-connection handle, `stale_handle` for a slot or generation that doesn't match a live
+    /// connection, `wrong_phase` in handshake, status or a protocol switch, and what
     /// `NetHooks.can_send` gives for the channel (CAL-1565).
     pub fn plugin_send(mut self, connection: u64, on: String, payload: List<u8>) -> i32 {
-        let slot = usize(u32.wrap(connection))
-        if slot >= self.connections.len() {
+        let handle = AbiHandle { raw: connection }
+        if handle.kind() != HANDLE_CONNECTION {
             return STATUS_BAD_HANDLE
+        }
+        let slot = usize(handle.index())
+        if slot >= self.connections.len() {
+            return STATUS_STALE_HANDLE
         }
         var held = self.connections[slot].take()
         var status = STATUS_STALE_HANDLE
         if let con = mut held {
             if connection_handle(slot, con.accepted).raw == connection and not con.closing {
-                let state = match con.phase {
-                    Phase.Login => PROTOCOL_STATE_LOGIN,
-                    Phase.Configuration => PROTOCOL_STATE_CONFIGURATION,
-                    _ => PROTOCOL_STATE_PLAY,
-                }
-                status = self.net_hooks.can_send(con.hooks, state, on)
-                if status == STATUS_OK {
-                    var actions = NetActions()
-                    status = actions.send(self.net_hooks, state, on, payload)
-                    _ = self.net_hooks.apply(mut con.hooks, state, actions)
-                    self.flush_hooks(mut con)
+                if let state = plugin_state(con) {
+                    status = self.net_hooks.can_send(con.hooks, state, on)
+                    if status == STATUS_OK {
+                        var actions = NetActions()
+                        status = actions.send(self.net_hooks, state, on, payload)
+                        if status == STATUS_OK {
+                            let plugin = match self.net_hooks.channel(on) {
+                                some(c) => c.plugin,
+                                none => 0u32,
+                            }
+                            _ = self.net_hooks.apply(mut con.hooks, plugin, state, actions)
+                            self.flush_hooks(mut con)
+                        }
+                    }
+                } else {
+                    status = STATUS_WRONG_PHASE
                 }
             }
         }
@@ -17498,8 +17531,8 @@ impl Network {
     }
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
-    fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload) {
-        if let step = self.net_hooks.payload(mut con.hooks, state, c.channel, c.payload) {
+    fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
+        if let step = self.net_hooks.payload(mut con.hooks, state, c.channel, c.payload, now_ms) {
             self.plugin_step(mut con, step)
         } else {
             self.flush_hooks(mut con)
@@ -17517,10 +17550,15 @@ impl Network {
         return true
     }
 
-    // Sends what plugins queued for `con`: login queries in login, and custom payloads after
-    // (CAL-1565).
+    // Sends what plugins queued for `con` in its current protocol state, dropping entries for any
+    // other state or made during a protocol switch (CAL-1565).
     fn flush_hooks(mut self, con: mut Connection) {
+        let allowed = plugin_state(con)
         for o in con.hooks.take_outbox() {
+            let state = allowed else continue
+            if o.state != state {
+                continue
+            }
             let id = match Identifier.parse(o.channel) {
                 ok(i) => i,
                 err(_) => continue,
@@ -17529,7 +17567,7 @@ impl Network {
                 self.send(mut con, ClientboundCustomQuery { transaction_id: o.transaction, channel: id, payload: o.payload.copy() }, State.Login)
             } else if o.state == PROTOCOL_STATE_CONFIGURATION {
                 self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Configuration)
-            } else {
+            } else if o.state == PROTOCOL_STATE_PLAY {
                 self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
             }
         }
@@ -70982,7 +71020,11 @@ impl Network {
             // tick waits for (CAL-1345).
             PlayIn.CustomPayload(c) => {
                 if self.net_hooks.active() {
-                    self.plugin_payload(mut con, PROTOCOL_STATE_PLAY, c.copy())
+                    let now_ms = millis(self.handed_at)
+                    self.plugin_payload(mut con, PROTOCOL_STATE_PLAY, c.copy(), now_ms)
+                    if con.closing {
+                        return false
+                    }
                 }
                 if self.world.settings.rig_gate {
                     if let n = gate_ack(c.channel.namespace.copy(), c.channel.path.copy()) {

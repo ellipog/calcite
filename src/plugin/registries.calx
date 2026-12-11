@@ -29,7 +29,7 @@ import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
-import world.chunk.{BlockStates, MOTION_BLOCKING}
+import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.pos.{BlockPos}
 import world.states.{ExtraBlock, StateCodec}
 import worldgen.facts.{ExtraBlockFacts, ExtraStateFacts, Facts, extra_state_flags}
@@ -802,14 +802,15 @@ impl PluginRegistries {
             let Def.Block(b) = e.def else continue
             let template = template_state(codec, b.template, self.vanilla_states)
             firsts.push(b.first_state)
-            var blocks = table.counts_in(MOTION_BLOCKING, template)
+            let template_blocks = table.counts_in(OCEAN_FLOOR, template)
             for s in b.states {
                 flags.push(extra_state_flags(table.flags(template), state_facts(template, s, b.block_entity != none)))
-                if let boxes = s.collision {
-                    blocks = not boxes.is_empty() and not (s.replaceable ?? false)
+                let blocks = match s.collision {
+                    some(boxes) => not boxes.is_empty() and not (s.replaceable ?? false),
+                    none => if s.replaceable ?? false { false } else { template_blocks },
                 }
+                motion.push(blocks)
             }
-            motion.push(blocks)
         }
         return table.with_states(firsts, flags, motion)
     }
@@ -825,7 +826,7 @@ impl PluginRegistries {
             for s in b.states {
                 states.push(state_facts(template, s, b.block_entity != none))
             }
-            extra.push(ExtraBlockFacts { template: codec.block_of(template), states: states })
+            extra.push(ExtraBlockFacts { template: codec.block_of(template), block_entity: b.block_entity.copy(), states: states })
         }
         return facts.with_blocks(codec.copy(), table.copy(), extra)
     }
@@ -912,7 +913,8 @@ impl PluginRegistries {
         return (STATUS_OK, first)
     }
 
-    // Gives the last custom block its one state if it has none yet.
+    // Gives the last custom block its one state if it has none yet, reading any `states` or
+    // `default` overrides from its definition.
     fn number_last_block(mut self) {
         let n = self.entries[usize(REGISTRY_BLOCK)].len()
         if n == 0 {
@@ -923,7 +925,11 @@ impl PluginRegistries {
             _ => true,
         }
         if not numbered {
-            _ = self.number_block(n - 1, Tag.Compound(JavaHashMap<String, Tag>()))
+            let tag = self.entries[usize(REGISTRY_BLOCK)][n - 1].definition.copy()
+            let (status, _) = self.number_block(n - 1, tag)
+            if status != STATUS_OK {
+                _ = self.number_block(n - 1, Tag.Compound(JavaHashMap<String, Tag>()))
+            }
         }
     }
 
@@ -1170,7 +1176,11 @@ fn read_states(b: mut BlockDef, tag: Tag) ! String {
             if vs.is_empty() {
                 fail "the property {name} has no values"
             }
+            if vs.len() > usize(MAX_BLOCK_STATES) {
+                fail "more than {MAX_BLOCK_STATES} states"
+            }
             var values = List<String>()
+            var seen = Set<String>()
             for v in vs {
                 let text = match v {
                     Tag.Str(s) => s.copy(),
@@ -1178,11 +1188,10 @@ fn read_states(b: mut BlockDef, tag: Tag) ! String {
                     Tag.Byte(i) => if i != 0 { String("true") } else { String("false") },
                     _ => fail "a value of {name} isn't a string",
                 }
-                for seen in values {
-                    if seen == text {
-                        fail "the property {name} has {text} twice"
-                    }
+                if seen.contains(text) {
+                    fail "the property {name} has {text} twice"
                 }
+                seen.insert(text.copy())
                 values.push(text)
             }
             props.push((name.copy(), values))
@@ -1190,10 +1199,10 @@ fn read_states(b: mut BlockDef, tag: Tag) ! String {
     }
     var count: u32 = 1
     for (_, values) in props {
-        count *= u32.wrap(values.len())
-        if count > MAX_BLOCK_STATES {
+        if values.len() > usize(MAX_BLOCK_STATES) or u64(count) * u64(values.len()) > u64(MAX_BLOCK_STATES) {
             fail "more than {MAX_BLOCK_STATES} states"
         }
+        count *= u32.wrap(values.len())
     }
     var default_offset: u32 = 0
     if m.contains("default") {

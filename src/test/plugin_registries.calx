@@ -21,10 +21,10 @@ import storage.chunk.{ChunkData, ChunkFormat}
 import storage.entities.{EntityChunk, write_entities}
 import world.block_flags.{BLOCK_ENTITY, LIGHT_EMISSION_SHIFT}
 import world.blocks.{STATE_COUNT}
-import world.chunk.{BlockStates, MOTION_BLOCKING}
+import world.chunk.{BlockStates, MOTION_BLOCKING, OCEAN_FLOOR}
 import world.pos.{BlockPos, ChunkPos}
 import world.states.{StateCodec}
-import worldgen.facts.{Facts, UP}
+import worldgen.facts.{DOWN, Facts, UP}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -270,6 +270,10 @@ pub fn main() {
     yes(not ext_facts.collision_full_block(STATE_COUNT + 6) and not ext_facts.sturdy(STATE_COUNT + 6, UP, 0) and ext_facts.sturdy(STATE_COUNT + 6, 0, 0), "a bottom slab's faces")
     yes(ext_facts.replaceable(STATE_COUNT + 10) and not ext_facts.is_solid(STATE_COUNT + 10), "the shaft is replaceable and not solid")
     check("{ext_facts.weak_signal(STATE_COUNT, 2)} {ext_facts.weak_signal(STATE_COUNT + 1, 2)}", "15 0", "the cogwheel's signal while powered")
+    check("{ext_facts.block_entity_kind(block_base) == some(String("testmod:gearbox"))} {ext_facts.block_entity_kind(block_base + 1) == none}", "true true", "custom block entity kind")
+    let be_type = ext_facts.block_entity_type(block_base)
+    yes(be_type >= 0 and ext_facts.block_entity_name(be_type) == "testmod:gearbox", "custom block entity type and name")
+    yes(ext_facts.signal_source(block_base) and not ext_facts.signal_source(block_base + 1), "custom block signal source")
     yes(ext_facts.is(STATE_COUNT + 4, block_base), "a custom state is its block's")
     for s in 0..STATE_COUNT {
         if ext_facts.flags(s) != facts.flags(s) or ext_facts.block(s) != facts.block(s) or ext_facts.is_solid(s) != facts.is_solid(s) {
@@ -296,7 +300,70 @@ pub fn main() {
 
     anvil(regs, r, ext)
     entity_chunks(r)
+    extra_block_checks(regs)
     println("ok")
+}
+
+// Checks state overflow rejection, per-state heightmap motion, definition-based numbering without
+// properties, and face coverage ignoring boxes wholly outside [0, 1].
+fn extra_block_checks(regs: Registries) {
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    // A property with 65537 values must fail with STATUS_BAD_ARGUMENT instead of overflowing.
+    var big_vals = List<Tag>()
+    for i in 0..65537 {
+        big_vals.push(Tag.Int(i))
+    }
+    var big_props = JavaHashMap<String, Tag>()
+    big_props.insert(String("n"), Tag.List(big_vals))
+    var big_def = JavaHashMap<String, Tag>()
+    big_def.insert(String("properties"), Tag.Compound(big_props))
+    var big_bytes = List<u8>()
+    Tag.Compound(big_def).write_any(mut big_bytes)!
+    let (big_status, _) = r.register(7, "testmod", REGISTRY_BLOCK, String("huge"), big_bytes)
+    check("{big_status}", "{STATUS_BAD_ARGUMENT}", "65537 property values rejected")
+    yes(r.last_error.contains("more than"), "65537 error mentions limit: {r.last_error}")
+
+    // 256^4 = 2^32 would wrap to 0 in u32 without u64 overflow checking.
+    var byte_vals = List<Tag>()
+    for i in 0..256 {
+        byte_vals.push(Tag.Int(i))
+    }
+    var wrap_props = JavaHashMap<String, Tag>()
+    for name in ["a", "b", "c", "d"] {
+        wrap_props.insert(String(name), Tag.List(byte_vals.copy()))
+    }
+    var wrap_def = JavaHashMap<String, Tag>()
+    wrap_def.insert(String("properties"), Tag.Compound(wrap_props))
+    var wrap_bytes = List<u8>()
+    Tag.Compound(wrap_def).write_any(mut wrap_bytes)!
+    let (wrap_status, _) = r.register(7, "testmod", REGISTRY_BLOCK, String("wrap"), wrap_bytes)
+    check("{wrap_status}", "{STATUS_BAD_ARGUMENT}", "256^4 product rejected")
+
+    // Per-state motion: closed state blocks motion, open state has empty collision and does not.
+    _ = register(mut r, REGISTRY_BLOCK, "gate", "\{template: \"minecraft:stone\", collision: [[0, 0, 0, 16, 16, 16]], properties: \{open: [\"false\", \"true\"]\}, states: [\{when: \{open: \"true\"\}, collision: []\}]\}")
+    // Fluid template without collision override counts in MOTION_BLOCKING via FLUID, not OCEAN_FLOOR.
+    _ = register(mut r, REGISTRY_BLOCK, "brine", "\{template: \"minecraft:water\"\}")
+    // Block with states override and no properties keeps its override when numbered implicitly.
+    _ = register(mut r, REGISTRY_BLOCK, "lamp", "\{template: \"minecraft:stone\", states: [\{light: 7\}]\}")
+    // Boxes wholly outside [0, 1] touching only the face plane must not count as covering that face.
+    _ = register(mut r, REGISTRY_BLOCK, "outside", "\{template: \"minecraft:stone\", collision: [[0, 16, 0, 16, 32, 16], [0, -16, 0, 16, 0, 16]]\}")
+    r.freeze()
+
+    let codec = StateCodec.new(builtin(regs, "block"))
+    let ext = r.states_codec(codec)
+    let table = BlockStates.new([], [], 2)
+    let ext_table = r.states_table(table, ext)
+    // gate: STATE_COUNT (open=false), STATE_COUNT + 1 (open=true)
+    yes(ext_table.counts_in(MOTION_BLOCKING, STATE_COUNT) and ext_table.counts_in(OCEAN_FLOOR, STATE_COUNT), "closed gate blocks motion")
+    yes(not ext_table.counts_in(MOTION_BLOCKING, STATE_COUNT + 1) and not ext_table.counts_in(OCEAN_FLOOR, STATE_COUNT + 1), "open gate does not block motion")
+    // brine: STATE_COUNT + 2
+    yes(ext_table.counts_in(MOTION_BLOCKING, STATE_COUNT + 2) and not ext_table.counts_in(OCEAN_FLOOR, STATE_COUNT + 2), "fluid template counts in motion blocking, not ocean floor")
+    // lamp: STATE_COUNT + 3
+    check("{(ext_table.flags(STATE_COUNT + 3) >> LIGHT_EMISSION_SHIFT) & 15}", "7", "lamp without properties keeps states override")
+    // outside: STATE_COUNT + 4
+    let facts = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), table.copy())!
+    let ext_facts = r.world_facts(facts, ext, ext_table)
+    yes(not ext_facts.sturdy(STATE_COUNT + 4, UP, 0) and not ext_facts.sturdy(STATE_COUNT + 4, DOWN, 0), "outside-only boxes do not cover faces")
 }
 
 // A chunk with custom states in its palette and a custom block entity, read, written and read
