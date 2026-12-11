@@ -696,6 +696,7 @@ fn forceload_merge_split_and_disappear() {
     check(r.actors[f_idx].players.is_empty() and r.actors[f_idx].tickets.len() == 1, "region 2 should be ticket-only")
     check(r.view.owners.of(0, 51, 1) == 2, "forceload 3x3 ring should belong to region 2")
     // Put a Thing, map ask, mob count, mail note, and world escalation on the forceload region.
+    r.actors[p_idx].lent.counts = [(0usize, MobCounts { chunks: 2, counts: [3] })]
     r.actors[f_idx].contents.things.push(Thing { id: 88, dim: 0, x: 51, z: 1 })
     check(r.actors[f_idx].lent.maps.take(701) == none, "shared forceload map ask should queue")
     r.actors[f_idx].lent.counts = [(0usize, MobCounts { chunks: 9, counts: [4] })]
@@ -709,6 +710,10 @@ fn forceload_merge_split_and_disappear() {
     check(r.solo() == some(1u32), "single merged region should be solo")
     check(r.actors[1].contents.things.len() == 1 and r.actors[1].contents.things[0].id == 88, "forceload Thing didn't move to merged region 1")
     check(r.actors[1].lent.maps.answers == [(701u64, 0i32)], "forceload map ask didn't answer onto merged heir: {r.actors[1].lent.maps.answers}")
+    let others_global = r.view.common.others(GLOBAL, 0)
+    check(others_global.chunks == 11 and others_global.counts == [7], "forceload mob counts didn't fold onto merged heir: {others_global}")
+    let others_p1 = r.view.common.others(1, 0)
+    check(others_p1.chunks == 0 and others_p1.counts.is_empty(), "forceload mob counts leaked onto GLOBAL: {others_p1}")
     var esc = List<(u64, u32, i64)>()
     for e in r.escalated() {
         esc.push(e)
@@ -779,9 +784,95 @@ fn forceload_merge_split_and_disappear() {
     check(solo_r.actors[gk].lent.maps.take(2) == some(ref_map), "after ticket region removed, map counter rewound")
 }
 
-// `collect_ticket_anchors` extracts forceload, portal, ender pearl, dragon, and spawn tickets from
-// real `Level` instances while ignoring player tickets and non-ticking tickets, and drives `Layout`
-// and `Owners`.
+// Gone-region heir resolution checks remaining players in ascending entity ID order, then remaining
+// ticket anchors, before falling back to GLOBAL: when `players[0]` leaves and `players[1]` merges
+// into another region (or all players leave while a ticket anchor merges), inbox notes,
+// world-phase escalations, map answers, and mob counts all land on the merged heir.
+fn gone_region_heir_fallback() {
+    // Part 1: gone multi-player region {2, 3} where players[0] (2) leaves and players[1] (3)
+    // merges into region 1.
+    {
+        var r = Regions<Got, i64>.new(common())
+        _ = r.barrier([at(1, 0, 0, 0, 4), at(2, 0, 100, 0, 4), at(3, 0, 102, 0, 4), at(4, 0, 200, 0, 4)])
+        let one = r.index_of(1) ?? panic("no region 1")
+        let two = r.index_of(2) ?? panic("no region 2")
+        let three = r.index_of(3) ?? panic("no region 3")
+        check(r.actors[two].players == [2, 3], "region 2 players {r.actors[two].players}, want [2, 3]")
+        check(r.actors[one].lent.maps.take(101) == none, "region 1 map ask should queue")
+        check(r.actors[two].lent.maps.take(201) == none, "region 2 map ask 1 should queue")
+        check(r.actors[two].lent.maps.take(202) == none, "region 2 map ask 2 should queue")
+        check(r.actors[three].lent.maps.take(301) == none, "region 3 map ask should queue")
+        r.actors[one].lent.counts = [(0usize, MobCounts { chunks: 1, counts: [3] })]
+        r.actors[two].lent.counts = [(0usize, MobCounts { chunks: 2, counts: [5] })]
+        r.actors[three].lent.counts = [(0usize, MobCounts { chunks: 4, counts: [9] })]
+        let probe = Probe { sends: [(1u32, 2u32, 88i64), (3u32, 2u32, 99i64)], world_escalations: [(2u32, 12u64), (1u32, 15u64), (2u32, 25u64)] }
+        r.packet_phase(probe)
+        r.world_phase(probe)
+        // Player 2 leaves while player 3 merges into region 1.
+        check(r.barrier([at(1, 0, 0, 0, 4), at(3, 0, 2, 0, 4), at(4, 0, 200, 0, 4)]), "region 2 should merge via second player")
+        check(r.index_of(2) == none, "region 2 should be gone")
+        let one2 = r.index_of(1) ?? panic("no region 1 after merge")
+        let three2 = r.index_of(3) ?? panic("no region 3 after merge")
+        check(r.actors[one2].players == [1, 3], "merged region 1 players {r.actors[one2].players}, want [1, 3]")
+        check(r.actors[one2].lent.maps.answers == [(101u64, 0i32), (201, 1), (202, 2)], "heir region 1 map answers {r.actors[one2].lent.maps.answers}")
+        check(r.actors[0].lent.maps.answers.is_empty(), "GLOBAL received gone region's map answers: {r.actors[0].lent.maps.answers}")
+        check(r.actors[three2].lent.maps.answers == [(301u64, 3i32)], "region 3 map answers {r.actors[three2].lent.maps.answers}")
+        let others3 = r.view.common.others(3, 0)
+        check(others3.chunks == 3 and others3.counts == [8], "region 3 others saw {others3}, want chunks 3 counts [8]")
+        let others1 = r.view.common.others(1, 0)
+        check(others1.chunks == 4 and others1.counts == [9], "region 1 others saw {others1}, want chunks 4 counts [9]")
+        let others_global = r.view.common.others(GLOBAL, 0)
+        check(others_global.chunks == 7 and others_global.counts == [17], "GLOBAL others saw {others_global}, want chunks 7 counts [17]")
+        var esc = List<(u64, u32, i64)>()
+        for e in r.escalated() {
+            esc.push(e)
+        }
+        check(esc == [(12u64, 1u32, 120i64), (15, 1, 150), (25, 1, 250)], "world escalations should land on heir region 1: {esc}")
+        r.packet_phase(Probe())
+        check(r.actors[one2].contents.notes == [(1u32, 88i64), (3, 99)], "inbox notes should land on heir region 1: {r.actors[one2].contents.notes}")
+        check(r.actors[0].contents.notes.is_empty(), "GLOBAL received gone region's inbox notes: {r.actors[0].contents.notes}")
+    }
+    // Part 2: gone player+ticket region where its player leaves and its surviving ticket anchor
+    // merges into region 1.
+    {
+        var r = Regions<Got, i64>.new(common())
+        let forced = tk(0, 50, 0, 1)
+        _ = r.barrier_with_tickets([at(1, 0, 0, 0, 4), at(2, 0, 50, 0, 4), at(3, 0, 200, 0, 4)], [forced])
+        let one = r.index_of(1) ?? panic("no region 1")
+        let two = r.index_of(2) ?? panic("no region 2")
+        let three = r.index_of(3) ?? panic("no region 3")
+        check(r.actors[two].players == [2] and r.actors[two].tickets.len() == 1, "region 2 should hold player 2 and forced ticket")
+        check(r.actors[two].lent.maps.take(501) == none, "region 2 map ask should queue")
+        r.actors[one].lent.counts = [(0usize, MobCounts { chunks: 1, counts: [2] })]
+        r.actors[two].lent.counts = [(0usize, MobCounts { chunks: 6, counts: [8] })]
+        r.actors[three].lent.counts = [(0usize, MobCounts { chunks: 3, counts: [4] })]
+        let probe = Probe { sends: [(1u32, 2u32, 77i64)], world_escalations: [(2u32, 50u64)] }
+        r.packet_phase(probe)
+        r.world_phase(probe)
+        let reach = 4 + 1 + MERGE_DISTANCE
+        check(r.barrier_with_tickets([at(1, 0, 50 - reach, 0, 4), at(3, 0, 200, 0, 4)], [forced]), "region 2 should merge via surviving ticket anchor")
+        check(r.index_of(2) == none, "region 2 should be gone")
+        let one2 = r.index_of(1) ?? panic("no region 1 after ticket fallback merge")
+        check(r.actors[one2].lent.maps.answers == [(501u64, 0i32)], "ticket-fallback map answer {r.actors[one2].lent.maps.answers}")
+        check(r.actors[0].lent.maps.answers.is_empty(), "GLOBAL received ticket-fallback map answer")
+        let others3 = r.view.common.others(3, 0)
+        check(others3.chunks == 7 and others3.counts == [10], "ticket-fallback region 3 others saw {others3}, want chunks 7 counts [10]")
+        let others1 = r.view.common.others(1, 0)
+        check(others1.chunks == 3 and others1.counts == [4], "ticket-fallback region 1 others saw {others1}, want chunks 3 counts [4]")
+        var esc = List<(u64, u32, i64)>()
+        for e in r.escalated() {
+            esc.push(e)
+        }
+        check(esc == [(50u64, 1u32, 500i64)], "ticket-fallback world escalation: {esc}")
+        r.packet_phase(Probe())
+        check(r.actors[one2].contents.notes == [(1u32, 77i64)], "ticket-fallback inbox notes: {r.actors[one2].contents.notes}")
+        check(r.actors[0].contents.notes.is_empty(), "GLOBAL received ticket-fallback inbox notes")
+    }
+}
+
+// `collect_ticket_anchors` extracts forceload, portal, ender pearl, and dragon tickets from real
+// `Level` instances while ignoring player tickets and loading-only tickets (including
+// `PlayerSpawn`), and drives `Layout` and `Owners`.
 fn level_ticket_helper_integration() {
     var levels: List<Level> = [Level.new(4, 3), Level.new(4, 3), Level.new(4, 3)]
     // Player in Overworld at (0, 0) adds PlayerSimulation + PlayerLoading (must not appear as ticket anchors).
@@ -789,28 +880,29 @@ fn level_ticket_helper_integration() {
     levels[0].search_spawn(ChunkPos { x: 4, z: 4 })
     _ = levels[0].set_forced(ChunkPos { x: 60, z: 0 }, true)
     levels[0].load_pearl(ChunkPos { x: -60, z: 10 })
+    // PlayerSpawn is loading-only and must not appear as a ticking anchor or create a region.
     levels[0].load_spawn(ChunkPos { x: 0, z: 60 })
     levels[1].load_portal(ChunkPos { x: 8, z: -4 })
     levels[2].load_dragon()
 
     let anchors = collect_ticket_anchors(levels)
-    check(anchors.len() == 5, "expected 5 non-player ticking anchors across 3 levels, got {anchors.len()}")
+    check(anchors.len() == 4, "expected 4 non-player ticking anchors across 3 levels, got {anchors.len()}")
 
     var l = Layout.new()
     let placed: List<Placed> = [at(1, 0, 0, 0, 3)]
     check(l.update_with_tickets(placed.copy(), anchors.copy()), "layout should update from collected level anchors")
-    // Overworld: player(0,0), forced(60,0), pearl(-60,10), spawn(0,60) -> 4 regions.
-    // Nether: portal(8,-4) -> 1 region. End: dragon(0,0) -> 1 region. Total = 6 regions.
-    check(l.regions.len() == 6, "expected 6 regions from level anchors, got {l.regions.len()}")
-    let o = Owners.of_layout(l, placed)
+    // Overworld: player(0,0), forced(60,0), pearl(-60,10) -> 3 regions (PlayerSpawn excluded).
+    // Nether: portal(8,-4) -> 1 region. End: dragon(0,0) -> 1 region. Total = 5 regions.
+    check(l.regions.len() == 5, "expected 5 regions from level anchors, got {l.regions.len()}")
+    check(l.region_of_ticket(0, 0, 60) == none, "PlayerSpawn must not create a ticket region")
+    let o = Owners.of_layout(l, placed.copy())
     let r_forced = l.regions[l.region_of_ticket(0, 60, 0) ?? panic("missing forced")].id
     let r_pearl = l.regions[l.region_of_ticket(0, -60, 10) ?? panic("missing pearl")].id
-    let r_spawn = l.regions[l.region_of_ticket(0, 0, 60) ?? panic("missing spawn")].id
     let r_portal = l.regions[l.region_of_ticket(1, 8, -4) ?? panic("missing portal")].id
     let r_dragon = l.regions[l.region_of_ticket(2, 0, 0) ?? panic("missing dragon")].id
     check(o.of(0, 61, -1) == r_forced, "forced 3x3 ring not claimed")
     check(o.of(0, -61, 11) == r_pearl, "pearl 3x3 ring not claimed")
-    check(o.of(0, 2, 62) == r_spawn, "spawn 5x5 ring not claimed")
+    check(o.of(0, 0, 60) == GLOBAL, "PlayerSpawn chunk must stay global")
     check(o.sole(1) == some(r_portal), "Nether portal should be sole region")
     check(o.sole(2) == some(r_dragon), "End dragon arena should be sole region")
 
@@ -818,9 +910,21 @@ fn level_ticket_helper_integration() {
     _ = levels[0].set_forced(ChunkPos { x: 60, z: 0 }, false)
     levels[2].let_go_dragon()
     let after = collect_ticket_anchors(levels)
-    check(after.len() == 3, "expected 3 anchors after removals, got {after.len()}")
+    check(after.len() == 2, "expected 2 anchors after removals, got {after.len()}")
     check(l.update_with_tickets(placed, after), "layout should update after removals")
-    check(l.regions.len() == 4, "expected 4 regions after removals, got {l.regions.len()}")
+    check(l.regions.len() == 3, "expected 3 regions after removals, got {l.regions.len()}")
+
+    // A lone player in a dimension with an active PlayerSpawn ticket keeps sole() ownership.
+    var join_levels: List<Level> = [Level.new(4, 3)]
+    join_levels[0].add_player(ChunkPos { x: 0, z: 0 }, 1)
+    join_levels[0].load_spawn(ChunkPos { x: 0, z: 60 })
+    let join_anchors = collect_ticket_anchors(join_levels)
+    check(join_anchors.is_empty(), "PlayerSpawn should not produce a ticket anchor: {join_anchors.len()}")
+    var join_layout = Layout.new()
+    let join_placed: List<Placed> = [at(1, 0, 0, 0, 3)]
+    _ = join_layout.update_with_tickets(join_placed.copy(), join_anchors)
+    check(join_layout.regions.len() == 1, "PlayerSpawn should not create a region")
+    check(Owners.of_layout(join_layout, join_placed).sole(0) == some(1u32), "PlayerSpawn should not drop sole() ownership")
 }
 
 fn spawn_cluster(regions: mut Regions<Bodies, Note>, next_id: mut i32, dim: usize, cx: i32, cz: i32, count: i32) {
@@ -923,9 +1027,10 @@ fn collect_storage_anchors(storages: List<TicketStorage>) -> List<TicketAnchor> 
     return out
 }
 
-// Multi-thread lockstep (1 thread vs 3 threads): portal, ender pearl, spawn-chunk, dragon, and
-// forceload ticket regions driven by `TicketStorage` + `purge_stale` appearing, moving across
-// chunks with stable IDs, and expiring deterministically across dimensions.
+// Multi-thread lockstep (1 thread vs 3 threads): portal, ender pearl, dragon, and forceload
+// ticket regions driven by `TicketStorage` + `purge_stale` appearing, moving across chunks with
+// stable IDs, and expiring deterministically across dimensions, while loading-only `PlayerSpawn`
+// tickets stay excluded and do not create a region.
 fn ticket_lifecycle_lockstep() {
     let prior = unsafe { workers() }
     let ticks: i64 = 340
@@ -961,7 +1066,7 @@ fn ticket_lifecycle_lockstep() {
             _ = regions.escalated()
             regions.world_phase(sim)
 
-            // Spawn-chunk ticket (timeout 20) at tick 10 -> expires at tick 31.
+            // Loading-only PlayerSpawn ticket (timeout 20) at tick 10: must not create a region.
             if t == 10 {
                 storages[0].add_with_radius(TicketType.PlayerSpawn, ChunkPos { x: -60, z: 0 }, 3, mut quiet)
             }
@@ -999,6 +1104,11 @@ fn ticket_lifecycle_lockstep() {
             _ = regions.barrier_with_tickets(placed, tickets)
             verify_invariants(regions, t, String("ticket lifecycle lockstep"))
 
+            // PlayerSpawn stays excluded from regions and leaves its chunk with GLOBAL.
+            if t == 10 or t == 26 {
+                check(regions.layout.region_of_ticket(0, -60, 0) == none, "PlayerSpawn created a region at tick {t}")
+                check(regions.view.owners.of(0, -60, 0) == GLOBAL, "PlayerSpawn chunk claimed by non-GLOBAL at tick {t}")
+            }
             // Check stable region IDs while flying pearl and Nether portal stay active.
             if t == 15 {
                 let idx = regions.layout.region_of_ticket(0, 0, 60) ?? panic("missing pearl region at tick 15")
@@ -1030,13 +1140,14 @@ fn ticket_lifecycle_lockstep() {
     }
     let s = shapes[0].copy()
     // Tick 0: GLOBAL + P1 + forceload = 3.
-    // Tick 26: + spawn + pearl + portal + dragon = 7.
-    // Tick 40: spawn expired = 6.
+    // Tick 10: PlayerSpawn added (excluded) = 3.
+    // Tick 26: + pearl + portal + dragon = 6.
+    // Tick 40: PlayerSpawn expired, still 6.
     // Tick 80: pearl expired = 5.
     // Tick 110: dragon removed = 4.
     // Tick 210: forceload removed = 3 (GLOBAL + P1 + portal).
     // Tick 330: portal expired = 2 (GLOBAL + P1).
-    check(s[0] == 3 and s[26] == 7 and s[40] == 6 and s[80] == 5 and s[110] == 4 and s[210] == 3 and s[330] == 2, "unexpected lifecycle actor counts: 0={s[0]} 26={s[26]} 40={s[40]} 80={s[80]} 110={s[110]} 210={s[210]} 330={s[330]}")
+    check(s[0] == 3 and s[10] == 3 and s[26] == 6 and s[40] == 6 and s[80] == 5 and s[110] == 4 and s[210] == 3 and s[330] == 2, "unexpected lifecycle actor counts: 0={s[0]} 10={s[10]} 26={s[26]} 40={s[40]} 80={s[80]} 110={s[110]} 210={s[210]} 330={s[330]}")
 }
 
 pub fn main() {
@@ -1053,6 +1164,7 @@ pub fn main() {
     same_on_any_threads()
     ticket_owners_and_local_caps()
     forceload_merge_split_and_disappear()
+    gone_region_heir_fallback()
     level_ticket_helper_integration()
     forceload_merge_split_lockstep()
     ticket_lifecycle_lockstep()
