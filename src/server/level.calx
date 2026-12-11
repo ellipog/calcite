@@ -1617,6 +1617,17 @@ pub struct Level {
     // flat ones (D317).
     zoom_seed: i64 = 0
     kept_light: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Block-ticking chunks whose light is kept incrementally while random ticks or startup keep
+    // them watched, synced only when `block_ticking_cache` or `kept_ticking_on` changes (CAL-898).
+    kept_ticking_light: OpenHashSet<i64> = OpenHashSet<i64>()
+    kept_ticking_on: bool = false
+    kept_ticking_gen: u64 = 0
+    // Cached `block_ticking_chunks` list, in exact `DistanceManager.entity_ticking_chunks` order,
+    // rebuilt only when `dm.entity_ticking_gen()` or `ticking` membership changes (CAL-898).
+    block_ticking_cache: Shared<List<ChunkPos>> = Shared(List<ChunkPos>())
+    block_ticking_dm_gen: u64 = 0
+    block_ticking_dirty: bool = true
+    block_ticking_gen: u64 = 1
     flat_light: LightData? = none
     // What a block's set with, its heightmaps and its section's counts, once the level's opened;
     // the chunks with blocks set since the changes were last broadcast, in the order they first
@@ -2216,6 +2227,10 @@ impl Level {
         return i32.wrap(self.dm.natural_spawn_chunk_count())
     }
 
+    fn is_kept_light(self, k: i64) -> bool {
+        return self.kept_light.contains(k) or self.kept_ticking_light.contains(k)
+    }
+
     /// Keeps the light of `chunks`, those natural spawning may read this tick, for as long as
     /// they're given here each tick (D317). Vanilla's light is in its chunks; Calcite's is on
     /// light's thread, which gives a chunk's for its packet and lets it go once it's sent. So the
@@ -2237,8 +2252,100 @@ impl Level {
                 gone.push(k)
             }
         }
+        var gone_ticking = List<i64>()
+        if self.kept_ticking_on or not self.kept_ticking_light.is_empty() {
+            self.kept_ticking_on = false
+            self.kept_ticking_gen = 0
+            for k in self.kept_ticking_light {
+                if not now.contains(k) {
+                    gone_ticking.push(k)
+                }
+            }
+            self.kept_ticking_light.clear()
+        }
         for k in gone {
             self.kept_light.remove(k)
+            self.release(k)
+        }
+        for k in gone_ticking {
+            self.release(k)
+        }
+    }
+
+    /// Incrementally keeps light for `block_ticking_chunks` when `keep_ticking` is true, plus any
+    /// `extra` spawning chunks outside that set (CAL-898). On steady-state ticks with no
+    /// simulation-range or ticking-chunk changes and no extra spawning chunks, this is O(1).
+    pub fn keep_tick_light(mut self, keep_ticking: bool, extra: List<ChunkPos>) {
+        if keep_ticking {
+            self.refresh_block_ticking()
+        }
+        let ticking_changed = keep_ticking != self.kept_ticking_on or (keep_ticking and self.block_ticking_gen != self.kept_ticking_gen)
+        if not ticking_changed and extra.is_empty() and self.kept_light.is_empty() {
+            return
+        }
+        var gone_ticking = List<i64>()
+        if ticking_changed {
+            if keep_ticking {
+                let cached = self.block_ticking_cache.copy()
+                var now = OpenHashSet<i64>()
+                for pos in cached.value {
+                    let k = pos.pack()
+                    now.insert(k)
+                    if not self.kept_ticking_light.contains(k) {
+                        self.kept_ticking_light.insert(k)
+                        if self.lighting and not self.watching.contains(k) and not self.flat_around(pos) {
+                            self.watch(k)
+                        }
+                    }
+                }
+                for k in self.kept_ticking_light {
+                    if not now.contains(k) {
+                        gone_ticking.push(k)
+                    }
+                }
+                self.kept_ticking_on = true
+                self.kept_ticking_gen = self.block_ticking_gen
+            } else {
+                for k in self.kept_ticking_light {
+                    gone_ticking.push(k)
+                }
+                self.kept_ticking_on = false
+                self.kept_ticking_gen = 0
+            }
+        }
+        var gone_extra = List<i64>()
+        if extra.is_empty() {
+            for k in self.kept_light {
+                gone_extra.push(k)
+            }
+        } else {
+            var now_extra = OpenHashSet<i64>()
+            for pos in extra {
+                let k = pos.pack()
+                now_extra.insert(k)
+                if not self.kept_light.contains(k) {
+                    self.kept_light.insert(k)
+                    if self.lighting and not self.watching.contains(k) and not self.flat_around(pos) {
+                        self.watch(k)
+                    }
+                }
+            }
+            for k in self.kept_light {
+                if not now_extra.contains(k) {
+                    gone_extra.push(k)
+                }
+            }
+        }
+        for k in gone_ticking {
+            self.kept_ticking_light.remove(k)
+        }
+        for k in gone_extra {
+            self.kept_light.remove(k)
+        }
+        for k in gone_ticking {
+            self.release(k)
+        }
+        for k in gone_extra {
             self.release(k)
         }
     }
@@ -2282,6 +2389,9 @@ impl Level {
     pub fn open(mut self, jobs: own ChunkJobs?, context: own ChunkContext, gen: own GenSetup?) {
         self.columns.invalidate_rtick()
         self.opened = true
+        self.kept_ticking_on = false
+        self.kept_ticking_gen = 0
+        self.block_ticking_dirty = true
         self.min_section = context.min_section
         self.sections = context.sections
         self.has_sky = context.sky_light
@@ -2399,7 +2509,7 @@ impl Level {
 
     /// Number of currently entity-ticking chunks in this level (CAL-1546).
     pub fn ticking_chunk_count(self) -> usize {
-        return self.dm.entity_ticking_chunks().len()
+        return self.dm.entity_ticking_chunk_count()
     }
 
     /// Accumulates active ticking block entity counts by `"{dim}|{type}"` and `"{dim}|{cx},{cz}"`
@@ -4150,18 +4260,45 @@ impl Level {
         return out
     }
 
+    // Rebuilds `block_ticking_cache` in `DistanceManager.entity_ticking_chunks` order only when
+    // simulation levels or `ticking` membership changed (CAL-898).
+    fn refresh_block_ticking(mut self) {
+        let dm_gen = self.dm.entity_ticking_gen()
+        if not self.block_ticking_dirty and dm_gen == self.block_ticking_dm_gen {
+            return
+        }
+        var out = List<ChunkPos>()
+        let n = self.dm.entity_ticking_chunk_count()
+        for i in 0..n {
+            let k = self.dm.entity_ticking_at(i)
+            if self.ticking.contains(k) {
+                out.push(unpacked(k))
+            }
+        }
+        self.block_ticking_cache = Shared(out)
+        self.block_ticking_dm_gen = dm_gen
+        self.block_ticking_dirty = false
+        self.block_ticking_gen += 1
+    }
+
     /// The chunks whose blocks tick, as `forEachBlockTickingChunk` goes over them (D318): those
     /// the simulation tracker has in range for their entities to tick, in its table's order,
     /// whose chunk ticks.
-    pub fn block_ticking_chunks(self) -> List<ChunkPos> {
-        var out = List<ChunkPos>()
-        for k in self.dm.entity_ticking_chunks() {
-            let pos = unpacked(k)
-            if self.sendable(pos) {
-                out.push(pos)
-            }
-        }
-        return out
+    pub fn block_ticking_chunks(mut self) -> List<ChunkPos> {
+        self.refresh_block_ticking()
+        return self.block_ticking_cache.value.copy()
+    }
+
+    /// Zero-copy shared snapshot of `block_ticking_chunks` for the current tick (CAL-898).
+    pub fn block_ticking_chunks_shared(mut self) -> Shared<List<ChunkPos>> {
+        self.refresh_block_ticking()
+        return self.block_ticking_cache.copy()
+    }
+
+    /// Whether `pos` is in the simulation tracker's entity-ticking range (reads `NearLevels`
+    /// without hashing).
+    pub fn in_entity_ticking_range(self, pos: ChunkPos) -> bool {
+        return self.dm.in_entity_ticking_range(pos.pack())
     }
 
     /// The bottom `y` of the section at `index`, from the bottom, of the chunk at `pos`, and
@@ -13080,7 +13217,10 @@ impl Level {
         // demotes it; else it's to come in at the next main-thread pass (D447).
         if level > TICKING {
             if was_full or not self.ticking.is_empty() {
-                self.ticking.remove(k)
+                if self.ticking.contains(k) {
+                    self.ticking.remove(k)
+                    self.block_ticking_dirty = true
+                }
             }
             if was_full or not self.to_tick.is_empty() {
                 self.drop_to_tick(k)
@@ -14682,6 +14822,10 @@ impl Level {
         _ = self.watching.remove(k)
         _ = self.light_data.remove(k)
         self.kept_light.remove(k)
+        if self.kept_ticking_light.contains(k) {
+            self.kept_ticking_light.remove(k)
+            self.kept_ticking_gen = 0
+        }
         if let whole = save {
             self.save_lit(k, whole, true)
         } else if self.lighting {
@@ -14770,7 +14914,7 @@ impl Level {
 
     // Doesn't want the chunk at `k`'s light any more, if it did, and lets go of what light gave.
     fn release(mut self, k: i64) {
-        if self.kept_light.contains(k) or self.told_full.contains(k) or self.lit.contains(k) {
+        if self.is_kept_light(k) or self.told_full.contains(k) or self.lit.contains(k) {
             return
         }
         // A chunk in range for its entities to tick keeps what light gave, which its random
@@ -14985,7 +15129,7 @@ impl Level {
             _ = self.step_here()
         }
         if self.light_data.contains(k) {
-            if keep or self.kept_light.contains(k) or self.told_full.contains(k) or self.lit.contains(k) or self.dm.in_entity_ticking_range(k) or self.ticking.contains(k) {
+            if keep or self.is_kept_light(k) or self.told_full.contains(k) or self.lit.contains(k) or self.dm.in_entity_ticking_range(k) or self.ticking.contains(k) {
                 return self.light_data[k].to_wire()
             }
             if let l = self.light_data.remove(k) {
@@ -15659,6 +15803,8 @@ impl Level {
                 self.ticking.insert(k)
                 self.block_ticks.wake_stalled(k)
                 self.fluid_ticks.wake_stalled(k)
+                self.block_ticking_dirty = true
+                self.ticking_gen += 1
                 self.ticks_to_check.insert(k)
                 // Ready to send once light answers, on the next pass (CAL-1286).
                 self.light_owed.insert(k)

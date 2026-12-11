@@ -59,6 +59,12 @@ Calcite's deterministic replay mode can run under the built-in profiler:
 
 Drop `before.calcite-profile.json` onto `calcitemc.com/profile` and click **Compare file** with `after.calcite-profile.json` to inspect exact per-phase and per-entity deltas on identical inputs.
 
+## Overload warnings
+
+Like vanilla, Calcite warns when the tick loop falls more than `1 s + 20 * step` behind (2 s at 20 TPS) and at least `10 s + 100 * step` of game time (15 s, or 300 ticks at 20 TPS) has passed since the previous warning. `logs/latest.log` and `console-style=vanilla` keep vanilla's exact `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind` line.
+
+Because of that 300-tick throttle window, a steady overload reports the accumulated backlog across the whole window rather than a single freeze: at an average of 85 ms/tick, 300 ticks take about 25.5 s of wall time while advancing 15 s of game time, producing a ~10,500 ms (~210 tick) warning roughly every 25 s. In `console-style=calcite`, the warning shows the window duration and average tick time directly (for example, `10500 ms behind over the last 25 s (avg 85 ms/tick), skipping 210 ticks`). Use `/mspt` or `/profile spikes` to tell steady overload apart from isolated stalls.
+
 ## Native CPU profiling with Linux `perf`
 
 Linux nightly builds keep every function's frame pointer, so `perf record -g` follows each sample's whole call stack, and they aren't stripped, so it names each function. The frame pointers cost no time that could be measured: six replays of the same recorded session took 8.7 to 10.4 seconds with them and 9.2 to 10.6 seconds without.
