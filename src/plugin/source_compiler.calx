@@ -15,7 +15,7 @@ import plugin.manifest.{main_problem}
 import std.bytes.{hex}
 import std.fs.{Kind, absolute, copy_dir_all, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, rename, walk, write_text}
 import std.hash.{sha256}
-import std.path.{join}
+import std.path.{file_name, join}
 import std.process.{Command}
 import std.time.{Instant}
 import std.toml
@@ -159,6 +159,58 @@ pub fn point_at_sdk(text: String, sdk: String, trusted: bool) -> String ! String
     return toml.write(Toml.Table(top))
 }
 
+fn refuse_nested_manifests(staging: String) ! String {
+    let entries = match walk(staging.copy()) {
+        ok(e) => e,
+        err(e) => fail "{staging}: {e}",
+    }
+    for e in entries {
+        if e.kind == Kind.Dir {
+            continue
+        }
+        var rel = e.path[staging.len()..].replace("\\", "/")
+        while rel.starts_with("/") {
+            rel = rel[1..].copy()
+        }
+        if e.kind == Kind.Link {
+            fail "{rel}: symlinks aren't allowed for an untrusted source plugin; add the plugin to trusted-plugins"
+        }
+        if not rel.contains("/") {
+            continue
+        }
+        let name = file_name(rel.copy()) ?? rel.copy()
+        if name.to_lower_root() == "calx.toml" {
+            fail "{rel}: nested calx.toml isn't allowed for an untrusted source plugin; add the plugin to trusted-plugins"
+        }
+    }
+}
+
+fn build_staged(r: Request, staging: String, sdk: String, dir: String, part: String) ! String {
+    if not r.trusted {
+        try refuse_nested_manifests(staging.copy())
+    }
+    let manifest = join(staging.copy(), "calx.toml")
+    let text = match read_text(manifest.copy()) {
+        ok(some(t)) => t,
+        ok(none) => fail "{r.dir}: calx.toml isn't UTF-8",
+        err(e) => fail "{r.dir}: calx.toml: {e}",
+    }
+    if let err(e) = write_text(manifest.copy(), try point_at_sdk(text, sdk, r.trusted)) {
+        fail "{manifest}: {e}"
+    }
+    if let err(e) = make_dir_all(dir.copy()) {
+        fail "{dir}: {e}"
+    }
+    let mode = if r.trusted { "--allow-unsafe" } else { "--safe-only" }
+    let built = match Command.new(r.calx.copy()).args([String("build"), String("--plugin"), String("--release"), String(mode), r.main.copy(), String("-o"), part.copy()]).dir(staging).timeout(BUILD_TIMEOUT_MS).output() {
+        ok(o) => o,
+        err(e) => fail "running {r.calx}: {e}",
+    }
+    if not built.status.success() {
+        fail "calx build --plugin failed:\n{built.error_text().trim()}{built.text().trim()}"
+    }
+}
+
 /// Builds `r`, or finds it in the cache.
 pub fn compile(r: Request) -> Compiled ! String {
     let start = unsafe { Instant.now() }
@@ -189,30 +241,15 @@ pub fn compile(r: Request) -> Compiled ! String {
         }
     }
     if let err(e) = copy_dir_all(r.dir.copy(), staging.copy()) {
+        if let err(_) = remove_dir_all(staging) {}
         fail "{r.dir}: {e}"
     }
-    let manifest = join(staging.copy(), "calx.toml")
-    let text = match read_text(manifest.copy()) {
-        ok(some(t)) => t,
-        ok(none) => fail "{r.dir}: calx.toml isn't UTF-8",
-        err(e) => fail "{r.dir}: calx.toml: {e}",
-    }
-    if let err(e) = write_text(manifest.copy(), try point_at_sdk(text, sdk, r.trusted)) {
-        fail "{manifest}: {e}"
-    }
-    if let err(e) = make_dir_all(dir.copy()) {
-        fail "{dir}: {e}"
-    }
     let part = join(join(dir.copy(), "part"), "{r.id}.{native_ext()}")
-    let mode = if r.trusted { "--allow-unsafe" } else { "--safe-only" }
-    let built = match Command.new(r.calx.copy()).args([String("build"), String("--plugin"), String("--release"), String(mode), r.main.copy(), String("-o"), part.copy()]).dir(staging.copy()).timeout(BUILD_TIMEOUT_MS).output() {
-        ok(o) => o,
-        err(e) => fail "running {r.calx}: {e}",
+    if let err(e) = build_staged(r, staging.copy(), sdk, dir.copy(), part.copy()) {
+        if let err(_) = remove_dir_all(staging) {}
+        fail e
     }
     if let err(_) = remove_dir_all(staging) {}
-    if not built.status.success() {
-        fail "calx build --plugin failed:\n{built.error_text().trim()}{built.text().trim()}"
-    }
     if let err(e) = rename(part.copy(), out.copy()) {
         fail "{out}: {e}"
     }
