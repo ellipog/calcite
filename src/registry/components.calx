@@ -51,7 +51,58 @@ fn make_patch(c: mut Codecs) -> Codec {
     let map_key = c.add(Codec.Custom(read_map_key))
     let map = c.add(Codec.Dispatched(Dispatched { key: map_key, values: exact }))
     c.name(String("component map"), map)
-    return Codec.Dispatched(Dispatched { key: key, values: values })
+    let raw = c.add(Codec.Dispatched(Dispatched { key: key, values: values }))
+    c.name(String("component patch record"), raw)
+    return Codec.Nested(read_patch)
+}
+
+// `DataComponentPatch.CODEC`: reads the dispatched map into a patch keyed by component type, so a
+// later entry for the same type overwrites the earlier in place, keeping the first entry's place
+// as vanilla's `Reference2ObjectArrayMap` does.
+fn read_patch(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
+    let at = c.find(String("component patch record")) else return Read.bad(String("there's no component patch codec"))
+    var got = c.read(at, value, r, mut refs)
+    let read = got.value.take() else return got
+    let Tag.Compound(patch) = read else {
+        got.value = some(read)
+        return got
+    }
+    if patch.is_empty() {
+        got.value = some(Tag.Compound(patch))
+        return got
+    }
+    let Json.Object(given) = value else {
+        got.value = some(Tag.Compound(patch))
+        return got
+    }
+    var entries = List<(String, Tag)>()
+    var at_of = JavaHashMap<String, usize>()
+    var seen_keys = JavaHashMap<String, bool>()
+    for m in given {
+        let k = match read_key(c, Json.Str(m.key.copy()), r).value {
+            some(Tag.Str(s)) => s,
+            _ => continue,
+        }
+        if not patch.contains(k.copy()) or seen_keys.contains(k.copy()) {
+            continue
+        }
+        seen_keys.insert(k.copy(), true)
+        let name = if k.starts_with("!") { k[1..].copy() } else { k.copy() }
+        let v = patch[k.copy()].copy()
+        if let idx = at_of.find(name.copy()) {
+            entries[idx] = (k, v)
+        } else {
+            at_of.insert(name, entries.len())
+            entries.push((k, v))
+        }
+    }
+    var collapsed = JavaHashMap<String, Tag>()
+    collapsed.keep_order()
+    for (k, v) in entries {
+        collapsed.insert(k.copy(), v.copy())
+    }
+    got.value = some(Tag.Compound(collapsed))
+    return got
 }
 
 // `DataComponentType.PERSISTENT_CODEC`: a type by its ID, which must be one that's saved.
@@ -163,7 +214,7 @@ fn read_slotted_stack(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> 
     let at = c.find(String("item stack with slot record")) else return Read.bad(String("there's no item stack with slot codec"))
     var got = c.read(at, value, r, mut refs)
     let read = got.value.take() else return got
-    got.value = some(against_defaults(c, read, value, r))
+    got.value = some(against_defaults(c, read, r))
     return got
 }
 
@@ -1249,11 +1300,11 @@ fn read_item_stack(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Rea
     let at = c.find(String("item stack record")) else return Read.bad(String("there's no item stack codec"))
     var got = c.read(at, value, r, mut refs)
     let read = got.value.take() else return got
-    got.value = some(against_defaults(c, read, value, r))
+    got.value = some(against_defaults(c, read, r))
     return got
 }
 
-fn against_defaults(c: Codecs, value: Tag, json: Json, r: Registries) -> Tag {
+fn against_defaults(c: Codecs, value: Tag, r: Registries) -> Tag {
     var fields = match value {
         Tag.Compound(m) => m.copy(),
         _ => return value.copy(),
@@ -1270,27 +1321,15 @@ fn against_defaults(c: Codecs, value: Tag, json: Json, r: Registries) -> Tag {
         Tag.Compound(m) => m.copy(),
         _ => return value.copy(),
     }
-    let given = match field_of(json, "components") {
-        some(Json.Object(m)) => m,
-        _ => return value.copy(),
-    }
     var kept = JavaHashMap<String, Tag>()
     kept.keep_order()
-    for m in given {
-        let k = match read_key(c, Json.Str(m.key.copy()), r).value {
-            some(Tag.Str(s)) => s,
-            _ => continue,
-        }
-        if not patch.contains(k.copy()) or kept.contains(k.copy()) {
-            continue
-        }
-        let v = patch[k.copy()].copy()
+    for (k, v) in patch {
         if k.starts_with("!") {
             if defaults.contains(k[1..].copy()) {
-                kept.insert(k.copy(), v)
+                kept.insert(k.copy(), v.copy())
             }
         } else if not defaults.contains(k.copy()) or not same(defaults[k.copy()], v) {
-            kept.insert(k.copy(), v)
+            kept.insert(k.copy(), v.copy())
         }
     }
     if kept.is_empty() {
