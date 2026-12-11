@@ -321,12 +321,15 @@ pub fn opened(bytes: List<u8>, path: String, lines: mut List<Entry>) -> List<u8>
     if out.len() < HEADER {
         lines.push(Entry.warn("Region file {path} has truncated header: {out.len()}"))
     }
+    // The header as vanilla reads it: its own two sectors, zero past the file's end, so a
+    // place the file ends in the middle of is read with the bytes it has.
+    var header = out.copy()
+    while header.len() < HEADER {
+        header.push(0)
+    }
     let size = i64.wrap(out.len())
     for i in 0..1024usize {
-        if i * 4 + 4 > out.len() {
-            break
-        }
-        let offset = int_at(out, i * 4)
+        let offset = int_at(header, i * 4)
         if offset == 0 {
             continue
         }
@@ -344,7 +347,9 @@ pub fn opened(bytes: List<u8>, path: String, lines: mut List<Entry>) -> List<u8>
         }
         if bad {
             for k in 0..4usize {
-                out[i * 4 + k] = 0
+                if i * 4 + k < out.len() {
+                    out[i * 4 + k] = 0
+                }
             }
         }
     }
@@ -400,7 +405,7 @@ pub fn written_into(bytes: List<u8>, chunks: List<(ChunkPos, List<u8>)>, now: i3
                 own_file.push(data[k])
             }
             outside.push((pos, some(own_file)))
-            data = [0, 0, 0, 1, given[4] | EXTERNAL_FLAG]
+            data = [0, 0, 0, 1, region.version.id() | EXTERNAL_FLAG]
             count = 1
         } else {
             outside.push((pos, none))
@@ -449,6 +454,9 @@ pub struct RegionFile {
     file: File? = none
     // Whether it's been written since it was opened, so closing it syncs it.
     written: bool = false
+    // The compression its chunks are written in, as `region-file-compression` picks it, which
+    // the stub of a chunk kept in a file of its own names.
+    version: Compression = Compression.Deflate
     // Each chunk's place, its first sector shifted left by 8 and its sector count, or 0 for
     // none, by `x + z * 32` in the region.
     offsets: List<i32>
@@ -474,7 +482,7 @@ impl RegionFile {
             return region
         }
         // Nothing closes a file let go of, so one that fails here is closed first.
-        let header = match region.read_at(0, HEADER) {
+        var header = match region.read_at(0, HEADER) {
             ok(h) => h,
             err(e) => {
                 region.let_go()
@@ -486,6 +494,11 @@ impl RegionFile {
         }
         if header.len() != HEADER {
             lines.push(Entry.warn("Region file {path} has truncated header: {header.len()}"))
+        }
+        // Zero past the file's end, as vanilla's header buffer is, so a place the file ends in
+        // the middle of reads the bytes it has.
+        while header.len() < HEADER {
+            header.push(0)
         }
         region.size = match region.file_size() {
             ok(n) => n,
@@ -519,6 +532,12 @@ impl RegionFile {
             }
         }
         return region
+    }
+
+    /// Sets the compression its chunks are written in, as the storage it belongs to knows it
+    /// from `region-file-compression`.
+    pub fn set_compression(mut self, compression: Compression) {
+        self.version = compression
     }
 
     /// Whether the header has a place for the chunk, as `hasChunk`.
@@ -643,7 +662,7 @@ impl RegionFile {
                     try write(temporary, outside)
                     try rename(temporary, external)
                 }
-                let stub: List<u8> = [0, 0, 0, 1, data[4] | EXTERNAL_FLAG]
+                let stub: List<u8> = [0, 0, 0, 1, self.version.id() | EXTERNAL_FLAG]
                 parts.push((u64.wrap(i64(at) * SECTOR), stub))
                 self.grow(i64(at) * SECTOR + 5)
             } else {
