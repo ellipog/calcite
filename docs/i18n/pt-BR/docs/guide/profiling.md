@@ -44,3 +44,9 @@ CALX_PROFILE=1 calx build --release src/calcite.calx -o calcite
 ```
 
 As builds para Windows não precisam deles: os profilers no Windows desenrolam a pilha a partir das tabelas que todo programa x64 tem.
+
+## Avisos de sobrecarga {#overload-warnings}
+
+Assim como no vanilla, o Calcite emite um aviso quando o loop de ticks atrasa mais de `1 s + 20 * step` (2 s a 20 TPS) e pelo menos `10 s + 100 * step` de tempo de jogo (15 s, ou 300 ticks a 20 TPS) se passaram desde o aviso anterior. `logs/latest.log` e `console-style=vanilla` mantêm a linha exata do vanilla: `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind`.
+
+Por causa dessa janela de 300 ticks, uma sobrecarga contínua relata o atraso acumulado na janela inteira, e não uma travada única: com média de 85 ms/tick, 300 ticks levam cerca de 25,5 s de tempo real enquanto avançam 15 s de tempo de jogo, gerando um aviso de ~10.500 ms (~210 ticks) a cada ~25 s. Em `console-style=calcite`, o aviso mostra a duração da janela e o tempo médio por tick diretamente (por exemplo, `10500 ms de atraso acumulado nos últimos 25 s (média 85 ms/tick), pulando 210 ticks`). Use `/mspt` ou `/profile spikes` para diferenciar sobrecarga contínua de travadas isoladas.

@@ -1,0 +1,514 @@
+/// Regression tests for CAL-898 (the 4 non-CAL-101 leads from GitHub #8):
+/// 1. `Layout` merges regions by simulation distance (`sim_a + sim_b + MERGE_DISTANCE`), not view.
+/// 2. `DistanceManager.entity_ticking_chunks` and `Level.block_ticking_chunks` / `keep_tick_light`
+///    update incrementally while preserving exact vanilla table order and light retention.
+/// 3. `EntityJobs.new_entities` decodes entity chunk NBT (`unpack_root` + `EntityChunk.read`) off
+///    the server thread while preserving raw bytes only when recording (`keep_raw`).
+/// 4. `console_overload` formats the backlog window and average tick time across all 5 locales.
+module test.cal_898
+
+import nbt.snbt.{parse}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded, SavedChunk}
+import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
+import server.i18n.{Locale, console_overload}
+import server.layout.{Layout, MERGE_DISTANCE, Placed}
+import server.level.{Level}
+import server.log.{OverloadTracker}
+import std.fs.{is_dir, remove_dir_all}
+import std.net.{Event, Net}
+import storage.chunk.{ChunkFormat}
+import storage.entities.{Placed as EntityPlaced, write_entities}
+import storage.region.{Compression, External, Stored}
+import storage.regions.{ChunkRead}
+import world.blocks.{default_offsets, first_states}
+import world.chunk.{BlockStates}
+import world.distance.{DistanceManager, PLAYER_TICKET_LEVEL}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.light.{LightStates, SkySources}
+import world.pos.{ChunkPos}
+import world.tickets.{TicketStorage}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic("cal_898 failed: {what}")
+    }
+}
+
+fn check_str(got: String, want: String, what: str) {
+    if got != want {
+        panic("cal_898 {what}: got `{got}`, want `{want}`")
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn glowstone() -> u32 {
+    let entries = builtin_entries(5)
+    for i in 0..entries.len() {
+        if entries[i] == "glowstone" {
+            return first_states()[i] + default_offsets()[i]
+        }
+    }
+    panic("no glowstone")
+}
+
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("no flat chunk")
+    return made
+}
+
+// 1. Regions merge by simulation distance + MERGE_DISTANCE (9), not view distance.
+fn test_layout_by_simulation_distance() {
+    var layout = Layout.new()
+    // At simulation 8, merge reach is 8 + 8 + 9 = 25 chunks (vs 73 at view 32).
+    let reach8 = 8 + 8 + MERGE_DISTANCE
+    check(layout.update([
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 8, slot: 0 },
+        Placed { player: 2, dim: 0, x: reach8 + 1, z: 0, simulation: 8, slot: 1 },
+    ]), String("initial split should update"))
+    check(layout.regions.len() == 2, "expected 2 separate regions at dx={reach8 + 1} for sim 8, got {layout.regions.len()}")
+    check(layout.regions[0].id == 1 and layout.regions[1].id == 2, String("expected IDs 1 and 2"))
+
+    // Moving 1 chunk closer reaches 25 chunks -> merges keeping smaller ID (1).
+    check(layout.update([
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 8, slot: 0 },
+        Placed { player: 2, dim: 0, x: reach8, z: 0, simulation: 8, slot: 1 },
+    ]), String("merge at exact simulation reach should update"))
+    check(layout.regions.len() == 1 and layout.regions[0].id == 1, String("expected merged region with ID 1"))
+
+    // Raising simulation distance to 10 keeps them merged at 29 chunks; lowering back to 8 splits
+    // them with the longest-joined player (1) keeping ID 1.
+    check(not layout.update([
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 10, slot: 0 },
+        Placed { player: 2, dim: 0, x: 29, z: 0, simulation: 10, slot: 1 },
+    ]), String("still 1 merged region at dx=29 for sim 10"))
+    check(layout.update([
+        Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 8, slot: 0 },
+        Placed { player: 2, dim: 0, x: 29, z: 0, simulation: 8, slot: 1 },
+    ]), String("lowering sim to 8 at dx=29 should split"))
+    check(layout.regions.len() == 2 and layout.regions[0].id == 1 and layout.regions[0].players == [1] and layout.regions[1].players == [2], String("longest-joined player keeps region ID 1 on split"))
+    println("ok layout_by_simulation_distance")
+}
+
+// Reference implementation matching vanilla's table scan over `simulation_levels()`.
+fn expected_entity_ticking(dm: DistanceManager) -> List<i64> {
+    var out = List<i64>()
+    for (k, level) in dm.simulation_levels() {
+        if level <= PLAYER_TICKET_LEVEL {
+            out.push(k)
+        }
+    }
+    return out
+}
+
+fn check_dm_parity(dm: DistanceManager, label: str) {
+    let want = expected_entity_ticking(dm)
+    let got = dm.entity_ticking_chunks()
+    check(dm.entity_ticking_chunk_count() == want.len(), "{label}: count {dm.entity_ticking_chunk_count()} != {want.len()}")
+    check(got == want, "{label}: cached entity_ticking_chunks order/contents diverged ({got.len()} vs {want.len()})")
+    for i in 0..got.len() {
+        check(dm.entity_ticking_at(i) == want[i], "{label}: entity_ticking_at({i}) mismatch")
+    }
+}
+
+// 2a. Incremental `DistanceManager.entity_ticking_chunks` stays exact across all mutations.
+fn test_incremental_entity_ticking() {
+    var dm = DistanceManager.new(TicketStorage.new())
+    dm.update_simulation_distance(6)
+    check_dm_parity(dm, "empty")
+    let g0 = dm.entity_ticking_gen()
+    _ = dm.run_all_updates()
+    check(dm.entity_ticking_gen() == g0, String("no-op run_all_updates must not bump entity_ticking_gen"))
+
+    dm.add_player(ChunkPos { x: 0, z: 0 }.pack(), 1)
+    _ = dm.run_all_updates()
+    check_dm_parity(dm, "add player 1")
+    let g1 = dm.entity_ticking_gen()
+    check(g1 > g0, String("adding player must bump entity_ticking_gen"))
+    _ = dm.run_all_updates()
+    check(dm.entity_ticking_gen() == g1, String("steady-state tick must not bump entity_ticking_gen"))
+
+    // Move player 1 east by 1 chunk.
+    dm.remove_player(ChunkPos { x: 0, z: 0 }.pack(), 1)
+    dm.add_player(ChunkPos { x: 1, z: 0 }.pack(), 1)
+    _ = dm.run_all_updates()
+    check_dm_parity(dm, "move player 1")
+
+    // Add second player nearby, then change simulation distance up and down.
+    dm.add_player(ChunkPos { x: 4, z: -2 }.pack(), 2)
+    _ = dm.run_all_updates()
+    check_dm_parity(dm, "add player 2")
+
+    dm.update_simulation_distance(12)
+    _ = dm.run_all_updates()
+    check_dm_parity(dm, "sim 12")
+
+    dm.update_simulation_distance(4)
+    _ = dm.run_all_updates()
+    check_dm_parity(dm, "sim 4")
+
+    // Forceload an isolated chunk and then unforceload it.
+    _ = dm.update_forced(ChunkPos { x: 50, z: -50 }, true)
+    _ = dm.run_all_updates()
+    check_dm_parity(dm, "forceload")
+
+    _ = dm.update_forced(ChunkPos { x: 50, z: -50 }, false)
+    _ = dm.run_all_updates()
+    check_dm_parity(dm, "unforceload")
+
+    // Remove both players -> back to 0.
+    dm.remove_player(ChunkPos { x: 1, z: 0 }.pack(), 1)
+    dm.remove_player(ChunkPos { x: 4, z: -2 }.pack(), 2)
+    _ = dm.run_all_updates()
+    check_dm_parity(dm, "all removed")
+    check(dm.entity_ticking_chunk_count() == 0, String("expected 0 entity-ticking chunks after removal"))
+    println("ok incremental_entity_ticking")
+}
+
+// 2b. Incremental `Level.block_ticking_chunks` and `Level.keep_tick_light`.
+fn test_incremental_block_ticking_and_keep_light() {
+    let states = LightStates.new()
+    let table = BlockStates.new([1], [1], 1)
+    var level = Level.new(4, 3)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let origin = ChunkPos { x: 0, z: 0 }
+    let glow_chunk = ChunkPos { x: 2, z: 0 }
+    let outer_chunk = ChunkPos { x: 4, z: 0 }
+    level.add_player(origin, 1)
+    level.pump()
+
+    var more = true
+    while more {
+        more = false
+        for x in -6..7 {
+            for z in -6..7 {
+                let pos = ChunkPos { x: x, z: z }
+                let loaded = if pos == glow_chunk or pos == outer_chunk {
+                    var owned = flat_chunk().chunk.copy()
+                    _ = owned.set_block(table, 8, -59, 8, glowstone())
+                    var sources = SkySources.new(owned.min_y())
+                    sources.fill_from(owned, states)
+                    Loaded.Saved(SavedChunk { chunk: Shared(owned), sources: some(sources), sky: [], block: [], lighted: false })
+                } else {
+                    Loaded.Generate
+                }
+                if level.read_chunk(pos, [], loaded, []) {
+                    more = true
+                }
+            }
+        }
+        level.pump()
+    }
+
+    // Verify `block_ticking_chunks` and `block_ticking_chunks_shared` match exact filtered order.
+    let bt = level.block_ticking_chunks()
+    let bts = level.block_ticking_chunks_shared()
+    check(bt == bts.value, String("block_ticking_chunks_shared must equal block_ticking_chunks"))
+    var expected = List<ChunkPos>()
+    for k in level.dm.entity_ticking_chunks() {
+        let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+        if level.sendable(pos) {
+            expected.push(pos)
+        }
+    }
+    check(bt == expected, "block_ticking_chunks mismatch ({bt.len()} vs {expected.len()})")
+    check(level.ticking_chunk_count() == level.dm.entity_ticking_chunk_count(), String("ticking_chunk_count mismatch"))
+
+    // Keep ticking light across steady-state ticks, toggling `keep_ticking` and `extra`.
+    level.keep_tick_light(true, [])
+    level.pump()
+    check(level.light_at(false, glow_chunk.x * 16 + 8, -58, 8) == 14, String("glowstone light missing on ticking chunk"))
+    // Steady-state no-op call.
+    level.keep_tick_light(true, [])
+    check(level.light_at(false, glow_chunk.x * 16 + 8, -58, 8) == 14, String("glowstone light lost after steady-state keep_tick_light"))
+    // With extra spawning chunk outside sim range (`outer_chunk` at dx=4 > sim 3).
+    level.keep_tick_light(true, [outer_chunk])
+    level.pump()
+    check(level.light_at(false, outer_chunk.x * 16 + 8, -58, 8) == 14, String("glowstone light missing on extra chunk"))
+    // Turn off ticking light while keeping `glow_chunk` via `extra`, then back on.
+    level.keep_tick_light(false, [glow_chunk])
+    level.pump()
+    check(level.light_at(false, glow_chunk.x * 16 + 8, -58, 8) == 14, String("glowstone light lost when moving from ticking to extra"))
+    level.keep_tick_light(true, [])
+    level.pump()
+    check(level.light_at(false, glow_chunk.x * 16 + 8, -58, 8) == 14, String("glowstone light lost when moving back to ticking"))
+
+    // Moving the player invalidates `block_ticking_cache` and updates membership cleanly.
+    level.move_player(origin, ChunkPos { x: 1, z: 0 }, 1)
+    level.pump()
+    let bt_moved = level.block_ticking_chunks()
+    var expected_moved = List<ChunkPos>()
+    for k in level.dm.entity_ticking_chunks() {
+        let pos = ChunkPos { x: i32.wrap(k), z: i32.wrap(k >> 32) }
+        if level.sendable(pos) {
+            expected_moved.push(pos)
+        }
+    }
+    check(bt_moved == expected_moved, String("block_ticking_chunks mismatch after player move"))
+    println("ok incremental_block_ticking_and_keep_light")
+}
+
+fn wait_entity_decoded(net: Net, jobs: mut EntityJobs, want_pos: ChunkPos) -> (DecodedEntityChunk, ChunkRead?) {
+    var waits = 0
+    while waits < 2000 {
+        var events = List<Event>()
+        net.poll(2i64, mut events)
+        var done = jobs.take_done()
+        while let item = done.pop_first() {
+            match item {
+                EntityDone.Decoded(pos, io_lines, decoded, raw) => {
+                    check(pos == want_pos, "decoded wrong pos ({pos.x}, {pos.z})")
+                    check(io_lines.is_empty(), "unexpected IO log lines ({io_lines.len()})")
+                    return (decoded, raw)
+                },
+                EntityDone.Read(_, _, _) => panic("expected EntityDone.Decoded, got EntityDone.Read"),
+                _ => {},
+            }
+        }
+        waits += 1
+    }
+    panic("timed out waiting for EntityDone.Decoded at ({want_pos.x}, {want_pos.z})")
+}
+
+fn close_jobs(net: Net, jobs: mut EntityJobs) {
+    jobs.close()
+    var waits = 0
+    while jobs.closing() > 0 and waits < 2000 {
+        var events = List<Event>()
+        net.poll(2i64, mut events)
+        _ = jobs.take_done()
+        waits += 1
+    }
+}
+
+// 3. Off-thread entity NBT decoding via `EntityJobs.new_entities` (pending write, disk read,
+// absent chunk, corrupt read, and `keep_raw` recording parity).
+fn test_off_thread_entity_decode() {
+    let dir = String("build/test_cal_898_entities")
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    let pos = ChunkPos { x: 3, z: -2 }
+    let empty_pos = ChunkPos { x: 4, z: -2 }
+    let cow = parse(#"{id:"minecraft:cow",Pos:[52.5d,64.0d,-28.5d],UUID:[I;11,12,13,14],Health:10.0f}"#)!
+    let sheep = parse(#"{id:"minecraft:sheep",Pos:[54.5d,64.0d,-26.5d],UUID:[I;21,22,23,24],Health:8.0f}"#)!
+    let tag = write_entities(pos, some([cow, sheep]))
+
+    // Pass 1: write + immediate read from pending in-memory writes with `keep_raw = false`.
+    let net = Net.new()!
+    let waker = net.waker()!
+    var jobs = EntityJobs.new_entities(dir.copy(), Compression.Deflate, waker, false, false)
+    jobs.write(pos, tag)
+    jobs.read(pos)
+    let (mem_dec, mem_raw) = wait_entity_decoded(net, mut jobs, pos)
+    check(mem_raw == none, String("keep_raw=false must not attach raw ChunkRead"))
+    match mem_dec {
+        DecodedEntityChunk.Chunk(lines, chunk) => {
+            check(lines.is_empty(), String("unexpected decode lines for pending write"))
+            check(not chunk.failed, String("decoded chunk must not fail"))
+            check(chunk.entities.len() == 2, "expected 2 decoded entities, got {chunk.entities.len()}")
+            match chunk.placed {
+                EntityPlaced.Right => {},
+                _ => panic("unexpected placed status"),
+            }
+        },
+        _ => panic("expected DecodedEntityChunk.Chunk from pending write"),
+    }
+    jobs.flush()
+    close_jobs(net, mut jobs)
+
+    // Pass 2: reopen and read from disk with `keep_raw = true` (recording mode), verify raw bytes
+    // decode identically via `decode_entity_chunk`, and test absent chunk.
+    let waker2 = net.waker()!
+    var jobs2 = EntityJobs.new_entities(dir.copy(), Compression.Deflate, waker2, false, true)
+    jobs2.read(pos)
+    let (disk_dec, disk_raw) = wait_entity_decoded(net, mut jobs2, pos)
+    let raw = disk_raw else panic("keep_raw=true must attach raw ChunkRead")
+    let replay_dec = decode_entity_chunk(pos, raw)
+    match (disk_dec, replay_dec) {
+        (DecodedEntityChunk.Chunk(l1, c1), DecodedEntityChunk.Chunk(l2, c2)) => {
+            check(l1.len() == l2.len() and c1.entities.len() == 2 and c2.entities.len() == 2, String("disk decode and replay decode must match"))
+        },
+        _ => panic("expected Chunk from both disk decode and replay decode"),
+    }
+
+    jobs2.read(empty_pos)
+    let (abs_dec, abs_raw) = wait_entity_decoded(net, mut jobs2, empty_pos)
+    match abs_dec {
+        DecodedEntityChunk.Absent(lines) => check(lines.is_empty(), String("absent chunk has no decode lines")),
+        _ => panic("expected DecodedEntityChunk.Absent"),
+    }
+    match abs_raw {
+        some(ChunkRead.Absent) => {},
+        _ => panic("expected some(ChunkRead.Absent) for absent chunk with keep_raw=true"),
+    }
+    close_jobs(net, mut jobs2)
+
+    // Pass 3: corrupt payload returns DecodedEntityChunk.Failed.
+    let bad = decode_entity_chunk(pos, ChunkRead.Stored(Stored { sectors: [0u8, 0u8, 0u8, 2u8, 2u8, 0xFFu8], length: 6, external: External.None }))
+    match bad {
+        DecodedEntityChunk.Failed(_, why) => check(not why.is_empty(), String("expected failure reason")),
+        _ => panic("expected DecodedEntityChunk.Failed for corrupt bytes"),
+    }
+
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir)!
+    }
+    println("ok off_thread_entity_decode")
+}
+
+// 4. Clarified overload warning includes backlog window and average ms/tick in all 5 locales.
+fn test_overload_warning_i18n() {
+    check_str(
+        console_overload(Locale.En, 10648, 212, 25, 85),
+        String("10648 ms behind over the last 25 s (avg 85 ms/tick), skipping 212 ticks"),
+        "overload en windowed",
+    )
+    check_str(
+        console_overload(Locale.En, 2500, 50, 0, 0),
+        String("2500 ms behind, skipping 50 ticks"),
+        "overload en fallback",
+    )
+    for loc in Locale.all() {
+        let windowed = console_overload(loc, 10648, 212, 25, 85)
+        check(windowed.contains("10648") and windowed.contains("212") and windowed.contains("25") and windowed.contains("85"), "missing numbers in windowed overload for {loc.code()}: {windowed}")
+        let fallback = console_overload(loc, 2500, 50, 0, 0)
+        check(fallback.contains("2500") and fallback.contains("50"), "missing numbers in fallback overload for {loc.code()}: {fallback}")
+    }
+    println("ok overload_warning_i18n")
+}
+
+// 5. `OverloadTracker` resets the backlog window when caught up, reports steady overload across
+// the 300-tick throttle window accurately, and falls back cleanly when `ticks == 0`.
+fn test_overload_tracker() {
+    let step: u64 = 50000000
+
+    // (1) Long healthy 20 TPS stretch (1 hour = 72,000 ticks at 5 ms/tick) followed by a single
+    // sudden stall inside a tick, then another healthy stretch followed by a between-tick stall.
+    var next: u64 = step
+    var tracker = OverloadTracker.new(next)
+    for _ in 0..72000 {
+        let now = next
+        check(tracker.check(now, mut next, step) == none, String("no warning during healthy stretch"))
+        next += step
+        tracker.tick_done(now + 5000000, next)
+    }
+    // Single 3,050 ms stall inside tick 72,001.
+    let stall_start = next
+    check(tracker.check(stall_start, mut next, step) == none, String("tick starting on time should not warn"))
+    next += step
+    let stall_done = stall_start + 3050000000
+    tracker.tick_done(stall_done, next)
+    let w_tick = tracker.check(stall_done, mut next, step) else panic("expected warning after single tick stall")
+    check(w_tick.behind_ms == 3000 and w_tick.skipped_ticks == 60, "single stall behind/ticks mismatch: {w_tick.behind_ms}ms / {w_tick.skipped_ticks}")
+    check(w_tick.window_s == 3 and w_tick.avg_ms == 3050, "single stall window/avg diluted by healthy stretch: {w_tick.window_s}s / {w_tick.avg_ms}ms")
+    check_str(
+        console_overload(Locale.En, w_tick.behind_ms, w_tick.skipped_ticks, w_tick.window_s, w_tick.avg_ms),
+        String("3000 ms behind over the last 3 s (avg 3050 ms/tick), skipping 60 ticks"),
+        "single stall formatted",
+    )
+    // Catch back up for 400 healthy ticks (> 300-tick throttle), then stall 3,000 ms between ticks.
+    next += step
+    tracker.tick_done(stall_done + 5000000, next)
+    for _ in 0..400 {
+        let now = next
+        check(tracker.check(now, mut next, step) == none, String("no warning during recovery stretch"))
+        next += step
+        tracker.tick_done(now + 5000000, next)
+    }
+    let between_now = next + 3000000000
+    let w_between = tracker.check(between_now, mut next, step) else panic("expected warning after between-tick stall")
+    check(w_between.behind_ms == 3000 and w_between.skipped_ticks == 60, "between-tick stall behind/ticks mismatch")
+    check(w_between.window_s == 0 and w_between.avg_ms == 0, "between-tick stall with 0 ticks must fall back: {w_between.window_s}s / {w_between.avg_ms}ms")
+    check_str(
+        console_overload(Locale.En, w_between.behind_ms, w_between.skipped_ticks, w_between.window_s, w_between.avg_ms),
+        String("3000 ms behind, skipping 60 ticks"),
+        "between-tick stall fallback",
+    )
+
+    // (2) Steady 85 ms/tick overload across the 300-tick throttle window.
+    var steady_next: u64 = step
+    var steady_now: u64 = step
+    var steady = OverloadTracker.new(steady_next)
+    var first_at: u64 = 0
+    var second_at: u64 = 0
+    var first_warn_ok = false
+    var second_warn_ok = false
+    for tick_idx in 0u64..400u64 {
+        if let w = steady.check(steady_now, mut steady_next, step) {
+            if not first_warn_ok {
+                first_at = tick_idx
+                check(w.behind_ms == 2030 and w.skipped_ticks == 40, "first steady warning behind/ticks: {w.behind_ms} / {w.skipped_ticks}")
+                check(w.window_s == 5 and w.avg_ms == 85, "first steady warning window/avg: {w.window_s}s / {w.avg_ms}ms")
+                first_warn_ok = true
+            } else if not second_warn_ok {
+                second_at = tick_idx
+                check(w.behind_ms == 10530 and w.skipped_ticks == 210, "second steady warning behind/ticks: {w.behind_ms} / {w.skipped_ticks}")
+                check(w.window_s == 26 and w.avg_ms == 85, "second steady warning window/avg: {w.window_s}s / {w.avg_ms}ms")
+                check_str(
+                    console_overload(Locale.En, w.behind_ms, w.skipped_ticks, w.window_s, w.avg_ms),
+                    String("10530 ms behind over the last 26 s (avg 85 ms/tick), skipping 210 ticks"),
+                    "steady overload formatted",
+                )
+                second_warn_ok = true
+            }
+        }
+        steady_next += step
+        let done = steady_now + 85000000
+        steady.tick_done(done, steady_next)
+        steady_now = done
+    }
+    check(first_warn_ok and second_warn_ok, String("expected both steady overload warnings"))
+    check(second_at - first_at == 300, "expected 300 ticks between steady overload warnings, got {second_at - first_at}")
+
+    // (3) Stall before any tick ran (`ticks == 0`).
+    var cold_next: u64 = step
+    var cold = OverloadTracker.new(cold_next)
+    let cold_now = cold_next + 2500000000
+    let w_cold = cold.check(cold_now, mut cold_next, step) else panic("expected warning on startup stall")
+    check(w_cold.behind_ms == 2500 and w_cold.skipped_ticks == 50, "startup stall behind/ticks mismatch")
+    check(w_cold.window_s == 0 and w_cold.avg_ms == 0, "startup stall must fall back with window_s=0, avg_ms=0")
+    check_str(
+        console_overload(Locale.En, w_cold.behind_ms, w_cold.skipped_ticks, w_cold.window_s, w_cold.avg_ms),
+        String("2500 ms behind, skipping 50 ticks"),
+        "startup stall fallback",
+    )
+    println("ok overload_tracker")
+}
+
+pub fn main() {
+    test_layout_by_simulation_distance()
+    test_incremental_entity_ticking()
+    test_incremental_block_ticking_and_keep_light()
+    test_off_thread_entity_decode()
+    test_overload_warning_i18n()
+    test_overload_tracker()
+    println("ok")
+}

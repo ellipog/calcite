@@ -44,3 +44,9 @@ CALX_PROFILE=1 calx build --release src/calcite.calx -o calcite
 ```
 
 Windows ビルドではこれは不要です。Windows のプロファイラはすべての x64 プログラムが持つアンワインドテーブルを使用します。
+
+## 過負荷警告の見方 {#overload-warnings}
+
+バニラと同様に、ティックループが `1 s + 20 * step`（20 TPS では 2 秒）以上遅れ、前回の警告から少なくとも `10 s + 100 * step` のゲーム内時間（20 TPS では 15 秒、300 ティック）が経過すると過負荷警告が出ます。`logs/latest.log` と `console-style=vanilla` はバニラと完全に同じ `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind` を出力します。
+
+この 300 ティックのスロットル間隔があるため、継続的な高負荷では単発のフリーズではなく間隔全体の累積遅延が表示されます。たとえば平均 85 ms/ティックの場合、300 ティックの実時間は約 25.5 秒かかる一方でゲーム内時間は 15 秒しか進まないため、約 25 秒ごとに約 10,500 ms（約 210 ティック）分の警告が出ます。`console-style=calcite` では対象時間と平均ティック時間も併記されます（例：`直近 25 秒で合計 10500 ms 遅延（平均 85 ms/ティック）、210 ティックをスキップ`）。継続的な過負荷と単発スパイクの見分けには `/mspt` や `/profile spikes` を使ってください。
