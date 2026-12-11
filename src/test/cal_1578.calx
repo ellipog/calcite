@@ -10,6 +10,9 @@ module test.cal_1578
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import protocol.play.{ServerboundCommandSuggestion}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.layout.{Placed}
 import server.lent.{Common, Sequences}
@@ -17,7 +20,7 @@ import server.log.{Entry}
 import server.regions.{Actor, Contents, GLOBAL, Owners, Regions, View, WHOLE, WholeTick, Work}
 import std.crypto.{RsaKey}
 import std.net.{Net}
-import test.support.hostile.{Rig, answer, load_vanilla_data, new_server, one_player, stopped}
+import test.support.hostile.{Rig, answer, load_vanilla_data, new_server, one_player, packet, stopped}
 import world.maps.{Maps, next_map_id}
 import world.random_sequences.{RandomSequences}
 import world.uuids.{seeded}
@@ -292,13 +295,16 @@ fn saved_loot_continues() {
         old.actors[1].lent.sequences.put_back(level)
     }
     _ = old.barrier(List<Placed>())
-    let packed = old.actors[1].lent.sequences.held().pack().to_snbt()
+    let data = old.actors[1].lent.sequences.take_save() else panic("no save after drawing loot")
+    let packed = data.to_snbt()
+    check(old.actors[1].lent.sequences.take_save() == none, "unchanged loot was saved twice")
     let Tag.Compound(root) = parse("\{data:{packed}\}")! else panic("invalid sequence save")
     var lines = List<Entry>()
     var resumed = Regions<Drew, i64>.whole(common())
     resumed.hold_sequences(some(RandomSequences.load(root, mut lines)))
     check(lines.is_empty(), "loading the saved streams reported errors")
     _ = resumed.barrier([at(1, 0, 0, 0), at(2, 1, 600, 0)])
+    check(resumed.actors[1].lent.sequences.take_save() == none, "the barrier dirtied the loaded streams")
     for name in [other.copy(), String(TABLE)] {
         var actual = resumed.actors[1].lent.sequences.lend(name.copy(), 424242, none)
         var expected = reference.lend(name.copy(), 424242)
@@ -306,6 +312,8 @@ fn saved_loot_continues() {
         resumed.actors[1].lent.sequences.give_back(name.copy(), actual)
         reference.give_back(name.copy(), expected)
     }
+    let changed = resumed.actors[1].lent.sequences.take_save() else panic("drawing after loading didn't dirty the streams")
+    check(changed.to_snbt() == reference.pack().to_snbt(), "the second save lost the latest draws")
 }
 
 // A map index read from the save sets the one region's map IDs, even below where they'd start,
@@ -323,13 +331,59 @@ fn map_index_read() {
     check(IdBlock.alone(10).last() == some(10) and IdBlock().last() == none, "an ID block's last isn't its counter's")
 }
 
+fn command_results(rig: mut Rig, c: usize) {
+    // Separate sends pump the server queue between requests. Submit all three together.
+    rig.clients[c].listening = true
+    var burst = List<u8>()
+    for id in 1..4 {
+        let p = packet(ServerboundCommandSuggestion { request: id, command: "/t" }, State.Play)
+        for byte in rig.clients[c].codec.encode(p)! {
+            burst.push(byte)
+        }
+    }
+    rig.net.write(rig.clients[c].conn, burst)
+    for _ in 0..100 {
+        rig.wait_step()
+        if not rig.clients[c].suggestion_ids.is_empty() {
+            break
+        }
+    }
+    check(rig.clients[c].suggestion_ids == [3], "answers to one burst: {rig.clients[c].suggestion_ids}")
+    rig.tick()
+    rig.send(c, packet(ServerboundCommandSuggestion { request: 4, command: "/t" }, State.Play))
+    for _ in 0..100 {
+        if rig.clients[c].suggestion_ids.contains(4) {
+            break
+        }
+        rig.wait_step()
+    }
+    rig.clients[c].listening = false
+    check(rig.clients[c].suggestion_ids == [3, 4], "suggestion budget after a tick: {rig.clients[c].suggestion_ids}")
+    let missing = answer(mut rig, String("function #test:missing"))
+    check(missing == "Unknown function tag 'test:missing'", "missing tag: {missing}")
+    let modified = answer(mut rig, String("item modify entity First enderchest.26 \{type:\"minecraft:set_count\",count:5\}"))
+    check(modified == "Modified 1 slot(s) on First", "modifying an empty slot: {modified}")
+    var value = String()
+    for _ in 0..16000 {
+        value.push_str("x")
+    }
+    let failed = answer(mut rig, "function test:long \{x:\"{value}\"\}")
+    check(failed.contains("Failed to instantiate function test:long: While instantiating macro test:long: Some commands failed validation: Command too long: 2000004 characters"), "macro validation: {failed}")
+}
+
 // A console summon runs at the barrier, after this tick's entities. The next server
 // must continue from the ID sent to the first client, not the previous barrier's count.
 fn network_hands_ids_on() {
-    let v = load_vanilla_data()
+    var v = load_vanilla_data()
+    var text = String("$say ")
+    for _ in 0..126 {
+        text.push_str("$(x)")
+    }
+    v.world.functions.files.push((Identifier { namespace: "test", path: "long" }, text))
     let rsa = RsaKey.generate(1024)
     let (made, c) = one_player(v, rsa, String("cal1578-first"), String("First"))
     var rig = made
+    command_results(mut rig, c)
     let player = rig.clients[c].id
     rig.server.command(String("summon minecraft:pig 0.5 -60 2.5 \{Age:-100,Tags:[\"barrier_pig\"]\}"))
     rig.tick()
