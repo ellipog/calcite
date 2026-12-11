@@ -1,0 +1,618 @@
+/// The parts of Wasmtime's C API the plugin runtime uses (P7.10, D17), found in the sidecar library
+/// `libwasmtime.so`, `wasmtime.dll` or `libwasmtime.dylib` with `std.c.CLibrary` when the first WASM
+/// plugin loads, so a server without WASM plugins never opens it. Every function is looked up once
+/// into `Api`, a table of C function values that callbacks copy, since a Wasmtime callback is handed
+/// nothing but the pointers it was registered with. Wasmtime's own structs (`wasmtime_extern_t`,
+/// `wasmtime_instance_t`, `wasm_byte_vec_t`) go to it as memory held in `u64` lists, laid out as the
+/// pinned version's headers lay them out. Its handles travel as `Raw`, so the runtime's own code
+/// stays safe Calx around each `unsafe` call.
+module plugin.wasm_capi
+
+import std.c.{CLibrary}
+import std.text.utf8
+
+extern "C" {
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
+
+/// `WASMTIME_EXTERN_FUNC`, an export that's a function.
+pub const EXTERN_FUNC: u8 = 0
+/// `WASMTIME_EXTERN_MEMORY`, an export that's a linear memory.
+pub const EXTERN_MEMORY: u8 = 3
+/// `WASM_EXTERN_FUNC`, an import or export type that's a function's.
+pub const EXTERNTYPE_FUNC: u8 = 0
+/// `WASMTIME_TRAP_CODE_UNREACHABLE_CODE_REACHED`, which a Calx panic on `wasm32` ends with.
+pub const TRAP_UNREACHABLE: u8 = 9
+/// `WASMTIME_TRAP_CODE_INTERRUPT`, an epoch deadline passed: the call ran out of time.
+pub const TRAP_INTERRUPT: u8 = 10
+/// `WASMTIME_TRAP_CODE_OUT_OF_FUEL`: the call ran out of fuel.
+pub const TRAP_OUT_OF_FUEL: u8 = 11
+/// `WASMTIME_UPDATE_DEADLINE_CONTINUE`: extend the epoch deadline and keep running.
+pub const UPDATE_DEADLINE_CONTINUE: u8 = 0
+/// The words of a `wasmtime_extern_t`: a kind byte, then a 24-byte union at offset 8.
+pub const EXTERN_WORDS: usize = 4
+/// The words of a `wasmtime_instance_t`.
+pub const INSTANCE_WORDS: usize = 2
+
+/// A pointer Wasmtime gave, or null: an engine, module, linker, store, context, trap or error.
+pub struct Raw {
+    /// The address.
+    pub p: *u8
+}
+
+unsafe impl Send for Raw {}
+
+impl Raw {
+    /// Whether it's null.
+    pub fn is_null(self) -> bool {
+        return unsafe { self.p.is_null() }
+    }
+}
+
+/// The null `Raw`.
+pub fn null() -> Raw {
+    var nothing = List<u8>()
+    return unsafe { Raw { p: nothing.as_mut_ptr() } }
+}
+
+/// The C callback type of every host function the runtime defines, `wasmtime_func_unchecked_callback_t`.
+pub type Callback = extern "C" fn(*u8, *u8, *u8, usize) -> *u8
+
+/// The C callback type for `wasmtime_store_epoch_deadline_callback`.
+pub type EpochCallback = extern "C" fn(*u8, *u8, *u64, *u8) -> *u8
+
+/// A finalizer for a callback's data or a store's.
+pub type Finalizer = extern "C" fn(*u8)
+
+/// The C API's functions, as C function values. Every pointer is `*u8`, whatever C type it is.
+pub struct Api {
+    config_new: extern "C" fn() -> *u8
+    config_consume_fuel: extern "C" fn(*u8, bool)
+    config_epoch_interruption: extern "C" fn(*u8, bool)
+    config_signals_based_traps: extern "C" fn(*u8, bool)
+    config_wasm_simd: extern "C" fn(*u8, bool)
+    config_wasm_relaxed_simd: extern "C" fn(*u8, bool)
+    config_wasm_function_references: extern "C" fn(*u8, bool)
+    config_wasm_gc: extern "C" fn(*u8, bool)
+    config_wasm_exceptions: extern "C" fn(*u8, bool)
+    config_wasm_stack_switching: extern "C" fn(*u8, bool)
+    config_wasm_threads: extern "C" fn(*u8, bool)
+    config_wasm_multi_memory: extern "C" fn(*u8, bool)
+    engine_new_with_config: extern "C" fn(*u8) -> *u8
+    engine_delete: extern "C" fn(*u8)
+    engine_increment_epoch: extern "C" fn(*u8)
+    module_new: extern "C" fn(*u8, *const u8, usize, *u8) -> *u8
+    module_delete: extern "C" fn(*u8)
+    module_imports: extern "C" fn(*u8, *u8)
+    importtype_vec_delete: extern "C" fn(*u8)
+    importtype_module: extern "C" fn(*u8) -> *u8
+    importtype_name: extern "C" fn(*u8) -> *u8
+    importtype_type: extern "C" fn(*u8) -> *u8
+    externtype_kind: extern "C" fn(*u8) -> u8
+    externtype_as_functype: extern "C" fn(*u8) -> *u8
+    functype_params: extern "C" fn(*u8) -> *u8
+    functype_results: extern "C" fn(*u8) -> *u8
+    valtype_kind: extern "C" fn(*u8) -> u8
+    valtype_new: extern "C" fn(u8) -> *u8
+    valtype_vec_new: extern "C" fn(*u8, usize, *u8)
+    valtype_vec_new_empty: extern "C" fn(*u8)
+    functype_new: extern "C" fn(*u8, *u8) -> *u8
+    functype_delete: extern "C" fn(*u8)
+    linker_new: extern "C" fn(*u8) -> *u8
+    linker_delete: extern "C" fn(*u8)
+    linker_define_func_unchecked: extern "C" fn(*u8, *const u8, usize, *const u8, usize, *u8, extern "C" fn(*u8, *u8, *u8, usize) -> *u8, *u8, extern "C" fn(*u8)) -> *u8
+    linker_instantiate: extern "C" fn(*u8, *u8, *u8, *u8, *u8) -> *u8
+    store_new: extern "C" fn(*u8, *u8, extern "C" fn(*u8)) -> *u8
+    store_context: extern "C" fn(*u8) -> *u8
+    store_limiter: extern "C" fn(*u8, i64, i64, i64, i64, i64)
+    store_epoch_deadline_callback: extern "C" fn(*u8, extern "C" fn(*u8, *u8, *u64, *u8) -> *u8, *u8, extern "C" fn(*u8))
+    store_delete: extern "C" fn(*u8)
+    context_get_data: extern "C" fn(*u8) -> *u8
+    context_set_data: extern "C" fn(*u8, *u8)
+    context_set_fuel: extern "C" fn(*u8, u64) -> *u8
+    context_get_fuel: extern "C" fn(*u8, *u8) -> *u8
+    context_set_epoch_deadline: extern "C" fn(*u8, u64)
+    instance_export_get: extern "C" fn(*u8, *u8, *const u8, usize, *u8) -> bool
+    func_type: extern "C" fn(*u8, *u8) -> *u8
+    func_call_unchecked: extern "C" fn(*u8, *u8, *u8, usize, *u8) -> *u8
+    caller_export_get: extern "C" fn(*u8, *const u8, usize, *u8) -> bool
+    caller_context: extern "C" fn(*u8) -> *u8
+    memory_data: extern "C" fn(*u8, *const u8) -> *u8
+    memory_data_size: extern "C" fn(*u8, *const u8) -> usize
+    trap_new: extern "C" fn(*const u8, usize) -> *u8
+    trap_code: extern "C" fn(*u8, *u8) -> bool
+    trap_message: extern "C" fn(*u8, *u8)
+    trap_delete: extern "C" fn(*u8)
+    error_new: extern "C" fn(*const u8) -> *u8
+    error_message: extern "C" fn(*u8, *u8)
+    error_delete: extern "C" fn(*u8)
+    byte_vec_delete: extern "C" fn(*u8)
+}
+
+unsafe impl Send for Api {}
+
+/// The opened sidecar and its functions. Dropping it leaves the library loaded, since stores and
+/// modules made from it may still be alive; nothing unloads it.
+pub struct Wasmtime {
+    /// The library.
+    pub lib: CLibrary
+    /// Its functions.
+    pub api: Api
+    /// Where it was opened from.
+    pub path: String
+}
+
+// The address of `name` in `lib`, or why it isn't there.
+unsafe fn find(lib: CLibrary, name: str, path: String) -> Raw ! String {
+    unsafe {
+        let p = lib.symbol(String(name))
+        if p.is_null() {
+            fail "{path} has no `{name}`, so it isn't Wasmtime's C API library"
+        }
+        return Raw { p: p }
+    }
+}
+
+impl Wasmtime {
+    /// Opens Wasmtime's C API library at `path` and finds every function the runtime calls, or
+    /// says why it can't. Opening a library runs its code, so it's `unsafe`.
+    pub unsafe fn open(path: String) -> Wasmtime ! String {
+        unsafe {
+            let lib = try CLibrary.open(path.copy())
+            let api = Api {
+                config_new: (try find(lib, "wasm_config_new", path.copy())).p.to_fn<extern "C" fn() -> *u8>(),
+                config_consume_fuel: (try find(lib, "wasmtime_config_consume_fuel_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_epoch_interruption: (try find(lib, "wasmtime_config_epoch_interruption_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_signals_based_traps: (try find(lib, "wasmtime_config_signals_based_traps_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_wasm_simd: (try find(lib, "wasmtime_config_wasm_simd_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_wasm_relaxed_simd: (try find(lib, "wasmtime_config_wasm_relaxed_simd_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_wasm_function_references: (try find(lib, "wasmtime_config_wasm_function_references_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_wasm_gc: (try find(lib, "wasmtime_config_wasm_gc_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_wasm_exceptions: (try find(lib, "wasmtime_config_wasm_exceptions_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_wasm_stack_switching: (try find(lib, "wasmtime_config_wasm_stack_switching_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_wasm_threads: (try find(lib, "wasmtime_config_wasm_threads_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                config_wasm_multi_memory: (try find(lib, "wasmtime_config_wasm_multi_memory_set", path.copy())).p.to_fn<extern "C" fn(*u8, bool)>(),
+                engine_new_with_config: (try find(lib, "wasm_engine_new_with_config", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                engine_delete: (try find(lib, "wasm_engine_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                engine_increment_epoch: (try find(lib, "wasmtime_engine_increment_epoch", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                module_new: (try find(lib, "wasmtime_module_new", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, usize, *u8) -> *u8>(),
+                module_delete: (try find(lib, "wasmtime_module_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                module_imports: (try find(lib, "wasmtime_module_imports", path.copy())).p.to_fn<extern "C" fn(*u8, *u8)>(),
+                importtype_vec_delete: (try find(lib, "wasm_importtype_vec_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                importtype_module: (try find(lib, "wasm_importtype_module", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                importtype_name: (try find(lib, "wasm_importtype_name", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                importtype_type: (try find(lib, "wasm_importtype_type", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                externtype_kind: (try find(lib, "wasm_externtype_kind", path.copy())).p.to_fn<extern "C" fn(*u8) -> u8>(),
+                externtype_as_functype: (try find(lib, "wasm_externtype_as_functype_const", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                functype_params: (try find(lib, "wasm_functype_params", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                functype_results: (try find(lib, "wasm_functype_results", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                valtype_kind: (try find(lib, "wasm_valtype_kind", path.copy())).p.to_fn<extern "C" fn(*u8) -> u8>(),
+                valtype_new: (try find(lib, "wasm_valtype_new", path.copy())).p.to_fn<extern "C" fn(u8) -> *u8>(),
+                valtype_vec_new: (try find(lib, "wasm_valtype_vec_new", path.copy())).p.to_fn<extern "C" fn(*u8, usize, *u8)>(),
+                valtype_vec_new_empty: (try find(lib, "wasm_valtype_vec_new_empty", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                functype_new: (try find(lib, "wasm_functype_new", path.copy())).p.to_fn<extern "C" fn(*u8, *u8) -> *u8>(),
+                functype_delete: (try find(lib, "wasm_functype_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                linker_new: (try find(lib, "wasmtime_linker_new", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                linker_delete: (try find(lib, "wasmtime_linker_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                linker_define_func_unchecked: (try find(lib, "wasmtime_linker_define_func_unchecked", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, usize, *const u8, usize, *u8, extern "C" fn(*u8, *u8, *u8, usize) -> *u8, *u8, extern "C" fn(*u8)) -> *u8>(),
+                linker_instantiate: (try find(lib, "wasmtime_linker_instantiate", path.copy())).p.to_fn<extern "C" fn(*u8, *u8, *u8, *u8, *u8) -> *u8>(),
+                store_new: (try find(lib, "wasmtime_store_new", path.copy())).p.to_fn<extern "C" fn(*u8, *u8, extern "C" fn(*u8)) -> *u8>(),
+                store_context: (try find(lib, "wasmtime_store_context", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                store_limiter: (try find(lib, "wasmtime_store_limiter", path.copy())).p.to_fn<extern "C" fn(*u8, i64, i64, i64, i64, i64)>(),
+                store_epoch_deadline_callback: (try find(lib, "wasmtime_store_epoch_deadline_callback", path.copy())).p.to_fn<extern "C" fn(*u8, extern "C" fn(*u8, *u8, *u64, *u8) -> *u8, *u8, extern "C" fn(*u8))>(),
+                store_delete: (try find(lib, "wasmtime_store_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                context_get_data: (try find(lib, "wasmtime_context_get_data", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                context_set_data: (try find(lib, "wasmtime_context_set_data", path.copy())).p.to_fn<extern "C" fn(*u8, *u8)>(),
+                context_set_fuel: (try find(lib, "wasmtime_context_set_fuel", path.copy())).p.to_fn<extern "C" fn(*u8, u64) -> *u8>(),
+                context_get_fuel: (try find(lib, "wasmtime_context_get_fuel", path.copy())).p.to_fn<extern "C" fn(*u8, *u8) -> *u8>(),
+                context_set_epoch_deadline: (try find(lib, "wasmtime_context_set_epoch_deadline", path.copy())).p.to_fn<extern "C" fn(*u8, u64)>(),
+                instance_export_get: (try find(lib, "wasmtime_instance_export_get", path.copy())).p.to_fn<extern "C" fn(*u8, *u8, *const u8, usize, *u8) -> bool>(),
+                func_type: (try find(lib, "wasmtime_func_type", path.copy())).p.to_fn<extern "C" fn(*u8, *u8) -> *u8>(),
+                func_call_unchecked: (try find(lib, "wasmtime_func_call_unchecked", path.copy())).p.to_fn<extern "C" fn(*u8, *u8, *u8, usize, *u8) -> *u8>(),
+                caller_export_get: (try find(lib, "wasmtime_caller_export_get", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, usize, *u8) -> bool>(),
+                caller_context: (try find(lib, "wasmtime_caller_context", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                memory_data: (try find(lib, "wasmtime_memory_data", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8) -> *u8>(),
+                memory_data_size: (try find(lib, "wasmtime_memory_data_size", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8) -> usize>(),
+                trap_new: (try find(lib, "wasmtime_trap_new", path.copy())).p.to_fn<extern "C" fn(*const u8, usize) -> *u8>(),
+                trap_code: (try find(lib, "wasmtime_trap_code", path.copy())).p.to_fn<extern "C" fn(*u8, *u8) -> bool>(),
+                trap_message: (try find(lib, "wasm_trap_message", path.copy())).p.to_fn<extern "C" fn(*u8, *u8)>(),
+                trap_delete: (try find(lib, "wasm_trap_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                error_new: (try find(lib, "wasmtime_error_new", path.copy())).p.to_fn<extern "C" fn(*const u8) -> *u8>(),
+                error_message: (try find(lib, "wasmtime_error_message", path.copy())).p.to_fn<extern "C" fn(*u8, *u8)>(),
+                error_delete: (try find(lib, "wasmtime_error_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                byte_vec_delete: (try find(lib, "wasm_byte_vec_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+            }
+            return Wasmtime { lib: lib, api: api, path: path.copy() }
+        }
+    }
+}
+
+/// `n` zero words, as memory for one of Wasmtime's structs or out parameters.
+pub fn words(n: usize) -> List<u64> {
+    var out = List<u64>()
+    for _ in 0..n {
+        out.push(0)
+    }
+    return out
+}
+
+/// A copy of the `len` bytes at `p`, which C owns.
+pub unsafe fn copy_out(p: *const u8, len: usize) -> List<u8> {
+    var out = List<u8>()
+    unsafe {
+        if len == 0 or p.is_null() {
+            return out
+        }
+        out.reserve(len)
+        _ = memcpy(out.as_mut_ptr(), p, len)
+        out.set_len(len)
+    }
+    return out
+}
+
+// The text of the `wasm_byte_vec_t` (`size`, then `data`) held in `vec`.
+unsafe fn vec_text(vec: mut List<u64>) -> String {
+    unsafe {
+        let size = usize.wrap(vec[0])
+        let bytes = copy_out(vec.as_mut_ptr().cast<*u8>().add(1).read(), size)
+        return utf8.decode_lossy(bytes, 0, bytes.len())
+    }
+}
+
+// The text of the `wasm_name_t` at `name`, which C owns.
+unsafe fn name_at(name: *u8) -> String {
+    unsafe {
+        if name.is_null() {
+            return String()
+        }
+        let size = usize.wrap(name.cast<u64>().read())
+        let bytes = copy_out(name.cast<*u8>().add(1).read(), size)
+        return utf8.decode_lossy(bytes, 0, bytes.len())
+    }
+}
+
+// The kinds in the `wasm_valtype_vec_t` at `vec`.
+unsafe fn kinds_at(api: Api, vec: *u8) -> List<u8> {
+    var out = List<u8>()
+    unsafe {
+        let n = usize.wrap(vec.cast<u64>().read())
+        let items = vec.cast<*u8>().add(1).read().cast<*u8>()
+        for k in 0..n {
+            out.push((api.valtype_kind)(items.add(k).read()))
+        }
+    }
+    return out
+}
+
+// Fills `vec`, a `wasm_valtype_vec_t`, with new value types of `kinds`.
+unsafe fn valtype_vec(api: Api, vec: mut List<u64>, kinds: List<u8>) {
+    unsafe {
+        if kinds.is_empty() {
+            (api.valtype_vec_new_empty)(vec.as_mut_ptr().cast<u8>())
+            return
+        }
+        var items = List<u64>()
+        for k in kinds {
+            items.push(u64((api.valtype_new)(k).addr()))
+        }
+        (api.valtype_vec_new)(vec.as_mut_ptr().cast<u8>(), kinds.len(), items.as_mut_ptr().cast<u8>())
+    }
+}
+
+/// One import a module declares.
+pub struct ImportType {
+    /// The module it's imported from.
+    pub from: String
+    /// Its name.
+    pub name: String
+    /// Whether it's a function.
+    pub is_func: bool
+    /// Its parameters' value kinds, for a function.
+    pub params: List<u8>
+    /// Its results' value kinds, for a function.
+    pub results: List<u8>
+}
+
+/// How a call into WebAssembly ended, when it didn't return.
+pub struct Trapped {
+    /// The trap's code, or none for a trap a host function raised, or an error.
+    pub code: u8?
+    /// Wasmtime's words.
+    pub message: String
+}
+
+impl Api {
+    /// The message of `error`, which is then deleted.
+    pub unsafe fn take_error(self, error: Raw) -> String {
+        var vec = words(2)
+        unsafe {
+            (self.error_message)(error.p, vec.as_mut_ptr().cast<u8>())
+            let text = vec_text(mut vec)
+            (self.byte_vec_delete)(vec.as_mut_ptr().cast<u8>())
+            (self.error_delete)(error.p)
+            return text.trim_suffix("\0")
+        }
+    }
+
+    /// The code and message of `trap`, which is then deleted.
+    pub unsafe fn take_trap(self, trap: Raw) -> Trapped {
+        var vec = words(2)
+        var code = words(1)
+        unsafe {
+            let coded = (self.trap_code)(trap.p, code.as_mut_ptr().cast<u8>())
+            (self.trap_message)(trap.p, vec.as_mut_ptr().cast<u8>())
+            let text = vec_text(mut vec)
+            (self.byte_vec_delete)(vec.as_mut_ptr().cast<u8>())
+            (self.trap_delete)(trap.p)
+            return Trapped { code: if coded { some(u8.wrap(code[0] & 0xff)) } else { none }, message: text.trim_suffix("\0") }
+        }
+    }
+
+    /// A new engine with fuel and epoch interruption on, and signal-based traps off: WebAssembly
+    /// checks its own bounds and stack, so Wasmtime installs no `SIGSEGV` handler beside the crash
+    /// guard's.
+    pub unsafe fn engine_new(self) -> Raw {
+        unsafe {
+            let cfg = (self.config_new)()
+            (self.config_consume_fuel)(cfg, true)
+            (self.config_epoch_interruption)(cfg, true)
+            (self.config_signals_based_traps)(cfg, false)
+            (self.config_wasm_simd)(cfg, false)
+            (self.config_wasm_relaxed_simd)(cfg, false)
+            (self.config_wasm_function_references)(cfg, false)
+            (self.config_wasm_gc)(cfg, false)
+            (self.config_wasm_exceptions)(cfg, false)
+            (self.config_wasm_stack_switching)(cfg, false)
+            (self.config_wasm_threads)(cfg, false)
+            (self.config_wasm_multi_memory)(cfg, false)
+            return Raw { p: (self.engine_new_with_config)(cfg) }
+        }
+    }
+
+    /// Deletes `engine`. Modules and stores made from it keep what they need of it.
+    pub unsafe fn delete_engine(self, engine: Raw) {
+        unsafe { (self.engine_delete)(engine.p) }
+    }
+
+    /// Advances `engine`'s epoch by one.
+    pub unsafe fn increment_epoch(self, engine: Raw) {
+        unsafe { (self.engine_increment_epoch)(engine.p) }
+    }
+
+    /// Compiles `bytes` into a module, or gives Wasmtime's words.
+    pub unsafe fn compile(self, engine: Raw, bytes: List<u8>) -> Raw ! String {
+        var slot = words(1)
+        unsafe {
+            let e = Raw { p: (self.module_new)(engine.p, bytes.as_ptr(), bytes.len(), slot.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                fail self.take_error(e)
+            }
+            return Raw { p: slot.as_mut_ptr().cast<*u8>().read() }
+        }
+    }
+
+    /// Deletes `module`. Instances made from it keep what they need of it.
+    pub unsafe fn delete_module(self, module_ptr: Raw) {
+        unsafe { (self.module_delete)(module_ptr.p) }
+    }
+
+    /// The imports `module_ptr` declares.
+    pub unsafe fn imports_of(self, module_ptr: Raw) -> List<ImportType> {
+        var vec = words(2)
+        var out = List<ImportType>()
+        unsafe {
+            (self.module_imports)(module_ptr.p, vec.as_mut_ptr().cast<u8>())
+            let n = usize.wrap(vec[0])
+            let items = vec.as_mut_ptr().cast<*u8>().add(1).read().cast<*u8>()
+            for k in 0..n {
+                let it = items.add(k).read()
+                let ty = (self.importtype_type)(it)
+                let is_func = (self.externtype_kind)(ty) == EXTERNTYPE_FUNC
+                var params = List<u8>()
+                var results = List<u8>()
+                if is_func {
+                    let ft = (self.externtype_as_functype)(ty)
+                    params = kinds_at(self, (self.functype_params)(ft))
+                    results = kinds_at(self, (self.functype_results)(ft))
+                }
+                out.push(ImportType { from: name_at((self.importtype_module)(it)), name: name_at((self.importtype_name)(it)), is_func: is_func, params: params, results: results })
+            }
+            (self.importtype_vec_delete)(vec.as_mut_ptr().cast<u8>())
+        }
+        return out
+    }
+
+    /// A new linker for `engine`'s modules.
+    pub unsafe fn new_linker(self, engine: Raw) -> Raw {
+        return unsafe { Raw { p: (self.linker_new)(engine.p) } }
+    }
+
+    /// Deletes `linker`, and with it the data of the functions defined in it.
+    pub unsafe fn delete_linker(self, linker: Raw) {
+        unsafe { (self.linker_delete)(linker.p) }
+    }
+
+    /// Defines `from`.`name` in `linker` as a host function of `params` and `results` that runs
+    /// `callback` with `data`, which `finalizer` frees with the linker. Gives Wasmtime's words if
+    /// it can't.
+    pub unsafe fn define(self, linker: Raw, from: String, name: String, params: List<u8>, results: List<u8>, callback: Callback, data: Raw, finalizer: Finalizer) ! String {
+        var p = words(2)
+        var r = words(2)
+        unsafe {
+            valtype_vec(self, mut p, params)
+            valtype_vec(self, mut r, results)
+            let ft = (self.functype_new)(p.as_mut_ptr().cast<u8>(), r.as_mut_ptr().cast<u8>())
+            let e = Raw { p: (self.linker_define_func_unchecked)(linker.p, from.as_ptr(), from.len(), name.as_ptr(), name.len(), ft, callback, data.p, finalizer) }
+            (self.functype_delete)(ft)
+            if not e.is_null() {
+                fail self.take_error(e)
+            }
+        }
+    }
+
+    /// A new store for `engine` holding `data`, capped at one memory of `memory_bytes`, one table
+    /// of up to 100,000 elements, and one instance.
+    pub unsafe fn new_store(self, engine: Raw, data: Raw, finalizer: Finalizer, memory_bytes: u64) -> Raw {
+        unsafe {
+            let s = (self.store_new)(engine.p, data.p, finalizer)
+            let cap = if memory_bytes > 0x7fffffffffffffff { -1i64 } else { i64.wrap(memory_bytes) }
+            (self.store_limiter)(s, cap, 100000, 1, 1, 1)
+            return Raw { p: s }
+        }
+    }
+
+    /// Registers `callback` for `store`'s epoch deadlines, passing `data` and freeing it with
+    /// `finalizer` when `store` is deleted.
+    pub unsafe fn set_epoch_deadline_callback(self, store: Raw, callback: EpochCallback, data: Raw, finalizer: Finalizer) {
+        unsafe { (self.store_epoch_deadline_callback)(store.p, callback, data.p, finalizer) }
+    }
+
+    /// `store`'s context, which most calls take.
+    pub unsafe fn context_of(self, store: Raw) -> Raw {
+        return unsafe { Raw { p: (self.store_context)(store.p) } }
+    }
+
+    /// Deletes `store` and everything in it.
+    pub unsafe fn delete_store(self, store: Raw) {
+        unsafe { (self.store_delete)(store.p) }
+    }
+
+    /// The data `ctx`'s store holds.
+    pub unsafe fn get_data(self, ctx: Raw) -> Raw {
+        return unsafe { Raw { p: (self.context_get_data)(ctx.p) } }
+    }
+
+    /// Sets the data `ctx`'s store holds.
+    pub unsafe fn set_data(self, ctx: Raw, data: Raw) {
+        unsafe { (self.context_set_data)(ctx.p, data.p) }
+    }
+
+    /// Gives `ctx`'s store `fuel` and an epoch deadline `ticks` from now.
+    pub unsafe fn arm(self, ctx: Raw, fuel: u64, ticks: u64) {
+        unsafe {
+            let e = Raw { p: (self.context_set_fuel)(ctx.p, fuel) }
+            if not e.is_null() {
+                _ = self.take_error(e)
+            }
+            (self.context_set_epoch_deadline)(ctx.p, ticks)
+        }
+    }
+
+    /// The fuel `ctx`'s store has left.
+    pub unsafe fn fuel_left(self, ctx: Raw) -> u64 {
+        var out = words(1)
+        unsafe {
+            let e = Raw { p: (self.context_get_fuel)(ctx.p, out.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                _ = self.take_error(e)
+                return 0
+            }
+        }
+        return out[0]
+    }
+
+    /// Instantiates `module_ptr` in `ctx`'s store with `linker`'s definitions, filling `instance`
+    /// (`INSTANCE_WORDS` words). Gives Wasmtime's words, or how its start function trapped.
+    pub unsafe fn instantiate(self, linker: Raw, ctx: Raw, module_ptr: Raw, instance: mut List<u64>) ! Trapped {
+        var trap = words(1)
+        unsafe {
+            let e = Raw { p: (self.linker_instantiate)(linker.p, ctx.p, module_ptr.p, instance.as_mut_ptr().cast<u8>(), trap.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                fail Trapped { code: none, message: self.take_error(e) }
+            }
+            let t = Raw { p: trap.as_mut_ptr().cast<*u8>().read() }
+            if not t.is_null() {
+                fail self.take_trap(t)
+            }
+        }
+    }
+
+    /// Fills `ext` (`EXTERN_WORDS` words) with `instance`'s export `name`, and says whether it's
+    /// there and a function.
+    pub unsafe fn export_func(self, ctx: Raw, instance: mut List<u64>, name: String, ext: mut List<u64>) -> bool {
+        unsafe {
+            let found = (self.instance_export_get)(ctx.p, instance.as_mut_ptr().cast<u8>(), name.as_ptr(), name.len(), ext.as_mut_ptr().cast<u8>())
+            return found and u8.wrap(ext[0] & 0xff) == EXTERN_FUNC
+        }
+    }
+
+    /// The parameter and result value kinds of the function in `ext`.
+    pub unsafe fn export_func_type(self, ctx: Raw, ext: mut List<u64>) -> (List<u8>, List<u8>) {
+        unsafe {
+            let ft = (self.func_type)(ctx.p, ext.as_mut_ptr().add(1).cast<u8>())
+            let params = kinds_at(self, (self.functype_params)(ft))
+            let results = kinds_at(self, (self.functype_results)(ft))
+            (self.functype_delete)(ft)
+            return (params, results)
+        }
+    }
+
+    /// Calls the function in `ext` with `raw`, its arguments as `wasmtime_val_raw_t`s (two words
+    /// each), where its results are written. Gives how it trapped, if it did.
+    pub unsafe fn call(self, ctx: Raw, ext: mut List<u64>, raw: mut List<u64>) ! Trapped {
+        var trap = words(1)
+        unsafe {
+            let e = Raw { p: (self.func_call_unchecked)(ctx.p, ext.as_mut_ptr().add(1).cast<u8>(), raw.as_mut_ptr().cast<u8>(), raw.len() / 2, trap.as_mut_ptr().cast<u8>()) }
+            let t = Raw { p: trap.as_mut_ptr().cast<*u8>().read() }
+            if not t.is_null() {
+                if not e.is_null() {
+                    _ = self.take_error(e)
+                }
+                fail self.take_trap(t)
+            }
+            if not e.is_null() {
+                fail Trapped { code: none, message: self.take_error(e) }
+            }
+        }
+    }
+
+    /// The context of the store a host function's caller runs in.
+    pub unsafe fn context_of_caller(self, caller: Raw) -> Raw {
+        return unsafe { Raw { p: (self.caller_context)(caller.p) } }
+    }
+
+    /// Fills `ext` with the caller's exported `memory`, and says whether it's there.
+    pub unsafe fn caller_memory(self, caller: Raw, ext: mut List<u64>) -> bool {
+        let name = "memory"
+        unsafe {
+            let found = (self.caller_export_get)(caller.p, name.as_ptr(), name.len(), ext.as_mut_ptr().cast<u8>())
+            return found and u8.wrap(ext[0] & 0xff) == EXTERN_MEMORY
+        }
+    }
+
+    /// The bytes the memory in `ext` has now.
+    pub unsafe fn memory_size(self, ctx: Raw, ext: List<u64>) -> u64 {
+        return unsafe { u64((self.memory_data_size)(ctx.p, ext.as_ptr().add(1).cast<u8>())) }
+    }
+
+    /// A copy of the `len` bytes at `at` in the memory in `ext`, which the caller has checked fit.
+    pub unsafe fn memory_read(self, ctx: Raw, ext: List<u64>, at: usize, len: usize) -> List<u8> {
+        unsafe {
+            let base = (self.memory_data)(ctx.p, ext.as_ptr().add(1).cast<u8>())
+            return copy_out(base.add(at), len)
+        }
+    }
+
+    /// Writes `data` at `at` in the memory in `ext`, which the caller has checked it fits.
+    pub unsafe fn memory_write(self, ctx: Raw, ext: List<u64>, at: usize, data: List<u8>) {
+        unsafe {
+            if data.is_empty() {
+                return
+            }
+            let base = (self.memory_data)(ctx.p, ext.as_ptr().add(1).cast<u8>())
+            _ = memcpy(base.add(at), data.as_ptr(), data.len())
+        }
+    }
+
+    /// A trap with `message`, for a host function to return.
+    pub unsafe fn new_trap(self, message: String) -> Raw {
+        return unsafe { Raw { p: (self.trap_new)(message.as_ptr(), message.len()) } }
+    }
+
+    /// An error with `message`, for an epoch deadline callback to return.
+    pub unsafe fn new_error(self, message: String) -> Raw {
+        var z = message.to_bytes()
+        z.push(0)
+        return unsafe { Raw { p: (self.error_new)(z.as_ptr()) } }
+    }
+}
