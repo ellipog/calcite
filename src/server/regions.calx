@@ -29,7 +29,9 @@ module server.regions
 
 import std.mail.{Inbox, Mail, Outbox}
 import server.layout.{Layout, Placed}
-import server.lent.{Common, Lent, Retired}
+import server.log.{Entry}
+import server.lent.{Common, Lent, Places, Retired, SpawnTo}
+import world.spawners.{SpawnerView}
 
 /// The global actor's ID: the global phase runs as it, and it owns what no region does.
 pub const GLOBAL: u32 = 0
@@ -221,6 +223,16 @@ impl Owners {
     }
 }
 
+impl Places for Owners {
+    fn chunk_owner(self, dim: usize, x: i32, z: i32) -> u32 {
+        return self.of(dim, x, z)
+    }
+
+    fn world_regions(self, dim: usize) -> List<u32> {
+        return self.regions_in(dim)
+    }
+}
+
 fn cell(v: i32) -> i32 {
     return if v >= 0 { v / CELL } else { -((-v + CELL - 1) / CELL) }
 }
@@ -318,6 +330,30 @@ impl<C: Contents, M: Send> Regions<C, M> {
         }
         all.sort_by(|a, b| (a.0, a.1).cmp((b.0, b.1)))
         return all
+    }
+
+    /// The global phase's turn of the world `dim`'s custom spawners while several regions share it
+    /// (`Common.order_spawners`): each order put with the actor it's for, for its world phase, a
+    /// player's with the owner of their chunk, and the phantoms' look and a siege's setting up with
+    /// every region of the world, by ID. `view` has the world's players, in the order they came
+    /// into it, and `ids` their entity IDs. Gives what reading the trader's data logged.
+    pub fn order_spawners(mut self, dim: usize, view: SpawnerView, ids: List<i32>) -> List<Entry> {
+        let run = self.view.common.order_spawners(dim, view, ids)
+        for (to, order) in run.orders {
+            match to {
+                SpawnTo.Regions => {
+                    for id in self.view.owners.regions_in(dim) {
+                        let k = self.index_of(id) ?? 0
+                        self.actors[k].lent.worlds[dim].spawning.order(order)
+                    }
+                },
+                SpawnTo.Chunk(x, z) => {
+                    let k = self.owner(dim, x, z)
+                    self.actors[k].lent.worlds[dim].spawning.order(order)
+                },
+            }
+        }
+        return run.logs
     }
 
     /// The world phase: every actor's `work.world` at once, once the lent state is held by the one
@@ -477,23 +513,34 @@ impl<C: Contents, M: Send> Regions<C, M> {
 
     // The lent state taken back and handed out again, held alone by the sole actor if there is one,
     // and at the barrier, what each actor counted of its mobs kept for the others.
-    fn relend(mut self, barrier: bool, retired: List<Retired>) {
+    // Each actor's share is moved out and back, not copied, as it can hold the scoreboard and the
+    // map data.
+    fn relend(mut self, barrier: bool, retired: own List<Retired>) {
         let solo = self.sole_actor()
+        var gone = retired
         var lent = List<Lent>()
         var ids = List<u32>()
-        for k in 0..self.actors.len() {
-            lent.push(self.actors[k].lent.copy())
-            ids.push(self.actors[k].id)
+        var held = List<Actor<C, M>>()
+        while let a = self.actors.pop() {
+            var actor = a
+            ids.push(actor.id)
+            lent.push(actor.lent)
+            actor.lent = Lent()
+            held.push(actor)
         }
+        lent.reverse()
+        ids.reverse()
+        held.reverse()
         if barrier {
-            self.view.common.count(mut lent, ids, retired)
+            self.view.common.count(mut lent, ids, gone)
         }
-        self.view.common.rehand(mut lent, ids, retired, solo, barrier)
+        self.view.common.rehand(mut lent, ids, mut gone, solo, barrier, self.view.owners)
         var k = lent.len()
         while let l = lent.pop() {
             k -= 1
-            self.actors[k].lent = l
+            held[k].lent = l
         }
+        self.actors = held
         self.held_by = solo
     }
 }
