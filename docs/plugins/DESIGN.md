@@ -204,7 +204,7 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
   ├── data/                    # optional Minecraft data pack
   └── assets/                  # optional resource pack entries
   ```
-- **Dev convenience:** loose `.so`/`.dll`/`.dylib` files require trust just like bundled native libraries. Opt-in source-plugin compilation (`compile-source-plugins=false` default, enabled in dev / `--dev`) builds with `--plugin --safe-only` unless trusted. Only the host compiler's output and verified cache hits in `cache/plugins/<hash>` qualify for loading without trust. Copying the same library into `plugins/` makes it a prebuilt binary.
+- **Dev builds:** `compile-source-plugins` (off by default) or `--dev` enables compilation, not trust. `trusted-source-plugins` permits local `--plugin --safe-only` builds and verified cache hits for listed IDs, without extra host capabilities. This is not a sandbox: Calx still permits standard library file and process access. Full `trusted-plugins` trust permits `--allow-unsafe` builds and is required for all prebuilt libraries, including copies of local builds.
 - **Capabilities and default budgets (all configurable in `calcite.properties` / `plugins/capabilities.toml`):**
   - Tick handler budget: **10 ms** default per plugin per tick.
   - Worldgen chunk-stage budget: **500 ms** default per chunk stage.

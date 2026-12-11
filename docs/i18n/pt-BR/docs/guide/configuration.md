@@ -107,7 +107,7 @@ Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 | --- | --- |
 | `name.calcite` | Um pacote: um zip com `plugin.toml`, `native/<sistema>.so`, `.dll` ou `.dylib`, e opcionalmente `plugin.wasm`, `src/`, `data/` e `assets/` |
 | `name.so`, `name.dll`, `name.dylib` | Uma biblioteca nativa, com seu `plugin.toml` como `name.toml` ao lado, se tiver |
-| Uma pasta com `plugin.toml` e `calx.toml` | Código-fonte, compilado quando `compile-source-plugins` está ativado ou o servidor inicia com `--dev`, e guardado em `cache/plugins/` |
+| Uma pasta com `plugin.toml` e `calx.toml` | Código-fonte confiável, compilado quando `compile-source-plugins` está ativado ou o servidor inicia com `--dev`, e guardado em `cache/plugins/` |
 
 Os nomes das entradas do pacote não podem se repetir. O limite é de 512 MiB tanto em disco quanto após a descompactação, com no máximo 128 MiB por entrada e 1 MiB para `plugin.toml`. Um plugin nativo pode registrar até 128 linhas e 64 KiB por chamada, contando as quebras de linha dentro das mensagens.
 
@@ -125,4 +125,6 @@ heap-mb = 512
 
 Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam.
 
-Com a compilação a partir do código-fonte ativada, o Calcite pode carregar as bibliotecas que compila com `--safe-only` sem incluí-las na lista e as confere com o registro de compilação antes de reutilizá-las. Mantenha `cache/plugins/` e `plugins/sdk/` sob controle do servidor. Plugins que usam `unsafe` ou `extern`, compilam C (`[c]`) ou adicionam dependências extras em `calx.toml` precisam estar na lista. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
+Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
+
+Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.

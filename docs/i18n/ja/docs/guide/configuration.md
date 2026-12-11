@@ -107,7 +107,7 @@ Calcite では同一 Minecraft バージョン内の更新と、新しい Minecr
 | --- | --- |
 | `name.calcite` | バンドル：`plugin.toml`、`native/<システム>.so`、`.dll` または `.dylib` と、必要に応じて `plugin.wasm`、`src/`、`data/`、`assets/` を含む zip |
 | `name.so`、`name.dll`、`name.dylib` | ネイティブライブラリ。`plugin.toml` がある場合は隣に `name.toml` として置きます |
-| `plugin.toml` と `calx.toml` のあるフォルダー | ソース。`compile-source-plugins` が有効か `--dev` で起動したときにビルドされ、`cache/plugins/` にキャッシュされます |
+| `plugin.toml` と `calx.toml` のあるフォルダー | 信頼済みのソース。`compile-source-plugins` が有効か `--dev` で起動したときにビルドされ、`cache/plugins/` にキャッシュされます |
 
 バンドル内の項目名は重複できません。バンドルのサイズは展開前も展開後も 512 MiB 以内、展開後の各項目は 128 MiB 以内（`plugin.toml` は 1 MiB 以内）です。ネイティブプラグインのログは呼び出しごとに最大 128 行、64 KiB で、メッセージ内の改行も数えます。
 
@@ -125,4 +125,6 @@ heap-mb = 512
 
 ビルド済みのネイティブライブラリは、開くだけで Calcite が検査する前にコードが実行されることがあります。単体でも `.calcite` バンドル内でも、バイナリを信頼できる場合に限り、プラグイン ID を `trusted-plugins` に追加してください。マニフェストの ID を使います。マニフェストのない単体ライブラリでは、読み込み拒否のメッセージに表示される ID を使います。信頼したプラグインには、要求した権限がすべて付与されます。
 
-ソースからのビルドを有効にすると、Calcite が `--safe-only` でビルドしたライブラリは信頼リストに追加せずに読み込めます。キャッシュの再利用時にはビルド記録と照合します。`cache/plugins/` と `plugins/sdk/` はサーバー側で管理してください。`unsafe` や `extern` を使う場合や、`calx.toml` で C のコンパイル（`[c]`）や追加の依存関係を指定する場合は信頼リストへの追加が必要です。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。
+開発時はソースを信頼できるプラグインの ID だけを `trusted-source-plugins` にカンマ区切りで指定してください。`--safe-only` でのビルドが許可されますが、ホストの追加権限やビルド済みライブラリの読み込みは許可されません。サンドボックスではないので、補助モジュールからでもファイルへの書き込みやサーバーの終了が可能です。`unsafe`、`extern`、C（`[c]`）や追加の依存関係を使う場合は、代わりに `trusted-plugins` が必要です。
+
+`--dev` も `compile-source-plugins` も信頼設定を変更しません。Calcite はフォルダー、バンドル内のソース、キャッシュ済みのビルドのいずれでも信頼設定を確認し、キャッシュしたライブラリをビルド記録と照合します。`plugins/` と `cache/plugins/` はサーバー側で管理してください。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。

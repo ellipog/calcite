@@ -3,8 +3,8 @@
 /// binding it to this program's runtime so its calls run in a plugin heap with a budget
 /// (CLX-623), and handing it its `CalciteHostV1` table.
 ///
-/// Only a local `--safe-only` build can open without operator trust. Once open, a Calx
-/// plugin's `calx_plugin_info` descriptor must be of a version this host reads. An untrusted
+/// Source-only trust permits only a local `--safe-only` build. Once open, a Calx
+/// plugin's `calx_plugin_info` descriptor must be of a version this host reads. A source-only
 /// build must have a descriptor with `fuel` set and `trusted_required` clear.
 /// Then `calcite_v1_plugin_abi` gives the ABI it was
 /// built against, refused for another major version or a newer minor one (D35), and it must have
@@ -13,13 +13,13 @@ module plugin.native
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CtxToken}
 import plugin.host.{HostBox, LogLine}
-import plugin.isolation.{FUEL_PER_MS}
+import plugin.isolation.{FUEL_PER_MS, native_heap}
 import plugin.native_v1.{table}
 import plugin.source_compiler.{Compiled}
 import server.crash.{push_plugin_context}
 import std.c.{CLibrary}
 import std.panic.{pop_context}
-import std.plugin.{Heap, bind}
+import std.plugin.{bind}
 
 extern "C" fn strlen(s: *const u8) -> usize
 
@@ -49,6 +49,7 @@ pub enum NativeInput {
 
 /// Why a native library didn't load.
 pub enum OpenError {
+    HeapUnavailable
     /// It needs trust and isn't in `trusted-plugins`.
     Untrusted(String)
     /// It was built for another `calcite_v1` version: the major and minor it asked for.
@@ -60,6 +61,7 @@ pub enum OpenError {
 impl Display for OpenError {
     fn show(self) {
         match self {
+            OpenError.HeapUnavailable => print("can't reserve a native plugin heap"),
             OpenError.Untrusted(why) => print("needs trust: {why}"),
             OpenError.Api(major, minor) => print("built for calcite_v1 {major}.{minor}, and this host has {ABI_MAJOR}.{ABI_MINOR}"),
             OpenError.Failed(why) => print(why),
@@ -149,7 +151,7 @@ fn symbol_addr(lib: CLibrary, name: str) -> u64 {
 }
 
 // Even looking up a descriptor can run constructors. Never use it to authorize mapping.
-fn map_library(input: NativeInput, trusted: bool) -> (CLibrary, String) ! OpenError {
+fn map_library(input: NativeInput, trusted: bool, trusted_source: bool = false) -> (CLibrary, String) ! OpenError {
     let path = match input {
         NativeInput.Prebuilt(p) => {
             if not trusted {
@@ -158,6 +160,9 @@ fn map_library(input: NativeInput, trusted: bool) -> (CLibrary, String) ! OpenEr
             p.copy()
         },
         NativeInput.Local(build) => {
+            if not trusted and not trusted_source {
+                fail OpenError.Untrusted(String("native source is not sandboxed"))
+            }
             if not trusted and not build.is_safe_only() {
                 fail OpenError.Untrusted(String("it was built with --allow-unsafe"))
             }
@@ -204,9 +209,9 @@ impl NativeLib {
     /// Opens `input` for plugin `id`, granted `granted`, on a host with `features`,
     /// trusted to run `unsafe` code if `trusted`: checked, bound, started and handed its table,
     /// ready for `on_load`.
-    pub fn open(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool) -> NativeLib ! OpenError {
+    pub fn open(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool, trusted_source: bool = false) -> NativeLib ! OpenError {
         push_plugin_context(id, "open")
-        let result = match NativeLib.open_inner(input, id, granted, features, trusted) {
+        let result = match NativeLib.open_inner(input, id, granted, features, trusted, trusted_source) {
             ok(lib) => lib,
             err(e) => {
                 pop_context()
@@ -217,8 +222,9 @@ impl NativeLib {
         return result
     }
 
-    fn open_inner(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool) -> NativeLib ! OpenError {
-        let (lib, path) = try map_library(input, trusted)
+    fn open_inner(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool, trusted_source: bool) -> NativeLib ! OpenError {
+        let open_heap = native_heap(1048576) else fail OpenError.HeapUnavailable
+        let (lib, path) = try map_library(input, trusted, trusted_source)
         var descriptor: Descriptor? = none
         if lib.has(String("calx_plugin_info")) {
             let d = match descriptor_of(symbol_addr(lib, "calx_plugin_info")) {
@@ -247,7 +253,6 @@ impl NativeLib {
         if not lib.has(String("calcite_v1_plugin_abi")) {
             fail OpenError.Failed(String("it has no calcite_v1_plugin_abi, so it isn't a Calcite plugin"))
         }
-        let open_heap = Heap.new(1048576)
         let abi_entry = symbol_addr(lib, "calcite_v1_plugin_abi")
         let abi = match open_heap.run(|| run_plugin_abi(abi_entry), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
             ok(a) => a,

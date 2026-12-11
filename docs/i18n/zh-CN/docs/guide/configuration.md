@@ -107,7 +107,7 @@ Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 | --- | --- |
 | `name.calcite` | 插件包：一个 zip，包含 `plugin.toml`、`native/<系统>.so`、`.dll` 或 `.dylib`，以及可选的 `plugin.wasm`、`src/`、`data/` 和 `assets/` |
 | `name.so`、`name.dll`、`name.dylib` | 原生库；如有 `plugin.toml`，以 `name.toml` 的形式放在旁边 |
-| 含 `plugin.toml` 和 `calx.toml` 的文件夹 | 源码；开启 `compile-source-plugins` 或以 `--dev` 启动时构建，并缓存到 `cache/plugins/` |
+| 含 `plugin.toml` 和 `calx.toml` 的文件夹 | 受信任的源码；开启 `compile-source-plugins` 或以 `--dev` 启动时构建，并缓存到 `cache/plugins/` |
 
 插件包内的条目名称不能重复。插件包在磁盘上的大小和解压后的总大小均不得超过 512 MiB。解压后每个条目不得超过 128 MiB，`plugin.toml` 不得超过 1 MiB。原生插件每次调用最多可写入 128 行、64 KiB 的日志，消息内的换行也计入行数。
 
@@ -125,4 +125,6 @@ heap-mb = 512
 
 打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。请使用清单中的 ID；单独提供且没有清单的库则使用拒绝加载消息中的 ID。受信任的插件会获得所请求的全部权限。
 
-启用源码构建后，Calcite 无需额外信任即可加载自己用 `--safe-only` 构建的库，复用缓存前会根据构建记录校验库文件。请确保 `cache/plugins/` 和 `plugins/sdk/` 由服务端控制。使用 `unsafe`、`extern` 或在 `calx.toml` 中编译 C（`[c]`）或添加额外依赖的源码插件需要信任。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
+开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
+
+`--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。

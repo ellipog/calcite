@@ -55,6 +55,8 @@ pub struct Settings {
     pub reports: String = "crash-reports"
     /// `compile-source-plugins`, or `--dev`.
     pub compile_source: bool = false
+    /// `trusted-source-plugins`: local --safe-only builds only, without capability overrides.
+    pub trusted_source: List<String> = List<String>()
     /// `trusted-plugins`.
     pub trusted: List<String> = List<String>()
     /// `plugin-tick-budget-ms`, `plugin-worldgen-budget-ms` and `plugin-heap-mb`.
@@ -124,6 +126,7 @@ pub enum Problem {
     DependencyFailed(String)
     /// A prebuilt native library isn't in `trusted-plugins`.
     UntrustedBinary
+    UntrustedSource
     /// It needs trust it hasn't, and why.
     Untrusted(String)
     /// Nothing here runs it: no library for this system, and no runtime for what it has.
@@ -132,6 +135,7 @@ pub enum Problem {
     CompileDisabled
     /// Its build failed, with what calx said.
     CompileFailed(String)
+    HeapUnavailable
     /// Its library didn't open, in words.
     LoadFailed(String)
     /// Its `on_load` returned this status.
@@ -564,24 +568,26 @@ impl PluginHost {
 
     // Step 4: each candidate's library ready, in parallel.
     fn prepare(self, candidates: mut List<Candidate>) {
-        var calx_text = String()
-        if self.settings.compile_source {
-            calx_text = calx_version(self.settings.calx.copy()) ?? String()
-        }
-        var wants_foreign: List<bool> = []
-        for c in candidates {
-            var w = false
+        var needs_compiler = false
+        for c in mut candidates {
             for r in self.runtimes {
                 if r.accepts(c.artifact.copy()) {
-                    w = true
+                    c.foreign = true
                 }
             }
-            wants_foreign.push(w)
-        }
-        for i in 0..candidates.len() {
-            candidates[i].foreign = wants_foreign[i]
+            let bundle_source = c.artifact.kind == Kind.Bundle and c.artifact.native_entry.is_empty() and not c.foreign and c.artifact.source
+            if c.problem == none and (c.artifact.kind == Kind.Source or bundle_source) {
+                if not self.settings.compile_source {
+                    c.problem = some(Problem.CompileDisabled)
+                } else if not c.trusted and not self.settings.trusted_source.contains(c.manifest.id.copy()) {
+                    c.problem = some(Problem.UntrustedSource)
+                } else {
+                    needs_compiler = true
+                }
+            }
         }
         let s = self.settings.copy()
+        let calx_text = if needs_compiler { calx_version(s.calx.copy()) ?? String() } else { String() }
         parallel for c in mut candidates {
             if c.problem == none {
                 let start = unsafe { Instant.now() }
@@ -607,7 +613,11 @@ impl PluginHost {
             self.notices.push(Notice.Compiled(id.copy(), cached, ms))
         }
         let budgets = policy.budgets(id.copy())
-        var guard = Guard.new(id.copy(), budgets, self.settings.fault_limit, self.settings.fault_window_seconds)
+        let native = c.native != none
+        var guard = Guard.new(id.copy(), budgets, self.settings.fault_limit, self.settings.fault_window_seconds, native) else {
+            self.notices.push(Notice.Refused(id.copy(), Problem.HeapUnavailable))
+            return false
+        }
         guard.reports = self.settings.reports.copy()
         var backend = Backend.None
         var runtime = String("native")
@@ -880,10 +890,6 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
             } else if c.foreign {
                 return
             } else if a.source {
-                if not s.compile_source {
-                    c.problem = some(Problem.CompileDisabled)
-                    return
-                }
                 let src = join(join(s.cache.copy(), "src"), a.hash.copy())
                 if let err(e) = extract_tree(a.copy(), "src/", src.copy()) {
                     c.problem = some(match e {
@@ -902,18 +908,15 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
             }
         },
         Kind.Source => {
-            if not s.compile_source {
-                c.problem = some(Problem.CompileDisabled)
-                return
-            }
             match build(mut c, s, calx_text, a.path.copy()) {
                 some(p) => input = p,
                 none => return,
             }
         },
     }
-    match NativeLib.open(input, id, c.granted, s.features | (1u64 << u64(FEATURE_CORE)), c.trusted) {
+    match NativeLib.open(input, id, c.granted, s.features | (1u64 << u64(FEATURE_CORE)), c.trusted, s.trusted_source.contains(id.copy())) {
         ok(lib) => c.native = some(lib),
+        err(OpenError.HeapUnavailable) => c.problem = some(Problem.HeapUnavailable),
         err(OpenError.Untrusted(why)) => c.problem = some(Problem.Untrusted(why)),
         err(OpenError.Api(major, minor)) => c.problem = some(Problem.Api(major, minor)),
         err(OpenError.Failed(why)) => c.problem = some(Problem.LoadFailed(why)),
@@ -932,6 +935,7 @@ fn build(c: mut Candidate, s: Settings, calx_text: String, dir: String) -> Nativ
         dir: dir.copy(),
         main: main,
         trusted: c.trusted,
+        trusted_source: s.trusted_source.contains(c.manifest.id.copy()),
         calx: s.calx.copy(),
         calx_version: calx_text.copy(),
         sdk: join(s.dir.copy(), "sdk"),

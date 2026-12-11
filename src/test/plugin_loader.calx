@@ -11,6 +11,7 @@
 /// plugin and source builds turned off refused.
 module test.plugin_loader
 
+import java.properties.{Properties}
 import plugin.abi_v1.{
     ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, CAP_COMMANDS, CAP_CONSOLE, CAP_EVENTS, CAP_FILES, CAP_MODDED_CLIENTS,
     CAP_NET_HTTP, CAP_REGISTRIES, CtxToken, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_LAST_ERROR, FN_LOG, FN_PLUGIN_ID,
@@ -27,6 +28,7 @@ import plugin.native_v1.{TABLE_BYTES, TABLE_WORDS, table}
 import plugin.notices.{entries, ops_chat, took, why}
 import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
 import protocol.ids.{PROTOCOL_VERSION}
+import server.config.{CalciteConfig}
 import server.crash.{culprit_of, frames_in, panic_report, push_plugin_context}
 import server.i18n.{Locale}
 import server.quarantine.{Held, Quarantine, describe_in}
@@ -417,7 +419,7 @@ fn panics(n: i32) -> i32 {
 
 fn guards(scratch: String) {
     let reports = join(scratch.copy(), "reports")
-    var g = Guard.new(String("demo"), Budgets { tick_ms: 10, worldgen_ms: 500, heap_mb: 8 }, 3, 60)
+    var g = Guard.new(String("demo"), Budgets { tick_ms: 10, worldgen_ms: 500, heap_mb: 8 }, 3, 60)!
     g.reports = reports.copy()
     let fine = g.run(String("on_call"), Budget.Tick, true, || panics(1))
     check(fine.status == some(2) and fine.fault == none, "a call that returns")
@@ -437,7 +439,7 @@ fn guards(scratch: String) {
     check(f3.kind == FaultKind.OverBudget and f3.disabled and g.disabled, "the third fault, over the clock, disables it")
     let after = g.run(String("on_call"), Budget.Tick, true, || 1i32)
     check(after.status == none and after.fault == none and g.heap_used() == 0, "a disabled plugin isn't called")
-    var t = Guard.new(String("tick"), Budgets { tick_ms: 10, worldgen_ms: 500, heap_mb: 8 }, 5, 60)
+    var t = Guard.new(String("tick"), Budgets { tick_ms: 10, worldgen_ms: 500, heap_mb: 8 }, 5, 60)!
     check(t.budget_ms(Budget.Tick) == 10 and t.budget_ms(Budget.Worldgen) == 500 and t.budget_ms(Budget.Load) == 5000, "each budget")
     _ = t.settle(String("a"), Budget.Tick, false, 10, some(0), none, 4000000)
     check(t.budget_ms(Budget.Tick) == 6, "a tick's calls share its budget: {t.budget_ms(Budget.Tick)}")
@@ -628,7 +630,7 @@ fn notice_texts() {
     let problems = [
         Problem.Unreadable(String("x")), Problem.Duplicate(String("p")), Problem.Api(2, 0), Problem.Missing(String("d"), String("^1")),
         Problem.Version(String("d"), String("^1"), String("2.0.0")), Problem.Cycle([String("a"), String("b")]), Problem.DependencyFailed(String("d")),
-        Problem.UntrustedBinary, Problem.Untrusted(String("w")), Problem.NoRuntime(String("wasm")), Problem.CompileDisabled, Problem.CompileFailed(String("e")),
+        Problem.UntrustedBinary, Problem.UntrustedSource, Problem.HeapUnavailable, Problem.Untrusted(String("w")), Problem.NoRuntime(String("wasm")), Problem.CompileDisabled, Problem.CompileFailed(String("e")),
         Problem.LoadFailed(String("e")), Problem.OnLoad(-7), Problem.OnLoadFault(String("e")), Problem.Quarantined,
         Problem.Policy(String("e")), Problem.Protocol([1i64]), Problem.BundleChanged(String("a.calcite")),
         Problem.BundleTooLarge(String("a.calcite"), 536870912), Problem.DuplicateEntry(String("a.calcite"), String("plugin.toml")),
@@ -698,6 +700,7 @@ other = { path = "x" }
             dir: dir.copy(),
             main: String(bad_main),
             trusted: false,
+            trusted_source: true,
             calx: String("calx"),
             calx_version: String("0"),
             sdk: dir.copy(),
@@ -719,6 +722,7 @@ other = { path = "x" }
             dir: pdir.copy(),
             main: String("sub/main.calx"),
             trusted: false,
+            trusted_source: true,
             calx: String("__no_such_calx__"),
             calx_version: String("0"),
             sdk: dir.copy(),
@@ -755,6 +759,7 @@ other = { path = "x" }
         dir: bad_c_dir,
         main: String("p.calx"),
         trusted: false,
+        trusted_source: true,
         calx: String("__no_such_calx__"),
         calx_version: String("0"),
         sdk: dir.copy(),
@@ -773,6 +778,7 @@ other = { path = "x" }
         dir: no_toml_dir,
         main: String("p.calx"),
         trusted: false,
+        trusted_source: true,
         calx: String("__no_such_calx__"),
         calx_version: String("0"),
         sdk: dir.copy(),
@@ -957,7 +963,9 @@ fn foreign_runtime(scratch: String) {
     var none_host = PluginHost.start(s.copy(), [])
     check(none_host.load_order.is_empty() and refusal(none_host.take_notices(), "wasmy") == some(Problem.NoRuntime(String("wasm"))), "a .wasm without a runtime is refused")
     var rx = Receiver<String>()
+    let before = memory()
     var host = PluginHost.start(s.copy(), [FakeRuntime { log: rx.sender() }])
+    check(memory() == before, "a foreign runtime supplies its own isolation without a native heap")
     let ns = host.take_notices()
     check(host.load_order == [String("wasmy")], "a runtime loads what it accepts: {host.load_order}")
     check(refusal(ns.copy(), "pinned") == some(Problem.Protocol([i64(PROTOCOL_VERSION - 1)])), "a protocol mismatch is refused before loading")
@@ -1167,11 +1175,11 @@ fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
 }
 "#
 
-fn source_plugin(dir: String, id: str, version: str, deps: str, code: str) {
+fn source_plugin(dir: String, id: str, version: str, deps: str, code: String) {
     make_dir_all(dir.copy())!
     write_text(join(dir.copy(), "plugin.toml"), "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.0\"\ncapabilities = [\"commands\", \"console\"]\n{deps}")!
     write_text(join(dir.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"{version}\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
-    write_text(join(dir.copy(), "{id}.calx"), String(code))!
+    write_text(join(dir.copy(), "{id}.calx"), code)!
 }
 
 fn has_log(ns: List<Notice>, id: str, text: str) -> bool {
@@ -1207,17 +1215,85 @@ fn loaded_micros(ns: List<Notice>, id: str) -> u64? {
     return none
 }
 
+fn source_trust(calx: String, root: String, scratch: String) {
+    let dir = join(scratch.copy(), "source_trust")
+    let cache = join(scratch.copy(), "trust_cache")
+    copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
+    let direct = join(dir.copy(), "direct")
+    let indirect = join(dir.copy(), "indirect")
+    let code = String(NEEDS).replace("import calcite.abi", "import calcite.abi\nimport std.fs")
+    source_plugin(direct.copy(), "direct", "1.0.0", "", code.replace("return abi.log", "fs.write(String(\"marker\"), [])!\n    return abi.log"))
+    let via = String(NEEDS).replace("import calcite.abi", "import calcite.abi\nimport helper")
+    source_plugin(indirect.copy(), "indirect", "1.0.0", "", via.replace("return abi.log", "helper.stop(ctx)\n    return abi.log"))
+    write_text(join(indirect.copy(), "helper.calx"), String("module helper\nimport std.process\npub fn stop(ctx: u64) \{ if ctx == 0 \{ process.exit(1) \} \}\n"))!
+    for id in ["direct", "indirect"] {
+        let checked = run(calx.copy(), [String("check"), String("--plugin"), String("--safe-only"), "{id}.calx"], join(dir.copy(), id))
+        check(checked.status.success(), "the compiler accepts {id} std access: {checked.error_text()}")
+    }
+    write(join(dir.copy(), "packed.calcite"), zip_of([
+        (String("plugin.toml"), String("id = \"packed\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"indirect.calx\"\n").to_bytes()),
+        (String("src/calx.toml"), read(join(indirect.copy(), "calx.toml"))!),
+        (String("src/indirect.calx"), read(join(indirect.copy(), "indirect.calx"))!),
+        (String("src/helper.calx"), read(join(indirect.copy(), "helper.calx"))!),
+    ]))!
+    let config = CalciteConfig.from(Properties.parse(String("compile-source-plugins=true\n"))!)
+    check(config.trusted_source_plugins.is_empty() and config.trusted_plugins.is_empty(), "dev builds grant no trust by default")
+    var s = Settings { dir: dir, cache: cache.copy(), compile_source: config.compile_source_plugins, calx: calx.copy() }
+    var denied = PluginHost.start(s.copy(), [])
+    let ns = denied.take_notices()
+    for id in ["direct", "indirect", "packed"] {
+        check(refusal(ns, id) == some(Problem.UntrustedSource), "refuse {id} before building")
+    }
+    check(not is_dir(cache), "no extraction or staging without trust")
+    let opted_in = CalciteConfig.from(Properties.parse(String("trusted-source-plugins=packed\n"))!)
+    s.trusted_source = parse_trusted(opted_in.trusted_source_plugins.copy())
+    var allowed = PluginHost.start(s, [])
+    check(allowed.load_order == [String("packed")] and not allowed.plugins[0].trusted, "only the opted-in bundle runs, without full trust")
+    allowed.shutdown()
+}
+
+// Linux commits only the touched header pages. Exhaust slots, not physical memory or
+// the system commit limit on platforms where a new heap commits its first MiB.
+fn heap_exhaustion(scratch: String) {
+    if os() != "linux" {
+        return
+    }
+    let dir = join(scratch.copy(), "no_heaps")
+    make_dir_all(dir.copy())!
+    write(join(dir.copy(), "native_test.{native_ext()}"), [])!
+    write_text(join(dir.copy(), "native_test.toml"), String("id = \"native_test\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    write(join(dir.copy(), "other.wasm"), [0u8])!
+    var occupied = List<Heap>()
+    for _ in 0..1024 {
+        occupied.push(Heap.new(1048576))
+    }
+    if let _ = Guard.new(String("native_test"), Budgets {}, 5, 60) {
+        panic("allocated a persistent heap with no slots left")
+    }
+    let rx = Receiver<String>()
+    var host = PluginHost.start(Settings { dir: dir, trusted: [String("native_test")] }, [FakeRuntime { log: rx.sender() }])
+    let ns = host.take_notices()
+    check(refusal(ns, "native_test") == some(Problem.HeapUnavailable), "open heap exhaustion refuses only the native plugin")
+    check(host.load_order == [String("other")] and summary_of(ns) == some((1usize, 1usize)), "foreign plugins still load")
+    check(context().is_empty(), "the failed open unwound its plugin context")
+    host.shutdown()
+    occupied.clear()
+    var recovered = Guard.new(String("recovered"), Budgets {}, 5, 60)!
+    recovered.disable()
+}
+
 fn end_to_end(calx: String, root: String, scratch: String) {
+    source_trust(calx.copy(), root.copy(), scratch.copy())
     let server = join(scratch.copy(), "server")
     let plugins = join(server.copy(), "plugins")
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(plugins.copy(), "sdk"))!
-    source_plugin(join(plugins.copy(), "demo"), "demo", "0.1.0", "", DEMO)
-    source_plugin(join(plugins.copy(), "needs_demo"), "needs_demo", "1.0.0", "[dependencies]\ndemo = \"^0.1\"\n", NEEDS)
+    source_plugin(join(plugins.copy(), "demo"), "demo", "0.1.0", "", String(DEMO))
+    source_plugin(join(plugins.copy(), "needs_demo"), "needs_demo", "1.0.0", "[dependencies]\ndemo = \"^0.1\"\n", String(NEEDS))
     write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.demo]\ngrant = [\"console\"]\n"))!
 
     // The risky plugin, built with --allow-unsafe, which a host refuses until it's trusted.
     let risky_src = join(scratch.copy(), "risky")
-    source_plugin(risky_src.copy(), "risky", "1.0.0", "", RISKY)
+    source_plugin(risky_src.copy(), "risky", "1.0.0", "", String(RISKY))
     write_text(join(risky_src.copy(), "mark.c"), String(CONSTRUCTOR))!
     write_text(join(risky_src.copy(), "calx.toml"), "[package]\nname = \"risky\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[c]\nsources = [\"mark.c\"]\n\n[dependencies]\ncalcite = \{ path = \"{join(root.copy(), "plugins/sdk").replace("\\", "/")}\" \}\n")!
     let risky_lib = join(plugins.copy(), "risky.{native_ext()}")
@@ -1245,7 +1321,7 @@ fn end_to_end(calx: String, root: String, scratch: String) {
         ("native/{target()}.{native_ext()}", read(risky_lib.copy())!),
         (String("src/main.calx"), List<u8>()),
     ]))!
-    var refused = PluginHost.start(Settings { dir: prebuilt, cache: join(server.copy(), "prebuilt"), compile_source: true, calx: calx.copy() }, [])
+    var refused = PluginHost.start(Settings { dir: prebuilt, cache: join(server.copy(), "prebuilt"), compile_source: true, trusted_source: [String("side"), String("packed")], calx: calx.copy() }, [])
     let denied = refused.take_notices()
     check(refusal(denied, "side") == some(Problem.UntrustedBinary) and refusal(denied, "packed") == some(Problem.UntrustedBinary), "a sidecar or bundled source cannot authorize a prebuilt library")
     check(not is_file(marker.copy()), "no constructor ran for a sidecar or bundle")
@@ -1261,6 +1337,7 @@ fn end_to_end(calx: String, root: String, scratch: String) {
         dir: join(plugins.copy(), "demo"),
         main: String("demo.calx"),
         trusted: false,
+        trusted_source: true,
         calx: calx.copy(),
         calx_version: calx_version(calx.copy())!,
         sdk: join(plugins.copy(), "sdk"),
@@ -1274,6 +1351,19 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     needs_request.dir = join(plugins.copy(), "needs_demo")
     needs_request.main = String("needs_demo.calx")
     check(not compile(needs_request)!.cached, "prime a real safe-only cache entry")
+    var denied_host = PluginHost.start(s.copy(), [])
+    let refusals = denied_host.take_notices()
+    check(refusal(refusals, "demo") == some(Problem.UntrustedSource) and refusal(refusals, "needs_demo") == some(Problem.UntrustedSource), "builds enabled without trust refuse both fresh and cached source")
+    var revoked = needs_request.copy()
+    revoked.trusted_source = false
+    if let ok(_) = compile(revoked) {
+        panic("a cached build bypassed source trust")
+    }
+    match NativeLib.open(NativeInput.Local(compile(needs_request)!), String("needs_demo"), 0, 1, false) {
+        err(OpenError.Untrusted(_)) => {},
+        _ => panic("the loader mapped a safe-only build without source trust"),
+    }
+    s.trusted_source = [String("demo"), String("needs_demo")]
     var host = PluginHost.start(s.copy(), [])
     let ns = host.take_notices()
     check(host.load_order == [String("demo"), String("needs_demo")], "demo, then what needs it: {host.load_order}")
@@ -1438,6 +1528,7 @@ fn end_to_end(calx: String, root: String, scratch: String) {
 pub fn main() {
     if let dir = variable("CALCITE_TEST_NATIVE_DIR") {
         end_to_end(calx_path()!, repo_root(), dir)
+        heap_exhaustion(dir)
         let (bytes, heaps) = memory()
         check(heaps == 0 and bytes == 0, "every native plugin heap is freed: {heaps} heaps, {bytes} bytes")
         return
