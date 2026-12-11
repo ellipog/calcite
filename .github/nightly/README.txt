@@ -26,7 +26,8 @@ it writes calcite.properties, and reads vanilla's data from Minecraft's client j
 if a launcher has installed it, or else by downloading the part of the jar that holds it from
 Mojang. The whitelist is on, as vanilla's is by default. The guide: https://calcitemc.com/docs/start
 
-Calcite is open source under the MIT License, in LICENSE, with NOTICE.
+Calcite is open source under the MIT License, in LICENSE, with NOTICE. The Wasmtime library
+beside it, which WASM plugins run on, is under the Apache License 2.0, in THIRD_PARTY.txt.
 
 Calcite contains no Mojang code or assets. Not an official Minecraft product. Not approved by or
 associated with Mojang or Microsoft.

@@ -1,0 +1,145 @@
+module tools.wasmtime_sidecar
+
+// Fetches the pinned Wasmtime C API library that release archives ship beside `calcite`, so WASM
+// plugins run offline out of the box (P7.10, CAL-1571, D17). Each asset and the library inside it
+// are checked against the SHA-256 sums below, which match src/plugin/wasm_sidecar.calx's pins
+// (test.plugin_wasm checks they agree). A kept download in --cache is reused.
+//
+//     calx tools/wasmtime_sidecar.calx --target linux-x64 --out out/calcite [--cache DIR]
+
+import std.cli.{cli}
+import std.fs.{is_file, make_dir_all, read, rename, write}
+import std.hash.{sha256}
+import std.http.{get as http_get}
+import std.path
+import std.tar.{Tar}
+import std.xz
+import std.zip.{Zip}
+import tools.repo.{die}
+
+const VERSION: str = "48.0.11"
+
+struct Pin {
+    target: str
+    asset: str
+    asset_sha256: str
+    library: str
+    library_sha256: str
+}
+
+fn pins() -> List<Pin> {
+    return [
+        Pin { target: "linux-x64", asset: "wasmtime-v48.0.11-x86_64-linux-c-api.tar.xz", asset_sha256: "e19c436df3926a5e7010fd2540e21e6d6d6e4542278bb4e8a332c8020844b8b6", library: "libwasmtime.so", library_sha256: "dbddebf759fa4779d4ea07529ff296d62c00f2e3ae492afeb462fab6e596c974" },
+        Pin { target: "linux-arm64", asset: "wasmtime-v48.0.11-aarch64-linux-c-api.tar.xz", asset_sha256: "38131da38244a637381e984a5423272f0049a89c0153cfd5e13ceee057d017b4", library: "libwasmtime.so", library_sha256: "aff769bf6c3ab6c0b78c57650cb1cbe180917e322d13399928d9b1914998fe1e" },
+        Pin { target: "windows-x64", asset: "wasmtime-v48.0.11-x86_64-windows-c-api.zip", asset_sha256: "ac85fed2dc7cfed8daab447afc436968e1ac18028a03ae39fd4d33ebd4c4c06d", library: "wasmtime.dll", library_sha256: "54975813f53efd4d9ea744be207a4fb35af7e84ac521e8ef89017a72f3a74f1e" },
+        Pin { target: "windows-arm64", asset: "wasmtime-v48.0.11-aarch64-windows-c-api.zip", asset_sha256: "69a49641f11a9df159439e337b55ad152160ba7d75212a7bdb99cb16268d4091", library: "wasmtime.dll", library_sha256: "7a50407a8dd649946f670e749671c936acefd9b95e10855fbe45f418d8d4985f" },
+        Pin { target: "macos-arm64", asset: "wasmtime-v48.0.11-aarch64-macos-c-api.tar.xz", asset_sha256: "b9136e7a23ba1755546630808ebee3a23492f27acfdf9eb0630a582738bcede4", library: "libwasmtime.dylib", library_sha256: "9045171a837bf4003e9c21e3c33fa91157eeb11989de6bd5e40c71198abc37e3" },
+    ]
+}
+
+/// Puts the pinned Wasmtime sidecar library for a release target in a folder.
+@cli(name: "wasmtime_sidecar")
+struct Args {
+    /// The release target: linux-x64, linux-arm64, windows-x64, windows-arm64 or macos-arm64.
+    target: String
+    /// The folder to put the library in, beside calcite.
+    out: String
+    /// A folder to keep the downloaded asset in, and reuse it from.
+    cache: String?
+}
+
+fn hex(bytes: List<u8>) -> String {
+    var out = String()
+    for b in bytes {
+        out.push_str("{b:02x}")
+    }
+    return out
+}
+
+fn asset_bytes(pin: Pin, cache: String?) -> List<u8> {
+    if let dir = cache {
+        let kept = path.join(dir.copy(), pin.asset)
+        if is_file(kept.copy()) {
+            let bytes = read(kept.copy())!
+            if hex(sha256(bytes)) == pin.asset_sha256 {
+                println("wasmtime_sidecar: using {kept}")
+                return bytes
+            }
+        }
+    }
+    let url = "https://github.com/bytecodealliance/wasmtime/releases/download/v{VERSION}/{pin.asset}"
+    println("wasmtime_sidecar: downloading {url}")
+    var body = List<u8>()
+    for attempt in 1..4 {
+        var request = http_get(url.copy(), [], 300000, 64 * 1024 * 1024)
+        match request.wait() {
+            ok(r) => {
+                if r.status == 200 {
+                    body = r.body
+                    break
+                }
+                println("wasmtime_sidecar: attempt {attempt}: HTTP {r.status}")
+            },
+            err(e) => println("wasmtime_sidecar: attempt {attempt}: {e}"),
+        }
+    }
+    if body.is_empty() {
+        die("wasmtime_sidecar: couldn't download {url}")
+    }
+    let sum = hex(sha256(body))
+    if sum != pin.asset_sha256 {
+        die("wasmtime_sidecar: {url} isn't the pinned asset: its SHA-256 is {sum}")
+    }
+    if let dir = cache {
+        make_dir_all(dir.copy())!
+        write(path.join(dir, pin.asset), body)!
+    }
+    return body
+}
+
+fn main() {
+    let args = Args.parse()
+    var found: Pin? = none
+    for p in pins() {
+        if p.target == args.target {
+            found = some(p)
+        }
+    }
+    let pin = found ?? die("wasmtime_sidecar: no pinned Wasmtime for `{args.target}`")
+    let bytes = asset_bytes(pin, args.cache.copy())
+    let stem = String(pin.asset).trim_suffix(".zip").trim_suffix(".tar.xz")
+    let member = "{stem}/lib/{pin.library}"
+    let library = if String(pin.asset).ends_with(".zip") {
+        let zip = match Zip.open(bytes) {
+            ok(z) => z,
+            err(e) => die("wasmtime_sidecar: {pin.asset}: {e}"),
+        }
+        match zip.read_named(member.copy()) {
+            ok(b) => b,
+            err(e) => die("wasmtime_sidecar: {pin.asset}: {e}"),
+        }
+    } else {
+        let unpacked = match xz.decompress(bytes) {
+            ok(b) => b,
+            err(e) => die("wasmtime_sidecar: {pin.asset}: {e}"),
+        }
+        let tar = match Tar.open(unpacked) {
+            ok(t) => t,
+            err(e) => die("wasmtime_sidecar: {pin.asset}: {e}"),
+        }
+        match tar.read_named(member.copy()) {
+            ok(b) => b,
+            err(e) => die("wasmtime_sidecar: {pin.asset}: {e}"),
+        }
+    }
+    let sum = hex(sha256(library))
+    if sum != pin.library_sha256 {
+        die("wasmtime_sidecar: {member} isn't the pinned library: its SHA-256 is {sum}")
+    }
+    make_dir_all(args.out.copy())!
+    let dest = path.join(args.out.copy(), pin.library)
+    let part = "{dest}.part"
+    write(part.copy(), library)!
+    rename(part, dest.copy())!
+    println("wasmtime_sidecar: Wasmtime {VERSION} for {pin.target} is at {dest}")
+}
