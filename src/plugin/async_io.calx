@@ -3,8 +3,8 @@
 /// tick, whose results enter it as recorded inputs, so `--replay` gives every plugin the same
 /// results at the same ticks with no network, disk or database.
 ///
-/// - **Off the tick.** One thread, started the first time a plugin asks for I/O, runs it all and
-///   holds every connection, request and database, so nothing it waits on is the tick's.
+/// - **Off the tick.** A driver started on first use polls requests and sockets. File and SQL
+///   work, TCP hostname lookups and WebSocket close handshakes run on separate threads.
 /// - **Starting.** The global phase starts an operation at once. A region's tick queues it in its
 ///   `IoQueue`, with a handle the queue makes from the region's ID, and the barrier starts each
 ///   region's in ascending region order, so handles and order don't depend on threads.
@@ -35,7 +35,7 @@ import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Address, Conn, Event, Ip, Net, Udp}
+import std.net.{Address, Conn, Event, Ip, Net, Udp, resolve}
 import std.path
 import std.sqlite.{Value}
 import std.text.mutf8
@@ -377,7 +377,8 @@ enum Command {
 
 // What an operation waits on, live, on the driver.
 enum Live {
-    Http(Request)
+    Http(Request, bool)
+    Resolving(u16, List<u8>)
     Tcp(Conn)
     Udp(Udp, Address)
     Ws(WebSocket)
@@ -470,9 +471,31 @@ impl Task for CloseSocket {
     }
 }
 
+// Net.connect looks up names synchronously. Only pass numeric addresses to it,
+// keeping the system's first choice and buffering early writes in stream order.
+struct Lookup {
+    host: String
+    handle: u64
+    back: Sender<(u64, Ip?)>
+}
+
+impl Task for Lookup {
+    fn run(own self) {
+        var me = self
+        let ip: Ip? = match resolve(me.host) {
+            ok(ips) => if ips.is_empty() { none } else { some(ips[0]) },
+            err(_) => none,
+        }
+        me.back.send((me.handle, ip))
+    }
+}
+
 // The driver's state.
 struct DriverState {
     live: SortedMap<u64, Live>
+    requests: usize = 0
+    lookups: Map<u64, Thread> = Map<u64, Thread>()
+    resolved: Receiver<(u64, Ip?)>
     websockets: usize = 0
     closing: Map<u64, Thread>
     closed: Receiver<u64>
@@ -488,9 +511,9 @@ struct DriverState {
 impl Task for Driver {
     fn run(own self) {
         var me = self
-        var s = DriverState { live: SortedMap<u64, Live>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: none, jobs_out: 0 }
+        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: none, jobs_out: 0 }
         loop {
-            let busy = not s.live.is_empty() or s.jobs_out > 0 or not s.closing.is_empty()
+            let busy = not s.live.is_empty() or s.jobs_out > 0 or not s.closing.is_empty() or not s.lookups.is_empty()
             let next = if busy { unsafe { me.commands.wait_for(POLL_NS) } } else { me.commands.wait() }
             if let c = next {
                 match c {
@@ -535,7 +558,15 @@ impl DriverState {
 
     fn start(mut self, c: own Command) {
         match c {
-            Command.Http(h, ask) => self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES))),
+            Command.Http(h, ask) => {
+                // A canceled request still owns a native slot until wait frees it.
+                if self.requests >= MAX_IN_FLIGHT {
+                    self.done.push((h, failure(String("too many HTTP requests")), true))
+                    return
+                }
+                self.requests += 1
+                self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES), false))
+            },
             Command.Work(job) => self.job(job),
             Command.CloseDb(file) => {
                 // Ordered with statements, but no completion or worker startup.
@@ -545,7 +576,12 @@ impl DriverState {
             },
             Command.Socket(h, k, address) => self.open(h, k, address),
             Command.Send(h, data) => self.send(h, data),
-            Command.Cancel(h) => self.close(h),
+            Command.Cancel(h) => {
+                // A response may already be queued. With no other operations
+                // the tick won't collect, so discard it here, before the tape.
+                self.done.retain(|item| item.0 != h)
+                self.close(h)
+            },
             _ => {},
         }
     }
@@ -558,7 +594,7 @@ impl DriverState {
                 return
             }
             self.websockets += 1
-            self.live.insert(h, Live.Ws(ws_open(address)))
+            self.live.insert(h, Live.Ws(ws_open(address, [], HTTP_TIMEOUT_MS, MAX_BYTES)))
             return
         }
         if self.net == none {
@@ -573,12 +609,14 @@ impl DriverState {
         let n = self.net else return
         let (host, port) = host_port(address) ?? (String(), 0u16)
         if k == SOCKET_KIND_TCP {
-            match n.connect(host, port) {
-                ok(conn) => {
-                    self.conns.insert(conn.id(), h)
-                    self.live.insert(h, Live.Tcp(conn))
-                },
-                err(e) => self.done.push((h, failure("{e}"), true)),
+            if let ip = Ip.parse(host) {
+                self.connect(h, ip, port, [])
+            } else if self.lookups.len() >= MAX_IN_FLIGHT {
+                self.done.push((h, failure(String("too many address lookups")), true))
+            } else {
+                let task = Lookup { host: host, handle: h, back: self.resolved.sender() }
+                self.lookups.insert(h, unsafe { Thread.spawn(task) })
+                self.live.insert(h, Live.Resolving(port, []))
             }
             return
         }
@@ -589,10 +627,25 @@ impl DriverState {
         }
     }
 
+    fn connect(mut self, h: u64, ip: Ip, port: u16, pending: List<u8>) {
+        let n = self.net else return
+        match n.connect(ip.to_string(), port) {
+            ok(conn) => {
+                self.conns.insert(conn.id(), h)
+                self.live.insert(h, Live.Tcp(conn))
+                if not pending.is_empty() {
+                    n.write(conn, pending)
+                    n.flush()
+                }
+            },
+            err(e) => self.done.push((h, failure("{e}"), true)),
+        }
+    }
+
     fn send(mut self, h: u64, data: List<u8>) {
         var failed: String? = none
-        if let l = self.live.find(h) {
-            match l {
+        if let l = mut self.live.find(h) {
+            match mut l {
                 Live.Tcp(conn) => {
                     if let n = self.net {
                         n.write(conn, data)
@@ -609,7 +662,14 @@ impl DriverState {
                         failed = some("{e}")
                     }
                 },
-                Live.Http(_) => {},
+                Live.Resolving(_, pending) => {
+                    if data.len() > MAX_BYTES - pending.len() {
+                        failed = some(String("pending TCP writes too large"))
+                    } else {
+                        pending.extend(data)
+                    }
+                },
+                Live.Http(_, _) => {},
             }
         }
         if let why = failed {
@@ -617,7 +677,7 @@ impl DriverState {
         }
     }
 
-    fn close(mut self, h: u64) {
+    fn close(mut self, h: u64, stopping: bool = false) {
         match self.live.remove(h) {
             some(Live.Tcp(conn)) => {
                 if let n = self.net {
@@ -627,6 +687,14 @@ impl DriverState {
             },
             some(Live.Udp(u, _)) => u.close(),
             some(Live.Ws(ws)) => self.close_ws(h, ws),
+            some(Live.Http(req, _)) => {
+                if stopping {
+                    var taken = req
+                    if let err(_) = taken.wait() {}
+                } else {
+                    self.live.insert(h, Live.Http(req, true))
+                }
+            },
             _ => {},
         }
     }
@@ -649,7 +717,13 @@ impl DriverState {
             hs.push(h)
         }
         for h in hs {
-            self.close(h)
+            self.close(h, true)
+        }
+        while not self.lookups.is_empty() {
+            let (h, _) = self.resolved.wait() else break
+            if let thread = self.lookups.remove(h) {
+                thread.join()
+            }
         }
         self.jobs = none
         if let thread = self.worker.take() {
@@ -664,6 +738,18 @@ impl DriverState {
     // Keeps what came since the last look: the worker's results, HTTP responses, WebSocket
     // messages, and what the sockets got.
     fn poll(mut self) {
+        while let (h, ip) = self.resolved.next() {
+            if let thread = self.lookups.remove(h) {
+                thread.join()
+            }
+            if let Live.Resolving(port, pending) = self.live.remove(h) {
+                if let address = ip {
+                    self.connect(h, address, port, pending)
+                } else {
+                    self.done.push((h, failure(String("could not resolve TCP address")), true))
+                }
+            }
+        }
         while let h = self.closed.next() {
             self.joined(h)
         }
@@ -678,7 +764,7 @@ impl DriverState {
         var finished = List<u64>()
         for (h, l) in self.live {
             match l {
-                Live.Http(req) => {
+                Live.Http(req, _) => {
                     if req.done() {
                         finished.push(h)
                     }
@@ -686,8 +772,18 @@ impl DriverState {
                 Live.Ws(ws) => {
                     loop {
                         match ws.receive(0) {
-                            ok(some(WsMessage.Text(t))) => self.done.push((h, success(some(t.to_bytes())), false)),
-                            ok(some(WsMessage.Binary(b))) => self.done.push((h, success(some(b)), false)),
+                            ok(some(message)) => {
+                                let bytes = match message {
+                                    WsMessage.Text(t) => t.to_bytes(),
+                                    WsMessage.Binary(b) => b,
+                                }
+                                if bytes.len() > MAX_BYTES {
+                                    self.done.push((h, failure(String("WebSocket message too large")), true))
+                                    finished.push(h)
+                                    break
+                                }
+                                self.done.push((h, success(some(bytes)), false))
+                            },
                             ok(none) => break,
                             err(e) => {
                                 self.done.push((h, failure("{e}"), true))
@@ -702,9 +798,14 @@ impl DriverState {
         }
         for h in finished {
             match self.live.remove(h) {
-                some(Live.Http(req)) => {
+                some(Live.Http(req, canceled)) => {
                     var taken = req
-                    self.done.push((h, response_of(mut taken), true))
+                    self.requests -= 1
+                    if canceled {
+                        if let err(_) = taken.wait() {}
+                    } else {
+                        self.done.push((h, response_of(mut taken), true))
+                    }
                 },
                 some(Live.Ws(ws)) => self.close_ws(h, ws),
                 _ => {},
@@ -719,10 +820,12 @@ impl DriverState {
                     if let h = self.conns.find(c.id()) {
                         var buf = List<u8>()
                         _ = n.read(c, mut buf)
-                        if buf.len() > MAX_BYTES {
-                            buf.truncate(MAX_BYTES)
+                        var at: usize = 0
+                        while at < buf.len() {
+                            let end = at + MAX_BYTES.min(buf.len() - at)
+                            self.done.push((h, success(some(buf[at..end].copy())), false))
+                            at = end
                         }
-                        self.done.push((h, success(some(buf)), false))
                     }
                 },
                 Event.Connected(c) => {

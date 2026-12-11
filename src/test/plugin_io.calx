@@ -9,7 +9,8 @@ module test.plugin_io
 import plugin.abi_v1.{
     CAPS_GRANTED, CAP_FILES, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
     FN_ASYNC_FILE, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
-    STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle, CtxToken, check_call,
+    STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle, CtxToken,
+    check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MemoryTape, host_port, read_request, sandboxed}
 import plugin.service_host.{ServiceHost, World}
@@ -20,7 +21,7 @@ import std.fs.{Kind, exists, kind, make_dir_all, make_link, read, remove_dir_all
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
 import std.nbt.{Tag, decode_any, encode_any}
-import std.net.{Conn, Event, Net}
+import std.net.{Conn, Event, Net, resolve}
 import std.path
 import std.process.{Command, which}
 import std.thread.{sleep}
@@ -183,10 +184,27 @@ fn checks(dir: String) {
     let held = hold_srv.next(5000) ?? panic("http request did not arrive")
     same(io_http.cancel(mut none_q, String("homes"), hh), STATUS_OK, "cancel in-flight http")
     check(io_http.in_flight() == 0, String("cancelled http no longer in flight"))
-    hold_srv.respond(held, Response.new(200, String("text/plain"), "late".to_bytes()))
-    unsafe { sleep(20000000) }
     var http_tape = MemoryTape.recording()
-    check(io_http.cut(mut http_tape).is_empty(), String("cancelled http yields no completion"))
+    // Keep one response outstanding while more than a full set of slots is
+    // canceled and reused. Collection must not wait for the held response.
+    for i in 0..MAX_IN_FLIGHT + 1 {
+        let (status, handle) = io_http.http(mut none_q, String("homes"), request("GET", hold_srv.url(), [], []), 9)
+        same(status, STATUS_OK, "reuse HTTP slot")
+        check(io_http.cut(mut http_tape).is_empty(), String("no canceled HTTP response"))
+        let req = hold_srv.next(5000) ?? panic("HTTP slots exhausted")
+        if i % 2 == 0 {
+            same(io_http.cancel(mut none_q, String("homes"), handle), STATUS_OK, "cancel again")
+        }
+        hold_srv.respond(req, Response.new(200, String("text/plain"), "late".to_bytes()))
+        if i % 2 != 0 {
+            unsafe { sleep(2000000) }
+            same(io_http.cancel(mut none_q, String("homes"), handle), STATUS_OK, "cancel before collection")
+        }
+    }
+    for batch in http_tape.kept {
+        check(batch == nbt(Tag.List([])), String("canceled responses never reach the tape"))
+    }
+    hold_srv.respond(held, Response.new(200, String("text/plain"), "late".to_bytes()))
     for (name, value) in [("x".repeat(65536), String("v")), (String("X-Test"), "\u{1f600}".repeat(11000))] {
         same(io_http.http(mut none_q, String("homes"), request("GET", hold_srv.url(), [], []), 10).0, STATUS_OK, "header request")
         let req = hold_srv.next(5000) ?? panic("header request did not arrive")
@@ -202,6 +220,9 @@ fn checks(dir: String) {
         }
         check(result.len() < 128 and result.contains("ok:0b") and result.contains("HTTP response header too long"), String("bounded response header failure"))
     }
+    same(io_http.http(mut none_q, String("homes"), request("GET", hold_srv.url(), [], []), 11).0, STATUS_OK, "shutdown request")
+    let last = hold_srv.next(5000) ?? panic("shutdown request did not arrive")
+    hold_srv.respond(last, Response.new(200, String("text/plain"), []))
     io_http.stop()
     hold_srv.shutdown(1000)
 }
@@ -871,6 +892,114 @@ fn batched_socket_messages(dir: String) {
     check(replayed_msgs == got, "replay saw the same two batched messages: {replayed_msgs} vs {got}")
 }
 
+fn oversized_websockets(dir: String) {
+    var srv = Server.listen(0)!
+    srv.log = false
+    let url = srv.url()
+    var io = AsyncIo.new(dir.copy(), false)
+    var tape = MemoryTape.recording()
+    var q: IoQueue? = none
+    for text in [true, false] {
+        let (status, h) = io.socket(mut q, String("homes"), SOCKET_KIND_WEBSOCKET, "ws{url[4..]}big", 1)
+        same(status, STATUS_OK, "open oversized message test")
+        var failed = false
+        for _ in 0..5000 {
+            if let ServerEvent.Request(req) = srv.next_event(1) {
+                let socket = srv.upgrade(req)!
+                let payload = "x".repeat(MAX_BYTES + 1)
+                check(if text { srv.send_text(socket, payload) } else { srv.send_binary(socket, payload.to_bytes()) }, String("send oversized message"))
+            }
+            for c in io.cut(mut tape) {
+                check(c.op == h and c.result.len() < 256 and snbt(c.result).contains("ok:0b"), String("oversized message failed"))
+                failed = true
+            }
+            if failed {
+                break
+            }
+        }
+        check(failed and io.send(mut q, String("homes"), h, []) == STATUS_BAD_HANDLE, String("oversized message ended socket"))
+    }
+    io.stop()
+    srv.shutdown(1000)
+}
+
+fn large_tcp(dir: String) {
+    let server = Net.new()!
+    let port = server.listen(resolve(String("localhost"))![0].to_string(), 0)!
+    let address = "localhost:{port}"
+    var canceled = AsyncIo.new(dir.copy(), false)
+    var queue: IoQueue? = none
+    var progress = MemoryTape.recording()
+    for _ in 0..16 {
+        let (opened, handle) = canceled.socket(mut queue, String("homes"), SOCKET_KIND_TCP, address, 1)
+        same(opened, STATUS_OK, "start lookup")
+        same(canceled.cancel(mut queue, String("homes"), handle), STATUS_OK, "cancel lookup")
+    }
+    let (started, file) = canceled.file(mut queue, String("homes"), FILE_OP_APPEND, String("progress"), [], 2)
+    same(started, STATUS_OK, "start file during lookups")
+    var completed = false
+    for _ in 0..5000 {
+        let batch = canceled.cut(mut progress)
+        if not batch.is_empty() {
+            completed = batch.len() == 1 and batch[0].op == file and snbt(batch[0].result).contains("ok:1b")
+            break
+        }
+        unsafe { sleep(1000000) }
+    }
+    check(completed, String("only the unrelated file completed"))
+    canceled.stop()
+    var expected = "abcdefgh".repeat(MAX_BYTES / 8).to_bytes()
+    expected.extend("tail".to_bytes())
+    var tape = MemoryTape.recording()
+    var events = List<Event>()
+    var early = List<u8>()
+    for replay in [false, true] {
+        if replay {
+            tape = MemoryTape.replaying(tape.kept.copy())
+        }
+        var io = AsyncIo.new(dir.copy(), replay)
+        var q: IoQueue? = none
+        let (status, h) = io.socket(mut q, String("homes"), SOCKET_KIND_TCP, address, 1)
+        same(status, STATUS_OK, "open TCP hostname")
+        for part in ["a", "b"] {
+            same(io.send(mut q, String("homes"), h, String(part).to_bytes()), STATUS_OK, "early TCP write")
+        }
+        var got = List<u8>()
+        for _ in 0..10000 {
+            if not replay {
+                server.poll(1, mut events)
+                for e in events {
+                    if let Event.Received(c) = e {
+                        var buf = List<u8>()
+                        _ = server.read(c, mut buf)
+                        early.extend(buf)
+                        if early == "ab".to_bytes() {
+                            server.write(c, expected)
+                            server.flush()
+                        }
+                    }
+                }
+            }
+            for completion in io.cut(mut tape) {
+                var at: usize = 0
+                let Tag.Compound(m) = decode_any(completion.result, mut at)! else panic("bad TCP result")
+                check(m[String("ok")] == Tag.Byte(1), String("TCP succeeded"))
+                if let Tag.ByteArray(data) = m.find(String("data")) {
+                    check(data.len() <= MAX_BYTES, String("bounded TCP completion"))
+                    for b in data {
+                        got.push(u8.wrap(b))
+                    }
+                }
+            }
+            if got.len() >= expected.len() {
+                break
+            }
+        }
+        check(got == expected, "TCP stream including tail, replay={replay}")
+        io.stop()
+    }
+}
+
 pub fn main() {
     let dir = temp_dir()!
     confined_sql(dir)
@@ -880,6 +1009,8 @@ pub fn main() {
     regions_and_link(dir.copy())
     unload_before_barrier(dir.copy())
     batched_socket_messages(dir.copy())
+    oversized_websockets(dir)
+    large_tcp(dir)
     remove_dir_all(dir)!
     println("ok")
 }
