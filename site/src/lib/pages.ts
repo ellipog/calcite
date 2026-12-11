@@ -6,7 +6,7 @@ export const PAGES = {
 	benchmarks: {
 		path: '/benchmarks',
 		title: 'Benchmarks',
-		description: 'Worldgen, lighting, and tick benchmarks against Vanilla, Paper, and C2ME.',
+		description: 'Worldgen, lighting, and client flight benchmarks against Vanilla, Paper, and C2ME.',
 	},
 	plugins: {
 		path: '/plugins',

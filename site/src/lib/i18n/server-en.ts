@@ -32,13 +32,6 @@ export interface ServerDict {
 		home: string;
 		docs: string;
 	};
-	tickBand: {
-		oneTick: string;
-		caption: string;
-		average: string;
-		p99: string;
-		longest: string;
-	};
 	docPage: {
 		groups: { running: string; pluginsDone: string; pluginsDesign: string };
 		colSetting: string;
@@ -103,10 +96,10 @@ export interface ServerDict {
 			title: string;
 			lead: string;
 			moreLink: string;
-			stat100Label: string;
-			stat100Note: string;
 			statJoinLabel: string;
 			statJoinNote: string;
+			statFlyLabel: string;
+			statFlyNote: string;
 			statMemLabel: string;
 			statMemNote: string;
 			statLightLabel: string;
@@ -162,24 +155,7 @@ export interface ServerDict {
 		onThisPage: string;
 		recordedIn: string;
 		atCommit: string;
-		contents: { bots: string; client: string; worldgen: string; light: string; run: string };
-		bots: {
-			title: string;
-			lead: string;
-			statMeanLabel: string;
-			statMeanNote: string;
-			statP99Label: string;
-			statP99Note: string;
-			statJoinLabel: string;
-			statJoinNote: string;
-			statMemLabel: string;
-			statMemNote: string;
-			colWin: string;
-			colLinux: string;
-			rows: [string, string, string, string, string, string, string, string, string];
-			prose: string;
-			proseOthers: string;
-		};
+		contents: { client: string; worldgen: string; light: string; run: string };
 		client: {
 			title: string;
 			lead: string;
@@ -239,7 +215,7 @@ export interface ServerDict {
 		run: {
 			title: string;
 			lead: string;
-			comments: [string, string, string, string, string];
+			comments: [string, string, string, string];
 			proseAfter: string;
 		};
 	};
@@ -309,7 +285,7 @@ export const SERVER_EN: ServerDict = {
 	pages: {
 		benchmarks: {
 			title: 'Benchmarks',
-			description: 'Worldgen, lighting, and tick benchmarks against Vanilla, Paper, and C2ME.',
+			description: 'Worldgen, lighting, and client flight benchmarks against Vanilla, Paper, and C2ME.',
 		},
 		plugins: {
 			title: 'Plugins',
@@ -341,13 +317,6 @@ export const SERVER_EN: ServerDict = {
 		body: "There's no page at this address. It may have moved, or the link may be wrong. The server is generating the chunk it would be in anyway.",
 		home: 'Home',
 		docs: 'The docs',
-	},
-	tickBand: {
-		oneTick: '50 ms, one tick',
-		caption: "A tick has 50 ms, here the window's width. At its left end is how much of it Calcite took with 100 players joining, walking outward and chatting, over {runs} runs. The rest of the band is time the tick had to spare.",
-		average: '{ms} on average',
-		p99: '{ms} at the 99th percentile',
-		longest: '{ms} the longest',
 	},
 	docPage: {
 		groups: { running: 'Running a server', pluginsDone: 'Plugins', pluginsDesign: 'Plugins, in design' },
@@ -429,10 +398,10 @@ export const SERVER_EN: ServerDict = {
 			title: 'Performance',
 			lead: 'Worldgen, lighting, chunk I/O, encoding, compression and saving run on other threads across every core, keeping that work off the tick. Parallel region ticking is not built yet. These numbers are from recorded runs on one machine, an {cpu} with {threads} threads on {os}.',
 			moreLink: 'How each was measured, and against what',
-			stat100Label: '100 players',
-			stat100Note: 'a tick on average, with 100 players joining, walking outward and chatting; a tick has 50 ms',
 			statJoinLabel: 'Joining',
 			statJoinNote: "for Mojang's client to load all {chunks} chunks of a new world at view distance {view}",
+			statFlyLabel: 'Flying at 25×',
+			statFlyNote: 'of its view the client had on average at {blocks} blocks a second, never less than {least}%',
 			statMemLabel: 'Memory',
 			statMemNote: 'held by an idle server, and {still} MiB with one player at view distance {view}',
 			statLightLabel: 'Light',
@@ -501,42 +470,14 @@ export const SERVER_EN: ServerDict = {
 		recordedIn: 'Recorded in ',
 		atCommit: ' at commit {commit}.',
 		contents: {
-			bots: '100 players',
 			client: 'Joining and flying',
 			worldgen: 'Worldgen',
 			light: 'Light',
 			run: 'Running them',
 		},
-		bots: {
-			title: '100 players',
-			lead: 'This one runs on every commit that might change the tick or the network. 100 bots join a flat world, {rate} a second, then walk outward in their own directions so each keeps being sent new chunks, and chat to everyone every 10 seconds, for {seconds} seconds. View and simulation distance are {view}. The numbers are the median of {runs} runs.',
-			statMeanLabel: 'Tick, mean',
-			statMeanNote: 'of the 50 ms a tick has, on Windows',
-			statP99Label: 'Tick, p99',
-			statP99Note: 'and {max} ms at the most',
-			statJoinLabel: 'Joining',
-			statJoinNote: 'for a bot to have all its chunks, the median',
-			statMemLabel: 'Memory',
-			statMemNote: 'at the most, with all 100 in',
-			colWin: 'Windows 11',
-			colLinux: 'Linux, WSL 2',
-			rows: [
-				'Tick, mean',
-				'Tick, p99',
-				'Tick, longest',
-				'Ticks a second',
-				'Tick while joining, mean',
-				'Joining, median',
-				'CPU time, all threads',
-				'Peak memory',
-				'Chunks sent',
-			],
-			prose: "The tick times come from the server itself, over the steady part of the run. A single run's mean moves by about 10% with whatever else the machine is doing, so a result more than 5% worse than the recorded one is run ten more times before anyone looks into it. Ticks while players join are slower on Linux than on Windows on the same machine, and the cause isn't known yet.",
-			proseOthers: ' The same load on Paper, Folia and Pumpkin is measured in Phase 8.',
-		},
 		client: {
 			title: 'Joining and flying',
-			lead: "Bots wait for the server, but a real client asks for chunks as fast as it can take them, so this one uses Mojang's own client at render and view distance {view}, on a new world. It joins, waits, and then flies straight ahead for {seconds} seconds. A relay between them counts, four times a second, how much of the circle of {view} chunks around the player the client has.",
+			lead: "A real client asks for chunks as fast as it can take them, so this benchmark uses Mojang's own client at render and view distance {view}, on a new world. It joins, waits, and then flies straight ahead for {seconds} seconds. A relay between them counts, four times a second, how much of the circle of {view} chunks around the player the client has.",
 			stat95Label: 'Joining, 95%',
 			stat95Note: 'for the client to have 95% of the {chunks} chunks in its view',
 			statAllLabel: 'Joining, all',
@@ -626,7 +567,6 @@ export const SERVER_EN: ServerDict = {
 			title: 'Running them',
 			lead: 'From the repo, with Calx. Each one builds the release server first. The client benchmark needs a desktop with Minecraft: Java Edition installed.',
 			comments: [
-				'# 100 players',
 				'# a real client, joining and flying',
 				'# full rotating worldgen suite: Calcite, C2ME, Paper and vanilla, with and without packs',
 				"# Calcite alone on vanilla's own worldgen",

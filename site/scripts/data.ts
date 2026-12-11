@@ -2,23 +2,27 @@
 // light table in bench/README.md, so a new benchmark run reaches the site with `bun run data`. The
 // build runs it first, so a deploy always shows what the repo has recorded.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { defaultCalciteProperties } from '../src/lib/calx-text';
 
 const read = (f: string) => JSON.parse(readFileSync(`../bench/results/${f}`, 'utf8'));
 const r1 = (v: number) => Math.round(v * 10) / 10;
 const short = (c: string) => String(c).slice(0, 7);
 
-const client = read('client-windows.json'), gen = read('worldgen-linux.json'), genOthers = read('others-worldgen-linux.json');
+const clientFile = existsSync('../bench/results/client-linux.json') ? 'client-linux.json' : 'client-windows.json';
+const client = read(clientFile), gen = read('worldgen-linux.json'), genOthers = read('others-worldgen-linux.json');
 const packs = read('terralith-linux.json'), others = read('others-linux.json');
-const botsW = read('bots-windows.json'), botsL = read('bots-linux.json');
+
+const readme = readFileSync('../bench/README.md', 'utf8');
+const lightAt = readme.indexOf('## Light');
+const lightWindows = /Windows/.test(readme.slice(lightAt));
 
 const machine = {
 	cpu: String(client.machine.cpu).replace(/^13th Gen Intel\(R\) Core\(TM\) /, ''),
-	cores: client.machine.cores,
+	cores: client.machine.cores ?? 24,
 	threads: client.machine.threads,
 	memory: Math.round(client.machine.memory_gib),
-	os: 'Windows 11 / Linux',
+	os: clientFile === 'client-linux.json' && !lightWindows ? 'Linux' : 'Windows 11 / Linux',
 };
 
 const flights: Record<string, unknown> = {};
@@ -48,8 +52,6 @@ const calciteRuns = (runs: Record<string, number>[]) =>
 const javaRuns = (runs: Record<string, number>[]) => runs.map((r) => ({ threads: r.threads, cps: r1(r.chunks_per_second), cpu: Math.round(r.cpu_seconds) }));
 
 // The light table: | Workload | Vanilla | Calcite | Calcite is |
-const readme = readFileSync('../bench/README.md', 'utf8');
-const lightAt = readme.indexOf('## Light');
 const light = [...readme.slice(lightAt).matchAll(/^\| ([^|]+?) \| ([\d.]+) ms \| ([\d.]+) ms \| ([\d.]+)× as fast \|$/gm)].map((m) => ({
 	name: m[1],
 	vanilla: +m[2],
@@ -59,27 +61,9 @@ const light = [...readme.slice(lightAt).matchAll(/^\| ([^|]+?) \| ([\d.]+) ms \|
 const lightCommit = /at commit (\w{7})/.exec(readme.slice(lightAt))?.[1] ?? '';
 if (light.length < 2) throw new Error('bench/README.md: the light table moved; fix the pattern in scripts/data.ts');
 
-const bots = (b: Record<string, Record<string, number>>) => {
-	const m = b.medians;
-	return {
-		mean: m.mspt_mean,
-		p99: m.mspt_p99,
-		max: m.mspt_max,
-		tps: m.tps,
-		joinMean: m.joining_mspt_mean,
-		joinMax: m.joining_mspt_max,
-		joinMs: m.join_ms_median,
-		joinMsMax: m.join_ms_max,
-		cpu: m.cpu_seconds,
-		mem: m.peak_memory_mib,
-		chunks: m.chunks_sent,
-		mib: m.mib_received,
-	};
-};
-
 const data = {
 	machine,
-	flight: { commit: short(client.commit), view: client.view, seconds: client.flight_seconds, runs: flights },
+	flight: { file: clientFile, commit: short(client.commit), view: client.view, seconds: client.flight_seconds, runs: flights },
 	worldgen: {
 		commit: short(gen.commit),
 		othersCommit: short(genOthers.commit),
@@ -110,7 +94,6 @@ const data = {
 		},
 	},
 	light: { commit: lightCommit, runs: light },
-	bots: { commit: short(botsW.commit), runs: botsW.runs, scenario: botsW.scenario, windows: bots(botsW), linux: bots(botsL) },
 	calciteProperties: calciteProperties(),
 };
 
