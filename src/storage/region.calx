@@ -220,15 +220,28 @@ pub struct Unpacked {
 /// reads only past its data, `GZIPInputStream.readTrailer`, the bytes it gave before that, with
 /// what it fails with, for the reader to meet as it gets there (CAL-779).
 pub fn unpack_cut(pos: ChunkPos, stored: Stored, lines: mut List<Entry>) -> Unpacked? ! ReadError {
+    var out = List<u8>()
+    let (found, cut) = try unpack_cut_into(pos, stored, mut lines, mut out)
+    if not found {
+        return none
+    }
+    return some(Unpacked { bytes: out, cut: cut })
+}
+
+/// Like `unpack_cut`, inflating into caller-owned reusable `out` (cleared first) to avoid a
+/// per-chunk large allocation on worker threads (CAL-72). Returns `(false, none)` where
+/// `unpack_cut` returns `none`, and `(true, cut)` otherwise.
+pub fn unpack_cut_into(pos: ChunkPos, stored: Stored, lines: mut List<Entry>, out: mut List<u8>) -> (bool, ReadError?) ! ReadError {
+    out.clear()
     if stored.sectors.len() < 5 {
         lines.push(Entry.error("Chunk {show(pos)} header is truncated: expected {stored.length} but read {stored.sectors.len()}"))
-        return none
+        return (false, none)
     }
     let declared = int_at(stored.sectors, 0)
     let id = stored.sectors[4]
     if declared == 0 {
         lines.push(Entry.warn("Chunk {show(pos)} is allocated, but stream is missing"))
-        return none
+        return (false, none)
     }
     let stream = declared - 1
     if id & EXTERNAL_FLAG != 0 {
@@ -236,23 +249,23 @@ pub fn unpack_cut(pos: ChunkPos, stored: Stored, lines: mut List<Entry>) -> Unpa
             lines.push(Entry.warn("Chunk has both internal and external streams"))
         }
         match stored.external {
-            External.Bytes(bytes) => return try uncompress(pos, id & ~EXTERNAL_FLAG, bytes, 0, bytes.len(), mut lines),
+            External.Bytes(bytes) => return try uncompress_into(pos, id & ~EXTERNAL_FLAG, bytes, 0, bytes.len(), mut lines, mut out),
             External.Missing(path) => lines.push(Entry.error("External chunk path {path} is not file")),
             // Only `read_stored` makes these, and it looks for the file whenever the flag is set.
             External.None => lines.push(Entry.error("External chunk path is not file")),
         }
-        return none
+        return (false, none)
     }
     let remaining = stored.sectors.len() - 5
     if stream > 0 and usize.wrap(stream) > remaining {
         lines.push(Entry.error("Chunk {show(pos)} stream is truncated: expected {stream} but read {remaining}"))
-        return none
+        return (false, none)
     }
     if stream < 0 {
         lines.push(Entry.error("Declared size {declared} of chunk {show(pos)} is negative"))
-        return none
+        return (false, none)
     }
-    return try uncompress(pos, id, stored.sectors, 5, 5 + usize.wrap(stream), mut lines)
+    return try uncompress_into(pos, id, stored.sectors, 5, 5 + usize.wrap(stream), mut lines, mut out)
 }
 
 /// The chunk at `index` of the region file whose bytes are `bytes`, as `read_stored` reads it from
@@ -873,10 +886,10 @@ impl RegionFile {
     }
 }
 
-// The bytes from `from` to `to` uncompressed by the compression with ID `id`, as
+// The bytes from `from` to `to` uncompressed by the compression with ID `id` into `out`, as
 // `createChunkInputStream` reads them, those before an early end kept with what it fails with
-// (CAL-779).
-fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, lines: mut List<Entry>) -> Unpacked? ! ReadError {
+// (CAL-779, CAL-72).
+fn uncompress_into(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, lines: mut List<Entry>, out: mut List<u8>) -> (bool, ReadError?) ! ReadError {
     if id == 127 {
         // Vanilla reads the compression's name, with `readUTF`, and reads no further.
         if to - from < 2 {
@@ -894,14 +907,13 @@ fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, li
             ok(named) => lines.push(Entry.error("Unrecognized custom compression {named.to_string()}")),
             err(_) => lines.push(Entry.error("Invalid custom compression id {text}")),
         }
-        return none
+        return (false, none)
     }
     let compression = Compression.from_id(id) else {
         lines.push(Entry.error("Chunk {show(pos)} has invalid chunk stream version {i8.wrap(id)}"))
-        return none
+        return (false, none)
     }
     let limit: usize = 2147483648
-    var out = List<u8>()
     let est = ((to - from) * 4usize).max(4096usize).min(262144usize)
     out.reserve(est)
     var cut: ReadError? = none
@@ -923,9 +935,15 @@ fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, li
             err(e) => fail zip_error(e, false),
         },
         Compression.Stored => {
-            out.reserve(to - from)
-            for k in from..to {
-                out.push(bytes[k])
+            let n = to - from
+            out.reserve(n)
+            unsafe {
+                let sp = bytes.as_ptr().add(from)
+                let dp = out.as_mut_ptr()
+                for k in 0..n {
+                    dp.add(k).write(sp.add(k).read())
+                }
+                out.set_len(n)
             }
         },
         Compression.Lz4 => match lz4_decompress(bytes, from, to, limit, mut out) {
@@ -934,7 +952,7 @@ fn uncompress(pos: ChunkPos, id: u8, bytes: List<u8>, from: usize, to: usize, li
             err(_) => fail ReadError { exception: String("IOException"), message: String("Stream is corrupted") },
         },
     }
-    return some(Unpacked { bytes: out, cut: cut })
+    return (true, cut)
 }
 
 fn zip_error(e: ZipError, gzip: bool) -> ReadError {
