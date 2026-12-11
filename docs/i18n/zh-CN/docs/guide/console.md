@@ -11,7 +11,7 @@ Calcite 的控制台行为与原版兼容，因此依赖原版日志输出的托
 
 通过 `calcite.properties` 中的 `console-style` 选择样式：
 
-- **`auto`**（默认）：在终端中使用 Calcite 专属外观；输出到文件或管道时输出与原版完全一致的日志行，适配 Pterodactyl、AMP、Crafty 等面板及封装程序对 `Done (...)! For help` 等日志行的匹配。
+- **`auto`**（默认）：在终端中使用 Calcite 专属外观；在文件、管道或托管面板（如通过 `P_SERVER_UUID` 识别的 Pterodactyl 或 Pelican）中输出与原版完全一致的日志行。Pterodactyl、Pelican、AMP、Crafty 等托管面板和封装程序都会读取 `Done (...)! For help` 这类日志行。
 - **`calcite`** 或 **`vanilla`**：始终强制使用对应样式。
 
 `logs/latest.log` 始终以原版格式记录日志。

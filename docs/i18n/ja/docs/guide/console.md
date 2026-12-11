@@ -11,7 +11,7 @@ Calcite のコンソールはバニラと同様に動作するため、バニラ
 
 `calcite.properties` の `console-style` で選択します。
 
-- **`auto`**（デフォルト）：端末では Calcite 独自の表示を使い、ファイルやパイプではバニラと完全に同じ行を出力します。Pterodactyl、AMP、Crafty などのホスティングパネルやラッパーはサーバーをパイプ経由で実行し、`Done (...)! For help` のような行を読み取ります。
+- **`auto`**（デフォルト）：端末では Calcite 独自の表示を使い、ファイル、パイプ、またはホスティングパネル（`P_SERVER_UUID` で判別される Pterodactyl や Pelican など）ではバニラと完全に同じ行を出力します。Pterodactyl、Pelican、AMP、Crafty などのホスティングパネルやラッパーは `Done (...)! For help` のような行を読み取ります。
 - **`calcite`** または **`vanilla`**：常に指定したスタイルを使用します。
 
 `logs/latest.log` には常にバニラ形式の行が記録されます。
