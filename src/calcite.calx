@@ -69,8 +69,9 @@ import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users
 import server.users.{UserCache}
 import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
+import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
-import plugin.loader.{PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, ops_chat}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
@@ -1810,7 +1811,9 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
     // One that records its inputs takes the handoff first, as without, so its recording has the
     // world as the old server left it.
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
-    let prewarming = warm_asked and not config.record_inputs
+    // Plugin packs depend on on_load. Use the recording path's handoff-first
+    // protocol rather than run that code while the old process owns the world.
+    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(plugins.settings.dir)
     var warm_control: Control? = none
     var adoption: Adoption? = none
     var net: Net? = none
@@ -2099,7 +2102,9 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
         picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
     }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
-    plugins = PluginHost.start(plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash"))), [])
+    if not prewarming {
+        plugins = PluginHost.start(plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash"))), [])
+    }
     let plugin_packs = find_packs(plugins)
     for issue in plugin_packs.problems {
         out.log("ServerMain", Level.Warn, issue.copy())
@@ -2311,6 +2316,9 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
             _ = store_properties(mut out, p)
         }
         var warm_problem: String? = none
+        if may_have_plugins(plugins.settings.dir) {
+            warm_problem = some(String("plugins changed as the new process started"))
+        }
         if let held = folder.take() {
             var f = held
             match f.relock() {
@@ -3808,6 +3816,11 @@ fn plugin_notices(plugins: mut PluginHost, network: mut Network, out: mut Log) {
     let limit = usize.wrap(plugins.settings.fault_limit)
     let window = plugins.settings.fault_window_seconds
     for n in plugins.take_notices() {
+        if let Notice.Faulted(f) = n {
+            if f.disabled {
+                network.disable_plugin_pack(f.plugin)
+            }
+        }
         for e in entries(n.copy(), out.locale(), limit, window) {
             out.entry(String("Server thread"), e)
         }
