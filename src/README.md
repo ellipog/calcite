@@ -558,7 +558,7 @@ It starts as vanilla's dedicated server does, with its log lines, loads the vani
   | `velocity-secret` | empty | The text of Velocity's forwarding.secret, which signs that data. It must be set when `velocity-forwarding` is on. |
   | `record-inputs` | `false` | Records everything the server is handed to a new input log in `recordings/` each time it starts, which `--replay` plays back. |
   | `login-throttle` | `0` | The fewest milliseconds between two tries to log in from one address, such as `4000` on a public server. `0` lets every try in, as vanilla does. It's ignored with `velocity-forwarding`, since every player then comes from the proxy's address. |
-  | `console-style` | `auto` | How the console shows the server's lines. `auto` gives Calcite's own look on a terminal, and vanilla's exact lines in a file or a pipe. `calcite` or `vanilla` picks one. Any other value is `auto`. logs/latest.log always has vanilla's lines. |
+  | `console-style` | `auto` | How the console shows the server's lines. `auto` gives Calcite's own look on a terminal, and vanilla's exact lines in a file, in a pipe, or under a hosting panel (such as Pterodactyl or Pelican, detected via `P_SERVER_UUID`). `calcite` or `vanilla` picks one. Any other value is `auto`. logs/latest.log always has vanilla's lines. |
   | `console-dashboard` | `off` | A bar of how the server is doing, pinned to the terminal's `bottom` or `top` while the log scrolls by, with commands typed on the line beside it. `off`, or any other value, has none. It's drawn only on a terminal, so a file, a pipe or a hosting panel gets the plain log. |
   | `chunk-send-cap` | `0` | The most chunks a tick a player is sent, however many their client asks for. Vanilla's is `64`. `0`, or less, sends as many as the client asks for ([D242](../docs/decisions.md)). |
   | `chunk-send-multiplier` | `1.0` | What the chunks a tick a client asks for are multiplied by, from `0.1` to `100`, to send faster than it asks, or slower. `1.0` sends what it asks for; what doesn't parse is `1.0`. |
@@ -666,8 +666,8 @@ These rules were measured by running log4j 2.26.0 with Mojang's own configuratio
 
 The console has two styles:
 
-- **Vanilla's** lines, exactly. Hosting panels such as Pterodactyl, AMP and Crafty, and wrappers, read the console for lines such as `Done (...)! For help` and `joined the game`. So it's vanilla's style when the output is a file or a pipe, which is how they run a server.
-- **Calcite's**, on a terminal. When the server is ready it shows a card, in place of vanilla's lines from `Starting minecraft server version` to `Done`:
+- **Vanilla's** lines, exactly. Hosting panels such as Pterodactyl, Pelican, AMP and Crafty, and wrappers, read the console for lines such as `Done (...)! For help` and `joined the game`. So it's vanilla's style in a file, in a pipe, or under a hosting panel such as Pterodactyl or Pelican (detected via `P_SERVER_UUID`).
+- **Calcite's**, on a terminal outside a hosting panel. When the server is ready it shows a card, in place of vanilla's lines from `Starting minecraft server version` to `Done`:
 
   ```text
      calcite   Minecraft 26.3 · ready in 4.8 ms
@@ -684,7 +684,7 @@ The console has two styles:
 
   The colors are GitHub's Primer palette, which reads on dark and light backgrounds alike, exact in 24-bit color on Windows and where `COLORTERM` is `truecolor` or `24bit`, the nearest of xterm's 256 elsewhere, and the 16 basic ones on the Linux console. `NO_COLOR`, or `TERM=dumb`, turns them off and keeps the layout.
 
-`console-style` in calcite.properties picks one. Until the server has read that file, it's Calcite's on a terminal. On Windows, the console's reading of ANSI codes is turned on first, and a console that can't read them gets vanilla's style. Calcite's words are its own, not Mojang's en_us text. `styled` and `card` write the style's lines, and [`test/console.calx`](test/console.calx) checks each look, with color and without.
+`console-style` in calcite.properties picks one. Until the server has read that file, it uses `auto`: Calcite's on a terminal, and vanilla's in a file, in a pipe, or under a hosting panel (`P_SERVER_UUID`). On Windows, the console's reading of ANSI codes is turned on first, and a console that can't read them gets vanilla's style. Calcite's words are its own, not Mojang's en_us text. `styled` and `card` write the style's lines, and [`test/console.calx`](test/console.calx) checks each look, with color and without.
 
 
 ```calx
@@ -721,7 +721,7 @@ Where it differs from vanilla, for now:
 | Ends each line of logs/latest.log with the system's line break, `\r\n` on Windows | Ends each with `\n` ([log-line-endings](../rig/differences/log-line-endings.md)) | Always |
 | On Windows, ends each line of server.properties with `\r\n`, and names the zone in its date, such as `CET` | Ends each with `\n`, and names the zone by its offset, such as `GMT+01:00` ([properties-on-windows](../rig/differences/properties-on-windows.md)) | Always |
 | Doesn't start when `entity-broadcast-range-percentage` isn't a number | Takes the default, 100, as for every other number ([properties-range-percentage](../rig/differences/properties-range-percentage.md)) | Always |
-| Shows vanilla's lines on the console | Shows Calcite's own look and words on a terminal, and vanilla's lines in a file or a pipe, or with `console-style=vanilla` | Always |
+| Shows vanilla's lines on the console | Shows Calcite's own look and words on a terminal, and vanilla's lines in a file, in a pipe, under a hosting panel (`P_SERVER_UUID`), or with `console-style=vanilla` | Always |
 | The status's player counts and sample come from who's online, rebuilt every 5 seconds | Rebuilt every 5 seconds too, but it shows no one online | The player list (`P4.5`) |
 | Checks bans, the whitelist and a full server before it lets a player in, and kicks a player already in the world with the same UUID | Lets every valid login in, since there's no player list yet | Play (`P4.5`) |
 | Logs an exception's stack trace after lines such as `Failed to connect` | Logs the line alone | A later change |

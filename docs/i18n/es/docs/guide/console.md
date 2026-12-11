@@ -11,7 +11,7 @@ La consola de Calcite funciona igual que la de vanilla, de modo que los paneles 
 
 `console-style` en `calcite.properties` elige uno:
 
-- **`auto`**, el valor predeterminado: el aspecto propio de Calcite en una terminal, y las líneas exactas de vanilla en un archivo o un pipe, que es como Pterodactyl, AMP, Crafty y otros wrappers ejecutan un servidor y leen líneas como `Done (...)! For help`.
+- **`auto`**, el valor predeterminado: el aspecto propio de Calcite en una terminal, y las líneas exactas de vanilla en un archivo, en un pipe o bajo un panel de alojamiento (como Pterodactyl o Pelican, detectados mediante `P_SERVER_UUID`). Los paneles de alojamiento y wrappers como Pterodactyl, Pelican, AMP y Crafty leen líneas como `Done (...)! For help`.
 - **`calcite`** o **`vanilla`**: siempre ese estilo.
 
 `logs/latest.log` siempre contiene las líneas de vanilla.
