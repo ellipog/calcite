@@ -1,6 +1,17 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_ZH: ClientDict = {
+	tools: {
+		plan: '预生成耗时', radius: '正方形半径（方块）', estimate: '按所选基准测试的实测速率估算。磁盘速度、地形和在线玩家都会影响实际耗时。',
+		search: '搜索 redstone、代理、locate 等', tests: '测试场景', differences: '差异', empty: '未找到匹配项。这并不代表该功能不受支持。',
+		coverage: '测试场景仅表示测试范围，不代表测试已通过。', more: '显示更多', reset: '重置',
+		run: '运行',
+		findDocs: '搜索文档', noDocs: '没有匹配的页面或章节。',
+		options: '设置', review: '确认', appearance: '服务器消息和图标',
+		eula: '首次启动会自动停止。如果同意 Minecraft 的 EULA，请在 eula.txt 中设置 eula=true，然后重新启动 Calcite。',
+		sdk: 'Calx SDK 预览', simulation: '在浏览器中模拟 SDK 的 /sethome 测试，最多可为 Alex 保存三个家的名称。',
+		permission: '允许 Alex 设置家', denied: 'Alex 无权使用 /sethome。', full: '你已有 3 个家。', saved: '已设置家 {name}。', source: '测试源码',
+	},
 	nav: {
 		docs: '文档',
 		benchmarks: '基准测试',
@@ -21,11 +32,11 @@ export const CLIENT_ZH: ClientDict = {
 		copyFailed: '无法复制：浏览器拒绝了剪贴板访问',
 	},
 	flyover: {
-		label: '飞越方块世界，按 Calcite 的真实生成速度实时生成区块',
-		pointToSteer: '移动指针转向',
+		label: '在模拟的方块世界上空自由飞行',
 		chunks: '{n} 区块',
-		generatedRate: '按 Calcite 的速率每秒生成 {n} 个区块',
-		moreBelow: '向下浏览',
+		shuffle: '换个地形',
+		pause: '暂停',
+		resume: '继续',
 	},
 	ground: {
 		label: '页面底部的地层剖面：草地、树木、泥土、石头、深板岩和基岩，包含洞穴与矿石。按住方块即可挖掘。',
@@ -34,6 +45,16 @@ export const CLIENT_ZH: ClientDict = {
 		minedMany: '已挖掘 {n} 个方块',
 	},
 	genSteps: {
+		all: '全部阶段',
+		details: [
+			'种子决定村庄等结构可能生成的起点。',
+			'温度、湿度等气候参数决定各处的生物群系。',
+			'噪声函数塑造地形，划分岩石、空气和水的边界。',
+			'地表规则根据生物群系，在裸露的岩石上覆盖草方块、沙子等方块。',
+			'在岩石中雕刻出隧道和峡谷。',
+			'在地下生成矿脉，在地表生成植被。',
+			'天空光和方块光在生成的地形中传播。',
+		],
 		label: '一条世界切片，每个区块比左侧多完成一步原版生成阶段：结构起始、生物群系、噪声、地表、雕刻器、地物与光照',
 		cases: '{n} 项用例',
 	},
@@ -231,8 +252,8 @@ export const CLIENT_ZH: ClientDict = {
 		access: {
 			whitelist: '开启白名单：仅允许下方玩家加入',
 			onlineMode: '通过 Mojang 验证正版账号',
-			helpOnline: '添加的所有玩家都会写入 whitelist.json，勾选 op 的玩家会以 4 级权限写入 ops.json，可执行全部命令。输入名称时会自动向 Mojang 查询其 UUID。',
-			helpOffline: '添加的所有玩家都会写入 whitelist.json，勾选 op 的玩家会以 4 级权限写入 ops.json，可执行全部命令。未启用正版验证时，UUID 将按服务端规则由用户名直接生成。',
+			helpOnline: '输入时会向 Mojang 查询玩家名。管理员可以执行所有命令。',
+			helpOffline: '关闭验证后，任何人都可以使用管理员的名字加入。',
 			addPlayer: '添加玩家',
 			playerPlaceholder: '输入 Minecraft 用户名',
 			add: '添加',
@@ -264,10 +285,7 @@ export const CLIENT_ZH: ClientDict = {
 			inServerList: '服务器列表预览',
 			serverListAria: '在游戏服务器列表中的显示效果',
 			defaultServerName: 'Minecraft 服务器',
-			summaryPrefix: '每夜构建包，将解压到 ',
-			summaryWith: '，内含 {files}。全部在浏览器本地打包完成。',
-			summaryAnd: ' 与 ',
-			summarySuffix: '',
+			configured: '下载已配置的 {label} 服务端',
 			beforeYouStart: '启动前提示',
 			warnOnlineOff: '正版验证已关闭：任何人都可冒用包括管理员在内的任意用户名加入。请仅在本机或受信任网络中运行。',
 			warnWhitelistEmpty: '白名单已开启但尚未添加任何玩家，目前无人能加入。请在“白名单与管理员”中添加自己，或关闭白名单。',

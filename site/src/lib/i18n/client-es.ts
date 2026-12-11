@@ -1,6 +1,17 @@
 import type { ClientDict } from './client-en';
 
 export const CLIENT_ES: ClientDict = {
+	tools: {
+		plan: 'Tiempo de pregeneración', radius: 'Radio del cuadrado en bloques', estimate: 'Estimación basada en las mediciones seleccionadas. El disco, el terreno y los jugadores conectados pueden cambiar el resultado.',
+		search: 'Buscar redstone, proxies, locate…', tests: 'Escenarios de prueba', differences: 'Diferencias', empty: 'Sin resultados. Esto no significa que la función no sea compatible.',
+		coverage: 'Un escenario indica qué se prueba, no si pasó la prueba.', more: 'Ver más', reset: 'Restablecer',
+		run: 'Ejecutar',
+		findDocs: 'Buscar en las guías', noDocs: 'No hay páginas ni secciones que coincidan.',
+		options: 'Ajustes', review: 'Revisar', appearance: 'Mensaje e icono del servidor',
+		eula: 'El primer inicio se detiene. Si aceptas el EULA de Minecraft, pon eula=true en eula.txt y vuelve a iniciar Calcite.',
+		sdk: 'Vista previa del SDK de Calx', simulation: 'Prueba /sethome con el ejemplo del SDK. Esta simulación en el navegador guarda hasta tres nombres para Alex.',
+		permission: 'Permitir que Alex guarde casas', denied: 'Alex no puede usar /sethome.', full: 'Ya tienes 3 casas.', saved: 'Casa {name} guardada.', source: 'Código de la prueba',
+	},
 	nav: {
 		docs: 'Documentación',
 		benchmarks: 'Benchmarks',
@@ -21,11 +32,11 @@ export const CLIENT_ES: ClientDict = {
 		copyFailed: 'No se pudo copiar: el navegador denegó el acceso',
 	},
 	flyover: {
-		label: 'Vuelo sobre un mundo de bloques cuyos chunks se generan a la velocidad de Calcite',
-		pointToSteer: 'apunta para girar',
+		label: 'Vuelo interactivo sobre un mundo de bloques simulado',
 		chunks: '{n} chunks',
-		generatedRate: 'generados a {n} por segundo, el ritmo de Calcite',
-		moreBelow: 'más abajo',
+		shuffle: 'Nuevo terreno',
+		pause: 'Pausar',
+		resume: 'Continuar',
 	},
 	ground: {
 		label: 'El terreno bajo la página: césped y árboles, tierra, piedra, pizarra profunda y bedrock, con cuevas y menas. Mantén pulsado un bloque para minarlo.',
@@ -34,6 +45,16 @@ export const CLIENT_ES: ClientDict = {
 		minedMany: '{n} bloques minados',
 	},
 	genSteps: {
+		all: 'Todas las etapas',
+		details: [
+			'La semilla determina dónde pueden aparecer estructuras como las aldeas.',
+			'La temperatura, la humedad y otros valores climáticos determinan el bioma de cada zona.',
+			'Las funciones de ruido dan forma al terreno y separan la roca del aire y del agua.',
+			'Las reglas de superficie cubren la roca con hierba, arena u otros bloques según el bioma.',
+			'Se excavan túneles y barrancos en la roca.',
+			'Se añaden vetas de minerales bajo tierra y vegetación en la superficie.',
+			'La luz del cielo y de los bloques se propaga por el terreno.',
+		],
 		label: 'Una franja de mundo donde cada chunk está un paso más adelante en la generación vanilla que el anterior: estructuras, biomas, ruido, superficie, talladores, decoraciones e iluminación',
 		cases: '{n} casos',
 	},
@@ -231,8 +252,8 @@ export const CLIENT_ES: ClientDict = {
 		access: {
 			whitelist: 'Whitelist: solo pueden entrar los jugadores de abajo',
 			onlineMode: 'Verificar cuentas con Mojang',
-			helpOnline: 'Cada jugador que añadas va a whitelist.json, y los marcados como op a ops.json con nivel 4 para ejecutar cualquier comando. Cada nombre se consulta con Mojang al escribirlo para obtener su UUID.',
-			helpOffline: 'Cada jugador que añadas va a whitelist.json, y los marcados como op a ops.json con nivel 4 para ejecutar cualquier comando. Sin verificación online, los UUID se generan a partir del nombre, igual que hace el servidor.',
+			helpOnline: 'Los nombres se consultan con Mojang al escribirlos. Los operadores pueden ejecutar cualquier comando.',
+			helpOffline: 'Sin verificación, cualquiera puede usar el nombre de un operador.',
 			addPlayer: 'Añadir jugador',
 			playerPlaceholder: 'su nombre de Minecraft',
 			add: 'añadir',
@@ -264,10 +285,7 @@ export const CLIENT_ES: ClientDict = {
 			inServerList: 'En la lista de servidores',
 			serverListAria: 'Cómo aparecerá en la lista de servidores',
 			defaultServerName: 'Servidor de Minecraft',
-			summaryPrefix: 'La nightly, descomprimiéndose en ',
-			summaryWith: ', con {files} dentro. Todo se empaqueta aquí, en tu navegador.',
-			summaryAnd: ' y ',
-			summarySuffix: '',
+			configured: 'Descargar el servidor configurado para {label}',
 			beforeYouStart: 'Antes de iniciarlo',
 			warnOnlineOff: 'El modo online está desactivado: cualquiera puede entrar con cualquier nombre, incluido el de un op. Mantén el servidor en tu equipo o en una red de confianza.',
 			warnWhitelistEmpty: 'La whitelist está activada y no tiene a nadie, así que nadie podrá entrar todavía. Añádete en Whitelist y ops o desactiva la whitelist.',

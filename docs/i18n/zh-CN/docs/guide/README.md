@@ -5,8 +5,6 @@ description: 如何运行 Calcite 服务端：从构建、开放玩家加入，�
 
 # 运行 Calcite
 
-本指南面向 Calcite 服务端运维人员。内容基于 Calcite 首个正式版发布前的当前状态编写：你可以下载每夜构建或从源码构建，其支持的功能见下方的[现状](#what-works-today)。官网会渲染这些文档，它们在这里同样以纯 Markdown 格式提供。
-
 ## 目前支持的功能 {#what-works-today}
 
 Calcite 已通过其[开发计划](../PLAN.md)中第 0 至第 5 阶段的验收门槛，第 6 阶段（世界模拟）也已接近尾声。Minecraft: Java Edition 客户端目前可以：

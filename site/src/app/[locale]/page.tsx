@@ -1,67 +1,30 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import type { ReactNode } from 'react';
 import { Flyover } from '@/components/flyover';
 import { Bitmap } from '@/components/mark';
+import { Compatibility } from '@/components/site/compatibility';
 import { GenSteps } from '@/components/site/gen-steps';
 import { Band, SectionHead, Stats, type Stat } from '@/components/site/parts';
+import { PluginPreview } from '@/components/site/plugin-preview';
 import { PregenRace } from '@/components/site/pregen-race';
 import { RestartStrip } from '@/components/site/restart-strip';
-import { ScenarioWall } from '@/components/site/scenario-wall';
-import { buttonClass, ButtonLink } from '@/components/ui/button';
-import { Disclosure, Tag } from '@/components/ui/feedback';
-import { CodeBlock } from '@/components/ui/overlay';
-import { Tabs } from '@/components/ui/tabs';
-import { ICONS, type IconName } from '@/lib/brand/icons';
-import { cn } from '@/lib/cn';
+import { ButtonLink } from '@/components/ui/button';
+import { ICONS } from '@/lib/brand/icons';
 import { DATA } from '@/lib/data';
+import { getClientDict } from '@/lib/i18n/client';
 import { t } from '@/lib/i18n/client-en';
 import { INTL_LOCALE, isLocale, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, softwareLd, STUDIO, websiteLd } from '@/lib/ld';
 import { meta } from '@/lib/meta';
-import { differences, phases, probeCases, samples, scenarioNames, uptime, type Phase } from '@/lib/repo';
-import { SITE } from '@/lib/site';
+import { compatibilityIndex, probeCases, uptime } from '@/lib/repo';
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
 	const { locale } = await params;
 	if (!isLocale(locale)) return {};
 	const d = getServerDict(locale);
 	return meta({ description: d.site.description, path: '/', locale });
-}
-
-// The homes sample's saved data and its /sethome, the shortest look at what a plugin is.
-function excerpt() {
-	const s = samples().find((x) => x.id === 'homes');
-	if (!s) return '';
-	const lines = s.code.split('\n');
-	const from = (re: RegExp) => lines.findIndex((l) => re.test(l));
-	const block = (i: number) => {
-		const out: string[] = [];
-		let depth = 0;
-		for (let j = i; j < lines.length; j++) {
-			out.push(lines[j]);
-			depth += (lines[j].match(/{/g) ?? []).length - (lines[j].match(/}/g) ?? []).length;
-			if (depth === 0 && lines[j].includes('}')) break;
-		}
-		return out;
-	};
-	const save = from(/^@save\(per: Player\)/), cmd = from(/@command\("sethome"/);
-	if (save < 0 || cmd < 0) return lines.slice(0, 30).join('\n');
-	const code = (ls: string[]) => ls.filter((l) => !/^\s*\/\//.test(l));
-	return [...code(block(save)), '', ...code(block(cmd)).map((l) => l.replace(/^ {4}/, ''))].join('\n');
-}
-
-const cell = (i: number) => cn('rule-b py-8', i % 2 === 1 ? 'md:max-xl:rule-l md:max-xl:pl-10' : 'md:max-xl:pr-10', i % 3 !== 0 && 'xl:rule-l xl:pl-10', i % 3 !== 2 && 'xl:pr-10');
-
-// Each feature's icon, in the order the dictionaries list the features.
-const FEATURE_ICONS: IconName[] = ['memory', 'player', 'file', 'world', 'lock', 'chunk', 'console', 'tick', 'update'];
-
-function Pending({ phase, plan, inProgress, notBuiltYet, label }: { phase: number; plan: Phase[]; inProgress: string; notBuiltYet: string; label?: string }) {
-	const p = plan.find((x) => x.n === phase);
-	if (!p || p.state === 'done') return null;
-	return <Tag status={p.state === 'now' ? 'running' : 'planned'}>{label ?? (p.state === 'now' ? inProgress : notBuiltYet)}</Tag>;
 }
 
 const GEN = (names: readonly [string, string, string, string, string, string, string]) => [
@@ -73,19 +36,6 @@ const GEN = (names: readonly [string, string, string, string, string, string, st
 	{ name: names[5], cases: probeCases('features') },
 	{ name: names[6], cases: probeCases('light') },
 ];
-
-const Points = ({ items, className }: { items: ReactNode[]; className?: string }) => (
-	<ul className={cn('grid gap-3 text-[17px] leading-normal', className)}>
-		{items.map((item, i) => (
-			<li key={i} className="relative pl-7">
-				<span aria-hidden className="absolute top-[0.55em] left-0 size-[6px] bg-ink" />
-				{item}
-			</li>
-		))}
-	</ul>
-);
-
-const Code = ({ children }: { children: ReactNode }) => <code className="font-mono text-[0.9em]">{children}</code>;
 
 function Uptime({ locale }: { locale: Locale }) {
 	const U = uptime(), C = U.crash;
@@ -104,13 +54,7 @@ function Uptime({ locale }: { locale: Locale }) {
 			<SectionHead
 				split
 				title={d.title}
-				lead={
-					<p>
-						{d.leadBefore}
-						<Code>restart</Code>
-						{d.leadAfter}
-					</p>
-				}
+				lead={<p>{d.lead}</p>}
 				more={
 					<Link href={localePath(locale, '/docs/hosting#hot-restarts')} className="link">
 						{d.howItWorks}
@@ -129,219 +73,73 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 	const d = getServerDict(locale);
 	const h = d.home;
 	const intl = INTL_LOCALE[locale];
-	const n1 = (v: number) => v.toLocaleString(intl, { maximumFractionDigits: 1 });
-	const f1 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 	const n0 = (v: number) => Math.round(v).toLocaleString(intl);
-
-	const W = DATA.worldgen.runs, F = DATA.flight.runs['25'], M = DATA.machine;
-	const top = W[W.length - 1];
-	const { phases: plan } = phases();
-	const diffs = differences().length;
-	const names = scenarioNames(), played = Math.floor(names.length / 100) * 100;
-	const light = Math.max(...DATA.light.runs.map((r) => r.x));
-	const say = (pt: string) => t(pt, { played: played.toLocaleString(intl), diffs });
-	const hostBuilt = plan.find((p) => p.n === 7)?.state === 'done';
 	const lp = (p: string) => localePath(locale, p);
+	const index = compatibilityIndex(locale);
+	const tools = getClientDict(locale).tools;
+	const guides = [
+		{ icon: ICONS.world, path: '/docs/vanilla', label: h.worlds },
+		{ icon: ICONS.memory, path: '/benchmarks', label: h.cores },
+		{ icon: ICONS.plugin, path: '/plugins#sdk', label: h.plugins },
+	];
 
 	return (
 		<>
 			<JsonLd things={[websiteLd(locale), STUDIO, softwareLd(locale)]} />
-			{/* ---- hero ---- */}
-			<section className="flex min-h-[calc(100svh-4rem-1px)] flex-col pt-8 md:pt-[min(3.5rem,5svh)]">
-				<div className="wrap grid grid-cols-1 items-end gap-6 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] md:gap-10">
-					<div>
-						<h1 className="font-display text-[clamp(64px,min(13vw,20svh),240px)] leading-[0.8] font-extrabold tracking-display">
-							calcite<span className="sr-only">{h.srSubtitle}</span>
-						</h1>
-					</div>
-					<div className="pb-1">
-						<p className="max-w-[44ch] text-lg leading-normal md:text-xl">{d.site.lead}</p>
-						<div className="mt-6 flex flex-wrap gap-2.5">
-							<ButtonLink href={lp('/download')}>{h.download}</ButtonLink>
-							<ButtonLink href={lp('/benchmarks')} variant="secondary">
-								{h.benchmarks}
-							</ButtonLink>
+			<section className="flex min-h-[calc(100svh-4rem-1px)] flex-col rule-b">
+				<div className="grid items-center gap-5 px-(--gutter) pt-[clamp(24px,5svh,76px)] md:grid-cols-[1.15fr_1fr] md:gap-10">
+					<h1 className="font-display text-[28vw] leading-[0.84] font-extrabold tracking-display md:text-[min(15.6vw,26svh)]">
+						calcite<span className="sr-only">{h.srSubtitle}</span>
+					</h1>
+					<div className="max-w-[46rem]">
+						<p className="max-w-[43ch] text-[clamp(18px,1.6vw,32px)] leading-tight tracking-tight text-pretty">{d.site.lead}</p>
+						<div className="mt-5 grid max-w-md grid-cols-2 gap-3 text-center">
+							<ButtonLink className="max-lg:px-2!" href={lp('/download')}>{h.download} <span aria-hidden>↓</span></ButtonLink>
+							<ButtonLink className="max-lg:px-2!" variant="secondary" href={lp('/download#setup')}>{h.setup}</ButtonLink>
 						</div>
-						<Link href={lp('/docs#what-works-today')} className="group mt-5 inline-flex items-center gap-3 text-[15px]">
-							<Tag status="running">{h.preRelease}</Tag>
-							<span className="group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{h.whatWorksToday}</span>
-						</Link>
+						<p className="mt-3 text-sm text-pretty">{h.warning}</p>
 					</div>
 				</div>
-				<Flyover className="mt-4 flex-1 md:mt-6" cue cps={top.cps} />
+				<Flyover className="mt-4 flex-1" cps={DATA.worldgen.runs.at(-1)!.cps} />
 			</section>
 
-			{/* ---- restarts and crashes ---- */}
-			<Uptime locale={locale} />
-
-			{/* ---- what it does ---- */}
-			<Band>
-				<SectionHead
-					split
-					title={h.whatItDoes.title}
-					lead={<p>{h.whatItDoes.lead}</p>}
-					more={
-						<Link href={lp('/docs')} className="link">
-							{h.whatItDoes.guideLink}
-						</Link>
-					}
-				/>
-				<ul className="grid grid-cols-1 rule-t md:grid-cols-2 xl:grid-cols-3">
-					{h.whatItDoes.features.map((f, i) => (
-						<li key={f.title} className={cn(cell(i), 'grid grid-cols-[auto_minmax(0,1fr)] gap-x-5')}>
-							{FEATURE_ICONS[i] && <Bitmap bits={ICONS[FEATURE_ICONS[i]]} n={16} size={32} className="mt-0.5 text-ink" />}
+			<nav aria-label={d.benchmarks.onThisPage} className="flex gap-6 overflow-x-auto rule-b px-(--gutter) py-4 text-sm whitespace-nowrap [scrollbar-width:thin]">
+				{[['compatibility', h.whatWorksToday], ['worldgen', h.performance.title], ['planner', tools.plan], ['more', h.uptime.title], ['parity', h.parity.title], ['sdk', tools.sdk]].map(([id, label]) => (
+					<a className="hover:underline" key={id} href={`#${id}`}>{label} <span aria-hidden>↓</span></a>
+				))}
+			</nav>
+			<Compatibility index={index} title={h.whatWorksToday} notes={h.preRelease}>
+				<div>
+					{guides.map(({ icon, path, label }) => (
+						<Link key={path} href={lp(path)} className="group grid grid-cols-[auto_1fr_auto] items-start gap-4 rule-b py-5 first:pt-0 md:gap-6">
+							<Bitmap bits={icon} n={16} size={32} className="mt-1" />
 							<div>
-								<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-									<h3 className="font-display text-[22px] leading-tight font-bold tracking-tight">{f.title}</h3>
-									<Pending phase={f.phase} plan={plan} inProgress={h.whatItDoes.inProgress} notBuiltYet={h.whatItDoes.notBuiltYet} label={f.pending} />
-								</div>
-								<p className="mt-2 max-w-[56ch] leading-relaxed">{f.text}</p>
+								<h3 className="text-2xl leading-tight font-bold tracking-tight group-hover:underline">{label.title}</h3>
+								<p className="mt-1 max-w-[58ch] text-[17px]">{label.text}</p>
 							</div>
-						</li>
-					))}
-				</ul>
-			</Band>
-
-			{/* ---- performance ---- */}
-			<Band>
-				<SectionHead
-					split
-					title={h.performance.title}
-					lead={<p>{t(h.performance.lead, { cpu: M.cpu, threads: M.threads, os: M.os })}</p>}
-					more={
-						<Link href={lp('/benchmarks')} className="link">
-							{h.performance.moreLink}
+							<span aria-hidden className="text-2xl group-hover:translate-x-1">→</span>
 						</Link>
-					}
-				/>
+					))}
+				</div>
+			</Compatibility>
+
+			<Band id="worldgen">
+				<SectionHead split title={h.performance.title} more={<Link href={lp('/benchmarks')} className="link">{h.performance.moreLink}</Link>} />
 				<PregenRace
-					className="mb-14"
 					packsLabel={d.benchmarks.worldgen.switchLabel}
-					copy={{ ...h.performance.race, caption: t(h.performance.race.caption, { total: n0(DATA.packs.chunks), cpu: M.cpu, passes: DATA.worldgen.passes }) }}
-				/>
-				<Stats
-					bleed
-					items={[
-						{ label: h.performance.statJoinLabel, value: `${n1(F.join.all)} s`, note: t(h.performance.statJoinNote, { chunks: n0(F.join.chunks), view: DATA.flight.view }) },
-						{ label: h.performance.statFlyLabel, value: `${f1(F.had[0])}%`, note: t(h.performance.statFlyNote, { blocks: f1(F.blocks), least: f1(F.had[1]) }) },
-						{ label: h.performance.statMemLabel, value: `${n0(F.memory.idle)} MiB`, note: t(h.performance.statMemNote, { still: n0(F.memory.still), view: DATA.flight.view }) },
-						{ label: h.performance.statLightLabel, value: `${light.toLocaleString(intl, { maximumFractionDigits: 2 })}×`, note: h.performance.statLightNote },
-					]}
+					copy={{ ...h.performance.race, caption: t(h.performance.race.caption, { total: n0(DATA.packs.chunks), cpu: DATA.machine.cpu, passes: DATA.worldgen.passes }) }}
 				/>
 			</Band>
-
-			{/* ---- parity ---- */}
+			<Uptime locale={locale} />
 			<Band id="parity">
 				<SectionHead
 					split
 					title={h.parity.title}
-					lead={<p>{h.parity.lead}</p>}
-					more={
-						<Link href={lp('/docs/vanilla')} className="link">
-							{h.parity.moreLink}
-						</Link>
-					}
+					more={<Link href={lp('/docs/vanilla#deliberate-differences')} className="link">{t(h.parity.moreLink, { diffs: n0(index.changes.length) })}</Link>}
 				/>
-				<GenSteps className="bleed" steps={GEN(h.parity.steps)} />
-				<p className="mt-4 max-w-[96ch] font-mono text-xs leading-normal">{h.parity.stripCaption}</p>
-				{/* the scenarios' point is said beside the scenarios themselves */}
-				<div className="mt-14 grid gap-y-6 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:items-start lg:gap-x-10">
-					<ScenarioWall names={names} label={say(h.parity.points[3])} />
-					<p className="max-w-[62ch] text-[17px] leading-normal">{say(h.parity.points[3])}</p>
-				</div>
-				<Points className="mt-14 md:grid-cols-2 md:gap-x-10 xl:grid-cols-3" items={h.parity.points.filter((_, i) => i !== 3).map(say)} />
+				<GenSteps className="bleed" steps={GEN(h.parity.steps)} overview={h.parity.lead} />
 			</Band>
-
-			{/* ---- plugins ---- */}
-			<Band>
-				<div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] lg:gap-16">
-					<div>
-						<SectionHead className="mb-7" title={h.plugins.title} lead={<p>{h.plugins.lead}</p>} />
-						<Points items={h.plugins.points} />
-						<p className="mt-7">
-							<Link href={lp('/plugins')} className="link">
-								{h.plugins.moreLink}
-							</Link>
-						</p>
-					</div>
-					<div className="min-w-0 self-center">
-						<CodeBlock code={excerpt()} comment="//" lang="calx" copy={false} />
-						<p className="mt-3 font-mono text-xs leading-normal">{hostBuilt ? h.plugins.excerptDone : h.plugins.excerptDraft}</p>
-					</div>
-				</div>
-			</Band>
-
-			{/* ---- get started ---- */}
-			<Band>
-				<div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] lg:gap-16">
-					<SectionHead
-						className="mb-0"
-						title={h.getStarted.title}
-						lead={<p>{h.getStarted.lead}</p>}
-						more={
-							<Link href={lp('/docs/start')} className="link">
-								{h.getStarted.moreLink}
-							</Link>
-						}
-					/>
-					<div className="grid min-w-0 content-start gap-6">
-						<div className="flex flex-wrap gap-2.5">
-							<ButtonLink href={lp('/download')}>{h.getStarted.downloadNightly}</ButtonLink>
-							<a href={SITE.nightlyRelease} className={buttonClass({ variant: 'secondary' })}>
-								{h.getStarted.releaseOnGithub}
-							</a>
-						</div>
-						<p className="text-[17px] leading-normal">
-							<Link href={lp('/download#setup')} className="link">
-								{h.getStarted.setupLink}
-							</Link>
-							{h.getStarted.setupAfter}
-						</p>
-						<p className="text-[17px] leading-normal">
-							{h.getStarted.licenseBefore}
-							<a href={`${SITE.blob}LICENSE`} className="link">
-								{h.getStarted.licenseLink}
-							</a>
-							{h.getStarted.licenseAfter}
-						</p>
-						<Disclosure summary={h.getStarted.buildFromSource}>
-							<p className="mb-4 max-w-[62ch] text-[15px] leading-normal">{h.getStarted.buildIntro}</p>
-							<Tabs
-								label={h.getStarted.yourSystem}
-								tabs={[
-									{
-										title: 'Windows',
-										content: (
-											<CodeBlock
-												lang="powershell"
-												code={[h.getStarted.commentInstallCalx, 'irm https://calxlang.com/install.ps1 | iex', h.getStarted.commentBuildCalcite, 'git clone https://github.com/ellipog/calcite', 'cd calcite', 'calx build --release src/calcite.calx -o server/calcite.exe', h.getStarted.commentStart, 'cd server', '.\\calcite.exe'].join('\n')}
-											/>
-										),
-									},
-									{
-										title: 'Linux',
-										content: (
-											<CodeBlock
-												lang="sh"
-												code={[h.getStarted.commentInstallCalx, 'curl -fsSL https://calxlang.com/install.sh | sh', h.getStarted.commentBuildCalcite, 'git clone https://github.com/ellipog/calcite', 'cd calcite', 'calx build --release src/calcite.calx -o server/calcite', h.getStarted.commentStart, 'cd server', './calcite'].join('\n')}
-											/>
-										),
-									},
-									{
-										title: 'macOS',
-										content: (
-											<CodeBlock
-												lang="sh"
-												code={[h.getStarted.commentInstallCalx, 'curl -fsSL https://calxlang.com/install.sh | sh', h.getStarted.commentBuildCalcite, 'git clone https://github.com/ellipog/calcite', 'cd calcite', 'calx build --release src/calcite.calx -o server/calcite', h.getStarted.commentStart, 'cd server', './calcite'].join('\n')}
-											/>
-										),
-									},
-								]}
-							/>
-						</Disclosure>
-					</div>
-				</div>
-			</Band>
+			<PluginPreview />
 		</>
 	);
 }

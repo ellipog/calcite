@@ -64,7 +64,7 @@ export function Landing({ onFile, onSample }: { onFile: (f: File) => void; onSam
 									<code>/perf .zip</code>
 								</p>
 							</div>
-							<div className="flex flex-wrap gap-3">
+							<div className="grid auto-rows-fr gap-3 sm:grid-cols-2">
 								<Button onClick={() => input.current?.click()}>Choose file</Button>
 								<Button variant="secondary" onClick={onSample}>
 									Load sample profile

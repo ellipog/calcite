@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { Markdown } from '@/components/markdown';
 import { Band, PageHead, SectionHead } from '@/components/site/parts';
+import { PluginPreview } from '@/components/site/plugin-preview';
 import { Callout } from '@/components/ui/feedback';
 import { CodeBlock } from '@/components/ui/overlay';
 import { Tabs } from '@/components/ui/tabs';
@@ -54,15 +55,8 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 	return (
 		<>
 			<JsonLd things={[trail([[sd.pages.plugins.title, '/plugins']], locale)]} />
-			<PageHead title={pl.title} lead={<p>{pl.lead}</p>}>
-				{p7?.state !== 'done' && (
-					<div className="mt-10 max-w-[72ch]">
-						<Callout title={pl.notBuiltTitle} strong>
-							{pl.notBuiltBody}
-						</Callout>
-					</div>
-				)}
-			</PageHead>
+			<PageHead title={pl.title} lead={<p>{pl.lead}</p>} />
+			<PluginPreview full />
 
 			<section className="wrap mt-8">
 				<div className="grid grid-cols-1 gap-5 md:grid-cols-2">
@@ -114,6 +108,11 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 
 			<Band>
 				<SectionHead split title={pl.samplesTitle} lead={<p>{pl.samplesLead}</p>} />
+				{p7?.state !== 'done' && (
+					<div className="mb-6 max-w-[72ch]">
+						<Callout title={pl.notBuiltTitle} strong>{pl.notBuiltBody}</Callout>
+					</div>
+				)}
 				<Tabs
 					label={pl.samplesTabLabel}
 					tabs={samples(locale).map((s) => ({

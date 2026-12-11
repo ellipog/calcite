@@ -43,7 +43,7 @@ export function SiteHeader() {
 
 	return (
 		<header className="sticky top-0 z-40 rule-b bg-paper">
-			<div className="wrap flex h-16 items-center gap-6">
+			<div className="flex h-16 items-center gap-6 px-(--gutter)">
 				<Link href={href('/')} className="mr-auto flex items-center gap-2.5 font-display text-[24px] leading-none font-extrabold tracking-display" aria-label={dict.nav.homeAria}>
 					<LiveMark cells={24} size={24} />
 					calcite

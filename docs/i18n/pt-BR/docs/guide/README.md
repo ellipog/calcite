@@ -5,8 +5,6 @@ description: Instalação, configuração, pré-geração, proxies, console e pr
 
 # Rodando o Calcite
 
-Este guia é para quem administra um servidor Calcite. Ele foi escrito para o Calcite como ele está agora, antes da primeira versão: você baixa uma build nightly ou compila a partir do código-fonte, e ele faz o que o [status](#what-works-today) abaixo diz. O site renderiza estas páginas, mas aqui elas também são Markdown puro.
-
 ## O que funciona hoje {#what-works-today}
 
 O Calcite passou pelos gates das fases 0 a 5 do seu [plano](../PLAN.md), e a fase 6, simulação, está chegando ao fim. Um cliente de Minecraft: Java Edition consegue:

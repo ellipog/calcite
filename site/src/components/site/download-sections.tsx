@@ -4,10 +4,9 @@
 // builds/changelogs, and the interactive setup builder so switching versions keeps all of them in
 // sync.
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { Downloads } from '@/components/site/downloads';
-import { Band, SectionHead } from '@/components/site/parts';
 import { Setup } from '@/components/site/setup/setup';
 import { Button } from '@/components/ui/button';
 import { Disclosure } from '@/components/ui/feedback';
@@ -15,7 +14,6 @@ import {
 	DEFAULT_RELEASE_LINE,
 	mb,
 	releaseDownloadBase,
-	releasePageUrl,
 	TARGET_LIST,
 	TARGETS,
 	type NightlyChange,
@@ -26,17 +24,6 @@ import {
 } from '@/lib/downloads';
 import { t } from '@/lib/i18n/client-en';
 import { SITE } from '@/lib/site';
-
-export interface DownloadMetaText {
-	builtFrom: string;
-	committedOn: string;
-	withCalxAt: string;
-	notesBefore: string;
-	notesLink: string;
-	notesMid: string;
-	notesSetupLink: string;
-	notesAfter: string;
-}
 
 function ChangeList({ items }: { items: NightlyChange[] }) {
 	return (
@@ -166,13 +153,11 @@ function BuildBody({ build, targetId }: { build: ReleaseBuild; targetId: TargetI
 export function DownloadSections({
 	lines,
 	defaults,
-	metaText,
-	setupHead,
+	setupTitle,
 }: {
 	lines: VersionLine[];
 	defaults: string;
-	metaText: DownloadMetaText;
-	setupHead: ReactNode;
+	setupTitle: string;
 }) {
 	const { dict } = useLocale();
 	const d = dict.downloads;
@@ -189,7 +174,6 @@ export function DownloadSections({
 		: DEFAULT_RELEASE_LINE;
 	const latestBuild = activeLine?.builds[0] ?? null;
 	const n = latestBuild?.nightly ?? null;
-	const committedDate = latestBuild?.committedDate;
 
 	const { sizes, available } = useMemo(() => {
 		const nextSizes: Partial<Record<TargetId, number>> = {};
@@ -208,77 +192,39 @@ export function DownloadSections({
 
 	return (
 		<>
-			<section className="wrap mt-8">
+			<section id="build" className="scroll-mt-24">
 				<Downloads
+					selected={selectedTarget}
+					setupTitle={setupTitle}
 					nightly={n}
 					release={release}
 					releaseLines={releaseLines}
 					onReleaseChange={setReleaseTag}
 					onTargetChange={setSelectedTarget}
 				/>
-				<p className="mt-6 max-w-[72ch] text-[15px] leading-normal">
-					{n ? (
-						<>
-							{metaText.builtFrom}
-							<a href={`${SITE.github}/commit/${n.commit}`} className="link font-mono text-sm">
-								{n.commit.slice(0, 7)}
-							</a>
-							{t(metaText.committedOn, { date: committedDate ?? n.committed.slice(0, 10) })}
-							<a href={`https://github.com/ellipog/calx/commit/${n.calx}`} className="link font-mono text-sm">
-								{n.calx.slice(0, 7)}
-							</a>
-							{metaText.withCalxAt}
-						</>
-					) : null}
-					{metaText.notesBefore}
-					<a href={latestBuild?.htmlUrl ?? releasePageUrl(release.tag)} className="link">
-						{metaText.notesLink}
-					</a>
-					{metaText.notesMid}
-					<a href="#setup" className="link">
-						{metaText.notesSetupLink}
-					</a>
-					{metaText.notesAfter}
-				</p>
+			</section>
+
+			<section id="setup" className="my-12 scroll-mt-24 lg:my-16">
+				<h2 className="mb-6 font-display text-[clamp(32px,4vw,60px)] leading-none font-extrabold tracking-title">{setupTitle}</h2>
+				<Setup defaults={defaults} sizes={sizes} available={available} release={release} target={selectedTarget} />
 			</section>
 
 			{builds.length > 0 && (
-				<Band id="builds">
-					<SectionHead title={d.recentBuilds} />
-					<div className="grid gap-6">
-						{builds.map((b, idx) => {
+				<section id="builds" className="rule-t">
+					<Disclosure big summary={`${d.recentBuilds} · ${release.version}`}>
+						{builds.map((b) => {
 							const count = b.nightly?.changes?.length ?? 0;
 							const countLabel = count > 0 ? t(count === 1 ? d.commitsOne : d.commitsMany, { n: count }) : null;
 							const summary = [b.committedDate || b.publishedAt.slice(0, 10), b.tag, countLabel].filter(Boolean).join(' · ');
-							if (idx === 0) {
-								return (
-									<div key={b.tag} className="grid gap-4 rule p-5 md:p-6">
-										<p className="font-mono text-sm font-medium">{summary}</p>
-										<BuildBody build={b} targetId={selectedTarget} />
-									</div>
-								);
-							}
 							return (
 								<Disclosure key={b.tag} summary={summary}>
 									<BuildBody build={b} targetId={selectedTarget} />
 								</Disclosure>
 							);
 						})}
-					</div>
-				</Band>
+					</Disclosure>
+				</section>
 			)}
-
-			<Band id="setup">
-				{setupHead}
-				<Setup
-					defaults={defaults}
-					sizes={sizes}
-					available={available}
-					release={release}
-					releaseLines={releaseLines}
-					onReleaseChange={setReleaseTag}
-				/>
-			</Band>
 		</>
 	);
 }

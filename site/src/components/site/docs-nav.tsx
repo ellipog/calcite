@@ -5,17 +5,41 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { cn } from '@/lib/cn';
+import { searchScore, searchText } from '@/lib/compatibility-search';
 
 export interface NavGroup {
 	name: string;
-	pages: { href: string; title: string }[];
+	pages: { href: string; title: string; sections: { id: string; title: string }[] }[];
 }
 
 function List({ groups, path, docsRoot, overview }: { groups: NavGroup[]; path: string; docsRoot: string; overview: string }) {
+	const { dict } = useLocale();
+	const [query, setQuery] = useState('');
+	const needle = searchText(query);
+	const results = needle.name ? groups.flatMap((g) => g.pages.flatMap((page) => [
+		{ href: page.href, title: page.title, page: '' },
+		...page.sections.map((s) => ({ href: `${page.href}#${s.id}`, title: s.title, page: page.title })),
+	])).map((r) => ({ ...r, score: searchScore(searchText(r.title, r.href.split('/').at(-1)), needle) }))
+		.filter((r) => Number.isFinite(r.score)).sort((a, b) => a.score - b.score) : [];
 	return (
 		<div className="grid gap-7">
+			<input type="search" className="min-w-0 w-full rule px-3 py-2 text-sm" maxLength={120}
+				placeholder={dict.tools.findDocs} aria-label={dict.tools.findDocs} value={query} onChange={(e) => setQuery(e.target.value)} />
+			{needle.name ? (
+				<div className="grid gap-3 text-sm">
+					{!results.length && <p role="status">{dict.tools.noDocs}</p>}
+					{results.map((r) => (
+						<Link key={r.href} href={r.href} className="grid gap-1 rule-b pb-2 [overflow-wrap:anywhere] hover:underline"
+							onClick={(e) => { const menu = e.currentTarget.closest('details'); if (menu) menu.open = false; }}>
+							{r.title}
+							{r.page && <span className="text-xs text-soft">{r.page}</span>}
+						</Link>
+					))}
+				</div>
+			) : <>
 			<Link href={docsRoot} aria-current={path === docsRoot ? 'page' : undefined} className={cn('text-[15px]', path === docsRoot ? 'font-semibold' : 'hover:underline hover:decoration-2 hover:underline-offset-4')}>
 				{overview}
 			</Link>
@@ -37,6 +61,7 @@ function List({ groups, path, docsRoot, overview }: { groups: NavGroup[]; path: 
 					</ul>
 				</div>
 			))}
+			</>}
 		</div>
 	);
 }

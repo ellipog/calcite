@@ -5,7 +5,8 @@ import Link from 'next/link';
 import { Markdown } from '@/components/markdown';
 import { Accordion, Table } from '@/components/ui/feedback';
 import { docHref, routes } from '@/lib/docs';
-import { DEFAULT_LOCALE, type Locale } from '@/lib/i18n/config';
+import { getClientDict } from '@/lib/i18n/client';
+import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { SETTING_ABOUT } from '@/lib/i18n/settings-docs';
 import { headings, parse, plain } from '@/lib/markdown';
@@ -59,12 +60,22 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 	const all = docs(locale), i = all.findIndex((d) => d.slug === doc.slug);
 	const prev = doc.slug ? (i > 0 ? all[i - 1] : null) : null, next = doc.slug ? all[i + 1] : all[0];
 	const toc = headings(parse(doc.body)).filter((h) => h.level === 2);
+	const home = getServerDict(locale).home;
+	const actions = doc.slug === 'pregen' ? [['/benchmarks#planner', getClientDict(locale).tools.plan]]
+		: ['', 'start', 'configuration'].includes(doc.slug) ? [
+			['/download', getServerDict(locale).download.title], ['/download#setup', home.setup],
+		] : [];
 	const dp = getServerDict(locale).docPage;
 	return (
 		<div className="grid grid-cols-1 gap-x-14 xl:grid-cols-[minmax(0,1fr)_200px]">
 			<article className="min-w-0 pt-8 lg:pt-0">
 				<h1 className="font-display text-[clamp(40px,6vw,68px)] leading-[0.92] font-extrabold tracking-title text-balance">{doc.title}</h1>
-				<p className="mt-5 mb-12 max-w-[60ch] text-lg leading-normal md:text-xl">{doc.description}</p>
+				<p className="mt-5 mb-8 max-w-[60ch] text-lg leading-normal md:text-xl">{doc.description}</p>
+				{actions.length > 0 && (
+					<div className="mb-10 flex flex-wrap gap-x-6 gap-y-3">
+						{actions.map(([path, text]) => <Link key={path} href={localePath(locale, path)} className="link">{text} →</Link>)}
+					</div>
+				)}
 				<Markdown
 					source={doc.body}
 					path={doc.path}
