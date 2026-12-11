@@ -6859,6 +6859,23 @@ impl Entities {
         return out
     }
 
+    /// Whether anything the mob `id` wears or holds is enchanted, as `ItemCodecs.enchantments`
+    /// reads it, as a mob's tick asks before its enchantments' tick effects (CAL-218), looked at
+    /// where it is (#32).
+    pub fn mob_wears_enchanted(self, id: i32, items: ItemCodecs) -> bool {
+        let idx = self.at.get(id) else return false
+        let e = self.all[idx] else return false
+        let Entity.Mob(m) = e else return false
+        for each in m.living.equipment {
+            if let s = each {
+                if items.has_enchantments(s) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// The happy ghast `id`'s place, where its still timeout started in its own tick,
     /// `HappyGhast.tick`'s `setServerStillTimeout`, a sync after the first `heard` sounds of the
     /// tick, for the network to send then and there (CAL-1008).
@@ -10153,6 +10170,74 @@ impl Entities {
         return out
     }
 
+    // Fast path for `boat_boxes_near`, `boat_boxes_in` and `hard_boxes_in` (#32): scans
+    // `collider_ids` directly when there are at most 64 boats, shulkers and happy ghasts. Returns
+    // `some(boxes)` when 0 or 1 solid collider matches `found`'s section range, visibility and root
+    // vehicle filters, skipping the dense-crowd section scan; returns `none` when there are more
+    // than 64 colliders or 2+ match so the caller falls back to `found` to preserve section order.
+    fn fast_hard_boxes(self, area: Aabb, except: i32, root: i32?, ghast: bool) -> List<Aabb>? {
+        if not self.any_boats {
+            return some(List<Aabb>())
+        }
+        if self.collider_ids.len() > 64 {
+            return none
+        }
+        var x0 = 0
+        var y0 = 0
+        var z0 = 0
+        var x1 = 0
+        var y1 = 0
+        var z1 = 0
+        var bounds_ready = false
+        var first: Aabb? = none
+        for id in self.collider_ids {
+            if id == except or self.thrown_off.contains(id) {
+                continue
+            }
+            let idx = self.at.get(id) else continue
+            let e = self.all[idx] else continue
+            if not hard_box_to(e, ghast) {
+                continue
+            }
+            let bb = box_of(e)
+            if not bb.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                continue
+            }
+            let key = self.section_of.get(id) else continue
+            if self.section_hidden(key) {
+                continue
+            }
+            if not bounds_ready {
+                x0 = section(area.min_x - 2.0)
+                y0 = section(area.min_y - 4.0)
+                z0 = section(area.min_z - 2.0)
+                x1 = section(area.max_x + 2.0)
+                y1 = section(area.max_y + 0.0)
+                z1 = section(area.max_z + 2.0)
+                bounds_ready = true
+            }
+            let sx = i32.wrap(key >> 42)
+            let sy = i32.wrap((key << 44) >> 44)
+            let sz = i32.wrap((key << 22) >> 42)
+            if sx < x0 or sx > x1 or sy < y0 or sy > y1 or sz < z0 or sz > z1 {
+                continue
+            }
+            if let r = root {
+                if self.root_vehicle(id) == r {
+                    continue
+                }
+            }
+            if first != none {
+                return none
+            }
+            first = some(bb)
+        }
+        if let bb = first {
+            return some([bb])
+        }
+        return some(List<Aabb>())
+    }
+
     // The boxes of the boats and shulkers about the mob `a` it collides with as it moves,
     // `getEntityCollisions` by `canCollideWith` (CAL-315, CAL-377): a boat or a living shulker may
     // be collided with by anything, `canBeCollidedWith`, but not by what rides with it,
@@ -10167,6 +10252,9 @@ impl Entities {
         }
         let reach = b.vx.abs() + b.vy.abs() + b.vz.abs() + 2.0
         let area = b.bounding_box().inflate(reach, reach, reach)
+        if let fast = self.fast_hard_boxes(area, b.id, none, false) {
+            return fast
+        }
         for id in self.found(area, b.id, BOATS | 8) {
             let e = self.all[self.at[id]] else continue
             if hard_box(e) {
@@ -10201,15 +10289,22 @@ impl Entities {
     // `mob_boat_boxes` has them.
     fn boat_boxes_in(self, a: Mob, area: Aabb) -> List<Aabb> {
         var out = List<Aabb>()
+        if not self.any_boats {
+            return out
+        }
         let me = a.living.body.id
         // Its root by what it rides, as it may be lent out.
         let root = if let v = a.living.body.vehicle { self.root_vehicle(v) } else { me }
+        let ghast = a.species == HAPPY_GHAST
+        if let fast = self.fast_hard_boxes(area, me, some(root), ghast) {
+            return fast
+        }
         for id in self.found(area, me, BOATS | 8) {
             if self.root_vehicle(id) == root {
                 continue
             }
             let e = self.all[self.at[id]] else continue
-            if hard_box_to(e, a.species == HAPPY_GHAST) {
+            if hard_box_to(e, ghast) {
                 out.push(box_of(e))
             }
         }
@@ -17980,25 +18075,23 @@ impl Entities {
     fn push_entities_from<B: CollisionBlocks + EntityTicking + Warding, W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, sounds: mut List<EntitySound>) {
         // A shulker's box from before its peek moved it, `push_box` (CAL-1003).
         let idx = self.at.get(id) else return
-        var has_push_box = false
+        var is_mob = false
         var species = -1
         var mine: i32? = none
         var b = Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
-        if let Entity.Mob(me_ref) = self.all[idx] {
-            species = me_ref.species
-            has_push_box = me_ref.push_box != none
-            if not has_push_box {
-                b = me_ref.living.body.bounding_box()
-                mine = me_ref.get_team()
+        if let slot = mut self.all[idx] {
+            match mut slot {
+                Entity.Mob(me) => {
+                    is_mob = true
+                    species = me.species
+                    b = me.push_box.take() ?? me.living.body.bounding_box()
+                    mine = me.get_team()
+                },
+                _ => {},
             }
-        } else {
-            return
         }
-        if has_push_box {
-            var me = self.lend_mob(id) else return
-            b = me.push_box.take() ?? me.living.body.bounding_box()
-            mine = me.get_team()
-            self.give_back_mob(me)
+        if not is_mob {
+            return
         }
         if species == BAT {
             return
@@ -18049,9 +18142,23 @@ impl Entities {
             return
         }
         if self.cramming > 0 and n > usize.wrap(self.cramming - 1) {
-            var drawing = self.lend_mob(id) else return
-            let crams = drawing.living.body.random.next_int_below(4) == 0
-            self.give_back_mob(drawing)
+            let midx = self.at.get(id) else return
+            let range = self.sensor_range
+            var drew = false
+            var crams = false
+            if let slot = mut self.all[midx] {
+                match mut slot {
+                    Entity.Mob(drawing) => {
+                        drawing.sensor_range = range
+                        crams = drawing.living.body.random.next_int_below(4) == 0
+                        drew = true
+                    },
+                    _ => {},
+                }
+            }
+            if not drew {
+                return
+            }
             if crams and self.not_riding(mobs, people, people_riding) + boats > usize.wrap(self.cramming - 1) {
                 var hurt = self.lend_mob(id) else return
                 // Its ward and its `actuallyHurt` draw from the level's random, lent it (CAL-805).
@@ -18116,19 +18223,36 @@ impl Entities {
             }
             // `player.push(mob)`: the player, who may be pushed, pushed away from it, then it
             // from them, but for a sleeper or one riding with it.
-            var mover = self.lend_mob(id) else return
-            if not mover.living.body.no_physics and not unpushed.contains(other) {
-                let pushed = push_between(px, pz, mover.living.body.x, mover.living.body.z)
-                if let q = pushed {
-                    let (xa, za) = q
-                    self.player_pushes.push((other, -xa, -za))
-                    let ticking = ticking_at(blocks, mover.living.body.x, mover.living.body.z)
-                    if mover.living.body.passengers.is_empty() and mover.pushable_pushing(lf, f, blocks, ticking) {
-                        mover.living.body.push(xa, 0.0, za)
-                    }
+            let midx = self.at.get(id) else return
+            let range = self.sensor_range
+            var pushed_player: (f64, f64)? = none
+            var found_mob = false
+            if let slot = mut self.all[midx] {
+                match mut slot {
+                    Entity.Mob(mover) => {
+                        found_mob = true
+                        mover.sensor_range = range
+                        if not mover.living.body.no_physics and not unpushed.contains(other) {
+                            let pushed = push_between(px, pz, mover.living.body.x, mover.living.body.z)
+                            if let q = pushed {
+                                let (xa, za) = q
+                                pushed_player = some((-xa, -za))
+                                let ticking = ticking_at(blocks, mover.living.body.x, mover.living.body.z)
+                                if mover.living.body.passengers.is_empty() and mover.pushable_pushing(lf, f, blocks, ticking) {
+                                    mover.living.body.push(xa, 0.0, za)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
                 }
             }
-            self.give_back_mob(mover)
+            if not found_mob {
+                return
+            }
+            if let (pxa, pza) = pushed_player {
+                self.player_pushes.push((other, pxa, pza))
+            }
             if species == SULFUR_CUBE {
                 self.cube_contact(id, other, true, sounds.len())
             }
@@ -18321,17 +18445,19 @@ impl Entities {
     // `on` where it is.
     fn ghost(mut self, id: i32, on: bool) -> bool {
         let idx = self.at.get(id) else return false
-        let vex = match self.all[idx] {
-            some(Entity.Mob(m)) => m.species == VEX,
-            _ => false,
+        var vex = false
+        if let slot = mut self.all[idx] {
+            match mut slot {
+                Entity.Mob(m) => {
+                    if m.species == VEX {
+                        m.living.body.no_physics = on
+                        vex = true
+                    }
+                },
+                _ => {},
+            }
         }
-        if not vex {
-            return false
-        }
-        var m = self.lend_mob(id) else return false
-        m.living.body.no_physics = on
-        self.give_back_mob(m)
-        return true
+        return vex
     }
 
     // `Entity.push(entity)` of the mob `other` by the mob `pusher`: where `other` isn't asleep,
@@ -18339,46 +18465,65 @@ impl Entities {
     // what pushes it isn't pushed back (CAL-695), neither has no physics and they're far enough
     // apart across, each that may be pushed pushed away from the other.
     fn push_pair<B: CollisionBlocks + EntityTicking>(mut self, pusher: i32, other: i32, lf: LivingFacts, f: Facts, blocks: B) {
-        // What rides with it, down to what they all ride, isn't pushed by it,
-        // `isPassengerOfSameVehicle` (D708).
-        if self.root_vehicle(pusher) == self.root_vehicle(other) {
-            return
-        }
         let pidx = self.at.get(pusher) else return
         let oidx = self.at.get(other) else return
-        let (ax, az, a_no_phys, a_empty) = match self.all[pidx] {
-            some(Entity.Mob(a_ref)) => (a_ref.living.body.x, a_ref.living.body.z, a_ref.living.body.no_physics, a_ref.living.body.passengers.is_empty()),
+        let (ax, az, a_no_phys, a_empty, a_rides) = match self.all[pidx] {
+            some(Entity.Mob(a_ref)) => (a_ref.living.body.x, a_ref.living.body.z, a_ref.living.body.no_physics, a_ref.living.body.passengers.is_empty(), a_ref.living.body.vehicle != none),
             _ => return,
         }
         if a_no_phys {
             return
         }
-        let (ox, oz, o_skip, o_empty) = match self.all[oidx] {
-            some(Entity.Mob(o_ref)) => (o_ref.living.body.x, o_ref.living.body.z, o_ref.sleeping() or o_ref.species == SHULKER or o_ref.living.body.no_physics, o_ref.living.body.passengers.is_empty()),
+        let (ox, oz, o_skip, o_empty, o_rides) = match self.all[oidx] {
+            some(Entity.Mob(o_ref)) => (o_ref.living.body.x, o_ref.living.body.z, o_ref.sleeping() or o_ref.species == SHULKER or o_ref.living.body.no_physics, o_ref.living.body.passengers.is_empty(), o_ref.living.body.vehicle != none),
             _ => return,
         }
         if o_skip or (not o_empty and not a_empty) {
+            return
+        }
+        // What rides with it, down to what they all ride, isn't pushed by it,
+        // `isPassengerOfSameVehicle` (D708). When neither rides anything, their roots are their
+        // own IDs.
+        if pusher == other or ((a_rides or o_rides) and self.root_vehicle(pusher) == self.root_vehicle(other)) {
             return
         }
         let pushed = push_between(ox, oz, ax, az) else return
         let (xa, za) = pushed
         // What something rides isn't moved by a push, `!isVehicle()` (D710).
         if o_empty {
-            var o = self.lend_mob(other) else return
-            let other_ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
-            if o.pushable(lf, f, blocks, other_ticks) {
-                o.living.body.push(-xa, 0.0, -za)
+            if self.pushable_in_place(oidx, none, some((-xa, -za)), false, lf, f, blocks) == none {
+                return
             }
-            self.give_back_mob(o)
         }
         if a_empty {
-            var a = self.lend_mob(pusher) else return
-            let pusher_ticks = ticking_at(blocks, a.living.body.x, a.living.body.z)
-            if a.pushable_pushing(lf, f, blocks, pusher_ticks) {
-                a.living.body.push(xa, 0.0, za)
-            }
-            self.give_back_mob(a)
+            _ = self.pushable_in_place(pidx, none, some((xa, za)), true, lf, f, blocks)
         }
+    }
+
+    // The mob at `idx`'s `isPushable`, as `pushable` has it, or as its own push asks it,
+    // `pushable_pushing`, where `pushing`, and where it may be, its push by `push`, done where it
+    // is in `all` without lending or `move_section` (pushable checks and velocity pushes never
+    // change position, #32). `ticks` is used when already known, else computed via `ticking_at`.
+    fn pushable_in_place<B: CollisionBlocks + EntityTicking>(mut self, idx: usize, ticks: bool?, push: (f64, f64)?, pushing: bool, lf: LivingFacts, f: Facts, blocks: B) -> bool? {
+        let range = self.sensor_range
+        var result: bool? = none
+        if let slot = mut self.all[idx] {
+            match mut slot {
+                Entity.Mob(m) => {
+                    m.sensor_range = range
+                    let ticking = ticks ?? ticking_at(blocks, m.living.body.x, m.living.body.z)
+                    let may = if pushing { m.pushable_pushing(lf, f, blocks, ticking) } else { m.pushable(lf, f, blocks, ticking) }
+                    if may {
+                        if let (xa, za) = push {
+                            m.living.body.push(xa, 0.0, za)
+                        }
+                    }
+                    result = some(may)
+                },
+                _ => {},
+            }
+        }
+        return result
     }
 
     // How many of the mobs `mobs` and the players, less the `riders` of them riding, aren't riding
@@ -18451,10 +18596,7 @@ impl Entities {
         } else {
             return false
         }
-        var m = self.lend_mob(id) else return false
-        let p = m.pushable(lf, f, blocks, ticks)
-        self.give_back_mob(m)
-        return p
+        return self.pushable_in_place(idx, some(ticks), none, false, lf, f, blocks) ?? false
     }
 
     /// `EntitySelector.pushableBy`'s team rule (CAL-517): whether what's on the team `ours`, by
@@ -18566,22 +18708,34 @@ impl Entities {
             if self.root_vehicle(other) == self.root_of(me) {
                 continue
             }
-            var o = self.lend_mob(other) else continue
-            if not o.sleeping() and not o.living.body.no_physics {
-                let away = push_between(o.living.body.x, o.living.body.z, x, z)
-                if let q = away {
-                    let (xa, za) = q
-                    let ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
-                    if o.living.body.passengers.is_empty() and o.pushable(lf, f, blocks, ticks) {
-                        o.living.body.push(-xa, 0.0, -za)
-                    }
-                    if pushed {
-                        self.player_pushes.push((me, xa, za))
-                        self.push_turns.push((other, false, xa, za))
-                    }
+            let oidx = self.at.get(other) else continue
+            let range = self.sensor_range
+            var player_push: (f64, f64)? = none
+            if let slot = mut self.all[oidx] {
+                match mut slot {
+                    Entity.Mob(o) => {
+                        o.sensor_range = range
+                        if not o.sleeping() and not o.living.body.no_physics {
+                            let away = push_between(o.living.body.x, o.living.body.z, x, z)
+                            if let q = away {
+                                let (xa, za) = q
+                                let ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
+                                if o.living.body.passengers.is_empty() and o.pushable(lf, f, blocks, ticks) {
+                                    o.living.body.push(-xa, 0.0, -za)
+                                }
+                                if pushed {
+                                    player_push = some((xa, za))
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
                 }
             }
-            self.give_back_mob(o)
+            if let (xa, za) = player_push {
+                self.player_pushes.push((me, xa, za))
+                self.push_turns.push((other, false, xa, za))
+            }
         }
         return found
     }
@@ -19593,7 +19747,13 @@ impl Entities {
     // with, `canBeCollidedWith`, but those that ride with it.
     fn hard_boxes_in(self, id: i32, area: Aabb) -> List<Aabb> {
         var out = List<Aabb>()
+        if not self.any_boats {
+            return out
+        }
         let root = self.root_vehicle(id)
+        if let fast = self.fast_hard_boxes(area, id, some(root), false) {
+            return fast
+        }
         for other in self.found(area, id, BOATS | 8) {
             if self.root_vehicle(other) == root {
                 continue
