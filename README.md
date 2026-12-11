@@ -19,9 +19,9 @@ Phase 5 made the world: chunks, storage, regions and worldgen. On the [benchmark
 - **Worldgen matches vanilla.** The Overworld, the Nether and the End pass the worldgen suites on the rig's seed grid. With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's; the blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either.
 - **Worlds round-trip** between vanilla and Calcite, and worldgen, lighting and chunk I/O give identical results on one thread and on many from the same input log.
 - **Generation:** on the [worldgen benchmark](bench/README.md#worldgen-benchmark) (Minecraft 26.3 on Linux, median of 3 rotating passes), with Terralith and Terratonic, set up as C2ME's own benchmark is, Calcite pregenerates 239.5 chunks a second through the whole server on one thread, 1,398.0 on 8 and 1,771.6 on 32. On the same machine, C2ME makes 57.2, 442.8 and 848.7, Paper 60.9, 369.3 and 398.7, and vanilla 40.4, 86.5 and 90.2. Without the packs, Calcite makes 484.9 chunks a second on one thread and 3,824.4 on 32 (against C2ME's 82.8 and 1,265.4, Paper's 90.1 and 796.9, and vanilla's 63.1 and 253.0).
-- **A real client:** Mojang's client joining a new world at view distance 32 has all 3,725 chunks in 3.1 s. Flying at 25 times vanilla's speed, 269 blocks a second, it has 97.9% of its view on average and never less than 90.7%.
-- **Memory:** the server holds 77 MiB idle, 365 MiB with one still view-32 player, and at most 1,117 MiB while that player flies at 25×.
-- **Light** is 1.6 to 1.8 times as fast as vanilla's engine on the rig's terrain workloads, with the same light to the nibble.
+- **A real client:** Mojang's client joining a new world at view distance 32 has all 3,725 chunks in 3.2 s. Flying at 25 times vanilla's speed, 269 blocks a second, it has 98.4% of its view on average and never less than 93.6%.
+- **Memory:** the server holds 176 MiB idle, 791 MiB with one still view-32 player, and at most 1,365 MiB while that player flies at 25×.
+- **Light** is 1.4 to 1.6 times as fast as vanilla's engine on the rig's terrain workloads, with the same light to the nibble.
 
 Acta board: aaen-studios/calcite ([open](https://acta.aaenz.no/aaen-studios/calcite)). Calx has its own board, aaen-studios/clx ([open](https://acta.aaenz.no/aaen-studios/clx)). The phase gates live here.
 
