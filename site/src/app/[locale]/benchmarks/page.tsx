@@ -14,7 +14,6 @@ import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, trail } from '@/lib/ld';
 import { meta } from '@/lib/meta';
-import { phases } from '@/lib/repo';
 import { SITE } from '@/lib/site';
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
@@ -64,21 +63,18 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 	const intl = INTL_LOCALE[locale];
 	const f1 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 	const f2 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-	const f3 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 3, maximumFractionDigits: 3 });
 	const n0 = (v: number) => Math.round(v).toLocaleString(intl);
 	const lp = (p: string) => localePath(locale, p);
 
 	const CONTENTS = [
-		['bots', bm.contents.bots],
 		['client', bm.contents.client],
 		['worldgen', bm.contents.worldgen],
 		['light', bm.contents.light],
 		['run', bm.contents.run],
 	] as const;
 
-	const M = DATA.machine, C = DATA.flight, B = DATA.bots;
+	const M = DATA.machine, C = DATA.flight;
 	const f25 = C.runs['25'], f100 = C.runs['100'];
-	const others = phases().phases.find((p) => p.n === 8)?.state !== 'done';
 
 	return (
 		<>
@@ -101,50 +97,6 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 							))}
 						</nav>
 					</PageHead>
-
-					{/* ---- 100 players ---- */}
-					<Section>
-						<SectionHead
-							split
-							id="bots"
-							title={bm.bots.title}
-							lead={<p>{tpl(bm.bots.lead, { rate: B.scenario.rate, seconds: B.scenario.seconds, view: B.scenario.view, runs: B.runs })}</p>}
-						/>
-						<Stats
-							items={[
-								{ label: bm.bots.statMeanLabel, value: `${f3(B.windows.mean)} ms`, note: bm.bots.statMeanNote },
-								{ label: bm.bots.statP99Label, value: `${f3(B.windows.p99)} ms`, note: tpl(bm.bots.statP99Note, { max: f3(B.windows.max) }) },
-								{ label: bm.bots.statJoinLabel, value: `${n0(B.windows.joinMs)} ms`, note: bm.bots.statJoinNote },
-								{ label: bm.bots.statMemLabel, value: `${n0(B.windows.mem)} MiB`, note: bm.bots.statMemNote },
-							]}
-						/>
-						<div className={cn('mt-10', SPLIT_XL)}>
-							<div className="overflow-x-auto">
-								<Table
-									className={NUMS}
-									columns={[{ label: '' }, { label: bm.bots.colWin, num: true }, { label: bm.bots.colLinux, num: true }]}
-									rows={[
-										[bm.bots.rows[0], `${f3(B.windows.mean)} ms`, `${f3(B.linux.mean)} ms`],
-										[bm.bots.rows[1], `${f3(B.windows.p99)} ms`, `${f3(B.linux.p99)} ms`],
-										[bm.bots.rows[2], `${f3(B.windows.max)} ms`, `${f3(B.linux.max)} ms`],
-										[bm.bots.rows[3], f2(B.windows.tps), f2(B.linux.tps)],
-										[bm.bots.rows[4], `${f3(B.windows.joinMean)} ms`, `${f3(B.linux.joinMean)} ms`],
-										[bm.bots.rows[5], `${n0(B.windows.joinMs)} ms`, `${n0(B.linux.joinMs)} ms`],
-										[bm.bots.rows[6], `${f2(B.windows.cpu)} s`, `${f2(B.linux.cpu)} s`],
-										[bm.bots.rows[7], `${f1(B.windows.mem)} MiB`, `${f1(B.linux.mem)} MiB`],
-										[bm.bots.rows[8], n0(B.windows.chunks), n0(B.linux.chunks)],
-									]}
-								/>
-							</div>
-							<div>
-								<p className="max-w-[72ch] leading-relaxed">
-									{bm.bots.prose}
-									{others && bm.bots.proseOthers}
-								</p>
-								<Src file="bots-windows.json" commit={B.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
-							</div>
-						</div>
-					</Section>
 
 					{/* ---- a real client ---- */}
 					<Section>
@@ -191,7 +143,7 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 								</div>
 							</Disclosure>
 						</div>
-						<Src file="client-windows.json" commit={C.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
+						<Src file={C.file} commit={C.commit} recordedIn={bm.recordedIn} atCommit={bm.atCommit} />
 					</Section>
 
 					{/* ---- worldgen (vanilla & data packs) ---- */}
@@ -245,14 +197,12 @@ export default async function Benchmarks({ params }: { params: Promise<{ locale:
 								lang="sh"
 								code={[
 									bm.run.comments[0],
-									'calx bench/run.calx --record',
-									bm.run.comments[1],
 									'calx bench/client.calx --record',
-									bm.run.comments[2],
+									bm.run.comments[1],
 									'calx bench/worldgen.calx --passes 3 --threads 1,2,4,8,16,32 --record',
-									bm.run.comments[3],
+									bm.run.comments[2],
 									'calx bench/terralith.calx --no-packs --record',
-									bm.run.comments[4],
+									bm.run.comments[3],
 									'calx rig/runner/light_timing.calx',
 								].join('\n')}
 							/>

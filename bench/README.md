@@ -1,16 +1,17 @@
 ---
 title: Benchmarks
-description: How Calcite's server is timed with 100 bot players, generating a world with Terralith and Terratonic beside vanilla, Paper and C2ME on the same machine, and without them, with Mojang's own client joining and flying at 25 and 100 times vanilla's speed, and with its light engine against vanilla's, how to run each, and the results.
+description: How Calcite's server is timed with 100 bot players, generating a world with Terralith and Terratonic beside vanilla, Paper and C2ME on the same machine, and without them, with Mojang's own client joining and flying at 25 and 100 times vanilla's speed, and with its light engine against vanilla's, and its region runtime on 1 to 32 threads, how to run each, and the results.
 ---
 
 # Benchmarks
 
-Four, each run on the server's release build:
+Five, each run on the server's release build:
 
 - [the bots](#bot-benchmark), which time the server with 100 players on it;
 - [worldgen](#worldgen-benchmark), which times generating a world with Terralith and Terratonic, set up as C2ME's own benchmark is, beside vanilla, Paper and C2ME on the same machine, and without the packs;
 - [a real client](#a-real-client), Mojang's own, joining a new world at view distance 32 and flying over it at 25 and 100 times vanilla's speed, with the server's memory;
-- [light](#light), Calcite's light engine against vanilla's.
+- [light](#light), Calcite's light engine against vanilla's;
+- [regions](#regions), the runtime that ticks regions in parallel, on 1 to 32 threads.
 
 ## Bot benchmark
 
@@ -173,38 +174,40 @@ calx bench/client.calx                # a join and flights at 25 and 100 times v
 calx bench/client.calx --record       # the same, written to bench/results/client-<platform>.json
 ```
 
-The bots pace themselves as the server lets them. A real player's client asks for chunks as fast as it takes them in, renders them, and flies over them, so what a player gets is measured with Mojang's own 26.3 client, through the rig's [`realclient.calx`](../rig/README.md#a-real-client) ([D162](../docs/decisions.md)). For each speed, [`client.calx`](client.calx) starts the release server on a new world, with C2ME's seed, and the client joins at render and view distance 32:
+The bots pace themselves as the server lets them. A real player's client asks for chunks as fast as it takes them in, renders them, and flies over them, so what a player gets is measured with Mojang's own 26.4 client, through the rig's [`realclient.calx`](../rig/README.md#a-real-client) ([D162](../docs/decisions.md)). For each speed, [`client.calx`](client.calx) starts the release server on a new world, with C2ME's seed, and the client joins at render and view distance 32:
 
 1. Its join is timed through the rig's relay: the chunks it's sent, and when it had 95% of them and all.
 2. Once the chunks have stopped coming for 3 seconds, and 15 more have passed, the server's memory is read as a still player's.
 3. The client types `/calcite flyspeed`, takes off and flies forward for 30 seconds. Four times a second the relay counts how much of the circle of 32 chunks about the player the client has, and how far the nearest chunk it doesn't have is. The server's ticks come from its `--tick-times` file.
 4. It stops, and the chunks have up to a minute to catch up.
 
-Memory is the server's working set on Windows: before the client joined, 15 seconds after the server was ready, then with the player still, and the most it had, which is the flight's peak. It needs a desktop and a launcher that has run 26.3, and takes the client's window to the front while it flies, so it isn't in CI.
+Memory is the server's resident set on Linux (working set on Windows): before the client joined, 15 seconds after the server was ready, then with the player still, and the most it had, which is the flight's peak. It needs a desktop and a launcher that has run 26.4, and takes the client's window to the front while it flies, so it isn't in CI.
 
 ### Results
 
-On the reference machine, Windows 11, recorded in [`results/client-windows.json`](results/client-windows.json) at commit 565d961 with Calx 5bc903e. The server has 31 generator workers, its default. The view is the 3,209 chunks within 32 of the player's.
+On the reference machine, Linux, Minecraft 26.4, recorded in [`results/client-linux.json`](results/client-linux.json) at commit 5a670b3 (server code from 101d1ef) with Calx 662de4a. The server uses its default worker cap (16 generator workers in live play). The view is the 3,209 chunks within 32 of the player's.
 
 | | 25× | 100× |
 | --- | --- | --- |
-| Join: the client had 95% of its 3,725 chunks | 2.98 s | 2.98 s |
-| Join: the client had all of them | 3.10 s | 3.09 s |
-| Flight speed | 269 blocks a second | 1,075 blocks a second |
-| Chunks sent a second while flying | 1,117 | 1,193 |
-| The view the client had, mean | 97.9% | 12.5% |
-| The view the client had, least | 90.7% | 0.4% |
+| Join: the client had 95% of its 3,725 chunks | 3.07 s | 3.12 s |
+| Join: the client had all of them | 3.21 s | 3.22 s |
+| Flight speed | 269 blocks a second | 1,077 blocks a second |
+| Chunks sent a second while flying | 1,131 | 598 |
+| The view the client had, mean | 98.4% | 8.1% |
+| The view the client had, least | 93.6% | 0.0% |
 | The nearest chunk it didn't have, median | 30.0 chunks away | 0.0 |
-| MSPT while flying, mean | 4.88 ms | 5.95 ms |
-| MSPT while flying, p99 | 14.89 ms | 11.37 ms |
-| MSPT while flying, max | 30.19 ms | 15.17 ms |
-| Memory, idle | 76.6 MiB | 76.6 MiB |
-| Memory, a still view-32 player | 365.0 MiB | 366.1 MiB |
-| Memory, at the most | 1,117 MiB | 1,126 MiB |
+| MSPT while flying, mean | 31.28 ms | 24.50 ms |
+| MSPT while flying, p99 | 72.14 ms | 89.89 ms |
+| MSPT while flying, max | 108.62 ms | 204.64 ms |
+| Memory, idle | 176.3 MiB | 175.3 MiB |
+| Memory, a still view-32 player | 790.8 MiB | 818.1 MiB |
+| Memory, at the most | 1,365 MiB | 1,268 MiB |
 
-At 25 times vanilla's speed the client has nearly all of its view the whole flight, and what it lacks is at the edge: the nearest missing chunk is 30 chunks away at the median, and never nearer than 23. At 100 times it flies 67 chunks a second, so the circle ahead of it needs about 4,360 new chunks a second, more than twice the 2,022 a second the server generated on 32 workers in [the worldgen benchmark](#worldgen-benchmark), and the player outruns its chunks within the first seconds. It was sent 1,193 chunks a second as it flew, where at 815d1cc it was sent 990, so it had 12.5% of its view on average, not 8.6%. The generator drops what nothing wants any more as the player goes past it ([D243](../docs/decisions.md)). The client is told to forget each chunk that leaves its view, sent or not, as vanilla tells it: 122,701 at 100×.
+At 25 times vanilla's speed the client has nearly all of its view the whole flight, and what it lacks is at the edge: the nearest missing chunk is 30 chunks away at the median, and never nearer than 26. At 100 times it flies 67 chunks a second, so the circle ahead of it needs about 4,360 new chunks a second, more than 32 workers generate in [the worldgen benchmark](#worldgen-benchmark), and the player outruns its chunks within the first seconds. The generator drops what nothing wants any more as the player goes past it ([D243](../docs/decisions.md)). The client is told to forget each chunk that leaves its view, sent or not, as vanilla tells it: 131,709 at 100×.
 
-The peak is the generator's, while it's making a thousand chunks a second, and it's handed back once the workers go quiet ([D226, D228](../docs/decisions.md)). A still player costs about 288 MiB over idle: the chunks it's sent and the border the server holds about them, with their blocks, light and what else they hold.
+Compared to the earlier pre-Phase-6 Windows 11 26.3 run in [`results/client-windows.json`](results/client-windows.json) at commit 565d961 (4.88 ms mean at 25×, 76.6 MiB idle, 365.0 MiB still, 1,117 MiB peak), the server now runs full Phase 6 simulation on every newly generated chunk (post-processing, fluid and block ticks, natural mob spawning, random ticks, entity tracking and ticking, and the rescue journal) while holding 98.4% view coverage at 269 blocks a second.
+
+The peak is the generator's, while it's making over a thousand chunks a second, and it's handed back once the workers go quiet ([D226, D228](../docs/decisions.md)). A still view-32 player costs about 615 MiB over idle on Linux RSS: the chunks it's sent and the border the server holds about them, with their blocks, light, POIs, scheduled ticks and entities.
 
 ## Light
 
@@ -212,16 +215,41 @@ The peak is the generator's, while it's making a thousand chunks a second, and i
 calx rig/runner/light_timing.calx    # Calcite's light engine against vanilla's, 15 runs of each workload
 ```
 
-[`light_timing.calx`](../rig/runner/light_timing.calx) runs the rig's `light` probe on vanilla's server and on Calcite, each a few times to warm up and then 15 times, with three workloads: a flat 9×9 chunks, 7×7 chunks of random terrain, and the same with 5,000 random edits relit. Each is run twice, once whole and once with only its chunks and blocks, so the difference is the light. It says whether both engines' light came out the same, which the probe also checks nibble for nibble.
+[`light_timing.calx`](../rig/README.md) runs the rig's `light` probe on vanilla's server and on Calcite, each a few times to warm up and then 15 times, with three workloads: a flat 9×9 chunks, 7×7 chunks of random terrain, and the same with 5,000 random edits relit. Each is run twice, once whole and once with only its chunks and blocks, so the difference is the light. It says whether both engines' light came out the same, which the probe also checks nibble for nibble.
 
 ### Results
 
-On the reference machine, Windows 11, at commit 565d961 with Calx 5bc903e, the median of 15 runs each; the light is the run with it less the run without:
+On the reference machine, Linux, Minecraft 26.4, at commit 101d1ef with Calx 662de4a, the median of 15 runs each; the light is the run with it less the run without:
 
 | Workload | Vanilla | Calcite | Calcite is |
 | --- | --- | --- | --- |
-| Flat, 9×9 chunks | 4.10 ms | 3.72 ms | 1.10× as fast |
-| Terrain, 7×7 chunks | 252.4 ms | 141.7 ms | 1.78× as fast |
-| Terrain, 7×7 chunks, 5,000 edits relit | 311.1 ms | 194.7 ms | 1.60× as fast |
+| Flat, 9×9 chunks | 5.43 ms | 3.66 ms | 1.49× as fast |
+| Terrain, 7×7 chunks | 200.55 ms | 127.04 ms | 1.58× as fast |
+| Terrain, 7×7 chunks, 5,000 edits relit | 259.85 ms | 182.74 ms | 1.42× as fast |
 
-Both engines' light came out the same in every workload. A flat world's light is the sky's, a level at a time, so there's little to do either way. Both engines take the same steps, the ones each case lists, on the probe's one thread; how the server batches light on a thread of its own ([D264, D265](../docs/decisions.md)) isn't part of what's timed.
+Both engines' light came out the same in every workload. A flat world's light is the sky's, a level at a time, so there's little to do either way. Earlier at commit 565d961 (26.3), the terrain workloads measured 252.4 / 141.7 ms (1.78×) and 311.1 / 194.7 ms (1.60×). Both engines take the same steps, the ones each case lists, on the probe's one thread; how the server batches light on a thread of its own ([D264, D265](../docs/decisions.md)) isn't part of what's timed.
+
+## Regions
+
+```sh
+calx run --release src/rig/regions_bench.calx                     # 1 to 32 threads, 3 runs each
+calx run --release src/rig/regions_bench.calx -- --threads 1,4 --players 16 --csv regions.csv
+```
+
+[`regions_bench.calx`](../src/rig/regions_bench.calx) times `server.regions`, the runtime that ticks regions in parallel ([D2273](../docs/decisions.md), [CAL-101](https://acta.aaenz.no/aaen-studios/calcite#CAL-101)), on the simulated world its lockstep test uses (`src/test/support/region_sim.calx`), not on the server: the game's own tick still runs as one region. 64 players stand 40 chunks apart on an 8 by 8 grid, each a region of their own with a simulation distance of 12 chunks. 150 bodies start around each, and every tick each body moves, does 600 rounds of xorshift, and now and then makes another, taking an entity ID, a unique seed and a loot draw from the lent state; bodies that cross into another region's chunks are handed off at the barrier, and each region mails the others in its dimension. Each thread count runs the same script 3 times after 40 ticks of warm-up, 300 ticks timed, and the world's digest must be the same after every tick on every thread count, or the run stops.
+
+### Results
+
+On an i9-13900K (8 performance cores with 2 threads each, 16 efficiency cores) under Linux, at commit 569b7c2 with Calx 0.1.0-nightly.202612091728, the median of 3 runs each, while other work kept the machine's load average near 10:
+
+| Threads | MSPT, mean | MSPT, p99 | Barrier, mean | Speed-up |
+| --- | --- | --- | --- | --- |
+| 1 | 14.303 ms | 24.045 ms | 0.084 ms | 1.00× |
+| 2 | 7.338 ms | 12.109 ms | 0.081 ms | 1.95× |
+| 4 | 3.781 ms | 6.370 ms | 0.074 ms | 3.78× |
+| 8 | 2.111 ms | 3.637 ms | 0.074 ms | 6.78× |
+| 16 | 1.274 ms | 2.163 ms | 0.068 ms | 11.23× |
+| 24 | 1.028 ms | 1.977 ms | 0.083 ms | 13.91× |
+| 32 | 1.182 ms | 2.428 ms | 0.099 ms | 12.10× |
+
+The world came out the same on each, after each of the 340 ticks, with 35,469 bodies at the end and 11 of them in no region's chunks, so the global actor's. The barrier, which collects the mail, adopts the handoffs, lays out the regions and lends the state again, costs under 0.1 ms with 64 regions. Past 16 threads the rest runs on efficiency cores and on what the machine's other work leaves, and at 32 the threads contend with that work, so the tick gets slower again; an earlier sweep the same minute measured 1.60×, 3.27×, 11.25×, 12.94× and 9.99× at 2, 4, 16, 24 and 32 threads, so the numbers past 16 move a few tenths with the load.

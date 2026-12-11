@@ -1,0 +1,565 @@
+module rig.runner.realclient_keys
+
+// Plays a real client a little on Linux (Hyprland + /dev/uinput), matching realclient_keys.ps1:
+// F3, a screenshot, a walk and a jump, another screenshot, a chat message, and a last screenshot.
+// With --shot, only a screenshot with the debug screen on. With --fly, a flight instead:
+// `/calcite flyspeed` typed in the chat, a double jump to fly, a climb, then forward for
+// --seconds; it says "flying" as it starts forward and "stopped" as it lets go. Keys go only to
+// the client's own window: before each, that window must be active in Hyprland, or this releases
+// held keys and stops without sending another.
+
+import std.c.{CLibrary}
+import std.cli.{cli}
+import std.env.{os, variable}
+import std.io.{flush}
+import std.json
+import std.json.{Json}
+import std.process.{Command, exit}
+import std.thread
+import std.time.{Instant}
+
+const O_WRONLY: i32 = 1
+const EV_SYN: u16 = 0
+const EV_KEY: u16 = 1
+const SYN_REPORT: u16 = 0
+const BUS_VIRTUAL: u16 = 6
+
+// Linux x86_64/arm64 uinput ioctls (`_IO('U', 1/2)`, `_IOW('U', 3, struct uinput_setup)`,
+// `_IOW('U', 100/101, int)`).
+const UI_DEV_CREATE: u64 = 0x5501
+const UI_DEV_DESTROY: u64 = 0x5502
+const UI_DEV_SETUP: u64 = 0x405c5503
+const UI_SET_EVBIT: u64 = 0x40045564
+const UI_SET_KEYBIT: u64 = 0x40045565
+
+// Linux input-event-codes.h keycodes.
+const KEY_1: u16 = 2
+const KEY_2: u16 = 3
+const KEY_3: u16 = 4
+const KEY_4: u16 = 5
+const KEY_5: u16 = 6
+const KEY_6: u16 = 7
+const KEY_7: u16 = 8
+const KEY_8: u16 = 9
+const KEY_9: u16 = 10
+const KEY_0: u16 = 11
+const KEY_MINUS: u16 = 12
+const KEY_Q: u16 = 16
+const KEY_W: u16 = 17
+const KEY_E: u16 = 18
+const KEY_R: u16 = 19
+const KEY_T: u16 = 20
+const KEY_Y: u16 = 21
+const KEY_U: u16 = 22
+const KEY_I: u16 = 23
+const KEY_O: u16 = 24
+const KEY_P: u16 = 25
+const KEY_ENTER: u16 = 28
+const KEY_A: u16 = 30
+const KEY_S: u16 = 31
+const KEY_D: u16 = 32
+const KEY_F: u16 = 33
+const KEY_G: u16 = 34
+const KEY_H: u16 = 35
+const KEY_J: u16 = 36
+const KEY_K: u16 = 37
+const KEY_L: u16 = 38
+const KEY_LEFTSHIFT: u16 = 42
+const KEY_Z: u16 = 44
+const KEY_X: u16 = 45
+const KEY_C: u16 = 46
+const KEY_V: u16 = 47
+const KEY_B: u16 = 48
+const KEY_N: u16 = 49
+const KEY_M: u16 = 50
+const KEY_DOT: u16 = 52
+const KEY_SLASH: u16 = 53
+const KEY_SPACE: u16 = 57
+const KEY_F2: u16 = 60
+const KEY_F3: u16 = 61
+
+const DEVICE_NAME: str = "calcite-realclient-keys"
+
+fn sleep_ms(ms: i64) {
+    if ms > 0 {
+        unsafe { thread.sleep(u64.wrap(ms) * 1000000u64) }
+    }
+}
+
+fn say(line: String) {
+    println(line)
+    flush()
+}
+
+fn hyprctl(args: List<String>) -> String? {
+    let out = match Command.new(String("hyprctl")).args(args).output() {
+        ok(o) => o,
+        err(_) => return none,
+    }
+    if out.status.code != some(0) {
+        return none
+    }
+    return String.from_utf8(out.stdout)
+}
+
+fn hyprctl_json(args: List<String>) -> Json? {
+    let text = hyprctl(args) else {
+        return none
+    }
+    return match json.parse(text) {
+        ok(v) => some(v),
+        err(_) => none,
+    }
+}
+
+fn member(v: Json, key: str) -> Json {
+    return v.get(String(key)) ?? Json.Null
+}
+
+fn find_client_address(pid: u32) -> String? {
+    let clients = hyprctl_json([String("clients"), String("-j")]) else {
+        return none
+    }
+    for i in 0..clients.len() {
+        let c = clients.at(i) ?? Json.Null
+        let p = member(c.copy(), "pid").as_u64() ?? 0
+        if p == u64(pid) {
+            let addr = member(c.copy(), "address").as_str() ?? String("")
+            if not addr.is_empty() {
+                return some(addr)
+            }
+        }
+    }
+    return none
+}
+
+fn active_window() -> (u32, String) {
+    let win = hyprctl_json([String("activewindow"), String("-j")]) else {
+        return (0u32, String(""))
+    }
+    let pid = u32.wrap(member(win.copy(), "pid").as_u64() ?? 0)
+    let cls = member(win, "class").as_str() ?? String("")
+    return (pid, cls)
+}
+
+fn focus_window(addr: String) {
+    _ = hyprctl([String("dispatch"), String("focuswindow"), "address:{addr}"])
+}
+
+fn virtual_keymap() -> String {
+    let devs = hyprctl_json([String("devices"), String("-j")]) else {
+        return String("")
+    }
+    let kbs = member(devs, "keyboards")
+    var fallback = String("")
+    for i in 0..kbs.len() {
+        let kb = kbs.at(i) ?? Json.Null
+        let name = member(kb.copy(), "name").as_str() ?? String("")
+        let km = member(kb.copy(), "active_keymap").as_str() ?? String("")
+        if name == DEVICE_NAME and not km.is_empty() {
+            return km
+        }
+        if (member(kb, "main").as_bool() ?? false) and not km.is_empty() {
+            fallback = km
+        } else if fallback.is_empty() and not km.is_empty() {
+            fallback = km
+        }
+    }
+    return fallback
+}
+
+fn is_iso_slash_layout(keymap: String) -> bool {
+    let lower = keymap.to_lower_root()
+    for lang in ["norwegian", "swedish", "danish", "finnish", "german", "spanish", "portuguese", "italian", "icelandic"] {
+        if lower.contains(lang) {
+            return true
+        }
+    }
+    return false
+}
+
+fn push_u16_le(buf: mut List<u8>, v: u16) {
+    let x = u32(v)
+    buf.push(u8.wrap(x & 0xffu32))
+    buf.push(u8.wrap((x >> 8) & 0xffu32))
+}
+
+fn push_u32_le(buf: mut List<u8>, v: u32) {
+    buf.push(u8.wrap(v & 0xffu32))
+    buf.push(u8.wrap((v >> 8) & 0xffu32))
+    buf.push(u8.wrap((v >> 16) & 0xffu32))
+    buf.push(u8.wrap((v >> 24) & 0xffu32))
+}
+
+struct Uinput {
+    lib: CLibrary
+    fd: i32
+    created: bool
+}
+
+fn all_keycodes() -> List<u16> {
+    return [
+        KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0, KEY_MINUS,
+        KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P, KEY_ENTER,
+        KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L, KEY_LEFTSHIFT,
+        KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M, KEY_DOT, KEY_SLASH, KEY_SPACE,
+        KEY_F2, KEY_F3,
+    ]
+}
+
+impl Uinput {
+    fn open() -> Uinput!String {
+        let lib = match unsafe { CLibrary.open(String("libc.so.6")) } {
+            ok(l) => l,
+            err(e) => fail "opening libc.so.6: {e}",
+        }
+        var dev = String("/dev/uinput").to_bytes()
+        dev.push(0)
+        let fd = unsafe {
+            let f = lib.symbol(String("open")).to_fn<extern "C" fn(*const u8, i32) -> i32>()
+            f(dev.as_ptr(), O_WRONLY)
+        }
+        if fd < 0 {
+            unsafe { lib.close() }
+            fail String("can't open /dev/uinput for writing")
+        }
+        var u = Uinput { lib: lib, fd: fd, created: false }
+        if u.ioctl_int(UI_SET_EVBIT, i32(EV_KEY)) < 0 {
+            u.destroy()
+            fail String("uinput UI_SET_EVBIT failed")
+        }
+        for code in all_keycodes() {
+            if u.ioctl_int(UI_SET_KEYBIT, i32(code)) < 0 {
+                u.destroy()
+                fail "uinput UI_SET_KEYBIT({code}) failed"
+            }
+        }
+        var setup: List<u8> = []
+        push_u16_le(mut setup, BUS_VIRTUAL)
+        push_u16_le(mut setup, 0x1234u16)
+        push_u16_le(mut setup, 0x5678u16)
+        push_u16_le(mut setup, 1u16)
+        let name_bytes = String(DEVICE_NAME).to_bytes()
+        for i in 0usize..80 {
+            setup.push(if i < name_bytes.len() { name_bytes[i] } else { 0u8 })
+        }
+        push_u32_le(mut setup, 0u32)
+        if u.ioctl_bytes(UI_DEV_SETUP, setup) < 0 {
+            u.destroy()
+            fail String("uinput UI_DEV_SETUP failed")
+        }
+        if u.ioctl_int(UI_DEV_CREATE, 0) < 0 {
+            u.destroy()
+            fail String("uinput UI_DEV_CREATE failed")
+        }
+        u.created = true
+        return u
+    }
+
+    fn ioctl_int(self, req: u64, val: i32) -> i32 {
+        return unsafe {
+            let f = self.lib.symbol(String("ioctl")).to_fn<extern "C" fn(i32, u64, i32) -> i32>()
+            f(self.fd, req, val)
+        }
+    }
+
+    fn ioctl_bytes(self, req: u64, data: List<u8>) -> i32 {
+        return unsafe {
+            let f = self.lib.symbol(String("ioctl")).to_fn<extern "C" fn(i32, u64, *const u8) -> i32>()
+            f(self.fd, req, data.as_ptr())
+        }
+    }
+
+    fn emit(self, kind: u16, code: u16, value: i32) {
+        var ev: List<u8> = []
+        for _ in 0..16 {
+            ev.push(0u8)
+        }
+        push_u16_le(mut ev, kind)
+        push_u16_le(mut ev, code)
+        push_u32_le(mut ev, u32.wrap(value))
+        unsafe {
+            let f = self.lib.symbol(String("write")).to_fn<extern "C" fn(i32, *const u8, usize) -> i64>()
+            _ = f(self.fd, ev.as_ptr(), ev.len())
+        }
+    }
+
+    fn send(self, code: u16, value: i32) {
+        self.emit(EV_KEY, code, value)
+        self.emit(EV_SYN, SYN_REPORT, 0)
+    }
+
+    fn destroy(mut self) {
+        if self.fd >= 0 {
+            if self.created {
+                _ = self.ioctl_int(UI_DEV_DESTROY, 0)
+                self.created = false
+            }
+            unsafe {
+                let f = self.lib.symbol(String("close")).to_fn<extern "C" fn(i32) -> i32>()
+                _ = f(self.fd)
+            }
+            self.fd = -1
+        }
+    }
+}
+
+struct Driver {
+    pid: u32
+    uinput: Uinput
+    iso_slash: bool
+}
+
+impl Driver {
+    fn in_front(mut self, held: u16?) {
+        let (owner, cls) = active_window()
+        if owner != self.pid {
+            if let code = held {
+                self.uinput.send(code, 0)
+            }
+            self.uinput.destroy()
+            let extra = if owner != 0 { " ({cls}'s is, process {owner}; the client's is {self.pid})" } else { String("") }
+            say("the client's window isn't in front{extra}, so no more keys")
+            exit(3)
+        }
+    }
+
+    fn down(mut self, code: u16) {
+        self.in_front(none)
+        self.uinput.send(code, 1)
+    }
+
+    fn up(self, code: u16) {
+        self.uinput.send(code, 0)
+    }
+
+    fn key(mut self, code: u16, hold_ms: i64) {
+        self.down(code)
+        sleep_ms(hold_ms)
+        self.up(code)
+        sleep_ms(60)
+    }
+
+    fn type_text(mut self, text: String) {
+        for c in text.chars() {
+            let mapped = key_for_char(c, self.iso_slash)
+            let (shift, code) = mapped else {
+                self.uinput.destroy()
+                say("the client's keyboard layout has no key for '{c}'")
+                exit(4)
+            }
+            if shift {
+                self.down(KEY_LEFTSHIFT)
+            }
+            self.key(code, 30)
+            if shift {
+                self.up(KEY_LEFTSHIFT)
+            }
+        }
+    }
+}
+
+fn key_for_char(c: char, iso_slash: bool) -> (bool, u16)? {
+    if c >= 'A' and c <= 'Z' {
+        let lower = "{c}".to_lower_root()
+        for lc in lower.chars() {
+            if let (_, code) = key_for_char(lc, iso_slash) {
+                return some((true, code))
+            }
+        }
+        return none
+    }
+    let code: u16? = match c {
+        'a' => some(KEY_A),
+        'b' => some(KEY_B),
+        'c' => some(KEY_C),
+        'd' => some(KEY_D),
+        'e' => some(KEY_E),
+        'f' => some(KEY_F),
+        'g' => some(KEY_G),
+        'h' => some(KEY_H),
+        'i' => some(KEY_I),
+        'j' => some(KEY_J),
+        'k' => some(KEY_K),
+        'l' => some(KEY_L),
+        'm' => some(KEY_M),
+        'n' => some(KEY_N),
+        'o' => some(KEY_O),
+        'p' => some(KEY_P),
+        'q' => some(KEY_Q),
+        'r' => some(KEY_R),
+        's' => some(KEY_S),
+        't' => some(KEY_T),
+        'u' => some(KEY_U),
+        'v' => some(KEY_V),
+        'w' => some(KEY_W),
+        'x' => some(KEY_X),
+        'y' => some(KEY_Y),
+        'z' => some(KEY_Z),
+        '0' => some(KEY_0),
+        '1' => some(KEY_1),
+        '2' => some(KEY_2),
+        '3' => some(KEY_3),
+        '4' => some(KEY_4),
+        '5' => some(KEY_5),
+        '6' => some(KEY_6),
+        '7' => some(KEY_7),
+        '8' => some(KEY_8),
+        '9' => some(KEY_9),
+        ' ' => some(KEY_SPACE),
+        '.' => some(KEY_DOT),
+        '/' => return some((iso_slash, if iso_slash { KEY_7 } else { KEY_SLASH })),
+        '-' => return some((false, if iso_slash { KEY_SLASH } else { KEY_MINUS })),
+        _ => none,
+    }
+    if let k = code {
+        return some((false, k))
+    }
+    return none
+}
+
+@cli(name: "realclient_keys")
+struct Args {
+    /// The client process ID whose window receives the keys.
+    pid: u32 = 0
+    /// The chat message to send in normal mode.
+    message: String = ""
+    /// Take a debug-screen screenshot only.
+    shot: bool
+    /// Fly forward at --speed times vanilla's speed for --seconds.
+    fly: bool
+    /// Flying speed multiplier for --fly.
+    speed: String = "25"
+    /// Seconds to hold forward in --fly.
+    seconds: i64 = 30
+    /// Verify Hyprland and /dev/uinput without touching windows or sending keys.
+    check: bool
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if os() != "linux" {
+        say("realclient_keys: Linux only")
+        exit(1)
+    }
+    if variable(String("HYPRLAND_INSTANCE_SIGNATURE")) == none {
+        say("realclient_keys: HYPRLAND_INSTANCE_SIGNATURE is not set")
+        exit(1)
+    }
+    if hyprctl_json([String("activewindow"), String("-j")]) == none {
+        say("realclient_keys: hyprctl activewindow failed")
+        exit(1)
+    }
+    if args.check {
+        var u = match Uinput.open() {
+            ok(dev) => dev,
+            err(e) => {
+                say("realclient_keys: {e}")
+                exit(1)
+            },
+        }
+        sleep_ms(150)
+        let km = virtual_keymap()
+        u.destroy()
+        say("ok (keymap: {km})")
+        exit(0)
+    }
+    if args.pid == 0 {
+        say("realclient_keys: --pid is required")
+        exit(1)
+    }
+
+    var addr: String? = none
+    for _ in 0..25 {
+        if let found = find_client_address(args.pid) {
+            addr = some(found)
+            break
+        }
+        sleep_ms(200)
+    }
+    let window_addr = addr else {
+        say("the client has no window")
+        exit(2)
+    }
+
+    for _ in 0..5 {
+        if active_window().0 == args.pid {
+            break
+        }
+        focus_window(window_addr.copy())
+        sleep_ms(300)
+    }
+
+    let uinput = match Uinput.open() {
+        ok(dev) => dev,
+        err(e) => {
+            say("realclient_keys: {e}")
+            exit(1)
+        },
+    }
+    // Give Hyprland a moment to attach the virtual keyboard before sending the first key.
+    sleep_ms(250)
+    let km = virtual_keymap()
+    var drv = Driver { pid: args.pid, uinput: uinput, iso_slash: is_iso_slash_layout(km) }
+
+    if args.shot {
+        sleep_ms(300)
+        drv.key(KEY_F3, 80)
+        sleep_ms(800)
+        drv.key(KEY_F2, 80)
+        drv.key(KEY_F3, 80)
+        drv.uinput.destroy()
+        say(String("sent"))
+        exit(0)
+    }
+
+    if args.fly {
+        sleep_ms(1000)
+        drv.key(KEY_T, 80)
+        sleep_ms(600)
+        drv.type_text("/calcite flyspeed {args.speed}")
+        sleep_ms(200)
+        drv.key(KEY_ENTER, 80)
+        sleep_ms(1000)
+        drv.key(KEY_SPACE, 80)
+        sleep_ms(90)
+        drv.key(KEY_SPACE, 80)
+        sleep_ms(300)
+        drv.key(KEY_SPACE, 700)
+        drv.key(KEY_F3, 80)
+        drv.key(KEY_F2, 80)
+        drv.down(KEY_W)
+        say(String("flying"))
+        let started = unsafe { Instant.now() }
+        let duration = f64.nearest(args.seconds)
+        while unsafe { Instant.now() }.secs_since(started) < duration {
+            drv.in_front(some(KEY_W))
+            sleep_ms(200)
+        }
+        drv.key(KEY_F2, 80)
+        drv.up(KEY_W)
+        drv.uinput.destroy()
+        say(String("stopped"))
+        exit(0)
+    }
+
+    sleep_ms(1500)
+    drv.key(KEY_F3, 80)
+    sleep_ms(500)
+    drv.key(KEY_F2, 80)
+    sleep_ms(500)
+    drv.key(KEY_W, 2500)
+    drv.key(KEY_SPACE, 80)
+    sleep_ms(800)
+    drv.key(KEY_F2, 80)
+    drv.key(KEY_F3, 80)
+    drv.key(KEY_T, 80)
+    sleep_ms(600)
+    drv.type_text(args.message.to_lower_root())
+    sleep_ms(300)
+    drv.key(KEY_ENTER, 80)
+    sleep_ms(1500)
+    drv.key(KEY_F2, 80)
+    drv.uinput.destroy()
+    say(String("sent"))
+}

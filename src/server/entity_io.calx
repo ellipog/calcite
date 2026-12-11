@@ -35,6 +35,7 @@ extern "C" fn cx_alloc_idle()
 // saved chunk with a record in it (CAL-450), and to close the files.
 enum Ask {
     Read(ChunkPos)
+    ReadBatch(List<ChunkPos>)
     Recorded(Sender<List<(ChunkPos, Tag)>>)
     ReadNow(List<ChunkPos>, Sender<List<(ChunkPos, Tag)>>)
     /// A chunk's NBT to write, or none to clear it, with the tick it was handed on, for the
@@ -218,27 +219,14 @@ impl Task for EntityIoThread {
                 },
                 Ask.Unseal => {},
                 Ask.Read(pos) => {
-                    let key = chunk_key(pos.x, pos.z)
-                    if pending.contains(key) {
-                        var mem: ChunkRead? = none
-                        for i in 0..writes.len() {
-                            if writes[i].0.x == pos.x and writes[i].0.z == pos.z {
-                                mem = match writes[i].1 {
-                                    some(bytes) => some(ChunkRead.Stored(Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None })),
-                                    none => some(ChunkRead.Absent),
-                                }
-                            }
-                        }
-                        if let m = mem {
-                            send_read_done(pos, List<Entry>(), m, self.decode_entities, self.keep_raw, mut done, self.waker)
-                            continue
-                        }
+                    read_one(pos, mut storage, pending, writes, self.decode_entities, self.keep_raw, mut done)
+                    self.waker.wake()
+                },
+                Ask.ReadBatch(positions) => {
+                    for pos in positions {
+                        read_one(pos, mut storage, pending, writes, self.decode_entities, self.keep_raw, mut done)
                     }
-                    var logged = List<Entry>()
-                    let read = storage.read_chunk(pos, mut logged)
-                    var lines = List<Entry>()
-                    on_io(logged, mut lines)
-                    send_read_done(pos, lines, read, self.decode_entities, self.keep_raw, mut done, self.waker)
+                    self.waker.wake()
                 },
                 Ask.Recorded(to) => {
                     if not writes.is_empty() {
@@ -443,7 +431,7 @@ fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>
 
 // Sends a completed chunk read back to the server thread, decoding entity chunk NBT off the
 // server thread when `decode_entities` is enabled (CAL-898).
-fn send_read_done(pos: ChunkPos, lines: own List<Entry>, read: own ChunkRead, decode_entities: bool, keep_raw: bool, done: mut Sender<EntityDone>, waker: Waker) {
+fn send_read_done(pos: ChunkPos, lines: own List<Entry>, read: own ChunkRead, decode_entities: bool, keep_raw: bool, done: mut Sender<EntityDone>) {
     if decode_entities {
         let raw: ChunkRead? = if keep_raw { some(read.copy()) } else { none }
         let decoded = decode_entity_chunk(pos, read)
@@ -451,7 +439,6 @@ fn send_read_done(pos: ChunkPos, lines: own List<Entry>, read: own ChunkRead, de
     } else {
         done.send(EntityDone.Read(pos, lines, read))
     }
-    waker.wake()
 }
 
 // What the thread logged, on vanilla's IO thread.
@@ -459,6 +446,30 @@ fn on_io(from: List<Entry>, to: mut List<Entry>) {
     for e in from {
         to.push(e.copy().on(io_thread()))
     }
+}
+
+fn read_one(pos: ChunkPos, storage: mut RegionStorage, pending: Set<i64>, writes: List<(ChunkPos, List<u8>?)>, decode_entities: bool, keep_raw: bool, done: mut Sender<EntityDone>) {
+    let key = chunk_key(pos.x, pos.z)
+    if pending.contains(key) {
+        var mem: ChunkRead? = none
+        for i in 0..writes.len() {
+            if writes[i].0.x == pos.x and writes[i].0.z == pos.z {
+                mem = match writes[i].1 {
+                    some(bytes) => some(ChunkRead.Stored(Stored { sectors: bytes.copy(), length: i64.wrap(bytes.len()), external: External.None })),
+                    none => some(ChunkRead.Absent),
+                }
+            }
+        }
+        if let m = mem {
+            send_read_done(pos, List<Entry>(), m, decode_entities, keep_raw, mut done)
+            return
+        }
+    }
+    var logged = List<Entry>()
+    let read = storage.read_chunk(pos, mut logged)
+    var lines = List<Entry>()
+    on_io(logged, mut lines)
+    send_read_done(pos, lines, read, decode_entities, keep_raw, mut done)
 }
 
 /// What the crash keeper holds to ask the entity or POI thread to write what it was handed
@@ -536,6 +547,17 @@ impl EntityJobs {
         self.start()
         self.to_asks.send(Ask.Read(pos))
         self.away += 1
+    }
+
+    /// Asks for what's saved of each chunk in `positions` with one channel send and wake.
+    pub fn read_batch(mut self, positions: own List<ChunkPos>) {
+        if positions.is_empty() {
+            return
+        }
+        let n = positions.len()
+        self.start()
+        self.to_asks.send(Ask.ReadBatch(positions))
+        self.away += n
     }
 
     /// Writes `tag` as the chunk at `pos`, or clears it if it's `none`.

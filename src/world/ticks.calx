@@ -190,8 +190,8 @@ pub struct LevelTicks {
     // `nextTickForContainer`: the time each chunk's first tick is due at, as last told.
     next_tick: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
     due_heap: PriorityQueue<DueChunk> = PriorityQueue<DueChunk>()
-    stalled: List<i64> = List<i64>()
     stalled_set: OpenHashSet<i64> = OpenHashSet<i64>()
+    next_tick_stale: bool = false
     min_next: i64 = i64.MAX
     sort_keys: List<i64> = List<i64>()
     sort_marks: List<bool> = List<bool>()
@@ -208,13 +208,23 @@ impl LevelTicks {
     fn unstall(mut self, chunk: i64) {
         if self.stalled_set.contains(chunk) {
             self.stalled_set.remove(chunk)
-            var kept = List<i64>()
-            for c in self.stalled {
-                if c != chunk {
-                    kept.push(c)
-                }
+        }
+    }
+
+    /// Wakes a single stalled chunk so its earliest tick is re-checked on the next `due_fast`.
+    pub fn wake_stalled(mut self, chunk: i64) {
+        if not self.stalled_set.contains(chunk) {
+            return
+        }
+        self.stalled_set.remove(chunk)
+        if let at = self.next_tick.get(chunk) {
+            self.due_heap.push(DueChunk { trigger: at, chunk: chunk })
+            if at < self.min_next {
+                self.min_next = at
             }
-            self.stalled = kept
+            if self.due_heap.len() > self.next_tick.len() * 4 + 64 {
+                self.compact_heap()
+            }
         }
     }
 
@@ -247,6 +257,8 @@ impl LevelTicks {
         self.containers.insert(chunk, ticks)
         if let t = first {
             self.note_next(chunk, t.trigger)
+        } else if self.next_tick.contains(chunk) {
+            self.next_tick_stale = true
         }
     }
 
@@ -497,9 +509,11 @@ impl LevelTicks {
                 }
             }
         }
-        if recheck_stalled and not self.stalled.is_empty() {
-            let prev = self.stalled.copy()
-            self.stalled.clear()
+        if recheck_stalled and not self.stalled_set.is_empty() {
+            var prev = List<i64>()
+            for k in self.stalled_set {
+                prev.push(k)
+            }
             self.stalled_set.clear()
             for k in prev {
                 let at = self.next_tick.get(k) else continue
@@ -529,18 +543,25 @@ impl LevelTicks {
     }
 
     pub fn defer_stalled(mut self, chunk: i64) {
-        if not self.stalled_set.contains(chunk) {
-            self.stalled_set.insert(chunk)
-            self.stalled.push(chunk)
-        }
+        self.stalled_set.insert(chunk)
     }
 
     /// Takes out the ticks due at `time`, at most `max`, in the order they're to run, as
     /// `collectTicks` takes them, from the chunks of `ticking`, as vanilla's `tickCheck` has them
     /// tick. The rest wait.
     pub fn collect(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<ScheduledTick> {
+        return self.collect_with(time, max, ticking, false)
+    }
+
+    /// Like `collect`, avoiding full `next_tick` scans when no due ticking chunks tie on
+    /// `(priority, sub)`.
+    pub fn collect_fast(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>) -> List<ScheduledTick> {
+        return self.collect_with(time, max, ticking, true)
+    }
+
+    fn collect_with(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>, fast: bool) -> List<ScheduledTick> {
         var queue = PriorityQueue<Due>()
-        self.sort_due(time, ticking, mut queue)
+        self.sort_due(time, ticking, mut queue, fast)
         var run = List<ScheduledTick>()
         // `drainContainers`.
         while run.len() < max {
@@ -585,9 +606,51 @@ impl LevelTicks {
     // taken out of the table if it has none, or if it's due and its chunk ticks, which puts it
     // in `queue`, in the order fastutil's iterator meets them as it takes them out; one whose
     // first tick is later now is told so.
-    fn sort_due(mut self, time: i64, ticking: OpenHashSet<i64>, queue: mut PriorityQueue<Due>) {
+    fn sort_due(mut self, time: i64, ticking: OpenHashSet<i64>, queue: mut PriorityQueue<Due>, fast: bool) {
         if self.next_tick.is_empty() {
             return
+        }
+        if fast and not self.next_tick_stale and not ticking.is_empty() {
+            var due_items = List<(i32, i64, i64)>()
+            for k in ticking {
+                let at = self.next_tick.get(k) else continue
+                if at > time {
+                    continue
+                }
+                if not self.containers.contains(k) {
+                    _ = self.next_tick.remove(k)
+                    self.unstall(k)
+                    continue
+                }
+                let first = self.containers[k].peek() else {
+                    _ = self.next_tick.remove(k)
+                    self.unstall(k)
+                    continue
+                }
+                if first.trigger > time {
+                    self.note_next(k, first.trigger)
+                    continue
+                }
+                due_items.push((first.priority, first.sub, k))
+            }
+            var has_tie = false
+            if due_items.len() > 1 {
+                due_items.sort()
+                for i in 1..due_items.len() {
+                    if due_items[i].0 == due_items[i - 1].0 and due_items[i].1 == due_items[i - 1].1 {
+                        has_tie = true
+                        break
+                    }
+                }
+            }
+            if not has_tie {
+                for (prio, sub, k) in due_items {
+                    _ = self.next_tick.remove(k)
+                    self.unstall(k)
+                    queue.push(Due { priority: prio, sub: sub, chunk: k })
+                }
+                return
+            }
         }
         self.sort_keys.clear()
         self.sort_marks.clear()
@@ -599,7 +662,9 @@ impl LevelTicks {
             var mark = false
             var goes = false
             if at <= time {
-                if not self.containers.contains(k) {
+                if not self.next_tick_stale and not ticking.contains(k) {
+                    // Live non-ticking entries stay untouched in `next_tick`.
+                } else if not self.containers.contains(k) {
                     mark = true
                     any_marked = true
                 } else if let first = self.containers[k].peek() {
@@ -618,6 +683,7 @@ impl LevelTicks {
             self.sort_marks.push(mark)
             self.sort_queued.push(goes)
         }
+        self.next_tick_stale = false
         // `setValue` moves no key, so it's the same done before the keys come out.
         for i in 0..self.sort_later.len() {
             let (k, at) = self.sort_later[i]

@@ -22,6 +22,9 @@
 module server.sending
 
 import protocol.codec.{Encoder}
+import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, LightData}
+import protocol.state.{State}
+import protocol.wire.{Writer, write_packet}
 import server.contain.{CODEC_MARKER}
 import server.proxy.{CIPHER, CLOSE, Enveloped, THRESHOLD, record, threshold_body}
 import server.link.{Link}
@@ -29,6 +32,30 @@ import std.net.{Conn, Waker}
 import std.pool.{workers}
 import std.panic.{Panic, isolate_owned}
 import std.thread.{Task}
+import world.chunk.{Chunk}
+import world.pos.{ChunkPos}
+
+/// Immutable chunk data queued for off-thread wire serialization and compression on codec workers.
+pub struct PendingChunk {
+    pub pos: ChunkPos
+    pub chunk: Shared<Chunk>
+    pub light: LightData
+    pub block_entities: List<BlockEntityInfo>
+}
+
+/// Serializes a `ClientboundLevelChunkWithLight` packet (ID and fields) from immutable chunk data.
+pub fn encode_chunk_packet(pos: ChunkPos, chunk: Chunk, light: own LightData, block_entities: own List<BlockEntityInfo>) -> List<u8> {
+    var data = chunk.chunk_data()
+    data.block_entities = block_entities
+    let cap = data.sections.len() + light.sky.len() * 2060usize + light.block.len() * 2060usize + 1024usize
+    var w = Writer.with_capacity(cap)
+    write_packet(ClientboundLevelChunkWithLight { x: pos.x, z: pos.z, chunk: data, light: light }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn pending_chunk_estimate(light: LightData) -> usize {
+    return (light.sky.len() + light.block.len()) * 2060usize + 8192usize
+}
 
 /// The most bytes of packets a flush encodes on the tick thread. Encrypting takes about 7 ns a
 /// byte and compressing more, while handing a batch to a codec thread costs a few microseconds.
@@ -61,6 +88,12 @@ enum Step {
     Shared { packet: List<u8>, key: i64, version: u64 }
     /// A frame's body, compressed already with this threshold.
     Body(List<u8>, i32)
+    /// An unserialized chunk packet serialized and encoded on a codec thread.
+    Chunk(PendingChunk)
+    /// A reference-counted unserialized chunk packet encoded on a codec thread.
+    ChunkRef(Shared<PendingChunk>)
+    /// A kept unserialized chunk packet whose compressed body comes back with its key and version.
+    ChunkShared { pending: Shared<PendingChunk>, key: i64, version: u64 }
     /// A record for the gate, of the kind and with the body, for a gated connection (CAL-1041).
     Record(u8, List<u8>)
 }
@@ -140,6 +173,31 @@ impl Outbox {
     pub fn compressed(mut self, body: own List<u8>, threshold: i32) {
         self.bytes += body.len()
         self.steps.push_last(Step.Body(body, threshold))
+    }
+
+    /// Queues an unserialized chunk packet to be serialized and encoded off the tick thread.
+    pub fn chunk_pending(mut self, pending: own PendingChunk) {
+        let est = pending_chunk_estimate(pending.light)
+        self.bytes += est
+        self.largest = self.largest.max(est)
+        self.steps.push_last(Step.Chunk(pending))
+    }
+
+    /// Queues a reference-counted unserialized chunk packet without caching its compressed body.
+    pub fn chunk_pending_ref(mut self, pending: own Shared<PendingChunk>) {
+        let est = pending_chunk_estimate(pending.value.light)
+        self.bytes += est
+        self.largest = self.largest.max(est)
+        self.steps.push_last(Step.ChunkRef(pending))
+    }
+
+    /// Queues an unserialized chunk packet kept for other players; its compressed body comes back
+    /// from `Sending.take_compressed` with `key` and `version`.
+    pub fn chunk_shared(mut self, pending: own Shared<PendingChunk>, key: i64, version: u64) {
+        let est = pending_chunk_estimate(pending.value.light)
+        self.bytes += est
+        self.largest = self.largest.max(est)
+        self.steps.push_last(Step.ChunkShared { pending: pending, key: key, version: version })
     }
 
     /// Queues bytes that go as they are.
@@ -396,6 +454,49 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, gated: bool, problems: m
                         ok(bytes) => w.frames(bytes),
                         err(message) => problems.push(message),
                     }
+                }
+            },
+            Step.Chunk(pending) => {
+                let PendingChunk { pos, chunk, light, block_entities } = pending
+                let body = encode_chunk_packet(pos, chunk.value, light, block_entities)
+                if test and has_marker(body) {
+                    panic("--contain-test: a packet panics as it's encoded")
+                }
+                if not gated and encoder.try_encode_into(body, mut w.bytes) {
+                    continue
+                }
+                match encoder.encode(body) {
+                    ok(bytes) => w.frames(bytes),
+                    err(message) => problems.push(message),
+                }
+            },
+            Step.ChunkRef(pending) => {
+                let body = encode_chunk_packet(pending.value.pos, pending.value.chunk.value, pending.value.light.copy(), pending.value.block_entities.copy())
+                if test and has_marker(body) {
+                    panic("--contain-test: a packet panics as it's encoded")
+                }
+                if not gated and encoder.try_encode_into(body, mut w.bytes) {
+                    continue
+                }
+                match encoder.encode(body) {
+                    ok(bytes) => w.frames(bytes),
+                    err(message) => problems.push(message),
+                }
+            },
+            Step.ChunkShared { pending, key, version } => {
+                let packet = encode_chunk_packet(pending.value.pos, pending.value.chunk.value, pending.value.light.copy(), pending.value.block_entities.copy())
+                match encoder.body(packet) {
+                    ok(body) => {
+                        let threshold = encoder.compression()
+                        if threshold >= 0 {
+                            compressed.push(Compressed { key: key, version: version, body: body.copy(), threshold: threshold })
+                        }
+                        match encoder.encode_body(body) {
+                            ok(bytes) => w.frames(bytes),
+                            err(message) => problems.push(message),
+                        }
+                    },
+                    err(message) => problems.push(message),
                 }
             },
         }

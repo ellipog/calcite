@@ -1,0 +1,511 @@
+/// Regions as actors (D19, D47, D50, D52, CAL-101): each region of the layout owns the chunks its
+/// players' simulation footprints claim (D2272), and what's in them, and ticks in parallel with
+/// the others, with nothing outside it to reach.
+///
+/// The tick's phases (D50), which the server runs in turn:
+///
+/// 1. The packet phase, `packet_phase`, every actor at once: what it was sent at the last barrier,
+///    then its players' packets. A command it can't prove stays inside it, it escalates (D51).
+/// 2. The global phase, on one thread with every actor to hand: the escalated commands in input
+///    order, `escalated`, then functions, clocks and each world's world-wide steps.
+/// 3. The world phase, `world_phase`, every actor at once: scheduled ticks, chunks, block events,
+///    entities, block entities and connections.
+/// 4. The barrier, `barrier`, on one thread: console commands, then the mail, each letter handed
+///    over in order of its sender's ID, then of sending (std.mail); then the layout worked out
+///    again, so regions split and merge and what's now in another actor's chunks moves there; then
+///    the lent state handed out again (`server.lent`). Saving and flushing follow it.
+///
+/// The global actor, `GLOBAL`, is actor 0. It owns what no region does: a dimension's chunks while
+/// it has no region, and in a dimension of several regions, the chunks none of their players'
+/// simulation footprints claim, which don't tick. A dimension of one region is wholly that
+/// region's, so with one region a dimension runs as vanilla's level does. Each dimension's level
+/// keeps its chunk tickets, loading, generation, light and unloading, which regions ask for by
+/// mail and the barrier answers.
+///
+/// What a region holds is the server's `Contents`, and what it does each phase is the server's
+/// `Work`, so this module is only the order things happen in: the same input log gives the same
+/// result on any number of threads (D21, D22).
+module server.regions
+
+import std.mail.{Inbox, Mail, Outbox}
+import server.layout.{Layout, Placed}
+import server.lent.{Common, Lent, Retired}
+
+/// The global actor's ID: the global phase runs as it, and it owns what no region does.
+pub const GLOBAL: u32 = 0
+
+// The side of a square of chunks the owners keep claims by.
+const CELL: i32 = 16
+
+/// What an actor owns: its chunks' contents, entities and players, as the server keeps them.
+pub interface Contents {
+    /// What moves between actors at the barrier: an entity with its passengers, or a player.
+    type Item: Send
+
+    /// Nothing, as a new actor holds.
+    fn empty() -> Self
+
+    /// Whether it holds nothing at all.
+    fn is_empty(self) -> bool
+
+    /// Takes out what's now in a chunk `owners` gives an actor other than `me`, in the order it
+    /// holds them, each with that actor's ID. An actor that's gone takes out everything, since no
+    /// chunk is its now.
+    fn strays(mut self, me: u32, owners: Owners) -> List<(u32, Self.Item)>
+
+    /// Adds what came from the actor `from`, after what it holds, as vanilla adds a new entity.
+    fn adopt(mut self, item: own Self.Item, from: u32)
+}
+
+/// What an actor does in the phases that run every actor at once, given what every actor reads:
+/// the owners and the lent state as the barrier left them, and the server's own snapshot, `self`.
+pub interface Work<C: Contents, M: Send> {
+    /// The packet phase: the actor's inbox, then its players' packets.
+    fn packets(self, actor: mut Actor<C, M>, view: View)
+
+    /// The world phase.
+    fn world(self, actor: mut Actor<C, M>, view: View)
+}
+
+/// A letter between actors: something that crossed into the receiver's chunks, which it adopts at
+/// the barrier, or anything else, which goes in its inbox for its next phase.
+pub enum Msg<I, M> {
+    Handoff(I)
+    Note(M)
+}
+
+/// An actor: the global one, or a region.
+pub struct Actor<C: Contents, M: Send> {
+    pub id: u32
+    /// Its dimension, none for the global actor.
+    pub dim: usize?
+    /// Its players, by entity ID, ascending, and where the server keeps each, as the layout has
+    /// them.
+    pub players: List<i32> = List<i32>()
+    pub slots: List<usize> = List<usize>()
+    pub contents: C
+    /// What it was sent, in order of sender ID, then of sending.
+    pub inbox: Inbox<M>
+    /// Its share of the lent state.
+    pub lent: Lent = Lent()
+    outbox: Outbox<u32, Msg<C.Item, M>>
+    escalated: List<(u64, M)> = List<(u64, M)>()
+}
+
+impl<C: Contents, M: Send> Actor<C, M> {
+    fn new(id: u32, dim: usize?) -> Actor<C, M> {
+        return Actor { id: id, dim: dim, contents: C.empty(), inbox: Inbox.new(), outbox: Outbox.new() }
+    }
+
+    /// Sends `note` to the actor `to`, for its next phase after the barrier.
+    pub fn send(mut self, to: u32, note: own M) {
+        self.outbox.send(to, Msg.Note(note))
+    }
+
+    /// Hands `item` to the actor `to`, which adopts it at the barrier.
+    pub fn hand_off(mut self, to: u32, item: own C.Item) {
+        self.outbox.send(to, Msg.Handoff(item))
+    }
+
+    /// Escalates `note`, a command it can't prove stays inside it, to this tick's global phase,
+    /// `seq` being its place in the input log (D51).
+    pub fn escalate(mut self, seq: u64, note: own M) {
+        self.escalated.push((seq, note))
+    }
+}
+
+/// What every actor reads in the phases that run them at once.
+pub struct View {
+    pub owners: Owners = Owners()
+    pub common: Common = Common()
+}
+
+// A player's simulation footprint claiming its chunks for its region, from `x0`, `z0` to `x1`,
+// `z1`, inclusive.
+struct Claim {
+    id: u32
+    x0: i32
+    z0: i32
+    x1: i32
+    z1: i32
+}
+
+/// Which actor owns each chunk: in a dimension of one region, that region; of several, the one
+/// whose players' simulation footprints claim the chunk, or the global actor where none do; of
+/// none, the global actor. The simulation footprints of two regions' players are always more than
+/// `MERGE_DISTANCE` chunks apart (D47, D2272), so no chunk is claimed twice; were it, the smaller
+/// ID would have it. Their views can overlap past those footprints, on chunks that don't tick.
+pub struct Owners {
+    // Each dimension's regions, by ID, ascending.
+    dims: List<List<u32>> = List<List<u32>>()
+    // In a dimension of several regions, the claims that meet each square of `CELL` chunks, by
+    // region ID, ascending.
+    cells: List<Map<i64, List<Claim>>> = List<Map<i64, List<Claim>>>()
+}
+
+impl Owners {
+    /// The owners of the layout `layout`, whose players are `placed`, in any order, the simulation
+    /// footprints claiming chunks as far as `Placed.simulation`, which is what the layout merges by.
+    pub fn of_layout(layout: Layout, placed: List<Placed>) -> Owners {
+        var o = Owners()
+        var at = Map<i32, usize>()
+        for i in 0..placed.len() {
+            at.insert(placed[i].player, i)
+        }
+        for r in layout.regions {
+            o.grow(r.dim)
+            o.dims[r.dim].push(r.id)
+        }
+        for r in layout.regions {
+            if o.dims[r.dim].len() < 2 {
+                continue
+            }
+            for player in r.players {
+                let i = at.get(player) else continue
+                let p = placed[i]
+                let claim = Claim { id: r.id, x0: p.x - p.simulation, z0: p.z - p.simulation, x1: p.x + p.simulation, z1: p.z + p.simulation }
+                for cx in cell(claim.x0)..=cell(claim.x1) {
+                    for cz in cell(claim.z0)..=cell(claim.z1) {
+                        let key = pack(cx, cz)
+                        if not o.cells[r.dim].contains(key) {
+                            o.cells[r.dim].insert(key, List<Claim>())
+                        }
+                        o.cells[r.dim][key].push(claim)
+                    }
+                }
+            }
+        }
+        return o
+    }
+
+    fn grow(mut self, dim: usize) {
+        while self.dims.len() <= dim {
+            self.dims.push(List<u32>())
+            self.cells.push(Map<i64, List<Claim>>())
+        }
+    }
+
+    /// The ID of the actor that owns the chunk `x`, `z` of the dimension `dim`.
+    pub fn of(self, dim: usize, x: i32, z: i32) -> u32 {
+        if dim >= self.dims.len() or self.dims[dim].is_empty() {
+            return GLOBAL
+        }
+        if self.dims[dim].len() == 1 {
+            return self.dims[dim][0]
+        }
+        if let claims = self.cells[dim].find(pack(cell(x), cell(z))) {
+            for c in claims {
+                if x >= c.x0 and x <= c.x1 and z >= c.z0 and z <= c.z1 {
+                    return c.id
+                }
+            }
+        }
+        return GLOBAL
+    }
+
+    /// The regions in the dimension `dim`, by ID, ascending.
+    pub fn regions_in(self, dim: usize) -> List<u32> {
+        if dim >= self.dims.len() {
+            return List<u32>()
+        }
+        return self.dims[dim].copy()
+    }
+
+    /// The one region that has the dimension `dim` to itself, if it does: it runs the dimension's
+    /// per-world lent state, such as its custom spawners, as vanilla's level does (D52).
+    pub fn sole(self, dim: usize) -> u32? {
+        if dim < self.dims.len() and self.dims[dim].len() == 1 {
+            return some(self.dims[dim][0])
+        }
+        return none
+    }
+}
+
+fn cell(v: i32) -> i32 {
+    return if v >= 0 { v / CELL } else { -((-v + CELL - 1) / CELL) }
+}
+
+fn pack(x: i32, z: i32) -> i64 {
+    return (i64(x) & 0xFFFFFFFF) | ((i64(z) & 0xFFFFFFFF) << 32)
+}
+
+/// The world's actors: the global one, then a region for each of the layout's, by ID, ascending.
+pub struct Regions<C: Contents, M: Send> {
+    pub layout: Layout = Layout()
+    pub view: View = View()
+    pub actors: List<Actor<C, M>>
+    mail: Mail<u32, Msg<C.Item, M>>
+    // What the layout was last worked out from, by entity ID.
+    placed: List<Placed> = List<Placed>()
+    laid: bool = false
+    // The place of the actor that holds the lent state alone, if one does.
+    held_by: usize? = none
+}
+
+impl<C: Contents, M: Send> Regions<C, M> {
+    /// The global actor alone, holding the lent state `common`, as before anyone's joined.
+    pub fn new(common: own Common) -> Regions<C, M> {
+        var r = Regions<C, M> { view: View { common: common }, actors: [Actor<C, M>.new(GLOBAL, none)], mail: Mail.new() }
+        r.relend(false, List<Retired>())
+        return r
+    }
+
+    /// The place in `actors` of the actor the global phase draws lent state from, such as entity
+    /// IDs for what a command summons: the one that holds it alone, if one does, so the global
+    /// phase draws in turn with it as vanilla's one thread does, else the global actor.
+    pub fn drawer(self) -> usize {
+        return self.held_by ?? 0
+    }
+
+    /// The place in `actors` of the actor `id`, if there is one.
+    pub fn index_of(self, id: u32) -> usize? {
+        var lo: usize = 0
+        var hi = self.actors.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let at = self.actors[mid].id
+            if at == id {
+                return some(mid)
+            }
+            if at < id {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return none
+    }
+
+    /// The place in `actors` of the actor that owns the chunk `x`, `z` of the dimension `dim`.
+    pub fn owner(self, dim: usize, x: i32, z: i32) -> usize {
+        return self.index_of(self.view.owners.of(dim, x, z)) ?? 0
+    }
+
+    /// The ID of the actor that holds the lent state alone this tick, if one does: with one region
+    /// and nothing for the global actor, that region, so it draws exactly as vanilla does.
+    pub fn solo(self) -> u32? {
+        if let k = self.held_by {
+            return some(self.actors[k].id)
+        }
+        return none
+    }
+
+    /// The packet phase: every actor's `work.packets` at once.
+    pub fn packet_phase<W: Work<C, M>>(mut self, work: W) {
+        parallel for k in 0usize..self.actors.len() {
+            work.packets(mut self.actors[k], self.view)
+        }
+    }
+
+    /// What the actors escalated in the packet phase, for the global phase to run in input order:
+    /// by place in the input log, then by actor ID, each with its actor's ID.
+    pub fn escalated(mut self) -> List<(u64, u32, M)> {
+        var all = List<(u64, u32, M)>()
+        for k in 0..self.actors.len() {
+            let id = self.actors[k].id
+            let first = all.len()
+            while let (seq, note) = self.actors[k].escalated.pop() {
+                all.push((seq, id, note))
+            }
+            // Popped last first: back in the order escalated.
+            var a = first
+            var b = all.len()
+            while a + 1 < b {
+                b -= 1
+                all.swap(a, b)
+                a += 1
+            }
+        }
+        all.sort_by(|a, b| (a.0, a.1).cmp((b.0, b.1)))
+        return all
+    }
+
+    /// The world phase: every actor's `work.world` at once, once the lent state is held by the one
+    /// actor that has anything to tick, if the global phase gave the global actor something too.
+    pub fn world_phase<W: Work<C, M>>(mut self, work: W) {
+        if self.sole_actor() != self.held_by {
+            self.relend(false, List<Retired>())
+        }
+        parallel for k in 0usize..self.actors.len() {
+            work.world(mut self.actors[k], self.view)
+        }
+    }
+
+    /// The barrier, after console commands: the mail handed over, each letter in order of its
+    /// sender's ID, then of sending; the layout worked out again from the players `placed`, in any
+    /// order, so regions split and merge, what a region that's gone held goes to the actors whose
+    /// chunks it's in, as does what's now in another actor's chunks, and what a region that's gone
+    /// was sent or escalated goes to the region its first player is in; then the lent state handed
+    /// out again, folding back what gone regions held. Gives whether the regions changed.
+    pub fn barrier(mut self, placed: List<Placed>) -> bool {
+        for k in 0..self.actors.len() {
+            self.mail.collect(self.actors[k].id, mut self.actors[k].outbox)
+        }
+        self.deliver()
+        let (changed, retired) = self.lay_out(placed)
+        self.relend(true, retired)
+        return changed
+    }
+
+    // Each letter of the mail to its actor, in delivery order: a handoff adopted, a note put in
+    // its inbox. A letter to an actor that isn't there goes to the global actor.
+    fn deliver(mut self) {
+        while let l = self.mail.next() {
+            let k = self.index_of(l.to) ?? 0
+            let from = l.from
+            let message = l.message
+            match message {
+                Msg.Handoff(item) => self.actors[k].contents.adopt(item, from),
+                Msg.Note(note) => self.actors[k].inbox.deliver(from, note),
+            }
+        }
+    }
+
+    // The layout worked out again from `placed`, if they've changed, with the actors to match and
+    // what's now in another actor's chunks moved there. Gives whether the regions changed and the
+    // lent shares of any actors that went away, in ascending actor ID order.
+    fn lay_out(mut self, placed: List<Placed>) -> (bool, List<Retired>) {
+        var now = placed.copy()
+        now.sort()
+        if self.laid and same(now, self.placed) {
+            return (false, List<Retired>())
+        }
+        self.laid = true
+        let changed = self.layout.update(now.copy())
+        self.view.owners = Owners.of_layout(self.layout, now)
+        self.placed = now
+        // The actors, by ID: the global one, those whose regions are still there, and new ones;
+        // those whose regions are gone aside.
+        // Last first, so popping gives them back by ID.
+        var old = List<Actor<C, M>>()
+        while let a = self.actors.pop() {
+            old.push(a)
+        }
+        var gone = List<Actor<C, M>>()
+        var kept = List<Actor<C, M>>()
+        var next = 0usize
+        while let a = old.pop() {
+            if a.id == GLOBAL {
+                kept.push(a)
+                continue
+            }
+            while next < self.layout.regions.len() and self.layout.regions[next].id < a.id {
+                kept.push(Actor<C, M>.new(self.layout.regions[next].id, some(self.layout.regions[next].dim)))
+                next += 1
+            }
+            if next < self.layout.regions.len() and self.layout.regions[next].id == a.id {
+                kept.push(a)
+                next += 1
+            } else {
+                gone.push(a)
+            }
+        }
+        while next < self.layout.regions.len() {
+            kept.push(Actor<C, M>.new(self.layout.regions[next].id, some(self.layout.regions[next].dim)))
+            next += 1
+        }
+        self.actors = kept
+        for k in 1..self.actors.len() {
+            let r = self.layout.regions[k - 1].copy()
+            self.actors[k].dim = some(r.dim)
+            self.actors[k].players = r.players
+            self.actors[k].slots = r.slots
+        }
+        // What a region that's gone was sent, and what it escalated, go to the region its first
+        // player is in now, else the global actor; its lent share is kept to fold back at relend.
+        var retired = List<Retired>()
+        for g in 0..gone.len() {
+            var heir: usize = 0
+            if gone[g].players.len() > 0 {
+                if let r = self.layout.region_of(gone[g].players[0]) {
+                    heir = r + 1
+                }
+            }
+            while let (from, note) = gone[g].inbox.next() {
+                self.actors[heir].inbox.deliver(from, note)
+            }
+            gone[g].escalated.reverse()
+            while let e = gone[g].escalated.pop() {
+                self.actors[heir].escalated.push(e)
+            }
+            retired.push(Retired { id: gone[g].id, heir: heir, lent: gone[g].lent.copy() })
+        }
+        // What's now in another actor's chunks, in order of the actor it was in, by ID, gone
+        // ones among them.
+        var senders = List<(u32, bool, usize)>()
+        for k in 0..self.actors.len() {
+            let me = self.actors[k].id
+            var strays = self.actors[k].contents.strays(me, self.view.owners)
+            strays.reverse()
+            while let (to, item) = strays.pop() {
+                self.actors[k].outbox.send(to, Msg.Handoff(item))
+            }
+            senders.push((me, false, k))
+        }
+        for g in 0..gone.len() {
+            let me = gone[g].id
+            var strays = gone[g].contents.strays(me, self.view.owners)
+            strays.reverse()
+            while let (to, item) = strays.pop() {
+                gone[g].outbox.send(to, Msg.Handoff(item))
+            }
+            senders.push((me, true, g))
+        }
+        senders.sort()
+        for (id, was_gone, k) in senders {
+            if was_gone {
+                self.mail.collect(id, mut gone[k].outbox)
+            } else {
+                self.mail.collect(id, mut self.actors[k].outbox)
+            }
+        }
+        self.deliver()
+        return (changed, retired)
+    }
+
+    // The place of the one actor with anything to tick: the one region, if the global actor has
+    // nothing, or the global actor, if there are no regions.
+    fn sole_actor(self) -> usize? {
+        if self.actors.len() == 1 {
+            return some(0)
+        }
+        if self.actors.len() == 2 and self.actors[0].contents.is_empty() {
+            return some(1)
+        }
+        return none
+    }
+
+    // The lent state taken back and handed out again, held alone by the sole actor if there is one,
+    // and at the barrier, what each actor counted of its mobs kept for the others.
+    fn relend(mut self, barrier: bool, retired: List<Retired>) {
+        let solo = self.sole_actor()
+        var lent = List<Lent>()
+        var ids = List<u32>()
+        for k in 0..self.actors.len() {
+            lent.push(self.actors[k].lent.copy())
+            ids.push(self.actors[k].id)
+        }
+        if barrier {
+            self.view.common.count(mut lent, ids, retired)
+        }
+        self.view.common.rehand(mut lent, ids, retired, solo, barrier)
+        var k = lent.len()
+        while let l = lent.pop() {
+            k -= 1
+            self.actors[k].lent = l
+        }
+        self.held_by = solo
+    }
+}
+
+fn same(a: List<Placed>, b: List<Placed>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].player != b[i].player or a[i].dim != b[i].dim or a[i].x != b[i].x or a[i].z != b[i].z or a[i].simulation != b[i].simulation or a[i].slot != b[i].slot {
+            return false
+        }
+    }
+    return true
+}

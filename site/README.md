@@ -41,9 +41,9 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 
 ### Benchmark numbers
 
-`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json` and `others-worldgen-linux.json`, plus the Windows client and bot runs) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
+`scripts/data.ts` writes `src/lib/data.ts` from `bench/results/*.json` (Linux 3-pass worldgen runs in `terralith-linux.json`, `others-linux.json`, `worldgen-linux.json` and `others-worldgen-linux.json`, plus the real-client flights in `client-linux.json` or `client-windows.json`) and from the light table in `bench/README.md`. If that table moves or changes shape the script stops with an error saying so, rather than build a page with wrong numbers. `src/lib/data.ts` is committed, so the site builds without running it, but `bun run build` always runs it first.
 
-A newly recorded run (`calx bench/worldgen.calx --record`, `calx bench/run.calx --record`, etc.) shows on the site with the next build.
+A newly recorded run (`calx bench/worldgen.calx --record`, `calx bench/client.calx --record`, etc.) shows on the site with the next build.
 
 ### The guide
 
@@ -101,13 +101,11 @@ The world and its drawing are `src/lib/brand/slab.ts`, which has no DOM. The wor
 
 The footer's ground (`src/components/site/ground.tsx`) is a cut through another world from the same file, seen square on, from the treetops to bedrock, as wide as the window. It draws the first four blocks back, fainter in the open the further back they are, and the far walls of any cave or tunnel behind them, dark. Holding the pointer on a block mines it: ten stages of the same cracks as the hero's chip (`cracks()` in `slab.ts`), for about as long as a hand takes on that block, from 0.3 s for leaves to 2.6 s for deepslate. Then the block is gone and what's behind it shows, and if the pointer is still held the next one starts after a quarter of a second, as in the game. Bedrock and water can't be mined. The block under the pointer has a crisp outline, ink round it and paper just inside, so it shows on any block. The count of blocks mined replaces the hint in the corner. The world is made once the footer is within half a screen of the view, and the cut is drawn again only when something changes.
 
-### Performance: the squares and the tick band
+### Performance: the squares
 
 Under "Performance" four squares run across the window (`src/components/site/pregen-race.tsx`): Calcite, C2ME, Paper and vanilla generating the worldgen benchmark's area, 128 chunks a side, the same world from above in each, a dot a chunk. Each fills at the rate that server recorded, from `DATA.worldgen` or, with the data packs switch on, `DATA.packs`, in real time, so at 32 threads Calcite's is whole in about 4 seconds while vanilla's takes over a minute. The chunks come a region file's 32 × 32 at a time, the middle regions first, as pregen and Chunky go, and within a region in no order, as generator threads finish them. A chunk not yet made shows a sparse grid of dots. Under each square are the server's name, its chunks a second and how far it has come, then how long the whole area took.
 
 The picture is the brand's world from above (`src/lib/brand/terrain.ts`), as `Relief` draws it: water, shores, contours and the light on the slopes, at a cell a chunk, made once when the squares first come into view. Each square is a whole number of screen pixels a chunk, as many as fit its column. The clock runs only while the squares are on screen, and stops once the slowest has finished. Changing the thread count or the packs, or "Generate again", starts it over. With reduced motion every square is whole.
-
-Under them a band across the window is one tick (`src/components/site/tick-band.tsx`): its 50 ms are the window's width, and what 100 players took of it is marked to scale at its left end, solid to the mean, half-tone to the 99th percentile and a line at the longest, from `DATA.bots.windows`. It's plain CSS.
 
 ### Restarts and crashes
 
@@ -156,7 +154,7 @@ src/app/(site)/        the public pages, with their header and footer
 src/app/(internal)/    the brand guide and the component sheet (*.internal.tsx)
 src/app/               the root layout, icons, the site's card, robots.txt and the sitemap
 src/components/ui/     the components, each drawn in the brand's dither
-src/components/site/   pieces of the public pages: the header, the footer and its ground, the strip of steps, the tick band, the charts, the page and docs navs
+src/components/site/   pieces of the public pages: the header, the footer and its ground, the strip of steps, the charts, the page and docs navs
 src/lib/               the brand's math and tiles, the Markdown parser, what's read from the repo
 scripts/               data.ts, tiles.ts, banner.tsx, chart.tsx, post.tsx and posts/
 ```
@@ -171,7 +169,7 @@ The public pages span the window. Their content sits in a frame up to 1920 px wi
 
 - Each section of the home page and the plugins page is a `Band` (`src/components/site/parts.tsx`), whose dotted rule runs from one edge of the window to the other.
 - A wide head is split as the hero is, with the title on the left and the lead on the right: `SectionHead` with `split`, and `PageHead`. Anything beside a table or a chart under such a head uses the same columns (`SPLIT_XL`), so text in the right-hand column starts on the lead's line down the whole page.
-- The `bleed-r`, `bleed-l` and `bleed` utilities take something in the frame out to the window's edge. The home page's stats run their rules across the window (`Stats` with `bleed`), as do the restart and crash rows, out to the right edge, the tick band by "Performance" and the strip of steps by "Vanilla parity", whose chunks run out to both edges.
+- The `bleed-r`, `bleed-l` and `bleed` utilities take something in the frame out to the window's edge. The home page's stats run their rules across the window (`Stats` with `bleed`), as do the restart and crash rows, out to the right edge, and the strip of steps by "Vanilla parity", whose chunks run out to both edges.
 - Grids get more columns as the width grows: the home page's features go four across, the plugin API's needs go as many across as fill every row, and the hot restart and crash points go two across.
 - On a wide screen the benchmarks page lists its sections in a sticky column on the left (`src/components/site/page-nav.tsx`), marking the one being read. On a narrower one they're a row of chips under the head.
 - The footer's ground runs from one edge of the window to the other and stands on the bottom bar's rule.

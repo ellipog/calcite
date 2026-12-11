@@ -1,0 +1,191 @@
+module rig.regions_bench
+
+// Times the region runtime (CAL-101) on 1 and more threads: the simulated world of
+// `test.support.region_sim`, its players apart so each is a region of its own, every body doing
+// a fixed amount of work a tick. Each thread count runs the same script, and the world must come
+// out the same after every tick on each, or the run stops.
+//
+//     calx run --release src/rig/regions_bench.calx
+//     calx run --release src/rig/regions_bench.calx -- --threads 1,2,4,8 --players 64 --bodies 150
+//         --work 600 --ticks 300 --warmup 40 --runs 3 --csv FILE
+
+import std.cli.{cli}
+import std.fs.{write_text}
+import std.pool.{set_workers}
+import std.process.{exit}
+import std.time.{Instant}
+import test.support.region_sim.{Sim, World, digest, population}
+
+@cli(name: "regions")
+struct Args {
+    /// The thread counts to run, in order.
+    threads: String = "1,2,4,8,16,24,32"
+    /// Players, each a region of their own, up to 256.
+    players: i64 = 64
+    /// Bodies around each player at the start.
+    bodies: i64 = 150
+    /// Rounds of work each body does a tick.
+    work: i64 = 600
+    /// Ticks timed, after the warm-up.
+    ticks: i64 = 300
+    /// Ticks run before timing.
+    warmup: i64 = 40
+    /// Runs of each thread count; the medians are given.
+    runs: i64 = 3
+    /// Write the medians to this CSV file, a row per thread count.
+    csv: String = ""
+}
+
+// One run's numbers: each timed tick's whole time and its barrier's, in milliseconds, the
+// regions it ended with, the bodies, and the world's digest after each tick.
+struct Run {
+    ticks: List<f64> = List<f64>()
+    barriers: List<f64> = List<f64>()
+    regions: usize = 0
+    bodies: usize = 0
+    global: usize = 0
+    digests: List<i64> = List<i64>()
+}
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+fn ms(later: Instant, earlier: Instant) -> f64 {
+    return f64.nearest(later.nanos_since(earlier)) / 1000000.0
+}
+
+fn sorted(values: List<f64>) -> List<f64> {
+    var out = values.copy()
+    for i in 1..out.len() {
+        let key = out[i]
+        var j = i
+        while j > 0 and out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    return out
+}
+
+fn mean(values: List<f64>) -> f64 {
+    var sum = 0.0
+    for v in values {
+        sum += v
+    }
+    return sum / f64.nearest(values.len().max(1))
+}
+
+fn median(values: List<f64>) -> f64 {
+    let ordered = sorted(values)
+    let n = ordered.len()
+    if n % 2 == 1 {
+        return ordered[n / 2]
+    }
+    return (ordered[n / 2 - 1] + ordered[n / 2]) * 0.5
+}
+
+// The `p`th quantile, 0 to 1, as the nearest rank below.
+fn quantile(values: List<f64>, p: f64) -> f64 {
+    let ordered = sorted(values)
+    let rank = usize.wrap(i64.saturate(f64.nearest(ordered.len()) * p).max(0))
+    return ordered[rank.min(ordered.len() - 1)]
+}
+
+fn thread_counts(text: String) -> List<i64> {
+    var out = List<i64>()
+    for part in text.split(",") {
+        let n = i64.parse(part.trim()) ?? die("regions: '{part}' isn't a thread count")
+        if n < 1 {
+            die("regions: thread counts must be positive")
+        }
+        out.push(n)
+    }
+    return out
+}
+
+fn one_run(args: Args, threads: i64) -> Run {
+    set_workers(usize.wrap(threads))
+    let total = args.warmup + args.ticks
+    var w = World.spread(i32.wrap(args.players), i32.wrap(args.bodies), total)
+    var run = Run()
+    for t in 0..total {
+        let sim = Sim { work: i32.wrap(args.work), tick: t, edge: w.edge }
+        let start = unsafe { Instant.now() }
+        w.regions.packet_phase(sim)
+        _ = w.regions.escalated()
+        w.regions.world_phase(sim)
+        let next = w.placed(t + 1)
+        let fenced = unsafe { Instant.now() }
+        _ = w.regions.barrier(next)
+        let end = unsafe { Instant.now() }
+        run.digests.push(digest(w.regions))
+        if t >= args.warmup {
+            run.ticks.push(ms(end, start))
+            run.barriers.push(ms(end, fenced))
+        }
+    }
+    run.regions = w.regions.actors.len() - 1
+    run.bodies = population(w.regions)
+    run.global = w.regions.actors[0].contents.list.len()
+    return run
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.players < 1 or args.players > 256 {
+        die("regions: --players must be 1 to 256")
+    }
+    if args.runs < 1 or args.ticks < 1 or args.warmup < 0 {
+        die("regions: --runs and --ticks must be positive, --warmup not negative")
+    }
+    var reference = List<i64>()
+    var csv = String("threads,mspt_mean,mspt_p99,barrier_mean,speedup\n")
+    var base: f64 = 0.0
+    println("threads  MSPT mean  MSPT p99  barrier  speed-up  regions  bodies  global")
+    for n in thread_counts(args.threads) {
+        var means = List<f64>()
+        var p99s = List<f64>()
+        var barriers = List<f64>()
+        var regions: usize = 0
+        var bodies: usize = 0
+        var global: usize = 0
+        for _ in 0..args.runs {
+            let run = one_run(args, n)
+            if reference.is_empty() {
+                reference = run.digests.copy()
+            }
+            for t in 0..reference.len() {
+                if run.digests[t] != reference[t] {
+                    die("regions: {n} threads came out different from tick {t}")
+                }
+            }
+            means.push(mean(run.ticks.copy()))
+            p99s.push(quantile(run.ticks.copy(), 0.99))
+            barriers.push(mean(run.barriers.copy()))
+            regions = run.regions
+            bodies = run.bodies
+            global = run.global
+        }
+        let tick_ms = median(means)
+        let p99 = median(p99s)
+        let barrier = median(barriers)
+        if base == 0.0 {
+            base = tick_ms
+        }
+        let speedup = base / tick_ms
+        let cells = ["{tick_ms:.3}", "{p99:.3}", "{barrier:.3}", "{speedup:.2}"]
+        println("{n:>7}  {cells[0]:>9}  {cells[1]:>8}  {cells[2]:>7}  {cells[3]:>8}  {regions:>7}  {bodies:>6}  {global:>6}")
+        csv.push_str("{n},{cells[0]},{cells[1]},{cells[2]},{cells[3]}\n")
+    }
+    set_workers(1)
+    println("the world came out the same on every thread count, after each of {reference.len()} ticks")
+    if not args.csv.is_empty() {
+        match write_text(args.csv.copy(), csv) {
+            ok => {},
+            err(e) => die("regions: {args.csv}: {e}"),
+        }
+    }
+}
