@@ -35,7 +35,7 @@ import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
 import protocol.codec.{Decoder}
-import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
+import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
 import protocol.ids.{DATA_PACK_MAJOR, DATA_PACK_MINOR, DATA_VERSION, PROTOCOL_VERSION, game_version, packet_names}
@@ -52,6 +52,8 @@ import pack.repository.{Found, Repository, Source as PackSource, default_place, 
 import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
+import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
@@ -384,6 +386,8 @@ enum Task {
     /// The registries: the client says which of the server's packs it has, then gets what it
     /// lacks.
     SynchronizeRegistries
+    /// Plugins' configuration tasks, in order, which only a server with some runs (CAL-1565).
+    Plugins
     /// The code of conduct, which the player accepts.
     CodeOfConduct
     /// The resource pack, which the client loads or declines.
@@ -399,6 +403,7 @@ fn task_name(t: Task?) -> String {
     let task = t else return String("null")
     return match task {
         Task.SynchronizeRegistries => String("synchronize_registries"),
+        Task.Plugins => String("calcite:plugins"),
         Task.CodeOfConduct => String("server_code_of_conduct"),
         Task.ResourcePack => String("server_resource_pack"),
         Task.PrepareSpawn => String("prepare_spawn"),
@@ -411,6 +416,19 @@ fn is(t: Task?, want: Task) -> bool {
         return task == want
     }
     return false
+}
+
+// The protocol state a plugin may send to `con` in, or none during handshake, status, a
+// protocol switch or the switch to encryption, which the client makes before the server does
+// (CAL-1565).
+fn plugin_state(con: Connection) -> u32? {
+    return match con.phase {
+        Phase.Handshake => none,
+        Phase.Status => none,
+        Phase.Login => if con.login != LoginState.ProtocolSwitching and con.login != LoginState.ApplyingEncryption and con.login != LoginState.Accepted { some(PROTOCOL_STATE_LOGIN) } else { none },
+        Phase.Configuration => if con.closed_at == none and con.outbound == State.Configuration { some(PROTOCOL_STATE_CONFIGURATION) } else { none },
+        Phase.Play => if con.outbound == State.Play and not con.carried.reconfiguring { some(PROTOCOL_STATE_PLAY) } else { none },
+    }
 }
 
 /// Where a login is, vanilla's `ServerLoginPacketListenerImpl.State`.
@@ -551,6 +569,8 @@ struct Connection {
     // The key of the player's stream of requests to the text filter, `getTextFilter`, or 0 where
     // there's no filter (CAL-506).
     filter_key: u64 = 0
+    // What plugins' network hooks keep of it, untouched while none are registered (CAL-1565).
+    hooks: ConnHooks = ConnHooks()
 }
 
 // Where a joining player goes, as vanilla's `PrepareSpawnTask` works it out: the search for the
@@ -3129,6 +3149,9 @@ struct CondReqs {
 }
 
 pub struct Network {
+    // Plugins' handshake interceptions, configuration tasks and custom payload channels, none
+    // till the plugin loader sets them (CAL-1565).
+    net_hooks: NetHooks = NetHooks()
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
     parse_panics: Budget = Budget { site: Site.CommandParse }
@@ -16321,6 +16344,12 @@ impl Network {
                 }
                 let HandshakeIn.Intention(intention) = decoded.got else return false
                 con.received += 1
+                // Plugins see and may change the handshake before it's read (CAL-1565).
+                if self.net_hooks.active() {
+                    con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+                    let changed = self.net_hooks.handshake(mut con.hooks, intention)
+                    return self.intention(mut con, changed, now)
+                }
                 return self.intention(mut con, intention, now)
             },
             Phase.Status => {
@@ -16553,6 +16582,10 @@ impl Network {
             LoginIn.CustomQueryAnswer(a) => {
                 if con.login == LoginState.Forwarding and a.transaction_id == con.query_id {
                     return self.forwarded(mut con, a)
+                }
+                // The answer to a plugin's login query goes to its plugin (CAL-1565).
+                if self.net_hooks.active() and self.plugin_query_answer(mut con, a) {
+                    return true
                 }
                 self.disconnect(mut con, Component.translatable("multiplayer.disconnect.unexpected_query_response", []))
                 return false
@@ -16927,6 +16960,16 @@ impl Network {
             self.send(mut con, ClientboundStoreCookie { key: Identifier { namespace: "calcite", path: "restart" }, payload: List<u8>() }, State.Configuration)
         }
         con.tasks = [Task.SynchronizeRegistries]
+        // Plugins' channels are announced, and their tasks run once the registries are synced
+        // (CAL-1565).
+        if self.net_hooks.active() {
+            con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
+            self.net_hooks.begin_configuration(mut con.hooks)
+            self.flush_hooks(mut con)
+            if self.net_hooks.has_tasks() {
+                con.tasks.push(Task.Plugins)
+            }
+        }
         if not self.configuration.codes.is_empty() {
             con.tasks.push(Task.CodeOfConduct)
         }
@@ -16949,6 +16992,11 @@ impl Network {
             Task.SynchronizeRegistries => {
                 let offer = self.configuration.offer.copy()
                 self.send_bytes(mut con, offer)
+            },
+            Task.Plugins => {
+                let now_ms = millis(self.handed_at)
+                let step = self.net_hooks.next_task(mut con.hooks, now_ms)
+                self.plugin_step(mut con, step)
             },
             Task.CodeOfConduct => {
                 let code = self.configuration.code_for(con.information.language)
@@ -16987,6 +17035,16 @@ impl Network {
     fn tick_configuration(mut self, con: mut Connection, now: u64) {
         if not self.keep_alive(mut con, now) {
             return
+        }
+        if is(con.task, Task.Plugins) {
+            if let started = con.hooks.task_started_at {
+                if millis(now) - started >= PLUGIN_TASK_TIMEOUT_MS {
+                    con.hooks.task_started_at = none
+                    self.disconnect(mut con, Component.translatable("multiplayer.disconnect.incompatible", [Component.literal(game_version())]))
+                    self.close(mut con)
+                    return
+                }
+            }
         }
         // Once the player's place is found, the spawn ticket loads the chunks 3 around it, and
         // the place is ready once they're full, which in a flat world, or one whose chunks are
@@ -17310,8 +17368,14 @@ impl Network {
                 self.disconnect(mut con, Component.translatable("multiplayer.disconnect.unexpected_query_response", []))
                 return false
             },
-            // Plugin channels, pongs and custom click actions are for plugins, so far.
-            ConfigurationIn.CustomPayload(_) => return true,
+            // Plugin channels go to the plugins that registered them; pongs and custom click
+            // actions are for plugins, so far.
+            ConfigurationIn.CustomPayload(c) => {
+                if self.net_hooks.active() {
+                    self.plugin_payload(mut con, PROTOCOL_STATE_CONFIGURATION, c, millis(now))
+                }
+                return not con.closing
+            },
             ConfigurationIn.Pong(_) => return true,
             ConfigurationIn.CustomClickAction(_) => return true,
             ConfigurationIn.KeepAlive(k) => return self.answer_keep_alive(mut con, k, now),
@@ -17381,8 +17445,132 @@ impl Network {
                 con.keep_alive_pending = false
                 con.closed_at = none
                 // One who couldn't be placed is disconnected, and closed as one in play (CAL-816).
-                return self.join(mut con)
+                let joined = self.join(mut con)
+                // Plugins' channels open in play are announced once the player is in (CAL-1565).
+                if joined and self.net_hooks.active() {
+                    self.net_hooks.begin_play(mut con.hooks)
+                    self.flush_hooks(mut con)
+                }
+                return joined
             },
+        }
+    }
+
+    /// Sets plugins' network hooks, which the plugin loader makes as plugins load, before the
+    /// server listens (CAL-1565).
+    pub fn set_net_hooks(mut self, hooks: own NetHooks) {
+        var h = hooks
+        h.freeze()
+        self.net_hooks = h
+    }
+
+    /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
+    /// connection `connection`, a `connection` handle, in its state. Gives `bad_handle` for a
+    /// non-connection handle, `stale_handle` for a slot or generation that doesn't match a live
+    /// connection, `wrong_phase` in handshake, status or a protocol switch, and what
+    /// `NetHooks.can_send` gives for the channel (CAL-1565).
+    pub fn plugin_send(mut self, connection: u64, on: String, payload: List<u8>) -> i32 {
+        let handle = AbiHandle { raw: connection }
+        if handle.kind() != HANDLE_CONNECTION {
+            return STATUS_BAD_HANDLE
+        }
+        let slot = usize(handle.index())
+        if slot >= self.connections.len() {
+            return STATUS_STALE_HANDLE
+        }
+        var held = self.connections[slot].take()
+        var status = STATUS_STALE_HANDLE
+        if let con = mut held {
+            if connection_handle(slot, con.accepted).raw == connection and not con.closing and not con.gone {
+                if let state = plugin_state(con) {
+                    status = self.net_hooks.can_send(con.hooks, state, on)
+                    if status == STATUS_OK {
+                        var actions = NetActions()
+                        status = actions.send(self.net_hooks, state, on, payload)
+                        if status == STATUS_OK {
+                            let plugin = match self.net_hooks.channel(on) {
+                                some(c) => c.plugin,
+                                none => 0u32,
+                            }
+                            _ = self.net_hooks.apply(mut con.hooks, plugin, state, actions)
+                            self.flush_hooks(mut con)
+                        }
+                    }
+                } else {
+                    status = STATUS_WRONG_PHASE
+                }
+            }
+        }
+        self.connections[slot] = held
+        return status
+    }
+
+    // Where plugins' configuration tasks are for `con`: it waits, the task's done and the next
+    // vanilla task starts, or a plugin refused it (CAL-1565).
+    fn plugin_step(mut self, con: mut Connection, step: TaskStep) {
+        self.flush_hooks(mut con)
+        match step {
+            TaskStep.Waiting => {},
+            TaskStep.Done => if is(con.task, Task.Plugins) {
+                _ = self.finish_task(mut con, Task.Plugins)
+            },
+            TaskStep.Refused(reason) => {
+                var at: usize = 0
+                var accounter = Accounter.new(2097152, 512)
+                let given = match read_any(reason, mut at, mut accounter) {
+                    ok(tag) => match Component.from_nbt(tag) {
+                        ok(c) => some(c),
+                        err(_) => none,
+                    },
+                    err(_) => none,
+                }
+                let refusal = given ?? Component.translatable("multiplayer.disconnect.incompatible", [Component.literal(game_version())])
+                self.disconnect(mut con, refusal)
+                self.close(mut con)
+            },
+        }
+    }
+
+    // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
+    fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
+        if let step = self.net_hooks.payload(mut con.hooks, state, c.channel, c.payload, now_ms) {
+            self.plugin_step(mut con, step)
+        } else {
+            self.flush_hooks(mut con)
+        }
+    }
+
+    // The answer to a plugin's login query, which goes to its plugin; false for one no plugin
+    // asked. Its payload is there when its first byte says so (CAL-1565).
+    fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
+        let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
+        if not self.net_hooks.login_answer(mut con.hooks, a.transaction_id, payload) {
+            return false
+        }
+        self.flush_hooks(mut con)
+        return true
+    }
+
+    // Sends what plugins queued for `con` in its current protocol state, dropping entries for any
+    // other state or made during a protocol switch (CAL-1565).
+    fn flush_hooks(mut self, con: mut Connection) {
+        let allowed = plugin_state(con)
+        for o in con.hooks.take_outbox() {
+            let state = allowed else continue
+            if o.state != state {
+                continue
+            }
+            let id = match Identifier.parse(o.channel) {
+                ok(i) => i,
+                err(_) => continue,
+            }
+            if o.state == PROTOCOL_STATE_LOGIN {
+                self.send(mut con, ClientboundCustomQuery { transaction_id: o.transaction, channel: id, payload: o.payload.copy() }, State.Login)
+            } else if o.state == PROTOCOL_STATE_CONFIGURATION {
+                self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Configuration)
+            } else if o.state == PROTOCOL_STATE_PLAY {
+                self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
+            }
         }
     }
 
@@ -70832,6 +71020,13 @@ impl Network {
             // `calcite:expect/NAME` that a connection for NAME is opening, whose hello the next
             // tick waits for (CAL-1345).
             PlayIn.CustomPayload(c) => {
+                if self.net_hooks.active() {
+                    let now_ms = millis(self.handed_at)
+                    self.plugin_payload(mut con, PROTOCOL_STATE_PLAY, c.copy(), now_ms)
+                    if con.closing {
+                        return false
+                    }
+                }
                 if self.world.settings.rig_gate {
                     if let n = gate_ack(c.channel.namespace.copy(), c.channel.path.copy()) {
                         if n > con.times_read {
