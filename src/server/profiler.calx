@@ -1,0 +1,1750 @@
+/// Built-in server profiler and always-on flight recorder (CAL-1546).
+///
+/// Tracks two layers of telemetry with zero hot-path allocations:
+/// 1. An always-on flight recorder ring buffer: 15 minutes of tick timestamps and work times for
+///    `/tps` and `/mspt` (5s, 10s, 1m, 5m, 15m), 30 seconds of coarse 11-phase tick breakdowns, and
+///    automatic lag spike autopsies for ticks crossing the spike threshold (default 50 ms).
+/// 2. An on-demand deep profiling session (`/profile start`, `/perf start`, or `--profile FILE` on
+///    replays) recording per-dimension phases, per-entity-type and per-block-entity-type timings,
+///    spatial chunk hotspots, datapack function timings, whole-run MSPT percentiles, and a per-tick
+///    stacked timeline exported as `calcite-profile` v1 JSON and vanilla `profile-results` text.
+module server.profiler
+
+import java.text.{format_fixed}
+import json.gson.{JsonWriter}
+import std.env.{arch, os}
+import std.http.{Header, Version, post}
+import std.json.{Json, parse as parse_json}
+import std.process.{cpu_time, memory, memory_limit, processors}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+import std.zlib.{Format, compress}
+import world.entity_classes.{entity_type_by_index}
+
+/// Number of top-level tick phases tracked per tick.
+pub const PHASE_COUNT: usize = 11
+
+pub const PHASE_BETWEEN: usize = 0
+pub const PHASE_SCHEDULED: usize = 1
+pub const PHASE_FUNCTIONS: usize = 2
+pub const PHASE_BLOCK_TICKS: usize = 3
+pub const PHASE_CHUNKS: usize = 4
+pub const PHASE_BLOCK_EVENTS: usize = 5
+pub const PHASE_ENTITIES: usize = 6
+pub const PHASE_BLOCK_ENTITIES: usize = 7
+pub const PHASE_NETWORK: usize = 8
+pub const PHASE_PERSISTENCE: usize = 9
+pub const PHASE_OTHER: usize = 10
+
+/// Subphases inside chunk ticking per dimension.
+pub const CHUNK_SUB_COUNT: usize = 8
+pub const CHUNK_SUB_SPAWNING: usize = 0
+pub const CHUNK_SUB_RANDOM: usize = 1
+pub const CHUNK_SUB_SPAWNERS: usize = 2
+pub const CHUNK_SUB_TICKETS: usize = 3
+pub const CHUNK_SUB_BROADCAST: usize = 4
+pub const CHUNK_SUB_POIS: usize = 5
+pub const CHUNK_SUB_UNLOAD: usize = 6
+pub const CHUNK_SUB_EAGER_SAVE: usize = 7
+
+/// Per-tick bit flags.
+pub const FLAG_SPIKE: u8 = 1
+pub const FLAG_AUTOSAVE: u8 = 2
+pub const FLAG_JOURNAL: u8 = 4
+pub const FLAG_PAUSED: u8 = 8
+
+/// Default hosted viewer and API origin for `/profile`.
+pub const DEFAULT_PROFILE_URL: str = "https://calcitemc.com"
+
+/// Default lag spike threshold: 50 ms (one full 20 TPS tick).
+pub const DEFAULT_SPIKE_NS: u64 = 50000000
+
+const SECOND_NS: u64 = 1000000000
+const HISTORY_CAP: usize = 18000
+const DETAIL_CAP: usize = 600
+const SPIKE_CAP: usize = 32
+const MAX_TIMELINE: usize = 6000
+const MAX_UPLOAD_RESPONSE: usize = 65536
+const HIST_BUCKETS: usize = 256
+
+const PHASE_IDS: [str; 11] = [
+    "between",
+    "scheduled",
+    "functions",
+    "block_ticks",
+    "chunks",
+    "block_events",
+    "entities",
+    "block_entities",
+    "network",
+    "persistence",
+    "other",
+]
+
+const PHASE_LABELS: [str; 11] = [
+    "Between Ticks",
+    "Scheduled Tasks",
+    "Datapack Functions",
+    "Block & Fluid Ticks",
+    "Chunk Ticking",
+    "Block Events",
+    "Entities",
+    "Block Entities",
+    "Network & Packets",
+    "Saving & Journal",
+    "Other",
+]
+
+const CHUNK_SUB_IDS: [str; 8] = [
+    "natural_spawning",
+    "random_ticks",
+    "custom_spawners",
+    "chunk_tickets",
+    "broadcast_changes",
+    "poi_tick",
+    "chunk_unload",
+    "eager_save",
+]
+
+pub fn phase_id(i: usize) -> str {
+    return if i < PHASE_COUNT { PHASE_IDS[i] } else { "other" }
+}
+
+pub fn phase_label(i: usize) -> str {
+    return if i < PHASE_COUNT { PHASE_LABELS[i] } else { "Other" }
+}
+
+pub fn chunk_sub_id(i: usize) -> str {
+    return if i < CHUNK_SUB_COUNT { CHUNK_SUB_IDS[i] } else { "eager_save" }
+}
+
+fn zeros(n: usize) -> List<u64> {
+    var out = List<u64>()
+    for _ in 0..n {
+        out.push(0)
+    }
+    return out
+}
+
+fn ensure_dim_slot(rows: mut List<List<u64>>, dim_idx: usize, width: usize) {
+    while rows.len() <= dim_idx {
+        rows.push(zeros(width))
+    }
+}
+
+fn pack_pair(dim_idx: usize, kind_id: i32) -> i64 {
+    return ((i64.wrap(dim_idx) & 0x3ff) << 32) | (i64(kind_id) & 0xffffffff)
+}
+
+fn unpack_pair(k: i64) -> (usize, i32) {
+    return (usize.wrap((k >> 32) & 0x3ff), i32.wrap(k & 0xffffffff))
+}
+
+fn pack_chunk(dim_idx: usize, cx: i32, cz: i32) -> i64 {
+    let d = i64.wrap(dim_idx) & 0x3ff
+    let x = i64(cx) & 0x7ffffff
+    let z = i64(cz) & 0x7ffffff
+    return (d << 54) | (x << 27) | z
+}
+
+fn unpack_chunk(k: i64) -> (usize, i32, i32) {
+    let d = usize.wrap((k >> 54) & 0x3ff)
+    let x = i32.wrap(((k >> 27) << 37) >> 37)
+    let z = i32.wrap((k << 37) >> 37)
+    return (d, x, z)
+}
+
+fn finite(v: f64) -> f64 {
+    return if v.is_nan() or v.is_infinite() { 0.0 } else { v }
+}
+
+fn ns_to_ms(ns: u64) -> f64 {
+    return f64.nearest(ns) / 1000000.0
+}
+
+fn round2(v: f64) -> f64 {
+    return (finite(v) * 100.0 + 0.5).floor() / 100.0
+}
+
+fn ring_back_idx(len: usize, cap: usize, next: usize, k: usize) -> usize {
+    return if len < cap { len - 1 - k } else { (next + cap - 1 - k) % cap }
+}
+
+/// Parses a human duration such as `30`, `30s`, `2m`, `500ms`, or `1h` into nanoseconds.
+/// Plain numbers are interpreted as seconds. Returns `none` if invalid or <= 0.
+pub fn parse_duration_ns(raw: String) -> u64? {
+    let s = raw.trim().to_lower_root()
+    if s.is_empty() {
+        return none
+    }
+    var mult: u64 = SECOND_NS
+    var num = s.copy()
+    if s.ends_with("ms") {
+        mult = 1000000
+        num = s[..s.len() - 2].copy()
+    } else if s.ends_with("s") {
+        mult = SECOND_NS
+        num = s[..s.len() - 1].copy()
+    } else if s.ends_with("m") {
+        mult = 60 * SECOND_NS
+        num = s[..s.len() - 1].copy()
+    } else if s.ends_with("h") {
+        mult = 3600 * SECOND_NS
+        num = s[..s.len() - 1].copy()
+    }
+    let val = u64.parse(num) else return none
+    if val == 0 {
+        return none
+    }
+    if val > 86400 and mult >= SECOND_NS {
+        return some(86400 * SECOND_NS)
+    }
+    return some(val * mult)
+}
+
+/// Summary percentiles for a window of tick durations.
+pub struct MsptStats {
+    pub count: usize = 0
+    pub mean_ns: u64 = 0
+    pub min_ns: u64 = 0
+    pub p50_ns: u64 = 0
+    pub p95_ns: u64 = 0
+    pub p99_ns: u64 = 0
+    pub max_ns: u64 = 0
+}
+
+/// Computes summary stats from a list of tick durations in nanoseconds.
+pub fn compute_mspt_stats(samples: List<u64>) -> MsptStats {
+    let n = samples.len()
+    if n == 0 {
+        return MsptStats()
+    }
+    var sorted = samples.copy()
+    sorted.sort()
+    var sum: u64 = 0
+    for v in sorted {
+        sum = sum.wrapping_add(v)
+    }
+    let p50_i = n / 2
+    let p95_i = usize.wrap(i64.saturate(f64.nearest(n - 1) * 0.95))
+    let p99_i = usize.wrap(i64.saturate(f64.nearest(n - 1) * 0.99))
+    return MsptStats {
+        count: n,
+        mean_ns: sum / u64(n),
+        min_ns: sorted[0],
+        p50_ns: sorted[p50_i],
+        p95_ns: sorted[p95_i],
+        p99_ns: sorted[p99_i],
+        max_ns: sorted[n - 1],
+    }
+}
+
+// Fixed-size O(1) histogram for whole-run MSPT percentiles even on multi-hour sessions.
+// 0..200: 0.5 ms buckets (0..100 ms), 200..240: 10 ms (100..500 ms), 240..255: 100 ms (500..2000 ms), 255: >= 2s.
+struct TickHistogram {
+    buckets: List<u64>
+    count: u64 = 0
+    sum_ns: u64 = 0
+    min_ns: u64 = 0
+    max_ns: u64 = 0
+}
+
+fn hist_bucket(ns: u64) -> usize {
+    if ns < 100000000 {
+        return usize.wrap(ns / 500000)
+    }
+    if ns < 500000000 {
+        return 200 + usize.wrap((ns - 100000000) / 10000000)
+    }
+    if ns < 2000000000 {
+        return 240 + usize.wrap((ns - 500000000) / 100000000)
+    }
+    return 255
+}
+
+fn hist_bucket_ns(b: usize, max_ns: u64) -> u64 {
+    if b < 200 {
+        return (u64(b) * 500000 + 250000).min(max_ns)
+    }
+    if b < 240 {
+        return (100000000 + u64(b - 200) * 10000000 + 5000000).min(max_ns)
+    }
+    if b < 255 {
+        return (500000000 + u64(b - 240) * 100000000 + 50000000).min(max_ns)
+    }
+    return max_ns
+}
+
+impl TickHistogram {
+    fn new() -> TickHistogram {
+        return TickHistogram { buckets: zeros(HIST_BUCKETS) }
+    }
+
+    fn add(mut self, ns: u64) {
+        if self.count == 0 or ns < self.min_ns {
+            self.min_ns = ns
+        }
+        if ns > self.max_ns {
+            self.max_ns = ns
+        }
+        self.count += 1
+        self.sum_ns = self.sum_ns.wrapping_add(ns)
+        self.buckets[hist_bucket(ns)] += 1
+    }
+
+    fn quantile(self, q: f64) -> u64 {
+        if self.count == 0 {
+            return 0
+        }
+        let target = u64.wrap(i64.saturate(f64.nearest(self.count - 1) * q)) + 1
+        var seen: u64 = 0
+        for b in 0..HIST_BUCKETS {
+            seen += self.buckets[b]
+            if seen >= target {
+                return hist_bucket_ns(b, self.max_ns).max(self.min_ns)
+            }
+        }
+        return self.max_ns
+    }
+
+    fn to_stats(self) -> MsptStats {
+        if self.count == 0 {
+            return MsptStats()
+        }
+        return MsptStats {
+            count: usize.wrap(self.count),
+            mean_ns: self.sum_ns / self.count,
+            min_ns: self.min_ns,
+            p50_ns: self.quantile(0.50),
+            p95_ns: self.quantile(0.95),
+            p99_ns: self.quantile(0.99),
+            max_ns: self.max_ns,
+        }
+    }
+}
+
+/// A captured lag spike autopsy.
+pub struct SpikeEntry {
+    pub tick: i32
+    pub at_ms: i64
+    pub total_ns: u64
+    pub flags: u8
+    pub dominant: String
+    pub phases: List<u64>
+}
+
+/// One tick's full phase breakdown inside a profiling session.
+pub struct TickSample {
+    pub tick: i32
+    pub total_ns: u64
+    pub flags: u8
+    pub phases: List<u64>
+}
+
+/// Aggregated timing for an entity type, block entity type, or datapack function.
+pub struct EntryStat {
+    pub total_ns: u64 = 0
+    pub max_ns: u64 = 0
+    pub calls: u64 = 0
+}
+
+struct ChunkAcc {
+    entities_ns: u64 = 0
+    be_ns: u64 = 0
+    chunk_ns: u64 = 0
+}
+
+/// Aggregated timing and counts for one chunk.
+pub struct ChunkStat {
+    pub dim: String
+    pub cx: i32
+    pub cz: i32
+    pub entities_ns: u64 = 0
+    pub be_ns: u64 = 0
+    pub chunk_ns: u64 = 0
+    pub entities: i64 = 0
+    pub block_entities: i64 = 0
+}
+
+impl ChunkStat {
+    pub fn total_ns(self) -> u64 {
+        return self.entities_ns + self.be_ns + self.chunk_ns
+    }
+}
+
+/// Per-dimension world snapshot for `/health` and profile reports.
+pub struct DimSnapshot {
+    pub id: String
+    pub loaded_chunks: usize = 0
+    pub ticking_chunks: usize = 0
+    pub entities: usize = 0
+    pub block_entities: usize = 0
+    pub pending_block_ticks: usize = 0
+    pub pending_fluid_ticks: usize = 0
+    pub chunks_away: usize = 0
+}
+
+/// Full server metadata snapshot captured when finishing a profile.
+pub struct ServerSnapshot {
+    pub mc_version: String = String()
+    pub calcite_commit: String = String()
+    pub calcite_tag: String = String()
+    pub tick_rate: f64 = 20.0
+    pub view_distance: i32 = 10
+    pub sim_distance: i32 = 10
+    pub chunk_workers: i32 = 0
+    pub players: usize = 0
+    pub max_players: i32 = 20
+    pub uptime_ms: u64 = 0
+    pub dimensions: List<DimSnapshot> = List<DimSnapshot>()
+    pub be_names: Map<i32, String> = Map<i32, String>()
+    pub entity_counts: Map<String, i64> = Map<String, i64>()
+    pub be_counts: Map<String, i64> = Map<String, i64>()
+    pub chunk_entity_counts: Map<String, i64> = Map<String, i64>()
+    pub chunk_be_counts: Map<String, i64> = Map<String, i64>()
+}
+
+/// Options when starting a deep profiling session.
+pub struct ProfileOptions {
+    /// Auto-stop after this many nanoseconds (0 = manual stop).
+    pub limit_ns: u64 = 0
+    /// Upload as a 24-hour shareable link when stopped (false = private delete-on-close default).
+    pub share: bool = false
+    /// Save locally only without uploading.
+    pub local_only: bool = false
+    /// Started from CLI `--profile`, so auto-written on shutdown.
+    pub from_cli: bool = false
+}
+
+/// Summary returned when a deep profiling session finishes.
+pub struct ProfileResult {
+    pub json: String
+    pub vanilla_dump: String
+    pub duration_ms: f64
+    pub tick_rate: f64
+    pub tick_count: i32
+    pub kept_ticks: i32
+    pub first_tick: i32
+    pub tps_avg: f64
+    pub mspt_mean: f64
+    pub mspt_p95: f64
+    pub mspt_p99: f64
+    pub mspt_max: f64
+    pub spike_count: i32
+    pub top_phases: List<(String, u64)>
+    pub top_entities: List<(String, u64, u64)>
+    pub top_be: List<(String, u64, u64)>
+    pub top_chunks: List<(String, i32, i32, u64)>
+    pub share: bool
+    pub local_only: bool
+}
+
+/// Outcome of an asynchronous background upload to `/api/profiles`.
+pub struct UploadResult {
+    pub ok: bool
+    pub id: String = String()
+    pub url: String = String()
+    pub mode: String = String()
+    pub expires_at: i64 = 0
+    pub edit_token: String = String()
+    pub error: String = String()
+}
+
+// Always-on ring buffer for rolling TPS/MSPT, 30s phase breakdown, and lag spike autopsies.
+struct TickRing {
+    at: List<u64> = List<u64>()
+    busy: List<u64> = List<u64>()
+    next: usize = 0
+    detail_phases: List<List<u64>> = List<List<u64>>()
+    detail_next: usize = 0
+    spikes: List<SpikeEntry> = List<SpikeEntry>()
+    spike_next: usize = 0
+    total_spikes: u64 = 0
+}
+
+impl TickRing {
+    fn push_tick(mut self, tick_num: i32, at_ns: u64, at_ms: i64, total_ns: u64, phases: List<u64>, flags: u8, spike_threshold_ns: u64) -> bool {
+        if self.at.len() < HISTORY_CAP {
+            self.at.push(at_ns)
+            self.busy.push(total_ns)
+        } else {
+            self.at[self.next] = at_ns
+            self.busy[self.next] = total_ns
+            self.next = (self.next + 1) % HISTORY_CAP
+        }
+        if self.detail_phases.len() < DETAIL_CAP {
+            self.detail_phases.push(phases.copy())
+        } else {
+            // Reuse existing slot buffer in place to avoid allocating a List per tick.
+            for p in 0..PHASE_COUNT {
+                self.detail_phases[self.detail_next][p] = phases[p]
+            }
+            self.detail_next = (self.detail_next + 1) % DETAIL_CAP
+        }
+        let is_spike = spike_threshold_ns > 0 and total_ns >= spike_threshold_ns and (flags & FLAG_PAUSED) == 0
+        if is_spike {
+            let entry = SpikeEntry {
+                tick: tick_num,
+                at_ms: at_ms,
+                total_ns: total_ns,
+                flags: flags | FLAG_SPIKE,
+                dominant: dominant_phase(phases),
+                phases: phases.copy(),
+            }
+            self.total_spikes += 1
+            if self.spikes.len() < SPIKE_CAP {
+                self.spikes.push(entry)
+            } else {
+                self.spikes[self.spike_next] = entry
+                self.spike_next = (self.spike_next + 1) % SPIKE_CAP
+            }
+        }
+        return is_spike
+    }
+
+    fn tps_window(self, now_ns: u64, window_ns: u64, max_tps: f64) -> f64? {
+        let len = self.at.len()
+        if len < 2 {
+            return none
+        }
+        let cutoff = if now_ns > window_ns { now_ns - window_ns } else { 0 }
+        var count: usize = 0
+        var first_at: u64 = 0
+        var last_at: u64 = 0
+        for k in 0..len {
+            let t = self.at[ring_back_idx(len, HISTORY_CAP, self.next, k)]
+            if k == 0 {
+                last_at = t
+            }
+            if t < cutoff and count >= 2 {
+                break
+            }
+            first_at = t
+            count += 1
+        }
+        if count < 2 {
+            return none
+        }
+        var span = if last_at >= first_at { last_at - first_at } else { 0 }
+        let two_ticks = if max_tps > 0.0 { u64.wrap(i64.saturate((2.0 * f64.nearest(SECOND_NS)) / max_tps)) } else { 100000000 }
+        if now_ns > last_at + two_ticks and now_ns > first_at {
+            span = now_ns - first_at
+        }
+        if span == 0 {
+            return some(max_tps)
+        }
+        let rate = (f64.nearest(count - 1) * f64.nearest(SECOND_NS)) / f64.nearest(span)
+        return some(rate.min(max_tps))
+    }
+
+    fn mspt_window(self, max_ticks: usize) -> MsptStats {
+        let len = self.at.len()
+        if len == 0 {
+            return MsptStats()
+        }
+        let take = len.min(max_ticks)
+        var samples = List<u64>()
+        for k in 0..take {
+            samples.push(self.busy[ring_back_idx(len, HISTORY_CAP, self.next, k)])
+        }
+        return compute_mspt_stats(samples)
+    }
+
+    fn recent_phase_totals(self, max_ticks: usize) -> List<u64> {
+        var totals = zeros(PHASE_COUNT)
+        let len = self.detail_phases.len()
+        let take = len.min(max_ticks)
+        for k in 0..take {
+            let idx = ring_back_idx(len, DETAIL_CAP, self.detail_next, k)
+            for p in 0..PHASE_COUNT {
+                totals[p] += self.detail_phases[idx][p]
+            }
+        }
+        return totals
+    }
+
+    fn recent_spikes(self) -> List<SpikeEntry> {
+        let len = self.spikes.len()
+        var out = List<SpikeEntry>()
+        for k in 0..len {
+            out.push(self.spikes[ring_back_idx(len, SPIKE_CAP, self.spike_next, k)].copy())
+        }
+        return out
+    }
+}
+
+fn dominant_phase(phases: List<u64>) -> String {
+    var best_i: usize = PHASE_OTHER
+    var best_v: u64 = 0
+    for i in 0..PHASE_COUNT.min(phases.len()) {
+        if phases[i] > best_v {
+            best_v = phases[i]
+            best_i = i
+        }
+    }
+    return String(phase_id(best_i))
+}
+
+// Per-tick working accumulator, reused in place across ticks (zero allocations per tick).
+struct TickWork {
+    started: bool = false
+    tick_num: i32 = 0
+    started_ns: u64 = 0
+    at_ms: i64 = 0
+    flags: u8 = 0
+    phases: List<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    dim_phases: List<List<u64>> = List<List<u64>>()
+    chunk_subs: List<List<u64>> = List<List<u64>>()
+}
+
+impl TickWork {
+    fn reset(mut self, tick_num: i32, started_ns: u64, at_ms: i64) {
+        self.started = true
+        self.tick_num = tick_num
+        self.started_ns = started_ns
+        self.at_ms = at_ms
+        self.flags = 0
+        for i in 0..PHASE_COUNT {
+            self.phases[i] = 0
+        }
+        for d in 0..self.dim_phases.len() {
+            for i in 0..PHASE_COUNT {
+                self.dim_phases[d][i] = 0
+            }
+        }
+        for d in 0..self.chunk_subs.len() {
+            for i in 0..CHUNK_SUB_COUNT {
+                self.chunk_subs[d][i] = 0
+            }
+        }
+    }
+}
+
+// Active deep profiling session state, keyed by integer IDs on the hot path.
+struct ActiveSession {
+    options: ProfileOptions
+    started_ns: u64
+    started_ms: i64
+    first_tick: i32
+    ticks_total: i32 = 0
+    total_work_ns: u64 = 0
+    phase_totals: List<u64>
+    phase_max: List<u64>
+    phase_ticks: List<u64>
+    dim_phase_totals: List<List<u64>> = List<List<u64>>()
+    dim_phase_max: List<List<u64>> = List<List<u64>>()
+    chunk_sub_totals: List<List<u64>> = List<List<u64>>()
+    entities: Map<i64, EntryStat> = Map<i64, EntryStat>()
+    block_entities: Map<i64, EntryStat> = Map<i64, EntryStat>()
+    functions: Map<String, EntryStat> = Map<String, EntryStat>()
+    chunks: Map<i64, ChunkAcc> = Map<i64, ChunkAcc>()
+    hist: TickHistogram
+    timeline: List<TickSample> = List<TickSample>()
+    timeline_next: usize = 0
+    spikes: List<SpikeEntry> = List<SpikeEntry>()
+    total_spikes: i32 = 0
+}
+
+fn add_entry_i64(m: mut Map<i64, EntryStat>, key: i64, ns: u64) {
+    if let cur = mut m.find(key) {
+        cur.total_ns += ns
+        if ns > cur.max_ns {
+            cur.max_ns = ns
+        }
+        cur.calls += 1
+        return
+    }
+    m.insert(key, EntryStat { total_ns: ns, max_ns: ns, calls: 1 })
+}
+
+fn add_entry_str(m: mut Map<String, EntryStat>, key: String, ns: u64) {
+    if let cur = mut m.find(key.copy()) {
+        cur.total_ns += ns
+        if ns > cur.max_ns {
+            cur.max_ns = ns
+        }
+        cur.calls += 1
+        return
+    }
+    m.insert(key.copy(), EntryStat { total_ns: ns, max_ns: ns, calls: 1 })
+}
+
+fn add_chunk_acc(m: mut Map<i64, ChunkAcc>, dim_idx: usize, cx: i32, cz: i32, kind: u8, ns: u64) {
+    let key = pack_chunk(dim_idx, cx, cz)
+    if let cur = mut m.find(key) {
+        if kind == 0 {
+            cur.entities_ns += ns
+        } else if kind == 1 {
+            cur.be_ns += ns
+        } else {
+            cur.chunk_ns += ns
+        }
+        return
+    }
+    var c = ChunkAcc()
+    if kind == 0 {
+        c.entities_ns = ns
+    } else if kind == 1 {
+        c.be_ns = ns
+    } else {
+        c.chunk_ns = ns
+    }
+    m.insert(key, c)
+}
+
+/// Unified server profiler owned by `Network`.
+pub struct Profiler {
+    origin: Instant? = none
+    ring: TickRing = TickRing()
+    cur: TickWork = TickWork()
+    session: ActiveSession? = none
+    /// True while a deep profiling session is recording (fast single-branch hot-path guard).
+    pub active: bool = false
+    /// Lag spike threshold in nanoseconds (default 50 ms; configurable via `profile-spike-ms`).
+    pub spike_threshold_ns: u64 = DEFAULT_SPIKE_NS
+    /// Optional live `/profile monitor` threshold in nanoseconds.
+    pub monitor_threshold_ns: u64? = none
+    last_monitor_ns: u64 = 0
+    monitor_skipped: u64 = 0
+    /// Whether `/profile stop` uploads profiles to `upload_url` by default.
+    pub upload_enabled: bool = true
+    /// Base URL for uploading profiles (default `https://calcitemc.com`).
+    pub upload_url: String = String()
+    /// Most recent local file path written for a profile.
+    pub last_path: String? = none
+    last_cpu_wall_ns: u64 = 0
+    last_cpu_proc_ns: u64 = 0
+    cached_cpu_pct: f64 = 0.0
+}
+
+impl Profiler {
+    pub fn new() -> Profiler {
+        var p = Profiler { origin: some(unsafe { Instant.now() }), upload_url: String(DEFAULT_PROFILE_URL) }
+        _ = p.sample_cpu()
+        return p
+    }
+
+    /// Monotonic nanoseconds since this profiler was constructed.
+    pub fn clock_ns(self) -> u64 {
+        let base = self.origin else return 0
+        return unsafe { Instant.now() }.nanos_since(base)
+    }
+
+    /// Refreshes the cached process CPU percentage (0..100 across all cores).
+    pub fn sample_cpu(mut self) -> f64 {
+        if self.origin == none {
+            self.origin = some(unsafe { Instant.now() })
+        }
+        let wall = self.clock_ns()
+        let proc = unsafe { cpu_time() }
+        if self.last_cpu_wall_ns > 0 and wall > self.last_cpu_wall_ns and proc >= self.last_cpu_proc_ns {
+            let dw = wall - self.last_cpu_wall_ns
+            if dw >= 200000000 {
+                let dp = proc - self.last_cpu_proc_ns
+                let cpus = f64(unsafe { processors() }.max(1))
+                let pct = (f64.nearest(dp) / f64.nearest(dw)) * 100.0 / cpus
+                self.cached_cpu_pct = finite(pct).max(0.0).min(100.0)
+                self.last_cpu_wall_ns = wall
+                self.last_cpu_proc_ns = proc
+            }
+        } else {
+            self.last_cpu_wall_ns = wall
+            self.last_cpu_proc_ns = proc
+        }
+        return self.cached_cpu_pct
+    }
+
+    /// Starts a deep profiling session. Returns false if one is already running.
+    pub fn start(mut self, now_ns: u64, now_ms: i64, current_tick: i32, opts: ProfileOptions) -> bool {
+        if self.active {
+            return false
+        }
+        if self.origin == none {
+            self.origin = some(unsafe { Instant.now() })
+        }
+        self.session = some(ActiveSession {
+            options: opts,
+            started_ns: now_ns,
+            started_ms: now_ms,
+            first_tick: current_tick,
+            phase_totals: zeros(PHASE_COUNT),
+            phase_max: zeros(PHASE_COUNT),
+            phase_ticks: zeros(PHASE_COUNT),
+            hist: TickHistogram.new(),
+        })
+        self.active = true
+        return true
+    }
+
+    /// Cancels an active session without writing or uploading.
+    pub fn cancel(mut self) -> bool {
+        if not self.active {
+            return false
+        }
+        self.session = none
+        self.active = false
+        return true
+    }
+
+    /// Whether an active session has reached its configured auto-stop duration.
+    pub fn should_auto_stop(self, now_ns: u64) -> bool {
+        let s = self.session else return false
+        return s.options.limit_ns > 0 and now_ns >= s.started_ns + s.options.limit_ns
+    }
+
+    /// Elapsed nanoseconds, limit, and captured tick count of the active session, or `none`.
+    pub fn status(self, now_ns: u64) -> (u64, u64, i32)? {
+        let s = self.session else return none
+        let elapsed = if now_ns >= s.started_ns { now_ns - s.started_ns } else { 0 }
+        return some((elapsed, s.options.limit_ns, s.ticks_total))
+    }
+
+    /// Marks the start of a tick's accounting.
+    pub fn begin_tick(mut self, tick_num: i32, started_ns: u64, at_ms: i64) {
+        self.cur.reset(tick_num, started_ns, at_ms)
+    }
+
+    /// Adds elapsed nanoseconds since `t0` to top-level phase `phase`.
+    pub fn add_phase_since(mut self, phase: usize, t0: u64) {
+        let now = self.clock_ns()
+        self.add_phase(phase, if now >= t0 { now - t0 } else { 0 })
+    }
+
+    /// Adds elapsed nanoseconds since `t0` to `phase` globally and under `dim_idx`.
+    pub fn add_dim_phase_since(mut self, dim_idx: usize, phase: usize, t0: u64) {
+        let now = self.clock_ns()
+        self.add_dim_phase(dim_idx, phase, if now >= t0 { now - t0 } else { 0 })
+    }
+
+    /// Adds elapsed nanoseconds since `t0` to chunk subphase `sub` under `dim_idx`.
+    pub fn add_chunk_sub_since(mut self, dim_idx: usize, sub: usize, t0: u64) {
+        if not self.active {
+            return
+        }
+        let now = self.clock_ns()
+        self.add_chunk_sub(dim_idx, sub, if now >= t0 { now - t0 } else { 0 })
+    }
+
+    /// Records chunk work elapsed since `t0` when deep profiling is active.
+    pub fn record_chunk_work_since(mut self, dim_idx: usize, cx: i32, cz: i32, t0: u64) {
+        if not self.active {
+            return
+        }
+        let now = self.clock_ns()
+        self.record_chunk_work(dim_idx, cx, cz, if now >= t0 { now - t0 } else { 0 })
+    }
+
+    /// Records datapack function elapsed since `t0` when deep profiling is active.
+    pub fn record_function_since(mut self, fn_id: String, t0: u64) {
+        if not self.active {
+            return
+        }
+        let now = self.clock_ns()
+        self.record_function(fn_id, if now >= t0 { now - t0 } else { 0 })
+    }
+
+    /// Adds `ns` to top-level phase `phase` in the current tick.
+    pub fn add_phase(mut self, phase: usize, ns: u64) {
+        if phase < PHASE_COUNT {
+            self.cur.phases[phase] += ns
+        }
+    }
+
+    /// Adds `ns` to `phase` both globally and under `dim_idx` (zero allocations).
+    pub fn add_dim_phase(mut self, dim_idx: usize, phase: usize, ns: u64) {
+        self.add_phase(phase, ns)
+        if not self.active or phase >= PHASE_COUNT {
+            return
+        }
+        ensure_dim_slot(mut self.cur.dim_phases, dim_idx, PHASE_COUNT)
+        self.cur.dim_phases[dim_idx][phase] += ns
+    }
+
+    /// Adds `ns` to chunk subphase `sub` under `dim_idx` when deep profiling is active.
+    pub fn add_chunk_sub(mut self, dim_idx: usize, sub: usize, ns: u64) {
+        if not self.active or sub >= CHUNK_SUB_COUNT {
+            return
+        }
+        ensure_dim_slot(mut self.cur.chunk_subs, dim_idx, CHUNK_SUB_COUNT)
+        self.cur.chunk_subs[dim_idx][sub] += ns
+    }
+
+    /// Sets one or more `FLAG_*` bits on the current tick.
+    pub fn mark_flag(mut self, flag: u8) {
+        self.cur.flags = self.cur.flags | flag
+    }
+
+    /// Records one entity or block-entity tick (`is_be`: false=entity, true=block entity).
+    pub fn record_actor(mut self, is_be: bool, dim_idx: usize, kind_id: i32, cx: i32, cz: i32, ns: u64) {
+        if not self.active {
+            return
+        }
+        if let s = mut self.session {
+            let key = pack_pair(dim_idx, kind_id)
+            if is_be {
+                add_entry_i64(mut s.block_entities, key, ns)
+                add_chunk_acc(mut s.chunks, dim_idx, cx, cz, 1, ns)
+            } else {
+                add_entry_i64(mut s.entities, key, ns)
+                add_chunk_acc(mut s.chunks, dim_idx, cx, cz, 0, ns)
+            }
+        }
+    }
+
+    /// Records chunk-level ticking cost (`ns`) at `(cx, cz)` when deep profiling is active.
+    pub fn record_chunk_work(mut self, dim_idx: usize, cx: i32, cz: i32, ns: u64) {
+        if not self.active {
+            return
+        }
+        if let s = mut self.session {
+            add_chunk_acc(mut s.chunks, dim_idx, cx, cz, 2, ns)
+        }
+    }
+
+    /// Records one datapack function execution's duration (`ns`) when deep profiling is active.
+    pub fn record_function(mut self, fn_id: String, ns: u64) {
+        if not self.active {
+            return
+        }
+        if let s = mut self.session {
+            add_entry_str(mut s.functions, fn_id, ns)
+        }
+    }
+
+    /// Commits the completed tick with total wall duration `total_ns`.
+    /// Returns `some((SpikeEntry, skipped))` when `/profile monitor` should emit an alert line
+    /// (rate-limited to at most once per second).
+    pub fn end_tick(mut self, total_ns: u64) -> (SpikeEntry, u64)? {
+        if not self.cur.started {
+            return none
+        }
+        self.cur.started = false
+        var accounted: u64 = 0
+        for i in 0..PHASE_OTHER {
+            accounted += self.cur.phases[i]
+        }
+        self.cur.phases[PHASE_OTHER] = if total_ns > accounted { total_ns - accounted } else { 0 }
+
+        let is_spike = self.ring.push_tick(self.cur.tick_num, self.cur.started_ns, self.cur.at_ms, total_ns, self.cur.phases, self.cur.flags, self.spike_threshold_ns)
+        let flags = if is_spike { self.cur.flags | FLAG_SPIKE } else { self.cur.flags }
+
+        if let s = mut self.session {
+            s.ticks_total += 1
+            s.total_work_ns += total_ns
+            s.hist.add(total_ns)
+            for i in 0..PHASE_COUNT {
+                let v = self.cur.phases[i]
+                s.phase_totals[i] += v
+                if v > s.phase_max[i] {
+                    s.phase_max[i] = v
+                }
+                if v > 0 {
+                    s.phase_ticks[i] += 1
+                }
+            }
+            for d in 0..self.cur.dim_phases.len() {
+                ensure_dim_slot(mut s.dim_phase_totals, d, PHASE_COUNT)
+                ensure_dim_slot(mut s.dim_phase_max, d, PHASE_COUNT)
+                for i in 0..PHASE_COUNT {
+                    let v = self.cur.dim_phases[d][i]
+                    s.dim_phase_totals[d][i] += v
+                    if v > s.dim_phase_max[d][i] {
+                        s.dim_phase_max[d][i] = v
+                    }
+                }
+            }
+            for d in 0..self.cur.chunk_subs.len() {
+                ensure_dim_slot(mut s.chunk_sub_totals, d, CHUNK_SUB_COUNT)
+                for i in 0..CHUNK_SUB_COUNT {
+                    s.chunk_sub_totals[d][i] += self.cur.chunk_subs[d][i]
+                }
+            }
+            let sample = TickSample { tick: self.cur.tick_num, total_ns: total_ns, flags: flags, phases: self.cur.phases.copy() }
+            if s.timeline.len() < MAX_TIMELINE {
+                s.timeline.push(sample)
+            } else {
+                s.timeline[s.timeline_next] = sample
+                s.timeline_next = (s.timeline_next + 1) % MAX_TIMELINE
+            }
+            if is_spike {
+                s.total_spikes += 1
+                if s.spikes.len() < 128 {
+                    s.spikes.push(SpikeEntry {
+                        tick: self.cur.tick_num,
+                        at_ms: self.cur.at_ms,
+                        total_ns: total_ns,
+                        flags: flags,
+                        dominant: dominant_phase(self.cur.phases),
+                        phases: self.cur.phases.copy(),
+                    })
+                }
+            }
+        }
+
+        if let thresh = self.monitor_threshold_ns {
+            if total_ns >= thresh and (flags & FLAG_PAUSED) == 0 {
+                let now_m = self.cur.started_ns
+                if self.last_monitor_ns > 0 and now_m >= self.last_monitor_ns and now_m - self.last_monitor_ns < SECOND_NS {
+                    self.monitor_skipped += 1
+                    return none
+                }
+                let skipped = self.monitor_skipped
+                self.monitor_skipped = 0
+                self.last_monitor_ns = now_m
+                return some((
+                    SpikeEntry {
+                        tick: self.cur.tick_num,
+                        at_ms: self.cur.at_ms,
+                        total_ns: total_ns,
+                        flags: flags,
+                        dominant: dominant_phase(self.cur.phases),
+                        phases: self.cur.phases.copy(),
+                    },
+                    skipped,
+                ))
+            }
+        }
+        return none
+    }
+
+    /// Rolling TPS for the given window in seconds (`5`, `10`, `60`, `300`, `900`).
+    pub fn tps(self, now_ns: u64, seconds: u64, max_tps: f64) -> f64? {
+        return self.ring.tps_window(now_ns, seconds * SECOND_NS, max_tps)
+    }
+
+    /// MSPT percentiles over the last `ticks` ticks.
+    pub fn mspt(self, ticks: usize) -> MsptStats {
+        return self.ring.mspt_window(ticks)
+    }
+
+    /// Coarse phase totals over the last `ticks` ticks (up to 600).
+    pub fn recent_phases(self, ticks: usize) -> List<u64> {
+        return self.ring.recent_phase_totals(ticks)
+    }
+
+    /// Recent automatic lag spikes from the always-on flight recorder, newest first.
+    pub fn spikes(self) -> List<SpikeEntry> {
+        return self.ring.recent_spikes()
+    }
+
+    /// Total spikes recorded since server boot.
+    pub fn total_spikes(self) -> u64 {
+        return self.ring.total_spikes
+    }
+
+    /// Finishes the active profiling session and produces both JSON and vanilla dump formats.
+    pub fn finish(mut self, now_ns: u64, snap: ServerSnapshot, override_share: bool?, override_local: bool?) -> ProfileResult? {
+        let s = self.session.take() else return none
+        self.active = false
+        let cpu_pct = self.sample_cpu()
+        let rss = unsafe { memory() }
+        let mem_limit = unsafe { memory_limit() }
+        let duration_ns = if now_ns >= s.started_ns { now_ns - s.started_ns } else { 0 }
+        let duration_ms = ns_to_ms(duration_ns)
+        let seconds = if duration_ns > 0 { f64.nearest(duration_ns) / f64.nearest(SECOND_NS) } else { 0.0 }
+        let tps_avg = if seconds > 0.0 { f64(s.ticks_total) / seconds } else { 0.0 }
+
+        // Unwrap timeline ring in chronological order (newest MAX_TIMELINE ticks).
+        var ordered_timeline = List<TickSample>()
+        let tlen = s.timeline.len()
+        if tlen < MAX_TIMELINE {
+            ordered_timeline = s.timeline.copy()
+        } else {
+            for k in 0..MAX_TIMELINE {
+                ordered_timeline.push(s.timeline[(s.timeline_next + k) % MAX_TIMELINE].copy())
+            }
+        }
+
+        // Exact percentiles when all ticks fit in the timeline; whole-run histogram stats when longer.
+        let stats = if usize.wrap(s.ticks_total.max(0)) <= ordered_timeline.len() {
+            var all_ns = List<u64>()
+            for t in ordered_timeline {
+                all_ns.push(t.total_ns)
+            }
+            compute_mspt_stats(all_ns)
+        } else {
+            s.hist.to_stats()
+        }
+
+        // Resolve integer-keyed entity, block-entity, and chunk maps to named maps once.
+        var dim_names = List<String>()
+        for d in snap.dimensions {
+            dim_names.push(d.id.copy())
+        }
+        let ent_named = resolve_actor_map(s.entities, dim_names, false, snap.be_names)
+        let be_named = resolve_actor_map(s.block_entities, dim_names, true, snap.be_names)
+
+        var chunks_map = Map<String, ChunkStat>()
+        for (ck, acc) in s.chunks {
+            let (d, cx, cz) = unpack_chunk(ck)
+            let dim = dim_name_of(dim_names, d)
+            let key = "{dim}|{cx},{cz}"
+            chunks_map.insert(key, ChunkStat { dim: dim, cx: cx, cz: cz, entities_ns: acc.entities_ns, be_ns: acc.be_ns, chunk_ns: acc.chunk_ns })
+        }
+        for (k, cnt) in snap.chunk_entity_counts {
+            if let c = mut chunks_map.find(k.copy()) {
+                c.entities = cnt
+            } else if let (dim, cx, cz) = split_chunk_key(k.copy()) {
+                chunks_map.insert(k.copy(), ChunkStat { dim: dim, cx: cx, cz: cz, entities: cnt })
+            }
+        }
+        for (k, cnt) in snap.chunk_be_counts {
+            if let c = mut chunks_map.find(k.copy()) {
+                c.block_entities = cnt
+            } else if let (dim, cx, cz) = split_chunk_key(k.copy()) {
+                chunks_map.insert(k.copy(), ChunkStat { dim: dim, cx: cx, cz: cz, block_entities: cnt })
+            }
+        }
+
+        var top_phases = List<(String, u64)>()
+        for i in 0..PHASE_COUNT {
+            if s.phase_totals[i] > 0 {
+                top_phases.push((String(phase_id(i)), s.phase_totals[i]))
+            }
+        }
+        top_phases.sort_by(|a, b| b.1.cmp(a.1))
+
+        let top_entities = sorted_actor_summary(ent_named)
+        let top_be = sorted_actor_summary(be_named)
+
+        var chunk_list = List<ChunkStat>()
+        for (_, c) in chunks_map {
+            if c.total_ns() > 0 or c.entities >= 10 or c.block_entities >= 10 {
+                chunk_list.push(c.copy())
+            }
+        }
+        chunk_list.sort_by(|a, b| b.total_ns().cmp(a.total_ns()))
+        if chunk_list.len() > 200 {
+            var trimmed = List<ChunkStat>()
+            for i in 0usize..200 {
+                trimmed.push(chunk_list[i].copy())
+            }
+            chunk_list = trimmed
+        }
+
+        var top_chunks = List<(String, i32, i32, u64)>()
+        for i in 0..chunk_list.len().min(5) {
+            let c = chunk_list[i].copy()
+            let tot = c.total_ns()
+            top_chunks.push((c.dim, c.cx, c.cz, tot))
+        }
+
+        let tps_5s = self.ring.tps_window(now_ns, 5 * SECOND_NS, snap.tick_rate) ?? tps_avg
+        let tps_1m = self.ring.tps_window(now_ns, 60 * SECOND_NS, snap.tick_rate) ?? tps_avg
+        let tps_5m = self.ring.tps_window(now_ns, 300 * SECOND_NS, snap.tick_rate) ?? tps_avg
+        let tps_15m = self.ring.tps_window(now_ns, 900 * SECOND_NS, snap.tick_rate) ?? tps_avg
+
+        let tree = build_profile_tree(s, dim_names, ent_named, be_named, stats.max_ns)
+        let json = build_profile_json(s, snap, stats, tree.copy(), ordered_timeline, ent_named, be_named, duration_ms, tps_avg, tps_5s, tps_1m, tps_5m, tps_15m, cpu_pct, rss, mem_limit, chunk_list, self.spike_threshold_ns, self.ring.recent_spikes())
+        let vanilla_dump = build_vanilla_dump(tree, snap.mc_version.copy(), duration_ms, s.ticks_total, tps_avg)
+
+        let share = override_share ?? s.options.share
+        let local_only = override_local ?? s.options.local_only
+        return some(ProfileResult {
+            json: json,
+            vanilla_dump: vanilla_dump,
+            duration_ms: duration_ms,
+            tick_rate: snap.tick_rate,
+            tick_count: s.ticks_total,
+            kept_ticks: s.ticks_total,
+            first_tick: s.first_tick,
+            tps_avg: tps_avg,
+            mspt_mean: ns_to_ms(stats.mean_ns),
+            mspt_p95: ns_to_ms(stats.p95_ns),
+            mspt_p99: ns_to_ms(stats.p99_ns),
+            mspt_max: ns_to_ms(stats.max_ns),
+            spike_count: s.total_spikes,
+            top_phases: top_phases,
+            top_entities: top_entities,
+            top_be: top_be,
+            top_chunks: top_chunks,
+            share: share,
+            local_only: local_only,
+        })
+    }
+}
+
+fn dim_name_of(dim_names: List<String>, d: usize) -> String {
+    if d < dim_names.len() {
+        return dim_names[d].copy()
+    }
+    return if d == 0 { String("minecraft:overworld") } else { "dimension:{d}" }
+}
+
+fn resolve_actor_map(raw: Map<i64, EntryStat>, dim_names: List<String>, is_be: bool, be_names: Map<i32, String>) -> Map<String, EntryStat> {
+    var out = Map<String, EntryStat>()
+    for (k, st) in raw {
+        let (d, kid) = unpack_pair(k)
+        let dim = dim_name_of(dim_names, d)
+        let name = if is_be {
+            if let s = be_names.find(kid) { s.copy() } else { String("minecraft:block_entity") }
+        } else {
+            String(entity_type_by_index(kid))
+        }
+        let full = "{dim}|{name}"
+        if let cur = mut out.find(full.copy()) {
+            cur.total_ns += st.total_ns
+            if st.max_ns > cur.max_ns {
+                cur.max_ns = st.max_ns
+            }
+            cur.calls += st.calls
+        } else {
+            out.insert(full, st)
+        }
+    }
+    return out
+}
+
+fn sorted_actor_summary(m: Map<String, EntryStat>) -> List<(String, u64, u64)> {
+    var out = List<(String, u64, u64)>()
+    for (k, st) in m {
+        out.push((k.copy(), st.total_ns, st.calls))
+    }
+    out.sort_by(|a, b| b.1.cmp(a.1))
+    return out
+}
+
+pub fn split_pair(key: String) -> (String, String) {
+    if let (a, b) = key.split_once("|") {
+        return (a, b)
+    }
+    return (String("minecraft:overworld"), key.copy())
+}
+
+fn split_chunk_key(key: String) -> (String, i32, i32)? {
+    let (dim, coords) = key.split_once("|") else return none
+    let (xs, zs) = coords.split_once(",") else return none
+    let cx = i32.parse(xs) else return none
+    let cz = i32.parse(zs) else return none
+    return some((dim, cx, cz))
+}
+
+// Compact JsonWriter field helpers.
+fn jf_str(w: mut JsonWriter, key: str, v: String) {
+    w.name(String(key))
+    w.string(v)
+}
+
+fn jf_i32(w: mut JsonWriter, key: str, v: i32) {
+    w.name(String(key))
+    w.i32(v)
+}
+
+fn jf_i64(w: mut JsonWriter, key: str, v: i64) {
+    w.name(String(key))
+    w.i64(v)
+}
+
+fn jf_u64(w: mut JsonWriter, key: str, v: u64) {
+    w.name(String(key))
+    w.i64(i64.wrap(v))
+}
+
+fn jf_f64(w: mut JsonWriter, key: str, v: f64) {
+    w.name(String(key))
+    w.f64(round2(v))
+}
+
+struct TreeNode {
+    name: String
+    total_ns: u64
+    self_ns: u64
+    calls: u64
+    max_ns: u64
+    children: List<TreeNode> = List<TreeNode>()
+}
+
+fn write_tree_node(w: mut JsonWriter, node: TreeNode) {
+    w.begin_object()
+    jf_str(mut w, "name", node.name.copy())
+    jf_u64(mut w, "total_ns", node.total_ns)
+    jf_u64(mut w, "self_ns", node.self_ns)
+    jf_u64(mut w, "calls", node.calls)
+    jf_u64(mut w, "max_ns", node.max_ns)
+    w.name(String("children"))
+    w.begin_array()
+    for ch in node.children {
+        write_tree_node(mut w, ch)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+fn dim_actor_children(named: Map<String, EntryStat>, dim: String) -> (List<TreeNode>, u64) {
+    var items = List<(String, EntryStat)>()
+    let prefix = "{dim}|"
+    for (k, st) in named {
+        if k.starts_with(prefix.copy()) {
+            items.push((k[prefix.len()..].copy(), st))
+        }
+    }
+    items.sort_by(|a, b| b.1.total_ns.cmp(a.1.total_ns))
+    var kids = List<TreeNode>()
+    var sub: u64 = 0
+    for i in 0..items.len().min(64) {
+        let (name, st) = items[i]
+        sub += st.total_ns
+        kids.push(TreeNode { name: name.copy(), total_ns: st.total_ns, self_ns: st.total_ns, calls: st.calls, max_ns: st.max_ns })
+    }
+    return (kids, sub)
+}
+
+fn build_profile_tree(s: ActiveSession, dim_names: List<String>, ent_named: Map<String, EntryStat>, be_named: Map<String, EntryStat>, root_max: u64) -> TreeNode {
+    let ticks_u = u64.wrap(s.ticks_total.max(1))
+    var root_children = List<TreeNode>()
+    var accounted_root: u64 = 0
+
+    let global_phases: [usize; 5] = [PHASE_BETWEEN, PHASE_SCHEDULED, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE]
+    for p in global_phases {
+        let tot = s.phase_totals[p]
+        if tot == 0 {
+            continue
+        }
+        accounted_root += tot
+        var kids = List<TreeNode>()
+        var sub_sum: u64 = 0
+        if p == PHASE_FUNCTIONS {
+            var fns = List<(String, EntryStat)>()
+            for (fid, st) in s.functions {
+                fns.push((fid.copy(), st))
+            }
+            fns.sort_by(|a, b| b.1.total_ns.cmp(a.1.total_ns))
+            for i in 0..fns.len().min(64) {
+                let (fid, st) = fns[i]
+                sub_sum += st.total_ns
+                kids.push(TreeNode { name: fid.copy(), total_ns: st.total_ns, self_ns: st.total_ns, calls: st.calls, max_ns: st.max_ns })
+            }
+        }
+        root_children.push(TreeNode {
+            name: String(phase_id(p)),
+            total_ns: tot,
+            self_ns: if tot > sub_sum { tot - sub_sum } else { 0 },
+            calls: s.phase_ticks[p].max(1),
+            max_ns: s.phase_max[p],
+            children: kids,
+        })
+    }
+
+    let level_phases: [usize; 5] = [PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_BLOCK_EVENTS, PHASE_ENTITIES, PHASE_BLOCK_ENTITIES]
+    var dims = List<(usize, u64)>()
+    for d in 0..s.dim_phase_totals.len() {
+        var sum: u64 = 0
+        for p in level_phases {
+            sum += s.dim_phase_totals[d][p]
+        }
+        if sum > 0 {
+            dims.push((d, sum))
+        }
+    }
+    dims.sort_by(|a, b| b.1.cmp(a.1))
+
+    for (d, dim_total) in dims {
+        accounted_root += dim_total
+        let dim = dim_name_of(dim_names, d)
+        var dim_kids = List<TreeNode>()
+        for p in level_phases {
+            let ptot = s.dim_phase_totals[d][p]
+            if ptot == 0 {
+                continue
+            }
+            var pkids = List<TreeNode>()
+            var psub: u64 = 0
+            if p == PHASE_ENTITIES {
+                let (k, sub) = dim_actor_children(ent_named, dim.copy())
+                pkids = k
+                psub = sub
+            } else if p == PHASE_BLOCK_ENTITIES {
+                let (k, sub) = dim_actor_children(be_named, dim.copy())
+                pkids = k
+                psub = sub
+            } else if p == PHASE_CHUNKS and d < s.chunk_sub_totals.len() {
+                var sub_items = List<(usize, u64)>()
+                for si in 0..CHUNK_SUB_COUNT {
+                    let sv = s.chunk_sub_totals[d][si]
+                    if sv > 0 {
+                        sub_items.push((si, sv))
+                    }
+                }
+                sub_items.sort_by(|a, b| b.1.cmp(a.1))
+                for (si, sv) in sub_items {
+                    psub += sv
+                    pkids.push(TreeNode { name: String(chunk_sub_id(si)), total_ns: sv, self_ns: sv, calls: ticks_u, max_ns: 0 })
+                }
+            }
+            let pmax = if d < s.dim_phase_max.len() { s.dim_phase_max[d][p] } else { 0 }
+            dim_kids.push(TreeNode {
+                name: String(phase_id(p)),
+                total_ns: ptot,
+                self_ns: if ptot > psub { ptot - psub } else { 0 },
+                calls: ticks_u,
+                max_ns: pmax,
+                children: pkids,
+            })
+        }
+        dim_kids.sort_by(|a, b| b.total_ns.cmp(a.total_ns))
+        root_children.push(TreeNode { name: "level:{dim}", total_ns: dim_total, self_ns: 0, calls: ticks_u, max_ns: 0, children: dim_kids })
+    }
+
+    if s.phase_totals[PHASE_OTHER] > 0 {
+        let oth = s.phase_totals[PHASE_OTHER]
+        accounted_root += oth
+        root_children.push(TreeNode { name: String("other"), total_ns: oth, self_ns: oth, calls: s.phase_ticks[PHASE_OTHER].max(1), max_ns: s.phase_max[PHASE_OTHER] })
+    }
+
+    root_children.sort_by(|a, b| b.total_ns.cmp(a.total_ns))
+    let root_total = s.total_work_ns.max(accounted_root)
+    return TreeNode {
+        name: String("tick"),
+        total_ns: root_total,
+        self_ns: if root_total > accounted_root { root_total - accounted_root } else { 0 },
+        calls: ticks_u,
+        max_ns: root_max,
+        children: root_children,
+    }
+}
+
+fn write_vanilla_tree(out: mut String, node: TreeNode, depth: i32, parent_ns: u64, root_ns: u64, ticks: i32) {
+    let prefix_num = if depth < 10 { "0{depth}" } else { "{depth}" }
+    var indent = String()
+    for _ in 0..depth {
+        indent.push_str("|   ")
+    }
+    let pct_parent = if parent_ns > 0 { (f64.nearest(node.total_ns) * 100.0) / f64.nearest(parent_ns) } else { 0.0 }
+    let pct_root = if root_ns > 0 { (f64.nearest(node.total_ns) * 100.0) / f64.nearest(root_ns) } else { 0.0 }
+    let per_tick = if ticks > 0 { u64.wrap(i64.saturate(f64.nearest(node.calls) / f64(ticks))) } else { node.calls }
+    out.push_str("[{prefix_num}] {indent}{node.name}({node.calls}/{per_tick}) - {format_fixed(pct_parent, 2)}%/{format_fixed(pct_root, 2)}%\n")
+    for ch in node.children {
+        write_vanilla_tree(mut out, ch, depth + 1, node.total_ns, root_ns, ticks)
+    }
+}
+
+fn build_vanilla_dump(tree: TreeNode, version: String, duration_ms: f64, ticks_total: i32, tps: f64) -> String {
+    let ms = i64.saturate(duration_ms.floor())
+    var out = String("---- Minecraft Profiler Results ----\n// Shiny numbers!\n\n")
+    out.push_str("Version: {version}\nTime span: {ms} ms\nTick span: {ticks_total} ticks\n")
+    out.push_str("// This is approximately {format_fixed(finite(tps), 2)} ticks per second. It should be 20 ticks per second\n\n--- BEGIN PROFILE DUMP ---\n\n")
+    if ticks_total > 0 {
+        write_vanilla_tree(mut out, tree, 0, tree.total_ns, tree.total_ns, ticks_total)
+    }
+    out.push_str("--- END PROFILE DUMP ---\n\n")
+    return out
+}
+
+fn write_actor_array(w: mut JsonWriter, key: str, timed: Map<String, EntryStat>, counts: Map<String, i64>) {
+    var rows = List<(String, EntryStat, i64)>()
+    var seen = Set<String>()
+    for (k, st) in timed {
+        seen.insert(k.copy())
+        rows.push((k.copy(), st, counts.get(k.copy()) ?? 0))
+    }
+    for (k, cnt) in counts {
+        if not seen.contains(k.copy()) and cnt > 0 {
+            rows.push((k.copy(), EntryStat(), cnt))
+        }
+    }
+    rows.sort_by(|a, b| b.1.total_ns.cmp(a.1.total_ns))
+    w.name(String(key))
+    w.begin_array()
+    for i in 0..rows.len().min(200) {
+        let (k, st, cnt) = rows[i]
+        let (dim, kind) = split_pair(k.copy())
+        w.begin_object()
+        jf_str(mut w, "type", kind)
+        jf_str(mut w, "dim", dim)
+        jf_u64(mut w, "total_ns", st.total_ns)
+        jf_u64(mut w, "calls", st.calls)
+        jf_u64(mut w, "max_ns", st.max_ns)
+        jf_i64(mut w, "count", cnt)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+fn build_profile_json(
+    s: ActiveSession,
+    snap: ServerSnapshot,
+    stats: MsptStats,
+    tree: TreeNode,
+    timeline: List<TickSample>,
+    ent_named: Map<String, EntryStat>,
+    be_named: Map<String, EntryStat>,
+    duration_ms: f64,
+    tps_avg: f64,
+    tps_5s: f64,
+    tps_1m: f64,
+    tps_5m: f64,
+    tps_15m: f64,
+    cpu_pct: f64,
+    rss: u64,
+    mem_limit: u64,
+    chunk_list: List<ChunkStat>,
+    spike_threshold_ns: u64,
+    ring_spikes: List<SpikeEntry>,
+) -> String {
+    var w = JsonWriter.new()
+    w.begin_object()
+    jf_str(mut w, "format", String("calcite-profile"))
+    jf_i32(mut w, "version", 1)
+    jf_i64(mut w, "created_at", s.started_ms)
+    jf_f64(mut w, "duration_ms", duration_ms)
+    jf_i32(mut w, "tick_count", s.ticks_total)
+    jf_i32(mut w, "kept_ticks", s.ticks_total)
+    jf_i32(mut w, "first_tick", s.first_tick)
+    jf_f64(mut w, "only_ticks_over_ms", 0.0)
+
+    w.name(String("server"))
+    w.begin_object()
+    jf_str(mut w, "brand", String("calcite"))
+    jf_str(mut w, "mc_version", snap.mc_version.copy())
+    jf_str(mut w, "calcite_commit", snap.calcite_commit.copy())
+    jf_str(mut w, "calcite_tag", snap.calcite_tag.copy())
+    jf_str(mut w, "os", os())
+    jf_str(mut w, "arch", arch())
+    jf_i32(mut w, "cpus", i32.wrap(unsafe { processors() }))
+    jf_f64(mut w, "tick_rate", snap.tick_rate)
+    jf_i32(mut w, "view_distance", snap.view_distance)
+    jf_i32(mut w, "sim_distance", snap.sim_distance)
+    jf_i32(mut w, "chunk_workers", snap.chunk_workers)
+    jf_i32(mut w, "players", i32.wrap(snap.players))
+    jf_i32(mut w, "max_players", snap.max_players)
+    jf_f64(mut w, "cpu_pct", cpu_pct)
+    jf_u64(mut w, "rss_bytes", rss)
+    jf_u64(mut w, "memory_limit_bytes", mem_limit)
+    jf_u64(mut w, "uptime_ms", snap.uptime_ms)
+    w.end_object()
+
+    w.name(String("summary"))
+    w.begin_object()
+    jf_f64(mut w, "tps_avg", tps_avg.min(snap.tick_rate))
+    jf_f64(mut w, "tps_5s", tps_5s)
+    jf_f64(mut w, "tps_1m", tps_1m)
+    jf_f64(mut w, "tps_5m", tps_5m)
+    jf_f64(mut w, "tps_15m", tps_15m)
+    jf_f64(mut w, "mspt_mean", ns_to_ms(stats.mean_ns))
+    jf_f64(mut w, "mspt_min", ns_to_ms(stats.min_ns))
+    jf_f64(mut w, "mspt_p50", ns_to_ms(stats.p50_ns))
+    jf_f64(mut w, "mspt_p95", ns_to_ms(stats.p95_ns))
+    jf_f64(mut w, "mspt_p99", ns_to_ms(stats.p99_ns))
+    jf_f64(mut w, "mspt_max", ns_to_ms(stats.max_ns))
+    jf_i32(mut w, "spike_count", s.total_spikes)
+    jf_f64(mut w, "spike_threshold_ms", ns_to_ms(spike_threshold_ns))
+    jf_u64(mut w, "total_work_ns", s.total_work_ns)
+    w.end_object()
+
+    w.name(String("phases"))
+    w.begin_array()
+    for i in 0..PHASE_COUNT {
+        w.begin_object()
+        jf_str(mut w, "id", String(phase_id(i)))
+        jf_str(mut w, "label", String(phase_label(i)))
+        jf_u64(mut w, "total_ns", s.phase_totals[i])
+        jf_u64(mut w, "max_ns", s.phase_max[i])
+        jf_u64(mut w, "ticks", s.phase_ticks[i])
+        w.end_object()
+    }
+    w.end_array()
+
+    w.name(String("tree"))
+    write_tree_node(mut w, tree)
+
+    write_actor_array(mut w, "entities", ent_named, snap.entity_counts)
+    write_actor_array(mut w, "block_entities", be_named, snap.be_counts)
+
+    var fn_rows = List<(String, EntryStat)>()
+    for (fid, st) in s.functions {
+        fn_rows.push((fid.copy(), st))
+    }
+    fn_rows.sort_by(|a, b| b.1.total_ns.cmp(a.1.total_ns))
+    w.name(String("functions"))
+    w.begin_array()
+    for i in 0..fn_rows.len().min(200) {
+        let (fid, st) = fn_rows[i]
+        w.begin_object()
+        jf_str(mut w, "id", fid.copy())
+        jf_u64(mut w, "total_ns", st.total_ns)
+        jf_u64(mut w, "calls", st.calls)
+        jf_u64(mut w, "max_ns", st.max_ns)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.name(String("chunks"))
+    w.begin_array()
+    for c in chunk_list {
+        w.begin_object()
+        jf_str(mut w, "dim", c.dim.copy())
+        jf_i32(mut w, "x", c.cx)
+        jf_i32(mut w, "z", c.cz)
+        jf_u64(mut w, "total_ns", c.total_ns())
+        jf_u64(mut w, "entities_ns", c.entities_ns)
+        jf_u64(mut w, "be_ns", c.be_ns)
+        jf_u64(mut w, "chunk_ns", c.chunk_ns)
+        jf_i64(mut w, "entities", c.entities)
+        jf_i64(mut w, "block_entities", c.block_entities)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.name(String("dimensions"))
+    w.begin_array()
+    for d in snap.dimensions {
+        w.begin_object()
+        jf_str(mut w, "id", d.id.copy())
+        jf_i32(mut w, "loaded_chunks", i32.wrap(d.loaded_chunks))
+        jf_i32(mut w, "ticking_chunks", i32.wrap(d.ticking_chunks))
+        jf_i32(mut w, "entities", i32.wrap(d.entities))
+        jf_i32(mut w, "block_entities", i32.wrap(d.block_entities))
+        jf_i32(mut w, "pending_block_ticks", i32.wrap(d.pending_block_ticks))
+        jf_i32(mut w, "pending_fluid_ticks", i32.wrap(d.pending_fluid_ticks))
+        jf_i32(mut w, "chunks_away", i32.wrap(d.chunks_away))
+        w.end_object()
+    }
+    w.end_array()
+
+    w.name(String("worldgen"))
+    w.begin_object()
+    for k in ["strongholds_ns", "starts_ns", "biomes_ns", "terrain_ns", "features_ns", "finish_ns"] {
+        jf_u64(mut w, k, 0)
+    }
+    w.end_object()
+
+    w.name(String("ticks"))
+    w.begin_array()
+    for t in timeline {
+        w.begin_object()
+        jf_i32(mut w, "t", t.tick)
+        jf_u64(mut w, "ns", t.total_ns)
+        jf_i32(mut w, "flags", i32(t.flags))
+        w.name(String("p"))
+        w.begin_array()
+        for p in t.phases {
+            w.i64(i64.wrap(p))
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    var all_spikes = s.spikes.copy()
+    var seen_tick = Set<i32>()
+    for sp in all_spikes {
+        seen_tick.insert(sp.tick)
+    }
+    for sp in ring_spikes {
+        if not seen_tick.contains(sp.tick) and all_spikes.len() < 64 {
+            seen_tick.insert(sp.tick)
+            all_spikes.push(sp.copy())
+        }
+    }
+    w.name(String("spikes"))
+    w.begin_array()
+    for sp in all_spikes {
+        w.begin_object()
+        jf_i32(mut w, "t", sp.tick)
+        jf_i64(mut w, "at_ms", sp.at_ms)
+        jf_u64(mut w, "ns", sp.total_ns)
+        jf_i32(mut w, "flags", i32(sp.flags))
+        jf_str(mut w, "dominant", sp.dominant.copy())
+        w.name(String("p"))
+        w.begin_array()
+        for p in sp.phases {
+            w.i64(i64.wrap(p))
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    return w.into_string()
+}
+
+struct UploadWorker {
+    endpoint: String
+    body: List<u8>
+    mode: String
+    out: Sender<UploadResult>
+}
+
+impl Task for UploadWorker {
+    fn run(own self) {
+        var me = self
+        thread.set_name("profile-upload")
+        let compressed = compress(me.body, Format.Gzip, 6)
+        let headers: List<Header> = [
+            Header { name: String("Content-Type"), value: String("application/json") },
+            Header { name: String("Content-Encoding"), value: String("gzip") },
+            Header { name: String("X-Calcite-Mode"), value: me.mode.copy() },
+            Header { name: String("User-Agent"), value: String("calcite") },
+        ]
+        // No auto-redirects so a 301/302 never silently turns POST into GET.
+        var req = post(me.endpoint.copy(), headers, compressed, 10000, MAX_UPLOAD_RESPONSE, Version.Http1, 0, 10000, 10000)
+        let res = match req.wait() {
+            ok(resp) => parse_upload_response(resp.status, resp.body),
+            err(e) => UploadResult { ok: false, error: "{e}" },
+        }
+        me.out.send(res)
+    }
+}
+
+fn json_str_field(obj: LinkedMap<String, Json>, key: str) -> String? {
+    if let v = obj.find(String(key)) {
+        if let Json.Str(s) = v {
+            return some(s.copy())
+        }
+    }
+    return none
+}
+
+/// Parses the JSON answer from `POST /api/profiles`.
+pub fn parse_upload_response(status: u32, body: List<u8>) -> UploadResult {
+    let text = String.from_utf8(body.copy()) ?? String()
+    if status < 200u32 or status >= 300u32 {
+        if let ok(Json.Object(obj)) = parse_json(text.copy()) {
+            if let msg = json_str_field(obj, "error") {
+                return UploadResult { ok: false, error: "HTTP {status}: {msg}" }
+            }
+        }
+        return UploadResult { ok: false, error: "HTTP {status}" }
+    }
+    let parsed = match parse_json(text) {
+        ok(j) => j,
+        err(_) => return UploadResult { ok: false, error: String("invalid response from profile server") },
+    }
+    let Json.Object(obj) = parsed else return UploadResult { ok: false, error: String("unexpected response from profile server") }
+    let id = json_str_field(obj, "id") ?? String()
+    let url = json_str_field(obj, "url") ?? String()
+    let mode = json_str_field(obj, "mode") ?? String("ephemeral")
+    let edit_token = json_str_field(obj, "edit_token") ?? String()
+    var expires_at: i64 = 0
+    if let v = obj.find(String("expires_at")) {
+        match v {
+            Json.Int(n) => expires_at = n,
+            Json.Float(f) => expires_at = i64.saturate(f),
+            _ => {},
+        }
+    }
+    if url.is_empty() or id.is_empty() {
+        return UploadResult { ok: false, error: String("missing profile URL in response") }
+    }
+    return UploadResult { ok: true, id: id, url: url, mode: mode, expires_at: expires_at, edit_token: edit_token }
+}
+
+/// Uploads `json` on a background thread so the tick thread never blocks on HTTP.
+pub fn start_upload(base_url: String, json: String, share: bool) -> Receiver<UploadResult> {
+    let rx = Receiver<UploadResult>()
+    let tx = rx.sender()
+    let trimmed = if base_url.ends_with("/") { base_url[..base_url.len() - 1].copy() } else { base_url.copy() }
+    let endpoint = "{trimmed}/api/profiles"
+    let mode = if share { String("shared") } else { String("ephemeral") }
+    _ = unsafe {
+        Thread.spawn(UploadWorker {
+            endpoint: endpoint,
+            body: json.to_bytes(),
+            mode: mode,
+            out: tx,
+        })
+    }
+    return rx
+}

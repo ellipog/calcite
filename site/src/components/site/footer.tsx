@@ -17,6 +17,7 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 		{ href: localePath(locale, '/docs'), label: c.nav.docs },
 		{ href: localePath(locale, '/benchmarks'), label: c.nav.benchmarks },
 		{ href: localePath(locale, '/plugins'), label: c.nav.plugins },
+		{ href: localePath(locale, '/profile'), label: c.nav.profiler },
 		{ href: localePath(locale, '/download'), label: c.nav.download },
 	];
 	const out = [

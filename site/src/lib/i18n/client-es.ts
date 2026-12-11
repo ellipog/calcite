@@ -5,6 +5,7 @@ export const CLIENT_ES: ClientDict = {
 		docs: 'Documentación',
 		benchmarks: 'Benchmarks',
 		plugins: 'Plugins',
+		profiler: 'Perfilador',
 		download: 'Descargar',
 		homeAria: 'calcite, inicio',
 		siteAria: 'Sitio',
