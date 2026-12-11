@@ -81,7 +81,7 @@ maps = "*"
     check(m.capabilities == [String("commands"), String("persistence")], "capabilities without the repeat")
     check(m.depends.len() == 2 and m.depends[0].id == "economy" and not m.depends[0].soft and m.depends[1].soft, "a hard and a soft dependency")
     let newer = Manifest.parse("id = \"x\"\nversion = \"1\"\napi_version = \"{ABI_MAJOR}.{ABI_MINOR + 1}\"\n")!
-    check(newer.api_problem() == some((ABI_MAJOR, ABI_MINOR + 1)), "a newer minor version is refused")
+    check(newer.api_problem() == none, "a newer minor version uses the available host slots")
     let other = Manifest.parse("id = \"x\"\nversion = \"1\"\napi_version = \"{ABI_MAJOR + 1}\"\n")!
     check(other.api_problem() != none, "another major version is refused")
     for (text, want) in [
@@ -377,6 +377,12 @@ fn bundles(scratch: String) {
     make_dir_all(join(dir.copy(), "not_a_plugin"))!
     write(join(dir.copy(), "b.calcite"), zip_of([(String("plugin.toml"), String("id = \"b\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n").to_bytes())]))!
     write(join(dir.copy(), "a.calcite"), String("broken").to_bytes())!
+    // ZIP64 entry count marker without the required locator.
+    var truncated = zip_of([])
+    let count = truncated.len() - 12
+    truncated[count] = 255
+    truncated[count + 1] = 255
+    write(join(dir.copy(), "zip64.calcite"), truncated)!
     write(join(dir.copy(), "libloose.so"), [1u8])!
     write_text(join(dir.copy(), "libloose.toml"), String("id = \"loose\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
     write(join(dir.copy(), "mod.wasm"), [0u8])!
@@ -390,7 +396,7 @@ fn bundles(scratch: String) {
     }
     check(kinds == [String("bundle"), String("native"), String("wasm"), String("source")], "what's found, in name order: {kinds}")
     check(found[1].manifest != none and found[1].hash.len() == 64, "a loose library's sidecar manifest")
-    check(problems.len() == 1 and "{problems[0]}".contains("a.calcite"), "a broken bundle is a problem: {problems}")
+    check(problems.len() == 2 and "{problems[0]}".contains("a.calcite") and "{problems[1]}".contains("zip64.calcite"), "bad archives do not stop discovery: {problems}")
     check(id_from_file(String("/x/libMy Plugin.so")) == (if os() == "windows" { "libmy_plugin" } else { "my_plugin" }), "a loose library's ID: {id_from_file(String("/x/libMy Plugin.so"))}")
     check(id_from_file(String("9lives.dll")) == "p9lives", "an ID starts with a letter")
     let (none_found, none_problems) = discover(join(scratch.copy(), "missing"))
@@ -1147,9 +1153,7 @@ fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
 }
 "#
 
-const SPIN_ABI: str = #"
-@export_c("calcite_v1_plugin_abi")
-fn plugin_abi() -> u32 {
+const SPIN_BODY: str = #"
     var i: u64 = 0
     loop {
         i += 1
@@ -1157,8 +1161,9 @@ fn plugin_abi() -> u32 {
             return u32.wrap(i)
         }
     }
-}
+"#
 
+const TEST_EXPORTS: str = #"
 @export_c("calcite_v1_bind")
 fn plugin_bind(_table: u64) -> u32 {
     return 1
@@ -1477,20 +1482,26 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     // and the host goes on loading the other plugins.
     let spin_dir = join(scratch.copy(), "spin_abi")
     make_dir_all(spin_dir.copy())!
-    write_text(join(spin_dir.copy(), "spin_abi.calx"), String(SPIN_ABI))!
     let spin_plugins = join(scratch.copy(), "spin_plugins")
     make_dir_all(spin_plugins.copy())!
-    let spin_lib = join(spin_plugins.copy(), "spin_abi.{native_ext()}")
-    let built_spin = run(calx.copy(), [String("build"), String("--plugin"), String("spin_abi.calx"), String("-o"), spin_lib.copy()], spin_dir.copy())
-    check(built_spin.status.success() and is_file(spin_lib.copy()), "the runaway-abi plugin builds:\n{built_spin.text()}{built_spin.error_text()}")
+    let newer = (ABI_MAJOR << 16) | (ABI_MINOR + 1)
+    let other = (ABI_MAJOR + 1) << 16
+    for (name, body) in [("spin_abi", String(SPIN_BODY)), ("new_minor", "return {newer}"), ("new_major", "return {other}")] {
+        let code = "@export_c(\"calcite_v1_plugin_abi\")\nfn plugin_abi() -> u32 \{\n{body}\n\}\n{TEST_EXPORTS}"
+        write_text(join(spin_dir.copy(), "{name}.calx"), code)!
+        let lib = join(spin_plugins.copy(), "{name}.{native_ext()}")
+        let built_abi = run(calx.copy(), [String("build"), String("--plugin"), "{name}.calx", String("-o"), lib.copy()], spin_dir.copy())
+        check(built_abi.status.success() and is_file(lib.copy()), "{name} builds:\n{built_abi.text()}{built_abi.error_text()}")
+    }
     copy(again.library_path(), join(spin_plugins.copy(), "good.{native_ext()}"))!
     var s_spin = s.copy()
     s_spin.dir = spin_plugins.copy()
     s_spin.cache = join(scratch.copy(), "spin_cache")
-    s_spin.trusted = [String("spin_abi"), String("good")]
+    s_spin.trusted = [String("spin_abi"), String("good"), String("new_minor"), String("new_major")]
     var host_spin = PluginHost.start(s_spin, [])
     let ns_spin = host_spin.take_notices()
-    check(host_spin.load_order == [String("good")], "the host loads the other plugin after stopping a runaway abi: {host_spin.load_order}")
+    check(host_spin.load_order == [String("good"), String("new_minor")], "only compatible native libraries load: {host_spin.load_order}")
+    check(refusal(ns_spin, "new_major") == some(Problem.Api(ABI_MAJOR + 1, 0)), "a different native ABI major is refused")
     var spin_budget = false
     if let p = refusal(ns_spin, "spin_abi") {
         if let Problem.LoadFailed(msg) = p {

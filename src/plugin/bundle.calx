@@ -31,6 +31,7 @@ import std.bytes.{hex}
 import std.env.{arch, os}
 import std.fs.{is_dir, is_file, list, make_dir, make_dir_all, metadata, read, read_part, read_text, remove_dir_all, rename, write}
 import std.hash.{sha256}
+import std.panic.{isolate, isolate_owned}
 import std.path.{file_name, join, parent_dir}
 import std.uuid.{Uuid}
 import std.zip.{Zip}
@@ -201,14 +202,37 @@ fn bundle_bytes(path: String, budget: u64) -> List<u8> ! ReadError {
     return bytes
 }
 
+// Keep parser failures local to the archive even if std.zip panics (CLX-638).
+fn open_archive(bytes: own List<u8>) -> (Zip?, String) {
+    return match Zip.open(bytes) {
+        ok(z) => (some(z), String()),
+        err(e) => (none, e),
+    }
+}
+
+fn read_entry(zip: Zip, name: String) -> List<u8> ! String {
+    let (data, reason) = match isolate(|| {
+        match zip.read_named(name.copy()) {
+            ok(b) => (some(b), String()),
+            err(e) => (none, e),
+        }
+    }) {
+        ok(result) => result,
+        err(_) => fail "invalid zip entry: {name}",
+    }
+    let bytes = data else fail reason
+    return bytes
+}
+
 // Zip.read bounds inflation by the central directory size and checks the exact result.
 // Validate the whole directory before even reading plugin.toml. A named read would
 // otherwise resolve every duplicate to the last entry, charging the wrong size.
 fn checked_zip(path: String, bytes: own List<u8>, limit: u64) -> Zip ! ReadError {
-    let zip = match Zip.open(bytes) {
-        ok(z) => z,
-        err(e) => fail ReadError.Failed("{path}: not a zip archive: {e}"),
+    let (archive, reason) = match isolate_owned(bytes, open_archive) {
+        ok(result) => result,
+        err(_) => fail ReadError.Failed("{path}: invalid zip archive"),
     }
+    let zip = archive else fail ReadError.Failed("{path}: not a zip archive: {reason}")
     var left = limit
     for (i, e) in zip.entries().enumerate() {
         if zip.find(e.name.copy()) != some(i) {
@@ -253,7 +277,7 @@ fn inspect(path: String, zip: Zip, hash: own String) -> Artifact ! String {
             continue
         }
         if name == MANIFEST {
-            let raw = match zip.read_named(name.copy()) {
+            let raw = match read_entry(zip, name.copy()) {
                 ok(b) => b,
                 err(m) => fail "{path}: {m}",
             }
@@ -325,7 +349,7 @@ pub fn extract_entry(a: Artifact, entry: String, to: String, limit: u64 = BUNDLE
         return
     }
     let zip = try reopen(a, limit)
-    let data = match zip.read_named(entry.copy()) {
+    let data = match read_entry(zip, entry.copy()) {
         ok(d) => d,
         err(e) => fail ExtractError.Failed("{a.path}: {e}"),
     }
@@ -382,7 +406,7 @@ fn unpack(zip: Zip, path: String, prefix: str, staging: String) ! String {
         if e.is_dir() {
             continue
         }
-        let data = match zip.read_named(e.name.copy()) {
+        let data = match read_entry(zip, e.name.copy()) {
             ok(d) => d,
             err(m) => fail "{path}: {m}",
         }
