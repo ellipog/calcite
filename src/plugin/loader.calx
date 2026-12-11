@@ -13,9 +13,9 @@
 ///    propagate failures or cause a cycle to fail.
 /// 4. **Prepare**, in parallel: a bundle's library for this system is extracted to
 ///    `cache/plugins/bundles/<hash>/`, a source plugin compiled (`plugin.source_compiler`), and
-///    each native library opened. Only the first plugin in load order for each mapping is
-///    bound and handed its table (`plugin.native`).
-/// 5. **Load**, in order: each plugin's `on_load`, in its heap with the load budget. Each plugin's
+///    each native library mapped. Only the first plugin in load order owns each mapping.
+/// 5. **Load**, in order: bind the native library (`plugin.native`) and run each plugin's
+///    `on_load` in its heap with the load budget. Each plugin's
 ///    time to get ready and load is logged, and one slower than `SLOW_LOAD_MS` is called out.
 /// 6. **After listening**: work deferred until the server is up (`defer`, `post_listen`), such as
 ///    clearing old builds out of the cache, runs once the server is listening, so it doesn't hold
@@ -216,7 +216,6 @@ struct Candidate {
     granted: u64
     // Filled in by `prepare`.
     mapped: MappedLib? = none
-    native: NativeLib? = none
     compiled: (bool, u64)? = none
     foreign: bool = false
     cache_entry: String = String()
@@ -612,20 +611,6 @@ impl PluginHost {
             owners.insert(address, candidates[i].manifest.id.copy())
             candidates[i].mapped = some(mapped)
         }
-        if owners.is_empty() {
-            return
-        }
-        let features = s.features | (1u64 << u64(FEATURE_CORE))
-        parallel for c in mut candidates {
-            if let mapped = c.mapped.take() {
-                let start = unsafe { Instant.now() }
-                match mapped.start(c.granted, features) {
-                    ok(lib) => c.native = some(lib),
-                    err(e) => c.problem = some(open_problem(e)),
-                }
-                c.micros += unsafe { Instant.now() }.nanos_since(start) / 1000
-            }
-        }
     }
 
     // Step 5 for one candidate: its runtime's load, its guard and its `on_load`. Whether it loaded.
@@ -643,16 +628,30 @@ impl PluginHost {
         if let (cached, ms) = c.compiled {
             self.notices.push(Notice.Compiled(id.copy(), cached, ms))
         }
+        // Only the selected owner takes an open heap. Release it before its guard
+        // claims a slot, so the last slot always goes to the first ready plugin.
+        var native: NativeLib? = none
+        if let mapped = c.mapped.take() {
+            let start = unsafe { Instant.now() }
+            let features = self.settings.features | (1u64 << u64(FEATURE_CORE))
+            match mapped.start(c.granted, features) {
+                ok(lib) => native = some(lib),
+                err(e) => {
+                    self.notices.push(Notice.Refused(id.copy(), open_problem(e)))
+                    return false
+                },
+            }
+            c.micros += unsafe { Instant.now() }.nanos_since(start) / 1000
+        }
         let budgets = policy.budgets(id.copy())
-        let native = c.native != none
-        var guard = Guard.new(id.copy(), budgets, self.settings.fault_limit, self.settings.fault_window_seconds, native) else {
+        var guard = Guard.new(id.copy(), budgets, self.settings.fault_limit, self.settings.fault_window_seconds, native != none) else {
             self.notices.push(Notice.Refused(id.copy(), Problem.HeapUnavailable))
             return false
         }
         guard.reports = self.settings.reports.copy()
         var backend = Backend.None
         var runtime = String("native")
-        if let lib = c.native.take() {
+        if let lib = native.take() {
             backend = Backend.Native(lib)
         } else if c.foreign {
             var loaded = false
@@ -883,7 +882,7 @@ impl Candidate {
             artifact: self.artifact.copy(),
             trusted: self.trusted,
             granted: self.granted,
-            native: self.native.take(),
+            mapped: self.mapped.take(),
             compiled: self.compiled,
             foreign: self.foreign,
             cache_entry: self.cache_entry.copy(),

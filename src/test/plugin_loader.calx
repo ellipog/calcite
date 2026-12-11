@@ -35,7 +35,7 @@ import server.quarantine.{Held, Quarantine, describe_in}
 import std.bytes.{hex}
 import std.c.{CLibrary}
 import std.env.{os, script, variable}
-import std.fs.{copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{FsError, copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.panic.{Context, Panic, context, pop_context}
 import std.path.{join, parent_dir}
@@ -676,6 +676,15 @@ fn source_hashes(scratch: String) {
         write_text(file.copy(), String("after"))!
         check(key(request)! != before, "changing {file} invalidates the build")
     }
+    let regular = key(request)!
+    match make_link(String("calcite_v1.h"), join(sdk.copy(), "include/alias.h")) {
+        ok => {
+            let linked_sdk = key(request)!
+            check(linked_sdk != regular and linked_sdk != key(request)!, "an SDK link bypasses both regular and linked builds")
+        },
+        err(FsError.Denied) => check(os() == "windows", "permission denied making the SDK link"),
+        err(e) => panic("making the SDK link: {e}"),
+    }
     let pointed = point_at_sdk(String(#"
 [package]
 name = "p"
@@ -764,13 +773,12 @@ other = { path = "x" }
     make_dir_all(linked.dir.copy())!
     match make_link(original.copy(), join(linked.dir.copy(), "calx.toml")) {
         ok => {
-            let staged = join(join(nested_cache.copy(), "build"), key(linked)!)
             match compile(linked) {
                 ok(_) => panic("trusted build accepted a linked manifest"),
                 err(e) => check(e.contains("calx.toml must be a regular file"), "linked manifest: {e}"),
             }
             check(read(original)! == before, "the original manifest is unchanged")
-            check(not is_dir(staged), "staging is removed after refusing a linked manifest")
+            check(list(join(nested_cache.copy(), "build"))!.is_empty(), "staging is removed after refusing a linked manifest")
         },
         err(e) => check(os() == "windows", "making the manifest link: {e}"),
     }
@@ -1237,6 +1245,33 @@ fn loaded_micros(ns: List<Notice>, id: str) -> u64? {
     return none
 }
 
+fn linked_main(calx: String, root: String, scratch: String) {
+    let dir = join(scratch.copy(), "linked_source")
+    let src = join(dir.copy(), "linked")
+    let main_file = join(src.copy(), "main.calx")
+    source_plugin(src.copy(), "linked", "1.0.0", "main = \"main.calx\"\n", String(NEEDS))
+    write_text(join(src.copy(), "second.calx"), String(DEMO))!
+    match make_link(String("linked.calx"), main_file.copy()) {
+        ok => {},
+        err(FsError.Denied) => {
+            check(os() == "windows", "permission denied making the main link")
+            return
+        },
+        err(e) => panic("making the main link: {e}"),
+    }
+    copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
+    let s = Settings { dir: dir, cache: join(scratch.copy(), "linked_cache"), compile_source: true, trusted: [String("linked")], calx: calx.copy() }
+    var first = PluginHost.start(s.copy(), [])
+    check(has_log(first.take_notices(), "linked", "needs demo, loaded after it"), "the first linked main runs")
+    first.shutdown()
+    // Both targets already existed, and the first library remains mapped.
+    remove_file(main_file.copy())!
+    make_link(String("second.calx"), main_file)!
+    var second = PluginHost.start(s.copy(), [])
+    check(has_log(second.take_notices(), "linked", "hello linked"), "retargeting main builds and maps the second plugin")
+    second.shutdown()
+}
+
 fn source_trust(calx: String, root: String, scratch: String) {
     let dir = join(scratch.copy(), "source_trust")
     let cache = join(scratch.copy(), "trust_cache")
@@ -1276,13 +1311,14 @@ fn source_trust(calx: String, root: String, scratch: String) {
 
 // Linux commits only the touched header pages. Exhaust slots, not physical memory or
 // the system commit limit on platforms where a new heap commits its first MiB.
-fn heap_exhaustion(scratch: String) {
+fn heap_exhaustion(scratch: String, demo: String) {
     if os() != "linux" {
         return
     }
     let dir = join(scratch.copy(), "no_heaps")
     make_dir_all(dir.copy())!
-    write(join(dir.copy(), "native_test.{native_ext()}"), [])!
+    let primary = join(dir.copy(), "native_test.{native_ext()}")
+    copy(demo.copy(), primary.copy())!
     write_text(join(dir.copy(), "native_test.toml"), String("id = \"native_test\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
     write(join(dir.copy(), "other.wasm"), [0u8])!
     var occupied = List<Heap>()
@@ -1293,12 +1329,29 @@ fn heap_exhaustion(scratch: String) {
         panic("allocated a persistent heap with no slots left")
     }
     let rx = Receiver<String>()
-    var host = PluginHost.start(Settings { dir: dir, trusted: [String("native_test")] }, [FakeRuntime { log: rx.sender() }])
+    var host = PluginHost.start(Settings { dir: dir.copy(), trusted: [String("native_test")] }, [FakeRuntime { log: rx.sender() }])
     let ns = host.take_notices()
     check(refusal(ns, "native_test") == some(Problem.HeapUnavailable), "open heap exhaustion refuses only the native plugin")
     check(host.load_order == [String("other")] and summary_of(ns) == some((1usize, 1usize)), "foreign plugins still load")
     check(context().is_empty(), "the failed open unwound its plugin context")
     host.shutdown()
+
+    // Discovery sees the alias first. Its dependency must get the one free slot,
+    // ahead of both the alias and an unrelated library with a later ID.
+    _ = occupied.pop()
+    make_link(primary, join(dir.copy(), "alias.{native_ext()}"))!
+    write_text(join(dir.copy(), "alias.toml"), String("id = \"alias\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n[dependencies]\nnative_test = \"*\"\n"))!
+    copy(demo.copy(), join(dir.copy(), "later.{native_ext()}"))!
+    write_text(join(dir.copy(), "later.toml"), String("id = \"third\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    let before = memory()
+    var last = PluginHost.start(Settings { dir: dir, trusted: [String("alias"), String("native_test"), String("third")] }, [FakeRuntime { log: rx.sender() }])
+    let notices = last.take_notices()
+    check(last.load_order == [String("native_test"), String("other")] and summary_of(notices) == some((2usize, 2usize)), "one slot left: {last.load_order}")
+    check(has_log(notices, "native_test", "hello native_test"), "the dependency owns the table")
+    check(refusal(notices, "alias") == some(Problem.DuplicateLibrary(String("native_test"))), "the alias never reserves a heap")
+    check(refusal(notices, "third") == some(Problem.HeapUnavailable), "the later native plugin alone runs out of slots")
+    last.shutdown()
+    check(memory() == before and context().is_empty(), "shutdown releases the last slot and leaves no crash frames")
     occupied.clear()
     var recovered = Guard.new(String("recovered"), Budgets {}, 5, 60)!
     recovered.disable()
@@ -1343,7 +1396,8 @@ fn native_aliases(scratch: String, demo: String) {
     check(stopped.len() == 1 and has_log(stopped, "primary", "bye"), "only primary unloads, once")
 }
 
-fn end_to_end(calx: String, root: String, scratch: String) {
+fn end_to_end(calx: String, root: String, scratch: String) -> String {
+    linked_main(calx.copy(), root.copy(), scratch.copy())
     source_trust(calx.copy(), root.copy(), scratch.copy())
     let server = join(scratch.copy(), "server")
     let plugins = join(server.copy(), "plugins")
@@ -1591,12 +1645,13 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     host.shutdown()
     _ = host.take_notices()
     check(context().is_empty(), "opening and inspecting libraries leaves no crash frames")
+    return again.library_path()
 }
 
 pub fn main() {
     if let dir = variable("CALCITE_TEST_NATIVE_DIR") {
-        end_to_end(calx_path()!, repo_root(), dir)
-        heap_exhaustion(dir)
+        let demo = end_to_end(calx_path()!, repo_root(), dir)
+        heap_exhaustion(dir, demo)
         let (bytes, heaps) = memory()
         check(heaps == 0 and bytes == 0, "every native plugin heap is freed: {heaps} heaps, {bytes} bytes")
         return
