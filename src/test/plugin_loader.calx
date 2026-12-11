@@ -23,7 +23,7 @@ import plugin.host.{HostBox, LOG_BYTES, LOG_LINES, route}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
-import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor}
+import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor, run_call}
 import plugin.native_v1.{TABLE_BYTES, TABLE_WORDS, table}
 import plugin.notices.{entries, ops_chat, took, why}
 import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
@@ -370,6 +370,18 @@ fn bundles(scratch: String) {
     }
     extract_tree(source, "src/", to.copy())!
     check(read("{to}/sub/file")! == [7u8] and not is_file("{to}/stale") and not is_file("{scratch}/file"), "directory records extract without reusing stale staging")
+    let alias = join(scratch.copy(), "bundle_link")
+    if let ok = make_link(to.copy(), alias.copy()) {
+        if let ok = extract_tree(source, "src/", alias.copy()) {
+            panic("reused a linked source cache entry")
+        }
+        if let ok = extract_entry(source, String("src/sub/file"), join(alias.copy(), "file")) {
+            panic("extracted through a linked cache parent")
+        }
+        check(list(to.copy())! == [String("sub")] and read("{to}/sub/file")! == [7u8], "bundle extraction leaves the link target unchanged")
+    } else {
+        check(os() == "windows", "making the bundle cache link")
+    }
 
     let dir = join(scratch.copy(), "found")
     make_dir_all(join(dir.copy(), "src_plugin"))!
@@ -659,6 +671,75 @@ fn notice_texts() {
     check(why(Problem.OnLoad(-7), Locale.En).contains("missing_capability"), "a status by its name")
 }
 
+fn prune(scratch: String, cache: String) {
+    var host = PluginHost.start(Settings { dir: join(scratch, "empty"), cache: cache.copy() }, [])
+    host.post_listen()
+    host.shutdown()
+}
+
+fn cache_cleanup(scratch: String) {
+    let cache = join(scratch.copy(), "prune")
+    let hash = hex(sha256(String("old").to_bytes()))
+    let other = String("z").repeat(64)
+    for sub in ["", "src", "bundles"] {
+        let dir = join(cache.copy(), sub)
+        make_dir_all(join(dir.copy(), hash.copy()))!
+        write("{dir}/{hash}/old", [1u8])!
+        make_dir_all(join(dir.copy(), other.copy()))!
+        write("{dir}/{other}/keep", [2u8])!
+    }
+    prune(scratch.copy(), cache.copy())
+    for sub in ["", "src", "bundles"] {
+        let dir = join(cache.copy(), sub)
+        check(not is_dir(join(dir.copy(), hash.copy())), "prune stale {dir}/{hash}")
+        check(read("{dir}/{other}/keep")! == [2u8], "preserve non-hash names in {dir}")
+    }
+
+    let outside = join(scratch.copy(), "sentinels")
+    make_dir_all("{outside}/{hash}")!
+    write("{outside}/{hash}/keep", [3u8])!
+    let root = join(scratch.copy(), "linked_root")
+    if let err(e) = make_link(outside.copy(), root.copy()) {
+        check(os() == "windows", "making the cache link: {e}")
+        return
+    }
+    prune(scratch.copy(), root)
+    let links = join(scratch.copy(), "linked_cache_dirs")
+    make_dir_all(links.copy())!
+    for sub in [String("src"), String("bundles"), hash.copy()] {
+        make_link(outside.copy(), join(links.copy(), sub))!
+    }
+    prune(scratch.copy(), links)
+    check(read("{outside}/{hash}/keep")! == [3u8], "pruning skips linked roots, subdirectories and entries")
+
+    let src = join(scratch.copy(), "stage_source")
+    let sdk = join(scratch.copy(), "stage_sdk")
+    make_dir_all(sdk.copy())!
+    source_plugin(src.copy(), "stage", "1.0.0", "", String(NEEDS))
+    var r = Request { id: String("stage"), dir: src, main: String("stage.calx"), trusted: true, calx: String("__no_such_calx__"), calx_version: String("0"), sdk: sdk, cache: cache.copy() }
+    let k = key(r)!
+    for (name, path) in [("root", String("")), ("build", String("build")), ("staging", "build/{k}"), ("output", k.copy()), ("part", "{k}/part")] {
+        r.cache = join(scratch.copy(), "stage_{name}")
+        let link = if path.is_empty() { r.cache.copy() } else { join(r.cache.copy(), path.copy()) }
+        make_dir_all(parent_dir(link.copy())!)!
+        make_link(outside.copy(), link.copy())!
+        match compile(r) {
+            ok(_) => panic("compiled through {link}"),
+            err(e) => check(not e.contains("running __no_such_calx__"), "reject {link} before invoking the compiler: {e}"),
+        }
+        check(list(outside.copy())! == [hash.copy()] and read("{outside}/{hash}/keep")! == [3u8], "staging leaves {link}'s target alone")
+    }
+    let old = "{cache}/build/{k}"
+    make_dir_all(old.copy())!
+    write("{old}/keep", [4u8])!
+    r.cache = cache
+    match compile(r) {
+        ok(_) => panic("missing compiler should fail"),
+        err(e) => check(e.contains("running __no_such_calx__"), "fresh staging beside an old directory: {e}"),
+    }
+    check(read("{old}/keep")! == [4u8], "only this build's staging directory is removed")
+}
+
 fn source_hashes(scratch: String) {
     let dir = join(scratch.copy(), "hash")
     make_dir_all(join(dir.copy(), "out"))!
@@ -676,6 +757,15 @@ fn source_hashes(scratch: String) {
         write_text(file.copy(), String("after"))!
         check(key(request)! != before, "changing {file} invalidates the build")
     }
+    let manifest = join(dir.copy(), "calx.toml")
+    let simple = String("[package]\nname = \"p\"\nversion = \"1.0.0\"\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")
+    write_text(manifest.copy(), simple.copy())!
+    check(key(request)! == key(request)!, "ordinary trusted builds reuse the local SDK")
+    for extra in ["[c]\nsources = [\"../helper.c\"]", "[c.linux]\ninclude = [\"../headers\"]", "[c]\nflags = [\"-I/headers\"]"] {
+        write_text(manifest.copy(), "{simple}\n{extra}\n")!
+        check(key(request)! != key(request)!, "C inputs bypass reuse: {extra}")
+    }
+    write_text(manifest, simple)!
     let regular = key(request)!
     match make_link(String("calcite_v1.h"), join(sdk.copy(), "include/alias.h")) {
         ok => {
@@ -743,12 +833,11 @@ other = { path = "x" }
             sdk: dir.copy(),
             cache: nested_cache.copy(),
         }
-        let k = key(nested_req)!
         match compile(nested_req) {
             ok(_) => panic("compile should refuse untrusted nested {manifest_name}"),
             err(e) => check(e.contains("sub/{manifest_name}") and e.contains("trusted-plugins"), "compile refuses nested {manifest_name}: {e}"),
         }
-        check(not is_dir(join(join(nested_cache.copy(), "build"), k)), "staging is removed after refusing nested {manifest_name}")
+        check(list(join(nested_cache.copy(), "build"))!.is_empty(), "staging is removed after refusing nested {manifest_name}")
     }
     let trusted_req = Request {
         id: String("p"),
@@ -760,12 +849,12 @@ other = { path = "x" }
         sdk: dir.copy(),
         cache: nested_cache.copy(),
     }
-    let trusted_k = key(trusted_req)!
+    check(key(trusted_req)! != key(trusted_req)!, "a nested package can resolve dependencies outside the source tree")
     match compile(trusted_req) {
         ok(_) => panic("missing calx binary should fail"),
         err(e) => check(e.contains("running __no_such_calx__"), "trusted build allows nested manifest and proceeds to calx: {e}"),
     }
-    check(not is_dir(join(join(nested_cache.copy(), "build"), trusted_k)), "staging is removed when running calx fails")
+    check(list(join(nested_cache.copy(), "build"))!.is_empty(), "staging is removed when running calx fails")
     let original = join(trusted_req.dir.copy(), "calx.toml")
     let before = read(original.copy())!
     var linked = trusted_req.copy()
@@ -796,12 +885,11 @@ other = { path = "x" }
         sdk: dir.copy(),
         cache: nested_cache.copy(),
     }
-    let bad_c_k = key(bad_c_req)!
     match compile(bad_c_req) {
         ok(_) => panic("compile should refuse untrusted [c]"),
         err(e) => check(e.contains("trusted-plugins"), "compile refuses untrusted [c]: {e}"),
     }
-    check(not is_dir(join(join(nested_cache.copy(), "build"), bad_c_k)), "staging is removed when point_at_sdk fails")
+    check(list(join(nested_cache.copy(), "build"))!.is_empty(), "staging is removed when point_at_sdk fails")
     let no_toml_dir = join(scratch.copy(), "no_toml")
     make_dir_all(no_toml_dir.copy())!
     let no_toml_req = Request {
@@ -815,12 +903,11 @@ other = { path = "x" }
         sdk: dir.copy(),
         cache: nested_cache.copy(),
     }
-    let no_toml_k = key(no_toml_req)!
     match compile(no_toml_req) {
         ok(_) => panic("compile should refuse missing calx.toml"),
         err(e) => check(e.contains("calx.toml"), "compile refuses missing calx.toml: {e}"),
     }
-    check(not is_dir(join(join(nested_cache.copy(), "build"), no_toml_k)), "staging is removed when reading calx.toml fails")
+    check(list(join(nested_cache.copy(), "build"))!.is_empty(), "staging is removed when reading calx.toml fails")
 }
 
 // A runtime for `.wasm` plugins that answers from what it's asked, for the loader's `Runtime`
@@ -1245,6 +1332,37 @@ fn loaded_micros(ns: List<Notice>, id: str) -> u64? {
     return none
 }
 
+fn external_dependency(calx: String, root: String, scratch: String) {
+    let dep = join(scratch.copy(), "helper")
+    make_dir_all(dep.copy())!
+    write_text(join(dep.copy(), "calx.toml"), String("[package]\nname = \"helper\"\nversion = \"1.0.0\"\n"))!
+    let src = join(scratch.copy(), "external")
+    let code = String(NEEDS).replace("return 0", "return helper.value()")
+    source_plugin(src.copy(), "external", "1.0.0", "", "import helper\n{code}")
+    let manifest = join(src.copy(), "calx.toml")
+    let base = read_text(manifest.copy())!!
+    write_text(manifest, "{base}helper = \{ path = \"{dep.replace("\\", "/")}\" \}\n")!
+    let r = Request {
+        id: String("external"),
+        dir: src,
+        main: String("external.calx"),
+        trusted: true,
+        calx: calx.copy(),
+        calx_version: calx_version(calx.copy())!,
+        sdk: join(root.copy(), "plugins/sdk"),
+        cache: join(scratch.copy(), "external_cache"),
+    }
+    var previous = String()
+    for value in [11, 22] {
+        write_text(join(dep.copy(), "helper.calx"), "pub fn value() -> i32 \{\n    return {value}\n\}\n")!
+        let built = compile(r)!
+        check(not built.cached and built.library_path() != previous, "an external edit gets a fresh library path")
+        previous = built.library_path()
+        let lib = NativeLib.open(NativeInput.Local(built), r.id.copy(), 0, 1, true)!
+        check(run_call(lib.call_entry(), 0, 0, 0, 0) == value, "the mapped library uses the updated dependency: {value}")
+    }
+}
+
 fn linked_main(calx: String, root: String, scratch: String) {
     let dir = join(scratch.copy(), "linked_source")
     let src = join(dir.copy(), "linked")
@@ -1397,6 +1515,7 @@ fn native_aliases(scratch: String, demo: String) {
 }
 
 fn end_to_end(calx: String, root: String, scratch: String) -> String {
+    external_dependency(calx.copy(), root.copy(), scratch.copy())
     linked_main(calx.copy(), root.copy(), scratch.copy())
     source_trust(calx.copy(), root.copy(), scratch.copy())
     let server = join(scratch.copy(), "server")
@@ -1670,6 +1789,7 @@ pub fn main() {
     core_host()
     log_budget()
     notice_texts()
+    cache_cleanup(scratch.copy())
     source_hashes(scratch.copy())
     policy_fail_closed(scratch.copy())
     summary_refusals(scratch.copy())

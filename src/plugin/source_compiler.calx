@@ -4,17 +4,18 @@
 ///
 /// The source tree, the local `calcite` SDK in `plugins/sdk/`, the `calx` that builds it, whether
 /// the plugin is trusted, and this system are hashed together, and the library is kept in
-/// `cache/plugins/<hash>/`. Trees with symlinks rebuild on each start. A build copies
+/// `cache/plugins/<hash>/`. Links and inputs outside those trees force a fresh build. A build copies
 /// the sources to `cache/plugins/build/<hash>/`, points their `calcite` dependency at the local SDK,
 /// and runs `calx build --plugin --release`, with `--safe-only`, or `--allow-unsafe` for a plugin in
 /// `trusted-plugins`.
 module plugin.source_compiler
 
 import plugin.bundle.{native_ext, target}
-import plugin.manifest.{main_problem}
+import plugin.cache.{cache_directory, new_stage, remove_cache_tree}
+import plugin.manifest.{id_problem, main_problem}
 import std.bytes.{hex}
 import std.crypto.{random_bytes}
-import std.fs.{Kind, absolute, copy_dir_all, is_dir, kind, make_dir_all, read, read_text, remove_dir_all, rename, walk, write_text}
+import std.fs.{Kind, absolute, copy_dir_all, is_dir, kind, read, read_text, rename, walk, write_text}
 import std.hash.{sha256}
 import std.path.{file_name, join}
 import std.process.{Command}
@@ -68,11 +69,33 @@ impl Compiled {
     }
 }
 
+// Only the plugin's root calcite dependency is rewritten. Other packages can
+// bring their own dependencies, and C builds can name external headers and libraries.
+fn covered_manifest(bytes: List<u8>, sdk: bool) -> bool {
+    let text = String.from_utf8(bytes.copy()) else return false
+    let doc = match toml.parse(text) {
+        ok(d) => d,
+        err(_) => return false,
+    }
+    if let deps = doc.get(String("dependencies")) {
+        for dep in deps.keys() {
+            if sdk or dep != "calcite" {
+                return false
+            }
+        }
+    }
+    let c = doc.get(String("c")) else return true
+    // The generated SDK's native glue and header directory are in the SDK walk.
+    let sources = Toml.Array([Toml.Str(String("native/calcite_v1_native.c"))])
+    let include = Toml.Array([Toml.Str(String("include"))])
+    return sdk and c.len() == 2 and c.get(String("sources")) == some(sources) and c.get(String("include")) == some(include)
+}
+
 /// The SHA-256 of the source tree at `dir`, in hex: each file's path from `dir`, with `/`
 /// between its names, its length and its bytes, in the order `walk` finds them. Builds write
 /// outside this tree. Even `out/` and `target/` may contain sources or native dependencies.
-/// Links can resolve outside the walk, so give those builds a fresh key and library path.
-pub fn tree_hash(dir: String) -> String ! String {
+/// Give builds that can resolve inputs outside the walk a fresh key and library path.
+pub fn tree_hash(dir: String, sdk: bool = false) -> String ! String {
     if let ok(some(Kind.Link)) = kind(dir.copy()) {
         return hex(random_bytes(32))
     }
@@ -96,6 +119,11 @@ pub fn tree_hash(dir: String) -> String ! String {
             ok(b) => b,
             err(m) => fail "{e.path}: {m}",
         }
+        if let name = file_name(rel.copy()) {
+            if name.to_lower_root() == "calx.toml" and (rel.contains("/") or not covered_manifest(bytes, sdk)) {
+                return hex(random_bytes(32))
+            }
+        }
         all.extend(rel.to_bytes())
         all.push(0)
         all.extend("{bytes.len()}".to_bytes())
@@ -108,7 +136,7 @@ pub fn tree_hash(dir: String) -> String ! String {
 /// The hash `r` is kept under.
 pub fn key(r: Request) -> String ! String {
     let src = try tree_hash(r.dir.copy())
-    let sdk = try tree_hash(r.sdk.copy())
+    let sdk = try tree_hash(r.sdk.copy(), sdk: true)
     // Old receipts could also match a regular tree after a link was removed.
     let text = "calcite-plugin-v2\n{r.id}\n{r.main}\n{src}\n{sdk}\n{r.calx_version}\n{r.trusted}\n{target()}\n"
     return hex(sha256(text.to_bytes()))
@@ -195,7 +223,10 @@ fn refuse_nested_manifests(staging: String) ! String {
     }
 }
 
-fn build_staged(r: Request, staging: String, sdk: String, dir: String, part: String) ! String {
+fn build_staged(r: Request, staging: String, sdk: String, part: String) ! String {
+    if let err(e) = copy_dir_all(r.dir.copy(), staging.copy()) {
+        fail "{r.dir}: {e}"
+    }
     if not r.trusted {
         try refuse_nested_manifests(staging.copy())
     }
@@ -214,9 +245,6 @@ fn build_staged(r: Request, staging: String, sdk: String, dir: String, part: Str
     if let err(e) = write_text(manifest.copy(), try point_at_sdk(text, sdk, r.trusted)) {
         fail "{manifest}: {e}"
     }
-    if let err(e) = make_dir_all(dir.copy()) {
-        fail "{dir}: {e}"
-    }
     let mode = if r.trusted { "--allow-unsafe" } else { "--safe-only" }
     let built = match Command.new(r.calx.copy()).args([String("build"), String("--plugin"), String("--release"), String(mode), r.main.copy(), String("-o"), part.copy()]).dir(staging).timeout(BUILD_TIMEOUT_MS).output() {
         ok(o) => o,
@@ -230,6 +258,10 @@ fn build_staged(r: Request, staging: String, sdk: String, dir: String, part: Str
 // Only the host writes the build cache, separate from plugin sources and extracted
 // binaries. A file at the expected path alone isn't evidence of a successful build.
 fn cached_build(out: String, receipt: String, k: String) -> bool {
+    match kind(receipt.copy()) {
+        ok(some(Kind.File)) => {},
+        _ => return false,
+    }
     if let ok(some(Kind.File)) = kind(out.copy()) {
         if let ok(some(record)) = read_text(receipt) {
             if let ok(bytes) = read(out) {
@@ -247,6 +279,9 @@ pub fn compile(r: Request) -> Compiled ! String {
         fail "native source requires trusted-source-plugins or trusted-plugins"
     }
     let start = unsafe { Instant.now() }
+    if let p = id_problem(r.id.copy()) {
+        fail p
+    }
     if let p = main_problem(r.main.copy()) {
         fail p
     }
@@ -263,27 +298,35 @@ pub fn compile(r: Request) -> Compiled ! String {
     }
     let k = try key(r)
     let dir = join(cache.copy(), k.copy())
+    try cache_directory(dir.copy(), true)
     let out = join(dir.copy(), "{r.id}.{native_ext()}")
     let receipt = join(dir.copy(), "build.sha256")
     if cached_build(out.copy(), receipt.copy(), k.copy()) {
         return Compiled { path: out, safe_only: not r.trusted, hash: k, cached: true, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
     }
-    let staging = join(join(cache.copy(), "build"), k.copy())
-    if is_dir(staging.copy()) {
-        if let err(e) = remove_dir_all(staging.copy()) {
-            fail "{staging}: {e}"
-        }
+    let build = join(cache, "build")
+    try cache_directory(build.copy(), true)
+    let staging = try new_stage(join(build, k.copy()))
+    let parts = match new_stage(join(dir, "part")) {
+        ok(p) => p,
+        err(e) => {
+            remove_cache_tree(staging)
+            fail e
+        },
     }
-    if let err(e) = copy_dir_all(r.dir.copy(), staging.copy()) {
-        if let err(_) = remove_dir_all(staging) {}
-        fail "{r.dir}: {e}"
-    }
-    let part = join(join(dir.copy(), "part"), "{r.id}.{native_ext()}")
-    if let err(e) = build_staged(r, staging.copy(), sdk, dir.copy(), part.copy()) {
-        if let err(_) = remove_dir_all(staging) {}
+    if let err(e) = build_and_publish(r, staging.copy(), sdk, parts.copy(), out.copy(), receipt, k.copy()) {
+        remove_cache_tree(staging)
+        remove_cache_tree(parts)
         fail e
     }
-    if let err(_) = remove_dir_all(staging) {}
+    remove_cache_tree(staging)
+    remove_cache_tree(parts)
+    return Compiled { path: out, safe_only: not r.trusted, hash: k, cached: false, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
+}
+
+fn build_and_publish(r: Request, staging: String, sdk: String, parts: String, out: String, receipt: String, k: String) ! String {
+    let part = join(parts.copy(), "{r.id}.{native_ext()}")
+    try build_staged(r, staging, sdk, part.copy())
     let digest = match read(part.copy()) {
         ok(bytes) => hex(sha256(bytes)),
         err(e) => fail "{part}: {e}",
@@ -291,13 +334,11 @@ pub fn compile(r: Request) -> Compiled ! String {
     if let err(e) = rename(part.copy(), out.copy()) {
         fail "{out}: {e}"
     }
-    let stamp = join(join(dir.copy(), "part"), "build.sha256")
+    let stamp = join(parts, "build.sha256")
     if let err(e) = write_text(stamp.copy(), "{k} {digest}") {
         fail "{stamp}: {e}"
     }
     if let err(e) = rename(stamp, receipt.copy()) {
         fail "{receipt}: {e}"
     }
-    if let err(_) = remove_dir_all(join(dir, "part")) {}
-    return Compiled { path: out, safe_only: not r.trusted, hash: k, cached: false, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
 }
