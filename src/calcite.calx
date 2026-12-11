@@ -70,8 +70,8 @@ import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
-import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_mgmt_tls_unsupported, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty}
-import server.updater.{UpdateEvent, UpdateMsg, Updater, rollback_binary}
+import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_mgmt_tls_unsupported, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
+import server.updater.{StagedUpdate, UpdateEvent, UpdateMsg, Updater, matches_running_build, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
 import server.dashboard.{ToConsole, can_draw, place_of}
@@ -2875,6 +2875,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         heartbeat = some(Heartbeat.start(String(HEARTBEAT_URL), String(HEARTBEAT_ID_FILE), HEARTBEAT_INITIAL_DELAY_MS, HEARTBEAT_INTERVAL_MS))
     }
     let update_exe = restarter.target_program(config.restart_binary.copy())
+    restarter.set_update_exe(update_exe.copy())
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale))
     var cold_exec = false
@@ -3128,8 +3129,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
-    var waiting_empty_update: String? = none
-    var waiting_restart_update: String? = none
+    var waiting_empty_update: StagedUpdate? = none
+    var waiting_restart_update: StagedUpdate? = none
     var update_restart_pending = false
     var timed = match bar {
         some(_) => true,
@@ -3265,7 +3266,23 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
             }
             // Forward `update` / `upgrade` commands to the background updater and apply ready
-            // events (CAL-1544, CAL-1545).
+            // events (CAL-1544, CAL-1545, CAL-1559).
+            if let inherited = restarter.take_inherited_update() {
+                if not matches_running_build(inherited.tag.copy(), inherited.commit.copy()) {
+                    let loc = out.locale()
+                    say(mut out, Level.Info, updater_handoff_received(loc, inherited.tag.copy(), inherited.wait_empty), Look.Plain)
+                    if let u = updater.take() {
+                        var up = u
+                        up.send(UpdateMsg.RememberStaged { tag: inherited.tag.copy(), commit: inherited.commit.copy() })
+                        updater = some(up)
+                    }
+                    if inherited.wait_empty {
+                        waiting_empty_update = some(inherited)
+                    } else {
+                        waiting_restart_update = some(inherited)
+                    }
+                }
+            }
             if let u = updater.take() {
                 var up = u
                 if let ask = network.take_update() {
@@ -3284,22 +3301,26 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 while let ev = up.next_event() {
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
-                        UpdateEvent.ReadyHotRestart { tag, commit: _, auto } => {
+                        UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
                             let loc = out.locale()
                             if os() == "windows" {
                                 if auto and auto_update_when == "empty" and network.players_online() > 0 {
-                                    waiting_empty_update = some(tag.copy())
+                                    waiting_empty_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: true })
                                     say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), false), Look.Plain)
                                 } else {
                                     cold_exec = true
                                     network.stop_for_update()
                                 }
                             } else if auto and auto_update_when == "empty" and network.players_online() > 0 {
-                                waiting_empty_update = some(tag.copy())
+                                waiting_empty_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: true })
                                 say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), true), Look.Plain)
-                            } else if network.restart_in_progress() {
-                                waiting_restart_update = some(tag.copy())
+                            } else if network.restart_in_progress() or not restarter.can_restart() {
+                                waiting_empty_update = none
+                                waiting_restart_update = some(StagedUpdate { tag: tag.copy(), commit: commit.copy(), wait_empty: false })
+                                say(mut out, Level.Info, updater_waiting_restart(loc, tag.copy()), Look.Plain)
                             } else {
+                                waiting_empty_update = none
+                                waiting_restart_update = none
                                 update_restart_pending = true
                                 network.ask_restart(RestartAsk.Here)
                             }
@@ -3312,23 +3333,27 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
                 updater = some(up)
             }
-            if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 and (os() == "windows" or not network.restart_in_progress()) {
-                let tag = waiting_empty_update.take() ?? String()
-                let loc = out.locale()
-                if os() == "windows" {
-                    say(mut out, Level.Info, updater_empty_restarting(loc, tag.copy(), false), Look.Plain)
-                    cold_exec = true
-                    network.stop_for_update()
-                } else {
-                    say(mut out, Level.Info, updater_empty_restarting(loc, tag.copy(), true), Look.Plain)
+            if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 and (os() == "windows" or (not network.restart_in_progress() and restarter.can_restart())) {
+                if let pending = waiting_empty_update.take() {
+                    let loc = out.locale()
+                    if os() == "windows" {
+                        say(mut out, Level.Info, updater_empty_restarting(loc, pending.tag.copy(), false), Look.Plain)
+                        cold_exec = true
+                        network.stop_for_update()
+                    } else {
+                        say(mut out, Level.Info, updater_empty_restarting(loc, pending.tag.copy(), true), Look.Plain)
+                        update_restart_pending = true
+                        network.ask_restart(RestartAsk.Here)
+                    }
+                }
+            }
+            if waiting_restart_update != none and not network.stopping() and not network.restart_in_progress() and restarter.can_restart() {
+                if let pending = waiting_restart_update.take() {
+                    let loc = out.locale()
+                    say(mut out, Level.Info, updater_restart_resuming(loc, pending.tag.copy()), Look.Plain)
                     update_restart_pending = true
                     network.ask_restart(RestartAsk.Here)
                 }
-            }
-            if waiting_restart_update != none and not network.stopping() and not network.restart_in_progress() {
-                _ = waiting_restart_update.take()
-                update_restart_pending = true
-                network.ask_restart(RestartAsk.Here)
             }
             // A hot restart asked for runs between ticks, the watchdog told it's no stuck tick; where
             // the server runs on after it, its next tick's a tick from then (CAL-909). One asked for
@@ -3348,7 +3373,32 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     watch = some(s)
                 }
-                restarter.restart(ask, net, mut network, mut rcon, mut query, start, mut console, mut out)
+                restarter.set_pending_update(waiting_restart_update.copy() ?? waiting_empty_update.copy())
+                restarter.restart(ask, net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when.copy(), mut out)
+                if restarter.prewarm_has_update() {
+                    update_restart_pending = true
+                    waiting_restart_update = none
+                    waiting_empty_update = none
+                    restarter.set_pending_update(none)
+                } else {
+                    let ran_update = restarter.take_last_child_had_update()
+                    if ran_update {
+                        update_restart_pending = true
+                        waiting_restart_update = none
+                        waiting_empty_update = none
+                        restarter.set_pending_update(none)
+                    } else if not restarter.prewarming() and not network.stopping() {
+                        if let deferred = restarter.take_pending_update() {
+                            if deferred.wait_empty {
+                                if waiting_empty_update == none {
+                                    waiting_empty_update = some(deferred)
+                                }
+                            } else if waiting_restart_update == none {
+                                waiting_restart_update = some(deferred)
+                            }
+                        }
+                    }
+                }
                 if update_restart_pending and not restarter.prewarming() and not network.stopping() {
                     update_restart_pending = false
                     let loc = out.locale()
@@ -3368,7 +3418,25 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
                     watch = some(s)
                 }
-                restarter.restart_prewarmed(net, mut network, mut rcon, mut query, start, mut console, mut out)
+                restarter.set_pending_update(waiting_restart_update.copy() ?? waiting_empty_update.copy())
+                restarter.restart_prewarmed(net, mut network, mut rcon, mut query, start, mut console, mut updater, auto_update_when.copy(), mut out)
+                let ran_update = restarter.take_last_child_had_update()
+                if ran_update {
+                    update_restart_pending = true
+                    waiting_restart_update = none
+                    waiting_empty_update = none
+                    restarter.set_pending_update(none)
+                } else if not network.stopping() {
+                    if let deferred = restarter.take_pending_update() {
+                        if deferred.wait_empty {
+                            if waiting_empty_update == none {
+                                waiting_empty_update = some(deferred)
+                            }
+                        } else if waiting_restart_update == none {
+                            waiting_restart_update = some(deferred)
+                        }
+                    }
+                }
                 if update_restart_pending and not network.stopping() {
                     update_restart_pending = false
                     let loc = out.locale()
