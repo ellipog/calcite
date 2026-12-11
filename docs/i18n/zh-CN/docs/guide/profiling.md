@@ -44,3 +44,9 @@ CALX_PROFILE=1 calx build --release src/calcite.calx -o calcite
 ```
 
 Windows 构建不需要此选项：Windows 上的性能分析器会直接使用所有 x64 程序自带的栈展开表。
+
+## 过载警告说明 {#overload-warnings}
+
+与原版一致，当游戏刻循环落后超过 `1 s + 20 * step`（20 TPS 下为 2 秒），且距上次警告已经过至少 `10 s + 100 * step` 的游戏时间（20 TPS 下为 15 秒，即 300 刻）时，Calcite 会输出过载警告。`logs/latest.log` 与 `console-style=vanilla` 始终保留原版逐字一致的 `Can't keep up! Is the server overloaded? Running Xms or Y ticks behind` 行。
+
+由于存在这 300 刻的节流窗口，持续高负载时报告的是整个窗口内累计的积压时间，而非单次卡顿：例如平均每刻耗时 85 ms 时，300 刻的实际墙钟时间约 25.5 秒，而游戏时间推进了 15 秒，因此大约每 25 秒会报告一次约 10500 ms（约 210 刻）的积压。在 `console-style=calcite` 下，控制台会直接显示统计窗口与平均每刻耗时（例如 `过去 25 秒累计落后 10500 ms（平均 85 ms/刻），跳过 210 个游戏刻`）。可通过 `/mspt` 或 `/profile spikes` 区分持续过载与单次卡顿。

@@ -296,6 +296,26 @@ struct Simulated {
     chunks: OpenHashMap<i64, i32> = OpenHashMap<i64, i32>()
     // The same levels, read without hashing (D261).
     near: NearLevels = NearLevels()
+    // Incremental count and cached list of chunks with level <= PLAYER_TICKET_LEVEL, kept in
+    // `chunks`'s exact table order and refreshed only when simulation levels change (CAL-898).
+    entity_ticking_count: usize = 0
+    entity_ticking_dirty: bool = false
+    entity_ticking_cache: List<i64> = List<i64>()
+}
+
+impl Simulated {
+    fn refresh_entity_ticking(mut self) {
+        if not self.entity_ticking_dirty {
+            return
+        }
+        self.entity_ticking_cache.clear()
+        for (k, level) in self.chunks {
+            if level <= PLAYER_TICKET_LEVEL {
+                self.entity_ticking_cache.push(k)
+            }
+        }
+        self.entity_ticking_dirty = false
+    }
 }
 
 impl ChunkLevels for Simulated {
@@ -311,12 +331,34 @@ impl ChunkLevels for Simulated {
     }
 
     fn set_level(mut self, chunk: i64, level: i32) {
+        let old = self.chunks.get(chunk)
+        let was_ticking = match old {
+            some(v) => v <= PLAYER_TICKET_LEVEL,
+            none => false,
+        }
+        let now_ticking = level <= PLAYER_TICKET_LEVEL
+        var structure_changed = false
         if level >= NOT_SIMULATED {
-            _ = self.chunks.remove(chunk)
-            self.near.remove(chunk)
+            if old != none {
+                _ = self.chunks.remove(chunk)
+                self.near.remove(chunk)
+                structure_changed = true
+            }
         } else {
+            if old == none {
+                structure_changed = true
+            }
             self.chunks.insert(chunk, level)
             self.near.set(chunk, level)
+        }
+        if was_ticking and not now_ticking {
+            self.entity_ticking_count -= 1
+            self.entity_ticking_dirty = true
+        } else if not was_ticking and now_ticking {
+            self.entity_ticking_count += 1
+            self.entity_ticking_dirty = true
+        } else if structure_changed {
+            self.entity_ticking_dirty = true
         }
     }
 }
@@ -592,6 +634,8 @@ pub struct DistanceManager {
     to_release: OpenHashSet<i64> = OpenHashSet<i64>()
     // Whether the simulation tracker updated any chunk's simulated level since last checked.
     simulation_changed: bool = false
+    // Bumped whenever `trackers.simulated.entity_ticking_cache` is rebuilt (CAL-898).
+    ticking_gen: u64 = 1
     main: Deque<MainTask> = Deque<MainTask>()
     simulation_range: i32 = 10
     // The chunks whose holders' levels changed since the world last asked, in the order they
@@ -738,6 +782,10 @@ impl DistanceManager {
         _ = self.spawn.run_updates(i32.MAX, mut self.spawn_levels, self.players)
         if self.trackers.simulation_tracker.run_updates(i32.MAX, mut self.trackers.simulated, self.tickets) != i32.MAX {
             self.simulation_changed = true
+            if self.trackers.simulated.entity_ticking_dirty {
+                self.trackers.simulated.refresh_entity_ticking()
+                self.ticking_gen += 1
+            }
         }
         self.run_player_updates()
         let updated = self.trackers.loading_tracker.run_updates(i32.MAX, mut self.trackers.holders, self.tickets) != i32.MAX
@@ -895,13 +943,22 @@ impl DistanceManager {
     /// The chunks whose entities tick, in the simulation tracker's table's order, as
     /// `forEachEntityTickingChunk` goes over them.
     pub fn entity_ticking_chunks(self) -> List<i64> {
-        var out = List<i64>()
-        for (k, level) in self.trackers.simulated.chunks {
-            if level <= PLAYER_TICKET_LEVEL {
-                out.push(k)
-            }
-        }
-        return out
+        return self.trackers.simulated.entity_ticking_cache.copy()
+    }
+
+    /// How many chunks have their entities in ticking range, in O(1) (CAL-898).
+    pub fn entity_ticking_chunk_count(self) -> usize {
+        return self.trackers.simulated.entity_ticking_count
+    }
+
+    /// Generation counter bumped whenever `entity_ticking_chunks` changes (CAL-898).
+    pub fn entity_ticking_gen(self) -> u64 {
+        return self.ticking_gen
+    }
+
+    /// The `index`-th chunk of `entity_ticking_chunks` without copying the list (CAL-898).
+    pub fn entity_ticking_at(self, index: usize) -> i64 {
+        return self.trackers.simulated.entity_ticking_cache[index]
     }
 
     /// The chunks within 8 of a player, after the natural spawn counter's updates, in its table's
