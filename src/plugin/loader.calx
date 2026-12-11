@@ -31,7 +31,7 @@ import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names
 import plugin.host.{LogLine}
 import plugin.isolation.{Budget, Fault, Guard, Outcome}
 import plugin.manifest.{Manifest, Version, id_problem}
-import plugin.native.{NativeLib, OpenError, peek, run_call, run_entry}
+import plugin.native.{NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.source_compiler.{Request, calx_version, compile}
 import protocol.ids.{PROTOCOL_VERSION}
 import server.crash.{push_plugin_context}
@@ -122,6 +122,8 @@ pub enum Problem {
     Cycle(List<String>)
     /// A plugin it needs didn't load.
     DependencyFailed(String)
+    /// A prebuilt native library isn't in `trusted-plugins`.
+    UntrustedBinary
     /// It needs trust it hasn't, and why.
     Untrusted(String)
     /// Nothing here runs it: no library for this system, and no runtime for what it has.
@@ -538,8 +540,14 @@ impl PluginHost {
                 refused += 1
                 continue
             }
+            let trusted = policy.is_trusted(m.id.copy())
+            if not trusted and (a.kind == Kind.Native or not a.native_entry.is_empty()) {
+                self.notices.push(Notice.Refused(m.id.copy(), Problem.UntrustedBinary))
+                refused += 1
+                continue
+            }
             if a.kind == Kind.Native and a.manifest == none {
-                if let ok(some(d)) = peek(a.path.copy(), m.id.copy()) {
+                if let ok(some(d)) = peek(a.path.copy(), m.id.copy(), trusted) {
                     if let ok(v) = Version.parse(d.version.copy()) {
                         m.version = v
                     }
@@ -549,7 +557,7 @@ impl PluginHost {
             if not d.denied.is_empty() or not d.unknown.is_empty() {
                 self.notices.push(Notice.Denied(m.id.copy(), d.denied.copy(), d.unknown.copy()))
             }
-            out.push(Candidate { manifest: m.copy(), artifact: a.copy(), trusted: policy.is_trusted(m.id.copy()), granted: d.granted })
+            out.push(Candidate { manifest: m.copy(), artifact: a.copy(), trusted: trusted, granted: d.granted })
         }
         return out
     }
@@ -848,9 +856,9 @@ impl Candidate {
 fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
     let a = c.artifact.copy()
     let id = c.manifest.id.copy()
-    var lib_path = String()
+    var input = NativeInput.Prebuilt(a.path.copy())
     match a.kind {
-        Kind.Native => lib_path = a.path.copy(),
+        Kind.Native => {},
         Kind.Wasm => {
             if not c.foreign {
                 c.problem = some(Problem.NoRuntime(String("wasm")))
@@ -868,7 +876,7 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
                     return
                 }
                 c.cache_entry = a.hash.copy()
-                lib_path = to
+                input = NativeInput.Prebuilt(to)
             } else if c.foreign {
                 return
             } else if a.source {
@@ -885,7 +893,7 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
                     return
                 }
                 match build(mut c, s, calx_text, src) {
-                    some(p) => lib_path = p,
+                    some(p) => input = p,
                     none => return,
                 }
             } else {
@@ -899,12 +907,12 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
                 return
             }
             match build(mut c, s, calx_text, a.path.copy()) {
-                some(p) => lib_path = p,
+                some(p) => input = p,
                 none => return,
             }
         },
     }
-    match NativeLib.open(lib_path, id, c.granted, s.features | (1u64 << u64(FEATURE_CORE)), c.trusted) {
+    match NativeLib.open(input, id, c.granted, s.features | (1u64 << u64(FEATURE_CORE)), c.trusted) {
         ok(lib) => c.native = some(lib),
         err(OpenError.Untrusted(why)) => c.problem = some(Problem.Untrusted(why)),
         err(OpenError.Api(major, minor)) => c.problem = some(Problem.Api(major, minor)),
@@ -912,8 +920,8 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
     }
 }
 
-// Builds the source plugin `c` in `dir`: its library's path, or none with its problem set.
-fn build(c: mut Candidate, s: Settings, calx_text: String, dir: String) -> String? {
+// Builds the source plugin `c` in `dir`, or sets its problem.
+fn build(c: mut Candidate, s: Settings, calx_text: String, dir: String) -> NativeInput? {
     if calx_text.is_empty() {
         c.problem = some(Problem.CompileFailed("can't run {s.calx}"))
         return none
@@ -933,7 +941,7 @@ fn build(c: mut Candidate, s: Settings, calx_text: String, dir: String) -> Strin
         ok(got) => {
             c.compiled = some((got.cached, got.millis))
             c.cache_entry = got.hash.copy()
-            some(got.path)
+            some(NativeInput.Local(got))
         },
         err(e) => {
             c.problem = some(Problem.CompileFailed(e))

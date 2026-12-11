@@ -123,4 +123,6 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-使用 `unsafe` 或 `extern` 构建、非 Calx 编写的原生代码，以及在 `calx.toml` 中编译 C（`[c]`）或添加额外依赖的源码插件，只有列在 `trusted-plugins` 中的插件才会加载。此类插件若导致服务端崩溃，会像其他导致崩溃的内容一样被隔离，在执行 `quarantine release <id>` 之前不会再次加载。
+打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。请使用清单中的 ID；单独提供且没有清单的库则使用拒绝加载消息中的 ID。受信任的插件会获得所请求的全部权限。
+
+启用源码构建后，Calcite 无需额外信任即可加载自己用 `--safe-only` 构建的库，复用缓存前会根据构建记录校验库文件。请确保 `cache/plugins/` 和 `plugins/sdk/` 由服务端控制。使用 `unsafe`、`extern` 或在 `calx.toml` 中编译 C（`[c]`）或添加额外依赖的源码插件需要信任。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。

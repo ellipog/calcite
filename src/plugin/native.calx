@@ -1,12 +1,12 @@
 /// Native plugins (P7.2, P7.4, CAL-1563): opening a shared library `calx build --plugin` built,
-/// or one written in another language against `calcite_v1.h`, checking it before any of its code
-/// runs, binding it to this program's runtime so its calls run in a plugin heap with a budget
+/// or one written in another language against `calcite_v1.h`, checking trust before mapping it,
+/// binding it to this program's runtime so its calls run in a plugin heap with a budget
 /// (CLX-623), and handing it its `CalciteHostV1` table.
 ///
-/// The checks, in order: a Calx plugin's `calx_plugin_info` descriptor is of a version this host
-/// reads, counts ticks (`fuel`), and doesn't need trust (`trusted_required`) unless the plugin is
-/// in `trusted-plugins`; a library without a descriptor isn't Calx, so nothing about it can be
-/// checked, and it loads only when trusted. Then `calcite_v1_plugin_abi` gives the ABI it was
+/// Only a local `--safe-only` build can open without operator trust. Once open, a Calx
+/// plugin's `calx_plugin_info` descriptor must be of a version this host reads. An untrusted
+/// build must have a descriptor with `fuel` set and `trusted_required` clear.
+/// Then `calcite_v1_plugin_abi` gives the ABI it was
 /// built against, refused for another major version or a newer minor one (D35), and it must have
 /// `calcite_v1_bind`, `calcite_v1_on_load` and `calcite_v1_on_call`.
 module plugin.native
@@ -15,6 +15,7 @@ import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CtxToken}
 import plugin.host.{HostBox, LogLine}
 import plugin.isolation.{FUEL_PER_MS}
 import plugin.native_v1.{table}
+import plugin.source_compiler.{Compiled}
 import server.crash.{push_plugin_context}
 import std.c.{CLibrary}
 import std.panic.{pop_context}
@@ -40,9 +41,15 @@ pub struct Descriptor {
     pub version: String
 }
 
+/// The loader can supply a prebuilt library or the result of a host build.
+pub enum NativeInput {
+    Prebuilt(String)
+    Local(Compiled)
+}
+
 /// Why a native library didn't load.
 pub enum OpenError {
-    /// It needs trust, as it uses `unsafe` or isn't Calx, and isn't in `trusted-plugins`.
+    /// It needs trust and isn't in `trusted-plugins`.
     Untrusted(String)
     /// It was built for another `calcite_v1` version: the major and minor it asked for.
     Api(u32, u32)
@@ -141,10 +148,33 @@ fn symbol_addr(lib: CLibrary, name: str) -> u64 {
     return unsafe { u64(lib.symbol(String(name)).addr()) }
 }
 
-/// What `calx_plugin_info` says of the library at `path`. Opening can run native constructors.
-pub fn peek(path: String, id: String) -> Descriptor? ! String {
+// Even looking up a descriptor can run constructors. Never use it to authorize mapping.
+fn map_library(input: NativeInput, trusted: bool) -> (CLibrary, String) ! OpenError {
+    let path = match input {
+        NativeInput.Prebuilt(p) => {
+            if not trusted {
+                fail OpenError.Untrusted(String("it is a prebuilt native library"))
+            }
+            p.copy()
+        },
+        NativeInput.Local(build) => {
+            if not trusted and not build.is_safe_only() {
+                fail OpenError.Untrusted(String("it was built with --allow-unsafe"))
+            }
+            build.library_path()
+        },
+    }
+    let lib = match unsafe { CLibrary.open(path.copy()) } {
+        ok(l) => l,
+        err(e) => fail OpenError.Failed("can't open {path}: {e}"),
+    }
+    return (lib, path)
+}
+
+/// What `calx_plugin_info` says of a trusted loose library.
+pub fn peek(path: String, id: String, trusted: bool) -> Descriptor? ! String {
     push_plugin_context(id, "peek")
-    let result = match inspect(path) {
+    let result = match inspect(path, trusted) {
         ok(d) => d,
         err(e) => {
             pop_context()
@@ -155,10 +185,10 @@ pub fn peek(path: String, id: String) -> Descriptor? ! String {
     return result
 }
 
-fn inspect(path: String) -> Descriptor? ! String {
-    let lib = match unsafe { CLibrary.open(path.copy()) } {
+fn inspect(file: String, trusted: bool) -> Descriptor? ! String {
+    let (lib, path) = match map_library(NativeInput.Prebuilt(file.copy()), trusted) {
         ok(l) => l,
-        err(e) => fail "{path}: {e}",
+        err(e) => fail "{e}",
     }
     let info = symbol_addr(lib, "calx_plugin_info")
     if info == 0 {
@@ -171,12 +201,12 @@ fn inspect(path: String) -> Descriptor? ! String {
 }
 
 impl NativeLib {
-    /// Opens the library at `path` for plugin `id`, granted `granted`, on a host with `features`,
+    /// Opens `input` for plugin `id`, granted `granted`, on a host with `features`,
     /// trusted to run `unsafe` code if `trusted`: checked, bound, started and handed its table,
     /// ready for `on_load`.
-    pub fn open(path: String, id: String, granted: u64, features: u64, trusted: bool) -> NativeLib ! OpenError {
+    pub fn open(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool) -> NativeLib ! OpenError {
         push_plugin_context(id, "open")
-        let result = match NativeLib.open_inner(path, id, granted, features, trusted) {
+        let result = match NativeLib.open_inner(input, id, granted, features, trusted) {
             ok(lib) => lib,
             err(e) => {
                 pop_context()
@@ -187,11 +217,8 @@ impl NativeLib {
         return result
     }
 
-    fn open_inner(path: String, id: String, granted: u64, features: u64, trusted: bool) -> NativeLib ! OpenError {
-        let lib = match unsafe { CLibrary.open(path.copy()) } {
-            ok(l) => l,
-            err(e) => fail OpenError.Failed("can't open {path}: {e}"),
-        }
+    fn open_inner(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool) -> NativeLib ! OpenError {
+        let (lib, path) = try map_library(input, trusted)
         var descriptor: Descriptor? = none
         if lib.has(String("calx_plugin_info")) {
             let d = match descriptor_of(symbol_addr(lib, "calx_plugin_info")) {

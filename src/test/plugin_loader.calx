@@ -22,7 +22,7 @@ import plugin.host.{HostBox, LOG_BYTES, LOG_LINES, route}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
-import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeLib, OpenError, peek, read_descriptor}
+import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor}
 import plugin.native_v1.{TABLE_BYTES, TABLE_WORDS, table}
 import plugin.notices.{entries, ops_chat, took, why}
 import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
@@ -297,10 +297,11 @@ fn bundle_limits(scratch: String) {
 
 fn bundles(scratch: String) {
     let lib_name = "native/{target()}.{native_ext()}"
+    let other = if target() == "windows-arm64" { "windows-x64" } else { "windows-arm64" }
     let good = zip_of([
         (String("plugin.toml"), String("id = \"bun\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n").to_bytes()),
         (lib_name.copy(), [1u8, 2, 3]),
-        (String("native/windows-arm64.dll"), [4u8]),
+        ("native/{other}.dll", [4u8]),
         (String("plugin.wasm"), [0u8, 97, 115, 109]),
         (String("src/bun.calx"), String("// source").to_bytes()),
         (String("data/pack.mcmeta"), String("\{\}").to_bytes()),
@@ -308,7 +309,7 @@ fn bundles(scratch: String) {
     ])
     let a = read_bundle_bytes(String("bun.calcite"), good)!
     check(a.kind == Kind.Bundle and a.manifest != none and a.native_entry == lib_name, "a bundle's manifest and this system's library")
-    check(a.targets.contains(target()) and a.targets.contains(String("windows-arm64")), "the systems it has libraries for")
+    check(a.targets.contains(target()) and a.targets.contains(String(other)), "the systems it has libraries for")
     check(a.wasm and a.source and a.data == [String("data/pack.mcmeta")] and a.assets.len() == 1 and a.hash.len() == 64, "its optional parts and hash")
     let cases: List<(List<(String, List<u8>)>, str)> = [
         ([(String("plugin.toml"), List<u8>()), (String("../evil"), List<u8>())], "would land outside the plugin"),
@@ -627,7 +628,7 @@ fn notice_texts() {
     let problems = [
         Problem.Unreadable(String("x")), Problem.Duplicate(String("p")), Problem.Api(2, 0), Problem.Missing(String("d"), String("^1")),
         Problem.Version(String("d"), String("^1"), String("2.0.0")), Problem.Cycle([String("a"), String("b")]), Problem.DependencyFailed(String("d")),
-        Problem.Untrusted(String("w")), Problem.NoRuntime(String("wasm")), Problem.CompileDisabled, Problem.CompileFailed(String("e")),
+        Problem.UntrustedBinary, Problem.Untrusted(String("w")), Problem.NoRuntime(String("wasm")), Problem.CompileDisabled, Problem.CompileFailed(String("e")),
         Problem.LoadFailed(String("e")), Problem.OnLoad(-7), Problem.OnLoadFault(String("e")), Problem.Quarantined,
         Problem.Policy(String("e")), Problem.Protocol([1i64]), Problem.BundleChanged(String("a.calcite")),
         Problem.BundleTooLarge(String("a.calcite"), 536870912), Problem.DuplicateEntry(String("a.calcite"), String("plugin.toml")),
@@ -1109,6 +1110,18 @@ fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
 }
 "#
 
+// Runs on mapping, before even calx_plugin_info or calx_init.
+const CONSTRUCTOR: str = #"
+#include <stdio.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void mark_open(void) {
+    char path[4096];
+    snprintf(path, sizeof path, "%s/mapped", getenv("CALCITE_TEST_NATIVE_DIR"));
+    FILE *marker = fopen(path, "w");
+    if (marker) fclose(marker);
+}
+"#
+
 const RISKY: str = #"
 import calcite.abi
 
@@ -1205,19 +1218,37 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     // The risky plugin, built with --allow-unsafe, which a host refuses until it's trusted.
     let risky_src = join(scratch.copy(), "risky")
     source_plugin(risky_src.copy(), "risky", "1.0.0", "", RISKY)
-    write_text(join(risky_src.copy(), "calx.toml"), "[package]\nname = \"risky\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[dependencies]\ncalcite = \{ path = \"{join(root.copy(), "plugins/sdk").replace("\\", "/")}\" \}\n")!
+    write_text(join(risky_src.copy(), "mark.c"), String(CONSTRUCTOR))!
+    write_text(join(risky_src.copy(), "calx.toml"), "[package]\nname = \"risky\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[c]\nsources = [\"mark.c\"]\n\n[dependencies]\ncalcite = \{ path = \"{join(root.copy(), "plugins/sdk").replace("\\", "/")}\" \}\n")!
     let risky_lib = join(plugins.copy(), "risky.{native_ext()}")
     let built = run(calx.copy(), [String("build"), String("--plugin"), String("--allow-unsafe"), String("risky.calx"), String("-o"), risky_lib.copy()], risky_src.copy())
     check(built.status.success() and is_file(risky_lib.copy()), "the risky plugin builds:\n{built.text()}{built.error_text()}")
-    var held = PluginHost.start(Settings { dir: plugins.copy(), cache: join(server.copy(), "held"), quarantined: [String("risky")] }, [])
+    let marker = join(scratch.copy(), "mapped")
+    var held = PluginHost.start(Settings { dir: plugins.copy(), cache: join(server.copy(), "held"), trusted: [String("risky")], quarantined: [String("risky")] }, [])
     check(refusal(held.take_notices(), "risky") == some(Problem.Quarantined), "a loose plugin is quarantined by its filename")
-    if os() == "linux" {
-        check(not read_text("/proc/self/maps")!!.contains(risky_lib.copy()), "quarantine prevents even a descriptor peek")
+    check(not is_file(marker.copy()), "quarantine prevents even a trusted descriptor peek")
+    if let ok(_) = peek(risky_lib.copy(), String("risky"), false) {
+        panic("inspected an untrusted library")
     }
-    check(peek(risky_lib.copy(), String("risky"))!!.trusted_required, "its descriptor says it needs trust")
-    if os() == "linux" {
-        check(read_text("/proc/self/maps")!!.contains(risky_lib.copy()), "peeking maps the library")
+    match NativeLib.open(NativeInput.Prebuilt(risky_lib.copy()), String("risky"), 0, 1, false) {
+        err(OpenError.Untrusted(_)) => {},
+        _ => panic("opening an untrusted prebuilt library must fail before mapping"),
     }
+    check(not is_file(marker.copy()), "neither peek nor open ran the constructor")
+
+    let prebuilt = join(scratch.copy(), "prebuilt")
+    make_dir_all(prebuilt.copy())!
+    copy(risky_lib.copy(), join(prebuilt.copy(), "side.{native_ext()}"))!
+    write_text(join(prebuilt.copy(), "side.toml"), String("id = \"side\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    write(join(prebuilt.copy(), "packed.calcite"), zip_of([
+        (String("plugin.toml"), String("id = \"packed\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n").to_bytes()),
+        ("native/{target()}.{native_ext()}", read(risky_lib.copy())!),
+        (String("src/main.calx"), List<u8>()),
+    ]))!
+    var refused = PluginHost.start(Settings { dir: prebuilt, cache: join(server.copy(), "prebuilt"), compile_source: true, calx: calx.copy() }, [])
+    let denied = refused.take_notices()
+    check(refusal(denied, "side") == some(Problem.UntrustedBinary) and refusal(denied, "packed") == some(Problem.UntrustedBinary), "a sidecar or bundled source cannot authorize a prebuilt library")
+    check(not is_file(marker.copy()), "no constructor ran for a sidecar or bundle")
 
     var s = Settings {}
     s.dir = plugins.copy()
@@ -1225,17 +1256,38 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     s.reports = join(server.copy(), "crash-reports")
     s.compile_source = true
     s.calx = calx.copy()
+    let demo_request = Request {
+        id: String("demo"),
+        dir: join(plugins.copy(), "demo"),
+        main: String("demo.calx"),
+        trusted: false,
+        calx: calx.copy(),
+        calx_version: calx_version(calx.copy())!,
+        sdk: join(plugins.copy(), "sdk"),
+        cache: s.cache.copy(),
+    }
+    let planted = join(s.cache.copy(), key(demo_request)!)
+    make_dir_all(planted.copy())!
+    copy(risky_lib.copy(), join(planted, "demo.{native_ext()}"))!
+    var needs_request = demo_request.copy()
+    needs_request.id = String("needs_demo")
+    needs_request.dir = join(plugins.copy(), "needs_demo")
+    needs_request.main = String("needs_demo.calx")
+    check(not compile(needs_request)!.cached, "prime a real safe-only cache entry")
     var host = PluginHost.start(s.copy(), [])
     let ns = host.take_notices()
     check(host.load_order == [String("demo"), String("needs_demo")], "demo, then what needs it: {host.load_order}")
     check(has_log(ns, "demo", "hello demo") and has_log(ns, "needs_demo", "needs demo, loaded after it"), "each on_load logged through the host table")
-    check(refusal(ns, "risky") == some(Problem.Untrusted(String("it was built with --allow-unsafe and uses unsafe or extern"))), "an untrusted unsafe library is refused: {refusal(ns, "risky")}")
+    check(refusal(ns, "risky") == some(Problem.UntrustedBinary), "an untrusted loose library is refused: {refusal(ns, "risky")}")
+    check(not is_file(marker.copy()), "neither the loose library nor the planted cache file was mapped")
+    check(peek(risky_lib.copy(), String("risky"), true)!!.trusted_required, "its descriptor says it needs trust")
+    check(is_file(marker), "trusted inspection actually ran the constructor")
     check(loaded_micros(ns, "demo") != none, "each plugin's load is timed")
     var compiled = 0
     var denied_console = false
     for n in ns {
-        if let Notice.Compiled(_, cached, _) = n {
-            check(not cached, "the first build isn't cached")
+        if let Notice.Compiled(id, cached, _) = n {
+            check(cached == (id == "needs_demo"), "only the host build was reused")
             compiled += 1
         }
         if let Notice.Denied(who, d, _) = n {
@@ -1295,32 +1347,26 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     check(host.call(needs, String("x"), SCOPE_REGION, Budget.Tick, 0, 0, []).status == some(0), "another plugin goes on")
 
     // The same sources are cached: built again, nothing is.
-    let again = compile(Request {
-        id: String("demo"),
-        dir: join(plugins.copy(), "demo"),
-        main: String("demo.calx"),
-        trusted: false,
-        calx: calx.copy(),
-        calx_version: calx_version(calx.copy())!,
-        sdk: join(plugins.copy(), "sdk"),
-        cache: s.cache.copy(),
-    })!
-    check(again.cached, "an unchanged source plugin isn't built again")
+    let again = compile(demo_request)!
+    check(again.cached and again.is_safe_only(), "an unchanged source plugin retains its safe build")
 
     // A bundle and a loose library made from demo's build load in parallel, in ID order.
     let second = join(scratch.copy(), "second/plugins")
     make_dir_all(second.copy())!
-    let lib_bytes = read(again.path.copy())!
+    let lib_bytes = read(again.library_path())!
     write(join(second.copy(), "bundled.calcite"), zip_of([
         (String("plugin.toml"), String("id = \"bundled\"\nversion = \"2.0.0\"\napi_version = \"1.0\"\n").to_bytes()),
         ("native/{target()}.{native_ext()}", lib_bytes.copy()),
     ]))!
-    copy(again.path.copy(), join(second.copy(), "loose.{native_ext()}"))!
+    copy(again.library_path(), join(second.copy(), "loose.{native_ext()}"))!
     copy(risky_lib.copy(), join(second.copy(), "risky.{native_ext()}"))!
     var s2 = s.copy()
     s2.dir = second.copy()
     s2.cache = join(scratch.copy(), "second/cache")
-    s2.trusted = [String("risky")]
+    var copies = PluginHost.start(s2.copy(), [])
+    let rejected = copies.take_notices()
+    check(refusal(rejected, "loose") == some(Problem.UntrustedBinary) and refusal(rejected, "bundled") == some(Problem.UntrustedBinary), "copies of a safe build have no local build provenance")
+    s2.trusted = [String("risky"), String("bundled"), String("loose")]
     var host2 = PluginHost.start(s2.copy(), [])
     let ns2 = host2.take_notices()
     check(host2.load_order == [String("bundled"), String("loose"), String("risky")], "a bundle, a loose library and a trusted one: {host2.load_order}")
@@ -1347,10 +1393,11 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     let spin_lib = join(spin_plugins.copy(), "spin_abi.{native_ext()}")
     let built_spin = run(calx.copy(), [String("build"), String("--plugin"), String("spin_abi.calx"), String("-o"), spin_lib.copy()], spin_dir.copy())
     check(built_spin.status.success() and is_file(spin_lib.copy()), "the runaway-abi plugin builds:\n{built_spin.text()}{built_spin.error_text()}")
-    copy(again.path.copy(), join(spin_plugins.copy(), "good.{native_ext()}"))!
+    copy(again.library_path(), join(spin_plugins.copy(), "good.{native_ext()}"))!
     var s_spin = s.copy()
     s_spin.dir = spin_plugins.copy()
     s_spin.cache = join(scratch.copy(), "spin_cache")
+    s_spin.trusted = [String("spin_abi"), String("good")]
     var host_spin = PluginHost.start(s_spin, [])
     let ns_spin = host_spin.take_notices()
     check(host_spin.load_order == [String("good")], "the host loads the other plugin after stopping a runaway abi: {host_spin.load_order}")
@@ -1375,10 +1422,10 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     check(refusal(ns3.copy(), "demo") == some(Problem.CompileDisabled) and refusal(ns3.copy(), "needs_demo") == some(Problem.Quarantined), "builds off, and a quarantined plugin")
     check(summary_of(ns3) == some((0usize, 3usize)), "summary counts quarantined, compile-disabled and untrusted refusals")
 
-    if let ok(_) = peek(join(scratch.copy(), "nothing.so"), String("x")) {
+    if let ok(_) = peek(join(scratch.copy(), "nothing.so"), String("x"), true) {
         panic("a missing library can't be inspected")
     }
-    match NativeLib.open(join(scratch.copy(), "nothing.so"), String("x"), 0, 1, false) {
+    match NativeLib.open(NativeInput.Prebuilt(join(scratch.copy(), "nothing.so")), String("x"), 0, 1, true) {
         ok(_) => panic("a missing library doesn't open"),
         err(OpenError.Failed(e)) => check(e.contains("can't open"), "a missing library: {e}"),
         err(_) => panic("a missing library is a plain failure"),

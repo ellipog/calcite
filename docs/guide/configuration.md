@@ -123,4 +123,6 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-Native code built with `unsafe` or `extern`, code not written in Calx, and source plugins that compile C (`[c]`) or add extra dependencies in `calx.toml` load only for plugins listed in `trusted-plugins`. A crash in such a plugin that takes the server down is quarantined like anything else that does, so the plugin doesn't load again until `quarantine release <id>`.
+Opening a prebuilt native library can run code before Calcite can inspect it. Only add a plugin ID to `trusted-plugins` if you trust its binary, whether loose or in a `.calcite` bundle. Use the manifest ID or, for a loose library without a manifest, the ID in the refusal message. Trusted plugins get every capability they request.
+
+With source builds enabled, Calcite can load its own `--safe-only` builds without trust and checks cached libraries against the build record before reuse. Keep `cache/plugins/` and `plugins/sdk/` under server control. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies in `calx.toml` requires trust. A plugin that crashes the server stays quarantined until `quarantine release <id>`.

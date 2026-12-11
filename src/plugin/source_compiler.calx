@@ -13,7 +13,7 @@ module plugin.source_compiler
 import plugin.bundle.{native_ext, target}
 import plugin.manifest.{main_problem}
 import std.bytes.{hex}
-import std.fs.{Kind, absolute, copy_dir_all, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, rename, walk, write_text}
+import std.fs.{Kind, absolute, copy_dir_all, is_dir, kind, make_dir_all, read, read_text, remove_dir_all, rename, walk, write_text}
 import std.hash.{sha256}
 import std.path.{file_name, join}
 import std.process.{Command}
@@ -44,14 +44,25 @@ pub struct Request {
 
 /// What a build made.
 pub struct Compiled {
-    /// The library.
-    pub path: String
+    path: String
+    safe_only: bool
     /// The hash it's kept under.
     pub hash: String
     /// Whether it was in the cache already.
     pub cached: bool
     /// How long it took, in milliseconds.
     pub millis: u64
+}
+
+impl Compiled {
+    /// Only the compiler selects the library and records how it was built.
+    pub fn library_path(self) -> String {
+        return self.path.copy()
+    }
+
+    pub fn is_safe_only(self) -> bool {
+        return self.safe_only
+    }
 }
 
 /// The SHA-256 of the source tree at `dir`, in hex: each file's path from `dir`, with `/`
@@ -199,6 +210,19 @@ fn build_staged(r: Request, staging: String, sdk: String, dir: String, part: Str
     }
 }
 
+// Only the host writes the build cache, separate from plugin sources and extracted
+// binaries. A file at the expected path alone isn't evidence of a successful build.
+fn cached_build(out: String, receipt: String, k: String) -> bool {
+    if let ok(some(Kind.File)) = kind(out.copy()) {
+        if let ok(some(record)) = read_text(receipt) {
+            if let ok(bytes) = read(out) {
+                return record == "{k} {hex(sha256(bytes))}"
+            }
+        }
+    }
+    return false
+}
+
 /// Builds `r`, or finds it in the cache.
 pub fn compile(r: Request) -> Compiled ! String {
     let start = unsafe { Instant.now() }
@@ -219,8 +243,9 @@ pub fn compile(r: Request) -> Compiled ! String {
     let k = try key(r)
     let dir = join(cache.copy(), k.copy())
     let out = join(dir.copy(), "{r.id}.{native_ext()}")
-    if is_file(out.copy()) {
-        return Compiled { path: out, hash: k, cached: true, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
+    let receipt = join(dir.copy(), "build.sha256")
+    if cached_build(out.copy(), receipt.copy(), k.copy()) {
+        return Compiled { path: out, safe_only: not r.trusted, hash: k, cached: true, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
     }
     let staging = join(join(cache.copy(), "build"), k.copy())
     if is_dir(staging.copy()) {
@@ -238,9 +263,20 @@ pub fn compile(r: Request) -> Compiled ! String {
         fail e
     }
     if let err(_) = remove_dir_all(staging) {}
+    let digest = match read(part.copy()) {
+        ok(bytes) => hex(sha256(bytes)),
+        err(e) => fail "{part}: {e}",
+    }
     if let err(e) = rename(part.copy(), out.copy()) {
         fail "{out}: {e}"
     }
+    let stamp = join(join(dir.copy(), "part"), "build.sha256")
+    if let err(e) = write_text(stamp.copy(), "{k} {digest}") {
+        fail "{stamp}: {e}"
+    }
+    if let err(e) = rename(stamp, receipt.copy()) {
+        fail "{receipt}: {e}"
+    }
     if let err(_) = remove_dir_all(join(dir, "part")) {}
-    return Compiled { path: out, hash: k, cached: false, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
+    return Compiled { path: out, safe_only: not r.trusted, hash: k, cached: false, millis: unsafe { Instant.now() }.nanos_since(start) / 1000000 }
 }

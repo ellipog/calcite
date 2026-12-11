@@ -123,4 +123,6 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-El código nativo compilado con `unsafe` o `extern`, el que no está escrito en Calx y los plugins de código fuente que compilan C (`[c]`) o añaden dependencias extra en `calx.toml` solo se cargan para los plugins de `trusted-plugins`. Si uno de esos plugins tumba el servidor, queda en cuarentena como cualquier otra cosa que lo haga, así que no vuelve a cargarse hasta `quarantine release <id>`.
+Abrir una biblioteca nativa precompilada puede ejecutar código antes de que Calcite la inspeccione. Añade el ID del plugin a `trusted-plugins` solo si confías en el binario, tanto si viene suelto como en un paquete `.calcite`. Usa el ID del manifiesto o, para una biblioteca suelta sin manifiesto, el del mensaje de rechazo. Los plugins de confianza reciben todas las capacidades que solicitan.
+
+Si habilitas la compilación desde el código fuente, Calcite puede cargar las bibliotecas que compila con `--safe-only` sin añadirlas a la lista y las coteja con el registro de compilación antes de reutilizarlas. Mantén `cache/plugins/` y `plugins/sdk/` bajo el control del servidor. Los plugins que usan `unsafe`, `extern` o que compilan C (`[c]`) o añaden dependencias extra en `calx.toml` deben estar en la lista. Si un plugin provoca la caída del servidor, queda en cuarentena hasta que ejecutes `quarantine release <id>`.
