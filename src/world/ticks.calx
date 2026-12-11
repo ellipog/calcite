@@ -169,12 +169,29 @@ impl ChunkTicks {
     }
 }
 
+struct DueChunk {
+    trigger: i64
+    chunk: i64
+}
+
+impl Order for DueChunk {
+    fn cmp(self, other: Self) -> Ordering {
+        if self.trigger != other.trigger {
+            return self.trigger.cmp(other.trigger)
+        }
+        return self.chunk.cmp(other.chunk)
+    }
+}
+
 /// A level's ticks of one kind, block or fluid, vanilla's `LevelTicks`: each full chunk's, and
 /// when each chunk with ticks has its first due.
 pub struct LevelTicks {
     containers: OpenHashMap<i64, ChunkTicks> = OpenHashMap<i64, ChunkTicks>()
     // `nextTickForContainer`: the time each chunk's first tick is due at, as last told.
     next_tick: OpenHashMap<i64, i64> = OpenHashMap<i64, i64>()
+    due_heap: PriorityQueue<DueChunk> = PriorityQueue<DueChunk>()
+    stalled: List<i64> = List<i64>()
+    stalled_set: OpenHashSet<i64> = OpenHashSet<i64>()
     min_next: i64 = i64.MAX
     sort_keys: List<i64> = List<i64>()
     sort_marks: List<bool> = List<bool>()
@@ -188,16 +205,48 @@ impl LevelTicks {
         return LevelTicks {}
     }
 
+    fn unstall(mut self, chunk: i64) {
+        if self.stalled_set.contains(chunk) {
+            self.stalled_set.remove(chunk)
+            var kept = List<i64>()
+            for c in self.stalled {
+                if c != chunk {
+                    kept.push(c)
+                }
+            }
+            self.stalled = kept
+        }
+    }
+
+    fn note_next(mut self, chunk: i64, trigger: i64) {
+        self.next_tick.insert(chunk, trigger)
+        self.unstall(chunk)
+        self.due_heap.push(DueChunk { trigger: trigger, chunk: chunk })
+        if trigger < self.min_next {
+            self.min_next = trigger
+        }
+        if self.due_heap.len() > self.next_tick.len() * 4 + 64 {
+            self.compact_heap()
+        }
+    }
+
+    fn compact_heap(mut self) {
+        var rebuilt = PriorityQueue<DueChunk>()
+        for (chunk, trigger) in self.next_tick {
+            if not self.stalled_set.contains(chunk) {
+                rebuilt.push(DueChunk { trigger: trigger, chunk: chunk })
+            }
+        }
+        self.due_heap = rebuilt
+    }
+
     /// Takes in the ticks of the chunk at `chunk`, packed, as it comes to be full,
     /// `addContainer`.
     pub fn add_container(mut self, chunk: i64, ticks: own ChunkTicks) {
         let first = ticks.peek()
         self.containers.insert(chunk, ticks)
         if let t = first {
-            self.next_tick.insert(chunk, t.trigger)
-            if t.trigger < self.min_next {
-                self.min_next = t.trigger
-            }
+            self.note_next(chunk, t.trigger)
         }
     }
 
@@ -205,6 +254,7 @@ impl LevelTicks {
     pub fn remove_container(mut self, chunk: i64) -> ChunkTicks? {
         let gone = self.containers.remove(chunk)
         _ = self.next_tick.remove(chunk)
+        self.unstall(chunk)
         return gone
     }
 
@@ -222,10 +272,7 @@ impl LevelTicks {
             return false
         }
         if self.containers[chunk].schedule(tick) {
-            self.next_tick.insert(chunk, tick.trigger)
-            if tick.trigger < self.min_next {
-                self.min_next = tick.trigger
-            }
+            self.note_next(chunk, tick.trigger)
         }
         return true
     }
@@ -244,10 +291,7 @@ impl LevelTicks {
             sub += 1
             self.containers[chunk].queue.push(tick)
             if self.containers[chunk].queue.peek() == some(tick) {
-                self.next_tick.insert(chunk, tick.trigger)
-                if tick.trigger < self.min_next {
-                    self.min_next = tick.trigger
-                }
+                self.note_next(chunk, tick.trigger)
             }
         }
     }
@@ -307,13 +351,11 @@ impl LevelTicks {
                 let after = self.containers[k].queue.peek()
                 if after != before {
                     match after {
-                        some(t) => {
-                            self.next_tick.insert(k, t.trigger)
-                            if t.trigger < self.min_next {
-                                self.min_next = t.trigger
-                            }
+                        some(t) => self.note_next(k, t.trigger),
+                        none => {
+                            _ = self.next_tick.remove(k)
+                            self.unstall(k)
                         },
-                        none => _ = self.next_tick.remove(k),
                     }
                 }
             }
@@ -426,6 +468,73 @@ impl LevelTicks {
         return out
     }
 
+    /// Returns candidate chunks whose first tick is due at `time`, using the min-heap so idle
+    /// ticks avoid scanning `next_tick`. Non-ticking due chunks can be deferred via `defer_stalled`
+    /// and re-checked only when chunk ticking membership changes (`recheck_stalled`).
+    pub fn due_fast(mut self, time: i64, recheck_stalled: bool) -> List<i64> {
+        var out = List<i64>()
+        if self.next_tick.is_empty() {
+            return out
+        }
+        var seen = OpenHashSet<i64>()
+        while let top = self.due_heap.peek() {
+            if top.trigger > time {
+                break
+            }
+            let e = self.due_heap.pop() else break
+            let at = self.next_tick.get(e.chunk) else continue
+            if at != e.trigger or at > time or not self.containers.contains(e.chunk) {
+                continue
+            }
+            if let first = self.containers[e.chunk].peek() {
+                if first.trigger <= time {
+                    if not seen.contains(e.chunk) {
+                        seen.insert(e.chunk)
+                        out.push(e.chunk)
+                    }
+                } else {
+                    self.note_next(e.chunk, first.trigger)
+                }
+            }
+        }
+        if recheck_stalled and not self.stalled.is_empty() {
+            let prev = self.stalled.copy()
+            self.stalled.clear()
+            self.stalled_set.clear()
+            for k in prev {
+                let at = self.next_tick.get(k) else continue
+                if not self.containers.contains(k) {
+                    continue
+                }
+                if at > time {
+                    self.due_heap.push(DueChunk { trigger: at, chunk: k })
+                    if at < self.min_next {
+                        self.min_next = at
+                    }
+                    continue
+                }
+                if let first = self.containers[k].peek() {
+                    if first.trigger <= time {
+                        if not seen.contains(k) {
+                            seen.insert(k)
+                            out.push(k)
+                        }
+                    } else {
+                        self.note_next(k, first.trigger)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn defer_stalled(mut self, chunk: i64) {
+        if not self.stalled_set.contains(chunk) {
+            self.stalled_set.insert(chunk)
+            self.stalled.push(chunk)
+        }
+    }
+
     /// Takes out the ticks due at `time`, at most `max`, in the order they're to run, as
     /// `collectTicks` takes them, from the chunks of `ticking`, as vanilla's `tickCheck` has them
     /// tick. The rest wait.
@@ -459,20 +568,14 @@ impl LevelTicks {
                 if next.trigger <= time and run.len() < max {
                     queue.push(Due { priority: next.priority, sub: next.sub, chunk: k })
                 } else {
-                    self.next_tick.insert(k, next.trigger)
-                    if next.trigger < self.min_next {
-                        self.min_next = next.trigger
-                    }
+                    self.note_next(k, next.trigger)
                 }
             }
         }
         // `rescheduleLeftoverContainers`, in the queue's order.
         for due in queue {
             if let first = self.containers[due.chunk].peek() {
-                self.next_tick.insert(due.chunk, first.trigger)
-                if first.trigger < self.min_next {
-                    self.min_next = first.trigger
-                }
+                self.note_next(due.chunk, first.trigger)
             }
         }
         return run
@@ -518,10 +621,7 @@ impl LevelTicks {
         // `setValue` moves no key, so it's the same done before the keys come out.
         for i in 0..self.sort_later.len() {
             let (k, at) = self.sort_later[i]
-            self.next_tick.insert(k, at)
-            if at < self.min_next {
-                self.min_next = at
-            }
+            self.note_next(k, at)
         }
         if not any_marked {
             return

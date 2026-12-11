@@ -13,7 +13,7 @@ import registry.components.{ItemCodecs}
 import resources.identifier.{Identifier}
 import std.java.math.{pow}
 import world.block_facts.{block_items}
-import world.entity_facts.{attribute_defaults, attribute_maxes, attribute_mins, attribute_names, living_attribute_bases, living_attribute_starts, living_attributes, living_types, player_attribute_bases, player_attributes, synced_attributes}
+import world.entity_facts.{LUCK_ATTR_ID as EF_LUCK_ATTR_ID, WAYPOINT_RECEIVE_RANGE_ID as EF_WAYPOINT_RECEIVE_RANGE_ID, WAYPOINT_TRANSMIT_RANGE_ID as EF_WAYPOINT_TRANSMIT_RANGE_ID, attribute_default, attribute_max, attribute_min, attribute_names, is_synced_attribute, living_supplied, living_type_index, player_supplied}
 import world.menu.{same_stack}
 import world.strict_stack.{strict_error}
 
@@ -21,6 +21,11 @@ import world.strict_stack.{strict_error}
 pub const ADD_VALUE: i32 = 0
 pub const ADD_MULTIPLIED_BASE: i32 = 1
 pub const ADD_MULTIPLIED_TOTAL: i32 = 2
+
+/// Generated attribute IDs re-exported from `world.entity_facts`.
+pub const LUCK_ATTR_ID: u32 = EF_LUCK_ATTR_ID
+pub const WAYPOINT_TRANSMIT_RANGE_ID: u32 = EF_WAYPOINT_TRANSMIT_RANGE_ID
+pub const WAYPOINT_RECEIVE_RANGE_ID: u32 = EF_WAYPOINT_RECEIVE_RANGE_ID
 
 /// The operations' names, as `AttributeModifier.CODEC` writes them, in ID order.
 pub fn operation_names() -> List<String> {
@@ -131,12 +136,25 @@ struct ModifierMap {
 
 impl ModifierMap {
     fn new() -> ModifierMap {
-        let n = array_size(16)
-        return ModifierMap { slots: empty_slots(n), n: n, mask: n - 1, max_fill: max_fill(n), min_n: n, size: 0 }
+        return ModifierMap()
+    }
+
+    fn ensure(mut self) {
+        if self.n == 0 {
+            let n = array_size(16)
+            self.slots = empty_slots(n)
+            self.n = n
+            self.mask = n - 1
+            self.max_fill = max_fill(n)
+            self.min_n = n
+        }
     }
 
     // Where the modifier with `id` is, or none.
     fn find(self, id: Identifier) -> i32? {
+        if self.size == 0 {
+            return none
+        }
         var pos = mix(identifier_hash(id)) & self.mask
         while let m = self.slots[usize.wrap(pos)] {
             if same_id(m.id, id) {
@@ -150,6 +168,7 @@ impl ModifierMap {
     // `put`: `m` in place of the modifier with its ID, or in the first free slot from its hash,
     // the table doubling as it fills.
     fn put(mut self, m: Modifier) {
+        self.ensure()
         if let at = self.find(m.id) {
             self.slots[usize.wrap(at)] = some(m.copy())
             return
@@ -229,14 +248,47 @@ impl ModifierMap {
         self.slots = fresh
     }
 
-    // The modifiers' amounts as the map's iterator gives them, down the table.
-    fn amounts(self) -> List<f64> {
-        var out = List<f64>()
+    // Applies this map's modifiers down the table without allocating a temporary list.
+    fn add_to(self, acc: f64) -> f64 {
+        if self.size == 0 {
+            return acc
+        }
+        var out = acc
         var pos = self.n
         while pos > 0 {
             pos -= 1
             if let m = self.slots[usize.wrap(pos)] {
-                out.push(m.amount)
+                out += m.amount
+            }
+        }
+        return out
+    }
+
+    fn add_mul_base(self, base: f64, acc: f64) -> f64 {
+        if self.size == 0 {
+            return acc
+        }
+        var out = acc
+        var pos = self.n
+        while pos > 0 {
+            pos -= 1
+            if let m = self.slots[usize.wrap(pos)] {
+                out += base * m.amount
+            }
+        }
+        return out
+    }
+
+    fn mul_total(self, acc: f64) -> f64 {
+        if self.size == 0 {
+            return acc
+        }
+        var out = acc
+        var pos = self.n
+        while pos > 0 {
+            pos -= 1
+            if let m = self.slots[usize.wrap(pos)] {
+                out *= 1.0 + m.amount
             }
         }
         return out
@@ -284,14 +336,14 @@ fn take_out(list: mut List<Modifier>, id: Identifier) -> Modifier? {
 // `RangedAttribute.sanitizeValue`: NaN is the least it can be, and the rest kept in its range,
 // as `Mth.clamp` keeps it.
 fn sanitize(a: u32, value: f64) -> f64 {
-    let least = attribute_mins()[usize(a)]
+    let least = attribute_min(a)
     if value != value {
         return least
     }
     if value < least {
         return least
     }
-    let most = attribute_maxes()[usize(a)]
+    let most = attribute_max(a)
     return if value > most { most } else { value }
 }
 
@@ -305,30 +357,31 @@ pub struct Instance {
     pub modifiers: List<Modifier> = List<Modifier>()
     pub permanent: List<Modifier> = List<Modifier>()
     orders: List<ModifierMap> = List<ModifierMap>()
+    cached: f64 = 0.0
 }
 
 impl Instance {
     // `AttributeSupplier.createInstance`: the attribute with the player's base, and no modifiers.
     fn made(attribute: u32, base: f64) -> Instance {
-        return Instance { attribute: attribute, base: base, modifiers: [], permanent: [], orders: [ModifierMap.new(), ModifierMap.new(), ModifierMap.new()] }
+        return Instance { attribute: attribute, base: base, modifiers: [], permanent: [], orders: [ModifierMap.new(), ModifierMap.new(), ModifierMap.new()], cached: sanitize(attribute, base) }
+    }
+
+    fn recompute(mut self) {
+        if self.modifiers.is_empty() {
+            self.cached = sanitize(self.attribute, self.base)
+            return
+        }
+        let base = self.orders[0].add_to(self.base)
+        let after_base = self.orders[1].add_mul_base(base, base)
+        let result = self.orders[2].mul_total(after_base)
+        self.cached = sanitize(self.attribute, result)
     }
 
     /// `getValue`: the base with each `ADD_VALUE` added, then `ADD_MULTIPLIED_BASE`s of that
     /// added, then each `ADD_MULTIPLIED_TOTAL` multiplied in, each operation's in its map's order,
     /// then kept in the attribute's range.
     pub fn value(self) -> f64 {
-        var base = self.base
-        for a in self.orders[0].amounts() {
-            base += a
-        }
-        var result = base
-        for a in self.orders[1].amounts() {
-            result += base * a
-        }
-        for a in self.orders[2].amounts() {
-            result *= 1.0 + a
-        }
-        return sanitize(self.attribute, result)
+        return self.cached
     }
 
     // `addModifier`, a transient one: false where one with its ID's already on, which vanilla
@@ -339,6 +392,7 @@ impl Instance {
         }
         self.modifiers.push(m.copy())
         self.order_put(m)
+        self.recompute()
         return true
     }
 
@@ -351,6 +405,7 @@ impl Instance {
         }
         put_in(mut self.modifiers, m)
         self.order_put(m)
+        self.recompute()
         return true
     }
 
@@ -361,6 +416,7 @@ impl Instance {
             self.orders[usize.wrap(m.operation)].remove(id)
         }
         _ = take_out(mut self.permanent, id)
+        self.recompute()
         return true
     }
 
@@ -378,6 +434,7 @@ impl Instance {
             self.order_put(m)
             put_in(mut self.permanent, m)
         }
+        self.recompute()
     }
 
     // `pack`, as `AttributeInstance.Packed.CODEC` writes it: its ID, its base, always, and the
@@ -448,28 +505,16 @@ pub struct Attributes {
     pub instances: List<Instance> = List<Instance>()
     to_sync: List<u32> = List<u32>()
     to_update: List<u32> = List<u32>()
-    supplied_ids: List<u32> = List<u32>()
-    supplied_bases: List<f64> = List<f64>()
+    supplied_type: i32 = -1
 }
 
 impl Attributes {
     /// The attributes of a living entity of the type `kind`, by its ID in the entity type
     /// registry, none made yet; a player's where the type isn't living, which vanilla throws for.
     pub fn of_type(kind: u32) -> Attributes {
-        let types = living_types()
-        let starts = living_attribute_starts()
-        for i in 0..types.len() {
-            if types[i] == kind {
-                let ids = living_attributes()
-                let bases = living_attribute_bases()
-                var had = List<u32>()
-                var at = List<f64>()
-                for k in usize(starts[i])..usize(starts[i + 1]) {
-                    had.push(ids[k])
-                    at.push(bases[k])
-                }
-                return Attributes { instances: [], to_sync: [], supplied_ids: had, supplied_bases: at }
-            }
+        let idx = living_type_index(kind)
+        if idx >= 0 {
+            return Attributes { instances: [], to_sync: [], supplied_type: idx }
         }
         return Attributes()
     }
@@ -485,21 +530,10 @@ impl Attributes {
 
     // Its type's base for `a`, from `DefaultAttributes`, or none where its type hasn't it.
     fn supplied(self, a: u32) -> f64? {
-        if not self.supplied_ids.is_empty() {
-            for i in 0..self.supplied_ids.len() {
-                if self.supplied_ids[i] == a {
-                    return some(self.supplied_bases[i])
-                }
-            }
-            return none
+        if self.supplied_type >= 0 {
+            return living_supplied(usize.wrap(self.supplied_type), a)
         }
-        let had = player_attributes()
-        for i in 0..had.len() {
-            if had[i] == a {
-                return some(player_attribute_bases()[i])
-            }
-        }
-        return none
+        return player_supplied(a)
     }
 
     /// `getInstance`: `a`'s instance, made where it isn't yet, which marks it changed, as
@@ -520,16 +554,13 @@ impl Attributes {
         if not self.to_update.contains(a) {
             self.to_update.push(a)
         }
-        for s in synced_attributes() {
-            if s == a {
-                for t in self.to_sync {
-                    if t == a {
-                        return
-                    }
+        if is_synced_attribute(a) {
+            for t in self.to_sync {
+                if t == a {
+                    return
                 }
-                self.to_sync.push(a)
-                return
             }
+            self.to_sync.push(a)
         }
     }
 
@@ -539,7 +570,7 @@ impl Attributes {
         if let at = self.find(a) {
             return self.instances[at].value()
         }
-        let base = self.supplied(a) ?? attribute_defaults()[usize(a)]
+        let base = self.supplied(a) ?? attribute_default(a)
         return sanitize(a, base)
     }
 
@@ -549,7 +580,7 @@ impl Attributes {
         if let at = self.find(a) {
             return self.instances[at].base
         }
-        return self.supplied(a) ?? attribute_defaults()[usize(a)]
+        return self.supplied(a) ?? attribute_default(a)
     }
 
     /// `hasAttribute`: whether it has `a`, an instance made of it or its type supplying it, none
@@ -563,6 +594,7 @@ impl Attributes {
         let at = self.instance(a) else return
         if self.instances[at].base != base {
             self.instances[at].base = base
+            self.instances[at].recompute()
             self.changed(a)
         }
     }
@@ -665,10 +697,9 @@ impl Attributes {
     /// `getSyncableAttributes` gives them, which a player coming to see a living entity is sent
     /// (CAL-155).
     pub fn syncable(self) -> List<Snapshot> {
-        let synced = synced_attributes()
         var out = List<Snapshot>()
         for i in self.instances {
-            if synced.contains(i.attribute) {
+            if is_synced_attribute(i.attribute) {
                 out.push(Snapshot { attribute: i.attribute, base: i.base, modifiers: i.modifiers.copy() })
             }
         }

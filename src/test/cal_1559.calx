@@ -1,0 +1,267 @@
+/// Checks CAL-1559: deferred updater restart logging in all 5 locales, pending-update control-line
+/// encoding/decoding, build-identity matching, control-channel handoff into `Restarter.probation`,
+/// and `UpdateMsg.RememberStaged` deduplication so auto-updates do not re-download already-staged
+/// builds and overwrite `.prev`.
+module test.cal_1559
+
+import server.build_info.{current_target}
+import server.handoff.{Control}
+import server.i18n.{
+    Locale, updater_handoff_forwarding, updater_handoff_received, updater_restart_resuming,
+    updater_waiting_restart,
+}
+import server.log.{Log}
+import server.restart.{Restarter}
+import server.updater.{
+    StagedUpdate, UpdateEvent, UpdateMsg, Updater, UpdaterSetup, archive_name,
+    decode_pending_update, encode_pending_update, matches_build_identity, prev_binary_path,
+}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{is_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.hash.{sha256}
+import std.http.server.{Response, Server}
+import std.net.{Net}
+import std.path
+import std.tar.{Writer as TarWriter}
+import std.time.{Instant}
+import std.zip.{Writer as ZipWriter}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic("cal_1559: {what}")
+    }
+}
+
+fn pending_update_codec() {
+    let u1 = StagedUpdate { tag: String("nightly-2026-12-12"), commit: String("abcdef1234567"), wait_empty: false }
+    let line1 = encode_pending_update(u1.copy())
+    check(line1 == "pending-update now nightly-2026-12-12 abcdef1234567", "encoded now line: {line1}")
+    let d1 = decode_pending_update(line1) ?? panic("failed to decode now line")
+    check(d1.tag == "nightly-2026-12-12" and d1.commit == "abcdef1234567" and not d1.wait_empty, "decoded now mismatch")
+
+    let u2 = StagedUpdate { tag: String("previous"), commit: String(), wait_empty: true }
+    let line2 = encode_pending_update(u2.copy())
+    check(line2 == "pending-update empty previous", "encoded empty line: {line2}")
+    let d2 = decode_pending_update(line2) ?? panic("failed to decode empty line")
+    check(d2.tag == "previous" and d2.commit.is_empty() and d2.wait_empty, "decoded empty mismatch")
+
+    check(decode_pending_update(String("console say hi")) == none, "unrelated line must not decode")
+    check(decode_pending_update(String("pending-update bogus nightly-2026-12-12")) == none, "invalid mode must not decode")
+    check(decode_pending_update(String("pending-update now")) == none, "missing tag must not decode")
+    println("ok pending_update_codec")
+}
+
+fn build_identity_matching() {
+    check(matches_build_identity(String("nightly-2026-12-12"), String("bbbbbbb"), String("nightly-2026-12-12"), String("aaaaaaa")), "matching tag should match")
+    check(matches_build_identity(String("nightly-2026-12-11"), String("bbbbbbb"), String("nightly-2026-12-12"), String("bbbbbbb")), "matching commit should match")
+    check(not matches_build_identity(String("nightly-2026-12-11"), String("aaaaaaa"), String("nightly-2026-12-12"), String("bbbbbbb")), "different build must not match")
+    check(not matches_build_identity(String(), String(), String("nightly-2026-12-12"), String("bbbbbbb")), "dev build must never match")
+    check(not matches_build_identity(String("nightly-2026-12-12"), String("bbbbbbb"), String("previous"), String()), "rollback tag must never match")
+    println("ok build_identity_matching")
+}
+
+fn control_channel_handoff() {
+    if os() == "windows" {
+        return
+    }
+    var out = Log.console()
+
+    // 1. Live control line received during probation.
+    let net = Net.new()!
+    let (parent_conn, child_fd) = net.pair()!
+    let parent_ctrl = Control.of(net, parent_conn)
+    let child_ctrl = Control.adopt(child_fd) ?? panic("failed to adopt child control")
+    var restarter = Restarter.new(String("/tmp/calcite"), [], -1)
+    restarter.took_over_with(child_ctrl, unsafe { Instant.now() })
+    parent_ctrl.say(encode_pending_update(StagedUpdate {
+        tag: String("nightly-2026-12-12"),
+        commit: String("1234567deadbeef"),
+        wait_empty: false,
+    }))
+    parent_ctrl.drain(1000)
+
+    _ = restarter.probation(mut out)
+    let got = restarter.take_inherited_update() ?? panic("expected inherited update from control channel")
+    check(got.tag == "nightly-2026-12-12" and got.commit == "1234567deadbeef" and not got.wait_empty, "inherited update fields mismatch")
+    check(restarter.take_inherited_update() == none, "take_inherited_update must clear once taken")
+    parent_ctrl.free()
+    _ = restarter.probation(mut out)
+
+    // 2. Buffered control line passed via `took_over_with(..., pending)`.
+    let net2 = Net.new()!
+    let (parent_conn2, child_fd2) = net2.pair()!
+    let parent_ctrl2 = Control.of(net2, parent_conn2)
+    let child_ctrl2 = Control.adopt(child_fd2) ?? panic("failed to adopt child control 2")
+    var restarter2 = Restarter.new(String("/tmp/calcite"), [], -1)
+    restarter2.took_over_with(child_ctrl2, unsafe { Instant.now() }, [
+        encode_pending_update(StagedUpdate {
+            tag: String("nightly-2026-12-13"),
+            commit: String("fedcba9876543"),
+            wait_empty: true,
+        }),
+    ])
+    _ = restarter2.probation(mut out)
+    let got2 = restarter2.take_inherited_update() ?? panic("expected inherited update from handed_lines")
+    check(got2.tag == "nightly-2026-12-13" and got2.commit == "fedcba9876543" and got2.wait_empty, "handed_lines inherited update mismatch")
+    parent_ctrl2.free()
+    _ = restarter2.probation(mut out)
+
+    out.close()
+    println("ok control_channel_handoff")
+}
+
+fn remember_staged_skips_redownload() {
+    let dir = path.join(temp_dir()!, "calcite-cal1559-staged")
+    if is_dir(dir.copy()) {
+        remove_dir_all(dir.copy())!
+    }
+    make_dir_all(dir.copy())!
+
+    let exe_name = if os() == "windows" { "calcite.exe" } else { "calcite" }
+    let fake_exe = path.join(dir.copy(), exe_name)
+    let prev_exe = prev_binary_path(fake_exe.copy())
+    write_text(fake_exe.copy(), String("STAGED_V2"))!
+    write_text(prev_exe.copy(), String("ORIGINAL_V1"))!
+
+    let target = current_target() ?? String("linux-x64")
+    let arch_file = archive_name(target.copy())!
+    var tw = TarWriter.new()
+    tw.add_dir(String("calcite"))
+    tw.add(String("calcite/calcite"), String("STAGED_V2").to_bytes(), mode: 0o755)
+    let tar_gz = tw.finish_gz(6)
+    var zw = ZipWriter.new()
+    zw.add(String("calcite/calcite.exe"), String("STAGED_V2").to_bytes(), level: 6, mode: 0o755)
+    let zip_bytes = zw.finish()
+    let payload_bytes = if arch_file.ends_with(".zip") { zip_bytes } else { tar_gz }
+    let good_hash = hex(sha256(payload_bytes))
+    let good_sums = "{good_hash}  {arch_file}\n"
+
+    var srv = Server.listen(0)!
+    srv.log = false
+    let base_url = srv.url()
+    let manifest_json = "\{\"latest_version\":\"26.4\",\"lines\":[\{\"version\":\"26.4\",\"kind\":\"nightly\",\"tag\":\"nightly-2026-12-12\",\"commit\":\"aaaaaaa1234567\",\"built\":\"2026-12-12T04:00:00Z\",\"changes\":2,\"builds\":[]\}]\}"
+
+    var updater = Updater.start_with(UpdaterSetup {
+        manifest_url: "{base_url}api/releases.json",
+        release_base: "{base_url}releases/download",
+        exe_path: fake_exe.copy(),
+        world_dir: dir.copy(),
+        backups_dir: path.join(dir.copy(), "backups"),
+        auto_update: String("apply"),
+        auto_upgrade: false,
+        initial_delay_ms: 50,
+        check_interval_ms: 60000,
+        current_version: String("26.4"),
+        current_commit: String("0000000old"),
+        current_tag: String("nightly-2026-12-10"),
+        target: target,
+    })
+
+    // Mark `nightly-2026-12-12` as already staged before the auto-update check fires:
+    // 1. Auto-update must skip downloading so `.prev` stays `ORIGINAL_V1` and emit no ReadyHotRestart.
+    // 2. A manual `ApplyUpdate` (without `force`) must also skip re-downloading and immediately
+    //    emit `ReadyHotRestart { auto: false }` so the operator can apply the staged binary now.
+    updater.send(UpdateMsg.RememberStaged { tag: String("nightly-2026-12-12"), commit: String("aaaaaaa1234567") })
+
+    var manifest_hits = 0
+    var saw_download = false
+    var guard = 0
+    while manifest_hits < 1 and guard < 100 {
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                manifest_hits += 1
+                srv.respond(req, Response.json(String(manifest_json)))
+            } else if req.path == "/releases/download/nightly-2026-12-12/SHA256SUMS" {
+                saw_download = true
+                srv.respond(req, Response.text(good_sums.copy()))
+            } else if req.path == "/releases/download/nightly-2026-12-12/{arch_file}" {
+                saw_download = true
+                srv.respond(req, Response.new(200, String("application/octet-stream"), payload_bytes.copy()))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag: _, commit: _, auto: _ } => {
+                    panic("auto-update for an already-staged build should not emit ReadyHotRestart")
+                },
+                _ => {},
+            }
+        }
+        guard += 1
+    }
+    check(manifest_hits == 1, "expected auto-update tick to check manifest once")
+    check(not saw_download, "auto-update for already-staged build must not re-download archive")
+
+    updater.send(UpdateMsg.ApplyUpdate { tag: String(), include_plugins: false, force: false })
+    var got_manual_ready = false
+    guard = 0
+    while not got_manual_ready and guard < 200 {
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(String(manifest_json)))
+            } else if req.path == "/releases/download/nightly-2026-12-12/SHA256SUMS" {
+                saw_download = true
+                srv.respond(req, Response.text(good_sums.copy()))
+            } else if req.path == "/releases/download/nightly-2026-12-12/{arch_file}" {
+                saw_download = true
+                srv.respond(req, Response.new(200, String("application/octet-stream"), payload_bytes.copy()))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag, commit, auto } => {
+                    check(tag == "nightly-2026-12-12" and commit == "aaaaaaa1234567" and not auto, "manual apply of already-staged build mismatch")
+                    got_manual_ready = true
+                },
+                _ => {},
+            }
+        }
+        guard += 1
+    }
+    check(got_manual_ready, "manual update of already-staged build should emit ReadyHotRestart")
+    check(not saw_download, "already-staged update must not re-download archive")
+    check((read_text(prev_exe)! ?? String()) == "ORIGINAL_V1", ".prev rollback backup must remain untouched")
+
+    updater.stop()
+    srv.shutdown(1000)
+    remove_dir_all(dir)!
+    println("ok remember_staged_skips_redownload")
+}
+
+fn deferred_updater_i18n_all_locales() {
+    let locales: List<Locale> = [Locale.En, Locale.Zh, Locale.Ja, Locale.Es, Locale.Pt]
+    let tag = String("nightly-2026-12-12")
+    let en_wait = updater_waiting_restart(Locale.En, tag.copy())
+    let en_resume = updater_restart_resuming(Locale.En, tag.copy())
+    let en_fwd = updater_handoff_forwarding(Locale.En, tag.copy())
+    let en_recv_now = updater_handoff_received(Locale.En, tag.copy(), false)
+    let en_recv_empty = updater_handoff_received(Locale.En, tag.copy(), true)
+    check(en_wait.contains(tag.copy()) and en_resume.contains(tag.copy()) and en_fwd.contains(tag.copy()), "English strings must include tag")
+    check(en_recv_now.contains(tag.copy()) and en_recv_empty.contains(tag.copy()) and en_recv_now != en_recv_empty, "English handoff strings mismatch")
+    for loc in locales {
+        let w = updater_waiting_restart(loc, tag.copy())
+        let r = updater_restart_resuming(loc, tag.copy())
+        let f = updater_handoff_forwarding(loc, tag.copy())
+        let rn = updater_handoff_received(loc, tag.copy(), false)
+        let re = updater_handoff_received(loc, tag.copy(), true)
+        check(w.contains(tag.copy()) and r.contains(tag.copy()) and f.contains(tag.copy()) and rn.contains(tag.copy()) and re.contains(tag.copy()), "localized strings must include tag")
+        if loc != Locale.En {
+            check(w != en_wait and r != en_resume and f != en_fwd and rn != en_recv_now and re != en_recv_empty, "non-English strings must be translated")
+        }
+    }
+    println("ok deferred_updater_i18n_all_locales")
+}
+
+pub fn main() {
+    pending_update_codec()
+    build_identity_matching()
+    control_channel_handoff()
+    remember_staged_skips_redownload()
+    deferred_updater_i18n_all_locales()
+    println("ok")
+}

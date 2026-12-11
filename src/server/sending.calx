@@ -49,6 +49,8 @@ pub const THREAD_BYTES: usize = 65536
 enum Step {
     /// A packet, its ID then its fields.
     Packet(List<u8>)
+    /// A packet shared across multiple viewers without copying bytes.
+    SharedPacket(Shared<List<u8>>)
     /// Bytes that go as they are, such as the answer to the old ping, which isn't framed.
     Raw(List<u8>)
     /// Compression from here on, with this threshold, or none if it's negative.
@@ -115,6 +117,14 @@ impl Outbox {
         self.bytes += body.len()
         self.largest = self.largest.max(body.len())
         self.steps.push_last(Step.Packet(body))
+    }
+
+    /// Queues a reference-counted packet payload shared across multiple viewers without copying.
+    pub fn shared_packet(mut self, body: own Shared<List<u8>>) {
+        let len = body.value.len()
+        self.bytes += len
+        self.largest = self.largest.max(len)
+        self.steps.push_last(Step.SharedPacket(body))
     }
 
     /// Queues a packet that's kept for other players. If the connection compresses, the body
@@ -221,6 +231,22 @@ impl Outbox {
         return some(Outbox { encoder: some(e), steps: Deque<Step>(), bytes: 0, ending: false, ended: false })
     }
 
+    // Whether this batch has neither encryption nor any packet above the compression threshold,
+    // so `try_encode_into` frames it with zero allocations inline faster than thread handoff.
+    fn plain_inline(self) -> bool {
+        if self.bytes > 8192 or self.largest > INLINE_BYTES or self.gated {
+            return false
+        }
+        if let e = self.encoder {
+            if e.is_encrypted() {
+                return false
+            }
+            let threshold = e.compression()
+            return threshold < 0 or self.largest < usize.wrap(threshold)
+        }
+        return false
+    }
+
     // Whether a packet queued is to be compressed, by the threshold the connection compresses
     // from now: one as long as it is, as vanilla's `CompressionEncoder` compresses it.
     fn compresses(self) -> bool {
@@ -307,13 +333,31 @@ fn encode_batch(b: own Batch) -> Encoded {
 // on the way go in `compressed`.
 fn encode(encoder: mut Encoder, steps: mut Deque<Step>, gated: bool, problems: mut List<String>, compressed: mut List<Compressed>, test: bool) -> List<u8> {
     var w = Enveloped.new(gated)
+    if not gated {
+        w.bytes.reserve(steps.len() * 4 + 256)
+    }
     while let s = steps.pop_first() {
         match s {
             Step.Packet(body) => {
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
+                if not gated and encoder.try_encode_into(body, mut w.bytes) {
+                    continue
+                }
                 match encoder.encode(body) {
+                    ok(bytes) => w.frames(bytes),
+                    err(message) => problems.push(message),
+                }
+            },
+            Step.SharedPacket(body) => {
+                if test and has_marker(body.value) {
+                    panic("--contain-test: a packet panics as it's encoded")
+                }
+                if not gated and encoder.try_encode_into(body.value, mut w.bytes) {
+                    continue
+                }
+                match encoder.encode(body.value.copy()) {
                     ok(bytes) => w.frames(bytes),
                     err(message) => problems.push(message),
                 }
@@ -411,7 +455,51 @@ impl Sending {
             return
         }
         if not out.steps.is_empty() {
-            if not out.now and (out.bytes > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, out.bytes) {
+            if not self.contain_test and not out.ending and out.plain_inline() {
+                if let e = out.encoder.take() {
+                    var bytes = List<u8>()
+                    bytes.reserve(out.bytes + out.steps.len() * 4 + 16)
+                    var fast_ok = true
+                    while let s = out.steps.pop_first() {
+                        match s {
+                            Step.Packet(body) => {
+                                if not e.try_encode_into(body, mut bytes) {
+                                    out.steps.push_first(Step.Packet(body))
+                                    fast_ok = false
+                                    break
+                                }
+                            },
+                            Step.SharedPacket(body) => {
+                                if not e.try_encode_into(body.value, mut bytes) {
+                                    out.steps.push_first(Step.SharedPacket(body))
+                                    fast_ok = false
+                                    break
+                                }
+                            },
+                            Step.Raw(raw) => bytes.extend(raw),
+                            other => {
+                                out.steps.push_first(other)
+                                fast_ok = false
+                                break
+                            },
+                        }
+                    }
+                    out.encoder = some(e)
+                    if fast_ok {
+                        out.bytes = 0
+                        out.largest = 0
+                        out.now = false
+                        if not bytes.is_empty() {
+                            link.write(conn, bytes)
+                        }
+                        return
+                    }
+                    if not bytes.is_empty() {
+                        link.write(conn, bytes)
+                    }
+                }
+            }
+            if not out.now and not out.plain_inline() and (out.bytes > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, out.bytes) {
                 var steps = Deque<Step>()
                 while let s = out.steps.pop_first() {
                     steps.push_last(s)
@@ -526,7 +614,6 @@ impl Sending {
         written(e, mut out, mut problems, link)
         self.dispatch(conn, mut out, mut problems, link)
     }
-
 
     // Whether a batch of `size` bytes of packets can go to a codec thread, starting the small
     // batches' for a small one if it hasn't, or for a bigger one, another if there's none, or if

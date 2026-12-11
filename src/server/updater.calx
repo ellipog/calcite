@@ -654,6 +654,85 @@ fn is_newer_same_version(line: VersionLine, current_commit: String, current_tag:
     return true
 }
 
+fn matches_staged_line(line: VersionLine, staged_commit: String, staged_tag: String) -> bool {
+    if not staged_commit.is_empty() and not line.commit.is_empty() and line.commit == staged_commit {
+        return true
+    }
+    if not staged_tag.is_empty() and line.tag == staged_tag {
+        return true
+    }
+    return false
+}
+
+/// A verified update already swapped onto disk, waiting for a hot restart to take effect
+/// (either after an in-progress restart finishes or once 0 players are online, CAL-1559).
+pub struct StagedUpdate {
+    pub tag: String
+    pub commit: String
+    pub wait_empty: bool
+}
+
+/// Pure helper for `matches_running_build`, exposed for unit tests.
+pub fn matches_build_identity(running_tag: String, running_commit: String, staged_tag: String, staged_commit: String) -> bool {
+    if running_commit.is_empty() or running_tag.is_empty() or staged_tag == "previous" {
+        return false
+    }
+    if not staged_commit.is_empty() and running_commit == staged_commit {
+        return true
+    }
+    if not staged_tag.is_empty() and running_tag == staged_tag {
+        return true
+    }
+    return false
+}
+
+/// Whether this process is already running the release build identified by `tag`/`commit`.
+/// Local dev builds and rollbacks (`tag == "previous"`) return false so staged updates are
+/// never silently skipped.
+pub fn matches_running_build(tag: String, commit: String) -> bool {
+    return matches_build_identity(String(BUILD_TAG), String(BUILD_COMMIT), tag, commit)
+}
+
+fn clean_control_token(raw: String) -> String {
+    return raw.replace("\r", "").replace("\n", "").replace(" ", "").replace("\t", "")
+}
+
+/// Encodes a deferred staged update as a single control-channel line for hot-restart handoff.
+pub fn encode_pending_update(u: StagedUpdate) -> String {
+    let mode = if u.wait_empty { "empty" } else { "now" }
+    let tag = clean_control_token(u.tag.copy())
+    let commit = clean_control_token(u.commit.copy())
+    if commit.is_empty() {
+        return "pending-update {mode} {tag}"
+    }
+    return "pending-update {mode} {tag} {commit}"
+}
+
+/// Decodes a `pending-update` control-channel line sent across a hot restart.
+pub fn decode_pending_update(line: String) -> StagedUpdate? {
+    if not line.starts_with("pending-update ") {
+        return none
+    }
+    let rest = line[15..].trim()
+    let parts = rest.split(" ")
+    if parts.len() < 2 or parts.len() > 3 {
+        return none
+    }
+    let wait_empty = if parts[0] == "empty" {
+        true
+    } else if parts[0] == "now" {
+        false
+    } else {
+        return none
+    }
+    let tag = parts[1].copy()
+    if tag.is_empty() {
+        return none
+    }
+    let commit = if parts.len() == 3 { parts[2].copy() } else { String() }
+    return some(StagedUpdate { tag: tag, commit: commit, wait_empty: wait_empty })
+}
+
 /// Commands queued from the server thread to the background `Updater` worker.
 pub enum UpdateMsg {
     CheckUpdate
@@ -661,6 +740,7 @@ pub enum UpdateMsg {
     ApplyUpdate { tag: String, include_plugins: bool, force: bool }
     ApplyUpgrade { target_version: String, backup: bool, include_plugins: bool, force: bool }
     Rollback
+    RememberStaged { tag: String, commit: String }
     SetLocale(Locale)
     Stop
 }
@@ -694,6 +774,8 @@ struct UpdaterWorker {
     setup: UpdaterSetup
     inbox: Receiver<UpdateMsg>
     out: Sender<UpdateEvent>
+    staged_tag: String = String()
+    staged_commit: String = String()
 }
 
 impl UpdaterWorker {
@@ -804,6 +886,12 @@ impl UpdaterWorker {
                 }
                 return
             }
+            if not force and matches_staged_line(line.copy(), self.staged_commit.copy(), self.staged_tag.copy()) {
+                if not auto {
+                    self.out.send(UpdateEvent.ReadyHotRestart { tag: line.tag, commit: line.commit, auto: false })
+                }
+                return
+            }
             chosen_tag = line.tag
             chosen_commit = line.commit
         } else if not valid_release_tag(chosen_tag.copy()) {
@@ -816,6 +904,8 @@ impl UpdaterWorker {
         self.log(Level.Info, updater_downloading(loc, chosen_tag.copy(), self.setup.target.copy()))
         match download_verify_and_swap(self.setup.release_base.copy(), chosen_tag.copy(), self.setup.target.copy(), self.setup.exe_path.copy()) {
             ok(prev) => {
+                self.staged_tag = chosen_tag.copy()
+                self.staged_commit = chosen_commit.copy()
                 self.log(Level.Info, updater_staged(loc, chosen_tag.copy(), prev))
                 self.out.send(UpdateEvent.ReadyHotRestart { tag: chosen_tag, commit: chosen_commit, auto: auto })
             },
@@ -889,6 +979,8 @@ impl UpdaterWorker {
         let loc = self.setup.locale
         match rollback_binary(self.setup.exe_path.copy()) {
             ok(_) => {
+                self.staged_tag = String()
+                self.staged_commit = String()
                 self.log(Level.Info, updater_rollback_ok(loc))
                 self.out.send(UpdateEvent.ReadyHotRestart { tag: String("previous"), commit: String(), auto: false })
             },
@@ -942,6 +1034,10 @@ impl Task for UpdaterWorker {
                 UpdateMsg.ApplyUpdate { tag, include_plugins, force } => me.handle_apply_update(tag, include_plugins, force, false),
                 UpdateMsg.ApplyUpgrade { target_version, backup, include_plugins, force } => me.handle_apply_upgrade(target_version, backup, include_plugins, force),
                 UpdateMsg.Rollback => me.handle_rollback(),
+                UpdateMsg.RememberStaged { tag, commit } => {
+                    me.staged_tag = tag
+                    me.staged_commit = commit
+                },
             }
         }
     }

@@ -114,7 +114,7 @@ import world.analog_output.{slots_signal}
 import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, tripwire_entered}
 import world.implicit_components.{data_loads, with_item_components}
 import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, in_spawnable_bounds, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, put_all_waiting, saved_block_entities, saved_block_entities_in, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
-import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
+import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, CATALYST_TICKER, VIBRATION_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
 import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
 import world.digging.{decrease_eggs, interact_ore, java_int, shrunk, wants_mark, with_damage}
 import world.water_blocks.{brittle_step}
@@ -1563,6 +1563,8 @@ pub struct Level {
     known_starts_made: ChunkBitset = ChunkBitset()
     known_full: ChunkBitset = ChunkBitset()
     loaded_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+    // Single-lookup mirror of `full(pos)` when `opened` (`loaded_chunks` & `full_level`).
+    full_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
     full_seen: OpenHashSet<i64> = OpenHashSet<i64>()
     post_center: i64? = none
     // Structure starts synchronously fetched for referenced start chunks not yet held in
@@ -1609,6 +1611,9 @@ pub struct Level {
     // scheduled, which orders those due together.
     block_ticks: LevelTicks = LevelTicks()
     fluid_ticks: LevelTicks = LevelTicks()
+    ticking_gen: u64 = 1
+    block_ticks_gen: u64 = 0
+    fluid_ticks_gen: u64 = 0
     ticks_to_check: LinkedSet<i64> = LinkedSet<i64>()
     // The chunks whose ticking chunk is in, `getTickingChunk`, which tick, may be sent and spawn
     // mobs; those at a ticking level that aren't in yet, in the order they came to it, looked at
@@ -1665,7 +1670,7 @@ pub struct Level {
     // Its random, `Level.random`, which the server seeds from its input as it starts, and which
     // can write its draws to the RNG tape (D312); here, so what a block set does can draw from it
     // as vanilla's does, and `none` only while it's lent out (D323).
-    random: TapedRandom? = none
+    random_slot: List<TapedRandom> = List<TapedRandom>()
     /// Lava's tick delay, `LavaFluid.getTickDelay`: 10 where the dimension's lava is fast, as the
     /// network sets it each tick, else 30 (D324).
     pub lava_delay: i32 = 30
@@ -1996,7 +2001,11 @@ pub struct Level {
     ticker_ids: Map<i64, u64> = Map<i64, u64>()
     next_ticker: u64 = 1
     ticker_kinds: Map<i64, i32> = Map<i64, i32>()
-    hopper_ticker_count: usize = 0
+    // Packed positions of verified-idle vibration/catalyst/beehive tickers skipped in O(1) until
+    // mutated (`own_block_entity`, `put_block_entity_tag`, `add_ticker`, `remove_block_entity`,
+    // `drop_tickers`, or `set_block_limited`).
+    idle_tickers: OpenHashSet<i64> = OpenHashSet<i64>()
+    hopper_pos_set: OpenHashSet<i64> = OpenHashSet<i64>()
     chunk_tickers: Map<i64, List<i64>> = Map<i64, List<i64>>()
     moving_waiting: List<i64> = List<i64>()
     sound_seeds: i64 = 0
@@ -2073,62 +2082,72 @@ impl Level {
         dm.update_simulation_distance(simulation)
         let fetched_starts_rx = Receiver<(ChunkPos, Tag?)>()
         let fetched_starts_tx = fetched_starts_rx.sender()
-        return Level { dm: dm, asked_chunks: ChunkReads.new(), random: some(TapedRandom.new(0)), fetched_starts_rx: fetched_starts_rx, fetched_starts_tx: fetched_starts_tx }
+        return Level { dm: dm, asked_chunks: ChunkReads.new(), random_slot: [TapedRandom.new(0)], fetched_starts_rx: fetched_starts_rx, fetched_starts_tx: fetched_starts_tx }
     }
 
     /// Gives the level `random` as its own, as the server seeds it.
     pub fn set_random(mut self, random: own TapedRandom) {
-        self.random = some(random)
+        self.random_slot.clear()
+        self.random_slot.push(random)
     }
 
     /// Whether its random's been set, `set_random`.
     pub fn has_random(self) -> bool {
-        return self.random != none
+        return not self.random_slot.is_empty()
+    }
+
+    /// Whether its random is currently writing an RNG tape.
+    pub fn taping(self) -> bool {
+        return not self.random_slot.is_empty() and self.random_slot[0].taping()
     }
 
     /// Lends the level's random out, for what takes it on its own, such as the weather; it's
     /// given back with `give_back_random`, and the level draws nothing meanwhile.
     pub fn lend_random(mut self) -> TapedRandom {
-        let r = self.random.take() else panic("the level's random is lent out already")
+        let r = self.random_slot.pop() else panic("the level's random is lent out already")
         return r
     }
 
     /// Gives back the random `lend_random` lent.
     pub fn give_back_random(mut self, random: own TapedRandom) {
-        self.random = some(random)
+        self.random_slot.clear()
+        self.random_slot.push(random)
     }
 
     /// Has the level's random write each value it draws to the RNG tape from now on, each line
     /// starting with `name` (D312).
     pub fn tape_random(mut self, name: own String) {
-        var r = self.lend_random()
-        r.tape(name)
-        self.random = some(r)
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        self.random_slot[0].tape(name)
     }
 
     /// The RNG tape's lines the level's random wrote since this was last asked.
     pub fn take_random_lines(mut self) -> String {
-        var r = self.lend_random()
-        let out = r.take_lines()
-        self.random = some(r)
-        return out
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].take_lines()
     }
 
     /// Sets the game time the RNG tape's lines are at, as the level's tick moves it on.
     pub fn set_random_time(mut self, time: i64) {
-        var r = self.lend_random()
-        r.time = time
-        self.random = some(r)
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        self.random_slot[0].time = time
     }
 
     /// Sets the part of the tick the RNG tape's lines are drawn in, `site`, while it's taping
     /// (CAL-329).
     pub fn set_random_site(mut self, site: own String) {
-        var r = self.lend_random()
-        if r.taping() {
-            r.site = site
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
         }
-        self.random = some(r)
+        if self.random_slot[0].taping() {
+            self.random_slot[0].site = site
+        }
     }
 
     /// Makes the versions of the packets this level keeps its own among the world's levels, as
@@ -2431,15 +2450,22 @@ impl Level {
         return self.dropping.len()
     }
 
+    /// Marks that chunk simulation/ticking membership changed so stalled scheduled ticks are rechecked.
+    pub fn bump_ticking_gen(mut self) {
+        self.ticking_gen += 1
+    }
+
     /// Adds `player` in `chunk`, as `ChunkMap.updatePlayerStatus` does. What their tickets
     /// come to loads at the next `pump`.
     pub fn add_player(mut self, chunk: ChunkPos, player: i32) {
         self.dm.add_player(chunk.pack(), player)
+        self.ticking_gen += 1
     }
 
     /// Takes `player` out of `chunk`, as a player who leaves is, until the next `pump`.
     pub fn remove_player(mut self, chunk: ChunkPos, player: i32) {
         self.dm.remove_player(chunk.pack(), player)
+        self.ticking_gen += 1
     }
 
     /// Moves `player` from `from` to `to`, as `ChunkMap.move` does when they go into another
@@ -2447,6 +2473,7 @@ impl Level {
     pub fn move_player(mut self, from: ChunkPos, to: ChunkPos, player: i32) {
         self.dm.remove_player(from.pack(), player)
         self.dm.add_player(to.pack(), player)
+        self.ticking_gen += 1
         // One who jumped further than the next chunk, through a portal or by a teleport, wants
         // the light of the chunks full in their view now, so a chunk lit as it's made, as an end
         // gateway's exit is, is sent once it is, as vanilla reads its light engine as it sends
@@ -2707,7 +2734,7 @@ impl Level {
             some(j) => if is_default_podium(j, active) {
                 true
             } else {
-                let saved_random = self.random.copy()
+                let saved_random = self.random_slot.copy()
                 var lines = List<Entry>()
                 match self.place_feature(j, at.x, at.y, at.z, mut lines) {
                     ok(_) => {},
@@ -2716,7 +2743,7 @@ impl Level {
                 for l in lines {
                     self.lines.push(l.copy())
                 }
-                self.random = saved_random
+                self.random_slot = saved_random
                 false
             },
             none => true,
@@ -2782,7 +2809,7 @@ impl Level {
                     err(thrown) => self.unimplemented(thrown.message),
                 }
             } else {
-                let saved_random = self.random.copy()
+                let saved_random = self.random_slot.copy()
                 var lines = List<Entry>()
                 match self.place_feature(j, x, y, z, mut lines) {
                     ok(_) => {},
@@ -2791,7 +2818,7 @@ impl Level {
                 for l in lines {
                     self.lines.push(l.copy())
                 }
-                self.random = saved_random
+                self.random_slot = saved_random
             },
             none => if self.gen == none and self.place_gen == none {
                 match place_end_gateway(f, mut self, delayed_exit(), x, y, z) {
@@ -2876,6 +2903,7 @@ impl Level {
         let changed = self.dm.update_forced(pos, forced)
         if changed {
             self.pump()
+            self.ticking_gen += 1
         }
         if forced and changed {
             self.load_now(pos)
@@ -3498,7 +3526,7 @@ impl Level {
     pub fn full(self, pos: ChunkPos) -> bool {
         let k = pos.pack()
         if self.opened {
-            return self.loaded_chunks.contains(k) and self.dm.chunk_level(k, false) <= FULL
+            return self.full_chunks.contains(k)
         }
         return self.columns.slots.contains(k) and self.dm.chunk_level(k, false) <= FULL
     }
@@ -3527,8 +3555,12 @@ impl Level {
         let was_full = self.full_level.contains(k)
         if level <= FULL {
             self.full_level.insert(k)
+            if self.loaded_chunks.contains(k) {
+                self.full_chunks.insert(k)
+            }
         } else {
             self.full_level.remove(k)
+            self.full_chunks.remove(k)
         }
         if let was = self.unconfirmed.find(k) {
             let before = was
@@ -3994,6 +4026,13 @@ impl Level {
     /// The chunks whose ticking chunk came in since the player `player` last took them, in the
     /// order they came, which `onChunkReadyToSend` marks to be sent to each player who sees them;
     /// from now on, those that come in are kept for them (CAL-501).
+    pub fn has_ready(self, player: i32) -> bool {
+        if let ready = self.ready_for.find(player) {
+            return not ready.is_empty()
+        }
+        return true
+    }
+
     pub fn take_ready(mut self, player: i32) -> List<i64> {
         if let ready = mut self.ready_for.find(player) {
             let out = ready.copy()
@@ -4046,10 +4085,7 @@ impl Level {
         if self.pois_lent {
             return true
         }
-        return match self.random {
-            some(_) => false,
-            none => true,
-        }
+        return self.random_slot.is_empty()
     }
 
     /// The chunks mobs may spawn in this tick, as `collectSpawningChunks` finds them (D315): each
@@ -4415,23 +4451,53 @@ impl Level {
     /// are once it's full here.
     pub fn take_block_ticks(mut self) -> List<ScheduledTick> {
         self.check_ticks()
-        let due = self.block_ticks.due(self.game_time)
+        let recheck = self.ticking_gen != self.block_ticks_gen
+        self.block_ticks_gen = self.ticking_gen
+        let due = self.block_ticks.due_fast(self.game_time, recheck)
         if due.is_empty() {
             return List<ScheduledTick>()
         }
         let ticking = self.ticking_of(due)
+        for k in due {
+            if not ticking.contains(k) {
+                self.block_ticks.defer_stalled(k)
+            }
+        }
+        if ticking.is_empty() {
+            return List<ScheduledTick>()
+        }
         return self.block_ticks.collect(self.game_time, MOST_TICKS, ticking)
     }
 
     /// The fluid ticks due now, as `take_block_ticks` takes the blocks'.
     pub fn take_fluid_ticks(mut self) -> List<ScheduledTick> {
         self.check_ticks()
-        let due = self.fluid_ticks.due(self.game_time)
+        let recheck = self.ticking_gen != self.fluid_ticks_gen
+        self.fluid_ticks_gen = self.ticking_gen
+        let due = self.fluid_ticks.due_fast(self.game_time, recheck)
         if due.is_empty() {
             return List<ScheduledTick>()
         }
         let ticking = self.ticking_of(due)
+        for k in due {
+            if not ticking.contains(k) {
+                self.fluid_ticks.defer_stalled(k)
+            }
+        }
+        if ticking.is_empty() {
+            return List<ScheduledTick>()
+        }
         return self.fluid_ticks.collect(self.game_time, MOST_TICKS, ticking)
+    }
+
+    /// Pre-caches full chunk `k` in `columns.rtick_*` for zero-HashMap `state_here`/`own_state` reads.
+    pub fn cache_chunk_for_reads(mut self, k: i64) {
+        if self.columns.rtick_kind != RTICK_NONE and self.columns.rtick_key == k {
+            return
+        }
+        if self.full(unpacked(k)) {
+            _ = self.cache_rtick_chunk(k)
+        }
     }
 
     // Populates the 1-entry center-chunk cache for the full chunk at `k`.
@@ -5228,17 +5294,18 @@ impl Level {
     /// of any there, as a command block edited into another keeps its own (CAL-410).
     pub fn put_block_entity_tag(mut self, x: i32, y: i32, z: i32, tag: own Tag) {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        self.idle_tickers.remove(pos.pack())
         self.columns.own_block_entities(k)
         // Read from its tag, its vibration's particle's sent again (CAL-275).
-        self.columns.reloaded.remove(BlockPos { x: x, y: y, z: z }.pack())
+        self.columns.reloaded.remove(pos.pack())
         // A new test block's not triggered (CAL-376), nor has a new trial spawner rolled what it
         // dispenses (CAL-1332) or made its
         // display entity (CAL-747).
-        self.test_triggered.remove(BlockPos { x: x, y: y, z: z }.pack())
-        self.trial_displays.remove(BlockPos { x: x, y: y, z: z }.pack())
-        _ = self.trial_dispensing.remove(BlockPos { x: x, y: y, z: z }.pack())
-        _ = self.vault_fails.remove(BlockPos { x: x, y: y, z: z }.pack())
-        let pos = BlockPos { x: x, y: y, z: z }
+        self.test_triggered.remove(pos.pack())
+        self.trial_displays.remove(pos.pack())
+        _ = self.trial_dispensing.remove(pos.pack())
+        _ = self.vault_fails.remove(pos.pack())
         self.note_listener_read(pos, tag)
         self.note_spawner_read(pos, tag)
         self.columns.set_held_hopper(k, pos, is_hopper_tag(tag))
@@ -7456,42 +7523,35 @@ impl Level {
 
     /// Whether any hopper block entity exists in the level (held, pending promotion, or ticking).
     pub fn has_hoppers(self) -> bool {
-        return self.columns.has_hoppers() or self.hopper_ticker_count > 0
+        return self.columns.has_hoppers() or not self.hopper_pos_set.is_empty()
     }
 
     /// Whether a hopper's among its block entities that tick (CAL-277).
     pub fn ticks_hoppers(self) -> bool {
-        if self.hopper_ticker_count == 0 {
-            return false
-        }
-        for t in self.tickers {
-            if (self.ticker_kinds.get(t.pos.pack()) ?? NO_TICKER) == HOPPER_TICKER {
-                return true
-            }
-        }
-        for t in self.pending_tickers {
-            if (self.ticker_kinds.get(t.pos.pack()) ?? NO_TICKER) == HOPPER_TICKER {
-                return true
-            }
-        }
-        return false
+        return not self.hopper_pos_set.is_empty()
     }
 
     /// Positions of ticking hopper block entities in this level (including `pending_tickers`
     /// queued while `ticking_entities` is true that `begin_block_entities` will promote this tick,
-    /// CAL-1519), for spatially-scoped `Entities.hopper_world_near` queries.
+    /// CAL-1519), in ticker order for spatially-scoped `Entities.hopper_world_near` queries.
     pub fn hopper_positions(self) -> List<BlockPos> {
         var out = List<BlockPos>()
-        if self.hopper_ticker_count == 0 {
+        if self.hopper_pos_set.is_empty() {
             return out
         }
+        out.reserve(self.hopper_pos_set.len())
+        var seen = OpenHashSet<i64>()
         for t in self.tickers {
-            if (self.ticker_kinds.get(t.pos.pack()) ?? NO_TICKER) == HOPPER_TICKER {
+            let p = t.pos.pack()
+            if (self.ticker_ids.get(p) ?? 0) == t.id and self.hopper_pos_set.contains(p) and not seen.contains(p) {
+                seen.insert(p)
                 out.push(t.pos)
             }
         }
         for t in self.pending_tickers {
-            if (self.ticker_kinds.get(t.pos.pack()) ?? NO_TICKER) == HOPPER_TICKER {
+            let p = t.pos.pack()
+            if (self.ticker_ids.get(p) ?? 0) == t.id and self.hopper_pos_set.contains(p) and not seen.contains(p) {
+                seen.insert(p)
                 out.push(t.pos)
             }
         }
@@ -7620,8 +7680,6 @@ impl Level {
         }
         let Env { facts: f, .. } = shared.value
         let runs = self.tickers_run
-        var kept = self.tickers_kept.copy()
-        self.tickers_kept.clear()
         var i = self.ticker_at
         if let (hx, hy, hz, hstate, hejected) = self.hopper_resume.take() {
             let hp = BlockPos { x: hx, y: hy, z: hz }.pack()
@@ -7637,7 +7695,6 @@ impl Level {
             if self.dropped.len() > had or self.hearing_waits() {
                 self.stopped_for_drops = self.dropped.len() > had
                 self.ticker_at = i
-                self.tickers_kept = kept
                 return some((hx, hy, hz))
             }
         }
@@ -7649,10 +7706,15 @@ impl Level {
                 continue
             }
             if not runs or not self.ticks_block_entity(t.pos) or (not self.quarantined.is_empty() and self.quarantined.contains(p)) {
-                kept.push(t)
+                self.tickers_kept.push(t)
                 continue
             }
-            let state = self.block_state(t.pos.x, t.pos.y, t.pos.z) ?? f.ids.air_state
+            if self.idle_tickers.contains(p) {
+                self.tickers_kept.push(Ticker { pos: t.pos, id: t.id, kind: t.kind, first: false })
+                continue
+            }
+            let chunk_k = t.pos.chunk().pack()
+            let state = self.own_state(chunk_k, t.pos.x, t.pos.y, t.pos.z) ?? f.ids.air_state
             if f.block_entity_type(f.block(state)) != t.kind {
                 // `BoundTickingBlockEntity.tick`'s warning, once till it ticks again,
                 // `loggedInvalidBlockState` (CAL-706).
@@ -7660,10 +7722,10 @@ impl Level {
                     let at = t.pos
                     self.lines.push(Entry.warn("Block entity {f.block_entity_name(t.kind)} @ BlockPos\{x={at.x}, y={at.y}, z={at.z}\} state {f.codec.java_text(state)} invalid for ticking:"))
                 }
-                kept.push(Ticker { pos: t.pos, id: t.id, kind: t.kind, first: t.first, logged_invalid: true })
+                self.tickers_kept.push(Ticker { pos: t.pos, id: t.id, kind: t.kind, first: t.first, logged_invalid: true })
                 continue
             }
-            kept.push(Ticker { pos: t.pos, id: t.id, kind: t.kind, first: false })
+            self.tickers_kept.push(Ticker { pos: t.pos, id: t.id, kind: t.kind, first: false })
             if self.ticker_framed {
                 pop_context()
             }
@@ -7671,7 +7733,7 @@ impl Level {
             self.ticker_framed = true
             // Hydrate decoded block entities for this chunk once so ticking block entities do
             // O(1) map lookups instead of re-decoding packed NBT every tick (Issue #32).
-            self.columns.ensure_block_entities(t.pos.chunk().pack())
+            self.columns.ensure_block_entities(chunk_k)
             let ticker = self.ticker_kinds.get(p) ?? NO_TICKER
             let be_t0 = self.be_now()
             if ticker == FURNACE_TICKER {
@@ -7699,7 +7761,6 @@ impl Level {
                 if self.dropped.len() > had or self.hearing_waits() {
                     self.stopped_for_drops = self.dropped.len() > had
                     self.ticker_at = i
-                    self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
                 }
                 continue
@@ -7724,7 +7785,6 @@ impl Level {
                         self.stopped_for_drops = self.dropped.len() > had or self.events.len() > heard_before
                         self.be_done(be_t0, t.kind, t.pos)
                         self.ticker_at = i
-                        self.tickers_kept = kept
                         return some((t.pos.x, t.pos.y, t.pos.z))
                     }
                     match hopper_tick_suck(f, mut self, state, t.pos.x, t.pos.y, t.pos.z, e, hoppers) {
@@ -7737,7 +7797,6 @@ impl Level {
                 if self.dropped.len() > had or self.hearing_waits() {
                     self.stopped_for_drops = self.dropped.len() > had
                     self.ticker_at = i
-                    self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
                 }
                 continue
@@ -7748,7 +7807,6 @@ impl Level {
                 // was rung since the tick began; else it does nothing (CAL-1157).
                 if self.ringing_bells.contains(p) or self.bells_hit.contains((t.pos.x, t.pos.y, t.pos.z)) {
                     self.ticker_at = i
-                    self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
                 }
                 continue
@@ -7757,9 +7815,15 @@ impl Level {
             // level's entities, as a spawner's does, so its server ticks it in its place too: its
             // draws from the level's random come between those of the block entities before and
             // after it in the list, as vanilla's do (CAL-752).
+            if ticker == SPAWNER_TICKER {
+                let range = self.block_entity_int(t.pos.x, t.pos.y, t.pos.z, "RequiredPlayerRange") ?? 16
+                if not self.place.player_within(f64(t.pos.x) + 0.5, f64(t.pos.y) + 0.5, f64(t.pos.z) + 0.5, f64(range)) {
+                    self.be_done(be_t0, t.kind, t.pos)
+                    continue
+                }
+            }
             if ticker == SPAWNER_TICKER or ticker == TRIAL_SPAWNER_TICKER or ticker == VAULT_TICKER or ticker == CREAKING_HEART_TICKER {
                 self.ticker_at = i
-                self.tickers_kept = kept
                 self.resumed_first = t.first
                 return some((t.pos.x, t.pos.y, t.pos.z))
             }
@@ -7777,13 +7841,27 @@ impl Level {
                 if self.dropped.len() > had or self.hearing_waits() {
                     self.stopped_for_drops = self.dropped.len() > had
                     self.ticker_at = i
-                    self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
                 }
                 continue
             }
             let pushed_before = self.pushes.len()
             if ticker != PISTON_TICKER {
+                if ticker == VIBRATION_TICKER and not self.block_entity_vibration_active(t.pos.x, t.pos.y, t.pos.z) {
+                    self.idle_tickers.insert(p)
+                    self.be_done(be_t0, t.kind, t.pos)
+                    continue
+                }
+                if ticker == CATALYST_TICKER and self.block_entity_list_len(t.pos.x, t.pos.y, t.pos.z, "cursors") == 0 {
+                    self.idle_tickers.insert(p)
+                    self.be_done(be_t0, t.kind, t.pos)
+                    continue
+                }
+                if ticker == BEEHIVE_TICKER and self.block_entity_list_len(t.pos.x, t.pos.y, t.pos.z, "bees") == 0 {
+                    self.idle_tickers.insert(p)
+                    self.be_done(be_t0, t.kind, t.pos)
+                    continue
+                }
                 let had = self.dropped.len()
                 let heard = self.events.len()
                 match tick_block_entity(f, mut self, ticker, t.first, state, t.pos.x, t.pos.y, t.pos.z) {
@@ -7806,7 +7884,6 @@ impl Level {
                 if bees or pulsed or dropped or self.hearing_waits() or self.stopped_for_push {
                     self.stopped_for_drops = dropped
                     self.ticker_at = i
-                    self.tickers_kept = kept
                     return some((t.pos.x, t.pos.y, t.pos.z))
                 }
                 continue
@@ -7836,7 +7913,6 @@ impl Level {
             if self.pushes.len() > pushed_before {
                 self.stopped_for_push = true
                 self.ticker_at = i
-                self.tickers_kept = kept
                 return some((t.pos.x, t.pos.y, t.pos.z))
             }
             // A finishing moving piston (`progress_o >= 1.0`) spawns dropped items synchronously
@@ -7845,11 +7921,11 @@ impl Level {
             if self.dropped.len() > had or self.hearing_waits() {
                 self.stopped_for_drops = self.dropped.len() > had
                 self.ticker_at = i
-                self.tickers_kept = kept
                 return some((t.pos.x, t.pos.y, t.pos.z))
             }
         }
-        self.tickers = kept
+        self.tickers = self.tickers_kept.copy()
+        self.tickers_kept.clear()
         self.ticker_at = 0
         self.ticking_entities = false
         return none
@@ -8048,6 +8124,7 @@ impl Level {
     pub fn entities_loaded(mut self, k: i64, loaded: bool) {
         if loaded {
             self.entities_in.insert(k)
+            self.ticking_gen += 1
         } else {
             self.entities_in.remove(k)
         }
@@ -8060,10 +8137,10 @@ impl Level {
 
     fn set_ticker_kind(mut self, p: i64, ticker: i32) {
         if (self.ticker_kinds.get(p) ?? NO_TICKER) == HOPPER_TICKER {
-            self.hopper_ticker_count -= 1
+            self.hopper_pos_set.remove(p)
         }
         if ticker == HOPPER_TICKER {
-            self.hopper_ticker_count += 1
+            self.hopper_pos_set.insert(p)
         }
         self.ticker_kinds.insert(p, ticker)
     }
@@ -8071,7 +8148,7 @@ impl Level {
     fn remove_ticker_kind(mut self, p: i64) {
         if let old = self.ticker_kinds.remove(p) {
             if old == HOPPER_TICKER {
-                self.hopper_ticker_count -= 1
+                self.hopper_pos_set.remove(p)
             }
         }
     }
@@ -8079,6 +8156,7 @@ impl Level {
     // `updateBlockEntityTicker` for a block entity new at `pos`, of the type `kind`, whose ticker
     // is `ticker`: a ticker of its own, at the end, or, while they tick, after them.
     fn add_ticker(mut self, pos: BlockPos, kind: i32, ticker: i32) {
+        self.idle_tickers.remove(pos.pack())
         let id = self.next_ticker
         self.next_ticker += 1
         let p = pos.pack()
@@ -8293,6 +8371,7 @@ impl Level {
         let places = self.chunk_tickers.remove(k) ?? List<i64>()
         for p in places {
             _ = self.ticker_ids.remove(p)
+            self.idle_tickers.remove(p)
             self.remove_ticker_kind(p)
         }
     }
@@ -8836,8 +8915,12 @@ impl Level {
         var updated = false
         loop {
             var any = self.dm.run_all_updates()
+            let sim_changed = self.dm.take_simulation_changed()
             if any {
                 updated = true
+            }
+            if any or sim_changed {
+                self.ticking_gen += 1
             }
             for k in self.dm.take_changed() {
                 self.changed(k)
@@ -9554,6 +9637,7 @@ impl Level {
     // The chunk at `k`'s map of its block entities made its own for the one at `pos` to change, as
     // `getBlockEntity` finds that one, promoting the one waiting there (CAL-913).
     fn own_block_entity(mut self, k: i64, pos: BlockPos) {
+        self.idle_tickers.remove(pos.pack())
         self.promote_waiting(k, pos, true)
         self.columns.own_block_entities(k)
     }
@@ -9762,6 +9846,7 @@ impl Level {
     // was (CAL-197). Then `setRemoved`: a beacon's deactivation heard (D520), and a jukebox's song
     // stopped for everyone, its level event 1011, as it's removed, whatever it held (CAL-197).
     fn remove_block_entity(mut self, k: i64, pos: BlockPos, effects: bool, old: u32) {
+        self.idle_tickers.remove(pos.pack())
         // A moving piston's goes with what it moves and its ticker (CAL-125), and a container's
         // with who had it open (CAL-144).
         _ = self.motions.remove(pos.pack())
@@ -11386,14 +11471,14 @@ impl Level {
             runs += 1
         }
         let got = back else {
-            self.random = some(random)
+            self.set_random(random)
             return none
         }
         if not keep {
-            self.random = some(random)
+            self.set_random(random)
             return some(got)
         }
-        self.random = some(got.random.copy())
+        self.set_random(got.random.copy())
         self.place_thrown = got.thrown.copy()
         // The next placing's entities go on from the IDs and seeds this one's took, as vanilla's
         // take the server's in turn (CAL-1303).
@@ -11663,8 +11748,8 @@ impl Level {
             return out
         }
         let sequences = self.sequences.copy()
-        let held = self.random.take()
-        self.random = some(random.copy())
+        let held = self.random_slot.copy()
+        self.set_random(random.copy())
         for step in done {
             match step {
                 Placing.Destroy(bx, by, bz, state, _) => {
@@ -11679,7 +11764,7 @@ impl Level {
             }
         }
         self.sequences = sequences
-        self.random = held
+        self.random_slot = held
         return out
     }
 
@@ -12871,6 +12956,7 @@ impl Level {
             }
         } else if not self.ticking.contains(k) {
             self.to_tick.insert(k)
+            self.ticking_gen += 1
         }
         // Its entities leave the tick list at once where its level's too high for them (D452).
         if level > ENTITY_TICKING {
@@ -13215,6 +13301,7 @@ impl Level {
         self.init_asked.remove(k)
         self.finish_asked.remove(k)
         self.full_level.remove(k)
+        self.full_chunks.remove(k)
         self.been_full.remove(k)
         _ = self.full_places.remove(k)
         _ = self.waited.remove(k)
@@ -14400,6 +14487,7 @@ impl Level {
         self.initialized.remove(k)
         self.lit.remove(k)
         self.loaded_chunks.remove(k)
+        self.full_chunks.remove(k)
         self.relighting.remove(k)
         _ = self.came_at.remove(k)
         _ = self.watching.remove(k)
@@ -15217,8 +15305,12 @@ impl Level {
         self.columns.invalidate_rtick_at(k)
         if self.lit.contains(k) and not self.spawn_due.contains(k) and not self.init_bodies.contains(k) {
             self.loaded_chunks.insert(k)
+            if self.full_level.contains(k) {
+                self.full_chunks.insert(k)
+            }
         } else {
             self.loaded_chunks.remove(k)
+            self.full_chunks.remove(k)
         }
     }
 
@@ -15362,6 +15454,7 @@ impl Level {
             } else if self.loaded_around(unpacked(k), 1) {
                 self.to_tick.remove(k)
                 self.ticking.insert(k)
+                self.ticking_gen += 1
                 self.ticks_to_check.insert(k)
                 // Ready to send once light answers, on the next pass (CAL-1286).
                 self.light_owed.insert(k)
@@ -17016,6 +17109,7 @@ impl BlockLevel for Level {
     // `updateNeighbourForOutputSignal` (CAL-123). Redstone wire's indirect shapes and points of
     // interest come with them.
     fn set_block_limited(mut self, x: i32, y: i32, z: i32, state: u32, flags: i32, limit: i32) -> bool {
+        self.idle_tickers.remove(BlockPos { x: x, y: y, z: z }.pack())
         if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
             return false
         }
@@ -18006,6 +18100,110 @@ impl BlockLevel for Level {
             return false
         }
         self.command_due = some((x, y, z))
+        return true
+    }
+
+    fn block_entity_int(self, x: i32, y: i32, z: i32, key: str) -> i32? {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        if let m = self.columns.block_entities.find(k) {
+            if let tag = m.find(pos) {
+                if let Tag.Compound(fields) = tag {
+                    if fields.contains(key) {
+                        return fields[key].number_int()
+                    }
+                    return none
+                }
+                return none
+            }
+            if not self.waits(k, pos) {
+                return none
+            }
+        }
+        let saved = self.block_entity_at(k, pos) else return none
+        let Tag.Compound(fields) = saved else return none
+        if not fields.contains(key) {
+            return none
+        }
+        return fields[key].number_int()
+    }
+
+    fn block_entity_has(self, x: i32, y: i32, z: i32, key: str) -> bool {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        if let m = self.columns.block_entities.find(k) {
+            if let tag = m.find(pos) {
+                if let Tag.Compound(fields) = tag {
+                    return fields.contains(key)
+                }
+                return false
+            }
+            if not self.waits(k, pos) {
+                return false
+            }
+        }
+        let saved = self.block_entity_at(k, pos) else return false
+        let Tag.Compound(fields) = saved else return false
+        return fields.contains(key)
+    }
+
+    fn block_entity_list_len(self, x: i32, y: i32, z: i32, key: str) -> usize {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        if let m = self.columns.block_entities.find(k) {
+            if let tag = m.find(pos) {
+                if let Tag.Compound(fields) = tag {
+                    if fields.contains(key) {
+                        if let Tag.List(items) = fields[key] {
+                            return items.len()
+                        }
+                    }
+                }
+                return 0
+            }
+            if not self.waits(k, pos) {
+                return 0
+            }
+        }
+        let saved = self.block_entity_at(k, pos) else return 0
+        let Tag.Compound(fields) = saved else return 0
+        if not fields.contains(key) {
+            return 0
+        }
+        return match fields[key] {
+            Tag.List(items) => items.len(),
+            _ => 0,
+        }
+    }
+
+    fn block_entity_vibration_active(self, x: i32, y: i32, z: i32) -> bool {
+        let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
+        let pos = BlockPos { x: x, y: y, z: z }
+        if let m = self.columns.block_entities.find(k) {
+            if let tag = m.find(pos) {
+                if let Tag.Compound(fields) = tag {
+                    if not fields.contains("listener") {
+                        return false
+                    }
+                    if let Tag.Compound(l) = fields["listener"] {
+                        if l.contains("event") {
+                            return true
+                        }
+                        if l.contains("selector") {
+                            if let Tag.Compound(sel) = l["selector"] {
+                                if sel.contains("event") {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+            if not self.waits(k, pos) {
+                return false
+            }
+        }
         return true
     }
 
@@ -19919,58 +20117,59 @@ fn ticking_of(chunk: Chunk, index: usize) -> (i32, bool)? {
 // from (D323).
 impl RandomSource for Level {
     fn set_seed(mut self, seed: i64) {
-        var r = self.lend_random()
-        r.set_seed(seed)
-        self.random = some(r)
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        self.random_slot[0].set_seed(seed)
     }
 
     fn next_int(mut self) -> i32 {
-        var r = self.lend_random()
-        let v = r.next_int()
-        self.random = some(r)
-        return v
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].next_int()
     }
 
     fn next_int_below(mut self, bound: i32) -> i32 {
-        var r = self.lend_random()
-        let v = r.next_int_below(bound)
-        self.random = some(r)
-        return v
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].next_int_below(bound)
     }
 
     fn next_long(mut self) -> i64 {
-        var r = self.lend_random()
-        let v = r.next_long()
-        self.random = some(r)
-        return v
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].next_long()
     }
 
     fn next_boolean(mut self) -> bool {
-        var r = self.lend_random()
-        let v = r.next_boolean()
-        self.random = some(r)
-        return v
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].next_boolean()
     }
 
     fn next_float(mut self) -> f32 {
-        var r = self.lend_random()
-        let v = r.next_float()
-        self.random = some(r)
-        return v
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].next_float()
     }
 
     fn next_double(mut self) -> f64 {
-        var r = self.lend_random()
-        let v = r.next_double()
-        self.random = some(r)
-        return v
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].next_double()
     }
 
     fn next_gaussian(mut self) -> f64 {
-        var r = self.lend_random()
-        let v = r.next_gaussian()
-        self.random = some(r)
-        return v
+        if self.random_slot.is_empty() {
+            panic("the level's random is lent out already")
+        }
+        return self.random_slot[0].next_gaussian()
     }
 }
 

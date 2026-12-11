@@ -1,0 +1,136 @@
+/// Writes the clientbound update packets, at their edges, for vanilla's own codecs to read
+/// (`oracle/check_packets.calx`, D145): a block change, a section's several, a block entity's
+/// data, an entity's moves and teleports, a chunk with its light and a light update. Each packet
+/// goes to `build/packets/play_updates.bin` in the format `PacketCheck` reads: the state's
+/// number, the length as 4 bytes, then the packet's ID and fields. `PacketCheck` decodes each
+/// with the codec a 26.4 client reads it with, checks nothing is left over and encodes it back
+/// to the same bytes, so a field the wrong size, order or type fails.
+module test.play_updates
+
+import nbt.tag.{Tag}
+import protocol.play.{BlockEntityInfo, ChunkData, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityPathSync, ClientboundEntityPositionSync, ClientboundLevelChunkWithLight, ClientboundLightUpdate, ClientboundMoveEntityPos, ClientboundMoveEntityPosRot, ClientboundMoveEntityRot, ClientboundMoveEntitySteps, ClientboundMoveEntityStepsRot, ClientboundMoveMinecartAlongTrack, ClientboundSectionBlocksUpdate, ClientboundTeleportEntity, Heightmap, LightData, LightLayer}
+import protocol.state.{State}
+import protocol.wire.{Packet, Wire, Writer, write_packet}
+import std.fs.{make_dir_all, write}
+import world.item_tracker.{CartStep, DeltaStep, PathStep, cart_steps_bytes, delta_bytes, delta_rot_bytes, path_sync_bytes, steps_properties}
+import world.pos.{BlockPos}
+
+/// Where the packets go, which `oracle/check_packets.calx` reads.
+fn capture_path() -> String {
+    return String("build/packets/play_updates.bin")
+}
+
+/// One packet in the capture format: the play state's number, its length, and it.
+fn capture(out: mut List<u8>, sent: List<u8>) {
+    var w = Writer.new()
+    w.u8(4u8)
+    w.i32(i32.wrap(sent.len()))
+    w.raw(sent)
+    for b in w.into_bytes() {
+        out.push(b)
+    }
+}
+
+/// Encodes a packet as the server sends it and captures it.
+fn packet<T: Wire + Packet>(out: mut List<u8>, p: T) {
+    var w = Writer.new()
+    write_packet(p, State.Play, mut w)
+    capture(mut out, w.into_bytes())
+}
+
+/// A block entity's tag with two fields.
+fn compound() -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String("minecraft:chest")))
+    m.insert(String("x"), Tag.Int(3))
+    return Tag.Compound(m)
+}
+
+/// 2048 bytes of light, nonzero every third.
+fn layer(b: u8) -> LightLayer {
+    var data = List<u8>()
+    for i in 0..2048usize {
+        data.push(if i % 3 == 0 { b } else { 0u8 })
+    }
+    return LightLayer { data: data }
+}
+
+/// A chunk's light with masks at their high bits and layers of both kinds.
+fn light() -> LightData {
+    return LightData {
+        sky_mask: [1u8, 128u8],
+        block_mask: [3u8],
+        empty_sky_mask: [4u8],
+        empty_block_mask: [],
+        sky: [layer(15u8), layer(1u8)],
+        block: [layer(7u8)],
+    }
+}
+
+pub fn main() {
+    make_dir_all("build/packets")!
+    var out = List<u8>()
+
+    // A block changed: coordinates at the packing's edges, and state 0.
+    packet(mut out, ClientboundBlockUpdate { pos: BlockPos { x: -33554432, y: -64, z: 33554431 }, state: 0 })
+    packet(mut out, ClientboundBlockUpdate { pos: BlockPos { x: 0, y: 0, z: 0 }, state: 1 })
+
+    // A section's blocks: none, one, and three with a high state's ID.
+    packet(mut out, ClientboundSectionBlocksUpdate { section: -1i64, blocks: [] })
+    packet(mut out, ClientboundSectionBlocksUpdate { section: 0x4000000000000i64, blocks: [i64(1 << 12) | 0x123i64] })
+    packet(mut out, ClientboundSectionBlocksUpdate { section: -281474976710656i64, blocks: [i64(30000 << 12) | 0xFEDi64, i64(5 << 12) | 1i64, 0i64] })
+
+    // A block entity's data: an empty compound and one with fields.
+    packet(mut out, ClientboundBlockEntityData { pos: BlockPos { x: -1, y: 319, z: 2 }, kind: 0, tag: Tag.Compound(JavaHashMap<String, Tag>()) })
+    packet(mut out, ClientboundBlockEntityData { pos: BlockPos { x: 1, y: 2, z: 3 }, kind: 1, tag: compound() })
+
+    // An entity's move, its deltas at the short's edges, and one that's on the ground.
+    packet(mut out, ClientboundMoveEntityPos { entity_id: 1, properties: 0, dx: -32768, dy: 32767, dz: -1 })
+    packet(mut out, ClientboundMoveEntityPos { entity_id: 2, properties: 1, dx: 0, dy: 0, dz: 0 })
+    packet(mut out, ClientboundMoveEntityPosRot { entity_id: 3, properties: 1, dx: 5, dy: -6, dz: 7, y_rot: -128, x_rot: 127 })
+    packet(mut out, ClientboundMoveEntityRot { entity_id: 4, on_ground: true, y_rot: 64, x_rot: -64 })
+
+    // A stepped move: one step, then two of one and of none ticks.
+    let steps: List<DeltaStep> = [DeltaStep { ticks: 3, xa: -32768i16, ya: 0i16, za: 32767i16 }]
+    packet(mut out, ClientboundMoveEntitySteps { entity_id: 5, properties: steps_properties(steps.len(), true), steps: delta_bytes(steps, false) })
+
+    let steps2: List<DeltaStep> = [
+        DeltaStep { ticks: 20, xa: 1i16, ya: 2i16, za: 3i16 },
+        DeltaStep { ticks: 0, xa: -4i16, ya: -5i16, za: -6i16 },
+    ]
+    packet(mut out, ClientboundMoveEntityStepsRot { entity_id: 6, properties: steps_properties(steps2.len(), false), body: delta_rot_bytes(steps2, true, 1i8, -1i8) })
+
+    // A minecart's steps: one where it is, turned, its weight 1.
+    let cart: List<CartStep> = [CartStep { x: 0.5, y: -60.0, z: 0.5, vx: 0.0, vy: 0.0, vz: 0.0, y_rot: 0.0f32, x_rot: -180.0f32, weight: 1.0f32 }]
+    packet(mut out, ClientboundMoveMinecartAlongTrack { entity_id: 7, steps: cart_steps_bytes(cart) })
+
+    // A teleport: every relative bit, negative zero and negative values, then none relative.
+    packet(mut out, ClientboundTeleportEntity { entity_id: 8, x: -0.0, y: -1.5, z: 3.25, delta_x: 0.0, delta_y: -0.0, delta_z: 1.0e-7, y_rot: -180.0, x_rot: 90.0, relatives: 0x1FF, on_ground: false })
+    packet(mut out, ClientboundTeleportEntity { entity_id: 9, x: 1.0, y: 2.0, z: 3.0, delta_x: 4.0, delta_y: 5.0, delta_z: 6.0, y_rot: 0.0, x_rot: 0.0, relatives: 0, on_ground: true })
+
+    // An entity's position synced, a linear path.
+    packet(mut out, ClientboundEntityPositionSync { entity_id: 10, kind: 0, x: -1.0, y: 0.0, z: 1.0, y_rot: -90.0, x_rot: 45.0, y_head_rot: 180.0, on_ground: true })
+
+    // And a stepped one: type 1, one step, no start, then its turns and footing.
+    let path: List<PathStep> = [PathStep { x: 1.0, y: 2.0, z: 3.0, ticks: 2 }]
+    packet(mut out, ClientboundEntityPathSync { entity_id: 11, body: path_sync_bytes(path, false, -1.0f32, 1.0f32, 0.5f32, true) })
+
+    // A light update: masks at their high bits, with layers, then none at all.
+    packet(mut out, ClientboundLightUpdate { x: -1, z: 2, light: light() })
+    packet(mut out, ClientboundLightUpdate { x: 0, z: 0, light: LightData { sky_mask: [], block_mask: [], empty_sky_mask: [], empty_block_mask: [], sky: [], block: [] } })
+
+    // A chunk with heightmaps, no sections, block entities without and with a tag, and light.
+    var entities = List<BlockEntityInfo>()
+    entities.push(BlockEntityInfo { packed_xz: 0u8, y: -64i16, kind: 0, data: none })
+    entities.push(BlockEntityInfo { packed_xz: 0xFFu8, y: 319i16, kind: 1, data: some(compound()) })
+    packet(mut out, ClientboundLevelChunkWithLight {
+        x: -2,
+        z: 3,
+        chunk: ChunkData { heightmaps: [Heightmap { kind: 1, data: [0i64, -1i64] }, Heightmap { kind: 4, data: [] }], sections: [1u8, 2u8, 3u8], block_entities: entities },
+        light: light(),
+    })
+
+    write(capture_path(), out)!
+    println("ok wrote {capture_path()}")
+    println("ok")
+}

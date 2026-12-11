@@ -52,6 +52,7 @@ pub struct Criterion {
     pub name: String
     pub trigger: String
     pub conditions: Tag
+    pub shared_conditions: Shared<Tag>? = none
 }
 
 /// What an advancement gives once it's done, `AdvancementRewards`: experience, the loot of its
@@ -112,7 +113,8 @@ impl Advancement {
                 for (name, c) in criteria {
                     let conditions = field(c, "conditions")
                     let given = if conditions == Tag.End { Tag.Compound(JavaHashMap<String, Tag>()) } else { conditions }
-                    a.criteria.push(Criterion { name: name.copy(), trigger: text(field(c, "trigger")) ?? String(), conditions: given })
+                    let shared = some(Shared(given.copy()))
+                    a.criteria.push(Criterion { name: name.copy(), trigger: text(field(c, "trigger")) ?? String(), conditions: given, shared_conditions: shared })
                 }
             },
             _ => {},
@@ -156,6 +158,8 @@ pub struct Advancements {
     /// Where each shown one's laid out, its depth across and its place down.
     pub x: List<f32> = List<f32>()
     pub y: List<f32> = List<f32>()
+    // Prebuilt listener table for a fresh player with no progress, shared Copy-on-Write.
+    default_listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>>? = none
 }
 
 impl Advancements {
@@ -210,6 +214,7 @@ impl Advancements {
         out.all = all
         out.add_all(mut logs)
         out.reposition()
+        out.default_listeners = some(build_default_listeners(out))
         return out
     }
 
@@ -939,6 +944,38 @@ pub struct Awarded {
     pub finished: bool = false
 }
 
+fn criterion_shared_conditions(c: Criterion) -> Shared<Tag> {
+    if let s = c.shared_conditions {
+        return s.copy()
+    }
+    return Shared(c.conditions.copy())
+}
+
+fn build_default_listeners(a: Advancements) -> Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>> {
+    var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<Tag>>>()
+    for i in 0..a.all.len() {
+        var p = Progress()
+        p.update(a.all[i])
+        if p.is_done(a.all[i]) {
+            continue
+        }
+        let adv_id = identifier(a.all[i].id)
+        for c in a.all[i].criteria {
+            if p.criteria.contains(c.name) and not p.has(c.name) {
+                let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
+                var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<Tag>>()
+                map.insert(key, criterion_shared_conditions(c))
+                by_trigger.insert(c.trigger.copy(), map)
+            }
+        }
+    }
+    var shared_outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>()
+    for (trigger, map) in by_trigger {
+        shared_outer.insert(trigger.copy(), Shared(map.copy()))
+    }
+    return Shared(shared_outer)
+}
+
 /// A player's advancements, `PlayerAdvancements`: their progress in each, the advancements
 /// they're shown, those whose progress has changed and the roots whose trees' showing may have,
 /// since the last update, the criteria they listen for, by trigger, and whether the next update is
@@ -953,7 +990,7 @@ pub struct PlayerAdvancements {
     changed: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
     roots: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
     first: bool = true
-    listeners: JavaHashMap<String, JavaHashMap<Listener, Tag>> = JavaHashMap<String, JavaHashMap<Listener, Tag>>()
+    listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>>? = none
 }
 
 impl PlayerAdvancements {
@@ -962,9 +999,19 @@ impl PlayerAdvancements {
     /// codec never reads, so none is awarded.
     pub fn fresh(a: Advancements) -> PlayerAdvancements {
         var out = PlayerAdvancements()
+        out.progress.reserve(a.all.len())
+        out.visible.reserve(a.all.len())
+        out.started.reserve(a.all.len())
         for _ in a.all {
             out.progress.push(none)
             out.visible.push(false)
+        }
+        if let dl = a.default_listeners {
+            for i in 0..a.all.len() {
+                out.start(a, i)
+            }
+            out.listeners = some(dl.copy())
+            return out
         }
         for i in 0..a.all.len() {
             out.register(a, i)
@@ -1019,9 +1066,37 @@ impl PlayerAdvancements {
                 err(_) => lines.push(Entry.error("Couldn't parse player advancements in {path}")),
             }
         }
-        for i in 0..a.all.len() {
-            out.register(a, i)
+        if json == none {
+            if let dl = a.default_listeners {
+                for i in 0..a.all.len() {
+                    out.start(a, i)
+                }
+                out.listeners = some(dl.copy())
+                return out
+            }
         }
+        var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<Tag>>>()
+        for i in 0..a.all.len() {
+            out.start(a, i)
+            let p = out.progress[i].copy() ?? Progress()
+            if p.is_done(a.all[i]) {
+                continue
+            }
+            let adv_id = identifier(a.all[i].id)
+            for c in a.all[i].criteria {
+                if p.criteria.contains(c.name) and not p.has(c.name) {
+                    let key = Listener { at: i, id: adv_id.copy(), criterion: c.name.copy() }
+                    var map = by_trigger.remove(c.trigger) ?? JavaHashMap<Listener, Shared<Tag>>()
+                    map.insert(key, criterion_shared_conditions(c))
+                    by_trigger.insert(c.trigger.copy(), map)
+                }
+            }
+        }
+        var shared_outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>()
+        for (trigger, map) in by_trigger {
+            shared_outer.insert(trigger.copy(), Shared(map.copy()))
+        }
+        out.listeners = some(Shared(shared_outer))
         return out
     }
 
@@ -1131,29 +1206,64 @@ impl PlayerAdvancements {
 
     fn listen(mut self, a: Advancements, i: usize, c: Criterion) {
         let key = Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() }
-        var map = self.listeners.remove(c.trigger) ?? JavaHashMap<Listener, Tag>()
-        map.insert(key, c.conditions.copy())
-        self.listeners.insert(c.trigger.copy(), map)
+        var outer = if let cur = self.listeners {
+            cur.value.copy()
+        } else {
+            JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>()
+        }
+        var map = if let existing = outer.remove(c.trigger) {
+            existing.value.copy()
+        } else {
+            JavaHashMap<Listener, Shared<Tag>>()
+        }
+        map.insert(key, criterion_shared_conditions(c))
+        outer.insert(c.trigger.copy(), Shared(map))
+        self.listeners = some(Shared(outer))
     }
 
     fn unlisten(mut self, a: Advancements, i: usize, c: Criterion) {
+        let cur = self.listeners.copy() else return
+        if not cur.value.contains(c.trigger) {
+            return
+        }
         let key = Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() }
-        let found = self.listeners.remove(c.trigger) else return
-        var map = found
+        if not cur.value[c.trigger].value.contains(key) {
+            return
+        }
+        var outer = cur.value.copy()
+        let found = outer.remove(c.trigger) else return
+        var map = found.value.copy()
         _ = map.remove(key)
         if not map.is_empty() {
-            self.listeners.insert(c.trigger.copy(), map)
+            outer.insert(c.trigger.copy(), Shared(map))
         }
+        self.listeners = some(Shared(outer))
     }
 
     /// The criteria listened for with the trigger `trigger`, a whole ID, each with its
     /// conditions, in the order vanilla's `HashMap` goes over them.
     pub fn listening(self, trigger: String) -> List<(Listener, Tag)> {
         var out = List<(Listener, Tag)>()
-        if not self.listeners.contains(trigger) {
+        let cur = self.listeners else return out
+        if not cur.value.contains(trigger) {
             return out
         }
-        for (k, v) in self.listeners[trigger] {
+        for (k, v) in cur.value[trigger].value {
+            out.push((k.copy(), v.value.copy()))
+        }
+        return out
+    }
+
+    /// Zero-copy variant of `listening`: returns `Shared<Tag>` handles instead of deep-copying
+    /// each criterion's conditions compound.
+    pub fn listening_shared(self, trigger: String) -> List<(Listener, Shared<Tag>)> {
+        var out = List<(Listener, Shared<Tag>)>()
+        let cur = self.listeners else return out
+        if not cur.value.contains(trigger) {
+            return out
+        }
+        out.reserve(cur.value[trigger].value.len())
+        for (k, v) in cur.value[trigger].value {
             out.push((k.copy(), v.copy()))
         }
         return out
@@ -1165,12 +1275,13 @@ impl PlayerAdvancements {
     /// so (CAL-227).
     pub fn listening_kept<A>(self, trigger: String, keep: fn(Tag, A) -> bool, arg: A) -> List<(Listener, Tag)> {
         var out = List<(Listener, Tag)>()
-        if not self.listeners.contains(trigger) {
+        let cur = self.listeners else return out
+        if not cur.value.contains(trigger) {
             return out
         }
-        for (k, v) in self.listeners[trigger] {
-            if keep(v, arg) {
-                out.push((k.copy(), v.copy()))
+        for (k, v) in cur.value[trigger].value {
+            if keep(v.value, arg) {
+                out.push((k.copy(), v.value.copy()))
             }
         }
         return out
@@ -1224,6 +1335,11 @@ impl PlayerAdvancements {
             return
         }
         self.roots.insert(identifier(a.all[a.root(i)].id))
+    }
+
+    /// Whether `flush` has any pending visibility or progress updates to compute and send.
+    pub fn needs_flush(self) -> bool {
+        return self.first or not self.roots.is_empty() or not self.changed.is_empty()
     }
 
     /// `flushDirty`: where it's their first or anything's changed, each marked tree's showing
