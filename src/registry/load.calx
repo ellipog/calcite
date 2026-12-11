@@ -32,6 +32,7 @@ import registry.validation.{check_loot}
 import registry.variants.{variant_full}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
+import std.text.utf8.{decode_lossy}
 import world.states.{StateCodec}
 
 // A problem loading the registries, as vanilla keeps one in its `loadingErrors`: under the key of
@@ -393,7 +394,7 @@ fn check_structure_types(registries: Registries, resources: Resources, problems:
     var ignored = List<Entry>()
     for f in try resources.list(name.copy(), String(".json"), mut ignored) {
         let ok(bytes) = resources.read(f) else continue
-        let ok(json) = parse_strict(bytes) else continue
+        let ok(json) = parse_resource_json(bytes) else continue
         let Json.Object(members) = json else continue
         let why = match get(members, String("type")) {
             some(value) => match as_string(value) {
@@ -434,7 +435,7 @@ fn read_structure_spawns(resources: Resources, cats: List<String>, logs: mut Lis
     for f in try resources.list(name, String(".json"), mut logs) {
         let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
         let ok(bytes) = resources.read(f) else continue
-        let ok(json) = parse_strict(bytes) else continue
+        let ok(json) = parse_resource_json(bytes) else continue
         let tag = spawns_tag(json, cats.contains(entry.to_string())) else continue
         var out = List<u8>()
         match tag.write_any(mut out) {
@@ -641,19 +642,34 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
     return out
 }
 
-// An entry's contents: its file's JSON, read as `StrictJsonParser` reads it, then with `codec`,
-// in NBT as `NbtIo.writeAnyTag` writes it. Or the exception that stopped it, as the cause of the
-// one vanilla's `loadFromResource` throws: `getOrThrow`'s of an error, or one a codec threw.
-// Gson's messages aren't given.
+// JSON read through `Resource.openAsReader`, whose UTF-8 decoder replaces bytes that aren't
+// UTF-8 with U+FFFD (`CharsetDecoder`'s REPLACE). Parses raw bytes on the common valid-UTF-8
+// path and falls back to lossy decoding only when `parse_strict` meets invalid UTF-8.
+fn parse_resource_json(bytes: List<u8>) -> Json ! Unread {
+    return match parse_strict(bytes) {
+        ok(j) => j,
+        err(Unread.Io) => {
+            let text = decode_lossy(bytes, 0, bytes.len())
+            try parse_strict(text.to_bytes())
+        },
+        err(e) => fail e,
+    }
+}
+
+// An entry's contents: its file's JSON, read as `StrictJsonParser` reads it from the reader a
+// `Resource` opens, then with `codec`, in NBT as `NbtIo.writeAnyTag` writes it. Or the exception
+// that stopped it, as the cause of the one vanilla's `loadFromResource` throws: `getOrThrow`'s of
+// an error, or one a codec threw, Gson's message as its `JsonSyntaxException` gives it.
 fn read_entry(codecs: Codecs, codec: usize, resources: Resources, file: Resource, registries: Registries, refs: mut Refs) -> List<u8> ! String {
     let bytes = match resources.read(file) {
         ok(b) => b,
         err(e) => fail "java.io.IOException: {e}",
     }
-    let json = match parse_strict(bytes) {
+    let json = match parse_resource_json(bytes) {
         ok(j) => j,
+        // Lossy decoding produces valid UTF-8, so `Unread.Io` is unreachable here.
         err(Unread.Io) => fail String("com.google.gson.JsonIOException"),
-        err(Unread.Syntax(_)) => fail String("com.google.gson.JsonSyntaxException"),
+        err(Unread.Syntax(message)) => fail "com.google.gson.JsonSyntaxException: {message}",
     }
     var got = codecs.read(codec, json, registries, mut refs)
     if let t = got.thrown.take() {
