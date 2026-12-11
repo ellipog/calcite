@@ -778,8 +778,6 @@ struct Player {
     // left, as `ServerCommandSuggestionsProvider` keeps them (CAL-165).
     suggest_request: (i32, String)? = none
     suggest_budget: bool = false
-    // The request taken as it was scheduled, answered in its turn (CAL-1221).
-    suggest_taken: (i32, String)? = none
     // The player's chat session, once the services' signature of its key is checked, and where
     // their signed messages are in its chain, as the listener's `chatSession` and
     // `signedMessageDecoder`; without a session their messages are unsigned. Then the
@@ -79227,7 +79225,7 @@ impl Network {
                 },
                 Queued.Suggest(slot) => {
                     if slot < self.connections.len() {
-                        self.answer_taken(slot)
+                        self.try_suggest(slot)
                     }
                 },
                 // Of a packet, `handleChangeGameMode`, which `processQueuedPackets` handles
@@ -79300,29 +79298,14 @@ impl Network {
     // `ServerCommandSuggestionsProvider.request`, as the packet's read: the request kept in
     // place of any before it not answered yet, which then never is; where there was none and the
     // player's budget is left, it's answered between ticks, in its turn with their commands
-    // (CAL-165). That `tryProcessRequest`, which `trySchedule` hands the server's thread, takes the
-    // request and spends the budget as the network thread reads on, so the requests read after it
-    // in the same pass wait for the player's next tick, the last of them answered then, and it's
-    // the first that's answered at once, as vanilla's answers to `select`'s eight suggestion steps
-    // show (CAL-1221): it's taken here, `suggest_taken`, as it's scheduled.
+    // (CAL-165). `trySchedule` queues the work, not a snapshot of the request. Only
+    // `tryProcessRequest` takes the latest request and spends the budget.
     fn suggestion_request(mut self, con: mut Connection, c: ServerboundCommandSuggestion) {
         let waiting = con.player.suggest_request != none
         con.player.suggest_request = some((c.request, c.command.copy()))
         if not waiting and con.player.suggest_budget {
-            con.player.suggest_taken = con.player.suggest_request.take()
-            con.player.suggest_budget = false
             self.queued.push_last(Queued.Suggest(con.conn.slot()))
         }
-    }
-
-    // `tryProcessRequest` of the request `suggestion_request` took for the player in `slot` as it
-    // scheduled it, `suggest_taken`, in its turn with their commands (CAL-1221).
-    fn answer_taken(mut self, slot: usize) {
-        var con = self.connections[slot].take() else return
-        let asked = con.player.suggest_taken.take()
-        self.connections[slot] = some(con)
-        let (id, command) = asked else return
-        self.answer_suggestion(slot, id, command)
     }
 
     // `tryProcessRequest`: where the player's budget is left and a request waits, its answer,
@@ -83586,6 +83569,13 @@ impl Network {
             fail Failure.alone(Component.translatable("arguments.function.unknown", [Component.literal(id.to_string())]))
         }
         if called.is_empty() {
+            let exists = match self.function_names {
+                some(names) => names.has_tag(id),
+                none => false,
+            }
+            if not exists {
+                fail Failure.alone(Component.translatable("arguments.function.tag.unknown", [Component.literal(id.to_string())]))
+            }
             fail Failure.alone(Component.translatable("commands.function.scheduled.no_functions", [Component.literal(id.to_string())]))
         }
         let given = try self.function_args(s, args)
@@ -83677,7 +83667,6 @@ impl Network {
             let set = self.commands.take() else return
             var made: Function? = none
             var why: Component? = none
-            var threw: String? = none
             // A reading for its macro lines where it's an instance not kept (CAL-665).
             let fresh = self.adventure_kept.fresh()
             let level = self.function_level
@@ -83685,16 +83674,9 @@ impl Network {
             match instantiate(mut self.functions[f], arguments, set.tree, set.types, level, lang, fresh) {
                 ok(instance) => made = some(instance),
                 err(Unmade.Failed(reason)) => why = some(reason),
-                err(Unmade.Threw(message)) => threw = some(message),
+                err(Unmade.Threw(message)) => why = some(Component.translatable("commands.function.error.validation", [id.copy(), Component.literal(message)])),
             }
             self.commands = some(set)
-            if let message = threw {
-                var failed = Component.translatable("command.failed", [])
-                failed.style.hover_event = some(HoverEvent.ShowText(Box(Component.literal(message))))
-                var thrown = Failure.alone(failed)
-                thrown.thrown = true
-                fail thrown
-            }
             if let reason = why {
                 fail Failure.alone(Component.translatable("commands.function.instantiationFailure", [id, reason]))
             }
@@ -84357,7 +84339,8 @@ impl Network {
             try self.container_check(p, false)
             let before = updated
             let set = self.slots_for(s, p, slots.source.copy(), 0)
-            try self.modify_slots(s, set, md, Pick { non_empty: true }, mut picked, mut updated)
+            // Empty slots count too, and their modifiers still draw from the level random.
+            try self.modify_slots(s, set, md, Pick(), mut picked, mut updated)
             match p {
                 Owner.Of(one) => {
                     told.track(one, updated - before)
@@ -84937,13 +84920,10 @@ impl Network {
     }
 
     // `TrackingSelector.trySelectSlot` of a slot holding `stack` (D571): picked where fewer than
-    // the limit are, it has something in it where it must, and its stack holds to each filter's
+    // the limit are and its stack holds to each filter's
     // predicate, which counts it.
     fn picks(mut self, s: Source, pick: Pick, stack: Tag?, picked: mut i32) -> bool {
         if picked >= pick.limit {
-            return false
-        }
-        if pick.non_empty and stack == none {
             return false
         }
         for f in pick.filters {
