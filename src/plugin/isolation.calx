@@ -1,0 +1,343 @@
+/// Running a plugin's calls so a fault stops only that plugin (P7.3, P7.4, CAL-1563, D25).
+///
+/// Each native plugin has a `Guard`, which runs every call into it in the plugin's own heap
+/// (`std.plugin.Heap`, CLX-74), reset after each call, with a budget of fuel the plugin's
+/// `--plugin` code counts at loop back-edges and function entries (CLX-6, CLX-623). A call that
+/// panics, or runs out of fuel, comes back as `Stop`, with its heap freed and the tick untouched.
+/// A call that returns but took longer than its budget on the clock counts as one that ran out.
+///
+/// - **Budgets.** A tick's calls share the plugin's tick budget, 10 ms by default, which
+///   `new_tick` starts again; a worldgen chunk stage's call gets the worldgen budget, 500 ms by
+///   default; a load or unload gets `LOAD_BUDGET_MS`. Milliseconds become fuel at `FUEL_PER_MS`.
+/// - **Faults.** A panic, running out of fuel, going over the clock, or an `on_call` that returns
+///   a negative status (D25) is a fault. Each of the first three writes
+///   `crash-reports/plugin-<time>-<id>.txt` in vanilla's crash report's layout.
+/// - **Auto-disable.** `plugin-fault-limit` faults (5) within `plugin-fault-window-seconds` (60)
+///   disable the plugin: its heap is freed and it's called no more. The caller tells the
+///   terminal, the log and the operators in chat, from the `Fault` it gets back.
+/// - **Attribution.** Each call runs under the context frame `plugin:<id>:<handler>`, so a hard
+///   crash in a trusted native plugin, which nothing can contain, names the plugin in its crash
+///   report and `/quarantine` keeps it from loading again (`server.crash.culprit_of`).
+module plugin.isolation
+
+import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED, status_name}
+import plugin.capabilities.{Budgets}
+import server.contain.{panic_exception}
+import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
+import std.fs.{exists}
+import std.panic.{Panic, isolate, pop_context}
+import std.plugin.{Heap, Stop}
+import std.pool.{workers}
+import std.time.{Instant, Timestamp}
+
+/// How many ticks of fuel a millisecond of budget is: about what `--plugin` code counts in a
+/// millisecond of loop turns and calls. The clock check after each call catches what fuel
+/// doesn't, such as time spent in the host.
+pub const FUEL_PER_MS: i64 = 1000000
+/// A load's or an unload's budget, in milliseconds.
+pub const LOAD_BUDGET_MS: i32 = 5000
+/// `plugin-fault-limit`'s default: faults within the window that disable a plugin.
+pub const DEFAULT_FAULT_LIMIT: i32 = 5
+/// `plugin-fault-window-seconds`'s default.
+pub const DEFAULT_FAULT_WINDOW_SECONDS: i32 = 60
+/// Where fault reports go.
+pub const REPORTS_DIR: str = "crash-reports"
+
+/// Which budget a call runs on.
+pub enum Budget {
+    /// A tick's handler: the tick budget, shared by the plugin's calls in one tick.
+    Tick
+    /// A worldgen chunk stage: the worldgen budget, for each call.
+    Worldgen
+    /// `on_load` or `on_unload`: `LOAD_BUDGET_MS`.
+    Load
+}
+
+/// What went wrong in a call.
+pub enum FaultKind {
+    /// It panicked.
+    Panicked
+    /// It ran out of fuel.
+    OutOfFuel
+    /// It returned, but took longer than its budget on the clock.
+    OverBudget
+    /// It returned a negative status.
+    Failed
+}
+
+impl FaultKind {
+    /// Its name in reports and logs.
+    pub fn name(self) -> str {
+        return match self {
+            FaultKind.Panicked => "panicked",
+            FaultKind.OutOfFuel => "out_of_fuel",
+            FaultKind.OverBudget => "over_budget",
+            FaultKind.Failed => "failed",
+        }
+    }
+}
+
+/// A fault in one of a plugin's calls.
+pub struct Fault {
+    pub plugin: String
+    /// What was called, such as `on_load` or `event:player_join`.
+    pub handler: String
+    pub kind: FaultKind
+    /// The panic's message, or what went over, in words.
+    pub message: String
+    /// How long the call took, in microseconds.
+    pub micros: u64
+    /// The report written for it, where one was.
+    pub report: String?
+    /// The faults within the window, this one included.
+    pub count: usize
+    /// Whether this fault disabled the plugin.
+    pub disabled: bool
+}
+
+/// What a call came to.
+pub struct Outcome {
+    /// What the plugin returned, or none where it didn't: it faulted, was disabled already, or its
+    /// tick budget was spent.
+    pub status: i32?
+    pub fault: Fault?
+    /// How long it took, in microseconds.
+    pub micros: u64
+}
+
+impl Outcome {
+    /// The status the host goes on with: what the plugin returned, or `STATUS_BUDGET_EXCEEDED`.
+    pub fn code(self) -> i32 {
+        return self.status ?? STATUS_BUDGET_EXCEEDED
+    }
+}
+
+/// The faults in the last window, to know when there have been too many.
+pub struct FaultWindow {
+    pub limit: usize
+    pub window_ns: u64
+    times: Deque<u64> = Deque<u64>()
+}
+
+impl FaultWindow {
+    /// `limit` faults within `seconds`.
+    pub fn new(limit: i32, seconds: i32) -> FaultWindow {
+        let l = if limit < 1 { 1 } else { limit }
+        let s = if seconds < 1 { 1 } else { seconds }
+        return FaultWindow { limit: usize.wrap(l), window_ns: u64.wrap(s) * 1000000000 }
+    }
+
+    /// Counts a fault at `now`, nanoseconds on a clock that only goes forward: the faults within
+    /// the window, this one included.
+    pub fn record(mut self, now: u64) -> usize {
+        while let first = self.times.first() {
+            if now - first < self.window_ns {
+                break
+            }
+            _ = self.times.pop_first()
+        }
+        self.times.push_last(now)
+        return self.times.len()
+    }
+
+    /// Whether `count` faults disable the plugin.
+    pub fn trips(self, count: usize) -> bool {
+        return count >= self.limit
+    }
+}
+
+/// One plugin's calls: its heap, budgets, fault window and counters.
+pub struct Guard {
+    pub id: String
+    pub budgets: Budgets
+    /// Whether too many faults disabled it.
+    pub disabled: bool = false
+    /// Calls made, faults, and the time spent in its calls, in microseconds.
+    pub calls: u64 = 0
+    pub faults: u64 = 0
+    pub busy_micros: u64 = 0
+    /// Where its fault reports go.
+    pub reports: String = REPORTS_DIR
+    heap: Heap? = none
+    window: FaultWindow
+    tick_spent_ns: u64 = 0
+    epoch: Instant
+}
+
+/// Heap.new panics on slot exhaustion or reservation failure. Isolate only the allocation
+/// so the caller still drops its library and host state on failure.
+pub fn native_heap(bytes: usize) -> Heap? {
+    return match isolate(|| Heap.new(bytes)) {
+        ok(h) => some(h),
+        err(_) => none,
+    }
+}
+
+impl Guard {
+    /// The guard for plugin `id`, with `budgets`, disabled after `limit` faults within `seconds`.
+    pub fn new(id: own String, budgets: Budgets, limit: i32, seconds: i32, native: bool = true) -> Guard? {
+        var heap: Heap? = none
+        if native {
+            let mb = if budgets.heap_mb < 1 { 1 } else { budgets.heap_mb }
+            let h = native_heap(usize.wrap(mb) * 1048576) else return none
+            heap = some(h)
+        }
+        return some(Guard {
+            id: id,
+            budgets: budgets,
+            heap: heap,
+            window: FaultWindow.new(limit, seconds),
+            epoch: unsafe { Instant.now() },
+        })
+    }
+
+    /// Starts a new tick, which gives the plugin its whole tick budget again.
+    pub fn new_tick(mut self) {
+        self.tick_spent_ns = 0
+    }
+
+    /// The milliseconds a call on `budget` may take now.
+    pub fn budget_ms(self, budget: Budget) -> i64 {
+        return match budget {
+            Budget.Tick => {
+                let left = i64(self.budgets.tick_ms) * 1000000 - i64.wrap(self.tick_spent_ns)
+                if left <= 0 { 0 } else { (left + 999999) / 1000000 }
+            },
+            Budget.Worldgen => i64(self.budgets.worldgen_ms),
+            Budget.Load => i64(LOAD_BUDGET_MS),
+        }
+    }
+
+    /// The bytes its heap holds now, 0 once it's disabled.
+    pub fn heap_used(self) -> usize {
+        return match self.heap {
+            some(h) => h.used(),
+            none => 0,
+        }
+    }
+
+    /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
+    /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is.
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F) -> Outcome {
+        if self.disabled {
+            return Outcome { status: none, fault: none, micros: 0 }
+        }
+        let ms = self.budget_ms(budget)
+        if ms <= 0 {
+            return Outcome { status: none, fault: none, micros: 0 }
+        }
+        push_plugin_context(self.id, handler)
+        let start = unsafe { Instant.now() }
+        var returned: i32? = none
+        var stop: Stop? = none
+        match self.heap {
+            some(h) => match h.run(f, fuel: ms * FUEL_PER_MS) {
+                ok(s) => returned = some(s),
+                err(e) => stop = some(e),
+            },
+            none => stop = some(Stop.Stopped),
+        }
+        let ns = unsafe { Instant.now() }.nanos_since(start)
+        pop_context()
+        return self.settle(handler, budget, status_faults, ms, returned, stop, ns)
+    }
+
+    /// Counts a call that ran `ns` nanoseconds on `budget`, of which it had `ms` milliseconds, and
+    /// returned `returned` or stopped with `stop`, a negative status a fault with `status_faults`:
+    /// what it came to. `run` settles each call it makes; a `Runtime` that runs a call itself, as Wasmtime does, has its call settled with this.
+    pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64) -> Outcome {
+        self.calls += 1
+        let micros = ns / 1000
+        self.busy_micros += micros
+        if budget == Budget.Tick {
+            self.tick_spent_ns += ns
+        }
+        // Fuel is rounded up to milliseconds. The clock still enforces the exact tick total.
+        let spent = if budget == Budget.Tick { self.tick_spent_ns } else { ns }
+        let limit = if budget == Budget.Tick { i64(self.budgets.tick_ms) } else { ms }
+        let over = spent > u64.wrap(limit) * 1000000
+        let status = returned ?? 0
+        return match stop {
+            none => {
+                if over {
+                    let fault = self.fault(handler, FaultKind.OverBudget, "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms", micros, none)
+                    Outcome { status: some(status), fault: some(fault), micros: micros }
+                } else if status_faults and status < 0 {
+                    let fault = self.fault(handler, FaultKind.Failed, "returned {status} ({status_name(status)})", micros, none)
+                    Outcome { status: some(status), fault: some(fault), micros: micros }
+                } else {
+                    Outcome { status: some(status), fault: none, micros: micros }
+                }
+            },
+            some(Stop.Panicked(p)) => {
+                let fault = self.fault(handler, FaultKind.Panicked, p.message.copy(), micros, some(p.copy()))
+                Outcome { status: none, fault: some(fault), micros: micros }
+            },
+            some(Stop.OutOfFuel(p)) => {
+                let fault = self.fault(handler, FaultKind.OutOfFuel, "ran past its {ms} ms budget", micros, some(p.copy()))
+                Outcome { status: none, fault: some(fault), micros: micros }
+            },
+            some(Stop.Stopped) => Outcome { status: none, fault: none, micros: micros },
+        }
+    }
+
+    /// Disables it now, freeing its heap, as a hot unload or an operator would.
+    pub fn disable(mut self) {
+        self.disabled = true
+        self.heap = none
+    }
+
+    // Counts a fault in `handler`, writes its report, and disables the plugin past its limit.
+    fn fault(mut self, handler: String, kind: FaultKind, message: own String, micros: u64, p: Panic?) -> Fault {
+        self.faults += 1
+        let now = unsafe { Instant.now() }.nanos_since(self.epoch)
+        let count = self.window.record(now)
+        let disabled = self.window.trips(count)
+        if disabled {
+            self.disable()
+        }
+        var report: String? = none
+        if kind != FaultKind.Failed {
+            report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, disabled, p)
+        }
+        return Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled }
+    }
+}
+
+/// Writes the report on a fault in plugin `id`'s `handler` to `<dir>/plugin-<time>-<id>.txt`,
+/// `-2` and on after it for more in a second, in vanilla's crash report's layout: where it was
+/// written, or none where it couldn't be.
+pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, message: String, micros: u64, count: usize, disabled: bool, p: Panic?) -> String? {
+    let exception = match p {
+        some(caught) => panic_exception(caught),
+        none => "calx.PluginBudget: {message}",
+    }
+    var c = CrashReport.new("Plugin {id} {kind.name()}", exception, u32.wrap(unsafe { workers() }))
+    var about: List<(String, String)> = [
+        (String("Plugin"), id.copy()),
+        (String("Handler"), handler.copy()),
+        (String("Fault"), String(kind.name())),
+        (String("Message"), message.copy()),
+        (String("Took"), "{micros} µs"),
+        (String("Faults in window"), "{count}"),
+        (String("Disabled"), "{disabled}"),
+    ]
+    if let caught = p {
+        about.push((String("Thread"), caught.thread.copy()))
+        about.push((String("Location"), caught.location.copy()))
+        for f in caught.context {
+            about.push((String("While"), "{f}"))
+        }
+    }
+    c.add_category(String("Plugin fault"), about)
+    let now = unsafe { Timestamp.now() }
+    let time = now.date_time(unsafe { now.local_offset() })
+    let base = "plugin-{file_time(time)}-{id}"
+    var name = "{base}.txt"
+    var n = 2
+    while exists("{dir}/{name}") {
+        name = "{base}-{n}.txt"
+        n += 1
+    }
+    return c.save("{dir}/{name}", dir.copy(), ReportKind.Crash, time, u64.wrap(now.unix_ms) * 1000000)
+}

@@ -98,3 +98,33 @@ Calcite separa las actualizaciones dentro de la misma versión de los saltos a u
 - `upgrade` (o `upgrade <version>`) sube a una versión más reciente de Minecraft (rechaza retrocesos). Por defecto guarda una copia del mundo en `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` la omite), incluye actualizaciones de plugins cuando la tienda esté disponible (`--no-plugins` las omite), desconecta a los jugadores indicando la nueva versión y arranca el binario actualizado. Usa `upgrade check` para listar versiones más recientes de Minecraft.
 
 El descubrimiento de versiones consulta `https://calcitemc.com/api/releases.json` para evitar el límite de la API de GitHub en IPs de hosting compartido, mientras que los archivos y sumas SHA-256 se descargan directamente desde GitHub Releases. Configura `auto-update=off|check|apply` (`check` por defecto), `auto-update-when=anytime|empty` y `auto-upgrade=false` en `calcite.properties`.
+
+## Plugins {#plugins}
+
+Los plugins van en `plugins/`, junto a `server.properties`:
+
+| Qué | Se carga como |
+| --- | --- |
+| `name.calcite` | Un paquete: un zip con `plugin.toml`, `native/<sistema>.so`, `.dll` o `.dylib`, y opcionalmente `plugin.wasm`, `src/`, `data/` y `assets/` |
+| `name.so`, `name.dll`, `name.dylib` | Una biblioteca nativa, con su `plugin.toml` como `name.toml` al lado si lo tiene |
+| Una carpeta con `plugin.toml` y `calx.toml` | Código fuente de confianza, que se compila si `compile-source-plugins` está activado o el servidor arranca con `--dev`, y se guarda en `cache/plugins/` |
+
+Los nombres de las entradas del paquete no pueden repetirse. El límite es de 512 MiB tanto en disco como una vez descomprimido, con un máximo de 128 MiB por entrada y 1 MiB para `plugin.toml`. Un plugin nativo puede registrar hasta 128 líneas y 64 KiB por llamada, contando los saltos de línea dentro de los mensajes.
+
+Se leen en paralelo al arrancar el servidor y se cargan en el orden que piden sus dependencias, y la consola indica cuánto tardó cada uno. Un plugin que entra en pánico o supera `plugin-tick-budget-ms` se detiene sin detener el servidor y escribe `crash-reports/plugin-<hora>-<id>.txt`. Tras `plugin-fault-limit` fallos así en `plugin-fault-window-seconds`, se desactiva y se avisa a los operadores en el chat.
+
+Las capacidades que un plugin no obtiene solo con pedirlas se conceden en `plugins/capabilities.toml`, donde también se le pueden dar presupuestos propios (si el archivo existe pero no se puede leer o analizar, no se carga ningún plugin hasta corregirlo):
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+Abrir una biblioteca nativa precompilada puede ejecutar código antes de que Calcite la inspeccione. Añade el ID del plugin a `trusted-plugins` solo si confías en el binario, tanto si viene suelto como en un paquete `.calcite`. Usa el ID del manifiesto o, para una biblioteca suelta sin manifiesto, el del mensaje de rechazo. Los plugins de confianza reciben todas las capacidades que solicitan.
+
+Durante el desarrollo, añade a `trusted-source-plugins` solo los ID de los plugins cuyo código fuente sea de confianza, separados por comas. Esto permite compilar con `--safe-only` sin conceder permisos adicionales ni autorizar bibliotecas precompiladas. No es un entorno aislado: incluso un módulo auxiliar puede escribir archivos o detener el servidor. Si el código usa `unsafe`, `extern`, C (`[c]`) o dependencias adicionales, requiere `trusted-plugins` en su lugar.
+
+Ni `--dev` ni `compile-source-plugins` cambian la lista de confianza. Calcite la comprueba para las carpetas, el código de los paquetes y las compilaciones en caché, y coteja las bibliotecas en caché con el registro de compilación. Mantén `plugins/` y `cache/plugins/` bajo el control del servidor. Si un plugin provoca la caída del servidor, queda en cuarentena hasta que ejecutes `quarantine release <id>`.

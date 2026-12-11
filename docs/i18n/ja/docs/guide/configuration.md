@@ -98,3 +98,33 @@ Calcite では同一 Minecraft バージョン内の更新と、新しい Minecr
 - `upgrade`（または `upgrade <version>`）はより新しい Minecraft バージョンへアップグレードします（ダウングレードは拒否されます）。既定でワールドフォルダを `backups/pre-upgrade-<from>-<timestamp>/` へバックアップし（`--no-backup` で省略可）、プラグインストア公開後はプラグイン更新も含みます（`--no-plugins` で省略可）。プレイヤーに新バージョン案内を出して切断したあと、新バイナリを起動します。利用可能な新バージョン一覧は `upgrade check` で確認できます。
 
 リリース一覧の取得には `https://calcitemc.com/api/releases.json` を使うため共有ホスティングの IP でも GitHub API のレート制限を避けられ、アーカイブとチェックサム本体は GitHub Releases から直接取得します。`calcite.properties` で `auto-update=off|check|apply`（既定 `check`）、`auto-update-when=anytime|empty`、`auto-upgrade=false` を設定できます。
+
+## プラグイン {#plugins}
+
+プラグインは `server.properties` と同じ場所の `plugins/` に置きます：
+
+| 置くもの | 読み込まれ方 |
+| --- | --- |
+| `name.calcite` | バンドル：`plugin.toml`、`native/<システム>.so`、`.dll` または `.dylib` と、必要に応じて `plugin.wasm`、`src/`、`data/`、`assets/` を含む zip |
+| `name.so`、`name.dll`、`name.dylib` | ネイティブライブラリ。`plugin.toml` がある場合は隣に `name.toml` として置きます |
+| `plugin.toml` と `calx.toml` のあるフォルダー | 信頼済みのソース。`compile-source-plugins` が有効か `--dev` で起動したときにビルドされ、`cache/plugins/` にキャッシュされます |
+
+バンドル内の項目名は重複できません。バンドルのサイズは展開前も展開後も 512 MiB 以内、展開後の各項目は 128 MiB 以内（`plugin.toml` は 1 MiB 以内）です。ネイティブプラグインのログは呼び出しごとに最大 128 行、64 KiB で、メッセージ内の改行も数えます。
+
+サーバーの起動時にプラグインは並列に読み込まれ、依存関係に必要な順番でロードされます。それぞれにかかった時間はコンソールに表示されます。パニックしたり `plugin-tick-budget-ms` を超えたりしたプラグインは、サーバーを止めずにそのプラグインだけが停止され、`crash-reports/plugin-<時刻>-<id>.txt` が書き出されます。`plugin-fault-window-seconds` 以内にこうした障害が `plugin-fault-limit` 回起きると無効化され、OP にチャットで通知されます。
+
+要求だけでは得られない権限は `plugins/capabilities.toml` で付与します。プラグインごとの予算もここで設定できます（このファイルが存在するのに読み取りまたは解析できない場合、修正されるまでプラグインは読み込まれません）：
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+ビルド済みのネイティブライブラリは、開くだけで Calcite が検査する前にコードが実行されることがあります。単体でも `.calcite` バンドル内でも、バイナリを信頼できる場合に限り、プラグイン ID を `trusted-plugins` に追加してください。マニフェストの ID を使います。マニフェストのない単体ライブラリでは、読み込み拒否のメッセージに表示される ID を使います。信頼したプラグインには、要求した権限がすべて付与されます。
+
+開発時はソースを信頼できるプラグインの ID だけを `trusted-source-plugins` にカンマ区切りで指定してください。`--safe-only` でのビルドが許可されますが、ホストの追加権限やビルド済みライブラリの読み込みは許可されません。サンドボックスではないので、補助モジュールからでもファイルへの書き込みやサーバーの終了が可能です。`unsafe`、`extern`、C（`[c]`）や追加の依存関係を使う場合は、代わりに `trusted-plugins` が必要です。
+
+`--dev` も `compile-source-plugins` も信頼設定を変更しません。Calcite はフォルダー、バンドル内のソース、キャッシュ済みのビルドのいずれでも信頼設定を確認し、キャッシュしたライブラリをビルド記録と照合します。`plugins/` と `cache/plugins/` はサーバー側で管理してください。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。

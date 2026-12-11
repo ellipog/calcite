@@ -98,3 +98,33 @@ Calcite separates same-version updates from cross-version Minecraft upgrades:
 - `upgrade` (or `upgrade <version>`) upgrades to a newer Minecraft version (refusing downgrades). By default it snapshots the world folder into `backups/pre-upgrade-<from>-<timestamp>/` (`--no-backup` skips this), includes plugin upgrades once the plugin store is available (`--no-plugins` skips them), disconnects players with the new version notice, and launches the upgraded binary. Use `upgrade check` to list newer Minecraft versions.
 
 Release discovery reads `https://calcitemc.com/api/releases.json` so servers on shared hosting IPs avoid GitHub's API rate limit, while all archives and checksums are downloaded directly from GitHub Releases. Set `auto-update=off|check|apply` (`check` by default), `auto-update-when=anytime|empty`, and `auto-upgrade=false` in `calcite.properties`.
+
+## Plugins
+
+Plugins go in `plugins/`, beside `server.properties`:
+
+| What | Loads as |
+| --- | --- |
+| `name.calcite` | A bundle: a zip with `plugin.toml`, `native/<system>.so`, `.dll` or `.dylib`, and optionally `plugin.wasm`, `src/`, `data/` and `assets/` |
+| `name.so`, `name.dll`, `name.dylib` | A native library, with its `plugin.toml` as `name.toml` beside it where it has one |
+| A folder with `plugin.toml` and `calx.toml` | Trusted source, built when `compile-source-plugins` is on or the server runs with `--dev`, and cached in `cache/plugins/` |
+
+Bundles must have unique entry names and fit within 512 MiB both on disk and unpacked. Each unpacked entry is limited to 128 MiB, or 1 MiB for `plugin.toml`. A native plugin can log up to 128 lines and 64 KiB per call, counting line breaks within messages.
+
+They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server and writes `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat.
+
+Capabilities a plugin can't get on request are granted in `plugins/capabilities.toml`, which can also give a plugin its own budgets (if the file exists but can't be read or parsed, no plugins load until it's fixed):
+
+```toml
+[plugins.homes]
+grant = ["console"]
+deny = ["files"]
+tick-budget-ms = 20
+heap-mb = 512
+```
+
+Opening a prebuilt native library can run code before Calcite can inspect it. Only add a plugin ID to `trusted-plugins` if you trust its binary, whether loose or in a `.calcite` bundle. Use the manifest ID or, for a loose library without a manifest, the ID in the refusal message. Trusted plugins get every capability they request.
+
+For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
+
+Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.

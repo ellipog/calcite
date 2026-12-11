@@ -17,7 +17,7 @@ import std.fs.{absolute, make_dir_all, write}
 import std.time.{DateTime}
 import java.uuid.{Uuid}
 import server.suppressed.{Suppressed}
-import std.panic.{Context, Panic}
+import std.panic.{Context, Panic, push_context, push_context_values}
 import world.entity_classes.{ENTITY_CLASSES}
 import world.pos.{BlockPos}
 
@@ -286,6 +286,8 @@ pub struct LevelPlace {
 /// - `function`, with its ID after it: the function's place among the server's;
 /// - `command`, with what was run after it: who ran it, 0 the console, 1 RCON, 2 a player, 3 a
 ///   function's trace, 4 a command block and 5 a command block minecart.
+/// - `plugin:<id>:<handler>`: a plugin's call (CAL-1563), with any ID suffix that doesn't fit
+///   in the frame packed into one number, so `/quarantine` keeps the whole ID.
 ///
 /// The text after a frame's kind is cut where Calx cuts a frame, at 64 bytes in all (CAL-1048).
 pub struct Culprit {
@@ -334,6 +336,20 @@ fn most_values(kind: String) -> usize {
 /// ran a command but not what to keep from running.
 pub const CULPRITS: [str; 7] = ["entity", "block_entity", "block_tick", "fluid_tick", "random_tick", "command_block", "function"]
 
+/// Push one frame, leaving room for both colons in the runtime's 64 bytes. The remaining
+/// 1 to 8 ASCII bytes fit in a positive i64 and survive the supervisor's text round trip.
+pub fn push_plugin_context(id: String, handler: String) {
+    if id.len() <= 56 {
+        push_context("plugin:{id}:{handler}")
+        return
+    }
+    var tail = 0i64
+    for b in id[56..].to_bytes() {
+        tail = (tail << 8) | i64(b)
+    }
+    push_context_values("plugin:{id[..56]}:", [tail])
+}
+
 /// The innermost frame of `frames` that names what the server thread was doing, with the level it
 /// was in, or none where none does.
 pub fn culprit_of(frames: List<Context>) -> Culprit? {
@@ -345,6 +361,19 @@ pub fn culprit_of(frames: List<Context>) -> Culprit? {
         }
     }
     for c in frames {
+        if c.what.starts_with("plugin:") {
+            var text = c.what[7..].copy()
+            if c.what.len() == 64 and c.what.ends_with(":") and c.values.len() == 1 {
+                text = text[..56].copy()
+                for shift in [56i64, 48, 40, 32, 24, 16, 8, 0] {
+                    let b = u8.wrap(c.values[0] >> shift)
+                    if b != 0 {
+                        text.push(rune(b))
+                    }
+                }
+            }
+            return some(Culprit { kind: String("plugin"), values: c.values.copy(), level: level, text: text })
+        }
         let (kind, text) = frame_kind(c.what)
         var known = kind == "command"
         for k in CULPRITS {
@@ -480,6 +509,10 @@ pub fn panic_report(p: Panic, levels: List<LevelPlace>, functions: List<String>,
                 _ => "Unknown",
             }
             category = some((String("Command being run"), [(String("Source"), String(who)), (String("Command"), c.text.copy())]))
+        } else if c.kind == "plugin" {
+            title = String("Running plugin")
+            let (id, handler) = if let colon = c.text.find(":") { (c.text[..colon].copy(), c.text[colon + 1..].copy()) } else { (c.text.copy(), String()) }
+            category = some((String("Plugin being run"), [(String("Plugin"), id), (String("Handler"), handler)]))
         } else if c.kind == "level" {
             title = String("Exception ticking world")
         }

@@ -1,0 +1,418 @@
+/// Native plugins (P7.2, P7.4, CAL-1563): opening a shared library `calx build --plugin` built,
+/// or one written in another language against `calcite_v1.h`, checking trust before mapping it,
+/// binding it to this program's runtime so its calls run in a plugin heap with a budget
+/// (CLX-623), and handing it its `CalciteHostV1` table.
+///
+/// Source-only trust permits only a local `--safe-only` build. Once open, a Calx
+/// plugin's `calx_plugin_info` descriptor must be of a version this host reads. A source-only
+/// build must have a descriptor with `fuel` set and `trusted_required` clear.
+/// Then `calcite_v1_plugin_abi` gives the ABI it was
+/// built against, refused for another major version (D35), and it must have
+/// `calcite_v1_bind`, `calcite_v1_on_load` and `calcite_v1_on_call`.
+module plugin.native
+
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CtxToken}
+import plugin.host.{HostBox, LogLine}
+import plugin.isolation.{FUEL_PER_MS, native_heap}
+import plugin.native_v1.{table}
+import plugin.source_compiler.{Compiled}
+import server.crash.{push_plugin_context}
+import std.c.{CLibrary}
+import std.panic.{pop_context}
+import std.plugin.{bind}
+
+extern "C" fn strlen(s: *const u8) -> usize
+
+/// The `calx_plugin_descriptor` version this host reads.
+pub const CALX_PLUGIN_ABI_VERSION: u32 = 1
+/// How long `calcite_v1_plugin_abi` and `calcite_v1_bind` may each run when a library opens, in
+/// milliseconds.
+pub const OPEN_BUDGET_MS: i64 = 100
+
+/// What a Calx plugin's `calx_plugin_info` says of it.
+pub struct Descriptor {
+    pub abi_version: u32
+    /// Whether code outside `std` and its blessed modules uses `unsafe` or `extern`.
+    pub trusted_required: bool
+    /// Whether it counts ticks, so a budget can stop it.
+    pub fuel: bool
+    pub calx_version: String
+    pub name: String
+    pub version: String
+}
+
+/// The loader can supply a prebuilt library or the result of a host build.
+pub enum NativeInput {
+    Prebuilt(String)
+    Local(Compiled)
+}
+
+/// Why a native library didn't load.
+pub enum OpenError {
+    HeapUnavailable
+    /// It needs trust and isn't in `trusted-plugins`.
+    Untrusted(String)
+    /// It was built for another `calcite_v1` version: the major and minor it asked for.
+    Api(u32, u32)
+    /// Anything else, in words.
+    Failed(String)
+}
+
+impl Display for OpenError {
+    fn show(self) {
+        match self {
+            OpenError.HeapUnavailable => print("can't reserve a native plugin heap"),
+            OpenError.Untrusted(why) => print("needs trust: {why}"),
+            OpenError.Api(major, minor) => print("built for calcite_v1 {major}.{minor}, and this host has {ABI_MAJOR}.{ABI_MINOR}"),
+            OpenError.Failed(why) => print(why),
+        }
+    }
+}
+
+/// An open library, before either the Calx runtime or the SDK has been bound.
+pub struct MappedLib {
+    lib: CLibrary
+    path: String
+    id: String
+    trusted: bool
+    bind_entry: u64
+}
+
+/// A native plugin's library, bound and handed its table, with the addresses of its entry
+/// points. The library stays open for as long as the server runs, as its runtime may have
+/// threads and memory of its own; disabling a plugin stops calling it.
+pub struct NativeLib {
+    lib: CLibrary
+    /// The library's file.
+    pub path: String
+    /// Its descriptor, where it's a Calx plugin.
+    pub descriptor: Descriptor?
+    /// The ABI version it was built against, as `major << 16 | minor`.
+    pub abi: u32
+    // The host state its table points at, and the table, kept as long as it's loaded.
+    host: HostBox
+    table: List<u64>
+    on_load: u64
+    on_call: u64
+    on_unload: u64
+}
+
+// A C string's bytes at the address `at`, or empty for 0.
+fn c_text(at: u64) -> String {
+    if at == 0 {
+        return String()
+    }
+    var out: List<u8> = []
+    unsafe {
+        let cell: [u64; 1] = [at]
+        let p = cell.as_ptr().cast<*const u8>().read()
+        let n = strlen(p)
+        for i in 0..n {
+            out.push(p.add(i).read())
+        }
+    }
+    return String.from_utf8(out) ?? String()
+}
+
+// The descriptor that the `calx_plugin_info` at the address `info` gives.
+fn descriptor_of(info: u64) -> Descriptor ! String {
+    unsafe {
+        let cell: [u64; 1] = [info]
+        let f = cell.as_ptr().cast<extern "C" fn() -> *const u8>().read()
+        return try read_descriptor(f())
+    }
+}
+
+/// `p` must be null or point to a readable eight-byte header. For a supported version and
+/// size, the declared descriptor and any non-null C strings must also be readable.
+pub unsafe fn read_descriptor(p: *const u8) -> Descriptor ! String {
+    unsafe {
+        if p.is_null() {
+            fail "its calx_plugin_info gave no descriptor"
+        }
+        let head = p.cast<u32>()
+        let abi = head.read()
+        let size = head.add(1).read()
+        if abi != CALX_PLUGIN_ABI_VERSION {
+            fail "its descriptor is version {abi}, and this host reads version {CALX_PLUGIN_ABI_VERSION}"
+        }
+        if size < 48 {
+            fail "its descriptor is {size} bytes, too small for version {CALX_PLUGIN_ABI_VERSION}"
+        }
+        let texts = p.add(16).cast<u64>()
+        return Descriptor {
+            abi_version: abi,
+            trusted_required: p.add(8).read() != 0,
+            fuel: p.add(9).read() != 0,
+            calx_version: c_text(texts.read()),
+            name: c_text(texts.add(1).read()),
+            version: c_text(texts.add(2).read()),
+        }
+    }
+}
+
+// The address of `name` in `lib`, or 0 where it hasn't one.
+fn symbol_addr(lib: CLibrary, name: str) -> u64 {
+    if not lib.has(String(name)) {
+        return 0
+    }
+    return unsafe { u64(lib.symbol(String(name)).addr()) }
+}
+
+// Even looking up a descriptor can run constructors. Never use it to authorize mapping.
+fn map_library(input: NativeInput, trusted: bool, trusted_source: bool = false) -> (CLibrary, String) ! OpenError {
+    let path = match input {
+        NativeInput.Prebuilt(p) => {
+            if not trusted {
+                fail OpenError.Untrusted(String("it is a prebuilt native library"))
+            }
+            p.copy()
+        },
+        NativeInput.Local(build) => {
+            if not trusted and not trusted_source {
+                fail OpenError.Untrusted(String("native source is not sandboxed"))
+            }
+            if not trusted and not build.is_safe_only() {
+                fail OpenError.Untrusted(String("it was built with --allow-unsafe"))
+            }
+            build.library_path()
+        },
+    }
+    let lib = match unsafe { CLibrary.open(path.copy()) } {
+        ok(l) => l,
+        err(e) => fail OpenError.Failed("can't open {path}: {e}"),
+    }
+    return (lib, path)
+}
+
+/// What `calx_plugin_info` says of a trusted loose library.
+pub fn peek(path: String, id: String, trusted: bool) -> Descriptor? ! String {
+    push_plugin_context(id, "peek")
+    let result = match inspect(path, trusted) {
+        ok(d) => d,
+        err(e) => {
+            pop_context()
+            fail e
+        },
+    }
+    pop_context()
+    return result
+}
+
+fn inspect(file: String, trusted: bool) -> Descriptor? ! String {
+    let (lib, path) = match map_library(NativeInput.Prebuilt(file.copy()), trusted) {
+        ok(l) => l,
+        err(e) => fail "{e}",
+    }
+    let info = symbol_addr(lib, "calx_plugin_info")
+    if info == 0 {
+        return none
+    }
+    return match descriptor_of(info) {
+        ok(d) => some(d),
+        err(e) => fail "{path}: {e}",
+    }
+}
+
+impl MappedLib {
+    pub fn open(input: NativeInput, id: String, trusted: bool, trusted_source: bool = false) -> MappedLib ! OpenError {
+        push_plugin_context(id, "open")
+        let result = match MappedLib.open_inner(input, id, trusted, trusted_source) {
+            ok(lib) => lib,
+            err(e) => {
+                pop_context()
+                fail e
+            },
+        }
+        pop_context()
+        return result
+    }
+
+    fn open_inner(input: NativeInput, id: String, trusted: bool, trusted_source: bool) -> MappedLib ! OpenError {
+        let (lib, path) = try map_library(input, trusted, trusted_source)
+        let entry = symbol_addr(lib, "calcite_v1_bind")
+        if entry == 0 {
+            fail OpenError.Failed(String("it has no calcite_v1_bind"))
+        }
+        return MappedLib { lib: lib, path: path, id: id.copy(), trusted: trusted, bind_entry: entry }
+    }
+
+    /// Aliases of one mapping share this entry and the SDK's static table pointer.
+    pub fn bind_address(self) -> u64 {
+        return self.bind_entry
+    }
+
+    pub fn start(own self, granted: u64, features: u64) -> NativeLib ! OpenError {
+        push_plugin_context(self.id, "open")
+        let result = match self.start_inner(granted, features) {
+            ok(lib) => lib,
+            err(e) => {
+                pop_context()
+                fail e
+            },
+        }
+        pop_context()
+        return result
+    }
+
+    fn start_inner(own self, granted: u64, features: u64) -> NativeLib ! OpenError {
+        let open_heap = native_heap(1048576) else fail OpenError.HeapUnavailable
+        let lib = self.lib
+        let trusted = self.trusted
+        var descriptor: Descriptor? = none
+        if lib.has(String("calx_plugin_info")) {
+            let d = match descriptor_of(symbol_addr(lib, "calx_plugin_info")) {
+                ok(d) => d,
+                err(e) => fail OpenError.Failed(e),
+            }
+            if d.trusted_required and not trusted {
+                fail OpenError.Untrusted(String("it was built with --allow-unsafe and uses unsafe or extern"))
+            }
+            if not d.fuel and not trusted {
+                fail OpenError.Untrusted(String("it doesn't count ticks, so no budget can stop it"))
+            }
+            if let err(e) = unsafe { bind(lib) } {
+                fail OpenError.Failed("can't bind it to this host: {e}")
+            }
+            if not lib.has(String("calx_init")) {
+                fail OpenError.Failed(String("it has no calx_init"))
+            }
+            unsafe {
+                lib.symbol(String("calx_init")).to_fn<extern "C" fn()>()()
+            }
+            descriptor = some(d)
+        } else if not trusted {
+            fail OpenError.Untrusted(String("it isn't a Calx plugin, so it can't be checked"))
+        }
+        if not lib.has(String("calcite_v1_plugin_abi")) {
+            fail OpenError.Failed(String("it has no calcite_v1_plugin_abi, so it isn't a Calcite plugin"))
+        }
+        let abi_entry = symbol_addr(lib, "calcite_v1_plugin_abi")
+        let abi = match open_heap.run(|| run_plugin_abi(abi_entry), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
+            ok(a) => a,
+            err(stop) => fail OpenError.Failed("calcite_v1_plugin_abi stopped: {stop}"),
+        }
+        let (major, minor) = (abi >> 16, abi & 0xffff)
+        if major != ABI_MAJOR {
+            fail OpenError.Api(major, minor)
+        }
+        for name in ["calcite_v1_on_load", "calcite_v1_on_call"] {
+            if not lib.has(String(name)) {
+                fail OpenError.Failed("it has no {name}")
+            }
+        }
+        let host = HostBox.new(self.id, granted, features)
+        let t = table(host.addr(), features)
+        let bind_entry = self.bind_entry
+        let table_addr = unsafe { u64(t.as_ptr().addr()) }
+        let bound = match open_heap.run(|| run_bind(bind_entry, table_addr), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
+            ok(b) => b,
+            err(stop) => fail OpenError.Failed("calcite_v1_bind stopped: {stop}"),
+        }
+        if bound == 0 {
+            fail OpenError.Failed(String("it refused the host table at calcite_v1_bind"))
+        }
+        let on_load = symbol_addr(lib, "calcite_v1_on_load")
+        let on_call = symbol_addr(lib, "calcite_v1_on_call")
+        let on_unload = symbol_addr(lib, "calcite_v1_on_unload")
+        return NativeLib {
+            lib: lib,
+            path: self.path,
+            descriptor: descriptor,
+            abi: abi,
+            host: host,
+            table: t,
+            on_load: on_load,
+            on_call: on_call,
+            on_unload: on_unload,
+        }
+    }
+}
+
+impl NativeLib {
+    /// Opens a single library outside the loader's batch, ready for `on_load`.
+    pub fn open(input: NativeInput, id: String, granted: u64, features: u64, trusted: bool, trusted_source: bool = false) -> NativeLib ! OpenError {
+        let mapped = try MappedLib.open(input, id, trusted, trusted_source)
+        return try mapped.start(granted, features)
+    }
+
+    /// The address of `calcite_v1_on_load`, for `run_load`.
+    pub fn load_entry(self) -> u64 {
+        return self.on_load
+    }
+
+    /// The address of `calcite_v1_on_call`, for `run_call`.
+    pub fn call_entry(self) -> u64 {
+        return self.on_call
+    }
+
+    /// The address of `calcite_v1_on_unload`, or 0 where it has none.
+    pub fn unload_entry(self) -> u64 {
+        return self.on_unload
+    }
+
+    /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
+    /// its call is given.
+    pub fn begin(mut self, scope: u32, load: bool, input: List<u8>) -> CtxToken {
+        return self.host.begin(scope, load, input)
+    }
+
+    /// Ends the invocation, so its token is stale.
+    pub fn end(mut self) {
+        self.host.end()
+    }
+
+    /// The lines it logged since this was last asked.
+    pub fn take_logs(mut self) -> List<LogLine> {
+        return self.host.take_logs()
+    }
+
+    /// What its last call set as its output.
+    pub fn output(self) -> List<u8> {
+        return self.host.output()
+    }
+
+    /// How many words its host table has, which it keeps while it's loaded.
+    pub fn table_words(self) -> usize {
+        return self.table.len()
+    }
+}
+
+/// Calls `calcite_v1_on_load` or `calcite_v1_on_unload` at `entry` with `token`. A function, not a
+/// closure, so a plugin's call can make it.
+pub fn run_entry(entry: u64, token: u64) -> i32 {
+    unsafe {
+        let cell: [u64; 1] = [entry]
+        let f = cell.as_ptr().cast<extern "C" fn(u64) -> i32>().read()
+        return f(token)
+    }
+}
+
+/// Calls `calcite_v1_on_call` at `entry`.
+pub fn run_call(entry: u64, token: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    unsafe {
+        let cell: [u64; 1] = [entry]
+        let f = cell.as_ptr().cast<extern "C" fn(u64, u32, u64, u32) -> i32>().read()
+        return f(token, kind, target, input_len)
+    }
+}
+
+// Calls `calcite_v1_plugin_abi` at `entry`.
+fn run_plugin_abi(entry: u64) -> u32 {
+    unsafe {
+        let cell: [u64; 1] = [entry]
+        let f = cell.as_ptr().cast<extern "C" fn() -> u32>().read()
+        return f()
+    }
+}
+
+// Calls `calcite_v1_bind` at `entry` with the host table at `table_addr`.
+fn run_bind(entry: u64, table_addr: u64) -> u32 {
+    unsafe {
+        let cell: [u64; 1] = [entry]
+        let f = cell.as_ptr().cast<extern "C" fn(*const u64) -> u32>().read()
+        let ptr_cell: [u64; 1] = [table_addr]
+        let p = ptr_cell.as_ptr().cast<*const u64>().read()
+        return f(p)
+    }
+}
