@@ -1,6 +1,6 @@
 ---
 title: Benchmarks
-description: How Calcite's server is timed with 100 bot players, generating a world with Terralith and Terratonic beside vanilla, Paper and C2ME on the same machine, and without them, with Mojang's own client joining and flying at 25 and 100 times vanilla's speed, and with its light engine against vanilla's, and its region runtime on 1 to 3 threads, how to run each, and the results.
+description: How Calcite's server is timed with 100 bot players, generating a world with Terralith and Terratonic beside vanilla, Paper and C2ME on the same machine, and without them, with Mojang's own client joining and flying at 25 and 100 times vanilla's speed, and with its light engine against vanilla's, and its region runtime on 1 to 32 threads, how to run each, and the results.
 ---
 
 # Benchmarks
@@ -11,7 +11,7 @@ Five, each run on the server's release build:
 - [worldgen](#worldgen-benchmark), which times generating a world with Terralith and Terratonic, set up as C2ME's own benchmark is, beside vanilla, Paper and C2ME on the same machine, and without the packs;
 - [a real client](#a-real-client), Mojang's own, joining a new world at view distance 32 and flying over it at 25 and 100 times vanilla's speed, with the server's memory;
 - [light](#light), Calcite's light engine against vanilla's;
-- [regions](#regions), the runtime that ticks regions in parallel, on 1, 2 and 3 threads.
+- [regions](#regions), the runtime that ticks regions in parallel, on 1 to 32 threads.
 
 ## Bot benchmark
 
@@ -230,20 +230,24 @@ Both engines' light came out the same in every workload. A flat world's light is
 ## Regions
 
 ```sh
-calx run --release src/rig/regions_bench.calx                     # 1, 2 and 3 threads, 3 runs each
-calx run --release src/rig/regions_bench.calx -- --threads 1,4 --csv regions.csv
+calx run --release src/rig/regions_bench.calx                     # 1 to 32 threads, 3 runs each
+calx run --release src/rig/regions_bench.calx -- --threads 1,4 --players 16 --csv regions.csv
 ```
 
-[`regions_bench.calx`](../src/rig/regions_bench.calx) times `server.regions`, the runtime that ticks regions in parallel ([D2272](../docs/decisions.md), [CAL-101](https://acta.aaenz.no/aaen-studios/calcite#CAL-101)), on the simulated world its lockstep test uses (`src/test/support/region_sim.calx`), not on the server: the game's own tick still runs as one region. Eight players stand 40 chunks apart on a grid, each a region of their own with a view of 12 chunks. 300 bodies start around each, and every tick each body moves, does 600 rounds of xorshift, and now and then makes another, taking an entity ID, a unique seed and a loot draw from the lent state; bodies that cross into another region's chunks are handed off at the barrier, and each region mails the others in its dimension. Each thread count runs the same script 3 times after 40 ticks of warm-up, 300 ticks timed, and the world's digest must be the same after every tick on every thread count, or the run stops.
+[`regions_bench.calx`](../src/rig/regions_bench.calx) times `server.regions`, the runtime that ticks regions in parallel ([D2272](../docs/decisions.md), [CAL-101](https://acta.aaenz.no/aaen-studios/calcite#CAL-101)), on the simulated world its lockstep test uses (`src/test/support/region_sim.calx`), not on the server: the game's own tick still runs as one region. 64 players stand 40 chunks apart on an 8 by 8 grid, each a region of their own with a view of 12 chunks. 150 bodies start around each, and every tick each body moves, does 600 rounds of xorshift, and now and then makes another, taking an entity ID, a unique seed and a loot draw from the lent state; bodies that cross into another region's chunks are handed off at the barrier, and each region mails the others in its dimension. Each thread count runs the same script 3 times after 40 ticks of warm-up, 300 ticks timed, and the world's digest must be the same after every tick on every thread count, or the run stops.
 
 ### Results
 
-On an i9-13900K under Linux, at commit 569b7c2 with Calx 0.1.0-nightly.202612091728, the median of 3 runs each, while other work kept the machine's load average near 30:
+On an i9-13900K (8 performance cores with 2 threads each, 16 efficiency cores) under Linux, at commit 569b7c2 with Calx 0.1.0-nightly.202612091728, the median of 3 runs each, while other work kept the machine's load average near 10:
 
 | Threads | MSPT, mean | MSPT, p99 | Barrier, mean | Speed-up |
 | --- | --- | --- | --- | --- |
-| 1 | 3.590 ms | 5.999 ms | 0.007 ms | 1.00× |
-| 2 | 1.847 ms | 3.359 ms | 0.006 ms | 1.94× |
-| 3 | 1.354 ms | 2.201 ms | 0.006 ms | 2.65× |
+| 1 | 14.303 ms | 24.045 ms | 0.084 ms | 1.00× |
+| 2 | 7.338 ms | 12.109 ms | 0.081 ms | 1.95× |
+| 4 | 3.781 ms | 6.370 ms | 0.074 ms | 3.78× |
+| 8 | 2.111 ms | 3.637 ms | 0.074 ms | 6.78× |
+| 16 | 1.274 ms | 2.163 ms | 0.068 ms | 11.23× |
+| 24 | 1.028 ms | 1.977 ms | 0.083 ms | 13.91× |
+| 32 | 1.182 ms | 2.428 ms | 0.099 ms | 12.10× |
 
-The world came out the same on each, after each of the 340 ticks, with 8,664 bodies at the end and 3 of them in no region's chunks, so the global actor's. The barrier, which collects the mail, adopts the handoffs, lays out the regions and lends the state again, costs under 0.01 ms with eight regions.
+The world came out the same on each, after each of the 340 ticks, with 35,469 bodies at the end and 11 of them in no region's chunks, so the global actor's. The barrier, which collects the mail, adopts the handoffs, lays out the regions and lends the state again, costs under 0.1 ms with 64 regions. Past 16 threads the rest runs on efficiency cores and on what the machine's other work leaves, and at 32 the threads contend with that work, so the tick gets slower again; an earlier sweep the same minute measured 1.60×, 3.27×, 11.25×, 12.94× and 9.99× at 2, 4, 16, 24 and 32 threads, so the numbers past 16 move a few tenths with the load.
