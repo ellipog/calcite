@@ -13,14 +13,19 @@ module plugin.native
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CtxToken}
 import plugin.host.{HostBox, LogLine}
+import plugin.isolation.{FUEL_PER_MS}
 import plugin.native_v1.{table}
 import std.c.{CLibrary}
-import std.plugin.{bind}
+import std.panic.{pop_context, push_context}
+import std.plugin.{Heap, bind}
 
 extern "C" fn strlen(s: *const u8) -> usize
 
 /// The `calx_plugin_descriptor` version this host reads.
 pub const CALX_PLUGIN_ABI_VERSION: u32 = 1
+/// How long `calcite_v1_plugin_abi` and `calcite_v1_bind` may each run when a library opens, in
+/// milliseconds.
+pub const OPEN_BUDGET_MS: i64 = 100
 
 /// What a Calx plugin's `calx_plugin_info` says of it.
 pub struct Descriptor {
@@ -182,9 +187,11 @@ impl NativeLib {
             if not lib.has(String("calx_init")) {
                 fail OpenError.Failed(String("it has no calx_init"))
             }
+            push_context("plugin:{id}:open")
             unsafe {
                 lib.symbol(String("calx_init")).to_fn<extern "C" fn()>()()
             }
+            pop_context()
             descriptor = some(d)
         } else if not trusted {
             fail OpenError.Untrusted(String("it isn't a Calx plugin, so it can't be checked"))
@@ -192,7 +199,19 @@ impl NativeLib {
         if not lib.has(String("calcite_v1_plugin_abi")) {
             fail OpenError.Failed(String("it has no calcite_v1_plugin_abi, so it isn't a Calcite plugin"))
         }
-        let abi = unsafe { lib.symbol(String("calcite_v1_plugin_abi")).to_fn<extern "C" fn() -> u32>()() }
+        let open_heap = Heap.new(1048576)
+        let abi_entry = symbol_addr(lib, "calcite_v1_plugin_abi")
+        var abi: u32 = 0
+        var abi_stop: String? = none
+        push_context("plugin:{id}:open")
+        match open_heap.run(|| run_plugin_abi(abi_entry), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
+            ok(a) => abi = a,
+            err(stop) => abi_stop = some("calcite_v1_plugin_abi stopped: {stop}"),
+        }
+        pop_context()
+        if let why = abi_stop {
+            fail OpenError.Failed(why)
+        }
         let (major, minor) = (abi >> 16, abi & 0xffff)
         if major != ABI_MAJOR or minor > ABI_MINOR {
             fail OpenError.Api(major, minor)
@@ -204,7 +223,19 @@ impl NativeLib {
         }
         let host = HostBox.new(id.copy(), granted, features)
         let t = table(host.addr(), features)
-        let bound = unsafe { lib.symbol(String("calcite_v1_bind")).to_fn<extern "C" fn(*const u64) -> u32>()(t.as_ptr()) }
+        let bind_entry = symbol_addr(lib, "calcite_v1_bind")
+        let table_addr = unsafe { u64(t.as_ptr().addr()) }
+        var bound: u32 = 0
+        var bind_stop: String? = none
+        push_context("plugin:{id}:open")
+        match open_heap.run(|| run_bind(bind_entry, table_addr), fuel: OPEN_BUDGET_MS * FUEL_PER_MS) {
+            ok(b) => bound = b,
+            err(stop) => bind_stop = some("calcite_v1_bind stopped: {stop}"),
+        }
+        pop_context()
+        if let why = bind_stop {
+            fail OpenError.Failed(why)
+        }
         if bound == 0 {
             fail OpenError.Failed(String("it refused the host table at calcite_v1_bind"))
         }
@@ -282,5 +313,25 @@ pub fn run_call(entry: u64, token: u64, kind: u32, target: u64, input_len: u32) 
         let cell: [u64; 1] = [entry]
         let f = cell.as_ptr().cast<extern "C" fn(u64, u32, u64, u32) -> i32>().read()
         return f(token, kind, target, input_len)
+    }
+}
+
+// Calls `calcite_v1_plugin_abi` at `entry`.
+fn run_plugin_abi(entry: u64) -> u32 {
+    unsafe {
+        let cell: [u64; 1] = [entry]
+        let f = cell.as_ptr().cast<extern "C" fn() -> u32>().read()
+        return f()
+    }
+}
+
+// Calls `calcite_v1_bind` at `entry` with the host table at `table_addr`.
+fn run_bind(entry: u64, table_addr: u64) -> u32 {
+    unsafe {
+        let cell: [u64; 1] = [entry]
+        let f = cell.as_ptr().cast<extern "C" fn(*const u64) -> u32>().read()
+        let ptr_cell: [u64; 1] = [table_addr]
+        let p = ptr_cell.as_ptr().cast<*const u64>().read()
+        return f(p)
     }
 }

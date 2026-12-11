@@ -34,6 +34,7 @@ import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.source_compiler.{Request, calx_version, compile}
 import std.fs.{is_dir, list, remove_dir_all}
+import std.panic.{pop_context, push_context}
 import std.path.{join}
 import std.plugin.{Stop}
 import std.time.{Instant}
@@ -129,6 +130,8 @@ pub enum Problem {
     OnLoadFault(String)
     /// `/quarantine` holds it.
     Quarantined
+    /// `plugins/capabilities.toml` couldn't be read or parsed, in words.
+    Policy(String)
 }
 
 /// What the loader has to say: what the server logs, and tells the operators.
@@ -249,6 +252,46 @@ pub fn order(ms: List<Manifest>) -> Ordered {
         }
     }
     spread(ms, hard, mut problem)
+    var reachable: List<bool> = []
+    for _ in 0..n {
+        reachable.push(false)
+    }
+    loop {
+        var progressed = false
+        for i in 0..n {
+            if reachable[i] or problem[i] != none {
+                continue
+            }
+            var ready = true
+            for j in hard[i] {
+                if not reachable[j] {
+                    ready = false
+                    break
+                }
+            }
+            if ready {
+                reachable[i] = true
+                progressed = true
+            }
+        }
+        if not progressed {
+            break
+        }
+    }
+    var stuck: List<String> = []
+    for i in 0..n {
+        if not reachable[i] and problem[i] == none {
+            stuck.push(ms[i].id.copy())
+        }
+    }
+    if not stuck.is_empty() {
+        stuck.sort()
+        for i in 0..n {
+            if not reachable[i] and problem[i] == none {
+                problem[i] = some(Problem.Cycle(stuck.copy()))
+            }
+        }
+    }
     var done: List<bool> = []
     for _ in 0..n {
         done.push(false)
@@ -270,21 +313,25 @@ pub fn order(ms: List<Manifest>) -> Ordered {
                 pick = some(i)
             }
         }
+        if pick == none {
+            for i in 0..n {
+                if done[i] or problem[i] != none {
+                    continue
+                }
+                var ready = true
+                for j in hard[i] {
+                    if not done[j] {
+                        ready = false
+                    }
+                }
+                if ready and (pick == none or ms[i].id < ms[pick!].id) {
+                    pick = some(i)
+                }
+            }
+        }
         let i = pick else break
         done[i] = true
         out.push(i)
-    }
-    var stuck: List<String> = []
-    for i in 0..n {
-        if not done[i] and problem[i] == none {
-            stuck.push(ms[i].id.copy())
-        }
-    }
-    stuck.sort()
-    for i in 0..n {
-        if not done[i] and problem[i] == none {
-            problem[i] = some(Problem.Cycle(stuck.copy()))
-        }
     }
     var failed: List<(usize, Problem)> = []
     for i in 0..n {
@@ -356,17 +403,35 @@ impl PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes }
         let (found, unreadable) = discover(host.settings.dir.copy())
+        var refused = 0usize
         for u in unreadable {
             host.notices.push(Notice.Refused(host.settings.dir.copy(), Problem.Unreadable(u.copy())))
+            refused += 1
         }
         let policy = match Policy.load(join(host.settings.dir.copy(), CAPABILITIES_FILE), host.settings.trusted.copy(), host.settings.budgets) {
             ok(p) => p,
             err(e) => {
-                host.notices.push(Notice.Refused(String(CAPABILITIES_FILE), Problem.Unreadable(e)))
-                Policy { trusted: host.settings.trusted.copy(), defaults: host.settings.budgets }
+                if found.is_empty() {
+                    host.notices.push(Notice.Refused(String(CAPABILITIES_FILE), Problem.Policy(e)))
+                } else {
+                    for a in found {
+                        let who = match a.manifest.copy() {
+                            some(text) => match Manifest.parse(text) {
+                                ok(m) => m.id,
+                                err(_) => a.path.copy(),
+                            },
+                            none => id_from_file(a.path.copy()),
+                        }
+                        host.notices.push(Notice.Refused(who, Problem.Policy(e.copy())))
+                        refused += 1
+                    }
+                }
+                let took = unsafe { Instant.now() }.nanos_since(began) / 1000
+                host.notices.push(Notice.Summary(0, refused, took))
+                return host
             },
         }
-        var candidates = host.check(found, policy)
+        var candidates = host.check(found, policy, mut refused)
         var manifests: List<Manifest> = []
         for c in candidates {
             manifests.push(c.manifest.copy())
@@ -376,7 +441,6 @@ impl PluginHost {
             candidates[i].problem = some(p.copy())
         }
         host.prepare(mut candidates)
-        var refused = 0usize
         for c in candidates {
             if let p = c.problem.copy() {
                 host.notices.push(Notice.Refused(c.manifest.id.copy(), p))
@@ -401,7 +465,7 @@ impl PluginHost {
 
     // Step 2: each artifact's manifest parsed and checked, its ID unique and not quarantined, and
     // its capabilities decided.
-    fn check(mut self, found: List<Artifact>, policy: Policy) -> List<Candidate> {
+    fn check(mut self, found: List<Artifact>, policy: Policy, refused: mut usize) -> List<Candidate> {
         var out: List<Candidate> = []
         var seen = Map<String, String>()
         for a in found {
@@ -410,6 +474,7 @@ impl PluginHost {
                     ok(m) => m,
                     err(e) => {
                         self.notices.push(Notice.Refused(a.path.copy(), Problem.Unreadable(e)))
+                        refused += 1
                         continue
                     },
                 },
@@ -417,19 +482,23 @@ impl PluginHost {
             }
             if let p = id_problem(m.id.copy()) {
                 self.notices.push(Notice.Refused(a.path.copy(), Problem.Unreadable(p)))
+                refused += 1
                 continue
             }
             if seen.contains(m.id.copy()) {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.Duplicate(seen[m.id.copy()].copy())))
+                refused += 1
                 continue
             }
             seen.insert(m.id.copy(), a.path.copy())
             if self.settings.quarantined.contains(m.id.copy()) {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.Quarantined))
+                refused += 1
                 continue
             }
             if let (major, minor) = m.api_problem() {
                 self.notices.push(Notice.Refused(m.id.copy(), Problem.Api(major, minor)))
+                refused += 1
                 continue
             }
             let d = policy.decide(m.id.copy(), m.capabilities.copy())
@@ -554,6 +623,13 @@ impl PluginHost {
             self.load_order.push(id.copy())
         } else {
             p.guard.disable()
+            match p.backend {
+                Backend.Foreign(r, handle) => {
+                    self.runtimes[r].unload(handle)
+                    p.backend = Backend.None
+                },
+                _ => {},
+            }
         }
         self.plugins.push(p)
         return ok_load
@@ -847,14 +923,21 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, handler: String, entry
         },
         Backend.Foreign(r, handle) => {
             let ms = p.guard.budget_ms(budget)
-            let start = unsafe { Instant.now() }
-            var returned: i32? = none
-            var stop: Stop? = none
-            match runtimes[r].call(handle, entry, scope, kind, subject, input, ms) {
-                ok(s) => returned = some(s),
-                err(e) => stop = some(e),
+            if p.guard.disabled or ms <= 0 {
+                Outcome { status: none, fault: none, micros: 0 }
+            } else {
+                push_context("plugin:{p.manifest.id}:{handler}")
+                let start = unsafe { Instant.now() }
+                var returned: i32? = none
+                var stop: Stop? = none
+                match runtimes[r].call(handle, entry, scope, kind, subject, input, ms) {
+                    ok(s) => returned = some(s),
+                    err(e) => stop = some(e),
+                }
+                let ns = unsafe { Instant.now() }.nanos_since(start)
+                pop_context()
+                p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
             }
-            p.guard.settle(handler, budget, status_faults, ms, returned, stop, unsafe { Instant.now() }.nanos_since(start))
         },
         Backend.None => Outcome { status: none, fault: none, micros: 0 },
     }

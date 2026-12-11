@@ -86,12 +86,23 @@ maps = "*"
         ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n[dependencies]\na = \"1\"", "can't depend on itself"),
         ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n[dependencies]\nb = \">>1\"", "isn't a version requirement"),
         ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = \"all\"", "capabilities is a list"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"--allow-unsafe\"", "can't start with `-`"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"--allow-unsafe.calx\"", "can't start with `-`"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"../evil.calx\"", "can't leave the plugin folder"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"sub/../../evil.calx\"", "can't leave the plugin folder"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"/etc/evil.calx\"", "must be a relative path"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"\\\\evil.calx\"", "must be a relative path"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"C:evil.calx\"", "must be a relative path"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"foo.txt\"", "must end with `.calx`"),
+        ("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"\"", "can't be empty"),
     ] {
         match Manifest.parse(String(text)) {
             ok(_) => panic("`{text}` should be refused"),
             err(e) => check(e.contains(want), "`{text}` is refused saying `{want}`, not `{e}`"),
         }
     }
+    let nested_main = Manifest.parse(String("id = \"a\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nmain = \"src/main.calx\"\n"))!
+    check(nested_main.main == "src/main.calx", "a relative main path inside the plugin folder is allowed")
     check(id_problem(String("ok-id_2")) == none and id_problem(String("")) != none and id_problem(String("a b")) != none, "plugin IDs")
 }
 
@@ -194,6 +205,16 @@ fn ordering() {
     check(problem_of(ob, 2) == some(Problem.Version(String("d"), String("^2"), String("1.5.0"))), "a dependency at the wrong version")
     check(problem_of(ob, 4) == some(Problem.Cycle([String("e"), String("f"), String("g")])), "a cycle, and what waits on it")
     check(problem_of(ob, 7) == none, "a soft dependency at the wrong version is left out")
+    let soft_cycle: List<Manifest> = [
+        mf("a", "1.0.0", "[soft-dependencies]\nb = \"*\""),
+        mf("b", "1.0.0", "[dependencies]\nc = \"*\""),
+        mf("c", "1.0.0", "[dependencies]\nb = \"*\""),
+    ]
+    let osc = order(soft_cycle.copy())
+    check(ids_of(soft_cycle, osc.order) == [String("a")], "a soft dependency on a cycle still loads: {ids_of(soft_cycle, osc.order)}")
+    check(problem_of(osc, 0) == none, "a has no problem")
+    check(problem_of(osc, 1) == some(Problem.Cycle([String("b"), String("c")])), "b fails with just the cycle")
+    check(problem_of(osc, 2) == some(Problem.Cycle([String("b"), String("c")])), "c fails with just the cycle")
 }
 
 fn zip_of(files: List<(String, List<u8>)>) -> List<u8> {
@@ -387,6 +408,7 @@ fn notice_texts() {
         Problem.Version(String("d"), String("^1"), String("2.0.0")), Problem.Cycle([String("a"), String("b")]), Problem.DependencyFailed(String("d")),
         Problem.Untrusted(String("w")), Problem.NoRuntime(String("wasm")), Problem.CompileDisabled, Problem.CompileFailed(String("e")),
         Problem.LoadFailed(String("e")), Problem.OnLoad(-7), Problem.OnLoadFault(String("e")), Problem.Quarantined,
+        Problem.Policy(String("e")),
     ]
     for loc in Locale.all() {
         for n in all {
@@ -423,18 +445,46 @@ name = "p"
 [dependencies]
 calcite = { path = "../sdk" }
 other = { path = "x" }
-"#), String("/srv/plugins/sdk"))!
+"#), String("/srv/plugins/sdk"), true)!
     let doc = toml.parse(pointed)!
     check(doc.path(String("dependencies.calcite.path")) == some(toml.Toml.Str(String("/srv/plugins/sdk"))), "the SDK dependency is pointed at the local SDK:\n{pointed}")
-    check(doc.path(String("dependencies.other.path")) != none and doc.path(String("package.name")) != none, "the rest is kept")
-    let added = toml.parse(point_at_sdk(String("[package]\nname = \"p\"\n"), String("/s"))!)!
+    check(doc.path(String("dependencies.other.path")) != none and doc.path(String("package.name")) != none, "the rest is kept for a trusted plugin")
+    let added = toml.parse(point_at_sdk(String("[package]\nname = \"p\"\nallow_unsafe_modules = [\"calcite.abi\", \"evil\"]\n"), String("/s"), false)!)!
     check(added.path(String("dependencies.calcite.path")) != none, "a calx.toml without dependencies gets the SDK")
+    check(added.path(String("package.allow_unsafe_modules")) == some(toml.Toml.Array([toml.Toml.Str(String("calcite.abi"))])), "an untrusted plugin can only bless calcite.abi")
+    for (bad_toml, want) in [
+        ("[package]\nname = \"p\"\n[c]\nsources = [\"a.c\"]\n", "trusted-plugins"),
+        ("[package]\nname = \"p\"\n[c.linux]\nlibraries = [\"m\"]\n", "trusted-plugins"),
+        ("[package]\nname = \"p\"\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\nother = \{ path = \"x\" \}\n", "trusted-plugins"),
+    ] {
+        match point_at_sdk(String(bad_toml), String("/s"), false) {
+            ok(_) => panic("untrusted calx.toml should be refused:\n{bad_toml}"),
+            err(e) => check(e.contains(want), "untrusted calx.toml refused saying `{want}`, not `{e}`"),
+        }
+    }
+    for bad_main in ["--allow-unsafe", "../evil.calx", "foo.txt"] {
+        match compile(Request {
+            id: String("p"),
+            dir: dir.copy(),
+            main: String(bad_main),
+            trusted: false,
+            calx: String("calx"),
+            calx_version: String("0"),
+            sdk: dir.copy(),
+            cache: scratch.copy(),
+        }) {
+            ok(_) => panic("compile should refuse bad main `{bad_main}`"),
+            err(e) => check(e.contains("main"), "compile refuses bad main `{bad_main}`: {e}"),
+        }
+    }
 }
 
 // A runtime for `.wasm` plugins that answers from what it's asked, for the loader's `Runtime`
 // path: kind 4 panics, kind 5 fails, anything else gives its target back.
 struct FakeRuntime {
-    loaded: u64 = 0
+    next_handle: u64 = 0
+    bad_load: u64 = 0
+    log: Sender<String>
 }
 
 impl Runtime for FakeRuntime {
@@ -453,17 +503,29 @@ impl Runtime for FakeRuntime {
         if m.id == "broken" {
             fail "it won't instantiate"
         }
-        self.loaded += 1
-        return self.loaded
+        self.next_handle += 1
+        if m.id == "bad_load" {
+            self.bad_load = self.next_handle
+        }
+        return self.next_handle
     }
 
     fn call(mut self, handle: u64, entry: Entry, scope: u32, kind: u32, subject: u64, input: List<u8>, budget_ms: i64) -> i32 ! Stop {
         _ = scope
         _ = input
         _ = budget_ms
-        if entry != Entry.Call {
+        if entry == Entry.Load {
+            self.log.send("load:{handle}")
+            if handle == self.bad_load {
+                return -1
+            }
             return 0
         }
+        if entry == Entry.Unload {
+            self.log.send("unload_entry:{handle}")
+            return 0
+        }
+        self.log.send("call:{handle}:{kind}")
         if kind == 4 {
             fail Stop.Panicked(Panic { message: String("wasm trap"), location: String("plugin.wasm"), thread: String("Server thread"), trace: String(), context: [] })
         }
@@ -474,14 +536,86 @@ impl Runtime for FakeRuntime {
     }
 
     fn unload(mut self, handle: u64) {
-        _ = handle
-        self.loaded -= 1
+        self.log.send("unload:{handle}")
     }
+}
+
+fn drain_events(rx: mut Receiver<String>) -> List<String> {
+    var out: List<String> = []
+    while let ev = rx.next() {
+        out.push(ev)
+    }
+    return out
+}
+
+fn summary_of(ns: List<Notice>) -> (usize, usize)? {
+    for n in ns {
+        if let Notice.Summary(loaded, refused, _) = n {
+            return some((loaded, refused))
+        }
+    }
+    return none
+}
+
+fn policy_fail_closed(scratch: String) {
+    let dir = join(scratch.copy(), "bad_policy")
+    make_dir_all(join(dir.copy(), "src_p"))!
+    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.a]\ngrant = [\"flying\"]\n"))!
+    write(join(dir.copy(), "wasmy.wasm"), [0u8, 97, 115, 109])!
+    write_text(join(dir.copy(), "src_p/plugin.toml"), String("id = \"src_p\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    write_text(join(dir.copy(), "src_p/calx.toml"), String("[package]\nname = \"src_p\"\nversion = \"1.0.0\"\n"))!
+    var rx = Receiver<String>()
+    var s = Settings {}
+    s.dir = dir.copy()
+    s.cache = join(scratch.copy(), "bad_policy_cache")
+    var host = PluginHost.start(s, [FakeRuntime { log: rx.sender() }])
+    let ns = host.take_notices()
+    check(host.load_order.is_empty(), "malformed capabilities.toml loads no plugins: {host.load_order}")
+    var wasmy_policy = false
+    var src_policy = false
+    if let p = refusal(ns.copy(), "wasmy") {
+        if let Problem.Policy(msg) = p {
+            wasmy_policy = msg.contains("flying")
+        }
+    }
+    if let p = refusal(ns.copy(), "src_p") {
+        if let Problem.Policy(msg) = p {
+            src_policy = msg.contains("flying")
+        }
+    }
+    check(wasmy_policy and src_policy, "every plugin is refused with Problem.Policy")
+    check(summary_of(ns) == some((0usize, 2usize)), "summary counts both policy refusals")
+    check(drain_events(mut rx).is_empty(), "no runtime calls happen when policy fails")
+}
+
+fn summary_refusals(scratch: String) {
+    let dir = join(scratch.copy(), "check_refusals")
+    make_dir_all(dir.copy())!
+    write(join(dir.copy(), "broken.calcite"), String("not a zip").to_bytes())!
+    write(join(dir.copy(), "bad_manifest.wasm"), [0u8])!
+    write_text(join(dir.copy(), "bad_manifest.toml"), String("version = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    write(join(dir.copy(), "quar.wasm"), [0u8])!
+    write_text(join(dir.copy(), "quar.toml"), String("id = \"quar\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    write(join(dir.copy(), "quar_dup.wasm"), [0u8])!
+    write_text(join(dir.copy(), "quar_dup.toml"), String("id = \"quar\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    write(join(dir.copy(), "bad_api.wasm"), [0u8])!
+    write_text(join(dir.copy(), "bad_api.toml"), String("id = \"bad_api\"\nversion = \"1.0.0\"\napi_version = \"99.0\"\n"))!
+    var s = Settings {}
+    s.dir = dir.copy()
+    s.cache = join(scratch.copy(), "check_refusals_cache")
+    s.quarantined = [String("quar")]
+    var host = PluginHost.start(s, [])
+    let ns = host.take_notices()
+    check(host.load_order.is_empty(), "nothing loads")
+    check(summary_of(ns.copy()) == some((0usize, 5usize)), "summary counts discover and check refusals: {summary_of(ns)}")
+    check(not entries(Notice.Summary(0, 5, 100), Locale.En, 5, 60).is_empty(), "summary logs when only refusals happened")
 }
 
 fn foreign_runtime(scratch: String) {
     let dir = join(scratch.copy(), "wasm_plugins")
     make_dir_all(dir.copy())!
+    write(join(dir.copy(), "bad_load.wasm"), [0u8, 97, 115, 109])!
+    write_text(join(dir.copy(), "bad_load.toml"), String("id = \"bad_load\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
     write(join(dir.copy(), "wasmy.wasm"), [0u8, 97, 115, 109])!
     write(join(dir.copy(), "broken.wasm"), [0u8, 97, 115, 109])!
     write_text(join(dir.copy(), "broken.toml"), String("id = \"broken\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
@@ -492,18 +626,33 @@ fn foreign_runtime(scratch: String) {
     s.fault_limit = 2
     var none_host = PluginHost.start(s.copy(), [])
     check(none_host.load_order.is_empty() and refusal(none_host.take_notices(), "wasmy") == some(Problem.NoRuntime(String("wasm"))), "a .wasm without a runtime is refused")
-    var host = PluginHost.start(s.copy(), [FakeRuntime {}])
+    var rx = Receiver<String>()
+    var host = PluginHost.start(s.copy(), [FakeRuntime { log: rx.sender() }])
     let ns = host.take_notices()
     check(host.load_order == [String("wasmy")], "a runtime loads what it accepts: {host.load_order}")
-    check(refusal(ns, "broken") == some(Problem.LoadFailed(String("it won't instantiate"))), "a runtime's refusal")
+    check(refusal(ns.copy(), "broken") == some(Problem.LoadFailed(String("it won't instantiate"))), "a runtime's refusal")
+    check(refusal(ns.copy(), "bad_load") == some(Problem.OnLoad(-1)), "a foreign plugin whose on_load fails is refused")
+    let start_events = drain_events(mut rx)
+    check(start_events.contains(String("unload:1")), "a foreign plugin whose on_load fails is unloaded immediately: {start_events}")
     let i = host.find(String("wasmy"))!
-    check(host.plugins[i].runtime == "fake" and host.call(i, String("c"), SCOPE_GLOBAL, Budget.Tick, 1, 41, []).status == some(42), "its calls go through the runtime")
+    check(host.plugins[i].runtime == "fake" and host.call(i, String("c"), SCOPE_GLOBAL, Budget.Tick, 1, 40, []).status == some(42), "its calls go through the runtime")
+    _ = drain_events(mut rx)
+    _ = host.plugins[i].guard.settle(String("drain"), Budget.Tick, false, 10, some(0), none, 10000000)
+    let spent = host.call(i, String("spent"), SCOPE_GLOBAL, Budget.Tick, 1, 1, [])
+    check(spent.status == none and spent.fault == none and spent.micros == 0, "a spent tick budget skips the foreign runtime without a fault")
+    check(drain_events(mut rx).is_empty(), "no runtime call happened after the tick budget was spent")
+    host.new_tick()
     let trapped = host.call(i, String("event:trap"), SCOPE_GLOBAL, Budget.Tick, 4, 0, [])
     let f = trapped.fault!
     check(f.kind == FaultKind.Panicked and f.message == "wasm trap" and f.report != none and not f.disabled, "a runtime's panic is a fault with a report")
     let failed = host.call(i, String("c"), SCOPE_GLOBAL, Budget.Tick, 5, 0, [])
     check(failed.fault!.disabled and not host.plugins[i].enabled, "and its faults disable it too")
+    _ = drain_events(mut rx)
+    let after_disable = host.call(i, String("after"), SCOPE_GLOBAL, Budget.Tick, 1, 1, [])
+    check(after_disable.status == none and after_disable.fault == none and drain_events(mut rx).is_empty(), "a disabled foreign plugin receives no further calls")
     host.shutdown()
+    let stop_events = drain_events(mut rx)
+    check(stop_events == [String("unload:2")], "shutdown unloads only loaded foreign plugins: {stop_events}")
     _ = host.take_notices()
 }
 
@@ -638,6 +787,34 @@ extern "C" fn abs(x: i32) -> i32
 fn on_load(ctx: u64) -> i32 {
     let n = unsafe { abs(-3) }
     return abi.log(ctx, 2, "risky {n}")
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
+    return 0
+}
+"#
+
+const SPIN_ABI: str = #"
+@export_c("calcite_v1_plugin_abi")
+fn plugin_abi() -> u32 {
+    var i: u64 = 0
+    loop {
+        i += 1
+        if i == 0 {
+            return u32.wrap(i)
+        }
+    }
+}
+
+@export_c("calcite_v1_bind")
+fn plugin_bind(_table: u64) -> u32 {
+    return 1
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(_ctx: u64) -> i32 {
+    return 0
 }
 
 @export_c("calcite_v1_on_call")
@@ -799,7 +976,7 @@ fn end_to_end(calx: String, root: String, scratch: String) {
         (String("plugin.toml"), String("id = \"bundled\"\nversion = \"2.0.0\"\napi_version = \"1.0\"\n").to_bytes()),
         ("native/{target()}.{native_ext()}", lib_bytes.copy()),
     ]))!
-    copy(again.path.copy(), join(second.copy(), "libloose.{native_ext()}"))!
+    copy(again.path.copy(), join(second.copy(), "loose.{native_ext()}"))!
     copy(risky_lib.copy(), join(second.copy(), "risky.{native_ext()}"))!
     var s2 = s.copy()
     s2.dir = second.copy()
@@ -821,6 +998,33 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     host2.shutdown()
     check(has_log(host2.take_notices(), "bundled", "bye"), "on_unload runs at shutdown")
 
+    // A plain `--plugin` whose `calcite_v1_plugin_abi` loops forever is stopped by the open budget,
+    // and the host goes on loading the other plugins.
+    let spin_dir = join(scratch.copy(), "spin_abi")
+    make_dir_all(spin_dir.copy())!
+    write_text(join(spin_dir.copy(), "spin_abi.calx"), String(SPIN_ABI))!
+    let spin_plugins = join(scratch.copy(), "spin_plugins")
+    make_dir_all(spin_plugins.copy())!
+    let spin_lib = join(spin_plugins.copy(), "spin_abi.{native_ext()}")
+    let built_spin = run(calx.copy(), [String("build"), String("--plugin"), String("spin_abi.calx"), String("-o"), spin_lib.copy()], spin_dir.copy())
+    check(built_spin.status.success() and is_file(spin_lib.copy()), "the runaway-abi plugin builds:\n{built_spin.text()}{built_spin.error_text()}")
+    copy(again.path.copy(), join(spin_plugins.copy(), "good.{native_ext()}"))!
+    var s_spin = s.copy()
+    s_spin.dir = spin_plugins.copy()
+    s_spin.cache = join(scratch.copy(), "spin_cache")
+    var host_spin = PluginHost.start(s_spin, [])
+    let ns_spin = host_spin.take_notices()
+    check(host_spin.load_order == [String("good")], "the host loads the other plugin after stopping a runaway abi: {host_spin.load_order}")
+    var spin_budget = false
+    if let p = refusal(ns_spin, "spin_abi") {
+        if let Problem.LoadFailed(msg) = p {
+            spin_budget = msg.contains("budget")
+        }
+    }
+    check(spin_budget, "a runaway calcite_v1_plugin_abi is refused mentioning the budget")
+    host_spin.shutdown()
+    _ = host_spin.take_notices()
+
     // Turned off, or quarantined, nothing is built or loaded.
     var s3 = s.copy()
     s3.compile_source = false
@@ -829,7 +1033,8 @@ fn end_to_end(calx: String, root: String, scratch: String) {
     var host3 = PluginHost.start(s3.copy(), [])
     let ns3 = host3.take_notices()
     check(host3.load_order.is_empty(), "nothing loads")
-    check(refusal(ns3, "demo") == some(Problem.CompileDisabled) and refusal(ns3, "needs_demo") == some(Problem.Quarantined), "builds off, and a quarantined plugin")
+    check(refusal(ns3.copy(), "demo") == some(Problem.CompileDisabled) and refusal(ns3.copy(), "needs_demo") == some(Problem.Quarantined), "builds off, and a quarantined plugin")
+    check(summary_of(ns3) == some((0usize, 3usize)), "summary counts quarantined, compile-disabled and untrusted refusals")
 
     match NativeLib.open(join(scratch.copy(), "nothing.so"), String("x"), 0, 1, false) {
         ok(_) => panic("a missing library doesn't open"),
@@ -853,6 +1058,8 @@ pub fn main() {
     core_host()
     notice_texts()
     source_hashes(scratch.copy())
+    policy_fail_closed(scratch.copy())
+    summary_refusals(scratch.copy())
     foreign_runtime(scratch.copy())
     if let calx = calx_path() {
         end_to_end(calx, repo_root(), scratch.copy())

@@ -111,7 +111,7 @@ Plugins go in `plugins/`, beside `server.properties`:
 
 They're read in parallel as the server starts and load in the order their dependencies need, and the console says how long each took. A plugin that panics or runs over `plugin-tick-budget-ms` is stopped without stopping the server and writes `crash-reports/plugin-<time>-<id>.txt`. After `plugin-fault-limit` such faults within `plugin-fault-window-seconds` it's disabled, and operators are told in chat.
 
-Capabilities a plugin can't get on request are granted in `plugins/capabilities.toml`, which can also give a plugin its own budgets:
+Capabilities a plugin can't get on request are granted in `plugins/capabilities.toml`, which can also give a plugin its own budgets (if the file exists but can't be read or parsed, no plugins load until it's fixed):
 
 ```toml
 [plugins.homes]
@@ -121,4 +121,4 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-Native code built with `unsafe` or `extern`, or not written in Calx, loads only for plugins listed in `trusted-plugins`. A crash in such a plugin that takes the server down is quarantined like anything else that does, so the plugin doesn't load again until `quarantine release <id>`.
+Native code built with `unsafe` or `extern`, code not written in Calx, and source plugins that compile C (`[c]`) or add extra dependencies in `calx.toml` load only for plugins listed in `trusted-plugins`. A crash in such a plugin that takes the server down is quarantined like anything else that does, so the plugin doesn't load again until `quarantine release <id>`.

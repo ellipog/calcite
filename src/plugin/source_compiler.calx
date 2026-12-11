@@ -11,6 +11,7 @@
 module plugin.source_compiler
 
 import plugin.bundle.{native_ext, target}
+import plugin.manifest.{main_problem}
 import std.bytes.{hex}
 import std.fs.{Kind, absolute, copy_dir_all, is_dir, is_file, make_dir_all, read, read_text, remove_dir_all, rename, walk, write_text}
 import std.hash.{sha256}
@@ -111,8 +112,10 @@ pub fn calx_version(calx: String) -> String? {
     }
 }
 
-/// The calx.toml `text` with its `calcite` dependency pointing at `sdk`.
-pub fn point_at_sdk(text: String, sdk: String) -> String ! String {
+/// The calx.toml `text` staged for a build against `sdk`: its `calcite` dependency points at
+/// `sdk`, and for an untrusted plugin `[package].allow_unsafe_modules` is forced to
+/// `["calcite.abi"]`, `[c]` is refused, and any dependency other than `calcite` is refused.
+pub fn point_at_sdk(text: String, sdk: String, trusted: bool) -> String ! String {
     let doc = match toml.parse(text) {
         ok(d) => d,
         err(e) => fail "calx.toml: {e}",
@@ -121,11 +124,32 @@ pub fn point_at_sdk(text: String, sdk: String) -> String ! String {
         Toml.Table(t) => t.copy(),
         _ => fail "calx.toml isn't a table",
     }
+    if not trusted and top.contains(String("c")) {
+        fail "calx.toml: [c] compiles C code, so the plugin must be in trusted-plugins"
+    }
+    if not trusted {
+        var pkg = LinkedMap<String, Toml>()
+        if top.contains(String("package")) {
+            pkg = match top[String("package")] {
+                Toml.Table(p) => p.copy(),
+                _ => fail "calx.toml: [package] is a table",
+            }
+        }
+        pkg.insert(String("allow_unsafe_modules"), Toml.Array([Toml.Str(String("calcite.abi"))]))
+        top.insert(String("package"), Toml.Table(pkg))
+    }
     var deps = LinkedMap<String, Toml>()
     if top.contains(String("dependencies")) {
         deps = match top[String("dependencies")] {
             Toml.Table(d) => d.copy(),
             _ => fail "calx.toml: [dependencies] is a table",
+        }
+    }
+    if not trusted {
+        for (dep, _) in deps {
+            if dep != "calcite" {
+                fail "calx.toml: dependency `{dep}` isn't allowed for an untrusted source plugin; add the plugin to trusted-plugins"
+            }
         }
     }
     var path_table = LinkedMap<String, Toml>()
@@ -138,6 +162,9 @@ pub fn point_at_sdk(text: String, sdk: String) -> String ! String {
 /// Builds `r`, or finds it in the cache.
 pub fn compile(r: Request) -> Compiled ! String {
     let start = unsafe { Instant.now() }
+    if let p = main_problem(r.main.copy()) {
+        fail p
+    }
     if not is_dir(r.sdk.copy()) {
         fail "there's no calcite SDK at {r.sdk}"
     }
@@ -170,7 +197,7 @@ pub fn compile(r: Request) -> Compiled ! String {
         ok(none) => fail "{r.dir}: calx.toml isn't UTF-8",
         err(e) => fail "{r.dir}: calx.toml: {e}",
     }
-    if let err(e) = write_text(manifest.copy(), try point_at_sdk(text, sdk)) {
+    if let err(e) = write_text(manifest.copy(), try point_at_sdk(text, sdk, r.trusted)) {
         fail "{manifest}: {e}"
     }
     if let err(e) = make_dir_all(dir.copy()) {

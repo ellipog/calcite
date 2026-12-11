@@ -111,7 +111,7 @@ Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 
 服务端启动时会并行读取插件，并按依赖关系所需的顺序加载，控制台会显示每个插件的耗时。插件崩溃或超出 `plugin-tick-budget-ms` 时只会停止该插件，不会影响服务端，并写出 `crash-reports/plugin-<时间>-<id>.txt`。在 `plugin-fault-window-seconds` 内出现 `plugin-fault-limit` 次此类故障后，插件会被停用，并在聊天中通知管理员。
 
-插件无法自动获得的权限在 `plugins/capabilities.toml` 中授予，也可以为插件单独设置预算：
+插件无法自动获得的权限在 `plugins/capabilities.toml` 中授予，也可以为插件单独设置预算（如果该文件存在但无法读取或解析，在修复之前不会加载任何插件）：
 
 ```toml
 [plugins.homes]
@@ -121,4 +121,4 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-使用 `unsafe` 或 `extern` 构建、或非 Calx 编写的原生代码，只有列在 `trusted-plugins` 中的插件才会加载。此类插件若导致服务端崩溃，会像其他导致崩溃的内容一样被隔离，在执行 `quarantine release <id>` 之前不会再次加载。
+使用 `unsafe` 或 `extern` 构建、非 Calx 编写的原生代码，以及在 `calx.toml` 中编译 C（`[c]`）或添加额外依赖的源码插件，只有列在 `trusted-plugins` 中的插件才会加载。此类插件若导致服务端崩溃，会像其他导致崩溃的内容一样被隔离，在执行 `quarantine release <id>` 之前不会再次加载。
