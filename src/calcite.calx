@@ -2812,11 +2812,10 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors() }) }
     }
     let bar = out.dashboard()
-    var management_thread: Thread? = none
     var jobs: Receiver<Job>? = none
     if let m = management.take() {
         let Managing { thread: t, jobs: j, to: _, waker: _ } = m
-        management_thread = some(t)
+        restarter.management = some(t)
         jobs = some(j)
     }
     // The world's lock is the restarter's while the server runs, as a hot restart hands it on
@@ -2871,7 +2870,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     if let q = query.take() {
         q.stop(mut out)
     }
-    if let t = management_thread.take() {
+    if let t = restarter.management.take() {
         network.close_management()
         t.join()
     }
@@ -3083,6 +3082,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
     var rpc_jobs = jobs
     var bar = dashboard
     var waiting_empty_update: String? = none
+    var waiting_restart_update: String? = none
     var update_restart_pending = false
     var timed = match bar {
         some(_) => true,
@@ -3128,6 +3128,9 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         // for what comes, which wakes the poll (CAL-539, CAL-501).
         if wait == 0 and not network.stopping() and network.gate_shut(before) {
             wait = 10
+        }
+        if restarter.prewarming() and wait > 5 {
+            wait = 5
         }
         net.poll(wait, mut events)
         // A hot restart's program says it's running once it has run a while, and takes a stop signal
@@ -3244,6 +3247,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                             } else if auto and auto_update_when == "empty" and network.players_online() > 0 {
                                 waiting_empty_update = some(tag.copy())
                                 say(mut out, Level.Info, updater_waiting_empty(loc, tag.copy(), true), Look.Plain)
+                            } else if network.restart_in_progress() {
+                                waiting_restart_update = some(tag.copy())
                             } else {
                                 update_restart_pending = true
                                 network.ask_restart(RestartAsk.Here)
@@ -3257,7 +3262,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                 }
                 updater = some(up)
             }
-            if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 {
+            if waiting_empty_update != none and not network.stopping() and network.players_online() == 0 and (os() == "windows" or not network.restart_in_progress()) {
                 let tag = waiting_empty_update.take() ?? String()
                 let loc = out.locale()
                 if os() == "windows" {
@@ -3270,6 +3275,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
                     network.ask_restart(RestartAsk.Here)
                 }
             }
+            if waiting_restart_update != none and not network.stopping() and not network.restart_in_progress() {
+                _ = waiting_restart_update.take()
+                update_restart_pending = true
+                network.ask_restart(RestartAsk.Here)
+            }
             // A hot restart asked for runs between ticks, the watchdog told it's no stuck tick; where
             // the server runs on after it, its next tick's a tick from then (CAL-909). One asked for
             // while this server is still the new process of the last, and the old one is still there
@@ -3277,6 +3287,8 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             // One that stops before the new process warming for its restart is warm lets it go.
             if network.stopping() and restarter.prewarming() {
                 restarter.cancel_prewarm()
+                network.preflush_clear()
+                network.set_restarting(false)
             }
             if network.stopping() or not restarter.can_restart() {
                 // Kept asked for.
@@ -3300,7 +3312,7 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
             }
             // A new process warming for a restart asked for, which ran on till it's warm: the restart
             // runs now, between ticks as one asked for does (CAL-909).
-            if restarter.prewarm_ready() {
+            if restarter.prewarm_ready(mut network) {
                 if let w = watch.take() {
                     var s = w
                     s.send(Watch.Next(now + 120000000000, f32.nearest(network.tick_nanos()) / 1000000.0f32))
@@ -3421,6 +3433,11 @@ fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<Conso
         }
         // A stopping server's rescue journal removed once everything else is written (CAL-1040).
         if network.stopping() {
+            if restarter.prewarming() {
+                restarter.cancel_prewarm()
+                network.preflush_clear()
+                network.set_restarting(false)
+            }
             network.settle_journal()
         }
         if network.stopping() and network.saves_away() == 0 and (network.closing() == 0 or now >= deadline) {

@@ -1,0 +1,843 @@
+module rig.runner.touch_map
+
+// Records which Calcite functions each protocol session executes, using an instrumented release
+// build of `src/calcite.calx` (tools/touch_cc.calx + tools/touch_hook.c, CAL-669).
+//
+//     calx rig/runner/touch_map.calx [--config NAME]... [--config-file PATH] [--jobs N]
+//                                    [--out build/rig/touch-map.json] [--merge] [--unpaced]
+//                                    [--work-dir PATH] [--keep] [--allow-failures]
+//
+// 1. Compiles tools/touch_hook.c (uninstrumented) and tools/touch_cc.calx (CALX_CC wrapper with
+//    `-fsanitize-coverage=func,trace-pc-guard -fno-inline-functions -gline-tables-only`), then
+//    builds an instrumented `calcite` binary using a dedicated Calx object cache.
+// 2. Runs the selected session configurations against the instrumented `calcite` binary (without
+//    starting vanilla), capturing every reached function PC offset to a per-session touch file.
+// 3. Deduplicates all hit offsets across sessions, symbolizes them in batches with
+//    `llvm-symbolizer`, maps each `(src/**/*.calx, line)` to its canonical function name via
+//    `rig.runner.pick.index_source`, and writes compact JSON to `build/rig/touch-map.json`.
+//
+// Linux only. Uses the clang calx carries or clang on PATH, and llvm-symbolizer on PATH or
+// beside clang; TOUCH_REAL_CLANG and TOUCH_SYMBOLIZER override them.
+
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.env.{os, variable}
+import std.fs.{exists, glob, is_file, make_dir_all, read, read_text, real_path, remove_dir_all, remove_file, set_modified, write_text}
+import std.hash.{sha1}
+import std.io.{flush}
+import std.nbt.{Tag}
+import std.path
+import std.process.{Command, exit, processors, which}
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+import rig.runner.fixtures
+import rig.runner.inputs.{program_key}
+import rig.runner.pick.{FnSpan, canonical_from_linkage, empty_touch_map, fn_for_line, index_source, merge_touch_maps_with_failed, touch_map_from_json, touch_map_to_json}
+import rig.runner.pregen
+import rig.runner.roundtrip
+import rig.runner.servers.{PAUSE, RESEED, Server, build, built_key, free_port}
+import rig.runner.session_configs.{Config, FORTRESS_WORLD, PLACED_WORLD, PLAIN_WORLD, configs, fuzz_config, is_fuzz}
+import rig.runner.sessions.{bot_argv, dedupe_configs, prepare, read_config_file, write_atomic}
+import tools.repo.{die, find_calx, root, under}
+
+const BOT_SECONDS: i64 = 660
+const SYMBOLIZE_BATCH: usize = 2000
+
+/// Records Calcite function coverage per protocol session into a touch-map JSON file.
+@cli(name: "touch_map")
+struct Args {
+    /// Only record the named configuration(s); repeatable. Records all configurations if omitted.
+    config: List<String>
+    /// File containing configuration names to record, one per line.
+    config_file: String?
+    /// Parallel session workers (default: cores, at most 4).
+    jobs: usize?
+    /// Output JSON path (default: build/rig/touch-map.json).
+    out: String = "build/rig/touch-map.json"
+    /// Merge newly recorded sessions into an existing `--out` map instead of overwriting.
+    merge: bool = false
+    /// Run Calcite and the protocol bot unpaced (ticks advance as soon as gates open).
+    unpaced: bool = false
+    /// Working directory for the instrumented binary, cache, and per-session scratch folders.
+    work_dir: String?
+    /// Keep per-session scratch folders under `<work-dir>/runs` after recording.
+    keep: bool = false
+    /// Exit 0 even if some requested sessions failed to record (failed sessions are still recorded).
+    allow_failures: bool = false
+}
+
+// ---- Toolchain discovery (matching tools/stack_depth.calx) ----
+
+fn tool(var_name: String, name: String, first: String?, beside: String?) -> String {
+    if let given = variable(var_name.copy()) {
+        if not given.is_empty() {
+            return given
+        }
+    }
+    if let preferred = first {
+        if exists(preferred.copy()) {
+            return preferred.copy()
+        }
+    }
+    if let found = which(name.copy()) {
+        return found
+    }
+    if let near = beside {
+        let there = path.join(path.parent_dir(near) ?? String("."), name.copy())
+        if exists(there.copy()) {
+            return there
+        }
+    }
+    die("touch_map: can't find {name}; put it on PATH or set {var_name}")
+}
+
+fn calx_clang(calx: String) -> String? {
+    let real = match real_path(calx) {
+        ok(p) => p,
+        err(_) => return none,
+    }
+    let bin = path.parent_dir(real) ?? String(".")
+    let home = path.parent_dir(bin) ?? String(".")
+    return some(path.join(home, "toolchain/bin/clang"))
+}
+
+fn runtime_dir(calx: String) -> String {
+    let real = match real_path(calx.copy()) {
+        ok(p) => p,
+        err(e) => die("touch_map: finding {calx}: {e}"),
+    }
+    var dir = path.parent_dir(real) ?? String(".")
+    loop {
+        let rt = path.join(dir.copy(), "runtime")
+        if exists(path.join(rt.copy(), "calx_rt.h")) {
+            return rt
+        }
+        let up = path.parent_dir(dir.copy()) ?? dir.copy()
+        if up == dir {
+            die("touch_map: no runtime/calx_rt.h above {calx}")
+        }
+        dir = up
+    }
+}
+
+fn file_hash(file: String, extra: String) -> String {
+    var bytes = match read(file.copy()) {
+        ok(b) => b,
+        err(e) => die("touch_map: reading {file}: {e}"),
+    }
+    bytes.extend(extra.to_bytes())
+    return hex(sha1(bytes))
+}
+
+fn compiler_id(clang: String, runtime: String) -> String {
+    let raw = match Command.new(clang.copy()).arg("--version").read() {
+        ok(v) => v,
+        err(e) => die("touch_map: running {clang} --version: {e}"),
+    }
+    var parts: List<String> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if not trimmed.is_empty() and not trimmed.starts_with("InstalledDir:") {
+            parts.push(trimmed.copy())
+        }
+    }
+    let version = parts.join("|")
+    let header = file_hash(path.join(runtime, "calx_rt.h"), String(""))
+    return "{version}|{header}"
+}
+
+fn must(c: Command, what: String) {
+    match c.output() {
+        ok(o) => {
+            if not o.status.success() {
+                die("touch_map: {what} failed:\n{o.text()}{o.error_text()}")
+            }
+        },
+        err(e) => die("touch_map: {what}: {e}"),
+    }
+}
+
+fn made_dir(dir: String) {
+    if let err(e) = make_dir_all(dir.copy()) {
+        die("touch_map: making {dir}: {e}")
+    }
+}
+
+/// Builds (or reuses cached) instrumented `src/calcite.calx` binary under `work`.
+pub fn build_instrumented_calcite(calx: String, clang: String, runtime: String, work: String) -> String {
+    made_dir(work.copy())
+    let id = compiler_id(clang.copy(), runtime)
+
+    // 1. Compile uninstrumented tools/touch_hook.c.
+    let hook_src = under(String("tools/touch_hook.c"))
+    let hook_hash = file_hash(hook_src.copy(), id.copy())[..12].copy()
+    let hook = path.join(work.copy(), "touch_hook-{hook_hash}.o")
+    if not exists(hook.copy()) {
+        must(Command.new(clang.copy()).args(["-c", "-O2", "-fPIC", hook_src.copy(), "-o", hook.copy()]), String("compiling tools/touch_hook.c"))
+    }
+    if let ok(old_hooks) = glob(path.join(work.copy(), "touch_hook-*.o")) {
+        for f in old_hooks {
+            if f != hook {
+                if let err(_) = remove_file(f) {}
+            }
+        }
+    }
+
+    // 2. Build tools/touch_cc.calx with a stable mtime so Calx reuses cached objects across runs.
+    let cc_src = under(String("tools/touch_cc.calx"))
+    let cc_hash = file_hash(cc_src.copy(), id.copy())[..12].copy()
+    let cc = path.join(work.copy(), "touch-cc-{cc_hash}")
+    if not exists(cc.copy()) {
+        must(Command.new(calx.copy()).args(["build", "--release", "tools/touch_cc.calx", "-o", cc.copy()]).dir(root()), String("building tools/touch_cc.calx"))
+    }
+    if let ok(old_ccs) = glob(path.join(work.copy(), "touch-cc-*")) {
+        for f in old_ccs {
+            if f != cc {
+                if let err(_) = remove_file(f) {}
+            }
+        }
+    }
+    if let err(e) = set_modified(cc.copy(), Timestamp { unix_ms: 1767225600000 }) {
+        die("touch_map: setting {cc}'s time: {e}")
+    }
+
+    // 3. Build instrumented src/calcite.calx into `<work>/calcite` with a dedicated Calx cache.
+    let exe_path = path.join(work.copy(), "calcite")
+    let key_path = "{exe_path}.key"
+    let key = program_key(under(String("src/calcite.calx")), calx.copy(), [String("touch-v1"), id, hook_hash, cc_hash])
+    if is_file(exe_path.copy()) and built_key(key_path.copy()) == some(key.copy()) {
+        println("touch_map: reusing instrumented calcite ({key[..12]})")
+        flush()
+        return exe_path
+    }
+    if is_file(key_path.copy()) {
+        if let err(_) = remove_file(key_path.copy()) {}
+    }
+
+    let cache_dir = match variable(String("TOUCH_CALX_CACHE")) {
+        some(c) => if c.is_empty() { path.join(work.copy(), "calx-cache") } else { c },
+        none => path.join(work.copy(), "calx-cache"),
+    }
+    made_dir(cache_dir.copy())
+
+    let began = unsafe { Instant.now() }
+    println("touch_map: building instrumented src/calcite.calx...")
+    flush()
+    let cmd = Command.new(calx.copy()).args([String("build"), String("--release"), String("src/calcite.calx"), String("-o"), exe_path.copy()]).dir(root()).env(String("CALX_CC"), cc).env(String("CALX_LTO"), String("0")).env(String("CALX_CACHE"), cache_dir).env(String("TOUCH_REAL_CLANG"), clang).env(String("TOUCH_HOOK_OBJ"), hook)
+    must(cmd, String("building instrumented src/calcite.calx"))
+    if let err(e) = write_text(key_path, key) {
+        die("touch_map: writing key: {e}")
+    }
+    let secs = unsafe { Instant.now() }.secs_since(began)
+    println("touch_map: built instrumented calcite in {secs:.1}s")
+    flush()
+    return exe_path
+}
+
+// ---- Running instrumented Calcite sessions ----
+
+fn tick_speed(c: Config) -> i32 {
+    var speed = 3
+    for r in c.rules {
+        if r.name == "minecraft:random_tick_speed" {
+            if let Tag.Int(v) = r.value {
+                speed = v
+            }
+        }
+    }
+    return speed
+}
+
+fn calcite_argv_for(server: String, c: Config) -> List<String> {
+    var argv: List<String> = [server.copy()]
+    if c.tape {
+        var reseed = "{RESEED}"
+        for (level, at) in c.reseed_in {
+            reseed = "{reseed},{level}={at}"
+        }
+        argv.extend([String("--rng-tape"), String("tape.txt"), String("--rng-reseed"), reseed])
+        let speed = tick_speed(c)
+        if speed > 0 {
+            argv.extend([String("--rng-ticks"), "{speed}"])
+        }
+    }
+    return argv
+}
+
+/// Parsed contents of a touch file written by tools/touch_hook.c.
+pub struct TouchFile {
+    pub exe_path: String
+    pub offsets: List<String>
+}
+
+/// Parses a touch file written by tools/touch_hook.c, failing when `# overflow` is present so
+/// truncated coverage is never silently accepted.
+pub fn parse_touch_file(text: String) -> TouchFile ! String {
+    var exe_path = String("")
+    var offsets: List<String> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line == "# overflow" or line.starts_with("# overflow ") {
+            let rest = line["# overflow".len()..].trim()
+            let detail = if rest.is_empty() { String("") } else { " ({rest} hits recorded)" }
+            fail "touch file overflowed hit buffer{detail}; coverage is truncated"
+        }
+        if line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("exe ") {
+            exe_path = line[4..].trim().copy()
+        } else if line.starts_with("0x") {
+            offsets.push(line.copy())
+        }
+    }
+    return TouchFile { exe_path: exe_path, offsets: offsets }
+}
+
+struct SessionJob {
+    name: String
+    cfg: Config
+    port: i64
+}
+
+struct SessionResult {
+    name: String
+    exe: String
+    offsets: List<String>
+    seconds: f64
+    error: String?
+}
+
+struct SessionWorker {
+    calcite_bin: String
+    bot_bin: String
+    runs_dir: String
+    unpaced: bool
+    keep: bool
+    tasks: Receiver<SessionJob>
+    done: Sender<SessionResult>
+}
+
+fn run_one_session(calcite_bin: String, bot_bin: String, runs_dir: String, unpaced: bool, keep: bool, job: SessionJob) -> SessionResult {
+    let began = unsafe { Instant.now() }
+    let run_root = path.join(runs_dir, job.name.copy())
+    let folder = path.join(run_root.copy(), "calcite")
+    let touch_file = path.join(run_root.copy(), "touch.txt")
+
+    // Always remove any stale touch.txt from a previous run (including with --keep) before
+    // starting the server so truncated or leftover coverage can never be read back.
+    if exists(touch_file.copy()) {
+        if let err(e) = remove_file(touch_file.copy()) {
+            return SessionResult {
+                name: job.name.copy(),
+                exe: calcite_bin.copy(),
+                offsets: [],
+                seconds: unsafe { Instant.now() }.secs_since(began),
+                error: some("touch_map: {job.name}: removing stale {touch_file}: {e}"),
+            }
+        }
+    }
+
+    var run_cfg = job.cfg.copy()
+    run_cfg.unpaced = unpaced
+    prepare(folder.copy(), run_cfg.copy(), job.port, false)
+
+    let argv = calcite_argv_for(calcite_bin.copy(), run_cfg.copy())
+    let envs: List<(String, String)> = [(String("TOUCH_OUT"), touch_file.copy())]
+    var server = match Server.try_start_env(argv, folder.copy(), String("calcite"), envs) {
+        ok(s) => s,
+        err(msg) => {
+            if not keep and exists(run_root.copy()) {
+                if let err(_) = remove_dir_all(run_root) {}
+            }
+            return SessionResult { name: job.name.copy(), exe: calcite_bin.copy(), offsets: [], seconds: unsafe { Instant.now() }.secs_since(began), error: some(msg) }
+        },
+    }
+
+    let err_msg: String? = match run_scenarios(mut server, run_cfg, bot_bin, job.port, folder) {
+        ok => none,
+        err(msg) => some(msg),
+    }
+    server.stop()
+
+    var exe_path = calcite_bin.copy()
+    var offsets: List<String> = []
+    var final_err = err_msg
+    if final_err == none {
+        if not is_file(touch_file.copy()) {
+            final_err = some("touch_map: {job.name}: instrumented calcite did not write {touch_file}")
+        } else {
+            match read_text(touch_file.copy()) {
+                ok(opt) => {
+                    match parse_touch_file(opt ?? String("")) {
+                        ok(tf) => {
+                            if not tf.exe_path.is_empty() {
+                                exe_path = tf.exe_path
+                            }
+                            offsets = tf.offsets
+                        },
+                        err(msg) => {
+                            final_err = some("touch_map: {job.name}: {msg}")
+                        },
+                    }
+                },
+                err(e) => {
+                    final_err = some("touch_map: {job.name}: reading {touch_file}: {e}")
+                },
+            }
+        }
+    }
+
+    if not keep and exists(run_root.copy()) {
+        if let err(_) = remove_dir_all(run_root) {}
+    }
+
+    let secs = unsafe { Instant.now() }.secs_since(began)
+    return SessionResult { name: job.name.copy(), exe: exe_path, offsets: offsets, seconds: secs, error: final_err }
+}
+
+fn run_scenarios(server: mut Server, c: Config, bot_bin: String, port: i64, folder: String) ! String {
+    var at = try server.until(String("Done ("), 0, 180)
+    at = try server.until("Server empty for {PAUSE} seconds, pausing", at, 180)
+    for scenario in c.scenarios {
+        let got = try server.try_beside(bot_argv(bot_bin.copy(), c.copy(), port, scenario.copy(), folder.copy()), BOT_SECONDS)
+        if got.code != some(0i32) {
+            let why = if got.timed_out { " (timed out)" } else { "" }
+            fail "touch_map: bot failed {scenario}{why}:\n{got.stdout}{got.stderr}"
+        }
+        if server.ended_early() {
+            fail "touch_map: calcite ended during {scenario}, {server.how_ended()}:\n{server.tail(30)}"
+        }
+        if got.stdout.contains(" left at game time ") and server.said(String("joined the game"), at) {
+            at = try server.until("Server empty for {PAUSE} seconds, pausing", at, 180)
+        }
+    }
+}
+
+impl Task for SessionWorker {
+    fn run(own self) {
+        while let job = self.tasks.wait() {
+            let res = run_one_session(self.calcite_bin.copy(), self.bot_bin.copy(), self.runs_dir.copy(), self.unpaced, self.keep, job)
+            self.done.send(res)
+        }
+    }
+}
+
+// ---- Batch symbolization ----
+
+/// One symbolized PC entry from `llvm-symbolizer`.
+pub struct SymLoc {
+    pub linkage: String
+    pub file: String
+    pub line: usize
+}
+
+/// Parses `llvm-symbolizer --functions=linkage --no-inlines` output and verifies that the
+/// parsed entry count matches `expected_count` before positional zipping with input PCs.
+pub fn parse_symbolizer_output(raw: String, expected_count: usize) -> List<SymLoc> ! String {
+    var out: List<SymLoc> = []
+    let lines = raw.lines()
+    var k: usize = 0
+    while k < lines.len() {
+        let first = lines[k].trim()
+        if first.is_empty() {
+            k += 1
+            continue
+        }
+        if k + 1 >= lines.len() {
+            fail "llvm-symbolizer output truncated after linkage line '{first}'"
+        }
+        let second = lines[k + 1].trim()
+        if second.is_empty() {
+            fail "llvm-symbolizer missing location line after linkage '{first}'"
+        }
+        let (f, ln) = parse_sym_location(second.copy())
+        out.push(SymLoc { linkage: first.copy(), file: f, line: ln })
+        k += 2
+    }
+    if out.len() != expected_count {
+        fail "llvm-symbolizer returned {out.len()} entries for {expected_count} PCs"
+    }
+    return out
+}
+
+/// Runs `llvm-symbolizer --obj=exe --functions=linkage --no-inlines` in batches and returns
+/// one `SymLoc` per offset in `offsets`.
+pub fn symbolize_offsets(symbolizer: String, exe: String, offsets: List<String>) -> List<SymLoc> {
+    var out: List<SymLoc> = []
+    var start: usize = 0
+    while start < offsets.len() {
+        let end = (start + SYMBOLIZE_BATCH).min(offsets.len())
+        var batch: List<String> = []
+        for i in start..end {
+            batch.push(offsets[i].copy())
+        }
+        let raw = match Command.new(symbolizer.copy()).arg("--obj={exe}").arg("--functions=linkage").arg("--no-inlines").args(batch.copy()).read() {
+            ok(t) => t,
+            err(e) => die("touch_map: llvm-symbolizer on {exe}: {e}"),
+        }
+        let parsed = match parse_symbolizer_output(raw, batch.len()) {
+            ok(v) => v,
+            err(e) => die("touch_map: {exe}: {e}"),
+        }
+        out.extend(parsed)
+        start = end
+    }
+    return out
+}
+
+fn parse_sym_location(loc: String) -> (String, usize) {
+    // Format: `/path/to/file.calx:LINE:COL` (or `??:0:0`).
+    let last_colon = loc.find_last(":") else return (loc.copy(), 0usize)
+    let without_col = loc[..last_colon].copy()
+    let prev_colon = without_col.find_last(":") else return (without_col, 0usize)
+    let file_part = without_col[..prev_colon].copy()
+    let line_part = without_col[prev_colon + 1..].copy()
+    let ln = usize.parse(line_part) ?? 0usize
+    return (file_part, ln)
+}
+
+/// Resolves a symbolized file path to a repo-relative `src/**/*.calx` server source path,
+/// anchored strictly against `repo_root` and its canonical `real_path` (`canonical_root`).
+pub fn repo_src_rel(abs_file: String, repo_root: String, canonical_root: String) -> String? {
+    let norm = path.normalize(abs_file.replace("\\", "/")).replace("\\", "/")
+    let raw_base = path.normalize(repo_root.replace("\\", "/")).replace("\\", "/")
+    let raw_prefix = if raw_base.ends_with("/") { raw_base } else { "{raw_base}/" }
+    let canon_base = if canonical_root.is_empty() {
+        String("")
+    } else {
+        path.normalize(canonical_root.replace("\\", "/")).replace("\\", "/")
+    }
+    let canon_prefix = if canon_base.is_empty() {
+        String("")
+    } else if canon_base.ends_with("/") {
+        canon_base
+    } else {
+        "{canon_base}/"
+    }
+
+    var rel = String("")
+    if norm.starts_with(raw_prefix.copy()) {
+        rel = norm[raw_prefix.len()..].copy()
+    } else if not canon_prefix.is_empty() and norm.starts_with(canon_prefix.copy()) {
+        rel = norm[canon_prefix.len()..].copy()
+    } else if let ok(real_file) = real_path(abs_file) {
+        let real_norm = path.normalize(real_file.replace("\\", "/")).replace("\\", "/")
+        if real_norm.starts_with(raw_prefix.copy()) {
+            rel = real_norm[raw_prefix.len()..].copy()
+        } else if not canon_prefix.is_empty() and real_norm.starts_with(canon_prefix.copy()) {
+            rel = real_norm[canon_prefix.len()..].copy()
+        } else {
+            return none
+        }
+    } else {
+        return none
+    }
+
+    if not rel.starts_with("src/") or not rel.ends_with(".calx") {
+        return none
+    }
+    if rel.starts_with("src/test/") or rel.starts_with("src/rig/") {
+        return none
+    }
+    return some(rel)
+}
+
+fn git_head_commit() -> String {
+    return match Command.new(String("git")).args([String("rev-parse"), String("HEAD")]).dir(root()).output() {
+        ok(o) => if o.status.success() { o.text().trim().copy() } else { String("") },
+        err(_) => String(""),
+    }
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if os() != "linux" {
+        die("touch_map: runs on Linux")
+    }
+    let jobs = (args.jobs ?? usize(unsafe { processors() }).min(4)).max(1)
+
+    var given_configs = args.config.copy()
+    if let cf = args.config_file.copy() {
+        given_configs.extend(read_config_file(cf))
+    }
+
+    var all = configs()
+    for c in given_configs {
+        if is_fuzz(c.copy()) and not all.contains(c.copy()) {
+            all.insert(c.copy(), fuzz_config(c.copy()))
+        }
+    }
+    var all_names: List<String> = []
+    for (n, _) in all {
+        all_names.push(n.copy())
+    }
+    for g in given_configs {
+        if not all.contains(g.copy()) {
+            die("touch_map: unknown configuration '{g}'")
+        }
+    }
+    var chosen = if given_configs.is_empty() { all_names } else { dedupe_configs(given_configs) }
+
+    // Prepare every required fixture, pregen, and shared world once up front before workers start.
+    var done_fixtures = Set<String>()
+    var done_pregens = Set<String>()
+    var done_nether = Set<String>()
+    var done_plain = false
+    var done_fortress = false
+    var done_placed = false
+    var kept_configs: List<String> = []
+    var failed: List<String> = []
+    for c in chosen {
+        let cfg = all[c.copy()].copy()
+        if let fixture = cfg.fixture {
+            if not done_fixtures.contains(fixture.copy()) {
+                done_fixtures.insert(fixture.copy())
+                fixtures.make(fixture.copy(), false)
+            }
+        }
+        if not cfg.pregen.is_empty() and not done_pregens.contains(c.copy()) {
+            done_pregens.insert(c.copy())
+            pregen.make(c.copy(), cfg.copy())
+        }
+        if let w = cfg.world {
+            let level = path.join(under(w.copy()), "level.dat")
+            if w == PLAIN_WORLD and not done_plain {
+                done_plain = true
+                roundtrip.ensure_plain()
+            }
+            if w == FORTRESS_WORLD and not done_fortress {
+                done_fortress = true
+                roundtrip.ensure_fortress()
+            }
+            if w == PLACED_WORLD and not done_placed {
+                done_placed = true
+                roundtrip.ensure_placed()
+            }
+            for f in roundtrip.NETHER_FIXTURES {
+                if w == roundtrip.nether_world(f) and not done_nether.contains(String(f)) {
+                    done_nether.insert(String(f))
+                    roundtrip.ensure_nether(f)
+                }
+            }
+            if not is_file(level) {
+                println("FAIL {c}: missing world {w}")
+                failed.push(c.copy())
+                continue
+            }
+        }
+        kept_configs.push(c.copy())
+    }
+    chosen = kept_configs
+    if chosen.is_empty() and not args.allow_failures {
+        if failed.is_empty() {
+            die("touch_map: no runnable configurations selected")
+        }
+        die("touch_map: no runnable configurations selected ({failed.len()} failed: {failed.join(", ")})")
+    }
+
+    let calx = find_calx()
+    let clang = tool(String("TOUCH_REAL_CLANG"), String("clang"), calx_clang(calx.copy()), none)
+    let symbolizer = tool(String("TOUCH_SYMBOLIZER"), String("llvm-symbolizer"), none, some(clang.copy()))
+    let runtime = runtime_dir(calx.copy())
+    let work = if let wd = args.work_dir { wd.copy() } else { under(String("build/rig/touch")) }
+    let runs_dir = path.join(work.copy(), "runs")
+    made_dir(runs_dir.copy())
+
+    let start = unsafe { Instant.now() }
+    var results: List<SessionResult> = []
+    var calcite_bin = String("")
+
+    if not chosen.is_empty() {
+        calcite_bin = build_instrumented_calcite(calx, clang, runtime, work)
+        let bot_bin = build("src/rig/session.calx", "session")
+
+        // Dispatch sessions to parallel workers with distinct ports allocated on the main thread.
+        let workers = jobs.min(chosen.len())
+        let queue = Receiver<SessionJob>()
+        var done = Receiver<SessionResult>()
+        var to_workers = queue.sender()
+        var threads: List<Thread> = []
+        for _ in 0..workers {
+            threads.push(unsafe {
+                Thread.spawn(SessionWorker {
+                    calcite_bin: calcite_bin.copy(),
+                    bot_bin: bot_bin.copy(),
+                    runs_dir: runs_dir.copy(),
+                    unpaced: args.unpaced,
+                    keep: args.keep,
+                    tasks: queue.share(),
+                    done: done.sender(),
+                })
+            })
+        }
+        queue.close()
+
+        var next_idx: usize = 0
+        var in_flight: usize = 0
+        while next_idx < chosen.len() and in_flight < workers {
+            let name = chosen[next_idx].copy()
+            let port = free_port()
+            to_workers.send(SessionJob { name: name.copy(), cfg: all[name].copy(), port: port })
+            next_idx += 1
+            in_flight += 1
+        }
+
+        while in_flight > 0 {
+            let res = done.wait() ?? die("touch_map: workers stopped early")
+            in_flight -= 1
+            if let e = res.error.copy() {
+                println("FAIL {res.name} [{res.seconds:.1}s]: {e}")
+                failed.push(res.name.copy())
+            } else {
+                println("ok   {res.name} [{res.seconds:.1}s] ({res.offsets.len()} hit PCs)")
+                results.push(res)
+            }
+            flush()
+            if next_idx < chosen.len() {
+                let name = chosen[next_idx].copy()
+                let port = free_port()
+                to_workers.send(SessionJob { name: name.copy(), cfg: all[name].copy(), port: port })
+                next_idx += 1
+                in_flight += 1
+            }
+        }
+        to_workers.close()
+        while let t = threads.pop() {
+            t.join()
+        }
+    }
+
+    if not args.keep and exists(runs_dir.copy()) {
+        if let err(_) = remove_dir_all(runs_dir) {}
+    }
+
+    if results.is_empty() and not args.allow_failures {
+        die("touch_map: every session failed ({failed.len()} failed: {failed.join(", ")})")
+    }
+
+    // Deduplicate all hit offsets across sessions and symbolize in one batched pass.
+    var uniq_set = Set<String>()
+    var uniq_offsets: List<String> = []
+    var exe_for_sym = calcite_bin.copy()
+    for r in results {
+        if not r.exe.is_empty() {
+            exe_for_sym = r.exe.copy()
+        }
+        for off in r.offsets {
+            if not uniq_set.contains(off.copy()) {
+                uniq_set.insert(off.copy())
+                uniq_offsets.push(off.copy())
+            }
+        }
+    }
+
+    var offset_to_fn = Map<String, (String, String)>()
+    if not uniq_offsets.is_empty() {
+        let sym_start = unsafe { Instant.now() }
+        let locs = symbolize_offsets(symbolizer, exe_for_sym, uniq_offsets.copy())
+        if locs.len() != uniq_offsets.len() {
+            die("touch_map: llvm-symbolizer returned {locs.len()} entries for {uniq_offsets.len()} PCs")
+        }
+        let repo_root = root()
+        let canonical_root = match real_path(repo_root.copy()) {
+            ok(p) => p,
+            err(_) => repo_root.copy(),
+        }
+        var span_cache = Map<String, List<FnSpan>>()
+
+        for i in 0..uniq_offsets.len() {
+            let loc = locs[i].copy()
+            if loc.linkage.is_empty() or loc.linkage == "main" or loc.linkage == "??" {
+                continue
+            }
+            if loc.linkage.starts_with("cx_") or loc.linkage.starts_with("__") {
+                continue
+            }
+            let rel = repo_src_rel(loc.file.copy(), repo_root.copy(), canonical_root.copy()) else continue
+            if not span_cache.contains(rel.copy()) {
+                let abs = under(rel.copy())
+                let src = match read_text(abs) {
+                    ok(t) => t ?? String(""),
+                    err(_) => String(""),
+                }
+                span_cache.insert(rel.copy(), index_source(src))
+            }
+            let fn_name = fn_for_line(span_cache[rel.copy()].copy(), loc.line) ?? canonical_from_linkage(loc.linkage.copy(), rel.copy())
+            if let name = fn_name {
+                offset_to_fn.insert(uniq_offsets[i].copy(), (rel, name))
+            }
+        }
+        let sym_secs = unsafe { Instant.now() }.secs_since(sym_start)
+        println("touch_map: symbolized {uniq_offsets.len()} unique PCs -> {offset_to_fn.len()} src/ functions across {span_cache.len()} files in {sym_secs:.1}s")
+    }
+
+    // Build per-session updates map `session -> file -> functions`.
+    var updates = LinkedMap<String, LinkedMap<String, List<String>>>()
+    for r in results {
+        var file_sets = LinkedMap<String, Set<String>>()
+        for off in r.offsets {
+            if offset_to_fn.contains(off.copy()) {
+                let (rel, fn_name) = offset_to_fn[off.copy()].copy()
+                if not file_sets.contains(rel.copy()) {
+                    file_sets.insert(rel.copy(), Set<String>())
+                }
+                file_sets[rel.copy()].insert(fn_name)
+            }
+        }
+        var file_lists = LinkedMap<String, List<String>>()
+        for (rel, fn_set) in file_sets {
+            var list: List<String> = []
+            for f in fn_set {
+                list.push(f.copy())
+            }
+            list.sort()
+            file_lists.insert(rel.copy(), list)
+        }
+        updates.insert(r.name.copy(), file_lists)
+    }
+
+    let out_path = if path.is_absolute(args.out.copy()) { args.out.copy() } else { under(args.out.copy()) }
+    var base = empty_touch_map()
+    if args.merge and is_file(out_path.copy()) {
+        let existing = match read_text(out_path.copy()) {
+            ok(t) => t ?? String(""),
+            err(e) => die("touch_map: reading {out_path} for --merge: {e}"),
+        }
+        base = match touch_map_from_json(existing) {
+            ok(m) => m,
+            err(e) => die("touch_map: {out_path}: {e}"),
+        }
+    }
+
+    let merged = merge_touch_maps_with_failed(base, updates, failed.copy(), git_head_commit())
+    if let parent = path.parent_dir(out_path.copy()) {
+        if not parent.is_empty() {
+            made_dir(parent)
+        }
+    }
+    write_atomic(out_path.copy(), touch_map_to_json(merged.copy()))
+
+    var total_fns: usize = 0
+    for (_, fns) in merged.files {
+        total_fns += fns.len()
+    }
+    let elapsed = unsafe { Instant.now() }.secs_since(start)
+    let fail_note = if merged.failed_sessions.is_empty() {
+        String("")
+    } else {
+        ", {merged.failed_sessions.len()} failed"
+    }
+    println("touch_map: wrote {out_path} ({merged.sessions.len()} sessions{fail_note}, {merged.files.len()} files, {total_fns} functions) in {elapsed:.1}s")
+    if not failed.is_empty() {
+        if args.allow_failures {
+            eprintln("touch_map: warning: {failed.len()} session(s) failed and were recorded in failed_sessions: {failed.join(", ")}")
+        } else {
+            eprintln("touch_map: {failed.len()} session(s) failed: {failed.join(", ")}")
+            exit(1)
+        }
+    }
+}

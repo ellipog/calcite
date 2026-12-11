@@ -58,7 +58,7 @@ import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
-import worldgen.pieces.{Start, start_of_tag}
+import worldgen.pieces.{Start, piece_changed, start_of_tag}
 import nbt.tag.{Tag}
 import worldgen.references.{Refs, StartMap, beardifier_for, chunk_key, create_references, read_back, references_read}
 import worldgen.region.{BlockEntity, PoiChange, RegionChunk}
@@ -176,6 +176,14 @@ struct Carried {
     pending_log: List<(i32, i32, i32, bool)>
 }
 
+// Which chunks still need a mutated start kept across `renewed()` (CAL-593): `need_finish` while
+// the start's own chunk hasn't been saved with the mutation yet, and `undecorated` for every
+// other chunk intersecting a mutated piece that hasn't finished decorating yet.
+struct ChangedWatch {
+    need_finish: bool
+    undecorated: List<i64>
+}
+
 /// What schedules the generator's jobs, with what they've made so far.
 pub struct Scheduler {
     structures: Structures
@@ -186,9 +194,14 @@ pub struct Scheduler {
     // Of those out, the ring searches.
     rings_out: usize = 0
     starts: StartMap
-    // The chunks whose starts a decoration changed, placing their pieces, which a scheduler
-    // started again keeps rather than make them again (CAL-114).
-    changed: Map<i64, bool> = Map<i64, bool>()
+    // The chunks whose starts a decoration or claim mutated and that still have an unsaved origin
+    // chunk or an undecorated chunk overlapping a mutated piece, kept across `renewed()` (CAL-114,
+    // CAL-593), with a reverse index from each watched undecorated chunk to its start origins.
+    changed: Map<i64, ChangedWatch> = Map<i64, ChangedWatch>()
+    changed_by_chunk: Map<i64, List<i64>> = Map<i64, List<i64>>()
+    // The chunks read at `STRUCTURE_STARTS` (`starts_tag(..., true)`) not yet past starts, to be
+    // saved at `minecraft:structure_starts` by `parked_starts` if parked before terrain (CAL-526).
+    starts_to_park: Set<i64> = Set<i64>()
     // The starts each chunk saved at `minecraft:structure_starts` or after has, as a look read
     // them, its own in place of those made fresh (CAL-271), until its block's starts are made.
     saved_starts: Map<i64, List<Start>> = Map<i64, List<Start>>()
@@ -622,12 +635,17 @@ impl Scheduler {
             let biomes = self.biomes.remove(k) else continue
             // Its block entities as they are and what was put in and taken out of their maps, for
             // the scheduler started again to carry on with as its terrain's read again, as a parked
-            // chunk stands for a `ProtoChunk` vanilla keeps whole (CAL-1322).
-            self.carried.insert(k, Carried { block_entities: made.block_entities.copy(), map_log: made.map_log.copy(), pending_log: made.pending_log.copy() })
+            // chunk stands for a `ProtoChunk` vanilla keeps whole (CAL-1322). Chunks with none
+            // need no entry (CAL-593).
+            if not made.block_entities.is_empty() or not made.map_log.is_empty() or not made.pending_log.is_empty() {
+                self.carried.insert(k, Carried { block_entities: made.block_entities.copy(), map_log: made.map_log.copy(), pending_log: made.pending_log.copy() })
+            }
             let n = node(DECORATE, x, z)
             let decorated = seed == SAVED_DECORATED or (self.nodes.contains(n) and self.nodes[n].state == DONE)
             let refs = self.refs.remove(k) ?? self.made_refs(x, z)
             let tag = if let sh = self.starts.chunks.find(k) { structures_tag(self.structures, refs, sh.value, x, z) } else { structures_tag(self.structures, refs, List<Start>(), x, z) }
+            self.starts_to_park.remove(k)
+            self.resolve_changed_saved(k)
             out.push(Parked { x: x, z: z, made: made, biomes: biomes.value.copy(), structures: tag, decorated: decorated, blending: self.blending_kept(x, z) })
         }
         return out
@@ -663,8 +681,8 @@ impl Scheduler {
         if not self.starts.chunks.contains(k) {
             return none
         }
-        if keep {
-            self.changed.insert(k, true)
+        if keep and not self.protos.contains(k) and not self.is_finished_or_full(x, z) and (self.seeds.get(k) ?? SAVED_NOTHING) == SAVED_NOTHING {
+            self.starts_to_park.insert(k)
         }
         return some(structures_tag(self.structures, List<Refs>(), self.starts.chunks[k].value, x, z))
     }
@@ -681,7 +699,9 @@ impl Scheduler {
             if list[i].id == id {
                 list[i].references += 1
                 self.starts.chunks.insert(k, Shared(list))
-                self.changed.insert(k, true)
+                if not self.is_finished_or_full(x, z) {
+                    self.watch_changed(k, true, List<i64>())
+                }
                 return
             }
         }
@@ -693,9 +713,19 @@ impl Scheduler {
     /// `ProtoChunk` that holds such a start (CAL-271). Its starts are kept no longer: a look
     /// reads them back. Taken before `parked`, which takes the chunks with their terrain.
     pub fn parked_starts(mut self) -> List<(i32, i32, Tag)> {
+        var seen = Set<i64>()
         var keys = List<i64>()
+        for k in self.starts_to_park {
+            if not seen.contains(k) {
+                seen.insert(k)
+                keys.push(k)
+            }
+        }
         for (k, _) in self.changed {
-            keys.push(k)
+            if not seen.contains(k) {
+                seen.insert(k)
+                keys.push(k)
+            }
         }
         keys.sort()
         var out = List<(i32, i32, Tag)>()
@@ -711,8 +741,9 @@ impl Scheduler {
                 continue
             }
             out.push((x, z, structures_tag(self.structures, List<Refs>(), self.starts.chunks[k].value, x, z)))
-            _ = self.changed.remove(k)
+            self.resolve_changed_saved(k)
         }
+        self.starts_to_park.clear()
         return out
     }
 
@@ -762,7 +793,8 @@ impl Scheduler {
             }
             let refs = self.made_refs(x, z)
             out.push((x, z, self.biomes[k].value.copy(), structures_tag(self.structures, refs, self.starts.chunks[k].value, x, z)))
-            _ = self.changed.remove(k)
+            self.starts_to_park.remove(k)
+            self.resolve_changed_saved(k)
         }
         return out
     }
@@ -797,6 +829,27 @@ impl Scheduler {
         return self.protos.len()
     }
 
+    /// Counts of entries kept across `renewed()` for memory diagnostics and tests (CAL-593).
+    pub fn changed_count(self) -> usize {
+        return self.changed.len()
+    }
+
+    pub fn starts_count(self) -> usize {
+        return self.starts.chunks.len()
+    }
+
+    pub fn carried_count(self) -> usize {
+        return self.carried.len()
+    }
+
+    pub fn refs_read_count(self) -> usize {
+        return self.refs_read.len()
+    }
+
+    pub fn own_terrain_count(self) -> usize {
+        return self.own_terrain.len()
+    }
+
     /// How many chunks' terrain is kept outside `cells`, squares of chunks `1 << shift` a side,
     /// each by `chunk_key` of its place in squares.
     pub fn kept_outside(self, cells: Map<i64, u32>, shift: i32) -> usize {
@@ -820,12 +873,24 @@ impl Scheduler {
         let Scheduler { structures: structures, all_searches: all, search_done: done, rings: rings, level_min: min_y, level_height: height, starts: old_starts, changed: changed, time: time, olds: olds, blendings: blendings, tables: tables, decorated: decorated, by_asking: by_asking, made_nodes: made_nodes, carried: carried, refs_read: refs_read, refs_saved_read: refs_saved_read, .. } = self
         var fresh = Scheduler.new(structures, all)
         var kept = old_starts
-        for (k, _) in changed {
+        for (k, watch) in changed {
+            if not watch.need_finish and watch.undecorated.is_empty() {
+                continue
+            }
             if let list = kept.chunks.remove(k) {
                 fresh.starts.chunks.insert(k, list)
+                fresh.changed.insert(k, watch.copy())
+                for ck in watch.undecorated {
+                    if fresh.changed_by_chunk.contains(ck) {
+                        if not fresh.changed_by_chunk[ck].contains(k) {
+                            fresh.changed_by_chunk[ck].push(k)
+                        }
+                    } else {
+                        fresh.changed_by_chunk.insert(ck, [k])
+                    }
+                }
             }
         }
-        fresh.changed = changed
         fresh.set_level((min_y, height))
         for k in 0..done.len() {
             if done[k] {
@@ -1156,8 +1221,12 @@ impl Scheduler {
             Saved.Decorated(d) => {
                 self.saved.insert(key, d)
                 seed = SAVED_DECORATED
+                self.resolve_changed_decorated(key)
             },
-            Saved.Full => seed = SAVED_FULL,
+            Saved.Full => {
+                seed = SAVED_FULL
+                self.forget_finished_state(key)
+            },
             Saved.Retrogen(r) => {
                 let Retro { data: d, past_features: features, past_spawn: spawn } = r
                 self.saved.insert(key, d)
@@ -1327,8 +1396,8 @@ impl Scheduler {
                         // A full chunk read whole has the biomes it saved (CAL-1185).
                         if self.full_biomes.contains(key) {
                             self.biomes.insert(key, self.full_biomes[key].copy())
-                        // An old chunk at `minecraft:biomes` or after has the biomes it saved,
-                        // from before 26.3's generator (CAL-502).
+                            // An old chunk at `minecraft:biomes` or after has the biomes it saved,
+                            // from before 26.3's generator (CAL-502).
                         } else if self.olds.contains(key) and self.olds[key].biomes_done and self.olds[key].biomes.len() == fresh.len() {
                             self.biomes.insert(key, Shared(self.olds[key].biomes.copy()))
                         } else if self.retros.contains(key) and self.olds.contains(key) and self.olds[key].biomes.len() == fresh.len() {
@@ -1359,6 +1428,7 @@ impl Scheduler {
                         read.pending_log = pending_log
                     }
                 }
+                self.starts_to_park.remove(key)
                 self.protos.insert(key, read)
                 self.noted(problems)
                 self.done(node(TERRAIN, x, z))
@@ -1529,9 +1599,15 @@ impl Scheduler {
     // again with none.
     fn complete(mut self, n: i64) {
         self.nodes[n].state = DONE
-        // A chunk wanted decorated is handed back once it is, however it came to be (CAL-901).
-        if kind_of(n) == DECORATE and self.init_wanted.contains(chunk_key(x_of(n), z_of(n))) {
-            self.snapshot_due(chunk_key(x_of(n), z_of(n)))
+        if kind_of(n) == DECORATE {
+            let ck = chunk_key(x_of(n), z_of(n))
+            self.resolve_changed_decorated(ck)
+            // A chunk wanted decorated is handed back once it is, however it came to be (CAL-901).
+            if self.init_wanted.contains(ck) {
+                self.snapshot_due(ck)
+            }
+        } else if kind_of(n) == FINISH {
+            self.forget_finished_state(chunk_key(x_of(n), z_of(n)))
         }
         self.refs_due_now(n)
         let waiting = self.nodes[n].dependents.copy()
@@ -1658,10 +1734,10 @@ impl Scheduler {
             self.biomes.remove(key) ?? panic("chunk {x}, {z} has no biomes to finish with")
         }
         let refs = self.refs.remove(key) ?? self.made_refs(x, z)
-        _ = self.refs_read.remove(key)
         let starts = if let sh = self.starts.chunks.find(key) { sh.value.copy() } else { List<Start>() }
         let blending = self.blending_kept(x, z)
         _ = self.retros.remove(key)
+        self.forget_finished_state(key)
         return Job.Finish(FinishJob { x: x, z: z, made: made, biomes: biomes, refs: refs, starts: starts, blending: blending })
     }
 
@@ -1950,6 +2026,9 @@ impl Scheduler {
     /// `unpackStructureReferences`, `read_back`, those made already now and those made later as
     /// they're made.
     pub fn refs_saved(mut self, x: i32, z: i32) {
+        if self.is_finished_or_full(x, z) {
+            return
+        }
         let key = chunk_key(x, z)
         self.refs_read.insert(key, (self.refs_read.get(key) ?? 0) + 1)
         if let kept = self.refs.remove(key) {
@@ -2068,8 +2147,9 @@ impl Scheduler {
         return out
     }
 
-    // Takes back the pieces a decoration of the chunk at `x`, `z` may have changed: those that
-    // reach its writable area, as `place_in_chunk` places them.
+    // Takes back the pieces a decoration of the chunk at `x`, `z` actually mutated: those that
+    // reach its writable area and changed during `place_in_chunk`, watching only the start's
+    // unsaved origin and any remaining undecorated chunks overlapping mutated pieces (CAL-593).
     fn merge(mut self, x: i32, z: i32, back: own StartMap) {
         let x0 = x << 4
         let z0 = z << 4
@@ -2086,34 +2166,135 @@ impl Scheduler {
                 continue
             }
             let cur = self.starts.chunks[k].copy()
-            var any_hit = false
+            var any_mutated = false
             for s in 0..sh.value.len() {
                 for i in 0..sh.value[s].pieces.len() {
                     let b = cur.value[s].pieces[i].bb
                     if b.max_x >= x0 and b.min_x <= x0 + 15 and b.max_z >= z0 and b.min_z <= z0 + 15 and b.max_y >= low and b.min_y <= high {
-                        any_hit = true
-                        break
+                        if piece_changed(cur.value[s].pieces[i], sh.value[s].pieces[i]) {
+                            any_mutated = true
+                            break
+                        }
                     }
                 }
-                if any_hit {
+                if any_mutated {
                     break
                 }
             }
-            if not any_hit {
+            if not any_mutated {
                 continue
             }
             var updated = cur.value.copy()
+            var targets = List<i64>()
             for s in 0..sh.value.len() {
                 for i in 0..sh.value[s].pieces.len() {
                     let b = updated[s].pieces[i].bb
                     if b.max_x >= x0 and b.min_x <= x0 + 15 and b.max_z >= z0 and b.min_z <= z0 + 15 and b.max_y >= low and b.min_y <= high {
-                        updated[s].pieces[i] = sh.value[s].pieces[i].copy()
-                        self.changed.insert(k, true)
+                        if piece_changed(updated[s].pieces[i], sh.value[s].pieces[i]) {
+                            let nb = sh.value[s].pieces[i].bb
+                            let cx0 = b.min_x.min(nb.min_x) >> 4
+                            let cx1 = b.max_x.max(nb.max_x) >> 4
+                            let cz0 = b.min_z.min(nb.min_z) >> 4
+                            let cz1 = b.max_z.max(nb.max_z) >> 4
+                            for cz in cz0..cz1 + 1 {
+                                for cx in cx0..cx1 + 1 {
+                                    if (cx != x or cz != z) and not self.is_decorated_or_saved(cx, cz) {
+                                        let ck = chunk_key(cx, cz)
+                                        if not targets.contains(ck) {
+                                            targets.push(ck)
+                                        }
+                                    }
+                                }
+                            }
+                            updated[s].pieces[i] = sh.value[s].pieces[i].copy()
+                        }
                     }
                 }
             }
             self.starts.chunks.insert(k, Shared(updated))
+            let sx = i32.wrap(k)
+            let sz = i32.wrap(k >> 32)
+            let need_fin = not self.is_finished_or_full(sx, sz)
+            if need_fin or not targets.is_empty() {
+                self.watch_changed(k, need_fin, targets)
+            }
         }
+    }
+
+    fn is_decorated_or_saved(self, x: i32, z: i32) -> bool {
+        let k = chunk_key(x, z)
+        let seed = self.seeds.get(k) ?? SAVED_NOTHING
+        if seed == SAVED_DECORATED or seed == SAVED_FULL {
+            return true
+        }
+        let d = node(DECORATE, x, z)
+        return self.nodes.contains(d) and self.nodes[d].state == DONE
+    }
+
+    fn is_finished_or_full(self, x: i32, z: i32) -> bool {
+        let k = chunk_key(x, z)
+        if self.seeds.get(k) == some(SAVED_FULL) {
+            return true
+        }
+        let f = node(FINISH, x, z)
+        return self.nodes.contains(f) and self.nodes[f].state == DONE
+    }
+
+    fn watch_changed(mut self, start_key: i64, need_finish: bool, targets: List<i64>) {
+        var watch = self.changed.remove(start_key) ?? ChangedWatch { need_finish: false, undecorated: List<i64>() }
+        if need_finish {
+            watch.need_finish = true
+        }
+        for ck in targets {
+            if not watch.undecorated.contains(ck) {
+                watch.undecorated.push(ck)
+                if self.changed_by_chunk.contains(ck) {
+                    if not self.changed_by_chunk[ck].contains(start_key) {
+                        self.changed_by_chunk[ck].push(start_key)
+                    }
+                } else {
+                    self.changed_by_chunk.insert(ck, [start_key])
+                }
+            }
+        }
+        if watch.need_finish or not watch.undecorated.is_empty() {
+            self.changed.insert(start_key, watch)
+        }
+    }
+
+    fn resolve_changed_decorated(mut self, ck: i64) {
+        let owners = self.changed_by_chunk.remove(ck) else return
+        for sk in owners {
+            if not self.changed.contains(sk) {
+                continue
+            }
+            var watch = self.changed.remove(sk) else continue
+            without(mut watch.undecorated, ck)
+            if watch.need_finish or not watch.undecorated.is_empty() {
+                self.changed.insert(sk, watch)
+            }
+        }
+    }
+
+    fn resolve_changed_saved(mut self, k: i64) {
+        if not self.changed.contains(k) {
+            return
+        }
+        var watch = self.changed.remove(k) else return
+        watch.need_finish = false
+        if not watch.undecorated.is_empty() {
+            self.changed.insert(k, watch)
+        }
+    }
+
+    fn forget_finished_state(mut self, k: i64) {
+        _ = self.carried.remove(k)
+        _ = self.refs_read.remove(k)
+        _ = self.refs_saved_read.remove(k)
+        _ = self.own_terrain.remove(k)
+        self.starts_to_park.remove(k)
+        self.resolve_changed_saved(k)
+        self.resolve_changed_decorated(k)
     }
 }
 
@@ -2168,7 +2349,6 @@ fn without(list: mut List<i64>, n: i64) {
         i += 1
     }
 }
-
 
 /// The Overworld's generator, making chunks on the thread it's on, a job at a time, and keeping
 /// each it finishes.

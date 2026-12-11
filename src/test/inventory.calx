@@ -6,10 +6,13 @@
 /// changes. The items are read against the built-in registries.
 module test.inventory
 
+import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import protocol.wire.{Writer}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
+import registry.streams.{Streams}
 import world.inventory.{EnderChest, Inventory}
 import world.item.{ItemStack}
 
@@ -30,6 +33,69 @@ fn shown(t: Tag?) -> String {
         some(x) => x.to_snbt(),
         none => String("-"),
     }
+}
+
+// A stack patch's keys, in their order, a space between.
+fn patch_keys(patch: List<(String, Tag, Json)>) -> String {
+    var out = String()
+    for (k, _, _) in patch {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str(k)
+    }
+    return out
+}
+
+// A compound's keys, in its iteration order, a space between.
+fn map_keys(m: JavaHashMap<String, Tag>) -> String {
+    var out = String()
+    for (k, _) in m {
+        if not out.is_empty() {
+            out.push_str(" ")
+        }
+        out.push_str(k)
+    }
+    return out
+}
+
+// An order-preserving compound built from `entries`.
+fn ordered_compound(entries: List<(str, Tag)>) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    out.keep_order()
+    for (k, v) in entries {
+        out.insert(String(k), v.copy())
+    }
+    return out
+}
+
+// A raw item stack compound with an order-preserving `components` compound.
+fn stack_tag(item: str, components: own JavaHashMap<String, Tag>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(item)))
+    m.insert(String("count"), Tag.Int(1))
+    m.insert(String("components"), Tag.Compound(components))
+    return Tag.Compound(m)
+}
+
+// A stack's `components` keys in order, or `-` where it has none.
+fn stack_patch_keys(stack: Tag) -> String {
+    let Tag.Compound(m) = stack else return String("-")
+    if not m.contains("components") {
+        return String("-")
+    }
+    let Tag.Compound(p) = m["components"] else return String("-")
+    return map_keys(p)
+}
+
+// Encodes `stack` with `hint` through `Streams.write_stack`.
+fn stack_wire(streams: Streams, stack: Tag, hint: Json, r: Registries) -> List<u8> {
+    var w = Writer.new()
+    streams.write_stack(some(stack.copy()), hint, r, mut w)
+    if let p = w.problem() {
+        panic("write_stack failed: {p}")
+    }
+    return w.into_bytes()
 }
 
 fn field(m: JavaHashMap<String, Tag>, key: str) -> String {
@@ -53,6 +119,108 @@ pub fn main() {
     check(shown(inv.menu_slot(0)), "-", "no crafting result")
     let sword = ItemStack.from_saved(inv.menu_slot(9) ?? Tag.End)
     check("{sword.item} {sword.count} {sword.patch.len()}", "minecraft:diamond_sword 1 1", "a stack for the network")
+    // A saved patch that names a type twice keeps the last of it, where the first was, as the
+    // map vanilla reads a compound into does. Its compound is a hash map, so the order is the
+    // keys' hash order: `!minecraft:max_damage` before `minecraft:max_damage` is the value,
+    // and `minecraft:damage` before `!minecraft:damage` the removal.
+    let twice = ItemStack.from_saved(Tag.Compound(data("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"!minecraft:max_damage\":\{\},\"minecraft:max_damage\":100\}\}")))
+    check(patch_keys(twice.patch), "minecraft:max_damage", "a patch that names a type twice")
+    let removed = ItemStack.from_saved(Tag.Compound(data("\{id:\"minecraft:diamond_sword\",count:1,components:\{\"minecraft:damage\":3,\"!minecraft:damage\":\{\}\}\}")))
+    check(patch_keys(removed.patch), "!minecraft:damage", "a patch whose last entry is a removal")
+    let empty_obj = Tag.Compound(JavaHashMap<String, Tag>())
+    // Replacing an earlier entry keeps the first entry's place even with another component between,
+    // both when defaults aren't bound/readable (`component_patch`) and when `against_defaults` runs.
+    let between_raw = stack_tag("minecraft:diamond_sword", ordered_compound([
+        ("!minecraft:max_damage", empty_obj.copy()),
+        ("minecraft:damage", Tag.Int(3)),
+        ("minecraft:max_damage", Tag.Int(100)),
+    ]))
+    check(patch_keys(ItemStack.from_saved(between_raw).patch), "minecraft:max_damage minecraft:damage", "from_saved keeps first entry's place")
+    let between_no_defaults = items.stack(between_raw, false) ?? Tag.End
+    check(stack_patch_keys(between_no_defaults), "minecraft:max_damage minecraft:damage", "component_patch collapses even without item defaults")
+    var items_defaults = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    items_defaults.set_every_tag()
+    let between_read = items_defaults.stack(between_raw, false) ?? Tag.End
+    check(stack_patch_keys(between_read), "minecraft:max_damage minecraft:damage", "ItemCodecs.stack keeps first entry's place")
+    check(patch_keys(ItemStack.from_saved(between_read).patch), "minecraft:max_damage minecraft:damage", "from_saved after ItemCodecs.stack keeps order")
+    // Order is kept even when the first entry alone would have been dropped against defaults.
+    let first_dropped_add = items_defaults.stack(stack_tag("minecraft:diamond_sword", ordered_compound([
+        ("!minecraft:unbreakable", empty_obj.copy()),
+        ("minecraft:damage", Tag.Int(3)),
+        ("minecraft:unbreakable", empty_obj.copy()),
+    ])), false) ?? Tag.End
+    check(stack_patch_keys(first_dropped_add), "minecraft:unbreakable minecraft:damage", "first entry dropped removal still reserves slot")
+    let first_dropped_rm = items_defaults.stack(stack_tag("minecraft:diamond_sword", ordered_compound([
+        ("minecraft:damage", Tag.Int(0)),
+        ("minecraft:repair_cost", Tag.Int(1)),
+        ("!minecraft:damage", empty_obj.copy()),
+    ])), false) ?? Tag.End
+    check(stack_patch_keys(first_dropped_rm), "!minecraft:damage minecraft:repair_cost", "first entry default value still reserves slot")
+    // When the winning entry matches the item's default (or removes an absent one), it's dropped.
+    let back_to_default = items_defaults.stack(stack_tag("minecraft:diamond_sword", ordered_compound([
+        ("!minecraft:max_damage", empty_obj.copy()),
+        ("minecraft:max_damage", Tag.Int(1561)),
+    ])), false) ?? Tag.End
+    check(stack_patch_keys(back_to_default), "-", "value restoring default drops components")
+    let absent_removed = items_defaults.stack(stack_tag("minecraft:stone", ordered_compound([
+        ("minecraft:max_damage", Tag.Int(100)),
+        ("!minecraft:max_damage", empty_obj.copy()),
+    ])), false) ?? Tag.End
+    check(stack_patch_keys(absent_removed), "-", "removal of absent component drops components")
+    // Short and whole IDs merge, and partial reads with a duplicate exact key keep the first slot.
+    let short_and_whole = items_defaults.stack(stack_tag("minecraft:diamond_sword", ordered_compound([
+        ("!max_damage", empty_obj.copy()),
+        ("damage", Tag.Int(3)),
+        ("minecraft:max_damage", Tag.Int(100)),
+    ])), false) ?? Tag.End
+    check(stack_patch_keys(short_and_whole), "minecraft:max_damage minecraft:damage", "short and whole keys merge in place")
+    let dup_exact = items_defaults.stack(stack_tag("minecraft:diamond_sword", ordered_compound([
+        ("max_damage", Tag.Int(50)),
+        ("damage", Tag.Int(3)),
+        ("minecraft:max_damage", Tag.Int(100)),
+    ])), true) ?? Tag.End
+    check(stack_patch_keys(dup_exact), "minecraft:max_damage minecraft:damage", "duplicate exact key keeps first slot on partial read")
+    check(shown(some(dup_exact)), "\{components:\{\"minecraft:damage\":3,\"minecraft:max_damage\":50\},count:1,id:\"minecraft:diamond_sword\"\}", "duplicate exact key keeps first value")
+    // `DataComponentPatch.CODEC` itself collapses entries, so `ItemStackTemplate` and nested
+    // templates like `minecraft:use_remainder` also keep one entry at the first entry's place.
+    let tmpl_read = items_defaults.template(between_raw) ?? Tag.End
+    check(stack_patch_keys(tmpl_read), "minecraft:max_damage minecraft:damage", "ItemStackTemplate collapses in place")
+    let nested_raw = stack_tag("minecraft:apple", ordered_compound([
+        ("minecraft:use_remainder", between_raw.copy()),
+    ]))
+    let nested_read = items_defaults.stack(nested_raw, false) ?? Tag.End
+    let nested_rem = match nested_read {
+        Tag.Compound(m) => match m["components"] {
+            Tag.Compound(p) => p["minecraft:use_remainder"].copy(),
+            _ => Tag.End,
+        },
+        _ => Tag.End,
+    }
+    check(stack_patch_keys(nested_rem), "minecraft:max_damage minecraft:damage", "nested use_remainder template collapses in place")
+    // Wire encoding through `Streams.write_stack` preserves the collapsed first-entry order even
+    // when given the raw pre-collapse `hint`, for both top-level stacks and nested templates.
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let streams = Streams.new()
+    let canon_stack = items_defaults.stack(stack_tag("minecraft:diamond_sword", ordered_compound([
+        ("minecraft:max_damage", Tag.Int(100)),
+        ("minecraft:damage", Tag.Int(3)),
+    ])), false) ?? Tag.End
+    let got_wire = stack_wire(streams, between_read, between_raw.to_typed_json(), r)
+    let want_wire = stack_wire(streams, canon_stack, Json.Null, r)
+    if got_wire != want_wire {
+        panic("write_stack with pre-collapse hint changed wire order")
+    }
+    let canon_nested = items_defaults.stack(stack_tag("minecraft:apple", ordered_compound([
+        ("minecraft:use_remainder", stack_tag("minecraft:diamond_sword", ordered_compound([
+            ("minecraft:max_damage", Tag.Int(100)),
+            ("minecraft:damage", Tag.Int(3)),
+        ]))),
+    ])), false) ?? Tag.End
+    let got_nested_wire = stack_wire(streams, nested_read, nested_raw.to_typed_json(), r)
+    let want_nested_wire = stack_wire(streams, canon_nested, Json.Null, r)
+    if got_nested_wire != want_nested_wire {
+        panic("write_stack nested template with pre-collapse hint changed wire order")
+    }
     var out = JavaHashMap<String, Tag>()
     inv.write(mut out, 0)
     check(field(out, "Inventory"), "[\{Slot:0b,count:2,id:\"minecraft:dirt\"\},\{Slot:9b,components:\{\"minecraft:damage\":3\},count:1,id:\"minecraft:diamond_sword\"\}]", "the inventory written")
