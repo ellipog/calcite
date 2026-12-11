@@ -25,16 +25,16 @@
 /// what a service manager or a terminal waits on.
 module server.restart
 
-import chat.component.{Component}
 import protocol.ids.{PROTOCOL_VERSION}
 import server.commands.{RestartAsk}
 import server.config.{CalciteConfig}
 import server.console.{ConsoleInput}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, needs_configuring}
+import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent}
 import server.proxy.{Offer, split_offers}
 import server.log.{Entry, Level, Log, Look}
-import server.network.{Network}
+import server.network.{Network, RestartHotbar}
 import server.properties.{load}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
@@ -356,10 +356,11 @@ pub fn holds_all(had: List<(i64, i32)>, now: List<(i64, i32)>) -> bool {
 }
 
 // A restart's message to the players over the hotbar, in `color`, where `on`: nothing where it's
-// off or `text` is empty, as calcite.properties has each by default (CAL-1047).
-fn hotbar(network: mut Network, on: bool, text: own String, color: str) {
+// off or `text` is empty, as calcite.properties has each by default (CAL-1047). Unchanged
+// default texts localize per player (CAL-1550).
+fn hotbar(network: mut Network, on: bool, text: own String, kind: RestartHotbar, ms: i64, color: str) {
     if on and not text.is_empty() {
-        network.tell_hotbar(Component.literal(text).colored(color))
+        network.tell_hotbar_restart(text, kind, ms, color)
     }
 }
 
@@ -754,7 +755,8 @@ impl Restarter {
                     }
                     for s in [Signal.Interrupt, Signal.Terminate, Signal.Hangup] {
                         if line == "signal {s}" {
-                            say(mut out, Level.Info, "The old server had a {s} signal, so this one takes it")
+                            let loc = out.locale()
+                            say(mut out, Level.Info, log_restart_old_signal(loc, "{s}"))
                             _ = raise(s)
                         }
                     }
@@ -859,8 +861,9 @@ impl Restarter {
         if state == Warming.Late {
             let_go(control, child)
             network.set_restarting(false)
-            out.write("Server thread", Level.Error, "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: it didn't say it was ready in {config.restart_timeout} seconds", Look.Words("Restart failed, so the server runs on with its players: it didn't say it was ready in {config.restart_timeout} seconds"))
-            hotbar(mut network, config.restart_messages, self.failed_text.copy(), "red")
+            let loc = out.locale()
+            out.write("Server thread", Level.Error, "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: it didn't say it was ready in {config.restart_timeout} seconds", Look.Words(console_restart_failed_timeout(loc, config.restart_timeout)))
+            hotbar(mut network, config.restart_messages, self.failed_text.copy(), RestartHotbar.Failed, 0, "red")
             flush_logs(mut network, mut out)
             return
         }
@@ -901,8 +904,8 @@ impl Restarter {
             control.say("drop {dropped.join(",")}")
         }
         control.send(handed.to_blob())
-        let still = if queued > 0 { ", with {queued} bytes they're still to be sent," } else { String() }
-        say(mut out, Level.Info, "Handed {handed.players.len()} players{still} to the new process ({child.id()}), waiting for it")
+        let loc = out.locale()
+        say(mut out, Level.Info, log_restart_handed(loc, handed.players.len(), queued, child.id()))
         flush_logs(mut network, mut out)
         self.complete_handoff(control, child, false, config, i64(config.restart_timeout) * 1000, listener, holder_mine, fz.frozen, fz.refreshed, net, mut network, mut rcon, mut query, start, mut console, mut out)
         network.set_restarting(false)
@@ -932,21 +935,22 @@ impl Restarter {
             ok(a) => a,
             err(_) => named,
         }
+        let loc = out.locale()
         if os() == "windows" {
-            say(mut out, Level.Warn, String("A hot restart needs Linux or macOS, so the server restarts by transfer"))
+            say(mut out, Level.Warn, log_restart_needs_unix(loc))
             network.restart_by_transfer(String("Windows can't hand the players' connections to the new process"))
             network.set_restarting(false)
             return
         }
         if let why = network.hot_restart_refused() {
-            say(mut out, Level.Warn, "The server can't restart in place: {why}")
+            say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
             network.restart_by_transfer(why.copy())
             network.set_restarting(false)
             return
         }
         if not is_file(program) {
-            say(mut out, Level.Error, "Can't restart: there's no program at {program}")
-            hotbar(mut network, config.restart_messages, config.restart_message_missing.copy(), "red")
+            say(mut out, Level.Error, log_restart_no_program(loc, program.copy()))
+            hotbar(mut network, config.restart_messages, config.restart_message_missing.copy(), RestartHotbar.Missing, 0, "red")
             network.set_restarting(false)
             return
         }
@@ -992,8 +996,9 @@ impl Restarter {
         net.flush()
         let frozen_ms = unsafe { Timestamp.now() }.unix_ms
         let frozen = unsafe { Instant.now() }
-        say(mut out, Level.Info, "Restarting into {program}")
-        hotbar(mut network, config.restart_messages, config.restart_message_start.copy(), "gold")
+        let loc = out.locale()
+        say(mut out, Level.Info, log_restart_into(loc, program.copy()))
+        hotbar(mut network, config.restart_messages, config.restart_message_start.copy(), RestartHotbar.Start, 0, "gold")
         // Frozen: no tick, no packet read, nothing accepted, as what connects waits in the
         // backlog for whichever process carries on; only what saves and sends goes on, after the
         // packets read already and waiting for the next tick are run as it would have.
@@ -1121,8 +1126,8 @@ impl Restarter {
             blob[1 + MAGIC.len() + 3] = 0x7F
         }
         control.send(blob)
-        let still = if queued > 0 { ", with {queued} bytes they're still to be sent," } else { String() }
-        say(mut out, Level.Info, "Handed {players} players{still} to the new process ({child.id()}), waiting for it")
+        let loc = out.locale()
+        say(mut out, Level.Info, log_restart_handed(loc, players, queued, child.id()))
         flush_logs(mut network, mut out)
         self.complete_handoff(control, child, transfer, config, ready_ms, listener, holder_mine, frozen, refreshed, net, mut network, mut rcon, mut query, start, mut console, mut out)
     }
@@ -1173,16 +1178,17 @@ impl Restarter {
             // What was typed into the console from the freeze on is the new program's to run.
             self.forward_console(control, mut console)
             control.drain(2000)
-            let took = unsafe { Instant.now() }.nanos_since(frozen) / 1000000
-            say(mut out, Level.Info, "The new process ({running.id()}) has the players, {took} ms after the freeze")
+            let took = i64.wrap(unsafe { Instant.now() }.nanos_since(frozen) / 1000000)
+            let loc = out.locale()
+            say(mut out, Level.Info, log_restart_new_has_players(loc, running.id(), took))
             flush_logs(mut network, mut out)
             match self.wait_running(mut control, running, mut network, false, mut console, mut out) {
                 Waited.Running => {
-                    say(mut out, Level.Info, "The new process ({running.id()}) is running, so this one lets go")
+                    say(mut out, Level.Info, log_restart_new_running(loc, running.id()))
                     self.let_go(net, control, holder_mine, mut network, mut console, mut out)
                 },
                 Waited.Stopping => {
-                    say(mut out, Level.Info, "The new process ({running.id()}) is stopping, as it was asked to, so this one lets go")
+                    say(mut out, Level.Info, log_restart_new_stopping(loc, running.id()))
                     self.let_go(net, control, holder_mine, mut network, mut console, mut out)
                 },
                 Waited.Failed(gone) => {
@@ -1197,7 +1203,8 @@ impl Restarter {
         // Behind the gate, its port is there for the players to come back to (CAL-1041).
         if (said == "ready" or refusing) and (listener >= 0 or network.behind_gate()) {
             let reason = if said == "ready" { String("restart transfer asked for it") } else { said[7..] }
-            say(mut out, Level.Warn, "The players are to be sent to the new process by transfer, as {reason}")
+            let loc = out.locale()
+            say(mut out, Level.Warn, log_restart_transfer_fallback(loc, reason.copy()))
             self.stop_listeners(mut network, mut rcon, mut query, mut out)
             control.say(String("cold"))
             self.forward_console(control, mut console)
@@ -1208,12 +1215,12 @@ impl Restarter {
             flush_logs(mut network, mut out)
             match self.wait_running(mut control, running, mut network, true, mut console, mut out) {
                 Waited.Running => {
-                    say(mut out, Level.Info, "The new process ({running.id()}) is running, so this one sends its players there and lets go")
+                    say(mut out, Level.Info, log_restart_transfer_running(loc, running.id()))
                     // Only it accepts from here on: the players come back to it.
                     let sent = network.send_restart_transfers(reason.copy())
                     _ = net.drain(5000)
                     self.see_off(net, mut network, start, mut out)
-                    say(mut out, Level.Info, "Sent {sent} players to the new process ({running.id()}) by transfer")
+                    say(mut out, Level.Info, log_restart_transfer_sent(loc, sent, running.id()))
                     self.let_go(net, control, holder_mine, mut network, mut console, mut out)
                 },
                 Waited.Stopping => {
@@ -1370,7 +1377,8 @@ impl Restarter {
         return match load(String("calcite.properties"), mut problem) {
             ok(p) => CalciteConfig.from(p),
             err(message) => {
-                say(mut out, Level.Warn, "Can't read calcite.properties for the restart, so its defaults are taken: {message}")
+                let loc = out.locale()
+                say(mut out, Level.Warn, log_restart_config_fallback(loc, message))
                 CalciteConfig.defaults()
             },
         }
@@ -1436,7 +1444,8 @@ impl Restarter {
         }
         for s in passing {
             if s != Signal.User1 and s != Signal.User2 {
-                say(mut out, Level.Info, "Passing {s} on to the new process")
+                let loc = out.locale()
+                say(mut out, Level.Info, log_restart_passing_signal(loc, "{s}"))
                 control.say("signal {s}")
             }
         }
@@ -1472,8 +1481,9 @@ impl Restarter {
         network.unseal_world()
         network.requeue_unsent(net)
         _ = net.resume_listening(self.port)
-        out.write("Server thread", Level.Error, "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: {why}", Look.Words("Restart failed, so the server runs on with its players: {why}"))
-        hotbar(mut network, tell, self.failed_text.copy(), "red")
+        let loc = out.locale()
+        out.write("Server thread", Level.Error, "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: {why}", Look.Words(console_restart_failed(loc, why.copy())))
+        hotbar(mut network, tell, self.failed_text.copy(), RestartHotbar.Failed, 0, "red")
         flush_logs(mut network, mut out)
     }
 
@@ -1493,7 +1503,8 @@ impl Restarter {
             _ = running.wait()
         }
         if not self.relock(mut out) {
-            say(mut out, Level.Warn, "The new process ended ({why}), but another process has the world now, so this one takes nothing back and lets go")
+            let loc = out.locale()
+            say(mut out, Level.Warn, log_restart_other_owns_world(loc, why))
             return false
         }
         // The world's files are this one's again, each header read again as it's next used, as
@@ -1506,8 +1517,9 @@ impl Restarter {
         _ = net.resume_listening(self.port)
         self.start_listeners(net, mut rcon, mut query, mut out)
         let players = if went { "its players' connections closed, as their streams went on in the new process ({dropped} of them); they can join again" } else { String("its players kept") }
-        out.write("Server thread", Level.Error, "**** RESTART FAILED after the new process took over, so this server runs on, {players}. The management server stays off till the next restart. Why: {why}", Look.Words("Restart failed after the new process took over, so the server runs on, {players}: {why}"))
-        hotbar(mut network, tell and not went, self.failed_text.copy(), "red")
+        let loc = out.locale()
+        out.write("Server thread", Level.Error, "**** RESTART FAILED after the new process took over, so this server runs on, {players}. The management server stays off till the next restart. Why: {why}", Look.Words(console_restart_failed_after(loc, players.copy(), why.copy())))
+        hotbar(mut network, tell and not went, self.failed_text.copy(), RestartHotbar.Failed, 0, "red")
         flush_logs(mut network, mut out)
         return true
     }
@@ -1535,7 +1547,8 @@ impl Restarter {
             match held.relock() {
                 ok => {},
                 err(e) => {
-                    say(mut out, Level.Error, "The world's lock couldn't be taken back after the failed restart: {e}")
+                    let loc = out.locale()
+                    say(mut out, Level.Error, log_restart_relock_failed(loc, "{e}"))
                     taken = false
                 },
             }
@@ -1755,8 +1768,9 @@ impl Adoption {
         var closed = false
         var fd_check = List<i64>()
         var fd_net: Net? = none
+        let loc = out.locale()
         if let why = failure {
-            say(mut out, Level.Error, "Can't take over from the old server, which runs on: {why}")
+            say(mut out, Level.Error, log_restart_cant_take_over(loc, why.copy()))
             flush_logs(mut network, mut out)
             network.close_handed(sockets.copy())
             self.give_up(why.copy())
@@ -1765,7 +1779,7 @@ impl Adoption {
         }
         match refusal {
             some(why) => {
-                say(mut out, Level.Warn, "Can't carry the players on: {why}")
+                say(mut out, Level.Warn, log_restart_cant_carry(loc, why.copy()))
                 network.close_handed(sockets.copy())
                 closed = true
                 // The check's: sockets made now take the numbers just freed, as a thread looking
@@ -1796,7 +1810,7 @@ impl Adoption {
             match net.adopt_listener(listener) {
                 ok(p) => port = p,
                 err(e) => {
-                    say(mut out, Level.Error, "Couldn't take the listening socket over: {e}. It listens again")
+                    say(mut out, Level.Error, log_restart_adopt_listener_failed(loc, "{e}"))
                     close_socket(listener)
                 },
             }
@@ -1816,11 +1830,19 @@ impl Adoption {
             n.free()
         }
         if answer == "go" and not detail.is_empty() {
-            let how = if needs_configuring(changes) { String("each player's client is configured again on its connection, then they join again") } else { String("each is applied in game, or kept for the connections already here") }
-            say(mut out, Level.Info, "Changed since the clients joined: {detail.join(", ")}; {how}")
+            say(mut out, Level.Info, log_restart_changed_contract(loc, detail.join(", "), needs_configuring(changes)))
         }
         if answer == "go" {
             if let s = handed {
+                if not s.locale.is_empty() {
+                    if s.locale == "auto" {
+                        network.set_locale(out.locale(), true)
+                    } else if let carried_loc = Locale.parse(s.locale.copy()) {
+                        out.set_locale(carried_loc)
+                        network.set_locale(carried_loc, false)
+                    }
+                }
+                let active_loc = out.locale()
                 let now = unsafe { Instant.now() }.nanos_since(start)
                 // The ticks the freeze took count for the block each player was breaking, which
                 // their client went on breaking meanwhile, as a server less than 2 seconds behind
@@ -1834,8 +1856,8 @@ impl Adoption {
                 }
                 let came = network.adopt_handed(net, players, changes.copy(), now)
                 let took = unsafe { Timestamp.now() }.unix_ms - s.frozen_ms
-                say(mut out, Level.Info, "Took over {came} players, {took} ms after the old server froze")
-                hotbar(mut network, true, back.replace("\{ms\}", "{took}"), "green")
+                say(mut out, Level.Info, log_restart_took_over(active_loc, came, took))
+                hotbar(mut network, true, back.copy(), RestartHotbar.Back, took, "green")
             }
         }
         flush_logs(mut network, mut out)
@@ -1862,7 +1884,8 @@ impl Adoption {
         loop {
             match network.listen(ip.copy(), port) {
                 ok(bound) => {
-                    say(mut out, Level.Info, "Listening on port {bound} again")
+                    let loc = out.locale()
+                    say(mut out, Level.Info, log_restart_listening_again(loc, bound))
                     return bound
                 },
                 err(e) => {

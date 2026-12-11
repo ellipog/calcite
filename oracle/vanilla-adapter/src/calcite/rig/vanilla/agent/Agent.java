@@ -1437,11 +1437,31 @@ public final class Agent {
                 gated[0]++;
             }
         };
+        // generateSpawn calls Entities.spawning just before spawnOriginalMobs, and
+        // Entities.spawned just after, so DebugLevelSource's entities get deterministic UUIDs
+        // from their block and type (CAL-1541).
+        MethodTypeDesc withOne = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object);
+        int[] spawns = {0};
+        CodeTransform spawn = (b, e) -> {
+            boolean call = e instanceof InvokeInstruction i && i.owner().asSymbol().equals(generator)
+                    && i.name().equalsString("spawnOriginalMobs");
+            if (call) {
+                b.aload(0);
+                b.invokestatic(entities, "spawning", withOne);
+            }
+            b.with(e);
+            if (call) {
+                b.invokestatic(entities, "spawned", none);
+                spawns[0]++;
+            }
+        };
         ClassTransform both = (cb, ce) -> {
             if (ce instanceof MethodModel m && m.methodName().equalsString("initializeLight")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(swap));
             } else if (ce instanceof MethodModel m && m.methodName().equalsString("generateFeatures")) {
                 cb.transformMethod(m, MethodTransform.transformingCode(decorate));
+            } else if (ce instanceof MethodModel m && m.methodName().equalsString("generateSpawn")) {
+                cb.transformMethod(m, MethodTransform.transformingCode(spawn));
             } else if (ce instanceof MethodModel m && m.methodName().equalsString("full") && m.flags().has(java.lang.reflect.AccessFlag.STATIC)
                     && m.methodTypeSymbol().parameterCount() == 4) {
                 cb.transformMethod(m, MethodTransform.transformingCode(gate));
@@ -1455,6 +1475,9 @@ public final class Agent {
         }
         if (decorates[0] != 1) {
             throw new IllegalStateException("ChunkStatusTasks.generateFeatures calls applyBiomeDecoration " + decorates[0] + " times, not once");
+        }
+        if (spawns[0] != 1) {
+            throw new IllegalStateException("ChunkStatusTasks.generateSpawn calls spawnOriginalMobs " + spawns[0] + " times, not once");
         }
         if (gated[0] != 1) {
             throw new IllegalStateException("ChunkStatusTasks.full calls mainThreadExecutor " + gated[0] + " times, not once");

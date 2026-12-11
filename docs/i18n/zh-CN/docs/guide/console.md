@@ -53,6 +53,7 @@ Calcite 额外提供的专用命令如下：
 | `pregen ...` | 提前预生成指定区域的区块（见[预生成区块](../pregen.md)） |
 | `calcite flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
 | `calcite dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
+| `calcite language [auto\|en\|zh\|ja\|es\|pt]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
 
 ## 日志 {#logs}
 
