@@ -89,7 +89,7 @@ import server.options.{HELP, Options, parse, split}
 import server.query.{Query, QueryInfo}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, program_path, receive, receive_prewarmed}
-import server.handoff.{Control, hold}
+import server.handoff.{Control, SwitchResult, hold, listen_label}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
@@ -2529,18 +2529,20 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // A hot restart's program takes the old server's listening socket over instead, once it lets go
     // (CAL-909).
     restarter.port = port
+    restarter.ip = some(props.server_ip.copy())
     // Behind the gate, which listens on the port and offers each client on the supervisor's
     // channel, the server listens nowhere itself (CAL-1041).
     let gate_socket = flag(arguments, "--gate-socket")
     if let name = gate_socket {
         network.set_gate(name.copy())
-        let gate_port = u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port
+        let gate_port = if adoption != none and port != 0 { port } else { u16.parse(flag(arguments, "--gate-port") ?? String()) ?? port }
         restarter.port = gate_port
         network.set_listen_port(gate_port)
     } else if adoption == none {
         match network.listen(props.server_ip, port) {
             ok(bound) => {
                 restarter.port = bound
+                restarter.ip = some(props.server_ip.copy())
                 network.set_listen_port(bound)
             },
             err(e) => {
@@ -2666,31 +2668,62 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         // Settings the management server can't start with fail the restart before the players
         // are taken, as the old server, whose own runs, carries on.
         let unmanageable = if managed { management_problem(written) } else { none }
-        restarter.port = taking.port()
+        if gate_socket == none {
+            restarter.port = taking.port()
+            restarter.ip = taking.ip()
+        }
         if let n = net {
             let back = if config.restart_messages { config.restart_message_back.copy() } else { String() }
             let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.server_ip.copy(), restarter.test_once(), mut out)
             if listening != 0 {
                 restarter.port = listening
+                restarter.ip = taking.ip()
             }
-            // server-port changed: the players here keep their connections, and what connects
-            // from now on comes to the new port, as a start would listen there.
+            // server-ip or server-port changed: the players here keep their connections, and what
+            // connects from now on comes to the new address and port, as a start would listen
+            // there (CAL-909, CAL-964).
             let wanted = u16.try_from(props.server_port) ?? 0
-            if listening != 0 and wanted != 0 and wanted != listening {
-                match network.listen(props.server_ip.copy(), wanted) {
-                    ok(bound) => {
-                        network.stop_listening_on(listening)
-                        restarter.port = bound
-                        network.set_listen_port(bound)
+            let old_ip = taking.ip()
+            let old_label = listen_label(old_ip.copy() ?? String(), listening)
+            match taking.relisten(n, listening, props.server_ip.copy(), wanted) {
+                SwitchResult.Unchanged => {},
+                SwitchResult.Switched { ip: bound_ip, port: bound, ip_changed: ip_changed, port_changed: port_changed } => {
+                    restarter.port = bound
+                    restarter.ip = some(bound_ip.copy())
+                    network.set_listen_port(bound)
+                    if ip_changed and port_changed {
+                        say(mut out, Level.Info, "server-ip and server-port changed: listening on {listen_label(bound_ip, bound)} from now on, where it was {old_label}", Look.Plain)
+                    } else if ip_changed {
+                        say(mut out, Level.Info, "server-ip changed: listening on {listen_label(bound_ip, bound)} from now on, where it was {old_label}", Look.Plain)
+                    } else {
                         say(mut out, Level.Info, "server-port changed: listening on {bound} from now on, where it was {listening}", Look.Plain)
-                    },
-                    err(e) => say(mut out, Level.Warn, "server-port changed to {wanted}, which can't be listened on ({bind_words(e)}), so the server stays on {listening}", Look.Plain),
-                }
+                    }
+                },
+                SwitchResult.KeptOld { ip: kept_ip, port: kept_port, ip_changed: ip_changed, port_changed: port_changed, error: e } => {
+                    restarter.port = kept_port
+                    restarter.ip = kept_ip.copy()
+                    network.set_listen_port(kept_port)
+                    let target_port = if port_changed { wanted } else { listening }
+                    if ip_changed and port_changed {
+                        say(mut out, Level.Warn, "server-ip and server-port changed to {listen_label(props.server_ip.copy(), target_port)}, which can't be listened on ({bind_words(e)}), so the server stays on {old_label}", Look.Plain)
+                    } else if ip_changed {
+                        say(mut out, Level.Warn, "server-ip changed to {listen_label(props.server_ip.copy(), target_port)}, which can't be listened on ({bind_words(e)}), so the server stays on {old_label}", Look.Plain)
+                    } else {
+                        say(mut out, Level.Warn, "server-port changed to {wanted}, which can't be listened on ({bind_words(e)}), so the server stays on {listening}", Look.Plain)
+                    }
+                },
+                SwitchResult.Lost { error: e, restore_error: e2 } => {
+                    restarter.port = 0
+                    restarter.ip = none
+                    network.set_listen_port(0)
+                    say(mut out, Level.Error, "**** FAILED TO BIND TO PORT after server-ip changed to {listen_label(props.server_ip.copy(), listening)} ({bind_words(e)}), and couldn't listen on {old_label} again ({bind_words(e2)})", Look.Plain)
+                },
             }
         }
         // The control channel, which the server's loop says `running` on once it has run a while,
         // which lets the old server go.
-        restarter.took_over_with(taking.into_control(), unsafe { Instant.now() })
+        let pending = taking.take_pending()
+        restarter.took_over_with(taking.into_control(), unsafe { Instant.now() }, pending)
         // The old server's management and RCON listeners close as it says go, a moment before
         // this program listens there, so they're waited for.
         if managed {

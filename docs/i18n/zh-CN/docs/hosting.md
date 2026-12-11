@@ -116,8 +116,7 @@ SIGTERM、SIGINT 与 SIGHUP 仍用于停止服务端。
 | `white-list`, `enforce-whitelist` | 不会踢出已在线玩家 |
 | `gamemode`, `force-gamemode` | 无影响，仅在玩家加入时生效 |
 | `enable-code-of-conduct` 及其文本 | 无影响，仅在玩家加入时生效 |
-| `server-port` | 已在线玩家保持连接；新连接使用新端口 |
-| `server-ip` | 已在线玩家保持连接；新进程继续在继承的套接字上监听，新地址在下次彻底停止并启动后生效 |
+| `server-ip`, `server-port` | 已在线玩家保持连接；新连接使用新地址与端口 |
 | 每次启动生成的服务端密钥对 | 各自沿用已建立的加密会话 |
 | 标识构建版本的服务端品牌名（brand） | 对之后加入或经历重新配置的玩家显示在调试界面中 |
 

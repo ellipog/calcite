@@ -46,7 +46,7 @@ import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import server.config.{CalciteConfig}
 import server.crash.{CrashReport, ReportKind, crash_file, file_time}
 import server.suppressed.{Suppressed}
-import server.handoff.{signal_line}
+import server.handoff.{Control, SwitchResult, listen_label, signal_line, switch_listener}
 import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
@@ -502,9 +502,11 @@ impl Supervisor {
             let first = not self.ticked
             let pid = u32.parse(words[1]) ?? self.pid
             if pid != self.pid {
-                // A hot restart's new process: what it writes from here is its own.
+                // A hot restart's new process: what it writes from here is its own, and the gate
+                // switches to any changed server-ip or server-port (CAL-964).
                 self.pid = pid
                 self.mark = self.tail.len()
+                self.gate_relisten()
             }
             self.ticked = true
             self.beat_at = some(unsafe { Instant.now() })
@@ -788,7 +790,7 @@ impl Supervisor {
             ok(p) => ServerProperties.from(p),
             err(_) => ServerProperties.from(Properties.new()),
         }
-        var port = u16.wrap(props.server_port)
+        var port = u16.try_from(props.server_port) ?? 0
         let parts = split(self.arguments.copy())
         if let ok(o) = parse(parts.vanilla) {
             if let ok(some(p)) = o.value("port") {
@@ -907,8 +909,52 @@ impl Supervisor {
     fn gate_unpark(mut self) {
         var g = self.proxy.take() else return
         let (host, port) = self.address()
-        if not g.listen_again(host, port) {
+        if g.listen_again(host.copy(), port) {
+            self.host = host
+        } else {
             self.say(Level.Warn, "The gate can't listen on port {port} again, so the server's players can't join through it")
+        }
+        self.proxy = some(g)
+    }
+
+    // A hot restart's new process: switch the gate's listener if server-ip or server-port
+    // changed, keeping players already connected through it (CAL-964).
+    fn gate_relisten(mut self) {
+        var g = self.proxy.take() else return
+        let old_port = g.port
+        let old_host = self.host.copy()
+        let (new_host, wanted) = self.address()
+        let old_label = listen_label(old_host.copy(), old_port)
+        var no_control: Control? = none
+        var no_pending = List<String>()
+        match switch_listener(g.net, some(old_host.copy()), old_port, new_host.copy(), wanted, mut no_control, mut no_pending) {
+            SwitchResult.Unchanged => {},
+            SwitchResult.Switched { ip: bound_ip, port: bound, ip_changed: ip_changed, port_changed: port_changed } => {
+                g.port = bound
+                self.host = bound_ip.copy()
+                if ip_changed and port_changed {
+                    self.say(Level.Info, "server-ip and server-port changed: listening on {listen_label(bound_ip, bound)} from now on, where it was {old_label}")
+                } else if ip_changed {
+                    self.say(Level.Info, "server-ip changed: listening on {listen_label(bound_ip, bound)} from now on, where it was {old_label}")
+                } else {
+                    self.say(Level.Info, "server-port changed: listening on {bound} from now on, where it was {old_port}")
+                }
+            },
+            SwitchResult.KeptOld { ip: _, port: kept_port, ip_changed: ip_changed, port_changed: port_changed, error: e } => {
+                g.port = kept_port
+                let target_port = if port_changed { wanted } else { old_port }
+                if ip_changed and port_changed {
+                    self.say(Level.Warn, "server-ip and server-port changed to {listen_label(new_host, target_port)}, which can't be listened on ({e}), so the server stays on {old_label}")
+                } else if ip_changed {
+                    self.say(Level.Warn, "server-ip changed to {listen_label(new_host, target_port)}, which can't be listened on ({e}), so the server stays on {old_label}")
+                } else {
+                    self.say(Level.Warn, "server-port changed to {wanted}, which can't be listened on ({e}), so the server stays on {old_port}")
+                }
+            },
+            SwitchResult.Lost { error: e, restore_error: e2 } => {
+                g.port = 0
+                self.say(Level.Error, "**** FAILED TO BIND TO PORT after server-ip changed to {listen_label(new_host, old_port)} ({e}), and couldn't listen on {old_label} again ({e2})")
+            },
         }
         self.proxy = some(g)
     }

@@ -105,6 +105,10 @@ fn port4() -> u16 {
     return server_port() + 8
 }
 
+fn port5() -> u16 {
+    return server_port() + 10
+}
+
 // The management server's secret: 40 letters and digits.
 const SECRET: str = "calcitehotrestartcheck0123456789abcdefgh"
 
@@ -171,6 +175,7 @@ fn prepare(world: String, props: Props) {
 /// most players, whether it takes transfers, and the management server on with `secret` where
 /// there is one.
 struct Props {
+    ip: str = "127.0.0.1"
     port: u16
     view: i32 = 4
     simulation: i32 = 4
@@ -183,17 +188,17 @@ struct Props {
 
 // server.properties as `p` says.
 fn properties(world: String, p: Props) {
-    var text = "online-mode=true\nwhite-list=false\nenforce-secure-profile=true\nnetwork-compression-threshold={p.compression}\nserver-ip=127.0.0.1\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite hot restart check\n"
+    var text = "online-mode=true\nwhite-list=false\nenforce-secure-profile=true\nnetwork-compression-threshold={p.compression}\nserver-ip={p.ip}\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite hot restart check\n"
     if let s = p.secret {
         text.push_str("management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port={management_port()}\nmanagement-server-secret={s}\nmanagement-server-tls-enabled=false\n")
     }
     put(path.join(world, "server.properties"), text)
 }
 
-// Whether something accepts a connection on `port` within 2 seconds.
-fn answers(port: u16) -> bool {
+// Whether something accepts a connection on `host:port` within 2 seconds.
+fn answers_at(host: str, port: u16) -> bool {
     let net = Net.new()!
-    let conn = match net.connect("127.0.0.1", port) {
+    let conn = match net.connect(String(host), port) {
         ok(c) => c,
         err(_) => {
             net.free()
@@ -217,6 +222,11 @@ fn answers(port: u16) -> bool {
     }
     net.free()
     return false
+}
+
+// Whether something accepts a connection on `port` within 2 seconds.
+fn answers(port: u16) -> bool {
+    return answers_at("127.0.0.1", port)
 }
 
 // Each file in the folder `dir`, at any depth, with its size and when it last changed, but the
@@ -1384,15 +1394,20 @@ impl Check {
         return none
     }
 
-    // Connects a player called `name`, on the slow `Net` where `slow`.
-    fn connect(mut self, name: str, slow: bool) -> usize {
+    // Connects a player called `name` to `host`, on the slow `Net` where `slow`.
+    fn connect_to(mut self, host: str, name: str, slow: bool) -> usize {
         let net = if slow { self.slow_net } else { self.net }
-        let conn = net.connect("127.0.0.1", self.port)!
+        let conn = net.connect(String(host), self.port)!
         var p = Player { name: String(name), conn: conn, codec: Codec.new(), key: RsaKey.generate(2048), slow: slow }
-        p.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: self.port, intention: ClientIntent.Login }, State.Handshake))
+        p.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: String(host), port: self.port, intention: ClientIntent.Login }, State.Handshake))
         p.send(net, packet(ServerboundHello { name: String(name), profile_id: id_of(String(name)) }, State.Login))
         self.players.push(p)
         return self.players.len() - 1
+    }
+
+    // Connects a player called `name`, on the slow `Net` where `slow`.
+    fn connect(mut self, name: str, slow: bool) -> usize {
+        return self.connect_to("127.0.0.1", name, slow)
     }
 
     // Both players connected and playing, as they were.
@@ -1776,7 +1791,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only the crash guard's phases, `crash`, or multi-hop restarts, `hops`.
+    /// Only one phase: `crash`, `hops`, or `server-ip`.
     only: String?
 }
 
@@ -1867,9 +1882,14 @@ pub fn main() {
         multi_hop_server(program, discovery, dir)
         return
     }
+    if args.only == some(String("server-ip")) {
+        server_ip_server(program, discovery, dir)
+        return
+    }
     if args.only != some(String("crash")) {
         main_server(program.copy(), discovery.copy(), dir.copy(), mojang)
         multi_hop_server(program.copy(), discovery.copy(), dir.copy())
+        server_ip_server(program.copy(), discovery.copy(), dir.copy())
         rollback_server(program.copy(), discovery.copy(), dir.copy())
         pid_one(program.copy(), discovery.copy(), dir.copy())
     }
@@ -2674,6 +2694,194 @@ fn multi_hop_server(program: String, discovery: String, dir: String) {
         die("hot_restart: supervisor multi-hop wrote crash reports on stop: {reports(sup_world.copy()).join(", ")}")
     }
     println("hops, supervisor: 5 consecutive restarts (including queued SIGUSR2) kept Liam connected with 0 crash reports and no crash-loop trip, then `stop` exited 0")
+}
+
+// Whether `host` can be bound on this machine (for Linux loopback alias 127.0.0.2).
+fn can_bind(host: str) -> bool {
+    let n = match Net.new() {
+        ok(n) => n,
+        err(_) => return false,
+    }
+    let ok_bind = match n.listen(String(host), 0) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    n.free()
+    return ok_bind
+}
+
+// Hot restarts that change `server-ip` (CAL-964): existing players stay connected, new clients
+// connect on the new address, and the old address stops accepting. Tested in both holder mode
+// (direct listener handoff, `crash-guard=false`) and supervisor mode (gate listener, default
+// `crash-guard=true`), including `127.0.0.1` -> `127.0.0.2` -> `""` (wildcard) -> `127.0.0.1`.
+fn server_ip_server(program: String, discovery: String, dir: String) {
+    let has_alias = can_bind("127.0.0.2")
+    let port = port5()
+
+    // 1. Direct listener mode (`crash-guard=false`): server hands off its listening socket and
+    //    switches to the changed `server-ip` on the same port.
+    let direct_world = path.join(dir.copy(), "world-server-ip-direct")
+    var props = Props { ip: "127.0.0.1", port: port }
+    prepare(direct_world.copy(), props)
+    calcite_properties(direct_world.copy(), 10, "crash-guard=false\n")
+    var h = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: start_server(program.copy(), direct_world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+    h.expect("Done (")
+    let mina = h.connect_to("127.0.0.1", "Mina", false)
+    h.expect("Mina joined the game")
+    h.pump(1500)
+    h.all_in("as Mina joined direct server")
+
+    if has_alias {
+        // 127.0.0.1 -> 127.0.0.2 (same port)
+        props.ip = "127.0.0.2"
+        properties(direct_world.copy(), props)
+        let from1 = h.lines.len()
+        h.enter(String("restart"))
+        h.expect_since(from1, "Took over 1 players")
+        h.expect_since(from1, "server-ip changed: listening on ")
+        let line1 = h.said("server-ip changed: listening on ") ?? String()
+        if not line1.contains("listening on 127.0.0.2:{port} from now on, where it was 127.0.0.1:{port}") {
+            h.abort("unexpected server-ip log line: {line1}")
+        }
+        h.expect_since(from1, "is running, so this one lets go")
+        h.pump(500)
+        h.all_in("after direct server-ip 127.0.0.1 -> 127.0.0.2")
+        if h.players[mina].logins.len() != 1 {
+            h.abort("Mina was logged in {h.players[mina].logins.len()} times across server-ip change")
+        }
+        if answers_at("127.0.0.1", port) {
+            h.abort("old server-ip 127.0.0.1:{port} still accepts after hot restart to 127.0.0.2")
+        }
+        let noah = h.connect_to("127.0.0.2", "Noah", false)
+        h.expect_since(from1, "Noah joined the game")
+        h.pump(1000)
+        h.all_in("after Noah joined on 127.0.0.2")
+        let told_before = h.players[mina].system.len()
+        h.enter(String("tellraw Mina \"still on 127.0.0.1 socket\""))
+        h.pump(500)
+        var heard = false
+        for s in h.players[mina].system[told_before..] {
+            if s.contains("still on 127.0.0.1 socket") {
+                heard = true
+            }
+        }
+        if not heard {
+            h.abort(String("Mina did not receive chat after server-ip changed"))
+        }
+
+        // 127.0.0.2 -> "" (wildcard, same port)
+        props.ip = ""
+        properties(direct_world.copy(), props)
+        let from2 = h.lines.len()
+        h.enter(String("restart"))
+        h.expect_since(from2, "Took over 2 players")
+        h.expect_since(from2, "server-ip changed: listening on ")
+        let line2 = h.said("server-ip changed: listening on ") ?? String()
+        if not line2.contains("listening on *:{port} from now on, where it was 127.0.0.2:{port}") {
+            h.abort("unexpected server-ip wildcard log line: {line2}")
+        }
+        h.expect_since(from2, "is running, so this one lets go")
+        h.pump(500)
+        h.all_in("after direct server-ip 127.0.0.2 -> wildcard")
+        if not answers_at("127.0.0.1", port) or not answers_at("127.0.0.2", port) {
+            h.abort("wildcard server-ip *:{port} did not accept on both 127.0.0.1 and 127.0.0.2")
+        }
+
+        // "" (wildcard) -> 127.0.0.1 (same port)
+        props.ip = "127.0.0.1"
+        properties(direct_world.copy(), props)
+        let from3 = h.lines.len()
+        h.enter(String("restart"))
+        h.expect_since(from3, "Took over 2 players")
+        h.expect_since(from3, "server-ip changed: listening on ")
+        let line3 = h.said("server-ip changed: listening on ") ?? String()
+        if not line3.contains("listening on 127.0.0.1:{port} from now on, where it was *:{port}") {
+            h.abort("unexpected server-ip back log line: {line3}")
+        }
+        h.expect_since(from3, "is running, so this one lets go")
+        h.pump(500)
+        h.all_in("after direct server-ip wildcard -> 127.0.0.1")
+        if not answers_at("127.0.0.1", port) {
+            h.abort("127.0.0.1:{port} does not accept after switching back from wildcard")
+        }
+        if answers_at("127.0.0.2", port) {
+            h.abort("127.0.0.2:{port} still accepts after switching from wildcard to 127.0.0.1")
+        }
+        if h.players[mina].logins.len() != 1 or h.players[noah].logins.len() != 1 {
+            h.abort("Mina or Noah re-logged during server-ip switches")
+        }
+    } else {
+        // Fallback where 127.0.0.2 is unavailable: test 127.0.0.1 -> "" -> 127.0.0.1.
+        props.ip = ""
+        properties(direct_world.copy(), props)
+        let from1 = h.lines.len()
+        h.enter(String("restart"))
+        h.expect_since(from1, "Took over 1 players")
+        h.expect_since(from1, "server-ip changed: listening on ")
+        let line1 = h.said("server-ip changed: listening on ") ?? String()
+        if not line1.contains("listening on *:{port} from now on, where it was 127.0.0.1:{port}") {
+            h.abort("unexpected server-ip fallback log line: {line1}")
+        }
+        h.expect_since(from1, "is running, so this one lets go")
+        h.pump(500)
+        h.all_in("after direct server-ip 127.0.0.1 -> wildcard")
+    }
+    h.enter(String("stop"))
+    let h_ended = h.server.wait()
+    if not h_ended.status.success() {
+        die("hot_restart: direct server-ip waiter ended with {h_ended.status}")
+    }
+    println("server-ip, direct: switched server-ip across hot restarts (127.0.0.1 -> 127.0.0.2 -> * -> 127.0.0.1), keeping existing players connected, accepting on the new IP, and refusing the old IP")
+
+    // 2. Supervisor + gate mode (`crash-guard=true`, default): the supervisor's gate switches its
+    //    listening socket to the changed `server-ip` on hot restart while keeping existing players.
+    if has_alias {
+        let sup_world = path.join(dir.copy(), "world-server-ip-supervisor")
+        var sprops = Props { ip: "127.0.0.1", port: port }
+        prepare(sup_world.copy(), sprops)
+        var s = Check { net: Net.new()!, slow_net: Net.new()!, port: port, server: start_server(program.copy(), sup_world.copy(), discovery.copy()), start: unsafe { Instant.now() } }
+        s.expect("Done (")
+        let owen = s.connect_to("127.0.0.1", "Owen", false)
+        s.expect("Owen joined the game")
+        s.pump(1500)
+        s.all_in("as Owen joined supervised server")
+
+        sprops.ip = "127.0.0.2"
+        properties(sup_world.copy(), sprops)
+        let sfrom = s.lines.len()
+        s.enter(String("restart"))
+        s.expect_since(sfrom, "Took over 1 players")
+        s.expect_since(sfrom, "server-ip changed: listening on ")
+        let sline = s.said("server-ip changed: listening on ") ?? String()
+        if not sline.contains("listening on 127.0.0.2:{port} from now on, where it was 127.0.0.1:{port}") {
+            s.abort("unexpected supervised server-ip log line: {sline}")
+        }
+        s.expect_since(sfrom, "is running, so this one lets go")
+        s.pump(500)
+        s.all_in("after supervised server-ip 127.0.0.1 -> 127.0.0.2")
+        if s.players[owen].logins.len() != 1 {
+            s.abort("Owen was logged in {s.players[owen].logins.len()} times across supervised server-ip change")
+        }
+        if answers_at("127.0.0.1", port) {
+            s.abort("supervised old server-ip 127.0.0.1:{port} still accepts after hot restart to 127.0.0.2")
+        }
+        let pia = s.connect_to("127.0.0.2", "Pia", false)
+        s.expect_since(sfrom, "Pia joined the game")
+        s.pump(1000)
+        s.all_in("after Pia joined supervised server on 127.0.0.2")
+        if s.players[pia].logins.len() != 1 or not s.players[pia].placed {
+            s.abort(String("Pia didn't finish joining on 127.0.0.2"))
+        }
+        if not reports(sup_world.copy()).is_empty() {
+            s.abort("supervised server-ip switch wrote crash reports: {reports(sup_world.copy()).join(", ")}")
+        }
+        s.enter(String("stop"))
+        let s_ended = s.server.wait()
+        if not s_ended.status.success() {
+            die("hot_restart: supervised server-ip ended with {s_ended.status}")
+        }
+        println("server-ip, supervisor: gate switched server-ip 127.0.0.1 -> 127.0.0.2 across hot restart, Owen stayed connected, Pia joined on 127.0.0.2, and 127.0.0.1 refused connections")
+    }
 }
 
 // A server whose new processes fail after they took over: after `go` it runs on and the player

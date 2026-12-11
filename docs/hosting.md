@@ -116,8 +116,7 @@ These tell clients nothing and apply from the new process's start: `allow-flight
 | `white-list`, `enforce-whitelist` | Nobody connected is sent away |
 | `gamemode`, `force-gamemode` | Nothing: they apply as players join |
 | `enable-code-of-conduct` and its texts | Nothing: they apply as players join |
-| `server-port` | They stay; new connections go to the new port |
-| `server-ip` | They stay. The new process keeps listening where it was handed the socket, and the new address applies at the next stop and start |
+| `server-ip`, `server-port` | They stay; new connections go to the new address and port |
 | The server's key pair, made at each start | Each keeps the encryption it set up |
 | The brand, which names the build | It shows in the debug screen of players who join after, or are configured again |
 
