@@ -31,7 +31,7 @@ import plugin.abi_v1.{
 }
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT}
 import server.link.{Link}
-import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read, remove_file, rename}
+import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, remove_file, rename}
 import std.http.{Header, Request, request}
 import std.http.websocket.{Message as WsMessage, WebSocket, open as ws_open}
 import std.nbt.{Tag, decode_any, encode_any}
@@ -454,9 +454,28 @@ struct Driver {
     commands: Receiver<Command>
 }
 
+// WebSocket.close waits for the peer. Transfer sole ownership to a closer so
+// neither a cut nor the file/SQL worker waits for that handshake.
+struct CloseSocket {
+    socket: WebSocket
+    handle: u64
+    closed: Sender<u64>
+}
+
+impl Task for CloseSocket {
+    fn run(own self) {
+        var me = self
+        me.socket.close()
+        me.closed.send(me.handle)
+    }
+}
+
 // The driver's state.
 struct DriverState {
     live: SortedMap<u64, Live>
+    websockets: usize = 0
+    closing: Map<u64, Thread>
+    closed: Receiver<u64>
     net: Net?
     conns: Map<u32, u64>
     done: List<(u64, List<u8>, bool)>
@@ -469,9 +488,9 @@ struct DriverState {
 impl Task for Driver {
     fn run(own self) {
         var me = self
-        var s = DriverState { live: SortedMap<u64, Live>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: none, jobs_out: 0 }
+        var s = DriverState { live: SortedMap<u64, Live>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: none, conns: Map<u32, u64>(), done: [], jobs: none, job_results: none, jobs_out: 0 }
         loop {
-            let busy = not s.live.is_empty() or s.jobs_out > 0
+            let busy = not s.live.is_empty() or s.jobs_out > 0 or not s.closing.is_empty()
             let next = if busy { unsafe { me.commands.wait_for(POLL_NS) } } else { me.commands.wait() }
             if let c = next {
                 match c {
@@ -533,6 +552,12 @@ impl DriverState {
 
     fn open(mut self, h: u64, k: u32, address: String) {
         if k == SOCKET_KIND_WEBSOCKET {
+            // Reserve a close slot until the thread is joined, even across cancel/reopen.
+            if self.websockets >= MAX_IN_FLIGHT {
+                self.done.push((h, failure(String("too many WebSockets")), true))
+                return
+            }
+            self.websockets += 1
             self.live.insert(h, Live.Ws(ws_open(address)))
             return
         }
@@ -601,8 +626,20 @@ impl DriverState {
                 _ = self.conns.remove(conn.id())
             },
             some(Live.Udp(u, _)) => u.close(),
-            some(Live.Ws(ws)) => ws.close(),
+            some(Live.Ws(ws)) => self.close_ws(h, ws),
             _ => {},
+        }
+    }
+
+    fn close_ws(mut self, h: u64, ws: own WebSocket) {
+        let task = CloseSocket { socket: ws, handle: h, closed: self.closed.sender() }
+        self.closing.insert(h, unsafe { Thread.spawn(task) })
+    }
+
+    fn joined(mut self, h: u64) {
+        if let thread = self.closing.remove(h) {
+            thread.join()
+            self.websockets -= 1
         }
     }
 
@@ -618,11 +655,18 @@ impl DriverState {
         if let thread = self.worker.take() {
             thread.join()
         }
+        while not self.closing.is_empty() {
+            let h = self.closed.wait() else break
+            self.joined(h)
+        }
     }
 
     // Keeps what came since the last look: the worker's results, HTTP responses, WebSocket
     // messages, and what the sockets got.
     fn poll(mut self) {
+        while let h = self.closed.next() {
+            self.joined(h)
+        }
         if let r = mut self.job_results {
             while let (h, bytes) = r.next() {
                 if not bytes.is_empty() {
@@ -662,7 +706,7 @@ impl DriverState {
                     var taken = req
                     self.done.push((h, response_of(mut taken), true))
                 },
-                some(Live.Ws(ws)) => ws.close(),
+                some(Live.Ws(ws)) => self.close_ws(h, ws),
                 _ => {},
             }
         }
@@ -743,8 +787,16 @@ fn response_of(req: mut Request) -> List<u8> {
 
 fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
     let file = sandboxed(root, rel) else return failure(String("path outside plugin folder"))
+    if op == FILE_OP_READ or op == FILE_OP_APPEND {
+        match kind(file) {
+            ok(some(Kind.File)) => {},
+            ok(none) => if op == FILE_OP_READ { return failure(String("file not found")) },
+            ok(_) => return failure(String("not a regular file")),
+            err(e) => return failure("{e}"),
+        }
+    }
     if op == FILE_OP_READ {
-        return match read(file) {
+        return match read_part(file, 0, MAX_BYTES + 1) {
             ok(b) => if b.len() > MAX_BYTES { failure(String("the file is too big to read")) } else { success(some(b)) },
             err(e) => failure("{e}"),
         }

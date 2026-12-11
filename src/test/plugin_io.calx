@@ -11,18 +11,20 @@ import plugin.abi_v1.{
     FN_ASYNC_FILE, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
     STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle, CtxToken, check_call,
 }
-import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_IN_FLIGHT, MemoryTape, host_port, read_request, sandboxed}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MemoryTape, host_port, read_request, sandboxed}
 import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import java.uuid.{Uuid}
 import server.link.{Link}
-import std.fs.{Kind, exists, kind, make_dir_all, make_link, read, remove_dir_all, temp_dir, write}
+import std.fs.{Kind, exists, kind, make_dir_all, make_link, read, remove_dir_all, temp_dir, write, write_parts}
 import std.http.server.{Response, Server, ServerEvent}
 import std.http.websocket.{Message as WsMessage}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.net.{Conn, Event, Net}
 import std.path
+import std.process.{Command, which}
 import std.thread.{sleep}
+import std.time.{Instant}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -330,6 +332,21 @@ fn worker_failures(dir: String) {
         r.until(1, "linked temp")
         check(r.seen[1].contains("ok:0b") and kind(link)! == some(Kind.Link) and read(outside)! == "outside".to_bytes() and not exists("{root}/linked"), String("link and target preserved"))
     }
+    write_parts("{root}/large", [(u64(MAX_BYTES), [1u8])], false)!
+    r.live(Act.File(FILE_OP_READ, String("large"), []))
+    r.until(1, "oversized file")
+    check(r.seen[r.seen.len() - 1].contains("too big"), "oversized file rejected: {r.seen}")
+    if let mkfifo = which("mkfifo") {
+        check(Command.new(mkfifo).arg("{root}/pipe").status()!.success(), String("create FIFO"))
+        for op in [FILE_OP_READ, FILE_OP_APPEND] {
+            r.live(Act.File(op, String("pipe"), []))
+            r.until(1, "FIFO")
+            check(r.seen[r.seen.len() - 1].contains("not a regular file"), "FIFO rejected: {r.seen}")
+        }
+    }
+    r.live(Act.File(FILE_OP_APPEND, String("new"), [42u8]))
+    r.until(1, "append creates file")
+    check(read("{root}/new")! == [42u8], String("append to missing file"))
     // Each NUL takes two bytes in modified UTF-8.
     r.live(Act.Sql(String("SELECT CAST(zeroblob(32768) AS TEXT)"), []))
     r.until(1, "oversized text")
@@ -367,13 +384,19 @@ fn confined_sql(dir: String) {
         let result = sql_result(mut host, ctx, sql)
         check(result.contains(expected) and not exists(outside), "SQL confinement: {sql}: {result}")
     }
+    let returning = String("INSERT INTO t VALUES (1) RETURNING printf('%070000d', 1)")
+    check(sql_result(mut host, ctx, String("CREATE TABLE t(x)")).contains("ok:1b"), String("create table"))
+    check(sql_result(mut host, ctx, returning).contains("ok:0b"), String("reject returning"))
+    check(sql_result(mut host, ctx, String("SELECT count(*) FROM t")).contains("int:0L"), String("failed insert did not commit"))
     _ = host.add_plugin(String("away"), "{plugins}/away", CAPS_GRANTED)
     let other = host.begin(String("away"), SCOPE_GLOBAL, none, false, [])
     for call in [ctx, other] {
-        for statement in ["CREATE TABLE t(x)", "BEGIN", "INSERT INTO t VALUES (1)"] {
+        for statement in ["CREATE TABLE IF NOT EXISTS t(x)", "BEGIN", "INSERT INTO t VALUES (1)"] {
             check(sql_result(mut host, call, String(statement)).contains("ok:1b"), "transaction: {statement}")
         }
     }
+    check(sql_result(mut host, ctx, returning).contains("ok:0b"), String("reject returning in transaction"))
+    check(sql_result(mut host, ctx, String("SELECT count(*) FROM t")).contains("int:1L"), String("keep prior insert in transaction"))
     var tape = MemoryTape.recording()
     _ = host.cut(mut tape)
     check(host.io.in_flight() == 0, String("all statements finished before unload"))
@@ -578,11 +601,16 @@ fn recorded_and_replayed(dir: String) {
         }
     }
     check(r.seen[before_ws].contains("data:[B;119B,101B,108B,99B,111B,109B,101B]") and r.seen[before_ws + 1].contains("data:[B;101B,99B,104B,111B]"), "welcomed, then echoed: {r.seen}")
+    // Don't pump the peer until a different operation has completed. It
+    // cannot acknowledge close while the driver handles this cancellation.
+    r.live(Act.File(FILE_OP_APPEND, String("after"), [1u8]))
+    let start = unsafe { Instant.now() }
     r.live(Act.Cancel(12))
-    r.live(Act.Cut)
+    r.until(1, "file while WebSocket closes")
+    check(unsafe { Instant.now() }.nanos_since(start) < 3000000000 and r.seen[r.seen.len() - 1].contains("cb 22: \{ok:1b"), "file completed without waiting for close: {r.seen}")
+    ws_srv.shutdown(1000)
     r.io.stop()
     srv.shutdown(1000)
-    ws_srv.shutdown(1000)
 
     // The replay: the same calls, the tape's batches, nothing outside; the plugin's folder is gone.
     remove_dir_all(plugins.copy())!
