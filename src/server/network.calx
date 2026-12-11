@@ -91,7 +91,7 @@ import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Sh
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_monitor_line_in, format_mspt_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
-import server.regions.{Actor, Contents as RegionContents, Owners, Regions, View, Work}
+import server.regions.{Contents as RegionContents, Owners, Regions, WholeTick}
 import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
@@ -3141,24 +3141,6 @@ impl RegionContents for Whole {
     fn adopt(mut self, item: own i32, from: u32) {
         _ = item
         _ = from
-    }
-}
-
-// What each actor does itself in the phases `server.regions` runs every actor in at once:
-// nothing yet, as nothing's sent between them (CAL-1578). The one region's own part of each
-// phase, its players' packets, its levels' ticks and its connections, the server runs itself
-// right after, on its thread, as it holds everything the region owns.
-struct Turn {}
-
-impl Work<Whole, i32> for Turn {
-    fn packets(self, actor: mut Actor<Whole, i32>, view: View) {
-        _ = actor
-        _ = view
-    }
-
-    fn world(self, actor: mut Actor<Whole, i32>, view: View) {
-        _ = actor
-        _ = view
     }
 }
 
@@ -8679,9 +8661,13 @@ impl Network {
         // tick runs none of.
         self.set_in_tick(true)
         self.park_light(true)
-        let p_sched_0 = self.profiler.clock_ns()
-        self.packet_phase(now)
-        self.profiler.add_phase_since(PHASE_SCHEDULED, p_sched_0)
+        if not Regions<Whole, i32>.tick_whole(mut self, now) {
+            return
+        }
+        self.finish_tick(now)
+    }
+
+    fn advance_after_packets(mut self, now: u64) -> bool {
         // A respawn no pass in the tick could wait for, `respawn_pass`, holds the tick, as
         // vanilla's thread waits on its search (D428, CAL-478). A portal's way waits in its
         // traveller's tick, `portal_ready_now` (CAL-527), and a dragon fight's scan in the End's,
@@ -8692,7 +8678,7 @@ impl Network {
             self.park_light(false)
             self.dispatch_all()
             self.flush()
-            return
+            return false
         }
         if self.paused() {
             self.profiler.mark_flag(FLAG_PAUSED)
@@ -8712,12 +8698,15 @@ impl Network {
             self.stop_if_due()
             self.dispatch_all()
             self.flush()
-            return
+            return false
         }
         self.ticks += 1
         self.tick_rate.tick()
         self.tick_sample_out(now)
-        self.tick_children(now)
+        return true
+    }
+
+    fn finish_tick(mut self, now: u64) {
         self.gen_times_out()
         // The status is rebuilt every 5 seconds, as `tickServer` rebuilds it after the tick.
         if now >= self.status_due {
@@ -9762,28 +9751,19 @@ impl Network {
         out.extend(rest)
         return out
     }
+}
 
-    // The packet phase (D50), the first of the tick's in the region runtime: each actor's own part
-    // of it at once, `Regions.packet_phase`, what it was sent at the last barrier; then the one
-    // region's players' packets, which the server runs itself, as it holds them (CAL-1578): those
-    // held for the tick, as `processPacketsAndTick` runs them first (CAL-150), and the `locate`
-    // searches answered since the last tick.
-    fn packet_phase(mut self, now: u64) {
-        self.regions.packet_phase(Turn {})
+impl WholeTick for Network {
+    // `processPacketsAndTick` runs the packets held for the tick first (CAL-150).
+    fn packet_phase(mut self, now: u64) -> bool {
+        let p_sched_0 = self.profiler.clock_ns()
         self.run_scheduled(now)
         // What a packet handled off the server's queue left for its sender once they're back
         // (CAL-412).
         self.kill_deferred()
         self.locates_in()
-    }
-
-    // The server's part of a tick, as `tickChildren` runs it, in the region runtime's phases
-    // after the packet phase (D50, CAL-1578): the global phase, the world phase, then the
-    // barrier.
-    fn tick_children(mut self, now: u64) {
-        self.global_phase(now)
-        self.world_phase(now)
-        self.barrier()
+        self.profiler.add_phase_since(PHASE_SCHEDULED, p_sched_0)
+        return self.advance_after_packets(now)
     }
 
     // The global phase (D50), on the server's thread with every actor to hand: what the packet
@@ -9810,11 +9790,8 @@ impl Network {
         self.update_effective_respawn()
     }
 
-    // The world phase (D50): each actor's own part of it at once, `Regions.world_phase`; then the
-    // one region's, which the server runs itself (CAL-1578): each level's tick, in the world's
-    // order, the pregen tasks' steps and the connections.
+    // WHOLE holds the lent state throughout, so no actor needs a new share before levels tick.
     fn world_phase(mut self, now: u64) {
-        self.regions.world_phase(Turn {})
         self.observe_hands()
         for d in self.all_levels() {
             // The thread's panic context names the level, as `tickChildren` fills a crash
@@ -9861,7 +9838,9 @@ impl Network {
         self.dispatch_all()
         self.profiler.add_phase_since(PHASE_NETWORK, p_chunks_net_0)
     }
+}
 
+impl Network {
     // Which stack each player's main hand holds, as the mobs that keep one read it (CAL-1308).
     // This and `send_region_chunks` are functions of their own, so the connections they take out
     // aren't in a debug build's frame of a phase while the levels tick (CAL-1366).

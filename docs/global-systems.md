@@ -21,6 +21,8 @@ From D50, which replaces the phase order in D20:
 
 Vanilla handles every packet before the tick it came before, then runs functions, then ticks the worlds. 26.3 holds the configuration and play packets that change the world and runs them as the next tick starts, and runs chat and commands as tasks as they come while it waits for the tick, and so does Calcite: the packet phase is the wait between ticks and the tick's start ([D283](decisions.md), [D392](decisions.md)). Handling packets in their own phase before the global phase keeps that order, so a command a player types sees the same game time as in vanilla. A message is handled the next time its destination runs, so a region's message to the global instance during the packet phase is handled in the same tick.
 
+The live server runs these phases on one thread (`Regions.tick_whole`, D2277). `WHOLE` owns every player and chunk, so commands stay local and the same actor draws IDs, seeds, loot sequences and map IDs throughout the tick. Functions and clocks run in the global phase. Each level still runs its border, weather and other world-wide steps at vanilla's point in that level's tick. The barrier updates the layout from players and ticket anchors without splitting ownership.
+
 ## Homes
 
 | Home | Meaning |

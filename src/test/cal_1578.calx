@@ -20,7 +20,7 @@ import server.lent.{Common, Sequences}
 import server.link.{Link}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
-import server.regions.{Actor, Contents, GLOBAL, Owners, Regions, View, WHOLE, Work}
+import server.regions.{Actor, Contents, GLOBAL, Owners, Regions, View, WHOLE, WholeTick, Work}
 import server.status.{ServerStatus}
 import std.net.{Net}
 import world.maps.{Maps, next_map_id}
@@ -145,28 +145,60 @@ fn whole_owns_everything() {
 // The lent state draws in one stream, as `ENTITY_COUNTER`, the seed stream, the random sequences
 // and `MapIndex` do in vanilla, through the packet phase, the global phase, the world phase and
 // the barrier, while the players split into regions and merge again.
+struct Server {
+    r: Regions<Drew, i64>
+    globals: List<i32> = List<i32>()
+    t: i32 = 0
+    paused: bool = true
+}
+
+impl WholeTick for Server {
+    fn packet_phase(mut self, now: u64) -> bool {
+        self.r.packet_phase(Drawer { now: now })
+        return not self.paused
+    }
+
+    fn global_phase(mut self, now: u64) {
+        _ = now
+        let k = self.r.drawer()
+        check(k == 1, "the global phase draws from {k} at tick {self.t}")
+        self.globals.push(self.r.actors[k].lent.ids.take())
+    }
+
+    fn world_phase(mut self, now: u64) {
+        self.r.world_phase(Drawer { now: now })
+    }
+
+    fn barrier(mut self) {
+        let t = self.t
+        let far = if (t / 10) % 2 == 0 { 600 } else { 3 }
+        _ = self.r.barrier([at(1, 0, 0, 0), at(2, 0, far, 0), at(3, 1, t, -t)])
+        self.t += 1
+    }
+}
+
 fn whole_draws_as_one_thread() {
-    var r = Regions<Drew, i64>.whole(common())
-    let work = Drawer { now: 99 }
+    var server = Server { r: Regions<Drew, i64>.whole(common()) }
     var want = List<i64>()
     var ids: i32 = 41
     var maps: i32 = 4
     var seeds = Seeds()
     var seq = RandomSequences.fresh()
-    var globals = List<i32>()
     var global_want = List<i32>()
+    check(not Regions<Drew, i64>.tick_whole(mut server, 99), "a paused tick ran to completion")
+    ids += 1
+    want.push(i64(ids))
+    want.push(seeds.take(ids, 99))
+    check(server.t == 0 and server.globals.is_empty() and server.r.last_entity_id() == ids, "a paused tick ran past packets")
+    server.paused = false
     for t in 0..60 {
-        r.packet_phase(work)
+        check(Regions<Drew, i64>.tick_whole(mut server, 99), "tick {t} stopped after packets")
         ids += 1
         want.push(i64(ids))
         want.push(seeds.take(ids, 99))
         // The global phase summons something.
-        let k = r.drawer()
-        check(k == 1, "the global phase draws from {k} at tick {t}")
-        globals.push(r.actors[k].lent.ids.take())
         ids += 1
         global_want.push(ids)
-        r.world_phase(work)
         for _ in 0..3 {
             ids += 1
             want.push(i64(ids))
@@ -179,14 +211,13 @@ fn whole_draws_as_one_thread() {
         want.push(i64(maps))
         // Two players come together and go apart every ten ticks, in two dimensions.
         let apart = (t / 10) % 2 == 0
-        let far = if apart { 600 } else { 3 }
-        _ = r.barrier([at(1, 0, 0, 0), at(2, 0, far, 0), at(3, 1, t, -t)])
-        check(r.layout.regions.len() == (if apart { 3usize } else { 2 }), "tick {t}'s layout has {r.layout.regions.len()} regions")
-        check(r.actors.len() == 2 and r.solo() == some(WHOLE), "tick {t} has {r.actors.len()} actors, WHOLE not alone")
+        check(server.r.layout.regions.len() == (if apart { 3usize } else { 2 }), "tick {t}'s layout has {server.r.layout.regions.len()} regions")
+        check(server.r.actors.len() == 2 and server.r.solo() == some(WHOLE), "tick {t} has {server.r.actors.len()} actors, WHOLE not alone")
     }
+    let r = server.r
     check(r.actors[0].contents.draws.is_empty(), "the global actor drew")
     check(r.actors[1].contents.draws == want, "the one region's draws differ from one thread's:\n{r.actors[1].contents.draws}\n{want}")
-    check(globals == global_want, "the global phase's IDs {globals}, not {global_want}")
+    check(server.globals == global_want, "the global phase's IDs {server.globals}, not {global_want}")
     check(r.last_entity_id() == ids, "the last entity ID is {r.last_entity_id()}, not {ids}")
     check(r.view.common.ids.last == ids and r.view.common.maps.last == maps, "the common counters are {r.view.common.ids.last} and {r.view.common.maps.last}, not {ids} and {maps}")
     let held = r.actors[1].lent.sequences.held()
