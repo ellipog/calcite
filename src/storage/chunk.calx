@@ -12,7 +12,7 @@
 /// biomes is when the chunk is written.
 module storage.chunk
 
-import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_payload, read_unnamed}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, put_byte_array_entry, put_byte_entry, put_end, put_entry, put_int_entry, put_key, put_list_head, put_long_array_entry, put_long_entry, put_short, read_payload, read_unnamed}
 import protocol.ids.{DATA_VERSION}
 import registry.names.{Names}
 import registry.registries.{Registries}
@@ -159,11 +159,15 @@ const LOAD_BS_LIMIT: usize = 4096
 const LOAD_BM_BUCKETS: usize = 512
 const LOAD_BM_MASK: usize = 511
 const LOAD_BM_LIMIT: usize = 256
+const LOAD_MAX_ENTRY_BYTES: usize = 512
+const LOAD_MAX_ARENA_BYTES: usize = 1048576
+const LOAD_MAX_INFLATE_KEEP: usize = 524288
 
 /// Per-worker cache for direct binary NBT chunk decoding (`ChunkData.parse_bytes` and
 /// `ChunkData.parse_proto_bytes`), caching raw NBT palette-entry byte slices to block state and
 /// biome IDs and reusing the inflate buffer across chunk reads (CAL-72).
 pub struct LoadCache {
+    caching: bool = true
     inflate: List<u8>? = none
     bs_hash: List<u64> = List<u64>()
     bs_off: List<u32> = List<u32>()
@@ -184,6 +188,11 @@ impl LoadCache {
         return LoadCache()
     }
 
+    /// One-shot cache that skips allocating palette hash tables, for single-chunk callers.
+    pub fn uncached() -> LoadCache {
+        return LoadCache { caching: false }
+    }
+
     pub fn take_inflate(mut self) -> List<u8> {
         if let b = self.inflate.take() {
             var buf = b
@@ -191,12 +200,17 @@ impl LoadCache {
             return buf
         }
         var buf = List<u8>()
-        buf.reserve(65536)
+        if self.caching {
+            buf.reserve(65536)
+        }
         return buf
     }
 
     pub fn put_inflate(mut self, buf: own List<u8>) {
-        self.inflate = some(buf)
+        // Don't pin huge external `.mcc` chunk buffers across idle reads on worker threads.
+        if self.caching and buf.len() <= LOAD_MAX_INFLATE_KEEP {
+            self.inflate = some(buf)
+        }
     }
 
     fn init_bs(mut self) {
@@ -279,7 +293,7 @@ impl LoadCache {
     }
 
     fn bs_insert(mut self, h: u64, bytes: List<u8>, start: usize, len: usize, val: u32) {
-        if self.bs_count >= LOAD_BS_LIMIT {
+        if not self.caching or self.bs_count >= LOAD_BS_LIMIT or len > LOAD_MAX_ENTRY_BYTES or self.bs_arena.len() + len > LOAD_MAX_ARENA_BYTES {
             return
         }
         self.init_bs()
@@ -329,7 +343,7 @@ impl LoadCache {
     }
 
     fn bm_insert(mut self, h: u64, bytes: List<u8>, start: usize, len: usize, val: u32) {
-        if self.bm_count >= LOAD_BM_LIMIT {
+        if not self.caching or self.bm_count >= LOAD_BM_LIMIT or len > LOAD_MAX_ENTRY_BYTES or self.bm_arena.len() + len > LOAD_MAX_ARENA_BYTES {
             return
         }
         self.init_bm()
@@ -354,6 +368,9 @@ impl LoadCache {
     }
 
     fn block_state_str(mut self, format: ChunkFormat, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        if not is_plain_ascii(bytes, start, len) {
+            return none
+        }
         let h = hash_slice(1u8, bytes, start, len)
         if let v = self.bs_lookup(h, bytes, start, len) {
             return some(v)
@@ -386,7 +403,8 @@ impl LoadCache {
             }
         }
         var at = start
-        var acc = Accounter.unlimited()
+        // Palette entry sits inside root(1) -> sections(2) -> section(3) -> block_states(4) -> palette(5).
+        var acc = Accounter.new(9223372036854775807, MAX_DEPTH - 5)
         let tag = match read_payload(10u8, bytes, mut at, mut acc) {
             ok(t) => t,
             err(_) => return none,
@@ -409,6 +427,9 @@ impl LoadCache {
     }
 
     fn biome_str(mut self, format: ChunkFormat, bytes: List<u8>, start: usize, len: usize) -> u32? {
+        if not is_plain_ascii(bytes, start, len) {
+            return none
+        }
         let h = hash_slice(3u8, bytes, start, len)
         if let v = self.bm_lookup(h, bytes, start, len) {
             return some(v)
@@ -2177,6 +2198,9 @@ impl ChunkData {
             }
             let kstart = at
             at += klen
+            if not is_plain_ascii(bytes, kstart, klen) {
+                return none
+            }
             if eq_key(bytes, kstart, klen, "DataVersion") {
                 if (seen & 1u32) != 0u32 or kind != 3u8 {
                     return none
@@ -2241,7 +2265,7 @@ impl ChunkData {
                     return none
                 }
                 seen |= 16u32
-                var acc = Accounter.unlimited()
+                var acc = Accounter.new(9223372036854775807, MAX_DEPTH - 1)
                 let t = match read_payload(10u8, bytes, mut at, mut acc) {
                     ok(v) => v,
                     err(_) => return none,
@@ -2284,7 +2308,7 @@ impl ChunkData {
         if elem_count < 0 {
             return none
         }
-        if elem_count > 0 and elem_kind != 10u8 {
+        if elem_count > 0 and (elem_kind != 10u8 or usize.wrap(elem_count) > n - sat) {
             return none
         }
         for _ in 0..usize.wrap(elem_count) {
@@ -2307,6 +2331,10 @@ impl ChunkData {
                 }
                 let skstart = sat
                 sat += sklen
+                // Reject `""` wrapper keys (heterogeneous sections list) and non-ASCII/overlong keys.
+                if sklen == 0usize or not is_plain_ascii(bytes, skstart, sklen) {
+                    return none
+                }
                 if eq_key(bytes, skstart, sklen, "Y") {
                     if (sseen & 1u32) != 0u32 or sk != 1u8 or sat >= n {
                         return none
@@ -2456,6 +2484,9 @@ impl ChunkData {
             }
             let kstart = at
             at += klen
+            if not is_plain_ascii(bytes, kstart, klen) {
+                return none
+            }
             if eq_key(bytes, kstart, klen, "DataVersion") {
                 if (seen & 1u32) != 0u32 or kind != 3u8 {
                     return none
@@ -2555,7 +2586,7 @@ impl ChunkData {
                         return none
                     }
                     if ec > 0 {
-                        if ek != 10u8 {
+                        if ek != 10u8 or usize.wrap(ec) > n - at {
                             return none
                         }
                         section_list.reserve(usize.wrap(ec))
@@ -2629,7 +2660,7 @@ impl ChunkData {
                 }
                 seen |= 16384u32
                 if kind == 10u8 {
-                    var acc = Accounter.unlimited()
+                    var acc = Accounter.new(9223372036854775807, MAX_DEPTH - 1)
                     let t = match read_payload(10u8, bytes, mut at, mut acc) {
                         ok(v) => v,
                         err(_) => return none,
@@ -3935,6 +3966,21 @@ fn rd_i64_safe(b: List<u8>, at: mut usize) -> i64? {
     return some(i64.wrap(hi | lo))
 }
 
+// Whether `b[start..start + len]` is pure single-byte MUTF-8 ASCII (`0x01..=0x7F`), guaranteeing
+// valid MUTF-8 with no overlong encodings and no multi-byte/invalid sequences.
+fn is_plain_ascii(b: List<u8>, start: usize, len: usize) -> bool {
+    unsafe {
+        let bp = b.as_ptr().add(start)
+        for i in 0usize..len {
+            let c = bp.add(i).read()
+            if c == 0u8 or c >= 128u8 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
 fn eq_key(b: List<u8>, start: usize, len: usize, want: str) -> bool {
     if len != want.len() {
         return false
@@ -3951,10 +3997,11 @@ fn eq_key(b: List<u8>, start: usize, len: usize, want: str) -> bool {
     return true
 }
 
+// Skips one NBT payload of type `kind` inside a container at `depth` (`1` for a direct child of
+// the root compound), enforcing `Accounter`'s `MAX_DEPTH = 512` on containers (`9` and `10`) and
+// requiring pure ASCII MUTF-8 on every skipped key and string so non-ASCII/malformed/too-deep NBT
+// falls back to `read_root_cut`.
 fn safe_skip_payload(kind: u8, b: List<u8>, at: mut usize, depth: i32) -> bool {
-    if depth > 512 {
-        return false
-    }
     let n = b.len()
     match kind {
         0 => return true,
@@ -3996,14 +4043,14 @@ fn safe_skip_payload(kind: u8, b: List<u8>, at: mut usize, depth: i32) -> bool {
         },
         8 => {
             let slen = rd_u16_safe(b, mut at) else return false
-            if n - at < slen {
+            if n - at < slen or not is_plain_ascii(b, at, slen) {
                 return false
             }
             at += slen
             return true
         },
         9 => {
-            if n - at < 5 {
+            if depth >= MAX_DEPTH or n - at < 5 {
                 return false
             }
             let item = b[at]
@@ -4052,6 +4099,9 @@ fn safe_skip_payload(kind: u8, b: List<u8>, at: mut usize, depth: i32) -> bool {
             return true
         },
         10 => {
+            if depth >= MAX_DEPTH {
+                return false
+            }
             loop {
                 if at >= n {
                     return false
@@ -4062,7 +4112,7 @@ fn safe_skip_payload(kind: u8, b: List<u8>, at: mut usize, depth: i32) -> bool {
                     return true
                 }
                 let klen = rd_u16_safe(b, mut at) else return false
-                if n - at < klen {
+                if n - at < klen or not is_plain_ascii(b, at, klen) {
                     return false
                 }
                 at += klen
@@ -4149,7 +4199,7 @@ fn read_heightmaps_bytes(b: List<u8>, at: mut usize, heightmaps: mut List<List<i
             return true
         }
         let klen = rd_u16_safe(b, mut at) else return false
-        if n - at < klen {
+        if n - at < klen or not is_plain_ascii(b, at, klen) {
             return false
         }
         let kstart = at
@@ -4198,6 +4248,9 @@ fn read_palette_entries(format: ChunkFormat, blocks: bool, b: List<u8>, at: mut 
         return none
     }
     let count = usize.wrap(ec)
+    if count > n - at {
+        return none
+    }
     var entries = List<u32>()
     entries.reserve(count)
     if ek == 8u8 {
@@ -4256,7 +4309,7 @@ fn read_container_bytes(format: ChunkFormat, blocks: bool, b: List<u8>, start: u
             break
         }
         let klen = rd_u16_safe(b, mut at) else return none
-        if n - at < klen {
+        if n - at < klen or not is_plain_ascii(b, at, klen) {
             return none
         }
         let kstart = at
@@ -4303,7 +4356,7 @@ fn read_biome_container_bytes(format: ChunkFormat, b: List<u8>, start: usize, ca
             break
         }
         let klen = rd_u16_safe(b, mut at) else return none
-        if n - at < klen {
+        if n - at < klen or not is_plain_ascii(b, at, klen) {
             return none
         }
         let kstart = at
@@ -4352,7 +4405,8 @@ fn read_section_bytes(format: ChunkFormat, min_section: i32, sections: i32, b: L
             break
         }
         let klen = rd_u16_safe(b, mut at) else return none
-        if n - at < klen {
+        // Reject `""` wrapper keys (heterogeneous sections list) and non-ASCII/overlong keys.
+        if klen == 0usize or n - at < klen or not is_plain_ascii(b, at, klen) {
             return none
         }
         let kstart = at
@@ -4474,7 +4528,7 @@ fn compound_has_key(b: List<u8>, start: usize, want: str) -> bool {
             return false
         }
         let klen = rd_u16_safe(b, mut at) else return false
-        if n - at < klen {
+        if n - at < klen or not is_plain_ascii(b, at, klen) {
             return false
         }
         let kstart = at
@@ -4505,7 +4559,7 @@ fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>,
             break
         }
         let klen = rd_u16_safe(b, mut at) else return none
-        if n - at < klen {
+        if n - at < klen or not is_plain_ascii(b, at, klen) {
             return none
         }
         let kstart = at
@@ -4522,11 +4576,14 @@ fn scan_proto_block_states(format: ChunkFormat, table: BlockStates, b: List<u8>,
                 return none
             }
             pal_len = usize.wrap(ec)
+            if pal_len > n - at {
+                return none
+            }
             has_poi = pal_len > 256usize
             if ek == 8u8 {
                 for _ in 0..pal_len {
                     let slen = rd_u16_safe(b, mut at) else return none
-                    if n - at < slen {
+                    if n - at < slen or not is_plain_ascii(b, at, slen) {
                         return none
                     }
                     let sstart = at
@@ -4594,6 +4651,9 @@ fn read_ticks_bytes(b: List<u8>, at: mut usize, names: Names) -> List<SavedTick>
         return none
     }
     let count = usize.wrap(ec)
+    if count > n - at {
+        return none
+    }
     out.reserve(count)
     for _ in 0..count {
         var seen: u32 = 0u32
@@ -4613,7 +4673,7 @@ fn read_ticks_bytes(b: List<u8>, at: mut usize, names: Names) -> List<SavedTick>
                 break
             }
             let klen = rd_u16_safe(b, mut at) else return none
-            if n - at < klen {
+            if n - at < klen or not is_plain_ascii(b, at, klen) {
                 return none
             }
             let kstart = at
@@ -4624,7 +4684,7 @@ fn read_ticks_bytes(b: List<u8>, at: mut usize, names: Names) -> List<SavedTick>
                 }
                 seen |= 1u32
                 let slen = rd_u16_safe(b, mut at) else return none
-                if n - at < slen {
+                if n - at < slen or not is_plain_ascii(b, at, slen) {
                     return none
                 }
                 let s = match mutf8_decode(b, at, at + slen) {
@@ -4702,6 +4762,9 @@ fn read_post_processing_bytes(b: List<u8>, at: mut usize) -> List<List<i16>?>? {
         return none
     }
     let count = usize.wrap(ec)
+    if (n - at) / 5usize < count {
+        return none
+    }
     out.reserve(count)
     for _ in 0..count {
         if n - at < 5 {
@@ -4755,8 +4818,12 @@ fn read_compound_list_bytes(b: List<u8>, at: mut usize) -> List<Tag>? {
         return none
     }
     let count = usize.wrap(ec)
+    if count > n - at {
+        return none
+    }
     out.reserve(count)
-    var acc = Accounter.unlimited()
+    // Elements sit inside root(1) -> list(2).
+    var acc = Accounter.new(9223372036854775807, MAX_DEPTH - 2)
     for _ in 0..count {
         let t = match read_payload(10u8, b, mut at, mut acc) {
             ok(v) => v,
