@@ -31,7 +31,7 @@ import server.config.{CalciteConfig}
 import server.console.{ConsoleInput}
 import server.crash.{system_details}
 import server.handoff.{Control, HandedServer, Heard, MAGIC, Received, SwitchResult, contract_changes, contract_detail, exit_line, from_blob, hold, holder_signals, listen_label, needs_configuring, socket_local_ip, split_gate_listen, switch_listener}
-import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent}
+import server.i18n.{Locale, console_restart_failed, console_restart_failed_after, console_restart_failed_timeout, log_restart_adopt_listener_failed, log_restart_cant_carry, log_restart_cant_in_place, log_restart_cant_take_over, log_restart_changed_contract, log_restart_config_fallback, log_restart_handed, log_restart_into, log_restart_listening_again, log_restart_needs_unix, log_restart_new_has_players, log_restart_new_running, log_restart_new_stopping, log_restart_no_program, log_restart_old_signal, log_restart_other_owns_world, log_restart_passing_signal, log_restart_preflushed, log_restart_relisten_after_fail, log_restart_relock_failed, log_restart_took_over, log_restart_transfer_fallback, log_restart_transfer_running, log_restart_transfer_sent}
 import server.proxy.{Offer, split_offers}
 import server.log.{Entry, Level, Log, Look}
 import server.network.{Network, RestartHotbar}
@@ -109,6 +109,22 @@ pub struct QueryPlace {
     pub info: QueryInfo
 }
 
+/// How many dirty chunks to snapshot per loop turn while pre-flushing during prewarm (CAL-1553).
+const PREFLUSH_BATCH: usize = 512
+
+/// Maximum time spent pre-flushing before proceeding to freeze, leaving ample headroom inside
+/// the warm child's `ANSWER_MS * 2` (60 s) wait for `freeze`'s own `SAVE_MS` (CAL-1553).
+const PREFLUSH_MS: i64 = 15000
+
+// How far pre-flushing dirty chunks before the freeze has got (CAL-1553).
+enum Preflush {
+    Queuing
+    Lighting
+    Flushing
+    Settling
+    Done
+}
+
 // A hot restart's new process started before the server freezes, `--prewarm` (CAL-909): it boots
 // as far as what this server doesn't change while it runs, as this one ticks on, then says it's
 // warm, and this one freezes and hands it the server. What the restart runs with, and what it was
@@ -129,6 +145,13 @@ struct Prewarm {
     control: Control
     child: Child
     state: Warming = Warming.Waiting
+    preflush: Preflush = Preflush.Done
+    preflush_dims: List<(usize, List<i64>)> = List<(usize, List<i64>)>()
+    preflush_probes: List<Receiver<bool>> = List<Receiver<bool>>()
+    preflush_started: Instant
+    preflush_initial: usize = 0
+    preflush_passes: usize = 0
+    preflushed_chunks: usize = 0
 }
 
 // What a new process warming for a restart has said: nothing yet; that it's warm; something else,
@@ -163,6 +186,8 @@ pub struct Restarter {
     /// it inherited a listening socket from a handoff format that didn't carry it (CAL-964).
     pub ip: String? = none
     pub folder: WorldFolder? = none
+    /// The management server's thread, joined before a hot restart lets go (CAL-925).
+    pub management: Thread? = none
     holder: i64 = -1
     holder_conn: Conn? = none
     holder_buf: List<u8> = List<u8>()
@@ -206,6 +231,93 @@ pub struct Restarter {
     failed_text: String = String()
     // The new process warming for a restart begun, till `prewarm_ready` says it's to run.
     prewarm: Prewarm? = none
+}
+
+fn count_dirty(dims: List<(usize, List<i64>)>) -> usize {
+    var total: usize = 0
+    for (_, keys) in dims {
+        total += keys.len()
+    }
+    return total
+}
+
+fn drain_probes(probes: mut List<Receiver<bool>>) -> bool {
+    var still = List<Receiver<bool>>()
+    while let probe = probes.pop() {
+        var r = probe
+        if r.next() == none {
+            still.push(r)
+        }
+    }
+    probes = still
+    return probes.is_empty()
+}
+
+// Advances asynchronous dirty-chunk pre-flushing during prewarm without blocking ticks (CAL-1553).
+fn step_preflush(pw: mut Prewarm, network: mut Network) {
+    if pw.preflush == Preflush.Done {
+        return
+    }
+    let spent = i64.wrap(unsafe { Instant.now() }.nanos_since(pw.preflush_started) / 1000000)
+    if spent >= PREFLUSH_MS {
+        pw.preflush_dims.clear()
+        pw.preflush_probes.clear()
+        network.preflush_clear()
+        pw.preflush = Preflush.Done
+        return
+    }
+    if pw.preflush == Preflush.Queuing {
+        pw.preflushed_chunks += network.preflush_chunk_batch(mut pw.preflush_dims, PREFLUSH_BATCH)
+        if pw.preflush_dims.is_empty() {
+            network.preflush_finish_queuing()
+            pw.preflush = Preflush.Lighting
+        }
+    }
+    if pw.preflush == Preflush.Lighting {
+        if network.preflush_lighting_done() {
+            pw.preflush_probes = network.preflush_io_probes()
+            if pw.preflush_probes.is_empty() {
+                if let barrier = network.preflush_mark_journal_saved() {
+                    pw.preflush_probes.push(barrier)
+                    pw.preflush = Preflush.Settling
+                } else {
+                    pw.preflush = Preflush.Done
+                }
+            } else {
+                pw.preflush = Preflush.Flushing
+            }
+        }
+    }
+    if pw.preflush == Preflush.Flushing {
+        if drain_probes(mut pw.preflush_probes) {
+            if pw.preflush_passes == 0 {
+                let delta = network.preflush_dirty_keys()
+                let delta_count = count_dirty(delta)
+                if delta_count >= 64usize and delta_count * 2 < pw.preflush_initial {
+                    pw.preflush_passes = 1
+                    pw.preflush_dims = delta
+                    pw.preflush = Preflush.Queuing
+                    pw.preflushed_chunks += network.preflush_chunk_batch(mut pw.preflush_dims, PREFLUSH_BATCH)
+                    if pw.preflush_dims.is_empty() {
+                        network.preflush_finish_queuing()
+                        pw.preflush = Preflush.Lighting
+                    }
+                    return
+                }
+            }
+            if let barrier = network.preflush_mark_journal_saved() {
+                pw.preflush_probes.push(barrier)
+                pw.preflush = Preflush.Settling
+            } else {
+                pw.preflush = Preflush.Done
+            }
+        }
+    }
+    if pw.preflush == Preflush.Settling {
+        if drain_probes(mut pw.preflush_probes) {
+            pw.preflush = Preflush.Done
+        }
+    }
 }
 
 // Lets go of a new process that warmed for a restart it won't take: told so, then ended.
@@ -389,10 +501,10 @@ impl Restarter {
     }
 
     /// Whether the restart a new process warms for is to run now, `restart_prewarmed`: it said it's
-    /// warm, or it ended or said something else, so the restart runs without it, or it didn't say
-    /// it was warm in `restart-timeout`, which fails it. Asked each turn of the loop, without
-    /// waiting (CAL-909).
-    pub fn prewarm_ready(mut self) -> bool {
+    /// warm and any pre-freeze dirty-chunk flush has finished, or it ended or said something else,
+    /// so the restart runs without it, or it didn't say it was warm in `restart-timeout`, which
+    /// fails it. Asked each turn of the loop, without waiting (CAL-909, CAL-1553).
+    pub fn prewarm_ready(mut self, network: mut Network) -> bool {
         var pw = self.prewarm.take() else return false
         if pw.state == Warming.Waiting {
             match pw.control.next(0) {
@@ -410,8 +522,20 @@ impl Restarter {
                     }
                 },
             }
+        } else if pw.state == Warming.Warm and pw.preflush != Preflush.Done {
+            match pw.control.next(0) {
+                Heard.Said(_) | Heard.Closed => pw.state = Warming.Gone,
+                Heard.Nothing => {
+                    if let _ = pw.child.try_wait() {
+                        pw.state = Warming.Gone
+                    }
+                },
+            }
         }
-        let ready = pw.state != Warming.Waiting
+        if pw.state == Warming.Waiting or pw.state == Warming.Warm {
+            step_preflush(mut pw, mut network)
+        }
+        let ready = pw.state == Warming.Late or pw.state == Warming.Gone or (pw.state == Warming.Warm and pw.preflush == Preflush.Done)
         self.prewarm = some(pw)
         return ready
     }
@@ -419,7 +543,7 @@ impl Restarter {
     /// Lets go of a new process warming for a restart, as the server stops before it's warm.
     pub fn cancel_prewarm(mut self) {
         if let pw = self.prewarm.take() {
-            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _ } = pw
+            let Prewarm { program: _, config: _, save_ms: _, theirs_once: _, started: _, listener: _, holder_mine: _, players: _, files: _, control: control, child: child, state: _, preflush: _, preflush_dims: _, preflush_probes: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: _ } = pw
             let_go(control, child)
         }
     }
@@ -689,8 +813,9 @@ impl Restarter {
 
     // Starts `program` for a hot restart before the server freezes, `--prewarm`, handed what it's
     // handed then: the listener, each in-world player's socket, the holder's channel and the control
-    // channel; this server ticks on till it says it's warm (CAL-909). Whether it started.
-    fn begin_prewarm(mut self, program: own String, config: own CalciteConfig, save_ms: i64, theirs_once: own List<String>, net: Net, network: Network) -> bool {
+    // channel; this server ticks on till it says it's warm, pre-flushing dirty chunks meanwhile
+    // (CAL-909, CAL-1553). Whether it started.
+    fn begin_prewarm(mut self, program: own String, config: own CalciteConfig, save_ms: i64, theirs_once: own List<String>, net: Net, network: mut Network) -> bool {
         let listener = net.listen_socket(self.port) ?? -1
         let control_net = match Net.new() {
             ok(n) => n,
@@ -753,7 +878,12 @@ impl Restarter {
         if made_holder and holder_child >= 0 {
             close_socket(holder_child)
         }
-        self.prewarm = some(Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: unsafe { Instant.now() }, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child })
+        let started = unsafe { Instant.now() }
+        let dirty = network.preflush_dirty_keys()
+        let initial = count_dirty(dirty)
+        var pw = Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: started, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, preflush: Preflush.Queuing, preflush_dims: dirty, preflush_started: started, preflush_initial: initial }
+        step_preflush(mut pw, mut network)
+        self.prewarm = some(pw)
         return true
     }
 
@@ -765,9 +895,11 @@ impl Restarter {
     /// restart fails, and the server runs on.
     pub fn restart_prewarmed(mut self, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
         let pw = self.prewarm.take() else return
-        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state } = pw
+        let Prewarm { program: program, config: config, save_ms: save_ms, theirs_once: theirs_once, started: _, listener: listener, holder_mine: holder_mine, players: players, files: files, control: control, child: child, state: state, preflush: _, preflush_dims: _, preflush_probes: _, preflush_started: _, preflush_initial: _, preflush_passes: _, preflushed_chunks: preflushed_chunks } = pw
         if state == Warming.Late {
             let_go(control, child)
+            network.preflush_clear()
+            network.set_restarting(false)
             let loc = out.locale()
             out.write("Server thread", Level.Error, "**** RESTART FAILED: the new process didn't take over, so this server runs on with its players. Why: it didn't say it was ready in {config.restart_timeout} seconds", Look.Words(console_restart_failed_timeout(loc, config.restart_timeout)))
             hotbar(mut network, config.restart_messages, self.failed_text.copy(), RestartHotbar.Failed, 0, "red")
@@ -776,11 +908,18 @@ impl Restarter {
         }
         if state != Warming.Warm or self.holder_gone or not holds_all(players, network.in_world_sockets(net)) {
             let_go(control, child)
+            network.preflush_clear()
             self.restart_with(program, false, config, false, save_ms, theirs_once, net, mut network, mut rcon, mut query, start, mut console, mut out)
+            network.set_restarting(false)
             return
+        }
+        if preflushed_chunks > 0 {
+            let loc = out.locale()
+            say(mut out, Level.Info, log_restart_preflushed(loc, preflushed_chunks))
         }
         let fz = self.freeze(program, config, save_ms, net, mut network, start, mut out) else {
             let_go(control, child)
+            network.set_restarting(false)
             return
         }
         // Frozen, no one joins: the players in the world now are those handed over. Where one joined,
@@ -788,6 +927,7 @@ impl Restarter {
         if not holds_all(players, network.in_world_sockets(net)) or not unchanged(files) {
             let_go(control, child)
             self.hand_over(program, false, config, false, theirs_once, fz, net, mut network, mut rcon, mut query, start, mut console, mut out)
+            network.set_restarting(false)
             return
         }
         let now = unsafe { Instant.now() }.nanos_since(start)
@@ -812,6 +952,7 @@ impl Restarter {
         say(mut out, Level.Info, log_restart_handed(loc, handed.players.len(), queued, child.id()))
         flush_logs(mut network, mut out)
         self.complete_handoff(control, child, false, config, i64(config.restart_timeout) * 1000, listener, holder_mine, fz.frozen, fz.refreshed, net, mut network, mut rcon, mut query, start, mut console, mut out)
+        network.set_restarting(false)
     }
 
     /// The restart `ask` asked for, run between ticks (CAL-909). It returns where the server runs
@@ -819,6 +960,7 @@ impl Restarter {
     /// it stopped by transfer; and doesn't where the new program runs, as this one ends or holds
     /// its place.
     pub fn restart(mut self, ask: own RestartAsk, net: Net, network: mut Network, rcon: mut Rcon?, query: mut Query?, start: Instant, console: mut Receiver<ConsoleInput>, out: mut Log) {
+        network.set_restarting(true)
         let config = self.config(mut out)
         // What the players are told, as calcite.properties says now (CAL-1047).
         self.failed_text = if config.restart_messages { config.restart_message_failed.copy() } else { String() }
@@ -841,16 +983,19 @@ impl Restarter {
         if os() == "windows" {
             say(mut out, Level.Warn, log_restart_needs_unix(loc))
             network.restart_by_transfer(String("Windows can't hand the players' connections to the new process"))
+            network.set_restarting(false)
             return
         }
         if let why = network.hot_restart_refused() {
             say(mut out, Level.Warn, log_restart_cant_in_place(loc, why.copy()))
             network.restart_by_transfer(why.copy())
+            network.set_restarting(false)
             return
         }
         if not is_file(program) {
             say(mut out, Level.Error, log_restart_no_program(loc, program.copy()))
             hotbar(mut network, config.restart_messages, config.restart_message_missing.copy(), RestartHotbar.Missing, 0, "red")
+            network.set_restarting(false)
             return
         }
         // The check's directives for this restart alone, this side's and the new program's.
@@ -870,11 +1015,12 @@ impl Restarter {
         // on, and the server freezes once it says it's warm, `restart_prewarmed`; by transfer, or
         // with the check's handoff no build reads, the restart runs at once.
         if not transfer and not bad_format and not self.holder_gone {
-            if self.begin_prewarm(program.copy(), config.copy(), save_ms, theirs_once.copy(), net, network) {
+            if self.begin_prewarm(program.copy(), config.copy(), save_ms, theirs_once.copy(), net, mut network) {
                 return
             }
         }
         self.restart_with(program, transfer, config, bad_format, save_ms, theirs_once, net, mut network, mut rcon, mut query, start, mut console, mut out)
+        network.set_restarting(false)
     }
 
     // The restart, once it's begun: the server frozen and saved, then handed to `program`, started
@@ -1192,9 +1338,8 @@ impl Restarter {
     }
 
     // RCON's, the query's and the management server's listeners stopped, each closing its
-    // socket, so the new program can listen there as it starts.
-    fn stop_listeners(self, network: mut Network, rcon: mut Rcon?, query: mut Query?, out: mut Log) {
-        _ = self
+    // socket and joining its thread, so the new program can listen there as it starts (CAL-925).
+    fn stop_listeners(mut self, network: mut Network, rcon: mut Rcon?, query: mut Query?, out: mut Log) {
         if let r = rcon.take() {
             r.stop()
         }
@@ -1202,6 +1347,9 @@ impl Restarter {
             q.stop(mut out)
         }
         network.close_management()
+        if let t = self.management.take() {
+            t.join()
+        }
     }
 
     // Waits up to `RUNNING_MS` for the new program to say it's running, or that it's stopping, or
@@ -1335,6 +1483,10 @@ impl Restarter {
     // stop` sends one, goes on to the new program over `control`, which it takes as its own; and
     // one that comes after waits, held, through the exec, for the holder, which passes it on.
     fn let_go(mut self, net: Net, control: Control, mine: i64, network: mut Network, console: mut Receiver<ConsoleInput>, out: mut Log) -> never {
+        if let t = self.management.take() {
+            network.close_management()
+            t.join()
+        }
         flush_logs(mut network, mut out)
         out.flush()
         hold_signals()

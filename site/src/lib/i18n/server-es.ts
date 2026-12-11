@@ -119,7 +119,7 @@ export const SERVER_ES: ServerDict = {
 			inProgress: 'en curso',
 			notBuiltYet: 'pendiente',
 			features: [
-				{ title: 'Todos los núcleos', text: 'El mundo se divide en regiones que ejecutan ticks en paralelo y sincronizadas. Un servidor ocupado aprovecha toda la máquina y produce el mismo resultado con 1 hilo que con 32.', phase: 5 },
+				{ title: 'Todos los núcleos', text: 'La generación de mundo, iluminación, E/S de chunks, codificación de paquetes, compresión y guardado corren en varios núcleos fuera del hilo de tick, con el mismo resultado con 1 hilo que con 32. El tick de simulación sigue en un solo hilo; las regiones paralelas sincronizadas están previstas.', phase: 8, pending: 'ticks por región pendientes' },
 				{ title: 'Supervivencia como en vanilla', text: 'Mobs y su IA, cría y aparición, redstone, fluidos, combate, crafteo, encantamientos, pociones, comercio, incursiones, el Dragón del End y el Wither.', phase: 6 },
 				{ title: 'Los mismos archivos', text: 'Los archivos server.properties, ops, whitelist y listas de baneos de vanilla en el mismo sitio, y sus comandos. Migrar un servidor consiste en arrancar otro programa en la misma carpeta.', phase: 4 },
 				{ title: 'Mundos y datapacks', text: 'Los mundos se guardan en formato vanilla y se mueven en ambos sentidos. Datapacks como Terralith generan igual que en vanilla, y sus funciones, tablas de botín y recetas funcionan con /reload.', phase: 5 },
@@ -132,7 +132,7 @@ export const SERVER_ES: ServerDict = {
 		},
 		performance: {
 			title: 'Rendimiento',
-			lead: 'En cada tick, las regiones del mundo corren en paralelo en todos los núcleos. El tick nunca espera al disco ni a la red: la codificación, compresión y guardado ocurren en otros hilos. Estas cifras son ejecuciones registradas en una sola máquina, un {cpu} con {threads} hilos en {os}.',
+			lead: 'La generación de mundo, iluminación, E/S de chunks, codificación, compresión y guardado corren en otros hilos en todos los núcleos, fuera del tick. Los ticks por región en paralelo aún no están construidos. Estas cifras son ejecuciones registradas en una sola máquina, un {cpu} con {threads} hilos en {os}.',
 			moreLink: 'Cómo se midió cada prueba y frente a qué',
 			stat100Label: '100 jugadores',
 			stat100Note: 'de media por tick, con 100 jugadores entrando, caminando hacia afuera y chateando; un tick tiene 50 ms',

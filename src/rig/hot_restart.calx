@@ -60,6 +60,7 @@ import protocol.play.{ADD_PLAYER, ClientboundAddEntity, ClientboundBlockChangedA
 import protocol.state.{Bound, State}
 import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
 import server.chat.{MessageBody, key_payload, signed_payload}
+import server.rcon.{int_le, packet as rcon_packet}
 import std.bytes.{base64}
 import std.cli.{cli}
 import std.crypto.{RsaKey, X25519Key, random_bytes}
@@ -109,8 +110,23 @@ fn port5() -> u16 {
     return server_port() + 10
 }
 
+fn rcon_port() -> u16 {
+    return server_port() + 11
+}
+
+fn rcon_management_port() -> u16 {
+    return server_port() + 12
+}
+
+fn port6() -> u16 {
+    return server_port() + 13
+}
+
 // The management server's secret: 40 letters and digits.
 const SECRET: str = "calcitehotrestartcheck0123456789abcdefgh"
+
+// The RCON password for the RCON + management-server phase.
+const RCON_PASSWORD: str = "hotrestartrcon"
 
 // How long the server has to start, and to answer.
 const WAIT_MS: u64 = 120000
@@ -184,13 +200,22 @@ struct Props {
     max_players: i32 = 20
     transfers: bool = false
     secret: str? = none
+    mgmt_port: u16 = 0
+    rcon_port: u16 = 0
+    rcon_password: str? = none
 }
 
 // server.properties as `p` says.
 fn properties(world: String, p: Props) {
     var text = "online-mode=true\nwhite-list=false\nenforce-secure-profile=true\nnetwork-compression-threshold={p.compression}\nserver-ip={p.ip}\nserver-port={p.port}\nview-distance={p.view}\nsimulation-distance={p.simulation}\ndifficulty={p.difficulty}\nmax-players={p.max_players}\naccepts-transfers={p.transfers}\ngamemode=creative\nlevel-type=minecraft:flat\nspawn-protection=0\nmotd=Calcite hot restart check\n"
     if let s = p.secret {
-        text.push_str("management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port={management_port()}\nmanagement-server-secret={s}\nmanagement-server-tls-enabled=false\n")
+        let mp = if p.mgmt_port != 0 { p.mgmt_port } else { management_port() }
+        text.push_str("management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port={mp}\nmanagement-server-secret={s}\nmanagement-server-tls-enabled=false\n")
+    }
+    if let pw = p.rcon_password {
+        if p.rcon_port != 0 {
+            text.push_str("enable-rcon=true\nrcon.port={p.rcon_port}\nrcon.password={pw}\n")
+        }
     }
     put(path.join(world, "server.properties"), text)
 }
@@ -1791,7 +1816,7 @@ fn script(file: String, body: str) {
 struct Args {
     /// A server already built, instead of building one.
     server: String?
-    /// Only one phase: `crash`, `hops`, or `server-ip`.
+    /// Only one phase: `crash`, `hops`, `rcon`, or `server-ip`.
     only: String?
 }
 
@@ -1882,6 +1907,10 @@ pub fn main() {
         multi_hop_server(program, discovery, dir)
         return
     }
+    if args.only == some(String("rcon")) {
+        rcon_management_server(program, discovery, dir)
+        return
+    }
     if args.only == some(String("server-ip")) {
         server_ip_server(program, discovery, dir)
         return
@@ -1889,6 +1918,7 @@ pub fn main() {
     if args.only != some(String("crash")) {
         main_server(program.copy(), discovery.copy(), dir.copy(), mojang)
         multi_hop_server(program.copy(), discovery.copy(), dir.copy())
+        rcon_management_server(program.copy(), discovery.copy(), dir.copy())
         server_ip_server(program.copy(), discovery.copy(), dir.copy())
         rollback_server(program.copy(), discovery.copy(), dir.copy())
         pid_one(program.copy(), discovery.copy(), dir.copy())
@@ -2137,9 +2167,38 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     restart_timeout(world.copy(), 2)
     let stuck = path.join(dir.copy(), "never-ready.sh")
     script(stuck.copy(), "exec sleep 30")
+    let dup_from = c.lines.len()
+    let dup_alice = c.players[alice].system.len()
+    let dup_into = c.count("Restarting into")
     c.enter("restart into {stuck}")
-    c.expect("didn't say it was ready in 2 seconds")
+    c.expect_since(dup_from, "Restarting the server")
+    c.pump(200)
+    // Duplicate `/restart` from an operator and `restart` from the console during prewarm must
+    // fail cleanly without printing "Restarting the server" again or queueing a stale restart
+    // after prewarm times out (CAL-1553).
+    c.players[alice].send(c.net, packet(ServerboundChatCommand { command: String("restart") }, State.Play))
+    c.enter(String("restart"))
+    c.expect_since(dup_from, "didn't say it was ready in 2 seconds")
     c.pump(1500)
+    var alice_dup_rejected = false
+    for s in c.players[alice].system[dup_alice..] {
+        if s.contains("already in progress") {
+            alice_dup_rejected = true
+        }
+    }
+    var dup_restarting = 0
+    var dup_rejected = 0
+    for i in dup_from..c.lines.len() {
+        if c.lines[i].contains("Restarting the server") {
+            dup_restarting += 1
+        }
+        if c.lines[i].contains("already in progress") {
+            dup_rejected += 1
+        }
+    }
+    if not alice_dup_rejected or dup_restarting != 1 or dup_rejected < 1 or c.count("Restarting into") != dup_into {
+        c.abort("duplicate `/restart` during prewarm wasn't deduplicated cleanly: alice_rejected={alice_dup_rejected}, restarting={dup_restarting}, rejected={dup_rejected}, into={c.count("Restarting into") - dup_into}")
+    }
     restart_timeout(world.copy(), 10)
     c.all_in("by the restart that timed out")
     c.journals_kept(rollback_journals, "restarts that failed")
@@ -2149,7 +2208,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
         c.abort("Alice's chat didn't go on after the failed restarts")
     }
     c.blocks_match("after the restarts that failed")
-    println("rollback: a program that ends at once and one that never says it's ready each fail, and the players play on")
+    println("rollback: a program that ends at once and one that never says it's ready each fail, duplicate `/restart` during prewarm is rejected with no stale restart queued, and the players play on")
 
     // A restart into the real build, which loads the world, then can't start its management
     // server: the server runs on, and nothing in the world's folder changed after it saved.
@@ -2203,16 +2262,56 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
     }
     println("rollback into a real build: it loaded the world, refused for its management server, wrote nothing in the world's folder ({saved.len()} files), and the server runs on and saves")
 
+    // Dirty chunks across a 3x3 of chunks right before a prewarmed hot restart: pre-flushing
+    // during prewarm must preserve every modified chunk across the handoff (CAL-1553).
+    let dirty_y = GROUND_Y - 1
+    let dirty_from = c.lines.len()
+    for cx in -1..2 {
+        for cz in -1..2 {
+            c.enter("setblock {cx * 16 + 3} {dirty_y} {cz * 16 + 3} minecraft:gold_block")
+        }
+    }
+    c.expect_since(dirty_from, "Changed the block at 19")
+    c.pump(200)
+
     // SIGUSR2 to the process the check started, which holds the server's place now, with the
     // restart's hotbar messages on, in texts of the check's own, `\{ms\}` the time it took
     // (CAL-1047).
     calcite_properties(world.copy(), 10, "restart-messages=true\nrestart-message-start=Hold on a moment\nrestart-message-back=Here again after \{ms\} ms\n")
+    let preflush_log_from = c.lines.len()
     let hotbar_from = c.players[alice].hotbar.len()
     let (took2, gap2) = c.restart("SIGUSR2", |k: Check| {
         if let err(e) = k.server.signal(usr2()) {
             k.abort("couldn't be sent SIGUSR2: {e}")
         }
     })
+    let preflushed_at = first_line_since(c.lines, preflush_log_from, "Pre-flushed ")
+    let freezing_at = first_line_since(c.lines, preflush_log_from, "Restarting into")
+    if preflushed_at >= freezing_at {
+        c.abort(String("expected dirty chunks to be pre-flushed before freezing during prewarmed hot restart"))
+    }
+    let check_dirty = c.lines.len()
+    for cx in -1..2 {
+        for cz in -1..2 {
+            c.enter("execute if block {cx * 16 + 3} {dirty_y} {cz * 16 + 3} minecraft:gold_block run say preflush-ok-{cx}-{cz}")
+        }
+    }
+    c.enter(String("say preflush-done"))
+    c.expect_since(check_dirty, "preflush-done")
+    for cx in -1..2 {
+        for cz in -1..2 {
+            let needle = "preflush-ok-{cx}-{cz}"
+            var found = false
+            for i in check_dirty..c.lines.len() {
+                if c.lines[i].contains(needle) {
+                    found = true
+                }
+            }
+            if not found {
+                c.abort("dirty chunk ({cx}, {cz}) placed before prewarmed hot restart was lost")
+            }
+        }
+    }
     let told2 = hotbar_since(c.players[alice], hotbar_from)
     let back_at = told2.find("Here again after ") ?? c.abort("Alice wasn't told she's back in the text calcite.properties gives: {told2}")
     let back_text = told2[back_at + 17..]
@@ -2551,7 +2650,7 @@ fn main_server(program: String, discovery: String, dir: String, mojang: RsaKey) 
 }
 
 // Line index of the first line at or after `from` holding `text`, or `lines.len()`.
-fn first_line_since(lines: List<String>, from: usize, text: str) -> usize {
+fn first_line_since(lines: List<String>, from: usize, text: String) -> usize {
     for i in from..lines.len() {
         if lines[i].contains(text) {
             return i
@@ -2716,7 +2815,7 @@ fn can_bind(host: str) -> bool {
 // `crash-guard=true`), including `127.0.0.1` -> `127.0.0.2` -> `""` (wildcard) -> `127.0.0.1`.
 fn server_ip_server(program: String, discovery: String, dir: String) {
     let has_alias = can_bind("127.0.0.2")
-    let port = port5()
+    let port = port6()
 
     // 1. Direct listener mode (`crash-guard=false`): server hands off its listening socket and
     //    switches to the changed `server-ip` on the same port.
@@ -2882,6 +2981,538 @@ fn server_ip_server(program: String, discovery: String, dir: String) {
         }
         println("server-ip, supervisor: gate switched server-ip 127.0.0.1 -> 127.0.0.2 across hot restart, Owen stayed connected, Pia joined on 127.0.0.2, and 127.0.0.1 refused connections")
     }
+}
+
+// A client's WebSocket frame, masked as RFC 6455 requires.
+fn ws_masked(op: u32, payload: List<u8>) -> List<u8> {
+    let key: [u8; 4] = [19, 73, 149, 5]
+    var out: List<u8> = [u8.wrap(0x80 | op)]
+    let n = payload.len()
+    if n < 126 {
+        out.push(u8.wrap(0x80 | n))
+    } else {
+        out.push(0x80 | 126)
+        out.push(u8.wrap(n >> 8))
+        out.push(u8.wrap(n))
+    }
+    for b in key {
+        out.push(b)
+    }
+    for i in 0..n {
+        out.push(payload[i] ^ key[i % 4])
+    }
+    return out
+}
+
+// One unmasked server WebSocket frame at the start of `bytes`, where whole: opcode, payload, used.
+fn ws_next_frame(bytes: List<u8>) -> (u32, List<u8>, usize)? {
+    if bytes.len() < 2 {
+        return none
+    }
+    let op = u32(bytes[0] & 0x0F)
+    var n = usize(bytes[1] & 0x7F)
+    var at: usize = 2
+    if n == 126 {
+        if bytes.len() < 4 {
+            return none
+        }
+        n = usize(bytes[2]) << 8 | usize(bytes[3])
+        at = 4
+    } else if n == 127 {
+        if bytes.len() < 10 {
+            return none
+        }
+        n = 0
+        for i in 2usize..10 {
+            n = n << 8 | usize(bytes[i])
+        }
+        at = 10
+    }
+    if bytes.len() < at + n {
+        return none
+    }
+    return some((op, bytes[at..at + n].copy(), at + n))
+}
+
+// A live WebSocket client to the management server, used by `rcon_management_server` (CAL-925).
+struct MgmtClient {
+    net: Net
+    conn: Conn
+    buf: List<u8> = List<u8>()
+    frames: List<String> = List<String>()
+    closed: bool = false
+}
+
+impl MgmtClient {
+    fn connect(port: u16, secret: str, check: mut Check) -> MgmtClient {
+        let net = Net.new()!
+        let conn = net.connect("127.0.0.1", port)!
+        var client = MgmtClient { net: net, conn: conn }
+        var connected = false
+        var events = List<Event>()
+        let began = unsafe { Instant.now() }
+        while not connected {
+            if ms_since(began) >= 10000 {
+                client.close()
+                check.abort("management client never connected on port {port}")
+            }
+            client.net.poll(20, mut events)
+            for e in events {
+                if e == Event.Connected(conn) {
+                    connected = true
+                } else if e == Event.Closed(conn) {
+                    client.close()
+                    check.abort("management client refused on port {port}")
+                }
+            }
+            check.pump(20)
+        }
+        let req = "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_bytes()
+        client.net.write(conn, req)
+        var upgraded = false
+        let up_began = unsafe { Instant.now() }
+        while not upgraded {
+            if ms_since(up_began) >= 10000 or client.closed {
+                client.close()
+                check.abort("management client WebSocket upgrade failed on port {port}")
+            }
+            client.net.poll(20, mut events)
+            for e in events {
+                match e {
+                    Event.Received(c) => {
+                        if c == conn {
+                            _ = client.net.read(c, mut client.buf)
+                        }
+                    },
+                    Event.Closed(c) => {
+                        if c == conn {
+                            client.closed = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            let text = String.from_utf8(client.buf.copy()) ?? String()
+            if let end = text.find("\r\n\r\n") {
+                if not text[..end].starts_with("HTTP/1.1 101 ") {
+                    client.close()
+                    check.abort("management client didn't get 101: {text[..end]}")
+                }
+                client.buf = client.buf[end + 4..].copy()
+                upgraded = true
+            } else {
+                check.pump(20)
+            }
+        }
+        client.drain_frames()
+        return client
+    }
+
+    fn drain_frames(mut self) {
+        while let (op, payload, used) = ws_next_frame(self.buf) {
+            self.buf = self.buf[used..].copy()
+            if op == 1 {
+                self.frames.push(String.from_utf8(payload) ?? String())
+            } else {
+                self.frames.push("op:{op}")
+            }
+        }
+    }
+
+    fn poll_now(mut self, ms: i64) {
+        if self.closed {
+            return
+        }
+        var events = List<Event>()
+        self.net.poll(ms, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    if c == self.conn {
+                        _ = self.net.read(c, mut self.buf)
+                    }
+                },
+                Event.Closed(c) => {
+                    if c == self.conn {
+                        self.closed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        self.drain_frames()
+    }
+
+    fn ask(mut self, id: i32, method: str, check: mut Check) -> String {
+        let from = self.frames.len()
+        let json = "\{\"id\":{id},\"method\":\"{method}\"\}"
+        self.net.write(self.conn, ws_masked(1, json.to_bytes()))
+        self.net.flush()
+        let marker = "\"id\":{id}"
+        let began = unsafe { Instant.now() }
+        loop {
+            self.poll_now(20)
+            for f in self.frames[from..] {
+                if f.contains(marker) {
+                    return f.copy()
+                }
+            }
+            if self.closed {
+                check.abort("management client closed while waiting for `{method}` reply")
+            }
+            if ms_since(began) >= 10000 {
+                check.abort("management client timed out waiting for `{method}` reply")
+            }
+            check.pump(20)
+        }
+    }
+
+    fn has_frame(self, text: str) -> bool {
+        for f in self.frames {
+            if f.contains(text) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn close(self) {
+        self.net.free()
+    }
+}
+
+// A live RCON client over TCP, used by `rcon_management_server` (CAL-925).
+struct RconClient {
+    net: Net
+    conn: Conn
+    buf: List<u8> = List<u8>()
+    closed: bool = false
+}
+
+impl RconClient {
+    fn connect(port: u16, password: str, check: mut Check) -> RconClient {
+        let net = Net.new()!
+        let conn = net.connect("127.0.0.1", port)!
+        var client = RconClient { net: net, conn: conn }
+        var connected = false
+        var events = List<Event>()
+        let began = unsafe { Instant.now() }
+        while not connected {
+            if ms_since(began) >= 10000 {
+                client.close()
+                check.abort("RCON client never connected on port {port}")
+            }
+            client.net.poll(20, mut events)
+            for e in events {
+                if e == Event.Connected(conn) {
+                    connected = true
+                } else if e == Event.Closed(conn) {
+                    client.close()
+                    check.abort("RCON client refused on port {port}")
+                }
+            }
+            check.pump(20)
+        }
+        let (auth_id, auth_kind, _) = client.send_packet(1, 3, String(password), mut check)
+        if auth_id != 1 or auth_kind != 2 {
+            client.close()
+            check.abort("RCON authentication failed: id={auth_id} kind={auth_kind}")
+        }
+        return client
+    }
+
+    fn poll_now(mut self, ms: i64) {
+        if self.closed {
+            return
+        }
+        var events = List<Event>()
+        self.net.poll(ms, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    if c == self.conn {
+                        _ = self.net.read(c, mut self.buf)
+                    }
+                },
+                Event.Closed(c) => {
+                    if c == self.conn {
+                        self.closed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn send_packet(mut self, id: i32, kind: i32, text: String, check: mut Check) -> (i32, i32, String) {
+        self.net.write(self.conn, rcon_packet(id, kind, text.to_bytes()))
+        self.net.flush()
+        let began = unsafe { Instant.now() }
+        loop {
+            self.poll_now(20)
+            if self.buf.len() >= 4 {
+                let length = usize.wrap(i64(int_le(self.buf, 0, self.buf.len())))
+                if length >= 10 and self.buf.len() >= 4 + length {
+                    let pkt_id = int_le(self.buf, 4, self.buf.len())
+                    let pkt_kind = int_le(self.buf, 8, self.buf.len())
+                    let reply = String.from_utf8(self.buf[12..length + 2].copy()) ?? String()
+                    self.buf = self.buf[4 + length..].copy()
+                    return (pkt_id, pkt_kind, reply)
+                }
+            }
+            if self.closed {
+                check.abort("RCON client closed while waiting for reply to `{text}`")
+            }
+            if ms_since(began) >= 10000 {
+                check.abort("RCON client timed out waiting for reply to `{text}`")
+            }
+            check.pump(20)
+        }
+    }
+
+    fn command(mut self, id: i32, cmd: String, check: mut Check) -> String {
+        let (_, _, reply) = self.send_packet(id, 2, cmd, mut check)
+        return reply
+    }
+
+    fn close(self) {
+        self.net.free()
+    }
+}
+
+// Management-server client clean close across hot restart, and `restart into` from RCON with
+// `restart-into-from-rcon=false` (refused) and `restart-into-from-rcon=true` (succeeds) (CAL-925).
+fn rcon_management_server(program: String, discovery: String, dir: String) {
+    let world = path.join(dir, "world-rcon")
+    let props = Props { port: port5(), secret: some(SECRET), mgmt_port: rcon_management_port(), rcon_port: rcon_port(), rcon_password: some(RCON_PASSWORD) }
+    prepare(world.copy(), props)
+    calcite_properties(world.copy(), 10, "restart-into-from-rcon=false\n")
+    let server = start_server(program.copy(), world.copy(), discovery.copy())
+    var c = Check { net: Net.new()!, slow_net: Net.new()!, port: port5(), server: server, start: unsafe { Instant.now() } }
+    c.rescue = path.join(path.join(world.copy(), "rescue"), "world")
+    c.expect("Done (")
+    c.expect_since(0, "RCON running on")
+    let nora = c.connect("Nora", false)
+    c.expect("Nora joined the game")
+    c.pump(1500)
+    c.all_in("as she joined rcon/management server")
+
+    // Connect a live WebSocket client to the management server and verify RPC works.
+    var mgmt1 = MgmtClient.connect(rcon_management_port(), SECRET, mut c)
+    let p1 = mgmt1.ask(1, "players", mut c)
+    if not p1.contains("Nora") {
+        mgmt1.close()
+        c.abort("management `players` before restart didn't list Nora: {p1}")
+    }
+
+    // With `restart-into-from-rcon=false` (default), `restart into` from RCON is refused.
+    var rc1 = RconClient.connect(rcon_port(), RCON_PASSWORD, mut c)
+    let refused = rc1.command(2, "restart into {program}", mut c)
+    if not refused.contains("console only") {
+        rc1.close()
+        mgmt1.close()
+        c.abort("`restart into` from RCON with restart-into-from-rcon=false wasn't refused: {refused}")
+    }
+    c.pump(500)
+    mgmt1.poll_now(0)
+    rc1.poll_now(0)
+    if c.count("Restarting into") != 0 or mgmt1.closed or rc1.closed {
+        rc1.close()
+        mgmt1.close()
+        c.abort(String("refused RCON `restart into` triggered a restart or closed clients"))
+    }
+    c.all_in("after refused RCON restart into")
+    rc1.close()
+
+    // Enable `restart-into-from-rcon=true`, then hot-restart from console while `mgmt1` is open.
+    // The old server must notify `server/stopping` and `players/left`, close `mgmt1` cleanly and
+    // join its management thread BEFORE telling the new process `go`.
+    calcite_properties(world.copy(), 10, "restart-into-from-rcon=true\n")
+    let from1 = c.lines.len()
+    c.enter(String("restart"))
+    let began1 = c.now()
+    loop {
+        c.pump(20)
+        mgmt1.poll_now(0)
+        if first_line_since(c.lines, from1, "RESTART FAILED") < c.lines.len() {
+            mgmt1.close()
+            c.abort(String("console restart with active management client failed"))
+        }
+        if first_line_since(c.lines, from1, "is running, so this one lets go") < c.lines.len() {
+            break
+        }
+        if c.now() - began1 >= WAIT_MS or c.server.ended() {
+            mgmt1.close()
+            c.abort(String("console restart with active management client timed out"))
+        }
+    }
+    // Give the local loopback socket one final non-blocking drain in case EOF arrived just before.
+    mgmt1.poll_now(50)
+    if not mgmt1.closed {
+        mgmt1.close()
+        c.abort(String("management client wasn't closed before hot restart let go"))
+    }
+    if not mgmt1.has_frame("minecraft:notification/server/stopping") or not mgmt1.has_frame("minecraft:notification/players/left") {
+        let seen = mgmt1.frames.join("; ")
+        mgmt1.close()
+        c.abort("management client missed stopping/left notifications before close: {seen}")
+    }
+    let mgmt_closed_line = first_line_since(c.lines, from1, "Management connection closed")
+    let handed_line = first_line_since(c.lines, from1, "has the players")
+    if mgmt_closed_line >= c.lines.len() or handed_line >= c.lines.len() or mgmt_closed_line >= handed_line {
+        mgmt1.close()
+        c.abort("management client close wasn't logged before `go` (closed={mgmt_closed_line}, handed={handed_line})")
+    }
+    if first_line_since(c.lines, from1, "Took over 1 players") >= c.lines.len() {
+        mgmt1.close()
+        c.abort(String("Nora wasn't taken over across restart with active management client"))
+    }
+    c.all_in("after console restart with management client")
+    if c.players[nora].logins.len() != 1 {
+        mgmt1.close()
+        c.abort("Nora was logged in {c.players[nora].logins.len()} times across console restart")
+    }
+    mgmt1.close()
+
+    // Connect a fresh management client and a fresh RCON client to the new process (now running
+    // with `restart-into-from-rcon=true`), and trigger `restart into {program}` from RCON.
+    var mgmt2 = MgmtClient.connect(rcon_management_port(), SECRET, mut c)
+    let p2 = mgmt2.ask(2, "players", mut c)
+    if not p2.contains("Nora") {
+        mgmt2.close()
+        c.abort("new process's management server didn't list Nora: {p2}")
+    }
+    var rc2 = RconClient.connect(rcon_port(), RCON_PASSWORD, mut c)
+    let from2 = c.lines.len()
+    let ok_reply = rc2.command(3, "restart into {program}", mut c)
+    if ok_reply != "Restarting the server" {
+        rc2.close()
+        mgmt2.close()
+        c.abort("`restart into` from RCON with restart-into-from-rcon=true gave unexpected reply: {ok_reply}")
+    }
+    let began2 = c.now()
+    loop {
+        c.pump(20)
+        mgmt2.poll_now(0)
+        rc2.poll_now(0)
+        if first_line_since(c.lines, from2, "RESTART FAILED") < c.lines.len() {
+            rc2.close()
+            mgmt2.close()
+            c.abort(String("RCON `restart into` failed"))
+        }
+        if first_line_since(c.lines, from2, "is running, so this one lets go") < c.lines.len() {
+            break
+        }
+        if c.now() - began2 >= WAIT_MS or c.server.ended() {
+            rc2.close()
+            mgmt2.close()
+            c.abort(String("RCON `restart into` timed out"))
+        }
+    }
+    mgmt2.poll_now(50)
+    rc2.poll_now(50)
+    if not rc2.closed {
+        rc2.close()
+        mgmt2.close()
+        c.abort(String("RCON client wasn't closed cleanly during RCON `restart into`"))
+    }
+    if not mgmt2.closed {
+        rc2.close()
+        mgmt2.close()
+        c.abort(String("management client wasn't closed cleanly during RCON `restart into`"))
+    }
+    if not mgmt2.has_frame("minecraft:notification/server/stopping") or not mgmt2.has_frame("minecraft:notification/players/left") {
+        let seen = mgmt2.frames.join("; ")
+        rc2.close()
+        mgmt2.close()
+        c.abort("management client missed stopping/left notifications during RCON `restart into`: {seen}")
+    }
+    let mgmt2_closed_line = first_line_since(c.lines, from2, "Management connection closed")
+    let handed2_line = first_line_since(c.lines, from2, "has the players")
+    if mgmt2_closed_line >= c.lines.len() or handed2_line >= c.lines.len() or mgmt2_closed_line >= handed2_line {
+        rc2.close()
+        mgmt2.close()
+        c.abort("management client close wasn't logged before `go` on RCON restart into (closed={mgmt2_closed_line}, handed={handed2_line})")
+    }
+    if first_line_since(c.lines, from2, "Restarting into {program}") >= c.lines.len() or first_line_since(c.lines, from2, "Took over 1 players") >= c.lines.len() {
+        rc2.close()
+        mgmt2.close()
+        c.abort(String("RCON `restart into` didn't take over Nora into the target program"))
+    }
+    c.all_in("after RCON restart into")
+    if c.players[nora].logins.len() != 1 {
+        rc2.close()
+        mgmt2.close()
+        c.abort("Nora was logged in {c.players[nora].logins.len()} times across RCON `restart into`")
+    }
+    rc2.close()
+    mgmt2.close()
+
+    // Both RCON and the management server answer on their ports in the new process.
+    var rc3 = RconClient.connect(rcon_port(), RCON_PASSWORD, mut c)
+    let list_reply = rc3.command(4, String("list"), mut c)
+    if not list_reply.contains("Nora") {
+        rc3.close()
+        c.abort("new process's RCON `list` didn't list Nora: {list_reply}")
+    }
+    rc3.close()
+    var mgmt3 = MgmtClient.connect(rcon_management_port(), SECRET, mut c)
+    let p3 = mgmt3.ask(3, "players", mut c)
+    if not p3.contains("Nora") {
+        mgmt3.close()
+        c.abort("new process's management server after RCON `restart into` didn't list Nora: {p3}")
+    }
+
+    // `restart transfer` (`cold` handoff) also closes active management clients cleanly before
+    // letting go, and the new process rebinds the management port cleanly.
+    let from3 = c.lines.len()
+    c.enter(String("restart transfer"))
+    let began3 = c.now()
+    loop {
+        c.pump(20)
+        mgmt3.poll_now(0)
+        if first_line_since(c.lines, from3, "RESTART FAILED") < c.lines.len() {
+            mgmt3.close()
+            c.abort(String("`restart transfer` with active management client failed"))
+        }
+        if first_line_since(c.lines, from3, "sends its players there and lets go") < c.lines.len() {
+            break
+        }
+        if c.now() - began3 >= WAIT_MS or c.server.ended() {
+            mgmt3.close()
+            c.abort(String("`restart transfer` with active management client timed out"))
+        }
+    }
+    mgmt3.poll_now(50)
+    if not mgmt3.closed {
+        mgmt3.close()
+        c.abort(String("management client wasn't closed cleanly during `restart transfer` (`cold`)"))
+    }
+    let mgmt3_closed_line = first_line_since(c.lines, from3, "Management connection closed")
+    let cold_go_line = first_line_since(c.lines, from3, "sends its players there and lets go")
+    if mgmt3_closed_line >= c.lines.len() or cold_go_line >= c.lines.len() or mgmt3_closed_line >= cold_go_line {
+        mgmt3.close()
+        c.abort("management client close wasn't logged before `cold` let go (closed={mgmt3_closed_line}, let_go={cold_go_line})")
+    }
+    mgmt3.close()
+    c.players[nora].gone = true
+    var mgmt4 = MgmtClient.connect(rcon_management_port(), SECRET, mut c)
+    let motd_reply = mgmt4.ask(4, "serversettings/motd", mut c)
+    if not motd_reply.contains("Calcite hot restart check") {
+        mgmt4.close()
+        c.abort("new process's management server after `restart transfer` didn't answer: {motd_reply}")
+    }
+    mgmt4.close()
+
+    if not reports(world.copy()).is_empty() or c.count("The server crashed") != 0 {
+        c.abort("RCON/management hot restart wrote crash reports: {reports(world.copy()).join(", ")}")
+    }
+    c.enter(String("stop"))
+    let ended = c.server.wait()
+    if not ended.status.success() {
+        die("hot_restart: RCON/management server ended with {ended.status}")
+    }
+    println("rcon + management: management clients closed cleanly before `go` and `cold` (with stopping/left on `go`), `restart into` from RCON refused when false and succeeded when true keeping Nora connected, both ports re-bound cleanly, then `stop` exited 0")
 }
 
 // A server whose new processes fail after they took over: after `go` it runs on and the player

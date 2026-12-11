@@ -57,6 +57,10 @@ const MAX: usize = 65536
 /// matching vanilla 26.4's `ManagementServer.HANDSHAKE_TIMEOUT_MILLIS` (10 seconds).
 const HANDSHAKE_TIMEOUT_NS: u64 = 10000000000
 
+/// How long a stopping management server waits for clients' queued notifications and graceful
+/// closes to drain before forcing any stalled connections shut.
+const STOP_DRAIN_NS: u64 = 1000000000
+
 /// The thread, `Task`: its `Net`, listening; who may connect, by the secret, and from which
 /// origins where the secret's given as a subprotocol; and its queues.
 pub struct Management {
@@ -96,6 +100,7 @@ impl Task for Management {
             due: 0,
             start: unsafe { Instant.now() },
             stopping: false,
+            stop_deadline: 0,
         }
         s.schedule(self.heartbeat)
         s.serve()
@@ -161,6 +166,7 @@ struct Serving {
     due: u64
     start: Instant
     stopping: bool
+    stop_deadline: u64
     port: u16
 }
 
@@ -184,15 +190,19 @@ impl Serving {
         loop {
             var wait: i64 = -1
             let poll_now = self.now()
-            if self.period > 0 {
-                wait = if self.due > poll_now { i64.wrap((self.due - poll_now + 999999) / 1000000) } else { 0 }
-            }
-            for client in self.clients {
-                if client.mode == Mode.Http and not client.dropping {
-                    let deadline = client.connected_at + HANDSHAKE_TIMEOUT_NS
-                    let left = if deadline > poll_now { i64.wrap((deadline - poll_now + 999999) / 1000000) } else { 0 }
-                    if wait < 0 or left < wait {
-                        wait = left
+            if self.stopping {
+                wait = if self.stop_deadline > poll_now { i64.wrap((self.stop_deadline - poll_now + 999999) / 1000000) } else { 0 }
+            } else {
+                if self.period > 0 {
+                    wait = if self.due > poll_now { i64.wrap((self.due - poll_now + 999999) / 1000000) } else { 0 }
+                }
+                for client in self.clients {
+                    if client.mode == Mode.Http and not client.dropping {
+                        let deadline = client.connected_at + HANDSHAKE_TIMEOUT_NS
+                        let left = if deadline > poll_now { i64.wrap((deadline - poll_now + 999999) / 1000000) } else { 0 }
+                        if wait < 0 or left < wait {
+                            wait = left
+                        }
                     }
                 }
             }
@@ -209,18 +219,38 @@ impl Serving {
                 self.told_of(m)
             }
             let after_now = self.now()
-            for i in 0..self.clients.len() {
-                if self.clients[i].mode == Mode.Http and not self.clients[i].dropping and after_now >= self.clients[i].connected_at + HANDSHAKE_TIMEOUT_NS {
-                    self.close(i)
+            if not self.stopping {
+                for i in 0..self.clients.len() {
+                    if self.clients[i].mode == Mode.Http and not self.clients[i].dropping and after_now >= self.clients[i].connected_at + HANDSHAKE_TIMEOUT_NS {
+                        self.close(i)
+                    }
+                }
+                if self.period > 0 and after_now >= self.due {
+                    self.due += u64.wrap(self.period) * 1000000000
+                    let beat = notification("server/status", some(self.status.copy()))
+                    self.note(beat)
                 }
             }
-            if self.period > 0 and after_now >= self.due {
-                self.due += u64.wrap(self.period) * 1000000000
-                let beat = notification("server/status", some(self.status.copy()))
-                self.note(beat)
-            }
-            if self.stopping and self.clients.is_empty() {
-                return
+            if self.stopping {
+                if self.clients.is_empty() {
+                    let left = if self.stop_deadline > after_now { i64.wrap((self.stop_deadline - after_now + 999999) / 1000000) } else { 0 }
+                    if left > 0 {
+                        _ = self.net.drain(left)
+                    }
+                    return
+                }
+                if after_now >= self.stop_deadline {
+                    for i in 0..self.clients.len() {
+                        let conn = self.clients[i].conn
+                        let thread = self.clients[i].thread.copy()
+                        let number = self.clients[i].number
+                        let peer = self.clients[i].peer.copy()
+                        self.net.close(conn, 0)
+                        self.info(thread, "RPC Connection #{number}: Management connection closed for {peer}")
+                    }
+                    self.clients.clear()
+                    return
+                }
             }
         }
     }
@@ -292,11 +322,23 @@ impl Serving {
                 // `ManagementServer.stop`: the event loops shut down, which closes each channel
                 // with no close frame.
                 self.stopping = true
+                if self.stop_deadline == 0 {
+                    self.stop_deadline = self.now() + STOP_DRAIN_NS
+                }
                 // The listener too, so its port is free at once, for a hot restart's new process
-                // while this one waits to see it run (CAL-909).
+                // while this one waits to see it run (CAL-909, CAL-925).
                 _ = self.net.stop_listening(self.port)
-                for client in self.clients {
-                    self.net.close(client.conn)
+                for i in 0..self.clients.len() {
+                    if not self.clients[i].dropping {
+                        if self.clients[i].mode != Mode.Http {
+                            let held = self.clients[i].held.copy()
+                            self.clients[i].held = []
+                            for text in held {
+                                self.send_text(i, text)
+                            }
+                        }
+                        self.close(i)
+                    }
                 }
             },
         }
