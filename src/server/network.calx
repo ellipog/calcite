@@ -59,13 +59,13 @@ import plugin.bundle.{Artifact}
 import plugin.capabilities.{Budgets}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
 import plugin.abi_v1.{Abilities as PluginAbilities}
-import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
+import plugin.abi_v1.{CAPS_GRANTED, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
+import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{entry_handle}
 import world.entity_data.{GLOWING_FLAG}
-import plugin.text.{markup as rank_text, read_component}
+import plugin.text.{markup as rank_text}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
@@ -16533,7 +16533,9 @@ impl Network {
                 } else {
                     self.world.settings.simulation_distance
                 }
-                placed.push(Placed { player: c.player.entity_id, dim: c.player.dim, x: c.player.center_x, z: c.player.center_z, simulation: sim.max(0), slot: i })
+                // A barrier handoff can precede the client's next tracking-center update.
+                let chunk = ChunkPos.containing(c.player.x, c.player.z)
+                placed.push(Placed { player: c.player.entity_id, dim: c.player.dim, x: chunk.x, z: chunk.z, simulation: sim.max(0), slot: i })
             }
         }
         return placed
@@ -18014,7 +18016,7 @@ impl Network {
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), yaw: c.player.y_rot, pitch: c.player.x_rot })
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), removed: c.player.removed, yaw: c.player.y_rot, pitch: c.player.x_rot })
                 if joins { online_slots.push(slot) }
             }
         }
@@ -18111,17 +18113,28 @@ impl Network {
 
     fn plugin_handoff(mut self, raw: u64, to: PluginLocation) {
         let d = usize((AbiHandle { raw: to.world }).index())
-        if d >= self.levels.len() or self.plugin_slot(raw) == none { return }
-        // Load every chunk under the player's feet, including across chunk edges.
+        if d >= self.levels.len() { return }
+        let slot = self.plugin_teleport_slot(raw) else return
+        let bounds = if let c = self.connections[slot] {
+            // perform_teleport wakes sleepers before moving them.
+            let pose = if c.player.sleeping != none { STANDING } else { c.player.entity_data.number(POSE_ID) }
+            scaled_pose_box(pose, c.player.scale, to.x, to.y, to.z)
+        } else { return }
         // The main-thread pass can process a disconnect, so resolve the slot again.
-        if not self.held_area_now(d, mth_floor(to.x - 0.3), mth_floor(to.z - 0.3), mth_floor(to.x + 0.3), mth_floor(to.z + 0.3)) { return }
+        if not self.held_area_now(d, mth_floor(bounds.min_x), mth_floor(bounds.min_z), mth_floor(bounds.max_x), mth_floor(bounds.max_z)) { return }
         self.plugin_teleport(raw, to)
     }
 
     fn plugin_teleport(mut self, raw: u64, to: PluginLocation) {
-        let slot = self.plugin_slot(raw) else return
+        let slot = self.plugin_teleport_slot(raw) else return
         let d = usize((AbiHandle { raw: to.world }).index())
         if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true) { return }
+    }
+
+    fn plugin_teleport_slot(self, raw: u64) -> usize? {
+        let slot = self.plugin_slot(raw) else return none
+        if self.connections[slot]!.player.removed { return none }
+        return some(slot)
     }
 
     fn plugin_slot(self, raw: u64) -> usize? {
@@ -18223,10 +18236,11 @@ impl Network {
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
                 let slot = self.plugin_slot(raw) else return
-                let message = match read_component(text) {
-                    ok(m) => m,
-                    err(_) => return,
-                }
+                // player_send writes checked wire NBT. Normalizing a list to text/extra
+                // can cost more than the guest input quota even when the bytes fit.
+                var reader = Reader.new(text.copy())
+                let ok(message) = Component.read(mut reader) else return
+                if reader.left() != 0 { return }
                 if not overlay {
                     self.tell_slot(slot, message)
                     return
@@ -122301,6 +122315,120 @@ fn plugin_teleport_handoff() {
     server.connections[slot] = some(moved)
     server.plugin_handoff(raw, PluginLocation { world: to.world, x: 3208.0 })
     assert(server.connections[slot]!.player.x == to.x and not server.levels[0].full(ChunkPos { x: 200, z: 0 }))
+}
+
+@test
+fn plugin_teleport_barrier_ownership() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile.offline("Traveler"))
+    c.carried.adopting = true
+    c.player.join_sent = true
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    let (other, home) = ticking_server(net)
+    var second = other
+    var resident = second.connections[home].take()!
+    resident.profile = some(GameProfile.offline("Steve"))
+    resident.player.entity_id = 3
+    while server.connections.len() <= home { server.connections.push(none) }
+    server.connections[home] = some(resident)
+    server.lay_out()
+    assert(server.regions.layout.region_of(2)! == server.regions.layout.region_of(3)!)
+
+    server.plugin_handoff(raw, PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, x: 1608.0, y: 75.0, z: -1592.0 })
+    server.lay_out()
+    assert(server.connections[slot]!.player.center_x == 0 and server.connections[slot]!.player.center_z == 0)
+    assert(server.regions.layout.region_of(2)! != server.regions.layout.region_of(3)!)
+    var joined = List<usize>()
+    let (online, owners) = server.player_directory([slot, home], true, mut joined)
+    assert(online.value[0].region != online.value[1].region)
+    assert(owners!.value.of(0, 100, -100) == online.value[0].region)
+    assert(owners!.value.of(0, 0, 0) == online.value[1].region)
+}
+
+@test
+fn plugin_teleport_removed() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile.offline("Traveler"))
+    c.player.removed = true
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    var joined = List<usize>()
+    let (online, _) = server.player_directory([slot], true, mut joined)
+    assert(online.value[0].info.player == raw and online.value[0].removed)
+    let to = PluginLocation { world: online.value[0].info.world, x: 1608.0, y: 75.0, z: 8.0 }
+    server.plugin_handoff(raw, to)
+    assert(not server.levels[0].full(ChunkPos { x: 100, z: 0 }))
+    assert(server.connections[slot]!.player.x == 8.0)
+}
+
+@test
+fn plugin_teleport_scaled_sleeper() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile.offline("Traveler"))
+    c.carried.adopting = true
+    c.player.scale = 2.0f32
+    c.player.sleeping = some((8, 64, 8))
+    c.player.entity_data.set(POSE_ID, Value.Number(SLEEPING))
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    let to = PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, x: 1600.5, y: 75.0, z: 8.0 }
+    assert(not server.levels[0].full(ChunkPos { x: 99, z: 0 }))
+    server.plugin_handoff(raw, to)
+    assert(server.connections[slot]!.player.sleeping == none and server.connections[slot]!.player.x == to.x)
+    assert(server.levels[0].full(ChunkPos { x: 99, z: 0 }))
+}
+
+@test
+fn plugin_message_quota() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.carried.adopting = true
+    let player = AbiHandle { raw: plugin_player(c) }
+    server.connections[slot] = some(c)
+
+    var bindings = Bindings.empty(none)
+    bindings.prepare_text()
+    bindings.region = 1
+    bindings.region_world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = DirectoryInfo { player: player.raw, world: bindings.region_world }
+    bindings.online = some(Shared([OnlinePlayer { info: info, name: "Steve", region: 1 }]))
+    var h = HostBox.new("chat", CAPS_GRANTED, FEATURES_ALL)
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+
+    // The list costs 2,097,124 bytes against the guest quota, its text/extra form 2,097,314.
+    var parts = List<Tag>()
+    for _ in 0..16 { parts.push(Tag.Str("x".repeat(65514))) }
+    let list = Tag.List(parts)
+    var input = List<u8>()
+    list.write_any(mut input)!
+    assert(host.player_send(ctx, player, input, true) == STATUS_OK)
+    let changes = collect_effects(state, true).players
+    assert(changes.len() == 1)
+    let PlayerChange.Send(_, checked, _) = changes[0] else panic("missing message")
+    assert(host.player_send(ctx, player, checked, true) == STATUS_BAD_LAYOUT)
+    h.end()
+
+    server.player_change(0, changes[0])
+    var sent = server.connections[slot].take()!.carried.captured
+    assert(sent.len() == 1)
+    var reader = Reader.new(sent.pop()!)
+    assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
+    let chat = ClientboundSystemChat.read(mut reader)!
+    assert(chat.overlay and chat.content == Component.from_nbt(list)! and reader.left() == 0)
 }
 
 @test
