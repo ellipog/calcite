@@ -5,13 +5,13 @@ import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag as Nbt}
 import pack.resources.{KnownPack}
-import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData}
-import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, Particle, Point, SoundHolder, SpawnInfo}
+import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, Particle, Point, SentAttribute, SentModifier, SoundHolder, SpawnInfo}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -92,6 +92,36 @@ fn recipes(item: i32) -> List<u8> {
     return w.into_bytes()
 }
 
+fn attributes(first: i32, second: i32) -> List<u8> {
+    let modifier = SentModifier { id: Identifier.parse("test:bonus")!, amount: -0.125, operation: 2 }
+    let packet = ClientboundUpdateAttributes { entity_id: 5, attributes: [
+        SentAttribute { attribute: first, base: 12.5, modifiers: [modifier] },
+        SentAttribute { attribute: second, base: 3.0, modifiers: [] },
+    ] }
+    var w = Writer.new()
+    w.varint(ClientboundUpdateAttributes.id(State.Play))
+    packet.write(mut w)
+    return w.into_bytes()
+}
+
+fn attributes_and_stats() {
+    let packet = attributes(5, 9)
+    for (target, second) in [(9u32, 5), (200, 9)] {
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_ATTRIBUTE, swap(5, target)) == 0, "attribute-only map")
+        check(client_packet(c, NetHooks(), State.Play, packet.copy(), none, none)! == attributes(i32.wrap(target), second), "attribute snapshot {target}")
+    }
+    var c = ConnHooks()
+    check(c.remap.set(REGISTRY_BLOCK, swap(8, 9)) == 0, "mined map")
+    check(c.remap.set(REGISTRY_ITEM, swap(8, 200)) == 0, "used map")
+    check(c.remap.set(REGISTRY_ENTITY_TYPE, swap(8, 7)) == 0, "killed map")
+    let id = ClientboundAwardStats.id(State.Play)
+    // Mined uses the block ID, not its state. Custom values and all counts stay put.
+    let stats = play(id, [4, 0, 8, 8, 2, 8, 8, 6, 8, 8, 8, 8, 8])
+    let expected = play(id, [4, 0, 9, 8, 2, 200, 1, 8, 6, 7, 8, 8, 8, 8])
+    check(client_packet(c, NetHooks(), State.Play, stats, none, none)! == expected, "stat registry by type")
+}
+
 fn blast(particle: i32, sound: SoundHolder?) -> ClientboundExplode {
     let dust = Particle { id: particle, option: [5, 6, 128, 1] }
     let shown: List<BlastParticle> = [BlastParticle { particle: Particle { id: 3, option: [] }, scaling: 0.5, speed: 0.25, weight: 1 }, BlastParticle { particle: dust.copy(), scaling: 1.0, speed: 0.0, weight: 5 }]
@@ -169,12 +199,24 @@ fn block_packet(id: i32, value: i32) -> List<u8> {
     return w.into_bytes()
 }
 
+fn level_event(kind: i32, data: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundLevelEvent.id(State.Play))
+    w.i32(kind)
+    w.i64(42)
+    w.i32(data)
+    w.bool(true)
+    return w.into_bytes()
+}
+
 fn blocks() {
     let s = State.Play
     var h = NetHooks()
     check(h.server_remap.set(REGISTRY_BLOCK, swap(8, 9)) == 0, "block swap")
     let event = ClientboundBlockEvent.id(s)
     check(client_packet(ConnHooks(), h, s, block_packet(event, 8), none, none)! == block_packet(event, 9), "event uses block ID")
+    check(client_packet(ConnHooks(), h, s, level_event(2001, 9), none, none)! == level_event(2001, 10), "break event keeps property offset")
+    check(client_packet(ConnHooks(), h, s, level_event(2002, 9), none, none)! == level_event(2002, 9), "unrelated event data")
     for id in [ClientboundBlockUpdate.id(s), ClientboundAddTransientBlock.id(s), ClientboundSectionBlocksUpdate.id(s)] {
         for (from, to) in [(8, 9), (9, 10), (10, 8), (11, 11)] {
             check(client_packet(ConnHooks(), h, s, block_packet(id, from), none, none)! == block_packet(id, to), "state {from} in {id}")
@@ -206,7 +248,7 @@ fn blocks() {
     check(client_packet(ConnHooks(), hooks, s, block_packet(block, first + 3), none, none)! == block_packet(block, first), "server custom state")
 }
 
-fn chunk(state: i32) -> List<u8> {
+fn chunk(state: i32, kind: i32 = -1) -> List<u8> {
     var sections = Writer.new()
     for bits in [0u8, 4, 16] {
         sections.i32(42)
@@ -238,8 +280,44 @@ fn chunk(state: i32) -> List<u8> {
     w.varint(1)
     w.i64(5)
     w.byte_array(sections.into_bytes())
-    w.raw([0, 0, 0, 0, 0, 0, 0])
+    if kind < 0 {
+        w.count(0)
+    } else {
+        w.count(3)
+        for i in 0..3 {
+            w.u8(5)
+            w.i16(-64)
+            w.varint(if i == 1 { 3 } else { kind })
+            if i == 1 {
+                w.u8(0)
+            } else {
+                // A compound in wire order, not hash order.
+                w.raw([10, 1, 0, 1, 122, 5, 1, 0, 1, 97, 5, 0])
+            }
+        }
+    }
+    w.raw([0, 0, 1, 5, 0, 0, 0])
     return w.into_bytes()
+}
+
+fn block_entities() {
+    let server = chunk(9, 5)
+    let body = compress(server, 256)!
+    let id = ClientboundBlockEntityData.id(State.Play)
+    let update = play(id, [0, 0, 0, 0, 0, 0, 0, 5, 5, 10, 1, 0, 1, 97, 5, 0])
+    for target in [9u32, 200] {
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_BLOCK_ENTITY_TYPE, swap(5, target)) == 0, "block entity map")
+        check(mapped_chunks(c, NetHooks()), "block entity map bypasses shared chunks")
+        let plain = plain_chunk(body.copy(), 256, none)!
+        check(client_packet(c, NetHooks(), State.Play, plain, none, none)! == chunk(9, i32.wrap(target)), "compressed block entities {target}")
+        var expected = Writer.new()
+        expected.i64(5)
+        expected.varint(i32.wrap(target))
+        expected.raw([10, 1, 0, 1, 97, 5, 0])
+        check(client_packet(c, NetHooks(), State.Play, update.copy(), none, none)! == play(id, expected.into_bytes()), "block entity update {target}")
+    }
+    check(plain_chunk(body, 256, none)! == server, "cached chunk still uses server IDs")
 }
 
 fn chunks() {
@@ -329,6 +407,35 @@ fn spawn(login: bool, dimension: i32) -> List<u8> {
         packet.write(mut w)
     }
     return w.into_bytes()
+}
+
+fn synchronized_maps() {
+    var plugins = PluginRegistries.new([], 0)
+    let key = REGISTRY_BIOME
+    let (status, _) = plugins.register(1, "test", key, "extra", [10, 0])
+    check(status == 0, plugins.last_error)
+    check(plugins.server_remap.set(key, swap(0, 2)) == 0, "pack sizes not known yet")
+    check(plugins.server_remap.set(REGISTRY_DAMAGE_TYPE, swap(0, 1)) == 0, "provisional map")
+    var biome = Registry.new(Identifier.parse("worldgen/biome")!, true)
+    biome.add(Identifier.parse("plains")!, none)
+    biome.add(Identifier.parse("desert")!, none)
+    plugins.bind_packs(Registries { builtin: [], synced: [biome] })
+    plugins.freeze()
+    var h = NetHooks { server_remap: plugins.server_remap.copy() }
+    check(not h.server_remap.has(REGISTRY_DAMAGE_TYPE), "drop provisional map outside final registry")
+    check(h.server_remap.apply(key, 0) == 2, "pack and custom entries count")
+    var c = ConnHooks()
+    var actions = NetActions()
+    check(actions.remap_with(h.server_remap, key, swap(1, 2)) == 0, "connection swap with custom entry")
+    _ = h.apply(mut c, 1, 0, actions)
+    let collision: List<u8> = [0, 0, 0, 0, 1, 0, 0, 0]
+    for invalid in [collision, swap(0, 3)] {
+        var refused = NetActions()
+        check(refused.remap_with(h.server_remap, key, invalid) != 0 and refused.remaps.is_empty(), "reject before queueing")
+        check(c.remap.set_for_client(h.server_remap, key, invalid) != 0, "reject invalid connection map")
+        check(h.server_remap.set(key, invalid) != 0, "reject invalid server map")
+        check(c.network_id(h, key, 2) == 1 and h.server_remap.apply(key, 2) == 0, "retain both valid maps")
+    }
 }
 
 fn configuration() {
@@ -440,6 +547,8 @@ fn items() {
         (REGISTRY_DATA_COMPONENT_TYPE, "speed", "\{codec:varint\}"),
         (REGISTRY_DATA_COMPONENT_TYPE, "local", "\{codec:int,synced:0b\}"),
         (REGISTRY_DATA_COMPONENT_TYPE, "preview", "\{codec:byte,persistent:0b\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "text", "\{codec:string\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "key", "\{codec:id\}"),
     ] {
         var bytes = List<u8>()
         parse(String(snbt))!.write_any(mut bytes)!
@@ -457,6 +566,14 @@ fn items() {
     check(codecs.component(saved, "test:local") != none and codecs.component(saved, "test:speed") != none, "persistent components")
     check(not codecs.saved_component("test:preview"), "transient")
     check(codecs.stack(parse("\{id:\"test:gear\",components:\{\"test:speed\":\"bad\"\}\}")!, false) == none, "wrong component type")
+    for (name, max) in [("text", 32767usize), ("key", 32757usize)] {
+        // Bare identifiers gain the "minecraft:" prefix on the wire.
+        for extra in [0usize, 1] {
+            let value = "x".repeat(max + extra)
+            let stack = parse("\{id:\"test:gear\",components:\{\"test:{name}\":\"{value}\"\}\}")!
+            check((codecs.stack(stack, false) != none) == (extra == 0), "persistent {name} at wire limit + {extra}")
+        }
+    }
     let sent = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8,\"test:preview\":7b\}\}")!
     let disk = codecs.stack(sent, false) else panic("transient component invalidated stack")
     check(codecs.component(disk, "test:preview") == none and codecs.component(disk, "test:local") != none, "only persistent components")
@@ -522,10 +639,13 @@ fn trades(c: ConnHooks, codecs: ItemCodecs, streams: Streams, regs: Registries) 
 
 pub fn main() {
     packets()
+    attributes_and_stats()
     explosions()
     menus()
     blocks()
+    block_entities()
     chunks()
+    synchronized_maps()
     configuration()
     items()
     println("client IDs ok")

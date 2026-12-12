@@ -2,13 +2,14 @@
 /// chunk compression cache always hold server IDs.
 module server.client_ids
 
-import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import nbt.tag.{Accounter, DEFAULT_QUOTA}
+import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{ConnHooks, NetHooks}
 import plugin.registries.{REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
-import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet}
+import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.components.{ItemCodecs}
@@ -16,6 +17,7 @@ import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
+import world.stats.{stat_types}
 
 pub fn mapped(c: ConnHooks, h: NetHooks) -> bool {
     return c.remap.count != 0 or h.server_remap.count != 0 or h.server_remap.biome_bits != 0
@@ -25,8 +27,12 @@ fn has(c: ConnHooks, h: NetHooks, key: u32) -> bool {
     return c.remap.has(key) or h.server_remap.has(key)
 }
 
-pub fn mapped_chunks(c: ConnHooks, h: NetHooks) -> bool {
+fn mapped_sections(c: ConnHooks, h: NetHooks) -> bool {
     return has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_BIOME) or h.server_remap.biome_bits != 0
+}
+
+pub fn mapped_chunks(c: ConnHooks, h: NetHooks) -> bool {
+    return mapped_sections(c, h) or has(c, h, REGISTRY_BLOCK_ENTITY_TYPE)
 }
 
 pub fn plain_chunk(body: own List<u8>, threshold: i32, packet: own List<u8>?) -> List<u8> ! DecodeError {
@@ -199,6 +205,25 @@ fn sections(c: ConnHooks, h: NetHooks, data: own List<u8>, blocks: bool) -> List
     return w.into_bytes()
 }
 
+fn block_entities(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) ! DecodeError {
+    let limit = r.left()
+    let n = try r.count(limit)
+    w.count(n)
+    for i in 0..n {
+        w.raw(try r.bytes(3))
+        w.varint(translate(c, h, REGISTRY_BLOCK_ENTITY_TYPE, try r.varint()))
+        // Only find the next entry. Keep the original NBT, including key order,
+        // and leave the last tag and light data in the packet tail.
+        if i + 1 < n {
+            let start = r.position()
+            _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
+            let len = r.position() - start
+            r.rewind(start)
+            w.raw(try r.bytes(len))
+        }
+    }
+}
+
 // Both exact predicates and stack patches contain undelimited values. Use the
 // server type to find each boundary, keeping the original bytes on the wire.
 fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bool, items: ItemCodecs?, streams: Streams?) ! DecodeError {
@@ -281,6 +306,16 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
     } else if id == ClientboundBlockEvent.id(state) {
         w.raw(try r.bytes(10))
         w.varint(translate(c, h, REGISTRY_BLOCK, try r.varint()))
+    } else if id == ClientboundBlockEntityData.id(state) and has(c, h, REGISTRY_BLOCK_ENTITY_TYPE) {
+        w.i64(try r.i64())
+        w.varint(translate(c, h, REGISTRY_BLOCK_ENTITY_TYPE, try r.varint()))
+    } else if id == ClientboundLevelEvent.id(state) and has(c, h, REGISTRY_BLOCK) {
+        if (try r.i32()) != 2001 {
+            return r.into_bytes()
+        }
+        w.i32(2001)
+        w.i64(try r.i64())
+        w.i32(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(try r.i32()))))
     } else if id == ClientboundBlockUpdate.id(state) or id == ClientboundAddTransientBlock.id(state) {
         w.i64(try r.i64())
         w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(try r.varint()))))
@@ -303,11 +338,19 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             w.count(longs)
             w.raw(try r.bytes(longs * 8))
         }
-        let data = try sections(c, h, try r.byte_array(2097152), true)
-        if data.len() > 2097152 {
-            fail DecodeError { message: "mapped chunk exceeds section limit" }
+        let data = try r.byte_array(2097152)
+        if mapped_sections(c, h) {
+            let translated = try sections(c, h, data, true)
+            if translated.len() > 2097152 {
+                fail DecodeError { message: "mapped chunk exceeds section limit" }
+            }
+            w.byte_array(translated)
+        } else {
+            w.byte_array(data)
         }
-        w.byte_array(data)
+        if has(c, h, REGISTRY_BLOCK_ENTITY_TYPE) {
+            try block_entities(c, h, mut r, mut w)
+        }
     } else if id == ClientboundChunksBiomes.id(state) and (has(c, h, REGISTRY_BIOME) or h.server_remap.biome_bits != 0) {
         let max_chunks = r.left()
         let n = try r.count(max_chunks)
@@ -334,6 +377,30 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
     } else if id == ClientboundUpdateMobEffect.id(state) or id == ClientboundRemoveMobEffect.id(state) {
         w.varint(try r.varint())
         w.varint(translate(c, h, REGISTRY_MOB_EFFECT, try r.varint()))
+    } else if id == ClientboundUpdateAttributes.id(state) and has(c, h, REGISTRY_ATTRIBUTE) {
+        var update = try ClientboundUpdateAttributes.read(mut r)
+        for i in 0..update.attributes.len() {
+            update.attributes[i].attribute = translate(c, h, REGISTRY_ATTRIBUTE, update.attributes[i].attribute)
+        }
+        update.write(mut w)
+    } else if id == ClientboundAwardStats.id(state) and (has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_ITEM) or has(c, h, REGISTRY_ENTITY_TYPE)) {
+        var award = try ClientboundAwardStats.read(mut r)
+        let types = stat_types()
+        for i in 0..award.stats.len() {
+            let kind = usize.wrap(award.stats[i].kind)
+            if kind >= types.len() {
+                continue
+            }
+            let (_, registry) = types[kind]
+            let key = match registry {
+                "block" => REGISTRY_BLOCK,
+                "item" => REGISTRY_ITEM,
+                "entity_type" => REGISTRY_ENTITY_TYPE,
+                _ => continue,
+            }
+            award.stats[i].value = translate(c, h, key, award.stats[i].value)
+        }
+        award.write(mut w)
     } else if id == ClientboundUpdateRecipes.id(state) and has(c, h, REGISTRY_ITEM) {
         let limit = r.left()
         let n = try r.count(limit)
