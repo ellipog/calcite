@@ -27,6 +27,7 @@ import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data
 import world.advancements.{Advancement, Advancements}
 import world.containers.{slots_of}
 import world.digging.{START_DESTROY_BLOCK}
+import world.dispenser.{DISPENSER_DISPENSE, DISPENSER_FAIL}
 import world.drops.{set_stack_component}
 import world.inventory.{EnderChest, Inventory}
 import world.menu.{CHEST_MENU, Clicker, Effect, FURNACE_MENU, Menu, PICKUP, QUICK_MOVE, SHULKER_MENU, SWAP, Slots, count_of, place_recipe, with_count}
@@ -305,15 +306,17 @@ fn reward_tables(v: Vanilla) -> Vanilla {
     let place = regs.find_reloadable("loot_table")!
     let first = #"{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"}]}]}"#
     let second = #"{random_sequence:"test:reward",pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond",modifier:#{copy_raw(0)}}]}]}"#
+    let copy = #"{pools:[{rolls:1,entries:[{type:"minecraft:slots",slot_source:{type:"minecraft:slot_range",source:"this",slots:"hotbar.0"}}]}]}"#
     let named = #"["minecraft:chests/simple_dungeon","minecraft:chests/abandoned_mineshaft"]"#
-    for (name, table) in [("simple_dungeon", String(first)), ("abandoned_mineshaft", second.copy())] {
+    let sequential = #"["minecraft:chests/simple_dungeon","minecraft:chests/desert_pyramid"]"#
+    for (name, table) in [("simple_dungeon", String(first)), ("abandoned_mineshaft", second.copy()), ("desert_pyramid", String(copy))] {
         let id = regs.reloadable[place].id_named("minecraft:chests/{name}")!
         var bytes = List<u8>()
         parse(table)!.write_any(mut bytes)!
         regs.reloadable[place].contents[usize.wrap(id)] = bytes
     }
     let at = regs.find_reloadable("advancement")!
-    for (kind, tables) in [("named", String(named)), ("inline", "[{first},{second}]")] {
+    for (kind, tables) in [("named", String(named)), ("inline", "[{first},{second}]"), ("named_copy", String(sequential)), ("inline_copy", "[{first},{copy}]")] {
         let adv = parse(#"{criteria:{used:{trigger:"minecraft:impossible"}},requirements:[["used"]],rewards:{loot:#{tables}}}"#)!
         var bytes = List<u8>()
         adv.write_any(mut bytes)!
@@ -324,6 +327,18 @@ fn reward_tables(v: Vanilla) -> Vanilla {
     out.advancements = Shared(Advancements.of_unchecked(out.registries.value))
     out.world.advancements = some(out.advancements.copy())
     return out
+}
+
+fn sequential_reward(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: str) {
+    let folder = "build/test_reward_{kind}_copy"
+    var rig = saving(v, rsa, folder, true)
+    seed(folder, Inventory.empty(), EnderChest.empty())
+    _ = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("advancement grant Tester only test:{kind}_copy")
+    stopped(mut rig)
+    let inv = Inventory.read(player(folder), codecs)
+    assert(inv.items[0] == some(parse(#"{id:"minecraft:coal",count:2}"#)!), "{kind}: second table did not copy the first reward")
 }
 
 fn reward_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: str, extra: i32, overflow: bool = false) {
@@ -339,10 +354,13 @@ fn reward_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: str, extra: i3
         }
     }
     seed(folder, inv, EnderChest.empty())
-    _ = rig.join("Tester")
+    let c = rig.join("Tester")
     rig.console("gamemode survival Tester")
+    rig.clients[c].listening = true
     rig.console("advancement grant Tester only test:{kind}")
     awarded(mut rig, kind, true)
+    let pickup = codecs.builtin_id("sound_event", "minecraft:entity.item.pickup")!
+    assert(rig.clients[c].sound_ids.contains(pickup) == (extra == 0), "{folder}: pickup sound")
     if extra != 0 {
         assert(answer(mut rig, "execute unless data entity Tester Inventory[1]").contains("Test passed"), "{folder}: partial grant")
     }
@@ -384,7 +402,13 @@ fn loot_tables(v: Vanilla, empty: bool = false, pack_tool: bool = false) -> Vani
         let id = regs.reloadable[place].id_named("minecraft:{name}")!
         var bytes = List<u8>()
         let sibling = if name == "archaeology/desert_pyramid" { "" } else { #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"}]},"# }
-        let condition = if name == "brush/armadillo" { #"conditions:[{type:"minecraft:entity_properties",entity:"interacting_entity",predicate:{"minecraft:type_specific/player":{looking_at:{"minecraft:entity_type":"minecraft:armadillo"}}}}],"# } else { "" }
+        let condition = if name != "brush/armadillo" {
+            ""
+        } else if pack_tool {
+            #"conditions:[{type:"minecraft:entity_properties",entity:"target_entity",predicate:{"minecraft:entity_type":"minecraft:armadillo"}},{type:"minecraft:match_tool",predicate:{items:"minecraft:brush",components:{"minecraft:damage":0}}}],"#
+        } else {
+            #"conditions:[{type:"minecraft:entity_properties",entity:"interacting_entity",predicate:{"minecraft:type_specific/player":{looking_at:{"minecraft:entity_type":"minecraft:armadillo"}}}}],"#
+        }
         let pools = if empty { String(#"{pools:[]}"#) } else { #"{pools:[#{sibling}{rolls:1,#{condition}entries:[#{entry}]}]}"# }
         parse(pools)!.write_any(mut bytes)!
         regs.reloadable[place].contents[usize.wrap(id)] = bytes
@@ -407,12 +431,12 @@ fn awarded(rig: mut Rig, trigger: str, expected: bool) {
     assert(result.contains("Test passed") == expected, "{trigger} expected {expected}: {result}")
 }
 
-fn dispense_shear(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: i32, empty: bool = false) {
-    let folder = "build/test_dispense_shear_{target}_{extra}_{empty}"
+fn dispense_tool(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: i32, empty: bool = false) {
+    let folder = "build/test_dispense_tool_{target}_{extra}_{empty}"
     var rig = saving(v, rsa, folder, true)
     var inv = Inventory.empty()
     // A slotted chest adds four levels to the copied tool component.
-    inv.items[0] = some(stack("shears", 503 + extra))
+    inv.items[0] = some(stack(if target == "armadillo" { "brush" } else { "shears" }, 503 + extra))
     seed(folder, inv, EnderChest.empty())
     let c = rig.join("Tester")
     rig.console("summon marker 4 -60 4")
@@ -435,6 +459,12 @@ fn dispense_shear(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extr
         assert(rig.clients[c].heard.contains("sound_entity") == success, "{folder}: sheep sound")
         let flag = if success { 1 } else { 0 }
         "if entity @e[type=sheep,nbt=\{Sheared:{flag}b\}]"
+    } else if target == "armadillo" {
+        let sound = codecs.builtin_id("sound_event", "minecraft:entity.armadillo.brush")!
+        assert(rig.clients[c].sound_ids.contains(sound) == success, "{folder}: brush sound")
+        let events = rig.clients[c].level_event_ids.copy()
+        assert(events.contains(DISPENSER_DISPENSE) == success and events.contains(DISPENSER_FAIL) != success, "{folder}: dispenser click")
+        String("if entity @e[type=armadillo]")
     } else if target == "bogged" {
         String("if entity @e[type=bogged,nbt=\{sheared:0b\}]")
     } else if target == "snow_golem" {
@@ -446,7 +476,8 @@ fn dispense_shear(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extr
     stopped(mut rig)
     let box = saved_block(folder, ChunkFormat.new(v.registries.value)!, "minecraft:dispenser")
     let slots = slots_of(Tag.Compound(box), 9)
-    let tool = if success { set_stack_component(codecs, inv.items[0]!, "minecraft:damage", Tag.Int(1)) } else { inv.items[0].copy()! }
+    let wear = if target == "armadillo" { 16 } else { 1 }
+    let tool = if success { set_stack_component(codecs, inv.items[0]!, "minecraft:damage", Tag.Int(wear)) } else { inv.items[0].copy()! }
     assert(slots[0] == some(tool), "{folder}: tool")
     var drops = List<Tag>()
     if success and not empty {
@@ -1540,18 +1571,19 @@ pub fn main() {
     let rewards = reward_tables(v)
     let packed = loot_tables(v, false, true)
     for kind in ["named", "inline"] {
+        sequential_reward(rewards, rsa, codecs, kind)
         for extra in 0..2 {
             reward_roll(rewards, rsa, codecs, kind, extra)
         }
     }
     reward_roll(rewards, rsa, codecs, "named", 0, true)
-    for target in ["beehive", "sheep"] {
-        dispense_shear(packed, rsa, codecs, target, 1)
-        dispense_shear(packed, rsa, codecs, target, 0)
-        dispense_shear(empty, rsa, codecs, target, 1, true)
+    for target in ["armadillo", "beehive", "sheep"] {
+        dispense_tool(packed, rsa, codecs, target, 1)
+        dispense_tool(packed, rsa, codecs, target, 0)
+        dispense_tool(empty, rsa, codecs, target, 1, true)
     }
     for target in ["mooshroom", "bogged", "snow_golem"] {
-        dispense_shear(packed, rsa, codecs, target, 1)
+        dispense_tool(packed, rsa, codecs, target, 1)
     }
     for extra in 0..2 {
         golem_pickup(loot, rsa, codecs, extra)

@@ -177,7 +177,7 @@ import world.fangs.{EvokerFangs}
 import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
-import world.dispenser.{finish_shear, shot_of}
+import world.dispenser.{finish_tool, shot_of}
 import world.leash.{Held, LeashStep, center as box_middle, lead_stack, leash_area}
 import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, trident_item}
 import math.joml.{Quatf, Vec3f}
@@ -21386,21 +21386,25 @@ impl Network {
         if tables.is_empty() {
             return
         }
-        let d = con.player.dim
-        let me = self.looted(con) else return
-        let params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me) }
-        self.sequences_to(d)
-        // All tables belong to one reward. Don't grant an earlier stack if a later
-        // one would make the player's save unreadable.
-        var batch = List<Tag?>()
-        for t in tables {
-            let rolled = match t {
-                Tag.Str(name) => self.checked_loot_with(con, d, name.copy(), params, 0, PLAYER_STACK_DEPTH),
-                Tag.Compound(_) => self.roll_inline_loot_with(con, d, t, params),
-                _ => continue,
+        self.sequences_to(con.player.dim)
+        var batch = self.roll_reward(con, tables[0]) else return
+        if tables.len() > 1 {
+            // Each table sees the previous grants. Defer sounds, drops and pending
+            // returns until every roll has passed the save limit.
+            var trial = con.copy()
+            let who = clicker(trial)
+            var staged = 0usize
+            for i in 1usize..tables.len() {
+                for j in staged..batch.len() {
+                    let items = self.items else return
+                    if let stack = batch[j] {
+                        _ = add_item(mut trial.player.inventory, stack, items, who)
+                    }
+                }
+                staged = batch.len()
+                let stacks = self.roll_reward(trial, tables[i]) else return
+                batch.extend(stacks)
             }
-            let stacks = rolled else return
-            batch.extend(stacks)
         }
         var changes = false
         for s in batch {
@@ -21412,6 +21416,16 @@ impl Network {
         }
         if changes {
             self.broadcast_menu(mut con)
+        }
+    }
+
+    fn roll_reward(mut self, con: Connection, table: Tag) -> List<Tag?>? {
+        let me = self.looted(con) else return none
+        let params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me) }
+        return match table {
+            Tag.Str(name) => self.checked_loot_with(con, con.player.dim, name.copy(), params, 0, PLAYER_STACK_DEPTH),
+            Tag.Compound(_) => self.roll_inline_loot_with(con, con.player.dim, table, params),
+            _ => some(List<Tag?>()),
         }
     }
 
@@ -25344,14 +25358,10 @@ impl Network {
                 self.dispensed_cut(d, id)
                 return none
             },
-            Dropped.Brush(id, tool) => {
-                self.dispensed_brush(d, id, tool)
-                return none
-            },
-            Dropped.Shear(id, shear) => {
+            Dropped.DispensedTool(id, pending) => {
                 let env = self.levels[d].shared_env() else return none
-                let success = self.dispensed_shear(d, id, shear.tool)
-                if let err(thrown) = finish_shear(env.value.facts, mut self.levels[d], shear, success) {
+                let success = if pending.brush { self.dispensed_brush(d, id, pending.tool) } else { self.dispensed_shear(d, id, pending.tool) }
+                if let err(thrown) = finish_tool(env.value.facts, mut self.levels[d], pending, success) {
                     self.levels[d].unimplemented(thrown.message)
                 }
                 return none
@@ -26085,11 +26095,11 @@ impl Network {
     // `tool` (CAL-378): what `brush/armadillo` rolls, `dropFromEntityInteractLootTable`, each
     // dropped where it is, `spawnAtLocation` (CAL-495); then its brushing heard from it, and
     // `ENTITY_INTERACT` by it.
-    fn dispensed_brush(mut self, d: usize, id: i32, tool: Tag) {
+    fn dispensed_brush(mut self, d: usize, id: i32, tool: Tag) -> bool {
         var es = self.take_entities(d)
         let taken = es.list.lend_mob(id)
         self.put_entities(d, es)
-        let mob = taken else return
+        let mob = taken else return false
         let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         let target = mob.loot_entity()
         let by = EventSource { id: mob.living.body.id, uuid: some(mob.living.body.uuid) }
@@ -26101,7 +26111,8 @@ impl Network {
         // `dropFromEntityInteractLootTable` with no one interacting (CAL-519), the dispensed brush
         // its tool (CAL-495), and no origin, as `ENTITY_INTERACT` has none (CAL-1136).
         let params = LootParams { target: some(target), has_tool: true, tool: some(tool.copy()) }
-        for s in self.roll_entity_loot(d, String("minecraft:brush/armadillo"), params, 0) {
+        let batch = self.checked_entity_loot(d, String("minecraft:brush/armadillo"), params, 0, ENTITY_ITEM_DEPTH) else return false
+        for s in batch {
             let stack = s else continue
             _ = self.make_drop(d, Dropped.Item(mx, my, mz, stack.copy()), none)
         }
@@ -26115,6 +26126,7 @@ impl Network {
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
         }
+        return true
     }
 
     // `Shearable.shear` of the mob `id` of the level `d` by a dispenser's shears `tool`, from the
@@ -116354,7 +116366,7 @@ fn heard_at_once(d: Dropped) -> bool {
     return match d {
         Dropped.Swallow(_, _) => true,
         Dropped.Prime(_) => true,
-        Dropped.Shear(_, _) => true,
+        Dropped.DispensedTool(_, _) => true,
         Dropped.Warden(_, _, _, _) => true,
         _ => lit_tnt(d),
     }
