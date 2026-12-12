@@ -1,10 +1,12 @@
 module test.cal_1580
 
+import java.uuid.{Uuid}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import random.xoroshiro.{mix_stafford13}
 import server.entity_regions.{EntityRegions}
 import server.layout.{Layout, Placed}
+import server.level.{Level}
 import server.log.{Entry}
 import server.regions.{Owners}
 import std.crypto.{RsaKey}
@@ -18,12 +20,16 @@ import world.boat.{Boat}
 import world.body.{EntitySound}
 import world.brain.{Told}
 import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
 import world.display.{MARKER, Prop}
 import world.entities.{Entities, EntityMail, EntityTicking}
 import world.entity_facts.{MONSTER, WATER_CREATURE}
 import world.leash.{Held}
 import world.living.{LivingFacts}
 import world.mob.{Mob, PIG}
+import world.movement.{MovementStates}
+import world.path_finder.{Seeker, default_maluses, find_path}
+import world.paths.{PathStates, PathTypeCache}
 import world.pos.{ChunkPos}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
@@ -172,10 +178,47 @@ fn markers() {
     list.end_tick()
 }
 
+struct Step {
+    stone: u32
+}
+
+impl CollisionBlocks for Step {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(if y < 0 or (x == 3 and y == 0 and z == 0) { self.stone } else { 0u32 })
+    }
+}
+
+// The first wave jumps the step. A coordinator turn shrinks the border
+// before the next wave uses the same terrain and has to go around it.
+fn border_waves(f: Facts) {
+    var level = Level.new(2, 2)
+    var view = Box(Level.new(0, 0))
+    let terrain = level.mob_terrain(none)
+    let blocks = Step { stone: f.default_state(f.block_named("minecraft:stone")!) }
+    let paths = PathStates.new(f)
+    let movement = MovementStates.new(f)
+    for wide in [true, false] {
+        level.mob_view(mut view, terrain)
+        let border = view.value.border_edges()
+        check(border == level.border_edges(), "stale worker border: {border}")
+        let bounds = Aabb { min_x: 0.2, min_y: 0.0, min_z: 0.2, max_x: 0.8, max_y: 1.95, max_z: 0.8 }
+        let seeker = Seeker { x: 0.5, y: 0.0, z: 0.5, bounds: bounds, width: 0.6f32, height: 1.95f32, on_ground: true, maluses: default_maluses(), border: border }
+        var cache = PathTypeCache.new()
+        var random = LegacyRandom.new(0)
+        let path = find_path(paths, movement, f, blocks, mut cache, mut random, seeker, -64, [(6, 0, 0)], 16.0f32, 1, 256, 1.0f32)!
+        check(path.reached and path.nodes.any(|n| n.y == 1) == wide, "wrong path after border change: {wide}")
+        level.place.border_min_x = -2.0
+        level.place.border_max_x = 2.0
+        level.place.border_min_z = -2.0
+        level.place.border_max_z = 2.0
+    }
+}
+
 fn brain_mail(v: Vanilla) {
     let blocks = v.registries.value.find_builtin(String("block"))!
     let fluids = v.registries.value.find_builtin(String("fluid"))!
     let f = Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    border_waves(f)
     let lf = LivingFacts.new(f)
     let kinds = MobFacts.vanilla(4, [1], [2])
     var list = Entities.new()
@@ -383,10 +426,54 @@ fn traced_seed(trace: String, id: i32) -> i64 {
     panic("missing trace for {id}: {trace}")
 }
 
+fn before_delivery(rig: mut Rig) {
+    rig.now += 50000000
+    check(rig.server.packet_phase(rig.now), "tick paused")
+    rig.server.global_phase(rig.now)
+    rig.server.world_phase(rig.now)
+}
+
+fn player_owner(name: str) -> String {
+    let u = Uuid.name_based("OfflinePlayer:{name}".to_bytes()).ints()
+    return "[I;{u[0]},{u[1]},{u[2]},{u[3]}]"
+}
+
+fn player_pearls(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, "cal1580-pearl", "First")
+    var rig = made
+    rig.console("gamerule spawn_mobs false")
+    // Enter before the second player, so the pearl lands before their turn.
+    rig.console("summon ender_pearl 8.5 -59 8.5 \{Tags:[\"waiting\"],NoGravity:1b,Owner:{player_owner("Later")}\}")
+    let b = rig.join("Later")
+    rig.console("gamemode survival @a")
+    rig.console("tp First 0.5 -60 0.5")
+    rig.accept_pending(a)
+    rig.console("tp Later 1024.5 -60 0.5")
+    rig.accept_pending(b)
+    rig.tick_n(3)
+    rig.console("summon oak_boat 0.5 -60 0.5")
+    rig.console("ride First mount @e[type=oak_boat,limit=1]")
+    rig.console("summon ender_pearl 1032.5 -59 8.5 \{Owner:{player_owner("First")},Motion:[0d,-2d,0d]\}")
+    rig.console("data merge entity @e[tag=waiting,limit=1] \{Motion:[0d,-2d,0d]\}")
+    let first = rig.clients[a].id
+    let later = rig.clients[b].id
+    before_delivery(mut rig)
+    let (_, hp, x, ride) = rig.server.living_turn(0, first)!
+    let (_, other, y, _) = rig.server.living_turn(0, later)!
+    check(ride != none and x < 5.0 and hp == 20.0f32, "early dismount or landing: {ride} {x} {hp}")
+    check(y > 1020.0 and other == 20.0f32, "early landing before player turn: {y} {other}")
+    rig.server.barrier()
+    for (id, expected) in [(first, 1032.5), (later, 8.5)] {
+        let (_, health, landed, mount) = rig.server.living_turn(0, id)!
+        check(mount == none and landed == expected and health == 15.0f32, "landing {id}: {landed} {health} {mount}")
+    }
+    stopped(mut rig)
+}
+
 // Compare against the same shooters with misses. The trace is taken at
 // the end of each mob's turn, before any remote draw or hurt is delivered.
 fn remote_hits(v: Vanilla, rsa: RsaKey, hit: bool) -> List<i64> {
-    let (made, _) = one_player(v, rsa, "cal1580-remote", "West")
+    let (made, west) = one_player(v, rsa, "cal1580-remote", "West")
     var rig = made
     let east = rig.join("East")
     rig.server.seed_entities(715)
@@ -394,8 +481,13 @@ fn remote_hits(v: Vanilla, rsa: RsaKey, hit: bool) -> List<i64> {
     rig.server.trace_entities()
     rig.server.trace_mob_controls()
     rig.console("gamerule spawn_mobs false")
+    // Test the bolt hit, not a later turn stepping into a newly lit block.
+    rig.console("gamerule fire_spread_radius_around_player 0")
     rig.console("difficulty normal")
     rig.console("time set midnight")
+    rig.console("gamemode survival @a")
+    rig.console("tp West 0 -60 0")
+    rig.accept_pending(west)
     rig.console("tp East 1024 -60 0")
     rig.accept_pending(east)
     rig.tick_n(3)
@@ -410,14 +502,27 @@ fn remote_hits(v: Vanilla, rsa: RsaKey, hit: bool) -> List<i64> {
         rig.console("summon zombie {x + 2} -60 4 \{NoAI:1b,UUID:[I;82,1,1,{x}],Tags:[\"spit{x}\"],equipment:\{head:\{id:\"minecraft:iron_helmet\"\}\}\}")
         rig.console("summon pig {x + 3} -60 6 \{NoAI:1b,Tags:[\"splash{x}\"]\}")
         rig.console("summon cow {x + 3} -60 9 \{NoAI:1b,Tags:[\"blast{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 18 \{NoAI:1b,Tags:[\"bite{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 20 \{NoAI:1b,Tags:[\"burst{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 25 \{NoAI:1b,Tags:[\"roar{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 27 \{NoAI:1b,Tags:[\"bolt{x}\"]\}")
+        rig.console("summon armor_stand {x + 3} -60 23 \{UUID:[I;83,1,1,{x}],Tags:[\"stand{x}\"]\}")
     }
     rig.tick()
     let before = rig.server.take_trace()
     var shooters = List<i32>()
+    var stands = List<i32>()
+    var crossing_ids = List<i32>()
     for x in [0, 1024] {
         for (p, _, _, _, _) in rig.server.entity_turns(0) {
             if p.tags.contains("ice{x}") or p.tags.contains("spit{x}") {
                 shooters.push(p.id)
+            }
+            if p.tags.contains("stand{x}") {
+                stands.push(p.id)
+            }
+            if p.tags.contains("bite{x}") or p.tags.contains("burst{x}") or p.tags.contains("roar{x}") or p.tags.contains("bolt{x}") {
+                crossing_ids.push(p.id)
             }
         }
         let y = 1024 - x
@@ -428,15 +533,49 @@ fn remote_hits(v: Vanilla, rsa: RsaKey, hit: bool) -> List<i64> {
         }
         rig.console("summon pig {y + 5} -60 5 \{NoAI:1b,Tags:[\"thorn{y}\"],equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}")
         rig.console("summon llama_spit {y + 4} -59.5 5 \{Owner:[I;82,1,1,{x}],Motion:[{vx}d,0d,0d]\}")
+        let player = player_owner(if x == 0 { "West" } else { "East" })
+        for (z, owner) in [(21, "[I;83,1,1,{x}]"), (24, player)] {
+            rig.console("summon pig {y + 5} -60 {z} \{NoAI:1b,equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}")
+            rig.console("summon arrow {y + 4} -59.5 {z} \{Owner:{owner},Motion:[{vx}d,0d,0d]\}")
+        }
+        rig.console("tp @e[tag=bite{x}] {y + 21} -60 5")
+        rig.console("tp @e[tag=burst{x}] {y + 22} -60 16")
+        rig.console("tp @e[tag=roar{x}] {y + 22} -60 25")
+        rig.console("tp @e[tag=bolt{x}] {y + 4} -60 29")
+        rig.console("summon ravager {y + 25} -60 25 \{RoarTick:11\}")
+        rig.console("summon lightning_bolt {y + 4} -60 29")
+        rig.console("summon evoker_fangs {y + 21} -60 5 \{Warmup:-7\}")
+        rig.console("summon firework_rocket {y + 22} -59 16 \{LifeTime:0,FireworksItem:\{id:\"minecraft:firework_rocket\",count:1,components:\{\"minecraft:fireworks\":\{explosions:[\{shape:\"small_ball\"\}]\}\}\}\}")
         rig.console("tp @e[tag=splash{x}] {y + 10} -60 6")
         rig.console("tp @e[tag=blast{x}] {y + 13} -60 12")
         rig.console("summon splash_potion {y + 10} -59 6 \{Motion:[0d,-2d,0d],Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:harming\"\}\}\}\}")
         rig.console("summon tnt {y + 14} -60 12 \{fuse:1s,explosion_power:1f\}")
     }
     check(shooters.len() == 4, "missing shooters: {shooters}")
-    rig.tick()
+    check(stands.len() == 2 and crossing_ids.len() == 8, "missing remote recipients")
+    before_delivery(mut rig)
     let trace = rig.server.take_trace()
     var seeds = List<i64>()
+    let players = [rig.clients[west].id, rig.clients[east].id]
+    for id in stands {
+        seeds.push(rig.server.living_turn(0, id)!.0)
+    }
+    for id in players {
+        let (seed, hp, _, _) = rig.server.living_turn(0, id)!
+        check(hp == 20.0f32, "player {id} took thorns before delivery: {hp}")
+        seeds.push(seed)
+    }
+    for id in crossing_ids {
+        let state = rig.server.living_turn(0, id)!
+        check(state.1 == 10.0f32, "early area damage: {id} {state}")
+    }
+    rig.server.barrier()
+    for i in 0..stands.len() {
+        let stand = rig.server.living_turn(0, stands[i])!
+        let player = rig.server.living_turn(0, players[i])!
+        check((stand.0 != seeds[i]) == hit, "stand {i} retaliation draw: {stand}")
+        check((player.0 != seeds[i + 2] and player.1 < 20.0f32) == hit, "player {i} retaliation: {player}")
+    }
     var order = Map<i32, usize>()
     for line in trace.lines() {
         let fields = line.split(" ")
@@ -456,6 +595,10 @@ fn remote_hits(v: Vanilla, rsa: RsaKey, hit: bool) -> List<i64> {
     for x in [0, 1024] {
         just_hurt(mut rig, "splash{x}")
         just_hurt(mut rig, "blast{x}")
+        just_hurt(mut rig, "bite{x}")
+        just_hurt(mut rig, "burst{x}")
+        just_hurt(mut rig, "roar{x}")
+        just_hurt(mut rig, "bolt{x}")
         if not hit {
             continue
         }
@@ -756,6 +899,7 @@ pub fn main() {
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
+    player_pearls(v, rsa)
     let (plain, _, _) = diagnostics(v, rsa, 1, false, false)
     let (traced, lines, _) = diagnostics(v, rsa, 1, true, false)
     let (taped, _, draws) = diagnostics(v, rsa, 1, false, true)

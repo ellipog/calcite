@@ -94,7 +94,7 @@ import world.loot.{Asks, Attacked, LootEntity}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
-import world.thrown.{Doser, Hooked, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt}
+import world.thrown.{Doser, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -539,6 +539,10 @@ struct MobEffect {
 }
 
 pub enum ShooterEffect {
+    Hurt(i32?)
+    Heal
+    Wear(i32)
+    Durability(Tag, i32, i32)
     Draws(usize)
     SelfDamage(String, f32, f32)
     Retaliate(Damage, LootEntity, Tag?, f32, f32)
@@ -549,11 +553,9 @@ pub enum ShooterEffect {
 
 pub enum EntityMail {
     Brain(Told)
-    Hurt(i32, i32?, bool)
-    Heal(i32)
-    Wear(i32, i32)
     Mount(i32, i32, bool)
     Pearl(usize, i32, (i64, i64), (f64, f64, f64))
+    PlayerPearl(i32, Box<PearlHit>)
     Shooter(i32, (i64, i64), Box<ShooterEffect>)
     Area(i32, (i64, i64), Box<AreaEffect>)
 }
@@ -563,6 +565,19 @@ pub enum AreaEffect {
     Water(Splash, bool, bool)
     Rehydrate
     Blast(Explosion, Damage, Blasted)
+    Fangs(Fanged, Damage, LootEntity?)
+    Rocket(RocketBurst, (i32, f64, f64, f32))
+    Falling(Damage, f32, LootEntity)
+    Thunder(i32)
+    Roar(Damage, LootEntity, f64, f64)
+}
+
+pub enum AreaTargets {
+    Living
+    Blast(u32)
+    Bite(Allegiance?)
+    Thunder
+    Roar(bool)
 }
 
 impl EntityStore {
@@ -585,6 +600,38 @@ impl EntityStore {
             self.cursor += 1
         }
         return samples
+    }
+}
+
+// A removal is immediate for the owner and coordinator. Other owners can
+// still follow a reference into the frozen rows until the end of the tick.
+struct Handles {
+    live: Map<i32, usize> = Map<i32, usize>()
+    departed: Map<i32, (usize, usize)> = Map<i32, (usize, usize)>()
+    departed_uuid: Map<(i64, i64), (i32, usize)> = Map<(i64, i64), (i32, usize)>()
+    reader: usize? = none
+}
+
+impl Handles {
+    fn get(self, id: i32) -> usize? {
+        if let i = self.live.get(id) {
+            return some(i)
+        }
+        let k = self.reader else return none
+        let (owner, i) = self.departed.get(id) else return none
+        return if owner != k { some(i) } else { none }
+    }
+
+    fn contains(self, id: i32) -> bool {
+        return self.get(id) != none
+    }
+}
+
+impl Index<i32> for Handles {
+    type Value = usize
+
+    fn index(self, key: i32) -> usize {
+        return self.get(key)!
     }
 }
 
@@ -620,14 +667,12 @@ pub struct Entities {
     stores: List<EntityStore> = [EntityStore()]
     width: usize = 1
     running: usize? = none
-    reading: bool = false
     pub commanding: bool = false
     pub dependency_rows: usize = 0
     // Projectile callbacks run after close_cut. Keep just their remote cause
     // frozen for nested damage, loot and game-event queries.
     shot_cause: usize? = none
-    departed: List<(i32, usize, (i64, i64))> = List<(i32, usize, (i64, i64))>()
-    at: Map<i32, usize> = Map<i32, usize>()
+    at: Handles = Handles()
     by_uuid: Map<(i64, i64), i32> = Map<(i64, i64), i32>()
     empty: usize = 0
     // The entities in each section, by `SectionPos.asLong`, in the order they came into it, and
@@ -1079,42 +1124,26 @@ impl Entities {
     // (commands, saves, tracking) runs between turns and sees committed state.
     fn source(self, i: usize) -> usize {
         let k = self.home[i]
-        if not self.commanding and ((self.reading and self.running != some(k)) or self.shot_cause == some(i)) {
+        if not self.commanding and ((self.at.reader != none and self.running != some(k)) or self.shot_cause == some(i)) {
             return self.width + k
         }
         return k
     }
 
-    // A removal must invalidate the local turn immediately, but must not
-    // invalidate IDs held by other owners before their next snapshot. Lend
-    // only their old handles while resolving the turn, never to callbacks.
     fn read_cut(mut self, k: usize) {
-        self.reading = true
-        for (id, i, _) in self.departed {
-            if self.home[i] != k and not self.at.contains(id) {
-                self.at.insert(id, i)
-            }
-        }
+        self.at.reader = some(k)
     }
 
-    fn close_cut(mut self, k: usize) {
-        self.reading = false
-        for (id, i, _) in self.departed {
-            if self.home[i] != k and self.at.get(id) == some(i) {
-                _ = self.at.remove(id)
-            }
-        }
+    fn close_cut(mut self) {
+        self.at.reader = none
     }
 
     fn departed_id(self, uuid: (i64, i64)) -> i32? {
-        if self.reading {
-            for (id, i, u) in self.departed {
-                if u == uuid and self.running != some(self.home[i]) and self.at.get(id) == some(i) {
-                    return some(id)
-                }
-            }
+        if self.at.reader == none {
+            return none
         }
-        return none
+        let (id, i) = self.at.departed_uuid.get(uuid) else return none
+        return if self.at.get(id) == some(i) { some(id) } else { none }
     }
 
     pub fn owner_slot(self, id: i32) -> usize? {
@@ -1146,6 +1175,10 @@ impl Entities {
     pub fn mail(mut self, note: own EntityMail) {
         let k = self.running else panic("entity mail outside an owner turn")
         self.stores[k].mail.push(note)
+    }
+
+    pub fn mail_area(mut self, id: i32, uuid: (i64, i64), effect: own AreaEffect) {
+        self.mail(EntityMail.Area(id, uuid, Box(effect)))
     }
 
     // A sender can yield at several player cuts. Keep its send order across
@@ -1180,7 +1213,7 @@ impl Entities {
             self.home[w] = k
             self.offset[w] = next[k].rows.len()
             if i != w {
-                self.at.insert(id, w)
+                self.at.live.insert(id, w)
             }
             next[k].rows.push(some(row))
             w += 1
@@ -1251,7 +1284,7 @@ impl Entities {
         } else {
             panic("not a mob turn")
         }
-        self.close_cut(k)
+        self.close_cut()
         self.end_owner()
         if ctx.home.is_empty() {
             ctx.home.push(0)
@@ -1403,7 +1436,7 @@ impl Entities {
 
     /// How many there are.
     pub fn len(self) -> usize {
-        return self.at.len()
+        return self.at.live.len()
     }
 
     /// Whether the entity `id` is here.
@@ -4306,7 +4339,7 @@ impl Entities {
                 self.by_uuid.insert(new_body.uuid, id)
             }
         }
-        self.at.insert(id, place)
+        self.at.live.insert(id, place)
         let k = self.running ?? 0
         self.home.push(k)
         self.offset.push(self.stores[k].rows.len())
@@ -4404,7 +4437,7 @@ impl Entities {
             return
         }
         let i = self.at[id]
-        if self.reading and self.stores[self.home[i]].rows[self.offset[i]] == none {
+        if self.at.reader != none and self.stores[self.home[i]].rows[self.offset[i]] == none {
             return
         }
         var left: (f32, bool, (i64, i64))? = none
@@ -4614,11 +4647,12 @@ impl Entities {
                 _ = self.by_uuid.remove(u)
             }
             if self.stores.len() > self.width and self.stores[self.width + self.home[i]].rows[self.offset[i]] != none {
-                self.departed.push((id, i, u))
+                self.at.departed.insert(id, (self.home[i], i))
+                self.at.departed_uuid.insert(u, (id, i))
             }
         }
         self.stores[self.home[i]].rows[self.offset[i]] = none
-        _ = self.at.remove(id)
+        _ = self.at.live.remove(id)
         _ = self.arrival.remove(id)
         self.empty += 1
         self.out_of_tick_list(id)
@@ -6477,7 +6511,7 @@ impl Entities {
 
     // `riding_body`'s made `b`.
     fn put_riding_body(mut self, id: i32, b: own Body) {
-        if self.reading and self.owner_slot(id) != self.running and self.at.contains(id) {
+        if self.at.reader != none and self.owner_slot(id) != self.running and self.at.contains(id) {
             return
         }
         if self.at.contains(id) {
@@ -6751,7 +6785,7 @@ impl Entities {
         self.lead_dropped_at = none
         let vehicle = self.piglin_mount(rider, asked)
         let defer = self.running != none and self.owner_slot(rider) != self.owner_slot(vehicle)
-        if self.reading and not defer and self.owner_slot(rider) != self.running {
+        if self.at.reader != none and not defer and self.owner_slot(rider) != self.running {
             return false
         }
         // `Shulker.startRiding` (CAL-489): a shulker attached to the floor first, whether or not
@@ -9966,11 +10000,17 @@ impl Entities {
 
     // The live section index may have moved since the cut. Area effects
     // deliberately include nonlocal rows, but only at their frozen bounds.
-    pub fn remote_area(self, area: Aabb, except: i32, resistance: u32?) -> List<((i64, i64), Reached)> {
+    pub fn remote_area(self, area: Aabb, except: i32, targets: AreaTargets) -> List<((i64, i64), Reached)> {
         var out = List<((i64, i64), Reached)>()
         let sender = self.sender() else return out
         if self.commanding {
             return out
+        }
+        let (kinds, resistance) = match targets {
+            AreaTargets.Thunder => (-1, 0u32),
+            AreaTargets.Blast(attr) => (2047 | FALLING | BOATS | CARTS | PROPS | KNOTS | HANGING, attr),
+            AreaTargets.Bite(_) => (8, 0u32),
+            _ => (12, 0u32),
         }
         for k in 0..self.width {
             if k == sender {
@@ -9986,13 +10026,38 @@ impl Entities {
                     continue
                 }
                 if let Entity.Mob(m) = e.value {
-                    let skip = if resistance == none { m.living.dead_or_dying() } else { m.ignores_explosion() }
+                    let skip = if let AreaTargets.Blast(_) = targets { m.ignores_explosion() } else { m.living.dead_or_dying() }
                     if skip {
                         continue
                     }
+                    if let AreaTargets.Bite(side) = targets {
+                        if b.invulnerable or not m.living.alive() {
+                            continue
+                        }
+                        if let owner = side {
+                            if owner.allied(m.allegiance()) {
+                                continue
+                            }
+                        }
+                    }
+                    if let AreaTargets.Roar(_) = targets {
+                        if m.species == RAVAGER {
+                            continue
+                        }
+                    }
+                } else if let Entity.Stand(a) = e.value {
+                    if let AreaTargets.Roar(griefing) = targets {
+                        if not griefing or not a.living.alive() {
+                            continue
+                        }
+                    }
+                    if let AreaTargets.Thunder = targets {
+                        if not a.living.alive() {
+                            continue
+                        }
+                    }
                 }
-                let r = Entities.reach_of(e.value!, resistance ?? 0)
-                let kinds = if resistance == none { 12 } else { 2047 | FALLING | BOATS | CARTS | PROPS | KNOTS | HANGING }
+                let r = Entities.reach_of(e.value!, resistance)
                 if r.kind & kinds != 0 {
                     out.push((b.uuid, r))
                 }
@@ -11282,8 +11347,8 @@ impl Entities {
             self.read_cut(k)
         }
         let going = self.tick_next_in(before, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
-        if let k = self.running {
-            self.close_cut(k)
+        if self.running != none {
+            self.close_cut()
         }
         if self.framed {
             pop_context()
@@ -14693,7 +14758,7 @@ impl Entities {
         // `getEntitiesOfClass(LivingEntity, box)`: the players among the mobs, in their sections'
         // order (CAL-462), spectators left out.
         var ids = self.found(b, c.body.id, 8 | PLAYERS)
-        for (_, r) in self.remote_area(b, c.body.id, none) {
+        for (_, r) in self.remote_area(b, c.body.id, AreaTargets.Living) {
             if r.kind == 8 and self.at.contains(r.id) {
                 ids.push(r.id)
             }
@@ -15086,9 +15151,15 @@ impl Entities {
         if p.body.extras.contains("CustomName") {
             name = some(p.body.extras["CustomName"].copy())
         }
-        let hurts = self.rocket_hurts(p, f, m, blocks, players)
+        var remote = List<((i64, i64), (i32, f64, f64, f32))>()
+        let hurts = self.rocket_hurts(p, f, m, blocks, players, mut remote)
         let snap = snapshot_looted(String("minecraft:firework_rocket"), p.body, p.saved(), none)
-        self.shown.push(Shown.Burst(RocketBurst { id: id, uuid: p.body.uuid, name: name, owner: p.owner, at: (p.body.x, p.body.y, p.body.z), hurts: hurts, seen: seen, target: target, burning: p.body.burning(false), loot: some(snap) }))
+        var burst = RocketBurst { id: id, uuid: p.body.uuid, name: name, owner: p.owner, at: (p.body.x, p.body.y, p.body.z), hurts: [], seen: seen, target: target, burning: p.body.burning(false), loot: some(snap) }
+        for (uuid, hit) in remote {
+            self.mail_area(hit.0, uuid, AreaEffect.Rocket(burst.copy(), hit))
+        }
+        burst.hurts = hurts
+        self.shown.push(Shown.Burst(burst))
         self.shown_by.push(id)
         self.shown_after.push(heard)
         p.body.removed = true
@@ -15105,7 +15176,7 @@ impl Entities {
     // `distanceToSqr`, that it sees from where it is, to their feet or halfway up them, `clip` with
     // `ClipContext.Block.COLLIDER`: by that times the root of how far within 5 they are, in
     // fifths, `distanceTo` in floats. Each one's ID, where it is across and by how much.
-    fn rocket_hurts<B: CollisionBlocks>(self, p: ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>) -> List<(i32, f64, f64, f32)> {
+    fn rocket_hurts<B: CollisionBlocks>(self, p: ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, remote: mut List<((i64, i64), (i32, f64, f64, f32))>) -> List<(i32, f64, f64, f32)> {
         var out = List<(i32, f64, f64, f32)>()
         if p.explosions <= 0 {
             return out
@@ -15130,7 +15201,7 @@ impl Entities {
             }
         }
         let b = p.body.bounding_box().inflate(5.0, 5.0, 5.0)
-        var near = List<(i32, f64, f64, f64, f32)>()
+        var near = List<(i32, f64, f64, f64, f32, (i64, i64)?)>()
         for id in self.found(b, p.body.id, 12 | PLAYERS) {
             if id == stuck_to {
                 continue
@@ -15142,20 +15213,23 @@ impl Entities {
                     }
                     let pb = pl.bounds else continue
                     if pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                        near.push((pl.id, pl.x, pl.y, pl.z, pl.height))
+                        near.push((pl.id, pl.x, pl.y, pl.z, pl.height, none))
                     }
                 }
                 continue
             }
             let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else continue
             match slot.value! {
-                Entity.Mob(mob) => near.push((id, mob.living.body.x, mob.living.body.y, mob.living.body.z, mob.living.body.height)),
-                Entity.Stand(a) => near.push((id, a.living.body.x, a.living.body.y, a.living.body.z, a.living.body.height)),
+                Entity.Mob(mob) => near.push((id, mob.living.body.x, mob.living.body.y, mob.living.body.z, mob.living.body.height, none)),
+                Entity.Stand(a) => near.push((id, a.living.body.x, a.living.body.y, a.living.body.z, a.living.body.height, none)),
                 _ => {},
             }
         }
+        for (uuid, r) in self.remote_area(b, stuck_to, AreaTargets.Living) {
+            near.push((r.id, r.x, r.y, r.z, f32.nearest(r.bounds.max_y - r.bounds.min_y), some(uuid)))
+        }
         let from = (p.body.x, p.body.y, p.body.z)
-        for (id, x, y, z, height) in near {
+        for (id, x, y, z, height, recipient) in near {
             let (dx, dy, dz) = (p.body.x - x, p.body.y - y, p.body.z - z)
             if dx * dx + dy * dy + dz * dz > 25.0 {
                 continue
@@ -15174,7 +15248,11 @@ impl Entities {
             let (fx, fy, fz) = (f32.nearest(dx), f32.nearest(dy), f32.nearest(dz))
             let dist = (fx * fx + fy * fy + fz * fz).sqrt()
             let damage = amount * f32.nearest(((5.0 - f64(dist)) / 5.0).sqrt())
-            out.push((id, x, z, damage))
+            if let uuid = recipient {
+                remote.push((uuid, (id, x, z, damage)))
+            } else {
+                out.push((id, x, z, damage))
+            }
         }
         return out
     }
@@ -17531,7 +17609,7 @@ impl Entities {
     // tick (CAL-206). A function of its own, so the villager lent isn't in a debug build's frame
     // of `tick_mob_rest` (CAL-1366).
     fn other_reaches<B: CollisionBlocks + NavLevel>(mut self, of: i32, x: i32, y: i32, z: i32, range: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> bool {
-        if self.reading and self.owner_slot(of) != self.running {
+        if self.at.reader != none and self.owner_slot(of) != self.running {
             if not self.is_mob(of) {
                 return false
             }
@@ -21906,7 +21984,8 @@ impl Entities {
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
         if self.width > 1 {
-            self.departed.clear()
+            self.at.departed_uuid.clear()
+            self.at.departed.clear()
             self.stores.truncate(self.width)
             for store in mut self.stores {
                 store.turns.clear()
@@ -21916,7 +21995,7 @@ impl Entities {
         self.cursor = 0
         self.end = 0
         self.heard = 0
-        if self.width == 1 and self.empty > 16 and self.empty > self.at.len() {
+        if self.width == 1 and self.empty > 16 and self.empty > self.at.live.len() {
             self.compact()
         }
         if self.tick_empty > 16 and self.tick_empty > self.tick_place.len() {
@@ -22178,11 +22257,11 @@ impl Entities {
     // Drops the empty places in place, keeping insertion order and allocated capacity.
     fn compact(mut self) {
         var w: usize = 0
-        self.at.clear()
+        self.at.live.clear()
         for i in 0..self.home.len() {
             if let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() {
                 let e = unbox_entity(e_bx)
-                self.at.insert(id_of(e), w)
+                self.at.live.insert(id_of(e), w)
                 self.stores[self.home[w]].rows[self.offset[w]] = some(box_entity(e))
                 w += 1
             }
