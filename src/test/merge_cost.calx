@@ -1,0 +1,185 @@
+/// Checks item entity metadata (`item_id`, `count`, `is_empty`, `mergable`) and item merge
+/// parity and cost (`Entities.merge_item` / `merge_order` / `merge_into`): exact survivor
+/// identity, arrival order, target matching, component equality (including text color equivalence
+/// and empty vs absent component patches), non-mergable guards and custom stack sizes.
+module test.merge_cost
+
+import nbt.tag.{Tag}
+import world.entities.{Entities, StackSizes}
+import world.item_entity.{INFINITE_LIFETIME, INFINITE_PICKUP_DELAY, ItemEntity, LIFETIME}
+
+fn check(cond: bool, msg: str) {
+    if not cond {
+        panic("merge_cost: {msg}")
+    }
+}
+
+struct Sizes {}
+
+impl StackSizes for Sizes {
+    fn stack_most(self, stack: Tag) -> i32 {
+        let Tag.Compound(m) = stack else return 1
+        if let Tag.Compound(patch) = m.find("components") {
+            if let Tag.Int(n) = patch.find("minecraft:max_stack_size") {
+                return n
+            }
+        }
+        return 64
+    }
+}
+
+fn plain_stack(name: str, count: i32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(name)))
+    m.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+fn named_stack(name: str, count: i32, label: str, color: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(name)))
+    m.insert(String("count"), Tag.Int(count))
+    var comp = JavaHashMap<String, Tag>()
+    var custom = JavaHashMap<String, Tag>()
+    custom.insert(String("text"), Tag.Str(String(label)))
+    custom.insert(String("color"), Tag.Str(String(color)))
+    comp.insert(String("minecraft:custom_name"), Tag.Compound(custom))
+    m.insert(String("components"), Tag.Compound(comp))
+    return Tag.Compound(m)
+}
+
+fn metadata_checks() {
+    var no_count = JavaHashMap<String, Tag>()
+    no_count.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    let e_default = ItemEntity.moving(1, 1, 0.0, 0.0, 0.0, Tag.Compound(no_count), 0.0, 0.0, 0.0)
+    check(e_default.item_id() == "minecraft:stone", "item_id with omitted count")
+    check(e_default.count() == 1, "default count when omitted")
+    check(not e_default.is_empty(), "non-air omitted-count stack must not be empty")
+
+    let e_zero = ItemEntity.moving(2, 2, 0.0, 0.0, 0.0, plain_stack("minecraft:stone", 0), 0.0, 0.0, 0.0)
+    check(e_zero.count() == 0 and e_zero.is_empty(), "zero-count stack must be empty")
+
+    let e_air = ItemEntity.moving(3, 3, 0.0, 0.0, 0.0, plain_stack("minecraft:air", 5), 0.0, 0.0, 0.0)
+    check(e_air.item_id() == "minecraft:air" and e_air.is_empty(), "air stack must be empty")
+
+    let e_empty = ItemEntity.moving(4, 4, 0.0, 0.0, 0.0, Tag.Compound(JavaHashMap<String, Tag>()), 0.0, 0.0, 0.0)
+    check(e_empty.item_id() == "" and e_empty.is_empty(), "empty compound must have empty id and be empty")
+
+    let e_non_compound = ItemEntity.moving(5, 5, 0.0, 0.0, 0.0, Tag.Int(0), 0.0, 0.0, 0.0)
+    check(e_non_compound.item_id() == "" and e_non_compound.count() == 0 and e_non_compound.is_empty(), "non-compound stack metadata")
+}
+
+fn merge_parity_checks() {
+    let sizes = Sizes {}
+
+    // 1. Equal counts: `id` merges into `other`, preserving target's identity, max pickup_delay,
+    //    min age, and `items_gone[id] == none`.
+    var store = Entities.new()
+    var a = ItemEntity.moving(1, 1, 1.0, 1.0, 1.0, named_stack("minecraft:diamond", 4, "Gem", "red"), 0.0, 0.0, 0.0)
+    a.age = 50
+    a.pickup_delay = 12
+    var b = ItemEntity.moving(2, 2, 1.2, 1.0, 1.0, named_stack("minecraft:diamond", 4, "Gem", "#FF5555"), 0.0, 0.0, 0.0)
+    b.age = 90
+    b.pickup_delay = 3
+    store.add(a)
+    store.add(b)
+    store.begin_tick()
+    store.merge_item(1, sizes)
+    check(not store.contains(1) and store.contains(2), "equal stacks must merge id into other")
+    let kept = store.item(2)
+    check(kept.count() == 8 and kept.age == 50 and kept.pickup_delay == 12 and kept.stack_changed, "merged metadata mismatch")
+    check(store.items_gone.contains(1) and store.items_gone[1] == none, "merged-away item must be recorded emptied")
+    store.end_tick()
+
+    // 2. Empty `components: {}` equals absent `components`; differing components do not merge.
+    var s2 = Entities.new()
+    var with_empty_comp = JavaHashMap<String, Tag>()
+    with_empty_comp.insert(String("id"), Tag.Str(String("minecraft:iron_ingot")))
+    with_empty_comp.insert(String("count"), Tag.Int(3))
+    with_empty_comp.insert(String("components"), Tag.Compound(JavaHashMap<String, Tag>()))
+    s2.add(ItemEntity.moving(10, 10, 1.0, 1.0, 1.0, Tag.Compound(with_empty_comp), 0.0, 0.0, 0.0))
+    s2.add(ItemEntity.moving(11, 11, 1.1, 1.0, 1.0, plain_stack("minecraft:iron_ingot", 2), 0.0, 0.0, 0.0))
+    s2.add(ItemEntity.moving(12, 12, 1.1, 1.0, 1.0, named_stack("minecraft:iron_ingot", 2, "Other", "blue"), 0.0, 0.0, 0.0))
+    s2.begin_tick()
+    s2.merge_item(10, sizes)
+    check(s2.contains(10) and not s2.contains(11) and s2.contains(12), "empty components must match absent components, not differing ones")
+    check(s2.item(10).count() == 5, "smaller stack must merge into larger")
+    s2.end_tick()
+
+    // 3. Target UUID mismatch blocks merge; matching target UUID allows merge.
+    var s3 = Entities.new()
+    var t1 = ItemEntity.moving(20, 20, 1.0, 1.0, 1.0, plain_stack("minecraft:gold_ingot", 2), 0.0, 0.0, 0.0)
+    t1.target = some((1, 2))
+    var t2 = ItemEntity.moving(21, 21, 1.1, 1.0, 1.0, plain_stack("minecraft:gold_ingot", 2), 0.0, 0.0, 0.0)
+    t2.target = some((1, 3))
+    var t3 = ItemEntity.moving(22, 22, 1.1, 1.0, 1.0, plain_stack("minecraft:gold_ingot", 3), 0.0, 0.0, 0.0)
+    t3.target = some((1, 2))
+    s3.add(t1)
+    s3.add(t2)
+    s3.add(t3)
+    s3.begin_tick()
+    s3.merge_item(20, sizes)
+    check(not s3.contains(20) and s3.contains(21) and s3.contains(22), "only matching target UUIDs may merge")
+    check(s3.item(22).count() == 5, "matching target UUID stack count")
+    s3.end_tick()
+
+    // 4. Non-mergable guards: infinite pickup delay, infinite lifetime, expired age.
+    var s4 = Entities.new()
+    s4.add(ItemEntity.moving(30, 30, 1.0, 1.0, 1.0, plain_stack("minecraft:stone", 2), 0.0, 0.0, 0.0))
+    var g1 = ItemEntity.moving(31, 31, 1.1, 1.0, 1.0, plain_stack("minecraft:stone", 2), 0.0, 0.0, 0.0)
+    g1.pickup_delay = INFINITE_PICKUP_DELAY
+    var g2 = ItemEntity.moving(32, 32, 1.1, 1.0, 1.0, plain_stack("minecraft:stone", 2), 0.0, 0.0, 0.0)
+    g2.age = INFINITE_LIFETIME
+    var g3 = ItemEntity.moving(33, 33, 1.1, 1.0, 1.0, plain_stack("minecraft:stone", 2), 0.0, 0.0, 0.0)
+    g3.age = LIFETIME
+    s4.add(g1)
+    s4.add(g2)
+    s4.add(g3)
+    s4.begin_tick()
+    s4.merge_item(30, sizes)
+    check(s4.len() == 4, "non-mergable neighbors must not merge")
+    s4.end_tick()
+
+    // 5. Custom max_stack_size component respected.
+    var s5 = Entities.new()
+    var m1 = JavaHashMap<String, Tag>()
+    m1.insert(String("id"), Tag.Str(String("minecraft:ender_pearl")))
+    m1.insert(String("count"), Tag.Int(10))
+    var c1 = JavaHashMap<String, Tag>()
+    c1.insert(String("minecraft:max_stack_size"), Tag.Int(16))
+    m1.insert(String("components"), Tag.Compound(c1))
+    var m2 = m1.copy()
+    m2.insert(String("count"), Tag.Int(7))
+    var m3 = m1.copy()
+    m3.insert(String("count"), Tag.Int(6))
+    s5.add(ItemEntity.moving(40, 40, 1.0, 1.0, 1.0, Tag.Compound(m1), 0.0, 0.0, 0.0))
+    s5.add(ItemEntity.moving(41, 41, 1.1, 1.0, 1.0, Tag.Compound(m2), 0.0, 0.0, 0.0))
+    s5.add(ItemEntity.moving(42, 42, 1.1, 1.0, 1.0, Tag.Compound(m3), 0.0, 0.0, 0.0))
+    s5.begin_tick()
+    s5.merge_item(40, sizes)
+    check(s5.contains(40) and s5.contains(41) and not s5.contains(42), "custom max_stack_size must bound merges")
+    check(s5.item(40).count() == 16, "merged count must reach custom max_stack_size")
+    s5.end_tick()
+}
+
+fn crowded() {
+    var same = Entities.new()
+    for id in 1..=256 {
+        same.add(ItemEntity.moving(id, i64(id), 3.0, 1.0, 3.0, named_stack("minecraft:diamond", 1, "Gem", "red"), 0.0, 0.0, 0.0))
+    }
+    same.begin_tick()
+    for id in 1..=256 {
+        if same.contains(id) {
+            same.merge_item(id, Sizes {})
+        }
+    }
+    same.end_tick()
+    check(same.len() == 4, "256 single diamonds must collapse into 4 stacks of 64")
+}
+
+pub fn main() {
+    metadata_checks()
+    merge_parity_checks()
+    crowded()
+    println("ok")
+}

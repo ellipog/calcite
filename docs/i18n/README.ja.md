@@ -4,6 +4,10 @@
   <a href="../../README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <strong>日本語</strong> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a>
 </p>
 
+<p align="center">
+  <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
+</p>
+
 [Calx](https://calxlang.com) でゼロから書かれた Minecraft Java Edition サーバーです。
 
 目標：

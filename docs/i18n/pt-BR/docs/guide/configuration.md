@@ -130,7 +130,7 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam.
+Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Calcite a inspecione. Só adicione o ID do plugin a `trusted-plugins` se confiar no binário, seja ele avulso ou parte de um pacote `.calcite`. Use o ID do manifesto ou, para uma biblioteca avulsa sem manifesto, o ID da mensagem de recusa. Plugins de confiança recebem todas as capacidades que solicitam, exceto `session_op`, que você precisa conceder explicitamente em `plugins/capabilities.toml`.
 
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
 

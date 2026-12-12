@@ -8,6 +8,7 @@ export const SITE = {
 	 *  so a preview deploy or a local one never passes for the site. */
 	url: 'https://calcitemc.com',
 	github: 'https://github.com/ellipog/calcite',
+	discord: '/discord',
 	/** GitHub Releases page holding dated nightlies (last 30 days) and maintenance builds. */
 	releases: 'https://github.com/ellipog/calcite/releases',
 	/** Stable latest-nightly archive proxy served by this site. */

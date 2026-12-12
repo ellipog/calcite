@@ -218,7 +218,10 @@ interface Argument {
 
 - `@permission("node", default: everyone | op | op(level))` 声明一个权限节点。
 - `p.has(node)` 校验权限。
-- 权限管理插件可以通过导出 `PermissionProvider` 接口接管权限判定；宿主会在玩家所在区域向其查询并缓存结果，直至该插件通知变更。
+- 拥有 `providers` 权限的原生和 WASM 插件可在加载时调用 `provider_claim(PROVIDER_PERMISSIONS, "", PROVIDER_MODE_REPLACE, priority)`。优先级最高的插件生效，优先级相同时先加载的插件生效。要按 ID 指定已声明的插件，请在 `plugins/overrides.toml` 顶层设置 `permissions = "ranks"`。Calcite 会在日志和管理员聊天中报告冲突。
+- `CALL_KIND_PROVIDER` 的目标是该声明句柄。`invocation_input` 依次为小端 `u32` 操作码（检查为 0）、小端 `u64` 玩家句柄和 UTF-8 节点名。区域回调中可调用 `player_uuid`、`player_location` 和 `world_name`。通过 `invocation_output` 写入一个字节：1 允许，0 拒绝，2 继承父节点。
+- 原版节点以 `minecraft.command.<command>` 开头，每个连续的字面量增加一段。`gamemode` 的四种模式也有节点，`minecraft.command.gamemode.creative` 包括 `gmc`。`tell` 和 `w` 使用 `minecraft.command.msg`。子节点优先。没有决定或提供者时沿用原版要求。授权不会改变管理员等级或授予选择器权限。`execute run` 单独检查嵌套命令。
+- 判定结果每刻失效。等级或组变更后，当前的权限提供方可以在网络、全局或区域回调中调用 `permission_invalidate()`，但不能在权限检查期间调用。回调成功返回后，判定结果立即失效。Calcite 轮流检查在线玩家的命令树，树有变化时就发送更新，无需重连。命令使用当前的判定结果，而不是上次发送的命令树。如果插件没有足够的时间完成必要的检查，命令就不会执行。
 
 ## 物品与自定义内容 {#items-and-custom-content}
 

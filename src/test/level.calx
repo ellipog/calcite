@@ -10,7 +10,7 @@ module test.level
 
 import nbt.snbt.{parse_compound}
 import registry.builtin.{builtin_entries, builtin_names}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import protocol.compression.{compress}
@@ -26,12 +26,15 @@ import server.log.{Entry}
 import java.long_set.{LongOpenHashSet}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest, PackedRest, RestStore, SavedTick}
 import worldgen.jigsaw.{ElementChecks}
+import worldgen.facts.{Facts}
 import worldgen.pieces.{read_structures}
 import worldgen.scheduler.{Saved}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, region_of}
 import world.blocks.{default_offsets, first_states}
 import world.chunk.{AIR_STATE, BlockStates, Chunk}
+import world.collision.{Aabb}
+import world.movement.{MovementStates, Mover}
 import world.level_writer.{UPDATE_ALL, UPDATE_NEIGHBORS}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.light.{LightStates, SkySources}
@@ -85,15 +88,7 @@ fn full(name: String) -> Identifier {
 
 // The built-in registries, and plains as the one biome, in a world from y -64 to 320.
 fn context() -> ChunkContext {
-    var builtin = List<Registry>()
-    let names = builtin_names()
-    for i in 0..names.len() {
-        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
-        for e in builtin_entries(i) {
-            r.add(full(e), none)
-        }
-        builtin.push(r)
-    }
+    let builtin = builtin_registries()
     var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
     biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
     let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
@@ -1851,6 +1846,35 @@ fn saved_light_kept() {
     println("ok saved light kept")
 }
 
+// A save sees earlier edits in its step, but not edits queued after it (CAL-1658).
+fn save_between_light_edits() {
+    let c = context()
+    var service = LightService.new(c.min_section, c.sections, true, flat_chunk())
+    service.set_table(c.table.copy())
+    var asks = Deque<LightAsk>()
+    let k = at(0, 0).pack()
+    for x in -1..2 {
+        for z in -1..2 {
+            asks.push_last(LightAsk.Came { k: at(x, z).pack(), body: LightBody.Flat, sky: [], block: [], lighted: false })
+        }
+    }
+    asks.push_last(LightAsk.Full { k: k, full: true })
+    let n = asks.len()
+    _ = service.step(mut asks, n)
+    asks.push_last(LightAsk.Block { k: k, x: 8, y: 319, z: 8, state: STONE })
+    asks.push_last(LightAsk.Save(k))
+    asks.push_last(LightAsk.Block { k: k, x: 8, y: 319, z: 8, state: 0 })
+    asks.push_last(LightAsk.Went { k: k, save: true })
+    let done = service.step(mut asks, 4) else panic("no light step for the edits")
+    check_int(i64.wrap(done.saves.len()), 2, "saves around roof removal")
+    for i in 0..done.saves.len() {
+        check(done.saves[i].on, "edited chunk saved unlit")
+        let data = done.saves[i].light else panic("missing light for edited chunk")
+        let want: i64 = if i == 0 { 14 } else { 15 }
+        check_int(i64(light_value(data, true, c.min_section, c.sections, 8, 318, 8)), want, "saved skylight below roof")
+    }
+}
+
 // A step of light that panics, as `--contain-test light` has one part way through lighting,
 // loses the engine and the asks it took, and only those; it says how many asks there were before
 // it, how many it took and how many of them asked for a chunk's light to save it with, for each of
@@ -2601,6 +2625,17 @@ fn unknown_reads() {
     level.take_reads()
     check(unknown_at(level, 1, 0) == "", "a read above the world asked for its chunk")
     check(unknown_at(level, 2, 0) == "", "a read after a collision's added a ticket")
+    // Only an edge of this sweep reaches the diagonal chunk. Skipping its chunk
+    // lookup (or loading it) would leave a ticket after the following block read.
+    level.clear_reads()
+    let regs = builtin_registries()
+    let f = Facts.new(regs[5], regs[2], BlockStates.new([1], [1], 1))!
+    let m = MovementStates.new(f)
+    let box = Aabb.of(15.25, -59.75, 15.25, 15.5, -59.5, 15.5)
+    _ = m.colliders(f, level, box, Mover { y: box.min_y, fall: 0.0 })
+    _ = level.spawn_state(16, -60, 16)
+    level.take_reads()
+    check(unknown_at(level, 1, 1) == "", "a collision edge didn't remember the diagonal chunk without a ticket")
     // `clearCache` forgets them, so 0,0 is ticketed again.
     level.clear_reads()
     _ = level.spawn_state(5, -60, 5)
@@ -2917,6 +2952,7 @@ pub fn main() {
     steps()
     light_steps()
     saved_light_kept()
+    save_between_light_edits()
     light_lost_engine()
     light_lost_level()
     far()

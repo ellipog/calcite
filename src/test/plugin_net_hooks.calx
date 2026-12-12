@@ -8,6 +8,7 @@
 /// sent before.
 module test.plugin_net_hooks
 
+import auth.profile.{GameProfile}
 import auth.services.{Services}
 import chat.component.{Component}
 import chat.language.{Language}
@@ -18,17 +19,20 @@ import plugin.isolation.{Budget}
 import plugin.loader.{PluginHost, Settings}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, NetActions, NetHooks, NetPlugins, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, split_channels, split_host}
+import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
 import protocol.common.{ServerboundCustomPayload, ServerboundKeepAlive}
-import protocol.configuration.{ServerboundSelectKnownPacks}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.play.{ClientboundEntityEvent, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, ClientboundSystemChat, UPDATE_DISPLAY_NAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{game_version, packet_names}
-import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundCustomQuery, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.state.{State, Bound}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import registry.registries.{Registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
+import server.access.{Access}
 import server.configuration.{Configuration}
 import server.link.{Link}
 import server.network.{LoginSettings, Network, StatusInfo}
@@ -36,6 +40,7 @@ import server.play.{World}
 import server.status.{ServerStatus}
 import std.fs.{remove_dir_all, temp_dir}
 import std.net.{Net, Conn, Event}
+import test.login.{forwarded}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -426,11 +431,19 @@ struct Rig {
 
 impl Rig {
     fn settle(mut self) {
+        // A quiet socket can still have command trees waiting on the codec workers.
+        var quiet = 0
         loop {
             var events = List<Event>()
             self.net.poll(10, mut events)
             if events.is_empty() {
-                return
+                quiet += 1
+                if quiet >= 2 and self.server.chunks_away() == 0 and self.server.sends_away() == 0 {
+                    return
+                }
+                yes(quiet < 6000, "plugin TCP fixture still waiting for chunk or codec workers after 60 seconds")
+            } else {
+                quiet = 0
             }
             for e in events {
                 if self.server.handle(e, self.now) {
@@ -466,11 +479,15 @@ fn joined(with: NetHooks?) -> Rig {
     return connect(with, none)
 }
 
-fn connect(with: NetHooks?, host: own PluginHost?) -> Rig {
-    let net = Net.new()!
-    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+fn network(net: Net, secret: own String? = none) -> Network {
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: secret }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
-    var server = Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), World.defaults())
+    return Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), World.defaults())
+}
+
+fn connect(with: NetHooks?, host: own PluginHost?, forwarded_name: String? = none) -> Rig {
+    let net = Net.new()!
+    var server = network(net, if forwarded_name != none { some(String("proxy")) } else { none })
     if let h = with {
         server.set_net_hooks(h.copy())
     }
@@ -484,15 +501,69 @@ fn connect(with: NetHooks?, host: own PluginHost?) -> Rig {
     let intention = ClientIntention { protocol_version: 778, host_name: "localhost\u{0}FML3\u{0}", port: 25565, intention: ClientIntent.Login }
     rig.send(packet(intention, State.Handshake))
     rig.send(packet(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login))
+    if let name = forwarded_name {
+        var r = Reader.new(rig.client.codec.next()!!)
+        yes(r.varint()! == ClientboundCustomQuery.id(State.Login), "Velocity query")
+        let query = ClientboundCustomQuery.read(mut r)!
+        rig.send(packet(ServerboundCustomQueryAnswer { transaction_id: query.transaction_id, payload: forwarded("proxy", 4, "203.0.113.7", name) }, State.Login))
+    }
     rig.tick(50)
     check(rig.client.next()[..2], "2:", "the login's finished")
     rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
     return rig
 }
 
+fn expect_team(rig: mut Rig, name: String) {
+    while let data = rig.client.codec.next()! {
+        var reader = Reader.new(data)
+        if reader.varint()! != ClientboundSetPlayerTeam.id(State.Play) { continue }
+        let update = ClientboundSetPlayerTeam.read(mut reader)!
+        if update.name == name and update.body.method == 0 { return }
+    }
+    panic("missing team creation: {name}")
+}
+
+fn forwarded_directory(host: own PluginHost) -> PluginHost {
+    var rig = connect(none, none, some(String("\u{73a9}").repeat(6)))
+    opening(mut rig, none)
+    check(rig.client.next(), "3:", "configuration ends")
+    rig.server.install_plugins(host)
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    expect_team(mut rig, "forwarded")
+    return rig.server.driver.take()!.host
+}
+
+fn carried_team(host: own PluginHost) -> PluginHost {
+    var old = joined(none)
+    opening(mut old, none)
+    check(old.client.next(), "3:", "configuration ends")
+    old.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    old.tick(50)
+    yes(old.server.players_online() == 1, "player to carry")
+    if old.net.socket(old.client.conn) == none { return host }
+    let handoff = old.server.handed(old.net, -1, 0, none, 0, old.now)
+    var players = handoff.players
+    let net = Net.new()!
+    let (client, socket) = net.pair()!
+    players[0].socket = socket
+    var server = network(net)
+    server.install_plugins(host)
+    server.prepare_levels()
+    server.tick(0)
+    yes(server.ready(), "preparation tick finished")
+    server.stage_handed(players, 0)
+    yes(server.staged_ready() and server.adopt_handed(net, players, [], 0) == 1, "adopted player")
+    var rig = Rig { net: net, server: server, client: Client { conn: client, codec: Codec.new(), closed: false }, now: 0 }
+    rig.tick(50)
+    expect_team(mut rig, "first_tick")
+    return rig.server.driver.take()!.host
+}
+
 /// Exercise a loader-backed configuration task through the real socket and packet loop.
 pub fn loaded_tcp(host: own PluginHost) {
-    var rig = connect(none, some(host))
+    let after_restart = carried_team(host)
+    var rig = connect(none, some(forwarded_directory(after_restart)))
     opening(mut rig, some(String("testmod:handshake")))
     check(rig.client.next(), payload("testmod:handshake", "hello"), "loaded task's question")
     check(rig.client.next(), "nothing", "waiting for the loaded task")
@@ -518,6 +589,59 @@ pub fn loaded_tcp(host: own PluginHost) {
     rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("ok") }, State.Configuration))
     rig.tick(50)
     check(rig.client.next(), "3:", "the loaded task finished")
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+    // Finish and the first command arrive together, before the next global tick.
+    let command = packet(ServerboundChatCommand { command: "gamemode creative" }, State.Play)
+    var burst = rig.client.codec.encode(packet(ServerboundFinishConfiguration {}, State.Configuration))!
+    burst.extend(rig.client.codec.encode(command.copy())!)
+    rig.net.write(rig.client.conn, burst)
+    rig.settle()
+    rig.tick(50)
+    var team = false
+    var tab = false
+    var denied = false
+    var levels = List<i8>()
+    while let bytes_in = rig.client.codec.next()! {
+        var reader = Reader.new(bytes_in)
+        let pid = reader.varint()!
+        if pid == ClientboundSetPlayerTeam.id(State.Play) {
+            let update = ClientboundSetPlayerTeam.read(mut reader)!
+            if update.name == "blue" and update.body.method == 3 and update.body.players == [String("Steve")] { team = true }
+        } else if pid == ClientboundPlayerInfoUpdate.id(State.Play) {
+            let update = ClientboundPlayerInfoUpdate.read(mut reader)!
+            if update.info.actions == UPDATE_DISPLAY_NAME {
+                let name = update.info.entries[0].display_name.copy()!
+                tab = name.get_string(Language.empty()) == "[Mod] [B] Steve!"
+            }
+        } else if pid == ClientboundEntityEvent.id(State.Play) {
+            let event = ClientboundEntityEvent.read(mut reader)!
+            if event.event >= 24 and event.event <= 28 { levels.push(event.event - 24) }
+        } else if pid == ClientboundSystemChat.id(State.Play) {
+            let chat = ClientboundSystemChat.read(mut reader)!
+            if chat.content.get_string(Language.empty()) == "command.unknown.command" { denied = true }
+        }
+    }
+    yes(team and tab and denied and levels == [4, 0], "live join: team {team}, tab {tab}, denied {denied}, levels {levels}")
+    // A global tick grants level 2 in survival. The same command now succeeds,
+    // and the next tick sees creative in the live directory and clears the grant.
+    rig.tick(50)
+    rig.send(command)
+    rig.tick(50)
+    var changed = false
+    while let bytes_in = rig.client.codec.next()! {
+        var reader = Reader.new(bytes_in)
+        let pid = reader.varint()!
+        if pid == ClientboundEntityEvent.id(State.Play) {
+            let event = ClientboundEntityEvent.read(mut reader)!
+            if event.event >= 24 and event.event <= 28 { levels.push(event.event - 24) }
+        } else if pid == ClientboundSystemChat.id(State.Play) {
+            let chat = ClientboundSystemChat.read(mut reader)!
+            if chat.content.get_string(Language.empty()) == "commands.gamemode.success.self" { changed = true }
+        }
+    }
+    yes(changed and levels == [4, 0, 2, 4], "global ticks: gamemode changed {changed}, levels {levels}")
     var driver = rig.server.driver.take()
     var h = driver!.host.bindings.net_hooks()
     var spent = ConnHooks { handle: connection_handle(0, 9).raw }
@@ -538,10 +662,45 @@ pub fn loaded_tcp(host: own PluginHost) {
     h.begin_configuration(mut other)
     yes(h.next_task_with(mut driver, mut first, 0) == TaskStep.Waiting, "first client waiting")
     yes(h.next_task_with(mut driver, mut other, 0) == TaskStep.Waiting, "second client waiting")
-    // The fixture returns a failure for this reply and disables on its first fault.
+    // The first fault refuses the task. A second, in play, disables the owner.
     let channel = Identifier { namespace: "testmod", path: "handshake" }
     let failed = h.payload_with(mut driver, mut first, PROTOCOL_STATE_CONFIGURATION, channel, bytes("bad"), 1)
     yes(failed == some(TaskStep.Refused([])) and first.running(h) == none, "failed task doesn't wait for timeout")
+    yes(not other.owner_disabled(h, driver), "first fault leaves the owner enabled")
+    rig.server.driver = driver
+    rig.send(packet(ServerboundChatCommand { command: "gamemode survival" }, State.Play))
+    rig.server.set_access(Access.empty(false))
+    rig.tick(50)
+    levels.clear()
+    while let data = rig.client.codec.next()! {
+        var reader = Reader.new(data)
+        if reader.varint()! == ClientboundEntityEvent.id(State.Play) {
+            let event = ClientboundEntityEvent.read(mut reader)!
+            if event.event >= 24 and event.event <= 28 { levels.push(event.event - 24) }
+        }
+    }
+    yes(levels == [2], "session grant without a permanent op: {levels}")
+    var batch = rig.client.codec.encode(packet(ServerboundCustomPayload { channel: channel, payload: bytes("bad") }, State.Play))!
+    batch.extend(rig.client.codec.encode(packet(ServerboundChatCommand { command: "gamemode creative" }, State.Play))!)
+    rig.net.write(rig.client.conn, batch)
+    rig.settle()
+    rig.tick(50)
+    denied = false
+    changed = false
+    while let data = rig.client.codec.next()! {
+        var reader = Reader.new(data)
+        let pid = reader.varint()!
+        if pid == ClientboundEntityEvent.id(State.Play) {
+            let event = ClientboundEntityEvent.read(mut reader)!
+            if event.event >= 24 and event.event <= 28 { levels.push(event.event - 24) }
+        } else if pid == ClientboundSystemChat.id(State.Play) {
+            let text = ClientboundSystemChat.read(mut reader)!.content.get_string(Language.empty())
+            if text == "command.unknown.command" { denied = true }
+            if text == "commands.gamemode.success.self" { changed = true }
+        }
+    }
+    yes(denied and not changed and levels == [2, 0], "fault then command: denied {denied}, changed {changed}, levels {levels}")
+    driver = rig.server.driver.take()
     yes(other.owner_disabled(h, driver), "another in-flight negotiation lost its owner")
     var later = ConnHooks { handle: connection_handle(3, 12).raw }
     h.begin_configuration(mut later)

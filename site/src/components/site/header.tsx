@@ -1,7 +1,6 @@
 'use client';
 
-// The public site's bar: the live mark and the name, the sections, language switcher, and GitHub.
-// On a phone the sections fold into a menu that dissolves in under the bar.
+// Keep Discord visible when the sections fold into the mobile menu.
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
@@ -43,12 +42,12 @@ export function SiteHeader() {
 
 	return (
 		<header className="sticky top-0 z-40 rule-b bg-paper">
-			<div className="flex h-16 items-center gap-6 px-(--gutter)">
+			<div className="flex h-16 items-center gap-2 px-(--gutter)">
 				<Link href={href('/')} className="mr-auto flex items-center gap-2.5 font-display text-[24px] leading-none font-extrabold tracking-display" aria-label={dict.nav.homeAria}>
 					<LiveMark cells={24} size={24} />
 					calcite
 				</Link>
-				<nav aria-label={dict.nav.siteAria} className="flex items-center gap-1 max-md:hidden">
+				<nav aria-label={dict.nav.siteAria} className="flex items-center gap-1 max-lg:hidden">
 					{nav.map((n) => (
 						<Link key={n.base} href={href(n.base)} aria-current={on(path, n.base) ? 'page' : undefined} className="group px-2.5 py-2 text-[15px] leading-none whitespace-nowrap">
 							<span className={cn('bg-size-[100%_2px] bg-bottom bg-no-repeat pb-1', on(path, n.base) ? 'bg-(image:--solid) font-semibold' : 'group-hover:bg-(image:--solid)')}>{n.label}</span>
@@ -61,9 +60,15 @@ export function SiteHeader() {
 						</a>
 					</div>
 				</nav>
+				<a href={SITE.discord} aria-label="Discord" title="Discord" className="flex items-center gap-1.5 rule px-2.5 py-2 font-mono text-[13px] leading-none hover:bg-ink hover:text-paper hover:[border-style:solid] lg:py-1.5">
+					<svg aria-hidden="true" width="19" height="17" viewBox="0 0 24 24" fill="currentColor">
+						<path fillRule="evenodd" d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52l-.69 1.29a18.5 18.5 0 0 0-5.48 0l-.7-1.29a19.7 19.7 0 0 0-4.89 1.52C.53 9.05-.32 13.58.1 18.11a19.8 19.8 0 0 0 6.08 3.03l1.23-2.02a12 12 0 0 1-1.96-1l.45-.36a14.4 14.4 0 0 0 12.2 0l.45.36a12 12 0 0 1-1.96 1l1.23 2.02a19.8 19.8 0 0 0 6.08-3.03c.5-5.18-.84-9.68-3.58-13.74ZM8 15.33a2.16 2.42 0 1 0 0-4.84 2.16 2.42 0 1 0 0 4.84Zm8 0a2.16 2.42 0 1 0 0-4.84 2.16 2.42 0 1 0 0 4.84Z" />
+					</svg>
+					<span className="max-xl:hidden">Discord</span>
+				</a>
 				<button
 					type="button"
-					className="rule px-3.5 py-2.5 font-mono text-[13px] leading-none md:hidden"
+					className="rule px-3.5 py-2.5 font-mono text-[13px] leading-none lg:hidden"
 					aria-expanded={open}
 					aria-controls="site-menu"
 					onClick={() => setOpen((o) => !o)}
@@ -72,7 +77,7 @@ export function SiteHeader() {
 				</button>
 			</div>
 			{open && (
-				<nav id="site-menu" aria-label={dict.nav.siteAria} className="absolute inset-x-0 top-full animate-dis-in rule-b bg-paper md:hidden">
+				<nav id="site-menu" aria-label={dict.nav.siteAria} className="absolute inset-x-0 top-full max-h-[calc(100dvh-4rem)] overflow-y-auto animate-dis-in rule-b bg-paper lg:hidden">
 					<div className="wrap grid py-2">
 						{nav.map((n) => (
 							<Link key={n.base} href={href(n.base)} aria-current={on(path, n.base) ? 'page' : undefined} className="flex items-center justify-between rule-b py-4 font-display text-[28px] leading-none font-bold tracking-tight">
