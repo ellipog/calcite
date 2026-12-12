@@ -64,7 +64,7 @@ import plugin.abi_v1.{CAPS_GRANTED, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURE
 import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{entry_handle}
-import world.entity_data.{GLOWING_FLAG}
+import world.effects.{INVISIBILITY}
 import plugin.text.{markup as rank_text}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
@@ -708,6 +708,11 @@ fn plugin_player(con: Connection) -> u64 {
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
 }
 
+fn saved_glowing(player: Player) -> bool {
+    let kept = player.data else return false
+    return kept.contains("Glowing") and (kept["Glowing"].number_int() ?? 0) != 0
+}
+
 fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, kind: u64) -> EntitySnapshot {
     if player.removed { return EntitySnapshot {} }
     // A fresh Player on login or respawn starts without a handle. A transfer clears
@@ -722,8 +727,9 @@ fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, k
     if shared & CROUCHING_FLAG != 0 { flags |= 2 }
     if shared & SPRINTING_FLAG != 0 { flags |= 4 }
     if player.fire > 0 { flags |= 8 }
-    if shared & INVISIBLE_FLAG != 0 { flags |= 16 }
-    if shared & GLOWING_FLAG != 0 { flags |= 32 }
+    // Joins precede the first tracker sync, so shared flags can lag restored effects.
+    if player.mode == GameType.Spectator or player.effects.has(INVISIBILITY) { flags |= 16 }
+    if player.effects.has(GLOWING) or saved_glowing(player) { flags |= 32 }
     return EntitySnapshot {
         entity: player.plugin_entity, kind: kind, uuid_most: info.uuid_most, uuid_least: info.uuid_least,
         x: info.x, y: info.y, z: info.z, vx: player.vx, vy: player.vy, vz: player.vz,
@@ -40597,10 +40603,7 @@ impl Network {
             return
         }
         let lf = self.living_facts.take() else return
-        var glowing = false
-        if let kept = con.player.data {
-            glowing = kept.contains("Glowing") and (kept["Glowing"].number_int() ?? 0) != 0
-        }
+        let glowing = saved_glowing(con.player)
         con.player.effects.update_dirty(lf, mut con.player.entity_data, con.player.mode == GameType.Spectator, glowing)
         self.living_facts = some(lf)
     }
@@ -122806,6 +122809,27 @@ fn plugin_entity_removed_before_respawn() {
     c.player = respawned_player(c.player, c.information.copy(), LegacyRandom.new(0), 0, true, true)
     let after = plugin_snapshot(mut c.player, during.value[0].info, mut server.plugin_entities, server.plugin_player_kind)
     assert(plugin_player(c) == raw and after.entity != 0 and after.entity != original)
+}
+
+@test
+fn plugin_entity_before_effect_sync() {
+    var player = Player { entity_data: player_data() }
+    var sequence = 0u64
+    let kind = entry_handle(REGISTRY_ENTITY_TYPE, player_kind()).raw
+    var saved = JavaHashMap<String, Tag>()
+    let effects = PlayerEffects { list: [ActiveEffect.new(INVISIBILITY, 100, 0), ActiveEffect.new(GLOWING, 100, 0)] }
+    effects.write(mut saved)
+    player.effects = PlayerEffects.read(some(saved))
+    let active = plugin_snapshot(mut player, DirectoryInfo {}, mut sequence, kind)
+    assert(active.flags & 48 == 48 and player.effects.dirty and player.entity_data.byte(SHARED_FLAGS) == 0)
+    player.effects = PlayerEffects()
+    player.mode = GameType.Spectator
+    assert(plugin_snapshot(mut player, DirectoryInfo {}, mut sequence, kind).flags & 48 == 16)
+    player.mode = GameType.Survival
+    var tag = JavaHashMap<String, Tag>()
+    tag.insert("Glowing", Tag.Byte(1))
+    player.data = some(tag)
+    assert(plugin_snapshot(mut player, DirectoryInfo {}, mut sequence, kind).flags & 48 == 32)
 }
 
 @test
