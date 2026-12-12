@@ -307,6 +307,9 @@ fn loot_tables(v: Vanilla, empty: bool = false) -> Vanilla {
     let slot = #"{type:"minecraft:slots",slot_source:{type:"minecraft:slot_range",source:"this",slots:"hotbar.0"}}"#
     let nested = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[#{slot}]}}"#
     var entries: List<(str, String)> = [("blocks/chest", String(packed)), ("chests/abandoned_mineshaft", String(slot)), ("chests/simple_dungeon", nested)]
+    // A 257th stack rejects the roll even without a player or a tool in the loot context.
+    let overflow = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[{type:"minecraft:item",name:"minecraft:stone",modifier:{type:"minecraft:set_count",count:16448}}]}}"#
+    entries.push(("chests/desert_pyramid", String(overflow)))
     for name in ["blocks/dirt", "blocks/sunflower", "carve/pumpkin", "harvest/beehive", "till/rooted_dirt", "shearing/sheep", "shearing/bogged", "shearing/snow_golem", "shearing/mooshroom", "brush/armadillo", "gameplay/fishing", "archaeology/desert_pyramid"] {
         entries.push((name, String(tool)))
     }
@@ -322,7 +325,7 @@ fn loot_tables(v: Vanilla, empty: bool = false) -> Vanilla {
     var out = with_registries(v, regs)
     var all = v.advancements.value.all.copy()
     for trigger in ["player_generates_container_loot", "item_used_on_block", "default_block_use", "any_block_use", "player_interacted_with_entity", "fishing_rod_hooked"] {
-        let conditions = if trigger == "player_generates_container_loot" { #"loot_tables:["minecraft:chests/abandoned_mineshaft","minecraft:chests/simple_dungeon"]"# } else { "" }
+        let conditions = if trigger == "player_generates_container_loot" { #"loot_tables:["minecraft:chests/abandoned_mineshaft","minecraft:chests/simple_dungeon","minecraft:chests/desert_pyramid"]"# } else { "" }
         let adv = parse(#"{criteria:{used:{trigger:"minecraft:#{trigger}",conditions:{#{conditions}}}},requirements:[["used"]]}"#)!
         all.push(Advancement.of("test:{trigger}", adv))
     }
@@ -442,6 +445,62 @@ fn block_insertions(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
         let saved = Inventory.read(player(folder), codecs)
         assert(saved.items == if accepted { Inventory.empty().items } else { inv.items }, "{folder} inventory")
     }
+}
+
+fn pending_pot(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs) {
+    let folder = String("build/test_pending_pot")
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(parse(#"{id:"minecraft:stone",count:2}"#)!)
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    let observer = rig.join("Observer")
+    rig.console("gamemode spectator Observer")
+    rig.console(#"setblock 1 -60 2 decorated_pot{LootTable:"minecraft:chests/desert_pyramid",LootTableSeed:42L}"#)
+    rig.clients[observer].listening = true
+    rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
+    rig.tick()
+    for trigger in ["item_used_on_block", "default_block_use", "any_block_use", "player_generates_container_loot"] {
+        awarded(mut rig, trigger, false)
+    }
+    assert(not rig.clients[observer].heard.contains("swing_animation"), "refused pot swing")
+    assert(answer(mut rig, "execute if block 1 -59 2 air").contains("Test passed"), "placed held stone above pot")
+    stopped(mut rig)
+    assert(Inventory.read(player(folder), codecs).items == inv.items, "refused pot changed inventory")
+    let pot = saved_block(folder, ChunkFormat.new(v.registries.value)!, "minecraft:decorated_pot")
+    assert(pot["LootTable"] == Tag.Str("minecraft:chests/desert_pyramid") and pot["LootTableSeed"] == Tag.Long(42) and not pot.contains("item"), "refused pot changed pending loot")
+}
+
+fn pending_ejection(v: Vanilla, rsa: RsaKey) {
+    var rig = saving(v, rsa, "build/test_pending_ejection", true)
+    _ = rig.join("Tester")
+    let pending = #"{LootTable:"minecraft:chests/desert_pyramid",LootTableSeed:42L}"#
+    rig.console("setblock 1 -60 2 crafter{pending}")
+    // The first half isn't full, but isEmpty reads the pending second half.
+    rig.console("setblock 3 -60 2 chest[facing=north,type=left]{pending}")
+    rig.console("setblock 4 -60 2 chest[facing=north,type=right]")
+    let source = #"{TransferCooldown:0,Items:[{Slot:0b,id:"minecraft:stone",count:3}]}"#
+    for x in [1, 4] {
+        rig.console("setblock {x} -59 2 hopper[facing=down]{source}")
+    }
+    rig.tick_n(2)
+    for x in [1, 4] {
+        assert(answer(mut rig, "execute if data block {x} -59 2 {source} unless data block {x} -60 2 Items[0]").contains("Test passed"), "repeated refused ejection at {x} changed inventory")
+    }
+    for x in [1, 3] {
+        assert(answer(mut rig, "execute if data block {x} -60 2 {pending} unless data block {x} -60 2 Items[0]").contains("Test passed"), "lost pending loot at {x}")
+    }
+    // A valid table stays pending until setItem, and only an enabled slot takes the transfer.
+    rig.console(#"data merge block 1 -60 2 {LootTable:"minecraft:empty",disabled_slots:[I;0,1,2,3,4,5,6,7,8]}"#)
+    rig.tick()
+    assert(answer(mut rig, "execute if data block 1 -60 2 LootTable if data block 1 -59 2 {source}").contains("Test passed"), "disabled crafter opened")
+    rig.console("data merge block 1 -60 2 \{disabled_slots:[I;0]\}")
+    rig.tick()
+    let sent = #"{TransferCooldown:8,Items:[{Slot:0b,id:"minecraft:stone",count:2}]}"#
+    let received = #"{Items:[{Slot:1b,id:"minecraft:stone",count:1}]}"#
+    assert(answer(mut rig, "execute if data block 1 -59 2 {sent} if data block 1 -60 2 {received} unless data block 1 -60 2 Items[1] unless data block 1 -60 2 LootTable unless data block 1 -60 2 LootTableSeed").contains("Test passed"), "expected one successful ejection")
+    stopped(mut rig)
 }
 
 fn fishing(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs) {
@@ -1063,6 +1122,8 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let loot = loot_tables(v)
     let empty = loot_tables(v, true)
+    pending_ejection(loot, rsa)
+    pending_pot(loot, rsa, codecs)
     for target in ["pumpkin", "beehive", "rooted_dirt", "sheep", "armadillo"] {
         action_roll(loot, rsa, codecs, target, 1)
         action_roll(loot, rsa, codecs, target, 0)

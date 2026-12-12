@@ -272,15 +272,15 @@ fn eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level
         // Its predicates its own first, which the one split off shares (CAL-764).
         let had = count_of(me.slots[slot])
         let stack = level.adventure_marked(me.slots[slot].take()) else continue
-        // `removeItem(slot, 1)`, which a hopper's own doesn't `setChanged`.
+        // Stage `removeItem(slot, 1)` locally. A pending destination can still reject its
+        // loot in getItem, isEmpty or setItem, before either inventory should change.
         me.slots[slot] = with_count(stack, had - 1)
-        try save(f, mut level, me)
-        if try add_item(f, mut level, true, me.parts[0], mut target, stack, side, shared.value, hoppers) {
+        if try add_item(f, mut level, true, me.parts[0], mut target, stack, side, shared.value, hoppers, me.slots) {
             try touch_store(f, mut level, mut target)
             return true
         }
         // Put back, `setCount`, and where it was the last, `setItem`, neither `setChanged`.
-        me.slots[slot] = some(stack.copy())
+        me.slots[slot] = some(stack)
         try save(f, mut level, me)
     }
     return false
@@ -496,9 +496,9 @@ fn unpack_box<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
 }
 
 // `addItem(from, into, stack, side)` of one of `stack`, `add_stack`'s. Whether it went in.
-fn add_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: Tag, side: i32, loot: Loot, hoppers: Hoppers) -> bool ! Thrown {
+fn add_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: Tag, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = []) -> bool ! Thrown {
     let one = with_count(stack, 1) ?? stack.copy()
-    return try add_stack(f, mut level, from_hopper, from, mut into, one, side, loot, hoppers) == none
+    return try add_stack(f, mut level, from_hopper, from, mut into, one, side, loot, hoppers, ejecting) == none
 }
 
 // `addItem(from, into, stack, side)`: `stack` put into the slots of `into` it takes from `side`
@@ -508,7 +508,7 @@ fn add_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, le
 // time some goes in a hopper that was empty and isn't waiting longer than 8 ticks, that hopper
 // waits 8, or 7 where `from` is a hopper, `from_hopper`, that ticked no later; then `into`'s
 // `setChanged`. What's left of `stack`, none where it all went in.
-fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: own Tag, side: i32, loot: Loot, hoppers: Hoppers) -> Tag? ! Thrown {
+fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: own Tag, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = []) -> Tag? ! Thrown {
     if not fits_store(into, stack, loot) {
         return some(stack)
     }
@@ -525,43 +525,46 @@ fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
             break
         }
         let was_empty = try empty_opening(f, mut level, mut into)
-        var moved = false
-        if into.slots[slot] != none {
-            let n = merge_amount(into.slots[slot], left, loot)
-            if n > 0 {
-                let count = count_of(into.slots[slot]) + n
-                set_count(mut into.slots[slot], count)
-                let remaining = count_of(left) - n
-                set_count(mut left, remaining)
-                try save(f, mut level, into)
-                moved = true
-            }
-        } else {
+        let placing = into.slots[slot] == none
+        if placing {
             // `setItem`, which makes a crafter's loot to come before it sets the slot.
             try set_opening(f, mut level, mut into, slot)
             into.slots[slot] = left.copy()
-            try save(f, mut level, into)
+        } else {
+            let n = merge_amount(into.slots[slot], left, loot)
+            if n <= 0 {
+                continue
+            }
+            let count = count_of(into.slots[slot]) + n
+            set_count(mut into.slots[slot], count)
+            let remaining = count_of(left) - n
+            set_count(mut left, remaining)
+        }
+        // Only a single-item ejection supplies the hopper's staged slots. Commit them
+        // before the destination's notifications, which can read the hopper again.
+        if not ejecting.is_empty() {
+            level.keep_block_entity_value(from.x, from.y, from.z, "Items", items_of(ejecting))
+        }
+        try save(f, mut level, into)
+        if placing {
             try set_item_changed(f, mut level, mut into, slot, none, left)
             left = none
-            moved = true
         }
-        if moved {
-            if was_empty and into.kind == HOPPER {
-                let p = into.parts[0]
-                if (level.block_entity_int(p.x, p.y, p.z, "TransferCooldown") ?? 0) <= 8 {
-                    var skip = 0
-                    if from_hopper {
-                        let mine = hoppers.ticked.get(BlockPos { x: p.x, y: p.y, z: p.z }.pack()) ?? 0
-                        let theirs = hoppers.ticked.get(BlockPos { x: from.x, y: from.y, z: from.z }.pack()) ?? 0
-                        if mine >= theirs {
-                            skip = 1
-                        }
+        if was_empty and into.kind == HOPPER {
+            let p = into.parts[0]
+            if (level.block_entity_int(p.x, p.y, p.z, "TransferCooldown") ?? 0) <= 8 {
+                var skip = 0
+                if from_hopper {
+                    let mine = hoppers.ticked.get(BlockPos { x: p.x, y: p.y, z: p.z }.pack()) ?? 0
+                    let theirs = hoppers.ticked.get(BlockPos { x: from.x, y: from.y, z: from.z }.pack()) ?? 0
+                    if mine >= theirs {
+                        skip = 1
                     }
-                    level.keep_block_entity_value(p.x, p.y, p.z, "TransferCooldown", Tag.Int(8 - skip))
                 }
+                level.keep_block_entity_value(p.x, p.y, p.z, "TransferCooldown", Tag.Int(8 - skip))
             }
-            try touch_store(f, mut level, mut into)
         }
+        try touch_store(f, mut level, mut into)
     }
     return left
 }
