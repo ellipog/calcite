@@ -2,7 +2,7 @@ module test.cal_1580
 
 import java.uuid.{Uuid}
 import nbt.snbt.{parse as snbt}
-import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundPlayerLoaded, ServerboundUseItem}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundPlayerLoaded, ServerboundSetCarriedItem, ServerboundUseItem}
 import protocol.state.{State}
 import random.legacy.{LegacyRandom}
 import random.taped.{RecordedRandom, TapedRandom}
@@ -738,6 +738,15 @@ fn split_wear(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     set_workers(threads)
     let (made, _) = split_players(v, rsa, "cal1580-wear-{threads}-{mode}")
     var rig = made
+    if mode == "hotbar" or mode == "controls" {
+        rig.send(1, packet(ServerboundSetCarriedItem { slot: 4 }, State.Play))
+        rig.tick()
+        check(answer(mut rig, "data get entity East SelectedItemSlot").ends_with(": 4"), "wrong hotbar slot")
+        // Give puts a damaged stack in the first free slot.
+        for i in 0..4 {
+            rig.console("item replace entity East hotbar.{i} with stone")
+        }
+    }
     let hand = #"diamond_sword[damage=7,enchantments={"minecraft:sharpness":1}]"#
     rig.console(#"summon pig 1024.5 -60 4.5 {NoAI:1b,Tags:["caster"],UUID:[I;54,1,2,3]}"#)
     rig.console(#"summon armor_stand 1024.5 -60 8.5 {ShowArms:1b,Tags:["stand"],UUID:[I;54,1,2,4]}"#)
@@ -768,12 +777,54 @@ fn split_wear(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
             }
         }
     }
+    let replaced = mode == "clear" or mode == "hotbar"
+    if replaced {
+        rig.console("clear East diamond_sword")
+        check(not answer(mut rig, queries[2]).ends_with(": 7"), "sword not cleared")
+        rig.console("give East {hand}")
+        check(answer(mut rig, queries[2]).ends_with(": 7"), "sword not restored")
+    } else if mode == "controls" {
+        rig.console("clear East diamond_sword 0")
+        rig.console("clear East iron_sword")
+        rig.console("clear East stone")
+        rig.console("give East {hand}")
+    }
     rig.server.barrier()
-    let expected = if mode == "single" { 8 } else if mode == "repeated" { 9 } else { 7 }
-    for query in queries {
+    for i in 0..queries.len() {
+        let query = queries[i].copy()
+        let expected = if mode == "single" { 8 } else if mode == "different" or mode == "identical" or (replaced and owners[i] == "East") { 7 } else { 9 }
         let wear = answer(mut rig, query)
         check(wear.ends_with(": {expected}"), "{threads} {mode} {query}: {wear}")
     }
+    stopped(mut rig)
+}
+
+fn remote_smash_origin(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-smash-origin-{threads}")
+    var rig = made
+    rig.console(#"summon zombie 1024.5 -58 1.5 {Tags:["striker"],NoAI:1b,NoGravity:1b,equipment:{mainhand:{id:"minecraft:mace",count:1}}}"#)
+    rig.tick()
+    let id = tagged(rig, "striker").id
+    rig.console("tp @e[tag=striker] 0.5 -58 1.5")
+    rig.console("data merge entity @e[tag=striker,limit=1] \{fall_distance:3.0d\}")
+    rig.clients[0].listening = true
+    rig.server.stage_mob_callback(0, id, Shown.Attack((players[0], 0.5, -58.0, 1.5)))
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32, "early player smash")
+    rig.console("tp @e[tag=striker] 0.5 -50 1.5")
+    rig.server.barrier()
+    let impact = answer(mut rig, "data get entity @e[tag=striker,limit=1] current_explosion_impact_pos")
+    rig.tick()
+    let sounds = v.registries.value.find_builtin("sound_event")!
+    let smash = v.registries.value.builtin[sounds].id_named("item.mace.smash_ground")! + 1
+    var at = List<(i32, i32, i32)>()
+    for s in rig.clients[0].sounds {
+        if s.sound.id == smash {
+            at.push((s.x, s.y, s.z))
+        }
+    }
+    check(impact.ends_with(": [0.5d, -58.0d, 1.5d]") and at == [(4, -464, 12)], "{threads} smash: {impact}, sounds {at}")
     stopped(mut rig)
 }
 
@@ -2360,7 +2411,8 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let wearing = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:1f}}]"#)
     for threads in [1usize, 4usize] {
-        for mode in ["single", "repeated", "different", "identical"] {
+        remote_smash_origin(v, rsa, threads)
+        for mode in ["clear", "hotbar", "controls", "single", "repeated", "different", "identical"] {
             split_wear(wearing, rsa, threads, mode)
         }
         for stale in [false, true] {

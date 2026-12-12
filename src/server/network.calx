@@ -880,8 +880,6 @@ struct Player {
     // `attackStrengthTicker`, and what was there as it last looked, `lastItemInMainHand` (D416).
     attack_ticker: i32 = 0
     last_main_hand: Tag? = none
-    // Unlike the villager's item observation, count identical replacements too.
-    hand_epoch: u64 = 0
     // Which stack their main hand holds, as vanilla's objects tell one from another, which a
     // villager showing its trades keeps hold of, `playerItemStack` (CAL-1308): a number for it,
     // the last given and the hotbar slot it was in; its item by its name's hash as last looked,
@@ -27543,7 +27541,7 @@ impl Network {
     }
 
     fn observe_gear(mut self, d: usize, slot: usize) {
-        let c = self.connections[slot].take() else return
+        var c = self.connections[slot].take() else return
         let id = c.player.entity_id
         var by = self.player_cause(c, slot, c.profile!)
         let worn = worn_by(c)
@@ -27552,7 +27550,7 @@ impl Network {
         let random = c.player.random ?? LegacyRandom.new(self.entity_seed(id))
         let luck = f32.nearest(c.player.attributes.value(attribute_id(String("luck")) ?? 0))
         by.remote = true
-        by.hand_epoch = c.player.hand_epoch
+        by.hand_epoch = c.player.inventory.watch_hand(c.player.selected)
         self.shooter_ids.insert((d, by.player!), id)
         self.shooter_gear.insert((d, id), ShooterGear { by: some(Box(by)), worn: worn, me: me, at: (c.player.x, c.player.y, c.player.z), random: random, luck: luck })
         self.connections[slot] = some(c)
@@ -33963,7 +33961,7 @@ impl Network {
                 mob.living.body.vz = mob.living.body.vz * 0.6
             }
             if smash {
-                self.mob_hurt_enemy(mut c, d, mut mob, blow.brief.fall_distance)
+                self.mob_hurt_enemy(mut c, d, mut mob, blow.brief)
             }
             // What they wear does to it, then what its weapon's enchantments do to them,
             // `doPostAttackEffects`, before it's hurt them last.
@@ -36202,8 +36200,9 @@ impl Network {
     // and each living entity whose box meets theirs 3.5 larger each way, but the mob, them and a
     // marker armor stand, pushed away from them, `smash_push`, the other players in reach first,
     // `smash_bystanders` (CAL-185).
-    fn mob_hurt_enemy(mut self, con: mut Connection, d: usize, mob: mut Mob, fell: f64) {
-        let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
+    fn mob_hurt_enemy(mut self, con: mut Connection, d: usize, mob: mut Mob, strike: LootEntity) {
+        let fell = strike.fall_distance
+        let (x, y, z) = if strike.frozen { strike.at! } else { (mob.living.body.x, mob.living.body.y, mob.living.body.z) }
         mob.living.body.vy = f64(0.01f32)
         var impact = (x, y, z)
         if let at = mob.living.impulse_at {
@@ -41474,7 +41473,7 @@ impl Network {
     fn owner_holds(self, d: usize, owner: Shooter, held: Tag, epoch: u64) -> bool {
         if let slot = owner.slot {
             let c = self.connections[slot] else return false
-            return c.player.hand_epoch == epoch and self.same_weapon(held_in(c, 0), held)
+            return c.player.inventory.hand_epoch == epoch and self.same_weapon(held_in(c, 0), held)
         }
         let es = self.entities[d] else return false
         if owner.mob {
@@ -62223,7 +62222,12 @@ impl Network {
         }
         let repair = if to_repair < damage { to_repair } else { damage }
         let mended = with_damage(stack, damage - repair, items)
-        set_worn(mut con, at, mended)
+        if at == 0 {
+            let slot = usize.wrap(36 + con.player.selected)
+            set_slot_keeping_pick(mut con, slot, some(mended), false)
+        } else {
+            set_worn(mut con, at, mended)
+        }
         self.items = some(items)
         if repair > 0 and to_repair > 0 {
             let remaining = amount - repair.wrapping_mul(amount) / to_repair
@@ -71608,11 +71612,11 @@ impl Network {
         }
         if found >= 0 and found < 9 {
             if con.player.selected != found {
-                con.player.hand_epoch += 1
+                con.player.inventory.hand_epoch += 1
             }
             con.player.selected = found
         } else if found >= 9 {
-            con.player.hand_epoch += 1
+            con.player.inventory.hand_epoch += 1
             con.player.selected = suitable_hotbar_slot(con)
             let sel = con.player.selected
             let sel_menu = usize.wrap(sel + 36)
@@ -71629,7 +71633,7 @@ impl Network {
             // A riptide spin's trident goes with its stack (CAL-680).
             con.player.spin_slot = spin_after_pick(con.player.spin_slot, sel, found, -1)
         } else if con.player.abilities.instabuild {
-            con.player.hand_epoch += 1
+            con.player.inventory.hand_epoch += 1
             con.player.selected = suitable_hotbar_slot(con)
             let sel = con.player.selected
             let sel_menu = usize.wrap(sel + 36)
@@ -73192,6 +73196,8 @@ impl Network {
             self.location_stop(mut con, worn, damaged)
             // `ServerPlayer.onEquippedItemBroken`'s `ITEM_BROKEN` (CAL-164).
             con.player.stats.award(String("minecraft:broken"), stack_item(some(stack.copy())), 1)
+        } else if slot == usize.wrap(36 + con.player.selected) {
+            set_slot_keeping_pick(mut con, slot, some(damaged), false)
         } else {
             set_live_stack(mut con, slot, some(damaged))
         }
@@ -73580,7 +73586,7 @@ impl Network {
             PlayIn.SetCarriedItem(c) => {
                 if c.slot >= 0 and c.slot < 9 {
                     if con.player.selected != i32(c.slot) {
-                        con.player.hand_epoch += 1
+                        con.player.inventory.hand_epoch += 1
                         if used_hand(con) == 0 {
                             self.stop_using(mut con)
                         }
@@ -114697,6 +114703,9 @@ impl Network {
         // What's taken from the main hand is kept, and the item it's dropped as, for the attack
         // that may be wearing it (D450).
         let hand = usize.wrap(con.player.selected)
+        if con.player.inventory.has_selected(con.player.selected) {
+            con.player.inventory.hand_epoch += 1
+        }
         let spinning = (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none
         let spin_slot = con.player.spin_slot
         for i in 0..con.player.inventory.items.len() {
@@ -118923,9 +118932,14 @@ fn held_marked(con: Connection, hand: i32) -> Tag? {
 }
 
 // Sets inventory menu slot `slot` to `stack`, normalizing any `PICKED` mark into `picks` (CAL-1466).
-fn set_slot_keeping_pick(con: mut Connection, slot: usize, stack: Tag?) {
+// Wear and mending change the same stack, so queued hits can still wear it.
+fn set_slot_keeping_pick(con: mut Connection, slot: usize, stack: Tag?, replace: bool = true) {
     let pick = kept_pick(stack.copy())
-    con.player.inventory.set_menu_slot(slot, stack.copy())
+    if replace {
+        con.player.inventory.set_menu_slot(slot, stack.copy())
+    } else {
+        con.player.inventory.change_menu_slot(slot, stack.copy())
+    }
     if pick >= 0 {
         con.player.inventory.pick_bundle_item(slot, pick)
     }
@@ -119117,7 +119131,6 @@ fn left_hand(left: List<(i64, i32)>) -> [(i64, i32); 4] {
 // looked at first.
 fn hand_moving(con: mut Connection) {
     observe_hand(mut con)
-    con.player.hand_epoch += 1
     con.player.hand_moved = true
 }
 
