@@ -28,7 +28,7 @@ import world.brain.{Told}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.display.{MARKER, Prop}
-import world.entities.{Entities, EntityMail, EntityTicking, Picking, Stabber}
+import world.entities.{AreaPlayer, Entities, EntityMail, EntityTicking, Picking, Reached, Stabber}
 import world.entity_facts.{MONSTER, WATER_CREATURE}
 import world.experience_orb.{Follower}
 import world.leash.{Held}
@@ -251,6 +251,66 @@ fn boat_handoff(lf: LivingFacts, kinds: MobFacts, extra: i32) {
     list.end_tick()
 }
 
+fn stab_due() -> StabDue {
+    return StabDue {
+        ticks: 0,
+        eye: (0.5, 6.0, 0.0),
+        look: (0.0, 0.0, 1.0),
+        head_look: (0.0, 0.0, 1.0),
+        speed: (0.0, 0.0, 0.0),
+        movement: (0.0, 0.0, 0.0),
+        reach: Reach { least: 0.0, most: 6.0, margin: 0.25 },
+        kinetic: Kinetic { damage: some(KineticCondition { max_ticks: 100 }) },
+        base_damage: 2.0,
+    }
+}
+
+fn passenger_stabs(f: Facts, mounted: bool) {
+    let m = MovementStates.new(f)
+    let blocks = BrightPen { stone: 1 }
+    let me = Stabber { id: 1, vehicle: none, mover: Mover { y: 5.0, fall: 0.0 }, factor: 1.0, whole: true }
+    var due = stab_due()
+    due.speed = (0.0, 0.0, 6.0)
+    due.kinetic.knockback = some(KineticCondition { max_ticks: 100, min_relative: 3.0f32 })
+    var list = Entities.new()
+    list.add_boat(Boat.placed(10, 100, 0.5, 5.0, 3.5, 0.0f32, "minecraft:oak_boat"))
+    let driver = Follower { id: 2, x: 0.5, y: 5.5, z: 3.0, eyes: 1.62f32, spectator: false, dead: false, known_dz: 0.25 }
+    let bounds = Aabb { min_x: 0.2, min_y: 5.5, min_z: 3.7, max_x: 0.8, max_y: 7.3, max_z: 4.3 }
+    let passenger = Follower { id: 3, x: 0.5, y: 5.5, z: 4.0, eyes: 1.62f32, spectator: false, dead: false, bounds: some(bounds) }
+    list.place_player(3, passenger.x, passenger.y, passenger.z)
+    check(list.seat_player(2, (2, 2), 10, false), "seat driver")
+    if mounted {
+        check(list.seat_player(3, (3, 3), 10, false), "seat passenger")
+    }
+    var homes = Map<i32, usize>()
+    homes.insert(10, 1)
+    list.migrate(homes, 2)
+    let reach = Reached { id: 3, bounds: bounds, x: passenger.x, y: passenger.y, z: passenger.z, eyes: 1.62, mover: me.mover, kind: 0, invisible: false, resistance: 0.0 }
+    list.area_players.insert(3, AreaPlayer { slot: 0, entered: 0, home: 1, vehicle: list.player_vehicle(3), uuid: (3, 3), side: passenger.side, dead: false, creative: false, spectator: false, darkness: false, fatigue: false, knockback_resistance: 0.0, reach: reach })
+    list.begin_tick()
+    // A command changes the passenger list before the other owner stabs.
+    if mounted {
+        list.unseat_player(3)
+        list.unseat_player(2)
+    } else {
+        check(list.seat_player(3, (3, 3), 10, false), "late seat")
+    }
+    let players: List<Follower> = [driver, passenger]
+    for owner in 0usize..2 {
+        list.begin_owner(owner)
+        let previous = list.callback_view()
+        var kept: List<(i32, i64)>? = none
+        var unliving = List<i32>()
+        let hits = list.stabs_along(me, mut kept, mut unliving, due, f, m, blocks, players)
+        let riding = if owner == 0 { mounted } else { not mounted }
+        let damage = if riding { 3.0f32 } else { 8.0f32 }
+        check(hits.any(|s| s.target == 3 and s.damage == damage and s.knocks != riding), "passenger stab owner {owner}, mounted at cut {mounted}")
+        list.restore_view(previous)
+        list.end_owner()
+    }
+    list.end_tick()
+}
+
 fn dragon_stabs(f: Facts, lf: LivingFacts, kinds: MobFacts) {
     let m = MovementStates.new(f)
     let t = BodyFacts.new(f)
@@ -262,17 +322,7 @@ fn dragon_stabs(f: Facts, lf: LivingFacts, kinds: MobFacts) {
     list.migrate(homes, 2)
     var sounds = List<EntitySound>()
     let me = Stabber { id: 1, vehicle: none, mover: Mover { y: 5.0, fall: 0.0 }, factor: 1.0, whole: true }
-    let due = StabDue {
-        ticks: 0,
-        eye: (0.5, 6.0, 0.0),
-        look: (0.0, 0.0, 1.0),
-        head_look: (0.0, 0.0, 1.0),
-        speed: (0.0, 0.0, 0.0),
-        movement: (0.0, 0.0, 0.0),
-        reach: Reach { least: 0.0, most: 6.0, margin: 0.25 },
-        kinetic: Kinetic { damage: some(KineticCondition { max_ticks: 100 }) },
-        base_damage: 2.0,
-    }
+    let due = stab_due()
     // Populate the part index, then query the same cut on either side of
     // the dragon's turn. Only its own owner sees the new bounds.
     list.begin_tick()
@@ -300,6 +350,28 @@ fn dragon_stabs(f: Facts, lf: LivingFacts, kinds: MobFacts) {
         }
     }
     list.end_tick()
+    // Only the head is in reach. Its own removal, not the parent's health,
+    // decides whether the stab can hit and record the parent's cooldown.
+    var dying = list.lend_mob(10)!
+    dying.living.set_health(lf, 0.0f32)
+    list.give_back_mob(dying)
+    check(list.take_part(11, 0.5, 5.5, 3.5, 0, 0.0f32, 0.0f32, none), "move head")
+    for killed in [false, true] {
+        list.begin_tick()
+        if not killed {
+            check(list.kill_part(11) != none, "kill head")
+        }
+        list.begin_owner(0)
+        let previous = list.callback_view()
+        var kept: List<(i32, i64)>? = some(List<(i32, i64)>())
+        var unliving = List<i32>()
+        let hits = list.stabs_along(me, mut kept, mut unliving, due, f, m, blocks, List<Follower>())
+        check(hits.any(|s| s.target == 10) != killed, "head stab killed at cut {killed}")
+        check(kept!.any(|entry| entry.0 == 10) != killed, "head cooldown killed at cut {killed}")
+        list.restore_view(previous)
+        list.end_owner()
+        list.end_tick()
+    }
 }
 
 fn brain_mail(v: Vanilla) {
@@ -314,6 +386,8 @@ fn brain_mail(v: Vanilla) {
         set_workers(threads)
         boat_handoff(lf, kinds, 0)
         boat_handoff(lf, kinds, 64)
+        passenger_stabs(f, true)
+        passenger_stabs(f, false)
         dragon_stabs(f, lf, kinds)
     }
     set_workers(original)
