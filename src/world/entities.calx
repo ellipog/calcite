@@ -33,9 +33,11 @@ import math.mth.{RAD_TO_DEG, floor, table_atan2, table_cos, table_sin, wrap_degr
 import nbt.tag.{Tag}
 import random.taped.{TapedRandom}
 import registry.components.{ItemCodecs}
-import world.arrow.{Arrow, BlockStruck, OwnerView, Target}
+import world.arrow.{Arrow, ArrowHit, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, push_between}
+import chat.component.{Component}
+import world.combat.{Blame}
 import server.log.{Entry}
 import std.time.{Instant}
 import world.uuids.{uuid_of}
@@ -73,7 +75,7 @@ import world.goals.{Kin, TEMPT_PANDA_GROUND, TEMPT_SULFUR_SWALLOWABLE}
 import world.inside.{Acted, PortalProcess, Rain, box_clip, Gateways}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Sent, Tracker as ItemTracker}
-import world.living.{BODY_SLOT, ArmorStand, Blast, DragonStrike, Fanged, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
+import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, DragonStrike, Fanged, LivingFacts, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
 import world.hopper.{container_block}
 import world.menu.{count_of, same_components, with_count}
 import world.living.{Living, RiderTold, Warding, aim_of, climbable_read, open_trapdoor}
@@ -469,6 +471,22 @@ pub struct Reached {
     pub invisible: bool
     pub resistance: f64
     pub remote_dragon: (i32, (i64, i64))? = none
+    pub flying: bool = false
+}
+
+// Connections stay with the coordinator. Keep the same cut for section
+// queries and area effects, even if a player moves before the source ticks.
+pub struct AreaPlayer {
+    pub slot: usize
+    pub home: usize
+    pub uuid: (i64, i64)
+    pub side: Allegiance
+    pub dead: bool
+    pub creative: bool
+    pub spectator: bool
+    pub darkness: bool
+    pub fatigue: bool
+    pub reach: Reached
 }
 
 // Resolve exposure before an explosion changes any blocks, even when
@@ -540,10 +558,18 @@ struct MobEffect {
 
 pub enum ShooterEffect {
     Hurt(i32?)
+    Dealt(f32, f32)
+    Shot(LootEntity, LootEntity?, f32, f32, u32, i32)
+    Killed(LootEntity, String?, Component?, i32, u32, LootEntity?, LootEntity?, bool)
+    KillStat(String)
+    Arrow(List<LootEntity>, Tag?)
+    HitSound
+    Bell
+    Target(usize, i32, BlockStruck, i32)
     Heal
     Wear(i32)
     Durability(Tag, i32, i32)
-    Draws(usize)
+    Draws(List<usize>)
     SelfDamage(String, f32, f32)
     Retaliate(Damage, LootEntity, Tag?, f32, f32)
     Player(i32, String, f32, f32)
@@ -565,7 +591,12 @@ pub enum AreaEffect {
     Water(Splash, bool, bool)
     Rehydrate
     Blast(Explosion, Damage, Blasted)
-    Fangs(Fanged, Damage, LootEntity?)
+    Fangs(Fanged, Damage, LootEntity?, Blame)
+    PlayerHurt(Damage, f32, Blame, LootEntity?)
+    Callback(i32, Box<Shown>)
+    Thrown(PearlHit, str, f32)
+    Beat(i32, Beat)
+    Aura(i32?, ActiveEffect, bool?)
     Rocket(RocketBurst, (i32, f64, f64, f32))
     Falling(Damage, f32, LootEntity)
     Thunder(i32)
@@ -574,6 +605,7 @@ pub enum AreaEffect {
 
 pub enum AreaTargets {
     Living
+    Survival
     Blast(u32)
     Bite(Allegiance?)
     Thunder
@@ -696,6 +728,7 @@ pub struct Entities {
     // The players in the sections, by their IDs, each where the server last placed them, as
     // vanilla keeps them among the rest, which `found` gives in their places (CAL-190).
     players_in: OpenHashSet<i32> = OpenHashSet<i32>()
+    pub area_players: Map<i32, AreaPlayer> = Map<i32, AreaPlayer>()
     // Incremental indices of cats, minecarts, arrows, creakings, copper golems, and llamas
     // (added in `put_new`, pruned in `begin_tick`) so `place_snapshot`, `sitting_cats`,
     // `cart_boxes`, `cart_outputs`, `arrow_places`, `creaking_homes`, `golem_chests`, and
@@ -924,6 +957,7 @@ pub struct Entities {
     // The arrow whose tick stopped at the entities its way met, its handle, which the next
     // `tick_next` goes on with once its level's dealt the hits (CAL-159).
     paused_arrow: usize? = none
+    mailed_arrow: i32? = none
     // The fishing hook whose tick stopped at the block it struck, its handle, which the
     // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491).
     paused_hook: usize? = none
@@ -1157,6 +1191,68 @@ impl Entities {
 
     fn nonlocal(self, i: usize) -> bool {
         return self.running != none and not self.commanding and self.running != some(self.home[i])
+    }
+
+    pub fn remote_player(self, id: i32) -> (i64, i64)? {
+        let k = self.running else return none
+        if self.commanding {
+            return none
+        }
+        let p = self.area_players.find(id) else return none
+        return if p.home != k { some(p.uuid) } else { none }
+    }
+
+    // A callback already selected its player from the owner's follower cut.
+    // Never resolve that ID to a live connection during another owner's turn.
+    pub fn defer_callback(mut self, source: i32, what: Shown) -> bool {
+        if self.running == none or self.commanding {
+            return false
+        }
+        let id = match what {
+            Shown.Attack(h) => h.0,
+            Shown.SonicBoom(h) => h.0,
+            Shown.Beamed(h) => h.0,
+            Shown.Ram(h) => h.0,
+            Shown.Contact(h) => h.0,
+            Shown.Charge(target) => target,
+            Shown.Breath(target) => target,
+            Shown.Grace(target) => target,
+            Shown.Blinded(target) => target,
+            Shown.Fireballed(h) => h.target ?? -1,
+            _ => return false,
+        }
+        let uuid = self.remote_player(id) else return false
+        self.mail_area(id, uuid, AreaEffect.Callback(source, Box(what.copy())))
+        return true
+    }
+
+    pub fn defer_arrow(mut self, source: i32, hit: ArrowHit) -> bool {
+        let uuid = self.remote_player(hit.target) else return false
+        self.mail_area(hit.target, uuid, AreaEffect.Callback(source, Box(Shown.Shot([hit]))))
+        self.mailed_arrow = some(source)
+        return true
+    }
+
+    // These two auras use distance to the player's feet, not box overlap.
+    pub fn remote_aura(mut self, at: (f64, f64, f64), radius: f64, side: Allegiance?, source: i32?, effect: ActiveEffect, silent: bool?) -> List<usize> {
+        var skip = List<usize>()
+        var reached = List<(i32, (i64, i64))>()
+        for (id, p) in self.area_players {
+            let uuid = self.remote_player(id) else continue
+            skip.push(p.slot)
+            if p.dead or p.creative or p.spectator or (side != none and side!.allied(p.side)) {
+                continue
+            }
+            let (dx, dy, dz) = (p.reach.x - at.0, p.reach.y - at.1, p.reach.z - at.2)
+            let takes = if silent == none { p.darkness } else { p.fatigue }
+            if takes and dx * dx + dy * dy + dz * dz < radius * radius {
+                reached.push((id, uuid))
+            }
+        }
+        for (id, uuid) in reached {
+            self.mail_area(id, uuid, AreaEffect.Aura(source, effect.copy(), silent))
+        }
+        return skip
     }
 
     pub fn observe_cause(mut self, id: i32?) {
@@ -10012,6 +10108,24 @@ impl Entities {
             AreaTargets.Bite(_) => (8, 0u32),
             _ => (12, 0u32),
         }
+        for (id, p) in self.area_players {
+            if id == except or p.home == sender or p.dead {
+                continue
+            }
+            let b = p.reach.bounds
+            if not b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                continue
+            }
+            let skip = match targets {
+                AreaTargets.Thunder | AreaTargets.Roar(_) => false,
+                AreaTargets.Bite(side) => p.spectator or (side != none and side!.allied(p.side)),
+                AreaTargets.Survival => p.spectator or p.creative,
+                _ => p.spectator,
+            }
+            if not skip {
+                out.push((p.uuid, p.reach))
+            }
+        }
         for k in 0..self.width {
             if k == sender {
                 continue
@@ -10768,7 +10882,7 @@ impl Entities {
                                 continue
                             }
                             if has_players and self.players_in.contains(id) {
-                                if kinds & PLAYERS != 0 {
+                                if kinds & PLAYERS != 0 and self.remote_player(id) == none {
                                     out.push(id)
                                 }
                                 continue
@@ -11047,6 +11161,9 @@ impl Entities {
 
     /// What the mob or armor stand `id` is to alliances, `isAlliedTo` (CAL-517), where it's here.
     pub fn side_of(self, id: i32) -> Allegiance? {
+        if self.remote_player(id) != none {
+            return some(self.area_players[id].side)
+        }
         if not self.at.contains(id) {
             return none
         }
@@ -14759,7 +14876,9 @@ impl Entities {
         // order (CAL-462), spectators left out.
         var ids = self.found(b, c.body.id, 8 | PLAYERS)
         for (_, r) in self.remote_area(b, c.body.id, AreaTargets.Living) {
-            if r.kind == 8 and self.at.contains(r.id) {
+            if r.kind == 0 {
+                out.push(Breather { id: r.id, x: r.x, z: r.z, player: true, takes: true })
+            } else if r.kind == 8 and self.at.contains(r.id) {
                 ids.push(r.id)
             }
         }
@@ -15188,7 +15307,11 @@ impl Entities {
             for pl in players {
                 if pl.id == a {
                     stuck_to = a
-                    out.push((a, pl.x, pl.z, amount))
+                    if let uuid = self.remote_player(a) {
+                        remote.push((uuid, (a, pl.x, pl.z, amount)))
+                    } else {
+                        out.push((a, pl.x, pl.z, amount))
+                    }
                 }
             }
             if stuck_to < 0 {
@@ -15663,6 +15786,12 @@ impl Entities {
     // the end of its tick, `tick_end`, as `stepMoveAndHit`'s loop goes on.
     fn arrow_on<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, arrow: own Arrow, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var a = arrow
+        // Hold the impact velocity until delivery. A piercing arrow must not
+        // rediscover this player before the hit has recorded their ID.
+        if self.mailed_arrow.take() == some(a.body.id) {
+            self.arrow_done(i, a, sounds.len())
+            return
+        }
         if let state = a.block_due.take() {
             if not a.body.removed {
                 a.hit_block(state, codecs.state_saved(state), mut sounds)
@@ -21984,6 +22113,7 @@ impl Entities {
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
         if self.width > 1 {
+            self.area_players.clear()
             self.at.departed_uuid.clear()
             self.at.departed.clear()
             self.stores.truncate(self.width)

@@ -2,8 +2,9 @@ module test.cal_1580
 
 import java.uuid.{Uuid}
 import random.legacy.{LegacyRandom}
-import random.taped.{TapedRandom}
+import random.taped.{RecordedRandom, TapedRandom}
 import random.xoroshiro.{mix_stafford13}
+import resources.identifier.{Identifier}
 import server.entity_regions.{EntityRegions}
 import server.layout.{Layout, Placed}
 import server.level.{Level}
@@ -15,7 +16,7 @@ import std.json.{Json, parse}
 import std.net.{Net}
 import std.pool.{set_workers, workers}
 import storage.regions.{RegionStorage}
-import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, stopped}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, stopped, with_enchantment_effect}
 import world.boat.{Boat}
 import world.body.{EntitySound}
 import world.brain.{Told}
@@ -436,6 +437,188 @@ fn before_delivery(rig: mut Rig) {
 fn player_owner(name: str) -> String {
     let u = Uuid.name_based("OfflinePlayer:{name}".to_bytes()).ints()
     return "[I;{u[0]},{u[1]},{u[2]},{u[3]}]"
+}
+
+fn split_players(v: Vanilla, rsa: RsaKey, folder: String) -> (Rig, List<i32>) {
+    let (made, west) = one_player(v, rsa, folder, "West")
+    var rig = made
+    let east = rig.join("East")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("gamerule fire_spread_radius_around_player 0")
+    rig.console("difficulty normal")
+    rig.console("gamemode survival @a")
+    rig.console("tp West 0.5 -60 0.5")
+    rig.accept_pending(west)
+    rig.console("tp East 1024.5 -60 0.5")
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    let players: List<i32> = [rig.clients[west].id, rig.clients[east].id]
+    check(rig.server.entity_region(0, players[0]) != rig.server.entity_region(0, players[1]), "players did not split")
+    return (rig, players)
+}
+
+// Move the source, not the victims. Both directions must wait even if the
+// live section already lists the player in the source's new box.
+fn crossing_sources(v: Vanilla, rsa: RsaKey) {
+    let (made, players) = split_players(v, rsa, "cal1580-sources")
+    var rig = made
+    rig.console("team add friends")
+    for x in [0, 1024] {
+        rig.console("summon cow {x}.5 -60 0.5 \{NoAI:1b,Tags:[\"friend\"]\}")
+        rig.console("summon pig {x}.5 -60 8 \{NoAI:1b,UUID:[I;91,1,1,{x}],Tags:[\"caster\"]\}")
+        rig.console("summon evoker_fangs {x}.5 -60 6 \{Warmup:-6,Owner:[I;91,1,1,{x}],Tags:[\"fang{x}\"]\}")
+    }
+    rig.tick()
+    rig.console("team join friends @e[tag=caster]")
+    rig.console("team join friends @e[tag=friend]")
+    for x in [0, 1024] {
+        rig.console("tp @e[tag=fang{x}] {1024 - x}.5 -60 0.5")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 == 20.0f32, "player {id} bitten before delivery")
+    }
+    rig.server.barrier()
+    for id in players {
+        let hp = rig.server.living_turn(0, id)!.1
+        check(hp == 14.0f32, "missing bite on {id}: {hp}")
+    }
+    var friends = 0
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains("friend") {
+            friends += 1
+            check(rig.server.living_turn(0, p.id)!.1 == 10.0f32, "new teammate bitten: {p.id}")
+        }
+    }
+    check(friends == 2, "missing teammates")
+    stopped(mut rig)
+}
+
+fn crossing_damage(v: Vanilla, rsa: RsaKey) {
+    let cases: List<(String, String, String)> = [
+        ("ravager", "-60", "RoarTick:12"),
+        ("lightning_bolt", "-60", "Silent:1b"),
+        ("firework_rocket", "-59", #"LifeTime:1,FireworksItem:{id:"minecraft:firework_rocket",count:1,components:{"minecraft:fireworks":{explosions:[{shape:"small_ball"}]}}}"#),
+        ("splash_potion", "-60", #"Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:harming"}}}"#),
+        ("falling_block", "-60", #"BlockState:{Name:"minecraft:anvil"},HurtEntities:1b,FallHurtAmount:2f,fall_distance:5d"#),
+        ("area_effect_cloud", "-60", #"Age:3,WaitTime:0,potion_contents:{potion:"minecraft:harming"}"#),
+        ("tnt", "-60", "fuse:2s,explosion_power:1f"),
+        ("arrow", "-59", "NoGravity:1b"),
+        ("small_fireball", "-59", "NoGravity:1b"),
+    ]
+    for (kind, y, data) in cases {
+        let (made, players) = split_players(v, rsa, "cal1580-{kind}")
+        var rig = made
+        for x in [0, 1024] {
+            rig.console("summon {kind} {x + 10} -54 5 \{Tags:[\"source{x}\"],{data}\}")
+        }
+        rig.tick()
+        for x in [0, 1024] {
+            if kind == "arrow" or kind == "small_fireball" {
+                rig.console("tp @e[tag=source{x}] {1025 - x}.5 {y} 0.5")
+                rig.console("data merge entity @e[tag=source{x},limit=1] \{Motion:[-1.5d,0d,0d]\}")
+            } else {
+                rig.console("tp @e[tag=source{x}] {1024 - x}.5 {y} 0.5")
+            }
+        }
+        before_delivery(mut rig)
+        for id in players {
+            let hp = rig.server.living_turn(0, id)!.1
+            check(hp == 20.0f32, "{kind} hit {id} early: {hp}")
+        }
+        rig.server.barrier()
+        for id in players {
+            let hp = rig.server.living_turn(0, id)!.1
+            check(hp < 20.0f32, "{kind} missed {id}: {hp}")
+        }
+        stopped(mut rig)
+    }
+}
+
+// Large binomials can consume a cached Gaussian without changing the
+// seed. The owner can also have advanced independently before delivery.
+fn replay_draws() {
+    var cut = LegacyRandom.new(627)
+    _ = cut.next_gaussian()
+    var sent = RecordedRandom { random: cut }
+    check(sent.next_gaussian() == cut.next_gaussian(), "lost cached draw at cut")
+    _ = sent.next_float()
+    _ = sent.next_gaussian()
+    _ = sent.next_float()
+    var owner = LegacyRandom.new(627)
+    _ = owner.next_int()
+    var expected = owner
+    _ = expected.next_gaussian()
+    _ = expected.next_float()
+    _ = expected.next_gaussian()
+    _ = expected.next_float()
+    RecordedRandom.replay(mut owner, sent.runs)
+    check(owner.next_gaussian() == expected.next_gaussian() and owner.raw_seed() == expected.raw_seed(), "lost owner draws at delivery")
+}
+
+fn shooter_effects(v: Vanilla, rsa: RsaKey) {
+    let gear = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:equipment_drops", #"[{enchanted:"attacker",effect:{type:"minecraft:remove_binomial",chance:0.5f}}]"#)
+    var enchanted = with_enchantment_effect(gear, "minecraft:thorns", "minecraft:post_attack", #"[{enchanted:"victim",affected:"attacker",effect:{type:"minecraft:run_function",function:"test:struck"}},{enchanted:"victim",affected:"attacker",effect:{type:"minecraft:explode",damage_type:"minecraft:magic",radius:1.0f,block_interaction:"none",small_particle:{type:"minecraft:explosion"},large_particle:{type:"minecraft:explosion_emitter"},sound:"minecraft:entity.generic.explode"}}]"#)
+    enchanted.world.functions.files.push((Identifier { namespace: "test", path: "struck" }, String("tag @s add struck")))
+    let (made, players) = split_players(enchanted, rsa, "cal1580-gear")
+    var rig = made
+    rig.console("item replace entity @a weapon.mainhand with diamond_sword[enchantments=\{\"minecraft:sharpness\":1\}]")
+    // This coordinator command runs on the fourth tick, after the cut
+    // and before the arrows. Live equipment would give all three drops.
+    rig.console("setblock 8 -61 0 redstone_block")
+    rig.console("setblock 8 -60 0 activator_rail[powered=true]")
+    rig.console(String(#"summon command_block_minecart 8.5 -59.5 0.5 {Command:"item replace entity @a weapon.mainhand with dirt"}"#))
+    rig.tick_n(3)
+    var seeds = List<i64>()
+    for id in players {
+        seeds.push(rig.server.living_turn(0, id)!.0)
+    }
+    // Each kill has one nonzero slot, hence one draw. Its item drops
+    // exactly when that draw is not removed by the enchantment.
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        for z in [4, 8, 12] {
+            rig.console("summon pig {x + 5} -60 {z} \{NoAI:1b,Health:1f,DeathLootTable:\"minecraft:empty\",equipment:\{head:\{id:\"minecraft:stone\",count:1\}\},drop_chances:\{mainhand:0f,offhand:0f,feet:0f,legs:0f,chest:0f,head:1f,body:0f,saddle:0f\}\}")
+            rig.console("summon arrow {x + 4} -59.5 {z} \{Owner:{player_owner(name)},Motion:[1.5d,0d,0d]\}")
+        }
+    }
+    before_delivery(mut rig)
+    for i in 0..players.len() {
+        let seed = rig.server.living_turn(0, players[i])!.0
+        check(seed == seeds[i], "remote drops drew before delivery: {seed}, {seeds[i]}")
+    }
+    rig.server.barrier()
+    for name in ["West", "East"] {
+        let hand = answer(mut rig, "data get entity {name} SelectedItem")
+        check(hand.contains("minecraft:dirt"), "equipment did not change after the cut: {hand}")
+    }
+    for i in 0..players.len() {
+        var r = LegacyRandom.from_raw(seeds[i])
+        let x = if i == 0 { 1024 } else { 0 }
+        for z in [4, 8, 12] {
+            let kept = r.next_float() < 0.5f32
+            let dropped = rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item" and (row.0.x - f64(x + 5)).abs() < 1.0 and (row.0.z - f64(z)).abs() < 1.0)
+            check(dropped != kept, "drop {x} {z}: {dropped}, expected kept={kept}")
+        }
+        check(rig.server.living_turn(0, players[i])!.0 == r.raw_seed(), "wrong draw count for {i}")
+    }
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        rig.console("summon pig {x + 5} -60 16 \{NoAI:1b,equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":1\}\}\}\}\}")
+        rig.console("summon arrow {x + 4} -59.5 16 \{Owner:{player_owner(name)},Motion:[1.5d,0d,0d]\}")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 == 20.0f32, "early enchantment explosion")
+    }
+    rig.server.barrier()
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 < 20.0f32, "missing enchantment explosion on {id}")
+    }
+    for name in ["West", "East"] {
+        let tags = answer(mut rig, "tag {name} list")
+        check(tags.contains("struck"), "missing function: {tags}")
+    }
+    stopped(mut rig)
 }
 
 fn player_pearls(v: Vanilla, rsa: RsaKey) {
@@ -899,6 +1082,10 @@ pub fn main() {
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
+    crossing_sources(v, rsa)
+    crossing_damage(v, rsa)
+    replay_draws()
+    shooter_effects(v, rsa)
     player_pearls(v, rsa)
     let (plain, _, _) = diagnostics(v, rsa, 1, false, false)
     let (traced, lines, _) = diagnostics(v, rsa, 1, true, false)
