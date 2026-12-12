@@ -9,9 +9,11 @@
 module plugin.host
 
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
+import plugin.abi_v1.{HANDLE_INVENTORY, HANDLE_PLAYER, HANDLE_PROVIDER, HANDLE_SCRATCH, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, STATUS_BAD_LAYOUT, STATUS_INTERNAL, Uuid}
+import nbt.tag.{Accounter, Tag, read_any}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import world.blocks.{STATE_COUNT}
 
@@ -128,8 +130,69 @@ fn valid_team(name: String) -> bool {
     return true
 }
 
+/// The slots of a player's own inventory as plugins number them: 0 to 8 the hotbar, 9 to 35 the
+/// rest, 36 to 39 the feet, legs, chest and head, and 40 the off hand.
+pub const PLAYER_SLOTS: u32 = 41
+
+/// The slot `slot` of a player's own inventory, as plugins number it, as `Player.getSlot`
+/// numbers it, which `world.inventory`'s `slot` and `set_slot` take.
+pub fn player_slot_id(slot: u32) -> i32 {
+    if slot < 36 { return i32.wrap(slot) }
+    if slot == 40 { return 99 }
+    return 100 + i32.wrap(slot - 36)
+}
+
+/// The inventory handle of player `player`'s window `window`, 0 for their own inventory. The
+/// player's slot is in the low 24 bits of the index and the window in the high 8.
+pub fn inventory_handle(player: u64, window: u32) -> AbiHandle {
+    let p = AbiHandle { raw: player }
+    return AbiHandle.make(HANDLE_INVENTORY, (p.index() & 0xffffff) | ((window & 0xff) << 24), p.generation())
+}
+
+/// The player an inventory handle belongs to, and its window.
+pub fn inventory_owner(inventory: AbiHandle) -> (u64, u32) {
+    let index = inventory.index()
+    return (AbiHandle.make(HANDLE_PLAYER, index & 0xffffff, inventory.generation()).raw, index >> 24)
+}
+
+/// A player's own inventory as plugin calls see it, `PLAYER_SLOTS` stacks.
+pub struct PlayerItems {
+    pub player: u64
+    pub slots: List<Tag?>
+}
+
+/// A stack a plugin put in an inventory slot, applied after its call returns.
+pub struct InventoryChange {
+    pub inventory: u64
+    pub slot: u32
+    pub stack: Tag?
+}
+
+// The stack `item` holds, as a plugin passes one: none for no bytes, else a compound in network
+// form that reads as an item stack, with the codecs where the host has them.
+fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
+    if item.is_empty() { return (STATUS_OK, none) }
+    var at: usize = 0
+    var accounter = Accounter.new(2097152, 512)
+    let tag = match read_any(item, mut at, mut accounter) {
+        ok(t) => t,
+        err(_) => return (STATUS_BAD_LAYOUT, none),
+    }
+    if at != item.len() { return (STATUS_BAD_LAYOUT, none) }
+    let Tag.Compound(m) = tag else return (STATUS_BAD_ARGUMENT, none)
+    if let c = codecs {
+        let stack = c.value.stack(tag, false) else return (STATUS_BAD_ARGUMENT, none)
+        return (STATUS_OK, some(stack))
+    }
+    // Without the codecs, at least an item's ID.
+    if not m.contains("id") { return (STATUS_BAD_ARGUMENT, none) }
+    let Tag.Str(_) = m["id"] else return (STATUS_BAD_ARGUMENT, none)
+    return (STATUS_OK, some(tag.copy()))
+}
+
 pub struct Effects {
     pub players: List<PlayerChange> = []
+    pub inventory: List<InventoryChange> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     pub load: Registration? = none
@@ -177,6 +240,10 @@ pub struct Bindings {
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
+    /// The online players' own inventories, in a call that may read and change them.
+    pub inventories: Shared<List<PlayerItems>>? = none
+    /// The item codecs, once the world has its registries.
+    pub items: Shared<ItemCodecs>? = none
 }
 
 impl Bindings {
@@ -341,6 +408,36 @@ impl CoreState {
         }
     }
 
+    // The stack in `slot` of `inventory`, a player's own: a change this call queued first.
+    fn stack_in(mut self, inventory: AbiHandle, slot: u32) -> (i32, Tag?) {
+        let (player, window) = inventory_owner(inventory)
+        if window != 0 { return (STATUS_STALE_HANDLE, none) }
+        var queued = false
+        var held: Tag? = none
+        if self.effects != 0 {
+            let e = self.changes()
+            var i = e.value.inventory.len()
+            while i > 0 {
+                i -= 1
+                if e.value.inventory[i].inventory == inventory.raw and e.value.inventory[i].slot == slot {
+                    queued = true
+                    held = e.value.inventory[i].stack.copy()
+                    break
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        let b = self.bindings else return (STATUS_WRONG_PHASE, none)
+        let all = b.inventories else return (STATUS_WRONG_PHASE, none)
+        for p in all.value {
+            if p.player != player { continue }
+            if slot >= PLAYER_SLOTS { return (STATUS_BAD_ARGUMENT, none) }
+            if queued { return (STATUS_OK, held) }
+            return (STATUS_OK, p.slots[usize(slot)].copy())
+        }
+        return (STATUS_STALE_HANDLE, none)
+    }
+
     /// What the last call set as its output with `invocation_output`.
     pub fn output(self) -> List<u8> {
         return self.out.copy()
@@ -442,6 +539,13 @@ impl CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    fn stack_in(self, inventory: AbiHandle, slot: u32) -> (i32, Tag?) {
+        var s = unsafe { state_at(self.state) }
+        let found = s.value.stack_in(inventory, slot)
+        unsafe { _ = s.into_ptr() }
+        return found
+    }
+
     fn permission_subject(self) -> PermissionSubject? {
         let s = unsafe { state_at(self.state) }
         let subject = if let b = s.value.bindings { b.subject.copy() } else { none }
@@ -472,6 +576,50 @@ impl HostV1 for CoreHost {
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         out = Uuid { most: p.info.uuid_most, least: p.info.uuid_least }
         return STATUS_OK
+    }
+
+    fn player_inventory(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
+        if player.index() > 0xffffff { return STATUS_STALE_HANDLE }
+        let inventory = inventory_handle(player.raw, 0)
+        let (status, _) = self.stack_in(inventory, 0)
+        if status != STATUS_OK { return status }
+        out = inventory
+        return STATUS_OK
+    }
+
+    fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
+        let (status, _) = self.stack_in(inventory, 0)
+        if status != STATUS_OK { return status }
+        return i32.wrap(PLAYER_SLOTS)
+    }
+
+    fn inventory_get(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
+        let (status, stack) = self.stack_in(inventory, slot)
+        if status != STATUS_OK { return status }
+        out.clear()
+        if let t = stack {
+            match t.write_any(mut out) {
+                ok => {},
+                err(_) => return STATUS_INTERNAL,
+            }
+        }
+        return STATUS_OK
+    }
+
+    fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
+        let (status, _) = self.stack_in(inventory, slot)
+        if status != STATUS_OK { return status }
+        var s = unsafe { state_at(self.state) }
+        let codecs = if let b = s.value.bindings { b.items.copy() } else { none }
+        let (read, stack) = read_stack(item, codecs)
+        if read != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return read
+        }
+        if not s.value.reserve(item.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.inventory.push(InventoryChange { inventory: inventory.raw, slot: slot, stack: stack })
+        return leave(s, e, STATUS_OK)
     }
 
     fn team_create(mut self, ctx: CtxToken, team: String) -> i32 {

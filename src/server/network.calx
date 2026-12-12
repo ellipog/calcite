@@ -60,7 +60,7 @@ import plugin.capabilities.{Budgets}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
-import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
+import plugin.host.{InventoryChange, OnlinePlayer, PLAYER_SLOTS, PermissionSubject, PlayerChange, PlayerItems, inventory_owner, player_slot_id}
 import plugin.text.{markup as rank_text}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
@@ -702,6 +702,15 @@ struct Rank {
 fn plugin_player(con: Connection) -> u64 {
     let h = connection_handle(con.conn.slot(), con.accepted)
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
+}
+
+// A player's own inventory as plugins number its slots, `plugin.host`'s `PLAYER_SLOTS`.
+fn plugin_items(player: u64, inventory: Inventory, selected: i32) -> PlayerItems {
+    var slots = List<Tag?>()
+    for n in 0..PLAYER_SLOTS {
+        slots.push(inventory.slot(player_slot_id(n), selected))
+    }
+    return PlayerItems { player: player, slots: slots }
 }
 
 fn player_event(key: own String, value: i64) -> List<u8> {
@@ -17949,12 +17958,23 @@ impl Network {
         } else { false }
         if not active { return }
         let slots = self.by_joining()
+        // Copy inventories only for a join's region-scope handlers, not for every tick.
+        let joins = if let d = self.driver { d.host.listens(EVENT_PLAYER_JOIN) } else { false }
+        var joining = false
+        for slot in slots {
+            if let c = self.connections[slot] {
+                if joins and not c.closing and not c.gone and not c.player.join_sent { joining = true }
+            }
+        }
+        if joining { self.bind_plugin_items() }
         var online = List<OnlinePlayer>()
+        var inventories = List<PlayerItems>()
         var joined = List<u64>()
         for slot in slots {
             if let c = mut self.connections[slot] {
                 if c.closing or c.gone { continue }
                 let handle = plugin_player(c)
+                if joining { inventories.push(plugin_items(handle, c.player.inventory, c.player.selected)) }
                 if not c.player.join_sent {
                     joined.push(handle)
                     c.player.join_sent = true
@@ -17973,9 +17993,11 @@ impl Network {
         if let d = mut self.driver {
             d.host.bindings.online = some(Shared(online))
             if d.host.listens(EVENT_PLAYER_JOIN) {
+                if joining { d.host.bindings.inventories = some(Shared(inventories)) }
                 for handle in joined {
                     _ = d.host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, player_event("player", i64.wrap(handle)))
                 }
+                d.host.bindings.inventories = none
             }
             if tick_start and d.host.listens(EVENT_TICK_START) {
                 _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, player_event("tick", self.world.game_time))
@@ -17987,7 +18009,43 @@ impl Network {
         for (owner, change) in pending {
             if self.plugin_enabled(owner) { self.player_change(owner, change) }
         }
+        self.apply_inventory_changes()
         self.expire_player_changes(slots)
+    }
+
+    // The item codecs plugins check stacks with, once the world has its registries.
+    fn bind_plugin_items(mut self) {
+        let missing = if let d = self.driver { d.host.bindings.items == none } else { false }
+        if not missing or not self.items_ready() { return }
+        let codecs = self.items.copy() else return
+        if let d = mut self.driver { d.host.bindings.items = some(Shared(codecs)) }
+    }
+
+    // The stacks plugins put in players' own inventories, each player's menu then sent what
+    // changed, as `broadcastChanges` sends it. A player who left, or a plugin since disabled,
+    // changes nothing.
+    fn apply_inventory_changes(mut self) {
+        var pending = List<(usize, InventoryChange)>()
+        if let d = mut self.driver {
+            pending = d.host.inventory_changes.copy()
+            d.host.inventory_changes.clear()
+        }
+        var touched = List<usize>()
+        for (owner, change) in pending {
+            if not self.plugin_enabled(owner) { continue }
+            let (player, window) = inventory_owner(AbiHandle { raw: change.inventory })
+            if window != 0 or change.slot >= PLAYER_SLOTS { continue }
+            let slot = self.plugin_slot(player) else continue
+            if let c = mut self.connections[slot] {
+                c.player.inventory.set_slot(player_slot_id(change.slot), c.player.selected, change.stack.copy())
+            }
+            if not touched.contains(slot) { touched.push(slot) }
+        }
+        for slot in touched {
+            var c = self.connections[slot].take() else continue
+            self.broadcast_menu(mut c)
+            self.connections[slot] = some(c)
+        }
     }
 
     fn plugin_enabled(self, owner: usize) -> bool {

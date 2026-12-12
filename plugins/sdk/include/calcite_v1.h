@@ -795,7 +795,9 @@ CALCITE_V1_IMPORT("player_set_game_mode") int32_t calcite_v1_player_set_game_mod
 CALCITE_V1_IMPORT("player_kick") int32_t calcite_v1_player_kick(uint64_t ctx, uint64_t player, const uint8_t* reason_ptr, size_t reason_len);
 /* The language a player's client is set to. (ID 36) */
 CALCITE_V1_IMPORT("player_locale") int32_t calcite_v1_player_locale(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-/* A player's own inventory. (ID 37) */
+/* A player's own inventory, 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39 the feet,
+ * legs, chest and head, and 40 the off hand. Changes are applied when the call returns. (ID 37)
+ */
 CALCITE_V1_IMPORT("player_inventory") int32_t calcite_v1_player_inventory(uint64_t ctx, uint64_t player, uint64_t* out);
 /* A player's connection, for custom payloads and raw packets. (ID 38) */
 CALCITE_V1_IMPORT("player_connection") int32_t calcite_v1_player_connection(uint64_t ctx, uint64_t player, uint64_t* out);

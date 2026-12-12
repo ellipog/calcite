@@ -23,7 +23,9 @@ import plugin.abi_v1.{
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, collect_effects, route}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PlayerItems, collect_effects, inventory_handle, route}
+import plugin.abi_v1.{CAP_WORLD_WRITE, FN_INVENTORY_GET, FN_INVENTORY_SET, FN_INVENTORY_SIZE, FN_PLAYER_INVENTORY, HANDLE_INVENTORY, STATUS_BAD_LAYOUT, STATUS_WRONG_SCOPE}
+import nbt.tag.{Tag}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
@@ -149,6 +151,7 @@ fn capabilities() {
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
     check(policy.decide("staff", ["session_op"]).granted == 1u64 << u64(CAP_SESSION_OP), "explicit session authority")
     player_effects()
+    inventory_effects()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
     let p = Policy.parse(String(#"
@@ -588,6 +591,91 @@ fn player_effects() {
     check(h.dispatch(FN_PLAYER_CLEAR_OP_LEVEL, token, [player]) == STATUS_OK, "clear level")
     check(collect_effects(state, true).players.len() == 6, "only valid levels and clear queued")
     h.end()
+}
+
+fn stack_of(id: str, count: i32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(id)))
+    m.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+fn nbt_of(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    t.write_any(mut out)!
+    return out
+}
+
+// Reads slot `slot` through the native memory: the stack's bytes, or the status.
+fn stack_at(h: mut HostBox, ctx: CtxToken, inventory: u64, slot: u64) -> (i32, List<u8>) {
+    var out: List<u8> = []
+    out.reserve(256)
+    let n = h.dispatch(FN_INVENTORY_GET, ctx, [inventory, slot, bytes_at(out), 256])
+    if n > 0 {
+        unsafe { out.set_len(usize.wrap(n)) }
+    }
+    return (n, out)
+}
+
+fn inventory_effects() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 3, 7).raw
+    var slots = List<Tag?>()
+    for _ in 0..41 { slots.push(none) }
+    slots[40] = some(stack_of("minecraft:shield", 1))
+    var bindings = Bindings.empty(none)
+    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player }, name: "Steve" }]))
+    var h = HostBox.new("kits", 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    // Outside a call that has the inventories, there's nothing to read.
+    _ = h.attach(bindings)
+    let early = h.begin(SCOPE_REGION, false, [])
+    let handle: List<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    check(h.dispatch(FN_PLAYER_INVENTORY, early, [player, bytes_at(handle)]) == STATUS_WRONG_PHASE, "no inventories outside a region call")
+    h.end()
+    bindings.inventories = some(Shared([PlayerItems { player: player, slots: slots }]))
+    let state = h.attach(bindings)
+    let global = h.begin(SCOPE_GLOBAL, false, [])
+    check(h.dispatch(FN_PLAYER_INVENTORY, global, [player, bytes_at(handle)]) == STATUS_WRONG_SCOPE, "region only")
+    h.end()
+    _ = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_INVENTORY, ctx, [player, bytes_at(handle)]) == STATUS_OK, "player_inventory")
+    var raw: u64 = 0
+    for i in 0..handle.len() { raw |= u64(handle[i]) << u64(i * 8) }
+    let inv = inventory_handle(player, 0).raw
+    check(raw == inv and AbiHandle { raw: raw }.kind() == HANDLE_INVENTORY, "the inventory's handle: {raw}")
+    check(h.dispatch(FN_PLAYER_INVENTORY, ctx, [AbiHandle.make(HANDLE_PLAYER, 3, 6).raw, bytes_at(handle)]) == STATUS_STALE_HANDLE, "an old session")
+    check(h.dispatch(FN_INVENTORY_SIZE, ctx, [inv]) == 41, "41 slots")
+    check(h.dispatch(FN_INVENTORY_SIZE, ctx, [inventory_handle(player, 3).raw]) == STATUS_STALE_HANDLE, "no container open")
+    let (empty, nothing) = stack_at(mut h, ctx, inv, 0)
+    check(empty == 0 and nothing.is_empty(), "an empty slot")
+    let (n, shield) = stack_at(mut h, ctx, inv, 40)
+    check(n > 0 and shield == nbt_of(stack_of("minecraft:shield", 1)), "the off hand")
+    let (past, _) = stack_at(mut h, ctx, inv, 41)
+    check(past == STATUS_BAD_ARGUMENT, "past the last slot")
+    let diamonds = nbt_of(stack_of("minecraft:diamond", 3))
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 0, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_OK, "set the first hotbar slot")
+    let (_, got) = stack_at(mut h, ctx, inv, 0)
+    check(got == diamonds, "a call reads what it set")
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 40, 0, 0]) == STATUS_OK, "clear the off hand")
+    let (cleared, _) = stack_at(mut h, ctx, inv, 40)
+    check(cleared == 0, "a cleared slot reads empty")
+    let junk: List<u8> = [10, 8]
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 1, bytes_at(junk), 2]) == STATUS_BAD_LAYOUT, "bytes that aren't NBT")
+    let name = nbt_of(Tag.Str(String("minecraft:stone")))
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 1, bytes_at(name), u64(name.len())]) == STATUS_BAD_ARGUMENT, "not a compound")
+    let unnamed = nbt_of(Tag.Compound(JavaHashMap<String, Tag>()))
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 1, bytes_at(unnamed), u64(unnamed.len())]) == STATUS_BAD_ARGUMENT, "no item")
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 41, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_BAD_ARGUMENT, "set past the last slot")
+    let changes = collect_effects(state, true).inventory
+    check(changes == [InventoryChange { inventory: inv, slot: 0, stack: some(stack_of("minecraft:diamond", 3)) }, InventoryChange { inventory: inv, slot: 40, stack: none }], "queued stacks: {changes.len()}")
+    h.end()
+    var reader = HostBox.new("viewer", 0, FEATURES_ALL)
+    _ = reader.attach(bindings)
+    let look = reader.begin(SCOPE_REGION, false, [])
+    let (shown, _) = stack_at(mut reader, look, inv, 40)
+    check(shown > 0, "reading needs no capability")
+    check(reader.dispatch(FN_INVENTORY_SET, look, [inv, 0, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_MISSING_CAPABILITY, "writing needs world_write")
+    reader.end()
 }
 
 fn effect_budget() {

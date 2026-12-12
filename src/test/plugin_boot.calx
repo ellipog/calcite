@@ -6,7 +6,8 @@ import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{AbiHandle, EVENT_PLAYER_JOIN, HANDLE_PLAYER, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
-import plugin.host.{OnlinePlayer, PlayerChange}
+import plugin.host.{OnlinePlayer, PlayerChange, PlayerItems, inventory_handle}
+import registry.components.{ItemCodecs}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{ConnHooks, connection_handle}
@@ -25,7 +26,7 @@ import std.path.{join}
 import std.process.{Command, current_exe, which}
 import storage.chunk.{ChunkData}
 import storage.world_gen.{WorldGenSettings}
-import test.play.{session_revocation}
+import test.play.{plugin_inventory, session_revocation}
 import test.plugin_net_hooks.{loaded_tcp}
 import world.blocks.{STATE_COUNT}
 
@@ -81,6 +82,18 @@ fn on_load(ctx: u64) -> i32 {
     return 0
 }
 
+// `{id: "minecraft:diamond", count: 3}` in network NBT.
+fn diamonds() -> List<u8> {
+    var out: List<u8> = [10, 8, 0, 2]
+    out.extend(String("id").to_bytes())
+    out.extend([0, 17])
+    out.extend(String("minecraft:diamond").to_bytes())
+    out.extend([3, 0, 5])
+    out.extend(String("count").to_bytes())
+    out.extend([0, 0, 0, 3, 0])
+    return out
+}
+
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == 0 and target == u64(EVENT_PLAYER_JOIN) {
@@ -97,6 +110,13 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             return 0
         }
         if name != "Steve" or online[0].name_len != 5 { return -10 }
+        // Three diamonds in an empty first hotbar slot, read back before the call returns.
+        let inventory = region.player_inventory(player)!
+        if region.inventory_size(inventory)! != 41 { return -15 }
+        if region.inventory_get(inventory, 0)!.is_empty() {
+            region.inventory_set(inventory, 0, diamonds())!
+            if region.inventory_get(inventory, 0)!.is_empty() { return -16 }
+        }
         region.team_create("blue")!
         region.team_format("blue", 9, "[B] ", "!")!
         region.player_set_team(player, "blue")!
@@ -208,8 +228,19 @@ fn exercise(dir: String, wasm: bool) {
     check(host.plugins[host.find("testmod")!].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
     host.bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player }, name: "Steve" }]))
+    var slots = List<Tag?>()
+    for _ in 0..41 { slots.push(none) }
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: slots }]))
+    host.bindings.items = some(Shared(ItemCodecs.new(regs.copy())))
     _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [])
     host.bindings.online = none
+    check(host.bindings.inventories!.value[0].slots[0] != none, "later handlers see the stack")
+    host.bindings.inventories = none
+    check(host.inventory_changes.len() == 1, "one stack from the loaded SDK")
+    let (_, given) = host.inventory_changes[0].copy()
+    let Tag.Compound(diamond) = given.stack! else panic("not a stack")
+    check(given.inventory == inventory_handle(player, 0).raw and given.slot == 0 and diamond["id"] == Tag.Str("minecraft:diamond") and diamond["count"] == Tag.Int(3), "the stack the plugin set")
+    host.inventory_changes.clear()
     check(host.player_changes.len() == 5, "player controls from the loaded SDK")
     check(host.player_changes[2].1 == PlayerChange.Membership(player, "blue") and host.player_changes[3].1 == PlayerChange.Prefix(player, "[Mod] "), "separate team and cosmetic changes")
     check(host.player_changes[4].1 == PlayerChange.Level(player, some(0)), "suppress on join")
@@ -240,7 +271,7 @@ fn exercise(dir: String, wasm: bool) {
     _ = hooks.next_task_with(mut driver, mut con, 0)
     check(con.network_id(hooks, REGISTRY_BLOCK, 5) == 9, "per-connection remap")
     let loaded = driver.take()!
-    loaded_tcp(session_revocation(loaded.host))
+    loaded_tcp(plugin_inventory(session_revocation(loaded.host)))
 }
 
 pub fn main() {
