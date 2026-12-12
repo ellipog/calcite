@@ -2474,6 +2474,20 @@ fn is_spread(s: Shown) -> bool {
     }
 }
 
+fn shown_may_invalidate_followers(w: Shown) -> bool {
+    return match w {
+        Shown.Particle(_) => false,
+        Shown.Spread(_) => false,
+        Shown.Event(_) => false,
+        Shown.EventOf(_) => false,
+        Shown.Swung(_) => false,
+        Shown.Level(_) => false,
+        Shown.Global(_) => false,
+        Shown.GameEvent((name, _, _, _, _)) => name == "minecraft:entity_dismount",
+        _ => true,
+    }
+}
+
 // `ItemStack.getDisplayName` of `stack`, as `ItemStack.CODEC` writes it, with the items' codecs
 // `items` (CAL-165): its name, `getHoverName`, its custom name, in italics, else a written book's
 // title, else its item's name, `getName`; in its rarity's color, raised where it's enchanted.
@@ -3547,6 +3561,15 @@ pub struct Network {
     tick_attr_masks: List<List<(usize, u32)>> = List<List<(usize, u32)>>()
     waypoint_defaults_dim: List<bool> = List<bool>()
     waypoint_defaults_valid: bool = false
+    // Entity slices interleave with player ticks. Reuse only within begin_items..end_items;
+    // changes to follower_of_with inputs must refresh that slot or clear the snapshot.
+    tick_followers_dim: usize? = none
+    tick_followers: List<Follower>? = none
+    tick_followers_slot_idx: List<i32> = List<i32>()
+    tick_followers_es_synced: bool = false
+    tick_followers_illager: bool = false
+    tick_followers_any_riding: bool = false
+    tick_followers_active: bool = false
     // With `--rng-reseed`, the game time from which each level's random is seeded again and the
     // base it's seeded from, and the levels whose have been (D316); and the levels seeded again
     // from another time, by their dimensions' names (CAL-167).
@@ -16173,6 +16196,9 @@ impl Network {
                 self.tick_second(mut con)
             }
             self.connections[i] = some(con)
+            if not self.held_grants.is_empty() {
+                journal_fresh = false
+            }
             self.grants_due_slots()
         }
         if not self.world.settings.rig_gate {
@@ -20686,6 +20712,7 @@ impl Network {
     // `AdvancementRewards.grant`, then its announcement in chat, where it's announced and the game
     // rule `show_advancement_messages` is on, `createAnnouncement` (CAL-164).
     fn grant(mut self, con: mut Connection, a: Advancements, at: usize) {
+        self.clear_tick_followers()
         self.reward(mut con, a, at)
         let adv = a.all[at].copy()
         if let shown = adv.display {
@@ -26095,6 +26122,7 @@ impl Network {
                     continue
                 }
                 self.unseat_player(d, pid)
+                self.clear_tick_followers()
             }
             self.player_tick(d, slot)
         }
@@ -26105,11 +26133,16 @@ impl Network {
     // A player's tick among their level's entities, `tickNonPassenger`'s or `tickPassenger`'s
     // (CAL-179): their tick counted and where they were kept, then `ServerPlayer.tick`.
     fn player_tick(mut self, d: usize, slot: usize) {
+        var invalidate = false
+        var slot_dirty = false
         {
             var con = self.connections[slot].take() else return
             // `commonTick`'s `invulnerableTime` counted down (CAL-1135), its `tickCount`, as
             // `tickNonPassenger` counts it up before their tick (D433), and where they are,
             // `setOldPosAndRot` (D434).
+            if con.player.invulnerable_time == 1 {
+                slot_dirty = true
+            }
             if con.player.invulnerable_time > 0 {
                 con.player.invulnerable_time -= 1
             }
@@ -26121,8 +26154,14 @@ impl Network {
             if con.player.load_timer > 0 {
                 con.player.load_timer -= 1
             }
+            if con.player.digging.delayed or con.player.digging.destroying {
+                invalidate = true
+            }
             self.tick_game_mode(mut con)
             self.demo_tick(mut con)
+            if self.levels[d].has_events() {
+                invalidate = true
+            }
             self.send_level_events_with(d, mut con)
             // `wardenSpawnTracker.tick` (CAL-275).
             con.player.warden_tracker.tick()
@@ -26131,12 +26170,24 @@ impl Network {
             if con.player.damage_cooldown > 0 {
                 con.player.damage_cooldown -= 1
             }
+            if con.player.container != none {
+                invalidate = true
+            }
             self.broadcast_menu(mut con)
             // `stillValid`, a container's menu closed once it's not (CAL-144).
             if not self.container_valid(con) {
+                invalidate = true
                 self.close_and_tell(mut con)
             }
+            let had_camera = con.player.camera != none
             self.follow_camera(mut con)
+            if had_camera {
+                if con.player.camera == none or con.player.dim != d {
+                    invalidate = true
+                } else {
+                    slot_dirty = true
+                }
+            }
             // `CriteriaTriggers.TICK` (CAL-164).
             self.trigger_simple(mut con, "minecraft:tick")
             // `LEVITATION` while they levitate, of where and when it began (CAL-164).
@@ -26160,12 +26211,23 @@ impl Network {
                 self.send_post_effects(mut con)
             }
             self.connections[slot] = some(con)
+            if not self.held_grants.is_empty() {
+                invalidate = true
+            }
             self.grants_due_slots()
         }
         // What the listeners heard in their tick, a delayed break finished or a container's
         // menu closed, told them before the next entity ticks, as `post` has each handle it there
         // (CAL-993).
+        if not self.levels[d].entity_hearings.is_empty() {
+            invalidate = true
+        }
         self.hear_entities(d)
+        if invalidate {
+            self.clear_tick_followers()
+        } else if slot_dirty {
+            self.refresh_tick_follower_slot(d, slot)
+        }
     }
 
     // Whether the level `d`'s entity `vehicle` carries the player `pid` (CAL-179).
@@ -27157,6 +27219,7 @@ impl Network {
 
     // Starts the tick of the level `d`'s items (CAL-148).
     fn begin_items(mut self, d: usize) {
+        self.clear_tick_followers()
         var es = self.take_entities(d)
         es.list.begin_tick()
         // Where each player riding something in the level means to go, `getLastClientMoveIntent`,
@@ -27424,6 +27487,7 @@ impl Network {
     }
 
     fn end_items(mut self, d: usize) {
+        self.clear_tick_followers()
         var es = self.take_entities(d)
         es.list.end_tick()
         let range = es.list.sensor_range
@@ -27471,35 +27535,31 @@ impl Network {
         if not self.items_ready() or not self.living_ready(d) {
             return
         }
-        var players = self.level_followers(d, f)
-        let lf = self.living_facts.take() else return
-        let away = self.away_followers(d, lf, f)
-        self.living_facts = some(lf)
-        var es = self.take_entities(d)
-        es.list.away = away
-        // What the shulker bullets here home on in other levels, `getEntityInAnyDimension`, as
-        // the levels before it in the tick left them and those after it have them yet (CAL-1202).
-        let wanted = es.list.homing_wanted(players)
-        self.put_entities(d, es)
-        var far = List<((i64, i64), Homing)>()
-        for u in wanted {
-            for k in 0..self.entities.len() {
-                if k == d {
-                    continue
+        var players = List<Follower>()
+        var reused = false
+        if not self.tick_followers_active and self.tick_followers_dim == some(d) and self.tick_followers_slot_idx.len() == self.connections.len() {
+            if let cached = self.tick_followers.take() {
+                players = cached
+                reused = true
+                if self.tick_followers_any_riding {
+                    self.refresh_riding_hitboxes(d, mut players)
                 }
-                let other = self.entities[k] else continue
-                if let h = other.list.homing_here(u, List<Follower>()) {
-                    far.push((u, h))
-                    break
+                if not self.tick_followers_es_synced {
+                    self.sync_tick_followers_es(d, f, players)
                 }
             }
         }
-        es = self.take_entities(d)
-        es.list.far_homing = far
-        es.list.players_now = players.copy()
-        es.list.frozen = not self.tick_rate.runs
-        es.list.crash_test = self.crash_test_entity.copy()
-        self.put_entities(d, es)
+        if not reused {
+            self.clear_tick_followers()
+            let lf = self.living_facts.take() else return
+            players = self.build_tick_followers(d, lf, f)
+            let away = self.away_followers(d, lf, f, self.tick_followers_illager)
+            self.living_facts = some(lf)
+            self.sync_tick_followers_es_with_away(d, players, away)
+            self.tick_followers_dim = some(d)
+        }
+        self.tick_followers_active = true
+        var pushed = List<i32>()
         let min_y = self.world.dims[d].min_y
         let fast = self.levels[d].fast_lava
         loop {
@@ -27528,13 +27588,25 @@ impl Network {
                 sounds_one = s_sounds
                 ghast_syncs_one = s_syncs
             }
-            let attacked = self.finish_tick_one(d, ticking_one, f, players, mut sounds_one, ghast_syncs_one)
+            let attacked = self.finish_tick_one(d, ticking_one, f, players, mut sounds_one, ghast_syncs_one, mut pushed)
             if attacked {
                 players = self.level_followers(d, f)
                 var again = self.take_entities(d)
                 again.list.players_now = players.copy()
                 self.put_entities(d, again)
             }
+        }
+        // Pushes affect the next slice, not the remaining entities in this one.
+        if self.tick_followers_active and self.tick_followers_dim == some(d) {
+            self.tick_followers_active = false
+            if not pushed.is_empty() {
+                self.sync_pushed_tick_followers(d, mut players, pushed)
+            }
+            if self.tick_followers_dim == some(d) {
+                self.tick_followers = some(players)
+            }
+        } else {
+            self.tick_followers_active = false
         }
         // The blocks sent again, which the entities have read, let go (CAL-157).
         self.levels[d].sent.clear()
@@ -28061,6 +28133,7 @@ impl Network {
             if coming.list.has_equipment(rid) and (coming.list.is_mob(rid) or coming.list.is_stand(rid)) {
                 let (rx, _, rz) = coming.list.place(rid) ?? (0.0, 0.0, 0.0)
                 if self.levels[d].ticks_entities(i32.saturate(rx.floor()) >> 4, i32.saturate(rz.floor()) >> 4) {
+                    self.clear_tick_followers()
                     coming = if coming.list.is_mob(rid) { self.mob_tick_enchantments(coming, d, rid) } else { self.stand_tick_enchantments(coming, d, rid) }
                     self.send_level_events(d)
                 }
@@ -28073,6 +28146,7 @@ impl Network {
                 if not riding {
                     let (x, _, z) = coming.list.place(id) ?? (0.0, 0.0, 0.0)
                     if self.levels[d].ticks_entities(i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4) {
+                        self.clear_tick_followers()
                         coming = if coming.list.is_mob(id) { self.mob_tick_enchantments(coming, d, id) } else { self.stand_tick_enchantments(coming, d, id) }
                         self.send_level_events(d)
                     }
@@ -28086,6 +28160,7 @@ impl Network {
         // it leads nowhere (CAL-687).
         var es_opt: LevelEntities? = none
         if need_pre_read {
+            self.clear_tick_followers()
             self.put_entities(d, coming)
             if let id = ticking {
                 self.portal_ways_read(d, id)
@@ -28187,7 +28262,8 @@ impl Network {
     // Completes an entity's tick once `level_random`, `pois`, and facts have been restored to
     // `self`, handling post-tick callbacks (`shown`, `gone`, sounds, listeners, `push_bred`, etc.)
     // and putting `LevelEntities` back into `self` (CAL-589).
-    fn finish_tick_one(mut self, d: usize, ticking: i32?, f: Facts, players: List<Follower>, sounds: mut List<EntitySound>, ghast_syncs_in: own List<GhastSync>) -> bool {
+    fn finish_tick_one(mut self, d: usize, ticking: i32?, f: Facts, players: List<Follower>, sounds: mut List<EntitySound>, ghast_syncs_in: own List<GhastSync>, pushed: mut List<i32>) -> bool {
+        var invalidate_followers = self.levels[d].has_events()
         var es = self.take_entities(d)
         var ghast_syncs = ghast_syncs_in
         // A player's ride, ticked once the entities are back (CAL-179).
@@ -28241,8 +28317,14 @@ impl Network {
         } else {
             List<(i32, ((f64, f64, f64), (i32, i32, i32)?))>()
         }
+        if not gone.is_empty() {
+            invalidate_followers = true
+        }
         var attacked = false
         for w in shown {
+            if shown_may_invalidate_followers(w) {
+                invalidate_followers = true
+            }
             match w {
                 Shown.Attack(_) => attacked = true,
                 // A nautilus's charge's, a goat's ram's and a guardian's beam's hits, which stop
@@ -28271,6 +28353,9 @@ impl Network {
                 Shown.FallingHurt(_) => attacked = true,
                 _ => {},
             }
+        }
+        if invalidate_followers or attacked {
+            self.clear_tick_followers()
         }
         var k = 0usize
         var n = 0usize
@@ -28338,12 +28423,14 @@ impl Network {
             ghast_syncs.push(at)
         }
         if not es.list.knots_away.is_empty() {
+            invalidate_followers = true
             es = self.knots_away(es, d, none)
         }
         for (id, now) in held {
             self.levels[d].listener_at(id, now)
         }
         if es.list.has_push_after() {
+            invalidate_followers = true
             if let lent = self.living_facts.take() {
                 if let wearing = self.items.take() {
                     // What a hurt by cramming wakes gets up as the blocks about it let it (CAL-681).
@@ -28360,11 +28447,15 @@ impl Network {
         let late_after = if es.list.shown_after.is_empty() { List<usize>() } else { es.list.shown_after.copy() }
         let late = es.list.take_shown()
         for i in 0..late.len() {
+            if shown_may_invalidate_followers(late[i]) {
+                invalidate_followers = true
+            }
             k = self.play_until(d, sounds, k, late_after[i])
             es = self.show(es, d, late_by[i], late[i])
         }
         for (id, xa, za) in es.list.take_player_pushes() {
             self.push_player_by(id, xa, za)
+            pushed.push(id)
         }
         let picked = es.list.take_thrown_picked()
         // Each happy ghast's place synced in the tick, to those who see it, after what was heard
@@ -28384,22 +28475,39 @@ impl Network {
         if not es.list.unscored.is_empty() {
             self.unscore(mut es, none)
         }
+        if es.list.has_players_off() {
+            invalidate_followers = true
+        }
         self.put_entities(d, es)
         // What its tick granted the players, as an arrow's effects or a mob's hit on them, given
         // with the level's entities back, before the next entity ticks (CAL-1240).
+        if not self.held_grants.is_empty() {
+            invalidate_followers = true
+        }
         self.grants_due_slots()
+        if not picked.is_empty() {
+            invalidate_followers = true
+        }
         for p in picked {
             self.thrown_picked_up(d, p)
         }
         // What the listeners heard in its tick told them before the next entity ticks, as `post`
         // has each handle it there (CAL-1017).
+        if not self.levels[d].entity_hearings.is_empty() {
+            invalidate_followers = true
+        }
         self.hear_entities(d)
         // The players who got off what they rode as it ticked, put where they get off; then a
         // player's ride, after which the players are read again (CAL-179).
         self.players_got_off(d)
         if let (vehicle, pid) = ride {
+            invalidate_followers = true
+            self.clear_tick_followers()
             self.player_ride_tick(d, vehicle, pid)
             attacked = true
+        }
+        if invalidate_followers or attacked {
+            self.clear_tick_followers()
         }
         return attacked
     }
@@ -48661,6 +48769,236 @@ impl Network {
         return some(f)
     }
 
+    fn clear_tick_followers(mut self) {
+        self.tick_followers_dim = none
+        self.tick_followers = none
+        self.tick_followers_slot_idx.clear()
+        self.tick_followers_es_synced = false
+        self.tick_followers_any_riding = false
+        self.tick_followers_active = false
+    }
+
+    fn build_tick_followers(mut self, d: usize, lf: LivingFacts, f: Facts) -> List<Follower> {
+        var order = List<(u64, usize)>()
+        let n = self.connections.len()
+        self.tick_followers_slot_idx.clear()
+        self.tick_followers_slot_idx.reserve(n)
+        for slot in 0..n {
+            self.tick_followers_slot_idx.push(-1)
+            if self.playing(slot) {
+                if let c = self.connections[slot] {
+                    if c.player.dim == d and not c.player.removed {
+                        order.push((c.player.entered, slot))
+                    }
+                }
+            }
+        }
+        order.sort()
+        let player_illager = self.entity_is_illager_friend("minecraft:player", false)
+        self.tick_followers_illager = player_illager
+        self.tick_followers_any_riding = false
+        var out = List<Follower>()
+        if order.is_empty() {
+            return out
+        }
+        out.reserve(order.len())
+        for (_, slot) in order {
+            var built: Follower? = none
+            if let c = self.connections[slot] {
+                built = some(self.follower_of_with(c, lf, f, player_illager))
+            }
+            let fl = built else continue
+            if fl.riding {
+                self.tick_followers_any_riding = true
+            }
+            self.tick_followers_slot_idx[slot] = i32.wrap(out.len())
+            out.push(fl)
+        }
+        return out
+    }
+
+    fn sync_tick_followers_es_with_away(mut self, d: usize, players: List<Follower>, away: own List<Follower>) {
+        var es = self.take_entities(d)
+        es.list.away = away
+        // What the shulker bullets here home on in other levels, `getEntityInAnyDimension`, as
+        // the levels before it in the tick left them and those after it have them yet (CAL-1202).
+        let wanted = es.list.homing_wanted(players)
+        var far = List<((i64, i64), Homing)>()
+        if not wanted.is_empty() {
+            self.put_entities(d, es)
+            for u in wanted {
+                for k in 0..self.entities.len() {
+                    if k == d {
+                        continue
+                    }
+                    let other = self.entities[k] else continue
+                    if let h = other.list.homing_here(u, List<Follower>()) {
+                        far.push((u, h))
+                        break
+                    }
+                }
+            }
+            es = self.take_entities(d)
+        }
+        es.list.far_homing = far
+        es.list.players_now = players.copy()
+        es.list.frozen = not self.tick_rate.runs
+        es.list.crash_test = self.crash_test_entity.copy()
+        self.put_entities(d, es)
+        self.tick_followers_es_synced = true
+    }
+
+    fn sync_tick_followers_es(mut self, d: usize, f: Facts, players: List<Follower>) {
+        let lf = self.living_facts.take() else return
+        let away = self.away_followers(d, lf, f, self.tick_followers_illager)
+        self.living_facts = some(lf)
+        self.sync_tick_followers_es_with_away(d, players, away)
+    }
+
+    fn refresh_tick_follower_slot(mut self, d: usize, slot: usize) {
+        if self.tick_followers_active or self.tick_followers_dim != some(d) {
+            if self.tick_followers_active {
+                self.clear_tick_followers()
+            }
+            return
+        }
+        if self.connections.len() != self.tick_followers_slot_idx.len() or slot >= self.tick_followers_slot_idx.len() {
+            self.clear_tick_followers()
+            return
+        }
+        let idx = self.tick_followers_slot_idx[slot]
+        if idx < 0 {
+            self.clear_tick_followers()
+            return
+        }
+        var cached = self.tick_followers.take() else {
+            self.clear_tick_followers()
+            return
+        }
+        let ui = usize.wrap(idx)
+        if ui >= cached.len() or not self.playing(slot) {
+            self.clear_tick_followers()
+            return
+        }
+        let shared = self.levels[d].shared_env() else {
+            self.clear_tick_followers()
+            return
+        }
+        let Env { facts: f, .. } = shared.value
+        let lf = self.living_facts.take() else {
+            self.clear_tick_followers()
+            return
+        }
+        var updated: Follower? = none
+        if let c = self.connections[slot] {
+            if c.player.dim == d and not c.player.removed and not c.closing {
+                updated = some(self.follower_of_with(c, lf, f, self.tick_followers_illager))
+            }
+        }
+        self.living_facts = some(lf)
+        let fl = updated else {
+            self.clear_tick_followers()
+            return
+        }
+        if fl.riding {
+            self.tick_followers_any_riding = true
+        }
+        cached[ui] = fl.copy()
+        self.tick_followers = some(cached)
+        if self.tick_followers_es_synced and d < self.entities.len() and self.entities[d] != none {
+            var es = self.take_entities(d)
+            if ui < es.list.players_now.len() {
+                es.list.players_now[ui] = fl
+            } else {
+                self.tick_followers_es_synced = false
+            }
+            self.put_entities(d, es)
+        }
+    }
+
+    fn refresh_riding_hitboxes(mut self, d: usize, players: mut List<Follower>) {
+        if d >= self.entities.len() {
+            return
+        }
+        var changed = List<(usize, Aabb?)>()
+        if let es_ref = self.entities[d] {
+            for i in 0..players.len() {
+                if not players[i].riding {
+                    continue
+                }
+                let slot = self.slot_of_entity(players[i].id) else continue
+                let c = self.connections[slot] else continue
+                let pose_box = players[i].bounds else continue
+                let hb = es_ref.list.riding_hitbox(players[i].id, c.player.vehicle, pose_box)
+                if hb != players[i].hitbox {
+                    players[i].hitbox = hb
+                    changed.push((i, hb))
+                }
+            }
+        }
+        if not changed.is_empty() and self.tick_followers_es_synced and self.entities[d] != none {
+            var es = self.take_entities(d)
+            for (i, hb) in changed {
+                if i < es.list.players_now.len() {
+                    es.list.players_now[i].hitbox = hb
+                } else {
+                    self.tick_followers_es_synced = false
+                }
+            }
+            self.put_entities(d, es)
+        }
+    }
+
+    fn sync_pushed_tick_followers(mut self, d: usize, players: mut List<Follower>, pushed: List<i32>) {
+        if self.connections.len() != self.tick_followers_slot_idx.len() {
+            self.clear_tick_followers()
+            return
+        }
+        var updates = List<(usize, f64, f64, f64)>()
+        for id in pushed {
+            let slot = self.slot_of_entity(id) else continue
+            if slot >= self.tick_followers_slot_idx.len() {
+                self.clear_tick_followers()
+                return
+            }
+            var vel: (f64, f64, f64)? = none
+            if self.playing(slot) {
+                if let c = self.connections[slot] {
+                    if c.player.dim == d and not c.player.removed {
+                        vel = some((c.player.vx, c.player.vy, c.player.vz))
+                    }
+                }
+            }
+            let (vx, vy, vz) = vel else {
+                self.clear_tick_followers()
+                return
+            }
+            let idx = self.tick_followers_slot_idx[slot]
+            if idx < 0 or usize.wrap(idx) >= players.len() {
+                self.clear_tick_followers()
+                return
+            }
+            let ui = usize.wrap(idx)
+            players[ui].vx = vx
+            players[ui].vy = vy
+            players[ui].vz = vz
+            updates.push((ui, vx, vy, vz))
+        }
+        if not updates.is_empty() and self.tick_followers_es_synced and d < self.entities.len() and self.entities[d] != none {
+            var es = self.take_entities(d)
+            for (ui, vx, vy, vz) in updates {
+                if ui < es.list.players_now.len() {
+                    es.list.players_now[ui].vx = vx
+                    es.list.players_now[ui].vy = vy
+                    es.list.players_now[ui].vz = vz
+                } else {
+                    self.tick_followers_es_synced = false
+                }
+            }
+            self.put_entities(d, es)
+        }
+    }
+
     // The players of the level `d` an orb may follow, in `ServerLevel.players()`'s order, the
     // order they came into it (CAL-154), with the boxes of those a mob may push (CAL-156).
     fn followers(self, d: usize, lf: LivingFacts, f: Facts) -> List<Follower> {
@@ -48817,7 +49155,7 @@ impl Network {
     // another level (CAL-757). Then the mobs and armor stands of other levels that a mob here
     // holds as its target, as a mob that may target them sees them there, marked as elsewhere,
     // as vanilla's `getTarget` keeps an entity of any level (CAL-820).
-    fn away_followers(self, d: usize, lf: LivingFacts, f: Facts) -> List<Follower> {
+    fn away_followers(self, d: usize, lf: LivingFacts, f: Facts, player_illager: bool) -> List<Follower> {
         var out = List<Follower>()
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -48827,7 +49165,7 @@ impl Network {
             if c.player.dim == d or c.player.removed {
                 continue
             }
-            var p = self.follower_of(c, lf, f)
+            var p = self.follower_of_with(c, lf, f, player_illager)
             p.elsewhere = true
             out.push(p)
         }
@@ -63828,13 +64166,13 @@ impl Network {
     // `updateSleepingPlayerList` of the level `d` with none of its players held out (D574): by
     // the first of them in it, held out for it; nothing where it has none.
     fn sleepers(mut self, d: usize) {
-        if self.world.dims[d].sleeping_players == 0 {
+        if self.pairs_held != some(d) and self.world.dims[d].sleeping_players == 0 {
             var active = 0
             var asleep = 0
             var any = false
             for slot in 0..self.connections.len() {
                 let c = self.connections[slot] else continue
-                if c.phase != Phase.Play or c.gone or c.player.dim != d or c.player.removed {
+                if not in_world(c) or c.player.dim != d or c.player.removed {
                     continue
                 }
                 any = true
@@ -112808,14 +113146,22 @@ impl Network {
     // Runs the world's distance manager until it settles, takes what it logged, and hands what
     // it's to read to the IO thread.
     fn settle(mut self) {
+        _ = self.settle_with_post_work()
+    }
+
+    // Pumping reads can itself queue post-processing after a disconnect's journal snapshot.
+    fn settle_with_post_work(mut self) -> bool {
         for d in 0..self.levels.len() {
             self.levels[d].pump()
         }
         self.level_lines()
         self.dispatch_all()
+        var had_work = false
         for d in 0..self.levels.len() {
+            had_work = had_work or self.levels[d].post_lit_waiting()
             self.post_process_waiting(d)
         }
+        return had_work
     }
 
     // Post-processes the chunks of the level `d` that came to tick before their light was here,
@@ -113356,6 +113702,7 @@ impl Network {
         let d = con.player.dim
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
         self.status_due = 0
+        let board_before = self.world.scoreboard.stamp()
         // Everyone told they left, then a sleeper woken, `ServerPlayer.disconnect`, before
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
@@ -113376,6 +113723,9 @@ impl Network {
         for packet in self.scored_packets(p, scored) {
             self.broadcast(packet)
         }
+        if self.world.scoreboard.stamp() != board_before {
+            fresh = false
+        }
         // `PlayerList.remove` saves the player again, after `LEAVE_GAME` and any waking, and
         // before what they ride goes so the last player on a shared vehicle takes it with them
         // (D574, CAL-1416). `restart_by_transfer` already saved the player right before calling
@@ -113394,6 +113744,7 @@ impl Network {
                 self.saving = some(saving)
             }
         }
+        let board_after_save = self.world.scoreboard.stamp()
         // Where a chest boat or chest minecart they have open is, as its `stopOpen` posts there
         // once it's gone with them (CAL-1354).
         var vehicle_closed_at: (f64, f64, f64)? = none
@@ -113534,10 +113885,7 @@ impl Network {
             }
             self.send_level_events(d)
         }
-        if had_entity_edit or had_drops or had_container {
-            fresh = false
-        }
-        self.settle()
+        let had_settle = self.settle_with_post_work()
         // No boss bar shown to them any longer, their UUID kept among its players,
         // `onPlayerDisconnect` (D606).
         self.world.boss_bars.disconnected(BarViewer { entity: con.player.entity_id, serial: con.player.serial, profile: p.copy() })
@@ -113545,6 +113893,9 @@ impl Network {
         con.listed_out = true
         self.rpc_notify("players/left", some(player_json(Named { id: p.id, name: p.name.copy() })))
         self.broadcast(encode_play(ClientboundPlayerInfoRemove { profile_ids: [p.id] }))
+        if had_entity_edit or had_drops or had_container or had_settle or self.world.scoreboard.stamp() != board_after_save {
+            fresh = false
+        }
         return fresh
     }
 
@@ -113556,12 +113907,16 @@ impl Network {
     fn leave_again_with(mut self, con: mut Connection, journal_fresh: bool) -> bool {
         var fresh = journal_fresh
         let p = con.profile.copy() else return fresh
+        let board_before = self.world.scoreboard.stamp()
         let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
         self.broadcast_system(message, Look.Quiet)
         con.player.stats.award_custom("leave_game", 1)
         let scored = con.player.stats.take_scored()
         for packet in self.scored_packets(p, scored) {
             self.broadcast(packet)
+        }
+        if self.world.scoreboard.stamp() != board_before {
+            fresh = false
         }
         if not self.halted {
             if not fresh {
@@ -113577,11 +113932,15 @@ impl Network {
                 self.saving = some(saving)
             }
         }
+        let board_after_save = self.world.scoreboard.stamp()
         self.world.boss_bars.disconnected(BarViewer { entity: con.player.entity_id, serial: con.player.serial, profile: p.copy() })
         self.broadcast(encode_play(ClientboundPlayerInfoRemove { profile_ids: [p.id] }))
         // Then `TextFilter.leave`, their chat chain closed and nothing more of theirs taken from
         // the filter (CAL-506).
         self.filter_leave(con)
+        if self.world.scoreboard.stamp() != board_after_save {
+            fresh = false
+        }
         return fresh
     }
 
