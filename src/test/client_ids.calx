@@ -23,16 +23,20 @@ import resources.identifier.{Identifier}
 import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, mapped_chunks, plain_chunk}
 import server.commands.{tree}
 import server.configuration.{Configuration}
+import server.log.{Entry}
+import storage.entities.{EntityChunk, write_entities}
 import storage.world.{gzipped, read_gzipped}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
 import world.blocks.{STATE_COUNT, first_states}
 import world.body.{Body}
 import world.falling_block.{FallingBlock}
 import world.inventory.{Inventory}
+import world.item_entity.{ItemEntity}
 import world.item_tracker.{Tracker}
 import world.loot.{Contents, Loot}
-import world.menu.{BEACON_MENU, Clicker, ENCHANTMENT_MENU, Effect, FURNACE_MENU, Menu, PICKUP, Slots}
+import world.menu.{BEACON_MENU, Clicker, ENCHANTMENT_MENU, Effect, FURNACE_MENU, Menu, OUTSIDE, PICKUP, Slots, THROW, with_count}
 import world.modes.{GameType, PreviousGameType}
+import world.pos.{ChunkPos}
 
 fn check(okay: bool, what: String) {
     if not okay {
@@ -647,6 +651,7 @@ fn items() {
     let streams = Streams.new()
     persistent_strings(mut codecs, streams)
     persistent_depth(mut codecs, streams)
+    drop_depth(mut codecs, streams)
     bundle_depth(mut codecs, streams, Loot.new(bound.copy()))
     lock_predicates(codecs, streams, bound.value)
     let input = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8\}\}")!
@@ -734,6 +739,63 @@ fn reload_stack(stack: Nbt?, codecs: ItemCodecs) -> Nbt {
     let data = read_gzipped(gzipped(Nbt.Compound(player)), mut acc)!
     let restored = Inventory.read(data, codecs)
     return restored.items[0].copy() ?? panic("missing stack after reload")
+}
+
+fn drop_depth(codecs: mut ItemCodecs, streams: Streams) {
+    let who = Clicker { infinite: false, creative: false, selected: 0 }
+    let pos = ChunkPos { x: 0, z: 0 }
+    let other = ItemEntity.new(1, 1, 0.0, 0.0, 0.0, parse("\{id:\"test:gear\",count:1\}")!).saved()
+    for depth in [507, 508] {
+        var payload = Writer.new()
+        payload.nbt(nested_value("x", depth))
+        var w = Writer.new()
+        w.raw([2, 1, 1, 0])
+        w.varint(codecs.builtin_id("data_component_type", "test:raw")!)
+        w.byte_array(payload.into_bytes())
+        var rd = Reader.new(w.into_bytes())
+        let gear = codecs.read_untrusted(mut rd, streams)! else panic("missing creative stack")
+        check(codecs.fits_creative_slot(gear, 36), "creative inventory accepts depth {depth}")
+        var entities: List<Nbt> = [other.copy()]
+        var expected = List<Nbt>()
+        if codecs.fits_creative_slot(gear, -1) {
+            entities.push(ItemEntity.new(2, 2, 0.0, 0.0, 0.0, gear.copy()).saved())
+            expected.push(gear.copy())
+        }
+        check(entities.len() == if depth == 507 { 2usize } else { 1usize }, "creative drop depth {depth}")
+        for (cursor, all) in [(false, true), (false, false), (true, true), (true, false)] {
+            var slots = Slots { inv: Inventory.empty() }
+            var menu = Menu()
+            if cursor {
+                menu.carried = some(gear.copy())
+            } else {
+                slots.inv.items[0] = some(gear.copy())
+            }
+            var fx = List<Effect>()
+            let (slot, input) = if cursor { (OUTSIDE, PICKUP) } else { (36, THROW) }
+            let button = if cursor == all { 0 } else { 1 }
+            check(menu.click(mut slots, codecs, who, slot, button, input, mut fx), "drop handled")
+            let source = if cursor { menu.carried.copy() } else { slots.inv.items[0].copy() }
+            if depth == 508 {
+                check(fx.is_empty() and reload_stack(source, codecs) == gear, "rejected drop preserves source")
+            } else {
+                let remaining: Nbt? = if all { none } else { with_count(gear, 1) }
+                check(source == remaining and fx.len() == 1, "drop consumes source once")
+                let Effect.Thrown(stack) = fx[0] else panic("missing throw")
+                expected.push(if all { gear.copy() } else { with_count(gear, 1)! })
+                let id = i32.wrap(entities.len()) + 1
+                entities.push(ItemEntity.new(id, i64(id), 0.0, 0.0, 0.0, stack.copy()).saved())
+            }
+        }
+        let root = write_entities(pos, some(entities))!
+        var acc = Accounter.unlimited()
+        var lines = List<Entry>()
+        let restored = EntityChunk.read(pos, read_gzipped(gzipped(root), mut acc)!, mut lines)
+        check(not restored.failed and restored.entities.len() == if depth == 507 { 6usize } else { 1usize }, "entity chunk survives")
+        check(Nbt.Compound(restored.entities[0].tag.copy()) == other, "unrelated entity preserved")
+        for i in 1usize..restored.entities.len() {
+            check(codecs.stack(restored.entities[i].tag["Item"], false)! == expected[i - 1], "dropped stack round trip")
+        }
+    }
 }
 
 fn bundle_depth(codecs: mut ItemCodecs, streams: Streams, loot: Loot) {

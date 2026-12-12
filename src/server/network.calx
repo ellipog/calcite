@@ -57,7 +57,7 @@ import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS
 import plugin.loader.{Driver, PluginHost}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
-import registry.components.{ItemCodecs}
+import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries}
@@ -25039,7 +25039,7 @@ impl Network {
                 } else {
                     var valid = true
                     if let s = t {
-                        valid = count_of(s) <= items.max_stack_size(s)
+                        valid = count_of(s) <= items.max_stack_size(s) and items.fits_creative_slot(s, i32(c.slot))
                     }
                     out = CreativeStack.Read(t, valid)
                 }
@@ -25067,7 +25067,6 @@ impl Network {
     // all the same is let be, with a warning, where vanilla has no such case (CAL-709).
     fn creative_slot(mut self, con: mut Connection, c: ServerboundSetCreativeModeSlot) -> bool {
         var stack: Tag? = none
-        var valid_data = true
         match self.creative_stack(c) {
             CreativeStack.Unready => return true,
             CreativeStack.Unread(why) => {
@@ -25079,16 +25078,18 @@ impl Network {
                 return false
             },
             CreativeStack.Read(t, valid) => {
+                if not valid {
+                    return true
+                }
                 // A stack decoded, its predicates new (CAL-599).
                 stack = self.adventure_kept.marked(t)
-                valid_data = valid
             },
         }
         if not con.player.abilities.instabuild {
             return true
         }
         let slot = i32(c.slot)
-        if slot >= 1 and slot <= 45 and valid_data {
+        if slot >= 1 and slot <= 45 {
             // `setByPlayer`, which the armor's slots and the offhand's call `onEquipItem` in, and
             // the crafting grid tells the menu of; then the client has it, and what it hasn't is
             // sent (D374).
@@ -25110,7 +25111,7 @@ impl Network {
             self.send_level_events_with(d, mut con)
             con.player.menu.set_remote(n, stack)
             self.broadcast_inventory(mut con)
-        } else if slot < 0 and valid_data {
+        } else if slot < 0 {
             if con.player.drop_spam.is_under_threshold() {
                 con.player.drop_spam.increment()
                 if let s = stack {
@@ -50477,11 +50478,12 @@ impl Network {
     // `setNoPickUpDelay` and `setTarget`, as what an advancement's loot gave that didn't go in
     // their inventory is (CAL-164).
     fn drop_for(mut self, con: mut Connection, stack: Tag, thrown: bool, alone: bool, theirs: bool) {
-        // `LivingEntity.drop`'s swing of their main hand, `SwingAnimation.DEFAULT`, where their swing
-        // state lets one start (CAL-186); a dead player's, out of their level, reaching no one, not
-        // even them, as what their menus held drops (D576).
-        _ = self.swing_hand(mut con, 0, 1, 6, alone)
-        self.drop_from(mut con, stack, thrown, if theirs { DROP_THEIRS } else { DROP_ANY })
+        self.drop_from(mut con, stack, thrown, if theirs { DROP_THEIRS } else { DROP_ANY }, some(alone))
+    }
+
+    fn can_drop(self, stack: Tag) -> bool {
+        let items = self.packet_items else return true
+        return items.fits_in_save(stack, ENTITY_ITEM_DEPTH)
     }
 
     // `createItemStackToDrop(stack, false, thrown)` for the player `con`, out of the connections,
@@ -50490,7 +50492,23 @@ impl Network {
     // `makeFakeItem` (CAL-165).
     // A bundle marked with its selected item gives it to the item, as vanilla's stays on the
     // stack (CAL-792).
-    fn drop_from(mut self, con: mut Connection, marked: Tag, thrown: bool, kind: i32) {
+    fn drop_from(mut self, con: mut Connection, marked: Tag, thrown: bool, kind: i32, swing: bool? = none) {
+        if not self.can_drop(marked) {
+            // A closing menu or a use remainder may no longer have a source slot.
+            // Never put a /give pickup animation back into the inventory.
+            if kind != DROP_FAKE {
+                if let items = self.packet_items {
+                    var who = clicker(con)
+                    who.infinite = false
+                    _ = add_item(mut con.player.inventory, marked, items, who)
+                }
+            }
+            return
+        }
+        // `LivingEntity.drop` swings, unlike `/give`'s direct `createItemStackToDrop`.
+        if let alone = swing {
+            _ = self.swing_hand(mut con, 0, 1, 6, alone)
+        }
         let (stack, pick) = bundle_unmarked(marked)
         var thrower: (i64, i64)? = none
         if let p = con.profile {
@@ -69776,6 +69794,15 @@ impl Network {
                 self.stop_using(mut con)
             }
             con.player.attack_ticker = 0
+            return
+        }
+        if not self.can_drop(held) {
+            // Undo the client's predicted removal without changing the held stack or use state.
+            if con.player.container != none {
+                self.send_container(mut con)
+            } else {
+                self.send_inventory(mut con)
+            }
             return
         }
         // A bundle's selected item, which goes with it where it's all dropped (CAL-792).
@@ -111820,7 +111847,25 @@ impl Network {
         let head = random.next_float() * 360.0f32
         let keeps = keep_all or self.world.keep_inventory or con.player.mode == GameType.Spectator
         let old_effects = con.player.effects.list.copy()
-        con.player = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
+        var next = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
+        if not keeps {
+            // Only stacks that could not become entities survive drop_all.
+            for i in 0..con.player.inventory.items.len() {
+                if let stack = con.player.inventory.items[i] {
+                    if not self.can_drop(stack) {
+                        next.inventory.items[i] = some(stack.copy())
+                    }
+                }
+            }
+            for i in 0..con.player.inventory.equipment.len() {
+                if let stack = con.player.inventory.equipment[i] {
+                    if not self.can_drop(stack) {
+                        next.inventory.equipment[i] = some(stack.copy())
+                    }
+                }
+            }
+        }
+        con.player = next
         self.filter_respawn(mut con)
         con.player.last_action = millis(self.now)
         // Another player, whose pearls none are yet, as vanilla's new `ServerPlayer` has none of
@@ -111991,6 +112036,11 @@ impl Network {
         var spin_at: usize? = none
         for i in 0..con.player.inventory.items.len() {
             let pick = con.player.inventory.item_pick(i)
+            if let stack = con.player.inventory.items[i] {
+                if not self.can_drop(stack) {
+                    continue
+                }
+            }
             if let s = con.player.inventory.items[i].take() {
                 picks.push(pick)
                 if i == hand {
@@ -112007,6 +112057,11 @@ impl Network {
         }
         for slot in 0..con.player.inventory.equipment.len() {
             let pick = con.player.inventory.equipment_pick(slot)
+            if let stack = con.player.inventory.equipment[slot] {
+                if not self.can_drop(stack) {
+                    continue
+                }
+            }
             if let s = con.player.inventory.equipment[slot].take() {
                 picks.push(pick)
                 if slot == 1 {
@@ -115704,7 +115759,7 @@ pub fn spin_after_click(at: usize, input: i32, button: i32, slot: i32, mine: usi
         if input == QUICK_CRAFT and (button & 3) == 2 and dragged >= 2 {
             return SPIN_AWAY
         }
-        if slot == OUTSIDE and (input == PICKUP or input == QUICK_MOVE) and button == 0 {
+        if slot == OUTSIDE and (input == PICKUP or input == QUICK_MOVE) and button == 0 and carried_now == none {
             return SPIN_AWAY
         }
         if input == PICKUP and slot >= 0 and slot_was != none and not same_components(slot_was.copy(), carried_was.copy()) and same_stack(slot_now, carried_was.copy()) and same_stack(carried_now.copy(), slot_was) {
