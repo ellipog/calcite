@@ -431,6 +431,115 @@ fn awarded(rig: mut Rig, trigger: str, expected: bool) {
     assert(result.contains("Test passed") == expected, "{trigger} expected {expected}: {result}")
 }
 
+// A successful roll needs the reward first. The refusal variant throws in a
+// later pool, after reading that same reward or the staged break's location.
+fn ordered_tables(v: Vanilla, refuse: bool) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let place = regs.find_reloadable("loot_table")!
+    let coal = #"{type:"minecraft:item",name:"minecraft:coal"}"#
+    let copy = #"{type:"minecraft:slots",slot_source:{type:"minecraft:slot_range",source:"this",slots:"hotbar.0"}}"#
+    let level = #"{type:"minecraft:entity_properties",entity:"interacting_entity",predicate:{"minecraft:type_specific/player":{level:{min:1}}}}"#
+    let overflow = #",{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[{type:"minecraft:item",name:"minecraft:stone",modifier:{type:"minecraft:set_count",count:16448}}]}}]}"#
+    let tail = if refuse { overflow } else { "" }
+    var entries: List<(String, String)> = [("chests/desert_pyramid", #"{rolls:1,entries:[#{copy}]}"#), ("till/rooted_dirt", #"{rolls:1,condition:#{level},entries:[#{coal}]}"#)]
+    for (block, at) in [("dirt", "air"), ("oak_slab", "water"), ("sunflower", "sunflower")] {
+        let state = #"{type:"minecraft:match_block",blocks:"minecraft:#{block}"}"#
+        let location = #"{type:"minecraft:location_check",predicate:{block:{blocks:"minecraft:#{at}"}}}"#
+        entries.push(("blocks/{block}", #"{rolls:1,condition:{type:"minecraft:all_of",terms:[#{state},#{location}]},entries:[{type:"minecraft:item",name:"minecraft:diamond"}]}"#))
+    }
+    for (name, pool) in entries {
+        let id = regs.reloadable[place].id_named("minecraft:{name}")!
+        var bytes = List<u8>()
+        parse(#"{pools:[#{pool}#{tail}]}"#)!.write_any(mut bytes)!
+        regs.reloadable[place].contents[usize.wrap(id)] = bytes
+    }
+    var out = with_registries(v, regs)
+    var all = v.advancements.value.all.copy()
+    let reward = #"{loot:[{pools:[{rolls:1,entries:[#{coal}]}]}]}"#
+    for (trigger, conditions, rewards) in [("player_generates_container_loot", #"loot_tables:"minecraft:chests/desert_pyramid""#, reward), ("item_used_on_block", "", String(#"{experience:7}"#))] {
+        let adv = parse(#"{criteria:{used:{trigger:"minecraft:#{trigger}",conditions:{#{conditions}}}},requirements:[["used"]],rewards:#{rewards}}"#)!
+        all.push(Advancement.of("test:{trigger}", adv))
+    }
+    var logs = List<Entry>()
+    out.advancements = Shared(Advancements.made(all, mut logs))
+    out.world.advancements = some(out.advancements.copy())
+    return out
+}
+
+fn loot_order(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, custom: bool, refuse: bool, kind: str) {
+    let folder = "build/test_loot_order_{custom}_{refuse}_{kind}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    let brush = kind == "suspicious_sand"
+    let tool = if brush { "brush" } else { "wooden_hoe" }
+    inv.items[1] = some(parse(#"{id:"minecraft:#{tool}",count:1}"#)!)
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("summon marker 4 -60 4")
+    let tag = #"{LootTable:"minecraft:chests/desert_pyramid",LootTableSeed:42L}"#
+    rig.clients[c].listening = true
+    if brush {
+        rig.console("setblock 0 -60 2 stone")
+        rig.console("setblock 0 -59 2 suspicious_sand{tag}")
+        rig.send(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+        rig.send(c, packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: 10.0f32, flags: 1u8 }, State.Play))
+        rig.send(c, use_on(BlockPos { x: 0, y: -59, z: 2 }, 3))
+        rig.tick_n(6)
+    } else if kind == "chest_minecart" {
+        rig.console("summon chest_minecart 1.5 -60 1.5 {tag}")
+        rig.tick()
+        let id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+        rig.send(c, interact(id))
+    } else {
+        rig.console("setblock 1 -60 2 chest{tag}")
+        rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
+    }
+    rig.tick()
+    awarded(mut rig, "player_generates_container_loot", not refuse)
+    let pickup = codecs.builtin_id("sound_event", "minecraft:entity.item.pickup")!
+    assert(rig.clients[c].sound_ids.contains(pickup) != refuse, "{folder}: reward sound")
+    let source = if brush { "block 0 -59 2" } else if kind == "chest_minecart" { "entity @e[type=chest_minecart,limit=1]" } else { "block 1 -60 2" }
+    let path = if refuse { "LootTable" } else if brush { #"item{id:"minecraft:coal"}"# } else { #"Items[{id:"minecraft:coal"}]"# }
+    assert(answer(mut rig, "execute if data {source} {path}").contains("Test passed"), "{folder}: container loot")
+    if kind == "chest" {
+        if not refuse {
+            let menu = rig.clients[c].container
+            rig.send(c, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+        }
+        rig.console("setblock 2 -60 2 rooted_dirt")
+        rig.send(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+        rig.send(c, use_on(BlockPos { x: 2, y: -60, z: 2 }, 1))
+        rig.tick()
+        awarded(mut rig, "item_used_on_block", not refuse)
+        let expected = if refuse { "rooted_dirt" } else { "dirt" }
+        assert(answer(mut rig, "execute if block 2 -60 2 {expected}").contains("Test passed"), folder)
+        let tilled = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:coal"}}]"#)
+        assert(tilled.contains("Test passed") != refuse, "{folder}: tilling loot")
+        rig.console("attribute Tester minecraft:block_break_speed base set 1024")
+        for (x, block) in [(2, "dirt"), (3, "oak_slab[waterlogged=true]"), (0, "sunflower")] {
+            rig.console("setblock {x} -60 2 {block}")
+            rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: 2 }, direction: 1, sequence: 1 }, State.Play))
+            rig.tick()
+            let after = if refuse { block } else if x == 3 { "water" } else { "air" }
+            assert(answer(mut rig, "execute if block {x} -60 2 {after}").contains("Test passed"), "{folder}: {block}")
+            if x == 2 {
+                let broken = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:diamond"}}]"#)
+                assert(broken.contains("Test passed") != refuse, "{folder}: dirt loot")
+            }
+        }
+    }
+    stopped(mut rig)
+    let saved = player(folder)
+    let coal = parse(#"{id:"minecraft:coal",count:1}"#)!
+    assert(Inventory.read(saved, codecs).items[0] == (if refuse { none } else { some(coal.copy()) }), "{folder}: reward")
+    if kind == "chest" {
+        assert(saved["XpTotal"] == Tag.Int(if refuse { 0 } else { 7 }), "{folder}: XP")
+        let diamond = parse(#"{id:"minecraft:diamond",count:1}"#)!
+        check_drops(folder, if refuse { [] } else { [coal.copy(), diamond.copy(), diamond.copy(), diamond.copy()] })
+    }
+}
+
 fn dispense_tool(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: i32, empty: bool = false) {
     let folder = "build/test_dispense_tool_{target}_{extra}_{empty}"
     var rig = saving(v, rsa, folder, true)
@@ -1566,6 +1675,13 @@ pub fn main() {
     codecs.bind_defaults()
     other_destinations(codecs)
     let rsa = RsaKey.generate(1024)
+    for refuse in [false, true] {
+        let ordered = ordered_tables(v, refuse)
+        for kind in ["chest", "chest_minecart", "suspicious_sand"] {
+            loot_order(ordered, rsa, codecs, true, refuse, kind)
+        }
+    }
+    loot_order(ordered_tables(base, false), rsa, codecs, false, false, "chest")
     let loot = loot_tables(v)
     let empty = loot_tables(v, true)
     let rewards = reward_tables(v)
