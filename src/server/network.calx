@@ -708,6 +708,7 @@ fn plugin_player(con: Connection) -> u64 {
 }
 
 fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, kind: u64) -> EntitySnapshot {
+    if player.removed { return EntitySnapshot {} }
     // A fresh Player on login or respawn starts without a handle. A transfer clears
     // it even if the player comes back before the next callback.
     if player.plugin_entity == 0 {
@@ -719,7 +720,7 @@ fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, k
     if player.on_ground { flags |= 1 }
     if shared & CROUCHING_FLAG != 0 { flags |= 2 }
     if shared & SPRINTING_FLAG != 0 { flags |= 4 }
-    if shared & ON_FIRE_FLAG != 0 { flags |= 8 }
+    if player.fire > 0 { flags |= 8 }
     if shared & INVISIBLE_FLAG != 0 { flags |= 16 }
     if shared & GLOWING_FLAG != 0 { flags |= 32 }
     return EntitySnapshot {
@@ -18038,6 +18039,7 @@ impl Network {
             for i in 0..online.len() {
                 online[i].region = owners.get(online_slots[i]) ?? 0
                 if let c = mut self.connections[online_slots[i]] {
+                    online[i].gliding = gliding(c)
                     online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
                 }
             }
@@ -113781,6 +113783,7 @@ impl Network {
         // client, `dropChunk` asking `isAlive`, as one alive whom the End's credits take out is
         // (D586).
         con.player.removed = true
+        con.player.plugin_entity = 0
         if let p = con.profile {
             let pu = (p.id.most, p.id.least)
             for k in 0..self.levels.len() {
@@ -122640,6 +122643,57 @@ fn plugin_session_game_rule_feedback() {
     var reader = Reader.new(sender.carried.captured[0].copy())
     assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
     assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("commands.gamerule.set"))
+}
+
+@test
+fn plugin_entity_removed_before_respawn() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile.offline("Steve"))
+    c.carried.adopting = true
+    server.enter_level(mut c)
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    var joined = List<usize>()
+    let (before, _) = server.player_directory([slot], true, mut joined)
+    let original = before.value[0].snapshot.entity
+    assert(original != 0)
+
+    c = server.connections[slot].take()!
+    server.remove_player(mut c, false)
+    assert(c.player.removed and c.player.plugin_entity == 0)
+    server.connections[slot] = some(c)
+    let (other, next) = ticking_server(net)
+    var second = other
+    var visitor = second.connections[next].take()!
+    visitor.profile = some(GameProfile.offline("Alex"))
+    visitor.player.entity_id = 3
+    visitor.player.entity_data.set_flag(SHARED_FLAGS, FALL_FLYING_FLAG, true)
+    while server.connections.len() <= next { server.connections.push(none) }
+    server.connections[next] = some(visitor)
+    joined.clear()
+    let (during, _) = server.player_directory([slot, next], true, mut joined)
+    assert(joined == [1usize] and during.value[0].info.player == raw and during.value[0].removed)
+    assert(during.value[0].snapshot == EntitySnapshot {} and server.connections[slot]!.player.plugin_entity == 0)
+    assert(during.value[1].gliding and during.value[1].snapshot.entity != 0 and server.plugin_entities == 2)
+
+    c = server.connections[slot].take()!
+    c.player = respawned_player(c.player, c.information.copy(), LegacyRandom.new(0), 0, true, true)
+    let after = plugin_snapshot(mut c.player, during.value[0].info, mut server.plugin_entities, server.plugin_player_kind)
+    assert(plugin_player(c) == raw and after.entity != 0 and after.entity != original)
+}
+
+@test
+fn plugin_entity_fire() {
+    var player = Player { entity_data: player_data(), fire: 20 }
+    var sequence = 0u64
+    let kind = entry_handle(REGISTRY_ENTITY_TYPE, player_kind()).raw
+    assert(plugin_snapshot(mut player, DirectoryInfo {}, mut sequence, kind).flags & 8 != 0)
+    player.fire = 0
+    player.entity_data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, true)
+    assert(plugin_snapshot(mut player, DirectoryInfo {}, mut sequence, kind).flags & 8 == 0)
 }
 
 @test
