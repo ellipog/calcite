@@ -29,6 +29,8 @@ import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack, Resources}
 import pack.vanilla.{vanilla_jar, vanilla_only}
+import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM}
+import plugin.net_hooks.{NetHooks}
 import protocol.codec.{Codec}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
@@ -50,6 +52,7 @@ import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
+import std.bytes
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Conn, Event, Net}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
@@ -124,6 +127,7 @@ struct TestClient {
     added_entities: List<i32> = List<i32>()
     last_container_id: i32 = 0
     last_state_id: i32 = 0
+    offers: List<u8> = List<u8>()
     sound_ids: List<i32> = List<i32>()
     sound_entity_ids: List<i32> = List<i32>()
 }
@@ -209,6 +213,8 @@ impl TestClient {
                                     }
                                 }
                             }
+                        } else if name == "merchant_offers" {
+                            self.offers = r.rest()
                         } else if name == "sound" {
                             if let ok(sid) = r.varint() {
                                 self.sound_ids.push(sid)
@@ -228,6 +234,7 @@ impl TestClient {
     fn clear_logs(mut self) {
         self.seen_packets.clear()
         self.added_entities.clear()
+        self.offers.clear()
         self.sound_ids.clear()
         self.sound_entity_ids.clear()
     }
@@ -732,7 +739,7 @@ fn run_integration(v: Vanilla) {
     _ = h.console(String("item replace entity Alice hotbar.0 with minecraft:emerald 1"))
     _ = h.console(String("item replace entity Alice hotbar.1 with minecraft:emerald 20"))
     h.clients[alice].clear_logs()
-    _ = h.console(String("summon minecraft:villager 0.5 -60 2.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"vt1447\"],VillagerData:\{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"\},Offers:\{Recipes:[\{buy:\{id:\"minecraft:emerald\",count:1\},sell:\{id:\"minecraft:apple\",count:1\},maxUses:10,priceMultiplier:0.2f\}]\}\}"))
+    _ = h.console(String("summon minecraft:villager 0.5 -60 2.5 \{NoAI:1b,PersistenceRequired:1b,Tags:[\"vt1447\"],VillagerData:\{profession:\"minecraft:farmer\",level:2,type:\"minecraft:plains\"\},Offers:\{Recipes:[\{buy:\{id:\"minecraft:emerald\",count:1\},sell:\{id:\"minecraft:apple\",count:1,components:\{\"minecraft:repair_cost\":7\}\},maxUses:10,priceMultiplier:0.2f\}]\}\}"))
     h.tick()
     assert(h.clients[alice].added_entities.len() >= 1, "trading villager add_entity missing")
     let vt_id = h.clients[alice].added_entities[0]
@@ -770,6 +777,31 @@ fn run_integration(v: Vanilla) {
     _ = h.console(String("damage @e[tag=vt1447,limit=1] 1 minecraft:arrow by Alice"))
     h.tick()
     assert(h.clients[alice].sound_ids.contains(yes_id) or h.clients[alice].sound_entity_ids.contains(yes_id), "non-melee hurt while trading with sufficient payment after repricing must play entity.villager.yes")
+
+    // Melee reprices while the attacker still has the gameplay item codecs on loan.
+    for _ in 0..30 {
+        h.tick()
+    }
+    var hooks = NetHooks()
+    for (key, registry, name, target) in [(REGISTRY_ITEM, "item", "apple", 200), (REGISTRY_DATA_COMPONENT_TYPE, "data_component_type", "repair_cost", 3)] {
+        let at = v.registries.find_builtin(String(registry))!
+        let id = v.registries.builtin[at].id_named(String(name))!
+        var mapping = List<u8>()
+        bytes.put_i32_le(mut mapping, id)
+        bytes.put_i32_le(mut mapping, target)
+        assert(id != target and hooks.server_remap.set(key, mapping) == 0, "map {name}")
+    }
+    h.server.set_net_hooks(hooks)
+    h.clients[alice].clear_logs()
+    h.send(alice, make_packet(ServerboundAttack { entity_id: vt_id }, State.Play))
+    h.tick()
+    assert(not h.clients[alice].seen_packets.contains("disconnect") and not h.clients[alice].offers.is_empty(), "mapped melee repricing must send offers without disconnecting")
+    var offer = Reader.new(h.clients[alice].offers.copy())
+    assert(offer.varint()! == h.clients[alice].last_container_id and offer.varint()! == 1, "repriced merchant menu")
+    _ = offer.varint()! // emerald
+    assert(offer.varint()! == 1 and offer.varint()! == 0, "one emerald, no predicates")
+    assert(offer.varint()! == 1 and offer.varint()! == 200, "mapped result item")
+    assert(offer.varint()! == 1 and offer.varint()! == 0 and offer.varint()! == 3 and offer.varint()! == 7, "mapped repair cost with original value")
 
     h.stop()
     if is_dir(dir.copy()) {

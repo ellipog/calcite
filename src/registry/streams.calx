@@ -156,7 +156,7 @@ pub struct StreamField {
 
 /// The stream codecs, and each component type's, by its whole ID.
 pub struct Streams {
-    all: List<Stream>
+    pub all: List<Stream>
     names: Map<String, usize>
     types: Map<String, usize>
 }
@@ -465,14 +465,16 @@ impl Streams {
         let optional_blocks = self.optional(blocks)
         let optional_state = self.optional(state)
         let optional_snbt = self.optional(snbt)
-        let block_fields: List<StreamField> = [
+        let filter = self.record([
             field("blocks", optional_blocks),
             field("state", optional_state),
             field("nbt", optional_snbt),
+        ])
+        let tests = self.record([
             def("components", exact, empty_compound()),
             def("predicates", partial, empty_compound()),
-        ]
-        let block_predicate = self.record(block_fields)
+        ])
+        let block_predicate = self.add(Stream.Inline([filter, tests]))
         let adventure = self.add(Stream.Compact(block_predicate))
         self.set("can_place_on", adventure)
         self.set("can_break", adventure)
@@ -889,7 +891,13 @@ impl Streams {
             Stream.Id => w.string(text_of(value), 32767),
             Stream.Unit => {},
             Stream.Nbt => w.nbt(value),
-            Stream.Decoded(_, _) => w.nbt(value),
+            Stream.Decoded(name, _) => {
+                match name {
+                    "component minecraft:lock" => write_filtered(value, WirePart.Matcher, r, mut w),
+                    "text" => write_filtered(value, WirePart.Text, r, mut w),
+                    _ => w.nbt(value),
+                }
+            },
             Stream.Compound => w.nbt(value),
             Stream.Snbt => {
                 match parse_snbt(text_of(value)) {
@@ -1025,7 +1033,10 @@ impl Streams {
                 }
             },
             Stream.Set(of) => {
-                let items = list_of(value)
+                var items = list_of(value)
+                if has_components(r) and self.all[of] == Stream.Registry("minecraft:data_component_type") {
+                    _ = filter_hidden(mut items, r)
+                }
                 w.count(items.len())
                 for i in 0..items.len() {
                     self.write(of, items[i], item_at(hint, i), r, mut w)
@@ -1179,26 +1190,13 @@ impl Streams {
                 self.write_patch_of(components, components_hint, r, mut w)
             },
             Stream.Patch => self.write_patch_of(value, hint, r, mut w),
-            Stream.Exact => {
-                let m = compound_of(value)
-                let keys = ordered(m, hint)
-                w.count(keys.len())
-                for (k, part) in keys {
-                    let id = network_id(r, String("minecraft:data_component_type"), k.copy()) else {
-                        w.refuse("no component type {k}")
-                        return
-                    }
-                    w.varint(id)
-                    let of = self.types.get(k.copy()) else {
-                        w.refuse("Calcite sends the component {k} not yet")
-                        return
-                    }
-                    self.write(of, m[k.copy()], part, r, mut w)
-                }
-            },
+            Stream.Exact => self.write_exact(compound_of(value), hint, r, mut w),
             Stream.Partial => {
                 let m = compound_of(value)
-                let keys = ordered(m, hint)
+                var keys = ordered(m, hint)
+                if r.item_extensions != none {
+                    keys.retain(|entry| synced_predicate(r, entry.0))
+                }
                 w.count_at_most(keys.len(), 64)
                 for (k, _) in keys {
                     if let id = network_id(r, String("minecraft:data_component_predicate_type"), k.copy()) {
@@ -1211,7 +1209,12 @@ impl Streams {
                         w.refuse("no component test {k}")
                         return
                     }
-                    w.nbt(m[k.copy()])
+                    let nested = if has_components(r) { predicate_part(whole_key(k)) } else { none }
+                    if let part = nested {
+                        write_filtered(m[k], part, r, mut w)
+                    } else {
+                        w.nbt(m[k])
+                    }
                 }
             },
         }
@@ -1522,8 +1525,7 @@ impl Streams {
                 for _ in 0..n {
                     let type_id = try rd.varint()
                     let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
-                    let of = self.types.get(name.copy()) else fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
-                    let v = try self.read(of, mut rd, c, r)
+                    let v = try self.read_component(name, mut rd, c, r)
                     put_member(mut members, name, v)
                 }
                 return Json.Object(members)
@@ -1570,16 +1572,15 @@ impl Streams {
         while i < added {
             let type_id = try rd.varint()
             let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
-            let at = self.types.get(name.copy()) else fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
             let v = if delimited {
                 let size = try rd.varint()
                 if size < 0 or usize.wrap(size) > rd.left() {
                     fail DecodeError { message: "java.lang.IndexOutOfBoundsException: length: {size} is out of the {rd.left()} bytes left" }
                 }
                 var slice = Reader.new(try rd.bytes(usize.wrap(size)))
-                try self.read(at, mut slice, c, r)
+                try self.read_component(name, mut slice, c, r)
             } else {
-                try self.read(at, mut rd, c, r)
+                try self.read_component(name, mut rd, c, r)
             }
             put_component(mut out, name, some(v))
             i += 1
@@ -1588,10 +1589,74 @@ impl Streams {
         while i < removed {
             let type_id = try rd.varint()
             let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
+            if not synced_component(r, name) {
+                fail DecodeError { message: "unsynced component {name}" }
+            }
             put_component(mut out, name, none)
             i += 1
         }
         return out
+    }
+
+    pub fn trim_pattern_layout(self) -> usize {
+        return self.names[String("trim pattern")]
+    }
+
+    /// Root of the wire layout. Plugin codecs have no built-in stream.
+    pub fn layout(self, name: String) -> usize? {
+        return self.types.get(name)
+    }
+
+    pub fn read_component(self, name: String, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        if let at = self.types.get(name.copy()) {
+            return try self.read(at, mut rd, c, r)
+        }
+        if let ext = r.item_extensions {
+            if let part = ext.value.components.find(name.copy()) {
+                if not part.synced {
+                    fail DecodeError { message: "unsynced component {name}" }
+                }
+                return (try part.codec.read(mut rd)).to_typed_json()
+            }
+        }
+        fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
+    }
+
+    fn write_component(self, name: String, value: Tag, hint: Json, r: Registries, w: mut Writer) {
+        let id = network_id(r, String("minecraft:data_component_type"), name.copy()) else {
+            w.refuse("no component type {name}")
+            return
+        }
+        w.varint(id)
+        if let at = self.types.get(name.copy()) {
+            self.write(at, value, hint, r, mut w)
+            return
+        }
+        if let ext = r.item_extensions {
+            if let part = ext.value.components.find(name.copy()) {
+                if let err(e) = part.codec.write(value, mut w) {
+                    w.refuse(e)
+                }
+                return
+            }
+        }
+        w.refuse("Calcite sends the component {name} not yet")
+    }
+
+    fn write_exact(self, values: JavaHashMap<String, Tag>, hint: Json, r: Registries, w: mut Writer) {
+        let parts = ordered(values, hint)
+        var count: usize = 0
+        for (name, _) in parts {
+            if synced_component(r, name) {
+                count += 1
+            }
+        }
+        w.count(count)
+        for (name, part) in parts {
+            if synced_component(r, name) {
+                self.write_component(name, values[name], part, r, mut w)
+            }
+        }
     }
 
     /// Writes the patch `components`, each a component's whole ID, or `!` and the ID of one taken
@@ -1602,6 +1667,9 @@ impl Streams {
         var added: i32 = 0
         var removed: i32 = 0
         for (k, _, _) in components {
+            if not synced_component(r, k) {
+                continue
+            }
             if k.starts_with("!") {
                 removed += 1
             } else {
@@ -1611,22 +1679,13 @@ impl Streams {
         w.varint(added)
         w.varint(removed)
         for (k, v, hint) in components {
-            if k.starts_with("!") {
+            if k.starts_with("!") or not synced_component(r, k) {
                 continue
             }
-            let id = network_id(r, String("minecraft:data_component_type"), k.copy()) else {
-                w.refuse("no component type {k}")
-                return
-            }
-            w.varint(id)
-            let at = self.types.get(k.copy()) else {
-                w.refuse("Calcite sends the component {k} not yet")
-                return
-            }
-            self.write(at, v, hint, r, mut w)
+            self.write_component(k, v, hint, r, mut w)
         }
         for (k, _, _) in components {
-            if not k.starts_with("!") {
+            if not k.starts_with("!") or not synced_component(r, k) {
                 continue
             }
             let name = k[1..].copy()
@@ -1722,20 +1781,7 @@ impl Streams {
         }
         w.varint(offer_int(m, "count", 1))
         let wanted = if m.contains(String("components")) { compound_of(m[String("components")]) } else { JavaHashMap<String, Tag>() }
-        let parts = ordered(wanted, Json.Null)
-        w.varint(i32.wrap(parts.len()))
-        for (k, part) in parts {
-            let id = network_id(r, String("minecraft:data_component_type"), k.copy()) else {
-                w.refuse("no component type {k}")
-                return
-            }
-            w.varint(id)
-            let at = self.types.get(k.copy()) else {
-                w.refuse("Calcite sends the component {k} not yet")
-                return
-            }
-            self.write(at, wanted[k.copy()].copy(), part, r, mut w)
-        }
+        self.write_exact(wanted, Json.Null, r, mut w)
     }
 
     /// Writes a stack of `count` of `item`, a whole ID, with the patch `components`, as
@@ -1808,6 +1854,309 @@ impl Streams {
         }
         return Decoded.Stack(WireStack { item: item, count: count, patch: components })
     }
+}
+
+fn synced_component(r: Registries, key: String) -> bool {
+    let ext = r.item_extensions else return true
+    let name = if key.starts_with("!") { key[1..].copy() } else { key.copy() }
+    let id = if name.find(":") == none or name.starts_with(":") { whole_key(name) } else { name }
+    let part = ext.value.components.find(id) else return true
+    return part.synced
+}
+
+// TooltipDisplay uses the same ordered set in the stack stream and in item template NBT.
+fn filter_hidden(items: mut List<Tag>, r: Registries) -> bool {
+    let before = items.len()
+    items.retain(|item| synced_component(r, text_of(item)))
+    return items.len() != before
+}
+
+// A registered predicate type takes precedence over the same name's presence test.
+fn synced_predicate(r: Registries, key: String) -> bool {
+    return synced_component(r, key) or network_id(r, "minecraft:data_component_predicate_type", key) != none
+}
+
+// Predicates and hover items travel as NBT, bypassing write_exact and write_patch.
+// Only follow codec fields: an opaque payload can itself look like text or an item.
+pub enum WirePart {
+    Text
+    Hover
+    ChatType
+    Decoration
+    Environment
+    Attributes
+    Particle
+    Enchantment
+    Effects
+    Conditional
+    Effect
+    Condition
+    Scores
+    NumberProvider
+    EntityTest
+    Equipment
+    DialogAction
+    Dialog
+    DialogField
+    DialogDescription
+    Book
+    Page
+    Sign
+    Modifier
+    Display
+    Trim
+    Described
+    Painting
+    Template
+    Matcher
+    Components
+    Tooltip
+    Predicates
+    Contents
+    Collection
+    Count
+    WrittenPredicate
+    Pages
+    PageCount
+    Slot
+    Decorations
+    VaultShared
+    ErrorMessage
+    TestMarker
+}
+
+fn predicate_part(key: String) -> WirePart? {
+    return match key {
+        "minecraft:container" | "minecraft:bundle_contents" => some(WirePart.Contents),
+        "minecraft:written_book_content" => some(WirePart.WrittenPredicate),
+        _ => none,
+    }
+}
+
+pub fn has_components(r: Registries) -> bool {
+    let ext = r.item_extensions else return false
+    return not ext.value.components.is_empty()
+}
+
+pub fn write_filtered(value: Tag, part: WirePart, r: Registries, w: mut Writer) {
+    if not has_components(r) {
+        w.nbt(value)
+        return
+    }
+    var wire = value.copy()
+    _ = filter_wire(mut wire, part, r)
+    w.nbt(wire)
+}
+
+/// Filter an outgoing copy, never the server's definition or saved value.
+pub fn for_wire(value: own Tag, part: WirePart, r: Registries) -> Tag {
+    var wire = value
+    if has_components(r) {
+        _ = filter_wire(mut wire, part, r)
+    }
+    return wire
+}
+
+/// Returns whether a component was removed so cached NBT can otherwise go out verbatim.
+pub fn filter_wire(value: mut Tag, part: WirePart, r: Registries) -> bool {
+    var changed = false
+    if let Tag.List(entries) = mut value {
+        for entry in mut entries {
+            if filter_wire(mut entry, part, r) {
+                changed = true
+            }
+        }
+        return changed
+    }
+    let Tag.Compound(fields) = mut value else return false
+    if part == WirePart.Hover and not fields.contains("action") {
+        return false
+    }
+    // Compact pages and item descriptions are text components in their own right.
+    let shape = match part {
+        WirePart.Page if not fields.contains("raw") => WirePart.Text,
+        WirePart.DialogDescription if not fields.contains("contents") => WirePart.Text,
+        _ => part,
+    }
+    var keys = List<String>()
+    for (key, _) in fields {
+        keys.push(key.copy())
+    }
+    for key in keys {
+        if (part == WirePart.Components and not synced_component(r, key)) or (part == WirePart.Predicates and not synced_predicate(r, key)) {
+            _ = fields.remove(key)
+            changed = true
+            continue
+        }
+        let child = match shape {
+            WirePart.Text => match key {
+                "extra" | "with" | "separator" | "fallback" => WirePart.Text,
+                "hover_event" => WirePart.Hover,
+                "click_event" => WirePart.DialogAction,
+                _ => continue,
+            },
+            WirePart.Hover => match text_of(fields["action"]) {
+                "show_item" => if key == "components" { WirePart.Components } else { continue },
+                "show_text" => if key == "value" { WirePart.Text } else { continue },
+                "show_entity" => if key == "name" { WirePart.Text } else { continue },
+                _ => continue,
+            },
+            WirePart.ChatType => if key == "chat" or key == "narration" { WirePart.Decoration } else { continue },
+            WirePart.Decoration => if key == "style" { WirePart.Text } else { continue },
+            WirePart.Environment => if key == "attributes" or key == "tracks" { WirePart.Attributes } else { continue },
+            WirePart.Attributes => match whole_key(key) {
+                "minecraft:visual/default_dripstone_particle" | "minecraft:visual/ambient_particles" => WirePart.Particle,
+                _ => continue,
+            },
+            // An attribute can be a direct particle, an ambient list, a modifier argument
+            // or a timeline track. Only the item particle has an item template.
+            WirePart.Particle => match key {
+                "keyframes" | "value" | "argument" | "particle" => WirePart.Particle,
+                "item" if fields.contains("type") and whole_key(text_of(fields["type"])) == "minecraft:item" => WirePart.Template,
+                _ => continue,
+            },
+            WirePart.Enchantment => match key {
+                "description" => WirePart.Text,
+                "effects" => WirePart.Effects,
+                "location_based_effects" => WirePart.Conditional,
+                _ => continue,
+            },
+            WirePart.Effects => WirePart.Conditional,
+            WirePart.Conditional => match key {
+                "effect" => WirePart.Effect,
+                "requirements" => WirePart.Condition,
+                _ => continue,
+            },
+            WirePart.Effect => match key {
+                "effects" => WirePart.Effect,
+                "particle" | "small_particle" | "large_particle" | "block_particles" => WirePart.Particle,
+                _ => continue,
+            },
+            WirePart.Condition => match key {
+                "term" | "terms" => WirePart.Condition,
+                "components" => WirePart.Components,
+                "predicates" => WirePart.Predicates,
+                "predicate" if fields.contains("type") => match whole_key(text_of(fields["type"])) {
+                    "minecraft:match_tool" => WirePart.Matcher,
+                    "minecraft:entity_properties" | "minecraft:location_check" | "minecraft:damage_source_properties" => WirePart.EntityTest,
+                    _ => continue,
+                },
+                "value" if fields.contains("attribute") => match whole_key(text_of(fields["attribute"])) {
+                    "minecraft:visual/default_dripstone_particle" | "minecraft:visual/ambient_particles" => WirePart.Particle,
+                    "minecraft:gameplay/bed_rule" | "minecraft:gameplay/straw_bed_rule" => WirePart.ErrorMessage,
+                    _ => continue,
+                },
+                "chance" | "value" | "test" => WirePart.NumberProvider,
+                "scores" => WirePart.Scores,
+                _ => continue,
+            },
+            WirePart.Scores => WirePart.NumberProvider,
+            // Context int and float providers share recursive operands, ranges,
+            // weighted entries and dispatcher cases. Only conditions hold predicates.
+            WirePart.NumberProvider => match key {
+                "condition" => WirePart.Condition,
+                "input" | "inputs" | "left" | "right" | "base" | "exponent" | "min" | "max" | "n" | "p" => WirePart.NumberProvider,
+                "on_true" | "on_false" | "cases" | "value" | "default" | "fallback" | "distribution" | "data" => WirePart.NumberProvider,
+                _ => continue,
+            },
+            WirePart.EntityTest => match whole_key(key) {
+                "minecraft:components" => WirePart.Components,
+                "minecraft:predicates" => WirePart.Predicates,
+                "minecraft:equipment" | "minecraft:slots" => WirePart.Equipment,
+                "minecraft:block" => WirePart.Matcher,
+                "minecraft:vehicle" | "minecraft:passenger" | "minecraft:targeted_entity" | "minecraft:direct_entity" | "minecraft:source_entity" => WirePart.EntityTest,
+                "minecraft:location" | "minecraft:stepping_on" | "minecraft:movement_affected_by" => WirePart.EntityTest,
+                "minecraft:type_specific/player" | "minecraft:looking_at" | "minecraft:type_specific/lightning" | "minecraft:entity_struck" => WirePart.EntityTest,
+                _ => continue,
+            },
+            WirePart.Equipment => WirePart.Matcher,
+            WirePart.DialogAction => if key == "dialog" { WirePart.Dialog } else { continue },
+            WirePart.Dialog => match key {
+                "title" | "external_title" => WirePart.Text,
+                "dialogs" => WirePart.Dialog,
+                "body" | "inputs" | "action" | "actions" | "exit_action" | "yes" | "no" => WirePart.DialogField,
+                _ => continue,
+            },
+            WirePart.DialogField => match key {
+                "item" => WirePart.Template,
+                "contents" | "label" | "tooltip" | "display" => WirePart.Text,
+                "description" => WirePart.DialogDescription,
+                "options" => WirePart.DialogField,
+                "action" => WirePart.DialogAction,
+                _ => continue,
+            },
+            WirePart.DialogDescription => if key == "contents" { WirePart.Text } else { continue },
+            WirePart.Template => if key == "components" { WirePart.Components } else { continue },
+            WirePart.Matcher => match key {
+                "components" => WirePart.Components,
+                "predicates" => WirePart.Predicates,
+                _ => continue,
+            },
+            WirePart.Components => match whole_key(key) {
+                "minecraft:custom_name" | "minecraft:item_name" | "minecraft:lore" => WirePart.Text,
+                "minecraft:tooltip_display" => WirePart.Tooltip,
+                "minecraft:written_book_content" => WirePart.Book,
+                "minecraft:sign_text_front" | "minecraft:sign_text_back" => WirePart.Sign,
+                "minecraft:attribute_modifiers" => WirePart.Modifier,
+                "minecraft:trim" => WirePart.Trim,
+                "minecraft:instrument" | "minecraft:provides_trim_material" | "minecraft:jukebox_playable" => WirePart.Described,
+                "minecraft:painting/variant" => WirePart.Painting,
+                "minecraft:lock" | "minecraft:can_break" | "minecraft:can_place_on" => WirePart.Matcher,
+                "minecraft:use_remainder" | "minecraft:sulfur_cube_content" | "minecraft:bundle_contents" | "minecraft:charged_projectiles" => WirePart.Template,
+                "minecraft:container" => WirePart.Slot,
+                "minecraft:pot_decorations" => WirePart.Decorations,
+                _ => continue,
+            },
+            WirePart.Tooltip => {
+                if key != "hidden_components" {
+                    continue
+                }
+                let Tag.List(items) = mut fields[key] else continue
+                if filter_hidden(mut items, r) {
+                    changed = true
+                }
+                continue
+            },
+            WirePart.Book => if key == "pages" { WirePart.Page } else { continue },
+            WirePart.Page => if key == "raw" or key == "filtered" { WirePart.Text } else { continue },
+            WirePart.Sign => if key == "messages" or key == "filtered_messages" { WirePart.Text } else { continue },
+            WirePart.Modifier => if key == "display" { WirePart.Display } else { continue },
+            WirePart.Display => if key == "value" { WirePart.Text } else { continue },
+            WirePart.Trim => if key == "material" or key == "pattern" { WirePart.Described } else { continue },
+            WirePart.Described => if key == "description" { WirePart.Text } else { continue },
+            WirePart.Painting => if key == "title" or key == "author" { WirePart.Text } else { continue },
+            WirePart.Predicates => match predicate_part(whole_key(key)) {
+                some(p) => p,
+                none => continue,
+            },
+            WirePart.Contents => if key == "items" { WirePart.Collection } else { continue },
+            WirePart.Collection => match key {
+                "contains" => WirePart.Matcher,
+                "count" => WirePart.Count,
+                _ => continue,
+            },
+            WirePart.Count => if key == "test" { WirePart.Matcher } else { continue },
+            WirePart.WrittenPredicate => if key == "pages" { WirePart.Pages } else { continue },
+            WirePart.Pages => match key {
+                "contains" => WirePart.Text,
+                "count" => WirePart.PageCount,
+                _ => continue,
+            },
+            WirePart.PageCount => if key == "test" { WirePart.Text } else { continue },
+            WirePart.VaultShared => if key == "display_item" { WirePart.Template } else { continue },
+            WirePart.ErrorMessage => if key == "error_message" { WirePart.Text } else { continue },
+            WirePart.TestMarker => if key == "text" { WirePart.Text } else { continue },
+            WirePart.Slot => if key == "item" { WirePart.Template } else { continue },
+            WirePart.Decorations => match key {
+                "back" | "left" | "right" | "front" => WirePart.Template,
+                _ => continue,
+            },
+        }
+        if filter_wire(mut fields[key], child, r) {
+            changed = true
+        }
+    }
+    return changed
 }
 
 // What `IdMap.byIdOrThrow` throws for an ID that isn't there.

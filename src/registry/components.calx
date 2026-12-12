@@ -10,7 +10,7 @@ import hash.ops.{hash_tag}
 import json.gson.{JsonWriter}
 import json.tree.{Json, Member, parse}
 import nbt.snbt.{units_of}
-import nbt.tag.{Accounter, FLIGHT, Tag, calcite_mark, copied_map, flight_duration, read_any}
+import nbt.tag.{Accounter, FLIGHT, MAX_DEPTH, Tag, calcite_mark, copied_map, flight_duration, read_any}
 import protocol.wire.{DecodeError, Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codec.{Codec, Codecs, Dispatched, Field, FloatRange, HolderCodec, HolderKind, IntRange, Kinds, Many, MapOf, Need, Read, Refs, Then, same}
@@ -18,7 +18,7 @@ import registry.codecs.{bool_codec, by_name, def, dispense_behavior_list, f32_co
 import registry.predicates.{block, holder_set, item, predicate_types, snbt_compound}
 import registry.registries.{Registries}
 import registry.songs.{JukeboxSong, Songs}
-import registry.streams.{Decoded, Streams, WireStack}
+import registry.streams.{Decoded, Streams, WirePart, WireStack, filter_wire, for_wire, has_components}
 import resources.identifier.{Identifier}
 import world.blocks.{block_properties, property_names, property_starts}
 import world.item_defaults.{block_named_items, item_patches, shared_components}
@@ -48,6 +48,21 @@ fn make_patch(c: mut Codecs) -> Codec {
     for name in transient_names() {
         c.name("transient component minecraft:{name}", removed)
     }
+    if let regs = c.registries.copy() {
+        if let ext = regs.value.item_extensions {
+            for (name, part) in ext.value.components {
+                if not part.persistent {
+                    c.name("transient component {name}", removed)
+                    continue
+                }
+                let at = c.add(Codec.NamedCustom(name.copy(), component_value))
+                c.name("component {name}", at)
+                values.push(("!{name}", removed))
+                values.push((name.copy(), at))
+                exact.push((name.copy(), at))
+            }
+        }
+    }
     let map_key = c.add(Codec.Custom(read_map_key))
     let map = c.add(Codec.Dispatched(Dispatched { key: map_key, values: exact }))
     c.name(String("component map"), map)
@@ -56,10 +71,57 @@ fn make_patch(c: mut Codecs) -> Codec {
     return Codec.Nested(read_patch)
 }
 
+fn component_value(c: Codecs, input: Json, name: String) -> Read {
+    let regs = c.registries else return Read.bad("missing registries")
+    let ext = regs.value.item_extensions else return Read.bad("missing component definitions")
+    let part = ext.value.components.find(name.copy()) else return Read.bad("missing component {name}")
+    let value = if c.nbt {
+        c.as_tag(input)
+    } else {
+        match part.codec.from_json(input) {
+            ok(v) => v,
+            err(e) => return Read.bad("Component {name}: {e}"),
+        }
+    }
+    // The player root, Inventory list, stack and components surround the whole codec value.
+    if not value.fits_depth(MAX_DEPTH - PLAYER_STACK_DEPTH - 2) {
+        return Read.bad("Component {name} exceeds the player save depth limit")
+    }
+    if let err(e) = part.codec.check(value, part.synced) {
+        return Read.bad(e)
+    }
+    // The wire limit counts UTF-16 units. Saves replace oversized modified UTF-8 strings with "".
+    var bytes = List<u8>()
+    if let err(e) = value.write_any(mut bytes) {
+        return Read.bad(e)
+    }
+    return Read.ok(value)
+}
+
 // `DataComponentPatch.CODEC`: reads the dispatched map into a patch keyed by component type, so a
 // later entry for the same type overwrites the earlier in place, keeping the first entry's place
 // as vanilla's `Reference2ObjectArrayMap` does.
 fn read_patch(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
+    // A stack may contain wire-only plugin values (including removals). Do not
+    // let one make the saved patch, or the entire stack, fail to read.
+    if let ext = r.item_extensions {
+        if let Json.Object(members) = value {
+            var kept = List<Member>()
+            for m in members {
+                if let part = ext.value.components.find(m.key.trim_prefix("!").copy()) {
+                    if not part.persistent {
+                        continue
+                    }
+                }
+                kept.push(m.copy())
+            }
+            return patch_record(c, Json.Object(kept), r, mut refs)
+        }
+    }
+    return patch_record(c, value, r, mut refs)
+}
+
+fn patch_record(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
     let at = c.find(String("component patch record")) else return Read.bad(String("there's no component patch codec"))
     var got = c.read(at, value, r, mut refs)
     let read = got.value.take() else return got
@@ -212,10 +274,7 @@ pub fn merchant_offers(c: mut Codecs) -> usize {
 // The slot and the stack's record, its patch applied to its item's components as a stack's is.
 fn read_slotted_stack(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
     let at = c.find(String("item stack with slot record")) else return Read.bad(String("there's no item stack with slot codec"))
-    var got = c.read(at, value, r, mut refs)
-    let read = got.value.take() else return got
-    got.value = some(against_defaults(c, read, r))
-    return got
+    return finish_stack(c, c.read(at, value, r, mut refs), r)
 }
 
 /// Items as a save's NBT has them, read with vanilla's codecs against the registries, complete,
@@ -297,6 +356,9 @@ impl ItemCodecs {
         c.nbt = true
         c.defaults_bound = true
         c.registries = some(registries.copy())
+        if let ext = registries.value.item_extensions {
+            c.item_defaults = Shared(ext.value.defaults.copy())
+        }
         let stack = item_stack(mut c)
         let template = item_stack_template(mut c)
         let slotted = item_stack_with_slot(mut c)
@@ -337,7 +399,13 @@ impl ItemCodecs {
     /// again each time it's asked for, as a mob's tick asks for its held items' (CAL-570). Left as
     /// it was where they don't read.
     pub fn bind_defaults(mut self) {
-        self.codecs.item_defaults = Shared(read_item_defaults_best_effort(self.codecs, self.registries.value))
+        var defaults = read_item_defaults_best_effort(self.codecs, self.registries.value)
+        if let ext = self.registries.value.item_extensions {
+            for (name, value) in ext.value.defaults {
+                defaults.insert(name.copy(), value.copy())
+            }
+        }
+        self.codecs.item_defaults = Shared(defaults)
         // And the components every item shares, with what each item's own patch names, so a
         // default the patch leaves as it's shared, as every item's `enchantments` is, is found
         // without reading the item's defaults' JSON again each time a tick asks for it (#32).
@@ -463,6 +531,25 @@ impl ItemCodecs {
     /// `ItemStackTemplate.CODEC` of `t`, written back, or `none` where nothing reads.
     pub fn template(self, t: Tag) -> Tag? {
         return self.parsed(self.template_at, t, true)
+    }
+
+    /// The client's view of a saved stack used in a show_item hover event.
+    pub fn for_tooltip(self, stack: own Tag) -> Tag {
+        return for_wire(stack, WirePart.Template, self.registries.value)
+    }
+
+    /// Resolve the name before filtering: it can come from the item rather than its patch.
+    pub fn tooltip_text(self, stack: Tag, name: String) -> Tag? {
+        let resolved = self.component(stack, name) else return none
+        return some(for_wire(resolved, WirePart.Text, self.registries.value))
+    }
+
+    pub fn has_wire_filters(self) -> bool {
+        return has_components(self.registries.value)
+    }
+
+    pub fn filter_update(self, value: mut Tag, part: WirePart) -> bool {
+        return filter_wire(mut value, part, self.registries.value)
     }
 
     /// `ItemStackWithSlot.CODEC` of `t`, a stack and its slot, written back, or `none` where
@@ -598,6 +685,36 @@ impl ItemCodecs {
     /// reads with, as `TagValueInput` reports it, or none where it reads whole (CAL-844).
     pub fn slotted_reporting(self, t: Tag) -> (Tag?, String?) {
         return self.parsed_reporting(self.slotted_at, t)
+    }
+
+    /// Locate the end of an undelimited component without re-encoding its value.
+    pub fn skip_component(self, name: String, rd: mut Reader, streams: Streams) ! DecodeError {
+        _ = try streams.read_component(name, mut rd, self.codecs, self.registries.value)
+    }
+
+    pub fn read_stream(self, at: usize, rd: mut Reader, streams: Streams) -> Json ! DecodeError {
+        return try streams.read(at, mut rd, self.codecs, self.registries.value)
+    }
+
+    pub fn has_custom_components(self) -> bool {
+        return custom_components(self.registries.value)
+    }
+
+    /// Check the stack at its destination before changing either end of a transfer.
+    pub fn fits_in_save(self, stack: Tag, outer_depth: i32) -> bool {
+        return fits_stack_save(stack, self.registries.value, outer_depth)
+    }
+
+    /// Negative creative slots go straight to an item entity, not the player's inventory.
+    pub fn fits_creative_slot(self, stack: Tag, slot: i32) -> bool {
+        return slot >= 0 or self.fits_in_save(stack, ENTITY_ITEM_DEPTH)
+    }
+
+    /// The outer stack, its components and the contents list surround a template.
+    /// A container slot adds one more compound. Changing the count adds no depth.
+    pub fn fits_in_item_list(self, stack: Tag, slotted: bool = false, outer_depth: i32 = PLAYER_STACK_DEPTH) -> bool {
+        let wrappers = if slotted { SLOTTED_TEMPLATE_DEPTH } else { 3 }
+        return self.fits_in_save(stack, outer_depth + wrappers)
     }
 
     /// A stack a client sent of its own, as `ItemStack.validatedStreamCodec` reads it with
@@ -1363,9 +1480,38 @@ impl ItemCodecs {
 // keys in vanilla's order. Where the item's defaults haven't been read, the patch is as given.
 fn read_item_stack(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
     let at = c.find(String("item stack record")) else return Read.bad(String("there's no item stack codec"))
-    var got = c.read(at, value, r, mut refs)
+    return finish_stack(c, c.read(at, value, r, mut refs), r)
+}
+
+// NBT levels outside a stack. Slot is a scalar in the stack, not a wrapper.
+// Inventory and EnderItems sit under the player root. In a chunk, a block
+// entity sits under root/block_entities and holds a stack directly or in Items.
+pub const PLAYER_STACK_DEPTH: i32 = 2
+// Entity chunk root, Entities list, item entity compound.
+pub const ENTITY_ITEM_DEPTH: i32 = 3
+pub const BLOCK_ITEM_DEPTH: i32 = 3
+pub const CONTAINER_STACK_DEPTH: i32 = BLOCK_ITEM_DEPTH + 1
+// A broken shulker keeps each stack under Item/components/container/[slot]/item.
+const SLOTTED_TEMPLATE_DEPTH: i32 = 4
+pub const SHULKER_STACK_DEPTH: i32 = ENTITY_ITEM_DEPTH + SLOTTED_TEMPLATE_DEPTH
+
+fn custom_components(r: Registries) -> bool {
+    let ext = r.item_extensions else return false
+    return not ext.value.components.is_empty()
+}
+
+fn fits_stack_save(stack: Tag, r: Registries, outer_depth: i32 = PLAYER_STACK_DEPTH) -> bool {
+    return not custom_components(r) or stack.fits_depth(MAX_DEPTH - outer_depth)
+}
+
+fn finish_stack(c: Codecs, record: own Read, r: Registries) -> Read {
+    var got = record
     let read = got.value.take() else return got
-    got.value = some(against_defaults(c, read, r))
+    let stack = against_defaults(c, read, r)
+    if not fits_stack_save(stack, r) {
+        return Read.bad("Item stack exceeds the player save depth limit")
+    }
+    got.value = some(stack)
     return got
 }
 
@@ -1442,7 +1588,9 @@ pub fn apply_wire(c: mut Codecs, s: WireStack, r: Registries) -> Applied {
             none => {
                 if defaults.contains(k.copy()) {
                     patch.push(("!{k}", Tag.Compound(JavaHashMap<String, Tag>()), Json.Null))
-                    written.insert("!{k}", Tag.Compound(JavaHashMap<String, Tag>()))
+                    if r.item_extensions == none or c.find("transient component {k}") == none {
+                        written.insert("!{k}", Tag.Compound(JavaHashMap<String, Tag>()))
+                    }
                 }
             },
             some(raw) => {
@@ -1480,7 +1628,11 @@ pub fn apply_wire(c: mut Codecs, s: WireStack, r: Registries) -> Applied {
     if not written.is_empty() or unsaved {
         stack.insert(String("components"), Tag.Compound(written))
     }
-    return Applied { patch: patch, nbt: some(Tag.Compound(stack)), error: none }
+    let saved = Tag.Compound(stack)
+    if not fits_stack_save(saved, r) {
+        return Applied { patch: patch, nbt: none, error: some("Item stack exceeds the player save depth limit") }
+    }
+    return Applied { patch: patch, nbt: some(saved), error: none }
 }
 
 // `form`, a `fireworks` component as its codec writes it, with the int `raw`, the value the

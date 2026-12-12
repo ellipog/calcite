@@ -1,0 +1,1979 @@
+/// Per-recipient packets, including configuration caches shared by all connections.
+module test.client_ids
+
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import json.tree.{Json, parse as parse_json}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag as Nbt, read_unnamed}
+import pack.resources.{KnownPack}
+import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION}
+import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.net_hooks.{ConnHooks, NetActions, NetHooks}
+import plugin.registries.{PluginRegistries, registry_name}
+import protocol.common.{ClientboundResourcePackPush, ClientboundUpdateTags}
+import protocol.compression.{compress}
+import protocol.configuration.{ClientboundRegistryData}
+import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_BEE_HIVES, DEBUG_GAME_EVENT_LISTENERS, DebugGameEvent, DebugHive, DebugUpdate, DebugValue}
+import protocol.play.{ClientboundPlaceGhostRecipe, ClientboundRecipeBookAdd, ClientboundSetEntityData, ClientboundUpdateAdvancements}
+import protocol.play.{ClientboundSetActionBarText, ClientboundSetScore, ClientboundSetSubtitleText, ClientboundSetTitleText, ClientboundSystemChat, ScoreValue}
+import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, CommandNode, CustomSuggestion, ItemSet, NodeKind, Particle, Point, SentAttribute, SentModifier, SoundHolder, SpawnInfo}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer, write_packet}
+import registry.builtin.{builtin_entries}
+import registry.codec.{Codecs}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry, Tag}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, mapped_chunks, plain_chunk}
+import server.commands.{tree}
+import server.configuration.{Configuration}
+import server.log.{Entry}
+import server.network.{advancement_name, dialog_holder, encode_play, encode_play_with, named_weapon, shown_stack}
+import storage.entities.{EntityChunk, write_entities}
+import storage.world.{gzipped, read_gzipped}
+import world.advancements.{Advancement, Advancements, DisplayInfo, SentAdvancements}
+import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
+import world.blocks.{STATE_COUNT, first_states}
+import world.body.{Body}
+import world.combat.{item_display_name, stack_display_name}
+import world.effects.{effect_facts}
+import world.entity_data.{COMPONENT, CUSTOM_NAME, DISPLAY_TEXT, ITEM_STACK, OPTIONAL_COMPONENT, armor_stand_data, text_display_data}
+import world.entity_data.{CLOUD_PARTICLE, DISPLAY_BLOCK_STATE, DISPLAY_TRANSLATION, EFFECT_PARTICLES, FRAME_ITEM, FRAME_ROTATION, HANGING_DIRECTION, SLEEPING_POS, Value, block_display_data, cloud_data, enderman_data, frame_data, villager_data, zombie_villager_data}
+import world.falling_block.{FallingBlock}
+import world.inventory.{Inventory}
+import world.item_entity.{ItemEntity}
+import world.item_tracker.{Tracker}
+import world.lodestone.{with_component}
+import world.loot.{Contents, Loot}
+import world.menu.{BEACON_MENU, Clicker, ENCHANTMENT_MENU, Effect, FURNACE_MENU, Menu, OUTSIDE, PICKUP, Slots, THROW, with_count}
+import world.mob.{MONSTER_OWN, OWN}
+import world.modes.{GameType, PreviousGameType}
+import world.pos.{BlockPos, ChunkPos}
+
+fn check(okay: bool, what: String) {
+    if not okay {
+        panic(what)
+    }
+}
+
+fn play(id: i32, fields: List<u8>) -> List<u8> {
+    var w = Writer.new()
+    w.varint(id)
+    w.raw(fields)
+    return w.into_bytes()
+}
+
+fn client(to: u8) -> ConnHooks {
+    var c = ConnHooks()
+    for key in [REGISTRY_ITEM, REGISTRY_ENTITY_TYPE, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_MOB_EFFECT, REGISTRY_SOUND_EVENT] {
+        check(c.remap.set(key, [5, 0, 0, 0, to, 0, 0, 0]) == 0, "mapping")
+    }
+    return c
+}
+
+fn recipients(id: i32, fields: List<u8>, a: List<u8>, b: List<u8>) {
+    let packet = play(id, fields)
+    let h = NetHooks()
+    check(client_packet(client(9), h, State.Play, packet.copy(), none, none)! == play(id, a), "first client {id}")
+    check(client_packet(client(200), h, State.Play, packet.copy(), none, none)! == play(id, b), "second client {id}")
+    check(client_packet(ConnHooks(), h, State.Play, packet.copy(), none, none)! == packet, "vanilla {id}")
+}
+
+fn packets() {
+    let s = State.Play
+    recipients(ClientboundAddEntity.id(s), [5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 5, 42], [5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 9, 42], [5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 200, 1, 42])
+    recipients(ClientboundLevelParticles.id(s), [5, 5, 6], [9, 5, 6], [200, 1, 5, 6])
+    for id in [ClientboundOpenScreen.id(s), ClientboundUpdateMobEffect.id(s), ClientboundRemoveMobEffect.id(s)] {
+        recipients(id, [5, 5, 7], [5, 9, 7], [5, 200, 1, 7])
+    }
+    for id in [ClientboundSound.id(s), ClientboundSoundEntity.id(s)] {
+        recipients(id, [6, 5], [10, 5], [201, 1, 5])
+        recipients(id, [0, 5], [0, 5], [0, 5])
+    }
+    recipients(ClientboundContainerSetSlot.id(s), [1, 2, 0, 5, 2, 5, 0, 0], [1, 2, 0, 5, 2, 9, 0, 0], [1, 2, 0, 5, 2, 200, 1, 0, 0])
+    recipients(ClientboundSetCursorItem.id(s), [2, 5, 0, 1, 5], [2, 9, 0, 1, 5], [2, 200, 1, 0, 1, 5])
+    recipients(ClientboundSetPlayerInventory.id(s), [5, 0], [5, 0], [5, 0])
+    recipients(ClientboundContainerSetContent.id(s), [0, 5, 2, 0, 1, 5, 0, 0, 2, 5, 0, 0], [0, 5, 2, 0, 1, 9, 0, 0, 2, 9, 0, 0], [0, 5, 2, 0, 1, 200, 1, 0, 0, 2, 200, 1, 0, 0])
+    recipients(ClientboundSetEquipment.id(s), [5, 128, 1, 5, 0, 0, 1, 0], [5, 128, 1, 9, 0, 0, 1, 0], [5, 128, 1, 200, 1, 0, 0, 1, 0])
+    var h = NetHooks()
+    check(h.server_remap.set(REGISTRY_ITEM, [5, 0, 0, 0, 7, 0, 0, 0, 6, 0, 0, 0, 8, 0, 0, 0]) == 0, "server map")
+    let cursor = ClientboundSetCursorItem.id(s)
+    check(client_packet(ConnHooks(), h, s, play(cursor, [1, 5, 0, 0]), none, none)! == play(cursor, [1, 7, 0, 0]), "server fallback")
+    check(client_packet(client(9), h, s, play(cursor, [1, 6, 0, 0]), none, none)! == play(cursor, [1, 6, 0, 0]), "client replaces whole registry")
+}
+
+fn debug_event(value: own DebugValue) -> List<u8> {
+    var w = Writer.new()
+    write_packet(ClientboundDebugEvent { event: value }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn debug_block(subscription: i32, value: own DebugValue?) -> List<u8> {
+    var w = Writer.new()
+    let update = DebugUpdate { subscription: subscription, value: value }
+    write_packet(ClientboundDebugBlockValue { pos: BlockPos { x: 3, y: -5, z: 17 }, update: update }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn debug_packets() {
+    let event = DebugGameEvent { event: 8, x: 0.5, y: -5.25, z: 17.0 }
+    let hive = DebugHive { block: 8, occupants: 2, honey: 3, sedated: true }
+    let shared_event = debug_event(DebugValue.GameEvent(event))
+    let shared_block = debug_block(DEBUG_BEE_HIVES, some(DebugValue.Hive(hive)))
+    let neighbor = debug_event(DebugValue.Neighbor(BlockPos { x: 8, y: 8, z: 8 }))
+    let listener = debug_block(DEBUG_GAME_EVENT_LISTENERS, some(DebugValue.Listener(8)))
+    let removed = debug_block(DEBUG_BEE_HIVES, none)
+    for (game_id, block_id) in [(200, 9), (9, 200), (8, 8)] {
+        var c = ConnHooks()
+        if game_id != 8 {
+            check(c.remap.set(REGISTRY_GAME_EVENT, swap(8, u32.wrap(game_id))) == 0, "debug event map")
+            check(c.remap.set(REGISTRY_BLOCK, swap(8, u32.wrap(block_id))) == 0, "debug hive map")
+        }
+        var game = event
+        game.event = game_id
+        var bees = hive
+        bees.block = block_id
+        check(client_packet(c, NetHooks(), State.Play, shared_event.copy(), none, none)! == debug_event(DebugValue.GameEvent(game)), "debug event {game_id}")
+        check(client_packet(c, NetHooks(), State.Play, shared_block.copy(), none, none)! == debug_block(DEBUG_BEE_HIVES, some(DebugValue.Hive(bees))), "debug block {block_id}")
+        for raw in [neighbor.copy(), listener.copy(), removed.copy()] {
+            check(client_packet(c, NetHooks(), State.Play, raw.copy(), none, none)! == raw, "unrelated or absent debug value")
+        }
+    }
+}
+
+fn command_packet(integer: i32, entity: i32) -> List<u8> {
+    let suggestions = CustomSuggestion { kind: 4, literals: ["one", "two"] }
+    let commands = ClientboundCommands { root: 0, nodes: [
+        CommandNode { kind: NodeKind.Root, children: [1] },
+        CommandNode { kind: NodeKind.Literal("test"), children: [2, 3, 4] },
+        CommandNode { kind: NodeKind.Argument { name: "amount", parser: integer, properties: [1, 0, 0, 0, 12], suggestions: some(suggestions) }, children: [], executable: true },
+        CommandNode { kind: NodeKind.Argument { name: "target", parser: entity, properties: [2], suggestions: none }, children: [], restricted: true, redirect: some(1) },
+        // Even a non-minimal context key VarInt must survive a parser remap unchanged.
+        CommandNode { kind: NodeKind.Argument { name: "context", parser: 7, properties: [152, 0], suggestions: none }, children: [], executable: true },
+    ] }
+    var w = Writer.new()
+    write_packet(commands, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn command_ids() {
+    let packet = command_packet(24, 12)
+    var h = NetHooks()
+    check(h.server_remap.set(REGISTRY_COMMAND_ARGUMENT_TYPE, swap(24, 12)) == 0, "server parser swap")
+    check(client_packet(ConnHooks(), h, State.Play, packet.copy(), none, none)! == command_packet(12, 24), "server parser fallback")
+    for (target, entity) in [(12u32, 24), (200, 12)] {
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_COMMAND_ARGUMENT_TYPE, swap(24, target)) == 0, "client parser map")
+        check(client_packet(c, h, State.Play, packet.copy(), none, none)! == command_packet(i32.wrap(target), entity), "parser layout {target}")
+    }
+    var w = Writer.new()
+    write_packet(tree(4, 0), State.Play, mut w)
+    let vanilla = w.into_bytes()
+    check(client_packet(ConnHooks(), h, State.Play, vanilla.copy(), none, none)! != vanilla, "map vanilla command tree")
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, vanilla.copy(), none, none)! == vanilla, "unmapped vanilla command tree")
+    check(client_packet(client(9), NetHooks(), State.Play, vanilla.copy(), none, none)! == vanilla, "unrelated registry map")
+}
+
+fn result_template(w: mut Writer, item: i32, component: i32, remainder: i32? = none) {
+    w.varint(item)
+    w.varint(3)
+    if let nested = remainder {
+        w.raw([1, 1])
+        w.varint(nested)
+        result_template(mut w, item, component)
+        w.varint(component)
+        return
+    }
+    w.raw([1, 0])
+    w.varint(component)
+    w.varint(5) // Opaque plugin value, not an item ID.
+}
+
+fn recipes(item: i32, component: i32, remainder: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundUpdateRecipes.id(State.Play))
+    w.count(2)
+    for key in ["fuel", "input"] {
+        let set = ItemSet { key: Identifier.parse(String(key))!, items: [1, item, 3] }
+        set.write(mut w)
+    }
+    w.raw([2, 3, 1])
+    w.varint(item)
+    w.varint(5)
+    result_template(mut w, item, component, some(remainder))
+    w.varint(0)
+    w.string("rig:stone", 32767)
+    w.varint(5)
+    result_template(mut w, item, component)
+    return w.into_bytes()
+}
+
+fn book(item: i32, component: i32, ghost: bool) -> List<u8> {
+    var w = Writer.new()
+    if ghost {
+        w.varint(ClientboundPlaceGhostRecipe.id(State.Play))
+        w.varint(5)
+    } else {
+        w.varint(ClientboundRecipeBookAdd.id(State.Play))
+        w.raw([3, 5])
+    }
+    // Shapeless: a numeric ingredient, a named tag and a nested result.
+    w.raw([0, 2, 6, 2])
+    w.varint(item)
+    w.raw([6, 0])
+    w.string("rig:dyes", 32767)
+    w.raw([10, 2, 7, 3, 4])
+    w.varint(item)
+    w.varint(component)
+    w.raw([2, 5])
+    result_template(mut w, item, component)
+    w.raw([5])
+    result_template(mut w, item, component)
+    w.varint(4)
+    w.varint(item)
+    if not ghost {
+        // Group, category and placement ingredients, then the entry flags.
+        w.raw([5, 3, 1, 2, 2])
+        w.varint(item)
+        w.varint(0)
+        w.string("rig:dyes", 32767)
+        w.u8(3)
+        // Furnace display with fuel, station, cooking time and experience.
+        w.raw([6, 2, 4])
+        w.varint(item)
+        w.raw([1, 5])
+        result_template(mut w, item, component)
+        w.raw([4, 7])
+        w.varint(200)
+        w.f32(0.5f32)
+        w.raw([0, 4, 0, 1])
+        // A direct trim pattern must not shift the following station or replace flag.
+        w.varint(300)
+        w.raw([4, 0, 4])
+        w.varint(item)
+        w.raw([0, 8, 4])
+        w.varint(item)
+        w.raw([0, 0])
+        w.string("rig:trim", 32767)
+        w.nbt(Nbt.Str("Trim"))
+        w.bool(true)
+        w.varint(4)
+        w.varint(item)
+        w.raw([0, 5, 0, 2, 1])
+    }
+    return w.into_bytes()
+}
+
+fn icons(item: i32, component: i32, remainder: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundUpdateAdvancements.id(State.Play))
+    w.raw([1, 3])
+    for id in ["rig:root", "rig:hidden", "rig:child"] {
+        w.string(String(id), 32767)
+        w.bool(id != "rig:root")
+        if id != "rig:root" {
+            w.string("rig:root", 32767)
+        }
+        w.bool(id != "rig:hidden")
+        if id != "rig:hidden" {
+            w.nbt(Nbt.Str("Title"))
+            w.nbt(parse("\{text:description\}")!)
+            result_template(mut w, item, component, some(remainder))
+            w.varint(2)
+            w.i32(7)
+            w.string("rig:background", 32767)
+        }
+        w.raw([1, 1])
+        w.string("done", 32767)
+        w.bool(true)
+        w.f32(1.0f32)
+        w.f32(2.0f32)
+    }
+    w.varint(1)
+    w.string("rig:old", 32767)
+    w.varint(1)
+    w.string("rig:child", 32767)
+    w.varint(1)
+    w.string("done", 32767)
+    w.bool(true)
+    w.i64(12345)
+    w.bool(false)
+    return w.into_bytes()
+}
+
+fn displays(codecs: ItemCodecs, streams: Streams) {
+    let remainder = codecs.builtin_id("data_component_type", "minecraft:use_remainder")!
+    let shared = [recipes(5, 0, remainder), book(5, 0, false), book(5, 0, true), icons(5, 0, remainder)]
+    for (item, component) in [(200, 0), (5, 201), (200, 201), (5, 0)] {
+        var c = ConnHooks()
+        if item != 5 {
+            check(c.remap.set(REGISTRY_ITEM, swap(5, 200)) == 0, "display items")
+        }
+        if component != 0 {
+            var types = swap(0, 201)
+            types.extend(swap(u32.wrap(remainder), 202))
+            check(c.remap.set(REGISTRY_DATA_COMPONENT_TYPE, types) == 0, "display components")
+        }
+        let nested = if component == 0 { remainder } else { 202 }
+        let expected = [recipes(item, component, nested), book(item, component, false), book(item, component, true), icons(item, component, nested)]
+        for i in 0..shared.len() {
+            check(client_packet(c, NetHooks(), State.Play, shared[i].copy(), some(codecs.copy()), some(streams.copy()))! == expected[i], "display {i}: item {item}, component {component}")
+        }
+    }
+}
+
+fn attributes(first: i32, second: i32) -> List<u8> {
+    let modifier = SentModifier { id: Identifier.parse("test:bonus")!, amount: -0.125, operation: 2 }
+    let packet = ClientboundUpdateAttributes { entity_id: 5, attributes: [
+        SentAttribute { attribute: first, base: 12.5, modifiers: [modifier] },
+        SentAttribute { attribute: second, base: 3.0, modifiers: [] },
+    ] }
+    var w = Writer.new()
+    w.varint(ClientboundUpdateAttributes.id(State.Play))
+    packet.write(mut w)
+    return w.into_bytes()
+}
+
+fn attributes_and_stats() {
+    let packet = attributes(5, 9)
+    for (target, second) in [(9u32, 5), (200, 9)] {
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_ATTRIBUTE, swap(5, target)) == 0, "attribute-only map")
+        check(client_packet(c, NetHooks(), State.Play, packet.copy(), none, none)! == attributes(i32.wrap(target), second), "attribute snapshot {target}")
+    }
+    var c = ConnHooks()
+    check(c.remap.set(REGISTRY_BLOCK, swap(8, 9)) == 0, "mined map")
+    check(c.remap.set(REGISTRY_ITEM, swap(8, 200)) == 0, "used map")
+    check(c.remap.set(REGISTRY_ENTITY_TYPE, swap(8, 7)) == 0, "killed map")
+    let id = ClientboundAwardStats.id(State.Play)
+    // Mined uses the block ID, not its state. Custom values and all counts stay put.
+    let stats = play(id, [4, 0, 8, 8, 2, 8, 8, 6, 8, 8, 8, 8, 8])
+    let expected = play(id, [4, 0, 9, 8, 2, 200, 1, 8, 6, 7, 8, 8, 8, 8])
+    check(client_packet(c, NetHooks(), State.Play, stats, none, none)! == expected, "stat registry by type")
+}
+
+fn blast(particle: i32, sound: SoundHolder?) -> ClientboundExplode {
+    let dust = Particle { id: particle, option: [5, 6, 128, 1] }
+    let shown: List<BlastParticle> = [BlastParticle { particle: Particle { id: 3, option: [] }, scaling: 0.5, speed: 0.25, weight: 1 }, BlastParticle { particle: dust.copy(), scaling: 1.0, speed: 0.0, weight: 5 }]
+    return ClientboundExplode { center: Point { x: 1.0, y: 2.0, z: 3.0 }, radius: 4.0, block_count: 5, particle: some(dust), sound: sound.copy(), block_particles: shown }
+}
+
+fn encoded_blast(packet: ClientboundExplode) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundExplode.id(State.Play))
+    packet.write(mut w)
+    return w.into_bytes()
+}
+
+fn particle_packet(id: i32, option: List<u8>, cloud: bool = false) -> List<u8> {
+    if cloud {
+        var data = cloud_data(0)
+        data.set(CLOUD_PARTICLE, Value.RawParticle(id, option.copy()))
+        return play(ClientboundSetEntityData.id(State.Play), play(300, data.pack_non_default()!))
+    }
+    let packet = ClientboundLevelParticles { particle: Particle { id: id, option: option.copy() }, override_limiter: true, always_show: false, x: 9.0, y: 1.0, z: 2.0, x_dist: 0.5f32, y_dist: 0.0f32, z_dist: 0.0f32, x_speed: 0.25f32, y_speed: 0.25f32, z_speed: 0.25f32, count: 300, randomization: 0 }
+    var w = Writer.new()
+    write_packet(packet, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn block_particles(hooks: NetHooks) {
+    let names = builtin_entries(10)
+    var tested = 0
+    for i in 0..names.len() {
+        match names[i] {
+            "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {},
+            _ => continue,
+        }
+        tested += 1
+        let id = i32.wrap(i)
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_PARTICLE_TYPE, swap(u32.wrap(id), 200)) == 0, "particle type swap")
+        for cloud in [false, true] {
+            let shared = particle_packet(id, [9], cloud)
+            check(client_packet(ConnHooks(), hooks, State.Play, shared.copy(), none, none)! == particle_packet(id, [10], cloud), "{names[i]} block-only map cloud={cloud}")
+            check(client_packet(c, hooks, State.Play, shared.copy(), none, none)! == particle_packet(200, [10], cloud), "{names[i]} combined map cloud={cloud}")
+            check(client_packet(ConnHooks(), NetHooks(), State.Play, shared.copy(), none, none)! == shared, "unmapped {names[i]}")
+        }
+        let opaque = particle_packet(200, [9, 1, 0])
+        check(client_packet(c, hooks, State.Play, opaque, none, none)! == particle_packet(id, [9, 1, 0]), "client particle ID does not select option layout")
+        var source = blast(id, none)
+        source.particle = some(Particle { id: id, option: [9] })
+        source.block_particles[1].particle = Particle { id: id, option: [9] }
+        var expected = source.copy()
+        expected.particle = some(Particle { id: 200, option: [10] })
+        expected.block_particles[1].particle = Particle { id: 200, option: [10] }
+        check(encoded_blast(client_explosion(c, hooks, source, none, none)!) == encoded_blast(expected), "explosion {names[i]} options")
+    }
+    check(tested == 5, "block particle types")
+}
+
+fn explosions() {
+    let h = NetHooks()
+    let direct = SoundHolder { name: "test:direct", range: some(16.0) }
+    let sounds: List<SoundHolder?> = [some(SoundHolder { id: 6 }), some(direct), none]
+    for sound in sounds {
+        let source = blast(5, sound)
+        for target in [9u8, 200] {
+            let c = client(target)
+            let sent = client_explosion(c, h, source.copy(), none, none)!
+            let expected = if sound == sounds[0] { some(SoundHolder { id: i32(target) + 1 }) } else { sound.copy() }
+            check(client_packet(c, h, State.Play, encoded_blast(sent), none, none)! == encoded_blast(blast(i32(target), expected)), "explosion options and sound holder")
+        }
+        check(encoded_blast(client_explosion(ConnHooks(), h, source.copy(), none, none)!) == encoded_blast(source), "unmapped explosion")
+    }
+}
+
+fn menus() {
+    var c = client(200)
+    check(c.remap.set(REGISTRY_ENCHANTMENT, swap(5, 9)) == 0, "clue map")
+    let h = NetHooks()
+    let offers: List<i32> = [5, 5, 5, 5, 5, -1, 9, 5, 5, 5]
+    let expected: List<i16> = [5, 5, 5, 5, 9, -1, 5, 5, 5, 5]
+    for i in 0..offers.len() {
+        check(client_menu_slot(c, h, ENCHANTMENT_MENU, i, offers[i], offers, true) == some(expected[i]), "initial offer {i}")
+        check(client_menu_slot(c, h, ENCHANTMENT_MENU, i, offers[i], offers, false) == none, "unchanged offer {i}")
+    }
+    check(client_menu_slot(c, h, ENCHANTMENT_MENU, 5, 5, offers, false) == some(9), "changed clue")
+    check(client_menu_slot(c, h, ENCHANTMENT_MENU, 4, -1, offers, false) == some(-1), "removed clue")
+    let powers: List<i32> = [6, 6, 0]
+    for (i, value) in [(0usize, 6i16), (1, 201), (2, 0)] {
+        check(client_menu_slot(c, h, BEACON_MENU, i, powers[i], [], true) == some(value), "initial beacon {i}")
+        check(client_menu_slot(c, h, BEACON_MENU, i, powers[i], powers, false) == none, "unchanged beacon {i}")
+    }
+    check(client_menu_slot(c, h, BEACON_MENU, 2, 6, powers, false) == some(201), "changed secondary")
+    check(client_menu_slot(c, h, BEACON_MENU, 1, 0, powers, false) == some(0), "removed primary")
+    check(client_menu_slot(c, h, FURNACE_MENU, 1, 6, [], true) == some(6), "other menu")
+}
+
+fn swap(a: u32, b: u32) -> List<u8> {
+    var bytes = List<u8>()
+    for v in [a, b, b, a] {
+        for shift in [0u32, 8, 16, 24] {
+            bytes.push(u8.wrap(v >> shift))
+        }
+    }
+    return bytes
+}
+
+fn wire_limits() {
+    for (key, last) in [(REGISTRY_ITEM, 2147483647u32), (REGISTRY_SOUND_EVENT, 2147483646), (REGISTRY_ENCHANTMENT, 32767), (REGISTRY_MOB_EFFECT, 32766)] {
+        var h = NetHooks()
+        var c = ConnHooks()
+        var actions = NetActions()
+        check(h.server_remap.set(key, swap(5, last)) == 0, "largest wire ID for {key}")
+        check(c.remap.set_for_client(h.server_remap, key, swap(5, 9)) == 0, "client map for {key}")
+        for target in [last + 1, u32.MAX] {
+            let invalid = swap(5, target)
+            check(actions.remap_with(h.server_remap, key, invalid) != 0 and actions.remaps.is_empty(), "reject {target} before queueing")
+            check(c.remap.set_for_client(h.server_remap, key, invalid) != 0 and h.server_remap.set(key, invalid) != 0, "reject {target} for {key}")
+            check(c.network_id(h, key, 5) == 9 and h.server_remap.apply(key, 5) == last, "keep valid wire IDs")
+        }
+    }
+}
+
+fn block_packet(id: i32, value: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(id)
+    w.i64(42)
+    if id == ClientboundSectionBlocksUpdate.id(State.Play) {
+        w.count(1)
+        w.varlong((i64(value) << 12) | 4033)
+    } else {
+        if id == ClientboundBlockEvent.id(State.Play) {
+            w.raw([8, 9])
+        }
+        w.varint(value)
+    }
+    return w.into_bytes()
+}
+
+fn level_event(kind: i32, data: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundLevelEvent.id(State.Play))
+    w.i32(kind)
+    w.i64(42)
+    w.i32(data)
+    w.bool(true)
+    return w.into_bytes()
+}
+
+fn display_packet(state: i32, dirty: bool) -> List<u8> {
+    var data = block_display_data(0)
+    data.set_loaded(220, some(Nbt.Str("display")), false, true)
+    data.set(DISPLAY_TRANSLATION, Value.Vector(1.0f32, 2.0f32, 3.0f32))
+    _ = data.pack_dirty()
+    data.set(DISPLAY_BLOCK_STATE, Value.Number(state))
+    let fields = if dirty { data.pack_dirty()! } else { data.pack_non_default()! }
+    return play(ClientboundSetEntityData.id(State.Play), play(300, fields))
+}
+
+fn enderman_packet(state: i32, particles: List<(i32, i32?)>, dirty: bool) -> List<u8> {
+    var data = enderman_data()
+    data.set(EFFECT_PARTICLES, Value.Particles(particles.copy()))
+    if dirty {
+        data.set(SLEEPING_POS, Value.Pos(1, 64, 2))
+    }
+    data.set(MONSTER_OWN, Value.Number(state))
+    let fields = if dirty { data.pack_dirty()! } else { data.pack_non_default()! }
+    return play(ClientboundSetEntityData.id(State.Play), play(300, fields))
+}
+
+fn living_metadata(hooks: NetHooks) {
+    var effects = List<(i32, i32?)>()
+    var mapped = List<(i32, i32?)>()
+    let facts = effect_facts()
+    let colored = facts[0].particle
+    for effect in facts {
+        let (id, color) = effect.particle_of(false)
+        effects.push((id, color))
+        mapped.push((if id == colored { 200 } else { id }, color))
+    }
+    var recipient = ConnHooks()
+    check(recipient.remap.set(REGISTRY_PARTICLE_TYPE, swap(u32.wrap(colored), 200)) == 0, "living particle map")
+    for dirty in [false, true] {
+        let packet = enderman_packet(9, effects, dirty)
+        check(client_packet(ConnHooks(), hooks, State.Play, packet.copy(), none, none)! == enderman_packet(10, effects, dirty), "carried block after visible effects dirty={dirty}")
+        check(client_packet(recipient, hooks, State.Play, packet.copy(), none, none)! == enderman_packet(10, mapped, dirty), "particle colors and carried block dirty={dirty}")
+        check(client_packet(recipient, NetHooks(), State.Play, packet.copy(), none, none)! == enderman_packet(9, mapped, dirty), "particle-only map dirty={dirty}")
+        check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet, "unmapped enderman dirty={dirty}")
+    }
+    let unknown = enderman_packet(9, [(999, some(42))], false)
+    check(client_packet(ConnHooks(), hooks, State.Play, unknown.copy(), none, none)! == unknown, "unknown particle leaves the metadata tail opaque")
+    var cloud = cloud_data(colored)
+    cloud.set(CLOUD_PARTICLE, Value.Particle(colored, some(12345)))
+    let shared = play(ClientboundSetEntityData.id(State.Play), play(300, cloud.pack_non_default()!))
+    cloud.set(CLOUD_PARTICLE, Value.Particle(200, some(12345)))
+    let expected = play(ClientboundSetEntityData.id(State.Play), play(300, cloud.pack_non_default()!))
+    check(client_packet(recipient, NetHooks(), State.Play, shared.copy(), none, none)! == expected, "cloud particle keeps its option bytes")
+    let frame = frame_pairing(1, 0)
+    check(client_packet(recipient, NetHooks(), State.Play, frame.copy(), none, none)! == frame, "particle-only map needs no item codecs")
+}
+
+fn villager_packet(zombie: bool, dirty: bool, profession: i32, particle: i32) -> List<u8> {
+    var data = if zombie { zombie_villager_data() } else { villager_data() }
+    let at = if zombie { MONSTER_OWN + 5 } else { OWN + 1 }
+    data.set(EFFECT_PARTICLES, Value.Particles([(particle, some(12345))]))
+    data.set(at + 1, Value.Bool(true))
+    _ = data.pack_dirty()
+    data.set(at, Value.Villager(3, profession, 3))
+    let fields = if dirty { data.pack_dirty()! } else { data.pack_non_default()! }
+    return play(ClientboundSetEntityData.id(State.Play), play(300, fields))
+}
+
+fn villager_metadata() {
+    let particle = effect_facts()[0].particle
+    var recipient = ConnHooks()
+    check(recipient.remap.set(REGISTRY_VILLAGER_PROFESSION, swap(3, 200)) == 0, "profession map")
+    var hooks = NetHooks()
+    check(hooks.server_remap.set(REGISTRY_PARTICLE_TYPE, swap(u32.wrap(particle), 201)) == 0, "particle map")
+    for zombie in [false, true] {
+        for dirty in [false, true] {
+            let packet = villager_packet(zombie, dirty, 3, particle)
+            let label = "villager zombie={zombie} dirty={dirty}"
+            check(client_packet(recipient, NetHooks(), State.Play, packet.copy(), none, none)! == villager_packet(zombie, dirty, 200, particle), "{label} maps only profession")
+            check(client_packet(recipient, hooks, State.Play, packet.copy(), none, none)! == villager_packet(zombie, dirty, 200, 201), "{label} combined maps")
+            check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet, "{label} unmapped")
+        }
+    }
+}
+
+fn blocks() {
+    let s = State.Play
+    var h = NetHooks()
+    check(h.server_remap.set(REGISTRY_BLOCK, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]) == 0, "identity zero and same-width alias")
+    check(h.server_remap.block_state_id(0) == some(0) and h.server_remap.block_state_id(1) == some(2), "preserve zero and alias stone")
+    check(h.server_remap.set(REGISTRY_BLOCK, swap(8, 9)) == 0, "block swap")
+    check(h.server_remap.set(REGISTRY_BLOCK, swap(0, 1)) != 0, "reject server swap with absent state")
+    check(h.server_remap.set(REGISTRY_BLOCK, [1, 0, 0, 0, 0, 0, 0, 0]) != 0, "reject alias to absent state")
+    block_particles(h)
+    living_metadata(h)
+    let event = ClientboundBlockEvent.id(s)
+    check(client_packet(ConnHooks(), h, s, block_packet(event, 8), none, none)! == block_packet(event, 9), "event uses block ID")
+    for kind in [2001, 2014, 3008] {
+        check(client_packet(ConnHooks(), h, s, level_event(kind, 9), none, none)! == level_event(kind, 10), "event {kind} keeps property offset")
+    }
+    check(client_packet(ConnHooks(), h, s, level_event(2002, 9), none, none)! == level_event(2002, 9), "unrelated event data")
+    for id in [ClientboundBlockUpdate.id(s), ClientboundAddTransientBlock.id(s), ClientboundSectionBlocksUpdate.id(s)] {
+        for (from, to) in [(8, 9), (9, 10), (10, 8), (11, 11)] {
+            check(client_packet(ConnHooks(), h, s, block_packet(id, from), none, none)! == block_packet(id, to), "state {from} in {id}")
+        }
+    }
+    let base = u32.wrap(first_states().len())
+    var plugins = PluginRegistries.new([base], STATE_COUNT)
+    for (name, snbt) in [("a", "\{properties:\{level:[0,1,2]\}\}"), ("b", "\{\}")] {
+        var definition = List<u8>()
+        parse(String(snbt))!.write_any(mut definition)!
+        let (status, _) = plugins.register(1, "test", REGISTRY_BLOCK, String(name), definition)
+        check(status == 0, plugins.last_error)
+    }
+    plugins.freeze()
+    var hooks = NetHooks { server_remap: plugins.server_remap.copy() }
+    var actions = NetActions()
+    let invalid = swap(base, 5000)
+    check(actions.remap_with(hooks.server_remap, REGISTRY_BLOCK, swap(0, 1)) != 0 and actions.remaps.is_empty(), "reject absent state before queueing")
+    check(actions.remap_with(hooks.server_remap, REGISTRY_BLOCK, invalid) != 0 and actions.remaps.is_empty(), "reject unknown client layout before queueing")
+    check(actions.remap_with(hooks.server_remap, REGISTRY_BLOCK, swap(base, base + 1)) == 0, "custom state map")
+    var c = ConnHooks()
+    _ = hooks.apply(mut c, 1, 0, actions)
+    check(c.remap.set_for_client(hooks.server_remap, REGISTRY_BLOCK, swap(0, 1)) != 0, "reject absent state without replacing connection map")
+    check(c.remap.set_for_client(hooks.server_remap, REGISTRY_BLOCK, invalid) != 0, "reject without replacing connection map")
+    let first = i32.wrap(STATE_COUNT)
+    let block = ClientboundBlockUpdate.id(s)
+    check(client_packet(c, hooks, s, block_packet(block, first + 2), none, none)! == block_packet(block, first + 3), "custom property offset")
+    for dirty in [false, true] {
+        let shared = display_packet(first + 2, dirty)
+        check(client_packet(c, hooks, s, shared.copy(), none, none)! == display_packet(first + 3, dirty), "block display dirty={dirty}")
+        check(client_packet(ConnHooks(), hooks, s, shared.copy(), none, none)! == shared, "shared block display dirty={dirty}")
+    }
+    let data = ClientboundSetEntityData.id(s)
+    let cart = play(data, [4, 11, 15, 9, 12, 1, 6, 13, 15, 0, 14, 99, 23, 14, 9, 255])
+    let mapped_cart = play(data, [4, 11, 15, 10, 12, 1, 6, 13, 15, 0, 14, 99, 23, 14, 9, 255])
+    check(client_packet(ConnHooks(), h, s, cart.copy(), none, none)! == mapped_cart, "optional state, absent state and opaque tail")
+    let falling = FallingBlock.fall(42, 7, 1, 64, 3, STATE_COUNT + 2, Nbt.End)
+    let tr = Tracker.of_falling(falling.body, none)
+    check(client_falling_body(c, hooks, tr, falling, 5)! == tr.add_entity_with(falling.body, 5, first + 3), "falling state keeps property offset")
+    check(client_falling_body(ConnHooks(), hooks, tr, falling, 5)! == tr.add_entity_with(falling.body, 5, first + 2), "unmapped falling state")
+    let arrow = Body.made(43, 8, 1.0, 64.0, 3.0, 0.5f32, 0.5f32, 0.1f32, 0.05)
+    let projectile = Tracker.of_arrow(arrow, none)
+    let add = ClientboundAddEntity.id(s)
+    let owner = first + 2
+    check(c.remap.set(REGISTRY_ENTITY_TYPE, swap(6, 200)) == 0, "projectile type map")
+    let original = play(arrow.id, projectile.add_entity_with(arrow, 6, owner))
+    let expected = play(arrow.id, projectile.add_entity_with(arrow, 200, owner))
+    check(client_packet(c, hooks, s, play(add, original), none, none)! == play(add, expected), "projectile keeps owner ID")
+    check(hooks.server_remap.set(REGISTRY_BLOCK, swap(base, base + 1)) == 0, "server custom map")
+    check(hooks.server_remap.set(REGISTRY_BLOCK, invalid) != 0, "reject without replacing server map")
+    check(hooks.server_remap.set(REGISTRY_BLOCK, [8, 0, 0, 0, 9, 0, 0, 0]) != 0, "alias cannot change state width")
+    check(client_packet(ConnHooks(), hooks, s, block_packet(block, first + 3), none, none)! == block_packet(block, first), "server custom state")
+}
+
+fn chunk(state: i32, kind: i32 = -1) -> List<u8> {
+    var sections = Writer.new()
+    for bits in [0u8, 4, 16] {
+        sections.i32(42)
+        sections.u8(bits)
+        if bits == 16 {
+            for _ in 0..1024 {
+                sections.i64(i64(state) | (i64(state) << 48))
+            }
+        } else {
+            if bits == 4 {
+                sections.varint(2)
+                sections.varint(0)
+            }
+            sections.varint(state)
+            if bits == 4 {
+                for _ in 0..256 {
+                    sections.i64(5)
+                }
+            }
+        }
+        sections.u8(0)
+        sections.varint(5)
+    }
+    var w = Writer.new()
+    w.varint(ClientboundLevelChunkWithLight.id(State.Play))
+    w.i64(5)
+    w.varint(1)
+    w.varint(3)
+    w.varint(1)
+    w.i64(5)
+    w.byte_array(sections.into_bytes())
+    if kind < 0 {
+        w.count(0)
+    } else {
+        w.count(3)
+        for i in 0..3 {
+            w.u8(5)
+            w.i16(-64)
+            w.varint(if i == 1 { 3 } else { kind })
+            if i == 1 {
+                w.u8(0)
+            } else {
+                // A compound in wire order, not hash order.
+                w.raw([10, 1, 0, 1, 122, 5, 1, 0, 1, 97, 5, 0])
+            }
+        }
+    }
+    w.raw([0, 0, 1, 5, 0, 0, 0])
+    return w.into_bytes()
+}
+
+fn block_entities() {
+    let server = chunk(9, 5)
+    let body = compress(server, 256)!
+    let id = ClientboundBlockEntityData.id(State.Play)
+    let update = play(id, [0, 0, 0, 0, 0, 0, 0, 5, 5, 10, 1, 0, 1, 97, 5, 0])
+    for target in [9u32, 200] {
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_BLOCK_ENTITY_TYPE, swap(5, target)) == 0, "block entity map")
+        check(mapped_chunks(c, NetHooks()), "block entity map bypasses shared chunks")
+        let plain = plain_chunk(body.copy(), 256, none)!
+        check(client_packet(c, NetHooks(), State.Play, plain, none, none)! == chunk(9, i32.wrap(target)), "compressed block entities {target}")
+        var expected = Writer.new()
+        expected.i64(5)
+        expected.varint(i32.wrap(target))
+        expected.raw([10, 1, 0, 1, 97, 5, 0])
+        check(client_packet(c, NetHooks(), State.Play, update.copy(), none, none)! == play(id, expected.into_bytes()), "block entity update {target}")
+    }
+    check(plain_chunk(body, 256, none)! == server, "cached chunk still uses server IDs")
+}
+
+fn chunks() {
+    let server = chunk(9)
+    let body = compress(server, 256)!
+    for (target, expected) in [(9u32, 10), (7, 8)] {
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_BLOCK, swap(8, target)) == 0, "block map")
+        let plain = plain_chunk(body.copy(), 256, none)!
+        check(client_packet(c, NetHooks(), State.Play, plain, none, none)! == chunk(expected), "cached chunk {target}")
+        check(client_packet(c, NetHooks(), State.Play, mixed(true, 9, 0), none, none)! == mixed(true, expected, 0), "mixed chunk with block-only map")
+    }
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, server.copy(), none, none)! == server, "unchanged chunk")
+    var biomes = ConnHooks()
+    check(biomes.remap.set(REGISTRY_BIOME, swap(0, 400)) == 0, "biome map")
+    for full in [true, false] {
+        check(client_packet(biomes, NetHooks(), State.Play, mixed(full, 9, 0), none, none)! == mixed(full, 9, 400), "mixed biome palettes")
+    }
+    var registry = Registry.new(Identifier.parse("worldgen/biome")!, true)
+    for i in 0..512 {
+        registry.add(Identifier.parse("base:b{i}")!, none)
+        registry.contents.push([10, 0])
+    }
+    let regs = Registries { builtin: [], synced: [registry] }
+    var plugins = PluginRegistries.of(regs, 0)
+    let (status, _) = plugins.register(1, "test", REGISTRY_BIOME, "extra", [10, 0])
+    check(status == 0, plugins.last_error)
+    plugins.freeze()
+    let hooks = NetHooks { server_remap: plugins.server_remap.copy() }
+    let config = Configuration.with_plugins("calcite", [], [], regs, [], some(Shared(plugins)))!
+    var rd = Reader.new(config.full[0].copy())
+    _ = rd.varint()!
+    check(ClientboundRegistryData.read(mut rd)!.entries.len() == 513, "synchronized biome count")
+    check(mapped_chunks(ConnHooks(), hooks), "bypass compressed pack-only chunks")
+    check(biomes.remap.set(REGISTRY_BIOME, swap(0, 512)) == 0, "map to plugin biome")
+    for full in [true, false] {
+        let packet = mixed(full, 9, 0)
+        check(client_packet(ConnHooks(), hooks, State.Play, packet.copy(), none, none)! == mixed(full, 9, 0, 513), "global biome width without remapping")
+        check(client_packet(biomes, hooks, State.Play, packet.copy(), none, none)! == mixed(full, 9, 512, 513), "global biome width with remapping")
+    }
+}
+
+fn mixed(full: bool, state: i32, first: u32, count: u32 = 512) -> List<u8> {
+    var data = Writer.new()
+    for n in [2usize, 16, 256, 300] {
+        if full {
+            data.i32(12)
+            data.u8(0)
+            data.varint(state)
+        }
+        var values = List<u32>()
+        for i in 0..BIOME_ENTRIES {
+            values.push(if i % n == 0 { first } else { u32.wrap(i % n) })
+        }
+        let container = BiomeContainer.from_values(first, count, values)
+        var encoded = List<u8>()
+        container.write(mut encoded)
+        data.raw(encoded)
+    }
+    var w = Writer.new()
+    if full {
+        w.varint(ClientboundLevelChunkWithLight.id(State.Play))
+        w.i64(42)
+        w.count(0)
+    } else {
+        w.varint(ClientboundChunksBiomes.id(State.Play))
+        w.count(1)
+        w.i64(42)
+    }
+    w.byte_array(data.into_bytes())
+    if full {
+        w.raw([0, 0, 0, 0, 0, 0, 0])
+    }
+    return w.into_bytes()
+}
+
+fn spawn(login: bool, dimension: i32) -> List<u8> {
+    let info = SpawnInfo { dimension_type: dimension, dimension: Identifier.parse("overworld")!, game_type: GameType.Survival, previous_game_type: PreviousGameType { mode: none }, is_flat: false, last_death_location: none, portal_cooldown: 2, sea_level: 63 }
+    var w = Writer.new()
+    if login {
+        w.varint(ClientboundLogin.id(State.Play))
+        let packet = ClientboundLogin { player_id: 1, hardcore: false, levels: [info.dimension.copy()], max_players: 20, chunk_radius: 8, simulation_distance: 6, reduced_debug_info: false, show_death_screen: true, do_limited_crafting: false, spawn: info, online_mode: true, enforces_secure_chat: false }
+        packet.write(mut w)
+    } else {
+        w.varint(ClientboundRespawn.id(State.Play))
+        let packet = ClientboundRespawn { spawn: info, data_to_keep: 3 }
+        packet.write(mut w)
+    }
+    return w.into_bytes()
+}
+
+fn synchronized_maps() {
+    var plugins = PluginRegistries.new([], 0)
+    let key = REGISTRY_BIOME
+    let (status, _) = plugins.register(1, "test", key, "extra", [10, 0])
+    check(status == 0, plugins.last_error)
+    check(plugins.server_remap.set(key, swap(0, 2)) == 0, "pack sizes not known yet")
+    check(plugins.server_remap.set(REGISTRY_DAMAGE_TYPE, swap(0, 1)) == 0, "provisional map")
+    var biome = Registry.new(Identifier.parse("worldgen/biome")!, true)
+    biome.add(Identifier.parse("plains")!, none)
+    biome.add(Identifier.parse("desert")!, none)
+    plugins.bind_packs(Registries { builtin: [], synced: [biome] })
+    plugins.freeze()
+    var h = NetHooks { server_remap: plugins.server_remap.copy() }
+    check(not h.server_remap.has(REGISTRY_DAMAGE_TYPE), "drop provisional map outside final registry")
+    check(h.server_remap.apply(key, 0) == 2, "pack and custom entries count")
+    var c = ConnHooks()
+    var actions = NetActions()
+    check(actions.remap_with(h.server_remap, key, swap(1, 2)) == 0, "connection swap with custom entry")
+    _ = h.apply(mut c, 1, 0, actions)
+    let collision: List<u8> = [0, 0, 0, 0, 1, 0, 0, 0]
+    for invalid in [collision, swap(0, 3)] {
+        var refused = NetActions()
+        check(refused.remap_with(h.server_remap, key, invalid) != 0 and refused.remaps.is_empty(), "reject before queueing")
+        check(c.remap.set_for_client(h.server_remap, key, invalid) != 0, "reject invalid connection map")
+        check(h.server_remap.set(key, invalid) != 0, "reject invalid server map")
+        check(c.network_id(h, key, 2) == 1 and h.server_remap.apply(key, 2) == 0, "retain both valid maps")
+    }
+}
+
+fn enchanted_stacks(regs: Registries, streams: Streams) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundContainerSetContent.id(State.Play))
+    w.raw([1, 0, 2])
+    for (item, component) in [("diamond_sword", "enchantments"), ("enchanted_book", "stored_enchantments")] {
+        let stack = parse("\{id:\"minecraft:{item}\",components:\{\"minecraft:{component}\":\{\"minecraft:base\":3,\"test:custom\":150\}\}\}")!
+        streams.write_stack(some(stack), Json.Null, regs, mut w)
+    }
+    w.varint(0)
+    check(w.problem() == none, "write enchanted stacks")
+    return w.into_bytes()
+}
+
+fn enchantments(packet: List<u8>) {
+    var c = ConnHooks()
+    check(c.remap.set(REGISTRY_ENCHANTMENT, swap(0, 1)) == 0, "enchantment-only map")
+    let streams = Streams.new()
+    var server = List<u8>()
+    var codecs: ItemCodecs? = none
+    for recipient in [ConnHooks(), c] {
+        var rd = Reader.new(client_packet(recipient, NetHooks(), State.Configuration, packet.copy(), none, none)!)
+        _ = rd.varint()!
+        let data = ClientboundRegistryData.read(mut rd)!
+        var reg = Registry.new(Identifier.parse("enchantment")!, true)
+        for entry in data.entries {
+            reg.add(entry.id.copy(), none)
+            reg.contents.push([10, 0])
+        }
+        let regs = Registries { synced: [reg], builtin: builtin_registries() }
+        let expected = enchanted_stacks(regs, streams)
+        if server.is_empty() {
+            server = expected.copy()
+            codecs = some(ItemCodecs.new(Shared(regs)))
+        } else {
+            check(expected != server, "configuration reversed enchantment IDs")
+        }
+        check(client_packet(recipient, NetHooks(), State.Play, server.copy(), codecs, some(streams.copy()))! == expected, "enchantment keys match configuration, levels unchanged")
+    }
+}
+
+fn configuration() {
+    let packs: List<KnownPack?> = [some(KnownPack { namespace: "minecraft", id: "core", version: "26.4" })]
+    let keys = [REGISTRY_BIOME, REGISTRY_ENCHANTMENT, REGISTRY_DAMAGE_TYPE, REGISTRY_DIMENSION_TYPE]
+    var r = Registries { synced: [], builtin: [] }
+    for key in keys {
+        let (path, _) = registry_name(key)
+        var reg = Registry.new(Identifier.parse(path)!, true)
+        reg.add(Identifier.parse("base")!, some(0))
+        reg.contents.push([10, 0])
+        r.synced.push(reg)
+    }
+    let original = Configuration.new("calcite", [], [], r, packs)
+    var plugins = PluginRegistries.of(r, 0)
+    let empty = Configuration.with_plugins("calcite", [], [], r, packs, some(Shared(plugins.copy())))!
+    check(original.full == empty.full and original.synced == empty.synced, "no plugins")
+    var definition = List<u8>()
+    parse("\{value:5\}")!.write_any(mut definition)!
+    let (too_long, _) = plugins.register(1, "test", REGISTRY_BIOME, "x".repeat(32763), definition)
+    check(too_long != 0 and plugins.custom_count(REGISTRY_BIOME) == 0, "reject oversized qualified name before assigning an ID")
+    var invalid = r.copy()
+    invalid.synced[0].add(Identifier.parse("x".repeat(32768))!, none)
+    invalid.synced[0].contents.push([10, 0])
+    if let ok(_) = Configuration.with_plugins("calcite", [], [], invalid, packs, none) {
+        panic("published registry after writer failure")
+    }
+    for key in keys {
+        let (status, _) = plugins.register(1, "test", key, "test:custom", definition)
+        check(status == 0, plugins.last_error)
+    }
+    for known in [true, false] {
+        var selected = r.copy()
+        selected.synced[0].add(Identifier.parse("test:custom")!, if known { some(0) } else { none })
+        selected.synced[0].contents.push([10, 0])
+        var duplicate = plugins.copy()
+        duplicate.bind_packs(selected)
+        duplicate.freeze()
+        match Configuration.with_plugins("calcite", [], [], selected, packs, some(Shared(duplicate))) {
+            ok(_) => panic("duplicate pack and plugin key accepted"),
+            err(e) => check(e.contains("test:custom") and e.contains("worldgen/biome"), "duplicate diagnostic"),
+        }
+    }
+    plugins.freeze()
+    r.synced[0].tags.push(Tag { name: Identifier.parse("test:places")!, values: [1, 0] })
+    var config = Configuration.with_plugins("calcite", [], [], r, packs, some(Shared(plugins)))!
+    enchantments(config.synced[1])
+    let s = State.Configuration
+    for i in 0..keys.len() {
+        for known in [true, false] {
+            let packet = if known { config.synced[i].copy() } else { config.full[i].copy() }
+            var rd = Reader.new(packet)
+            check(rd.varint()! == ClientboundRegistryData.id(s), "registry packet")
+            let data = ClientboundRegistryData.read(mut rd)!
+            check(rd.left() == 0 and data.entries.len() == 2, "registry count")
+            check((data.entries[0].data == none) == known, "pack omission")
+            check(data.entries[1].id.to_string() == "test:custom" and data.entries[1].data != none, "plugin data")
+        }
+    }
+    var c = ConnHooks()
+    for i in 0..keys.len() {
+        check(c.remap.set(keys[i], swap(0, 1)) == 0, "swap")
+        var swapped = Reader.new(client_packet(c, NetHooks(), s, config.synced[i].copy(), none, none)!)
+        _ = swapped.varint()!
+        let data = ClientboundRegistryData.read(mut swapped)!
+        check(data.entries[0].id.to_string() == "test:custom" and data.entries[1].data == none, "swapped pack")
+    }
+    for login in [true, false] {
+        check(client_packet(c, NetHooks(), State.Play, spawn(login, 1), none, none)! == spawn(login, 0), "spawn dimension type")
+    }
+    let damage = ClientboundDamageEvent.id(State.Play)
+    check(client_packet(c, NetHooks(), State.Play, play(damage, [1, 1, 1, 1, 0]), none, none)! == play(damage, [1, 0, 1, 1, 0]), "damage type")
+    var tags = Reader.new(client_packet(c, NetHooks(), s, config.synced[keys.len()].copy(), none, none)!)
+    _ = tags.varint()!
+    let update = ClientboundUpdateTags.read(mut tags)!
+    check(update.registries[0].tags[0].ids == [0, 1], "swapped tag")
+    let before = config.synced.copy()
+    if let ok = config.reoffer(invalid, []) {
+        panic("published invalid reoffer")
+    }
+    check(config.synced == before and config.known.len() == 1, "failed reoffer leaves cache intact")
+    config.reoffer(r, [])!
+    check(config.synced == config.full, "reoffer preserves plugin entries")
+}
+
+fn stack_packet(codecs: ItemCodecs, kind: i32, item: i32, speed: i32, preview: i32, remainder: i32) -> List<u8> {
+    var w = Writer.new()
+    if kind == 0 {
+        w.varint(ClientboundSetCursorItem.id(State.Play))
+    } else {
+        w.varint(ClientboundSetEntityData.id(State.Play))
+        w.varint(300)
+        if kind == 1 {
+            // Pairing: flags, air, custom name, visibility, silence, floating and frozen ticks.
+            w.raw([0, 0, 5, 1, 1, 172, 2, 2, 6, 1])
+            w.nbt(Nbt.Str("gear"))
+            w.raw([3, 8, 1, 4, 8, 1, 5, 8, 1, 7, 1, 8])
+        }
+        w.raw([8, 7])
+    }
+    w.varint(2)
+    w.varint(if kind == 0 { 2 } else { item })
+    w.raw([1, 0])
+    for name in ["bundle_contents", "charged_projectiles", "container", "pot_decorations", "use_remainder"] {
+        w.varint(if name == "use_remainder" { remainder } else { codecs.builtin_id("data_component_type", "minecraft:{name}")! })
+        if name == "container" {
+            w.raw([2, 0, 1])
+        } else if name == "pot_decorations" {
+            w.raw([0, 0, 0, 1])
+        } else if name != "use_remainder" {
+            w.u8(1)
+        }
+        w.varint(item)
+        w.varint(3)
+        if name == "use_remainder" {
+            w.raw([2, 1])
+            w.varint(speed)
+            w.varint(1)
+            w.varint(codecs.builtin_id("data_component_type", "test:raw")!)
+            w.nbt(Nbt.ByteArray([1, 3, 1, 0, 0, 1, 8, 7]))
+            w.varint(preview)
+        } else {
+            w.raw([1, 0])
+        }
+    }
+    if kind != 0 {
+        w.u8(255)
+    }
+    return w.into_bytes()
+}
+
+fn adventure_packet(codecs: ItemCodecs, item: i32, speed: i32, preview: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundContainerSetContent.id(State.Play))
+    w.raw([1, 0, 2, 1, 2, 2, 0])
+    for name in ["can_break", "can_place_on"] {
+        w.varint(codecs.builtin_id("data_component_type", "minecraft:{name}")!)
+        // Two predicates, with a state matcher and opaque NBT before the first exact map.
+        w.raw([2, 0, 1, 1])
+        w.string("axis", 32767)
+        w.bool(true)
+        w.string("x", 32767)
+        w.bool(true)
+        w.nbt(parse("\{data:[0,1,2]\}")!)
+        w.varint(3)
+        w.varint(speed)
+        w.varint(300)
+        w.varint(preview)
+        w.u8(255)
+        w.varint(codecs.builtin_id("data_component_type", "minecraft:use_remainder")!)
+        w.varint(item)
+        w.raw([1, 1, 1])
+        w.varint(speed)
+        w.varint(200)
+        w.varint(preview)
+        w.raw([2, 1, 0])
+        w.nbt(Nbt.ByteArray([0, 2, 1, 0]))
+        w.bool(false)
+        w.varint(speed)
+        w.nbt(Nbt.Int(42))
+        w.raw([0, 0, 0, 0, 0])
+    }
+    w.varint(3)
+    w.varint(item)
+    w.raw([0, 0, 0])
+    return w.into_bytes()
+}
+
+fn registry_stack(codecs: ItemCodecs, key: u32, to: i32) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundContainerSetContent.id(State.Play))
+    w.raw([1, 0, 2, 1, 2, 12, 0])
+    for name in ["can_break", "can_place_on"] {
+        w.varint(codecs.builtin_id("data_component_type", "minecraft:{name}")!)
+        w.raw([2, 1, 3])
+        w.varint(if key == REGISTRY_BLOCK { to } else { 8 })
+        w.raw([1, 0, 0, 0, 0, 1, 0])
+        w.string("minecraft:logs", 32767)
+        w.raw([0, 0, 0, 0])
+    }
+    w.varint(codecs.builtin_id("data_component_type", "minecraft:repairable")!)
+    w.varint(2)
+    w.varint(if key == REGISTRY_ITEM { to } else { 8 })
+    w.varint(codecs.builtin_id("data_component_type", "minecraft:tooltip_display")!)
+    w.raw([1, 0, 2])
+    w.varint(if key == REGISTRY_DATA_COMPONENT_TYPE { to } else { 0 })
+    w.varint(2)
+    w.varint(codecs.builtin_id("data_component_type", "minecraft:attribute_modifiers")!)
+    w.varint(1)
+    w.varint(if key == REGISTRY_ATTRIBUTE { to } else { 8 })
+    w.string("minecraft:base", 32767)
+    w.f64(8.0)
+    w.raw([0, 0, 1])
+    w.varint(codecs.builtin_id("data_component_type", "minecraft:potion_contents")!)
+    w.bool(true)
+    w.varint(if key == REGISTRY_POTION { to } else { 8 })
+    w.raw([0, 1])
+    w.varint(if key == REGISTRY_MOB_EFFECT { to } else { 8 })
+    w.raw([1, 8, 0, 1, 1, 0, 0])
+    w.varint(codecs.builtin_id("data_component_type", "minecraft:break_sound")!)
+    w.varint(if key == REGISTRY_SOUND_EVENT { to + 1 } else { 9 })
+    w.varint(codecs.builtin_id("data_component_type", "minecraft:consumable")!)
+    w.f32(1.0f32)
+    w.raw([1, 1, 0])
+    w.string("test:direct", 32767)
+    w.raw([1, 8, 0, 0, 0, 1, 0])
+    w.varint(codecs.builtin_id("data_component_type", "minecraft:damage_resistant")!)
+    w.varint(2)
+    w.varint(if key == REGISTRY_DAMAGE_TYPE { to } else { 8 })
+    for (name, registry) in [("entity_data", REGISTRY_ENTITY_TYPE), ("block_entity_data", REGISTRY_BLOCK_ENTITY_TYPE)] {
+        w.varint(codecs.builtin_id("data_component_type", "minecraft:{name}")!)
+        w.varint(if key == registry { to } else { 8 })
+        w.nbt(parse("\{z:8,a:[8,9,0]\}")!)
+    }
+    // Opaque plugin byte, following slot and carried stack.
+    w.raw([2, 8, 3, 2, 0, 0, 0])
+    return w.into_bytes()
+}
+
+fn registry_stacks(codecs: ItemCodecs, streams: Streams) {
+    let shared = registry_stack(codecs, REGISTRY_ITEM, 8)
+    for key in [REGISTRY_BLOCK, REGISTRY_ITEM, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ATTRIBUTE, REGISTRY_POTION, REGISTRY_MOB_EFFECT, REGISTRY_SOUND_EVENT, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_BLOCK_ENTITY_TYPE] {
+        let from = if key == REGISTRY_DATA_COMPONENT_TYPE { 0u32 } else { 8u32 }
+        let to = if key == REGISTRY_BLOCK { 9u32 } else { 200u32 }
+        var recipient = ConnHooks()
+        check(recipient.remap.set(key, swap(from, to)) == 0, "isolated stack map {key}")
+        let actual = client_packet(recipient, NetHooks(), State.Play, shared.copy(), some(codecs.copy()), some(streams.copy()))!
+        check(actual == registry_stack(codecs, key, i32.wrap(to)), "embedded registry {key} and next slot")
+    }
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, shared.copy(), none, none)! == shared, "unmapped registry stack")
+}
+
+fn frame_pairing(item: i32, speed: i32) -> List<u8> {
+    var stack = Writer.new()
+    stack.varint(1)
+    stack.varint(item)
+    stack.raw([1, 0])
+    stack.varint(speed)
+    stack.varint(300)
+    var data = frame_data()
+    data.set(HANGING_DIRECTION, Value.Number(2))
+    data.set(FRAME_ITEM, Value.Stack(stack.into_bytes()))
+    data.set(FRAME_ROTATION, Value.Number(5))
+    return play(ClientboundSetEntityData.id(State.Play), play(300, data.pack_non_default()!))
+}
+
+fn typed_stacks(codecs: ItemCodecs, streams: Streams) {
+    let remainder = codecs.builtin_id("data_component_type", "minecraft:use_remainder")!
+    var mapped = ConnHooks()
+    check(mapped.remap.set(REGISTRY_ITEM, swap(1, 200)) == 0, "template item")
+    var swapped = mapped.copy()
+    check(swapped.remap.set(REGISTRY_DATA_COMPONENT_TYPE, swap(0, 2)) == 0, "swap varint and byte codecs")
+    let particles = builtin_entries(10)
+    for i in 0..particles.len() {
+        if particles[i] == "item" {
+            let shared = particle_packet(i32.wrap(i), [1, 3, 1, 0, 0, 172, 2])
+            let expected = particle_packet(i32.wrap(i), [200, 1, 3, 1, 0, 2, 172, 2])
+            check(client_packet(swapped, NetHooks(), State.Play, shared, some(codecs.copy()), some(streams.copy()))! == expected, "item particle template and component")
+        }
+    }
+    let frame = frame_pairing(1, 0)
+    check(client_packet(swapped, NetHooks(), State.Play, frame.copy(), some(codecs.copy()), some(streams.copy()))! == frame_pairing(200, 2), "frame pairing maps the stack between direction and rotation")
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, frame.copy(), none, none)! == frame, "unmapped frame pairing")
+    let adventure = adventure_packet(codecs, 1, 0, 2)
+    check(client_packet(swapped, NetHooks(), State.Play, adventure.copy(), some(codecs.copy()), some(streams.copy()))! == adventure_packet(codecs, 200, 2, 0), "exact maps, nested template and following slot")
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, adventure.copy(), none, none)! == adventure, "shared predicates")
+    for kind in 0..3 {
+        let shared = stack_packet(codecs, kind, 1, 0, 2, remainder)
+        let expected = stack_packet(codecs, kind, 200, 0, 2, remainder)
+        check(client_packet(mapped, NetHooks(), State.Play, shared.copy(), some(codecs.copy()), some(streams.copy()))! == expected, "item-only nested map {kind}")
+        var both = mapped.copy()
+        var types = swap(0, 201)
+        types.extend(swap(2, 202))
+        types.extend(swap(u32.wrap(remainder), 203))
+        check(both.remap.set(REGISTRY_DATA_COMPONENT_TYPE, types) == 0, "nested component map")
+        let translated = stack_packet(codecs, kind, 200, 201, 202, 203)
+        check(client_packet(both, NetHooks(), State.Play, shared.copy(), some(codecs.copy()), some(streams.copy()))! == translated, "nested added and removed types {kind}")
+        check(client_packet(ConnHooks(), NetHooks(), State.Play, shared.copy(), none, none)! == shared, "unmapped shared packet {kind}")
+    }
+    let opaque = play(ClientboundSetEntityData.id(State.Play), [7, 9, 41, 8, 7, 1, 1, 0, 0, 255])
+    check(client_packet(mapped, NetHooks(), State.Play, opaque.copy(), none, none)! == opaque, "unknown metadata is not a stack")
+    var deep = Writer.new()
+    deep.varint(ClientboundSetCursorItem.id(State.Play))
+    deep.raw([1, 1])
+    for _ in 0..512 {
+        deep.raw([1, 0])
+        deep.varint(remainder)
+        deep.raw([1, 1])
+    }
+    deep.raw([0, 0])
+    if let ok(_) = client_packet(mapped, NetHooks(), State.Play, deep.into_bytes(), some(codecs.copy()), some(streams.copy())) {
+        panic("accepted excessive template depth")
+    }
+}
+
+fn items() {
+    for (key, name, snbt) in [(REGISTRY_ITEM, "stone", "\{\}"), (REGISTRY_DATA_COMPONENT_TYPE, "damage", "\{codec:varint\}")] {
+        let (path, _) = registry_name(key)
+        var builtin = Registry.new(Identifier.parse(path)!, false)
+        builtin.add(Identifier.parse(String(name))!, none)
+        let vanilla = Shared(Registries { synced: [], builtin: [builtin] })
+        var collision = PluginRegistries.of(vanilla.value, 0)
+        var definition = List<u8>()
+        parse(String(snbt))!.write_any(mut definition)!
+        let (status, _) = collision.register(1, "minecraft", key, String(name), definition)
+        check(status == 0, collision.last_error)
+        collision.freeze()
+        match collision.with_items(vanilla) {
+            ok(_) => panic("plugin replaced {name}"),
+            err(e) => check(e.contains("minecraft:{name}") and vanilla.value.builtin[0].id_named(String(name)) == some(0), "builtin collision"),
+        }
+    }
+    var base = Registry.new(Identifier.parse("item")!, false)
+    base.add(Identifier.parse("air")!, none)
+    let types = Registry.new(Identifier.parse("data_component_type")!, false)
+    let r = Shared(Registries { synced: [], builtin: [base, types] })
+    var plugins = PluginRegistries.of(r.value, 0)
+    for (key, name, snbt) in [
+        (REGISTRY_ITEM, "gear", "\{max_stack:12\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "speed", "\{codec:varint\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "local", "\{codec:int,synced:0b\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "preview", "\{codec:byte,persistent:0b\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "text", "\{codec:string\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "key", "\{codec:id\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "raw", "\{codec:nbt\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "nested", "\{codec:\{type:record,fields:[\{name:tags,type:\{type:list,of:nbt\}\}]\}\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "lines", "\{codec:\{type:record,fields:[\{name:lines,type:\{type:list,of:string\}\}]\}\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "hint", "\{codec:string,persistent:0b\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "temporary", "\{codec:nbt,persistent:0b\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "archive", "\{codec:nbt,synced:0b\}"),
+    ] {
+        var bytes = List<u8>()
+        parse(String(snbt))!.write_any(mut bytes)!
+        let (status, _) = plugins.register(1, "test", key, String(name), bytes)
+        check(status == 0, plugins.last_error)
+    }
+    for name in ["custom_name", "item_name"] {
+        let definition = "\{components:\{\"minecraft:{name}\":{hover_text(true)}\}\}"
+        var bytes = List<u8>()
+        parse(definition)!.write_any(mut bytes)!
+        let (status, _) = plugins.register(1, "test", REGISTRY_ITEM, String(name), bytes)
+        check(status == 0, plugins.last_error)
+    }
+    plugins.freeze()
+    var extended = plugins.with_items(r)!.value.copy()
+    // Append vanilla entries without changing the fixture's custom wire IDs.
+    extended.builtin[0].add(Identifier.parse("bundle")!, none)
+    extended.builtin[1].add(Identifier.parse("custom_name")!, none)
+    for name in ["use_remainder", "lock", "can_break", "can_place_on", "bundle_contents", "charged_projectiles", "container", "pot_decorations", "repairable", "tooltip_display", "attribute_modifiers", "potion_contents", "break_sound", "consumable", "damage_resistant", "entity_data", "block_entity_data"] {
+        extended.builtin[1].add(Identifier.parse(String(name))!, none)
+    }
+    var predicates = Registry.new(Identifier.parse("data_component_predicate_type")!, false)
+    predicates.add(Identifier.parse("container")!, none)
+    predicates.add(Identifier.parse("bundle_contents")!, none)
+    predicates.add(Identifier.parse("written_book_content")!, none)
+    extended.builtin.push(predicates)
+    let bound = Shared(extended)
+    var codecs = ItemCodecs.new(bound.copy())
+    codecs.bind_defaults()
+    let streams = Streams.new()
+    typed_stacks(codecs, streams)
+    displays(codecs, streams)
+    registry_stacks(codecs, streams)
+    persistent_strings(mut codecs, streams)
+    nbt_quota(codecs, streams, bound.value)
+    persistent_depth(mut codecs, streams)
+    drop_depth(mut codecs, streams)
+    bundle_depth(mut codecs, streams, Loot.new(bound.copy()))
+    lock_predicates(codecs, streams, bound.value)
+    hidden_components(codecs, streams, bound.value)
+    hover_items(codecs, streams, bound.value)
+    shorthand_prompt(bound)
+    packet_text(bound)
+    metadata_text(codecs, streams)
+    default_names(codecs)
+    book_predicates(codecs, streams, bound.value)
+    advancement_text(codecs, streams, bound)
+    dialog_entries(bound.value)
+    let input = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8\}\}")!
+    let saved = codecs.stack(input, false) else panic("custom NBT")
+    check(codecs.max_stack_size(saved) == 12, "custom max stack")
+    check(codecs.component(saved, "test:local") != none and codecs.component(saved, "test:speed") != none, "persistent components")
+    check(not codecs.saved_component("test:preview"), "transient")
+    check(codecs.stack(parse("\{id:\"test:gear\",components:\{\"test:speed\":\"bad\"\}\}")!, false) == none, "wrong component type")
+    for (name, max) in [("text", 32767usize), ("key", 32757usize)] {
+        // Bare identifiers gain the "minecraft:" prefix on the wire.
+        for extra in [0usize, 1] {
+            let value = "x".repeat(max + extra)
+            let stack = parse("\{id:\"test:gear\",components:\{\"test:{name}\":\"{value}\"\}\}")!
+            check((codecs.stack(stack, false) != none) == (extra == 0), "persistent {name} at wire limit + {extra}")
+        }
+    }
+    let sent = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8,\"test:preview\":7b\}\}")!
+    let disk = codecs.stack(sent, false) else panic("transient component invalidated stack")
+    check(codecs.component(disk, "test:preview") == none and codecs.component(disk, "test:local") != none, "only persistent components")
+    var w = Writer.new()
+    streams.write_stack(some(sent), Json.Null, bound.value, mut w)
+    let problem = w.problem() ?? String()
+    let packet = w.into_bytes()
+    check(problem.is_empty() and packet == [2, 1, 2, 0, 2, 7, 0, 200, 1], "only synced components: {problem} {packet}")
+    var c = ConnHooks()
+    check(c.remap.set(REGISTRY_ITEM, [1, 0, 0, 0, 9, 0, 0, 0]) == 0, "custom item map")
+    let content = ClientboundContainerSetContent.id(State.Play)
+    let slots = play(content, [0, 1, 1, 2, 1, 2, 0, 2, 7, 0, 200, 1, 3, 1, 0, 0])
+    let outgoing = client_packet(c, NetHooks(), State.Play, slots, some(codecs.copy()), some(streams.copy()))!
+    check(outgoing == play(content, [0, 1, 1, 2, 9, 2, 0, 2, 7, 0, 200, 1, 3, 9, 0, 0]), "custom patch before carried stack")
+    var parts = ConnHooks()
+    check(parts.remap.set(REGISTRY_DATA_COMPONENT_TYPE, swap(0, 2)) == 0, "component-only map")
+    let patched = play(content, [0, 1, 2, 2, 1, 1, 1, 0, 200, 1, 2, 1, 1, 1, 0, 2, 7, 1, 1, 0, 1, 0])
+    let expected = play(content, [0, 1, 2, 2, 1, 1, 1, 2, 200, 1, 0, 1, 1, 1, 0, 0, 7, 1, 1, 0, 1, 2])
+    check(client_packet(parts, NetHooks(), State.Play, patched, some(codecs.copy()), some(streams.copy()))! == expected, "added and removed types across slots")
+    check(parts.remap.set(REGISTRY_ITEM, [1, 0, 0, 0, 200, 0, 0, 0]) == 0, "trade item map")
+    trades(parts, codecs, streams, bound.value)
+    var rd = Reader.new([2, 1, 2, 0, 0, 2, 200, 1, 2, 1, 7])
+    let got = codecs.read_untrusted(mut rd, streams)! else panic("custom stack")
+    check(rd.left() == 0 and codecs.component(got, "test:speed") != none and codecs.component(got, "test:preview") == none, "wire to disk")
+    var invalid = Reader.new([2, 1, 1, 0, 1, 4, 0, 0, 0, 1])
+    if let ok(_) = codecs.read_untrusted(mut invalid, streams) {
+        panic("client supplied unsynced value")
+    }
+    var fields = JavaHashMap<String, Nbt>()
+    fields.insert("tags", Nbt.List([Nbt.End]))
+    let cases: List<(String, Nbt, List<u8>)> = [("test:raw", Nbt.End, [0]), ("test:nested", Nbt.Compound(fields), [1, 0])]
+    for (name, value, bytes) in cases {
+        let (_, error) = codecs.component_reporting(name, value)
+        check(error != none, "reject end tag in persistent {name}")
+        var bad = Reader.new(bytes.copy())
+        if let ok(_) = streams.read_component(name, mut bad, Codecs.new(), bound.value) {
+            panic("accepted end tag in {name}")
+        }
+    }
+    var end = Reader.new([1, 1, 2, 0, 5, 1, 0, 0, 1, 42])
+    if let ok(_) = codecs.read_untrusted(mut end, streams) {
+        panic("accepted persistent end tag before another component")
+    }
+    var good = Reader.new([1, 1, 2, 0, 5, 2, 1, 7, 0, 1, 42])
+    let stack = codecs.read_untrusted(mut good, streams)! else panic("persistent NBT stack")
+    var encoded = Writer.new()
+    encoded.nbt(stack)
+    var disk_reader = Reader.new(encoded.into_bytes())
+    let restored = disk_reader.nbt(Accounter.new(2097152, 512))!
+    check(disk_reader.left() == 0 and codecs.component(restored, "test:raw") == some(Nbt.Byte(7)) and codecs.component(restored, "test:speed") == some(Nbt.Int(42)), "NBT and following component survive persistence")
+}
+
+fn nested_value(key: String, depth: i32) -> Nbt {
+    var tag = Nbt.Int(42)
+    for _ in 0..depth {
+        var m = JavaHashMap<String, Nbt>()
+        m.insert(key.copy(), tag)
+        tag = Nbt.Compound(m)
+    }
+    return tag
+}
+
+fn reload_stack(stack: Nbt?, codecs: ItemCodecs) -> Nbt {
+    var inv = Inventory.empty()
+    inv.items[0] = stack.copy()
+    var player = JavaHashMap<String, Nbt>()
+    inv.write(mut player, 0)
+    var acc = Accounter.unlimited()
+    let data = read_gzipped(gzipped(Nbt.Compound(player)), mut acc)!
+    let restored = Inventory.read(data, codecs)
+    return restored.items[0].copy() ?? panic("missing stack after reload")
+}
+
+fn drop_depth(codecs: mut ItemCodecs, streams: Streams) {
+    let who = Clicker { infinite: false, creative: false, selected: 0 }
+    let pos = ChunkPos { x: 0, z: 0 }
+    let other = ItemEntity.new(1, 1, 0.0, 0.0, 0.0, parse("\{id:\"test:gear\",count:1\}")!).saved()
+    for depth in [507, 508] {
+        var payload = Writer.new()
+        payload.nbt(nested_value("x", depth))
+        var w = Writer.new()
+        w.raw([2, 1, 1, 0])
+        w.varint(codecs.builtin_id("data_component_type", "test:raw")!)
+        w.byte_array(payload.into_bytes())
+        var rd = Reader.new(w.into_bytes())
+        let gear = codecs.read_untrusted(mut rd, streams)! else panic("missing creative stack")
+        check(codecs.fits_creative_slot(gear, 36), "creative inventory accepts depth {depth}")
+        var entities: List<Nbt> = [other.copy()]
+        var expected = List<Nbt>()
+        if codecs.fits_creative_slot(gear, -1) {
+            entities.push(ItemEntity.new(2, 2, 0.0, 0.0, 0.0, gear.copy()).saved())
+            expected.push(gear.copy())
+        }
+        check(entities.len() == if depth == 507 { 2usize } else { 1usize }, "creative drop depth {depth}")
+        for (cursor, all) in [(false, true), (false, false), (true, true), (true, false)] {
+            var slots = Slots { inv: Inventory.empty() }
+            var menu = Menu()
+            if cursor {
+                menu.carried = some(gear.copy())
+            } else {
+                slots.inv.items[0] = some(gear.copy())
+            }
+            var fx = List<Effect>()
+            let (slot, input) = if cursor { (OUTSIDE, PICKUP) } else { (36, THROW) }
+            let button = if cursor == all { 0 } else { 1 }
+            check(menu.click(mut slots, codecs, who, slot, button, input, mut fx), "drop handled")
+            let source = if cursor { menu.carried.copy() } else { slots.inv.items[0].copy() }
+            if depth == 508 {
+                check(fx.is_empty() and reload_stack(source, codecs) == gear, "rejected drop preserves source")
+            } else {
+                let remaining: Nbt? = if all { none } else { with_count(gear, 1) }
+                check(source == remaining and fx.len() == 1, "drop consumes source once")
+                let Effect.Thrown(stack) = fx[0] else panic("missing throw")
+                expected.push(if all { gear.copy() } else { with_count(gear, 1)! })
+                let id = i32.wrap(entities.len()) + 1
+                entities.push(ItemEntity.new(id, i64(id), 0.0, 0.0, 0.0, stack.copy()).saved())
+            }
+        }
+        let root = write_entities(pos, some(entities))!
+        var acc = Accounter.unlimited()
+        var lines = List<Entry>()
+        let restored = EntityChunk.read(pos, read_gzipped(gzipped(root), mut acc)!, mut lines)
+        check(not restored.failed and restored.entities.len() == if depth == 507 { 6usize } else { 1usize }, "entity chunk survives")
+        check(Nbt.Compound(restored.entities[0].tag.copy()) == other, "unrelated entity preserved")
+        for i in 1usize..restored.entities.len() {
+            check(codecs.stack(restored.entities[i].tag["Item"], false)! == expected[i - 1], "dropped stack round trip")
+        }
+    }
+}
+
+fn bundle_depth(codecs: mut ItemCodecs, streams: Streams, loot: Loot) {
+    let who = Clicker { infinite: false, creative: false, selected: 0 }
+    let bundle = some(parse("\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[]\}\}")!)
+    for depth in [504, 505, 506] {
+        let raw = nested_value("x", depth)
+        var payload = Writer.new()
+        payload.nbt(raw)
+        var w = Writer.new()
+        w.raw([2, 1, 1, 0])
+        w.varint(codecs.builtin_id("data_component_type", "test:raw")!)
+        w.byte_array(payload.into_bytes())
+        var rd = Reader.new(w.into_bytes())
+        let gear = codecs.read_untrusted(mut rd, streams)!
+        check(gear != none and rd.left() == 0, "accepted standalone stack")
+        for name in ["bundle_contents", "charged_projectiles", "container"] {
+            let limit = if name == "container" { 504 } else { 505 }
+            var contents = Contents { component: "minecraft:{name}", items: [gear.copy()] }
+            match loot.with_mutable_contents(bundle, mut contents) {
+                ok(stack) => {
+                    check(depth <= limit, "accepted oversized {name}")
+                    check(reload_stack(stack, codecs) == stack!, "saved {name} after insertion")
+                },
+                err(_) => check(depth > limit, "rejected fitting {name}"),
+            }
+        }
+        if depth == 504 {
+            continue
+        }
+        for carrying_bundle in [true, false] {
+            var slots = Slots { inv: Inventory.empty() }
+            slots.inv.items[0] = if carrying_bundle { gear.copy() } else { bundle.copy() }
+            var menu = Menu { carried: if carrying_bundle { bundle.copy() } else { gear.copy() } }
+            var fx = List<Effect>()
+            check(menu.click(mut slots, codecs, who, 36, 0, PICKUP, mut fx), "bundle click handled")
+            let held = if carrying_bundle { menu.carried.copy() } else { slots.inv.items[0].copy() }
+            let source = if carrying_bundle { slots.inv.items[0].copy() } else { menu.carried.copy() }
+            if depth == 506 {
+                check(held == bundle and source == gear, "depth 513 leaves both stacks unchanged")
+                check(reload_stack(source, codecs) == gear!, "rejected source still saves")
+            } else {
+                check(source == none, "depth 512 moved the stack")
+                let saved = reload_stack(held, codecs)
+                let Nbt.List(list) = codecs.component(saved, "minecraft:bundle_contents")! else panic("missing bundle contents")
+                check(list.len() == 1 and list[0] == gear!, "depth 512 bundle survives player save")
+            }
+        }
+    }
+}
+
+// A nested hover, a removal and an addition, plus identical keys in opaque NBT.
+fn hover_text(local: bool) -> String {
+    let added = if local { "\"test:local\":8," } else { "" }
+    let removed = if local { "\"!test:local\":\{\}," } else { "" }
+    let inner = "\{text:\"inner\",hover_event:\{action:\"show_item\",id:\"test:gear\",components:\{{removed}\"test:speed\":7\}\}\}"
+    let patch = "\{{added}\"!test:speed\":\{\},\"minecraft:custom_name\":{inner},\"test:raw\":\{components:\{\"test:local\":42\}\}\}"
+    return "\{text:\"outer\",hover_event:\{action:\"show_item\",id:\"test:gear\",components:{patch}\}\}"
+}
+
+fn packet_text(regs: Shared<Registries>) {
+    let text = Component.from_nbt(parse(hover_text(true))!)!
+    let saved = text.to_nbt()
+    let clean = Component.from_nbt(parse(hover_text(false))!)!.to_nbt()
+    let chat = ClientboundSystemChat { content: text.copy(), overlay: false }
+    let open = ClientboundOpenScreen { container_id: 300, menu_type: 5, title: text.copy() }
+    let world = some(regs.copy())
+    let outgoing = [
+        encode_play_with(chat, world),
+        encode_play_with(ClientboundSetTitleText { text: text.copy() }, world),
+        encode_play_with(ClientboundSetSubtitleText { text: text.copy() }, world),
+        encode_play_with(ClientboundSetActionBarText { text: text.copy() }, world),
+        encode_play_with(open, world),
+        encode_play_with(ClientboundSetScore { owner: "a", objective: "b", value: ScoreValue { value: 7, display: some(saved.copy()) } }, world),
+    ]
+    for packet in outgoing {
+        for mapped in [false, true] {
+            let c = if mapped { client(200) } else { ConnHooks() }
+            var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), none, none)!)
+            let id = rd.varint()!
+            if id == ClientboundOpenScreen.id(State.Play) {
+                check(rd.varint()! == 300 and rd.varint()! == if mapped { 200 } else { 5 }, "mapped menu before filtered title")
+            } else if id == ClientboundSetScore.id(State.Play) {
+                check(rd.string(32767)! == "a" and rd.string(32767)! == "b" and rd.varint()! == 7 and rd.bool()!, "score header")
+            }
+            check(rd.nbt(Accounter.unlimited())!.java_equals(clean), "filtered packet text {id}")
+            if id == ClientboundSystemChat.id(State.Play) or id == ClientboundSetScore.id(State.Play) {
+                check(not rd.bool()!, "overlay or number format")
+            }
+            check(rd.left() == 0, "text packet tail {id}")
+        }
+    }
+    var raw = Reader.new(encode_play(chat))
+    check(raw.varint()! == ClientboundSystemChat.id(State.Play) and raw.nbt(Accounter.unlimited())!.java_equals(saved), "original chat without plugins")
+    check(open.title.to_nbt() == saved and not saved.java_equals(clean), "original container title")
+}
+
+fn metadata_text(codecs: ItemCodecs, streams: Streams) {
+    let saved = parse(hover_text(true))!
+    let clean = parse(hover_text(false))!
+    for display in [false, true] {
+        var data = if display { text_display_data() } else { armor_stand_data() }
+        data.set(CUSTOM_NAME, Value.Name(saved.copy()))
+        if display {
+            data.set(DISPLAY_TEXT, Value.Component(saved.copy()))
+        }
+        // A later mapped field must be read at the original offset, not the filtered length.
+        let slot = if display { 28usize } else { 22usize }
+        data.define(ITEM_STACK, Value.Stack([0]))
+        data.set(slot, Value.Stack([1, 5, 0, 0]))
+        let initial = data.pack_non_default()!
+        for dirty in [false, true] {
+            let fields = if dirty { data.pack_dirty()! } else { initial.copy() }
+            let packet = encode_play(ClientboundSetEntityData { entity_id: 300, items: fields.copy() })
+            for mapped in [false, true] {
+                let c = if mapped { client(200) } else { ConnHooks() }
+                var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!)
+                check(rd.varint()! == ClientboundSetEntityData.id(State.Play) and rd.varint()! == 300, "metadata header")
+                check(rd.u8()! == 2 and rd.varint()! == OPTIONAL_COMPONENT and rd.bool()!, "present custom name")
+                check(rd.nbt(Accounter.unlimited())!.java_equals(clean), "filtered name")
+                if display {
+                    check(rd.u8()! == 23 and rd.varint()! == COMPONENT and rd.nbt(Accounter.unlimited())!.java_equals(clean), "filtered text display")
+                }
+                check(rd.u8()! == u8.wrap(slot) and rd.varint()! == ITEM_STACK and rd.varint()! == 1, "following stack")
+                check(rd.varint()! == if mapped { 200 } else { 5 }, "mapped stack after text")
+                check(rd.rest() == [0, 0, 255], "metadata terminator")
+            }
+            check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet and data.pack_non_default()! == initial, "shared metadata and saved text unchanged")
+        }
+        data.set(CUSTOM_NAME, Value.Empty)
+        data.set(slot, Value.Stack([1, 5, 0, 0]))
+        let cleared = encode_play(ClientboundSetEntityData { entity_id: 300, items: data.pack_dirty()! })
+        let tail: List<u8> = [2, 6, 0, u8.wrap(slot), 7, 1, 200, 1, 0, 0, 255]
+        check(client_packet(client(200), NetHooks(), State.Play, cleared, some(codecs.copy()), some(streams.copy()))! == play(ClientboundSetEntityData.id(State.Play), play(300, tail)), "absent name followed by mapped stack")
+    }
+}
+
+fn default_names(codecs: ItemCodecs) {
+    for name in ["custom_name", "item_name"] {
+        let stack = parse("\{id:\"test:{name}\",count:1\}")!
+        let custom = name == "custom_name"
+        let visible = Component.from_nbt(parse(hover_text(false))!)!
+        let want = stack_display_name(stack, visible, custom, none, false).to_nbt()
+        check(shown_stack(codecs, stack.copy()).to_nbt().java_equals(want), "filtered default {name}")
+        if custom {
+            check(named_weapon(some(stack.copy()), codecs)!.to_nbt().java_equals(want), "filtered default weapon")
+        }
+        check(codecs.default_component("test:{name}", "minecraft:{name}")!.java_equals(parse(hover_text(true))!), "default {name} unchanged")
+    }
+}
+
+fn book_predicates(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    for name in ["lock", "can_break", "can_place_on"] {
+        var encoded = List<List<u8>>()
+        for local in [true, false] {
+            let page = hover_text(local)
+            let pages = "\{contains:[{page}],count:[\{test:{page},count:1\}]\}"
+            let predicate = "\{predicates:\{\"minecraft:written_book_content\":\{pages:{pages}\}\}\}"
+            let input = parse("\{id:\"test:gear\",components:\{\"minecraft:{name}\":{predicate}\}\}")!
+            let saved = codecs.stack(input, false) else panic("saved {name} pages")
+            var w = Writer.new()
+            streams.write_stack(some(saved.copy()), Json.Null, regs, mut w)
+            check(w.problem() == none, "write {name} pages")
+            let packet = play(ClientboundSetCursorItem.id(State.Play), w.into_bytes())
+            check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet, "no-map {name} pages")
+            encoded.push(packet)
+            check(reload_stack(some(saved.copy()), codecs) == saved and saved.to_snbt().contains("\"!test:local\"") == local, "saved {name} pages intact")
+        }
+        check(encoded[0] == encoded[1], "filtered {name} pages")
+        var rd = Reader.new(encoded[0].copy())
+        _ = rd.varint()!
+        _ = rd.bytes(4)!
+        check(rd.varint()! == codecs.builtin_id("data_component_type", "minecraft:{name}")!, "book predicate type")
+        if name != "lock" {
+            check(rd.bytes(8)! == [1, 0, 0, 0, 0, 1, 1, 2], "written book partial stream")
+        }
+        let wire = rd.nbt(Accounter.unlimited())!.to_snbt()
+        check(rd.left() == 0 and wire.contains("contains") and wire.contains("test:local\":42") and wire.contains("test:speed\":7") and wire.contains("!test:speed"), "mixed {name} pages")
+    }
+}
+
+fn advancement_text(codecs: ItemCodecs, streams: Streams, regs: Shared<Registries>) {
+    let icon = parse(#"{id:"test:gear"}"#)!
+    let title = parse(hover_text(true))!
+    let desc = parse("\{text:\"description\",extra:[{hover_text(true)}]\}")!
+    let shown = DisplayInfo { title: title.copy(), description: desc.copy(), icon: icon.copy() }
+    let clean = DisplayInfo { title: parse(hover_text(false))!, description: parse("\{text:\"description\",extra:[{hover_text(false)}]\}")!, icon: icon }
+    var logs = List<Entry>()
+    let a = Advancements.made([Advancement { id: "test:display", display: some(shown.copy()) }], mut logs)
+    var w = Writer.new()
+    SentAdvancements.of(a, true, [0], [], [], true, streams, regs.value).write(mut w)
+    check(w.problem() == none, "write advancement display")
+    let packet = play(ClientboundUpdateAdvancements.id(State.Play), w.into_bytes())
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet, "no-map display")
+    for mapped in [false, true] {
+        var c = ConnHooks()
+        if mapped {
+            check(c.remap.set(REGISTRY_ITEM, swap(1, 200)) == 0, "map icon")
+        }
+        var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!)
+        _ = rd.varint()!
+        check(rd.bytes(2)! == [1, 1] and rd.string(32767)! == "test:display" and rd.bytes(2)! == [0, 1], "advancement header")
+        check(rd.nbt(Accounter.unlimited())!.java_equals(clean.title) and rd.nbt(Accounter.unlimited())!.java_equals(clean.description), "filtered advancement texts")
+        check(rd.varint()! == if mapped { 200 } else { 1 }, "recipient icon ID")
+    }
+    check(advancement_name(shown, some(regs.copy())).to_nbt().java_equals(advancement_name(clean, none).to_nbt()), "filtered announcement tooltip")
+    let kept = a.all[0].display.copy()!
+    check(kept.title == title and kept.description == desc, "advancement definition unchanged")
+}
+
+fn dialog_entries(regs: Registries) {
+    let packs: List<KnownPack?> = [some(KnownPack { namespace: "minecraft", id: "core", version: "26.4" })]
+    let item = "\{id:\"test:gear\",components:\{\"test:local\":8,\"test:speed\":3,\"minecraft:custom_name\":{hover_text(true)}\}\}"
+    let dialog = "\{type:\"minecraft:notice\",title:{hover_text(true)},body:[\{type:\"minecraft:item\",item:{item}\}]\}"
+    let particle = "\{type:\"minecraft:item\",item:{item}\}"
+    let biome = "\{attributes:\{\"minecraft:visual/ambient_particles\":\{modifier:\"append\",argument:[\{particle:{particle},probability:1.0f\}]\}\}\}"
+    let timeline = "\{tracks:\{\"minecraft:visual/default_dripstone_particle\":\{keyframes:[\{ticks:1,value:{particle}\}]\}\}\}"
+    let tool = "\{type:\"minecraft:match_tool\",predicate:{item}\}"
+    let entity = "\{type:\"minecraft:entity_properties\",predicate:\{\"minecraft:equipment\":\{head:{item}\}\}\}"
+    let exact = #"{type:"minecraft:match_tool",predicate:{components:{"test:local":8,"test:speed":3,"test:raw":{condition:{type:"match_tool",predicate:{components:{"test:local":42}}}}}}}"#
+    let branch = "\{type:\"minecraft:conditional\",condition:{exact},on_true:1\}"
+    let dispatcher = "\{type:\"minecraft:number_dispatcher\",cases:[\{condition:{tool},value:{branch}\}],default:{branch}\}"
+    let chance = "\{type:\"minecraft:random_chance\",chance:{branch}\}"
+    let value = "\{type:\"minecraft:float_value_check\",value:\{type:add,inputs:[{dispatcher}]\},test:\{min:{branch}\}\}"
+    let scores = "\{type:entity_scores,entity:this,scores:\{points:\{max:\{type:weighted_list,distribution:[\{data:{branch},weight:1\}]\}\}\}\}"
+    let conditional = "\{effect:\{type:\"minecraft:spawn_particles\",particle:{particle}\},requirements:\{type:\"minecraft:all_of\",terms:[{tool},{entity},{chance},{value},{scores}]\}\}"
+    let enchantment = "\{description:{hover_text(true)},effects:\{\"minecraft:tick\":[{conditional}]\}\}"
+    let archetype = "\{location_based_effects:[{conditional}]\}"
+    let described = "\{description:{hover_text(true)}\}"
+    let painting = "\{title:{hover_text(true)},author:{hover_text(true)}\}"
+    let chat = "\{chat:\{style:{hover_text(true)}\}\}"
+    for (key, source) in [
+        ("dialog", dialog), ("instrument", described), ("painting_variant", painting), ("chat_type", chat),
+        ("enchantment", enchantment.replace("minecraft:", "")), ("worldgen/biome", biome.replace("minecraft:", "")),
+        ("enchantment", enchantment), ("sulfur_cube_archetype", archetype), ("worldgen/biome", biome), ("timeline", timeline),
+    ] {
+        var registry = Registry.new(Identifier.parse(String(key))!, true)
+        var bytes = List<u8>()
+        parse(source)!.write_any(mut bytes)!
+        registry.add(Identifier.parse("test:known")!, some(0))
+        registry.add(Identifier.parse("test:other")!, none)
+        registry.contents = [bytes.copy(), bytes.copy()]
+        let r = Registries { synced: [registry], builtin: [], item_extensions: regs.item_extensions.copy() }
+        let config = Configuration.new("calcite", [], [], r, packs)
+        let expected = parse(source.replace("\"test:local\":8,", "").replace("\"!test:local\":\{\},", ""))!
+        if key == "dialog" {
+            let shared = some(Shared(r.copy()))
+            check(dialog_holder(parse(source)!, shared).inline!.java_equals(expected), "filtered inline dialog")
+            check(dialog_holder(Nbt.Str("test:other"), shared).id == 2, "registered dialog ID")
+        }
+        for known in [true, false] {
+            var rd = Reader.new(if known { config.synced[0].copy() } else { config.full[0].copy() })
+            check(rd.varint()! == ClientboundRegistryData.id(State.Configuration), "registry packet")
+            let data = ClientboundRegistryData.read(mut rd)!
+            check(rd.left() == 0 and data.entries.len() == 2 and (data.entries[0].data == none) == known, "known {key}")
+            check(data.entries[1].data.copy()!.java_equals(expected), "filtered nonomitted {key}")
+            if not known {
+                check(data.entries[0].data.copy()!.java_equals(expected), "filtered full {key}")
+            }
+        }
+        check(r.synced[0].contents == [bytes.copy(), bytes.copy()], "saved {key} entries unchanged")
+    }
+}
+
+fn hidden_components(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    let tooltip = codecs.builtin_id("data_component_type", "minecraft:tooltip_display")!
+    let name = codecs.builtin_id("data_component_type", "minecraft:custom_name")!
+    for with_synced in [true, false] {
+        let hidden = if with_synced { #"["test:speed","test:local","minecraft:custom_name"]"# } else { #"["test:local"]"# }
+        let input = parse("\{id:\"test:gear\",components:\{\"minecraft:tooltip_display\":\{hidden_components:{hidden}\}\}\}")!
+        let saved = codecs.stack(input, false) else panic("saved tooltip")
+        var w = Writer.new()
+        w.varint(ClientboundContainerSetContent.id(State.Play))
+        w.raw([1, 0, 1])
+        streams.write_stack(some(saved.copy()), Json.Null, regs, mut w)
+        w.raw([3, 1, 0, 0])
+        check(w.problem() == none, "write tooltip")
+        let packet = w.into_bytes()
+        for mapped in [false, true] {
+            var c = ConnHooks()
+            if mapped {
+                check(c.remap.set(REGISTRY_DATA_COMPONENT_TYPE, swap(0, 200)) == 0, "map hidden type")
+            }
+            var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!)
+            check(rd.varint()! == ClientboundContainerSetContent.id(State.Play) and rd.bytes(7)! == [1, 0, 1, 1, 1, 1, 0], "tooltip stack header")
+            check(rd.varint()! == tooltip and rd.bytes(2)! == [1, 0], "tooltip flags")
+            check(rd.varint()! == if with_synced { 2 } else { 0 }, "visible hidden type count")
+            if with_synced {
+                check(rd.varint()! == if mapped { 200 } else { 0 }, "synced plugin hidden type")
+                check(rd.varint()! == name, "vanilla hidden type")
+            }
+            check(rd.rest() == [3, 1, 0, 0], "carried stack after hidden types")
+        }
+        let original = codecs.component(saved, "minecraft:tooltip_display")!
+        check(original.java_equals(parse("\{hidden_components:{hidden}\}")!) and reload_stack(some(saved.copy()), codecs) == saved, "saved hidden types unchanged")
+    }
+}
+
+fn shorthand_prompt(regs: Shared<Registries>) {
+    let inner = #"{"text":"inner","hover_event":{"action":"show_item","id":"test:gear","components":{"!test:local":{},"test:speed":7}}}"#
+    let child = "\{\"id\":\"test:gear\",\"components\":\{\"test:local\":8,\"custom_name\":{inner}\}\}"
+    let tooltip = #"{"hidden_components":["test:speed","test:local","custom_name"]}"#
+    let opaque = #"{"components":{"test:local":42},"hidden_components":["test:local"]}"#
+    let lock = #"{"predicates":{"container":{"items":{"contains":[{"components":{"test:local":8,"test:speed":7}}]}}}}"#
+    let text = "\{\"text\":\"item\",\"hover_event\":\{\"action\":\"show_item\",\"id\":\"test:gear\",\"components\":\{\"test:local\":8,\"custom_name\":{inner},\"custom_data\":{opaque}\}\}\}"
+    let written = "\{\"title\":\"Book\",\"author\":\"A\",\"pages\":[{text},\{\"raw\":{text},\"filtered\":{text}\}]\}"
+    let item = #""type":"item","item":{"id":"test:gear"}"#
+    let dialog = "\{\"type\":\"notice\",\"title\":\"Items\",\"body\":[\{{item},\"description\":{text}\},\{{item},\"description\":\{\"contents\":{text},\"width\":100\}\}]\}"
+    let patch = "\{\"bundle_contents\":[{child}],\"tooltip_display\":{tooltip},\"custom_data\":{opaque},\"lock\":{lock},\"written_book_content\":{written}\}"
+    let json = "\{\"text\":\"pack\",\"click_event\":\{\"action\":\"show_dialog\",\"dialog\":{dialog}\},\"hover_event\":\{\"action\":\"show_item\",\"id\":\"minecraft:bundle\",\"components\":{patch}\}\}"
+    let visible = json.replace("\"test:local\":8,", "").replace("\"!test:local\":\{\},", "").replace("\"test:local\",", "")
+    let prompt = Component.from_json(parse_json(json)!)!
+    var push = ClientboundResourcePackPush { pack: Uuid.new(1, 2), url: "https://example.org/pack.zip", hash: "", required: true, prompt: some(prompt) }
+    let raw = encode_play(push)
+    let filtered = encode_play_with(push, some(regs.copy()))
+    check(raw != filtered and encode_play(push) == raw, "original resource-pack prompt unchanged")
+    push.prompt = some(Component.from_json(parse_json(visible)!)!)
+    check(filtered == encode_play(push), "filter shorthand hover items without rewriting keys or custom data")
+}
+
+fn hover_items(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    let opaque = #"{hover_event:{action:"show_item",id:"test:gear",components:{"test:local":42}}}"#
+    let nested = "\{text:\"inner\",hover_event:\{action:\"show_item\",id:\"test:gear\",components:\{\"!test:local\":\{\},\"test:speed\":7\}\}\}"
+    let child = "\{id:\"test:gear\",components:\{\"test:local\":8,\"minecraft:lore\":[{nested}]\}\}"
+    let patch = "\{\"test:local\":8,\"!test:speed\":\{\},\"test:raw\":{opaque},\"minecraft:custom_data\":{opaque},\"minecraft:bundle_contents\":[{child}]\}"
+    let tip = "\{text:\"gear\",hover_event:\{action:\"show_item\",id:\"test:gear\",count:2,components:{patch}\}\}"
+    let text = "\{translate:\"name\",with:[\{text:\"outer\",extra:[\{text:\"tip\",hover_event:\{action:\"show_text\",value:{tip}\}\}]\}]\}"
+    let visible = text.replace("\"test:local\":8,", "").replace("\"!test:local\":\{\},", "")
+    let input = parse("\{id:\"test:gear\",components:\{\"minecraft:custom_name\":{text}\}\}")!
+    let saved = codecs.stack(input, false) else panic("saved show_item name")
+    let expected = codecs.name_text(parse(visible)!) else panic("visible show_item name")
+    var w = Writer.new()
+    streams.write_stack(some(saved.copy()), Json.Null, regs, mut w)
+    check(w.problem() == none, "write hover item")
+    let packet = play(ClientboundSetCursorItem.id(State.Play), w.into_bytes())
+    var rd = Reader.new(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)!)
+    check(rd.varint()! == ClientboundSetCursorItem.id(State.Play) and rd.bytes(4)! == [1, 1, 1, 0], "hover stack")
+    check(rd.varint()! == codecs.builtin_id("data_component_type", "minecraft:custom_name")!, "custom name")
+    check(rd.nbt(Accounter.unlimited())!.java_equals(expected) and rd.left() == 0, "only synced hover data without remapping")
+    check(saved.to_snbt().contains("\"test:local\":8") and saved.to_snbt().contains("\"!test:local\"") and reload_stack(some(saved.copy()), codecs) == saved, "saved hover additions and removals")
+
+    let stack = parse("\{id:\"test:gear\",count:2,components:\{\"test:local\":8,\"test:speed\":9,\"minecraft:custom_name\":{text}\}\}")!
+    let shown = codecs.for_tooltip(stack.copy())
+    let name = Component.from_nbt(codecs.component(shown, "minecraft:custom_name")!)!
+    var out = Writer.new()
+    item_display_name(shown, name, none, false).write(mut out)
+    let want = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":9,\"minecraft:custom_name\":{visible}\}\}")!
+    var reader = Reader.new(out.into_bytes())
+    check(reader.nbt(Accounter.unlimited())!.java_equals(item_display_name(want, Component.from_nbt(expected)!, none, false).to_nbt()), "generated name and hover patch")
+    check(codecs.component(stack, "test:local") == some(Nbt.Int(8)), "display leaves the saved patch alone")
+}
+
+fn lock_predicates(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    let opaque = "\{components:\{\"test:local\":42,\"unknown:data\":5\}\}"
+    let visible = "\"minecraft:damage\":3,\"test:speed\":200,\"minecraft:custom_data\":{opaque},\"test:raw\":{opaque}"
+    let exact = "\{components:\{{visible},\"test:local\":8\}\}"
+    let contents = "\{items:\{contains:[{exact}],count:[\{test:{exact},count:1\}]\}\}"
+    for name in ["lock", "can_break"] {
+        let outer = if name == "lock" {
+            "\{components:\{{visible},\"test:local\":8\},predicates:\{\"minecraft:bundle_contents\":{contents}\}\}"
+        } else { "\{predicates:\{\"minecraft:container\":{contents}\}\}" }
+        let input = "\{id:\"test:gear\",components:\{\"minecraft:{name}\":{outer}\}\}"
+        let saved = codecs.stack(parse(input)!, false) else panic("saved {name}")
+        let local = ",\"test:local\":8"
+        check(saved.to_snbt().contains("\"test:local\":8"), "persistent {name} includes local component")
+        var w = Writer.new()
+        streams.write_stack(some(saved.copy()), Json.Null, regs, mut w)
+        check(w.problem() == none, "write {name}")
+        let bytes = w.into_bytes()
+        var rd = Reader.new(bytes.copy())
+        check(rd.varint()! == 1 and rd.varint()! == 1 and rd.varint()! == 1 and rd.varint()! == 0, "stack header")
+        check(rd.varint()! == codecs.builtin_id("data_component_type", "minecraft:{name}")!, "predicate type")
+        if name == "can_break" {
+            check(rd.bytes(7)! == [1, 0, 0, 0, 0, 1, 1] and rd.varint()! == 0, "one container predicate")
+        }
+        let wire = rd.nbt(Accounter.unlimited())!
+        let want = parse((if name == "lock" { outer } else { contents.copy() }).replace(local, ""))!
+        check(rd.left() == 0 and wire.java_equals(want), "only typed synced values on the wire for {name}")
+        let packet = play(ClientboundSetCursorItem.id(State.Play), bytes)
+        check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))! == packet, "no-map {name}")
+        let restored = reload_stack(some(saved.copy()), codecs)
+        check(restored == saved, "persistent {name} keeps local component")
+    }
+}
+
+fn nbt_quota(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    // A list costs 36 bytes plus 4 per element and 48 per empty compound.
+    // At 40329 elements only 8 bytes remain, despite a wire size of about 40 KB.
+    var entries = List<Nbt>()
+    for _ in 0..40329 {
+        entries.push(Nbt.Compound(JavaHashMap<String, Nbt>()))
+    }
+    let gear = parse(#"{id:"test:gear",count:1}"#)!
+    for over in [false, true] {
+        if over {
+            entries.push(Nbt.Compound(JavaHashMap<String, Nbt>()))
+        }
+        let tag = Nbt.List(entries.copy())
+        check(codecs.component_error("test:archive", tag) == none, "persistent-only NBT has no packet quota")
+        for name in ["test:raw", "test:nested"] {
+            let value = if name == "test:nested" {
+                var fields = JavaHashMap<String, Nbt>()
+                fields.insert("tags", Nbt.List([tag.copy(), Nbt.Int(42)]))
+                Nbt.Compound(fields)
+            } else { tag.copy() }
+            let input = with_component(gear, name, value)
+            let saved = codecs.stack(input, false)
+            if over {
+                check(saved == none, "reject oversized {name} before inventory sync")
+                continue
+            }
+            check(saved != none, "accept {name} within each NBT quota")
+            var w = Writer.new()
+            let id = ClientboundContainerSetContent.id(State.Play)
+            w.varint(id)
+            w.raw([1, 0, 1])
+            streams.write_stack(saved, Json.Null, regs, mut w)
+            w.raw([3, 1, 0, 0])
+            check(w.problem() == none, "write {name} at quota")
+            let packet = w.into_bytes()
+            for mapped in [false, true] {
+                var c = ConnHooks()
+                if mapped {
+                    check(c.remap.set(REGISTRY_ITEM, swap(1, 9)) == 0, "map inventory at quota")
+                }
+                var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!)
+                let item = if mapped { 9u8 } else { 1u8 }
+                check(rd.varint()! == id and rd.bytes(7)! == [1, 0, 1, 1, item, 1, 0], "inventory header at quota")
+                check(rd.varint()! == codecs.builtin_id("data_component_type", name)!, "quota component ID")
+                codecs.skip_component(name, mut rd, streams)!
+                check(rd.rest() == [3, item, 0, 0], "carried stack after {name} at quota")
+            }
+        }
+    }
+}
+
+fn persistent_depth(codecs: mut ItemCodecs, streams: Streams) {
+    // A record and its list cost two levels. A list element with only the empty key
+    // needs another compound on disk so the reader won't unwrap the element itself.
+    for (name, key, limit) in [("test:raw", "x", 508), ("test:nested", "x", 506), ("test:nested", "", 505), ("test:temporary", "x", 508), ("minecraft:use_remainder", "x", 506)] {
+        let id = codecs.builtin_id("data_component_type", name)!
+        let remainder = name == "minecraft:use_remainder"
+        for extra in [0, 1] {
+            let tag = nested_value(String(key), limit + extra)
+            var payload = Writer.new()
+            if name == "test:nested" {
+                payload.count(1)
+            } else if remainder {
+                // The template and its undelimited patch add two more compounds.
+                payload.raw([1, 1, 1, 0])
+                payload.varint(codecs.builtin_id("data_component_type", "test:raw")!)
+            }
+            payload.nbt(tag)
+            let value = if name == "test:nested" {
+                var fields = JavaHashMap<String, Nbt>()
+                fields.insert("tags", Nbt.List([tag]))
+                Nbt.Compound(fields)
+            } else { tag }
+            var w = Writer.new()
+            w.raw([1, 1, 1, 0])
+            w.varint(id)
+            w.byte_array(payload.into_bytes())
+            var rd = Reader.new(w.into_bytes())
+            if name == "test:temporary" {
+                let transient = codecs.read_untrusted(mut rd, streams)! else panic("wire-only NBT")
+                check(codecs.component(transient, name) == none, "wire-only NBT omitted")
+                continue
+            }
+            if extra == 1 {
+                if not remainder {
+                    check(codecs.component_error(name, value) != none, "reject unsavable {name}")
+                }
+                if let ok(_) = codecs.read_untrusted(mut rd, streams) {
+                    panic("accepted {name} beyond player save depth")
+                }
+                continue
+            }
+            let stack = reload_stack(codecs.read_untrusted(mut rd, streams)!, codecs)
+            let component = codecs.component(stack, name) else panic("missing {name} after reload")
+            let saved = if remainder { codecs.component(component, "test:raw")! } else { component }
+            check(rd.left() == 0 and saved == value, "saved {name} at player depth 512")
+        }
+    }
+}
+
+fn persistent_strings(codecs: mut ItemCodecs, streams: Streams) {
+    let limit = "\u{754c}".repeat(21845)
+    for name in ["test:text", "test:lines", "test:hint"] {
+        let id = codecs.builtin_id("data_component_type", name)!
+        for extra in ["", "x"] {
+            let text = "{limit}{extra}"
+            var payload = Writer.new()
+            let value = if name == "test:lines" {
+                payload.count(1)
+                var fields = JavaHashMap<String, Nbt>()
+                fields.insert("lines", Nbt.List([Nbt.Str(text.copy())]))
+                Nbt.Compound(fields)
+            } else { Nbt.Str(text.copy()) }
+            payload.string(text, 32767)
+            check(payload.problem() == none, "valid wire string")
+            var w = Writer.new()
+            w.raw([1, 1, 1, 0])
+            w.varint(id)
+            w.byte_array(payload.into_bytes())
+            var rd = Reader.new(w.into_bytes())
+            if name == "test:hint" {
+                let stack = codecs.read_untrusted(mut rd, streams)! else panic("wire-only text")
+                check(codecs.component(stack, name) == none, "wire-only text omitted")
+                continue
+            }
+            check((codecs.component_error(name, value) == none) == extra.is_empty(), "modified UTF-8 limit for {name}")
+            if not extra.is_empty() {
+                if let ok(_) = codecs.read_untrusted(mut rd, streams) {
+                    panic("accepted oversized persistent {name}")
+                }
+                continue
+            }
+            let stack = codecs.read_untrusted(mut rd, streams)! else panic("valid persistent {name}")
+            var bytes = List<u8>()
+            stack.write_unnamed(mut bytes)
+            var at = 0usize
+            var acc = Accounter.with_quota(2097152)
+            let restored = read_unnamed(bytes, mut at, mut acc)!
+            check(at == bytes.len() and codecs.component(restored, name) == some(value.copy()), "saved {name} at 65535 bytes")
+        }
+    }
+}
+
+fn trades(c: ConnHooks, codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    let input = parse("\{Recipes:[\{buy:\{id:\"test:gear\",count:3,components:\{\"test:speed\":300,\"test:local\":8\}\},buyB:\{id:\"test:gear\",components:\{\"test:local\":1\}\},sell:\{id:\"test:gear\",count:2,components:\{\"test:speed\":5\}\}\}]\}")!
+    let Nbt.Compound(saved) = codecs.offers(input)! else panic("saved offers")
+    let Nbt.List(offers) = saved["Recipes"] else panic("saved recipes")
+    check(offers.len() == 1 and offers[0].to_snbt().contains("test:local"), "persistent cost predicate")
+    var w = Writer.new()
+    let id = ClientboundMerchantOffers.id(State.Play)
+    w.varint(id)
+    w.varint(5)
+    streams.write_offers([offers[0].copy(), offers[0].copy()], regs, mut w)
+    check(w.problem() == none, "custom merchant codec")
+    w.raw([2, 4, 1, 0])
+    let packet = w.into_bytes()
+    let mapped = client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!
+    for translated in [false, true] {
+        let item = if translated { 200 } else { 1 }
+        let speed = if translated { 2 } else { 0 }
+        var rd = Reader.new(if translated { mapped.copy() } else { packet.copy() })
+        check(rd.varint()! == id and rd.varint()! == 5 and rd.varint()! == 2, "merchant header")
+        for _ in 0..2 {
+            check(rd.varint()! == item and rd.varint()! == 3 and rd.varint()! == 1, "only synced predicate")
+            check(rd.varint()! == speed, "cost component ID")
+            let value = streams.read_component("test:speed", mut rd, Codecs.new(), regs)!
+            check(value == Json.Number("300"), "cost component value")
+            check(rd.varint()! == 2 and rd.varint()! == item and rd.varint()! == 1 and rd.varint()! == 0, "trade result")
+            check(rd.varint()! == speed and rd.varint()! == 5, "trade result patch")
+            check(rd.bool()! and rd.varint()! == item and rd.varint()! == 1 and rd.varint()! == 0, "second cost, unsynced only")
+            _ = rd.bytes(25)!
+        }
+        check(rd.rest() == [2, 4, 1, 0], "merchant footer")
+    }
+}
+
+pub fn main() {
+    packets()
+    debug_packets()
+    command_ids()
+    attributes_and_stats()
+    explosions()
+    menus()
+    wire_limits()
+    blocks()
+    villager_metadata()
+    block_entities()
+    chunks()
+    synchronized_maps()
+    configuration()
+    items()
+    println("ok")
+}

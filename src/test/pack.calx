@@ -8,18 +8,26 @@
 /// probe.
 module test.pack
 
+import json.tree.{Json}
 import pack.meta.{read_filter}
 import pack.resources.{Pack, Resources}
+import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM}
+import plugin.registries.{PluginRegistries}
+import protocol.wire.{Reader, Writer}
 import std.zip.{Zip}
-import registry.load.{load_registries, reload_registries}
+import registry.components.{ItemCodecs}
+import registry.load.{load_registries, load_with_plugins, reload_registries}
+import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
+import registry.streams.{Streams}
 import registry.tags.{TagFiles, read_tag_files, tag_entries_present}
 import resources.identifier.{Identifier}
 import server.log.{Entry, Level}
 import std.fs.{list as list_dir, make_dir_all, make_link, remove_dir_all, separator, set_mode, temp_dir, write}
 import std.zlib.{Format, compress, crc32}
-import nbt.tag.{Tag}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag, read_any}
 import random.legacy.{LegacyRandom}
 import server.level.{Level as ServerLevel}
 import world.chunk.{BlockStates}
@@ -865,6 +873,128 @@ fn reloads() {
     check("{reload_registries(opened([made("broken", broken)]), r, none, mut failing) == none}", "true")
     check("{failing.len()}", "1")
     check("{failing[0].message.starts_with("Registry loading errors:")} {failing[0].message.find("rig:bad from pack broken") != none}", "true true")
+    reload_components(r)
+}
+
+fn reload_components(base: Registries) {
+    var plugins = PluginRegistries.new([], 0)
+    for (key, name, snbt) in [
+        (REGISTRY_ITEM, "gear", "\{max_stack:12\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "label", "\{codec:string\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "count", "\{codec:varint,synced:0b\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "raw", "\{codec:nbt\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "pos", "\{codec:block_pos\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "stats", "\{codec:\{type:record,fields:[\{name:scores,type:\{type:list,of:int\}\},\{name:total,type:\{type:optional,of:long\}\}]\}\}"),
+    ] {
+        var definition = List<u8>()
+        parse(String(snbt))!.write_any(mut definition)!
+        let (status, _) = plugins.register(1, "rig", key, String(name), definition)
+        check("{status}", "0")
+    }
+    let custom = some(Shared(plugins.copy()))
+    var logs = List<Entry>()
+    let valid = opened([made("valid", plus(variants(), [
+        file("data/rig/tags/item/gears.json", "\{\"values\":[\"rig:gear\"]\}"),
+        entry("recipe", labelled_recipe("\"hello\"", "42", "42")),
+        entry("item_modifier", label_modifier()),
+    ]))])
+    let cold = load_with_plugins(valid, none, mut logs, custom) else panic("cold load failed: {logs[0].message}")
+    plugins.bind_packs(cold)
+    plugins.freeze()
+    let first = registry_named(base, "data_component_type").entries.len()
+    check("{plugins.base(REGISTRY_DATA_COMPONENT_TYPE)}", "{first}")
+    check("{registry_named(cold, "data_component_type").entries.len()}", "{first + 5}")
+    check("{plugins.base(REGISTRY_ITEM)}", "{registry_named(base, "item").entries.len()}")
+    check_label(cold)
+    let loaded = reload_registries(valid, cold, none, mut logs) else panic("reload failed: {logs[0].message}")
+    check_label(loaded)
+    for (label, count, score) in [("42", "42", "42"), ("\"hello\"", "1.5", "42"), ("\"hello\"", "2147483648", "42"), ("\"hello\"", "42", "-2147483649"), ("\"hello\"", "42", "42.000000000000001")] {
+        let invalid = opened([made("invalid", plus(variants(), [entry("recipe", labelled_recipe(label, count, score))]))])
+        check("{load_with_plugins(invalid, none, mut logs, custom) == none}", "true")
+        check("{reload_registries(invalid, loaded, none, mut logs) == none}", "true")
+    }
+    for (raw, extra) in [("[null]", "[]"), ("\{\"inner\":null\}", "[]"), ("[]", "[\{\"inner\":null\}]")] {
+        let invalid = opened([made("invalid", plus(variants(), [entry("recipe", labelled_recipe("\"hello\"", "42", "42", raw, extra))]))])
+        check("{load_with_plugins(invalid, none, mut logs, custom) == none}", "true")
+        check("{reload_registries(invalid, loaded, none, mut logs) == none}", "true")
+    }
+    let codecs = ItemCodecs.new(Shared(loaded.copy()))
+    check_presence(codecs, loaded)
+    for coords in ["-33554433,0,0", "33554432,0,0", "0,-2049,0", "0,2048,0", "0,0,-33554433", "0,0,33554432"] {
+        let invalid = opened([made("invalid", plus(variants(), [entry("recipe", labelled_recipe("\"hello\"", "42", "42", "[]", "[]", coords))]))])
+        check("{reload_registries(invalid, loaded, none, mut logs) == none}", "true")
+        check("{codecs.component_error("rig:pos", parse("[I;{coords}]")!) != none}", "true")
+    }
+}
+
+fn check_label(loaded: Registries) {
+    check(tag(registry_named(loaded, "item"), "gears"), "[gear]")
+    let recipes = loaded.find_reloadable("recipe")!
+    var pos = 0usize
+    var acc = Accounter.unlimited()
+    let Tag.Compound(recipe) = read_any(loaded.reloadable[recipes].contents[0], mut pos, mut acc)! else panic("missing recipe")
+    let modifiers = loaded.find_reloadable("item_modifier")!
+    pos = 0
+    let modifier = read_any(loaded.reloadable[modifiers].contents[0], mut pos, mut acc)!
+    let loot = LootCodecs.new(Shared(loaded.copy()))
+    let inline = loot.read("minecraft:item_modifier", parse(label_modifier())!)!
+    check(inline.to_snbt(), modifier.to_snbt())
+    check("{inline.to_snbt().contains("\"rig:label\":\"hello\"")}", "true")
+    let codecs = ItemCodecs.new(Shared(loaded.copy()))
+    let stack = codecs.stack(recipe["result"], false)!
+    var bytes = List<u8>()
+    stack.write_any(mut bytes)!
+    pos = 0
+    let restored = codecs.stack(read_any(bytes, mut pos, mut acc)!, false)!
+    check(codecs.component(restored, "rig:label")!.to_snbt(), "\"hello\"")
+    check(codecs.component(restored, "rig:count")!.to_snbt(), "42")
+    check(codecs.component(restored, "rig:stats")!.to_snbt(), "\{extra:[],scores:[42,-2147483648],total:9007199254740993L\}")
+    check(codecs.component(restored, "rig:raw")!.to_snbt(), "[]")
+    check(codecs.component(restored, "rig:pos")!.to_snbt(), "[I;-33554432,2047,33554431]")
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("inner", Tag.End)
+    check("{codecs.component_error("rig:raw", Tag.List([Tag.End])) != none}", "true")
+    check("{codecs.component_error("rig:raw", Tag.Compound(fields)) != none}", "true")
+    let Tag.Compound(stats) = codecs.component(restored, "rig:stats")! else panic("missing stats")
+    var bad = stats.copy()
+    bad.insert("extra", Tag.List([Tag.End]))
+    check("{codecs.component_error("rig:stats", Tag.Compound(bad)) != none}", "true")
+    check("{codecs.stack(parse("\{id:torch,components:\{\"rig:count\":42b\}\}")!, false) == none}", "true")
+}
+
+fn label_modifier() -> String {
+    return "\{\"type\":\"minecraft:set_components\",\"components\":\{\"rig:label\":\"hello\"\}\}"
+}
+
+fn check_presence(codecs: ItemCodecs, loaded: Registries) {
+    let streams = Streams.new()
+    let visible = "\"rig:label\":\{\},\"minecraft:damage\":\{damage:3\}"
+    let both = "\{predicates:\{{visible},\"rig:count\":\{\}\}\}"
+    let expected = parse("\{predicates:\{{visible}\}\}")!
+    for name in ["minecraft:lock", "minecraft:can_break", "minecraft:can_place_on"] {
+        let input = parse("\{id:torch,components:\{\"{name}\":{both}\}\}")!
+        let saved = codecs.stack(input, false) else panic("missing {name} stack")
+        var bytes = List<u8>()
+        saved.write_any(mut bytes)!
+        var pos = 0usize
+        var acc = Accounter.unlimited()
+        let restored = codecs.stack(read_any(bytes, mut pos, mut acc)!, false)!
+        let value = codecs.component(restored, name)!
+        check(value.to_snbt(), parse(both)!.to_snbt())
+        let at = streams.layout(name)!
+        var w = Writer.new()
+        streams.write(at, value, Json.Null, loaded, mut w)
+        check(w.problem() ?? String(), "")
+        var rd = Reader.new(w.into_bytes())
+        let decoded = Tag.from_typed_json(codecs.read_stream(at, mut rd, streams)!)
+        check(codecs.read_component(name, decoded)!.to_snbt(), expected.to_snbt())
+        check("{rd.left()}", "0")
+    }
+}
+
+fn labelled_recipe(value: str, count: str, score: str, raw: str = "[]", extra: str = "[]", coords: str = "-33554432,2047,33554431") -> String {
+    let stats = "\{\"scores\":[{score},-2147483648],\"total\":9007199254740993,\"extra\":{extra}\}"
+    return "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"rig:gear\"],\"result\":\{\"id\":\"minecraft:torch\",\"components\":\{\"rig:label\":{value},\"rig:count\":{count},\"rig:stats\":{stats},\"rig:raw\":{raw},\"rig:pos\":[{coords}]\}\}\}"
 }
 
 // Holder sets in loot (CAL-1085): an int and a float provider's `inputs` a tag of providers; a

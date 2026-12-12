@@ -15,6 +15,7 @@ import json.strict.{Unread, parse_strict}
 import json.tree.{Json, as_i32, as_string, get}
 import nbt.tag.{Accounter, Tag, read_any}
 import pack.resources.{Resource, Resources, order}
+import plugin.registries.{PluginRegistries}
 import registry.advancements.{advancement}
 import registry.codec.{Codecs, RELOADING, Refs, json_text}
 import registry.codecs.{full_codec}
@@ -59,6 +60,10 @@ impl Order for Problem {
 /// problem stops the server, which is logged in `logs` with the rest. `lang` is the language an
 /// SNBT syntax error's message is given in, or `none` for its key.
 pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List<Entry>) -> Registries? {
+    return load_with_plugins(resources, lang, mut logs, none)
+}
+
+pub fn load_with_plugins(resources: Resources, lang: own Language?, logs: mut List<Entry>, custom: Shared<PluginRegistries>?) -> Registries? {
     var made = List<Registry>()
     var files = List<List<Resource>>()
     for name in synced_names() {
@@ -79,27 +84,27 @@ pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List
         files.push(found)
     }
     // The built-in registries' tags load first, as `loadTagsForExistingRegistries` loads them.
-    var builtin = builtin_registries()
-    for i in 0..builtin.len() {
-        match load_tags(resources, mut builtin[i], mut logs) {
+    var registries = Registries { synced: made, builtin: builtin_registries() }
+    if let plugins = custom {
+        if let err(message) = plugins.value.install_items(mut registries) {
+            logs.push(Entry.error(message))
+            return none
+        }
+    }
+    for i in 0..registries.builtin.len() {
+        match load_tags(resources, mut registries.builtin[i], mut logs) {
             ok(_) => {},
             err(_) => return none,
         }
     }
-    let world = match world_registries(resources, mut logs) {
+    registries.world = match world_registries(resources, mut logs) {
         ok(w) => w,
         err(_) => return none,
     }
-    var registries = Registries { synced: made, builtin: builtin, world: world }
     var problems = List<Problem>()
     var refs = Refs.new()
     var fulls = List<List<List<u8>>>()
-    var codecs = Codecs.new()
-    if let b = registries.find_builtin(String("block")) {
-        codecs.states = some(StateCodec.new(registries.builtin[b]))
-    }
-    codecs.lang = lang
-    _ = component_patch(mut codecs)
+    var codecs = resource_codecs(registries, lang)
     let contents = read_contents(mut codecs, registries, files, resources, mut refs, mut problems, mut fulls)
     // What `promotePartial` logged as the entries were read: a biome's carvers, features or
     // spawners that didn't read, at ERROR with its codec's prefix (CAL-1101).
@@ -259,13 +264,8 @@ pub fn reload_registries(resources: Resources, old: Registries, lang: own Langua
             err(_) => return none,
         }
     }
-    var registries = Registries { synced: synced, builtin: builtin, world: world }
-    var codecs = Codecs.new()
-    if let b = registries.find_builtin(String("block")) {
-        codecs.states = some(StateCodec.new(registries.builtin[b]))
-    }
-    codecs.lang = lang
-    _ = component_patch(mut codecs)
+    var registries = Registries { synced: synced, builtin: builtin, world: world, item_extensions: old.item_extensions.copy() }
+    var codecs = resource_codecs(registries, lang)
     codecs.frozen = true
     var problems = List<Problem>()
     let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs) {
@@ -293,6 +293,21 @@ pub fn reload_registries(resources: Resources, old: Registries, lang: own Langua
         return none
     }
     return some(registries)
+}
+
+fn resource_codecs(registries: Registries, lang: own Language?) -> Codecs {
+    var codecs = Codecs.new()
+    // component_patch builds its dispatch table once, before any resources are read.
+    if let ext = registries.item_extensions {
+        codecs.registries = some(Shared(registries.copy()))
+        codecs.item_defaults = Shared(ext.value.defaults.copy())
+    }
+    if let b = registries.find_builtin(String("block")) {
+        codecs.states = some(StateCodec.new(registries.builtin[b]))
+    }
+    codecs.lang = lang
+    _ = component_patch(mut codecs)
+    return codecs
 }
 
 // `r` with its tags loaded again from `resources`, as `loadPendingTags` loads a frozen

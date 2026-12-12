@@ -1,0 +1,590 @@
+/// Item transfers at the player and chunk NBT depth limits.
+module test.item_save_depth
+
+import auth.profile.{GameProfile}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag}
+import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE}
+import plugin.registries.{PluginRegistries}
+import protocol.ids.{DATA_VERSION}
+import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCarriedItem}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import registry.components.{ItemCodecs}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, read}
+import std.net.{Net}
+import storage.chunk.{ChunkData, ChunkFormat, LoadCache}
+import storage.entities.{EntityChunk}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.region.{unpack}
+import storage.regions.{RegionStorage, unpack_root}
+import storage.world.{read_gzipped}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, open_server, packet, stopped, use_item, use_on, with_registries}
+import world.digging.{START_DESTROY_BLOCK}
+import world.inventory.{EnderChest, Inventory}
+import world.menu.{CHEST_MENU, Clicker, Effect, FURNACE_MENU, Menu, PICKUP, QUICK_MOVE, SHULKER_MENU, SWAP, Slots, place_recipe}
+import world.pos.{BlockPos, ChunkPos}
+import world.recipes.{Ingredient, Placing}
+
+fn stack(item: str, depth: i32, count: i32 = 1) -> Tag {
+    var raw = Tag.Int(42)
+    for _ in 0..depth {
+        var next = JavaHashMap<String, Tag>()
+        next.insert("x", raw)
+        raw = Tag.Compound(next)
+    }
+    var patch = JavaHashMap<String, Tag>()
+    patch.insert("test:raw", raw)
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("id", Tag.Str("minecraft:{item}"))
+    fields.insert("count", Tag.Int(count))
+    fields.insert("components", Tag.Compound(patch))
+    return Tag.Compound(fields)
+}
+
+fn saved_chest(folder: String, format: ChunkFormat, codecs: ItemCodecs) -> Inventory {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    var regions = RegionStorage.new("{folder}/dim0/region", false)
+    let stored = regions.read_stored(pos, mut lines)! else panic("missing chunk")
+    regions.close()!
+    let bytes = unpack(pos, stored, mut lines)! else panic("missing chunk bytes")
+    var cache = LoadCache.new()
+    let chunk = ChunkData.parse_bytes(format, -4, 24, bytes, mut cache) else panic("unreadable chunk")
+    for entity in chunk.block_entities {
+        let Tag.Compound(tags) = entity else continue
+        if tags["id"] == Tag.Str("minecraft:chest") {
+            // Both Items and Inventory use ItemStackWithSlot.
+            var data = JavaHashMap<String, Tag>()
+            if tags.contains("Items") {
+                data.insert("Inventory", tags["Items"].copy())
+            }
+            return Inventory.read(data, codecs)
+        }
+    }
+    panic("missing chest")
+}
+
+fn saving(v: Vanilla, rsa: RsaKey, folder: String, fresh: bool) -> Rig {
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder, fresh)
+    let files = PlayerFiles { folder: "{folder}/players/data" }
+    make_dir_all(files.folder)!
+    server.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    server.open_saving(files.copy(), folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn seed(folder: String, original: Inventory, ender: EnderChest) {
+    let files = PlayerFiles { folder: "{folder}/players/data" }
+    let id = GameProfile.offline("Tester").id
+    var data = JavaHashMap<String, Tag>()
+    data.insert("DataVersion", Tag.Int(DATA_VERSION))
+    data.insert("Dimension", Tag.Str("minecraft:overworld"))
+    data.insert("Pos", Tag.List([Tag.Double(0.5), Tag.Double(-60.0), Tag.Double(0.5)]))
+    original.write(mut data, 0)
+    ender.write(mut data)
+    var lines = List<Entry>()
+    files.save(id, "Tester", Tag.Compound(data), mut lines)
+}
+
+fn player(folder: String) -> JavaHashMap<String, Tag> {
+    let id = GameProfile.offline("Tester").id
+    var acc = Accounter.unlimited()
+    return read_gzipped(read("{folder}/players/data/{id.to_string()}.dat")!, mut acc)!
+}
+
+fn transfer(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_item_save_depth_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var original = Inventory.empty()
+    original.items[0] = some(parse("\{id:\"minecraft:crossbow\",count:1\}")!)
+    original.items[1] = some(stack("arrow", 505 + extra))
+    original.items[2] = some(stack("stone", 506 + extra))
+    original.items[3] = some(stack("dirt", 506 + extra))
+    original.items[4] = some(stack("coal", 506 + extra))
+    original.items[5] = some(stack("apple", 503 + extra))
+    seed(folder, original, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("setblock 0 -60 2 minecraft:chest")
+    rig.console("item replace block 0 -60 2 container.2 with minecraft:diamond")
+    rig.console("item replace block 0 -60 2 container.3 with minecraft:bundle")
+    rig.send(c, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    let menu = rig.clients[c].container
+    assert(menu > 0, "chest did not open")
+    // Cursor placement, shift-click and hotbar swap. Return a rejected
+    // cursor stack to its original slot before closing the menu.
+    for (slot, button, mode) in [
+        (56i16, 0i8, PICKUP), (0i16, 0i8, PICKUP), (56i16, 0i8, PICKUP),
+        (57i16, 0i8, QUICK_MOVE), (2i16, 4i8, SWAP),
+        (59i16, 0i8, PICKUP), (3i16, 0i8, PICKUP), (59i16, 0i8, PICKUP),
+    ] {
+        let state = rig.clients[c].state_id
+        rig.send(c, click_slot(menu, state, slot, button, mode))
+    }
+    rig.send(c, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    rig.tick()
+    rig.send(c, use_item(2, 0.0f32, 0.0f32))
+    rig.tick()
+    assert(rig.server.set_use_remaining("Tester", 1), "player not using item")
+    rig.tick()
+    stopped(mut rig)
+
+    let chest = saved_chest(folder, ChunkFormat.new(v.registries.value)!, codecs)
+    let saved = player(folder)
+    let inv = Inventory.read(saved, codecs)
+    let diamond = some(parse("\{id:\"minecraft:diamond\",count:1\}")!)
+    for i in 0usize..3 {
+        let before = if i == 2 { diamond.copy() } else { none }
+        if extra == 0 {
+            assert(chest.items[i] == original.items[i + 2] and inv.items[i + 2] == before, "depth 512 chest transfer {i}")
+        } else {
+            assert(chest.items[i] == before and inv.items[i + 2] == original.items[i + 2], "depth 513 chest rejection {i}")
+        }
+    }
+    let Tag.List(contents) = codecs.component(chest.items[3]!, "minecraft:bundle_contents")! else panic("missing bundle")
+    if extra == 0 {
+        assert(inv.items[5] == none and contents.len() == 1 and codecs.component(contents[0], "test:raw") == codecs.component(original.items[5]!, "test:raw"), "depth 512 bundle in chest")
+        let Tag.List(list) = codecs.component(inv.items[0]!, "minecraft:charged_projectiles")! else panic("missing list")
+        assert(inv.items[1] == none and list.len() == 1 and codecs.component(list[0], "test:raw") == codecs.component(original.items[1]!, "test:raw"), "depth 512 nested stack")
+    } else {
+        assert(inv.items[5] == original.items[5] and contents.is_empty(), "depth 513 leaves chest bundle and source unchanged")
+        assert(inv.items[0] == original.items[0] and inv.items[1] == original.items[1], "depth 513 leaves both player slots unchanged")
+    }
+}
+
+fn returns(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, disconnect: bool, room: i32) {
+    let folder = "build/test_item_returns_{disconnect}_{room}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    let filler = some(parse("\{id:\"minecraft:stone\",count:64\}")!)
+    for i in 0..inv.items.len() {
+        inv.items[i] = filler.copy()
+    }
+    inv.items[0] = some(stack("coal", 508, 64 - room))
+    inv.items[1] = some(stack("diamond", 508, 2))
+    var ender = EnderChest.empty()
+    ender.items[0] = some(stack("coal", 508, 5))
+    seed(folder, inv, ender)
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    // Leave an input in the inventory crafting grid, then fill the vacancy.
+    for slot in [37i16, 1i16] {
+        let state = rig.clients[c].state_id
+        rig.send(c, click_slot(0, state, slot, 0i8, PICKUP))
+    }
+    rig.tick()
+    rig.console("item replace entity Tester hotbar.1 with minecraft:stone 64")
+    rig.console("setblock 0 -60 2 minecraft:ender_chest")
+    rig.send(c, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    let menu = rig.clients[c].container
+    assert(menu > 0, "ender chest did not open")
+    let state = rig.clients[c].state_id
+    rig.send(c, click_slot(menu, state, 0i16, 0i8, PICKUP))
+    rig.tick()
+    if disconnect {
+        rig.net.close(rig.clients[c].conn)
+        rig.clients[c].closed = true
+        rig.settle()
+    } else {
+        rig.console("setblock 0 -60 2 minecraft:air")
+    }
+    rig.tick()
+    stopped(mut rig)
+    let saved = player(folder)
+    assert(EnderChest.read(saved, codecs).items[0] == none, "cursor did not take coal")
+    let inserted = if disconnect { 0 } else { room }
+    assert(Inventory.read(saved, codecs).items[0] == some(stack("coal", 508, 64 - room + inserted)), "partial insertion on close")
+    let Tag.List(pending) = saved["calcite:pending_returns"] else panic("missing returns")
+    assert(pending.len() == 2 and pending.contains(stack("diamond", 508, 2)) and pending.contains(stack("coal", 508, 5 - inserted)), "only exact remainders saved")
+
+    var again = saving(v, rsa, folder, false)
+    _ = again.join("Tester")
+    again.console("item replace entity Tester hotbar.1 with air")
+    again.console("item replace entity Tester hotbar.2 with air")
+    again.tick_n(21)
+    stopped(mut again)
+    let restored = player(folder)
+    let after = Inventory.read(restored, codecs)
+    assert(not restored.contains("calcite:pending_returns"), "returns not drained")
+    assert(after.items[0] == some(stack("coal", 508, 64)), "existing stack not filled")
+    assert(after.items.contains(some(stack("coal", 508, 5 - room))) and after.items.contains(some(stack("diamond", 508, 2))), "wrong recovered counts")
+}
+
+fn copy_raw(slot: i32) -> String {
+    return #"{type:"minecraft:copy_custom_data",source:"this",ops:[{source:'Inventory[#{slot}].components."test:raw"',target:"v",op:"replace"}]}"#
+}
+
+fn nested_commands(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs) {
+    let folder = "build/test_nested_item_commands"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    // A slotted template adds four levels. The display has one more
+    // level available than a chest, and the player has one more still.
+    inv.items[0] = some(stack("stone", 502))
+    inv.items[1] = some(stack("diamond", 503))
+    inv.items[2] = some(stack("coal", 504))
+    inv.items[3] = some(stack("iron_ingot", 507))
+    inv.items[4] = some(stack("gold_ingot", 508))
+    seed(folder, inv, EnderChest.empty())
+    _ = rig.join("Tester")
+    rig.console("scoreboard objectives add changes dummy")
+    rig.console("setblock 0 -60 2 chest")
+    rig.console("summon item_display 2.5 -60 1.5")
+    let contents = #"{type:"minecraft:contents",component:"container",slot_source:{type:"minecraft:slot_range",slots:"container.0"}}"#
+    for (target, path, slot, item) in [
+        ("block 0 -60 2", "Items[0]", 0, "stone"),
+        ("entity @e[type=item_display,limit=1]", "item", 1, "diamond"),
+    ] {
+        rig.console("item replace {target} container.0 with chest")
+        for extra in 0..2 {
+            let result = 1 - extra
+            let reply = answer(mut rig, "execute store result score #n changes run item replace {target} {contents} from entity Tester hotbar.{slot + extra}")
+            let check = answer(mut rig, "execute if score #n changes matches {result}")
+            assert(check.contains("Test passed"), "{target} expected {result} changes: {reply} {check}")
+            let saved = answer(mut rig, "data get {target} {path}.components.\"minecraft:container\"[0].item.id")
+            assert(saved.contains("minecraft:{item}"), "{target} extra {extra}: {saved}")
+        }
+    }
+    // Copying the diamond's raw tag under custom_data adds one level.
+    let display = "entity @e[type=item_display,limit=1]"
+    let modifier = copy_raw(1)
+    rig.console("scoreboard players set #n changes -1")
+    let modified = answer(mut rig, "execute as Tester store result score #n changes run item modify {display} {contents} {modifier}")
+    assert(answer(mut rig, "execute if score #n changes matches 0").contains("Test passed"), "rejected modifier: {modified}")
+    let inner = "item.components.\"minecraft:container\"[0].item.components"
+    assert(answer(mut rig, "execute if data {display} {inner}.\"test:raw\" unless data {display} {inner}.\"minecraft:custom_data\"").contains("Test passed"), "modifier changed display")
+    rig.console("item replace {display} container.0 with air")
+    rig.console("execute store result score #n changes run item replace {display} {contents} with stone")
+    assert(answer(mut rig, "execute if score #n changes matches 1").contains("Test passed"), "empty outer slot counts its inner write")
+    assert(answer(mut rig, "execute unless data {display} item").contains("Test passed"), "empty outer slot stays empty")
+    // The raw tag fits in both source slots. Only the first copy fits under custom_data.v.
+    for (slot, expected) in [(3, 1), (4, 0)] {
+        let reply = answer(mut rig, "execute as Tester store result score #n changes run item modify entity @s hotbar.0 {copy_raw(slot)}")
+        let check = answer(mut rig, "execute if score #n changes matches {expected}")
+        assert(check.contains("Test passed"), "player modifier from {slot}: {reply} {check}")
+    }
+    stopped(mut rig)
+    var again = saving(v, rsa, folder, false)
+    _ = again.join("Tester")
+    stopped(mut again)
+    let after = Inventory.read(player(folder), codecs)
+    let Tag.Compound(data) = codecs.component(after.items[0]!, "minecraft:custom_data")! else panic("missing accepted modifier")
+    assert(data["v"] == codecs.component(inv.items[3]!, "test:raw")!, "rejected modifier replaced the saved value")
+    assert(after.items[3] == inv.items[3] and after.items[4] == inv.items[4], "modifier sources did not reload")
+}
+
+fn entity_slots(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_entity_slots_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("coal", 507 + extra))
+    inv.items[1] = some(stack("diamond", 506 + extra))
+    inv.items[2] = some(stack("snowball", 507 + extra))
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("setblock 0 -60 2 minecraft:stone")
+    for (slot, command) in [
+        (0i16, "summon minecraft:item_frame 0.5 -59.5 1.5 \{Facing:2b\}"),
+        (1i16, "summon minecraft:armor_stand 2.5 -60 1.5 \{ShowArms:1b\}"),
+    ] {
+        rig.console(command)
+        rig.tick()
+        let id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+        rig.send(c, packet(ServerboundSetCarriedItem { slot: slot }, State.Play))
+        var w = Writer.new()
+        w.f32(0.0f32)
+        w.f32(0.5f32)
+        w.f32(0.0f32)
+        w.bool(false)
+        rig.send(c, packet(ServerboundInteract { entity_id: id, hand: 0, rest: w.into_bytes() }, State.Play))
+        rig.tick()
+    }
+    rig.console("summon minecraft:marker 3.5 -60 1.5")
+    rig.console("summon minecraft:item_display 4.5 -60 1.5")
+    rig.console("item replace entity @e[type=item_display,limit=1] container.0 from entity Tester hotbar.2")
+    if extra == 1 {
+        rig.console("item replace entity @e[type=item_frame,limit=1] container.0 from entity Tester hotbar.0")
+        rig.console("item replace entity @e[type=armor_stand,limit=1] weapon.mainhand from entity Tester hotbar.1")
+    }
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 2i16 }, State.Play))
+    rig.send(c, use_item(2, 0.0f32, -60.0f32))
+    rig.tick()
+    stopped(mut rig)
+    let after = Inventory.read(player(folder), codecs)
+    for i in 0usize..3 {
+        assert(after.items[i] == (if extra == 0 { none } else { inv.items[i].copy() }), "entity transfer source {i} extra {extra}")
+    }
+    let pos = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    var regions = RegionStorage.new("{folder}/dim0/entities", false)
+    let stored = regions.read_stored(pos, mut lines)! else panic("missing entity chunk")
+    regions.close()!
+    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
+    let chunk = EntityChunk.read(pos, root, mut lines)
+    assert(not chunk.failed and chunk.entities.len() == (if extra == 0 { 5usize } else { 4usize }), "unrelated entity lost")
+    for e in chunk.entities {
+        if e.tag["id"] == Tag.Str("minecraft:item_frame") {
+            assert(if extra == 0 { e.tag["Item"] == inv.items[0]! } else { not e.tag.contains("Item") }, "frame item")
+        } else if e.tag["id"] == Tag.Str("minecraft:armor_stand") {
+            if extra == 0 {
+                let Tag.Compound(worn) = e.tag["equipment"] else panic("missing equipment")
+                assert(worn["mainhand"] == inv.items[1]!, "stand item")
+            } else {
+                assert(not e.tag.contains("equipment"), "stand accepted oversized equipment")
+            }
+        } else if e.tag["id"] == Tag.Str("minecraft:item_display") {
+            assert(if extra == 0 { e.tag["item"] == inv.items[2]! } else { not e.tag.contains("item") }, "display item")
+        } else if e.tag["id"] == Tag.Str("minecraft:snowball") {
+            assert(extra == 0 and e.tag["Item"] == inv.items[2]!, "thrown item")
+        } else {
+            assert(e.tag["id"] == Tag.Str("minecraft:marker"), "unexpected neighbor")
+        }
+    }
+}
+
+fn passengers(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32, levels: i32, equip_first: bool) {
+    let folder = "build/test_passenger_depth_{levels}_{equip_first}_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("diamond", 506 - 2 * levels + extra))
+    inv.items[1] = inv.items[0].copy()
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("summon marker 4 -60 4")
+    rig.console("summon pig 1 -60 1 \{NoAI:1b\}")
+    rig.console("summon armor_stand 1 -60 1 \{ShowArms:1b\}")
+    rig.tick()
+    let stand = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+    let equip = "item replace entity @e[type=armor_stand,limit=1] weapon.mainhand from entity Tester hotbar.1"
+    if equip_first {
+        rig.console(equip)
+    }
+    rig.console("ride @e[type=armor_stand,limit=1] mount @e[type=pig,limit=1]")
+    if levels == 2 {
+        rig.console("summon cow 1 -60 1 \{NoAI:1b\}")
+        rig.console("ride @e[type=pig,limit=1] mount @e[type=cow,limit=1]")
+    }
+    if not equip_first {
+        var w = Writer.new()
+        w.f32(0.0f32)
+        w.f32(0.5f32)
+        w.f32(0.0f32)
+        w.bool(false)
+        rig.send(c, packet(ServerboundInteract { entity_id: stand, hand: 0, rest: w.into_bytes() }, State.Play))
+        rig.tick()
+        rig.console(equip)
+    }
+    stopped(mut rig)
+    let after = Inventory.read(player(folder), codecs)
+    assert(after.items[1] == inv.items[1], "command source")
+    assert(after.items[0] == (if equip_first or extra != 0 { inv.items[0].copy() } else { none }), "interaction source")
+    let pos = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    var regions = RegionStorage.new("{folder}/dim0/entities", false)
+    let stored = regions.read_stored(pos, mut lines)! else panic("missing passenger chunk")
+    regions.close()!
+    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
+    let chunk = EntityChunk.read(pos, root, mut lines)
+    var marker = false
+    var found = false
+    for e in chunk.entities {
+        if e.tag["id"] == Tag.Str("minecraft:marker") {
+            marker = true
+        }
+        var tag = e.tag.copy()
+        var depth = 0
+        while tag.contains("Passengers") {
+            let Tag.List(list) = tag["Passengers"].copy() else panic("missing passengers")
+            let Tag.Compound(child) = list[0] else panic("missing passenger")
+            tag = child.copy()
+            depth += 1
+        }
+        if tag["id"] == Tag.Str("minecraft:armor_stand") {
+            found = true
+            assert(depth == levels - (if equip_first { extra } else { 0 }), "mount depth {depth}, levels {levels}, extra {extra}")
+            if equip_first or extra == 0 {
+                let Tag.Compound(worn) = tag["equipment"] else panic("missing passenger equipment")
+                assert(worn["mainhand"] == inv.items[0]!, "passenger stack")
+            } else {
+                assert(not tag.contains("equipment"), "oversized passenger equipment")
+            }
+        }
+    }
+    assert(not chunk.failed and marker and found, "passenger or unrelated entity lost")
+}
+
+fn check_packed(codecs: ItemCodecs, packed: Tag, original: Tag) {
+    let Tag.List(slots) = codecs.component(packed, "minecraft:container")! else panic("missing contents")
+    assert(slots.len() == 1, "duplicated contents")
+    let Tag.Compound(entry) = slots[0] else panic("missing slot")
+    assert(codecs.component(entry["item"], "test:raw") == codecs.component(original, "test:raw"), "packed component changed")
+}
+
+fn packing(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_packing_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("diamond", 503 + extra))
+    inv.items[1] = some(stack("coal", 504 + extra))
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode creative Tester")
+    rig.console("summon marker 4 -60 4")
+    rig.console("setblock 1 -60 2 chest")
+    rig.console("item replace block 1 -60 2 container.0 from entity Tester hotbar.1")
+    rig.send(c, packet(ServerboundPickItemFromBlock { pos: BlockPos { x: 1, y: -60, z: 2 }, include_data: true }, State.Play))
+    rig.tick()
+    rig.console("setblock 5 -60 2 shulker_box")
+    rig.console("setblock 5 -59 2 hopper[facing=down]")
+    rig.console("item replace block 5 -59 2 container.0 from entity Tester hotbar.0")
+    rig.tick_n(9)
+    for y in [-60, -59] {
+        let expected = if y == -60 + extra { "if" } else { "unless" }
+        let reply = answer(mut rig, "execute {expected} data block 5 {y} 2 Items[0]")
+        assert(reply.contains("Test passed"), "hopper transfer at {y}, extra {extra}: {reply}")
+    }
+    for x in [2, 3] {
+        rig.console("setblock {x} -60 2 red_shulker_box")
+        // Simulate a box saved before insertions accounted for the packed depth.
+        rig.console("data modify block {x} -60 2 Items append from entity Tester Inventory[0]")
+        assert(answer(mut rig, "execute if data block {x} -60 2 Items[0]").contains("Test passed"), "missing legacy contents")
+        if x == 3 {
+            rig.console("gamemode survival Tester")
+            rig.console("attribute Tester minecraft:block_break_speed base set 1024")
+        }
+        rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: 2 }, direction: 1, sequence: x }, State.Play))
+        rig.tick()
+        let condition = if extra == 0 { "block {x} -60 2 air" } else { "data block {x} -60 2 Items[0]" }
+        let reply = answer(mut rig, "execute if {condition}")
+        assert(reply.contains("Test passed"), "break at {x}, extra {extra}: {reply}")
+    }
+    if extra == 1 {
+        rig.console("loot spawn 6 -60 2 mine 2 -60 2")
+        rig.console("setblock 2 -60 2 air destroy")
+        rig.tick()
+    }
+    stopped(mut rig)
+    let after = Inventory.read(player(folder), codecs)
+    assert(after.items[0] == inv.items[0] and after.items[1] == inv.items[1], "pick changed source")
+    if extra == 0 {
+        check_packed(codecs, after.items[2]!, inv.items[1]!)
+    } else {
+        assert(after.items == inv.items, "unsafe pick changed inventory")
+    }
+    let pos = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    var regions = RegionStorage.new("{folder}/dim0/entities", false)
+    let stored = regions.read_stored(pos, mut lines)! else panic("missing entity chunk")
+    regions.close()!
+    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
+    let chunk = EntityChunk.read(pos, root, mut lines)
+    var marker = false
+    var boxes = 0
+    var loose = 0
+    for e in chunk.entities {
+        if e.tag["id"] == Tag.Str("minecraft:marker") {
+            marker = true
+        } else if e.tag["id"] == Tag.Str("minecraft:item") {
+            if e.tag["Item"] == inv.items[0]! {
+                loose += 1
+                continue
+            }
+            if extra == 0 {
+                check_packed(codecs, e.tag["Item"], inv.items[0]!)
+            } else {
+                assert(e.tag["Item"] == parse("\{id:\"minecraft:red_shulker_box\",count:1\}")!, "forced break duplicated contents")
+            }
+            boxes += 1
+        }
+    }
+    assert(not chunk.failed and marker and boxes == 2 - extra and loose == extra, "lost marker or wrong drop count: {boxes} boxes, {loose} loose")
+}
+
+fn other_destinations(codecs: ItemCodecs) {
+    let who = Clicker { infinite: false, creative: false, selected: 0 }
+    var fx = List<Effect>()
+    let deep = some(stack("iron_ore", 508))
+    var ender = EnderChest.empty()
+    var slots = Slots { inv: Inventory.empty(), container: ender.items.copy(), kind: CHEST_MENU, ender: true }
+    var menu = Menu { carried: deep.copy() }
+    assert(menu.click(mut slots, codecs, who, 0, 0, PICKUP, mut fx), "ender chest click")
+    ender.set_all(slots.container)
+    var data = JavaHashMap<String, Tag>()
+    ender.write(mut data)
+    assert(menu.carried == none and EnderChest.read(data, codecs).items[0] == deep, "ender chest keeps the player limit")
+
+    for extra in 0..2 {
+        let inner = some(stack("diamond", 503 + extra))
+        var box = Slots { inv: Inventory.empty(), container: [none], kind: SHULKER_MENU }
+        var cursor = Menu { carried: inner.copy() }
+        _ = cursor.click(mut box, codecs, who, 0, 0, PICKUP, mut fx)
+        if extra == 0 {
+            assert(cursor.carried == none and box.container[0] == inner, "packed shulker at limit")
+        } else {
+            assert(cursor.carried == inner and box.container[0] == none, "shulker preserves cursor")
+        }
+        let given = some(stack("diamond", 504 + extra))
+        var vehicle = Slots { inv: Inventory.empty(), container: [none], kind: CHEST_MENU, passenger_depth: 2 }
+        var carried = Menu { carried: given.copy() }
+        _ = carried.click(mut vehicle, codecs, who, 0, 0, PICKUP, mut fx)
+        if extra == 0 {
+            assert(carried.carried == none and vehicle.container[0] == given, "mounted container at limit")
+        } else {
+            assert(carried.carried == given and vehicle.container[0] == none, "mounted container preserves cursor")
+        }
+    }
+
+    var ingredient = Ingredient()
+    ingredient.items.insert("minecraft:iron_ore")
+    let placing = Placing { ingredients: [ingredient], slots: [0] }
+    let stone = some(parse("\{id:\"minecraft:stone\",count:1\}")!)
+    var furnace = Slots { inv: Inventory.empty(), container: [stone.copy(), none, none], kind: FURNACE_MENU }
+    furnace.inv.items[0] = deep.copy()
+    fx.clear()
+    _ = place_recipe(mut furnace, placing, 0, true, false, false, codecs, who, mut fx)
+    assert(furnace.inv.items[0] == deep and furnace.container[0] == stone and fx.is_empty(), "recipe rejection preserves the furnace")
+    let fitting = some(stack("iron_ore", 506))
+    furnace.inv.items[0] = fitting.copy()
+    _ = place_recipe(mut furnace, placing, 0, true, false, false, codecs, who, mut fx)
+    assert(furnace.inv.items[0] == none and furnace.container[0] == fitting and not fx.is_empty(), "fitting recipe moves the input")
+}
+
+pub fn main() {
+    let base = load_vanilla_data()
+    var plugins = PluginRegistries.of(base.registries.value, 0)
+    var bytes = List<u8>()
+    parse("\{codec:nbt\}")!.write_any(mut bytes)!
+    let (status, _) = plugins.register(1, "test", REGISTRY_DATA_COMPONENT_TYPE, "raw", bytes)
+    assert(status == 0, plugins.last_error)
+    plugins.freeze()
+    let bound = plugins.with_items(base.registries)!
+    let v = with_registries(base, bound.value.copy())
+    var codecs = ItemCodecs.new(bound)
+    codecs.bind_defaults()
+    other_destinations(codecs)
+    let rsa = RsaKey.generate(1024)
+    nested_commands(v, rsa, codecs)
+    for extra in 0..2 {
+        packing(v, rsa, codecs, extra)
+        passengers(v, rsa, codecs, extra, 1, false)
+        passengers(v, rsa, codecs, extra, 1, true)
+        passengers(v, rsa, codecs, extra, 2, true)
+        entity_slots(v, rsa, codecs, extra)
+        returns(v, rsa, codecs, false, extra * 2)
+        returns(v, rsa, codecs, true, extra * 2)
+    }
+    transfer(v, rsa, codecs, 0)
+    transfer(v, rsa, codecs, 1)
+    println("ok")
+}

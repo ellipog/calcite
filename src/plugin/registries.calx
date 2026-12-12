@@ -27,9 +27,12 @@ import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
-import protocol.wire.{DecodeError, Reader, Writer}
-import registry.registries.{Registries}
+import plugin.value_codec.{Codec, ComponentDef, str_key}
+import protocol.wire.{MAX_STRING, Writer}
+import registry.registries.{ItemExtensions, Registries}
 import resources.identifier.{Identifier}
+import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
+import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.state_shapes.{StateRow}
 import world.pos.{BlockPos}
@@ -60,245 +63,6 @@ pub const ENTITY_HURT: u32 = 16
 // The most states one custom block can have, as vanilla's state IDs fit in a `VarInt` and its
 // palettes in 31 bits.
 const MAX_BLOCK_STATES: u32 = 65536
-
-/// A value's shape on the wire and in NBT, which a custom data component type, particle,
-/// recipe serializer or argument type gives for its values (`DataComponentType`'s
-/// `StreamCodec` and `Codec`). In a definition it's a string, `"int"` and so on, or a compound,
-/// `{type: "list", of: ...}`, `{type: "optional", of: ...}` or `{type: "record", fields: [{name,
-/// type}, ...]}`. An optional is only a record's field, which NBT leaves out when it's empty.
-pub enum Codec {
-    Unit
-    Bool
-    Byte
-    Short
-    Int
-    Long
-    Float
-    Double
-    VarInt
-    VarLong
-    Str
-    Id
-    Nbt
-    Uuid
-    BlockPos
-    List(Box<Codec>)
-    Optional(Box<Codec>)
-    Record(List<(String, Codec)>)
-}
-
-impl Codec {
-    /// The shape `tag` gives, or why it isn't one.
-    pub fn parse(tag: Tag) -> Codec ! String {
-        match tag {
-            Tag.Str(name) => return try simple_codec(name),
-            Tag.Compound(m) => {
-                let kind = try str_key(m, "type")
-                if kind == "list" or kind == "optional" {
-                    if not m.contains("of") {
-                        fail "a {kind} codec has no `of`"
-                    }
-                    let inner = try Codec.parse(m["of"])
-                    return if kind == "list" { Codec.List(Box(inner)) } else { Codec.Optional(Box(inner)) }
-                }
-                if kind == "record" {
-                    if not m.contains("fields") {
-                        fail "a record codec has no `fields`"
-                    }
-                    let Tag.List(fields) = m["fields"] else fail "a record codec's `fields` isn't a list"
-                    var out = List<(String, Codec)>()
-                    for f in fields {
-                        let Tag.Compound(fm) = f else fail "a record's field isn't a compound"
-                        let name = try str_key(fm, "name")
-                        if not fm.contains("type") {
-                            fail "the record field {name} has no `type`"
-                        }
-                        for (seen, _) in out {
-                            if seen == name {
-                                fail "the record has two fields named {name}"
-                            }
-                        }
-                        out.push((name, try Codec.parse(fm["type"])))
-                    }
-                    return Codec.Record(out)
-                }
-                return try simple_codec(kind)
-            },
-            _ => fail "a codec is a string or a compound, not {tag.type_name()}",
-        }
-    }
-
-    /// Writes `tag`, a value of this shape as NBT holds it, as the wire carries it, or says why
-    /// it isn't one.
-    pub fn write(self, tag: Tag, w: mut Writer) ! String {
-        match self {
-            Codec.Unit => {},
-            Codec.Bool => {
-                let v = tag.number_bool() else fail "not a bool: {tag.to_snbt()}"
-                w.bool(v)
-            },
-            Codec.Byte => {
-                let Tag.Byte(v) = tag else fail "not a byte: {tag.to_snbt()}"
-                w.i8(v)
-            },
-            Codec.Short => {
-                let Tag.Short(v) = tag else fail "not a short: {tag.to_snbt()}"
-                w.i16(v)
-            },
-            Codec.Int => {
-                let Tag.Int(v) = tag else fail "not an int: {tag.to_snbt()}"
-                w.i32(v)
-            },
-            Codec.VarInt => {
-                let Tag.Int(v) = tag else fail "not an int: {tag.to_snbt()}"
-                w.varint(v)
-            },
-            Codec.Long => {
-                let Tag.Long(v) = tag else fail "not a long: {tag.to_snbt()}"
-                w.i64(v)
-            },
-            Codec.VarLong => {
-                let Tag.Long(v) = tag else fail "not a long: {tag.to_snbt()}"
-                w.varlong(v)
-            },
-            Codec.Float => {
-                let Tag.Float(v) = tag else fail "not a float: {tag.to_snbt()}"
-                w.f32(v)
-            },
-            Codec.Double => {
-                let Tag.Double(v) = tag else fail "not a double: {tag.to_snbt()}"
-                w.f64(v)
-            },
-            Codec.Str => {
-                let Tag.Str(v) = tag else fail "not a string: {tag.to_snbt()}"
-                w.string(v, 32767)
-            },
-            Codec.Id => {
-                let Tag.Str(v) = tag else fail "not an ID: {tag.to_snbt()}"
-                let id = try Identifier.parse(v)
-                w.string(id.to_string(), 32767)
-            },
-            Codec.Nbt => w.nbt(tag),
-            Codec.Uuid => {
-                let Tag.IntArray(v) = tag else fail "not a UUID: {tag.to_snbt()}"
-                if v.len() != 4 {
-                    fail "a UUID has 4 ints, not {v.len()}"
-                }
-                for x in v {
-                    w.i32(x)
-                }
-            },
-            Codec.BlockPos => {
-                let Tag.IntArray(v) = tag else fail "not a block position: {tag.to_snbt()}"
-                if v.len() != 3 {
-                    fail "a block position has 3 ints, not {v.len()}"
-                }
-                w.i64(pack_pos(v[0], v[1], v[2]))
-            },
-            Codec.List(of) => {
-                let Tag.List(items) = tag else fail "not a list: {tag.to_snbt()}"
-                w.varint(i32.wrap(items.len()))
-                for item in items {
-                    try of.value.write(item, mut w)
-                }
-            },
-            Codec.Optional(of) => {
-                // A value that's there; a field that isn't is written by its record.
-                w.bool(true)
-                try of.value.write(tag, mut w)
-            },
-            Codec.Record(fields) => {
-                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
-                for (name, codec) in fields {
-                    match codec {
-                        Codec.Optional(_) => if not m.contains(name) {
-                            w.bool(false)
-                            continue
-                        },
-                        _ => if not m.contains(name) {
-                            fail "no field {name} in {tag.to_snbt()}"
-                        },
-                    }
-                    try codec.write(m[name], mut w)
-                }
-            },
-        }
-    }
-
-    /// Reads a value of this shape off the wire, as NBT holds it, or says why it doesn't read.
-    pub fn read(self, r: mut Reader) -> Tag ! DecodeError {
-        return match self {
-            Codec.Unit => Tag.Compound(JavaHashMap<String, Tag>()),
-            Codec.Bool => Tag.Byte(if (try r.bool()) { 1 } else { 0 }),
-            Codec.Byte => Tag.Byte(try r.i8()),
-            Codec.Short => Tag.Short(try r.i16()),
-            Codec.Int => Tag.Int(try r.i32()),
-            Codec.VarInt => Tag.Int(try r.varint()),
-            Codec.Long => Tag.Long(try r.i64()),
-            Codec.VarLong => Tag.Long(try r.varlong()),
-            Codec.Float => Tag.Float(try r.f32()),
-            Codec.Double => Tag.Double(try r.f64()),
-            Codec.Str => Tag.Str(try r.string(32767)),
-            Codec.Id => {
-                let text = try r.string(32767)
-                match Identifier.parse(text) {
-                    ok(id) => Tag.Str(id.to_string()),
-                    err(e) => fail DecodeError { message: e },
-                }
-            },
-            Codec.Nbt => try r.nbt(Accounter.new(2097152, 512)),
-            Codec.Uuid => {
-                var v = List<i32>()
-                for _ in 0..4 {
-                    v.push(try r.i32())
-                }
-                Tag.IntArray(v)
-            },
-            Codec.BlockPos => {
-                let packed = try r.i64()
-                Tag.IntArray([i32.wrap(packed >> 38), i32.wrap((packed << 52) >> 52), i32.wrap((packed << 26) >> 38)])
-            },
-            Codec.List(of) => {
-                let n = try r.varint()
-                if n < 0 or usize.wrap(n) > r.left() {
-                    fail DecodeError { message: "a list of {n} values is longer than what's left" }
-                }
-                var items = List<Tag>()
-                for _ in 0..n {
-                    items.push(try of.value.read(mut r))
-                }
-                Tag.List(items)
-            },
-            Codec.Optional(of) => {
-                if not (try r.bool()) {
-                    fail DecodeError { message: "an optional value that isn't there has no value" }
-                }
-                try of.value.read(mut r)
-            },
-            Codec.Record(fields) => {
-                var m = JavaHashMap<String, Tag>()
-                for (name, codec) in fields {
-                    match codec {
-                        Codec.Optional(of) => {
-                            if try r.bool() {
-                                m.insert(name.copy(), try of.value.read(mut r))
-                            }
-                        },
-                        _ => m.insert(name.copy(), try codec.read(mut r)),
-                    }
-                }
-                Tag.Compound(m)
-            },
-        }
-    }
-
-    /// Whether `tag` is a value of this shape as NBT holds it, or why not: what saving and
-    /// reading a custom component checks.
-    pub fn check(self, tag: Tag) ! String {
-        var w = Writer.new()
-        try self.write(tag, mut w)
-    }
-}
 
 /// A custom block, from its definition: `template` (default `minecraft:stone`), the vanilla
 /// block whose behavior the world's code gives it; `hardness` and `resistance`; `sound`, a
@@ -347,15 +111,6 @@ pub struct ItemDef {
     pub max_stack: i32 = 64
     pub components: Tag? = none
     pub block: String? = none
-}
-
-/// A custom data component type: `codec`, its value's shape on the wire and in NBT; `persistent`
-/// (default true), whether a stack's saved with it; `synced` (default true), whether clients are
-/// sent it.
-pub struct ComponentDef {
-    pub codec: Codec
-    pub persistent: bool = true
-    pub synced: bool = true
 }
 
 /// A custom block entity type: `blocks`, the blocks it can be at; `ticks`, whether it ticks; and
@@ -486,32 +241,99 @@ pub struct RemapTable {
     maps: List<Map<u32, u32>?> = List<Map<u32, u32>?>()
     // How many registries have one.
     pub count: u32 = 0
+    // Server block starts followed by the total, taken from the frozen registry.
+    starts: List<u32> = List<u32>()
+    client_starts: List<u32> = List<u32>()
+    // Registry data is positional. Its final lengths are unknown until packs bind.
+    synced_counts: Map<u32, u32> = Map<u32, u32>()
+    // Nonzero only if plugin biomes widen the pack's global wire palette.
+    pub biome_bits: u8 = 0
 }
 
 impl RemapTable {
-    /// Sets the registry's map to `mapping`, little-endian `u32` pairs: the server's ID, then
-    /// the client's. An empty mapping takes the registry's away. Gives `bad_argument` for a
-    /// registry that isn't one, a mapping that isn't whole pairs, or one that maps two IDs to
-    /// one.
-    pub fn set(mut self, registry: u32, mapping: List<u8>) -> i32 {
+    /// Validate the little-endian server/client pairs before committing a plugin's actions.
+    pub fn decode(self, registry: u32, mapping: List<u8>) -> Map<u32, u32>? {
         if registry >= REGISTRY_COUNT or mapping.len() % 8 != 0 {
-            return STATUS_BAD_ARGUMENT
+            return none
         }
-        while self.maps.len() < usize(REGISTRY_COUNT) {
-            self.maps.push(none)
-        }
+        // IDs are nonnegative VarInts, but menu clues and beacon powers also
+        // travel as signed shorts. Sound and beacon holders reserve zero.
+        let limit = if registry == REGISTRY_ENCHANTMENT or registry == REGISTRY_MOB_EFFECT { i32(i16.MAX) } else { i32.MAX }
+        let max_id = if registry == REGISTRY_SOUND_EVENT or registry == REGISTRY_MOB_EFFECT { limit - 1 } else { limit }
         var map = Map<u32, u32>()
         var seen = Set<u32>()
         var at: usize = 0
         while at < mapping.len() {
             let from = le_u32(mapping, at)
             let to = le_u32(mapping, at + 4)
-            if map.contains(from) or seen.contains(to) {
-                return STATUS_BAD_ARGUMENT
+            if to > u32.wrap(max_id) or map.contains(from) or seen.contains(to) {
+                return none
             }
             map.insert(from, to)
             seen.insert(to)
             at += 8
+        }
+        let (_, group) = registry_name(registry)
+        if group == 1 and not self.valid_synced(registry, map) {
+            return none
+        }
+        if registry == REGISTRY_BLOCK and not map.is_empty() {
+            if self.starts.is_empty() {
+                var vanilla = first_states()
+                vanilla.push(STATE_COUNT)
+                if not valid_blocks(vanilla, map, seen) {
+                    return none
+                }
+            } else if not valid_blocks(self.starts, map, seen) {
+                return none
+            }
+        }
+        return some(map)
+    }
+
+    fn valid_synced(self, registry: u32, map: Map<u32, u32>) -> bool {
+        let count = self.synced_counts.get(registry)
+        for (from, to) in map {
+            // Targets are unique. Each must also move or it collides with its
+            // implicit identity mapping. This makes the pairs a permutation.
+            if not map.contains(to) {
+                return false
+            }
+            if let n = count {
+                if from >= n or to >= n {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fn bind_synced(mut self, registry: u32, count: u32) {
+        self.synced_counts.insert(registry, count)
+        if self.has(registry) and not self.valid_synced(registry, self.maps[usize(registry)]!) {
+            self.install(registry, Map<u32, u32>())
+        }
+    }
+
+    /// Replace a registry's map, or clear it with an empty mapping.
+    pub fn set(mut self, registry: u32, mapping: List<u8>) -> i32 {
+        let map = self.decode(registry, mapping) else return STATUS_BAD_ARGUMENT
+        self.install(registry, map)
+        return STATUS_OK
+    }
+
+    pub fn set_for_client(mut self, server: RemapTable, registry: u32, mapping: List<u8>) -> i32 {
+        let map = server.decode(registry, mapping) else return STATUS_BAD_ARGUMENT
+        if registry == REGISTRY_BLOCK {
+            self.starts = server.starts.copy()
+        }
+        self.install(registry, map)
+        return STATUS_OK
+    }
+
+    fn install(mut self, registry: u32, map: own Map<u32, u32>) {
+        while self.maps.len() < usize(REGISTRY_COUNT) {
+            self.maps.push(none)
         }
         let had = self.maps[usize(registry)] != none
         if map.is_empty() {
@@ -525,7 +347,66 @@ impl RemapTable {
                 self.count += 1
             }
         }
-        return STATUS_OK
+        if registry == REGISTRY_BLOCK {
+            self.index_states()
+        }
+    }
+
+    // Each block contributes its own number of states in client registry order.
+    // Compute the prefix sums once, not while walking a global section palette.
+    fn index_states(mut self) {
+        self.client_starts.clear()
+        if not self.has(REGISTRY_BLOCK) {
+            return
+        }
+        if self.starts.is_empty() {
+            self.starts = first_states()
+            self.starts.push(STATE_COUNT)
+        }
+        self.client_starts = self.state_starts()
+    }
+
+    fn state_starts(self) -> List<u32> {
+        var widths = List<u32>()
+        for i in 0..self.starts.len() - 1 {
+            widths.push(self.starts[i + 1] - self.starts[i])
+        }
+        let map = self.maps[usize(REGISTRY_BLOCK)] else return []
+        for (from, to) in map {
+            widths[usize(to)] = self.starts[usize(from) + 1] - self.starts[usize(from)]
+        }
+        var start: u32 = 0
+        for i in 0..widths.len() {
+            let width = widths[i]
+            widths[i] = start
+            start += width
+        }
+        var starts = List<u32>()
+        for i in 0..widths.len() {
+            let to = usize(map.get(u32.wrap(i)) ?? u32.wrap(i))
+            starts.push(widths[to])
+        }
+        return starts
+    }
+
+    pub fn block_state_id(self, state: u32) -> u32? {
+        if self.client_starts.is_empty() {
+            return some(state)
+        }
+        var lo: usize = 0
+        var hi = self.client_starts.len()
+        if state >= self.starts[hi] {
+            return none
+        }
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if self.starts[mid] <= state {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        return some(self.client_starts[lo] + (state - self.starts[lo]))
     }
 
     /// The client's ID for the server's `id` in the registry, `id` itself where nothing maps it.
@@ -543,6 +424,34 @@ impl RemapTable {
     pub fn has(self, registry: u32) -> bool {
         return usize(registry) < self.maps.len() and self.maps[usize(registry)] != none
     }
+}
+
+// Cycles reorder whole blocks. A sparse alias leaves the target's own ID in use,
+// so it can only reuse existing state ranges, not resize or shift them.
+fn valid_blocks(starts: List<u32>, map: Map<u32, u32>, targets: Set<u32>) -> bool {
+    let count = starts.len() - 1
+    for (from, to) in map {
+        // Block zero starts at state zero, which OPTIONAL_BLOCK_STATE uses for absence.
+        if to == 0 and from != 0 {
+            return false
+        }
+        if usize(from) >= count or usize(to) >= count {
+            return false
+        }
+    }
+    for (from, _) in map {
+        if targets.contains(from) {
+            continue
+        }
+        var at = from
+        while let next = map.get(at) {
+            if starts[usize(at) + 1] - starts[usize(at)] != starts[usize(next) + 1] - starts[usize(next)] {
+                return false
+            }
+            at = next
+        }
+    }
+    return true
 }
 
 /// Every plugin's custom entries.
@@ -564,6 +473,53 @@ pub struct PluginRegistries {
 }
 
 impl PluginRegistries {
+    pub fn has_items(self) -> bool {
+        return self.custom_count(REGISTRY_ITEM) != 0 or self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) != 0
+    }
+
+    pub fn with_items(self, vanilla: Shared<Registries>) -> Shared<Registries> ! String {
+        if not self.has_items() {
+            return vanilla.copy()
+        }
+        var r = vanilla.value.copy()
+        try self.install_items(mut r)
+        return Shared(r)
+    }
+
+    // Append in declaration order before tags and resource codecs resolve names.
+    pub fn install_items(self, r: mut Registries) ! String {
+        if not self.has_items() {
+            return
+        }
+        var ext = ItemExtensions()
+        for key in [REGISTRY_ITEM, REGISTRY_DATA_COMPONENT_TYPE] {
+            let (name, _) = registry_name(key)
+            let at = r.find_builtin(name) else continue
+            for e in self.entries[usize(key)] {
+                if r.builtin[at].id_named(e.name) != none {
+                    fail "duplicate {name} entry {e.name} in built-in and plugin registry"
+                }
+                let id = Identifier.parse(e.name.copy())!
+                r.builtin[at].add(id, none)
+                match e.def {
+                    Def.Item(item) => {
+                        var defaults = match item.components {
+                            some(Tag.Compound(m)) => m.copy(),
+                            _ => JavaHashMap<String, Tag>(),
+                        }
+                        defaults.insert(String("minecraft:max_stack_size"), Tag.Int(item.max_stack))
+                        ext.defaults.insert(e.name.copy(), Tag.Compound(defaults))
+                    },
+                    Def.Component(part) => {
+                        ext.components.insert(e.name.copy(), part.copy())
+                    },
+                    _ => {},
+                }
+            }
+        }
+        r.item_extensions = some(Shared(ext))
+    }
+
     /// Registries whose vanilla sizes are `bases`, by `Registry` value, with vanilla's states
     /// numbering `states`; a registry past `bases` has no vanilla entries.
     pub fn new(bases: List<u32>, states: u32) -> PluginRegistries {
@@ -625,6 +581,29 @@ impl PluginRegistries {
             return
         }
         self.number_last_block()
+        for key in 0..REGISTRY_COUNT {
+            let (_, group) = registry_name(key)
+            if group == 1 {
+                let count = self.base(key) + self.custom_count(key)
+                self.server_remap.bind_synced(key, count)
+            }
+        }
+        let biomes = usize(self.base(REGISTRY_BIOME))
+        let pack_bits = ceil_log2(biomes)
+        let bits = ceil_log2(biomes + usize(self.custom_count(REGISTRY_BIOME)))
+        if pack_bits > BIOME_MAX_BITS and bits > pack_bits {
+            self.server_remap.biome_bits = u8.wrap(bits)
+        }
+        if self.custom_count(REGISTRY_BLOCK) != 0 {
+            var first = if self.vanilla_states == STATE_COUNT { first_states() } else { List<u32>() }
+            for entry in self.entries[usize(REGISTRY_BLOCK)] {
+                let Def.Block(b) = entry.def else continue
+                first.push(b.first_state)
+            }
+            first.push(self.states)
+            self.server_remap.starts = first
+            self.server_remap.index_states()
+        }
         self.frozen = true
     }
 
@@ -672,6 +651,9 @@ impl PluginRegistries {
             return self.failed(STATUS_BAD_ARGUMENT, "{full} isn't in the namespace {namespace}")
         }
         let key = id.to_string()
+        if key.utf16_len() > usize.wrap(MAX_STRING) {
+            return self.failed(STATUS_BAD_ARGUMENT, "registry entry ID exceeds {MAX_STRING} characters")
+        }
         if self.by_name[usize(registry)].contains(key) {
             return self.failed(STATUS_CONFLICT, "{key} is already registered")
         }
@@ -1006,6 +988,16 @@ fn vanilla_size(registries: Registries, r: u32) -> u32 {
         _ => registries.find_world(name),
     }
     let i = at else return 0
+    // Cold loading already appended the item declarations. Binding must not
+    // count them again when assigning runtime IDs.
+    if let ext = registries.item_extensions {
+        if r == REGISTRY_ITEM {
+            return u32.wrap(registries.builtin[i].entries.len() - ext.value.defaults.len())
+        }
+        if r == REGISTRY_DATA_COMPONENT_TYPE {
+            return u32.wrap(registries.builtin[i].entries.len() - ext.value.components.len())
+        }
+    }
     return match kind {
         0 => u32.wrap(registries.builtin[i].entries.len()),
         1 => u32.wrap(registries.synced[i].entries.len()),
@@ -1669,14 +1661,6 @@ fn flags_of(m: JavaHashMap<String, Tag>, key: str, names: List<str>) -> u32 ! St
     return bits
 }
 
-fn str_key(m: JavaHashMap<String, Tag>, key: str) -> String ! String {
-    if not m.contains(key) {
-        fail "no {key}"
-    }
-    let Tag.Str(v) = m[key] else fail "{key} isn't a string"
-    return v.copy()
-}
-
 fn str_or(m: JavaHashMap<String, Tag>, key: str, fallback: String) -> String ! String {
     if not m.contains(key) {
         return fallback.copy()
@@ -1734,33 +1718,6 @@ fn bool_or(m: JavaHashMap<String, Tag>, key: str, fallback: bool) -> bool ! Stri
     }
     let v = m[key].number_bool() else fail "{key} isn't a bool"
     return v
-}
-
-fn simple_codec(name: String) -> Codec ! String {
-    return match name {
-        "unit" => Codec.Unit,
-        "bool" => Codec.Bool,
-        "byte" => Codec.Byte,
-        "short" => Codec.Short,
-        "int" => Codec.Int,
-        "long" => Codec.Long,
-        "float" => Codec.Float,
-        "double" => Codec.Double,
-        "varint" => Codec.VarInt,
-        "varlong" => Codec.VarLong,
-        "string" => Codec.Str,
-        "id" => Codec.Id,
-        "nbt" => Codec.Nbt,
-        "uuid" => Codec.Uuid,
-        "block_pos" => Codec.BlockPos,
-        _ => fail "{name} isn't a codec",
-    }
-}
-
-// A block position as `BlockPos.asLong` packs it: x in the top 26 bits, z in the next 26, y in
-// the low 12.
-fn pack_pos(x: i32, y: i32, z: i32) -> i64 {
-    return ((i64(x) & 0x3FFFFFF) << 38) | ((i64(z) & 0x3FFFFFF) << 12) | (i64(y) & 0xFFF)
 }
 
 fn le_u32(b: List<u8>, at: usize) -> u32 {
