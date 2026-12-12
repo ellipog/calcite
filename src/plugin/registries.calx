@@ -675,7 +675,7 @@ impl PluginRegistries {
         if self.by_name[usize(registry)].contains(key) {
             return self.failed(STATUS_CONFLICT, "{key} is already registered")
         }
-        let tag = match read_definition(definition) {
+        let (tag, decoded) = match read_definition(definition) {
             ok(t) => t,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
@@ -683,9 +683,13 @@ impl PluginRegistries {
             ok(d) => d,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
+        // Entry keeps the entire compound, including fields read_def ignores, alongside Def.
+        let retained = decoded + typed_bytes(def, decoded)
+        if retained > left { return (STATUS_BUDGET_EXCEEDED, AbiHandle { raw: 0 }) }
+        var remaining = left - retained
         if let Def.Block(b) = mut def {
             // Validate and pay for the default state now, even if numbered later.
-            match read_states(mut b, tag, mut left) {
+            match read_states(mut b, tag, mut remaining) {
                 ok(false) => return (STATUS_BUDGET_EXCEEDED, AbiHandle { raw: 0 }),
                 ok(true) => {},
                 err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s states: {e}"),
@@ -699,6 +703,7 @@ impl PluginRegistries {
                 }
             }
         }
+        left = remaining
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
         self.by_name[usize(registry)].insert(key.copy(), index)
@@ -734,7 +739,7 @@ impl PluginRegistries {
             return (s, 0)
         }
         let index = usize(id - base)
-        let tag = match read_definition(properties) {
+        let (tag, _) = match read_definition(properties) {
             ok(t) => t,
             err(e) => {
                 let (s, _) = self.failed(STATUS_BAD_ARGUMENT, "the block's properties: {e}")
@@ -1062,9 +1067,9 @@ pub fn registry_name(r: u32) -> (String, i32) {
 
 // The definition `bytes` holds, a compound in network form, or why it doesn't read. No bytes is
 // an empty compound.
-fn read_definition(bytes: List<u8>) -> Tag ! String {
+fn read_definition(bytes: List<u8>) -> (Tag, usize) ! String {
     if bytes.is_empty() {
-        return Tag.Compound(JavaHashMap<String, Tag>())
+        return (Tag.Compound(JavaHashMap<String, Tag>()), 48)
     }
     var at: usize = 0
     var accounter = Accounter.new(2097152, 512)
@@ -1076,7 +1081,58 @@ fn read_definition(bytes: List<u8>) -> Tag ! String {
         fail "{bytes.len() - at} bytes after its compound"
     }
     let Tag.Compound(_) = tag else fail "not a compound but {tag.type_name()}"
-    return tag
+    return (tag, usize.wrap(accounter.used()))
+}
+
+fn optional_bytes(text: String?) -> usize {
+    if let s = text { return s.len() }
+    return 0
+}
+
+fn codec_bytes(codec: Codec) -> usize {
+    match codec {
+        Codec.List(of) => return 64 + codec_bytes(of.value),
+        Codec.Optional(of) => return 64 + codec_bytes(of.value),
+        Codec.Record(fields) => {
+            var bytes = 0usize
+            for (name, field) in fields {
+                bytes += 128 + name.len() + codec_bytes(field)
+            }
+            return bytes
+        },
+        _ => return 0,
+    }
+}
+
+// The full decoded charge bounds a second copy of components or all slot defaults
+// together (disjoint subtrees). Count expanded collections in their typed form.
+fn typed_bytes(def: Def, decoded: usize) -> usize {
+    match def {
+        Def.Block(b) => return 256 + b.template.len() + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
+        Def.Item(i) => return optional_bytes(i.block) + if i.components != none { decoded } else { 0 },
+        Def.Component(c) => return codec_bytes(c.codec),
+        Def.BlockEntity(be) => {
+            var bytes = 0usize
+            for block in be.blocks { bytes += 64 + block.len() }
+            return bytes
+        },
+        Def.Entity(en) => {
+            var bytes = en.category.len()
+            if not en.data.is_empty() { bytes += decoded }
+            for slot in en.data {
+                bytes += 256 + slot.name.len() + codec_bytes(slot.codec)
+            }
+            return bytes
+        },
+        Def.Fluid(f) => return optional_bytes(f.block) + optional_bytes(f.bucket),
+        Def.Menu(m) => return optional_bytes(m.screen),
+        Def.Particle(p) => return codec_bytes(p.codec),
+        Def.Sound(_) => return 0,
+        Def.Serializer(s) => return codec_bytes(s.codec),
+        Def.Argument(a) => return a.fallback.len() + codec_bytes(a.codec),
+        Def.Effect(e) => return e.category.len(),
+        Def.Data => return 0,
+    }
 }
 
 // What `tag` defines in the registry, or why it doesn't read.
@@ -1239,7 +1295,12 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
         }
     }
     var count: u32 = 1
-    for (_, values) in props {
+    var remaining = left
+    for (name, values) in props {
+        var bytes = 128usize + name.len()
+        for value in values { bytes += 64 + value.len() }
+        if bytes > remaining { return false }
+        remaining -= bytes
         if values.len() > usize(MAX_BLOCK_STATES) or u64(count) * u64(values.len()) > u64(MAX_BLOCK_STATES) {
             fail "more than {MAX_BLOCK_STATES} states"
         }
@@ -1252,8 +1313,8 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
     }
     // Include the optional fields and list headers, then each copied nested allocation.
     let stride = 256usize + nested_bytes(b.base)
-    if usize(count) > left / stride { return false }
-    var remaining = left - usize(count) * stride
+    if usize(count) > remaining / stride { return false }
+    remaining -= usize(count) * stride
     var states = List<StateSettings>()
     states.reserve(usize(count))
     for _ in 0..count {
