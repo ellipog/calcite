@@ -48,6 +48,22 @@ fn make_patch(c: mut Codecs) -> Codec {
     for name in transient_names() {
         c.name("transient component minecraft:{name}", removed)
     }
+    if let regs = c.registries.copy() {
+        if let ext = regs.value.item_extensions {
+            let raw_value = c.add(Codec.Custom(component_value))
+            for (name, part) in ext.value.components {
+                if not part.persistent {
+                    c.name("transient component {name}", removed)
+                    continue
+                }
+                let at = c.add(Codec.Then(Then { of: raw_value, then: check_component, with: Tag.Str(name.copy()) }))
+                c.name("component {name}", at)
+                values.push(("!{name}", removed))
+                values.push((name.copy(), at))
+                exact.push((name.copy(), at))
+            }
+        }
+    }
     let map_key = c.add(Codec.Custom(read_map_key))
     let map = c.add(Codec.Dispatched(Dispatched { key: map_key, values: exact }))
     c.name(String("component map"), map)
@@ -56,10 +72,44 @@ fn make_patch(c: mut Codecs) -> Codec {
     return Codec.Nested(read_patch)
 }
 
+fn component_value(c: Codecs, value: Json, _r: Registries) -> Read {
+    return Read.ok(c.as_tag(value))
+}
+
+fn check_component(c: Codecs, value: Tag, key: Tag) -> Read {
+    let Tag.Str(name) = key else return Read.bad("missing component name")
+    let regs = c.registries else return Read.bad("missing registries")
+    let ext = regs.value.item_extensions else return Read.bad("missing component definitions")
+    if let err(e) = ext.value.components[name.copy()].codec.check(value) {
+        return Read.bad(e)
+    }
+    return Read.ok(value.copy())
+}
+
 // `DataComponentPatch.CODEC`: reads the dispatched map into a patch keyed by component type, so a
 // later entry for the same type overwrites the earlier in place, keeping the first entry's place
 // as vanilla's `Reference2ObjectArrayMap` does.
 fn read_patch(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
+    // A stack may contain wire-only plugin values (including removals). Do not
+    // let one make the saved patch, or the entire stack, fail to read.
+    if let ext = r.item_extensions {
+        if let Json.Object(members) = value {
+            var kept = List<Member>()
+            for m in members {
+                if let part = ext.value.components.find(m.key.trim_prefix("!").copy()) {
+                    if not part.persistent {
+                        continue
+                    }
+                }
+                kept.push(m.copy())
+            }
+            return patch_record(c, Json.Object(kept), r, mut refs)
+        }
+    }
+    return patch_record(c, value, r, mut refs)
+}
+
+fn patch_record(c: Codecs, value: Json, r: Registries, refs: mut Refs) -> Read {
     let at = c.find(String("component patch record")) else return Read.bad(String("there's no component patch codec"))
     var got = c.read(at, value, r, mut refs)
     let read = got.value.take() else return got
@@ -296,6 +346,9 @@ impl ItemCodecs {
         c.nbt = true
         c.defaults_bound = true
         c.registries = some(registries.copy())
+        if let ext = registries.value.item_extensions {
+            c.item_defaults = Shared(ext.value.defaults.copy())
+        }
         let stack = item_stack(mut c)
         let template = item_stack_template(mut c)
         let slotted = item_stack_with_slot(mut c)
@@ -334,7 +387,13 @@ impl ItemCodecs {
     /// again each time it's asked for, as a mob's tick asks for its held items' (CAL-570). Left as
     /// it was where they don't read.
     pub fn bind_defaults(mut self) {
-        self.codecs.item_defaults = Shared(read_item_defaults_best_effort(self.codecs, self.registries.value))
+        var defaults = read_item_defaults_best_effort(self.codecs, self.registries.value)
+        if let ext = self.registries.value.item_extensions {
+            for (name, value) in ext.value.defaults {
+                defaults.insert(name.copy(), value.copy())
+            }
+        }
+        self.codecs.item_defaults = Shared(defaults)
         // And the components every item shares, with what each item's own patch names, so a
         // default the patch leaves as it's shared, as every item's `enchantments` is, is found
         // without reading the item's defaults' JSON again each time a tick asks for it (#32).
@@ -595,6 +654,11 @@ impl ItemCodecs {
     /// reads with, as `TagValueInput` reports it, or none where it reads whole (CAL-844).
     pub fn slotted_reporting(self, t: Tag) -> (Tag?, String?) {
         return self.parsed_reporting(self.slotted_at, t)
+    }
+
+    /// Locate the next slot without normalizing or re-encoding the component values.
+    pub fn skip_patch(self, rd: mut Reader, streams: Streams) ! DecodeError {
+        _ = try streams.read_patch(mut rd, self.codecs, self.registries.value)
     }
 
     /// A stack a client sent of its own, as `ItemStack.validatedStreamCodec` reads it with
@@ -1450,7 +1514,9 @@ pub fn apply_wire(c: mut Codecs, s: WireStack, r: Registries) -> Applied {
             none => {
                 if defaults.contains(k.copy()) {
                     patch.push(("!{k}", Tag.Compound(JavaHashMap<String, Tag>()), Json.Null))
-                    written.insert("!{k}", Tag.Compound(JavaHashMap<String, Tag>()))
+                    if r.item_extensions == none or c.find("transient component {k}") == none {
+                        written.insert("!{k}", Tag.Compound(JavaHashMap<String, Tag>()))
+                    }
                 }
             },
             some(raw) => {

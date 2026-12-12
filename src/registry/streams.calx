@@ -1570,16 +1570,15 @@ impl Streams {
         while i < added {
             let type_id = try rd.varint()
             let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
-            let at = self.types.get(name.copy()) else fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
             let v = if delimited {
                 let size = try rd.varint()
                 if size < 0 or usize.wrap(size) > rd.left() {
                     fail DecodeError { message: "java.lang.IndexOutOfBoundsException: length: {size} is out of the {rd.left()} bytes left" }
                 }
                 var slice = Reader.new(try rd.bytes(usize.wrap(size)))
-                try self.read(at, mut slice, c, r)
+                try self.read_component(name, mut slice, c, r)
             } else {
-                try self.read(at, mut rd, c, r)
+                try self.read_component(name, mut rd, c, r)
             }
             put_component(mut out, name, some(v))
             i += 1
@@ -1588,10 +1587,28 @@ impl Streams {
         while i < removed {
             let type_id = try rd.varint()
             let name = entry_of(r, String("minecraft:data_component_type"), type_id) else fail no_value(type_id)
+            if not synced_component(r, name) {
+                fail DecodeError { message: "unsynced component {name}" }
+            }
             put_component(mut out, name, none)
             i += 1
         }
         return out
+    }
+
+    fn read_component(self, name: String, rd: mut Reader, c: Codecs, r: Registries) -> Json ! DecodeError {
+        if let at = self.types.get(name.copy()) {
+            return try self.read(at, mut rd, c, r)
+        }
+        if let ext = r.item_extensions {
+            if let part = ext.value.components.find(name.copy()) {
+                if not part.synced {
+                    fail DecodeError { message: "unsynced component {name}" }
+                }
+                return (try part.codec.read(mut rd)).to_typed_json()
+            }
+        }
+        fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
     }
 
     /// Writes the patch `components`, each a component's whole ID, or `!` and the ID of one taken
@@ -1602,6 +1619,9 @@ impl Streams {
         var added: i32 = 0
         var removed: i32 = 0
         for (k, _, _) in components {
+            if not synced_component(r, k) {
+                continue
+            }
             if k.starts_with("!") {
                 removed += 1
             } else {
@@ -1611,7 +1631,7 @@ impl Streams {
         w.varint(added)
         w.varint(removed)
         for (k, v, hint) in components {
-            if k.starts_with("!") {
+            if k.starts_with("!") or not synced_component(r, k) {
                 continue
             }
             let id = network_id(r, String("minecraft:data_component_type"), k.copy()) else {
@@ -1620,13 +1640,22 @@ impl Streams {
             }
             w.varint(id)
             let at = self.types.get(k.copy()) else {
+                if let ext = r.item_extensions {
+                    if let part = ext.value.components.find(k.copy()) {
+                        if let err(e) = part.codec.write(v, mut w) {
+                            w.refuse(e)
+                            return
+                        }
+                        continue
+                    }
+                }
                 w.refuse("Calcite sends the component {k} not yet")
                 return
             }
             self.write(at, v, hint, r, mut w)
         }
         for (k, _, _) in components {
-            if not k.starts_with("!") {
+            if not k.starts_with("!") or not synced_component(r, k) {
                 continue
             }
             let name = k[1..].copy()
@@ -1808,6 +1837,13 @@ impl Streams {
         }
         return Decoded.Stack(WireStack { item: item, count: count, patch: components })
     }
+}
+
+fn synced_component(r: Registries, key: String) -> bool {
+    let ext = r.item_extensions else return true
+    let name = if key.starts_with("!") { key[1..].copy() } else { key.copy() }
+    let part = ext.value.components.find(name) else return true
+    return part.synced
 }
 
 // What `IdMap.byIdOrThrow` throws for an ID that isn't there.

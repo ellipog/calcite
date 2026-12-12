@@ -1,0 +1,285 @@
+/// Translate a recipient's packet after fan-out, before framing. Shared packets and the
+/// chunk compression cache always hold server IDs.
+module server.client_ids
+
+import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.net_hooks.{ConnHooks, NetHooks}
+import plugin.registries.{REGISTRY_COUNT, registry_name}
+import protocol.common.{ClientboundUpdateTags}
+import protocol.compression.{decompress}
+import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
+import protocol.play.{ClientboundAddEntity, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect}
+import protocol.state.{State}
+import protocol.wire.{DecodeError, Reader, Writer}
+import registry.components.{ItemCodecs}
+import registry.streams.{Streams}
+import resources.identifier.{Identifier}
+
+pub fn mapped(c: ConnHooks, h: NetHooks) -> bool {
+    return c.remap.count != 0 or h.server_remap.count != 0
+}
+
+fn has(c: ConnHooks, h: NetHooks, key: u32) -> bool {
+    return c.remap.has(key) or h.server_remap.has(key)
+}
+
+pub fn mapped_chunks(c: ConnHooks, h: NetHooks) -> bool {
+    return has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_BIOME)
+}
+
+pub fn plain_chunk(body: own List<u8>, threshold: i32, packet: own List<u8>?) -> List<u8> ! DecodeError {
+    if let p = packet {
+        return p
+    }
+    if threshold < 0 {
+        return body
+    }
+    return try decompress(body, threshold)
+}
+
+fn translate(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
+    return i32.wrap(c.network_id(h, key, u32.wrap(id)))
+}
+
+fn registry_key(c: ConnHooks, h: NetHooks, name: Identifier, synced: bool) -> u32? {
+    for key in 0..REGISTRY_COUNT {
+        if has(c, h, key) {
+            let (path, group) = registry_name(key)
+            if (group == 1 or (not synced and group == 0)) and name.is_named(path) {
+                return some(key)
+            }
+        }
+    }
+    return none
+}
+
+// A registry_data entry's ID is its position. Move whole encoded entries so pack
+// omission flags and the original NBT (including key order) stay with their names.
+fn registry_data(c: ConnHooks, h: NetHooks, r: own Reader, w: own Writer) -> List<u8> ! DecodeError {
+    var rd = r
+    var out = w
+    let name = try Identifier.read(mut rd)
+    let key = registry_key(c, h, name, true) else return rd.into_bytes()
+    let limit = rd.left()
+    let n = try rd.count(limit)
+    var entries = List<List<u8>>()
+    for _ in 0..n {
+        entries.push([])
+    }
+    for i in 0..n {
+        let at = usize(c.network_id(h, key, u32.wrap(i)))
+        if at >= n or not entries[at].is_empty() {
+            fail DecodeError { message: "invalid registry position {at} for {name.to_string()}" }
+        }
+        let start = rd.position()
+        _ = try RegistryEntry.read(mut rd)
+        let len = rd.position() - start
+        rd.rewind(start)
+        entries[at] = try rd.bytes(len)
+    }
+    name.write(mut out)
+    out.count(n)
+    for entry in entries {
+        out.raw(entry)
+    }
+    return out.into_bytes()
+}
+
+// Single-valued and local palettes carry the IDs once. Global palettes store the IDs
+// themselves in non-straddling fields, low bits first, with padding in each long.
+fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! DecodeError {
+    let blocks = key == REGISTRY_BLOCK
+    let size: usize = if blocks { 4096 } else { 64 }
+    let bits = try r.u8()
+    w.u8(bits)
+    if bits == 0 {
+        w.varint(translate(c, h, key, try r.varint()))
+        return
+    }
+    if bits > 32 {
+        fail DecodeError { message: "invalid palette width {bits}" }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    let local = if blocks { bits <= 8 } else { bits <= 3 }
+    if local {
+        let n = try r.count(size)
+        w.count(n)
+        for _ in 0..n {
+            w.varint(translate(c, h, key, try r.varint()))
+        }
+    }
+    if local or not has(c, h, key) {
+        w.raw(try r.bytes(words * 8))
+        return
+    }
+    let mask = (1u64 << u32(bits)) - 1
+    for i in 0..words {
+        var word = u64.wrap(try r.i64())
+        for j in 0..per {
+            if i * per + j >= size {
+                break
+            }
+            let shift = u32.wrap(j) * u32(bits)
+            let id = u32.wrap((word >> shift) & mask)
+            let client = u64(c.network_id(h, key, id))
+            if client > mask {
+                fail DecodeError { message: "mapped ID {client} exceeds {bits} bits" }
+            }
+            word = (word & ~(mask << shift)) | (client << shift)
+        }
+        w.i64(i64.wrap(word))
+    }
+}
+
+fn sections(c: ConnHooks, h: NetHooks, data: own List<u8>, blocks: bool) -> List<u8> ! DecodeError {
+    var w = Writer.with_capacity(data.len())
+    var r = Reader.new(data)
+    while r.left() != 0 {
+        if blocks {
+            w.i32(try r.i32())
+            try palette(c, h, REGISTRY_BLOCK, mut r, mut w)
+        }
+        try palette(c, h, REGISTRY_BIOME, mut r, mut w)
+    }
+    return w.into_bytes()
+}
+
+fn slot(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, more: bool, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    let count = try r.varint()
+    w.varint(count)
+    if count <= 0 {
+        return
+    }
+    w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+    if more {
+        let start = r.position()
+        let added = try r.varint()
+        let removed = try r.varint()
+        if added != 0 or removed != 0 {
+            r.rewind(start)
+            let codecs = items else fail DecodeError { message: "missing item codecs" }
+            let s = streams else fail DecodeError { message: "missing item streams" }
+            try codecs.skip_patch(mut r, s)
+        }
+        let length = r.position() - start
+        r.rewind(start)
+        w.raw(try r.bytes(length))
+    }
+}
+
+pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u8>, items: ItemCodecs?, streams: Streams?) -> List<u8> ! DecodeError {
+    if not mapped(c, h) or (state != State.Play and state != State.Configuration) {
+        return packet
+    }
+    var r = Reader.new(packet)
+    let id = try r.varint()
+    var w = Writer.new()
+    w.varint(id)
+    if state == State.Configuration and id == ClientboundRegistryData.id(state) {
+        return try registry_data(c, h, r, w)
+    } else if id == ClientboundUpdateTags.id(state) {
+        var update = try ClientboundUpdateTags.read(mut r)
+        for i in 0..update.registries.len() {
+            if let key = registry_key(c, h, update.registries[i].registry, false) {
+                for j in 0..update.registries[i].tags.len() {
+                    for k in 0..update.registries[i].tags[j].ids.len() {
+                        let old = update.registries[i].tags[j].ids[k]
+                        update.registries[i].tags[j].ids[k] = translate(c, h, key, old)
+                    }
+                }
+            }
+        }
+        update.write(mut w)
+    } else if state != State.Play {
+        return r.into_bytes()
+    } else if id == ClientboundBlockUpdate.id(state) {
+        w.i64(try r.i64())
+        w.varint(translate(c, h, REGISTRY_BLOCK, try r.varint()))
+    } else if id == ClientboundSectionBlocksUpdate.id(state) {
+        w.i64(try r.i64())
+        let n = try r.count(4096)
+        w.count(n)
+        for _ in 0..n {
+            let packed = try r.varlong()
+            let mapped_id = c.network_id(h, REGISTRY_BLOCK, u32.wrap(packed >>> 12))
+            w.varlong((i64(mapped_id) << 12) | (packed & 4095))
+        }
+    } else if id == ClientboundLevelChunkWithLight.id(state) and mapped_chunks(c, h) {
+        w.i64(try r.i64())
+        let n = try r.count(256)
+        w.count(n)
+        for _ in 0..n {
+            w.varint(try r.varint())
+            let longs = try r.count(4096)
+            w.count(longs)
+            w.raw(try r.bytes(longs * 8))
+        }
+        let data = try sections(c, h, try r.byte_array(2097152), true)
+        if data.len() > 2097152 {
+            fail DecodeError { message: "mapped chunk exceeds section limit" }
+        }
+        w.byte_array(data)
+    } else if id == ClientboundChunksBiomes.id(state) and has(c, h, REGISTRY_BIOME) {
+        let max_chunks = r.left()
+        let n = try r.count(max_chunks)
+        w.count(n)
+        for _ in 0..n {
+            w.i64(try r.i64())
+            w.byte_array(try sections(c, h, try r.byte_array_in_left(), false))
+        }
+    } else if id == ClientboundAddEntity.id(state) {
+        w.varint(try r.varint())
+        w.uuid(try r.uuid())
+        w.varint(translate(c, h, REGISTRY_ENTITY_TYPE, try r.varint()))
+    } else if id == ClientboundOpenScreen.id(state) {
+        w.varint(try r.varint())
+        w.varint(translate(c, h, REGISTRY_MENU, try r.varint()))
+    } else if id == ClientboundLevelParticles.id(state) {
+        w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, try r.varint()))
+    } else if id == ClientboundSound.id(state) or id == ClientboundSoundEntity.id(state) {
+        let holder = try r.varint()
+        if holder == 0 {
+            return r.into_bytes()
+        }
+        w.varint(i32.wrap(i64(translate(c, h, REGISTRY_SOUND_EVENT, holder - 1)) + 1))
+    } else if id == ClientboundUpdateMobEffect.id(state) or id == ClientboundRemoveMobEffect.id(state) {
+        w.varint(try r.varint())
+        w.varint(translate(c, h, REGISTRY_MOB_EFFECT, try r.varint()))
+    } else if not has(c, h, REGISTRY_ITEM) {
+        return r.into_bytes()
+    } else if id == ClientboundSetEquipment.id(state) {
+        w.varint(try r.varint())
+        loop {
+            let b = try r.u8()
+            w.u8(b)
+            try slot(c, h, mut r, mut w, b >= 128, items, streams)
+            if b < 128 {
+                break
+            }
+        }
+    } else if id == ClientboundContainerSetContent.id(state) or id == ClientboundContainerSetSlot.id(state) {
+        w.varint(try r.varint())
+        w.varint(try r.varint())
+        if id == ClientboundContainerSetContent.id(state) {
+            let max_slots = r.left()
+            let n = try r.count(max_slots)
+            w.count(n)
+            for _ in 0..n {
+                try slot(c, h, mut r, mut w, true, items, streams)
+            }
+        } else {
+            w.i16(try r.i16())
+        }
+        try slot(c, h, mut r, mut w, false, items, streams)
+    } else if id == ClientboundSetPlayerInventory.id(state) or id == ClientboundSetCursorItem.id(state) {
+        if id == ClientboundSetPlayerInventory.id(state) {
+            w.varint(try r.varint())
+        }
+        try slot(c, h, mut r, mut w, false, items, streams)
+    } else {
+        return r.into_bytes()
+    }
+    w.raw(r.rest())
+    return w.into_bytes()
+}

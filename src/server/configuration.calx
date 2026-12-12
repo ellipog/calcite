@@ -15,6 +15,7 @@ import java.uri.{Uri}
 import java.uuid.{Uuid}
 import json.tree.{parse}
 import pack.resources.{KnownPack}
+import plugin.registries.{PluginRegistries, REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundCustomPayload, ClientboundServerLinks, ClientboundUpdateTags, LinkKind, RegistryTags, ServerLink, TagIds}
 import protocol.configuration.{ClientboundRegistryData, ClientboundSelectKnownPacks, ClientboundUpdateEnabledFeatures}
 import protocol.state.{State}
@@ -68,12 +69,17 @@ pub struct Configuration {
     // The packs the registries' entries came from as the server started, each as a client may
     // know it, by their place.
     started: List<KnownPack?> = List<KnownPack?>()
+    custom: Shared<PluginRegistries>? = none
 }
 
 impl Configuration {
     /// The configuration of a server whose brand is `brand`, with `links`, `features` on, and
     /// `registries` from packs that each are known to clients as `packs` says, by their place.
     pub fn new(brand: String, links: own List<ServerLink>, features: own List<Identifier>, registries: Registries, packs: List<KnownPack?>) -> Configuration {
+        return Configuration.with_plugins(brand, links, features, registries, packs, none)
+    }
+
+    pub fn with_plugins(brand: String, links: own List<ServerLink>, features: own List<Identifier>, registries: Registries, packs: List<KnownPack?>, custom: own Shared<PluginRegistries>?) -> Configuration {
         var opening: List<List<u8>> = [packet(ClientboundCustomPayload.brand(brand))]
         if not links.is_empty() {
             opening.push(packet(ClientboundServerLinks { links: links }))
@@ -87,11 +93,11 @@ impl Configuration {
         }
         let offer = packet(ClientboundSelectKnownPacks { packs: known.copy() })
         let tags = tags_packet(registries)
-        var synced = registry_packets(registries, packs, true)
+        var synced = registry_packets(registries, packs, true, custom)
         synced.push(tags.copy())
-        var full = registry_packets(registries, packs, false)
+        var full = registry_packets(registries, packs, false, custom)
         full.push(tags)
-        return Configuration { opening: opening, known: known, offer: offer, synced: synced, full: full, codes: [], pack: none, started: packs.copy() }
+        return Configuration { opening: opening, known: known, offer: offer, synced: synced, full: full, codes: [], pack: none, started: packs.copy(), custom: custom }
     }
 
     /// The packs a client is asked whether it has as `offered`, the packs the server's resources
@@ -117,7 +123,7 @@ impl Configuration {
         }
         self.known = offered.copy()
         self.offer = packet(ClientboundSelectKnownPacks { packs: offered.copy() })
-        var synced = registry_packets(registries, kept, true)
+        var synced = registry_packets(registries, kept, true, self.custom)
         synced.push(tags_packet(registries))
         self.synced = synced
     }
@@ -459,14 +465,33 @@ fn packet<T: Wire + Packet>(p: T) -> List<u8> {
 // client has every known pack, and it's from one, or else with its contents. The packet is
 // written here, so the contents go as the bytes they were kept in, as a `PackedRegistryEntry`'s
 // optional `TAG`.
-fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool) -> List<List<u8>> {
+fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool, custom: Shared<PluginRegistries>?) -> List<List<u8>> {
     let id = ClientboundRegistryData.id(State.Configuration)
     var out = List<List<u8>>()
     for r in registries.synced {
         var w = Writer.new()
         w.varint(id)
         r.name.write(mut w)
-        w.varint(i32.wrap(r.entries.len()))
+        // Plugin IDs follow pack IDs. They never belong to a known pack.
+        var extra = Writer.new()
+        var count = r.entries.len()
+        if let plugins = custom {
+            for key in 0..REGISTRY_COUNT {
+                if plugins.value.custom_count(key) == 0 {
+                    continue
+                }
+                let (name, group) = registry_name(key)
+                if group == 1 and r.name.is_named(name) {
+                    for e in plugins.value.custom(key) {
+                        extra.string(e.name, 32767)
+                        extra.bool(true)
+                        extra.nbt(e.definition)
+                        count += 1
+                    }
+                }
+            }
+        }
+        w.count(count)
         for k in 0..r.entries.len() {
             r.entries[k].write(mut w)
             let from_known = match r.packs[k] {
@@ -480,6 +505,7 @@ fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool
                 w.raw(r.contents[k])
             }
         }
+        w.raw(extra.into_bytes())
         out.push(w.into_bytes())
     }
     return out

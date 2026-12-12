@@ -79,6 +79,7 @@ import server.chunks.{ChunkSender, Spiral, chunks_held, column}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.command_safety.{FunctionSafety, analyze_functions}
 import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_MISSING, RESTART_REJOIN, RESTART_START}
+import server.client_ids.{client_packet, mapped, mapped_chunks, plain_chunk}
 import server.configuration.{Configuration, strip_color, update_tags}
 import server.handoff.{HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, cmd_cant_clear_tests, cmd_cant_compute_no_blocks, cmd_cant_compute_no_loot, cmd_cant_enchant_no_codecs, cmd_cant_enchant_no_reg, cmd_cant_give_recipes, cmd_cant_grant_advancements, cmd_cant_load_test_chunk, cmd_cant_look_blocks, cmd_cant_look_blocks_yet, cmd_cant_make_items, cmd_cant_random_seq, cmd_cant_roll_loot, cmd_cant_run_test_kind, cmd_cant_set_blocks, cmd_cant_spread_entities, cmd_cant_summon_mobs, cmd_cant_summon_no_codecs, cmd_cant_summon_yet, cmd_cant_test_blocks, cmd_cant_test_blocks_yet, cmd_cant_test_items, cmd_cant_test_predicates_no_blocks, cmd_cant_test_predicates_no_loot, cmd_cant_vibration_entity, cmd_dimension_other, cmd_dimension_self, cmd_flyspeed_query, cmd_flyspeed_set, cmd_invalid_selector_component, cmd_lang_player_auto, cmd_lang_player_override, cmd_lang_player_server, cmd_lang_player_set, cmd_lang_player_set_auto, cmd_lang_server_current, cmd_lang_server_set, cmd_no_clock, cmd_no_timeline, cmd_pregen_already_running, cmd_pregen_cancelled, cmd_pregen_center, cmd_pregen_dimension, cmd_pregen_empty_selection, cmd_pregen_none_paused, cmd_pregen_none_running, cmd_pregen_pattern, cmd_pregen_paused, cmd_pregen_quiet, cmd_pregen_radius, cmd_pregen_resumed, cmd_pregen_selection, cmd_pregen_shape, cmd_pregen_silent, cmd_pregen_spawn, cmd_pregen_spawn_pending, cmd_pregen_started, cmd_pregen_worldborder, cmd_profile_already_running, cmd_profile_cancelled, cmd_profile_monitor_enabled, cmd_profile_monitor_stopped, cmd_profile_monitor_usage, cmd_profile_not_running, cmd_profile_not_running_stop, cmd_profile_started, cmd_profile_status_idle, cmd_profile_status_running, cmd_quarantine_chunk_unloaded, cmd_quarantine_count, cmd_quarantine_empty, cmd_quarantine_no_level, cmd_quarantine_not_found, cmd_quarantine_released, cmd_quarantine_unreadable, cmd_restart_already_in_progress, cmd_restart_into_console_only, cmd_restart_starting, cmd_unrun, cmd_update_applying, cmd_update_checking, cmd_update_rcon_denied, cmd_update_rolling_back, cmd_upgrade_checking, cmd_upgrade_rcon_denied, cmd_upgrade_starting, console_function_load_error, console_joined, console_left, console_quarantine_removed, console_quarantined_startup, console_restart_transfer_no_target, console_restart_transfer_unreachable, console_saving_world, console_stopping, console_turned_away, crash_back, login_throttled, pregen_radii, restart_back, restart_failed, restart_missing, restart_rejoin, restart_start, update_rejoin, upgrade_rejoin}
@@ -49974,7 +49975,7 @@ impl Network {
         if let c = self.connections[slot] {
             if c.gone or c.closing {
                 skip = true
-            } else if not c.carried.adopting and self.rider_pending.is_empty() and not c.player.stats.has_scored() and not self.world.settings.rig_gate {
+            } else if not mapped(c.hooks, self.net_hooks) and not c.carried.adopting and self.rider_pending.is_empty() and not c.player.stats.has_scored() and not self.world.settings.rig_gate {
                 if not (c.outbound == State.Play and is_boss_id) and not is_unwritable {
                     fast_conn = some(c.conn)
                     fast_outbound = c.outbound
@@ -50013,7 +50014,7 @@ impl Network {
     // common path, avoiding a ~15 KB `Connection` move out and back per packet (CAL-589).
     fn send_bytes_slot(mut self, slot: usize, packet: own List<u8>) {
         let needs_slow = not self.rider_pending.is_empty() or self.deferred_sends.contains(slot) or unwritable(packet) != none or match self.connections[slot] {
-            some(c) => c.player.stats.has_scored(),
+            some(c) => c.player.stats.has_scored() or mapped(c.hooks, self.net_hooks),
             none => return,
         }
         if needs_slow {
@@ -70984,7 +70985,8 @@ impl Network {
         }
         self.note_alloc_activity()
         let parts = con.player.sender.batches()
-        let defer = not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
+        let private_chunk = mapped_chunks(con.hooks, self.net_hooks)
+        let defer = not private_chunk and not self.link.checks_sent() and not con.gone and not con.closing and not con.carried.adopting and not self.world.settings.rig_gate
         var at: usize = 0
         for part in 0..parts {
             let size = batch.len() / parts + (if part < batch.len() % parts { 1usize } else { 0 })
@@ -71000,14 +71002,29 @@ impl Network {
                 match pkt {
                     ChunkPacket.Plain(p) => self.send_bytes(mut con, p),
                     ChunkPacket.Shared { packet, key, version } => {
-                        self.link.sent(con.conn, packet)
-                        con.out.shared(packet, key, version)
+                        if private_chunk {
+                            self.send_bytes(mut con, packet)
+                        } else {
+                            self.link.sent(con.conn, packet)
+                            con.out.shared(packet, key, version)
+                        }
                     },
                     ChunkPacket.Compressed { body, threshold, packet } => {
-                        if let p = packet {
-                            self.link.sent(con.conn, p)
+                        if private_chunk {
+                            match plain_chunk(body, threshold, packet) {
+                                ok(p) => self.send_bytes(mut con, p),
+                                err(e) => {
+                                    self.fault(mut con, e.message)
+                                    self.close(mut con)
+                                    return
+                                },
+                            }
+                        } else {
+                            if let p = packet {
+                                self.link.sent(con.conn, p)
+                            }
+                            con.out.compressed(body, threshold)
                         }
-                        con.out.compressed(body, threshold)
                     },
                     ChunkPacket.Pending(pending) => {
                         con.out.chunk_pending(pending)
@@ -113118,11 +113135,22 @@ impl Network {
             }
         }
         self.drain_deferred(mut con)
-        self.link.sent(con.conn, packet)
         let sent_now = (con.outbound, leading_varint(packet))
+        let outgoing = if mapped(con.hooks, self.net_hooks) {
+            match client_packet(con.hooks, self.net_hooks, con.outbound, packet, self.items, self.streams) {
+                ok(bytes) => bytes,
+                err(e) => {
+                    self.unwritten(mut con, sent_now.0, sent_now.1, e.message)
+                    return
+                },
+            }
+        } else {
+            packet
+        }
+        self.link.sent(con.conn, outgoing)
         con.last_sent = sent_now
         self.slot_last_sent.insert(con.conn.slot(), sent_now)
-        con.out.packet(packet)
+        con.out.packet(outgoing)
         Network.gate_records(mut con)
         self.list(mut con)
     }
