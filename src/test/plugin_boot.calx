@@ -15,6 +15,7 @@ import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import registry.load.{load_registries}
+import registry.registries.{Registries}
 import rig.nbt.{load_language}
 import server.i18n.{Locale}
 import server.layout.{Layout, Placed}
@@ -35,7 +36,7 @@ import world.blocks.{STATE_COUNT}
 fn plugin_source() -> String {
     return String(#"
 import calcite.abi
-import calcite.{Abilities, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, Player, RegionCtx, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE}
+import calcite.{Abilities, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE}
 import calcite.kit.{to_bytes}
 import std.nbt.{Tag}
 
@@ -216,9 +217,27 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         if abi.player_by_name(ctx, "Nobody", mut found) != STATUS_NOT_FOUND { return -19 }
         var body = List<u8>()
         if abi.handshake_read(ctx, mut body) <= 0 { return -2 }
+        if body[body.len() - 1] == 1 {
+            if abi.player_by_name(ctx, "Sam", mut found) != 0 or abi.player_online(ctx, found) != 0 { return -20 }
+            if abi.player_by_name(ctx, "Old", mut found) != STATUS_NOT_FOUND { return -21 }
+        }
         return abi.handshake_replace(ctx, [138, 6, 1, 120, 99, 221, 2])
     }
     if kind == 2 {
+        if (ctx >> 56) & 0xf == u64(SCOPE_NET) {
+            let net = NetCtx { token: ctx }
+            let players = net.server_players()!
+            var found = 0u64
+            if players.is_empty() {
+                if abi.player_by_name(ctx, "Steve", mut found) != STATUS_NOT_FOUND { return -22 }
+                if net.player_online(net.player_by_name("Sam")!)! { return -23 }
+                return 0
+            }
+            if abi.player_by_name(ctx, "Sam", mut found) != STATUS_NOT_FOUND { return -24 }
+            let steve = net.player_by_name("Steve")!
+            if players.len() != 1 or players[0].player != steve.raw or not net.player_online(steve)! { return -25 }
+            return 1
+        }
         if abi.custom_payload_send(ctx, CURRENT, "testmod:handshake", []) != -3 { return -1 }
         return abi.custom_payload_send(ctx, target, "testmod:handshake", String("post").to_bytes())
     }
@@ -301,6 +320,19 @@ fn teleport_snapshots(host: mut PluginHost) {
     }
 }
 
+// Keep this failed callback out of the two-fault window tested by loaded_tcp.
+fn rollback(settings: own Settings, regs: Shared<Registries>, info: PlayerInfo) {
+    let dir = join(settings.cache.copy(), "rollback")
+    var host = isolated_host(settings, dir)
+    host.bind_registries(regs)
+    let testmod = host.find("testmod")!
+    host.bindings.region = 3
+    host.bindings.region_world = info.world
+    host.bindings.online = some(Shared([OnlinePlayer { info: info.copy(), name: "Rollback", region: 3 }]))
+    let refused = host.call(testmod, "join", SCOPE_REGION, Budget.Tick, CALL_KIND_EVENT, u64(EVENT_PLAYER_JOIN), [])
+    check(refused.status == some(-30) and host.player_changes.is_empty(), "discard messages and mode changes from a failed join callback")
+}
+
 fn exercise(dir: String, wasm: bool) {
     var logs = List<Entry>()
     let resources = vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!)
@@ -309,6 +341,9 @@ fn exercise(dir: String, wasm: bool) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["broken", "testmod"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     settings.budgets.tick_ms = 500
     settings.fault_limit = 2
+    let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
+    let info = PlayerInfo { player: player, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }
+    rollback(settings.copy(), regs, info)
     var host = PluginHost.before_packs(settings.copy())
     host.bind_registries(regs)
     var trapped = false
@@ -323,9 +358,7 @@ fn exercise(dir: String, wasm: bool) {
     check(trapped and host.load_order == [String("testmod")], "only testmod loads")
     let testmod = host.find("testmod")!
     check(host.plugins[testmod].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
-    let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
-    let world_id = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
-    let info = PlayerInfo { player: player, world: world_id }
+    let world_id = info.world
     host.bindings.region = 7
     host.bindings.region_world = world_id
     host.bindings.online = some(Shared([
@@ -340,7 +373,7 @@ fn exercise(dir: String, wasm: bool) {
     let snapshot = EntitySnapshot { entity: AbiHandle.make(HANDLE_ENTITY, 1, 7).raw, flags: 192 }
     host.bindings.region = 3
     host.bindings.region_world = info.world
-    host.bindings.online = some(Shared([OnlinePlayer { info: info.copy(), name: "Steve", region: 3, snapshot: snapshot }]))
+    host.bindings.online = some(Shared([OnlinePlayer { info: info, name: "Steve", region: 3, snapshot: snapshot }]))
     _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [])
     host.bindings.net_players = host.bindings.online.take()
     host.bindings.region = 0
@@ -391,14 +424,6 @@ fn exercise(dir: String, wasm: bool) {
     check(rejected.code() == -28 and faults.player_changes.is_empty(), "discard a rejected ability update")
     let failed = faults.call(index, "abilities", SCOPE_REGION, Budget.Tick, 0, u64(EVENT_PLAYER_JOIN), [1])
     check(failed.fault != none and failed.status == none and faults.player_changes.is_empty(), "discard a trapped ability update")
-    var rollback = isolated_host(settings.copy(), join(dir.copy(), "rollback"))
-    rollback.bind_registries(regs)
-    rollback.bindings.region = 3
-    rollback.bindings.region_world = info.world
-    rollback.bindings.online = some(Shared([OnlinePlayer { info: info, name: "Rollback", region: 3 }]))
-    let owner = rollback.find("testmod")!
-    let refused = rollback.call(owner, "join", SCOPE_REGION, Budget.Tick, CALL_KIND_EVENT, u64(EVENT_PLAYER_JOIN), [])
-    check(refused.status == some(-30) and rollback.player_changes.is_empty(), "discard messages and mode changes from a failed join callback")
     var snapshots = isolated_host(settings.copy(), join(dir.copy(), "snapshots"))
     snapshots.bind_registries(regs)
     teleport_snapshots(mut snapshots)
