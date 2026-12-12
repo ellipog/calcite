@@ -1,0 +1,80 @@
+module test.plugin_directory_review
+
+import plugin.directory_review.{Decision, Review, eligible}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import std.zip.{Writer}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn bundle(version: String, claims: String, payload: str) -> List<u8> {
+    var zip = Writer.new()
+    let text = "id = 'sample'\nversion = '{version}'\napi_version = '1.0'\n{claims}"
+    zip.add(String("plugin.toml"), text.to_bytes())
+    zip.add(String("plugin.wasm"), String(payload).to_bytes())
+    return zip.finish()
+}
+
+fn approval(bytes: List<u8>, version: String) -> Review {
+    return Review { id: String("sample"), version: version.copy(), sha256: hex(sha256(bytes)), decision: Decision.ManuallyApproved }
+}
+
+fn submissions() {
+    for route in ["manual", "ci"] {
+        for kind in ["plugin", "port"] {
+            let claims = "route = '{route}'\nkind = '{kind}'\napproved = true\nverified_ci = true\nbadge = 'Trusted Native'"
+            let first = bundle(String("1"), claims, "original")
+            let approved = approval(first, String("1"))
+            check(not eligible(first.copy(), List<Review>()), "{route} {kind}: self-approval")
+            check(eligible(first.copy(), [approved.copy()]), "{route} {kind}: exact approval")
+            for state in [Decision.Pending, Decision.Rejected] {
+                var held = approved.copy()
+                held.decision = state
+                check(not eligible(first.copy(), [held.copy()]), "{route} {kind}: not approved")
+                check(not eligible(first.copy(), [approved.copy(), held.copy()]), "conflicting decisions")
+                check(not eligible(first.copy(), [held.copy(), approved.copy()]), "reversed conflict")
+                for version in ["1", "2"] {
+                    let next = bundle(String(version), claims, "replacement")
+                    var replacement = approval(next, String(version))
+                    replacement.decision = state
+                    let reviews: List<Review> = [approved.copy(), replacement]
+                    check(not eligible(next.copy(), reviews), "{route} {kind}: replacement inherited approval")
+                    check(eligible(first.copy(), reviews), "{route} {kind}: lost prior approval")
+                }
+            }
+        }
+    }
+}
+
+fn exact_identity() {
+    let bytes = bundle(String("1.2+one"), String(), "original")
+    let exact = approval(bytes, String("1.2+one"))
+    check(eligible(bytes.copy(), [exact.copy()]), "declared build suffix")
+    check(not eligible(bytes.copy(), [exact.copy(), exact.copy()]), "duplicate approval")
+    var other = exact.copy()
+    other.id = String("another")
+    check(not eligible(bytes.copy(), [other]), "wrong ID")
+    for version in ["2.0", "1.2", "1.2+two", "1.2.0+one", "v1.2+one", " 1.2+one "] {
+        check(not eligible(bytes.copy(), [approval(bytes, String(version))]), "wrong version {version}")
+    }
+    let changed = bundle(String("1.2+one"), String(), "changed")
+    check(not eligible(changed, [exact]), "same ID and version but different SHA-256")
+    let spaced = bundle(String(" 1.2 "), String(), "original")
+    check(not eligible(spaced.copy(), [approval(spaced, String("1.2"))]), "trimmed version")
+    check(eligible(spaced.copy(), [approval(spaced, String(" 1.2 "))]), "exact whitespace")
+}
+
+pub fn main() {
+    submissions()
+    exact_identity()
+    let invalid = bundle(String("1"), String("protocol = false"), "original")
+    check(not eligible(invalid.copy(), [approval(invalid, String("1"))]), "invalid manifest")
+    let oversized = bundle(String("1"), String("#").repeat(1048576), "original")
+    check(not eligible(oversized.copy(), [approval(oversized, String("1"))]), "manifest over bundle limit")
+    check(not eligible(String("not a zip").to_bytes(), List<Review>()), "invalid archive")
+    println("ok")
+}
