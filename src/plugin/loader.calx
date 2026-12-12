@@ -28,6 +28,12 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
+import plugin.abi_v1.{CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, LOG_LEVEL_WARN}
+import plugin.service_host.{ServiceHost, Snapshot}
+import plugin.services.{Delivery, Firing, Follows, Place}
+import plugin.storage.{Owner}
+import server.saving.{Saving}
+import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject}
 import plugin.permissions.{Answer}
@@ -84,7 +90,15 @@ pub struct Settings {
     pub locale: Locale = Locale.En
     /// Plugins `/quarantine` holds, which don't load.
     pub quarantined: List<String> = List<String>()
+    /// The folder the world's folder is in, where `plugins-data/` goes, and whether this is a
+    /// `--replay`, for the plugins' services.
+    pub universe: String = "."
+    pub replays: bool = false
 }
+
+// The region a region-scoped call runs in: the server ticks as one region holding everything
+// (D2279), so its writes wait in that region's state for the barrier (D50).
+const SERVICE_REGION: u32 = 1
 
 /// Which export a `Runtime` calls.
 pub enum Entry {
@@ -477,6 +491,14 @@ pub struct PluginHost {
     runtimes: List<dyn Runtime> = List<dyn Runtime>()
     notices: List<Notice> = List<Notice>()
     deferred: List<Work> = List<Work>()
+    // Data, config, permission nodes, commands, tasks and messages (D50), in a box of their own so
+    // the address each call is handed stays put; none for a host with no plugins to load.
+    services: Box<ServiceHost>? = none
+    services_at: u64 = 0
+    // The messages the last barrier handed over, for the next tick to deliver.
+    mail: List<Delivery> = List<Delivery>()
+    // The players whose plugin data is loaded, as of the last tick.
+    present: List<Uuid> = List<Uuid>()
 }
 
 impl PluginHost {
@@ -531,6 +553,9 @@ impl PluginHost {
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS)
         let (found, unreadable) = discover(host.settings.dir.copy())
+        if not found.is_empty() {
+            host.open_services()
+        }
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
             host.bindings.before_packs = true
@@ -808,7 +833,14 @@ impl PluginHost {
             cache_entry: c.cache_entry.copy(),
         }
         self.bindings.plugin = u32.wrap(self.plugins.len())
+        if let s = mut self.services {
+            if let problem = s.value.add_plugin(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted) {
+                self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
+            }
+        }
+        let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
         var ok_load = false
@@ -839,6 +871,7 @@ impl PluginHost {
             self.load_order.push(id.copy())
         } else {
             p.guard.disable()
+            self.drop_services(id)
             match p.backend {
                 Backend.Foreign(r, handle) => {
                     self.runtimes[r].unload(handle)
@@ -887,7 +920,10 @@ impl PluginHost {
             return Outcome { status: none, fault: none, micros: 0 }
         }
         self.bindings.plugin = u32.wrap(i)
-        let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        let id = self.plugins[i].manifest.id.copy()
+        let token = self.begin_service_call(id, scope, false, input)
+        var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        self.end_service_call(token, mut out)
         if out.effects.invalidate { self.bindings.permission_version += 1 }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
         for change in out.effects.players {
@@ -898,6 +934,7 @@ impl PluginHost {
         if let f = out.fault {
             if f.disabled {
                 if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
+                self.drop_services(p.manifest.id)
                 p.enabled = false
                 if let Backend.Wasm(_, _) = p.backend {
                     p.backend = Backend.None
@@ -1085,13 +1122,17 @@ impl PluginHost {
             let i = self.find(self.load_order[at].copy()) else continue
             if self.plugins[i].enabled {
                 self.bindings.plugin = u32.wrap(i)
-                let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                let id = self.plugins[i].manifest.id.copy()
+                let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
+                var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                self.end_service_call(token, mut out)
                 self.posts.extend(out.effects.posts)
                 if let f = out.fault {
                     self.notices.push(Notice.Faulted(f.copy()))
                 }
                 var p = self.plugins.remove(i)
                 self.drain_logs(mut p)
+                self.drop_services(p.manifest.id)
                 p.enabled = false
                 p.guard.disable()
                 if let Backend.Wasm(_, _) = p.backend {
@@ -1106,6 +1147,155 @@ impl PluginHost {
         }
         self.load_order.clear()
         self.events.clear()
+        if let s = mut self.services { s.value.stop() }
+    }
+
+    // Makes the services the plugins load with, their data beside the world in the folder
+    // `settings.universe`.
+    fn open_services(mut self) {
+        let services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, self.settings.replays, Snapshot {})
+        unsafe {
+            let p = Box(services).into_ptr()
+            self.services_at = u64(p.addr())
+            self.services = some(p.to_box())
+        }
+    }
+
+    // Starts a call of plugin `id` in `scope` with the services: its token there, which the
+    // call's bindings carry, or none without services.
+    fn begin_service_call(mut self, id: String, scope: u32, load: bool, input: List<u8>) -> CtxToken? {
+        let region: u32? = if scope == SCOPE_REGION { some(SERVICE_REGION) } else { none }
+        var token: CtxToken? = none
+        if let s = mut self.services {
+            token = some(s.value.begin(id, scope, region, load, input))
+        }
+        let t = token else return none
+        self.bindings.services = self.services_at
+        self.bindings.service_ctx = t.raw
+        return token
+    }
+
+    // Ends the call begun as `token`: a successful one's load result and exports kept, and its
+    // command replies handed back in `out`'s effects.
+    fn end_service_call(mut self, token: CtxToken?, out: mut Outcome) {
+        self.bindings.services = 0
+        self.bindings.service_ctx = 0
+        let t = token else return
+        let succeeded = out.fault == none and out.status != none and out.code() >= 0
+        if let s = mut self.services {
+            if not succeeded {
+                s.value.abort(t)
+            } else if let call = s.value.end(t) {
+                out.effects.replies = call.replies.copy()
+            }
+        }
+        self.drain_service_logs()
+    }
+
+    // The lines the services logged for plugins, as notices.
+    fn drain_service_logs(mut self) {
+        var lines = List<(String, u32, String)>()
+        if let s = mut self.services {
+            lines = s.value.logs.copy()
+            s.value.logs.clear()
+        }
+        for (id, level, text) in lines {
+            self.notices.push(Notice.Log(id.copy(), level, text.copy()))
+        }
+    }
+
+    // Drops what the services keep of plugin `id` as it's disabled or unloads: its commands, nodes,
+    // tasks and mail. Its saved data stays.
+    fn drop_services(mut self, id: String) {
+        if let s = mut self.services {
+            s.value.remove_plugin(id)
+        }
+    }
+
+    /// Starts the plugins' random streams from the world's `seed`, once the server knows it.
+    pub fn reseed_services(mut self, seed: i64) {
+        if let s = mut self.services {
+            s.value.reseed(seed)
+        }
+    }
+
+    /// Starts tick `tick` for the plugins' services (D50), at the wall clock `now_ms` the input
+    /// log has for it, with `world`, who's online now: players who left have their sessions ended
+    /// and those who came their data loaded; then the messages the last barrier handed over are
+    /// delivered, and the tasks that are due run, in order.
+    pub fn begin_services(mut self, tick: i64, now_ms: i64, world: Snapshot) {
+        if self.services == none {
+            return
+        }
+        var left = List<Uuid>()
+        for id in self.present {
+            if not world.online(id) {
+                left.push(id)
+            }
+        }
+        var now = List<Uuid>()
+        var came = List<Uuid>()
+        for (_, id, _) in world.players {
+            now.push(id)
+            if not self.present.contains(id) {
+                came.push(id)
+            }
+        }
+        self.present = now
+        var problems = List<String>()
+        var firings = List<Firing>()
+        if let s = mut self.services {
+            s.value.set_world(world.copy())
+            for id in left {
+                s.value.left(Owner.Player(id))
+            }
+            for id in came {
+                problems.extend(s.value.joined(Owner.Player(id)))
+            }
+            firings = s.value.tick(tick, now_ms)
+        }
+        for p in problems {
+            self.notices.push(Notice.Log(String("calcite"), LOG_LEVEL_WARN, p.copy()))
+        }
+        let mail = self.mail.copy()
+        self.mail.clear()
+        for d in mail {
+            let scope = match d.to {
+                Place.Global => SCOPE_GLOBAL,
+                Place.Region(_) => SCOPE_REGION,
+                _ => continue,
+            }
+            let i = self.find(d.message.plugin) else continue
+            _ = self.call(i, String("message"), scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
+        }
+        for f in firings {
+            let scope = match f.follows {
+                Follows.Global => SCOPE_GLOBAL,
+                _ => SCOPE_REGION,
+            }
+            let i = self.find(f.plugin) else continue
+            _ = self.call(i, String("task"), scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
+        }
+    }
+
+    /// The barrier that ends a tick (D50): each region's data writes applied, reloaded configs
+    /// made current, and the plugins' messages routed to where `world` finds their targets, to be
+    /// delivered as the next tick starts.
+    pub fn barrier_services(mut self, world: Snapshot) {
+        var got = List<Delivery>()
+        if let s = mut self.services {
+            s.value.set_world(world.copy())
+            got = s.value.barrier(world)
+        }
+        self.mail.extend(got)
+        self.drain_service_logs()
+    }
+
+    /// Hands the plugins' changed data files to `saving`, as the world saves.
+    pub fn flush_services(mut self, saving: mut Saving) {
+        if let s = mut self.services {
+            s.value.flush(mut saving)
+        }
     }
 
     /// Whether there are notices to take.

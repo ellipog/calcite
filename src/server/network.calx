@@ -61,6 +61,7 @@ import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
 import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
+import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.text.{markup as rank_text}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
@@ -7456,6 +7457,7 @@ impl Network {
             }
         }
         self.save_level()
+        self.save_plugin_data()
         self.journal_base()
         if flush {
             self.saved_synced()
@@ -8820,6 +8822,9 @@ impl Network {
             self.flush()
             return
         }
+        // Plugins' data for who's online, their messages from the last barrier and their tasks
+        // that are due, as the tick starts (D50).
+        self.begin_plugin_services()
         // A hot restart adopts its players between preparation and the first
         // gameplay tick. They need to see team broadcasts from that first callback.
         self.player_callbacks(true)
@@ -8969,6 +8974,7 @@ impl Network {
         self.stop_if_due()
         self.profiler.add_phase_since(PHASE_BETWEEN, p_tail_0)
         let p_flush_0 = self.profiler.clock_ns()
+        self.plugin_barrier()
         self.sync_ranks()
         self.dispatch_all()
         self.flush_by_joining()
@@ -17835,6 +17841,8 @@ impl Network {
         if self.driver != none { self.clear_plugin_players() }
         self.set_net_hooks(host.bindings.net_hooks())
         self.driver = some(Driver { host: host })
+        let seed = self.world.seed
+        if let d = mut self.driver { d.host.reseed_services(seed) }
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
         for c in mut self.connections {
@@ -17988,6 +17996,43 @@ impl Network {
             if self.plugin_enabled(owner) { self.player_change(owner, change) }
         }
         self.expire_player_changes(slots)
+    }
+
+    // Who's online and the worlds, as plugins' services see them.
+    fn plugin_snapshot(self) -> PluginSnapshot {
+        var players = List<(u64, Uuid, i32)>()
+        for slot in self.by_joining() {
+            let c = self.connections[slot] else continue
+            if not in_world(c) or c.closing or c.gone or c.profile == none { continue }
+            players.push((plugin_player(c), player_id(c), c.player.level))
+        }
+        var worlds = List<(u64, String)>()
+        for d in 0..self.world.dims.len() {
+            worlds.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, self.world.dims[d].id.to_string()))
+        }
+        return PluginSnapshot { players: players, worlds: worlds }
+    }
+
+    fn begin_plugin_services(mut self) {
+        if self.driver == none { return }
+        let world = self.plugin_snapshot()
+        let tick = i64(self.ticks)
+        let now_ms = self.clock.unix_ms
+        if let d = mut self.driver { d.host.begin_services(tick, now_ms, world) }
+    }
+
+    fn plugin_barrier(mut self) {
+        if self.driver == none { return }
+        let world = self.plugin_snapshot()
+        if let d = mut self.driver { d.host.barrier_services(world) }
+    }
+
+    // Plugins' changed data, beside the world, as it saves (D36).
+    fn save_plugin_data(mut self) {
+        if self.driver == none { return }
+        var saving = self.saving.take() else return
+        if let d = mut self.driver { d.host.flush_services(mut saving) }
+        self.saving = some(saving)
     }
 
     fn plugin_enabled(self, owner: usize) -> bool {

@@ -1,0 +1,198 @@
+/// A plugin built with the SDK, loaded by the live loader, reaches the services (D50): its config
+/// default written as it loads, its saved and session records kept per player across a leave and
+/// a return, its `@every` timer fired as ticks start, its messages routed at the barrier and
+/// handled the next tick, and its tasks and data dropped as it unloads.
+module test.plugin_live_services
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, SCOPE_REGION}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.service_host.{Snapshot}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+
+const PLUGIN: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Owner, config, every, message, on, permission, plugin, save, session}
+import calcite.kit.{Delivery, Event, To}
+
+@plugin(id: "live")
+pub struct Live {
+    config: Config
+    use_perm: UseLive
+    visits: Visits
+    seen: Seen
+    joined: Joined
+    beat: Beat
+    ping: Ping
+}
+
+@config
+pub struct Config {
+    pub greeting: String = "hello"
+}
+
+@permission("live.use")
+pub struct UseLive {}
+
+@save(per: Owner.Player)
+pub struct Visits {
+    pub count: i32 = 0
+}
+
+@session(per: Owner.Player)
+pub struct Seen {
+    pub times: i32 = 0
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    var v = try Visits.of(ctx, p)
+    v.count += 1
+    try v.put(ctx, p)
+    var s = try Seen.of(ctx, p)
+    s.times += 1
+    try s.put(ctx, p)
+    let cfg = try Config.get(ctx)
+    try ctx.log(LOG_LEVEL_INFO, "{cfg.greeting} visits {v.count} session {s.times}")
+    try Ping { hops: v.count }.send(ctx, To.Global, Delivery { offline_keep: false })
+}
+
+@every(ticks: 2)
+pub fn beat(ctx: GlobalCtx) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "beat")
+}
+
+@message(global: "ping_global")
+pub struct Ping {
+    pub hops: i32 = 0
+}
+
+fn ping_global(ctx: GlobalCtx, m: Ping) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "ping {m.hops}")
+}
+"#
+
+fn build(dir: String, calx: String) {
+    let src = join(dir.copy(), "live")
+    make_dir_all(src.copy())!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"live\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src.copy(), "live.calx"), String(PLUGIN))!
+    let args: List<String> = ["build", String("--plugin"), String("live.calx"), String("-o"), join(dir.copy(), "plugins/live.{native_ext()}")]
+    let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    assert(result.status.success(), "{result.text()}{result.error_text()}")
+    write_text(join(dir.copy(), "plugins/live.toml"), "id = \"live\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"]\n")!
+}
+
+fn join_input(handle: u64) -> List<u8> {
+    // The fields as the server sends `player_join`.
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("player"), Tag.Long(i64.wrap(handle)))
+    var out = List<u8>()
+    Tag.Compound(fields).write_any(mut out)!
+    return out
+}
+
+fn lines(host: mut PluginHost) -> List<String> {
+    var out = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            out.push("{id}: {text}")
+        }
+        if let Notice.Faulted(f) = n {
+            panic("{f.plugin} faulted: {f.message}")
+        }
+    }
+    return out
+}
+
+fn exercise(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == [String("live")], "loaded: {host.load_order}")
+    let config = read_text(join(dir.copy(), "plugins/live/config.toml"))!
+    assert(config != none and config!.contains("greeting"), "the default config is written as it loads: {config}")
+    let alex = Uuid { most: 1, least: 2 }
+    let handle = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
+    let online = Snapshot { players: [(handle, alex, 0)] }
+    let nobody = Snapshot {}
+
+    // Tick 1: the timer scheduled as the plugin loaded fires, and the player is online: the join
+    // saves a visit and a session record, and sends a message.
+    host.new_tick()
+    host.begin_services(1, 1000, online.copy())
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(handle))
+    host.barrier_services(online.copy())
+    var got = lines(mut host)
+    assert(got == [String("live: beat"), String("live: hello visits 1 session 1")], "tick 1: {got}")
+
+    // Tick 2: the message, routed at the barrier, is handled as the next tick starts.
+    host.new_tick()
+    host.begin_services(2, 1050, online.copy())
+    host.barrier_services(online.copy())
+    got = lines(mut host)
+    assert(got == [String("live: ping 1")], "tick 2: {got}")
+
+    // The player leaves and comes back: the saved record stays, the session record starts again,
+    // and the timer keeps its period.
+    host.new_tick()
+    host.begin_services(3, 1100, nobody.copy())
+    host.barrier_services(nobody.copy())
+    got = lines(mut host)
+    assert(got == [String("live: beat")], "tick 3: {got}")
+    host.new_tick()
+    host.begin_services(4, 1150, online.copy())
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(handle))
+    host.barrier_services(online.copy())
+    got = lines(mut host)
+    assert(got == [String("live: hello visits 2 session 1")], "tick 4: {got}")
+    host.new_tick()
+    host.begin_services(5, 1200, online.copy())
+    got = lines(mut host)
+    assert(got == [String("live: ping 2"), String("live: beat")], "tick 5: {got}")
+
+    host.shutdown()
+    host.new_tick()
+    host.begin_services(6, 1250, online.copy())
+    got = lines(mut host)
+    assert(got.is_empty(), "nothing runs once it's unloaded: {got}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_SERVICES_DIR") {
+        exercise(dir)
+        return
+    }
+    // Release workers receive the suite and its fixtures, not the compiler.
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_LIVE_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the live services fixture needs calx")
+        make_dir_all(plugins.copy())!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir, calx)
+        if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
+            copy_dir_all(plugins, root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // The child releases the mapped library before the parent removes the fixture.
+    let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
