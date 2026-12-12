@@ -291,6 +291,7 @@ import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_
 import world.analog_output.{book_pages}
 import world.grindstone.{crafting_enchantments, damageable as stack_damageable, enchantments_type, levels_of, set_component}
 import world.enchanting.{upgrade}
+import world.menu.{menu_of}
 import world.menu.{BookPlaced, bundle_marked, bundle_unmarked, select_bundle_item as select_in_menu, PICKUP, empty_stack, is_empty_stack, QUICK_MOVE, SWAP, THROW, QUICK_CRAFT, same_components, LECTERN_MENU, SHULKER_MENU, DISPENSER_MENU, CARTOGRAPHY_MENU, CHEST_MENU, HOPPER_MENU, CRAFTING_MENU, place_recipe, ANVIL_MENU, CRAFTER_MENU, LOOM_MENU, SMITHING_MENU, BEACON_MENU, BREWING_MENU, ENCHANTMENT_MENU, FURNACE_MENU, HORSE_MENU, GRINDSTONE_MENU, STONECUTTER_MENU, Mount, Clicker, Effect, click_button, continue_quick_move, continue_throw, equipment_slot_for, HashedStack, INVENTORY_MENU, MERCHANT_MENU, Menu, OUTSIDE, Slots, UsedRecipe, add_item, holds_own, menu_removed_range, contains_like, of_inventory, pick_up, put_by_player, inventory_slots_changed, same_stack, select_trade, stack_in, update_sell, with_count}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots}
 import world.modes.{Difficulty, GameType, PreviousGameType}
@@ -18244,6 +18245,7 @@ impl Network {
             d.host.inventory_changes.clear()
         }
         var touched = List<usize>()
+        var changed = Map<usize, u64>()
         for change in pending {
             if change.slot >= PLAYER_SLOTS { continue }
             let slot = self.plugin_slot(change.player) else continue
@@ -18251,11 +18253,27 @@ impl Network {
                 if c.player.removed { continue }
                 c.player.inventory.set_slot(player_slot_id(change.slot), c.player.selected, change.stack.copy())
             }
-            if not touched.contains(slot) { touched.push(slot) }
+            if not changed.contains(slot) { touched.push(slot) }
+            let mask = changed.get(slot) ?? 0u64
+            changed.insert(slot, mask | (1u64 << u64(change.slot)))
         }
         for slot in touched {
             var c = self.connections[slot].take() else continue
             self.broadcast_menu(mut c)
+            // Container menus omit equipment. A lectern omits the whole inventory.
+            let first = match c.player.container {
+                none => PLAYER_SLOTS,
+                some(open) => if open.opening.kind == LECTERN_MENU { 0u32 } else { 36u32 },
+            }
+            let mask = changed[slot]
+            for i in first..PLAYER_SLOTS {
+                if (mask & (1u64 << u64(i))) == 0 { continue }
+                let n = menu_of(usize(i))
+                let stack = c.player.inventory.menu_slot(n)
+                c.player.menu.set_remote(n, stack.copy())
+                let sent = self.sent_stack(stack)
+                self.send(mut c, ClientboundSetPlayerInventory { slot: i32.wrap(i), stack: sent }, State.Play)
+            }
             self.connections[slot] = some(c)
         }
     }
@@ -122445,6 +122463,11 @@ fn plugin_inventory_reload() {
 
 @test
 fn plugin_inventory_equipment() {
+    check_plugin_equipment(false)
+    check_plugin_equipment(true)
+}
+
+fn check_plugin_equipment(chest: bool) {
     let net = Net.new()!
     let (network, slot) = ticking_server(net)
     var server = network
@@ -122453,6 +122476,13 @@ fn plugin_inventory_equipment() {
     var c = server.connections[slot].take()!
     c.carried.adopting = true
     c.player.menu.sent_all(Slots { inv: c.player.inventory.copy() })
+    if chest {
+        c.player.ender = EnderChest.empty()
+        let box_menu = Opening { kind: CHEST_MENU, menu_type: String("minecraft:generic_9x3"), title: Component.empty(), parts: [], ender: true }
+        var open = OpenContainer { id: 1, opening: box_menu, menu: Menu.of(63) }
+        open.menu.sent_all(Slots { inv: c.player.inventory.copy(), kind: CHEST_MENU, container: c.player.ender.items.copy() })
+        c.player.container = some(open)
+    }
     let player = plugin_player(c)
     server.connections[slot] = some(c)
     server.install_plugins(PluginHost.empty())
@@ -122474,11 +122504,16 @@ fn plugin_inventory_equipment() {
         for i in 0..names.len() {
             let expected: Tag? = if clear { none } else { some(stack_of(names[i].copy())) }
             assert(live.player.inventory.menu_slot(menu[i]) == expected and shown.slots[36 + i] == expected)
-            let packet = if i == 4 { i } else { 3 - i }
+            let packet = if chest or i == 4 { i } else { 3 - i }
             var r = Reader.new(live.carried.captured[packet].copy())
-            assert(r.varint()! == ClientboundContainerSetSlot.id(State.Play) and r.varint()! == 0)
-            _ = r.varint()!
-            assert(r.i16()! == i16.wrap(menu[i]))
+            if chest {
+                assert(r.varint()! == ClientboundSetPlayerInventory.id(State.Play) and r.varint()! == 36 + i32.wrap(i))
+                assert(not live.player.menu.sync_slot(menu[i], expected, server.items!), "inventory menu must remember the direct update")
+            } else {
+                assert(r.varint()! == ClientboundContainerSetSlot.id(State.Play) and r.varint()! == 0)
+                _ = r.varint()!
+                assert(r.i16()! == i16.wrap(menu[i]))
+            }
             assert(r.varint()! == (if clear { 0 } else { 1 }))
             if not clear { assert(r.varint()! == server.items!.builtin_id("item", names[i])!) }
         }
