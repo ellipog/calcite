@@ -20,6 +20,8 @@ export type Block =
 	| { t: 'directive'; name: string };
 
 export function slugify(text: string) {
+	// ABI identifiers are also their GitHub fragment names.
+	if (/^[a-z][a-z0-9_]*_[a-z0-9]+$/.test(text)) return text;
 	return text
 		.toLowerCase()
 		.replace(/[`*_[\]()]/g, '')

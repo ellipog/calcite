@@ -48,7 +48,7 @@ export const SERVER_ZH: ServerDict = {
 		docs: '查看文档',
 	},
 	docPage: {
-		groups: { running: '运行服务端', pluginsDone: '插件', pluginsDesign: '插件（设计中）' },
+		groups: { running: '运行服务端', pluginsDone: '插件', pluginsDesign: '插件（设计中）', reference: '插件 ABI 参考（英文）' },
 		colSetting: '配置项',
 		colDefault: '默认值',
 		colWhatItDoes: '作用',
