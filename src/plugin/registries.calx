@@ -675,7 +675,7 @@ impl PluginRegistries {
         if self.by_name[usize(registry)].contains(key) {
             return self.failed(STATUS_CONFLICT, "{key} is already registered")
         }
-        let (tag, decoded) = match read_definition(definition) {
+        let tag = match read_definition(definition) {
             ok(t) => t,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
@@ -683,8 +683,9 @@ impl PluginRegistries {
             ok(d) => d,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
-        // Entry keeps the entire compound, including fields read_def ignores, alongside Def.
-        let retained = decoded + typed_bytes(def, decoded)
+        // Entry is 472 bytes on 64-bit Calx. Allow four slots (initial capacity,
+        // then doubling), the name index and both copies of the qualified key.
+        let retained = 2560 + 2 * text_bytes(key) + tag_bytes(tag) + typed_bytes(def)
         if retained > left { return (STATUS_BUDGET_EXCEEDED, AbiHandle { raw: 0 }) }
         var remaining = left - retained
         if let Def.Block(b) = mut def {
@@ -739,7 +740,7 @@ impl PluginRegistries {
             return (s, 0)
         }
         let index = usize(id - base)
-        let (tag, _) = match read_definition(properties) {
+        let tag = match read_definition(properties) {
             ok(t) => t,
             err(e) => {
                 let (s, _) = self.failed(STATUS_BAD_ARGUMENT, "the block's properties: {e}")
@@ -1067,9 +1068,9 @@ pub fn registry_name(r: u32) -> (String, i32) {
 
 // The definition `bytes` holds, a compound in network form, or why it doesn't read. No bytes is
 // an empty compound.
-fn read_definition(bytes: List<u8>) -> (Tag, usize) ! String {
+fn read_definition(bytes: List<u8>) -> Tag ! String {
     if bytes.is_empty() {
-        return (Tag.Compound(JavaHashMap<String, Tag>()), 48)
+        return Tag.Compound(JavaHashMap<String, Tag>())
     }
     var at: usize = 0
     var accounter = Accounter.new(2097152, 512)
@@ -1081,11 +1082,46 @@ fn read_definition(bytes: List<u8>) -> (Tag, usize) ! String {
         fail "{bytes.len() - at} bytes after its compound"
     }
     let Tag.Compound(_) = tag else fail "not a compound but {tag.type_name()}"
-    return (tag, usize.wrap(accounter.used()))
+    return tag
+}
+
+// Modified UTF-8 decoding reserves the input length, including overlong
+// encodings of up to three bytes per output byte. Allow small buffers too.
+fn text_bytes(text: String) -> usize {
+    return 32 + 3 * text.len()
+}
+
+// The Java accounter limits parsing only. Charge backing storage here; the
+// enclosing Entry, DataSlot, list or map already pays for the inline Tag.
+// Sizes from Calx f439898's emitted 64-bit C, including unused list slots.
+fn tag_bytes(tag: Tag) -> usize {
+    match tag {
+        Tag.ByteArray(a) => return a.capacity(),
+        Tag.IntArray(a) => return 4 * a.capacity(),
+        Tag.LongArray(a) => return 8 * a.capacity(),
+        Tag.Str(s) => return text_bytes(s),
+        Tag.List(items) => {
+            var bytes = 64 * items.capacity()
+            for item in items { bytes += tag_bytes(item) }
+            return bytes
+        },
+        Tag.Compound(m) => {
+            if m.is_empty() { return 0 }
+            // calx_jtable.c: nodes (96 bytes) and optional tree links (20)
+            // start at 8 and double. Heads start at 16, can grow to 64 on
+            // collisions, then double at 75% load. Include order slots too.
+            var bytes = 1280 + 288 * m.len()
+            for (key, value) in m {
+                bytes += text_bytes(key) + tag_bytes(value)
+            }
+            return bytes
+        },
+        _ => return 0,
+    }
 }
 
 fn optional_bytes(text: String?) -> usize {
-    if let s = text { return s.len() }
+    if let s = text { return text_bytes(s) }
     return 0
 }
 
@@ -1094,9 +1130,9 @@ fn codec_bytes(codec: Codec) -> usize {
         Codec.List(of) => return 64 + codec_bytes(of.value),
         Codec.Optional(of) => return 64 + codec_bytes(of.value),
         Codec.Record(fields) => {
-            var bytes = 0usize
+            var bytes = 56 * fields.capacity()
             for (name, field) in fields {
-                bytes += 128 + name.len() + codec_bytes(field)
+                bytes += text_bytes(name) + codec_bytes(field)
             }
             return bytes
         },
@@ -1104,23 +1140,26 @@ fn codec_bytes(codec: Codec) -> usize {
     }
 }
 
-// The full decoded charge bounds a second copy of components or all slot defaults
-// together (disjoint subtrees). Count expanded collections in their typed form.
-fn typed_bytes(def: Def, decoded: usize) -> usize {
+// Entry keeps the entire compound, including ignored fields, alongside Def.
+// Count the actual typed copies, including any nested NBT they own.
+fn typed_bytes(def: Def) -> usize {
     match def {
-        Def.Block(b) => return 256 + b.template.len() + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
-        Def.Item(i) => return optional_bytes(i.block) + if i.components != none { decoded } else { 0 },
+        Def.Block(b) => return text_bytes(b.template) + optional_bytes(b.sound) + optional_bytes(b.block_entity) + optional_bytes(b.item) + nested_bytes(b.base),
+        Def.Item(i) => {
+            var bytes = optional_bytes(i.block)
+            if let components = i.components { bytes += tag_bytes(components) }
+            return bytes
+        },
         Def.Component(c) => return codec_bytes(c.codec),
         Def.BlockEntity(be) => {
-            var bytes = 0usize
-            for block in be.blocks { bytes += 64 + block.len() }
+            var bytes = 24 * be.blocks.capacity()
+            for block in be.blocks { bytes += text_bytes(block) }
             return bytes
         },
         Def.Entity(en) => {
-            var bytes = en.category.len()
-            if not en.data.is_empty() { bytes += decoded }
+            var bytes = text_bytes(en.category) + 128 * en.data.capacity()
             for slot in en.data {
-                bytes += 256 + slot.name.len() + codec_bytes(slot.codec)
+                bytes += text_bytes(slot.name) + codec_bytes(slot.codec) + tag_bytes(slot.default)
             }
             return bytes
         },
@@ -1129,8 +1168,8 @@ fn typed_bytes(def: Def, decoded: usize) -> usize {
         Def.Particle(p) => return codec_bytes(p.codec),
         Def.Sound(_) => return 0,
         Def.Serializer(s) => return codec_bytes(s.codec),
-        Def.Argument(a) => return a.fallback.len() + codec_bytes(a.codec),
-        Def.Effect(e) => return e.category.len(),
+        Def.Argument(a) => return text_bytes(a.fallback) + codec_bytes(a.codec),
+        Def.Effect(e) => return text_bytes(e.category),
         Def.Data => return 0,
     }
 }
@@ -1296,9 +1335,11 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
     }
     var count: u32 = 1
     var remaining = left
+    if 48 * props.capacity() > remaining { return false }
+    remaining -= 48 * props.capacity()
     for (name, values) in props {
-        var bytes = 128usize + name.len()
-        for value in values { bytes += 64 + value.len() }
+        var bytes = text_bytes(name) + 24 * values.capacity()
+        for value in values { bytes += text_bytes(value) }
         if bytes > remaining { return false }
         remaining -= bytes
         if values.len() > usize(MAX_BLOCK_STATES) or u64(count) * u64(values.len()) > u64(MAX_BLOCK_STATES) {
@@ -1311,10 +1352,11 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
         let Tag.Compound(dm) = m["default"] else fail "default isn't a compound"
         default_offset = try offset_of(props, dm)
     }
-    // Include the optional fields and list headers, then each copied nested allocation.
+    // StateSettings is 152 bytes. reserve on an empty list takes at least four slots.
+    let slots = if count < 4 { 4usize } else { usize(count) }
     let stride = 256usize + nested_bytes(b.base)
-    if usize(count) > remaining / stride { return false }
-    remaining -= usize(count) * stride
+    if slots > remaining / stride { return false }
+    remaining -= slots * stride
     var states = List<StateSettings>()
     states.reserve(usize(count))
     for _ in 0..count {
@@ -1347,13 +1389,18 @@ fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
     return true
 }
 
+fn box_bytes(boxes: List<List<f64>>) -> usize {
+    var bytes = 24 * boxes.capacity()
+    for coords in boxes { bytes += 8 * coords.capacity() }
+    return bytes
+}
+
 fn nested_bytes(settings: StateSettings) -> usize {
-    // Each box has a list header and six doubles. Signals have six bytes each.
     var bytes = 0usize
-    if let boxes = settings.collision { bytes += boxes.len() * 128 }
-    if let boxes = settings.outline { bytes += boxes.len() * 128 }
-    if settings.weak != none { bytes += 32 }
-    if settings.strong != none { bytes += 32 }
+    if let boxes = settings.collision { bytes += box_bytes(boxes) }
+    if let boxes = settings.outline { bytes += box_bytes(boxes) }
+    if let weak = settings.weak { bytes += weak.capacity() }
+    if let strong = settings.strong { bytes += strong.capacity() }
     return bytes
 }
 
