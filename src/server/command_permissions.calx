@@ -1,10 +1,12 @@
 module server.command_permissions
 
-import command.dispatcher.{Kind, Node, Tree}
+import command.dispatcher.{Kind, Node, Tree, parse, suggestion_context}
 import command.tree.{NODES}
 import plugin.host.{PermissionSubject}
 import plugin.loader.{PluginHost}
 import plugin.permissions.{Answer, valid_node}
+import registry.registry.{Registry}
+import std.panic.{isolate}
 
 const HIDDEN: i32 = 5
 
@@ -51,6 +53,30 @@ pub fn command_paths(t: Tree) -> Paths {
     return out
 }
 
+// Only a redirect to node zero starts another command. Discover the route
+// before filtering, then parse and sign on the projected tree at player level.
+// An empty list requests all roots for help or a root completion.
+pub fn command_roots(t: Tree, types: Registry, input: String, suggesting: bool = false) -> List<String> {
+    if input.is_empty() or (suggesting and not input.contains(" ")) { return [] }
+    let first = input.split(" ")[0].copy()
+    if first != "execute" and first != "return" { return [first] }
+    let p = match isolate(|| parse(t, input.copy(), 4, types)) {
+        ok(p) => p,
+        err(_) => return [first],
+    }
+    if suggesting {
+        let (parent, _) = suggestion_context(p, p.reader.units.len())
+        if parent == 0 { return [] }
+    }
+    var roots: List<String> = [first]
+    for i in 1..p.contexts.len() {
+        if p.contexts[i].root == 0 and not p.contexts[i].nodes.is_empty() {
+            roots.push(t.nodes[p.contexts[i].nodes[0].node].name.copy())
+        }
+    }
+    return roots
+}
+
 // Only current is used to authorize commands. A client tree can take several
 // ticks to enumerate, but neither it nor its unfinished votes authorize anything.
 pub struct Access {
@@ -60,6 +86,7 @@ pub struct Access {
     pub current: Decisions = Decisions()
     pub packet: List<u8> = []
     tick: u64 = 0
+    scan_subject: PermissionSubject? = none
     pending: Decisions = Decisions()
     next: usize = 0
     sent: Decisions? = none
@@ -71,30 +98,39 @@ impl Access {
             self.current = Decisions { level: self.level }
             self.tick = host.permission_tick
         }
-        if self.subject != subject {
-            self.subject = subject.copy()
-            self.pending = Decisions()
-            self.next = 0
-        }
+        if self.subject != subject { self.subject = subject.copy() }
     }
 
     // Return a projection only on a change. A forced send (join, respawn)
     // still needs a packet, even if the initial projection is empty.
     pub fn scan(mut self, host: mut PluginHost, index: Paths, force: bool) -> Decisions? {
+        if self.scan_subject == none { self.scan_subject = some(self.subject.copy()) }
+        let live = self.scan_subject! == self.subject
         while self.next < index.names.len() {
-            if not self.current.check(mut host, self.subject, index, self.next, true) {
+            // Movement expires live votes, not the scan. Never put answers
+            // for the old pose into the player's current authorization cache.
+            let checked = if live {
+                self.current.check(mut host, self.subject, index, self.next, true)
+            } else {
+                self.pending.check(mut host, self.scan_subject!, index, self.next, true)
+            }
+            if not checked {
                 if force or self.sent == none {
                     self.sent = some(Decisions())
                     return some(Decisions())
                 }
                 return none
             }
-            if let vote = self.current.votes.get(index.names[self.next]) {
-                self.pending.votes.insert(index.names[self.next].copy(), vote)
+            if live {
+                if let vote = self.current.votes.get(index.names[self.next]) {
+                    self.pending.votes.insert(index.names[self.next].copy(), vote)
+                }
             }
             self.next += 1
         }
         self.next = 0
+        self.scan_subject = none
+        self.pending.checked.clear()
         self.pending.ready = true
         self.pending.level = self.level
         let changed = if let prev = self.sent { not prev.ready or prev.votes != self.pending.votes } else { true }
@@ -136,18 +172,11 @@ impl Decisions {
         return true
     }
 
-    // Brigadier reads root literals up to a space, also after a redirect
-    // (execute run, return run). Query only registered branches, never input.
-    // Help and completions can enumerate the whole tree.
-    pub fn resolve(mut self, host: mut PluginHost, subject: PermissionSubject, index: Paths, input: String = "") {
+    pub fn resolve(mut self, host: mut PluginHost, subject: PermissionSubject, index: Paths, branches: List<String> = []) {
         self.ready = false
-        var all = input.is_empty()
+        var all = branches.is_empty()
         var roots = Set<String>()
-        var root = true
-        for word in input.split(" ") {
-            let candidate = root
-            root = word == "run"
-            if not candidate { continue }
+        for word in branches {
             if word == "help" or word == "?" { all = true; break }
             let (start, end) = index.roots.get(word) else continue
             if roots.contains(index.names[start]) { continue }

@@ -70,11 +70,11 @@ Result: `bytes`. The operation's output.
 
 ## permission_invalidate
 
-The active permissions provider calls this after a player or group change. On successful return from the callback all command decisions expire, including this tick's, and online players receive fresh trees.
+The active permissions provider calls this outside a permission check after a player or group change. On successful return from the callback all command decisions expire, including this tick's, and online players receive fresh trees.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region | `providers` | `providers` | version-resilient |
+| 136 | 1.0 | global, region, net | `providers` | `providers` | version-resilient |
 
 ```c
 int32_t calcite_v1_permission_invalidate(uint64_t ctx);

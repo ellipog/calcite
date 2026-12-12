@@ -15,8 +15,6 @@
 /// validation can read their chat as a 26.3 client does (`ChatCheck`).
 module test.play
 
-import plugin.abi_v1.{CALL_KIND_EVENT, SCOPE_GLOBAL}
-import plugin.isolation.{Budget}
 import plugin.loader.{PluginHost}
 import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKind, ServerboundCommandSuggestion}
 
@@ -44,6 +42,7 @@ import protocol.state.{State, Bound}
 import protocol.status.{ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
@@ -1614,9 +1613,19 @@ fn changed_tree(rig: mut Rig, client: usize) -> ClientboundCommands {
     }
 }
 
-pub fn permission_commands(host: own PluginHost) {
+pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     let rx = Receiver<CapturePacket>()
-    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    let mojang = RsaKey.generate(1024)
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    var chat = Registry.new(Identifier { namespace: "minecraft", path: "chat_type" }, true)
+    chat.add(Identifier { namespace: "minecraft", path: "say_command" }, none)
+    var world = World.defaults()
+    world.registries = some(Shared(Registries { synced: [chat], builtin: builtin_registries() }))
+    let net = Net.new()!
+    let server = new_server_in(Link.record(net), mojang_keys(mojang), 0, 0, world, ctx.rsa.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx }
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access.copy())
@@ -1659,26 +1668,58 @@ pub fn permission_commands(host: own PluginHost) {
     rig.send(alex, command("execute run gamemode creative"))
     expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
     rig.clients[alex].drain()
-    // The provider now denies creative. No network tick between the calls.
-    if let d = mut rig.server.driver {
-        let before = d.host.bindings.permission_version
-        let out = d.host.call(0, String("rank"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_EVENT, 0, [])
-        check_int(i64(out.code()), 0)
-        check("{d.host.bindings.permission_version > before}", "true")
-    }
-    rig.send(alex, command("gmc"))
-    let revoked = permission_tree(mut rig, alex)
-    check("{literal_child(revoked, revoked.root, "gmc") == none}", "true")
-    check(rig.next(alex).name, "system_chat")
-    rig.clients[alex].drain()
     let sam = rig.join("Sam")
     rig.clients[sam].drain()
     permission_context(mut rig, sam)
+    permission_message(mut rig, steve, alex, mojang, rank_file)
     rig.clients[alex].drain()
     if let d = mut rig.server.driver { d.host.shutdown() }
     rig.send(alex, command("gmc"))
     expect_bytes(mut rig, alex, "commands", fields(tree(0, 0)))
     check(rig.next(alex).name, "system_chat")
+}
+
+fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaKey, rank_file: String?) {
+    let key = RsaKey.generate(2048)
+    let session = session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS)
+    rig.send(sender, play(ServerboundChatSessionUpdate { session: session.copy() }))
+    rig.tick(50)
+    rig.clients[sender].drain()
+    rig.clients[listener].drain()
+
+    // Only say has a vote left. Message text must not request a help scan.
+    if let d = mut rig.server.driver { d.host.new_tick() }
+    rig.send(sender, play(ServerboundCommandSuggestion { request: 5, command: "/say " }))
+    check(rig.next(sender).name, "command_suggestions")
+    let budget = rig.server.driver!.host.plugins[0].guard.budgets.tick_ms
+    if let d = mut rig.server.driver { d.host.plugins[0].guard.budgets.tick_ms = 0 }
+    let body = MessageBody { content: "please run help", time_stamp: CLOCK_MS, salt: 11, last_seen: [] }
+    let signature = sign_message("Steve", key, session, 0, body)
+    let args: List<ArgumentSignature> = [ArgumentSignature { name: "message", signature: signature.copy() }]
+    rig.send(sender, play(ServerboundChatCommandSigned { command: "say please run help", time_stamp: body.time_stamp, salt: body.salt, argument_signatures: args, last_seen: LastSeenUpdate.empty() }))
+    let got = rig.next(listener)
+    check(got.name, "player_chat")
+    var reader = Reader.new(got.body)
+    let chat = ClientboundPlayerChat.read(mut reader)!
+    assert(chat.signature == some(signature) and chat.body.content == body.content, "lost signed message")
+    rig.clients[sender].drain()
+    if let d = mut rig.server.driver { d.host.plugins[0].guard.budgets.tick_ms = budget }
+
+    // Only the trusted fixture reads a local rank file. Neither the payload
+    // nor its sender selects a player, a permission or a vote.
+    let version = rig.server.driver!.host.bindings.permission_version
+    let tick = rig.server.driver!.host.permission_tick
+    if let path = rank_file { write(path.copy(), [1])! }
+    rig.send(listener, play(ServerboundCustomPayload { channel: Identifier { namespace: "ranks", path: "refresh" }, payload: [] }))
+    assert(rig.server.driver!.host.bindings.permission_version == version + 1, "net callback did not invalidate")
+    if rank_file != none {
+        rig.send(sender, command("say revoked"))
+        let revoked = changed_tree(mut rig, sender)
+        assert(literal_child(revoked, revoked.root, "say") == none, "revoked command still visible")
+        check(rig.next(sender).name, "system_chat")
+        check(rig.next(listener).name, "nothing")
+        assert(rig.server.driver!.host.permission_tick == tick, "rank test crossed a tick")
+    }
 }
 
 fn permission_context(rig: mut Rig, player: usize) {

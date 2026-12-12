@@ -9,7 +9,7 @@ import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.play.{ServerboundClientTickEnd}
 import protocol.state.{State}
-import server.command_permissions.{Access, Decisions, command_paths}
+import server.command_permissions.{Access, Decisions, command_paths, command_roots}
 import server.commands.{full_tree, parse_in, signable_in}
 import std.crypto.{RsaKey}
 import std.env.{variable}
@@ -21,21 +21,25 @@ import test.play.{permission_commands}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
 import world.pos.{BlockPos}
 
-fn provider() -> String {
-    return String(#"
+fn provider(wasm: bool) -> String {
+    let imports = if wasm { String() } else { String("import std.env\nimport std.fs\nimport std.path\n") }
+    let rank = if wasm { String("false") } else { String(#"fs.is_file(path.join(env.variable("CALCITE_PERMISSION_NATIVE_DIR")!, "revoked"))"#) }
+    let code = String(#"
 import calcite.abi
-import calcite.{CALL_KIND_PROVIDER, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS}
+import calcite.{CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_DENIED}
 import std.bytes
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
     var claim: u64 = 0
+    if abi.channel_register(ctx, "ranks:refresh", 1u32 << PROTOCOL_STATE_PLAY) != 0 { return -1 }
     return abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
-    if kind != CALL_KIND_PROVIDER { return abi.permission_invalidate(ctx) }
+    if kind == CALL_KIND_MESSAGE { return abi.permission_invalidate(ctx) }
+    if kind != CALL_KIND_PROVIDER { return -1 }
     var input = List<u8>()
     if target == 0 or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(input_len) or bytes.u32_le(input, 0) != 0 { return -1 }
     let player = bytes.u64_le(input, 4)
@@ -53,12 +57,49 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         return abi.invocation_output(ctx, [if (mode == 0 and world == String("minecraft:overworld").to_bytes()) or destination { 1u8 } else { 0u8 }])
     }
     if name == "minecraft.command.execute" { return abi.invocation_output(ctx, [1]) }
-    if name == "minecraft.command.say" or name == "minecraft.command.experience.query" { return abi.invocation_output(ctx, [1]) }
+    if name == "minecraft.command.say" {
+        if abi.permission_invalidate(ctx) != STATUS_DENIED { return -5 }
+        return abi.invocation_output(ctx, [if revoked() { 0u8 } else { 1u8 }])
+    }
+    if name == "minecraft.command.experience.query" { return abi.invocation_output(ctx, [1]) }
     if name == "minecraft.command.gamerule.keep_inventory" { return abi.invocation_output(ctx, [0]) }
     if name == "minecraft.command.give" or name == "minecraft.command.msg" or name == "minecraft.command.gamemode" { return abi.invocation_output(ctx, [0]) }
     return abi.invocation_output(ctx, [2])
 }
 "#)
+    return "{imports}{code}fn revoked() -> bool \{ return {rank} \}\n"
+}
+
+fn moving_scan(host: mut PluginHost, subject: PermissionSubject) {
+    var moving = subject.copy()
+    moving.dimension = "minecraft:the_nether"
+    moving.location = Location { world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw, x: 8.5, y: 70.0, z: 12.5, yaw: 45.0f32, pitch: 15.0f32 }
+    var t = full_tree()
+    t.nodes[0].children = [t.literal_under(0, "say")!, t.literal_under(0, "gamemode")!]
+    let index = command_paths(t)
+    var access = Access { version: host.bindings.permission_version, level: 0, subject: moving.copy() }
+    access.begin(host, moving)
+    // Only the first branch fits this tick. Its cached vote lets the scan
+    // advance exactly one root without relying on callback wall time.
+    access.current.resolve(mut host, moving, index, ["say"])
+    let calls = host.plugins[0].guard.calls
+    let budget = host.plugins[0].guard.budgets.tick_ms
+    host.plugins[0].guard.budgets.tick_ms = 0
+    assert(not access.scan(mut host, index, true)!.ready, "partial projection published")
+    for _ in 0..3 {
+        host.new_tick()
+        moving.location.x += 1.0
+        moving.location.yaw += 1.0f32
+        access.begin(host, moving)
+        assert(access.scan(mut host, index, false) == none, "resent empty tree")
+    }
+    host.plugins[0].guard.budgets.tick_ms = budget
+    let projected = access.scan(mut host, index, false)!
+    assert(projected.game_mode("creative"), "scan lost the original pose")
+    assert(host.plugins[0].guard.calls == calls + 5, "scan restarted on movement")
+    access.current.resolve(mut host, moving, index, ["gamemode"])
+    assert(access.current.ready and not access.current.game_mode("creative"), "old pose authorized a command")
+    assert(not access.scan(mut host, index, false)!.game_mode("creative"), "next scan ignored movement")
 }
 
 fn parsing(host: mut PluginHost) {
@@ -72,18 +113,29 @@ fn parsing(host: mut PluginHost) {
     let types = entity_types()
     var t = full_tree()
     let index = command_paths(t)
+    moving_scan(mut host, subject)
     var access = Access { version: host.bindings.permission_version, level: 0, subject: subject.copy() }
     access.begin(host, subject)
-    access.current.resolve(mut host, subject, index, String("execute run gmc"))
+    access.current.resolve(mut host, subject, index, command_roots(t, types, "execute run gmc"))
     assert(access.current.game_mode("creative"), "initial grant")
     let calls = host.plugins[0].guard.calls
-    access.current.resolve(mut host, subject, index, String("gamemode creative"))
+    access.current.resolve(mut host, subject, index, command_roots(t, types, "gamemode creative"))
     assert(host.plugins[0].guard.calls == calls, "same-tick aliases share votes")
+    let nested = String("execute as run run return run say please run help")
+    let branches = command_roots(t, types, nested)
+    assert(branches == ["execute", "return", "say"], "only root redirects: {branches}")
+    var nested_tree = t.copy()
+    var op_access = Decisions { level: 4 }
+    let denied = String("execute as run run return run tell Steve hi")
+    op_access.resolve(mut host, subject, index, command_roots(t, types, denied))
+    op_access.apply(mut nested_tree)
+    if let ok(_) = parse_in(nested_tree, denied, 4, types) { panic("nested alias bypassed denial") }
+    if let err(_) = parse_in(t, denied, 4, types) { panic("invalid redirect fixture") }
     host.new_tick()
     access.begin(host, subject)
     let budget = host.plugins[0].guard.budgets.tick_ms
     host.plugins[0].guard.budgets.tick_ms = 0
-    access.current.resolve(mut host, subject, index, String("gmc"))
+    access.current.resolve(mut host, subject, index, command_roots(t, types, "gmc"))
     assert(not access.current.game_mode("creative"), "no expired grant when out of budget")
     assert(not access.scan(mut host, index, true)!.ready, "no partial tree")
     host.plugins[0].guard.budgets.tick_ms = budget
@@ -136,9 +188,9 @@ fn build(scratch: String, dir: String, wasm: bool) {
     make_dir_all(dir.copy())!
     let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
     write_text(join(scratch.copy(), "calx.toml"), "[package]\nname = \"ranks\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
-    write_text(join(scratch.copy(), "ranks.calx"), provider())!
-    write_text(join(dir.copy(), "ranks.toml"), String("id = \"ranks\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n"))!
-    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\"]\n"))!
+    write_text(join(scratch.copy(), "ranks.calx"), provider(wasm))!
+    write_text(join(dir.copy(), "ranks.toml"), String("id = \"ranks\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"modded_clients\"]\n"))!
+    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n"))!
     var args: List<String> = [String("build")]
     if wasm {
         args.push(String("--target"))
@@ -172,7 +224,7 @@ fn exercise(scratch: String, wasm: bool) {
     if wasm {
         permission_commands(host)
     } else {
-        permission_commands(sign(host, scratch))
+        permission_commands(sign(host, scratch), some(join(scratch.copy(), "revoked")))
     }
 }
 

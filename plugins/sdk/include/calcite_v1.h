@@ -1038,9 +1038,9 @@ CALCITE_V1_IMPORT("auth_complete") int32_t calcite_v1_auth_complete(uint64_t ctx
  * invocation ends. (ID 135)
  */
 CALCITE_V1_IMPORT("take_result") int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-/* The active permissions provider calls this after a player or group change. On successful return
- * from the callback all command decisions expire, including this tick's, and online players
- * receive fresh trees. (ID 136)
+/* The active permissions provider calls this outside a permission check after a player or group
+ * change. On successful return from the callback all command decisions expire, including this
+ * tick's, and online players receive fresh trees. (ID 136)
  */
 CALCITE_V1_IMPORT("permission_invalidate") int32_t calcite_v1_permission_invalidate(uint64_t ctx);
 
