@@ -13,7 +13,7 @@ import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
 import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, NodeKind}
 import protocol.state.{State}
-import protocol.play.{ClientboundSetEntityData}
+import protocol.play.{ClientboundSetEntityData, Particle}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries}
 import registry.components.{ItemCodecs}
@@ -63,15 +63,69 @@ fn holder(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
     return i32.wrap(i64(translate(c, h, key, id - 1)) + 1)
 }
 
-// Particle options have no length prefix. Translate while their boundaries are known.
-pub fn client_explosion(c: ConnHooks, h: NetHooks, packet: own ClientboundExplode) -> ClientboundExplode {
+// The server type determines the unframed option layout, even when the client
+// assigns that ID to a different particle. Other options stay in the raw tail.
+fn particle_options(c: ConnHooks, h: NetHooks, id: i32, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    if id < 0 or not mapped_stacks(c, h) {
+        return
+    }
+    let name = if let codecs = items { codecs.builtin_name("particle_type", id) } else { none }
+    let kind = if let registered = name {
+        registered.copy()
+    } else {
+        let names = builtin_entries(10)
+        if usize.wrap(id) >= names.len() {
+            return
+        }
+        "minecraft:{names[usize.wrap(id)]}"
+    }
+    match kind {
+        "minecraft:block" | "minecraft:block_marker" | "minecraft:falling_dust" | "minecraft:dust_pillar" | "minecraft:block_crumble" => {
+            if has(c, h, REGISTRY_BLOCK) {
+                w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(try r.varint()))))
+            }
+        },
+        "minecraft:item" => {
+            let item = try r.varint()
+            let count = try r.varint()
+            w.varint(translate(c, h, REGISTRY_ITEM, item))
+            w.varint(count)
+            if count > 0 {
+                try components(c, h, mut r, mut w, true, items, streams)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn particle(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    let id = try r.varint()
+    w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, id))
+    try particle_options(c, h, id, mut r, mut w, items, streams)
+}
+
+fn blast_particle(c: ConnHooks, h: NetHooks, p: mut Particle, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    if not p.option.is_empty() and mapped_stacks(c, h) {
+        var r = Reader.new(p.option.copy())
+        var w = Writer.new()
+        try particle_options(c, h, p.id, mut r, mut w, items, streams)
+        if r.position() != 0 {
+            w.raw(r.rest())
+            p.option = w.into_bytes()
+        }
+    }
+    p.id = translate(c, h, REGISTRY_PARTICLE_TYPE, p.id)
+}
+
+// Translate while the individual particle boundaries are still known.
+pub fn client_explosion(c: ConnHooks, h: NetHooks, packet: own ClientboundExplode, items: ItemCodecs?, streams: Streams?) -> ClientboundExplode ! DecodeError {
     var out = packet
-    if has(c, h, REGISTRY_PARTICLE_TYPE) {
+    if has(c, h, REGISTRY_PARTICLE_TYPE) or mapped_stacks(c, h) {
         if let p = mut out.particle {
-            p.id = translate(c, h, REGISTRY_PARTICLE_TYPE, p.id)
+            try blast_particle(c, h, mut p, items, streams)
         }
         for i in 0..out.block_particles.len() {
-            out.block_particles[i].particle.id = translate(c, h, REGISTRY_PARTICLE_TYPE, out.block_particles[i].particle.id)
+            try blast_particle(c, h, mut out.block_particles[i].particle, items, streams)
         }
     }
     if let sound = mut out.sound {
@@ -507,9 +561,9 @@ fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: I
                 start = r.position()
             },
             PARTICLE => {
-                // A cloud's final field has opaque, unframed options.
+                // The cloud particle is its final metadata field.
                 try copy_read(mut r, mut w, start)
-                w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, try r.varint()))
+                try particle(c, h, mut r, mut w, items, streams)
                 return
             },
             VILLAGER_DATA => {
@@ -649,7 +703,7 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         w.varint(try r.varint())
         w.varint(translate(c, h, REGISTRY_MENU, try r.varint()))
     } else if id == ClientboundLevelParticles.id(state) {
-        w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, try r.varint()))
+        try particle(c, h, mut r, mut w, items, streams)
     } else if id == ClientboundSound.id(state) or id == ClientboundSoundEntity.id(state) {
         let sound = try r.varint()
         if sound == 0 {

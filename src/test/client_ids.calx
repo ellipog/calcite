@@ -16,6 +16,7 @@ import protocol.play.{ClientboundSetEntityData}
 import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, CommandNode, CustomSuggestion, ItemSet, NodeKind, Particle, Point, SentAttribute, SentModifier, SoundHolder, SpawnInfo}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, write_packet}
+import registry.builtin.{builtin_entries}
 import registry.codec.{Codecs}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
@@ -184,6 +185,49 @@ fn encoded_blast(packet: ClientboundExplode) -> List<u8> {
     return w.into_bytes()
 }
 
+fn particle_packet(id: i32, option: List<u8>, cloud: bool = false) -> List<u8> {
+    if cloud {
+        var data = cloud_data(0)
+        data.set(CLOUD_PARTICLE, Value.RawParticle(id, option.copy()))
+        return play(ClientboundSetEntityData.id(State.Play), play(300, data.pack_non_default()!))
+    }
+    let packet = ClientboundLevelParticles { particle: Particle { id: id, option: option.copy() }, override_limiter: true, always_show: false, x: 9.0, y: 1.0, z: 2.0, x_dist: 0.5f32, y_dist: 0.0f32, z_dist: 0.0f32, x_speed: 0.25f32, y_speed: 0.25f32, z_speed: 0.25f32, count: 300, randomization: 0 }
+    var w = Writer.new()
+    write_packet(packet, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn block_particles(hooks: NetHooks) {
+    let names = builtin_entries(10)
+    var tested = 0
+    for i in 0..names.len() {
+        match names[i] {
+            "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {},
+            _ => continue,
+        }
+        tested += 1
+        let id = i32.wrap(i)
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_PARTICLE_TYPE, swap(u32.wrap(id), 200)) == 0, "particle type swap")
+        for cloud in [false, true] {
+            let shared = particle_packet(id, [9], cloud)
+            check(client_packet(ConnHooks(), hooks, State.Play, shared.copy(), none, none)! == particle_packet(id, [10], cloud), "{names[i]} block-only map cloud={cloud}")
+            check(client_packet(c, hooks, State.Play, shared.copy(), none, none)! == particle_packet(200, [10], cloud), "{names[i]} combined map cloud={cloud}")
+            check(client_packet(ConnHooks(), NetHooks(), State.Play, shared.copy(), none, none)! == shared, "unmapped {names[i]}")
+        }
+        let opaque = particle_packet(200, [9, 1, 0])
+        check(client_packet(c, hooks, State.Play, opaque, none, none)! == particle_packet(id, [9, 1, 0]), "client particle ID does not select option layout")
+        var source = blast(id, none)
+        source.particle = some(Particle { id: id, option: [9] })
+        source.block_particles[1].particle = Particle { id: id, option: [9] }
+        var expected = source.copy()
+        expected.particle = some(Particle { id: 200, option: [10] })
+        expected.block_particles[1].particle = Particle { id: 200, option: [10] }
+        check(encoded_blast(client_explosion(c, hooks, source, none, none)!) == encoded_blast(expected), "explosion {names[i]} options")
+    }
+    check(tested == 5, "block particle types")
+}
+
 fn explosions() {
     let h = NetHooks()
     let direct = SoundHolder { name: "test:direct", range: some(16.0) }
@@ -192,11 +236,11 @@ fn explosions() {
         let source = blast(5, sound)
         for target in [9u8, 200] {
             let c = client(target)
-            let sent = client_explosion(c, h, source.copy())
+            let sent = client_explosion(c, h, source.copy(), none, none)!
             let expected = if sound == sounds[0] { some(SoundHolder { id: i32(target) + 1 }) } else { sound.copy() }
             check(client_packet(c, h, State.Play, encoded_blast(sent), none, none)! == encoded_blast(blast(i32(target), expected)), "explosion options and sound holder")
         }
-        check(encoded_blast(client_explosion(ConnHooks(), h, source.copy())) == encoded_blast(source), "unmapped explosion")
+        check(encoded_blast(client_explosion(ConnHooks(), h, source.copy(), none, none)!) == encoded_blast(source), "unmapped explosion")
     }
 }
 
@@ -358,6 +402,7 @@ fn blocks() {
     let s = State.Play
     var h = NetHooks()
     check(h.server_remap.set(REGISTRY_BLOCK, swap(8, 9)) == 0, "block swap")
+    block_particles(h)
     living_metadata(h)
     let event = ClientboundBlockEvent.id(s)
     check(client_packet(ConnHooks(), h, s, block_packet(event, 8), none, none)! == block_packet(event, 9), "event uses block ID")
@@ -897,6 +942,14 @@ fn typed_stacks(codecs: ItemCodecs, streams: Streams) {
     check(mapped.remap.set(REGISTRY_ITEM, swap(1, 200)) == 0, "template item")
     var swapped = mapped.copy()
     check(swapped.remap.set(REGISTRY_DATA_COMPONENT_TYPE, swap(0, 2)) == 0, "swap varint and byte codecs")
+    let particles = builtin_entries(10)
+    for i in 0..particles.len() {
+        if particles[i] == "item" {
+            let shared = particle_packet(i32.wrap(i), [1, 3, 1, 0, 0, 172, 2])
+            let expected = particle_packet(i32.wrap(i), [200, 1, 3, 1, 0, 2, 172, 2])
+            check(client_packet(swapped, NetHooks(), State.Play, shared, some(codecs.copy()), some(streams.copy()))! == expected, "item particle template and component")
+        }
+    }
     let frame = frame_pairing(1, 0)
     check(client_packet(swapped, NetHooks(), State.Play, frame.copy(), some(codecs.copy()), some(streams.copy()))! == frame_pairing(200, 2), "frame pairing maps the stack between direction and rotation")
     check(client_packet(ConnHooks(), NetHooks(), State.Play, frame.copy(), none, none)! == frame, "unmapped frame pairing")
