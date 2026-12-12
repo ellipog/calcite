@@ -474,6 +474,87 @@ fn pending_pot(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs) {
 
 const PENDING: str = #"{LootTable:"minecraft:chests/desert_pyramid",LootTableSeed:42L}"#
 
+fn mounted_golem(rig: mut Rig) {
+    rig.console("summon pig 0.5 -60 3.5 \{NoAI:1b\}")
+    rig.console("summon copper_golem 0.5 -60 3.5")
+    rig.console("ride @e[type=copper_golem,limit=1] mount @e[type=pig,limit=1]")
+}
+
+fn golem_deposit(v: Vanilla, rsa: RsaKey, double: bool) {
+    var rig = saving(v, rsa, "build/test_golem_deposit_{double}", true)
+    _ = rig.join("Tester")
+    mounted_golem(mut rig)
+    rig.console("item replace entity @e[type=copper_golem,limit=1] weapon.mainhand with diamond")
+    let x = if double { -1 } else { 0 }
+    if double {
+        // A match in the first half defers the second roll until the actual deposit.
+        rig.console("setblock -1 -60 4 chest[facing=north,type=left]{PENDING}")
+        rig.console(#"setblock 0 -60 4 chest[facing=north,type=right]{Items:[{Slot:0b,id:"minecraft:diamond",count:1}]}"#)
+    } else {
+        rig.console("setblock 0 -60 4 chest{PENDING}")
+    }
+    let hand = "entity @e[type=copper_golem,limit=1] equipment.mainhand"
+    // Allow the initial 60-99 tick cooldown, two 60 tick visits and the 140 tick retry delay.
+    for _ in 0..2 {
+        rig.tick_n(185)
+        assert(answer(mut rig, "data get {hand}").contains("minecraft:diamond"), "refused chest took the golem's diamond")
+        assert(answer(mut rig, "execute if data block {x} -60 4 {PENDING} unless data block {x} -60 4 Items[0]").contains("Test passed"), "golem changed pending loot")
+        if double {
+            assert(answer(mut rig, #"execute if data block 0 -60 4 {Items:[{count:1}]} unless data block 0 -60 4 Items[1]"#).contains("Test passed"), "golem partially deposited")
+        }
+    }
+    rig.console(#"data merge block #{x} -60 4 {LootTable:"minecraft:empty"}"#)
+    rig.tick_n(210)
+    let count = if double { 2 } else { 1 }
+    let received = #"{Items:[{Slot:0b,id:"minecraft:diamond",count:#{count}}]}"#
+    assert(answer(mut rig, "execute unless data {hand} if data block 0 -60 4 {received} unless data block {x} -60 4 LootTable").contains("Test passed"), "golem did not deposit after a successful roll")
+    stopped(mut rig)
+}
+
+fn golem_pickup(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_golem_pickup_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    let depth = 504 + extra
+    inv.items[0] = some(stack("diamond", depth, 17))
+    seed(folder, inv, EnderChest.empty())
+    _ = rig.join("Tester")
+    mounted_golem(mut rig)
+    rig.console("summon marker 4 -60 4")
+    // Pickup reads only the first nonempty half. Leave the other pending across the chunk edge.
+    let pending = #"{LootTable:"minecraft:empty",LootTableSeed:42L}"#
+    rig.console("setblock -1 -60 4 copper_chest[facing=north,type=left]{pending}")
+    rig.console("setblock 0 -60 4 copper_chest[facing=north,type=right]")
+    rig.console("item replace block 0 -60 4 container.0 from entity Tester hotbar.0")
+    rig.tick_n(180)
+    stopped(mut rig)
+    var again = saving(v, rsa, folder, false)
+    _ = again.join("Tester")
+    assert(answer(mut again, "execute if data block -1 -60 4 {pending}").contains("Test passed"), "pickup rolled the second half")
+    stopped(mut again)
+    let chest = saved_chest(folder, ChunkFormat.new(v.registries.value)!, codecs)
+    assert(chest.items[0] == some(stack("diamond", depth, if extra == 0 { 1 } else { 17 })), "wrong chest remainder at depth {depth}")
+    let chunk = saved_entities(folder)
+    var marker = false
+    var found = false
+    for e in chunk.entities {
+        if e.tag["id"] == Tag.Str("minecraft:marker") {
+            marker = true
+        } else if e.tag["id"] == Tag.Str("minecraft:pig") {
+            let Tag.List(list) = e.tag["Passengers"] else panic("missing passengers")
+            let Tag.Compound(child) = list[0] else panic("missing passenger")
+            found = child["id"] == Tag.Str("minecraft:copper_golem")
+            if extra == 0 {
+                let Tag.Compound(worn) = child["equipment"] else panic("missing golem equipment")
+                assert(worn["mainhand"] == stack("diamond", depth, 16), "mounted pickup at limit")
+            } else {
+                assert(not child.contains("equipment"), "oversized mounted pickup")
+            }
+        }
+    }
+    assert(not chunk.failed and marker and found, "lost mounted golem or unrelated marker")
+}
+
 fn refused_disc_pull(v: Vanilla, rsa: RsaKey) {
     let folder = "build/test_refused_disc_pull"
     var rig = saving(v, rsa, folder, true)
@@ -1313,6 +1394,11 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let loot = loot_tables(v)
     let empty = loot_tables(v, true)
+    for extra in 0..2 {
+        golem_pickup(loot, rsa, codecs, extra)
+    }
+    golem_deposit(loot, rsa, false)
+    golem_deposit(loot, rsa, true)
     refused_disc_pull(v, rsa)
     pending_replace(loot, rsa)
     pending_craft(loot, rsa)
