@@ -21,12 +21,12 @@
 /// framed and encrypted as theirs (D196). Compressing is most of what a chunk costs to send.
 module server.sending
 
-import protocol.codec.{Encoder}
+import protocol.codec.{Encoder, frame_body_into}
 import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, LightData}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import server.contain.{CODEC_MARKER}
-import server.proxy.{CIPHER, CLOSE, Enveloped, THRESHOLD, record, threshold_body}
+import server.proxy.{CIPHER, CLOSE, DATA_SPLIT, Enveloped, THRESHOLD, record, threshold_body}
 import server.link.{Link}
 import std.net.{Conn, Waker}
 import std.pool.{workers}
@@ -88,6 +88,7 @@ enum Step {
     Shared { packet: List<u8>, key: i64, version: u64 }
     /// A frame's body, compressed already with this threshold.
     Body(List<u8>, i32)
+    SharedBody(Shared<List<u8>>, i32)
     /// An unserialized chunk packet serialized and encoded on a codec thread.
     Chunk(PendingChunk)
     /// A reference-counted unserialized chunk packet encoded on a codec thread.
@@ -111,10 +112,14 @@ pub struct Compressed {
 pub struct Outbox {
     // The connection's encoder, or `none` while it's away on a codec thread.
     encoder: Encoder?
-    steps: Deque<Step>
+    steps: Deque<Step>?
+    // Pre-framed wire bytes accumulated directly while `steps` is empty on an unencrypted
+    // connection, avoiding per-recipient `Step` queue entries and `Shared` atomic refcount traffic.
+    raw_buf: List<u8> = List<u8>()
     // How many bytes of packets the steps hold, and the most one of them has.
     bytes: usize
     largest: usize = 0
+    has_special: bool = false
     // Whether the connection is to close once everything is sent, and whether it has.
     ending: bool
     ended: bool
@@ -136,7 +141,7 @@ pub struct Outbox {
 impl Outbox {
     /// An empty outbox, with neither compression nor encryption, as a connection starts.
     pub fn new() -> Outbox {
-        return Outbox { encoder: some(Encoder.new()), steps: Deque<Step>(), bytes: 0, ending: false, ended: false }
+        return Outbox { encoder: some(Encoder.new()), steps: some(Deque<Step>()), bytes: 0, ending: false, ended: false }
     }
 
     /// Has what's queued encoded and written at the next dispatch, on the tick thread, as
@@ -149,7 +154,7 @@ impl Outbox {
     pub fn packet(mut self, body: own List<u8>) {
         self.bytes += body.len()
         self.largest = self.largest.max(body.len())
-        self.steps.push_last(Step.Packet(body))
+        self.push_step(Step.Packet(body))
     }
 
     /// Queues a reference-counted packet payload shared across multiple viewers without copying.
@@ -157,7 +162,7 @@ impl Outbox {
         let len = body.value.len()
         self.bytes += len
         self.largest = self.largest.max(len)
-        self.steps.push_last(Step.SharedPacket(body))
+        self.push_step(Step.SharedPacket(body))
     }
 
     /// Queues a packet that's kept for other players. If the connection compresses, the body
@@ -165,14 +170,22 @@ impl Outbox {
     pub fn shared(mut self, packet: own List<u8>, key: i64, version: u64) {
         self.bytes += packet.len()
         self.largest = self.largest.max(packet.len())
-        self.steps.push_last(Step.Shared { packet: packet, key: key, version: version })
+        self.has_special = true
+        self.push_step(Step.Shared { packet: packet, key: key, version: version })
     }
 
     /// Queues a packet's frame body, compressed already with `threshold`, as another
     /// connection's encoder compressed it.
     pub fn compressed(mut self, body: own List<u8>, threshold: i32) {
         self.bytes += body.len()
-        self.steps.push_last(Step.Body(body, threshold))
+        self.has_special = true
+        self.push_step(Step.Body(body, threshold))
+    }
+
+    pub fn shared_compressed(mut self, body: own Shared<List<u8>>, threshold: i32) {
+        self.bytes += body.value.len()
+        self.has_special = true
+        self.push_step(Step.SharedBody(body, threshold))
     }
 
     /// Queues an unserialized chunk packet to be serialized and encoded off the tick thread.
@@ -180,7 +193,8 @@ impl Outbox {
         let est = pending_chunk_estimate(pending.light)
         self.bytes += est
         self.largest = self.largest.max(est)
-        self.steps.push_last(Step.Chunk(pending))
+        self.has_special = true
+        self.push_step(Step.Chunk(pending))
     }
 
     /// Queues a reference-counted unserialized chunk packet without caching its compressed body.
@@ -188,7 +202,8 @@ impl Outbox {
         let est = pending_chunk_estimate(pending.value.light)
         self.bytes += est
         self.largest = self.largest.max(est)
-        self.steps.push_last(Step.ChunkRef(pending))
+        self.has_special = true
+        self.push_step(Step.ChunkRef(pending))
     }
 
     /// Queues an unserialized chunk packet kept for other players; its compressed body comes back
@@ -197,18 +212,20 @@ impl Outbox {
         let est = pending_chunk_estimate(pending.value.light)
         self.bytes += est
         self.largest = self.largest.max(est)
-        self.steps.push_last(Step.ChunkShared { pending: pending, key: key, version: version })
+        self.has_special = true
+        self.push_step(Step.ChunkShared { pending: pending, key: key, version: version })
     }
 
     /// Queues bytes that go as they are.
     pub fn raw(mut self, bytes: own List<u8>) {
         self.bytes += bytes.len()
-        self.steps.push_last(Step.Raw(bytes))
+        self.push_step(Step.Raw(bytes))
     }
 
     /// Compresses the packets queued after this with `threshold`, or none if it's negative.
     pub fn start_compression(mut self, threshold: i32) {
-        self.steps.push_last(Step.Compress(threshold))
+        self.has_special = true
+        self.push_step(Step.Compress(threshold))
     }
 
     /// Encrypts what's queued after this, with per-direction keys and IVs.
@@ -217,7 +234,8 @@ impl Outbox {
         cipher.extend(out_iv)
         cipher.extend(in_key)
         cipher.extend(in_iv)
-        self.steps.push_last(Step.Encrypt(cipher))
+        self.has_special = true
+        self.push_step(Step.Encrypt(cipher))
     }
 
     /// An empty outbox for a connection through the gate (CAL-1041): what it sends goes in the
@@ -242,7 +260,8 @@ impl Outbox {
     /// nothing for another.
     pub fn record(mut self, kind: u8, body: own List<u8>) {
         if self.gated {
-            self.steps.push_last(Step.Record(kind, body))
+            self.has_special = true
+            self.push_step(Step.Record(kind, body))
         }
     }
 
@@ -265,14 +284,49 @@ impl Outbox {
 
     /// Whether a flush has anything to do: packets queued, or a close once they're sent (D576).
     pub fn waiting(self) -> bool {
-        return not self.steps.is_empty() or (self.ending and not self.ended)
+        return self.has_steps() or not self.raw_buf.is_empty() or (self.ending and not self.ended)
     }
 
     /// Whether everything queued is encoded and handed to the network, its encoder back from the
     /// codec threads, so the encoder's state is where the stream the client has reached
     /// (CAL-909).
     pub fn settled(self) -> bool {
-        return self.encoder != none and self.steps.is_empty()
+        return self.encoder != none and not self.has_steps() and self.raw_buf.is_empty()
+    }
+
+    /// Appends already-framed wire bytes directly when this outbox is plain, unencrypted,
+    /// ungated, idle (`steps` empty), and shares `threshold` with `payload_len` below threshold.
+    pub fn push_preframed(mut self, framed: List<u8>, payload_len: usize, threshold: i32) -> bool {
+        if self.ending or self.now or self.gated or self.has_steps() {
+            return false
+        }
+        var can_push = false
+        if let e = self.encoder {
+            if not e.is_encrypted() and e.compression() == threshold and (threshold < 0 or payload_len < usize.wrap(threshold)) {
+                can_push = true
+            }
+        }
+        if not can_push {
+            return false
+        }
+        self.raw_buf.extend(framed)
+        return true
+    }
+
+    fn flush_raw_to_steps(mut self) {
+        if self.raw_buf.is_empty() {
+            return
+        }
+        var buf = List<u8>()
+        buf.extend(self.raw_buf)
+        self.raw_buf.clear()
+        self.bytes += buf.len()
+        if self.steps == none {
+            self.steps = some(Deque<Step>())
+        }
+        if let q = mut self.steps {
+            q.push_last(Step.Raw(buf))
+        }
     }
 
     /// The encoder's state, as `Encoder.handed` writes it, for a hot restart (CAL-909), or none
@@ -286,13 +340,50 @@ impl Outbox {
     /// that doesn't read (CAL-909).
     pub fn from_handed(encoder: own List<u8>) -> Outbox? {
         let e = Encoder.from_handed(encoder) else return none
-        return some(Outbox { encoder: some(e), steps: Deque<Step>(), bytes: 0, ending: false, ended: false })
+        return some(Outbox { encoder: some(e), steps: some(Deque<Step>()), bytes: 0, ending: false, ended: false })
+    }
+
+    fn push_step(mut self, step: own Step) {
+        self.flush_raw_to_steps()
+        if self.steps == none {
+            self.steps = some(Deque<Step>())
+        }
+        if let q = mut self.steps {
+            q.push_last(step)
+        }
+    }
+
+    fn has_steps(self) -> bool {
+        if let q = self.steps {
+            return not q.is_empty()
+        }
+        return false
+    }
+
+    fn step_count(self) -> usize {
+        if let q = self.steps {
+            return q.len()
+        }
+        return 0
+    }
+
+    fn take_steps(mut self) -> Deque<Step> {
+        self.flush_raw_to_steps()
+        let taken = self.steps.take()
+        self.steps = some(Deque<Step>())
+        return taken ?? Deque<Step>()
+    }
+
+    fn reset_counts(mut self) {
+        self.bytes = 0
+        self.largest = 0
+        self.has_special = false
     }
 
     // Whether this batch has neither encryption nor any packet above the compression threshold,
     // so `try_encode_into` frames it with zero allocations inline faster than thread handoff.
     fn plain_inline(self) -> bool {
-        if self.bytes > 8192 or self.largest > INLINE_BYTES or self.gated {
+        if self.has_special or self.bytes > 8192 or self.largest > INLINE_BYTES or self.gated {
             return false
         }
         if let e = self.encoder {
@@ -382,64 +473,115 @@ fn encode_batch(b: own Batch) -> Encoded {
     var steps = taken
     var problems = List<String>()
     var compressed = List<Compressed>()
-    let bytes = encode(mut encoder, mut steps, gated, mut problems, mut compressed, test)
+    let bytes = encode(mut encoder, mut steps, size, gated, mut problems, mut compressed, test)
     return Encoded { conn: conn, encoder: some(encoder), bytes: bytes, problems: problems, compressed: compressed, size: size }
+}
+
+fn flush_encrypted(encoder: mut Encoder, w: mut Enveloped, enc_buf: mut List<u8>) {
+    if enc_buf.is_empty() {
+        return
+    }
+    encoder.encrypt_bytes(mut enc_buf)
+    w.frames_slice(enc_buf)
+    enc_buf.clear()
+}
+
+fn finish_encoded_frame(encoder: mut Encoder, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>) {
+    if encoder.is_encrypted() {
+        let open = w.open_data_bytes()
+        let hdr: usize = if open == 0 { 5 } else { 0 }
+        if gated and open + enc_buf.len() + hdr >= DATA_SPLIT {
+            flush_encrypted(mut encoder, mut w, mut enc_buf)
+        }
+    } else {
+        w.end_frame()
+    }
+}
+
+fn encode_packet_step(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, scratch: mut List<u8>, problems: mut List<String>) {
+    if encoder.is_encrypted() {
+        match encoder.encode_plain_into(packet, mut enc_buf, mut scratch) {
+            ok => finish_encoded_frame(mut encoder, gated, mut w, mut enc_buf),
+            err(message) => problems.push(message),
+        }
+        return
+    }
+    w.begin_frame()
+    if encoder.try_encode_into(packet, mut w.bytes) {
+        w.end_frame()
+        return
+    }
+    match encoder.encode_plain_into(packet, mut w.bytes, mut scratch) {
+        ok => w.end_frame(),
+        err(message) => problems.push(message),
+    }
+}
+
+fn encode_body_step(encoder: mut Encoder, body: List<u8>, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, problems: mut List<String>) {
+    if encoder.is_encrypted() {
+        match frame_body_into(body, mut enc_buf) {
+            ok => finish_encoded_frame(mut encoder, gated, mut w, mut enc_buf),
+            err(message) => problems.push(message),
+        }
+        return
+    }
+    w.begin_frame()
+    match frame_body_into(body, mut w.bytes) {
+        ok => w.end_frame(),
+        err(message) => problems.push(message),
+    }
 }
 
 // The steps, taken in order, as the bytes to send through `encoder`. A packet that can't be
 // sent, such as one too big, is left out, with why in `problems`. The shared packets compressed
 // on the way go in `compressed`.
-fn encode(encoder: mut Encoder, steps: mut Deque<Step>, gated: bool, problems: mut List<String>, compressed: mut List<Compressed>, test: bool) -> List<u8> {
+fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool, problems: mut List<String>, compressed: mut List<Compressed>, test: bool) -> List<u8> {
     var w = Enveloped.new(gated)
-    if not gated {
-        w.bytes.reserve(steps.len() * 4 + 256)
-    }
+    let reserve_cap = (size + steps.len() * 4 + 64).min(65536usize)
+    w.bytes.reserve(reserve_cap)
+    var enc_buf = List<u8>()
+    var scratch = List<u8>()
     while let s = steps.pop_first() {
         match s {
             Step.Packet(body) => {
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                if not gated and encoder.try_encode_into(body, mut w.bytes) {
-                    continue
-                }
-                match encoder.encode(body) {
-                    ok(bytes) => w.frames(bytes),
-                    err(message) => problems.push(message),
-                }
+                encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut scratch, mut problems)
             },
             Step.SharedPacket(body) => {
                 if test and has_marker(body.value) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                if not gated and encoder.try_encode_into(body.value, mut w.bytes) {
-                    continue
-                }
-                match encoder.encode(body.value.copy()) {
-                    ok(bytes) => w.frames(bytes),
-                    err(message) => problems.push(message),
-                }
+                encode_packet_step(mut encoder, body.value, gated, mut w, mut enc_buf, mut scratch, mut problems)
             },
-            Step.Raw(bytes) => w.frames(bytes),
+            Step.Raw(bytes) => {
+                flush_encrypted(mut encoder, mut w, mut enc_buf)
+                w.frames(bytes)
+            },
             Step.Compress(threshold) => {
+                if gated {
+                    flush_encrypted(mut encoder, mut w, mut enc_buf)
+                }
                 encoder.start_compression(threshold)
                 w.record(THRESHOLD, threshold_body(threshold))
             },
             Step.Encrypt(cipher) => {
+                flush_encrypted(mut encoder, mut w, mut enc_buf)
                 w.record(CIPHER, cipher.copy())
                 encoder.start_encryption(cipher[..16], cipher[16..32])
             },
-            Step.Record(kind, body) => w.record(kind, body),
+            Step.Record(kind, body) => {
+                flush_encrypted(mut encoder, mut w, mut enc_buf)
+                w.record(kind, body)
+            },
             Step.Shared { packet, key, version } => {
                 match encoder.body(packet) {
                     ok(body) => {
                         let threshold = encoder.compression()
+                        encode_body_step(mut encoder, body, gated, mut w, mut enc_buf, mut problems)
                         if threshold >= 0 {
-                            compressed.push(Compressed { key: key, version: version, body: body.copy(), threshold: threshold })
-                        }
-                        match encoder.encode_body(body) {
-                            ok(bytes) => w.frames(bytes),
-                            err(message) => problems.push(message),
+                            compressed.push(Compressed { key: key, version: version, body: body, threshold: threshold })
                         }
                     },
                     err(message) => problems.push(message),
@@ -450,10 +592,14 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, gated: bool, problems: m
                 if threshold != encoder.compression() {
                     problems.push("A packet compressed from {threshold} bytes can't go where they're compressed from {encoder.compression()}")
                 } else {
-                    match encoder.encode_body(body) {
-                        ok(bytes) => w.frames(bytes),
-                        err(message) => problems.push(message),
-                    }
+                    encode_body_step(mut encoder, body, gated, mut w, mut enc_buf, mut problems)
+                }
+            },
+            Step.SharedBody(body, threshold) => {
+                if threshold != encoder.compression() {
+                    problems.push("A packet compressed from {threshold} bytes can't go where they're compressed from {encoder.compression()}")
+                } else {
+                    encode_body_step(mut encoder, body.value, gated, mut w, mut enc_buf, mut problems)
                 }
             },
             Step.Chunk(pending) => {
@@ -462,38 +608,23 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, gated: bool, problems: m
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                if not gated and encoder.try_encode_into(body, mut w.bytes) {
-                    continue
-                }
-                match encoder.encode(body) {
-                    ok(bytes) => w.frames(bytes),
-                    err(message) => problems.push(message),
-                }
+                encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut scratch, mut problems)
             },
             Step.ChunkRef(pending) => {
                 let body = encode_chunk_packet(pending.value.pos, pending.value.chunk.value, pending.value.light.copy(), pending.value.block_entities.copy())
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                if not gated and encoder.try_encode_into(body, mut w.bytes) {
-                    continue
-                }
-                match encoder.encode(body) {
-                    ok(bytes) => w.frames(bytes),
-                    err(message) => problems.push(message),
-                }
+                encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut scratch, mut problems)
             },
             Step.ChunkShared { pending, key, version } => {
                 let packet = encode_chunk_packet(pending.value.pos, pending.value.chunk.value, pending.value.light.copy(), pending.value.block_entities.copy())
                 match encoder.body(packet) {
                     ok(body) => {
                         let threshold = encoder.compression()
+                        encode_body_step(mut encoder, body, gated, mut w, mut enc_buf, mut problems)
                         if threshold >= 0 {
-                            compressed.push(Compressed { key: key, version: version, body: body.copy(), threshold: threshold })
-                        }
-                        match encoder.encode_body(body) {
-                            ok(bytes) => w.frames(bytes),
-                            err(message) => problems.push(message),
+                            compressed.push(Compressed { key: key, version: version, body: body, threshold: threshold })
                         }
                     },
                     err(message) => problems.push(message),
@@ -501,6 +632,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, gated: bool, problems: m
             },
         }
     }
+    flush_encrypted(mut encoder, mut w, mut enc_buf)
     return w.finish()
 }
 
@@ -528,6 +660,7 @@ pub struct Sending {
     big_bytes: usize = 0
     // The shared packets compressed since they were last taken.
     compressed: List<Compressed>
+    inline_buf: List<u8> = List<u8>()
     /// Whether `--contain-test codec` is on, for the crash rig (CAL-1046).
     pub contain_test: bool = false
 }
@@ -555,60 +688,69 @@ impl Sending {
         if out.encoder == none {
             return
         }
-        if not out.steps.is_empty() {
+        if not out.has_steps() and not out.raw_buf.is_empty() {
+            if not self.contain_test and not out.gated {
+                link.write(conn, out.raw_buf)
+                out.raw_buf.clear()
+                out.now = false
+                if out.ending and not out.ended {
+                    out.ended = true
+                    if not out.linger {
+                        link.close(conn)
+                    }
+                }
+                return
+            }
+            out.flush_raw_to_steps()
+        }
+        if out.has_steps() {
             if not self.contain_test and not out.ending and out.plain_inline() {
                 if let e = out.encoder.take() {
-                    var bytes = List<u8>()
-                    bytes.reserve(out.bytes + out.steps.len() * 4 + 16)
+                    self.inline_buf.clear()
+                    self.inline_buf.reserve(out.bytes + out.step_count() * 4 + 16)
                     var fast_ok = true
-                    while let s = out.steps.pop_first() {
-                        match s {
-                            Step.Packet(body) => {
-                                if not e.try_encode_into(body, mut bytes) {
-                                    out.steps.push_first(Step.Packet(body))
+                    if let q = mut out.steps {
+                        while let s = q.pop_first() {
+                            match s {
+                                Step.Packet(body) => {
+                                    if not e.try_encode_into(body, mut self.inline_buf) {
+                                        q.push_first(Step.Packet(body))
+                                        fast_ok = false
+                                        break
+                                    }
+                                },
+                                Step.SharedPacket(body) => {
+                                    if not e.try_encode_into(body.value, mut self.inline_buf) {
+                                        q.push_first(Step.SharedPacket(body))
+                                        fast_ok = false
+                                        break
+                                    }
+                                },
+                                Step.Raw(raw) => self.inline_buf.extend(raw),
+                                other => {
+                                    q.push_first(other)
                                     fast_ok = false
                                     break
-                                }
-                            },
-                            Step.SharedPacket(body) => {
-                                if not e.try_encode_into(body.value, mut bytes) {
-                                    out.steps.push_first(Step.SharedPacket(body))
-                                    fast_ok = false
-                                    break
-                                }
-                            },
-                            Step.Raw(raw) => bytes.extend(raw),
-                            other => {
-                                out.steps.push_first(other)
-                                fast_ok = false
-                                break
-                            },
+                                },
+                            }
                         }
                     }
                     out.encoder = some(e)
-                    if fast_ok {
-                        out.bytes = 0
-                        out.largest = 0
-                        out.now = false
-                        if not bytes.is_empty() {
-                            link.write(conn, bytes)
-                        }
-                        return
+                    if not self.inline_buf.is_empty() {
+                        link.write(conn, self.inline_buf)
                     }
-                    if not bytes.is_empty() {
-                        link.write(conn, bytes)
+                    if fast_ok {
+                        out.reset_counts()
+                        out.now = false
+                        return
                     }
                 }
             }
             if not out.now and not out.plain_inline() and (out.bytes > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, out.bytes) {
-                var steps = Deque<Step>()
-                while let s = out.steps.pop_first() {
-                    steps.push_last(s)
-                }
+                let steps = out.take_steps()
                 let encoder = out.encoder.take()!
                 let size = out.bytes
-                out.bytes = 0
-                out.largest = 0
+                out.reset_counts()
                 let batch = Batch { conn: conn, encoder: encoder, steps: steps, size: size, gated: out.gated, test: self.contain_test }
                 if size <= SMALL_BATCH {
                     self.to_small.send(batch)
@@ -620,10 +762,7 @@ impl Sending {
                 self.batches_away += 1
                 return
             }
-            var steps = Deque<Step>()
-            while let s = out.steps.pop_first() {
-                steps.push_last(s)
-            }
+            let steps = out.take_steps()
             let batch = Batch { conn: conn, encoder: out.encoder.take()!, steps: steps, size: out.bytes, gated: out.gated, test: self.contain_test }
             // A panic is contained, and the connection, whose encoder it lost, closed
             // (CAL-1046).
@@ -631,8 +770,7 @@ impl Sending {
                 ok(e) => e,
                 err(p) => {
                     out.panicked = some(p)
-                    out.bytes = 0
-                    out.largest = 0
+                    out.reset_counts()
                     out.ended = true
                     // The gate is told the server closes it, so it doesn't take the close for a
                     // crash (CAL-1041).
@@ -647,12 +785,12 @@ impl Sending {
             for p in found {
                 problems.push(p.copy())
             }
-            for c in made {
-                self.compressed.push(c.copy())
+            var made_list = made
+            while let c = made_list.pop() {
+                self.compressed.push(c)
             }
             out.encoder = encoder
-            out.bytes = 0
-            out.largest = 0
+            out.reset_counts()
             out.now = false
             link.write(conn, bytes)
         }
@@ -683,6 +821,9 @@ impl Sending {
     /// The batches that have come back from the codec threads.
     pub fn take_done(mut self) -> List<Encoded> {
         var back = List<Encoded>()
+        if self.batches_away == 0 {
+            return back
+        }
         while let e = self.done.next() {
             self.batches_away -= 1
             if e.size > SMALL_BATCH {
@@ -696,6 +837,10 @@ impl Sending {
             back.push(got)
         }
         return back
+    }
+
+    pub fn has_compressed(self) -> bool {
+        return not self.compressed.is_empty()
     }
 
     /// The shared packets compressed since this was last asked, here or on the codec threads,

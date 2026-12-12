@@ -572,11 +572,15 @@ pub interface MobMaker {
 pub struct SpawnState {
     pub chunks: i32
     pub counts: List<i32>
-    players: List<SpawnerPlayer>
-    // The players near each chunk asked of, by `ChunkPos.pack`, as the tick has them; and each
-    // player's counts, none until one's counted near them.
-    near: Map<i64, List<usize>> = Map<i64, List<usize>>()
-    local: List<List<i32>?>
+    cat_count: usize
+    // Non-spectator players as `(index_in_level_players, x, z)`.
+    active_players: List<(usize, f64, f64)>
+    // The players near each chunk asked of, by `ChunkPos.pack`, stored as `(start, end)` spans
+    // into `near_idx`; and each player's counts in a flat `players.len() * cat_count` array.
+    near_spans: OpenHashMap<i64, (usize, usize)> = OpenHashMap<i64, (usize, usize)>()
+    near_idx: List<usize> = List<usize>()
+    local_has: List<bool>
+    local: List<i32>
     // The spawn potential, `PotentialCalculator` (CAL-482): each charge at its block, in the order
     // they came; and the place, type and charge `can_spawn` last checked.
     charges: List<(i32, i32, i32, f64)> = List<(i32, i32, i32, f64)>()
@@ -587,15 +591,32 @@ pub struct SpawnState {
 impl SpawnState {
     /// None counted, for `chunks` chunks and the level's `players`, in its order.
     pub fn new(chunks: i32, players: own List<SpawnerPlayer>) -> SpawnState {
+        let cat_count = categories().len()
         var counts = List<i32>()
-        for _ in categories() {
+        counts.reserve(cat_count)
+        for _ in 0..cat_count {
             counts.push(0)
         }
-        var local = List<List<i32>?>()
-        for _ in players {
-            local.push(none)
+        var active = List<(usize, f64, f64)>()
+        active.reserve(players.len())
+        for i in 0..players.len() {
+            let p = players[i]
+            if not p.spectator {
+                active.push((i, p.x, p.z))
+            }
         }
-        return SpawnState { chunks: chunks, counts: counts, players: players, local: local }
+        let n = players.len()
+        var local_has = List<bool>()
+        local_has.reserve(n)
+        for _ in 0..n {
+            local_has.push(false)
+        }
+        var local = List<i32>()
+        local.reserve(n * cat_count)
+        for _ in 0..n * cat_count {
+            local.push(0)
+        }
+        return SpawnState { chunks: chunks, counts: counts, cat_count: cat_count, active_players: active, local_has: local_has, local: local }
     }
 
     /// `createState`'s count of a mob of `category` and the type `type_id` at x, y, z that needn't
@@ -668,18 +689,14 @@ impl SpawnState {
     fn add_mob<L: SpawnLevel>(mut self, level: mut L, category: i32, x: f64, z: f64) {
         let c = usize.wrap(category)
         self.counts[c] += 1
-        let near = self.players_near(mut level, i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
-        for p in near {
-            var counts = List<i32>()
-            if let l = self.local[p] {
-                counts = l.copy()
-            } else {
-                for _ in categories() {
-                    counts.push(0)
-                }
-            }
-            counts[c] += 1
-            self.local[p] = some(counts)
+        let (start, end) = self.players_near_span(mut level, i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
+        let stride = self.cat_count
+        var idx = start
+        while idx < end {
+            let p = self.near_idx[idx]
+            self.local_has[p] = true
+            self.local[p * stride + c] += 1
+            idx += 1
         }
     }
 
@@ -692,44 +709,43 @@ impl SpawnState {
     /// Whether `category` may spawn in the chunk, `canSpawnForCategoryLocal`: a player near it
     /// has none counted, or fewer of it than its most a chunk.
     pub fn can_spawn_local<L: SpawnLevel>(mut self, level: mut L, category: i32, chunk_x: i32, chunk_z: i32) -> bool {
-        let near = self.players_near(mut level, chunk_x, chunk_z)
-        for p in near {
-            if let l = self.local[p] {
-                if l[usize.wrap(category)] < max_per_chunk(category) {
-                    return true
-                }
-            } else {
+        let (start, end) = self.players_near_span(mut level, chunk_x, chunk_z)
+        let c = usize.wrap(category)
+        let cap = max_per_chunk(category)
+        let stride = self.cat_count
+        var idx = start
+        while idx < end {
+            let p = self.near_idx[idx]
+            if not self.local_has[p] or self.local[p * stride + c] < cap {
                 return true
             }
+            idx += 1
         }
         return false
     }
 
     // The players near the chunk for spawning, `getPlayersCloseForSpawning`, by their places in
     // the level's order, kept for the tick as vanilla keeps them.
-    fn players_near<L: SpawnLevel>(mut self, level: mut L, chunk_x: i32, chunk_z: i32) -> List<usize> {
+    fn players_near_span<L: SpawnLevel>(mut self, level: mut L, chunk_x: i32, chunk_z: i32) -> (usize, usize) {
         let k = (i64(chunk_z) << 32) | (i64(chunk_x) & 4294967295)
-        if self.near.contains(k) {
-            return self.near[k].copy()
+        if let span = self.near_spans.get(k) {
+            return span
         }
-        var out = List<usize>()
+        let start = self.near_idx.len()
         if level.players_near(chunk_x, chunk_z) {
             let mid_x = f64(chunk_x * 16 + 8)
             let mid_z = f64(chunk_z * 16 + 8)
-            for i in 0..self.players.len() {
-                let p = self.players[i]
-                if p.spectator {
-                    continue
-                }
-                let dx = mid_x - p.x
-                let dz = mid_z - p.z
+            for (i, px, pz) in self.active_players {
+                let dx = mid_x - px
+                let dz = mid_z - pz
                 if dx * dx + dz * dz < 16384.0 {
-                    out.push(i)
+                    self.near_idx.push(i)
                 }
             }
         }
-        self.near.insert(k, out.copy())
-        return out
+        let span = (start, self.near_idx.len())
+        self.near_spans.insert(k, span)
+        return span
     }
 }
 

@@ -160,6 +160,7 @@ pub struct Advancements {
     pub y: List<f32> = List<f32>()
     // Prebuilt listener table for a fresh player with no progress, shared Copy-on-Write.
     default_listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>>? = none
+    default_done: List<bool> = List<bool>()
 }
 
 impl Advancements {
@@ -214,8 +215,23 @@ impl Advancements {
         out.all = all
         out.add_all(mut logs)
         out.reposition()
+        out.default_done.reserve(out.all.len())
+        for i in 0..out.all.len() {
+            var p = Progress()
+            p.update(out.all[i])
+            out.default_done.push(p.is_done(out.all[i]))
+        }
         out.default_listeners = some(build_default_listeners(out))
         return out
+    }
+
+    fn is_default_done(self, i: usize) -> bool {
+        if i < self.default_done.len() {
+            return self.default_done[i]
+        }
+        var p = Progress()
+        p.update(self.all[i])
+        return p.is_done(self.all[i])
     }
 
     /// The advancement `id`, a whole ID, by its place.
@@ -986,11 +1002,16 @@ pub struct PlayerAdvancements {
     progress: List<Progress?> = List<Progress?>()
     /// The order each was started in, `progress`' `LinkedHashMap`'s.
     started: List<usize> = List<usize>()
+    /// Order of advancements loaded from the player's save file, when `all_started` is true.
+    loaded_order: List<usize> = List<usize>()
+    all_started: bool = false
     visible: List<bool> = List<bool>()
     changed: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
     roots: JavaHashSet<Identifier> = JavaHashSet<Identifier>()
     first: bool = true
     listeners: Shared<JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>>? = none
+    using_default: bool = false
+    muted: JavaHashSet<Listener> = JavaHashSet<Listener>()
 }
 
 impl PlayerAdvancements {
@@ -1001,16 +1022,14 @@ impl PlayerAdvancements {
         var out = PlayerAdvancements()
         out.progress.reserve(a.all.len())
         out.visible.reserve(a.all.len())
-        out.started.reserve(a.all.len())
         for _ in a.all {
             out.progress.push(none)
             out.visible.push(false)
         }
+        out.all_started = true
         if let dl = a.default_listeners {
-            for i in 0..a.all.len() {
-                out.start(a, i)
-            }
             out.listeners = some(dl.copy())
+            out.using_default = true
             return out
         }
         for i in 0..a.all.len() {
@@ -1030,6 +1049,8 @@ impl PlayerAdvancements {
     /// one's criteria listened for in the registry's order.
     pub fn loaded(a: Advancements, json: Json?, path: String, lines: mut List<Entry>) -> PlayerAdvancements {
         var out = PlayerAdvancements()
+        out.progress.reserve(a.all.len())
+        out.visible.reserve(a.all.len())
         for _ in a.all {
             out.progress.push(none)
             out.visible.push(false)
@@ -1059,6 +1080,7 @@ impl PlayerAdvancements {
                         started.update(a.all[at])
                         out.progress[at] = some(started)
                         out.started.push(at)
+                        out.loaded_order.push(at)
                         out.changed.insert(identifier(a.all[at].id))
                         out.mark_visibility(a, at)
                     }
@@ -1066,14 +1088,15 @@ impl PlayerAdvancements {
                 err(_) => lines.push(Entry.error("Couldn't parse player advancements in {path}")),
             }
         }
-        if json == none {
-            if let dl = a.default_listeners {
-                for i in 0..a.all.len() {
-                    out.start(a, i)
-                }
-                out.listeners = some(dl.copy())
-                return out
+        out.all_started = true
+        if let dl = a.default_listeners {
+            out.listeners = some(dl.copy())
+            out.using_default = true
+            let loaded = out.loaded_order.copy()
+            for at in loaded {
+                out.unregister(a, at)
             }
+            return out
         }
         var by_trigger = JavaHashMap<String, JavaHashMap<Listener, Shared<Tag>>>()
         for i in 0..a.all.len() {
@@ -1105,11 +1128,32 @@ impl PlayerAdvancements {
     /// offset `offsets` gives it (CAL-755).
     pub fn to_json(self, a: Advancements, offsets: TimeOffsets) -> List<Member> {
         var out = List<Member>()
-        for i in self.started {
+        if not self.all_started {
+            for i in self.started {
+                let p = self.progress[i] else continue
+                if p.has_progress() {
+                    out.push(Member { key: a.all[i].id.copy(), value: p.to_json(a.all[i], offsets) })
+                }
+            }
+            return out
+        }
+        var emitted = Map<usize, bool>()
+        for i in self.loaded_order {
             let p = self.progress[i] else continue
             if p.has_progress() {
+                emitted.insert(i, true)
                 out.push(Member { key: a.all[i].id.copy(), value: p.to_json(a.all[i], offsets) })
             }
+        }
+        for i in 0..self.progress.len() {
+            let p = self.progress[i] else continue
+            if not p.has_progress() {
+                continue
+            }
+            if not emitted.is_empty() and emitted.contains(i) {
+                continue
+            }
+            out.push(Member { key: a.all[i].id.copy(), value: p.to_json(a.all[i], offsets) })
         }
         return out
     }
@@ -1127,6 +1171,9 @@ impl PlayerAdvancements {
 
     /// Whether the advancement `i` is done, its progress started if it wasn't.
     pub fn is_done(mut self, a: Advancements, i: usize) -> bool {
+        if self.progress[i] == none and self.all_started {
+            return a.is_default_done(i)
+        }
         self.start(a, i)
         let p = self.progress[i] else return false
         return p.is_done(a.all[i])
@@ -1204,7 +1251,47 @@ impl PlayerAdvancements {
         }
     }
 
+    fn materialize_listeners(mut self) {
+        if not self.using_default {
+            return
+        }
+        self.using_default = false
+        if self.muted.is_empty() {
+            return
+        }
+        let cur = self.listeners.copy() else {
+            self.muted = JavaHashSet<Listener>()
+            return
+        }
+        var outer = JavaHashMap<String, Shared<JavaHashMap<Listener, Shared<Tag>>>>()
+        for (trigger, shared_map) in cur.value {
+            var any_muted = false
+            for (k, _) in shared_map.value {
+                if self.muted.contains(k) {
+                    any_muted = true
+                    break
+                }
+            }
+            if not any_muted {
+                outer.insert(trigger.copy(), shared_map.copy())
+            } else {
+                var map = shared_map.value.copy()
+                for k in self.muted {
+                    _ = map.remove(k)
+                }
+                if not map.is_empty() {
+                    outer.insert(trigger.copy(), Shared(map))
+                }
+            }
+        }
+        self.listeners = some(Shared(outer))
+        self.muted = JavaHashSet<Listener>()
+    }
+
     fn listen(mut self, a: Advancements, i: usize, c: Criterion) {
+        if self.using_default {
+            self.materialize_listeners()
+        }
         let key = Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() }
         var outer = if let cur = self.listeners {
             cur.value.copy()
@@ -1222,6 +1309,19 @@ impl PlayerAdvancements {
     }
 
     fn unlisten(mut self, a: Advancements, i: usize, c: Criterion) {
+        if self.using_default {
+            let key = Listener { at: i, id: identifier(a.all[i].id), criterion: c.name.copy() }
+            var found = false
+            if let cur = self.listeners {
+                if cur.value.contains(c.trigger) and cur.value[c.trigger].value.contains(key) {
+                    found = true
+                }
+            }
+            if found {
+                self.muted.insert(key)
+            }
+            return
+        }
         let cur = self.listeners.copy() else return
         if not cur.value.contains(c.trigger) {
             return
@@ -1248,7 +1348,11 @@ impl PlayerAdvancements {
         if not cur.value.contains(trigger) {
             return out
         }
+        let has_muted = not self.muted.is_empty()
         for (k, v) in cur.value[trigger].value {
+            if has_muted and self.muted.contains(k) {
+                continue
+            }
             out.push((k.copy(), v.value.copy()))
         }
         return out
@@ -1262,8 +1366,12 @@ impl PlayerAdvancements {
         if not cur.value.contains(trigger) {
             return out
         }
+        let has_muted = not self.muted.is_empty()
         out.reserve(cur.value[trigger].value.len())
         for (k, v) in cur.value[trigger].value {
+            if has_muted and self.muted.contains(k) {
+                continue
+            }
             out.push((k.copy(), v.copy()))
         }
         return out
@@ -1279,7 +1387,11 @@ impl PlayerAdvancements {
         if not cur.value.contains(trigger) {
             return out
         }
+        let has_muted = not self.muted.is_empty()
         for (k, v) in cur.value[trigger].value {
+            if has_muted and self.muted.contains(k) {
+                continue
+            }
             if keep(v.value, arg) {
                 out.push((k.copy(), v.value.copy()))
             }
@@ -1382,7 +1494,16 @@ impl PlayerAdvancements {
                 }
                 var progress_of = List<(usize, Progress)>()
                 for (_, at) in progress {
-                    progress_of.push((at, self.progress[at].copy() ?? Progress()))
+                    let prog = if let p = self.progress[at] {
+                        p.copy()
+                    } else if self.all_started {
+                        var ep = Progress()
+                        ep.update(a.all[at])
+                        ep
+                    } else {
+                        Progress()
+                    }
+                    progress_of.push((at, prog))
                 }
                 sent = some(SentAdvancements.of(a, self.first, added_at, removed_ids, progress_of, show, streams, r))
             }
@@ -1405,7 +1526,7 @@ impl PlayerAdvancements {
                 if not self.visible[i] {
                     self.visible[i] = true
                     added.insert(id.copy())
-                    if self.progress[i] != none {
+                    if self.all_started or self.progress[i] != none {
                         self.changed.insert(id)
                     }
                 }
