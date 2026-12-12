@@ -456,7 +456,7 @@ Result: [`layout:Abilities`](types.md#abilities). The abilities.
 
 ## player_set_abilities
 
-Changes a player's abilities and sends them to their client on successful return. Reads in this callback see the new values immediately. Game mode changes update the flags but keep both speeds.
+Changes a player's abilities and sends them to their client on successful return. Reads reflect ability and game mode changes in call order. A mode change updates the flags but keeps both speeds. When entering creative, the server checks for a landing near the ground at commit.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

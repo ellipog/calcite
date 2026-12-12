@@ -1093,9 +1093,10 @@ CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx
  * their flying and walking speeds. (ID 145)
  */
 CALCITE_V1_IMPORT("player_abilities") int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-/* Changes a player's abilities and sends them to their client on successful return. Reads in this
- * callback see the new values immediately. Game mode changes update the flags but keep both
- * speeds. (ID 146)
+/* Changes a player's abilities and sends them to their client on successful return. Reads reflect
+ * ability and game mode changes in call order. A mode change updates the flags but keeps both
+ * speeds. When entering creative, the server checks for a landing near the ground at commit. (ID
+ * 146)
  */
 CALCITE_V1_IMPORT("player_set_abilities") int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
 
