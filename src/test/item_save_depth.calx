@@ -47,7 +47,7 @@ fn stack(item: str, depth: i32, count: i32 = 1) -> Tag {
     return Tag.Compound(fields)
 }
 
-fn saved_chest(folder: String, format: ChunkFormat, codecs: ItemCodecs) -> Inventory {
+fn saved_block(folder: String, format: ChunkFormat, kind: String) -> JavaHashMap<String, Tag> {
     let pos = ChunkPos { x: 0, z: 0 }
     var lines = List<Entry>()
     var regions = RegionStorage.new("{folder}/dim0/region", false)
@@ -58,16 +58,21 @@ fn saved_chest(folder: String, format: ChunkFormat, codecs: ItemCodecs) -> Inven
     let chunk = ChunkData.parse_bytes(format, -4, 24, bytes, mut cache) else panic("unreadable chunk")
     for entity in chunk.block_entities {
         let Tag.Compound(tags) = entity else continue
-        if tags["id"] == Tag.Str("minecraft:chest") {
-            // Both Items and Inventory use ItemStackWithSlot.
-            var data = JavaHashMap<String, Tag>()
-            if tags.contains("Items") {
-                data.insert("Inventory", tags["Items"].copy())
-            }
-            return Inventory.read(data, codecs)
+        if tags["id"] == Tag.Str(kind.copy()) {
+            return tags.copy()
         }
     }
-    panic("missing chest")
+    panic("missing {kind}")
+}
+
+fn saved_chest(folder: String, format: ChunkFormat, codecs: ItemCodecs) -> Inventory {
+    let tags = saved_block(folder, format, "minecraft:chest")
+    // Both Items and Inventory use ItemStackWithSlot.
+    var data = JavaHashMap<String, Tag>()
+    if tags.contains("Items") {
+        data.insert("Inventory", tags["Items"].copy())
+    }
+    return Inventory.read(data, codecs)
 }
 
 fn saving(v: Vanilla, rsa: RsaKey, folder: String, fresh: bool) -> Rig {
@@ -291,6 +296,138 @@ fn saved_entities(folder: String) -> EntityChunk {
     regions.close()!
     let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
     return EntityChunk.read(pos, root, mut lines)
+}
+
+fn loot_tables(v: Vanilla) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let place = regs.find_reloadable("loot_table")!
+    let tool = #"{type:"minecraft:item",name:"minecraft:diamond",modifier:{type:"minecraft:copy_components",source:"tool",include:["test:raw"]}}"#
+    let packed = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:copy_components",source:"block_entity",include:["minecraft:container"]}}"#
+    let slot = #"{type:"minecraft:slots",slot_source:{type:"minecraft:slot_range",source:"this",slots:"hotbar.0"}}"#
+    for (name, entry) in [("blocks/dirt", tool), ("blocks/sunflower", tool), ("blocks/chest", packed), ("chests/abandoned_mineshaft", slot)] {
+        let id = regs.reloadable[place].id_named("minecraft:{name}")!
+        var bytes = List<u8>()
+        parse(#"{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"}]},{rolls:1,entries:[#{entry}]}]}"#)!.write_any(mut bytes)!
+        regs.reloadable[place].contents[usize.wrap(id)] = bytes
+    }
+    return with_registries(v, regs)
+}
+
+fn block_loot(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_block_loot_depth_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("stick", 507 + extra))
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("attribute Tester minecraft:block_break_speed base set 1024")
+    rig.console("summon marker 4 -60 4")
+    var expected_items = List<Tag>()
+    rig.console("setblock 2 -60 2 dirt")
+    for (x, y, block) in [(1, -60, "dirt"), (2, -59, "sunflower")] {
+        rig.console("setblock {x} {y} 2 {block}")
+        rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: y, z: 2 }, direction: 1, sequence: x }, State.Play))
+        rig.tick()
+        let expected = if extra == 0 { "air" } else { block }
+        let check = answer(mut rig, "execute if block {x} {y} 2 {expected}")
+        assert(check.contains("Test passed"), "{block} break {extra}: {check}")
+        if extra == 0 {
+            expected_items.extend([stack("diamond", 507), parse(#"{id:"minecraft:coal",count:1}"#)!])
+        }
+    }
+    stopped(mut rig)
+    assert(Inventory.read(player(folder), codecs).items == inv.items, "loot changed tool")
+    check_drops(folder, expected_items)
+}
+
+fn forced_loot(v: Vanilla, rsa: RsaKey) {
+    let folder = "build/test_forced_block_loot"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("diamond", 506))
+    seed(folder, inv, EnderChest.empty())
+    _ = rig.join("Tester")
+    rig.console("summon marker 4 -60 4")
+    rig.console("setblock 2 -60 2 chest")
+    rig.console("item replace block 2 -60 2 container.0 from entity Tester hotbar.0")
+    // A forced break rolls before removal. Its invalid copy must not duplicate
+    // the chest contents that preRemoveSideEffects spills separately.
+    rig.console("setblock 2 -60 2 air destroy")
+    rig.tick()
+    stopped(mut rig)
+    check_drops(folder, [inv.items[0].copy()!, parse(#"{id:"minecraft:coal",count:1}"#)!])
+}
+
+fn container_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: String, depth: i32, extra: i32) {
+    let folder = "build/test_container_roll_{kind}_{depth}_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("diamond", depth + extra))
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("summon marker 4 -60 4")
+    let table = "minecraft:chests/abandoned_mineshaft"
+    let tag = #"{LootTable:"#{table}",LootTableSeed:42L,CustomName:"Stash"}"#
+    let cart = kind == "chest_minecart"
+    let passenger = cart and depth == 504
+    if cart {
+        rig.console("summon chest_minecart 1.5 -60 1.5 {tag}")
+        rig.tick()
+        let id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+        if passenger {
+            rig.console("summon pig 1.5 -60 1.5 \{NoAI:1b\}")
+            rig.console("ride @e[type=chest_minecart,limit=1] mount @e[type=pig,limit=1]")
+        }
+        var w = Writer.new()
+        w.f32(0.0f32)
+        w.f32(0.25f32)
+        w.f32(0.0f32)
+        w.bool(false)
+        rig.send(c, packet(ServerboundInteract { entity_id: id, hand: 0, rest: w.into_bytes() }, State.Play))
+    } else {
+        rig.console("setblock 1 -60 2 {kind}{tag}")
+        rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
+    }
+    rig.tick()
+    assert((rig.clients[c].container > 0) == (extra == 0), "{kind} menu at {depth} + {extra}")
+    stopped(mut rig)
+    assert(Inventory.read(player(folder), codecs).items == inv.items, "loot changed inventory")
+    let chunk = saved_entities(folder)
+    var marker = false
+    var saved = JavaHashMap<String, Tag>()
+    for e in chunk.entities {
+        if e.tag["id"] == Tag.Str("minecraft:marker") {
+            marker = true
+        } else if passenger {
+            let Tag.List(list) = e.tag["Passengers"] else panic("missing passengers")
+            let Tag.Compound(child) = list[0] else panic("missing cart")
+            saved = child.copy()
+        } else if cart {
+            saved = e.tag.copy()
+        }
+    }
+    assert(not chunk.failed and marker, "lost neighboring marker")
+    if not cart {
+        saved = saved_block(folder, ChunkFormat.new(v.registries.value)!, "minecraft:{kind}")
+    }
+    assert(saved["CustomName"] == Tag.Str("Stash"), "lost existing {kind} name")
+    if extra == 1 {
+        assert(saved["LootTable"] == Tag.Str(String(table)) and saved["LootTableSeed"] == Tag.Long(42), "lost pending loot")
+        assert(not saved.contains("Items") or saved["Items"] == Tag.List([]), "partially filled loot")
+    } else {
+        assert(not saved.contains("LootTable") and not saved.contains("LootTableSeed"), "loot still pending")
+        let Tag.List(entries) = saved["Items"] else panic("missing items")
+        var stacks = List<Tag>()
+        for entry in entries {
+            let Tag.Compound(fields) = entry else panic("missing slot")
+            var item = fields.copy()
+            _ = item.remove("Slot")
+            stacks.push(Tag.Compound(item))
+        }
+        assert(stacks.len() == 2 and stacks.contains(inv.items[0]!) and stacks.contains(parse(#"{id:"minecraft:coal",count:1}"#)!), "wrong {kind} loot")
+    }
 }
 
 fn entity_slots(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
@@ -680,6 +817,15 @@ pub fn main() {
     codecs.bind_defaults()
     other_destinations(codecs)
     let rsa = RsaKey.generate(1024)
+    let loot = loot_tables(v)
+    forced_loot(loot, rsa)
+    for extra in 0..2 {
+        block_loot(loot, rsa, codecs, extra)
+        container_roll(loot, rsa, codecs, "chest", 506, extra)
+        container_roll(loot, rsa, codecs, "shulker_box", 503, extra)
+        container_roll(loot, rsa, codecs, "chest_minecart", 506, extra)
+        container_roll(loot, rsa, codecs, "chest_minecart", 504, extra)
+    }
     nested_commands(v, rsa, codecs)
     for extra in 0..2 {
         pot_break(v, rsa, codecs, extra)

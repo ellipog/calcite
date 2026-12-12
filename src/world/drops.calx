@@ -7,7 +7,7 @@
 /// components as `collectComponents` collects them, for a table to copy.
 module world.drops
 
-import nbt.tag.{Tag}
+import nbt.tag.{MAX_DEPTH, Tag}
 import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
@@ -21,6 +21,7 @@ import world.menu.{count_of, with_count}
 import world.random_sequences.{SequenceRandom}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{Facts}
+import worldgen.interval.{Thrown}
 
 /// What dropping asks of a level beyond its blocks.
 pub interface DropLevel {
@@ -67,6 +68,10 @@ pub interface DropLevel {
 /// then what `spawnAfterBreak` gives.
 pub fn drop_block_resources<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, block_entity: Tag?, breaker: i32?, tool: Tag?) {
     let stacks = get_drops(f, mut level, state, x, y, z, block_entity, breaker, tool)
+    emit_drops(f, mut level, state, x, y, z, tool, stacks)
+}
+
+pub fn emit_drops<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, tool: Tag?, stacks: List<Tag?>) {
     for s in stacks {
         pop_resource(mut level, x, y, z, s.copy())
     }
@@ -91,33 +96,58 @@ pub fn explosion_drops<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level:
     return drops_of(f, mut level, state, x, y, z, block_entity, source, none, radius)
 }
 
+fn drop_state<L: BlockLevel>(f: Facts, level: L, state: u32, x: i32, y: i32, z: i32) -> u32? {
+    var actual = state
+    if f.is_a(f.block(state), "MovingPistonBlock") {
+        let m = level.moving_piston(x, y, z) else return none
+        actual = m.moved
+    }
+    if f.is_a(f.block(actual), "LiquidBlock") {
+        return none
+    }
+    return some(actual)
+}
+
+/// A cancellable break needs the original roll, not a forced removal's fallback.
+pub fn checked_drops<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, block_entity: Tag?, breaker: i32, tool: Tag?) -> List<Tag?>? {
+    let actual = drop_state(f, level, state, x, y, z) else return some(List<Tag?>())
+    let origin = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
+    let ok(drops) = get_drops_at_or_throw(f, mut level, actual, origin, block_entity, some(breaker), tool) else return none
+    if let loot = level.world_loot() {
+        if not loot.value.items.fits_batch(drops, ENTITY_ITEM_DEPTH) {
+            return none
+        }
+    }
+    return some(drops)
+}
+
 // `get_drops`, with `EXPLOSION_RADIUS` where there's `radius`.
 fn drops_of<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, block_entity: Tag?, this: i32?, tool: Tag?, radius: f32?) -> List<Tag?> {
-    let out = List<Tag?>()
+    let actual = drop_state(f, level, state, x, y, z) else return List<Tag?>()
+    return rolled_at(f, mut level, actual, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), block_entity, this, tool, radius)
+}
+
+pub fn loot_too_deep() -> Thrown {
+    return Thrown { exception: "NbtAccounterException", message: "Tried to read NBT tag with too high complexity, depth > {MAX_DEPTH}" }
+}
+
+fn forced_drops<L: BlockLevel>(f: Facts, level: mut L, loot: Loot, state: u32, rolled: own List<Tag?>) -> List<Tag?> {
+    if loot.items.fits_batch(rolled, ENTITY_ITEM_DEPTH) {
+        return rolled
+    }
+    var drops = rolled
     let block = f.block(state)
-    if f.is_a(block, "MovingPistonBlock") {
-        let m = level.moving_piston(x, y, z) else return out
-        return drops_of(f, mut level, m.moved, x, y, z, block_entity, this, tool, radius)
-    }
-    if f.is_a(block, "LiquidBlock") {
-        return out
-    }
-    var drops = rolled_at(f, mut level, state, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), block_entity, this, tool, radius)
     // Forced removal cannot be canceled. Unpack only the rolled drop: a box
     // keeps its shell, a pot shatters instead. Its contents spill separately.
     let box = f.is_a(block, "ShulkerBoxBlock")
-    if box or (block_entity != none and f.is_a(block, "DecoratedPotBlock") and not f.get_bool(state, "cracked")) {
-        let loot = level.world_loot() else return drops
-        if not loot.value.items.has_custom_components() {
-            return drops
-        }
+    if box or (f.is_a(block, "DecoratedPotBlock") and not f.get_bool(state, "cracked")) {
         for i in 0..drops.len() {
             let stack = drops[i].copy() else continue
-            if loot.value.items.fits_in_save(stack, ENTITY_ITEM_DEPTH) {
+            if loot.items.fits_in_save(stack, ENTITY_ITEM_DEPTH) {
                 continue
             }
             if not box {
-                let sides = loot.value.items.component(stack, "minecraft:pot_decorations") else continue
+                let sides = loot.items.component(stack, "minecraft:pot_decorations") else continue
                 let pieces = sherds_of(sides)
                 if not pieces.is_empty() {
                     drops[i] = pieces[0].copy()
@@ -125,13 +155,22 @@ fn drops_of<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, sta
                 }
                 continue
             }
-            let contents = loot.value.contents_items(some(stack.copy()), "minecraft:container")
-            drops[i] = some(set_stack_component(loot.value.items, stack, "minecraft:container", Tag.List([])))
+            let contents = loot.contents_items(some(stack.copy()), "minecraft:container")
+            drops[i] = some(set_stack_component(loot.items, stack, "minecraft:container", Tag.List([])))
             for item in contents {
                 if item != none {
                     drops.push(item.copy())
                 }
             }
+        }
+    }
+    // A generated copy can still be too deep, even on an ordinary block.
+    // Keep valid siblings and independently spilled items, never re-roll the table.
+    for i in 0..drops.len() {
+        let fits = if let stack = drops[i] { loot.items.fits_in_save(stack, ENTITY_ITEM_DEPTH) } else { true }
+        if not fits {
+            level.warn(loot_too_deep().message)
+            drops[i] = none
         }
     }
     return drops
@@ -155,7 +194,7 @@ pub fn get_drops_at_or_throw<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, 
 // read from what the network lent the level, with the world's scores, storages and attributes
 // (CAL-678). A roll a modifier throws in gives nothing and is missing (CAL-818).
 fn rolled_at<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, origin: (f64, f64, f64), block_entity: Tag?, this: i32?, tool: Tag?, radius: f32?) -> List<Tag?> {
-    return match rolled_at_or_throw(f, mut level, state, origin, block_entity, this, tool, radius) {
+    return match rolled_at_or_throw(f, mut level, state, origin, block_entity, this, tool, radius, true) {
         ok(got) => got,
         err(_) => {
             level.unimplemented(String(ROLL_THROWN))
@@ -165,7 +204,7 @@ fn rolled_at<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, st
 }
 
 // `rolled_at`, failing with what a modifier threw.
-fn rolled_at_or_throw<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, origin: (f64, f64, f64), block_entity: Tag?, this: i32?, tool: Tag?, radius: f32?) -> List<Tag?> ! String {
+fn rolled_at_or_throw<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, origin: (f64, f64, f64), block_entity: Tag?, this: i32?, tool: Tag?, radius: f32?, forced: bool = false) -> List<Tag?> ! String {
     let out = List<Tag?>()
     let block = f.block(state)
     let table = loot_table_of(f, block) else return out
@@ -187,7 +226,11 @@ fn rolled_at_or_throw<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: 
             params.dynamic.push((String("minecraft:contents"), slots_of(be, 27)))
         }
     }
-    return try rolled_with_or_throw(f, mut level, shared.value, params, table)
+    let drops = try rolled_with_or_throw(f, mut level, shared.value, params, table)
+    if forced {
+        return forced_drops(f, mut level, shared.value, state, drops)
+    }
+    return drops
 }
 
 // `rolled_with`, failing with what a modifier threw, once the random's given back and what's
@@ -271,7 +314,8 @@ pub fn interaction_drops<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, leve
         params.block_entity_data = some(be)
     }
     level.give_lent_loot(mut params, none)
-    return rolled_with(f, mut level, shared.value, params, table)
+    let got = rolled_with(f, mut level, shared.value, params, table)
+    return forced_drops(f, mut level, shared.value, state, got)
 }
 
 /// `Block.popResource`: an item of `stack` at the block's middle, a quarter of a block either

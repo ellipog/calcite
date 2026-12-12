@@ -57,7 +57,7 @@ import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS
 import plugin.loader.{Driver, PluginHost}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
-import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
+import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries, builtin_registries}
@@ -182,7 +182,7 @@ import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
-import world.drops.{award_experience, clone_with_block_entity, get_drops_at_or_throw, holds_items, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spawn_after_break, spill_stack}
+import world.drops.{award_experience, checked_drops, clone_with_block_entity, emit_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
 import world.strict_stack.{strict_error}
@@ -21585,14 +21585,24 @@ impl Network {
         self.award_all(mut con, matched)
     }
 
+    // A rejected roll leaves loot pending. Other errors can come from
+    // comparator updates after the fill and don't prevent opening the menu.
+    fn unpack_error(mut self, d: usize, thrown: Thrown) -> bool {
+        if thrown.exception == "NbtAccounterException" {
+            return false
+        }
+        self.levels[d].unimplemented(thrown.message)
+        return true
+    }
+
     // `RandomizableContainer.unpackLootTable` of the container at x, y, z in the player's level,
     // for them (CAL-295): where it has a loot table, `GENERATE_LOOT` for them, then its loot
     // made with their luck, them its `THIS_ENTITY`.
-    fn unpack_for(mut self, con: mut Connection, x: i32, y: i32, z: i32) {
+    fn unpack_for(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
         let d = con.player.dim
-        let env = self.levels[d].shared_env() else return
+        let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
-        let table = loot_table_of(self.levels[d].block_entity_tag(x, y, z)) else return
+        let table = loot_table_of(self.levels[d].block_entity_tag(x, y, z)) else return true
         self.generate_loot(mut con, table.copy())
         let me = self.brief(con)
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
@@ -21603,11 +21613,12 @@ impl Network {
             self.give_context_with(con, d, shared.value, Tag.Str(table), mut params)
         }
         self.lend_maps(d)
-        match unpack_loot(f, mut self.levels[d], state, x, y, z, params) {
-            ok(_) => {},
-            err(thrown) => self.levels[d].unimplemented(thrown.message),
+        let ready = match unpack_loot(f, mut self.levels[d], state, x, y, z, params) {
+            ok(_) => true,
+            err(thrown) => self.unpack_error(d, thrown),
         }
         self.take_back_maps(d)
+        return ready
     }
 
     // The world's maps lent to the level `d` while its loot's rolled, so it makes exploration
@@ -22178,7 +22189,9 @@ impl Network {
         }
         if not o.ender {
             for p in o.parts {
-                self.unpack_for(mut con, p.x, p.y, p.z)
+                if not self.unpack_for(mut con, p.x, p.y, p.z) {
+                    return
+                }
             }
         }
         var opened = o.copy()
@@ -30656,7 +30669,7 @@ impl Network {
             let suck = not found
             if all.list.cart_loot_due(id, suck) {
                 self.put_entities(d, all)
-                self.fill_vehicle(d, id, none, 0.0f32)
+                _ = self.fill_vehicle(d, id, none, 0.0f32)
                 all = self.take_entities(d)
             }
             if let codecs = self.items.take() {
@@ -30691,7 +30704,7 @@ impl Network {
         var moved = es
         let was = moved.list.cart_put_at(id, at)
         self.put_entities(d, moved)
-        self.fill_vehicle(d, id, none, 0.0f32)
+        _ = self.fill_vehicle(d, id, none, 0.0f32)
         var all = self.take_entities(d)
         if let codecs = self.items.take() {
             let gone = all.list.cart_takes_near(id, true, codecs)
@@ -51066,17 +51079,6 @@ impl Network {
         return items.fits_in_save(stack, ENTITY_ITEM_DEPTH + passenger_depth)
     }
 
-    fn packed_drops(mut self, d: usize, f: Facts, state: u32, x: i32, y: i32, z: i32, be: Tag?, breaker: i32, held: Tag?) -> List<Tag?>? {
-        let origin = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
-        let ok(drops) = get_drops_at_or_throw(f, mut self.levels[d], state, origin, be, some(breaker), held) else return none
-        if let items = self.packet_items {
-            if not items.fits_drops(none, drops) {
-                return none
-            }
-        }
-        return some(drops)
-    }
-
     // `createItemStackToDrop(stack, false, thrown)` for the player `con`, out of the connections,
     // then `addFreshEntity`: the item as it's made, `DROP_ANY`; for them alone to pick up at once,
     // `DROP_THEIRS`; or a fake one, `DROP_FAKE`, which no one can pick up and goes after a tick,
@@ -69210,10 +69212,7 @@ impl Network {
             if not f.is(there, block) {
                 let replaced = match can_be_replaced(e, p, self.levels[d], there, c) {
                     ok(r) => r,
-                    err(thrown) => {
-                        self.levels[d].unimplemented(thrown.message)
-                        false
-                    },
+                    err(thrown) => self.unpack_error(d, thrown),
                 }
                 if not replaced {
                     return none
@@ -71126,18 +71125,24 @@ impl Network {
         if f.is_a(block, "ShulkerBoxBlock") {
             if instabuild {
                 self.lend_maps(d)
-                match self.levels[d].unpack_container_loot(f, x, y, z) {
-                    ok => {},
-                    err(thrown) => self.levels[d].unimplemented(thrown.message),
+                let ready = match self.levels[d].unpack_container_loot(f, x, y, z) {
+                    ok => true,
+                    err(thrown) => {
+                        self.levels[d].unimplemented(thrown.message)
+                        false
+                    },
                 }
                 self.take_back_maps(d)
+                if not ready {
+                    return false
+                }
             }
             let holding = match self.levels[d].block_entity_tag(x, y, z) {
                 some(t) => holds_items(t),
                 none => false,
             }
-            if not (instabuild and holding) {
-                self.unpack_for(mut con, x, y, z)
+            if not (instabuild and holding) and not self.unpack_for(mut con, x, y, z) {
+                return false
             }
         }
         let be = self.levels[d].block_entity_tag(x, y, z)
@@ -71159,7 +71164,6 @@ impl Network {
             if shatters {
                 match f.with_bool(as_broken, "cracked", true) {
                     ok(cracked) => {
-                        _ = self.levels[d].set_block_limited(x, y, z, cracked, 260, UPDATE_LIMIT)
                         as_broken = cracked
                     },
                     err(_) => {},
@@ -71214,23 +71218,33 @@ impl Network {
         // Any container removed or comparator updated as the block breaks may roll an
         // exploration map, so the world's maps are moved to the level for the break (#10, CAL-1443).
         let lent_maps = self.maps_acquire(d)
-        // Packing a box's contents or an intact pot's sherds can exceed the item
-        // entity limit. Roll once before removal, with the pot's contents spilled.
-        var packed: List<Tag?>? = none
-        let intact = pot and not f.get_bool(as_broken, "cracked")
-        if not instabuild and correct and (intact or f.is_a(block, "ShulkerBoxBlock")) and self.levels[d].drops_on() {
+        // Any table can copy a player stack. Roll once with the post-spill
+        // block entity, before changing the block or wearing the tool.
+        var staged: List<Tag?>? = none
+        let plant = f.is_a(block, "DoublePlantBlock")
+        if not instabuild and (correct or plant) and self.levels[d].drops_on() {
             let custom = if let items = self.packet_items { items.has_custom_components() } else { false }
             if custom {
                 let drop_be = if let saved = be { some(be_after_pre_remove(saved)) } else { none }
-                packed = self.packed_drops(d, f, as_broken, x, y, z, drop_be, con.player.entity_id, held)
-                if packed == none {
+                let drops = checked_drops(f, mut self.levels[d], as_broken, x, y, z, drop_be, con.player.entity_id, held) else {
                     self.take_back_entity(d)
                     self.maps_release(d, lent_maps)
                     return false
                 }
+                staged = some(drops)
             }
         }
-        let adjusted = match will_destroy_body(shared.value, mut self.levels[d], as_broken, x, y, z, by, held, instabuild, correct) {
+        if as_broken != state {
+            _ = self.levels[d].set_block_limited(x, y, z, as_broken, 260, UPDATE_LIMIT)
+        }
+        // Double plants drop during playerWillDestroy, not after removal.
+        let plant_dropped = plant and staged != none
+        if plant {
+            if let drops = staged.take() {
+                emit_drops(f, mut self.levels[d], as_broken, x, y, z, held, drops)
+            }
+        }
+        let adjusted = match will_destroy_body(shared.value, mut self.levels[d], as_broken, x, y, z, by, held, instabuild, correct, plant_dropped) {
             ok(r) => r,
             err(thrown) => {
                 self.take_back_entity(d)
@@ -71274,12 +71288,9 @@ impl Network {
             if not con.player.abilities.invulnerable {
                 con.player.status.exhaust(0.005f32)
             }
-            if let drops = packed {
-                for drop in drops {
-                    pop_resource(mut self.levels[d], x, y, z, drop.copy())
-                }
-                spawn_after_break(f, mut self.levels[d], adjusted, x, y, z, held, true)
-            } else if not f.is_a(f.block(adjusted), "DoublePlantBlock") {
+            if let drops = staged {
+                emit_drops(f, mut self.levels[d], adjusted, x, y, z, held, drops)
+            } else if not plant {
                 // The player its `THIS_ENTITY`, as loot reads them (CAL-678), with the block entity
                 // as `preRemoveSideEffects` left it (emptied slots on spilling containers, CAL-1434).
                 let drop_be: Tag? = match be.copy() {
@@ -75199,7 +75210,9 @@ impl Network {
                 self.send(mut con, ClientboundSystemChat { content: Component.translatable("container.spectatorCantOpen", []).colored("red"), overlay: true }, State.Play)
                 return
             }
-            self.unpack_vehicle_for(mut con, d, id)
+            if not self.unpack_vehicle_for(mut con, d, id) {
+                return
+            }
         }
         let title = self.shown_in_own_team(entity_display_name(kind, uuid, custom), (uuid.most, uuid.least))
         if hopper {
@@ -75222,15 +75235,16 @@ impl Network {
     // `ContainerEntity.unpackChestVehicleLootTable` of the chest boat or chest minecart `id` of the
     // level `d` for the player of `con` (CAL-388): where it has a loot table, `GENERATE_LOOT` for
     // them, then its fill, `fill_vehicle`, with their luck, them its `THIS_ENTITY`.
-    fn unpack_vehicle_for(mut self, con: mut Connection, d: usize, id: i32) {
-        let table = self.vehicle_table(d, id) else return
+    fn unpack_vehicle_for(mut self, con: mut Connection, d: usize, id: i32) -> bool {
+        let table = self.vehicle_table(d, id) else return true
         self.generate_loot(mut con, table)
         let me = self.brief(con)
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
         let lent = self.lend_player(con)
-        self.fill_vehicle(d, id, some(me), luck)
+        let ready = self.fill_vehicle(d, id, some(me), luck)
         var back = con.copy()
         self.take_lent(mut back, lent)
+        return ready
     }
 
     // The loot table the chest boat or chest minecart `id` of the level `d` is yet to be filled
@@ -75252,30 +75266,23 @@ impl Network {
     // The `size` slots of a chest vehicle at `at` in the level `d` filled from the loot table `table`
     // of the seed `seed`, `vehicle_loot`, with the world's maps lent for exploration maps (CAL-388),
     // and what it reads of the world and of `me`, `give_context` (CAL-674).
-    fn vehicle_slots(mut self, d: usize, table: String, seed: i64, at: (f64, f64, f64), size: usize, me: LootEntity?, luck: f32) -> List<Tag?> {
-        var slots = List<Tag?>()
-        for _ in 0..size {
-            slots.push(none)
-        }
-        let env = self.levels[d].shared_env() else return slots
+    fn vehicle_slots(mut self, d: usize, table: String, seed: i64, at: (f64, f64, f64), size: usize, me: LootEntity?, luck: f32, depth: i32) -> List<Tag?>? {
+        let env = self.levels[d].shared_env() else return none
         let Env { facts: f, .. } = env.value
         var params = LootParams { origin: some(at), this_entity: me != none, this: me.copy(), luck: luck }
         if let shared = self.levels[d].world_loot() {
             self.give_context(d, shared.value, Tag.Str(table.copy()), mut params)
         }
         self.lend_maps(d)
-        let made = vehicle_loot(f, mut self.levels[d], table, seed, at, size, params)
+        let made = vehicle_loot(f, mut self.levels[d], table, seed, at, size, params, depth)
         self.take_back_maps(d)
-        for (slot, stack) in made {
-            slots[slot] = some(stack.copy())
-        }
-        return slots
+        return made
     }
 
     // `unpackChestVehicleLootTable`'s fill of the chest boat or chest minecart `id` of the level `d`
     // (CAL-388): its table taken away and its slots filled from it, rolled with its place, `this`
     // its `THIS_ENTITY`, of `luck`; nothing where it has no table.
-    fn fill_vehicle(mut self, d: usize, id: i32, me: LootEntity?, luck: f32) {
+    fn fill_vehicle(mut self, d: usize, id: i32, me: LootEntity?, luck: f32) -> bool {
         var es = self.take_entities(d)
         var table: String? = none
         var seed = 0i64
@@ -75294,9 +75301,13 @@ impl Network {
             size = c.items.len()
             es.list.give_back_cart(c)
         }
+        let name = table else {
+            self.put_entities(d, es)
+            return true
+        }
+        let depth = CONTAINER_STACK_DEPTH + es.list.passenger_depth(es.list.vehicle_of(id))
         self.put_entities(d, es)
-        let name = table else return
-        let slots = self.vehicle_slots(d, name, seed, at, size, me, luck)
+        let slots = self.vehicle_slots(d, name, seed, at, size, me, luck, depth) else return false
         var after = self.take_entities(d)
         if let lent = after.list.lend_boat(id) {
             var b = lent
@@ -75307,11 +75318,23 @@ impl Network {
         } else if let lent = after.list.lend_cart(id) {
             var c = lent
             c.loot_table = none
+            c.loot_table_shared = none
             c.loot_seed = 0
             c.items = slots
             after.list.give_back_cart(c)
         }
         self.put_entities(d, after)
+        return true
+    }
+
+    // A removed vehicle spills straight to entities. On a rejected roll
+    // spill only its existing items, not a partial replacement inventory.
+    fn spill_loot(mut self, d: usize, table: String, seed: i64, at: (f64, f64, f64), held: mut List<Tag?>) {
+        if let items = self.vehicle_slots(d, table, seed, at, held.len(), none, 0.0f32, ENTITY_ITEM_DEPTH) {
+            held = items
+        } else {
+            self.levels[d].warn(loot_too_deep().message)
+        }
     }
 
     // `Containers.dropContents` of the chest boat `b` in the level `d` as it's removed (CAL-315):
@@ -75322,8 +75345,9 @@ impl Network {
             return
         }
         // Its loot made first, for no one, as `getItem` unpacks it (CAL-388).
-        if let table = b.loot_table.take() {
-            b.items = self.vehicle_slots(d, table, b.loot_seed, (b.body.x, b.body.y, b.body.z), b.items.len(), none, 0.0f32)
+        if let table = b.loot_table.copy() {
+            self.spill_loot(d, table, b.loot_seed, (b.body.x, b.body.y, b.body.z), mut b.items)
+            b.loot_table = none
             b.loot_seed = 0
         }
         let (x, y, z) = (i32.saturate(b.body.x.floor()), i32.saturate(b.body.y.floor()), i32.saturate(b.body.z.floor()))
@@ -75395,7 +75419,7 @@ impl Network {
         let ((cx, cy, cz), held, table, seed) = spilled
         var items = held.copy()
         if let t = table {
-            items = self.vehicle_slots(d, t.copy(), seed, (cx, cy, cz), items.len(), none, 0.0f32)
+            self.spill_loot(d, t.copy(), seed, (cx, cy, cz), mut items)
         }
         let (x, y, z) = (i32.saturate(cx.floor()), i32.saturate(cy.floor()), i32.saturate(cz.floor()))
         for k in 0..items.len() {
@@ -75408,8 +75432,10 @@ impl Network {
             return
         }
         // Its loot made first, for no one, as `getItem` unpacks it (CAL-388).
-        if let table = c.loot_table.take() {
-            c.items = self.vehicle_slots(d, table, c.loot_seed, (c.body.x, c.body.y, c.body.z), c.items.len(), none, 0.0f32)
+        if let table = c.loot_table.copy() {
+            self.spill_loot(d, table, c.loot_seed, (c.body.x, c.body.y, c.body.z), mut c.items)
+            c.loot_table = none
+            c.loot_table_shared = none
             c.loot_seed = 0
         }
         let (x, y, z) = (i32.saturate(c.body.x.floor()), i32.saturate(c.body.y.floor()), i32.saturate(c.body.z.floor()))
@@ -86018,7 +86044,9 @@ impl Network {
         }
         let (d, id) = r.entity else return self.player_slot_stack(r.owner, r.id)
         // A chest vehicle's loot unpacked first, with no player, `getChestVehicleItem` (CAL-386).
-        self.fill_vehicle(d, id, none, 0.0f32)
+        if not self.fill_vehicle(d, id, none, 0.0f32) {
+            return none
+        }
         self.ready_inventory_of(d, id)
         let es = self.take_entities(d)
         let (_, held) = es.list.entity_slot(id, r.id)
@@ -86084,7 +86112,9 @@ impl Network {
             }
         }
         // A chest vehicle's loot unpacked first, with no player, `setChestVehicleItem` (CAL-386).
-        self.fill_vehicle(d, id, none, 0.0f32)
+        if not self.fill_vehicle(d, id, none, 0.0f32) {
+            return false
+        }
         let f = self.block_facts(d) else return false
         if r.id == 0 {
             if let took = self.put_item_slot(d, id, stack.copy()) {
@@ -89080,13 +89110,11 @@ impl Network {
         // /loot mine can copy a whole box without removing the source. Slots
         // with less room also check their own depth before accepting the stack.
         let depth = if let LootTarget.Spawn(_) = target { ENTITY_ITEM_DEPTH } else { PLAYER_STACK_DEPTH }
+        if not items.fits_batch(drops, depth) {
+            self.items = some(items)
+            fail Failure.alone(Component.translatable("command.failed", []))
+        }
         for drop in drops {
-            if let stack = drop {
-                if not items.fits_in_save(stack, depth) {
-                    self.items = some(items)
-                    fail Failure.alone(Component.translatable("command.failed", []))
-                }
-            }
             shown.push(match drop.copy() {
                 some(st) => (count_of(st), shown_stack(items, st)),
                 none => (0, shown_stack(items, air_stack())),
