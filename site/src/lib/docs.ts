@@ -12,7 +12,10 @@ export function routes(locale: Locale = DEFAULT_LOCALE): Record<string, string> 
 		[GUIDE]: localePath(locale, '/docs'),
 		'plugins/samples/README.md': localePath(locale, '/plugins'),
 	};
-	for (const d of docs(locale)) r[d.path] = docHref(d, locale);
+	for (const d of docs(locale)) {
+		r[d.path] = docHref(d, locale);
+		if (d.path.endsWith('/README.md')) r[d.path.slice(0, -'/README.md'.length)] = r[d.path];
+	}
 	return r;
 }
 

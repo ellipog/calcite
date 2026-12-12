@@ -48,7 +48,7 @@ export const SERVER_ES: ServerDict = {
 		docs: 'Documentación',
 	},
 	docPage: {
-		groups: { running: 'Ejecutar un servidor', pluginsDone: 'Plugins', pluginsDesign: 'Plugins, en diseño' },
+		groups: { running: 'Ejecutar un servidor', pluginsDone: 'Plugins', pluginsDesign: 'Plugins, en diseño', reference: 'Referencia de la ABI de plugins (en inglés)' },
 		colSetting: 'Ajuste',
 		colDefault: 'Por defecto',
 		colWhatItDoes: 'Qué hace',
