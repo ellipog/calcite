@@ -12,6 +12,7 @@
 module test.plugin_loader
 
 import java.uuid.{Uuid as ProfileId}
+import nbt.tag.{Tag, put_byte_array_entry, put_entry}
 import plugin.abi_v1.{STATUS_OUT_OF_REGION}
 import server.access.{Named}
 import server.users.{UserCache}
@@ -651,6 +652,18 @@ fn player_lookups() {
     h.end()
 }
 
+// Pad an otherwise valid component so the length check alone distinguishes the two cases.
+fn padded_message(size: usize) -> List<u8> {
+    var data: List<u8> = [10]
+    put_entry(mut data, "text", Tag.Str("hello"))
+    var padding = List<i8>()
+    // Byte array header (type, name length, "pad", length), then compound end.
+    for _ in 0usize..(size - data.len() - 11) { padding.push(0) }
+    put_byte_array_entry(mut data, "pad", padding)
+    data.push(0)
+    return data
+}
+
 fn player_messages() {
     let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
     var bindings = Bindings.empty(none)
@@ -661,16 +674,38 @@ fn player_messages() {
     let hello = component_bytes(Component.literal("hello"))
     check(host.player_send(early, AbiHandle { raw: player }, hello, false) == STATUS_STALE_HANDLE, "no directory, no player")
     h.end()
-    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player }, name: "Steve" }]))
+    let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    let remote = AbiHandle.make(HANDLE_PLAYER, 3, 1)
+    bindings.region = 3
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: world }, name: "Steve", region: 3 },
+        OnlinePlayer { info: PlayerInfo { player: remote.raw, world: world }, name: "Alex", region: 4 },
+    ]))
     let state = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
     host = h.wasm_host()
     check(host.player_send(ctx, AbiHandle { raw: player }, hello, false) == STATUS_OK, "a chat line")
     check(host.player_send(ctx, AbiHandle { raw: player }, hello, true) == STATUS_OK, "a hotbar line")
     check(host.player_send(ctx, AbiHandle { raw: player }, [1, 2, 3], false) == STATUS_BAD_ARGUMENT, "not a text component")
+    var trailing = hello.copy()
+    trailing.push(0)
+    check(host.player_send(ctx, AbiHandle { raw: player }, trailing, false) == STATUS_BAD_ARGUMENT, "trailing NBT")
+    check(host.player_send(ctx, remote, hello, true) == STATUS_OUT_OF_REGION, "remote hotbar")
     check(host.player_send(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), hello, false) == STATUS_STALE_HANDLE, "an earlier session")
     let queued = collect_effects(state, true).players
     check(queued == [PlayerChange.Send(player, hello.copy(), false), PlayerChange.Send(player, hello.copy(), true)], "only the valid messages are queued")
+    h.end()
+    _ = h.attach(bindings)
+    let budget = h.begin(SCOPE_REGION, false, [])
+    let target_player = AbiHandle { raw: player }
+    check(host.player_send(budget, target_player, padded_message(MAX_PAYLOAD + 1), false) == STATUS_BAD_ARGUMENT, "oversized text")
+    let full = padded_message(MAX_PAYLOAD)
+    for _ in 1usize..(EFFECT_BYTES / MAX_PAYLOAD) {
+        check(host.player_send(budget, target_player, full, true) == STATUS_OK, "maximum payload")
+    }
+    check(host.player_send(budget, target_player, full, false) == STATUS_BUDGET_EXCEEDED, "chat and overlays share the effect budget")
+    check(host.player_send(budget, target_player, hello, false) == STATUS_OK, "a smaller message still fits")
+    _ = collect_effects(state, false)
     h.end()
 }
 
