@@ -57,7 +57,7 @@ import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS
 import plugin.loader.{Driver, PluginHost}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
-import registry.components.{CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
+import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries, builtin_registries}
@@ -182,7 +182,7 @@ import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
-import world.drops.{award_experience, checked_drops, clone_with_block_entity, emit_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
+import world.drops.{award_experience, checked_drops, checked_roll, clone_with_block_entity, emit_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
 import world.strict_stack.{strict_error}
@@ -65019,7 +65019,11 @@ impl Network {
                 },
                 Handed.Harvested(hx, hy, hz, sheared) => harvested = some((hx, hy, hz, sheared)),
                 Handed.Honeycomb(hx, hy, hz) => self.drop_honeycomb(mut con, hx, hy, hz, held.copy()),
-                Handed.Carved(cx, cy, cz, toward) => self.carve_pumpkin(mut con, cx, cy, cz, toward, held.copy()),
+                Handed.Carved(cx, cy, cz, toward) => {
+                    if not self.carve_pumpkin(mut con, cx, cy, cz, toward, held.copy()) {
+                        break
+                    }
+                },
                 Handed.Berries(bx, by, bz) => self.pick_berries(mut con, bx, by, bz),
                 Handed.SignEdit(sx, sy, sz, front) => self.open_sign_editor(mut con, sx, sy, sz, front),
                 Handed.ClickDisabled => self.send(mut con, ClientboundSystemChat { content: Component.translatable("sign.click_actions_disabled", []).colored("red"), overlay: true }, State.Play),
@@ -65175,7 +65179,8 @@ impl Network {
         let me = self.looted(con) else return
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
         let params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), this_entity: true, this: some(me), has_tool: true, tool: some(stack.copy()), luck: luck }
-        let rolled = self.roll_entity_loot_with(con, d, config.loot_table.copy(), params, 0)
+        // The vault nests its reward list under server_data.
+        let rolled = self.checked_loot_with(con, d, config.loot_table.copy(), params, 0, CONTAINER_STACK_DEPTH + 1) else return
         var stacks = List<Tag>()
         for s in rolled {
             if let t = s {
@@ -67356,14 +67361,16 @@ impl Network {
     // 0.02 more each way across by the level's random, with no pickup delay, and seen by them as
     // they're out of the connections; its carving heard from its middle, a carved pumpkin set
     // facing that way, flags 11, and `SHEAR` made by them.
-    fn carve_pumpkin(mut self, con: mut Connection, x: i32, y: i32, z: i32, toward: i32, tool: Tag?) {
+    fn carve_pumpkin(mut self, con: mut Connection, x: i32, y: i32, z: i32, toward: i32, tool: Tag?) -> bool {
         let d = con.player.dim
-        let env = self.levels[d].shared_env() else return
+        let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let (sx, sz) = (f64(step_x(toward)), f64(step_z(toward)))
         let params = self.block_interact_params(con, d, state, x, y, z, tool)
-        for rolled in self.roll_entity_loot_with(con, d, String("minecraft:carve/pumpkin"), params, 0) {
+        let carved_block = f.block_named(String("minecraft:carved_pumpkin")) else return false
+        let batch = self.checked_loot_with(con, d, String("minecraft:carve/pumpkin"), params, 0, ENTITY_ITEM_DEPTH) else return false
+        for rolled in batch {
             let stack = rolled else continue
             let vx = 0.05 * sx + self.levels[d].next_double() * 0.02
             let vz = 0.05 * sz + self.levels[d].next_double() * 0.02
@@ -67373,7 +67380,6 @@ impl Network {
         }
         self.levels[d].play_sound_from_source(String("block.pumpkin.carve"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, BLOCKS_SOURCE, 1.0f32, 1.0f32)
         self.send_level_events_with(d, mut con)
-        let carved_block = f.block_named(String("minecraft:carved_pumpkin")) else return
         match f.with_name(f.default_state(carved_block), "facing", direction_name(toward)) {
             ok(carved) => {
                 let lent_maps = self.maps_acquire(d)
@@ -67383,6 +67389,7 @@ impl Network {
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         self.post_by_player_at(mut con, "minecraft:shear", (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5))
+        return true
     }
 
     // The berries of the sweet berry bush or cave vines at x, y, z picked by the player of `con`,
@@ -67397,7 +67404,8 @@ impl Network {
         let sweet = f.is_a(f.block(state), "SweetBerryBushBlock")
         let table = if sweet { String("minecraft:harvest/sweet_berry_bush") } else { String("minecraft:harvest/cave_vine") }
         let params = self.block_interact_params(con, d, state, x, y, z, none)
-        for stack in self.roll_entity_loot_with(con, d, table, params, 0) {
+        let batch = self.checked_loot_with(con, d, table, params, 0, ENTITY_ITEM_DEPTH) else return
+        for stack in batch {
             pop_resource(mut self.levels[d], x, y, z, stack.copy())
         }
         let lent_maps = self.maps_acquire(d)
@@ -67954,13 +67962,14 @@ impl Network {
             self.levels[d].brushing.insert(k, (count, resets, cool, hit))
             return false
         }
-        self.levels[d].brushing.insert(k, (count, resets, now + 10, hit))
-        self.unpack_brushable(mut con, d, held.copy(), x, y, z)
+        if not self.unpack_brushable(mut con, d, held, x, y, z) {
+            return false
+        }
         let before = brush_stage(count)
         let n = count + 1
         self.levels[d].brushing.insert(k, (n, resets, now + 10, hit))
         if n >= 10 {
-            self.brushing_completed(mut con, d, f, held, state, x, y, z, hit)
+            self.brushing_completed(mut con, d, f, state, x, y, z, hit)
             return true
         }
         self.levels[d].schedule_block_tick(f.block(state), x, y, z, 2, 0)
@@ -67981,24 +67990,29 @@ impl Network {
     // `BrushableBlockEntity.unpackLootTable` of the brushable block at x, y, z (CAL-435): where it
     // has loot to come, the player's `GENERATE_LOOT`, then its table rolled at its middle, by them
     // with the brush, from its seed, its first stack its item, and the table gone, `setChanged`.
-    fn unpack_brushable(mut self, con: mut Connection, d: usize, held: Tag, x: i32, y: i32, z: i32) {
-        let Tag.Compound(m) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End else return
+    fn unpack_brushable(mut self, con: mut Connection, d: usize, held: Tag, x: i32, y: i32, z: i32) -> bool {
+        let Tag.Compound(m) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End else return true
         if not m.contains("LootTable") {
-            return
+            if m.contains("item") {
+                if let loot = self.levels[d].world_loot() {
+                    return loot.value.items.fits_in_save(m["item"], ENTITY_ITEM_DEPTH)
+                }
+            }
+            return true
         }
-        let Tag.Str(table) = m["LootTable"].copy() else return
+        let Tag.Str(table) = m["LootTable"].copy() else return false
         var seed = 0i64
         if m.contains("LootTableSeed") {
             if let Tag.Long(l) = m["LootTableSeed"].copy() {
                 seed = l
             }
         }
-        self.generate_loot(mut con, table.copy())
         let me = self.looted(con)
         // With their luck, `withLuck(user.getLuck())` (CAL-674).
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
         let params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), this_entity: me != none, this: me, state: none, has_tool: true, tool: some(held.copy()), luck: luck }
-        let loot = self.roll_entity_loot_with(con, d, table.copy(), params, seed)
+        let loot = self.checked_loot_with(con, d, table.copy(), params, seed, BLOCK_ITEM_DEPTH) else return false
+        self.generate_loot(mut con, table.copy())
         if loot.len() > 1 {
             self.logs.push(Entry.warn("Expected max 1 loot from loot table {table}, but got {loot.len()}"))
         }
@@ -68015,6 +68029,7 @@ impl Network {
         let lent_maps = self.maps_acquire(d)
         self.levels[d].set_changed(x, y, z)
         self.maps_release(d, lent_maps)
+        return true
     }
 
     // `BrushableBlockEntity.brushingCompleted` (CAL-435): its item dropped, `dropContent`, where it
@@ -68022,8 +68037,7 @@ impl Network {
     // it was first brushed from, up where there's none, the item's height lower, still, with no
     // pickup delay, its item then none; level event 3008 of its state; and it set to what it
     // turns into, sand or gravel, with flags 3.
-    fn brushing_completed(mut self, con: mut Connection, d: usize, f: Facts, held: Tag, state: u32, x: i32, y: i32, z: i32, hit: i32) {
-        self.unpack_brushable(mut con, d, held, x, y, z)
+    fn brushing_completed(mut self, con: mut Connection, d: usize, f: Facts, state: u32, x: i32, y: i32, z: i32, hit: i32) {
         if let Tag.Compound(m) = self.levels[d].block_entity_tag(x, y, z) ?? Tag.End {
             if m.contains("item") {
                 let item = m["item"].copy()
@@ -77846,8 +77860,12 @@ impl Network {
     // `roll_entity_loot` while `con` is out of `self.connections`, lending `con` back for the roll
     // so `give_context` and `resolve_for_looted` read it (CAL-29).
     fn roll_entity_loot_with(mut self, con: Connection, d: usize, table: String, given_params: LootParams, seed: i64) -> List<Tag?> {
+        return self.checked_loot_with(con, d, table, given_params, seed, ENTITY_ITEM_DEPTH) ?? List<Tag?>()
+    }
+
+    fn checked_loot_with(mut self, con: Connection, d: usize, table: String, given_params: LootParams, seed: i64, depth: i32) -> List<Tag?>? {
         let lent = self.lend_player(con)
-        let out = self.roll_entity_loot(d, table, given_params, seed)
+        let out = self.checked_entity_loot(d, table, given_params, seed, depth)
         if lent {
             _ = self.connections[con.conn.slot()].take()
         }
@@ -77947,7 +77965,11 @@ impl Network {
     // what it asks of its entities that their caller didn't read (CAL-674), and its exploration
     // maps answered by the level (CAL-519).
     fn roll_entity_loot(mut self, d: usize, table: String, given_params: LootParams, seed: i64) -> List<Tag?> {
-        var out = List<Tag?>()
+        return self.checked_entity_loot(d, table, given_params, seed, ENTITY_ITEM_DEPTH) ?? List<Tag?>()
+    }
+
+    fn checked_entity_loot(mut self, d: usize, table: String, given_params: LootParams, seed: i64, depth: i32) -> List<Tag?>? {
+        var out: List<Tag?>? = some(List<Tag?>())
         let shared = self.levels[d].world_loot() else {
             self.levels[d].unimplemented(String("What a dying mob drops"))
             return out
@@ -77961,7 +77983,7 @@ impl Network {
         if seed != 0 {
             var random = LegacyRandom.new(seed)
             let lent_maps = self.maps_acquire(d)
-            out = roll_exploring(shared.value, f, mut self.levels[d], mut random, params, given, some(table.copy()), mut missing)
+            out = checked_roll(shared.value, f, mut self.levels[d], mut random, params, given, some(table.copy()), mut missing, depth)
             self.maps_release(d, lent_maps)
             for m in missing {
                 self.levels[d].unimplemented(m)
@@ -77976,14 +77998,14 @@ impl Network {
                     return out
                 }
                 let lent_maps = self.maps_acquire(d)
-                out = roll_exploring(shared.value, f, mut self.levels[d], mut random, params, given, some(table.copy()), mut missing)
+                out = checked_roll(shared.value, f, mut self.levels[d], mut random, params, given, some(table.copy()), mut missing, depth)
                 self.maps_release(d, lent_maps)
                 self.levels[d].give_back_sequence(name, random)
             },
             none => {
                 var random = self.levels[d].lend_level_random()
                 let lent_maps = self.maps_acquire(d)
-                out = roll_exploring(shared.value, f, mut self.levels[d], mut random, params, given, some(table.copy()), mut missing)
+                out = checked_roll(shared.value, f, mut self.levels[d], mut random, params, given, some(table.copy()), mut missing, depth)
                 self.maps_release(d, lent_maps)
                 self.levels[d].give_back_level_random(random)
             },
@@ -106580,7 +106602,7 @@ impl Network {
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
         self.settle_hooks(mut con)
         if let (hd, hook) = self.fishing_hook(mut con) {
-            let wear = self.retrieve(mut con, hd, hook, held.copy())
+            let wear = self.retrieve(mut con, hd, hook, held.copy()) else return
             // What the hand held before the rod's worn, as `useItem` counts it and reads its
             // damage, to tell whether either changed (CAL-1369).
             let before = held_in(con, hand)
@@ -106806,7 +106828,7 @@ impl Network {
     // wear. On the ground, 2 wear. It's gone, `discard`, its removal sent at once, its owner
     // unlinked, `settle_hooks`; one gone already only unlinks its owner. The wear given back. A
     // hook in another level than its owner's is reeled in there all the same (CAL-680).
-    fn retrieve(mut self, con: mut Connection, d: usize, id: i32, rod: Tag) -> i32 {
+    fn retrieve(mut self, con: mut Connection, d: usize, id: i32, rod: Tag) -> i32? {
         let pd = con.player.dim
         let here = pd == d
         var es = self.take_entities(d)
@@ -106827,7 +106849,7 @@ impl Network {
                 found = some(taken)
             }
         }
-        var p = found else return 0
+        var p = found else return some(0)
         // Its owner, they who reel it in, else a player among the connections, wherever they are,
         // as `getEntityInAnyDimension` finds them; none, and it's put back as it was.
         let who = player_id(con)
@@ -106856,7 +106878,7 @@ impl Network {
             } else {
                 self.gone_hooks.push((d, p))
             }
-            return 0
+            return some(0)
         }
         let (dx, dy, dz) = (p.body.x - o.x, p.body.y - o.y, p.body.z - o.z)
         var wear = 0
@@ -106927,7 +106949,17 @@ impl Network {
                 let luck = f32.nearest(f64(p.luck)) + o.luck
                 let me = bobber_looted(p)
                 let params = LootParams { origin: some((p.body.x, p.body.y, p.body.z)), has_tool: true, tool: some(rod.copy()), this_entity: true, this: some(me), luck: luck }
-                for stack in self.roll_entity_loot_with(con, d, String("minecraft:gameplay/fishing"), params, 0) {
+                let batch = self.checked_loot_with(con, d, String("minecraft:gameplay/fishing"), params, 0, ENTITY_ITEM_DEPTH) else {
+                    if live {
+                        var back = self.take_entities(d)
+                        back.list.give_back_thrown(p)
+                        self.put_entities(d, back)
+                    } else {
+                        self.gone_hooks.push((d, p))
+                    }
+                    return none
+                }
+                for stack in batch {
                     if let s = stack {
                         caught.push(s.copy())
                     }
@@ -106987,7 +107019,7 @@ impl Network {
             }
             self.gone_hooks.push((d, p))
             self.prune_gone_hooks(con.player.fishing)
-            return wear
+            return some(wear)
         }
         p.body.removed = true
         var after = self.take_entities(d)
@@ -107019,7 +107051,7 @@ impl Network {
         // Its owner unlinked, `FishingHook.remove`, they who reel it in keeping theirs where it's
         // another's (CAL-1363).
         self.settle_hooks(mut con)
-        return wear
+        return some(wear)
     }
 
     // `FISHING_ROD_HOOKED` of a hook's owner, as `rod_hooked`: `con`, who reels it in, where

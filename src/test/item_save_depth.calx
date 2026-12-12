@@ -7,7 +7,7 @@ import nbt.tag.{Accounter, Tag}
 import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE}
 import plugin.registries.{PluginRegistries}
 import protocol.ids.{DATA_VERSION}
-import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCarriedItem}
+import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerRot, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCarriedItem}
 import protocol.state.{State}
 import protocol.wire.{Writer}
 import registry.components.{ItemCodecs}
@@ -304,10 +304,12 @@ fn loot_tables(v: Vanilla) -> Vanilla {
     let tool = #"{type:"minecraft:item",name:"minecraft:diamond",modifier:{type:"minecraft:copy_components",source:"tool",include:["test:raw"]}}"#
     let packed = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:copy_components",source:"block_entity",include:["minecraft:container"]}}"#
     let slot = #"{type:"minecraft:slots",slot_source:{type:"minecraft:slot_range",source:"this",slots:"hotbar.0"}}"#
-    for (name, entry) in [("blocks/dirt", tool), ("blocks/sunflower", tool), ("blocks/chest", packed), ("chests/abandoned_mineshaft", slot)] {
+    let nested = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[#{slot}]}}"#
+    for (name, entry) in [("blocks/dirt", String(tool)), ("blocks/sunflower", String(tool)), ("blocks/chest", String(packed)), ("chests/abandoned_mineshaft", String(slot)), ("chests/simple_dungeon", nested), ("carve/pumpkin", String(tool)), ("archaeology/desert_pyramid", String(tool))] {
         let id = regs.reloadable[place].id_named("minecraft:{name}")!
         var bytes = List<u8>()
-        parse(#"{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"}]},{rolls:1,entries:[#{entry}]}]}"#)!.write_any(mut bytes)!
+        let sibling = if name == "archaeology/desert_pyramid" { "" } else { #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"}]},"# }
+        parse(#"{pools:[#{sibling}{rolls:1,entries:[#{entry}]}]}"#)!.write_any(mut bytes)!
         regs.reloadable[place].contents[usize.wrap(id)] = bytes
     }
     return with_registries(v, regs)
@@ -359,8 +361,61 @@ fn forced_loot(v: Vanilla, rsa: RsaKey) {
     check_drops(folder, [inv.items[0].copy()!, parse(#"{id:"minecraft:coal",count:1}"#)!])
 }
 
-fn container_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: String, depth: i32, extra: i32) {
-    let folder = "build/test_container_roll_{kind}_{depth}_{extra}"
+fn interactions(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_interaction_depth_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("diamond", 505 + extra))
+    inv.items[1] = some(parse(#"{id:"minecraft:trial_key",count:1}"#)!)
+    inv.items[2] = some(stack("shears", 507 + extra))
+    inv.items[3] = some(stack("brush", 507 + extra))
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("summon marker 4 -60 4")
+    rig.console(#"setblock 1 -60 2 vault[vault_state=active]{config:{loot_table:"minecraft:chests/abandoned_mineshaft",key_item:{id:"minecraft:trial_key",count:1}}}"#)
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
+    rig.tick()
+    rig.console("setblock 2 -60 2 pumpkin")
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 2i16 }, State.Play))
+    rig.send(c, use_on(BlockPos { x: 2, y: -60, z: 2 }, 2))
+    rig.tick()
+    let pumpkin = if extra == 0 { "carved_pumpkin" } else { "pumpkin" }
+    assert(answer(mut rig, "execute if block 2 -60 2 {pumpkin}").contains("Test passed"), "carve {extra}")
+    rig.console("setblock 0 -60 2 stone")
+    rig.console(#"setblock 0 -59 2 suspicious_sand{LootTable:"minecraft:archaeology/desert_pyramid",LootTableSeed:42L}"#)
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 3i16 }, State.Play))
+    rig.send(c, packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: 10.0f32, flags: 1u8 }, State.Play))
+    rig.send(c, use_on(BlockPos { x: 0, y: -59, z: 2 }, 3))
+    rig.tick_n(6)
+    let dusted = 1 - extra
+    assert(answer(mut rig, "execute if block 0 -59 2 suspicious_sand[dusted={dusted}]").contains("Test passed"), "brush {extra}")
+    stopped(mut rig)
+    let format = ChunkFormat.new(v.registries.value)!
+    let sand = saved_block(folder, format, "minecraft:brushable_block")
+    let vault = saved_block(folder, format, "minecraft:vault")
+    let inventory = Inventory.read(player(folder), codecs)
+    var expected = List<Tag>()
+    if extra == 0 {
+        assert(sand["item"] == stack("diamond", 507), "lost archaeology item")
+        assert(inventory.items[1] == none, "key not consumed")
+        let Tag.Compound(server) = vault["server_data"] else panic("missing vault rewards")
+        let Tag.List(rewards) = server["items_to_eject"] else panic("missing queue")
+        assert(rewards.len() == 2 and rewards.contains(inv.items[0]!), "lost vault reward")
+        expected.extend([stack("diamond", 507), parse(#"{id:"minecraft:coal",count:1}"#)!])
+    } else {
+        assert(sand["LootTableSeed"] == Tag.Long(42) and sand.contains("LootTable"), "consumed archaeology loot")
+        assert(inventory.items == inv.items, "consumed key or wore tool")
+        if let Tag.Compound(server) = vault["server_data"] {
+            assert(not server.contains("items_to_eject") and not server.contains("rewarded_players"), "vault accepted invalid rewards")
+        }
+    }
+    check_drops(folder, expected)
+}
+
+fn container_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: String, depth: i32, extra: i32, nested: bool = false) {
+    let folder = "build/test_container_roll_{kind}_{depth}_{extra}_{nested}"
     var rig = saving(v, rsa, folder, true)
     var inv = Inventory.empty()
     inv.items[0] = some(stack("diamond", depth + extra))
@@ -368,10 +423,10 @@ fn container_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: String, dep
     let c = rig.join("Tester")
     rig.console("gamemode survival Tester")
     rig.console("summon marker 4 -60 4")
-    let table = "minecraft:chests/abandoned_mineshaft"
+    let table = if nested { "minecraft:chests/simple_dungeon" } else { "minecraft:chests/abandoned_mineshaft" }
     let tag = #"{LootTable:"#{table}",LootTableSeed:42L,CustomName:"Stash"}"#
     let cart = kind == "chest_minecart"
-    let passenger = cart and depth == 504
+    let passenger = cart and depth == 504 and not nested
     if cart {
         rig.console("summon chest_minecart 1.5 -60 1.5 {tag}")
         rig.tick()
@@ -426,7 +481,13 @@ fn container_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: String, dep
             _ = item.remove("Slot")
             stacks.push(Tag.Compound(item))
         }
-        assert(stacks.len() == 2 and stacks.contains(inv.items[0]!) and stacks.contains(parse(#"{id:"minecraft:coal",count:1}"#)!), "wrong {kind} loot")
+        let coal = parse(#"{id:"minecraft:coal",count:1}"#)!
+        assert(stacks.len() == 2 and stacks.contains(coal), "wrong {kind} loot")
+        if nested {
+            check_packed(codecs, stacks[if stacks[0] == coal { 1usize } else { 0usize }], inv.items[0]!)
+        } else {
+            assert(stacks.contains(inv.items[0]!), "lost {kind} loot")
+        }
     }
 }
 
@@ -819,7 +880,13 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let loot = loot_tables(v)
     forced_loot(loot, rsa)
+    for kind in ["chest", "chest_minecart"] {
+        // 502 fits the final slots. At 505 the modifier itself fails before a batch exists.
+        container_roll(loot, rsa, codecs, String(kind), 502, 0, true)
+        container_roll(loot, rsa, codecs, String(kind), 504, 1, true)
+    }
     for extra in 0..2 {
+        interactions(loot, rsa, codecs, extra)
         block_loot(loot, rsa, codecs, extra)
         container_roll(loot, rsa, codecs, "chest", 506, extra)
         container_roll(loot, rsa, codecs, "shulker_box", 503, extra)
