@@ -543,7 +543,7 @@ struct EntityStore {
     rows: List<Box<Entity?>?> = List<Box<Entity?>?>()
     turns: List<usize> = List<usize>()
     cursor: usize = 0
-    mail: List<EntityMail> = List<EntityMail>()
+    mail: List<(EntityMail, usize?)> = List<(EntityMail, usize?)>()
     worker: bool = false
     yielded: Box<MobEffect>? = none
 }
@@ -639,10 +639,15 @@ pub enum EntityMail {
     Area(i32, (i64, i64), Box<AreaEffect>)
 }
 
+// A redirect without a direction still transfers ownership.
+pub struct Redirect {
+    pub way: (f64, f64, f64)?
+}
+
 pub enum Impact {
-    Throw(PearlHit, str, f32, (f64, f64, f64)?)
-    Redirect((i64, i64)?, (f64, f64, f64)?)
-    Fireball(FireballHit, (f64, f64, f64)?)
+    Throw(PearlHit, str, f32, Redirect?)
+    Redirect((i64, i64)?, Redirect)
+    Fireball(FireballHit, Redirect?)
 }
 
 pub enum AreaEffect {
@@ -762,6 +767,8 @@ pub struct Entities {
     running: usize? = none
     pub combat_level: usize = 0
     pub delivering: usize? = none
+    // Index of a shooter resolved after the cut, scoped to this callback and its mail.
+    pub impact_owner: usize? = none
     pub sole_turn: bool = false
     pub commanding: bool = false
     pub dependency_rows: usize = 0
@@ -783,6 +790,7 @@ pub struct Entities {
     chunk_sections: Map<i64, List<i64>> = Map<i64, List<i64>>()
     // A crossing projectile queries nonlocal rows at their sections at the cut.
     cut_sections: Map<i64, List<i32>> = Map<i64, List<i32>>()
+    left_section: Set<i32> = Set<i32>()
     cut_chunks: Map<i64, List<i64>> = Map<i64, List<i64>>()
     /// With the rescue journal, the chunks an entity came into or went out of since it last took
     /// them, so the chunks an entity moves between are journaled together (CAL-1040).
@@ -1291,6 +1299,16 @@ impl Entities {
         if let player = self.area_players.find(id) {
             return if player.home != sender { some(player.uuid) } else { none }
         }
+        let i = self.remote_row(id) else return none
+        let row = self.stores[self.width + self.home[i]].rows[self.offset[i]] else return none
+        return some(uuid_of_entity(row.value!))
+    }
+
+    fn remote_row(self, id: i32) -> usize? {
+        let sender = self.running else return none
+        if self.commanding {
+            return none
+        }
         let owner = self.part_ids.get(id) ?? id
         let i = if let live = self.at.live.get(owner) {
             live
@@ -1298,11 +1316,22 @@ impl Entities {
             let (_, gone) = self.at.departed.get(owner) else return none
             gone
         }
-        if self.home[i] == sender {
-            return none
+        return if self.home[i] == sender { none } else { some(i) }
+    }
+
+    // After close_cut, read the same row as remote_impact, not the charge
+    // whose own turn may already have decremented its no-deflect counter.
+    pub fn can_redirect(self, id: i32) -> bool {
+        let remote = self.remote_row(id)
+        let i = remote ?? self.at.get(id) else return false
+        let store = if remote != none { self.width + self.home[i] } else { self.source(i) }
+        let row = self.stores[store].rows[self.offset[i]] else return false
+        if let Entity.Fireball(b) = row.value! {
+            if b.kind == WIND_CHARGE and b.no_deflect > 0 {
+                return false
+            }
         }
-        let row = self.stores[self.width + self.home[i]].rows[self.offset[i]] else return none
-        return some(uuid_of_entity(row.value!))
+        return self.redirectable_slot(row.value!, false)
     }
 
     pub fn impact_uuid(self, id: i32) -> (i64, i64)? {
@@ -1334,7 +1363,8 @@ impl Entities {
         let uuid = self.uuid_of(source) else return
         var pending = List<(ArrowHit, (i64, i64)?)>()
         for i in start..hits.len() {
-            let h = hits[i]
+            var h = hits[i]
+            h.redirect = self.can_redirect(h.target)
             var who = self.remote_impact(h.target) ?? self.impact_uuid(h.target)
             if h.player {
                 let player = self.area_players.find(h.target) else continue
@@ -1419,7 +1449,7 @@ impl Entities {
 
     pub fn mail(mut self, note: own EntityMail) {
         let k = self.running ?? self.combat_sender() else panic("entity mail outside an owner turn")
-        self.stores[k].mail.push(note)
+        self.stores[k].mail.push((note, self.impact_owner))
     }
 
     pub fn mail_area(mut self, id: i32, uuid: (i64, i64), effect: own AreaEffect) {
@@ -1428,8 +1458,8 @@ impl Entities {
 
     // A sender can yield at several player cuts. Keep its send order across
     // all of them, and drain before the barrier renumbers the stores.
-    pub fn take_mail(mut self, k: usize) -> List<EntityMail> {
-        var notes = List<EntityMail>()
+    pub fn take_mail(mut self, k: usize) -> List<(EntityMail, usize?)> {
+        var notes = List<(EntityMail, usize?)>()
         self.stores[k].mail.reverse()
         while let note = self.stores[k].mail.pop() {
             notes.push(note)
@@ -15137,7 +15167,9 @@ impl Entities {
                     }
                 }
             }
-            let rank = ranks.get(id) ?? (ranks.len() + n)
+            // Only the local view follows departures. A returning local is
+            // a new arrival, even when the section key is the same again.
+            let rank = if n < split and self.left_section.contains(id) { ranks.len() + n } else { ranks.get(id) ?? (ranks.len() + n) }
             order.push((key, rank, id))
         }
         order.sort()
@@ -22418,6 +22450,7 @@ impl Entities {
             self.at.departed.clear()
             self.cut_chunks.clear()
             self.cut_sections.clear()
+            self.left_section.clear()
             self.stores.truncate(self.width)
             for store in mut self.stores {
                 store.turns.clear()
@@ -22717,6 +22750,9 @@ impl Entities {
             index += 1
         }
         if index < self.sections[key].len() {
+            if not self.cut_sections.is_empty() {
+                self.left_section.insert(id)
+            }
             _ = self.sections[key].remove(index)
         }
         if self.sections[key].is_empty() {

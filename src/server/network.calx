@@ -145,7 +145,7 @@ import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCE
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -3868,6 +3868,7 @@ pub struct Network {
     // senders, but advance a distinct random stream for each sender.
     // A present key with no shooter is an unresolved UUID at the cut.
     shooters: Map<(usize, (i64, i64)), Shooter?> = Map<(usize, (i64, i64)), Shooter?>()
+    impact_owners: List<((i64, i64), Shooter?)> = List<((i64, i64), Shooter?)>()
     shooter_ids: Map<(usize, (i64, i64)), i32> = Map<(usize, (i64, i64)), i32>()
     combat_epoch: i64 = -1
     combat_asks: Asks = Asks()
@@ -27623,7 +27624,7 @@ impl Network {
             if self.shooter_ids.contains(key) or self.shooters.contains(key) {
                 continue
             }
-            var by = self.hit_owner(es, d, owner, id) else {
+            let by = self.snapshot_shooter(d, es, uuid, id) else {
                 // Self-ownership excludes only this projectile, not other
                 // projectiles that name it as their non-living owner.
                 if es.list.uuid_of(id) != owner {
@@ -27631,21 +27632,44 @@ impl Network {
                 }
                 continue
             }
-            by.remote = true
-            if es.list.uuid_of(by.id) == owner {
-                by.loot = some(self.shooter_subject(d, d, es.list, by))
-            } else {
-                for other in 0..self.entities.len() {
-                    if other != d and self.entities[other] != none and self.entities[other]!.list.uuid_of(by.id) == owner {
-                        let there = self.take_entities(other)
-                        by.loot = some(self.shooter_subject(d, other, there.list, by))
-                        self.put_entities(other, there)
-                        break
-                    }
-                }
-            }
             self.shooters.insert(key, some(by))
         }
+    }
+
+    fn snapshot_shooter(mut self, d: usize, es: LevelEntities, uuid: (i64, i64), id: i32) -> Shooter? {
+        var by = self.hit_owner(es, d, some(uuid), id) else return none
+        by.remote = true
+        if es.list.uuid_of(by.id) == some(uuid) {
+            by.loot = some(self.shooter_subject(d, d, es.list, by))
+        } else {
+            for other in 0..self.entities.len() {
+                if other != d and self.entities[other] != none and self.entities[other]!.list.uuid_of(by.id) == some(uuid) {
+                    let there = self.take_entities(other)
+                    by.loot = some(self.shooter_subject(d, other, there.list, by))
+                    self.put_entities(other, there)
+                    break
+                }
+            }
+        }
+        return some(by)
+    }
+
+    // A command or deflection can introduce an owner not named at begin_tick.
+    // Do not cache the result by UUID: another hit can see a later summon.
+    fn impact_owner(mut self, d: usize, es: LevelEntities, uuid: (i64, i64), id: i32) -> usize? {
+        let key = (d, uuid)
+        if self.shooters.contains(key) {
+            return none
+        }
+        if let player = self.shooter_ids.get(key) {
+            if self.shooter_gear[(d, player)].by != none {
+                return none
+            }
+        }
+        let by = self.snapshot_shooter(d, es, uuid, id)
+        let at = self.impact_owners.len()
+        self.impact_owners.push((uuid, by))
+        return some(at)
     }
 
     // A stand or non-living owner has a predicate subject even though it
@@ -27669,12 +27693,25 @@ impl Network {
     }
 
     fn missing_shooter(self, list: Entities, uuid: (i64, i64)) -> bool {
+        if list.delivering == none or list.combat_sender() == none {
+            return false
+        }
+        if let at = list.impact_owner {
+            if self.impact_owners[at].0 == uuid {
+                return self.impact_owners[at].1 == none
+            }
+        }
         let key = (list.combat_level, uuid)
-        return list.delivering != none and list.combat_sender() != none and self.shooters.contains(key) and self.shooters[key] == none
+        return self.shooters.contains(key) and self.shooters[key] == none
     }
 
     fn observed_shooter(self, list: Entities, uuid: (i64, i64)) -> Shooter? {
         let k = list.combat_sender() else return none
+        if let at = list.impact_owner {
+            if list.delivering != none and self.impact_owners[at].0 == uuid {
+                return self.impact_owners[at].1.copy()
+            }
+        }
         let seen = self.shooters.find((list.combat_level, uuid)) else return none
         let by = seen else return none
         if list.delivering == none and list.owner_slot(by.id) == some(k) {
@@ -27921,7 +27958,7 @@ impl Network {
                     es
                 }
             },
-            Impact.Redirect(owner, way) => if valid { self.redirect_along(es, target, owner, way) } else { es },
+            Impact.Redirect(owner, redirect) => if valid { self.redirect_along(es, target, owner, some(redirect)) } else { es },
         }
         self.put_entities(d, back)
         self.send_level_events(d)
@@ -28115,7 +28152,7 @@ impl Network {
             var notes = es.list.take_mail(k)
             self.put_entities(d, es)
             notes.reverse()
-            while let note = notes.pop() {
+            while let (note, owner) = notes.pop() {
                 // A resumed hit can itself send draws or awards. Drain these
                 // before the next hit, without entering a simulation turn.
                 let resumes = match note {
@@ -28125,6 +28162,7 @@ impl Network {
                 if resumes {
                     if let here = mut self.entities[d] {
                         here.list.delivering = some(k)
+                        here.list.impact_owner = owner
                     }
                 }
                 match note {
@@ -28173,6 +28211,7 @@ impl Network {
                 if resumes {
                     if let here = mut self.entities[d] {
                         here.list.delivering = none
+                        here.list.impact_owner = none
                         var more = here.list.take_mail(k)
                         while let sent = more.pop() {
                             notes.push(sent)
@@ -28187,6 +28226,7 @@ impl Network {
             }
         }
         self.shooters.clear()
+        self.impact_owners.clear()
         self.shooter_ids.clear()
         self.shooter_draws.clear()
         self.shooter_gear.clear()
@@ -30165,6 +30205,7 @@ impl Network {
         // The projectile itself may already be gone. Keep nested damage and
         // loot reads on the same shooter snapshot as the hit.
         let previous = all.list.observed_cause()
+        let previous_owner = all.list.impact_owner
         if all.list.sender() != none {
             let owner = match what {
                 Shown.Snowballed(h) => h.owner,
@@ -30177,9 +30218,11 @@ impl Network {
                 Shown.Splashed(h) => h.owner,
                 Shown.Fanged(h) => h.owner,
                 Shown.Dosed(h) => h.by.owner,
+                Shown.Shot(_, _) => all.list.projectile_owner(id).1,
                 _ => none,
             }
             if let u = owner {
+                all.list.impact_owner = self.impact_owner(d, all, u, id)
                 let cause = if let seen = self.shooters.find((d, u)) {
                     if let by = seen { some(by.id) } else { none }
                 } else {
@@ -30191,6 +30234,7 @@ impl Network {
             }
         }
         var back = self.show_one(all, d, id, what)
+        back.list.impact_owner = previous_owner
         back.list.observe_cause(previous)
         let shown = self.bursts_now(back, d)
         // What showing it granted the players, there and then (CAL-1240).
@@ -31359,9 +31403,12 @@ impl Network {
     // `show_one`'s `Shown.Fireballed`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_fireballed(mut self, es: own LevelEntities, d: usize, id: i32, struck: FireballHit) -> LevelEntities {
-        var way: (f64, f64, f64)? = none
+        var way: Redirect? = none
         if let target = struck.target {
-            way = if struck.kind == SHULKER_BULLET { some(normalize(struck.known.0, struck.known.1, struck.known.2)) } else { self.redirect_way(es.list, target, struck.owner) }
+            if es.list.can_redirect(target) {
+                let aim = if struck.kind == SHULKER_BULLET { some(normalize(struck.known.0, struck.known.1, struck.known.2)) } else { self.redirect_way(es.list, struck.owner) }
+                way = some(Redirect { way: aim })
+            }
             if let uuid = es.list.remote_impact(target) {
                 var all = es
                 var frozen = struck.copy()
@@ -31374,7 +31421,7 @@ impl Network {
         return self.fireball_impact(es, d, id, struck, way)
     }
 
-    fn fireball_impact(mut self, es: own LevelEntities, d: usize, id: i32, struck: FireballHit, way: (f64, f64, f64)?) -> LevelEntities {
+    fn fireball_impact(mut self, es: own LevelEntities, d: usize, id: i32, struck: FireballHit, way: Redirect?) -> LevelEntities {
         // A redirectable projectile it hit sent on first, `onRedirectProjectile`
         // (CAL-416).
         let sent = match struck.target {
@@ -36276,7 +36323,7 @@ impl Network {
         if is_mob {
             // What it holds, whose armor effectiveness the mob's ward takes (CAL-681).
             self.armor_weapon = held
-            let (back, _, _) = self.shoot_mob(all, d, target, source, damage, some(this), none, false, false, none)
+            let (back, _) = self.strike_mob(all, d, target, source, damage, this, captured)
             self.armor_weapon = none
             // `doPostAttackEffects`, hurt or not (CAL-547): what it wears, against the dragon.
             return self.mob_worn_on_mob(back, d, id, target, source.kind, captured)
@@ -36755,7 +36802,7 @@ impl Network {
         // owns it (CAL-416); it's hurt by nothing, so the arrow's turned back, or the trident.
         var all = if captured != none {
             let way = if shot.owner_redirects and shot.owner_aim != none { some(shot.owner_aim!.look) } else { none }
-            self.redirect_along(es, h.target, shot.owner, way)
+            self.redirect_along(es, h.target, shot.owner, if h.redirect { some(Redirect { way: way }) } else { none })
         } else {
             self.redirect(es, h.target, shot.owner)
         }
@@ -110212,22 +110259,22 @@ impl Network {
     // bullet went, `momentum`, `getKnownSpeed`, made a unit long, `MOMENTUM_DEFLECT` (CAL-700),
     // and theirs now.
     fn redirect(self, es: own LevelEntities, target: i32, owner: (i64, i64)?) -> LevelEntities {
-        let way = self.redirect_way(es.list, target, owner)
+        if not es.list.can_redirect(target) {
+            return es
+        }
+        let redirect = Redirect { way: self.redirect_way(es.list, owner) }
         var all = es
         if let uuid = all.list.remote_impact(target) {
-            all.list.mail(EntityMail.Impact(target, uuid, Box(Impact.Redirect(owner, way))))
+            all.list.mail(EntityMail.Impact(target, uuid, Box(Impact.Redirect(owner, redirect))))
             return all
         }
-        return self.redirect_along(all, target, owner, way)
+        return self.redirect_along(all, target, owner, some(redirect))
     }
 
     // Resolve at collision. A missing look transfers ownership without
     // changing velocity, even if the owner turns up before delivery.
-    fn redirect_way(self, list: Entities, target: i32, owner: (i64, i64)?) -> (f64, f64, f64)? {
+    fn redirect_way(self, list: Entities, owner: (i64, i64)?) -> (f64, f64, f64)? {
         let u = owner else return none
-        if list.remote_impact(target) == none and not list.redirects(target) {
-            return none
-        }
         if let slot = self.slot_of_uuid_anywhere(u) {
             let c = self.connections[slot] else return none
             return some(view_vector(c.player.x_rot, c.player.y_rot))
@@ -110240,11 +110287,9 @@ impl Network {
         return some(view_vector(m.living.body.x_rot, m.living.body.y_rot))
     }
 
-    fn redirect_along(self, es: own LevelEntities, target: i32, owner: (i64, i64)?, way: (f64, f64, f64)?) -> LevelEntities {
-        if not es.list.redirects(target) {
-            return es
-        }
-        let (back, _) = self.deflect_projectile(es, target, way, owner)
+    fn redirect_along(self, es: own LevelEntities, target: i32, owner: (i64, i64)?, redirect: Redirect?) -> LevelEntities {
+        let aim = redirect else return es
+        let (back, _) = self.deflect_projectile(es, target, aim.way, owner, true)
         return back
     }
 
@@ -110254,11 +110299,11 @@ impl Network {
     // `AIM_DEFLECT` or `MOMENTUM_DEFLECT`; `owner`'s now, `setOwner`, an ender pearl among its new
     // owner's pearls, `ThrownEnderpearl.setOwner`; and a hurting projectile's acceleration 0.1,
     // `AbstractHurtingProjectile.onDeflection`, as both deflect by an attack. Whether it was.
-    fn deflect_projectile(self, es: own LevelEntities, id: i32, way: (f64, f64, f64)?, owner: (i64, i64)?) -> (LevelEntities, bool) {
+    fn deflect_projectile(self, es: own LevelEntities, id: i32, way: (f64, f64, f64)?, owner: (i64, i64)?, checked: bool = false) -> (LevelEntities, bool) {
         var all = es
         if let lent = all.list.lend_fireball(id) {
             var ball = lent
-            if ball.kind == WIND_CHARGE and ball.no_deflect > 0 {
+            if not checked and ball.kind == WIND_CHARGE and ball.no_deflect > 0 {
                 all.list.give_back_fireball(ball)
                 return (all, false)
             }
@@ -110370,7 +110415,7 @@ impl Network {
     // `onHitEntity` of the thrown item `h` of the type `kind`, an ender pearl's or a snowball's
     // (CAL-201), its hit on the entity `target` hurting it by `amount`, as `pearl_hurts` says.
     fn thrown_hurts(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, damage: f32) -> LevelEntities {
-        let way = self.redirect_way(es.list, target, h.owner)
+        let way = if es.list.can_redirect(target) { some(Redirect { way: self.redirect_way(es.list, h.owner) }) } else { none }
         // Only the target's part waits. Land, hatch, sound and particles
         // still run before item_gone drops the tracker and scoreboard entry.
         if let uuid = es.list.remote_impact(target) {
@@ -110383,7 +110428,7 @@ impl Network {
         return self.throw_impact(es, d, h, target, kind_name, damage, way)
     }
 
-    fn throw_impact(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, damage: f32, way: (f64, f64, f64)?) -> LevelEntities {
+    fn throw_impact(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, damage: f32, way: Redirect?) -> LevelEntities {
         let amount = if kind_name == "minecraft:snowball" and es.list.is_species(target, BLAZE) { 3.0f32 } else { damage }
         // A redirectable projectile it hit sent on first, `onRedirectProjectile` (CAL-257).
         var all = self.redirect_along(es, target, h.owner, way)
