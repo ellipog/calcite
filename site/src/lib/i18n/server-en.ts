@@ -33,7 +33,7 @@ export interface ServerDict {
 		docs: string;
 	};
 	docPage: {
-		groups: { running: string; pluginsDone: string; pluginsDesign: string };
+		groups: { running: string; pluginsDone: string; pluginsDesign: string; reference: string };
 		colSetting: string;
 		colDefault: string;
 		colWhatItDoes: string;
@@ -261,7 +261,7 @@ export const SERVER_EN: ServerDict = {
 		docs: 'The docs',
 	},
 	docPage: {
-		groups: { running: 'Running a server', pluginsDone: 'Plugins', pluginsDesign: 'Plugins, in design' },
+		groups: { running: 'Running a server', pluginsDone: 'Plugins', pluginsDesign: 'Plugins, in design', reference: 'Plugin ABI reference' },
 		colSetting: 'Setting',
 		colDefault: 'Default',
 		colWhatItDoes: 'What it does',

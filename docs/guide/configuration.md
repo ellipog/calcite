@@ -105,9 +105,16 @@ Plugins go in `plugins/`, beside `server.properties`:
 
 | What | Loads as |
 | --- | --- |
-| `name.calcite` | A bundle: a zip with `plugin.toml`, `native/<system>.so`, `.dll` or `.dylib`, and optionally `plugin.wasm`, `src/`, `data/` and `assets/` |
+| `name.calcite` | A zip with `plugin.toml` and one or more builds: `plugin.wasm`, native libraries under `native/` or source under `src/`. `data/` and `assets/` are optional |
+| `name.wasm` | A loose WASM module with an optional `name.toml` manifest beside it |
 | `name.so`, `name.dll`, `name.dylib` | A native library, with its `plugin.toml` as `name.toml` beside it where it has one |
 | A folder with `plugin.toml` and `calx.toml` | Trusted source, built when `compile-source-plugins` is on or the server runs with `--dev`, and cached in `cache/plugins/` |
+
+Install a WASM plugin **one way only**: put `plugins/hello.calcite` with just `plugin.toml` and `plugin.wasm` at the root of the zip, or place `plugins/hello.wasm` and `plugins/hello.toml` side by side.
+
+Calcite prefers a native library matching the server's OS and CPU (for example, `native/linux-x64.so`). If the plugin ID isn't in `trusted-plugins`, Calcite refuses that bundle rather than falling back to WASM. With no native match, it uses `plugin.wasm` if present.
+
+Wasmtime is a shared library, separate from the plugin manifest. When the first WASM plugin loads, the server checks the file named by `CALCITE_WASMTIME`, then looks beside the server executable for `libwasmtime.so`, `wasmtime.dll` or `libwasmtime.dylib`. It doesn't download Wasmtime automatically.
 
 Bundles must have unique entry names and fit within 512 MiB both on disk and unpacked. Each unpacked entry is limited to 128 MiB, or 1 MiB for `plugin.toml`. A native plugin can log up to 128 lines and 64 KiB per call, counting line breaks within messages.
 
@@ -128,3 +135,11 @@ Opening a prebuilt native library can run code before Calcite can inspect it. On
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
+
+### Migrating plugin files
+
+If you upgrade from a version where the plugin file API used `plugins/<id>/` directly, Calcite won't move existing files for you.
+
+1. Stop the server and back up `plugins/`.
+2. Move only data files the plugin accesses through the file API to `plugins/<id>/files/`. Leave manifests (`plugin.toml`), binaries, configuration (`config.toml`) and SQLite databases (`plugin.sqlite`) in place.
+3. Preserve each relative path. For example, create `plugins/maps/files/tiles/` if needed and move `plugins/maps/tiles/spawn.json` to `plugins/maps/files/tiles/spawn.json`. If the destination exists, don't overwrite it. Compare both copies and resolve any differences before restarting.

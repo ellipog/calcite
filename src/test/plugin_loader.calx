@@ -6,7 +6,7 @@
 /// notices in all five languages, and source builds' hashes. Then, end to end with a calx that
 /// builds `--plugin` libraries: source plugins built and cached, a bundle and a loose library
 /// loaded in parallel and in dependency order, calls through the real host table, a runaway loop
-/// stopped by its fuel, a panic contained with its heap freed, auto-disable after 5 faults with
+/// and recursion stopped by fuel, a panic contained with its heap freed, auto-disable after 5 faults with
 /// its operator alert, an untrusted library refused and loaded once trusted, and a quarantined
 /// plugin and source builds turned off refused.
 module test.plugin_loader
@@ -1287,6 +1287,13 @@ fn spin() -> i32 {
     }
 }
 
+fn fib(n: u64) -> i32 {
+    if n < 2 {
+        return i32.wrap(n)
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
 fn grow(n: u64) -> i32 {
     var keep = List<String>()
     for i in 0..n {
@@ -1326,6 +1333,15 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     }
     if kind == 8 {
         return if registration.set(1, 42) { -1 } else { i32.wrap(registration.get(255) ?? -2) }
+    }
+    if kind == 9 {
+        var input: List<u8> = []
+        let n = abi.invocation_input(ctx, mut input)
+        if n < 0 {
+            return n
+        }
+        let result = fib(target)
+        return result + i32(input[0])
     }
     return 0
 }
@@ -1867,6 +1883,14 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
         let got = host2.call(i, "read", SCOPE_GLOBAL, Budget.Load, 8, 0, [])
         check(got.status == some(if i == 0 { 7 } else { 5 }), "two copies of the same native library have independent slots")
     }
+    // Exponential calls but only 36 levels deep. Keep the input allocation live across the stop.
+    host2.new_tick()
+    let recursive = host2.call(0, "fib", SCOPE_REGION, Budget.Tick, 9, 36, [1u8])
+    let rf = recursive.fault!
+    check(recursive.status == none and rf.kind == FaultKind.OutOfFuel and rf.report != none and host2.plugins[0].enabled, "recursive calls exhaust fuel: {rf.message}")
+    check(host2.plugins[0].guard.heap_used() == 0, "the recursive call's heap is freed")
+    host2.new_tick()
+    check(host2.call(0, "fib", SCOPE_REGION, Budget.Tick, 9, 8, [1u8]).status == some(22), "the same plugin answers after recursive fuel exhaustion")
     let callback: extern "C" fn(u64, u32) -> i32 = reenter
     let address = unsafe { u64(callback.addr()) }
     check(host2.call(2, "nested", SCOPE_GLOBAL, Budget.Tick, 99, address, [0u8; 10]).status == some(20), "a callback can reenter a bound export")

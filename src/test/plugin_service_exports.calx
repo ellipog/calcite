@@ -1,0 +1,174 @@
+/// Service discovery through the shared calcite_v1 dispatcher.
+module test.plugin_service_exports
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{
+    AbiHandle, CAPS_GRANTED, CAP_MESSAGING, CtxToken, FEATURES_ALL, FEATURE_SERVICES, FN_SERVICE_EXPORT,
+    FN_SERVICE_LOOKUP, HANDLE_SERVICE, HostV1, Memory, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT,
+    STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK,
+    STATUS_STALE_CONTEXT, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, dispatch,
+}
+import plugin.service_host.{ServiceHost, World}
+import std.bytes
+
+struct EmptyWorld {}
+
+impl World for EmptyWorld {
+    fn player_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn op_level(self, handle: u64) -> i32 {
+        return 0
+    }
+
+    fn entity_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? {
+        return none
+    }
+
+    fn world_name(self, handle: u64) -> String? {
+        return none
+    }
+}
+
+// The caller's strings followed by an eight-byte result cell.
+struct Buffer {
+    data: List<u8>
+}
+
+impl Memory for Buffer {
+    fn fits(self, ptr: u64, len: u64) -> bool {
+        let size = u64(self.data.len())
+        return ptr <= size and len <= size - ptr
+    }
+
+    fn read(self, ptr: u64, len: u64) -> List<u8>? {
+        if not self.fits(ptr, len) {
+            return none
+        }
+        return some(self.data[usize.wrap(ptr)..usize.wrap(ptr + len)])
+    }
+
+    fn write(mut self, ptr: u64, data: List<u8>) -> bool {
+        if not self.fits(ptr, u64(data.len())) {
+            return false
+        }
+        for i in 0..data.len() {
+            self.data[usize.wrap(ptr) + i] = data[i]
+        }
+        return true
+    }
+}
+
+fn invoke(h: ServiceHost, ctx: CtxToken, id: u32, fields: List<String>, want: i32) -> u64 {
+    var data = List<u8>()
+    var args = List<u64>()
+    for field in fields {
+        args.push(u64(data.len()))
+        args.push(u64(field.len()))
+        data.extend(field.to_bytes())
+    }
+    let cell = u64(data.len())
+    args.push(cell)
+    data.extend([0u8; 8])
+    var mem: dyn Memory = Buffer { data: data }
+    // A dyn HostV1 owns its value and doesn't expose begin/end. Dispatch on a snapshot.
+    var host: dyn HostV1 = h.copy()
+    let got = dispatch(mut host, mut mem, id, ctx, args)
+    let raw = bytes.u64_le(mem.read(cell, 8) ?? panic("missing result cell"), 0)
+    let handle = AbiHandle { raw: raw }
+    if got != want or (got == STATUS_OK and not handle.is(HANDLE_SERVICE)) or (got != STATUS_OK and raw != 0) {
+        panic("slot {id}: got {got}, expected {want}, handle {raw}")
+    }
+    return raw
+}
+
+fn publish(h: mut ServiceHost, ctx: CtxToken, name: str, version: str, want: i32) -> u64 {
+    let raw = invoke(h, ctx, FN_SERVICE_EXPORT, [String(name), String(version)], want)
+    if want == STATUS_OK or want == STATUS_CONFLICT {
+        var handle = AbiHandle { raw: 0 }
+        if h.service_export(ctx, String(name), String(version), mut handle) != want or handle.raw != raw {
+            panic("live export differs from dispatch")
+        }
+    }
+    return raw
+}
+
+fn lookup(h: ServiceHost, ctx: CtxToken, provider: str, req: str, want: i32) -> u64 {
+    return invoke(h, ctx, FN_SERVICE_LOOKUP, [String(provider), String("homes.count"), String(req)], want)
+}
+
+pub fn main() {
+    var h = ServiceHost.new(String("service-test"), String("service-test/plugins"), 1, false, EmptyWorld {})
+    for id in ["alpha", "beta", "reader"] {
+        _ = h.add_plugin(String(id), "service-test/plugins/{id}", CAPS_GRANTED)
+    }
+    let reader = h.begin(String("reader"), SCOPE_REGION, some(1), false, [])
+    let load = h.begin(String("alpha"), SCOPE_GLOBAL, none, true, [])
+    let other = h.begin(String("beta"), SCOPE_GLOBAL, none, true, [])
+    for name in ["", ".count", "homes..count", "homes.", "homes/count", "homes count"] {
+        _ = publish(mut h, load, name, "1", STATUS_BAD_ARGUMENT)
+        _ = invoke(h, reader, FN_SERVICE_LOOKUP, [String("alpha"), String(name), String("*")], STATUS_BAD_ARGUMENT)
+    }
+    _ = publish(mut h, load, "homes.count", "wrong", STATUS_BAD_ARGUMENT)
+    _ = lookup(h, reader, "bad.id", "*", STATUS_BAD_ARGUMENT)
+    _ = lookup(h, reader, "alpha", ">=1,", STATUS_BAD_ARGUMENT)
+    _ = lookup(h, reader, "missing", "*", STATUS_NOT_FOUND)
+    let metadata = "a".repeat(127)
+    _ = invoke(h, load, FN_SERVICE_EXPORT, [String("large"), "1+{metadata}"], STATUS_BAD_ARGUMENT)
+    _ = invoke(h, reader, FN_SERVICE_LOOKUP, [String("alpha"), String("homes.count"), " ".repeat(257)], STATUS_BAD_ARGUMENT)
+    let first = publish(mut h, load, "homes.count", "1.3.2", STATUS_OK)
+    _ = publish(mut h, load, "homes.count", "2", STATUS_CONFLICT)
+    let second = publish(mut h, other, "homes.count", "2", STATUS_OK)
+    _ = lookup(h, reader, "alpha", "*", STATUS_NOT_FOUND)
+    _ = h.end(load)
+    _ = h.end(other)
+    if first == second or lookup(h, reader, "alpha", "^1.2", STATUS_OK) != first or lookup(h, reader, "beta", ">=2, <3", STATUS_OK) != second {
+        panic("provider or version mismatch")
+    }
+    _ = lookup(h, reader, "alpha", "^2", STATUS_NOT_FOUND)
+    _ = publish(mut h, load, "another", "1", STATUS_STALE_CONTEXT)
+    let global = h.begin(String("reader"), SCOPE_GLOBAL, none, false, [])
+    _ = publish(mut h, global, "another", "1", STATUS_WRONG_PHASE)
+    _ = publish(mut h, reader, "another", "1", STATUS_WRONG_SCOPE)
+    let failed = h.begin(String("alpha"), SCOPE_GLOBAL, none, true, [])
+    _ = publish(mut h, failed, "homes.count", "2", STATUS_CONFLICT)
+    _ = publish(mut h, failed, "pending", "1", STATUS_OK)
+    h.abort(failed)
+    _ = invoke(h, reader, FN_SERVICE_LOOKUP, [String("alpha"), String("pending"), String("*")], STATUS_NOT_FOUND)
+    let interrupted = h.begin(String("alpha"), SCOPE_GLOBAL, none, true, [])
+    _ = publish(mut h, interrupted, "pending", "1", STATUS_OK)
+    h.remove_plugin(String("alpha"))
+    _ = lookup(h, reader, "alpha", "*", STATUS_NOT_FOUND)
+    _ = h.add_plugin(String("alpha"), String("service-test/plugins/alpha"), CAPS_GRANTED)
+    _ = publish(mut h, interrupted, "another", "1", STATUS_STALE_CONTEXT)
+    let next = h.begin(String("alpha"), SCOPE_GLOBAL, none, true, [])
+    let replacement = publish(mut h, next, "homes.count", "1.3.2", STATUS_OK)
+    for i in 1..256 {
+        var handle = AbiHandle { raw: 0 }
+        if h.service_export(next, "service{i}", String("1"), mut handle) != STATUS_OK {
+            panic("service {i} refused")
+        }
+    }
+    _ = publish(mut h, next, "overflow", "1", STATUS_BUDGET_EXCEEDED)
+    _ = h.end(next)
+    if replacement == first or lookup(h, reader, "alpha", "*", STATUS_OK) != replacement or lookup(h, reader, "beta", "*", STATUS_OK) != second {
+        panic("unload replaced the wrong handle")
+    }
+    let denied = h.begin(String("reader"), SCOPE_GLOBAL, none, true, [])
+    h.set_features(FEATURES_ALL & ~(1u64 << u64(FEATURE_SERVICES)))
+    _ = lookup(h, reader, "alpha", "*", STATUS_UNSUPPORTED)
+    _ = publish(mut h, denied, "another", "1", STATUS_UNSUPPORTED)
+    h.set_features(FEATURES_ALL)
+    h.revoke(String("reader"), CAP_MESSAGING)
+    _ = lookup(h, reader, "alpha", "*", STATUS_MISSING_CAPABILITY)
+    _ = publish(mut h, denied, "another", "1", STATUS_MISSING_CAPABILITY)
+    _ = h.end(reader)
+    _ = lookup(h, reader, "alpha", "*", STATUS_STALE_CONTEXT)
+    h.stop()
+    println("ok")
+}

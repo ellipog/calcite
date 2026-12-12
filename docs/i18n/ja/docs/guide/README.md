@@ -29,3 +29,4 @@ Linux と macOS では、新しいビルドへの再起動中でもプレイヤ�
 7. [録画とリプレイ](recording.md)
 8. [ワールドとバニラ互換性](vanilla.md)
 9. [プロファイリング](profiling.md)
+10. [初めての Calx ネイティブプラグイン](../plugins/first-plugin.md)

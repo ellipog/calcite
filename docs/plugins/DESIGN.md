@@ -162,7 +162,7 @@ pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Handlers for one event share a priority and run in field order. The host sends the event ID, not a separate ID for each handler.
+Handlers for one event can use different priorities. The SDK subscribes once per priority and runs matching handlers in field order. For a single priority the callback target remains the event ID. For multiple priorities the high 32 bits hold the priority plus one and the low 32 bits hold the event ID.
 
 ## 5. Four-tier extensibility surface
 
@@ -214,6 +214,8 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
 - **Scheduling and messaging:** region-bound delayed/repeating tasks on players/entities/chunks (follow owner across regions); global `@every` timers; deterministic `std.mail` messages (`offline: keep`, `region_at(load: true|false)`).
 
 ### Tier 4: `.calcite` bundle format, capabilities, dev source compilation, and safety budgets (`CAL-1563`)
+
+See [Packaging a native plugin](packaging.md) for commands to create and inspect a bundle.
 
 - **Bundle format (`.calcite`):** standard ZIP archive containing:
   ```text

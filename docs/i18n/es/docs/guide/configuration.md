@@ -105,9 +105,16 @@ Los plugins van en `plugins/`, junto a `server.properties`:
 
 | Qué | Se carga como |
 | --- | --- |
-| `name.calcite` | Un paquete: un zip con `plugin.toml`, `native/<sistema>.so`, `.dll` o `.dylib`, y opcionalmente `plugin.wasm`, `src/`, `data/` y `assets/` |
+| `name.calcite` | Un zip con `plugin.toml` y al menos una de estas opciones: `plugin.wasm`, bibliotecas nativas en `native/` o código fuente en `src/`. `data/` y `assets/` son opcionales |
+| `name.wasm` | Un módulo WASM suelto con un manifiesto opcional `name.toml` a su lado |
 | `name.so`, `name.dll`, `name.dylib` | Una biblioteca nativa, con su `plugin.toml` como `name.toml` al lado si lo tiene |
 | Una carpeta con `plugin.toml` y `calx.toml` | Código fuente de confianza, que se compila si `compile-source-plugins` está activado o el servidor arranca con `--dev`, y se guarda en `cache/plugins/` |
+
+Para instalar un plugin WASM, elige **una sola opción**: coloca `plugins/hello.calcite` con solo `plugin.toml` y `plugin.wasm` en la raíz del zip, o coloca juntos `plugins/hello.wasm` y `plugins/hello.toml`.
+
+Calcite da prioridad a la biblioteca nativa que coincida con el sistema operativo y la CPU del servidor (por ejemplo, `native/linux-x64.so`). En ese caso, si el ID del plugin no figura en `trusted-plugins`, Calcite rechaza el paquete en vez de usar WASM. Si no hay coincidencia, usa `plugin.wasm` si está disponible.
+
+Wasmtime es una biblioteca compartida, independiente del manifiesto del plugin. Al cargar el primer plugin WASM, el servidor busca primero el archivo indicado por `CALCITE_WASMTIME` y después `libwasmtime.so`, `wasmtime.dll` o `libwasmtime.dylib` junto al ejecutable del servidor. No descarga Wasmtime automáticamente.
 
 Los nombres de las entradas del paquete no pueden repetirse. El límite es de 512 MiB tanto en disco como una vez descomprimido, con un máximo de 128 MiB por entrada y 1 MiB para `plugin.toml`. Un plugin nativo puede registrar hasta 128 líneas y 64 KiB por llamada, contando los saltos de línea dentro de los mensajes.
 
@@ -128,3 +135,11 @@ Abrir una biblioteca nativa precompilada puede ejecutar código antes de que Cal
 Durante el desarrollo, añade a `trusted-source-plugins` solo los ID de los plugins cuyo código fuente sea de confianza, separados por comas. Esto permite compilar con `--safe-only` sin conceder permisos adicionales ni autorizar bibliotecas precompiladas. No es un entorno aislado: incluso un módulo auxiliar puede escribir archivos o detener el servidor. Si el código usa `unsafe`, `extern`, C (`[c]`) o dependencias adicionales, requiere `trusted-plugins` en su lugar.
 
 Ni `--dev` ni `compile-source-plugins` cambian la lista de confianza. Calcite la comprueba para las carpetas, el código de los paquetes y las compilaciones en caché, y coteja las bibliotecas en caché con el registro de compilación. Mantén `plugins/` y `cache/plugins/` bajo el control del servidor. Si un plugin provoca la caída del servidor, queda en cuarentena hasta que ejecutes `quarantine release <id>`.
+
+### Migración de archivos de plugins {#migrating-plugin-files}
+
+Si actualizas desde una versión en la que la API de archivos de los plugins usaba directamente `plugins/<id>/`, Calcite no moverá los archivos existentes de forma automática.
+
+1. Detén el servidor y haz una copia de seguridad de `plugins/`.
+2. Mueve a `plugins/<id>/files/` solo los archivos de datos a los que el plugin accede mediante la API de archivos. Deja en su sitio los manifiestos (`plugin.toml`), los binarios, la configuración (`config.toml`) y las bases de datos SQLite (`plugin.sqlite`).
+3. Conserva cada ruta relativa. Por ejemplo, crea `plugins/maps/files/tiles/` si hace falta y mueve `plugins/maps/tiles/spawn.json` a `plugins/maps/files/tiles/spawn.json`. Si el archivo de destino ya existe, no lo sobrescribas. Compara ambas copias y resuelve las diferencias antes de reiniciar el servidor.
