@@ -1,0 +1,163 @@
+/// Exercise the same SDK and plain v1 subscriptions through both loader backends.
+module test.plugin_events
+
+import plugin.abi_v1.{EVENT_PLAYER_MOVE_BLOCK, SCOPE_GLOBAL, SCOPE_REGION}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+
+const MIXED: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "zeta")
+pub struct Mixed {
+    second_phase: FirstNormal
+    last: Watch
+    first: Early
+    same_phase: SecondNormal
+    late: Late
+}
+
+@on("player_move_block", priority: Priority.Early)
+pub fn early(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "early {try ctx.event_cancelled()}")
+    try Event.cancel(ctx, true)
+}
+
+@on("player_move_block")
+pub fn second_normal(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "second {try ctx.event_cancelled()}")
+}
+
+@on("player_move_block")
+pub fn first_normal(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "first {try ctx.event_cancelled()}")
+    try Event.cancel(ctx, false)
+}
+
+@on("player_move_block", priority: Priority.Late)
+pub fn late(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "late {try ctx.event_cancelled()}")
+    try Event.cancel(ctx, true)
+}
+
+@on("player_move_block", priority: Priority.Observe)
+pub fn watch(ctx: RegionCtx, _e: Event) ! AbiError {
+    if let err(failure) = Event.cancel(ctx, false) {
+        if failure.code == STATUS_DENIED {
+            try ctx.log(LOG_LEVEL_INFO, "observe {try ctx.event_cancelled()}")
+        }
+    }
+}
+"#
+
+const LEGACY: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_EVENT, EVENT_PLAYER_MOVE_BLOCK, LOG_LEVEL_INFO, PRIORITY_NORMAL}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var handle = 0u64
+    return abi.event_subscribe(ctx, EVENT_PLAYER_MOVE_BLOCK, PRIORITY_NORMAL, mut handle)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind != CALL_KIND_EVENT or target != u64(EVENT_PLAYER_MOVE_BLOCK) { return -1 }
+    if len > 2 {
+        if abi.event_cancel(ctx, true) != 0 { return 0 }
+        return -1
+    }
+    return abi.log(ctx, LOG_LEVEL_INFO, "legacy {abi.event_cancelled(ctx)}")
+}
+"#
+
+fn build(dir: String, calx: String, id: str, code: str, deps: str, wasm: bool) {
+    let src = join(dir.copy(), String(id))
+    make_dir_all(src.copy())!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src.copy(), "{id}.calx"), String(code))!
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = ["build"]
+    if wasm {
+        args.push("--target")
+        args.push("wasm32")
+    } else {
+        args.push("--plugin")
+    }
+    args.extend(["{id}.calx", String("-o"), join(dir.copy(), "plugins/{id}.{ext}")])
+    let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    assert(result.status.success(), "{result.text()}{result.error_text()}")
+    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\"]\n{deps}")!
+}
+
+fn exercise(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["alpha", "zeta"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == [String("zeta"), String("alpha")], "dependency order: {host.load_order}")
+    let input: List<u8> = [10, 0]
+    assert(not host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_GLOBAL, input), "wrong scope")
+    for fault in [false, true] {
+        host.new_tick()
+        // With a field in the input the legacy handler cancels, then fails. Late
+        // must still see the outcome of the last successful handler.
+        let data: List<u8> = if fault { [10, 1, 0, 1, 120, 1, 0] } else { input.copy() }
+        let cancelled = host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, data)
+        assert(cancelled, "late cancellation survives observe")
+        var lines = List<String>()
+        var faults = List<String>()
+        for n in host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { faults.push(f.plugin.copy()) }
+        }
+        let middle = if fault { "" } else { "legacy 0, " }
+        assert(lines.join(", ") == "early false, first true, second false, {middle}late false, observe true", "event order: {lines}")
+        assert(if fault { faults == [String("alpha")] } else { faults.is_empty() }, "faults: {faults}")
+    }
+    host.shutdown()
+    assert(not host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, input), "unloaded")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_EVENT_NATIVE_DIR") {
+        exercise(dir)
+        return
+    }
+    let calx = variable("CALX") ?? which("calx") else {
+        println("no calx, skipping plugin event checks")
+        return
+    }
+    for wasm in [false, true] {
+        if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) {
+            println("WASM event checks skipped: need wasm-ld and Wasmtime")
+            continue
+        }
+        let dir = temp_dir()!
+        make_dir_all(join(dir.copy(), "plugins"))!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir, calx, "zeta", MIXED, "", wasm)
+        build(dir, calx, "alpha", LEGACY, "[dependencies]\nzeta = \"*\"", wasm)
+        if wasm {
+            exercise(dir)
+        } else {
+            // The child releases mapped DLLs before the parent removes the fixtures.
+            let child = Command.new(current_exe()).arg("plugin_events").env("CALCITE_EVENT_NATIVE_DIR", dir.copy()).output()!
+            assert(child.status.success(), "{child.text()}{child.error_text()}")
+        }
+        remove_dir_all(dir)!
+        println(if wasm { "WASM events ok" } else { "native events ok" })
+    }
+    println("ok")
+}

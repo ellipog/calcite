@@ -8,7 +8,7 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import registry.registries.{Registries}
@@ -78,6 +78,7 @@ pub struct LogLine {
 }
 
 pub struct Registration {
+    pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
     pub hooks: Declarations
     next_subscription: u32 = 0
@@ -103,7 +104,13 @@ impl NetCall {
     }
 }
 
+pub struct EventCall {
+    pub cancelled: bool
+    pub writable: bool
+}
+
 pub struct Effects {
+    pub cancelled: bool? = none
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
@@ -117,6 +124,7 @@ pub struct Bindings {
     pub next_subscription: u32 = 0
     pub plugin: u32
     pub net: NetCall = NetCall()
+    pub event: EventCall? = none
 }
 
 impl Bindings {
@@ -446,6 +454,55 @@ impl HostV1 for CoreHost {
         } else { panic("no load") }
         out = h
         return leave(s, e, status)
+    }
+
+    fn event_subscribe(mut self, ctx: CtxToken, event: u32, priority: u32, out: mut AbiHandle) -> i32 {
+        let info = event_info(event) else return STATUS_UNSUPPORTED
+        if self.has_feature(ctx, info.feature) == 0 { return STATUS_UNSUPPORTED }
+        if priority > PRIORITY_OBSERVE { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.registration()
+        let status = if let reg = mut e.value.load {
+            let mask = reg.events.get(event) ?? 0
+            let bit = 1u32 << priority
+            if mask & bit != 0 {
+                STATUS_CONFLICT
+            } else {
+                reg.events.insert(event, mask | bit)
+                out = AbiHandle.make(HANDLE_SUBSCRIPTION, reg.next_subscription, 1)
+                reg.next_subscription += 1
+                STATUS_OK
+            }
+        } else { panic("no load") }
+        return leave(s, e, status)
+    }
+
+    fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let call = s.value.bindings?.event else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        if not call.writable { return leave(s, e, STATUS_DENIED) }
+        e.value.cancelled = some(cancelled)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn event_cancelled(mut self, ctx: CtxToken) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let call = s.value.bindings?.event else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let e = s.value.changes()
+        let cancelled = e.value.cancelled ?? call.cancelled
+        return leave(s, e, if cancelled { 1 } else { 0 })
     }
 
     fn packet_intercept(mut self, ctx: CtxToken, state: u32, direction: u32, packet: u32, priority: u32, out: mut AbiHandle) -> i32 {
