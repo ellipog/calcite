@@ -1,0 +1,166 @@
+module test.plugin_mail_snapshot
+
+import java.uuid.{Uuid}
+import plugin.services.{Finder, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, PostSnapshot, Target}
+
+struct Locations {
+    joined: bool = false
+    loaded: bool = false
+}
+
+impl Finder for Locations {
+    fn place_of(self, target: Target) -> Place {
+        return match target {
+            Target.Player(_) => if self.joined { Place.Region(42) } else { Place.Offline },
+            Target.Chunk(_, _, _) => if self.loaded { Place.Region(7) } else { Place.Unloaded },
+            Target.Global => Place.Global,
+            Target.Entity(_) => Place.Gone,
+        }
+    }
+}
+
+fn player() -> Message {
+    return Message {
+        plugin: String("homes"), from_plugin: String("chat"), target: Target.Player(Uuid.new(17, 23)),
+        channel: 91, payload: [0, 255, 1], flags: KEEP_OFFLINE,
+    }
+}
+
+fn chunk(x: i32) -> Message {
+    var m = player()
+    m.target = Target.Chunk(String("world"), x, -9)
+    m.flags = LOAD_CHUNK | KEEP_OFFLINE
+    return m
+}
+
+fn continuation() {
+    var live = Post.new()
+    var both = player()
+    both.flags |= LOAD_CHUNK
+    live.send(some(5), chunk(-2))
+    live.send(some(0), both.copy())
+    live.send(none, player())
+    live.send(none, player())
+    live.send(some(5), chunk(-2))
+    live.send(some(5), chunk(6))
+    var gone = player()
+    gone.target = Target.Entity(Uuid.new(1, 2))
+    live.send(none, gone)
+    assert(live.deliver(Locations {}).is_empty())
+    let saved = live.snapshot() ?? panic("drained post refused")
+    assert(saved.dropped == 1 and saved.kept.len() == 6)
+    var resumed = Post.new()
+    resumed.send(none, chunk(100))
+    _ = resumed.deliver(Locations {})
+    assert(resumed.restore(saved))
+    assert(resumed.dropped == 1 and resumed.waiting() == 6)
+    assert(resumed.chunks_to_load() == [(String("world"), -2, -9), (String("world"), 6, -9)])
+    assert(live.chunks_to_load() == resumed.chunks_to_load())
+
+    live.send(none, player())
+    resumed.send(none, player())
+    let joined = Locations { joined: true }
+    let players = resumed.deliver(joined)
+    assert(players == live.deliver(joined))
+    assert(players.len() == 4 and players[0].message == player() and players[0].from == none)
+    assert(players[1] == players[0] and players[3] == players[0])
+    assert(players[2].from == some(0) and players[2].message == both and players[2].to == Place.Region(42))
+    let loaded = Locations { loaded: true }
+    let chunks = resumed.deliver(loaded)
+    assert(chunks == live.deliver(loaded))
+    assert(chunks.len() == 3 and chunks[0] == chunks[1] and chunks[2].message == chunk(6))
+    assert(chunks[0].from == some(5) and chunks[0].to == Place.Region(7))
+    assert(resumed.waiting() == 0 and resumed.chunks_to_load().is_empty())
+    for name in ["homes", "chat"] {
+        assert(resumed.restore(saved))
+        var other = player()
+        other.plugin = String("maps")
+        other.from_plugin = String("world")
+        resumed.send(none, other.copy())
+        _ = resumed.deliver(Locations {})
+        resumed.drop_plugin(String(name))
+        assert(resumed.waiting() == 1 and resumed.dropped == 1)
+        assert(resumed.deliver(joined)[0].message == other)
+    }
+}
+
+fn unsettled(from: u32?) {
+    var post = Post.new()
+    post.send(none, chunk(4))
+    _ = post.deliver(Locations {})
+    post.send(from, player())
+    assert(post.snapshot() == none)
+    assert(not post.restore(PostSnapshot { kept: [], dropped: 99 }))
+    assert(post.waiting() == 2 and post.dropped == 0)
+    let mail = post.deliver(Locations { joined: true, loaded: true })
+    assert(mail.len() == 2 and mail[0].message == chunk(4))
+    assert(mail[1].from == from and mail[1].message == player())
+    assert(post.snapshot() != none)
+}
+
+fn refuse(saved: PostSnapshot) {
+    var post = Post.new()
+    post.send(some(3), chunk(8))
+    _ = post.deliver(Locations {})
+    let before = post.snapshot()
+    assert(not post.restore(saved))
+    assert(post.snapshot() == before and post.waiting() == 1 and post.dropped == 0)
+    assert(post.deliver(Locations { loaded: true })[0].message == chunk(8))
+}
+
+fn invalid() {
+    var bad = player()
+    for flags in [0u32, LOAD_CHUNK, KEEP_OFFLINE | 4] {
+        bad.flags = flags
+        refuse(PostSnapshot { kept: [(none, player()), (some(3), bad.copy())], dropped: 9 })
+    }
+    var post = Post.new()
+    post.send(none, bad.copy())
+    _ = post.deliver(Locations {})
+    assert(post.snapshot() == none and post.waiting() == 1)
+    assert(post.deliver(Locations { joined: true })[0].message == bad)
+    bad.flags = KEEP_OFFLINE
+    for target in [Target.Global, Target.Entity(Uuid.new(0, 1)), Target.Chunk(String("world"), 1, 2)] {
+        bad.target = target.copy()
+        refuse(PostSnapshot { kept: [(none, bad.copy())], dropped: 9 })
+    }
+}
+
+fn quota(bytes: bool) {
+    var live = Post.new()
+    let count = if bytes { 8usize } else { MAX_RETAINED }
+    for i in 0..count {
+        var m = player()
+        m.channel = u32.wrap(i)
+        if bytes {
+            m.payload = [0u8; 1048576]
+        }
+        live.send(none, m)
+    }
+    _ = live.deliver(Locations {})
+    var saved = live.snapshot() ?? panic("at quota")
+    var resumed = Post.new()
+    assert(resumed.restore(saved))
+    var extra = player()
+    extra.payload = [1]
+    saved.kept.push((none, extra.copy()))
+    saved.dropped = 99
+    refuse(saved)
+    live.send(none, extra.copy())
+    resumed.send(none, extra)
+    _ = live.deliver(Locations {})
+    _ = resumed.deliver(Locations {})
+    assert(resumed.waiting() == count and resumed.dropped == 1 and live.dropped == 1)
+    let joined = Locations { joined: true }
+    assert(resumed.deliver(joined) == live.deliver(joined))
+}
+
+pub fn main() {
+    continuation()
+    unsettled(none)
+    unsettled(some(0))
+    invalid()
+    quota(false)
+    quota(true)
+    println("ok")
+}
