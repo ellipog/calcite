@@ -1,85 +1,42 @@
-/// Worker-owned SQLite connections. std.sqlite does not expose open flags or an authorizer.
+/// Worker-owned SQLite connections. Only the cancellation token crosses threads.
 module plugin.local_sql
 
+import std.env.{os}
 import std.fs.{Kind, kind, make_dir_all}
 import std.path
-import std.sqlite.{Value, version}
+import std.sqlite.{Cancellation, Database as Connection, Limit, SqliteError, Statement, Value}
 import std.text.mutf8
 import std.thread.{Task}
 
 pub const MAX_STATEMENT: usize = 1048576
 pub const MAX_PARAMS: usize = 1024
 
-extern "C" {
-    fn sqlite3_open_v2(file: *const u8, out: **u8, flags: i32, vfs: *const u8) -> i32
-    fn sqlite3_close_v2(db: *u8) -> i32
-    fn sqlite3_exec(db: *u8, sql: *const u8, callback: *u8, data: *u8, error: *u8) -> i32
-    fn sqlite3_set_authorizer(db: *u8, check: extern "C" fn(*u8, i32, *const u8, *const u8, *const u8, *const u8) -> i32, data: *u8) -> i32
-    fn sqlite3_busy_timeout(db: *u8, ms: i32) -> i32
-    fn sqlite3_limit(db: *u8, category: i32, limit: i32) -> i32
-    fn sqlite3_interrupt(db: *u8)
-    fn sqlite3_errmsg(db: *u8) -> *const u8
-    fn sqlite3_last_insert_rowid(db: *u8) -> i64
-    fn sqlite3_prepare_v2(db: *u8, sql: *const u8, n: i32, stmt: **u8, tail: **const u8) -> i32
-    fn sqlite3_finalize(stmt: *u8) -> i32
-    fn sqlite3_bind_parameter_count(stmt: *u8) -> i32
-    fn sqlite3_bind_null(stmt: *u8, i: i32) -> i32
-    fn sqlite3_bind_int64(stmt: *u8, i: i32, v: i64) -> i32
-    fn sqlite3_bind_double(stmt: *u8, i: i32, v: f64) -> i32
-    fn sqlite3_bind_text(stmt: *u8, i: i32, v: *const u8, n: i32, destructor: *u8) -> i32
-    fn sqlite3_bind_blob(stmt: *u8, i: i32, v: *const u8, n: i32, destructor: *u8) -> i32
-    fn sqlite3_step(stmt: *u8) -> i32
-    fn sqlite3_column_count(stmt: *u8) -> i32
-    fn sqlite3_stmt_readonly(stmt: *u8) -> i32
-    fn sqlite3_column_type(stmt: *u8, col: i32) -> i32
-    fn sqlite3_column_int64(stmt: *u8, col: i32) -> i64
-    fn sqlite3_column_double(stmt: *u8, col: i32) -> f64
-    fn sqlite3_column_blob(stmt: *u8, col: i32) -> *const u8
-    fn sqlite3_column_bytes(stmt: *u8, col: i32) -> i32
-}
-
-// Calx builds SQLite without progress callbacks. Only sqlite3_interrupt crosses
-// threads, and query joins the timer before the connection can be reused or closed.
-struct Timer {
-    db: *u8
+struct Watch {
+    token: Cancellation
     cancel: Receiver<bool>
 }
 
-unsafe impl Send for Timer {}
-
-impl Task for Timer {
+impl Task for Watch {
     fn run(own self) {
-        var timer = self
-        // True cancels, false disarms. Repeat if an interrupt fell between
-        // prepare and step, when SQLite has no active VM to interrupt.
-        var delay: u64 = 500000000
-        while unsafe { timer.cancel.wait_for(delay) } != some(false) {
-            unsafe { sqlite3_interrupt(timer.db) }
-            delay = 1000000
+        var watch = self
+        if watch.cancel.wait() == some(true) {
+            watch.token.cancel()
         }
     }
 }
 
-// ATTACH also covers the destination SQLite opens internally for VACUUM INTO.
-// Disallow PRAGMAs and virtual tables that could change process or filesystem settings.
-@export_c
-fn calcite_sql_authorize(data: *u8, action: i32, a: *const u8, b: *const u8, db: *const u8, trigger: *const u8) -> i32 {
-    unsafe {
-        _ = data
-        _ = a
-        _ = b
-        _ = db
-        _ = trigger
-    }
-    return match action {
-        19 | 24 | 25 | 29 | 30 => 1,
-        _ => 0,
-    }
+fn configure(db: Connection) ! SqliteError {
+    try db.set_busy_timeout(100)
+    _ = try db.set_limit(Limit.Length, 16777216)
+    _ = try db.set_limit(Limit.SqlLength, i32.wrap(MAX_STATEMENT))
+    _ = try db.set_limit(Limit.Column, 256)
+    _ = try db.set_limit(Limit.VdbeOp, 100000)
+    _ = try db.set_limit(Limit.VariableNumber, i32.wrap(MAX_PARAMS))
 }
 
 @handle
 pub struct Database {
-    raw: *u8
+    db: Connection
 }
 
 impl Database {
@@ -95,48 +52,25 @@ impl Database {
                 _ => {},
             }
         }
-        // Link the SQLite amalgamation shipped with std.sqlite, not a system extension.
-        _ = version()
-        let z = "{file}\u{0}"
-        unsafe {
-            var empty = List<u8>()
-            let nil = empty.as_mut_ptr()
-            var cell: List<usize> = [0]
-            let out = cell.as_mut_ptr().cast<*u8>()
-            // READWRITE | CREATE | NOFOLLOW
-            let rc = sqlite3_open_v2(z.as_ptr(), out, 0x01000006, nil)
-            let db = out.read()
-            if rc != 0 or sqlite3_exec(db, "PRAGMA temp_store=MEMORY\u{0}".as_ptr(), nil, nil, nil) != 0 or sqlite3_set_authorizer(db, calcite_sql_authorize, nil) != 0 or sqlite3_busy_timeout(db, 100) != 0 {
-                _ = sqlite3_close_v2(db)
-                fail String("cannot open a confined database")
-            }
-            // Bound individual strings/blobs, SQL, columns, VM program and bind slots.
-            _ = sqlite3_limit(db, 0, 16777216)
-            _ = sqlite3_limit(db, 1, i32.wrap(MAX_STATEMENT))
-            _ = sqlite3_limit(db, 2, 256)
-            _ = sqlite3_limit(db, 5, 100000)
-            _ = sqlite3_limit(db, 9, i32.wrap(MAX_PARAMS))
-            return Database { raw: db }
+        // SQLite's Windows VFS ignores NOFOLLOW. std.sqlite rejects that flag
+        // there, so Windows relies on the same link checks as before.
+        let db = match Connection.open(file, no_follow: os() != "windows", restricted: true) {
+            ok(c) => c,
+            err(_) => fail String("cannot open a confined database"),
         }
+        if let err(_) = configure(db) {
+            if let err(_) = db.close() {}
+            fail String("cannot open a confined database")
+        }
+        return Database { db: db }
     }
 
     pub fn close(own self) {
-        _ = unsafe { sqlite3_close_v2(self.raw) }
+        if let err(_) = self.db.close() {}
     }
 
     pub fn last_insert_id(self) -> i64 {
-        return unsafe { sqlite3_last_insert_rowid(self.raw) }
-    }
-
-    fn error(self) -> String {
-        var bytes = List<u8>()
-        unsafe {
-            let p = sqlite3_errmsg(self.raw)
-            while p.add(bytes.len()).read() != 0 {
-                bytes.push(p.add(bytes.len()).read())
-            }
-        }
-        return String.from_utf8(bytes) ?? String("SQLite error")
+        return self.db.last_insert_id()
     }
 
     pub fn query(self, sql: String, params: List<Value>, cancel: own Receiver<bool>, max_bytes: usize) -> List<List<Value>> ! String {
@@ -144,134 +78,143 @@ impl Database {
         if signal.next() != none {
             fail String("cancelled")
         }
-        unsafe {
-            var done = signal.sender()
-            let timer = Thread.spawn(Timer { db: self.raw, cancel: signal })
-            match self.execute(sql, params, max_bytes) {
-                ok(rows) => {
-                    done.send(false)
-                    timer.join()
-                    return rows
-                },
-                err(e) => {
-                    done.send(false)
-                    timer.join()
-                    fail e
-                },
-            }
-        }
-    }
-
-    fn execute(self, sql: String, params: List<Value>, max_bytes: usize) -> List<List<Value>> ! String {
         if sql.contains("\u{0}") or sql.len() > MAX_STATEMENT {
             fail String("invalid SQL")
         }
-        unsafe {
-            var cell: List<usize> = [0, 0]
-            let out = cell.as_mut_ptr().cast<*u8>()
-            let tail = cell.as_mut_ptr().add(1).cast<*const u8>()
-            if sqlite3_prepare_v2(self.raw, sql.as_ptr(), i32.wrap(sql.len()), out, tail) != 0 {
-                fail self.error()
+        let token = match self.db.set_progress(timeout_ms: 500) {
+            ok(t) => t,
+            err(e) => fail e.message,
+        }
+        var done = signal.sender()
+        let watch = unsafe { Thread.spawn(Watch { token: token, cancel: signal }) }
+        var rows = List<List<Value>>()
+        var error: String? = none
+        // Calx trim accepts more trailing whitespace than SQLite does.
+        let trimmed = sql.trim_end()
+        let statement = if trimmed.ends_with(";") { trimmed } else { sql.copy() }
+        match self.db.prepare(statement) {
+            err(e) => error = some(if e.code == 21 { String("expected one SQL statement") } else { e.message }),
+            ok(stmt) => {
+                match run(stmt, statement, params, max_bytes) {
+                    ok(r) => rows = r,
+                    err(e) => error = some(e),
+                }
+                stmt.finish()
+            },
+        }
+        done.send(false)
+        watch.join()
+        self.db.clear_progress()
+        if let message = error {
+            fail message
+        }
+        return rows
+    }
+}
+
+// prepare accepts comments after a terminator, but plugins may only
+// leave whitespace there. Skip quoted tokens and comments inside SQL.
+fn commented_tail(sql: String) -> bool {
+    if not sql.contains(";") or not (sql.contains("--") or sql.contains("/*")) {
+        return false
+    }
+    var i: usize = 0
+    var terminated = false
+    var comment = false
+    while i < sql.len() {
+        let b = rune(sql.byte_at(i))
+        i += 1
+        if b == '-' and i < sql.len() and rune(sql.byte_at(i)) == '-' {
+            while i < sql.len() and rune(sql.byte_at(i)) != '\n' {
+                i += 1
             }
-            let stmt = out.read()
-            if stmt.is_null() or not sql[tail.read().addr() - sql.as_ptr().addr()..].trim().is_empty() {
-                _ = sqlite3_finalize(stmt)
-                fail String("expected one SQL statement")
+            comment = true
+        } else if b == '/' and i < sql.len() and rune(sql.byte_at(i)) == '*' {
+            i += 1
+            while i + 1 < sql.len() and not (rune(sql.byte_at(i)) == '*' and rune(sql.byte_at(i + 1)) == '/') {
+                i += 1
             }
-            match self.run(stmt, params, max_bytes) {
-                ok(rows) => {
-                    _ = sqlite3_finalize(stmt)
-                    return rows
-                },
-                err(e) => {
-                    _ = sqlite3_finalize(stmt)
-                    fail e
-                },
+            i += 2
+            comment = true
+        } else if b != ' ' and (b < '\t' or b > '\r') {
+            terminated = b == ';'
+            comment = false
+            if b == '\'' or b == '"' or b == '`' or b == '[' {
+                let end = if b == '[' { ']' } else { b }
+                while i < sql.len() and rune(sql.byte_at(i)) != end {
+                    i += 1
+                }
+                i += 1
             }
         }
     }
+    return terminated and comment
+}
 
-    unsafe fn run(self, stmt: *u8, params: List<Value>, max_bytes: usize) -> List<List<Value>> ! String {
-        unsafe {
-            if usize.wrap(sqlite3_bind_parameter_count(stmt)) != params.len() {
-                fail String("wrong SQL parameter count")
-            }
-            var empty = List<u8>()
-            let nil = empty.as_mut_ptr()
-            // SQLITE_STATIC borrows params until finalize, before query returns.
-            for k in 0..params.len() {
-                let i = i32.wrap(k + 1)
-                let rc = match params[k] {
-                    Value.Null => sqlite3_bind_null(stmt, i),
-                    Value.Int(n) => sqlite3_bind_int64(stmt, i, n),
-                    Value.Real(n) => sqlite3_bind_double(stmt, i, n),
-                    Value.Text(t) => sqlite3_bind_text(stmt, i, if t.is_empty() { "x".as_ptr() } else { t.as_ptr() }, i32.wrap(t.len()), nil),
-                    Value.Blob(b) => sqlite3_bind_blob(stmt, i, if b.is_empty() { "x".as_ptr() } else { b.as_ptr() }, i32.wrap(b.len()), nil),
-                }
-                if rc != 0 {
-                    fail self.error()
-                }
-            }
-            var rows = List<List<Value>>()
-            // Include NBT wrappers and cap the number of heap-backed values too.
-            var bytes_used: usize = 64
-            var cells: usize = 0
-            let columns = sqlite3_column_count(stmt)
-            // Finalizing a partially consumed RETURNING can commit the write
-            // even when its rows could not be encoded. Refuse it before step.
-            if columns > 0 and sqlite3_stmt_readonly(stmt) == 0 {
-                fail String("SQL writes cannot return rows")
-            }
-            loop {
-                let rc = sqlite3_step(stmt)
-                if rc == 101 {
-                    return rows
-                }
-                if rc != 100 {
-                    fail self.error()
-                }
-                cells += usize.wrap(columns)
-                bytes_used += 5 + 20 * usize.wrap(columns)
-                if cells > 65536 or bytes_used > max_bytes {
-                    fail String("SQL result too large")
-                }
-                var row = List<Value>()
-                for col in 0..columns {
-                    let ty = sqlite3_column_type(stmt, col)
-                    match ty {
-                        1 => row.push(Value.Int(sqlite3_column_int64(stmt, col))),
-                        2 => row.push(Value.Real(sqlite3_column_double(stmt, col))),
-                        3 | 4 => {
-                            let p = sqlite3_column_blob(stmt, col)
-                            let n = usize.wrap(sqlite3_column_bytes(stmt, col))
-                            if bytes_used + n > max_bytes {
-                                fail String("SQL result too large")
-                            }
-                            var bytes = List<u8>()
-                            for j in 0..n {
-                                bytes.push(p.add(j).read())
-                            }
-                            if ty == 3 {
-                                let text = String.from_utf8(bytes) ?? String()
-                                let size = mutf8.encoded_len(text)
-                                if size > 65535 {
-                                    fail String("SQL text too long for NBT")
-                                }
-                                bytes_used += size
-                                if bytes_used > max_bytes {
-                                    fail String("SQL result too large")
-                                }
-                                row.push(Value.Text(text))
-                            } else {
-                                bytes_used += n
-                                row.push(Value.Blob(bytes))
-                            }
-                        },
-                        _ => row.push(Value.Null),
-                    }
-                }
-                rows.push(row)
-            }
+fn run(stmt: Statement, sql: String, params: List<Value>, max_bytes: usize) -> List<List<Value>> ! String {
+    if commented_tail(sql) {
+        fail String("expected one SQL statement")
+    }
+    if stmt.parameters() != params.len() {
+        fail String("wrong SQL parameter count")
+    }
+    if let err(e) = stmt.bind_all(params) {
+        fail e.message
+    }
+    // Finishing a partially consumed RETURNING can commit the write.
+    if stmt.columns() > 0 and not stmt.is_read_only() {
+        fail String("SQL writes cannot return rows")
+    }
+    var rows = List<List<Value>>()
+    var bytes_used: usize = 64
+    var cells: usize = 0
+    loop {
+        match stmt.step() {
+            err(e) => fail e.message,
+            ok(false) => return rows,
+            ok(true) => {},
         }
+        // A cached SELECT * can be recompiled on step after a schema change.
+        let columns = stmt.columns()
+        cells += columns
+        bytes_used += 5 + 20 * columns
+        if cells > 65536 or bytes_used > max_bytes {
+            fail String("SQL result too large")
+        }
+        var row = List<Value>()
+        for col in 0..columns {
+            let value = stmt.value(col)
+            match value {
+                Value.Text(t) => {
+                    // std.sqlite replaces malformed UTF-8. Plugins receive
+                    // empty text instead, but keep genuine U+FFFD.
+                    if t.contains("\u{fffd}") {
+                        let raw = stmt.blob(col)
+                        if bytes_used + raw.len() > max_bytes {
+                            fail String("SQL result too large")
+                        }
+                        if String.from_utf8(raw) == none {
+                            row.push(Value.Text(String()))
+                            continue
+                        }
+                    }
+                    if bytes_used + t.len() > max_bytes {
+                        fail String("SQL result too large")
+                    }
+                    let size = mutf8.encoded_len(t)
+                    if size > 65535 {
+                        fail String("SQL text too long for NBT")
+                    }
+                    bytes_used += size
+                },
+                Value.Blob(b) => bytes_used += b.len(),
+                _ => {},
+            }
+            if bytes_used > max_bytes {
+                fail String("SQL result too large")
+            }
+            row.push(value)
+        }
+        rows.push(row)
     }
 }
