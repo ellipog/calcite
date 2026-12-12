@@ -292,7 +292,7 @@ Queue creation of a persistent scoreboard team if absent.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 136 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+| 137 | 1.0 | global, region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
@@ -310,7 +310,7 @@ Queue removal of a real team and its memberships if present.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 137 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+| 138 | 1.0 | global, region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
@@ -328,7 +328,7 @@ Queue a real team's formatting. Missing teams are ignored. Other team options st
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 138 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+| 139 | 1.0 | global, region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
@@ -349,7 +349,7 @@ Queue a real membership change, replacing any previous team. Missing teams are i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 139 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+| 140 | 1.0 | global, region | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
@@ -368,7 +368,7 @@ Queue a session prefix for the chat sender, tab list and a separate overhead lab
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 140 | 1.0 | global, region | `virtual` | `core` | version-resilient |
+| 141 | 1.0 | global, region | `virtual` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
@@ -387,7 +387,7 @@ Queue a session-only operator level until cleared, disconnected or unloaded. Doe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 141 | 1.0 | global, region | `session_op` | `core` | version-resilient |
+| 142 | 1.0 | global, region | `session_op` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
@@ -406,7 +406,7 @@ Queue removal of your override, restoring the current persistent operator level.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 142 | 1.0 | global, region | `session_op` | `core` | version-resilient |
+| 143 | 1.0 | global, region | `session_op` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
