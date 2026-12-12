@@ -1965,6 +1965,7 @@ struct Shooter {
     may_build: bool = true
     mob: bool = false
     remote: bool = false
+    side: Allegiance? = none
     aim: Aim? = none
     hand_epoch: u64 = 0
     // A mob's kind, `world.mob`'s, -1 for what isn't one (CAL-401).
@@ -27581,7 +27582,22 @@ impl Network {
     // Capture a subject before the hit can remove it from the borrowed list.
     fn freeze_listed(mut self, d: usize, list: Entities, id: i32, lightning: bool = false) -> LootEntity {
         let asks = self.combat_asks.copy()
-        let players = if asks.related { self.players_looted(d, asks) } else { List<(i32, LootEntity)>() }
+        var players = List<(i32, LootEntity)>()
+        if asks.related {
+            if list.sender() == none or list.commanding {
+                players = self.players_looted(d, asks)
+            } else {
+                // A passenger may already have left the level. Resolve it
+                // from the same cut as the vehicle, not the current roster.
+                for (who, p) in list.area_players {
+                    if list.remote_player(who) != none {
+                        players.push((who, self.shooter_gear[(d, who)].me.copy()))
+                    } else if let (local, me) = self.looted_in_level(d, p.slot, asks) {
+                        players.push((local, self.with_teams(me, true)))
+                    }
+                }
+            }
+        }
         return self.with_teams(list.loot_entity_asked(id, asks, 2, players), true, lightning)
     }
 
@@ -27625,6 +27641,7 @@ impl Network {
         let random = c.player.random ?? LegacyRandom.new(self.entity_seed(id))
         let luck = f32.nearest(c.player.attributes.value(attribute_id(String("luck")) ?? 0))
         by.remote = true
+        by.side = some(self.player_side(c))
         by.hand_epoch = c.player.inventory.watch_hand(c.player.selected)
         self.shooter_ids.insert((d, by.player!), id)
         let aim = player_aim(c)
@@ -27706,12 +27723,14 @@ impl Network {
         by.aim = self.collision_aim(d, es.list, by)
         by.remote = true
         if es.list.uuid_of(by.id) == some(uuid) {
+            by.side = es.list.side_of(by.id)
             by.loot = some(self.shooter_subject(d, d, es.list, by))
         } else if es.list.sender() == none {
             for other in 0..self.entities.len() {
                 if other != d and self.entities[other] != none and self.entities[other]!.list.uuid_of(by.id) == some(uuid) {
                     by.foreign_level = some(other)
                     let there = self.take_entities(other)
+                    by.side = there.list.side_of(by.id)
                     by.loot = some(self.shooter_subject(d, other, there.list, by))
                     self.put_entities(other, there)
                     break
@@ -27886,6 +27905,13 @@ impl Network {
                 var con = self.connections[s].take() else return
                 let listening = con.player.advancements.listening(String("minecraft:channeled_lightning"))
                 self.channeled_trigger(mut con, listening, seen)
+                self.connections[s] = some(con)
+            },
+            ShooterEffect.Lightning(level, seen) => {
+                let s = slot else return
+                var con = self.connections[s].take() else return
+                let listening = con.player.advancements.listening(String("minecraft:lightning_strike"))
+                self.lightning_trigger(mut con, listening, seen.value.0, seen.value.1, some(level))
                 self.connections[s] = some(con)
             },
             ShooterEffect.KillStat(kind) => self.award_player(uuid, "minecraft:killed", kind),
@@ -28349,7 +28375,8 @@ impl Network {
                 let id = c.player.entity_id
                 let home = regions.value.homes.get(id) ?? 0
                 let reach = self.player_reach(c, resistance)
-                es.list.area_players.insert(id, AreaPlayer { slot: slot, home: home, uuid: (profile.id.most, profile.id.least), side: self.player_side(c), dead: c.player.entity_data.float(HEALTH) <= 0.0f32, creative: c.player.mode == GameType.Creative, spectator: c.player.mode == GameType.Spectator, reach: reach, knockback_resistance: c.player.attributes.value(knockback), darkness: takes_aura(c, DARKNESS, 0, 199), fatigue: takes_aura(c, MINING_FATIGUE, 2, 1199) })
+                let side = if observe { self.shooter_gear[(d, id)].by!.value.side! } else { self.player_side(c) }
+                es.list.area_players.insert(id, AreaPlayer { slot: slot, entered: c.player.entered, home: home, uuid: (profile.id.most, profile.id.least), side: side, dead: c.player.entity_data.float(HEALTH) <= 0.0f32, creative: c.player.mode == GameType.Creative, spectator: c.player.mode == GameType.Spectator, reach: reach, knockback_resistance: c.player.attributes.value(knockback), darkness: takes_aura(c, DARKNESS, 0, 199), fatigue: takes_aura(c, MINING_FATIGUE, 2, 1199) })
             }
             regions.value.players = cut
             regions.value.mob_width = 0
@@ -46084,7 +46111,7 @@ impl Network {
         let doser = Doser { id: b.id, uuid: b.uuid, name: none, kind: String("minecraft:evoker_fangs"), owner: b.owner, x: b.x, y: b.y, z: b.z, loot: b.loot.copy() }
         let r = b.reach
         let owner_side = match owner {
-            some(o) => if o.remote { all.list.side_of(o.id) } else { match o.slot {
+            some(o) => if o.remote { o.side } else { match o.slot {
                 some(slot) => match self.connections[slot] {
                     some(c) => some(self.player_side(c)),
                     none => none,
@@ -46140,7 +46167,7 @@ impl Network {
             var source = Damage { kind: types.id("magic") }
             var attacker: LootEntity? = none
             if let o = owner {
-                if o.id == id or fangs_ally(all.list, o.id, id) {
+                if o.id == id or fangs_ally(all.list, owner_side, id) {
                     continue
                 }
                 let (s, a, _) = self.splash_source(d, all.list, doser.copy(), types.id("indirect_magic"), tx, tz)
@@ -49550,11 +49577,14 @@ impl Network {
     // where the player is, with the level's random (CAL-164), and what it reads of the world and
     // of `entity`, `give_context_with` (CAL-674).
     fn entity_condition(mut self, con: Connection, condition: Tag, entity: LootEntity) -> bool {
-        let d = con.player.dim
+        return self.entity_condition_at(con, con.player.dim, (con.player.x, con.player.y, con.player.z), condition, entity)
+    }
+
+    fn entity_condition_at(mut self, con: Connection, d: usize, at: (f64, f64, f64), condition: Tag, entity: LootEntity) -> bool {
         let shared = self.levels[d].world_loot() else return false
         let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
-        var params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(entity.copy()) }
+        var params = LootParams { origin: some(at), this_entity: true, this: some(entity.copy()) }
         self.give_context_with(con, d, shared.value, condition.copy(), mut params)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
@@ -58670,12 +58700,40 @@ impl Network {
         self.freeze_lightning(d, all.list, near, mut frozen)
         self.freeze_lightning(d, all.list, live_struck, mut frozen)
         all.list.restore_view(previous)
+        var remote = List<(u64, i32)>()
+        for (id, p) in all.list.area_players {
+            if all.list.remote_player(id) != none and hears_strike(due, p.reach.x, p.reach.y, p.reach.z) {
+                remote.push((p.entered, id))
+            }
+        }
+        var local = self.level_slots(d)
+        if all.list.sender() != none and not all.list.commanding {
+            local = local.filter(|slot| {
+                let id = self.connections[slot]!.player.entity_id
+                all.list.area_players.contains(id) and all.list.remote_player(id) == none
+            })
+        }
         self.put_entities(d, all)
-        for slot in self.level_slots(d) {
+        if not remote.is_empty() {
+            // Capture local subjects once, before any award can change them.
+            // The remote subjects already came from the open collision view.
+            var bolt = self.struck_subject(d, due.id) ?? due.loot.copy() ?? gone_looted(String("minecraft:lightning_bolt"), some((due.x, due.y, due.z)), due.name.copy())
+            bolt.frozen = true
+            bolt.bolt_fires = some(due.fires)
+            bolt.struck = self.strike_subjects(d, live_struck, frozen)
+            let seen = Shared((bolt, self.strike_subjects(d, near, frozen)))
+            remote.sort()
+            if let here = mut self.entities[d] {
+                for (_, id) in remote {
+                    let uuid = here.list.area_players[id].uuid
+                    here.list.mail(EntityMail.Shooter(id, uuid, Box(ShooterEffect.Lightning(d, seen.copy()))))
+                }
+            }
+        }
+        for slot in local {
             var con = self.connections[slot].take() else continue
             let listening = con.player.advancements.listening(String("minecraft:lightning_strike"))
-            let (dx, dy, dz) = (f32.nearest(con.player.x - due.x), f32.nearest(con.player.y - due.y), f32.nearest(con.player.z - due.z))
-            if con.player.removed or listening.is_empty() or (dx * dx + dy * dy + dz * dz).sqrt() >= 256.0f32 {
+            if con.player.removed or listening.is_empty() or not hears_strike(due, con.player.x, con.player.y, con.player.z) {
                 self.connections[slot] = some(con)
                 continue
             }
@@ -58703,32 +58761,61 @@ impl Network {
                     bystanders.push(v)
                 }
             }
-            var matched = List<Listener>()
-            for (key, conditions) in listening {
-                if not self.maybe_holds(con, field_of(conditions, "lightning"), some(bolt.copy())) {
-                    continue
-                }
-                let bystander = field_of(conditions, "bystander")
-                if bystander != Tag.End {
-                    var any = false
-                    for v in bystanders {
-                        if self.entity_condition(con, bystander, v.copy()) {
-                            any = true
-                            break
-                        }
-                    }
-                    if not any {
-                        continue
-                    }
-                }
-                if self.player_holds(con, conditions) {
-                    matched.push(key.copy())
-                }
-            }
-            self.award_all(mut con, matched)
+            self.lightning_trigger(mut con, listening, bolt, bystanders, none)
             self.connections[slot] = some(con)
         }
         return self.take_entities(d)
+    }
+
+    fn strike_subjects(mut self, d: usize, ids: List<i32>, frozen: Map<i32, LootEntity>) -> List<LootEntity> {
+        var seen = List<LootEntity>()
+        for id in ids {
+            if let cut = frozen.find(id) {
+                seen.push(cut.copy())
+            } else if let local = self.struck_subject(d, id) {
+                seen.push(local)
+            }
+        }
+        return seen
+    }
+
+    fn lightning_trigger(mut self, con: mut Connection, listening: List<(Listener, Tag)>, bolt: LootEntity, bystanders: List<LootEntity>, cut: usize?) {
+        let d = cut ?? con.player.dim
+        let key = (d, con.player.entity_id)
+        let at = if cut != none { self.shooter_gear[key].at } else { (con.player.x, con.player.y, con.player.z) }
+        var matched = List<Listener>()
+        for (listener, conditions) in listening {
+            let lightning = field_of(conditions, "lightning")
+            if lightning != Tag.End and not self.entity_condition_at(con, d, at, lightning, bolt) {
+                continue
+            }
+            let bystander = field_of(conditions, "bystander")
+            if bystander != Tag.End {
+                var any = false
+                for v in bystanders {
+                    if self.entity_condition_at(con, d, at, bystander, v) {
+                        any = true
+                        break
+                    }
+                }
+                if not any {
+                    continue
+                }
+            }
+            if cut != none {
+                let player = field_of(conditions, "player")
+                if player != Tag.End {
+                    let me = self.shooter_gear[key].me.copy()
+                    if not self.entity_condition_at(con, d, at, player, me) {
+                        continue
+                    }
+                }
+            } else if not self.player_holds(con, conditions) {
+                continue
+            }
+            matched.push(listener.copy())
+        }
+        self.award_all(mut con, matched)
     }
 
     // `spawnFire` of the lightning bolt `id` in the level `d`, `more` fires about it (CAL-326):
@@ -91642,16 +91729,20 @@ impl Network {
     fn players_looted(mut self, d: usize, asks: Asks) -> List<(i32, LootEntity)> {
         var out = List<(i32, LootEntity)>()
         for slot in 0..self.connections.len() {
-            let con = self.connections[slot].take() else continue
-            let here = in_world(con) and con.player.dim == d
-            let id = con.player.entity_id
-            let seen = if here { self.looted(con) } else { none }
-            self.connections[slot] = some(con)
-            if let e = seen {
-                out.push((id, self.player_asked(slot, e, asks)))
+            if let player = self.looted_in_level(d, slot, asks) {
+                out.push(player)
             }
         }
         return out
+    }
+
+    fn looted_in_level(mut self, d: usize, slot: usize, asks: Asks) -> (i32, LootEntity)? {
+        let con = self.connections[slot].take() else return none
+        let id = con.player.entity_id
+        let seen = if in_world(con) and con.player.dim == d { self.looted(con) } else { none }
+        self.connections[slot] = some(con)
+        let e = seen else return none
+        return some((id, self.player_asked(slot, e, asks)))
     }
 
     // What a roll in the level `d` reads of the world and of its context's entities, as `t`, the
@@ -118889,11 +118980,16 @@ fn splashed_duration(e: ActiveEffect, scale: f64, duration_scale: f32) -> Active
     return some(ActiveEffect { id: e.id, now: now })
 }
 
-// Whether the owner `owner` of fangs, by ID in `list`, is allied to the mob `target`,
+fn hears_strike(due: BoltDue, x: f64, y: f64, z: f64) -> bool {
+    let (dx, dy, dz) = (f32.nearest(x - due.x), f32.nearest(y - due.y), f32.nearest(z - due.z))
+    return (dx * dx + dy * dy + dz * dz).sqrt() < 256.0f32
+}
+
+// Whether the owner `owner` of fangs is allied to the mob `target`,
 // `isAlliedTo` (CAL-200, CAL-517), as their teams, tame animals' owners, illagers and an
 // evoker's vexes have it, `Allegiance.allied`.
-fn fangs_ally(list: Entities, owner: i32, target: i32) -> bool {
-    let a = list.side_of(owner) else return false
+fn fangs_ally(list: Entities, owner: Allegiance?, target: i32) -> bool {
+    let a = owner else return false
     let b = list.side_of(target) else return false
     return a.allied(b)
 }
