@@ -28,7 +28,7 @@ module world.menu
 import java.fraction.{Fraction, ZERO}
 import nbt.tag.{Tag}
 import protocol.wire.{DecodeError, Reader}
-import registry.components.{ItemCodecs}
+import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import world.strict_stack.{template_created}
 import world.anvil.{Anvil, remove_component}
 import world.enchanting_table.{enchantable}
@@ -158,6 +158,8 @@ pub struct Slots {
     pub inv: Inventory
     pub container: List<Tag?> = List<Tag?>()
     pub kind: i32 = INVENTORY_MENU
+    /// An ender chest uses the chest menu but saves in the player file.
+    pub ender: bool = false
     /// The recipes a crafting grid is matched against as it changes, none for a world without
     /// them, whose grids make nothing (CAL-147).
     pub recipes: Shared<Recipes>? = none
@@ -226,6 +228,19 @@ pub struct Slots {
 }
 
 impl Slots {
+    fn save_depth(self, n: usize) -> i32 {
+        // Mount and vehicle slots also sit inside a saved entity and its list.
+        if n < self.container.len() and not self.ender and self.kind != LECTERN_MENU and (self.kind == HORSE_MENU or not holds_own(self.kind)) {
+            return CONTAINER_STACK_DEPTH
+        }
+        return PLAYER_STACK_DEPTH
+    }
+
+    fn fits_slot(self, n: usize, stack: Tag, items: ItemCodecs) -> bool {
+        let depth = self.save_depth(n)
+        return depth == PLAYER_STACK_DEPTH or items.fits_in_save(stack, depth)
+    }
+
     /// How many slots the menu has: the inventory menu's 46, or the container's and the
     /// player's 36.
     pub fn count(self) -> usize {
@@ -1246,7 +1261,7 @@ impl Menu {
             let c = carried.copy() ?? Tag.End
             var added = 0
             if allowed {
-                if not items.fits_in_item_list(c) {
+                if not items.fits_in_item_list(c, false, s.save_depth(n)) {
                     fx.push(insert_sound(false))
                     return true
                 }
@@ -2529,6 +2544,14 @@ fn beacon_quick_move(s: mut Slots, n: usize, items: ItemCodecs, fx: mut List<Eff
 // where `backwards`: onto stacks of it first, where it stacks, then into the first empty slot
 // that takes it. Whether anything moved.
 fn move_to(s: mut Slots, stack: mut Tag?, start: usize, end: usize, backwards: bool, items: ItemCodecs, fx: mut List<Effect>) -> bool {
+    // Quick moves merge before checking may_place on empty slots.
+    if end <= s.container.len() {
+        if let given = stack {
+            if not s.fits_slot(start, given, items) {
+                return false
+            }
+        }
+    }
     var moved = false
     let first = i32.wrap(start)
     let last = i32.wrap(end)
@@ -3432,6 +3455,9 @@ fn unpicked_effect(e: Effect) -> Effect {
 // armor only where it's equippable there; anything else anywhere else.
 fn may_place(s: Slots, n: usize, stack: Tag, items: ItemCodecs) -> bool {
     if s.kind != INVENTORY_MENU {
+        if not s.fits_slot(n, stack, items) {
+            return false
+        }
         // A lectern's book's slot is a plain `Slot`, which takes anything, though `bookAccess`
         // sets nothing (CAL-1341).
         if s.kind == LECTERN_MENU {
@@ -3836,6 +3862,27 @@ pub enum BookPlaced {
 /// 36 and the grid hold counted, and where they make the recipe once, it placed, else the grid
 /// put back and the recipe's ghost shown.
 pub fn place_recipe(s: mut Slots, placing: Placing, recipe: usize, fits: bool, use_max: bool, allow_drop: bool, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) -> BookPlaced {
+    // The recipe book clears the furnace before choosing a source stack. Don't
+    // commit either change if the resulting input can't be saved.
+    if s.kind == FURNACE_MENU and items.has_custom_components() {
+        var trial = s.copy()
+        var effects = List<Effect>()
+        let placed = place_marked_recipe(mut trial, placing, recipe, fits, use_max, allow_drop, items, who, mut effects)
+        if let input = get(trial, 0) {
+            if not trial.fits_slot(0, input, items) {
+                return BookPlaced.Nothing
+            }
+        }
+        s = trial
+        for e in effects {
+            fx.push(e.copy())
+        }
+        return placed
+    }
+    return place_marked_recipe(mut s, placing, recipe, fits, use_max, allow_drop, items, who, mut fx)
+}
+
+fn place_marked_recipe(s: mut Slots, placing: Placing, recipe: usize, fits: bool, use_max: bool, allow_drop: bool, items: ItemCodecs, who: Clicker, fx: mut List<Effect>) -> BookPlaced {
     mark_slot_picks(mut s)
     let table = s.kind == CRAFTING_MENU
     if table {
