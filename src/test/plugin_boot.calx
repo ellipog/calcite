@@ -21,13 +21,14 @@ import server.properties.{ServerProperties}
 import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.path.{join}
-import std.process.{Command, which}
+import std.process.{Command, current_exe, which}
 import storage.chunk.{ChunkData}
 import storage.world_gen.{WorldGenSettings}
 import test.plugin_net_hooks.{loaded_tcp}
 import world.blocks.{STATE_COUNT}
 
-const SOURCE: str = #"
+fn plugin_source() -> String {
+    return String(#"
 import calcite.abi
 
 const CURRENT: u64 = 0x0900000000000000
@@ -94,7 +95,8 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if abi.invocation_input(ctx, mut input) < 2 or input[input.len() - 1] != b'k' { return -5 }
     return abi.config_task_finish(ctx, CURRENT, target, true, [])
 }
-"#
+"#)
+}
 
 fn check(okay: bool, detail: String) {
     if not okay { panic(detail) }
@@ -104,7 +106,7 @@ fn build(dir: String, calx: String, id: str, wasm: bool) {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
     write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
-    write_text(join(src.copy(), "{id}.calx"), String(SOURCE))!
+    write_text(join(src.copy(), "{id}.calx"), plugin_source())!
     let ext = if wasm { "wasm" } else { native_ext() }
     let dest = join(dir.copy(), "plugins/{id}.{ext}")
     var args: List<String> = [String("build")]
@@ -129,6 +131,7 @@ fn exercise(dir: String, wasm: bool) {
     let regs = Shared(load_registries(resources, some(lang.copy()), mut logs)!)
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["broken", "testmod"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     settings.budgets.tick_ms = 500
+    settings.fault_limit = 1
     var host = PluginHost.boot(settings, [], some(regs.copy()))
     var trapped = false
     for n in host.take_notices() {
@@ -171,6 +174,10 @@ fn exercise(dir: String, wasm: bool) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_BOOT_NATIVE_DIR") {
+        exercise(dir, false)
+        return
+    }
     let calx = variable("CALX") ?? which("calx")!
     for wasm in [false, true] {
         if wasm and ((variable("CALCITE_WASMTIME") == none and variable("CI") == none) or which("wasm-ld") == none) { continue }
@@ -179,7 +186,13 @@ pub fn main() {
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
         build(dir, calx, "broken", wasm)
         build(dir, calx, "testmod", wasm)
-        exercise(dir, wasm)
+        if wasm {
+            exercise(dir, true)
+        } else {
+            // Windows holds the DLLs open until the process that mapped them exits.
+            let child = Command.new(current_exe()).arg("plugin_boot").env("CALCITE_BOOT_NATIVE_DIR", dir.copy()).output()!
+            check(child.status.success(), "native boot:\n{child.text()}{child.error_text()}")
+        }
         remove_dir_all(dir)!
     }
     println("ok")

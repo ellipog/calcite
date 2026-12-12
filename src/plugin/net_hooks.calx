@@ -55,6 +55,7 @@ pub interface NetPlugins {
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions
 
     fn in_state(mut self, state: u32) {}
+    fn enabled(self, plugin: u32) -> bool { return true }
 }
 
 /// No plugins, which every call does nothing for.
@@ -112,6 +113,8 @@ pub struct Finish {
 
 /// What a plugin's host calls asked for in one invocation, which the hooks apply once it ends.
 pub struct NetActions {
+    /// No successful callback, distinct from a task waiting for a client reply.
+    pub failed: bool = false
     /// The handshake's body in place of the one it had, `handshake_replace`.
     pub handshake: List<u8>? = none
     pub sends: List<Outgoing> = List<Outgoing>()
@@ -292,6 +295,12 @@ impl ConnHooks {
     pub fn running(self, hooks: NetHooks) -> String? {
         let at = self.current else return none
         return some(hooks.registered.tasks[at].name.copy())
+    }
+
+    pub fn owner_disabled<T: NetPlugins>(self, hooks: NetHooks, driver: T?) -> bool {
+        let at = self.current else return false
+        let d = driver else return false
+        return not d.enabled(hooks.registered.tasks[at].plugin)
     }
 }
 
@@ -543,9 +552,14 @@ impl NetHooks {
     pub fn next_task_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, now_ms: i64) -> TaskStep {
         while not con.pending.is_empty() {
             let at = con.pending.remove(0)
+            let task = self.registered.tasks[at].copy()
+            if let d = driver {
+                if not d.enabled(task.plugin) {
+                    continue
+                }
+            }
             con.current = some(at)
             con.task_started_at = some(now_ms)
-            let task = self.registered.tasks[at].copy()
             let actions = self.dispatch(mut driver, PROTOCOL_STATE_CONFIGURATION, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, con.announced_channels())
             match self.apply(mut con, task.plugin, PROTOCOL_STATE_CONFIGURATION, actions) {
                 some(TaskStep.Refused(reason)) => return TaskStep.Refused(reason),
@@ -645,6 +659,18 @@ impl NetHooks {
     /// it ended, is given back. A plugin can only finish its own running task, and only in
     /// configuration.
     pub fn apply(self, con: mut ConnHooks, plugin: u32, state: u32, actions: NetActions) -> TaskStep? {
+        // Don't accept a failed negotiation as a successful version check.
+        if actions.failed {
+            if let at = con.current {
+                if self.registered.tasks[at].plugin == plugin {
+                    con.current = none
+                    con.task_started_at = none
+                    con.pending.clear()
+                    return some(TaskStep.Refused([]))
+                }
+            }
+            return none
+        }
         for o in actions.sends {
             // A send made for another state than the connection's is dropped.
             if o.state != state {

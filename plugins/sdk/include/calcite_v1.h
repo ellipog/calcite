@@ -1008,7 +1008,11 @@ CALCITE_V1_IMPORT("handshake_replace") int32_t calcite_v1_handshake_replace(uint
  * invocation input. (ID 129)
  */
 CALCITE_V1_IMPORT("channel_register") int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t states);
-/* Sends a custom payload on a registered channel. (ID 130) */
+/* Sends a custom payload on a registered channel. In region and global calls, success means
+ * queued, not delivered. After a successful invocation the network drops the payload if the
+ * connection is stale, the protocol state changed to one the channel does not support, or the
+ * client has not announced the channel in play. (ID 130)
+ */
 CALCITE_V1_IMPORT("custom_payload_send") int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
 /* Registers a configuration task, which every connection runs before configuration finishes: mod
  * detection, version gating or registry sync. (ID 131)
