@@ -55,6 +55,8 @@ Tracked on `aaen-studios/clx`. Quarry ([CLX-75](https://acta.aaenz.no/aaen-studi
 2. **Per-plugin isolated heap and zero-leak panic isolation ([CLX-74](https://acta.aaenz.no/aaen-studios/clx#CLX-74)):**
    - Region and worldgen worker dispatches use a scratch/arena heap reset after each dispatch (near-zero allocation overhead, nothing leaked on panic).
    - Global plugin instances use a dedicated plugin heap destroyed wholesale on panic, disable, or hot reload.
+   - `std.registration.set(index, handle)` assigns an integer handle once during `on_load` (indices 0 to 255). After a successful load, `std.registration.get(index)` reads the frozen value in callbacks and `on_unload`. Reload starts with empty slots. Wasmtime workers share the loaded instance's slots, not its linear memory.
+   - Native host callbacks allocate on the host heap and spend the plugin's live fuel. Rebuild older metered plugins if the runtime reports that they lack metered host callbacks.
    - Panics unwind via `setjmp`/`longjmp` to the host dispatch trampoline (extending `std.panic.isolate`), recording a full Calx stack trace + context frames, freeing 100% of the plugin's heap, and leaving the host and tick untouched.
 3. **Compiler-inserted tick budgets ([CLX-6](https://acta.aaenz.no/aaen-studios/clx#CLX-6)):**
    - In `--plugin` builds, the compiler emits a cheap fuel decrement check at loop back-edges and recursion entries (`if (--*cx_fuel <= 0) cx_budget_exceeded()`), trapping through the same isolation path as a panic (G7.3).
@@ -89,8 +91,9 @@ One machine-readable API definition, `plugins/api/v1/calcite_v1.toml`, drives a 
 
 ```calx
 import calcite.{AbiError, RegionCtx}
-import calcite.attrs.{Owner, command, config, on, permission, plugin, save, session}
+import calcite.attrs.{Owner, command, config, migrate, on, permission, plugin, save, session}
 import calcite.kit.{Event, Place, Source, Text, tell}
+import std.nbt.{Tag}
 
 @plugin(id: "homes", name: "Homes", version: "0.1.0", api: "1.0")
 pub struct HomesPlugin {
@@ -117,6 +120,13 @@ pub struct UseHomes {}
 pub struct HomesData {
     @was("places")
     pub homes: SortedMap<String, Place> = SortedMap<String, Place>()
+}
+
+@migrate
+fn migrate_homes(from: i32, m: mut LinkedMap<String, Tag>) ! String {
+    if from < 2 {
+        _ = m.remove(String("obsolete_cache"))
+    }
 }
 
 @session(per: Owner.Player)
@@ -152,7 +162,7 @@ pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-(`migrate_homes` is the record's `@migrate` function, `fn(from: i32, m: mut LinkedMap<String, Tag>) ! String`.)
+Handlers for one event share a priority and run in field order. The host sends the event ID, not a separate ID for each handler.
 
 ## 5. Four-tier extensibility surface
 
@@ -199,7 +209,7 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
 
 ### Tier 3: Deterministic async I/O, persistence, and scheduling (`CAL-1564`)
 
-- **Deterministic async I/O:** off-tick worker pool for HTTP/HTTPS, WebSockets (`std.http.websocket`), sandboxed plugin-dir File I/O, built-in per-plugin SQLite (`std.sqlite`), and capability-gated TCP/UDP. Completions enter the tick as recorded inputs in `server.link` for deterministic `--replay` (D21).
+- **Deterministic async I/O:** off-tick workers for HTTP/HTTPS, WebSockets (`std.http.websocket`), files under `plugins/<id>/files/`, per-plugin SQLite (`std.sqlite`), and capability-gated TCP/UDP. Completions enter the tick as recorded inputs in `server.link` for deterministic `--replay` (D21).
 - **Persistent and session data (D36):** host-owned NBT blobs keyed by player UUID, entity UUID, chunk pos, world, or global instance in `plugins-data/` beside the world, flushed atomically with world saves and into the rescue journal (`storage/rescue.calx`), with `@was` and `@migrate` evolution.
 - **Scheduling and messaging:** region-bound delayed/repeating tasks on players/entities/chunks (follow owner across regions); global `@every` timers; deterministic `std.mail` messages (`offline: keep`, `region_at(load: true|false)`).
 

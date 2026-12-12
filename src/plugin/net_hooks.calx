@@ -53,10 +53,16 @@ pub interface NetPlugins {
     /// connection `connection`, a `connection` handle, with `kind` a `CALL_KIND_*` and `target`
     /// and `input` as it says, and gives back what the plugin's host calls asked for.
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions
+
+    fn in_state(mut self, state: u32) {}
+    fn enabled(self, plugin: u32) -> bool { return true }
 }
 
 /// No plugins, which every call does nothing for.
-pub struct NoPlugins {}
+pub struct NoPlugins {
+    // Keep the optional driver nonempty for Calx's C initializer (CLX-616).
+    reserved: u8 = 0
+}
 
 impl NetPlugins for NoPlugins {
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
@@ -107,6 +113,8 @@ pub struct Finish {
 
 /// What a plugin's host calls asked for in one invocation, which the hooks apply once it ends.
 pub struct NetActions {
+    /// No successful callback, distinct from a task waiting for a client reply.
+    pub failed: bool = false
     /// The handshake's body in place of the one it had, `handshake_replace`.
     pub handshake: List<u8>? = none
     pub sends: List<Outgoing> = List<Outgoing>()
@@ -127,6 +135,10 @@ impl NetActions {
     /// `wrong_phase` for one that isn't open in the state, and `bad_argument` for a payload over
     /// `MAX_PAYLOAD`.
     pub fn send(mut self, hooks: NetHooks, state: u32, channel: String, payload: List<u8>) -> i32 {
+        return self.send_on(hooks.registered, state, channel, payload)
+    }
+
+    pub fn send_on(mut self, hooks: Declarations, state: u32, channel: String, payload: List<u8>) -> i32 {
         let c = hooks.channel(channel) else return STATUS_NOT_FOUND
         if c.states & (1u32 << state) == 0 {
             return STATUS_WRONG_PHASE
@@ -141,6 +153,10 @@ impl NetActions {
     /// `config_task_finish`: the task is over for the connection, letting it go on or refusing it
     /// with `reason`. Gives `bad_handle` for a handle that isn't a registered task.
     pub fn finish(mut self, hooks: NetHooks, task: AbiHandle, accept: bool, reason: List<u8>) -> i32 {
+        return self.finish_task(hooks.registered, task, accept, reason)
+    }
+
+    pub fn finish_task(mut self, hooks: Declarations, task: AbiHandle, accept: bool, reason: List<u8>) -> i32 {
         if hooks.task_index(task) == none {
             return STATUS_BAD_HANDLE
         }
@@ -278,44 +294,64 @@ impl ConnHooks {
     /// The configuration task running, by name, or none.
     pub fn running(self, hooks: NetHooks) -> String? {
         let at = self.current else return none
-        return some(hooks.tasks[at].name.copy())
+        return some(hooks.registered.tasks[at].name.copy())
+    }
+
+    pub fn owner_disabled<T: NetPlugins>(self, hooks: NetHooks, driver: T?) -> bool {
+        let at = self.current else return false
+        let d = driver else return false
+        return not d.enabled(hooks.registered.tasks[at].plugin)
     }
 }
 
-/// Every plugin's channels, configuration tasks and handshake interceptions.
-pub struct NetHooks {
-    /// The plugins, as the loader calls them.
-    pub plugins: dyn NetPlugins = NoPlugins {}
-    /// The IDs every connection's client is sent where it has no remapping of its own.
-    pub server_remap: RemapTable = RemapTable()
+/// Only plain data crosses the plugin heap boundary, never a dispatch object.
+pub struct Declarations {
     channels: List<Channel> = List<Channel>()
     tasks: List<ConfigTask> = List<ConfigTask>()
     handshakes: List<HandshakeHook> = List<HandshakeHook>()
     frozen: bool = false
 }
 
+pub struct NetHooks {
+    /// The plugins, as the loader calls them.
+    pub plugins: dyn NetPlugins = NoPlugins {}
+    /// The IDs every connection's client is sent where it has no remapping of its own.
+    pub server_remap: RemapTable = RemapTable()
+    pub registered: Declarations = Declarations()
+}
+
 impl NetHooks {
+    // The loader owns libraries and heaps, so it cannot be copied into a dyn value.
+    fn dispatch<T: NetPlugins>(mut self, driver: mut T?, state: u32, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        if let d = mut driver {
+            d.in_state(state)
+            return d.call(plugin, kind, target, connection, input)
+        }
+        self.plugins.in_state(state)
+        return self.plugins.call(plugin, kind, target, connection, input)
+    }
+
     /// Whether any plugin registered a channel, a task or a handshake interception: when not,
     /// the network does as vanilla's does, with no other check.
     pub fn active(self) -> bool {
-        return not self.channels.is_empty() or not self.tasks.is_empty() or not self.handshakes.is_empty()
+        return not self.registered.channels.is_empty() or not self.registered.tasks.is_empty() or not self.registered.handshakes.is_empty()
     }
 
     /// Whether any plugin registered a configuration task.
     pub fn has_tasks(self) -> bool {
-        return not self.tasks.is_empty()
+        return not self.registered.tasks.is_empty()
     }
 
     /// Ends loading: nothing more can be registered, and the handshake interceptions are put in
     /// their order, by priority, then by plugin.
     pub fn freeze(mut self) {
-        if self.frozen {
+        if self.registered.frozen {
             return
         }
         var sorted = List<HandshakeHook>()
         for p in 0..=PRIORITY_OBSERVE {
             var at = List<HandshakeHook>()
-            for h in self.handshakes {
+            for h in self.registered.handshakes {
                 if h.priority == p {
                     at.push(h)
                 }
@@ -335,10 +371,37 @@ impl NetHooks {
                 sorted.push(h)
             }
         }
-        self.handshakes = sorted
-        self.frozen = true
+        self.registered.handshakes = sorted
+        self.registered.frozen = true
     }
 
+    pub fn register_channel(mut self, plugin: u32, name: String, states: u32) -> i32 {
+        return self.registered.register_channel(plugin, name, states)
+    }
+
+    pub fn register_task(mut self, plugin: u32, namespace: String, name: String) -> (i32, AbiHandle) {
+        return self.registered.register_task(plugin, namespace, name)
+    }
+
+    pub fn intercept_handshake(mut self, plugin: u32, subscription: AbiHandle, priority: u32) -> i32 {
+        return self.registered.intercept_handshake(plugin, subscription, priority)
+    }
+
+    pub fn channel(self, name: String) -> Channel? {
+        return self.registered.channel(name)
+    }
+
+    pub fn task_index(self, task: AbiHandle) -> usize? {
+        return self.registered.task_index(task)
+    }
+
+    /// The registered configuration tasks, in the order they run.
+    pub fn task_list(self) -> List<ConfigTask> {
+        return self.registered.tasks.copy()
+    }
+}
+
+impl Declarations {
     /// `channel_register` for the plugin numbered `plugin`: the channel `name`, open in the
     /// states `states` says, a bit per `ProtocolState` value. Gives `wrong_phase` once loading
     /// is over, `bad_argument` for a name that isn't an ID or no state it can be open in, and
@@ -416,11 +479,6 @@ impl NetHooks {
         return none
     }
 
-    /// The registered configuration tasks, in the order they run.
-    pub fn task_list(self) -> List<ConfigTask> {
-        return self.tasks.copy()
-    }
-
     /// The place of the task `task` names, or none.
     pub fn task_index(self, task: AbiHandle) -> usize? {
         if task.kind() != HANDLE_CONFIG_TASK or usize(task.index()) >= self.tasks.len() {
@@ -428,16 +486,23 @@ impl NetHooks {
         }
         return if self.tasks[usize(task.index())].handle.raw == task.raw { some(usize(task.index())) } else { none }
     }
+}
 
+impl NetHooks {
     /// The handshake `p` for the connection `con`, as the interceptions leave it: each sees the
     /// handshake's body as the last left it, as its call's input, and may replace it, as a
     /// proxy's forwarding does. An observer's replacement is ignored, and so is one that doesn't
     /// read as a handshake. Velocity's modern forwarding is untouched: it comes in login.
     pub fn handshake(mut self, con: mut ConnHooks, p: ClientIntention) -> ClientIntention {
+        var driver: NoPlugins? = none
+        return self.handshake_with(mut driver, mut con, p)
+    }
+
+    pub fn handshake_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, p: ClientIntention) -> ClientIntention {
         var current = p.copy()
-        for i in 0..self.handshakes.len() {
-            let hook = self.handshakes[i]
-            let actions = self.plugins.call(hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con.handle, body(current))
+        for i in 0..self.registered.handshakes.len() {
+            let hook = self.registered.handshakes[i]
+            let actions = self.dispatch(mut driver, 0, hook.plugin, CALL_KIND_PACKET, hook.subscription.raw, con.handle, body(current))
             if hook.priority == PRIORITY_OBSERVE {
                 continue
             }
@@ -462,7 +527,7 @@ impl NetHooks {
     pub fn begin_configuration(self, con: mut ConnHooks) {
         self.announce(mut con, PROTOCOL_STATE_CONFIGURATION)
         con.pending.clear()
-        for i in 0..self.tasks.len() {
+        for i in 0..self.registered.tasks.len() {
             con.pending.push(i)
         }
         con.current = none
@@ -480,12 +545,22 @@ impl NetHooks {
     /// the running task started. A task its plugin finishes in that call is over, and the next
     /// starts.
     pub fn next_task(mut self, con: mut ConnHooks, now_ms: i64) -> TaskStep {
+        var driver: NoPlugins? = none
+        return self.next_task_with(mut driver, mut con, now_ms)
+    }
+
+    pub fn next_task_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, now_ms: i64) -> TaskStep {
         while not con.pending.is_empty() {
             let at = con.pending.remove(0)
+            let task = self.registered.tasks[at].copy()
+            if let d = driver {
+                if not d.enabled(task.plugin) {
+                    continue
+                }
+            }
             con.current = some(at)
             con.task_started_at = some(now_ms)
-            let task = self.tasks[at].copy()
-            let actions = self.plugins.call(task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, con.announced_channels())
+            let actions = self.dispatch(mut driver, PROTOCOL_STATE_CONFIGURATION, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, con.announced_channels())
             match self.apply(mut con, task.plugin, PROTOCOL_STATE_CONFIGURATION, actions) {
                 some(TaskStep.Refused(reason)) => return TaskStep.Refused(reason),
                 some(TaskStep.Done) => continue,
@@ -506,6 +581,11 @@ impl NetHooks {
     /// dropped, as vanilla drops it. Gives where the tasks are when it moved them on, and none
     /// otherwise.
     pub fn payload(mut self, con: mut ConnHooks, state: u32, channel: Identifier, payload: List<u8>, now_ms: i64) -> TaskStep? {
+        var driver: NoPlugins? = none
+        return self.payload_with(mut driver, mut con, state, channel, payload, now_ms)
+    }
+
+    pub fn payload_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, state: u32, channel: Identifier, payload: List<u8>, now_ms: i64) -> TaskStep? {
         let name = channel.to_string()
         if name == REGISTER or name == UNREGISTER {
             for c in split_channels(payload) {
@@ -523,34 +603,34 @@ impl NetHooks {
             return none
         }
         var at: usize? = none
-        for i in 0..self.channels.len() {
-            if self.channels[i].name == name {
+        for i in 0..self.registered.channels.len() {
+            if self.registered.channels[i].name == name {
                 at = some(i)
             }
         }
         let index = at else return none
-        let c = self.channels[index].copy()
+        let c = self.registered.channels[index].copy()
         if c.states & (1u32 << state) == 0 {
             return none
         }
         if state == PROTOCOL_STATE_CONFIGURATION {
             if let running = con.current {
-                let task = self.tasks[running].copy()
+                let task = self.registered.tasks[running].copy()
                 if task.plugin == c.plugin {
                     var w = Writer.new()
                     w.string(name, 32767)
                     w.raw(payload)
-                    let actions = self.plugins.call(task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, w.into_bytes())
+                    let actions = self.dispatch(mut driver, state, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con.handle, w.into_bytes())
                     return match self.apply(mut con, task.plugin, state, actions) {
-                        some(TaskStep.Done) => some(self.next_task(mut con, now_ms)),
+                        some(TaskStep.Done) => some(self.next_task_with(mut driver, mut con, now_ms)),
                         other => other,
                     }
                 }
             }
         }
-        let actions = self.plugins.call(c.plugin, CALL_KIND_MESSAGE, u64(index), con.handle, payload.copy())
+        let actions = self.dispatch(mut driver, state, c.plugin, CALL_KIND_MESSAGE, u64(index), con.handle, payload)
         return match self.apply(mut con, c.plugin, state, actions) {
-            some(TaskStep.Done) => some(self.next_task(mut con, now_ms)),
+            some(TaskStep.Done) => some(self.next_task_with(mut driver, mut con, now_ms)),
             other => other,
         }
     }
@@ -561,10 +641,15 @@ impl NetHooks {
     /// input for no payload. False for a transaction the hooks didn't send, which the network
     /// handles as it does without plugins.
     pub fn login_answer(mut self, con: mut ConnHooks, transaction: i32, payload: List<u8>?) -> bool {
+        var driver: NoPlugins? = none
+        return self.login_answer_with(mut driver, mut con, transaction, payload)
+    }
+
+    pub fn login_answer_with<T: NetPlugins>(mut self, driver: mut T?, con: mut ConnHooks, transaction: i32, payload: List<u8>?) -> bool {
         let index = con.queries.get(transaction) else return false
         _ = con.queries.remove(transaction)
-        let c = self.channels[index].copy()
-        let actions = self.plugins.call(c.plugin, CALL_KIND_MESSAGE, u64(index), con.handle, payload.copy() ?? List<u8>())
+        let c = self.registered.channels[index].copy()
+        let actions = self.dispatch(mut driver, PROTOCOL_STATE_LOGIN, c.plugin, CALL_KIND_MESSAGE, u64(index), con.handle, payload.copy() ?? List<u8>())
         _ = self.apply(mut con, c.plugin, PROTOCOL_STATE_LOGIN, actions)
         return true
     }
@@ -574,6 +659,18 @@ impl NetHooks {
     /// it ended, is given back. A plugin can only finish its own running task, and only in
     /// configuration.
     pub fn apply(self, con: mut ConnHooks, plugin: u32, state: u32, actions: NetActions) -> TaskStep? {
+        // Don't accept a failed negotiation as a successful version check.
+        if actions.failed {
+            if let at = con.current {
+                if self.registered.tasks[at].plugin == plugin {
+                    con.current = none
+                    con.task_started_at = none
+                    con.pending.clear()
+                    return some(TaskStep.Refused([]))
+                }
+            }
+            return none
+        }
         for o in actions.sends {
             // A send made for another state than the connection's is dropped.
             if o.state != state {
@@ -582,8 +679,8 @@ impl NetHooks {
             var out = o.copy()
             if state == PROTOCOL_STATE_LOGIN {
                 var found: usize? = none
-                for i in 0..self.channels.len() {
-                    if self.channels[i].name == o.channel {
+                for i in 0..self.registered.channels.len() {
+                    if self.registered.channels[i].name == o.channel {
                         found = some(i)
                     }
                 }
@@ -601,7 +698,7 @@ impl NetHooks {
             return none
         }
         let running = con.current else return none
-        if self.tasks[running].plugin != plugin {
+        if self.registered.tasks[running].plugin != plugin {
             return none
         }
         for f in actions.finished {
@@ -639,7 +736,7 @@ impl NetHooks {
     // any.
     fn announce(self, con: mut ConnHooks, state: u32) {
         var names = List<u8>()
-        for c in self.channels {
+        for c in self.registered.channels {
             if c.states & (1u32 << state) == 0 {
                 continue
             }

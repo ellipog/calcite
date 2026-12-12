@@ -19,7 +19,7 @@
 ///   file's `data`, a folder's names as lines; a query's `rows`, each value a compound of `int`,
 ///   `real`, `text` or `blob`, or empty for null, and `last_insert_id`; a socket message's `data`;
 ///   or `error`.
-/// - **Sandbox.** File paths are relative to `plugins/<id>/`, and can't climb out of it, be
+/// - **Sandbox.** File paths are relative to `plugins/<id>/files/`, and can't climb out of it, be
 ///   absolute, or pass through a symbolic link. The database is `plugins/<id>/plugin.sqlite`.
 ///   UDP addresses are IP literals or `localhost`, so no name is looked up on the tick.
 module plugin.async_io
@@ -30,6 +30,7 @@ import plugin.abi_v1.{
     STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE,
 }
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT}
+import plugin.manifest.{id_problem}
 import server.link.{Link}
 import std.fs.{File, FsError, Kind, append, create_new, kind, list, make_dir_all, read_part, remove_file, rename}
 import std.http.{Header, Request, request}
@@ -238,6 +239,16 @@ pub fn sandboxed(root: String, rel: String) -> String? {
 
 // --- requests ------------------------------------------------------------------------------------
 
+fn printable_url(url: String) -> bool {
+    for i in 0..url.len() {
+        let b = url.byte_at(i)
+        if b <= 32 or b >= 127 {
+            return false
+        }
+    }
+    return true
+}
+
 fn token_byte(b: u8) -> bool {
     return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
 }
@@ -273,11 +284,8 @@ pub fn read_request(nbt: List<u8>) -> HttpAsk ! String {
     if not ask.url.starts_with("http://") and not ask.url.starts_with("https://") {
         fail "the URL `{ask.url}` isn't http:// or https://"
     }
-    for i in 0..ask.url.len() {
-        let b = ask.url.byte_at(i)
-        if b <= 32 or b >= 127 {
-            fail String("the URL has a space or a byte that isn't printable ASCII")
-        }
+    if not printable_url(ask.url) {
+        fail String("the URL has a space or a byte that isn't printable ASCII")
     }
     if ask.method.is_empty() or ask.method == "CONNECT" {
         fail "the method `{ask.method}` can't be sent"
@@ -366,7 +374,7 @@ fn peer_ip(ip: Ip) -> Ip {
 // cancel one, to hand over what's completed, or to stop.
 enum Command {
     Http(u64, HttpAsk)
-    Work(Job)
+    Work(u64, Job)
     CloseDb(String)
     Socket(u64, u32, String)
     Send(u64, List<u8>)
@@ -506,6 +514,7 @@ struct DriverState {
     worker: Thread? = none
     job_results: Receiver<(u64, List<u8>)>?
     jobs_out: usize
+    wanted: Set<u64> = Set<u64>()
 }
 
 impl Task for Driver {
@@ -567,7 +576,10 @@ impl DriverState {
                 self.requests += 1
                 self.live.insert(h, Live.Http(request(ask.method, ask.url, ask.headers, ask.body, HTTP_TIMEOUT_MS, MAX_BYTES), false))
             },
-            Command.Work(job) => self.job(job),
+            Command.Work(h, job) => {
+                self.wanted.insert(h)
+                self.job(job)
+            },
             Command.CloseDb(file) => {
                 // Ordered with statements, but no completion or worker startup.
                 if let to = mut self.jobs {
@@ -580,6 +592,7 @@ impl DriverState {
                 // A response may already be queued. With no other operations
                 // the tick won't collect, so discard it here, before the tape.
                 self.done.retain(|item| item.0 != h)
+                self.wanted.remove(h)
                 self.close(h)
             },
             _ => {},
@@ -755,9 +768,11 @@ impl DriverState {
         }
         if let r = mut self.job_results {
             while let (h, bytes) = r.next() {
-                if not bytes.is_empty() {
+                // The worker may finish between the cancel signal and its next check.
+                if self.wanted.contains(h) and not bytes.is_empty() {
                     self.done.push((h, bytes, true))
                 }
+                self.wanted.remove(h)
                 self.jobs_out -= 1
             }
         }
@@ -891,7 +906,9 @@ pub fn http_result(status: u32, headers: List<Header>, body: List<u8>) -> List<u
 }
 
 fn file_job(op: u32, root: String, rel: String, data: List<u8>) -> List<u8> {
-    let file = sandboxed(root, rel) else return failure(String("path outside plugin folder"))
+    // Check both the plugin directory and files/ for links, on the worker.
+    let files = sandboxed(root, String("files")) else return failure(String("path outside plugin folder"))
+    let file = sandboxed(files, rel) else return failure(String("path outside plugin folder"))
     if op == FILE_OP_READ or op == FILE_OP_APPEND {
         match kind(file) {
             ok(some(Kind.File)) => {},
@@ -1145,7 +1162,7 @@ impl AsyncIo {
         if op > FILE_OP_LIST or data.len() > MAX_BYTES {
             return (STATUS_BAD_ARGUMENT, 0)
         }
-        if not valid_relative(rel) {
+        if id_problem(plugin) != none or not valid_relative(rel) {
             return (STATUS_DENIED, 0)
         }
         let queued = match queue {
@@ -1168,6 +1185,9 @@ impl AsyncIo {
 
     /// `async_sql`: as `http`, for a statement on the plugin's database.
     pub fn sql(mut self, queue: mut IoQueue?, plugin: String, statement: String, params: List<u8>, callback: u32) -> (i32, u64) {
+        if id_problem(plugin) != none {
+            return (STATUS_DENIED, 0)
+        }
         if statement.len() > MAX_STATEMENT or params.len() > MAX_BYTES {
             return (STATUS_BAD_ARGUMENT, 0)
         }
@@ -1211,7 +1231,7 @@ impl AsyncIo {
     /// `async_socket`: as `http`, for a TCP, UDP or WebSocket connection to `address`.
     pub fn socket(mut self, queue: mut IoQueue?, plugin: String, kind_of: u32, address: String, callback: u32) -> (i32, u64) {
         if kind_of == SOCKET_KIND_WEBSOCKET {
-            if not address.starts_with("ws://") and not address.starts_with("wss://") {
+            if not printable_url(address) or (not address.starts_with("ws://") and not address.starts_with("wss://")) {
                 return (STATUS_BAD_ARGUMENT, 0)
             }
         } else if kind_of == SOCKET_KIND_TCP or kind_of == SOCKET_KIND_UDP {
@@ -1309,9 +1329,8 @@ impl AsyncIo {
                 if let cancel = op.cancel {
                     var signal = cancel.copy()
                     signal.send(true)
-                } else {
-                    self.tell(Command.Cancel(handle))
                 }
+                self.tell(Command.Cancel(handle))
             }
         }
     }
@@ -1355,6 +1374,9 @@ impl AsyncIo {
     /// Drops every operation `plugin` has, as it unloads.
     pub fn drop_plugin(mut self, plugin: String) {
         self.cancel_all(some(plugin.copy()))
+        if id_problem(plugin) != none {
+            return
+        }
         let file = path.join(self.folder(plugin), "plugin.sqlite")
         if let to = mut self.to {
             to.send(Command.CloseDb(file))
@@ -1440,7 +1462,7 @@ impl AsyncIo {
         self.add(h, plugin, callback, false)
         let cancel = Receiver<bool>()
         self.ops[h].cancel = some(cancel.sender())
-        self.tell(Command.Work(Job.File(h, op, root, rel.copy(), data.copy(), cancel)))
+        self.tell(Command.Work(h, Job.File(h, op, root, rel.copy(), data.copy(), cancel)))
     }
 
     fn start_sql(mut self, h: u64, plugin: String, callback: u32, statement: String, values: List<Value>) {
@@ -1451,7 +1473,7 @@ impl AsyncIo {
         let folder = self.folder(plugin)
         let cancel = Receiver<bool>()
         self.ops[h].cancel = some(cancel.sender())
-        self.tell(Command.Work(Job.Sql(h, path.join(folder, "plugin.sqlite"), statement.copy(), values.copy(), cancel)))
+        self.tell(Command.Work(h, Job.Sql(h, path.join(folder, "plugin.sqlite"), statement.copy(), values.copy(), cancel)))
     }
 
     fn start_socket(mut self, h: u64, plugin: String, callback: u32, kind_of: u32, address: String) {

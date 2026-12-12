@@ -10,21 +10,35 @@ module test.plugin_registries
 import chat.component.{Component}
 import nbt.snbt.{parse, parse_compound}
 import nbt.tag.{Tag}
+import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, STATUS_BUDGET_EXCEEDED}
+import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import plugin.registries.{Codec, Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
 import protocol.wire.{Reader, Writer}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.chunk.{ChunkData, ChunkFormat}
 import storage.entities.{EntityChunk, write_entities}
-import world.block_flags.{BLOCK_ENTITY, LIGHT_EMISSION_SHIFT}
+import world.attributes.{Attributes}
+import world.block_flags.{BLOCK_ENTITY, LARGE_COLLISION, LIGHT_EMISSION_SHIFT}
 import world.blocks.{STATE_COUNT}
-import world.chunk.{BlockStates, MOTION_BLOCKING, OCEAN_FLOOR}
+import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, OCEAN_FLOOR}
+import world.collision.{CollisionStates}
+import world.digging.{destroy_progress}
+import world.drops.{loot_table_of}
+import world.explosion.{Calculator, resistance}
+import world.light.{LightStates, light_sources}
+import world.living.{LivingFacts}
+import world.maps.{Maps}
+import world.movement.{AXIS_Y, MovementStates, Mover}
+import world.placing.{PlaceFacts}
 import world.pos.{BlockPos, ChunkPos}
+import world.speleothem.{DripShapes}
 import world.states.{StateCodec}
-import worldgen.facts.{DOWN, Facts, UP}
+import worldgen.facts.{DOWN, EAST, Facts, UP, WEST}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -52,20 +66,20 @@ fn builtin(r: Registries, name: str) -> Registry {
 }
 
 // A definition, from SNBT, in network form.
-fn def(snbt: str) -> List<u8> {
+fn def(snbt: String) -> List<u8> {
     var out = List<u8>()
-    parse(String(snbt))!.write_any(mut out)!
+    parse(snbt)!.write_any(mut out)!
     return out
 }
 
 fn register(r: mut PluginRegistries, registry: u32, name: str, snbt: str) -> AbiHandle {
-    let (status, h) = r.register(7, "testmod", registry, String(name), def(snbt))
+    let (status, h) = r.register(7, "testmod", registry, String(name), def(String(snbt)))
     check("{status}", "0", "registering {name}: {r.last_error}")
     return h
 }
 
 fn status_of(r: mut PluginRegistries, registry: u32, name: str, snbt: str) -> i32 {
-    let (status, _) = r.register(7, "testmod", registry, String(name), def(snbt))
+    let (status, _) = r.register(7, "testmod", registry, String(name), def(String(snbt)))
     return status
 }
 
@@ -112,7 +126,88 @@ fn codecs() {
     check(wire_round_trip(Codec.Float, "1.5f"), "1.5f", "a float")
 }
 
+fn definition_budget() {
+    var h = HostBox.new(String("demo"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
+    let state = h.attach(Bindings.empty(none))
+    let ctx = h.begin_load()
+    var host = h.wasm_host()
+    // Java charges 13 bytes per byte tag, but Calx stores 64 inline.
+    // Two lists fit in 8 MiB; three need 9,216,000 bytes just for the tags.
+    var fields = JavaHashMap<String, Tag>()
+    var tags = List<Tag>()
+    for _ in 0..48000 { tags.push(Tag.Byte(1)) }
+    fields.insert("extra", Tag.List(tags))
+    var compact = List<u8>()
+    Tag.Compound(fields.copy()).write_any(mut compact)!
+    var block = AbiHandle { raw: 0 }
+    for i in 0..2 {
+        yes(host.registry_register(ctx, REGISTRY_BLOCK, "b{i}", compact, mut block) == STATUS_OK, "compact block {i}")
+    }
+    var next = AbiHandle { raw: 0 }
+    yes(host.registry_register(ctx, REGISTRY_BLOCK, "next", compact, mut next) == STATUS_BUDGET_EXCEEDED, "unknown fields count across registrations")
+    var first = 0u32
+    yes(host.block_states_register(ctx, block, def("\{properties:\{on:[0,1]\}\}"), mut first) == STATUS_OK and first == STATE_COUNT + 1, "the last accepted block is still pending")
+    yes(host.registry_register(ctx, REGISTRY_BLOCK, "next", def("\{\}"), mut next) == STATUS_OK and next.index() == block.index() + 1, "no name or ID consumed")
+    let effects = collect_effects(state, true)
+    h.end()
+    let r = effects.load!.custom.copy()
+    yes(r.custom_count(REGISTRY_BLOCK) == 3 and r.state_total() == STATE_COUNT + 3, "only accepted entries and states remain")
+    for i in 0u32..2 {
+        yes(r.resolve(REGISTRY_BLOCK, "demo:b{i}") == some(r.base(REGISTRY_BLOCK) + i), "preserved block {i}")
+    }
+
+    var item = JavaHashMap<String, Tag>()
+    item.insert("components", Tag.Compound(fields))
+    var bytes = List<u8>()
+    Tag.Compound(item).write_any(mut bytes)!
+    var custom = PluginRegistries.of(registries(), STATE_COUNT)
+    var left = 4000000usize
+    let (status, _) = custom.register_budgeted(1, "demo", REGISTRY_ITEM, "item", bytes, mut left)
+    yes(status == STATUS_BUDGET_EXCEEDED and custom.is_empty(), "the typed components copy costs a second decoded list")
+
+    // Even a one-key compound allocates eight 96-byte map nodes.
+    var rows = List<Tag>()
+    for _ in 0..6000 {
+        var row = JavaHashMap<String, Tag>()
+        row.insert("n", Tag.Byte(1))
+        rows.push(Tag.Compound(row))
+    }
+    var table = JavaHashMap<String, Tag>()
+    table.insert("rows", Tag.List(rows))
+    var encoded = List<u8>()
+    Tag.Compound(table).write_any(mut encoded)!
+    let (result, _) = custom.register_budgeted(1, "demo", REGISTRY_ITEM, "table", encoded, mut left)
+    yes(result == STATUS_BUDGET_EXCEEDED and left == 4000000 and custom.is_empty(), "nested compound capacity counts before committing")
+}
+
+fn state_budget() {
+    var h = HostBox.new(String("demo"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
+    let state = h.attach(Bindings.empty(none))
+    let ctx = h.begin_load()
+    var host = h.wasm_host()
+    let values = "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]"
+    let props = "properties:\{a:{values},b:{values},c:{values},d:[0,1,2,3]\}"
+    let boxes = "[[0,0,0,1,1,1],[1,1,1,2,2,2],[2,2,2,3,3,3]]"
+    let many = def("\{properties:\{a:{values},b:{values},c:{values},d:{values}\}\}")
+    let half = def("\{{props}\}")
+    var block = AbiHandle { raw: 0 }
+    var first = 0u32
+    yes(host.registry_register(ctx, REGISTRY_BLOCK, "base", def("\{\}"), mut block) == STATUS_OK, "pending block")
+    var other = AbiHandle { raw: 0 }
+    yes(host.registry_register(ctx, REGISTRY_BLOCK, "next", many, mut other) == STATUS_BUDGET_EXCEEDED, "compact definition expands to 65536 states")
+    yes(host.registry_register(ctx, REGISTRY_BLOCK, "next", def("\{{props},collision:{boxes}\}"), mut other) == STATUS_BUDGET_EXCEEDED, "each state copies its base boxes")
+    yes(host.block_states_register(ctx, block, def("\{{props},states:[\{outline:{boxes}\}]\}"), mut first) == STATUS_BUDGET_EXCEEDED, "matching overrides copy boxes too")
+    yes(host.block_states_register(ctx, block, half, mut first) == STATUS_OK and first == STATE_COUNT, "rejections left the pending block and numbering intact")
+    yes(host.registry_register(ctx, REGISTRY_BLOCK, "next", half, mut other) == STATUS_BUDGET_EXCEEDED, "both registrations spend the same invocation budget")
+    yes(host.registry_register(ctx, REGISTRY_BLOCK, "next", def("\{\}"), mut other) == STATUS_OK, "the rejected name is still available")
+    let effects = collect_effects(state, true)
+    h.end()
+    yes(effects.load!.custom.state_total() == STATE_COUNT + 16384, "only the accepted states were numbered")
+}
+
 pub fn main() {
+    definition_budget()
+    state_budget()
     let regs = registries()
     vanilla_paths(regs)
     codecs()
@@ -302,7 +397,100 @@ pub fn main() {
     anvil(regs, r, ext)
     entity_chunks(r)
     extra_block_checks(regs)
+    placed_states(regs)
     println("ok")
+}
+
+// Read the states back through a chunk palette, including a second block whose settings
+// all come from a non-stone template.
+fn placed_states(regs: Registries) {
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    _ = register(mut r, REGISTRY_BLOCK, "panel", "\{hardness: 2.5f, resistance: 21.0f, sound: \"minecraft:wood\", collision: [[0, 0, 0, 16, 8, 16]], properties: \{open: [\"false\", \"true\"]\}, states: [\{when: \{open: \"true\"\}, collision: [], outline: [[0, 0, 0, 2, 16, 16]], light: 11, opacity: 2\}]\}")
+    _ = register(mut r, REGISTRY_BLOCK, "frost", "\{template: \"minecraft:ice\"\}")
+    _ = register(mut r, REGISTRY_BLOCK, "lip", "\{collision: [[0.0, -16.0, 0.0, 16.0, 3.25, 16.0]], outline: []\}")
+    _ = register(mut r, REGISTRY_BLOCK, "sconce", "\{template: \"minecraft:wall_torch\", hardness: -1.0f, light: 0\}")
+    _ = register(mut r, REGISTRY_BLOCK, "post", "\{collision: [[7, 0, 7, 9, 16, 9]]\}")
+    _ = register(mut r, REGISTRY_BLOCK, "case", "\{template: \"minecraft:shulker_box\", properties: \{ghost: [0, 1]\}, states: [\{when: \{ghost: 1\}, collision: []\}]\}")
+    _ = register(mut r, REGISTRY_BLOCK, "upper", "\{collision: [[0, 8, 0, 16, 16, 16]]\}")
+    _ = register(mut r, REGISTRY_BLOCK, "gap", "\{collision: [[0.0, 8.25, 0.0, 16.0, 16.0, 16.0]]\}")
+    r.freeze()
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    let codec = r.states_codec(vanilla.codec)
+    let table = r.states_table(base, codec)
+    let f = r.world_facts(vanilla, codec, table)
+    var chunk = Chunk.new(table, 0, 1, 0)
+    for x in 0..10 {
+        _ = chunk.set_block(table, x, 4, 5, STATE_COUNT + u32.wrap(x))
+    }
+    let closed = chunk.block(0, 4, 5)
+    let open = chunk.block(1, 4, 5)
+    let frost = chunk.block(2, 4, 5)
+    let lip = chunk.block(3, 4, 5)
+    let sconce = f.block(chunk.block(4, 4, 5))
+    let post = chunk.block(5, 4, 5)
+    let inherited = chunk.block(6, 4, 5)
+    let ghost = chunk.block(7, 4, 5)
+    let upper = chunk.block(8, 4, 5)
+    let gap = chunk.block(9, 4, 5)
+    let block = f.block(open)
+    let ice = f.block_named("minecraft:ice") else panic("no ice")
+    let frozen = f.default_state(ice)
+    let wood = f.block_named("minecraft:oak_planks") else panic("no planks")
+    let planks = f.default_state(wood)
+    let collision = CollisionStates.with_table(some(table.copy()))
+    let movement = MovementStates.new(f)
+    let drips = DripShapes.of(f.movement_shapes())
+    yes(f.passes_wall(EAST, 1, 4, 5, open, f.ids.water_state), "empty override clears the template's fluid faces")
+    yes(f.fluid_face(closed, DOWN) == 1 and f.fluid_face(closed, UP) == 0, "lower panel seals only the bottom")
+    yes(f.fluid_face(lip, DOWN) == 0 and f.wall_cover(lip) == 31, "overhang crosses the wall plane but does not end there")
+    yes(not f.passes_wall(EAST, 0, 4, 5, closed, 16003), "custom bottom and vanilla top oak slabs seal together")
+    yes(not f.passes_wall(EAST, 0, 4, 5, closed, upper) and f.passes_wall(WEST, 9, 4, 5, gap, closed), "complementary faces seal unless a fractional gap remains")
+    yes(f.wall_cover(post) == 1 and f.wall_cover(closed) == 31 and f.wall_cover(open) == 0, "wall post, full and empty masks")
+    yes(f.lidded(inherited) and not f.lidded(ghost), "only the inherited shulker state uses its lid")
+    yes(movement.state_boxes(f, ghost, 7, 4, 5, Mover.empty()).is_empty() and movement.shape_top(f, inherited, 6, 5) == some(1.0), "explicit collision wins over the shulker template")
+    yes(collision.state_boxes(closed)[0].max_y == 0.5 and not collision.top_full(closed), "closed panel's collision and flags")
+    yes(collision.state_boxes(open).is_empty() and not table.counts_in(MOTION_BLOCKING, open), "open panel clears stone collision")
+    yes(movement.shape_top(f, closed, 0, 5) == some(0.5) and movement.state_boxes(f, open, 1, 4, 5, Mover.empty()).is_empty(), "per-state movement")
+    yes(movement.outline_boxes(f, closed, 0, 5)[0].max_y == 1.0 and f.shape_full_block(closed), "outline inherits independently")
+    yes(movement.outline_boxes(f, open, 1, 5)[0].max_x == 0.125 and not f.shape_full_block(open), "open panel's narrow outline")
+    yes(drips.blocks(f, closed, 0, 5) and not drips.blocks(f, open, 1, 5), "drips see custom movement boxes")
+    yes(f.pieces_face_full([(closed, 0.0, 0.0, 0.0)], DOWN) and not f.pieces_face_full([(open, 0.0, 0.0, 0.0)], DOWN), "moving piston pieces")
+    yes(f.flags(lip) & LARGE_COLLISION != 0 and collision.state_boxes(lip)[0].min_y == -1.0, "negative collision extent")
+    yes(movement.state_grid(f, lip, 3, 4, 5, AXIS_Y) == [-1.0, 3.25 / 16.0] and movement.outline_boxes(f, lip, 3, 5).is_empty(), "unrounded edges and empty outline")
+    let light = LightStates.with_table(some(table.copy()))
+    yes(light.emission(open) == 11 and light.dampening(open) == 2 and light.differ(open, closed), "per-state light")
+    yes(light_sources(chunk, light, 0, 0).len() == 1, "one glowing palette entry")
+    let placement = PlaceFacts.build(none, some(f.copy()))
+    let living = LivingFacts.new(f)
+    yes(placement.place_sound(closed) == placement.place_sound(planks) and living.step_sound(open) == living.step_sound(planks) and living.fall_sound(open) == living.fall_sound(planks), "panel sound override")
+    yes(placement.placement_class(block) == placement.placement_class(f.ids.stone) and placement.replace_class(block) == placement.replace_class(f.ids.stone), "placement classes")
+    var maps = Maps()
+    let colors = maps.map_colors(f)
+    yes(colors[usize(frost)] == colors[usize(frozen)] and colors[usize(open)] == colors[1], "template map colors")
+    yes(loot_table_of(f, block) == some(String("minecraft:blocks/stone")), "ordinary template loot")
+    yes(loot_table_of(f, sconce) == some(String("minecraft:blocks/torch")) and f.unbreakable(sconce), "template loot alias and unbreakable override")
+    let items = ItemCodecs.new(Shared(regs.copy()))
+    var attributes = Attributes()
+    let progress = destroy_progress(none, i32.wrap(f.template(block)), items, mut attributes, false, true, -1, -1, some(f.hardness(block)))
+    yes(progress == 1.0f32 / 2.5f32 / 100.0f32, "custom hardness with stone's tool requirement")
+    yes(resistance(f, Calculator.Plain, 0, 4, 5, closed) == some(21.0f32), "panel blast resistance")
+    let cold = f.block(frost)
+    yes(f.hardness(cold) == f.hardness(ice) and f.blast_resistance(cold) == f.blast_resistance(ice) and movement.friction(cold) == movement.friction(ice), "ice physics")
+    yes(living.step_sound(frost) == living.step_sound(frozen) and collision.state_boxes(frost) == collision.state_boxes(frozen), "ice sounds and shape")
+    let old_light = LightStates.new()
+    let old_collision = CollisionStates.new()
+    let old_movement = MovementStates.new(vanilla)
+    let old_colors = maps.map_colors(vanilla)
+    for s in [0u32, 1, 86, 2030, 16005, STATE_COUNT - 1] {
+        yes(collision.state_boxes(s) == old_collision.state_boxes(s) and movement.state_boxes(f, s, 0, 4, 5, Mover.empty()) == old_movement.state_boxes(vanilla, s, 0, 4, 5, Mover.empty()), "vanilla collision and movement {s}")
+        yes(movement.outline_boxes(f, s, 0, 5) == old_movement.outline_boxes(vanilla, s, 0, 5), "vanilla outline {s}")
+    }
+    for s in 0..STATE_COUNT {
+        if light.emission(s) != old_light.emission(s) or light.dampening(s) != old_light.dampening(s) or f.sound_index(s) != vanilla.sound_index(s) or colors[usize(s)] != old_colors[usize(s)] {
+            panic("vanilla light, sound or color changed for {s}")
+        }
+    }
 }
 
 // Checks state overflow rejection, per-state heightmap motion, definition-based numbering without

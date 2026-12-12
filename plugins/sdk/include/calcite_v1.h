@@ -911,7 +911,9 @@ CALCITE_V1_IMPORT("config_read") int32_t calcite_v1_config_read(uint64_t ctx, ui
 /* Writes the plugin's full default config on first run, or adds keys an older file lacks. (ID 89) */
 CALCITE_V1_IMPORT("config_write_default") int32_t calcite_v1_config_write_default(uint64_t ctx, const uint8_t* toml_ptr, size_t toml_len);
 /* Schedules a task after a delay, once or repeating. Its captures travel with it, so it survives
- * its owner moving to another region. (ID 90)
+ * its owner moving to another region. A regional handle is provisional until the barrier. If
+ * regions compete for the last slots, lower region IDs win, then submission order. The host logs
+ * each rejected handle, which becomes stale. (ID 90)
  */
 CALCITE_V1_IMPORT("task_schedule") int32_t calcite_v1_task_schedule(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 /* Cancels a task. (ID 91) */
@@ -974,7 +976,7 @@ CALCITE_V1_IMPORT("virtual_hide") int32_t calcite_v1_virtual_hide(uint64_t ctx, 
 CALCITE_V1_IMPORT("virtual_destroy") int32_t calcite_v1_virtual_destroy(uint64_t ctx, uint64_t object);
 /* Starts an HTTP or HTTPS request off the tick. (ID 115) */
 CALCITE_V1_IMPORT("async_http") int32_t calcite_v1_async_http(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
-/* Starts a file operation inside the plugin's own folder, off the tick. (ID 116) */
+/* Starts a file operation under `plugins/<id>/files/`, off the tick. (ID 116) */
 CALCITE_V1_IMPORT("async_file") int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr, size_t path_len, const uint8_t* data_ptr, size_t data_len, uint32_t callback, uint64_t* out);
 /* Runs a statement on the plugin's own SQLite database, off the tick. (ID 117) */
 CALCITE_V1_IMPORT("async_sql") int32_t calcite_v1_async_sql(uint64_t ctx, const uint8_t* sql_ptr, size_t sql_len, const uint8_t* params_ptr, size_t params_len, uint32_t callback, uint64_t* out);
@@ -1008,7 +1010,11 @@ CALCITE_V1_IMPORT("handshake_replace") int32_t calcite_v1_handshake_replace(uint
  * invocation input. (ID 129)
  */
 CALCITE_V1_IMPORT("channel_register") int32_t calcite_v1_channel_register(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t states);
-/* Sends a custom payload on a registered channel. (ID 130) */
+/* Sends a custom payload on a registered channel. In region and global calls, success means
+ * queued, not delivered. After a successful invocation the network drops the payload if the
+ * connection is stale, the protocol state changed to one the channel does not support, or the
+ * client has not announced the channel in play. (ID 130)
+ */
 CALCITE_V1_IMPORT("custom_payload_send") int32_t calcite_v1_custom_payload_send(uint64_t ctx, uint64_t connection, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
 /* Registers a configuration task, which every connection runs before configuration finishes: mod
  * detection, version gating or registry sync. (ID 131)

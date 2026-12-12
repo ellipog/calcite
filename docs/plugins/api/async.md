@@ -30,7 +30,7 @@ Result: [`handle:async_op`](README.md#handles). The operation.
 
 ## async_file
 
-Starts a file operation inside the plugin's own folder, off the tick.
+Starts a file operation under `plugins/<id>/files/`, off the tick.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ int32_t calcite_v1_async_file(uint64_t ctx, uint32_t op, const uint8_t* path_ptr
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `op` | [`enum:FileOp`](types.md#fileop) | What to do. |
-| `path` | `str` | A path relative to the plugin's folder, which can't leave it. |
+| `path` | `str` | A path relative to `plugins/<id>/files/`, which can't leave it. |
 | `data` | `bytes` | What to write or append, or empty. |
 | `callback` | `u32` | The callback number. |
 

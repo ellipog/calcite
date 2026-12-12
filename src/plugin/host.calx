@@ -4,25 +4,26 @@
 /// which the generated trampolines in `plugin.native_v1` call with the `host` pointer of the
 /// plugin's `CalciteHostV1` table.
 ///
-/// A plugin's call runs in its own heap (`std.plugin`), and the host's code a trampoline runs is
-/// inside that call, so whatever it allocates is in the plugin's heap and is freed when the call
-/// ends (CLX-631). So `CoreHost` keeps nothing it makes during a call: what lasts past one, such as
-/// a log line or a call's output, is appended to a buffer the host made before the call, which
-/// stays the host's as it grows, and the host reads it once the call is over. Functions beyond the
-/// core group come from the providers and events that implement them (CAL-1566 and on); until
-/// then they give `STATUS_UNSUPPORTED`, as `HostV1`'s defaults do.
+/// Native trampolines enter the host heap. Logs and output survive a plugin reset. The loader
+/// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
-import plugin.abi_v1.{ABI_VERSION, CtxToken, FN_LOG, HostV1, Invocation, Memory, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT, check_call, dispatch, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, fn_info, status_name}
+import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
+import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
+import registry.registries.{Registries}
+import world.blocks.{STATE_COUNT}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
-/// How many bytes each of a plugin's call buffers holds before its first call, so a callback's
-/// first append grows a block of the host's rather than making one in the plugin's heap.
-pub const BUFFER_RESERVE: usize = 4096
 /// Per invocation, excluding the five-byte framing of each log message.
 pub const LOG_BYTES: usize = 65536
 pub const LOG_LINES: usize = 128
+
+// Charge staged data separately from the guest heap. Even an empty send needs
+// list capacity, an entry and allocator headers.
+pub const EFFECT_BYTES: usize = 8 * 1048576
+const EFFECT_OVERHEAD: usize = 256
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -76,9 +77,98 @@ pub struct LogLine {
     pub text: String
 }
 
-/// What a plugin's calls change between and during its invocations: the live invocation and the
-/// buffers made before each call, which callbacks only append to (CLX-631).
+pub struct Registration {
+    pub custom: PluginRegistries
+    pub hooks: Declarations
+    next_subscription: u32 = 0
+}
+
+pub struct NetCall {
+    pub connection: u64 = 0
+    pub state: u32 = 0
+    pub kind: u32 = 0
+    pub target: u64 = 0
+}
+
+impl NetCall {
+    fn check(self, connection: AbiHandle) -> i32 {
+        if self.connection == 0 {
+            return STATUS_WRONG_PHASE
+        }
+        // Generation zero is reserved for the current connection in a net invocation.
+        if connection.raw != self.connection and connection.raw != AbiHandle.make(HANDLE_CONNECTION, 0, 0).raw {
+            return STATUS_STALE_HANDLE
+        }
+        return STATUS_OK
+    }
+}
+
+pub struct Effects {
+    pub load: Registration? = none
+    pub actions: NetActions = NetActions()
+    pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
+}
+
+pub struct Bindings {
+    pub before_packs: bool = false
+    pub vanilla: Shared<Registries>?
+    pub custom: Shared<PluginRegistries>
+    pub hooks: Shared<Declarations>
+    pub next_subscription: u32 = 0
+    pub plugin: u32
+    pub net: NetCall = NetCall()
+}
+
+impl Bindings {
+    // A pack-backed entry registered before pack selection has no final numeric
+    // ID yet. Keep its handle distinct from the nonnegative protocol IDs.
+    fn handle(self, registry: u32, id: u32) -> AbiHandle {
+        if self.before_packs {
+            let (_, kind) = registry_name(registry)
+            if kind == 1 or kind == 2 {
+                return entry_handle(registry, id | 0x80000000)
+            }
+        }
+        return entry_handle(registry, id)
+    }
+
+    fn send(self, changes: mut Effects, ctx: CtxToken, connection: AbiHandle, channel: String, payload: List<u8>) -> i32 {
+        let c = self.hooks.value.channel(channel) else return STATUS_NOT_FOUND
+        if c.plugin != self.plugin {
+            return STATUS_DENIED
+        }
+        if ctx.scope() == SCOPE_NET {
+            let status = self.net.check(connection)
+            if status != STATUS_OK { return status }
+            return changes.actions.send_on(self.hooks.value, self.net.state, channel, payload)
+        }
+        if connection.generation() == 0 { return STATUS_STALE_HANDLE }
+        changes.posts.push((connection.raw, c.name.copy(), payload.copy()))
+        return STATUS_OK
+    }
+
+    pub fn empty(vanilla: Shared<Registries>?) -> Bindings {
+        let custom = if let v = vanilla { PluginRegistries.of(v.value, STATE_COUNT) } else { PluginRegistries.new([], STATE_COUNT) }
+        return Bindings { vanilla: vanilla.copy(), custom: Shared(custom), hooks: Shared(Declarations()), plugin: 0 }
+    }
+
+    pub fn commit(mut self, registration: own Registration) {
+        self.custom = Shared(registration.custom)
+        self.hooks = Shared(registration.hooks)
+        self.next_subscription = registration.next_subscription
+    }
+
+    pub fn net_hooks(self) -> NetHooks {
+        return NetHooks { registered: self.hooks.value.copy(), server_remap: self.custom.value.server_remap.copy() }
+    }
+}
+
+/// The live invocation and its host-owned buffers.
 pub struct CoreState {
+    bindings: Bindings? = none
+    // Host-owned until collect_effects takes the box, including on failure.
+    effects: u64 = 0
+    effect_left: usize = 0
     // The token of the invocation running now, or 0 between calls.
     live: u64 = 0
     serial: u32 = 0
@@ -94,14 +184,8 @@ pub struct CoreState {
 }
 
 impl CoreState {
-    /// A state with its buffers made.
     pub fn new() -> CoreState {
-        var s = CoreState {}
-        s.input.reserve(BUFFER_RESERVE)
-        s.out.reserve(BUFFER_RESERVE)
-        s.kept.reserve(BUFFER_RESERVE)
-        s.error.reserve(BUFFER_RESERVE)
-        return s
+        return CoreState {}
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -113,14 +197,13 @@ impl CoreState {
         }
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
+        self.effect_left = EFFECT_BYTES
         self.input.clear()
         self.input.extend(input)
         self.out.clear()
         self.kept.clear()
         self.kept_set = false
         self.error.clear()
-        // Keep undrained lines, but reserve this call's entire allowance outside its heap.
-        self.logs.reserve(LOG_BYTES + 5 * LOG_LINES)
         self.log_bytes = 0
         self.log_lines = 0
         return token
@@ -128,9 +211,73 @@ impl CoreState {
 
     /// Ends the invocation, so its token is stale from now on.
     pub fn end(mut self) {
+        self.effects = 0
+        self.bindings = none
         self.live = 0
         self.kept.clear()
         self.kept_set = false
+    }
+
+    fn reserve(mut self, bytes: usize) -> bool {
+        if self.effect_left < EFFECT_OVERHEAD or bytes > self.effect_left - EFFECT_OVERHEAD {
+            return false
+        }
+        self.effect_left -= EFFECT_OVERHEAD + bytes
+        return true
+    }
+
+    fn changes(mut self) -> Box<Effects> {
+        unsafe {
+            if self.effects == 0 {
+                let p = Box(Effects()).into_ptr()
+                self.effects = u64(p.addr())
+            }
+            let cell: [u64; 1] = [self.effects]
+            return cell.as_ptr().cast<*Effects>().read().to_box()
+        }
+    }
+
+    fn registration(mut self) -> Box<Effects> {
+        var e = self.changes()
+        if e.value.load == none {
+            let b = self.bindings else panic("registration outside plugin dispatch")
+            e.value.load = some(Registration { custom: b.custom.value.copy(), hooks: b.hooks.value.copy(), next_subscription: b.next_subscription })
+        }
+        return e
+    }
+
+    fn resolve(self, registry: u32, name: String) -> u32? {
+        let b = self.bindings else return none
+        if let v = b.vanilla {
+            let (key, kind) = registry_name(registry)
+            let id = match kind {
+                0 => if let i = v.value.find_builtin(key) { v.value.builtin[i].id_named(name) } else { none },
+                1 => if let i = v.value.find(key) { v.value.synced[i].id_named(name) } else { none },
+                2 => if let i = v.value.find_world(key) { v.value.world[i].id_named(name) } else { none },
+                _ => none,
+            }
+            if let n = id {
+                return some(u32.wrap(n))
+            }
+        }
+        return b.custom.value.resolve(registry, name)
+    }
+
+    fn name_of(self, registry: u32, id: u32) -> String? {
+        let b = self.bindings else return none
+        if id >= b.custom.value.base(registry) {
+            let e = b.custom.value.entry(registry, id) else return none
+            return some(e.name.copy())
+        }
+        let v = b.vanilla else return none
+        let (key, kind) = registry_name(registry)
+        let n = usize(id)
+        return match kind {
+            0 => some(v.value.builtin[v.value.find_builtin(key)!].entries[n].to_string()),
+            1 => some(v.value.synced[v.value.find(key)!].entries[n].to_string()),
+            2 => some(v.value.world[v.value.find_world(key)!].entries[n].to_string()),
+            _ => none,
+        }
     }
 
     /// What the last call set as its output with `invocation_output`.
@@ -166,6 +313,35 @@ unsafe fn state_at(addr: u64) -> Box<CoreState> {
     return unsafe { cell.as_ptr().cast<*CoreState>().read().to_box() }
 }
 
+// Called after the guest returns or traps, before ending the invocation.
+pub fn collect_effects(addr: u64, keep: bool) -> Effects {
+    if addr == 0 {
+        return Effects()
+    }
+    var s = unsafe { state_at(addr) }
+    var result = Effects()
+    if s.value.effects != 0 {
+        let e = s.value.changes()
+        s.value.effects = 0
+        if keep { result = e.value.copy() }
+    }
+    unsafe { _ = s.into_ptr() }
+    return result
+}
+
+fn exhausted(s: own Box<CoreState>) -> i32 {
+    unsafe { _ = s.into_ptr() }
+    return STATUS_BUDGET_EXCEEDED
+}
+
+fn leave(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
+    unsafe {
+        _ = e.into_ptr()
+        _ = s.into_ptr()
+    }
+    return status
+}
+
 /// The core functions for one plugin: its ID, grants and features, and the address of its
 /// `CoreState`, which a `HostBox` owns.
 pub struct CoreHost {
@@ -179,6 +355,187 @@ pub struct CoreHost {
 }
 
 impl HostV1 for CoreHost {
+    fn id_resolve(mut self, ctx: CtxToken, registry: u32, name: String, out: mut AbiHandle) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var found = s.value.resolve(registry, name)
+        if found == none and ctx.in_load() and s.value.effects != 0 {
+            let e = s.value.changes()
+            if let reg = e.value.load {
+                found = reg.custom.resolve(registry, name)
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        if let id = found {
+            out = s.value.bindings!.handle(registry, id)
+        }
+        unsafe { _ = s.into_ptr() }
+        if found == none { return STATUS_NOT_FOUND }
+        return STATUS_OK
+    }
+
+    fn id_name(mut self, ctx: CtxToken, entry: AbiHandle, out: mut String) -> i32 {
+        let (registry, index) = entry_of(entry) else return STATUS_BAD_HANDLE
+        var s = unsafe { state_at(self.state) }
+        var id = index
+        if index & 0x80000000 != 0 {
+            let (_, kind) = registry_name(registry)
+            if kind == 1 or kind == 2 {
+                id = s.value.bindings!.custom.value.base(registry) + (index & 0x7fffffff)
+            }
+        }
+        var found = s.value.name_of(registry, id)
+        if found == none and ctx.in_load() and s.value.effects != 0 {
+            let e = s.value.changes()
+            if let reg = e.value.load {
+                if let item = reg.custom.entry(registry, id) {
+                    found = some(item.name.copy())
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        let name = found else return STATUS_BAD_HANDLE
+        out.push_str(name)
+        return STATUS_OK
+    }
+
+    fn registry_register(mut self, ctx: CtxToken, registry: u32, name: String, definition: List<u8>, out: mut AbiHandle) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        let plugin = s.value.bindings!.plugin
+        let (status, h) = if let reg = mut e.value.load { reg.custom.register_budgeted(plugin, self.id, registry, name, definition, mut s.value.effect_left) } else { panic("no load") }
+        if status == STATUS_OK {
+            out = s.value.bindings!.handle(registry, h.index())
+        }
+        return leave(s, e, status)
+    }
+
+    fn block_states_register(mut self, ctx: CtxToken, block: AbiHandle, properties: List<u8>, out: mut u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(properties.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        let (status, first) = if let reg = mut e.value.load {
+            let item = reg.custom.entry(REGISTRY_BLOCK, block.index())
+            if item != none and item!.plugin != s.value.bindings!.plugin {
+                (STATUS_DENIED, 0u32)
+            } else {
+                reg.custom.block_states_budgeted(block, properties, mut s.value.effect_left)
+            }
+        } else { panic("no load") }
+        out = first
+        return leave(s, e, status)
+    }
+
+    fn channel_register(mut self, ctx: CtxToken, channel: String, states: u32) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(channel.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        let status = if let reg = mut e.value.load {
+            reg.hooks.register_channel(s.value.bindings!.plugin, channel, states)
+        } else { panic("no load") }
+        return leave(s, e, status)
+    }
+
+    fn config_task_register(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(self.id.len() + name.len()) { return exhausted(s) }
+        var e = s.value.registration()
+        let (status, h) = if let reg = mut e.value.load {
+            reg.hooks.register_task(s.value.bindings!.plugin, self.id, name)
+        } else { panic("no load") }
+        out = h
+        return leave(s, e, status)
+    }
+
+    fn packet_intercept(mut self, ctx: CtxToken, state: u32, direction: u32, packet: u32, priority: u32, out: mut AbiHandle) -> i32 {
+        if state != PROTOCOL_STATE_HANDSHAKE or direction != DIRECTION_SERVERBOUND or packet != 0 {
+            return STATUS_UNSUPPORTED
+        }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.registration()
+        let status = if let reg = mut e.value.load {
+            out = AbiHandle.make(HANDLE_SUBSCRIPTION, reg.next_subscription, 1)
+            let result = reg.hooks.intercept_handshake(s.value.bindings!.plugin, out, priority)
+            if result == STATUS_OK { reg.next_subscription += 1 }
+            result
+        } else { panic("no load") }
+        return leave(s, e, status)
+    }
+
+    fn handshake_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let packet = s.value.bindings!.net.kind == CALL_KIND_PACKET
+        unsafe { _ = s.into_ptr() }
+        return if packet { self.invocation_input(ctx, mut out) } else { STATUS_WRONG_PHASE }
+    }
+
+    fn packet_read(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
+        return self.handshake_read(ctx, mut out)
+    }
+
+    fn handshake_replace(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        let status = if s.value.bindings!.net.kind != CALL_KIND_PACKET {
+            STATUS_WRONG_PHASE
+        } else if not s.value.reserve(data.len()) {
+            STATUS_BUDGET_EXCEEDED
+        } else {
+            e.value.actions.replace_handshake(data)
+        }
+        return leave(s, e, status)
+    }
+
+    fn packet_replace(mut self, ctx: CtxToken, data: List<u8>) -> i32 {
+        return self.handshake_replace(ctx, data)
+    }
+
+    fn config_task_finish(mut self, ctx: CtxToken, connection: AbiHandle, task: AbiHandle, accept: bool, reason: List<u8>) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        var status = STATUS_WRONG_PHASE
+        if let b = s.value.bindings {
+            status = b.net.check(connection)
+            if status == STATUS_OK {
+                if b.net.kind != CALL_KIND_CONFIG_TASK or b.net.target != task.raw or not e.value.actions.finished.is_empty() {
+                    status = STATUS_WRONG_PHASE
+                } else if b.hooks.value.task_index(task) == none {
+                    status = STATUS_BAD_HANDLE
+                }
+            }
+        }
+        if status == STATUS_OK {
+            status = if s.value.reserve(reason.len()) {
+                e.value.actions.finish_task(s.value.bindings!.hooks.value, task, accept, reason)
+            } else { STATUS_BUDGET_EXCEEDED }
+        }
+        return leave(s, e, status)
+    }
+
+    fn registry_remap(mut self, ctx: CtxToken, connection: AbiHandle, registry: u32, mapping: List<u8>) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(mapping.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        let net = s.value.bindings!.net
+        var status = net.check(connection)
+        if status == STATUS_OK {
+            status = if net.kind == CALL_KIND_PACKET { STATUS_WRONG_PHASE } else { e.value.actions.remap(registry, mapping) }
+        }
+        return leave(s, e, status)
+    }
+
+    fn custom_payload_send(mut self, ctx: CtxToken, connection: AbiHandle, channel: String, payload: List<u8>) -> i32 {
+        if payload.len() > MAX_PAYLOAD {
+            return STATUS_BAD_ARGUMENT
+        }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(channel.len() + payload.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
+        return leave(s, e, status)
+    }
     fn invocation(self, ctx: CtxToken) -> Invocation? {
         let s = unsafe { state_at(self.state) }
         let live = s.value.live
@@ -258,7 +615,7 @@ impl HostV1 for CoreHost {
             cr = b == b'\r'
         }
         var s = unsafe { state_at(self.state) }
-        if lines > LOG_LINES - s.value.log_lines {
+        if lines > LOG_LINES - s.value.log_lines or n > LOG_BYTES - s.value.log_bytes {
             unsafe {
                 _ = s.into_ptr()
             }
@@ -372,6 +729,14 @@ pub struct HostBox {
 }
 
 impl HostBox {
+    pub fn attach(mut self, bindings: Bindings) -> u64 {
+        self.state.value.bindings = some(bindings.copy())
+        return self.ctx.value.state
+    }
+
+    pub fn wasm_host(self) -> dyn HostV1 {
+        return self.ctx.value.host.copy()
+    }
     /// The core host for plugin `id`, granted `granted`, on a host with `features`.
     pub fn new(id: own String, granted: u64, features: u64) -> HostBox {
         unsafe {

@@ -54,6 +54,7 @@ import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
+import plugin.loader.{Driver, PluginHost}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
@@ -104,6 +105,7 @@ import server.play.{environment_with, World, WorldState, component_of as text_of
 import server.entity_io.{DecodedEntityChunk, EntityDone, EntityJobs, decode_entity_chunk}
 import server.entity_regions.{EntityRegions}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
+import server.i18n.{plugin_pack_source}
 import server.suppressed.{Suppressed}
 import server.crash_keeper.{Flush, Keep}
 import server.quarantine.{Held as QuarantineHeld, QUARANTINE_FILE, Quarantine, describe as describe_held, describe_in as describe_held_in, entity_file}
@@ -3227,6 +3229,7 @@ pub struct Network {
     // Plugins' handshake interceptions, configuration tasks and custom payload channels, none
     // till the plugin loader sets them (CAL-1565).
     net_hooks: NetHooks = NetHooks()
+    pub driver: Driver? = none
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
     parse_panics: Budget = Budget { site: Site.CommandParse }
@@ -8463,6 +8466,10 @@ impl Network {
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
+        if let d = mut self.driver {
+            d.host.new_tick()
+        }
+        self.flush_plugin_posts()
         self.clock_handed(now)
         self.work_gate.ticked()
         self.ticked(now)
@@ -10337,11 +10344,10 @@ impl Network {
             // put back after (CAL-277).
             let p_be_0 = self.profiler.clock_ns()
             self.levels[d].profile_be = self.profiler.active
-            let hop_pos = self.levels[d].hopper_positions()
-            let hopping = not hop_pos.is_empty()
+            let hopping = self.levels[d].ticks_hoppers()
             if hopping {
                 let es = self.take_entities(d)
-                self.levels[d].hopper_world = some(es.list.hopper_world_near(hop_pos))
+                self.levels[d].lend_hopper_world(es.list)
                 self.put_entities(d, es)
             }
             // Each spawner in its place among them, with what the hoppers did put back first and
@@ -10433,9 +10439,8 @@ impl Network {
                 self.relend_world()
                 self.refresh_entity_place(d)
                 if hopping {
-                    let cur_hop = self.levels[d].hopper_positions()
                     let es = self.take_entities(d)
-                    self.levels[d].hopper_world = some(es.list.hopper_world_near(cur_hop))
+                    self.levels[d].lend_hopper_world(es.list)
                     self.put_entities(d, es)
                 }
                 self.maps_to(d, watery)
@@ -16633,7 +16638,7 @@ impl Network {
                 // Plugins see and may change the handshake before it's read (CAL-1565).
                 if self.net_hooks.active() {
                     con.hooks.handle = connection_handle(con.conn.slot(), con.accepted).raw
-                    let changed = self.net_hooks.handshake(mut con.hooks, intention)
+                    let changed = self.net_hooks.handshake_with(mut self.driver, mut con.hooks, intention)
                     return self.intention(mut con, changed, now)
                 }
                 return self.intention(mut con, intention, now)
@@ -17281,7 +17286,7 @@ impl Network {
             },
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
-                let step = self.net_hooks.next_task(mut con.hooks, now_ms)
+                let step = self.net_hooks.next_task_with(mut self.driver, mut con.hooks, now_ms)
                 self.plugin_step(mut con, step)
             },
             Task.CodeOfConduct => {
@@ -17324,7 +17329,7 @@ impl Network {
         }
         if is(con.task, Task.Plugins) {
             if let started = con.hooks.task_started_at {
-                if millis(now) - started >= PLUGIN_TASK_TIMEOUT_MS {
+                if con.hooks.owner_disabled(self.net_hooks, self.driver) or millis(now) - started >= PLUGIN_TASK_TIMEOUT_MS {
                     con.hooks.task_started_at = none
                     self.disconnect(mut con, Component.translatable("multiplayer.disconnect.incompatible", [Component.literal(game_version())]))
                     self.close(mut con)
@@ -17458,7 +17463,7 @@ impl Network {
     // (CAL-705).
     fn search_new_spawn(mut self, con: mut Connection, d: usize, origin: BlockPos) {
         if self.collisions == none {
-            self.collisions = some(CollisionStates.new())
+            self.collisions = some(CollisionStates.with_table(self.levels[d].block_table()))
         }
         con.prepare.dim = d
         if self.world.settings.game_type == GameType.Spectator {
@@ -17750,6 +17755,24 @@ impl Network {
         self.net_hooks = h
     }
 
+    pub fn install_plugins(mut self, host: own PluginHost) {
+        self.set_net_hooks(host.bindings.net_hooks())
+        self.driver = some(Driver { host: host })
+    }
+
+    /// Region and global calls enqueue owned payloads. Only the network touches live slots.
+    pub fn flush_plugin_posts(mut self) {
+        let posts = if let d = mut self.driver {
+            if d.host.posts.is_empty() { return }
+            let queued = d.host.posts.copy()
+            d.host.posts.clear()
+            queued
+        } else { return }
+        for (connection, on, data) in posts {
+            _ = self.plugin_send(connection, on, data)
+        }
+    }
+
     /// `custom_payload_send` from a region or the global scope: `payload` on the channel `on` to the
     /// connection `connection`, a `connection` handle, in its state. Gives `bad_handle` for a
     /// non-connection handle, `stale_handle` for a slot or generation that doesn't match a live
@@ -17819,7 +17842,7 @@ impl Network {
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
-        if let step = self.net_hooks.payload(mut con.hooks, state, c.channel, c.payload, now_ms) {
+        if let step = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms) {
             self.plugin_step(mut con, step)
         } else {
             self.flush_hooks(mut con)
@@ -17830,7 +17853,7 @@ impl Network {
     // asked. Its payload is there when its first byte says so (CAL-1565).
     fn plugin_query_answer(mut self, con: mut Connection, a: ServerboundCustomQueryAnswer) -> bool {
         let payload: List<u8>? = if not a.payload.is_empty() and a.payload[0] != 0 { some(a.payload[1..]) } else { none }
-        if not self.net_hooks.login_answer(mut con.hooks, a.transaction_id, payload) {
+        if not self.net_hooks.login_answer_with(mut self.driver, mut con.hooks, a.transaction_id, payload) {
             return false
         }
         self.flush_hooks(mut con)
@@ -58363,7 +58386,7 @@ impl Network {
             }
         }
         if self.collisions == none {
-            self.collisions = some(CollisionStates.new())
+            self.collisions = some(CollisionStates.with_table(some(f.table.copy())))
         }
         let states = self.collisions else return true
         return states.no_collision_without_fluids(f, self.levels[d], b, self.liquids)
@@ -58378,7 +58401,7 @@ impl Network {
             }
         }
         if self.collisions == none {
-            self.collisions = some(CollisionStates.new())
+            self.collisions = some(CollisionStates.with_table(some(f.table.copy())))
         }
         let states = self.collisions else return true
         return states.no_collision_for(f, self.levels[d], b, self.liquids, ctx)
@@ -65273,7 +65296,9 @@ impl Network {
             return false
         }
         if self.placing == none {
-            self.placing = some(if let items = self.items { PlaceFacts.with_sound_sets(items) } else { PlaceFacts.new() })
+            let custom = if let table = self.levels[0].block_table() { table.has_custom() } else { false }
+            let facts = if custom { self.block_facts(0) } else { none }
+            self.placing = some(PlaceFacts.build(self.items.copy(), facts))
         }
         return true
     }
@@ -69502,7 +69527,7 @@ impl Network {
                 }
                 let shared = self.levels[d].shared_env() else break
                 let Env { facts: f, .. } = shared.value
-                let colors = self.world.maps.map_colors()
+                let colors = self.world.maps.map_colors(f)
                 match data.update(f, self.levels[d], colors, me.copy(), ceiling, stuck) {
                     ok(more) => {
                         if not more.is_empty() and needed.contains(more[0]) {
@@ -70968,7 +70993,7 @@ impl Network {
     // block from being placed, as an iron golem by a shulker box in vanilla's (CAL-530).
     fn obstructed(mut self, con: Connection, d: usize, f: Facts, state: u32, x: i32, y: i32, z: i32) -> bool {
         if self.collisions == none {
-            self.collisions = some(CollisionStates.new())
+            self.collisions = some(CollisionStates.with_table(some(f.table.copy())))
         }
         let states = self.collisions.copy() else return false
         if not con.player.removed and con.player.mode != GameType.Spectator and states.meets_offset(f, state, x, y, z, scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)) {
@@ -71447,7 +71472,8 @@ impl Network {
         let held = con.player.inventory.selected(con.player.selected)
         if let items = self.items {
             let (boost, fatigue) = dig_effects(con.player.effects)
-            return destroy_progress(held, i32.wrap(f.block(state)), items, mut con.player.attributes, con.player.eye_in_water, con.player.on_ground, boost, fatigue)
+            let block = f.block(state)
+            return destroy_progress(held, i32.wrap(f.template(block)), items, mut con.player.attributes, con.player.eye_in_water, con.player.on_ground, boost, fatigue, some(f.hardness(block)))
         }
         return 0.0f32
     }
@@ -71685,7 +71711,7 @@ impl Network {
             if not can_destroy(held, items, instabuild) {
                 return false
             }
-            correct = has_correct_tool(held, i32.wrap(block), items)
+            correct = has_correct_tool(held, i32.wrap(f.template(block)), items)
         }
         if game_master(f, block) and not (instabuild and con.player.level >= GAMEMASTERS) {
             self.levels[d].block_updated(x, y, z)
@@ -82404,6 +82430,20 @@ impl Network {
         }
     }
 
+    /// Stop offering a disabled plugin's pack. Loaded resources change on reload.
+    pub fn disable_plugin_pack(mut self, plugin: String) {
+        if let setup = mut self.world.packs_setup {
+            setup.disable_plugin(plugin)
+        }
+        let id = "plugin/{plugin}"
+        if let known = mut self.packs_known {
+            known.retain(|p| p.id != id)
+        }
+        if let selected = mut self.packs_selected {
+            selected.retain(|name| name != id)
+        }
+    }
+
     /// Sets the packs known at startup from the boot cache without re-reading vanilla data.
     pub fn set_known_packs(mut self, packs: own List<Found>) {
         self.packs_known = some(packs)
@@ -82493,7 +82533,7 @@ impl Network {
         }
         var links = List<Component>()
         for p in on {
-            links.push(pack_link(p, true))
+            links.push(pack_link(p, true, self.source_locale(source)))
         }
         let count = i32.wrap(on.len())
         self.success(source, Component.translatable_args(String("commands.datapack.list.enabled.success"), [Argument.Number(Tag.Int(count)), Argument.Text(format_list(links))]), false)
@@ -82513,7 +82553,7 @@ impl Network {
         var links = List<Component>()
         for p in self.known_packs() {
             if not on.contains(p.id) and p.meta.features & features == p.meta.features {
-                links.push(pack_link(p, false))
+                links.push(pack_link(p, false, self.source_locale(source)))
             }
         }
         if links.is_empty() {
@@ -82588,7 +82628,8 @@ impl Network {
             PackPlace.Last => on.push(pack.id.copy()),
             PackPlace.Default => on.insert(default_place(pack.source, on.len()), pack.id.copy()),
         }
-        self.success(source, Component.translatable("commands.datapack.modify.enable", [pack_link(pack, true)]), true)
+        let link = pack_link(pack, true, self.source_locale(source))
+        self.success(source, Component.translatable("commands.datapack.modify.enable", [link]), true)
         let count = i32.wrap(on.len())
         self.load_packs(source, on)
         return count
@@ -82605,7 +82646,8 @@ impl Network {
                 on.push(p.id.copy())
             }
         }
-        self.success(source, Component.translatable("commands.datapack.modify.disable", [pack_link(pack, true)]), true)
+        let link = pack_link(pack, true, self.source_locale(source))
+        self.success(source, Component.translatable("commands.datapack.modify.disable", [link]), true)
         let count = i32.wrap(on.len())
         self.load_packs(source, on)
         return count
@@ -82800,7 +82842,7 @@ impl Network {
             let fresh = self.loot_of()
             for d in 0..self.levels.len() {
                 if self.levels[d].loot != none {
-                    self.levels[d].loot = fresh.copy()
+                    self.levels[d].replace_loot(fresh.copy())
                     self.lend_loot(d)
                 }
             }
@@ -98904,7 +98946,7 @@ impl Network {
     // `travel` finds it.
     fn standing_place(mut self, to: usize, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
         if self.collisions == none {
-            self.collisions = some(CollisionStates.new())
+            self.collisions = some(CollisionStates.with_table(self.levels[to].block_table()))
         }
         let bx = i32.saturate(x.floor())
         let bz = i32.saturate(z.floor())
@@ -118975,19 +119017,20 @@ fn player_has_slot(id: i32) -> bool {
 // `pack.nameAndSource` in gray, in brackets, green where it's on and red where it isn't; a
 // shift-click puts its ID in the chat box as an argument writes it, and pointing at it shows its
 // title, then its description.
-fn pack_link(p: Found, enabled: bool) -> Component {
+fn pack_link(p: Found, enabled: bool, loc: Locale) -> Component {
     let from = match p.source {
-        PackSource.BuiltIn => String("pack.source.builtin"),
-        PackSource.Feature => String("pack.source.feature"),
-        PackSource.World => String("pack.source.world"),
+        PackSource.BuiltIn => Component.translatable("pack.source.builtin", []),
+        PackSource.Feature => Component.translatable("pack.source.feature", []),
+        PackSource.World => Component.translatable("pack.source.world", []),
+        PackSource.Plugin => Component.literal(plugin_pack_source(loc)),
     }
     // `ServerPacksSource`'s titles, and `FolderRepositorySource`'s, the folder's or file's name.
     let title = match p.source {
         PackSource.BuiltIn => Component.translatable("dataPack.vanilla.name", []),
-        PackSource.Feature => Component.literal(p.id.copy()),
+        PackSource.Feature | PackSource.Plugin => Component.literal(p.id.copy()),
         PackSource.World => Component.literal(if p.id.starts_with("file/") { p.id["file/".len()..] } else { p.id.copy() }),
     }
-    let decorated = Component.translatable("pack.nameAndSource", [Component.literal(p.id.copy()), Component.translatable(from, [])]).colored("gray")
+    let decorated = Component.translatable("pack.nameAndSource", [Component.literal(p.id.copy()), from]).colored("gray")
     var hover = Component.empty()
     hover.extra.push(title)
     hover.extra.push(Component.literal("\n"))
