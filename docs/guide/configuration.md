@@ -128,3 +128,11 @@ Opening a prebuilt native library can run code before Calcite can inspect it. On
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 
 Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
+
+### Migrating plugin files
+
+If you upgrade from a version where the plugin file API used `plugins/<id>/` directly, Calcite won't move existing files for you.
+
+1. Stop the server and back up `plugins/`.
+2. Move only data files the plugin accesses through the file API to `plugins/<id>/files/`. Leave manifests (`plugin.toml`), binaries, configuration (`config.toml`) and SQLite databases (`plugin.sqlite`) in place.
+3. Preserve each relative path. For example, create `plugins/maps/files/tiles/` if needed and move `plugins/maps/tiles/spawn.json` to `plugins/maps/files/tiles/spawn.json`. If the destination exists, don't overwrite it. Compare both copies and resolve any differences before restarting.

@@ -234,7 +234,11 @@ Constantes tipadas para tudo o que existe nos registros do vanilla, geradas a pa
 
 ## I/O de plugins {#plugin-io}
 
-Para HTTP, arquivos na pasta do próprio plugin e bancos de dados:
+`async_file` agora resolve os caminhos a partir de `plugins/<id>/files/` em vez de `plugins/<id>/`. Continue passando `tiles/spawn.json`, não `files/tiles/spawn.json`. O plugin `maps` agora lê `plugins/maps/files/tiles/spawn.json`.
+
+Liste os caminhos relativos que seu plugin usa nas [instruções de atualização](../../docs/guide/configuration.md#migrating-plugin-files). Mova apenas os dados acessados pela API de arquivos. Mantenha os manifestos, os binários, a configuração e os bancos de dados SQLite nos locais de origem. Se o arquivo de destino já existir, compare as duas cópias em vez de sobrescrevê-lo.
+
+Para operações HTTP, de arquivos e de bancos de dados:
 
 - `http.get(url) then |response| { }` e chamadas parecidas iniciam o I/O fora das threads de tick.
 - O resultado volta em um tick posterior como uma entrada, registrada no log de entradas, então um replay dá o mesmo resultado sem refazer o I/O (D21).

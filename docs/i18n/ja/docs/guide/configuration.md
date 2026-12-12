@@ -128,3 +128,11 @@ heap-mb = 512
 開発時はソースを信頼できるプラグインの ID だけを `trusted-source-plugins` にカンマ区切りで指定してください。`--safe-only` でのビルドが許可されますが、ホストの追加権限やビルド済みライブラリの読み込みは許可されません。サンドボックスではないので、補助モジュールからでもファイルへの書き込みやサーバーの終了が可能です。`unsafe`、`extern`、C（`[c]`）や追加の依存関係を使う場合は、代わりに `trusted-plugins` が必要です。
 
 `--dev` も `compile-source-plugins` も信頼設定を変更しません。Calcite はフォルダー、バンドル内のソース、キャッシュ済みのビルドのいずれでも信頼設定を確認し、キャッシュしたライブラリをビルド記録と照合します。`plugins/` と `cache/plugins/` はサーバー側で管理してください。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。
+
+### プラグインファイルの移行 {#migrating-plugin-files}
+
+プラグインのファイル API が `plugins/<id>/` を直接使っていたバージョンからアップグレードしても、Calcite は既存のファイルを自動で移行しません。
+
+1. サーバーを停止し、`plugins/` をバックアップします。
+2. プラグインがファイル API 経由でアクセスするデータファイルだけを `plugins/<id>/files/` に移します。マニフェスト（`plugin.toml`）、バイナリ、設定（`config.toml`）、SQLite データベース（`plugin.sqlite`）は元の場所に残します。
+3. 相対パスは変えません。例えば、必要に応じて `plugins/maps/files/tiles/` を作成し、`plugins/maps/tiles/spawn.json` を `plugins/maps/files/tiles/spawn.json` に移します。移行先に同名のファイルがある場合は上書きせず、両方を比較して競合を解消してからサーバーを再起動します。

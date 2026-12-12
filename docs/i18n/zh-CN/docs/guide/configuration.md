@@ -128,3 +128,11 @@ heap-mb = 512
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 
 `--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
+
+### 迁移插件文件 {#migrating-plugin-files}
+
+如果旧版插件文件 API 直接以 `plugins/<id>/` 为根目录，升级时 Calcite 不会自动迁移已有文件。
+
+1. 停止服务端并备份 `plugins/`。
+2. 只将插件通过文件 API 访问的数据文件移到 `plugins/<id>/files/`。清单（`plugin.toml`）、二进制文件、配置（`config.toml`）和 SQLite 数据库（`plugin.sqlite`）都保留在原处。
+3. 保持相对路径不变。例如，先按需创建 `plugins/maps/files/tiles/`，再将 `plugins/maps/tiles/spawn.json` 移到 `plugins/maps/files/tiles/spawn.json`。如果目标文件已存在，请勿覆盖。先比较两个文件并解决冲突，再重启服务端。
