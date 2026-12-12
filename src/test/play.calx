@@ -1601,6 +1601,19 @@ fn permission_tree(rig: mut Rig, client: usize) -> ClientboundCommands {
     return ClientboundCommands.read(mut reader)!
 }
 
+fn changed_tree(rig: mut Rig, client: usize) -> ClientboundCommands {
+    var seen = List<String>()
+    loop {
+        let got = rig.next(client)
+        if got.name == "commands" {
+            var reader = Reader.new(got.body)
+            return ClientboundCommands.read(mut reader)!
+        }
+        seen.push(got.name.copy())
+        assert(got.name != "nothing" and got.name != "closed", "missing changed command tree: {rig.server.rcon_reply()} {seen}")
+    }
+}
+
 pub fn permission_commands(host: own PluginHost) {
     let rx = Receiver<CapturePacket>()
     var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
@@ -1658,10 +1671,45 @@ pub fn permission_commands(host: own PluginHost) {
     check("{literal_child(revoked, revoked.root, "gmc") == none}", "true")
     check(rig.next(alex).name, "system_chat")
     rig.clients[alex].drain()
+    let sam = rig.join("Sam")
+    rig.clients[sam].drain()
+    permission_context(mut rig, sam)
+    rig.clients[alex].drain()
     if let d = mut rig.server.driver { d.host.shutdown() }
     rig.send(alex, command("gmc"))
     expect_bytes(mut rig, alex, "commands", fields(tree(0, 0)))
     check(rig.next(alex).name, "system_chat")
+}
+
+fn permission_context(rig: mut Rig, player: usize) {
+    // No rank invalidation: the same provider changes its answer with the
+    // player's mode. Idle ticks update the tree only when visibility changes.
+    let version = rig.server.driver!.host.bindings.permission_version
+    rig.send(player, command("gmc"))
+    expect_mode(mut rig, player, "Sam", GameType.Creative, Abilities.of(GameType.Creative))
+    rig.clients[player].drain()
+    rig.tick(50)
+    rig.tick(50)
+    let lost = changed_tree(mut rig, player)
+    assert(literal_child(lost, lost.root, "gmc") == none, "creative no longer granted")
+    assert(rig.server.driver!.host.bindings.permission_version == version, "unexpected invalidation")
+    rig.tick(50)
+    assert(not rig.clients[player].names().contains(" commands"), "unchanged permissions resent")
+    rig.send(player, play(ServerboundCommandSuggestion { request: 4, command: "/gm" }))
+    let reply = rig.next(player)
+    check(reply.name, "command_suggestions")
+    var suggestions = Reader.new(reply.body)
+    for s in ClientboundCommandSuggestions.read(mut suggestions)!.suggestions {
+        assert(s.text != "gmc" and s.text != "gamemode", "suggested revoked {s.text}")
+    }
+    rig.send(player, play(ServerboundChatCommandSigned { command: "gmc", time_stamp: CLOCK_MS, salt: 2, argument_signatures: [], last_seen: seen_last(0, 0) }))
+    check(rig.next(player).name, "system_chat")
+    rig.clients[player].drain()
+    // Only this exact Nether position and rotation grants creative again.
+    rig.server.rcon(String("execute in minecraft:the_nether run tp Sam 8.5 70 12.5 45 15"))
+    rig.settle()
+    let destination = changed_tree(mut rig, player)
+    assert(literal_child(destination, destination.root, "gmc") != none, "cross-world tree used the old pose")
 }
 
 fn commands(ctx: PlayCtx) {

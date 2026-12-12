@@ -26,43 +26,143 @@ fn paths(t: Tree, at: usize, path: String, out: mut List<String>) {
     }
 }
 
-pub fn command_paths(t: Tree) -> List<String> {
-    var out = List<String>()
+pub struct Paths {
+    names: List<String> = []
+    roots: Map<String, (usize, usize)> = Map<String, (usize, usize)>()
+}
+
+pub fn command_paths(t: Tree) -> Paths {
+    var out = Paths()
     for c in t.nodes[0].children {
         if c < NODES and t.nodes[c].redirect == none {
-            paths(t, c, "minecraft.command.{t.nodes[c].name}", mut out)
+            let start = out.names.len()
+            paths(t, c, "minecraft.command.{t.nodes[c].name}", mut out.names)
+            out.roots.insert(t.nodes[c].name.copy(), (start, out.names.len()))
         }
+    }
+    for c in t.nodes[0].children {
+        if let to = t.nodes[c].redirect {
+            if let range = out.roots.get(t.nodes[to].name) { out.roots.insert(t.nodes[c].name.copy(), range) }
+        }
+    }
+    for alias in ["gmc", "gms", "gma", "gmsp"] {
+        if let range = out.roots.get(String("gamemode")) { out.roots.insert(String(alias), range) }
     }
     return out
 }
 
+// Only current is used to authorize commands. A client tree can take several
+// ticks to enumerate, but neither it nor its unfinished votes authorize anything.
+pub struct Access {
+    pub version: u64
+    pub level: i32
+    pub subject: PermissionSubject
+    pub current: Decisions = Decisions()
+    pub packet: List<u8> = []
+    tick: u64 = 0
+    pending: Decisions = Decisions()
+    next: usize = 0
+    sent: Decisions? = none
+}
+
+impl Access {
+    pub fn begin(mut self, host: PluginHost, subject: PermissionSubject) {
+        if self.tick != host.permission_tick or self.subject != subject {
+            self.current = Decisions { level: self.level }
+            self.tick = host.permission_tick
+        }
+        if self.subject != subject {
+            self.subject = subject.copy()
+            self.pending = Decisions()
+            self.next = 0
+        }
+    }
+
+    // Return a projection only on a change. A forced send (join, respawn)
+    // still needs a packet, even if the initial projection is empty.
+    pub fn scan(mut self, host: mut PluginHost, index: Paths, force: bool) -> Decisions? {
+        while self.next < index.names.len() {
+            if not self.current.check(mut host, self.subject, index, self.next, true) {
+                if force or self.sent == none {
+                    self.sent = some(Decisions())
+                    return some(Decisions())
+                }
+                return none
+            }
+            if let vote = self.current.votes.get(index.names[self.next]) {
+                self.pending.votes.insert(index.names[self.next].copy(), vote)
+            }
+            self.next += 1
+        }
+        self.next = 0
+        self.pending.ready = true
+        self.pending.level = self.level
+        let changed = if let prev = self.sent { not prev.ready or prev.votes != self.pending.votes } else { true }
+        self.sent = some(self.pending.copy())
+        self.pending = Decisions()
+        if force or changed { return self.sent.copy() }
+        return none
+    }
+}
+
 pub struct Decisions {
-    pub version: u64 = 0
-    pub dimension: usize = 0
     pub level: i32 = 0
     pub ready: bool = false
-    next: usize = 0
+    checked: List<bool> = []
+    roots: Set<String>? = none
     votes: Map<String, bool> = Map<String, bool>()
 }
 
 impl Decisions {
     pub fn game_mode(self, mode: String) -> bool {
         let base = String("minecraft.command.gamemode")
+        if let roots = self.roots {
+            if not roots.contains(base) { return false }
+        }
         let parent = self.votes.get(base) ?? (self.level >= 2)
         return self.ready and (self.votes.get("{base}.{mode}") ?? parent)
     }
 
-    // Resume after a tick budget boundary rather than mixing new and expired answers.
-    pub fn resolve(mut self, host: mut PluginHost, subject: PermissionSubject, names: List<String>) {
-        while self.next < names.len() {
-            let name = names[self.next].copy()
-            let answer = host.command_answer(subject, name) else return
-            match answer {
-                Answer.Granted => self.votes.insert(name, true),
-                Answer.Denied => self.votes.insert(name, false),
-                Answer.Default => {},
+    fn check(mut self, host: mut PluginHost, subject: PermissionSubject, index: Paths, i: usize, polling: bool) -> bool {
+        if self.checked.is_empty() { self.checked = [false; index.names.len()] }
+        if self.checked[i] { return true }
+        let answer = host.command_answer(subject, index.names[i], polling) else return false
+        self.checked[i] = true
+        match answer {
+            Answer.Granted => self.votes.insert(index.names[i].copy(), true),
+            Answer.Denied => self.votes.insert(index.names[i].copy(), false),
+            Answer.Default => {},
+        }
+        return true
+    }
+
+    // Brigadier reads root literals up to a space, also after a redirect
+    // (execute run, return run). Query only registered branches, never input.
+    // Help and completions can enumerate the whole tree.
+    pub fn resolve(mut self, host: mut PluginHost, subject: PermissionSubject, index: Paths, input: String = "") {
+        self.ready = false
+        var all = input.is_empty()
+        var roots = Set<String>()
+        var root = true
+        for word in input.split(" ") {
+            let candidate = root
+            root = word == "run"
+            if not candidate { continue }
+            if word == "help" or word == "?" { all = true; break }
+            let (start, end) = index.roots.get(word) else continue
+            if roots.contains(index.names[start]) { continue }
+            for i in start..end {
+                if not self.check(mut host, subject, index, i, false) { return }
             }
-            self.next += 1
+            roots.insert(index.names[start].copy())
+        }
+        if all {
+            for i in 0..index.names.len() {
+                if not self.check(mut host, subject, index, i, false) { return }
+            }
+            self.roots = none
+        } else {
+            self.roots = some(roots)
         }
         self.ready = true
     }
@@ -121,10 +221,16 @@ impl Decisions {
             t.nodes[0].children.clear()
             return
         }
-        if self.votes.is_empty() { return }
+        if self.roots == none and self.votes.is_empty() { return }
         for c in roots {
             if c < NODES and t.nodes[c].redirect == none {
                 let path = "minecraft.command.{t.nodes[c].name}"
+                if let allowed = self.roots {
+                    if not allowed.contains(path) {
+                        t.nodes[c].level = HIDDEN
+                        continue
+                    }
+                }
                 _ = self.visit(mut t, c, path, true)
             }
         }
