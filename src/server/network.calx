@@ -297,7 +297,7 @@ import world.natural.{spawn_creaking, MobMaker, SpawnPlace, cats_spawn_in, Spawn
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
-import world.maps.{Carrier, MapData, MapLoan, Maps, collect_map_ids, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
+import world.maps.{Carrier, MapData, MapLoan, collect_map_ids, decoration_name, filled_map, index_id, is_filled_map, map_id, map_of, next_map_id}
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id}
 import world.scheduled.{Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{game_rules_id, rule_enabled, rule_is_number, rule_range}
@@ -476,16 +476,42 @@ enum LoginState {
     Accepted
 }
 
-// Only needed when a matching advancement precedes a cancellable loot roll.
-struct LootAwards {
-    before: Player
-    grants: List<(usize, List<Tag?>)> = List<(usize, List<Tag?>)>()
+// Recipe unlocks run their own grants before the next recipe or the parent's function.
+struct StagedGrant {
+    at: usize
+    batch: List<Tag?> = List<Tag?>()
+    unlocked: List<(usize, List<StagedGrant>)> = List<(usize, List<StagedGrant>)>()
+}
+
+struct LootGrants {
+    grants: List<StagedGrant> = List<StagedGrant>()
     held: List<usize> = List<usize>()
+}
+
+struct LootAwards {
+    before: Player? = none
+    rewards: LootGrants = LootGrants()
+    roll: LootRoll
+}
+
+struct LootRoll {
     random: TapedRandom
     sequences_at: usize?
     sequences: Sequences?
-    maps: Maps
-    ids: Drawn
+}
+
+struct Wear {
+    slot: usize
+    stack: Tag
+    damage: i32
+    left: i32
+    delta: i32
+}
+
+struct Mining {
+    used: String? = none
+    wear: Wear? = none
+    awards: (PlayerAdvancements, LootGrants)? = none
 }
 
 struct Connection {
@@ -20495,13 +20521,18 @@ impl Network {
     // holds of the stack as it was, whose `durability` and `delta` hold, and whose player's
     // condition holds, awarded.
     fn durability_changed(mut self, con: mut Connection, stack: Tag, durability: i32, delta: i32) {
+        let matched = self.durability_listeners(con, stack, durability, delta)
+        self.award_all(mut con, matched)
+    }
+
+    fn durability_listeners(mut self, con: Connection, stack: Tag, durability: i32, delta: i32) -> List<Listener> {
         let listening = con.player.advancements.listening(String("minecraft:item_durability_changed"))
+        var matched = List<Listener>()
         if listening.is_empty() {
-            return
+            return matched
         }
         let d = con.player.dim
-        let shared = self.levels[d].world_loot() else return
-        var matched = List<Listener>()
+        let shared = self.levels[d].world_loot() else return matched
         var missing = List<String>()
         for (key, conditions) in listening {
             let wanted = field_of(conditions, "item")
@@ -20523,7 +20554,7 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        self.award_all(mut con, matched)
+        return matched
     }
 
     // A trigger of a stack and an entity, `trigger` its whole ID, such as
@@ -21216,82 +21247,112 @@ impl Network {
         return if let items = self.packet_items { items.has_custom_components() } else { false }
     }
 
-    // The next table sees the awards, including changes made by earlier reward
-    // tables. Keep their rolls, but defer sends, functions, sounds and drops.
-    fn before_loot(mut self, con: mut Connection, matched: List<Listener>) -> LootAwards? {
-        if matched.is_empty() {
-            return none
-        }
-        if not self.cancellable_loot() {
-            self.award_all(mut con, matched)
-            return none
-        }
-        let a = self.world.advancements.copy() else return none
-        let d = con.player.dim
+    fn begin_roll(mut self, d: usize) -> LootRoll {
+        self.levels[d].stage_map_claims()
         let previous = self.sequences_at
         self.sequences_to(d)
         let random = self.levels[d].lend_level_random()
         self.levels[d].give_back_level_random(random.copy())
-        var staged = LootAwards {
-            before: con.player.copy(),
+        return LootRoll {
             random: random,
             sequences_at: previous,
             sequences: self.levels[d].sequences.copy(),
-            maps: self.world.maps.copy(),
-            ids: self.lend_map_ids(),
         }
-        for key in matched {
-            let at = key.at
-            let done = con.player.advancements.award(a.value, at, key.criterion, self.obtained_ms())
-            if not done.finished {
-                continue
+    }
+
+    fn finish_roll(mut self, d: usize, roll: own LootRoll, success: bool) {
+        if let original = self.levels[d].finish_map_claims(success) {
+            if self.levels[d].map_loan != none {
+                self.levels[d].map_loan = some(original)
+            } else {
+                self.world.maps = original.maps
+                self.give_back_map_ids(original.ids)
             }
-            if self.grant_waits(a.value, at) {
-                staged.held.push(at)
-                continue
+        }
+        if not success {
+            self.levels[d].give_back_level_random(roll.random)
+            self.levels[d].sequences = roll.sequences
+            self.restore_sequences(roll.sequences_at)
+        }
+    }
+
+    // The next table sees the awards, including changes made by earlier reward
+    // tables. Keep their rolls, but defer sends, functions, sounds and drops.
+    fn before_loot(mut self, con: mut Connection, matched: List<Listener>) -> LootAwards? {
+        if not self.cancellable_loot() {
+            self.award_all(mut con, matched)
+            return none
+        }
+        var staged = LootAwards { roll: self.begin_roll(con.player.dim) }
+        if not matched.is_empty() {
+            if let a = self.world.advancements.copy() {
+                staged.before = some(con.player.copy())
+                staged.rewards = self.preview_grants(mut con, a.value, matched)
             }
-            let rewards = a.value.all[at].rewards.copy()
-            self.give_experience(mut con, rewards.experience, false)
-            var batch = List<Tag?>()
-            if let loot = rewards.loot {
-                let tables = self.reward_tables(loot)
-                batch = self.roll_rewards(con, tables) ?? List<Tag?>()
-                self.preview_rewards(mut con, batch, 0)
-            }
-            if let recipes = self.world.recipes {
-                for id in rewards.recipes {
-                    if let i = recipes.value.find(id) {
-                        _ = con.player.recipe_book.learn(recipes.value, i)
-                    }
-                }
-            }
-            staged.grants.push((at, batch))
         }
         return some(staged)
     }
 
+    fn preview_grants(mut self, con: mut Connection, a: Advancements, matched: List<Listener>) -> LootGrants {
+        var staged = LootGrants()
+        for key in matched {
+            let at = key.at
+            let done = con.player.advancements.award(a, at, key.criterion, self.obtained_ms())
+            if not done.finished {
+                continue
+            }
+            if self.grant_waits(a, at) {
+                staged.held.push(at)
+                continue
+            }
+            let rewards = a.all[at].rewards.copy()
+            self.give_experience(mut con, rewards.experience, false)
+            var grant = StagedGrant { at: at }
+            if let loot = rewards.loot {
+                let tables = self.reward_tables(loot)
+                grant.batch = self.roll_rewards(con, tables) ?? List<Tag?>()
+                self.preview_rewards(mut con, grant.batch, 0)
+            }
+            if let recipes = self.world.recipes.copy() {
+                for id in rewards.recipes {
+                    let i = recipes.value.find(id) else continue
+                    if con.player.recipe_book.learn(recipes.value, i) {
+                        let listeners = self.recipe_listeners(con, recipes.value.all[i].id.to_string())
+                        let nested = self.preview_grants(mut con, a, listeners)
+                        staged.held.extend(nested.held)
+                        grant.unlocked.push((i, nested.grants))
+                    }
+                }
+            }
+            staged.grants.push(grant)
+        }
+        return staged
+    }
+
     fn after_loot(mut self, con: mut Connection, pending: own LootAwards?, success: bool) {
-        let staged = pending else return
         let d = con.player.dim
+        var staged = pending else return
+        let original = staged.before.take()
+        self.finish_roll(d, staged.roll, success)
+        let before = original else return
         if not success {
-            con.player = staged.before
-            self.levels[d].give_back_level_random(staged.random)
-            self.levels[d].sequences = staged.sequences
-            self.restore_sequences(staged.sequences_at)
-            self.world.maps = staged.maps
-            self.give_back_map_ids(staged.ids)
+            con.player = before
             return
         }
         // Keep the new progress, then deliver the rewards once through grant.
         let progress = con.player.advancements.copy()
-        con.player = staged.before
+        con.player = before
         con.player.advancements = progress
+        self.deliver_grants(mut con, staged.rewards)
+    }
+
+    fn deliver_grants(mut self, con: mut Connection, staged: LootGrants) {
         for at in staged.held {
             self.held_grants.push((con.player.entity_id, at))
         }
         let a = self.world.advancements.copy() else return
-        for (at, batch) in staged.grants {
-            self.grant(mut con, a.value, at, some(batch.copy()))
+        for grant in staged.grants {
+            self.grant(mut con, a.value, grant.at, some(grant.copy()))
         }
     }
 
@@ -21398,7 +21459,7 @@ impl Network {
     // `PlayerAdvancements.award` of the advancement `at` the player's just done: its rewards,
     // `AdvancementRewards.grant`, then its announcement in chat, where it's announced and the game
     // rule `show_advancement_messages` is on, `createAnnouncement` (CAL-164).
-    fn grant(mut self, con: mut Connection, a: Advancements, at: usize, rolled: List<Tag?>?) {
+    fn grant(mut self, con: mut Connection, a: Advancements, at: usize, rolled: StagedGrant?) {
         self.clear_tick_followers()
         self.reward(mut con, a, at, rolled)
         if let shown = a.all[at].display.copy() {
@@ -21446,12 +21507,12 @@ impl Network {
     // server has it, run for them there and then, `reward_function` (CAL-229): their connection's
     // lent back to its slot while it runs, as the commands find the player there, then taken
     // out again with what it changed.
-    fn reward(mut self, con: mut Connection, a: Advancements, at: usize, rolled: List<Tag?>?) {
+    fn reward(mut self, con: mut Connection, a: Advancements, at: usize, rolled: StagedGrant?) {
         let adv = a.all[at].copy()
         self.give_experience(mut con, adv.rewards.experience)
         if let loot = adv.rewards.loot {
             if let ready = rolled {
-                self.reward_loot(mut con, ready)
+                self.reward_loot(mut con, ready.batch)
             } else {
                 let tables = self.reward_tables(loot)
                 if let batch = self.roll_rewards(con, tables) {
@@ -21460,7 +21521,7 @@ impl Network {
             }
         }
         if not adv.rewards.recipes.is_empty() {
-            self.award_recipes(mut con, adv.rewards.recipes)
+            self.award_recipes(mut con, adv.rewards.recipes, rolled)
         }
         if let name = adv.rewards.function {
             for f in self.library_base..self.functions_loaded {
@@ -21610,7 +21671,7 @@ impl Network {
 
     // `ServerPlayer.awardRecipesByKey`: the recipes of the whole IDs `ids` there are, added to the
     // player's recipe book (CAL-164).
-    fn award_recipes(mut self, con: mut Connection, ids: List<String>) {
+    fn award_recipes(mut self, con: mut Connection, ids: List<String>, rolled: StagedGrant?) {
         let shared = self.world.recipes.copy() else return
         var recipes = List<usize>()
         for id in ids {
@@ -21618,7 +21679,7 @@ impl Network {
                 recipes.push(i)
             }
         }
-        _ = self.add_recipes(mut con, recipes)
+        _ = self.add_recipes(mut con, recipes, rolled)
     }
 
     // `updateEntireScoreboard` (CAL-164): each team, with its players, as
@@ -22210,7 +22271,7 @@ impl Network {
     // isn't special, known and highlighted, its displays to be sent, each telling them where its
     // recipe does and highlighted, and `CriteriaTriggers.RECIPE_UNLOCKED` for it; then those
     // sent, where there are any, in a `recipe_book_add`. How many displays were.
-    fn add_recipes(mut self, con: mut Connection, recipes: List<usize>) -> usize {
+    fn add_recipes(mut self, con: mut Connection, recipes: List<usize>, rolled: StagedGrant?) -> usize {
         let shared = self.world.recipes.copy() else return 0
         var w = Writer.new()
         var count: usize = 0
@@ -22220,7 +22281,16 @@ impl Network {
             }
             count += shared.value.displays(i)
             shared.value.write_entries(i, true, true, mut w)
-            self.recipe_unlocked(mut con, shared.value.all[i].id.to_string())
+            if let ready = rolled {
+                for (recipe, grants) in ready.unlocked {
+                    if recipe == i {
+                        self.deliver_grants(mut con, LootGrants { grants: grants.copy() })
+                        break
+                    }
+                }
+            } else {
+                self.recipe_unlocked(mut con, shared.value.all[i].id.to_string())
+            }
         }
         if count > 0 {
             let problem = w.problem()
@@ -22235,17 +22305,19 @@ impl Network {
     // condition holds, awarded. Its `recipes` are a holder set, one ID, a list of them or a tag of
     // the packs' recipes, any of which is the recipe, `holder.is` (CAL-214, CAL-497).
     fn recipe_unlocked(mut self, con: mut Connection, id: String) {
+        let matched = self.recipe_listeners(con, id)
+        self.award_all(mut con, matched)
+    }
+
+    fn recipe_listeners(mut self, con: Connection, id: String) -> List<Listener> {
         let listening = con.player.advancements.listening(String("minecraft:recipe_unlocked"))
-        if listening.is_empty() {
-            return
-        }
         var matched = List<Listener>()
         for (key, conditions) in listening {
             if held_in_set(field_of(conditions, "recipes"), id, self.world.functions.recipe_tags, self.world.recipes.copy()) and self.player_holds(con, conditions) {
                 matched.push(key.copy())
             }
         }
-        self.award_all(mut con, matched)
+        return matched
     }
 
     // A rejected roll leaves loot pending. Other errors can come from
@@ -22358,9 +22430,6 @@ impl Network {
     // `loot_tables` hold it, `loot_table_in_set`, and whose player's condition holds, awarded.
     fn generate_loot(mut self, con: mut Connection, table: String) -> LootAwards? {
         let listening = con.player.advancements.listening(String("minecraft:player_generates_container_loot"))
-        if listening.is_empty() {
-            return none
-        }
         var matched = List<Listener>()
         for (key, conditions) in listening {
             if self.loot_table_in_set(field_of(conditions, "loot_tables"), table) and self.player_holds(con, conditions) {
@@ -22674,7 +22743,7 @@ impl Network {
             }
             return
         }
-        _ = self.add_recipes(mut con, award.copy())
+        _ = self.add_recipes(mut con, award.copy(), none)
         let held = furnace_slots(tags)
         for i in award {
             self.recipe_crafted_trigger(mut con, book.value.all[i].id.to_string(), held.copy(), "minecraft:recipe_crafted")
@@ -48539,7 +48608,7 @@ impl Network {
         }
         let recipes = self.world.recipes.copy() else return
         match recipes.value.find(used.id.copy()) {
-            some(at) => _ = self.add_recipes(mut con, [at]),
+            some(at) => _ = self.add_recipes(mut con, [at], none),
             none => if con.player.recipe_book.learn_gone(used.id.copy()) {
                 self.recipe_unlocked(mut con, used.id.copy())
             },
@@ -71980,25 +72049,36 @@ impl Network {
         // The player lent the level as what the block drops as it breaks reads as `THIS_ENTITY`,
         // `getDrops`'s breaker, a double plant's half among them (CAL-678).
         let tables = self.drop_tables(d, as_broken, x, y, z)
-        self.lend_breaking_player(con, d, tables)
         // Any container removed or comparator updated as the block breaks may roll an
         // exploration map, so the world's maps are moved to the level for the break (#10, CAL-1443).
         let lent_maps = self.maps_acquire(d)
         // Any table can copy a player stack. Roll once with the post-spill
         // block entity, before changing the block or wearing the tool.
         var staged: List<Tag?>? = none
+        var mining: Mining? = none
         let plant = f.is_a(block, "DoublePlantBlock")
         if not instabuild and (correct or plant) and self.levels[d].drops_on() {
             if self.cancellable_loot() {
+                let roll = self.begin_roll(d)
+                if plant {
+                    self.lend_breaking_player(con, d, tables)
+                } else {
+                    // THIS_ENTITY has already mined the block. TOOL is still the original stack.
+                    var trial = con.copy()
+                    mining = some(self.preview_mining(mut trial, f, as_broken))
+                    self.lend_breaking_player(trial, d, tables)
+                }
                 let drop_be = if let saved = be { some(be_after_pre_remove(saved)) } else { none }
-                let drops = checked_drops(f, mut self.levels[d], as_broken, x, y, z, drop_be, con.player.entity_id, held) else {
-                    self.take_back_entity(d)
+                staged = checked_drops(f, mut self.levels[d], as_broken, x, y, z, drop_be, con.player.entity_id, held)
+                self.take_back_entity(d)
+                self.finish_roll(d, roll, staged != none)
+                if staged == none {
                     self.maps_release(d, lent_maps)
                     return false
                 }
-                staged = some(drops)
             }
         }
+        self.lend_breaking_player(con, d, tables)
         if as_broken != state {
             _ = self.levels[d].set_block_limited(x, y, z, as_broken, 260, UPDATE_LIMIT)
         }
@@ -72043,16 +72123,21 @@ impl Network {
         // `mineBlock` wears/breaks the tool (`EntityEvent(47)`) (CAL-1070, CAL-1466).
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
-        self.mine_block(mut con, f, adjusted)
+        if let ready = mining {
+            if let (progress, grants) = ready.awards {
+                con.player.advancements = progress.copy()
+                self.deliver_grants(mut con, grants)
+            }
+            self.apply_mining(mut con, ready, true)
+        } else {
+            self.mine_block(mut con, f, adjusted)
+        }
         if changed and correct {
             // `playerDestroy`: the block counted, `BLOCK_MINED` of the block as it was (CAL-164),
             // and its exhaustion; then what it drops, with its block entity as it was, broken by
             // the player with what they held before it took its damage; a double plant's dropped
             // as it went, and drops what air does here (CAL-153).
-            con.player.stats.award(String("minecraft:mined"), f.codec.blocks.name(f.block(state)), 1)
-            if not con.player.abilities.invulnerable {
-                con.player.status.exhaust(0.005f32)
-            }
+            count_mined(mut con, f, state)
             if let drops = staged {
                 emit_drops(f, mut self.levels[d], adjusted, x, y, z, held, drops)
             } else if not plant {
@@ -72258,16 +72343,45 @@ impl Network {
     // breaks once it's taken all it can, one of it gone and the player told, with its modifiers
     // taken off, `onEquippedItemBroken`. A tool, whatever it took, then counts its use,
     // `ITEM_USED` of its item as it was (CAL-164).
-    fn mine_block(mut self, con: mut Connection, f: Facts, state: u32) {
+    fn mining(mut self, con: Connection, f: Facts, state: u32) -> Mining {
         let held = con.player.inventory.menu_slot(usize.wrap(36 + con.player.selected))
-        let item = stack_item(held.copy())
         let damage = match self.items {
             some(taken) => mining_damage(held, f, state, taken),
             none => none,
         }
-        self.damage_held(mut con, damage ?? 0)
-        if damage != none {
-            con.player.stats.award(String("minecraft:used"), item, 1)
+        let amount = damage else return Mining()
+        let slot = if con.player.stab_hand == some(1) { 45usize } else { usize.wrap(36 + con.player.selected) }
+        return Mining { used: some(stack_item(held)), wear: self.roll_wear(con, slot, amount, true) }
+    }
+
+    fn mine_block(mut self, con: mut Connection, f: Facts, state: u32) {
+        let mining = self.mining(con, f, state)
+        if let wear = mining.wear {
+            self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
+        }
+        self.apply_mining(mut con, mining, true)
+    }
+
+    fn preview_mining(mut self, con: mut Connection, f: Facts, state: u32) -> Mining {
+        var mining = self.mining(con, f, state)
+        let matched = if let wear = mining.wear { self.durability_listeners(con, wear.stack, wear.left, wear.delta) } else { List<Listener>() }
+        if not matched.is_empty() {
+            if let a = self.world.advancements.copy() {
+                let grants = self.preview_grants(mut con, a.value, matched)
+                mining.awards = some((con.player.advancements.copy(), grants))
+            }
+        }
+        self.apply_mining(mut con, mining, false)
+        count_mined(mut con, f, state)
+        return mining
+    }
+
+    fn apply_mining(mut self, con: mut Connection, mining: Mining, notify: bool) {
+        if let wear = mining.wear {
+            self.apply_wear(mut con, wear, 0, notify)
+        }
+        if let item = mining.used {
+            con.player.stats.award(String("minecraft:used"), item.copy(), 1)
         }
     }
 
@@ -72383,12 +72497,17 @@ impl Network {
     // `wear_at`, or where it `breaks` not, `hurtWithoutBreaking`'s wear, its damage at most one
     // under its most.
     fn wear_slot(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool) {
-        let held = live_stack(con, slot)
-        let stack = held.copy() else return
+        let wear = self.roll_wear(con, slot, amount, breaks) else return
+        self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
+        self.apply_wear(mut con, wear, worn, true)
+    }
+
+    fn roll_wear(mut self, con: Connection, slot: usize, amount: i32, breaks: bool) -> Wear? {
+        let stack = live_stack(con, slot) else return none
         let d = con.player.dim
         // A negative amount mends it, as `processDurabilityChange` passes one through as it is,
         // `change_item_damage`'s (CAL-681).
-        let taken = self.items.take() else return
+        let taken = self.items.take() else return none
         let change = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
         let now = match taken.component(stack, String("minecraft:damage")) {
             some(t) => t.number_int() ?? 0,
@@ -72400,13 +72519,17 @@ impl Network {
         }
         self.items = some(taken)
         if change == 0 {
-            return
+            return none
         }
         var damage = now + change
         if not breaks and damage > most - 1 {
             damage = most - 1
         }
-        self.durability_changed(mut con, stack.copy(), most - damage, now - damage)
+        return some(Wear { slot: slot, stack: stack, damage: damage, left: most - damage, delta: now - damage })
+    }
+
+    fn apply_wear(mut self, con: mut Connection, wear: Wear, worn: usize, notify: bool) {
+        let Wear { slot: slot, stack: stack, damage: damage, .. } = wear
         let items = self.items.take() else return
         let damaged = with_damage(stack, damage, items)
         if broken(damaged, items) {
@@ -72418,9 +72541,11 @@ impl Network {
             if using_item(con) and slot == used_slot {
                 con.player.use_item = shrunk(damaged.copy(), 1)
             }
-            let id = con.player.entity_id
-            let events: List<i8> = [47i8, 48i8, 52i8, 51i8, 50i8, 49i8]
-            self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: id, event: events[worn] }))
+            if notify {
+                let id = con.player.entity_id
+                let events: List<i8> = [47i8, 48i8, 52i8, 51i8, 50i8, 49i8]
+                self.send_seen_and_self(mut con, encode_play(ClientboundEntityEvent { entity_id: id, event: events[worn] }))
+            }
             for (a, m) in stack_modifiers(damaged, worn, items) {
                 con.player.attributes.take_off(a, m.id)
             }
@@ -92373,7 +92498,7 @@ impl Network {
                 continue
             }
             var con = self.connections[slot].take() else continue
-            let n = if give { self.add_recipes(mut con, chosen.copy()) } else { self.remove_recipes(mut con, chosen.copy()) }
+            let n = if give { self.add_recipes(mut con, chosen.copy(), none) } else { self.remove_recipes(mut con, chosen.copy()) }
             self.connections[slot] = some(con)
             found.push((self.name_of(slot), i32.wrap(n)))
         }
@@ -105915,7 +106040,7 @@ impl Network {
             known = false
         }
         if known {
-            self.award_recipes(mut con, ids)
+            self.award_recipes(mut con, ids, none)
             con.player.stats.award(String("minecraft:used"), String("minecraft:knowledge_book"), 1)
             self.after_use(mut con, hand, held)
             self.use_swung = true
@@ -118160,6 +118285,13 @@ fn spin_to(con: mut Connection, at: usize, last: Tag?) {
         }
     }
     con.player.spin_slot = at
+}
+
+fn count_mined(con: mut Connection, f: Facts, state: u32) {
+    con.player.stats.award(String("minecraft:mined"), f.codec.blocks.name(f.block(state)), 1)
+    if not con.player.abilities.invulnerable {
+        con.player.status.exhaust(0.005f32)
+    }
 }
 
 // What's in the inventory menu's slot `slot`, or, for `SPIN_CURSOR`, what the cursor of the menu
