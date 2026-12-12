@@ -13,6 +13,12 @@ version = "1.0.0"
 api_version = "1.0"
 ```
 
+## Plugin directory versions
+
+For a directory release, use `version = "1.2.3"` in `plugin.toml`, not `version = "v1.2.3"`. The manifest parser ignores a leading `v` when comparing versions, but the directory schema requires `approval.version` to start with a digit.
+
+Approval covers the exact plugin ID, manifest version string (including any `+build` suffix) and SHA-256 of the `.calcite` archive. If the manifest says `v1.2.3`, change it before packaging. If the archive was already approved, repackage it and get fresh approval. Do not strip `v` only from the directory entry.
+
 ## Create and inspect the archive
 
 Run these commands with Info-ZIP `zip` and `unzip`. Use a new `package/` directory each time: updating an existing ZIP can leave old binaries in it. If `mkdir` fails, stop and choose a fresh directory.

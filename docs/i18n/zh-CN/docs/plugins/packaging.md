@@ -13,6 +13,12 @@ version = "1.0.0"
 api_version = "1.0"
 ```
 
+## 插件目录中的版本号 {#plugin-directory-versions}
+
+要发布到插件目录，请在 `plugin.toml` 中写 `version = "1.2.3"`，不要写 `version = "v1.2.3"`。清单解析器在比较版本时会忽略开头的 `v`，但插件目录的架构要求 `approval.version` 以数字开头。
+
+插件 ID、清单中的版本字符串（包括 `+build` 等后缀）和 `.calcite` 压缩包的 SHA-256 必须与审批通过时的值完全一致。如果清单写的是 `v1.2.3`，请在打包前修改。如果压缩包已经通过审批，请重新打包并再次提交审批。不要只删除目录条目中的 `v`。
+
 ## 创建并检查压缩包 {#create-and-inspect-the-archive}
 
 使用 Info-ZIP 的 `zip` 和 `unzip` 执行以下命令。每次都要新建 `package/` 目录，因为更新现有 ZIP 可能会留下旧的二进制文件。如果 `mkdir` 失败，请停止操作，换用新目录。
