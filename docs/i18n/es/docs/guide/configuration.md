@@ -105,9 +105,16 @@ Los plugins van en `plugins/`, junto a `server.properties`:
 
 | Qué | Se carga como |
 | --- | --- |
-| `name.calcite` | Un paquete: un zip con `plugin.toml`, `native/<sistema>.so`, `.dll` o `.dylib`, y opcionalmente `plugin.wasm`, `src/`, `data/` y `assets/` |
+| `name.calcite` | Un zip con `plugin.toml` y al menos una de estas opciones: `plugin.wasm`, bibliotecas nativas en `native/` o código fuente en `src/`. `data/` y `assets/` son opcionales |
+| `name.wasm` | Un módulo WASM suelto con un manifiesto opcional `name.toml` a su lado |
 | `name.so`, `name.dll`, `name.dylib` | Una biblioteca nativa, con su `plugin.toml` como `name.toml` al lado si lo tiene |
 | Una carpeta con `plugin.toml` y `calx.toml` | Código fuente de confianza, que se compila si `compile-source-plugins` está activado o el servidor arranca con `--dev`, y se guarda en `cache/plugins/` |
+
+Para instalar un plugin WASM, elige **una sola opción**: coloca `plugins/hello.calcite` con solo `plugin.toml` y `plugin.wasm` en la raíz del zip, o coloca juntos `plugins/hello.wasm` y `plugins/hello.toml`.
+
+Calcite da prioridad a la biblioteca nativa que coincida con el sistema operativo y la CPU del servidor (por ejemplo, `native/linux-x64.so`). En ese caso, si el ID del plugin no figura en `trusted-plugins`, Calcite rechaza el paquete en vez de usar WASM. Si no hay coincidencia, usa `plugin.wasm` si está disponible.
+
+Wasmtime es una biblioteca compartida, independiente del manifiesto del plugin. Al cargar el primer plugin WASM, el servidor busca primero el archivo indicado por `CALCITE_WASMTIME` y después `libwasmtime.so`, `wasmtime.dll` o `libwasmtime.dylib` junto al ejecutable del servidor. No descarga Wasmtime automáticamente.
 
 Los nombres de las entradas del paquete no pueden repetirse. El límite es de 512 MiB tanto en disco como una vez descomprimido, con un máximo de 128 MiB por entrada y 1 MiB para `plugin.toml`. Un plugin nativo puede registrar hasta 128 líneas y 64 KiB por llamada, contando los saltos de línea dentro de los mensajes.
 

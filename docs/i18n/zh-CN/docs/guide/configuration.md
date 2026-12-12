@@ -105,9 +105,16 @@ Calcite 将同版本更新与跨 Minecraft 大版本升级分开处理：
 
 | 内容 | 加载方式 |
 | --- | --- |
-| `name.calcite` | 插件包：一个 zip，包含 `plugin.toml`、`native/<系统>.so`、`.dll` 或 `.dylib`，以及可选的 `plugin.wasm`、`src/`、`data/` 和 `assets/` |
+| `name.calcite` | zip 包，包含 `plugin.toml` 和以下至少一项：`plugin.wasm`、`native/` 下的原生库或 `src/` 下的源码。`data/` 和 `assets/` 可选 |
+| `name.wasm` | 独立的 WASM 模块，可在同一目录下放置清单 `name.toml` |
 | `name.so`、`name.dll`、`name.dylib` | 原生库；如有 `plugin.toml`，以 `name.toml` 的形式放在旁边 |
 | 含 `plugin.toml` 和 `calx.toml` 的文件夹 | 受信任的源码；开启 `compile-source-plugins` 或以 `--dev` 启动时构建，并缓存到 `cache/plugins/` |
+
+安装 WASM 插件时**二选一**：使用 `plugins/hello.calcite`，zip 根目录只放 `plugin.toml` 和 `plugin.wasm`；或将 `plugins/hello.wasm` 和 `plugins/hello.toml` 放在一起。
+
+Calcite 优先使用与服务器操作系统和 CPU 架构匹配的原生库（如 `native/linux-x64.so`）。此时若插件 ID 不在 `trusted-plugins` 中，Calcite 会拒绝加载该包，不会改用 WASM。没有匹配的原生库时，若有 `plugin.wasm` 则使用它。
+
+Wasmtime 是共享库，与插件清单无关。加载首个 WASM 插件时，服务器先检查 `CALCITE_WASMTIME` 指定的文件，再到服务器可执行文件所在目录查找 `libwasmtime.so`、`wasmtime.dll` 或 `libwasmtime.dylib`，不会自动下载 Wasmtime。
 
 插件包内的条目名称不能重复。插件包在磁盘上的大小和解压后的总大小均不得超过 512 MiB。解压后每个条目不得超过 128 MiB，`plugin.toml` 不得超过 1 MiB。原生插件每次调用最多可写入 128 行、64 KiB 的日志，消息内的换行也计入行数。
 

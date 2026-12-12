@@ -105,9 +105,16 @@ Os plugins ficam em `plugins/`, ao lado de `server.properties`:
 
 | O quê | Carrega como |
 | --- | --- |
-| `name.calcite` | Um pacote: um zip com `plugin.toml`, `native/<sistema>.so`, `.dll` ou `.dylib`, e opcionalmente `plugin.wasm`, `src/`, `data/` e `assets/` |
+| `name.calcite` | Um zip com `plugin.toml` e pelo menos uma destas opções: `plugin.wasm`, bibliotecas nativas em `native/` ou código-fonte em `src/`. `data/` e `assets/` são opcionais |
+| `name.wasm` | Um módulo WASM avulso com um manifesto opcional `name.toml` ao lado |
 | `name.so`, `name.dll`, `name.dylib` | Uma biblioteca nativa, com seu `plugin.toml` como `name.toml` ao lado, se tiver |
 | Uma pasta com `plugin.toml` e `calx.toml` | Código-fonte confiável, compilado quando `compile-source-plugins` está ativado ou o servidor inicia com `--dev`, e guardado em `cache/plugins/` |
+
+Para instalar um plugin WASM, escolha **uma só opção**: coloque `plugins/hello.calcite` com apenas `plugin.toml` e `plugin.wasm` na raiz do zip ou coloque `plugins/hello.wasm` e `plugins/hello.toml` lado a lado.
+
+O Calcite dá preferência à biblioteca nativa que corresponde ao sistema operacional e à CPU do servidor (por exemplo, `native/linux-x64.so`). Nesse caso, se o ID do plugin não estiver em `trusted-plugins`, o Calcite recusa o pacote em vez de usar WASM. Se não houver correspondência, usa `plugin.wasm` quando disponível.
+
+O Wasmtime é uma biblioteca compartilhada, separada do manifesto do plugin. Ao carregar o primeiro plugin WASM, o servidor procura primeiro o arquivo indicado por `CALCITE_WASMTIME` e depois `libwasmtime.so`, `wasmtime.dll` ou `libwasmtime.dylib` ao lado do executável do servidor. Ele não baixa o Wasmtime automaticamente.
 
 Os nomes das entradas do pacote não podem se repetir. O limite é de 512 MiB tanto em disco quanto após a descompactação, com no máximo 128 MiB por entrada e 1 MiB para `plugin.toml`. Um plugin nativo pode registrar até 128 linhas e 64 KiB por chamada, contando as quebras de linha dentro das mensagens.
 
