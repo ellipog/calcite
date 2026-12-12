@@ -55,6 +55,11 @@ import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
 import plugin.loader.{Driver, PluginHost}
+import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo as OnlinePlayer, SCOPE_GLOBAL, SCOPE_REGION}
+import plugin.host.{PlayerChange}
+import plugin.text.{markup as rank_text}
+import protocol.play.{UPDATE_DISPLAY_NAME}
+import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
@@ -676,7 +681,31 @@ struct OpenContainer {
     threw: bool = false
 }
 
+struct Rank {
+    owner: usize
+    prefix: Component
+    tab: Tag? = none
+    viewers: List<i32> = []
+    position: (f64, f64, f64)? = none
+}
+
+fn plugin_player(con: Connection) -> u64 {
+    let h = connection_handle(con.conn.slot(), con.accepted)
+    return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
+}
+
+fn player_event(key: own String, value: i64) -> List<u8> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(key, Tag.Long(value))
+    var out = List<u8>()
+    Tag.Compound(fields).write_any(mut out)!
+    return out
+}
+
 struct Player {
+    join_sent: bool = false
+    rank: Rank? = none
+    session_level: (usize, i32)? = none
     entity_id: i32 = 0
     // The debug views they asked for, by their IDs in `debug_subscription`,
     // `requestDebugSubscriptions`, which only an op is sent.
@@ -8469,6 +8498,7 @@ impl Network {
             d.host.new_tick()
         }
         self.flush_plugin_posts()
+        self.player_callbacks()
         self.clock_handed(now)
         self.work_gate.ticked()
         self.ticked(now)
@@ -8872,6 +8902,7 @@ impl Network {
         self.stop_if_due()
         self.profiler.add_phase_since(PHASE_BETWEEN, p_tail_0)
         let p_flush_0 = self.profiler.clock_ns()
+        self.sync_ranks()
         self.dispatch_all()
         self.flush_by_joining()
         self.profiler.add_phase_since(PHASE_NETWORK, p_flush_0)
@@ -17734,8 +17765,278 @@ impl Network {
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
+        if self.driver != none { self.clear_plugin_players() }
         self.set_net_hooks(host.bindings.net_hooks())
         self.driver = some(Driver { host: host })
+    }
+
+    fn player_callbacks(mut self) {
+        let active = if let d = self.driver {
+            d.host.listens(EVENT_PLAYER_JOIN) or d.host.listens(EVENT_TICK_START)
+        } else { false }
+        if not active { return }
+        let slots = self.by_joining()
+        var online = List<OnlinePlayer>()
+        var joined = List<u64>()
+        for slot in slots {
+            if let c = mut self.connections[slot] {
+                if c.closing or c.gone { continue }
+                let handle = plugin_player(c)
+                if not c.player.join_sent {
+                    joined.push(handle)
+                    c.player.join_sent = true
+                }
+                let p = c.profile else continue
+                online.push(OnlinePlayer {
+                    player: handle, world: AbiHandle.make(HANDLE_WORLD, u32.wrap(c.player.dim), 1).raw,
+                    uuid_most: u64.wrap(p.id.most), uuid_least: u64.wrap(p.id.least),
+                    x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
+                    ping_ms: u32.wrap(c.latency), name_len: u32.wrap(p.name.len()), name: p.name.to_bytes(),
+                })
+            }
+        }
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver {
+            d.host.bindings.online = some(Shared(online))
+            if d.host.listens(EVENT_PLAYER_JOIN) {
+                for handle in joined {
+                    _ = d.host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, player_event("player", i64.wrap(handle)))
+                }
+            }
+            if d.host.listens(EVENT_TICK_START) {
+                _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, player_event("tick", self.world.game_time))
+            }
+            d.host.bindings.online = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        for (owner, change) in pending {
+            if self.plugin_enabled(owner) { self.player_change(owner, change) }
+        }
+        self.expire_player_changes(slots)
+    }
+
+    fn plugin_enabled(self, owner: usize) -> bool {
+        let d = self.driver else return false
+        return owner < d.host.plugins.len() and d.host.plugins[owner].enabled
+    }
+
+    fn plugin_slot(self, raw: u64) -> usize? {
+        let slot = usize(AbiHandle { raw: raw }.index())
+        if slot >= self.connections.len() { return none }
+        let c = self.connections[slot] else return none
+        if not in_world(c) or c.closing or c.gone or plugin_player(c) != raw { return none }
+        return some(slot)
+    }
+
+    fn player_change(mut self, owner: usize, change: PlayerChange) {
+        match change {
+            PlayerChange.Create(name) => {
+                if self.world.scoreboard.teams.contains(name) { return }
+                self.world.scoreboard.add_team(name.copy())
+                let params = team_params(self.world.scoreboard.teams[name])
+                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 0, params: some(params) } }))
+            },
+            PlayerChange.Remove(name) => {
+                if not self.world.scoreboard.teams.contains(name) { return }
+                let t = self.world.scoreboard.teams[name].copy()
+                self.world.scoreboard.remove_team(name.copy())
+                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 1 } }))
+                self.remake_team_waypoints(t)
+            },
+            PlayerChange.Format(name, color, prefix, suffix) => {
+                if not self.world.scoreboard.teams.contains(name) { return }
+                var t = self.world.scoreboard.teams[name].copy()
+                t.color = if color < 0 { none } else { some(color) }
+                t.prefix = rank_text(prefix).to_nbt()
+                t.suffix = rank_text(suffix).to_nbt()
+                self.world.scoreboard.change_team(t.copy())
+                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 2, params: some(team_params(t)) } }))
+                self.remake_team_waypoints(t)
+            },
+            PlayerChange.Membership(raw, team) => {
+                let slot = self.plugin_slot(raw) else return
+                let name = player_name(self.connections[slot]!)
+                if not team.is_empty() and not self.world.scoreboard.teams.contains(team) { return }
+                if (self.world.scoreboard.team_name(name.copy()) ?? String()) == team { return }
+                if let left = self.world.scoreboard.leave_team(name.copy()) {
+                    self.broadcast(encode_play(ClientboundSetPlayerTeam { name: left, body: TeamBody { method: 4, players: [name.copy()] } }))
+                }
+                if not team.is_empty() {
+                    _ = self.world.scoreboard.join_team(name.copy(), team.copy())
+                    self.broadcast(encode_play(ClientboundSetPlayerTeam { name: team.copy(), body: TeamBody { method: 3, players: [name.copy()] } }))
+                }
+                self.remake_waypoint_of(name)
+            },
+            PlayerChange.Prefix(raw, prefix) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                let clear = prefix.is_empty()
+                let text = rank_text(prefix)
+                let allowed = if let r = c.player.rank {
+                    if clear { r.owner == owner } else { r.owner != owner or r.prefix != text }
+                } else { not clear }
+                if allowed {
+                    self.drop_rank(mut c)
+                    if clear {
+                        self.tab_rank(mut c, none)
+                    } else {
+                        c.player.rank = some(Rank { owner: owner, prefix: text })
+                    }
+                }
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.Level(raw, level) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                let id = player_id(c)
+                let before = c.player.level
+                if let n = level {
+                    c.player.session_level = some((owner, n))
+                } else if let (source, _) = c.player.session_level {
+                    if source == owner { c.player.session_level = none }
+                }
+                let after = self.effective_level(c, id)
+                self.connections[slot] = some(c)
+                if before != after { self.permissions_changed(id) }
+            },
+        }
+    }
+
+    fn effective_level(self, c: Connection, id: Uuid) -> i32 {
+        if let (_, level) = c.player.session_level { return level }
+        return self.access.level(id)
+    }
+
+    fn expire_player_changes(mut self, slots: List<usize>) {
+        for slot in slots {
+            var c = self.connections[slot].take() else continue
+            let id = player_id(c)
+            var refresh = false
+            if let (owner, _) = c.player.session_level {
+                if not self.plugin_enabled(owner) {
+                    c.player.session_level = none
+                    refresh = true
+                }
+            }
+            let clear = if let r = c.player.rank { not self.plugin_enabled(r.owner) } else { false }
+            if clear {
+                self.drop_rank(mut c)
+                self.tab_rank(mut c, none)
+            }
+            self.connections[slot] = some(c)
+            if refresh { self.permissions_changed(id) }
+        }
+    }
+
+    pub fn clear_plugin_players(mut self) {
+        if self.driver == none { return }
+        let driver = self.driver.take()
+        let slots = self.by_joining()
+        self.expire_player_changes(slots)
+        self.driver = driver
+    }
+
+    fn ranked_name(self, c: Connection, profile: GameProfile) -> Component {
+        let name = self.player_name(profile)
+        let r = c.player.rank else return name
+        var shown = Component.empty()
+        shown.extra.push(r.prefix.copy())
+        shown.extra.push(name)
+        return shown
+    }
+
+    fn tab_rank(mut self, c: mut Connection, name: Component?) {
+        let e = PlayerEntry { id: player_id(c), display_name: name.copy() }
+        let packet = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_DISPLAY_NAME, entries: [e] } })
+        self.broadcast(packet.copy())
+        self.send_bytes(mut c, packet)
+    }
+
+    fn tab_entry(self, other: Connection) -> PlayerEntry? {
+        var listed = entry(other, other.player.mode, self.clock.unix_ms) else return none
+        if other.player.rank != none {
+            if let p = other.profile { listed.display_name = some(self.ranked_name(other, p)) }
+        }
+        return some(listed)
+    }
+
+    fn drop_rank(mut self, c: mut Connection) {
+        let r = c.player.rank.take() else return
+        self.send_to_seen(r.viewers, encode_play(ClientboundRemoveEntities { entity_ids: [-c.player.entity_id] }))
+    }
+
+    // A team prefix cannot vary by member. Track a packet-only text display instead,
+    // with no passengers, collision, scoreboard entry or change to the player's UUID.
+    fn sync_ranks(mut self) {
+        if self.driver == none { return }
+        for slot in 0..self.connections.len() {
+            let ranked = if let c = self.connections[slot] { in_world(c) and c.player.rank != none } else { false }
+            if not ranked { continue }
+            var c = self.connections[slot].take() else continue
+            if let p = c.profile.copy() {
+                let tab = self.ranked_name(c, p)
+                let tag = tab.to_nbt()
+                var r = c.player.rank.take()!
+                if r.tab != some(tag.copy()) {
+                    r.tab = some(tag)
+                    self.tab_rank(mut c, some(tab))
+                }
+                self.sync_label(c, mut r)
+                c.player.rank = some(r)
+            }
+            self.connections[slot] = some(c)
+        }
+    }
+
+    fn sync_label(mut self, c: Connection, r: mut Rank) {
+        let id = -c.player.entity_id
+        let pos = (c.player.x, c.player.y + 1.8 * f64(c.player.scale) + 0.6, c.player.z)
+        var viewers = List<i32>()
+        let team = self.world.scoreboard.team_name(player_name(c))
+        let rule = if let name = team { self.world.scoreboard.teams[name].name_tags } else { RULE_ALWAYS }
+        if not c.player.removed and not c.player.shift and c.player.mode != GameType.Spectator and i32(c.player.entity_data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0 {
+            for v in self.seen_of(c.player.dim, c.player.entity_id) {
+                let slot = self.slot_of_entity(v) else continue
+                let other = self.connections[slot] else continue
+                let same = rule != RULE_ALWAYS and self.allied(c, other)
+                let dx = other.player.x - c.player.x
+                let dy = other.player.y - c.player.y
+                let dz = other.player.z - c.player.z
+                if dx * dx + dy * dy + dz * dz >= 4096.0 { continue }
+                if rule == RULE_ALWAYS or (rule == RULE_OTHER_TEAMS and same) or (rule == RULE_OWN_TEAM and not same) {
+                    viewers.push(v)
+                }
+            }
+        }
+        var gone = List<i32>()
+        var added = List<i32>()
+        var moved = List<i32>()
+        for v in r.viewers {
+            if not viewers.contains(v) { gone.push(v) }
+        }
+        for v in viewers {
+            if not r.viewers.contains(v) { added.push(v) }
+            else if r.position != some(pos) { moved.push(v) }
+        }
+        if not gone.is_empty() {
+            self.send_to_seen(gone, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+        }
+        if not added.is_empty() {
+            let kind = self.entity_type("minecraft:text_display")
+            let b = Body { id: id, uuid: (0, i64(id)), x: pos.0, y: pos.1, z: pos.2, width: 0.0f32, height: 0.0f32, eyes: 0.0f32, gravity: 0.0, random: LegacyRandom.new(0) }
+            let body = Tracker.add_entity_at(b, kind, pos.0, pos.1, pos.2)
+            var data = text_display_data()
+            data.set(DISPLAY_BILLBOARD, Value.Byte(3))
+            data.set(DISPLAY_TEXT, Value.Component(r.prefix.to_nbt()))
+            self.send_to_seen(added, encode_play(ClientboundAddEntity { entity_id: id, body: body }))
+            self.send_to_seen(added, encode_play(ClientboundSetEntityData { entity_id: id, items: data.pack_non_default()! }))
+        }
+        if not moved.is_empty() {
+            self.send_to_seen(moved, encode_play(ClientboundEntityPositionSync { entity_id: id, kind: 0, x: pos.0, y: pos.1, z: pos.2, y_rot: 0.0f32, x_rot: 0.0f32, y_head_rot: 0.0f32, on_ground: false }))
+        }
+        r.viewers = viewers
+        r.position = some(pos)
     }
 
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
@@ -18348,7 +18649,7 @@ impl Network {
         var others = List<PlayerEntry>()
         for at in self.by_joining() {
             if let other = self.connections[at] {
-                if let e = entry(other, other.player.mode, self.clock.unix_ms) {
+                if let e = self.tab_entry(other) {
                     others.push(e)
                 }
             }
@@ -82751,13 +83052,22 @@ impl Network {
         self.connections[slot] = some(con)
     }
 
+    fn chat_sender(mut self, source: Source) -> Component {
+        if let slot = source.entity {
+            if let c = self.connections[slot] {
+                if let p = c.profile { return self.ranked_name(c, p) }
+            }
+        }
+        return self.source_name(source)
+    }
+
     // `me`, `EmoteCommands`, and `say`, `SayCommand`: the message argument `argument`, as the
     // source's, to every player, as `broadcastChatMessage` sends it with the chat type `kind`, and
     // logged, giving 1 (CAL-165).
     fn broadcast_command(mut self, source: Source, kind: str, argument: str, m: Message, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
         let chat_type = self.chat_type_id(kind) else return 1
         let out = try self.resolved(source, argument, m, signed)
-        let bound = ChatTypeBound { chat_type: chat_type, name: self.source_name(source), target_name: none }
+        let bound = ChatTypeBound { chat_type: chat_type, name: self.chat_sender(source), target_name: none }
         let said = Said.All(bound)
         if not self.filter_command(source, out, said.copy()) {
             self.said(source, out, said)
@@ -82777,7 +83087,7 @@ impl Network {
         let incoming = self.chat_type_id("msg_command_incoming") else return count
         let outgoing = self.chat_type_id("msg_command_outgoing") else return count
         let out = try self.resolved(source, "message", m, signed)
-        let name = self.source_name(source)
+        let name = self.chat_sender(source)
         var named = List<(usize, Conn)>()
         for slot in who {
             if let c = self.connections[slot] {
@@ -82840,7 +83150,7 @@ impl Network {
         let incoming = self.chat_type_id("team_msg_command_incoming") else return count
         let outgoing = self.chat_type_id("team_msg_command_outgoing") else return count
         let team_name = team_formatted(t)
-        let name = self.source_name(source)
+        let name = self.chat_sender(source)
         let out = try self.resolved(source, "message", m, signed)
         var mates = List<(usize, Conn)>()
         for slot in receivers {
@@ -88782,7 +89092,7 @@ impl Network {
     fn permissions_changed(mut self, id: Uuid) {
         let slot = self.player_with(id) else return
         var con = self.connections[slot].take() else return
-        con.player.level = self.access.level(id)
+        con.player.level = self.effective_level(con, id)
         let (level, entity) = (con.player.level, con.player.entity_id)
         self.send(mut con, ClientboundEntityEvent { entity_id: entity, event: i8.wrap(24 + level) }, State.Play)
         let commands = tree(level, self.world_features())
@@ -88796,7 +89106,7 @@ impl Network {
     fn permission_level_refreshed(mut self, id: Uuid) {
         let slot = self.player_with(id) else return
         var con = self.connections[slot].take() else return
-        con.player.level = self.access.level(id)
+        con.player.level = self.effective_level(con, id)
         self.connections[slot] = some(con)
     }
 
@@ -98887,7 +99197,7 @@ impl Network {
             found = some(p.copy())
         }
         let profile = found else return
-        let sender = self.player_name(profile)
+        let sender = self.ranked_name(con, profile)
         let shown = self.world.chat_decoration().decorate(Component.literal(message.body.content), sender, none)
         let signed = message.trusted(self.clock.unix_ms)
         let look = Look.Chat { name: profile.name.copy(), words: message.body.content.copy(), signed: signed }
@@ -112700,7 +113010,13 @@ impl Network {
         let head = random.next_float() * 360.0f32
         let keeps = keep_all or self.world.keep_inventory or con.player.mode == GameType.Spectator
         let old_effects = con.player.effects.list.copy()
+        let rank = con.player.rank.take()
+        let level_owner = con.player.session_level
+        let notified = con.player.join_sent
         con.player = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
+        con.player.rank = rank
+        con.player.session_level = level_owner
+        con.player.join_sent = notified
         self.filter_respawn(mut con)
         con.player.last_action = millis(self.now)
         // Another player, whose pearls none are yet, as vanilla's new `ServerPlayer` has none of
@@ -113782,6 +114098,9 @@ impl Network {
     }
 
     fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {
+        self.drop_rank(mut con)
+        con.player.session_level = none
+        con.player.level = self.access.level(player_id(con))
         var fresh = journal_fresh
         let woken = goodbye and con.player.sleeping != none
         var profile: GameProfile? = none
@@ -121469,6 +121788,115 @@ fn ticking_server(net: Net) -> (Network, usize) {
     con.player = Player { entity_id: 2, entered: 2, x: 8.0, y: 64.0, z: 8.0, inventory: Inventory.empty(), entity_data: player_data(), worn: unworn() }
     server.connections[conn.slot()] = some(con)
     return (server, conn.slot())
+}
+
+@test
+fn plugin_session_authority() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let id = Uuid.new(1, 2)
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.connections[slot] = some(c)
+    server.player_change(0, PlayerChange.Level(h, some(4)))
+    assert(server.access.level(id) == 0 and server.player_source(slot)!.level == 4)
+    let sent = server.connections[slot]!.carried.captured.copy()
+    assert(sent.len() == 2)
+    assert(sent[0] == encode_play(ClientboundEntityEvent { entity_id: 2, event: 28 }))
+    assert(sent[1] == encode_play(tree(4, server.world_features())))
+    server.access.op(id, 3)
+    server.permissions_changed(id)
+    assert(server.player_source(slot)!.level == 4)
+    server.player_change(0, PlayerChange.Level(h, some(0)))
+    server.permission_level_refreshed(id)
+    assert(server.player_source(slot)!.level == 0)
+    server.player_change(1, PlayerChange.Level(h, none))
+    assert(server.player_source(slot)!.level == 0)
+    server.player_change(0, PlayerChange.Level(h, none))
+    assert(server.player_source(slot)!.level == 3)
+    server.player_change(0, PlayerChange.Level(h, some(1)))
+    server.expire_player_changes([slot])
+    assert(server.player_source(slot)!.level == 3 and server.access.level(id) == 3)
+    var next = server.connections[slot].take()!
+    next.accepted += 1
+    server.connections[slot] = some(next)
+    server.player_change(0, PlayerChange.Level(h, some(4)))
+    assert(server.player_source(slot)!.level == 3)
+}
+
+@test
+fn plugin_rank_and_signed_chat() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let id = Uuid.new(1, 2)
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    var tr = Tracker.of_player(tracked_body(c), 0.0f32, none)
+    let viewer_net = Net.new()!
+    let (other, at) = ticking_server(viewer_net)
+    var second = other
+    var viewer = second.connections[at].take()!
+    viewer.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    viewer.player.entity_id = 3
+    viewer.carried.adopting = true
+    let watching = server.connections.len()
+    server.connections.push(some(viewer))
+    tr.add_viewer(3, watching)
+    var es = server.take_entities(0)
+    es.trackers.insert(2, tr)
+    server.put_entities(0, es)
+    server.connections[slot] = some(c)
+    server.player_change(0, PlayerChange.Create("blue"))
+    server.player_change(0, PlayerChange.Membership(h, "blue"))
+    var t = server.world.scoreboard.team("Steve")!
+    t.friendly_fire = false
+    t.name_tags = RULE_OTHER_TEAMS
+    t.collision = RULE_OWN_TEAM
+    server.world.scoreboard.change_team(t)
+    server.player_change(0, PlayerChange.Format("blue", 9, "[B] ", "!"))
+    let before = server.world.scoreboard.team("Steve")!
+    assert(before.color == some(9) and not before.friendly_fire and before.name_tags == RULE_OTHER_TEAMS and before.collision == RULE_OWN_TEAM)
+    server.player_change(0, PlayerChange.Prefix(h, "[Mod] "))
+    var sender = server.connections[slot].take()!
+    let listed = server.tab_entry(sender)!
+    assert(listed.display_name!.get_string(server.lang) == "[Mod] [B] Steve!")
+    var r = sender.player.rank.take()!
+    server.sync_label(sender, mut r)
+    assert(r.viewers.is_empty())
+    _ = server.world.scoreboard.join_team("Alex", "blue")
+    server.sync_label(sender, mut r)
+    assert(r.viewers == [3])
+    sender.player.shift = true
+    server.sync_label(sender, mut r)
+    assert(r.viewers.is_empty())
+    _ = server.world.scoreboard.leave_team("Alex")
+    sender.player.rank = some(r)
+    var message = ChatMessage.unsigned(id, "original", 1234)
+    message.body.salt = 918
+    message.index = 7
+    message.signature = some(MessageSignature { bytes: String("a").repeat(256).to_bytes() })
+    sender.carried.captured.clear()
+    server.broadcast_chat(mut sender, message)
+    var reader = Reader.new(sender.carried.captured[0].copy())
+    assert(reader.varint()! == ClientboundPlayerChat.id(State.Play))
+    let chat = ClientboundPlayerChat.read(mut reader)!
+    assert(chat.chat_type.name.get_string(server.lang) == "[Mod] [B] Steve!")
+    assert(chat.signature == message.signature and chat.unsigned_content == none and chat.index == 7)
+    assert(chat.body.content == "original" and chat.body.salt == 918 and chat.body.time_stamp == 1234)
+    server.connections[slot] = some(sender)
+    server.expire_player_changes([slot])
+    assert(server.tab_entry(server.connections[slot]!)!.display_name == none)
+    assert(server.world.scoreboard.team("Steve") == some(before))
+    server.player_change(0, PlayerChange.Membership(h, ""))
+    assert(server.world.scoreboard.team("Steve") == none)
+    server.player_change(0, PlayerChange.Remove("blue"))
+    assert(not server.world.scoreboard.teams.contains("blue"))
 }
 
 @test

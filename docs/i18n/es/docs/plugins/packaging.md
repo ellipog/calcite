@@ -56,4 +56,12 @@ Con el servidor detenido, copia solo `package/hello.calcite` a `plugins/hello.ca
 
 Si Calcite rechaza la biblioteca precompilada, busca el ID del manifiesto en [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente con `--safe-only` si la compilación desde el código fuente está activada. No autoriza bibliotecas precompiladas, ni siquiera con `--dev`.
 
-El código nativo puede ejecutarse al abrir la biblioteca. `trusted-plugins` concede todas las capacidades solicitadas y confía en el ID, no en un archivo concreto. Solo si confías en este binario, añade su ID a la lista separada por comas (`trusted-plugins=hello` si estaba vacía). Verifica cada nueva copia antes de reiniciar. Comprueba en el registro de inicio que `hello` se haya cargado con el entorno de ejecución nativo.
+El código nativo puede ejecutarse al abrir la biblioteca. `trusted-plugins` concede todas las capacidades solicitadas salvo `session_op` y confía en el ID, no en un archivo concreto. Solo si confías en este binario, añade su ID a la lista separada por comas (`trusted-plugins=hello` si estaba vacía). Verifica cada nueva copia antes de reiniciar. Comprueba en el registro de inicio que `hello` se haya cargado con el entorno de ejecución nativo.
+
+## Rangos de jugadores
+
+Los plugins nativos y WASM pueden usar `player_join` o `tick_start` global. Los cambios de las llamadas exitosas se aplican en orden antes del tick. Usa el identificador del evento o de `server_players`. Solo el último plugin que fijó cada valor puede quitarlo.
+
+- Con `virtual`, `player_set_prefix(player, "[Mod] ")` adorna el nombre del remitente en el chat firmado y en la lista y muestra una etiqueta aparte sobre el nombre. No cambia el texto firmado ni las reglas del equipo. Usa `""` para quitarlo.
+- Con `world_write`, crea equipos persistentes con `team_create("blue")` y `team_format("blue", 9, "[B] ", "!")`. `player_set_team(player, "blue")` sustituye al equipo anterior. Usa `""` para salir y `team_remove("blue")` para borrar el equipo. Colores: de 0 a 15 o -1 para restablecer.
+- Solicita `session_op` y añade `grant = ["session_op"]` en `[plugins.ranks]` de `plugins/capabilities.toml` para el plugin `ranks`. `player_admin` no basta. `player_set_op_level(player, 0)` suspende los permisos de operador. Los niveles 1 a 4 permiten ejecutar comandos que pueden hacer cambios persistentes. `player_clear_op_level(player)`, la desconexión o la descarga restauran el nivel actual de `ops.json`. El nivel temporal no se guarda.

@@ -5,7 +5,8 @@ import chat.chat_type.{load_chat_types}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
-import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.abi_v1.{AbiHandle, EVENT_PLAYER_JOIN, HANDLE_PLAYER, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
+import plugin.host.{PlayerChange}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{ConnHooks, connection_handle}
@@ -30,11 +31,14 @@ import world.blocks.{STATE_COUNT}
 fn plugin_source() -> String {
     return String(#"
 import calcite.abi
+import calcite.{EVENT_PLAYER_JOIN, Player, RegionCtx}
 
 const CURRENT: u64 = 0x0900000000000000
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
+    var subscription = 0u64
+    if abi.event_subscribe(ctx, EVENT_PLAYER_JOIN, 1, mut subscription) != 0 { return -9 }
     var block = 0u64
     var task = 0u64
     var hook = 0u64
@@ -77,6 +81,19 @@ fn on_load(ctx: u64) -> i32 {
 
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind == 0 and target == u64(EVENT_PLAYER_JOIN) {
+        let region = RegionCtx { token: ctx }
+        let online = region.server_players()!
+        let player = Player { raw: online[0].player }
+        if region.player_name(player)! != "Steve" { return -10 }
+        region.team_create("blue")!
+        region.team_format("blue", 9, "[B] ", "!")!
+        region.player_set_team(player, "blue")!
+        region.player_set_prefix(player, "[Mod] ")!
+        region.player_set_op_level(player, 2)!
+        region.player_clear_op_level(player)!
+        return 0
+    }
     var effect = 0u64
     if abi.id_resolve(ctx, 10, "testmod:glow", mut effect) != 0 or effect & 0xffffffff == 0 or effect & 0x80000000 != 0 {
         return -7
@@ -137,7 +154,7 @@ fn build(dir: String, calx: String, id: str, wasm: bool) {
     // Instrument the host, not the fixture builds. wasm32 has no return-address hook.
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     check(result.status.success(), "{result.text()}{result.error_text()}")
-    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\", \"modded_clients\", \"raw_packets\"]\n")!
+    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\", \"modded_clients\", \"raw_packets\", \"events\", \"world_write\", \"virtual\", \"session_op\"]\n")!
 }
 
 fn exercise(dir: String, wasm: bool) {
@@ -161,6 +178,14 @@ fn exercise(dir: String, wasm: bool) {
     }
     check(trapped and host.load_order == [String("testmod")], "only testmod loads")
     check(host.plugins[host.find("testmod")!].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
+    let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
+    host.bindings.online = some(Shared([PlayerInfo { player: player, name: String("Steve").to_bytes(), name_len: 5 }]))
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [])
+    host.bindings.online = none
+    check(host.player_changes.len() == 6, "player controls from the loaded SDK")
+    check(host.player_changes[2].1 == PlayerChange.Membership(player, "blue") and host.player_changes[3].1 == PlayerChange.Prefix(player, "[Mod] "), "separate team and cosmetic changes")
+    check(host.player_changes[4].1 == PlayerChange.Level(player, some(2)) and host.player_changes[5].1 == PlayerChange.Level(player, none), "set and clear")
+    host.player_changes.clear()
     let custom = host.bindings.custom.copy()
     check(custom.value.is_frozen() and custom.value.custom_count(REGISTRY_BLOCK) == 1, "one frozen block")
     var hooks = host.bindings.net_hooks()
@@ -212,6 +237,7 @@ pub fn main() {
         } else {
             let calx = variable("CALX") ?? which("calx")!
             make_dir_all(plugins.copy())!
+            write_text(join(plugins.copy(), "capabilities.toml"), "[plugins.testmod]\ngrant = [\"session_op\"]\n")!
             copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
             build(dir, calx, "broken", wasm)
             build(dir, calx, "testmod", wasm)

@@ -159,6 +159,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `raw_packets` | 15 | no | Read, change, cancel and send raw packets, and change handshakes. |
 | `auth` | 16 | no | Decide logins as the authentication provider. |
 | `modded_clients` | 17 | no | Register custom payload channels and configuration tasks, send custom payloads, and remap registry IDs per connection. |
+| `session_op` | 18 | no | Override online players' operator levels until disconnect. Requires an explicit grant, even for trusted plugins. |
 
 ## Exports
 
