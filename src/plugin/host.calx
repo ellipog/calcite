@@ -8,11 +8,14 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import java.uuid.{Uuid as ProfileId}
+import plugin.abi_v1.{HANDLE_PLAYER, STATUS_OUT_OF_REGION}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import registry.registries.{Registries}
+import server.users.{Profiles}
 import world.blocks.{STATE_COUNT}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
@@ -138,8 +141,12 @@ pub struct Effects {
 }
 
 pub struct OnlinePlayer {
+    pub region: u32 = 0
     pub info: PlayerInfo
     pub name: String
+    // Which way they face, for `player_location`. The v1 record has no room for it.
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
 }
 
 impl OnlinePlayer {
@@ -166,6 +173,9 @@ pub struct PermissionSubject {
 
 pub struct Bindings {
     pub online: Shared<List<OnlinePlayer>>? = none
+    pub net_players: Shared<List<OnlinePlayer>>? = none
+    pub profiles: Shared<Profiles>? = none
+    pub region: u32 = 0
     pub permissions: u32? = none
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
@@ -418,15 +428,43 @@ pub struct CoreHost {
 impl CoreHost {
     fn directory(self) -> Shared<List<OnlinePlayer>>? {
         let s = unsafe { state_at(self.state) }
-        let online = if let b = s.value.bindings { b.online.copy() } else { none }
+        let online = if let b = s.value.bindings {
+            if (CtxToken { raw: s.value.live }).scope() == SCOPE_NET { b.net_players.copy() } else { b.online.copy() }
+        } else { none }
         unsafe { _ = s.into_ptr() }
         return online
+    }
+
+    fn profiles(self) -> Shared<Profiles>? {
+        let s = unsafe { state_at(self.state) }
+        let profiles = if let b = s.value.bindings { b.profiles.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        return profiles
+    }
+
+    fn local_player(self, player: AbiHandle) -> OnlinePlayer ! i32 {
+        let p = self.lookup(player) else fail STATUS_STALE_HANDLE
+        let s = unsafe { state_at(self.state) }
+        let local = if let b = s.value.bindings { b.region == p.region } else { false }
+        unsafe { _ = s.into_ptr() }
+        if not local { fail STATUS_OUT_OF_REGION }
+        return p
     }
 
     fn lookup(self, player: AbiHandle) -> OnlinePlayer? {
         let online = self.directory() else return none
         for p in online.value {
             if p.info.player == player.raw { return some(p.copy()) }
+        }
+        return none
+    }
+
+    // The online player named `name`, ignoring case, as vanilla's names are matched.
+    fn named(self, name: String) -> OnlinePlayer? {
+        let online = self.directory() else return none
+        let wanted = name.to_lower_root()
+        for p in online.value {
+            if p.name.to_lower_root() == wanted { return some(p.copy()) }
         }
         return none
     }
@@ -457,7 +495,48 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    // Live sessions win. The upper half of the index space names cached profiles
+    // only; those handles never pass lookup or queue a change to a session.
+    fn player_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if let p = self.named(name) {
+            out = AbiHandle { raw: p.info.player }
+            return STATUS_OK
+        }
+        let profiles = self.profiles() else return STATUS_NOT_FOUND
+        let index = profiles.value.names.get(name.to_lower_root()) else return STATUS_NOT_FOUND
+        out = AbiHandle.make(HANDLE_PLAYER, index, 1)
+        return STATUS_OK
+    }
+
+    fn player_by_uuid(mut self, ctx: CtxToken, uuid: Uuid, out: mut AbiHandle) -> i32 {
+        let online = self.directory() else return STATUS_WRONG_PHASE
+        for p in online.value {
+            if p.info.uuid_most == uuid.most and p.info.uuid_least == uuid.least {
+                out = AbiHandle { raw: p.info.player }
+                return STATUS_OK
+            }
+        }
+        let profiles = self.profiles() else return STATUS_NOT_FOUND
+        let id = ProfileId { most: i64.wrap(uuid.most), least: i64.wrap(uuid.least) }
+        let index = profiles.value.ids.get(id.to_string()) else return STATUS_NOT_FOUND
+        out = AbiHandle.make(HANDLE_PLAYER, index, 1)
+        return STATUS_OK
+    }
+
+    // A handle from an earlier session, or for a player who left, is offline, not an error.
+    fn player_online(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        return if self.lookup(player) == none { 0 } else { 1 }
+    }
+
     fn player_name(mut self, ctx: CtxToken, player: AbiHandle, out: mut String) -> i32 {
+        if player.index() >= 0x80000000 and player.generation() == 1 and self.directory() != none {
+            let profiles = self.profiles() else return STATUS_STALE_HANDLE
+            let profile = profiles.value.entries.find(player.index()) else return STATUS_STALE_HANDLE
+            out = profile.name.copy()
+            return STATUS_OK
+        }
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         out = p.name.copy()
         return STATUS_OK
@@ -467,6 +546,12 @@ impl HostV1 for CoreHost {
         if let subject = self.permission_subject() {
             if subject.player != player.raw { return STATUS_STALE_HANDLE }
             out = subject.uuid
+            return STATUS_OK
+        }
+        if player.index() >= 0x80000000 and player.generation() == 1 and self.directory() != none {
+            let profiles = self.profiles() else return STATUS_STALE_HANDLE
+            let profile = profiles.value.entries.find(player.index()) else return STATUS_STALE_HANDLE
+            out = Uuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
             return STATUS_OK
         }
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
@@ -553,17 +638,28 @@ impl HostV1 for CoreHost {
         return STATUS_DENIED
     }
 
+    // A permission check answers for its subject alone; other calls read the directory.
     fn player_location(mut self, ctx: CtxToken, player: AbiHandle, out: mut Location) -> i32 {
-        let p = self.permission_subject() else return STATUS_UNSUPPORTED
-        if p.player != player.raw { return STATUS_STALE_HANDLE }
-        out = p.location
+        if let subject = self.permission_subject() {
+            if subject.player != player.raw { return STATUS_STALE_HANDLE }
+            out = subject.location
+            return STATUS_OK
+        }
+        if self.directory() == none { return STATUS_UNSUPPORTED }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        out = Location { world: p.info.world, x: p.info.x, y: p.info.y, z: p.info.z, yaw: p.yaw, pitch: p.pitch }
         return STATUS_OK
     }
 
     fn player_game_mode(mut self, ctx: CtxToken, player: AbiHandle, out: mut u32) -> i32 {
-        let p = self.permission_subject() else return STATUS_UNSUPPORTED
-        if p.player != player.raw { return STATUS_STALE_HANDLE }
-        out = p.mode
+        if let subject = self.permission_subject() {
+            if subject.player != player.raw { return STATUS_STALE_HANDLE }
+            out = subject.mode
+            return STATUS_OK
+        }
+        if self.directory() == none { return STATUS_UNSUPPORTED }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        out = p.info.game_mode
         return STATUS_OK
     }
 
