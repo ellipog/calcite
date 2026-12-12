@@ -505,6 +505,26 @@ struct EntityStore {
     rows: List<Box<Entity?>?> = List<Box<Entity?>?>()
     turns: List<usize> = List<usize>()
     cursor: usize = 0
+    mail: List<EntityMail> = List<EntityMail>()
+    worker: bool = false
+    yielded: Box<MobEffect>? = none
+}
+
+struct MobEffect {
+    at: usize
+    pause: MobPause?
+    sounds: List<EntitySound>
+    shown: List<Shown>
+    after: List<usize>
+    ticking: (i32, i32?)?
+}
+
+pub enum EntityMail {
+    Brain(Told)
+    Hurt(i32, i32?, bool)
+    Heal(i32)
+    Wear(i32, i32)
+    Mount(i32, i32, bool)
 }
 
 impl EntityStore {
@@ -556,7 +576,6 @@ pub struct Entities {
     running: usize? = none
     reading: bool = false
     departed: List<(i32, usize, (i64, i64))> = List<(i32, usize, (i64, i64))>()
-    outgoing: List<Told> = List<Told>()
     at: Map<i32, usize> = Map<i32, usize>()
     by_uuid: Map<(i64, i64), i32> = Map<(i64, i64), i32>()
     empty: usize = 0
@@ -1052,6 +1071,26 @@ impl Entities {
         return some(self.home[i])
     }
 
+    pub fn sender(self) -> usize? {
+        return self.running
+    }
+
+    pub fn mail(mut self, note: own EntityMail) {
+        let k = self.running else panic("entity mail outside an owner turn")
+        self.stores[k].mail.push(note)
+    }
+
+    // A sender can yield at several player cuts. Keep its send order across
+    // all of them, and drain before the barrier renumbers the stores.
+    pub fn take_mail(mut self, k: usize) -> List<EntityMail> {
+        var notes = List<EntityMail>()
+        self.stores[k].mail.reverse()
+        while let note = self.stores[k].mail.pop() {
+            notes.push(note)
+        }
+        return notes
+    }
+
     pub fn tick_count(self, id: i32) -> i32? {
         let i = self.at.get(id) else return none
         let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
@@ -1107,6 +1146,88 @@ impl Entities {
     pub fn end_owner(mut self) {
         let k = self.running.take() else return
         self.stores[k].cursor = self.cursor
+    }
+
+    pub fn worker_head<B: EntityTicking>(self, before: u64, blocks: B) -> bool {
+        if not self.unseated.is_empty() or self.has_post_tick_work() or self.has_pending_rider() {
+            return false
+        }
+        let id = self.next_up(before) else return false
+        if self.may_enter_portal(id) or self.has_equipment(id) {
+            return false
+        }
+        let i = self.at[id]
+        let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
+        let Entity.Mob(a) = row.value else return false
+        let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
+        return a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING and blocks.ticks_entities(pos.x, pos.z)
+    }
+
+    fn take_store(mut self, k: usize) -> EntityStore {
+        self.stores.push(EntityStore())
+        self.stores.swap(k, self.stores.len() - 1)
+        return self.stores.pop()!
+    }
+
+    // Copy the lookup and spatial indexes, not the live entities. Only k's
+    // actual rows move into this context. All other reads use the tick cut.
+    pub fn lend_turn(mut self, k: usize) -> Box<Entities> {
+        var held = List<EntityStore>()
+        while let store = self.stores.pop() {
+            held.push(store)
+        }
+        var ctx = Box(self.copy())
+        while let store = held.pop() {
+            self.stores.push(store)
+        }
+        for _ in 0..self.width {
+            ctx.value.stores.push(EntityStore())
+        }
+        for j in 0..self.width {
+            ctx.value.stores.push(if j == k { EntityStore() } else { self.stores[self.width + j].copy() })
+        }
+        ctx.value.stores[k] = self.take_store(k)
+        ctx.value.stores[k].worker = true
+        ctx.value.begin_owner(k)
+        return ctx
+    }
+
+    pub fn publish_turn(mut self, k: usize, ctx: mut Entities) {
+        ctx.end_owner()
+        self.stores[k] = ctx.take_store(k)
+        self.stores[k].worker = false
+        if self.stores[k].yielded == none {
+            panic("mob turn did not yield")
+        }
+    }
+
+    pub fn yielded_id(self) -> i32? {
+        let k = self.running else return none
+        let pending = self.stores[k].yielded else return none
+        let (id, _) = pending.value.ticking else return none
+        return some(id)
+    }
+
+    fn yield_turn(mut self, i: usize, pause: own MobPause, sounds: List<EntitySound>) {
+        self.stores[self.home[i]].yielded = some(Box(MobEffect { at: i, pause: some(pause), sounds: sounds.copy(), shown: self.shown.copy(), after: self.shown_after.copy(), ticking: self.ticking }))
+    }
+
+    fn apply_turn(mut self, i: usize, sounds: mut List<EntitySound>) -> MobPause {
+        var effect = self.stores[self.home[i]].yielded.take()!
+        self.ticking = effect.value.ticking
+        let (id, _) = self.ticking!
+        self.heard = 0
+        sounds.extend(effect.value.sounds)
+        self.shown.extend(effect.value.shown)
+        self.shown_after.extend(effect.value.after)
+        for _ in effect.value.shown {
+            self.shown_by.push(id)
+        }
+        return effect.value.pause.take()!
+    }
+
+    pub fn continuing(self) -> bool {
+        return self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty()
     }
 
     // Only a prefix with no possible callback is independent. Stop across
@@ -6171,7 +6292,7 @@ impl Entities {
     /// Whether there is any pending entity tick work (resuming, pending rider, or tick-list entry
     /// added before `before`).
     pub fn has_work_before(self, before: u64) -> bool {
-        return self.resuming_id() != none or self.has_pending_rider() or self.next_up(before) != none
+        return self.yielded_id() != none or self.resuming_id() != none or self.has_pending_rider() or self.next_up(before) != none
     }
 
     /// Whether the entity tick just finished left zero post-tick callbacks or active listeners
@@ -6228,6 +6349,9 @@ impl Entities {
 
     // `riding_body`'s made `b`.
     fn put_riding_body(mut self, id: i32, b: own Body) {
+        if self.reading and self.owner_slot(id) != self.running and self.at.contains(id) {
+            return
+        }
         if self.at.contains(id) {
             self.put_body(id, b)
         } else {
@@ -6498,9 +6622,15 @@ impl Entities {
     pub fn start_riding(mut self, rider: i32, asked: i32, force: bool) -> bool {
         self.lead_dropped_at = none
         let vehicle = self.piglin_mount(rider, asked)
+        let defer = self.running != none and self.owner_slot(rider) != self.owner_slot(vehicle)
+        if self.reading and not defer and self.owner_slot(rider) != self.running {
+            return false
+        }
         // `Shulker.startRiding` (CAL-489): a shulker attached to the floor first, whether or not
         // it boards, `setAttachFace(DOWN)`.
-        self.shulker_attached_down(rider)
+        if not defer {
+            self.shulker_attached_down(rider)
+        }
         if rider == vehicle {
             return false
         }
@@ -6552,6 +6682,12 @@ impl Entities {
             if s == WITHER_BOSS or s == WARDEN or s == ENDER_DRAGON {
                 return false
             }
+        }
+        // A command can join two queues after the cut. Keep both independent
+        // for this tick and commit the pair on live rows at grouped handoff.
+        if defer {
+            self.mail(EntityMail.Mount(rider, asked, force))
+            return true
         }
         if r.vehicle != none {
             self.stop_riding(rider)
@@ -10976,13 +11112,6 @@ impl Entities {
         let going = self.tick_next_in(before, f, m, t, lf, codecs, blocks, min_y, fast_lava, players, mut sounds)
         if let k = self.running {
             self.close_cut(k)
-            // Deliver brain messages between turns, without lending a live
-            // recipient to the sender or changing its snapshot.
-            if not self.outgoing.is_empty() {
-                let messages = self.outgoing.copy()
-                self.outgoing.clear()
-                self.tell_others(messages, f, mut sounds)
-            }
         }
         if self.framed {
             pop_context()
@@ -11058,6 +11187,9 @@ impl Entities {
     /// hooks (`portal_ways_read`, `creaking_heart_asked`, `mob_tick_enchantments`) on the exact
     /// entity that `tick_next_in` will tick.
     pub fn skip_idle<B: EntityTicking>(mut self, before: u64, blocks: B, players: List<Follower>) {
+        if self.yielded_id() != none {
+            return
+        }
         if self.crash_test != none or self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or self.ticking != none or not self.riders.is_empty() or not self.unseated.is_empty() {
             return
         }
@@ -11108,6 +11240,17 @@ impl Entities {
     }
 
     fn tick_next_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, S: StackSizes + Wearing>(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> bool {
+        if let id = self.yielded_id() {
+            let k = self.running!
+            let i = self.stores[k].yielded!.value.at
+            if self.at.get(id) != some(i) or self.stores[k].rows[self.offset[i]] == none {
+                self.stores[k].yielded = none
+                return true
+            }
+            let bx = self.stores[k].rows[self.offset[i]].take()!
+            self.tick_mob_box(i, bx, MobStage.Apply, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
+            return true
+        }
         if not self.unseated.is_empty() {
             self.seat_off(f, m, blocks)
         }
@@ -15962,6 +16105,7 @@ impl Entities {
                 if let Entity.Mob(a) = mut e {
                     is_mob = true
                     res = match stage {
+                        MobStage.Apply => self.apply_turn(i, mut sounds),
                         MobStage.Start(ticks) => self.tick_mob_start_in(mut a, ticks, false, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds),
                         MobStage.StartAfterDespawn => self.tick_mob_start_in(mut a, true, true, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds),
                         MobStage.Used(bred) => self.tick_mob_used_in(mut a, bred, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds),
@@ -15979,7 +16123,16 @@ impl Entities {
             if not is_mob {
                 return
             }
+            if self.stores[self.home[i]].worker {
+                self.yield_turn(i, res, sounds)
+                return
+            }
             match res {
+                MobPause.NeedsLevel(bred) => {
+                    let next_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
+                    bx = next_bx
+                    stage = MobStage.Thinking(bred)
+                },
                 MobPause.PutBack((id, do_remove)) => {
                     if do_remove {
                         self.remove(id)
@@ -16529,6 +16682,13 @@ impl Entities {
     fn tick_mob_thinking_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> MobPause {
         let id = a.living.body.id
         let villages = a.goes_through_villages()
+        // POI access can load records from disk, and these special turns
+        // update shared boss, shoulder or raid state while thinking.
+        if let k = self.running {
+            if self.stores[k].worker and (villages or a.brain != none or a.species == ENDER_DRAGON or a.species == PARROT or raider_kind(a.species)) {
+                return MobPause.NeedsLevel(bred_before)
+            }
+        }
         if villages {
             a.pois = self.pois.take()
         }
@@ -17176,10 +17336,10 @@ impl Entities {
     // then, as vanilla's hisses in the phantom's tick (CAL-201).
     // Each is lent and given back once, around the one match, so a debug build's frame holds one
     // mob, not one for each kind of `Told` (CAL-1366).
-    fn tell_others(mut self, told: List<Told>, f: Facts, sounds: mut List<EntitySound>) {
+    pub fn tell_others(mut self, told: List<Told>, f: Facts, sounds: mut List<EntitySound>) {
         for r in told {
-            if self.reading and self.owner_slot(told_mob(r)) != self.running {
-                self.outgoing.push(r)
+            if self.running != none and self.owner_slot(told_mob(r)) != self.running {
+                self.mail(EntityMail.Brain(r))
                 continue
             }
             var other = self.lend_mob(told_mob(r)) else continue
@@ -19665,6 +19825,9 @@ impl Entities {
     /// The ID of the entity whose tick `tick_next` begins next, of those that came into the level
     /// before `before`, none where it goes on with one it stopped or there's none (D595).
     pub fn next_up(self, before: u64) -> i32? {
+        if let id = self.yielded_id() {
+            return some(id)
+        }
         if self.paused != none or self.paused_start != none or self.paused_base != none or self.paused_use != none or self.paused_equip != none or self.paused_stand_base != none or self.paused_stand_equip != none or self.paused_arrow != none or self.paused_hook != none or self.paused_boat != none or self.paused_cart != none or self.paused_item != none or not self.riders.is_empty() {
             return none
         }
@@ -22818,6 +22981,7 @@ fn unbox_entity(bx: own Box<Entity?>) -> Entity {
 
 // Stage & pause state for zero-move in-place mob ticking inside `Box<Entity?>` (CAL-589).
 enum MobStage {
+    Apply
     Start(bool)
     StartAfterDespawn
     Used(bool)
@@ -22866,6 +23030,7 @@ struct MobDone {
 }
 
 enum MobPause {
+    NeedsLevel(bool)
     PutBack((i32, bool))
     DespawnRiders((i32, List<i32>))
     PausedStart(bool)

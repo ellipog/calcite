@@ -143,7 +143,7 @@ import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WOR
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Related, Entities, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Related, Entities, EntityMail, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -1274,6 +1274,22 @@ struct ActiveLocated {
     entry: LocatedEntry
 }
 
+struct MobTurn {
+    owner: usize
+    list: Box<Entities>
+    blocks: Box<Level>
+    players: List<Follower>
+}
+
+impl MobTurn {
+    fn run(mut self, before: u64, f: Facts, m: MovementStates, t: BodyFacts, lf: LivingFacts, items: ItemCodecs, min_y: i32) {
+        var sounds = List<EntitySound>()
+        if not self.list.value.tick_next(before, f, m, t, lf, items, self.blocks.value, min_y, self.blocks.value.fast_lava, self.players, mut sounds) {
+            panic("missing owner turn")
+        }
+    }
+}
+
 // A level's item entities and its entities' trackers (CAL-148): the items, as `world.entities`
 // keeps them; each entity's tracker in `ChunkMap.entityMap`'s order, by its ID, `true` for a
 // player's; and each entity's tracker, a player's too (CAL-174).
@@ -1935,6 +1951,7 @@ struct Shooter {
     creative: bool = false
     may_build: bool = true
     mob: bool = false
+    remote: bool = false
     // A mob's kind, `world.mob`'s, -1 for what isn't one (CAL-401).
     species: i32 = -1
     living: (i64, i64)? = none
@@ -3791,6 +3808,7 @@ pub struct Network {
     // what entities' randoms are seeded from, `level-random-seed`, or else the server's own
     // seeds (CAL-148).
     entities: List<LevelEntities?> = List<LevelEntities?>()
+    shooters: Map<(usize, usize, (i64, i64)), Shooter> = Map<(usize, usize, (i64, i64)), Shooter>()
     // The chunks kept as the way of the nether portal of the entity about to step began to be
     // read, just before its step, `portal_ways_read`, for its travel in that step,
     // `entity_travel` (D578, CAL-527).
@@ -9869,6 +9887,7 @@ impl WholeTick for Network {
     // and each player sent the chunks that are due.
     fn barrier(mut self) {
         let p_net_0 = self.profiler.clock_ns()
+        self.deliver_entity_mail()
         self.console_inputs()
         self.travel()
         self.tick_player_list()
@@ -9971,6 +9990,13 @@ impl Network {
                 self.reseeded[d] = true
                 let seed = level_random_seed(base, self.world.dims[d].id)
                 self.levels[d].set_seed(seed)
+                if d < self.entities.len() {
+                    if let es = mut self.entities[d] {
+                        if let regions = mut es.regions {
+                            regions.value.streams.clear()
+                        }
+                    }
+                }
                 self.world.dims[d].block_random.value = i32.wrap(seed)
                 let speed = self.ticks_after
                 if speed >= 0 and self.world.random_tick_speed != speed {
@@ -16252,6 +16278,12 @@ impl Network {
         }
         let k = regions.value.homes.get(id) else return none
         return some(regions.value.ids[k])
+    }
+
+    pub fn mob_turn_width(self, d: usize) -> usize {
+        let es = self.entities[d] else return 0
+        let regions = es.regions else return 0
+        return regions.value.mob_width
     }
 
     /// The last world phase's category masks by actor, before the next handoff.
@@ -27106,6 +27138,106 @@ impl Network {
         return false
     }
 
+    // The projectile may yield several times before its hit is resolved.
+    // Keep the remote damage context, not just a handle into the live list.
+    fn observe_shooters(mut self, d: usize, es: LevelEntities, regions: EntityRegions) {
+        for id in es.list.ids() {
+            let (_, owner) = es.list.projectile_owner(id)
+            let uuid = owner else continue
+            let k = es.list.owner_slot(id) else continue
+            let key = (d, k, uuid)
+            if self.shooters.contains(key) {
+                continue
+            }
+            var by = self.hit_owner(es, d, owner, id) else continue
+            if regions.homes.get(by.id) != some(k) {
+                by.remote = true
+                self.shooters.insert(key, by)
+            }
+        }
+    }
+
+    // A wither skull kill heals the shooter only if it still exists at delivery.
+    fn heal_shooter(mut self, id: i32) {
+        if let slot = self.slot_of_entity(id) {
+            if let con = mut self.connections[slot] {
+                let (max_health, _) = player_maxes(con.player.attributes)
+                heal(mut con.player.entity_data, 5.0f32, max_health)
+            }
+            return
+        }
+        let lf = self.living_facts.take() else return
+        for held in mut self.entities {
+            let es = mut held else continue
+            if let m = es.list.lend_mob(id) {
+                var mob = m
+                mob.living.heal(lf, 5.0f32)
+                es.list.give_back_mob(mob)
+                break
+            }
+            if let a = es.list.lend_stand(id) {
+                var stand = a
+                stand.living.heal(lf, 5.0f32)
+                es.list.give_back_stand(stand)
+                break
+            }
+        }
+        self.living_facts = some(lf)
+    }
+
+    fn deliver_entity_mail(mut self) {
+        var senders = List<(u32, usize, usize)>()
+        for d in 0..self.entities.len() {
+            let es = self.entities[d] else continue
+            let regions = es.regions else continue
+            for k in 0..regions.value.ids.len() {
+                senders.push((regions.value.ids[k], d, k))
+            }
+        }
+        senders.sort()
+        for (_, d, k) in senders {
+            let shared = self.levels[d].shared_env() else continue
+            var es = self.take_entities(d)
+            let notes = es.list.take_mail(k)
+            self.put_entities(d, es)
+            for note in notes {
+                match note {
+                    EntityMail.Brain(told) => {
+                        var sounds = List<EntitySound>()
+                        var here = self.take_entities(d)
+                        here.list.tell_others([told], shared.value.facts, mut sounds)
+                        self.put_entities(d, here)
+                        for sound in sounds {
+                            self.play_item_sound(d, sound)
+                        }
+                    },
+                    EntityMail.Hurt(id, target, player) => {
+                        if player {
+                            if let slot = self.slot_of_entity(id) {
+                                self.player_hurt_target(slot, target)
+                            }
+                            continue
+                        }
+                        var here = self.take_entities(d)
+                        let by = Shooter { id: id, mob: true }
+                        self.owner_hurt_mob(mut here.list, d, some(by), target ?? -1, target != none)
+                        self.put_entities(d, here)
+                    },
+                    EntityMail.Heal(id) => self.heal_shooter(id),
+                    EntityMail.Wear(id, amount) => {
+                        let slot = self.slot_of_entity(id)
+                        var here = self.take_entities(d)
+                        here = self.owner_hand_worn(here, d, Shooter { id: id, slot: slot }, amount)
+                        self.put_entities(d, here)
+                    },
+                    EntityMail.Mount(id, vehicle, force) => {
+                        _ = self.mount_entity(d, id, vehicle, force)
+                    },
+                }
+            }
+        }
+    }
+
     // Starts the tick of the level `d`'s items (CAL-148).
     fn begin_items(mut self, d: usize) {
         var cut = List<Follower>()
@@ -27118,6 +27250,10 @@ impl Network {
         if let regions = mut es.regions {
             regions.value.admit(d, self.regions.entity_owners, mut es.list)
             regions.value.players = cut
+            regions.value.mob_width = 0
+        }
+        if let regions = es.regions {
+            self.observe_shooters(d, es, regions.value)
         }
         es.list.begin_tick()
         // Where each player riding something in the level means to go, `getLastClientMoveIntent`,
@@ -27385,6 +27521,7 @@ impl Network {
     }
 
     fn end_items(mut self, d: usize) {
+        self.shooters.clear()
         var es = self.take_entities(d)
         es.list.end_tick()
         let range = es.list.sensor_range
@@ -27410,25 +27547,134 @@ impl Network {
         }
         let size = if let regions = self.entities[d]!.regions { regions.value.ids.len() } else { 1usize }
         if size == 1 {
-            self.tick_owner(d, before, 0)
+            self.tick_owner(d, before, 0, false)
             return
         }
-        if self.tick_rate.runs and not self.profiler.active and not self.tracing and self.crash_test_entity == none {
+        let dispatch = self.tick_rate.runs and not self.profiler.active and not self.tracing and self.crash_test_entity == none and not self.levels[d].taping()
+        if dispatch {
             if let es = mut self.entities[d] {
                 es.list.tick_props(before, self.levels[d])
             }
         }
-        // Each owner resumes its own queue at the player cut. Run callbacks
-        // before advancing that queue: they can move, mount or remove its tail.
-        for k in 0..size {
-            if let es = mut self.entities[d] {
-                es.list.begin_owner(k)
+        if not dispatch {
+            for k in 0..size {
+                if let es = mut self.entities[d] {
+                    es.list.begin_owner(k)
+                }
+                self.tick_owner(d, before, k, false)
+                if let es = mut self.entities[d] {
+                    es.list.end_owner()
+                }
             }
-            self.tick_owner(d, before, k)
+            return
+        }
+        let shared = self.levels[d].shared_env() else return
+        let Env { facts: f, .. } = shared.value
+        if self.movement == none {
+            self.movement = some(MovementStates.new(f))
+        }
+        if self.item_facts == none {
+            self.item_facts = some(self.made_item_facts(f))
+        }
+        if not self.items_ready() or not self.living_ready(d) {
+            return
+        }
+        // Never run past a callback on the same queue. Commands, riders and
+        // pre-tick hooks run alone; re-read the heads after each such turn.
+        loop {
+            var ready = List<usize>()
+            var coordinator: usize? = none
             if let es = mut self.entities[d] {
-                es.list.end_owner()
+                for k in 0..size {
+                    es.list.begin_owner(k)
+                    if es.list.has_work_before(before) {
+                        if es.list.worker_head(before, self.levels[d]) {
+                            ready.push(k)
+                        } else if coordinator == none {
+                            coordinator = some(k)
+                        }
+                    }
+                    es.list.end_owner()
+                }
+            }
+            if let k = coordinator {
+                self.run_owner(d, before, k, true)
+            } else if ready.len() > 1 {
+                self.run_mob_turns(d, before, ready, f)
+                for k in ready {
+                    self.run_owner(d, before, k, true)
+                }
+            } else {
+                if not ready.is_empty() {
+                    self.run_owner(d, before, ready[0], false)
+                }
+                break
             }
         }
+        if before == u64.MAX {
+            self.renavigate(d)
+            self.levels[d].sent.clear()
+        }
+    }
+
+    fn run_owner(mut self, d: usize, before: u64, k: usize, single: bool) {
+        let base = self.levels[d].lend_random()
+        if let es = mut self.entities[d] {
+            es.list.begin_owner(k)
+            if let regions = mut es.regions {
+                self.levels[d].give_back_random(regions.value.lend_random(k, base))
+            }
+        }
+        self.tick_owner(d, before, k, single)
+        let used = self.levels[d].lend_random()
+        self.levels[d].give_back_random(base)
+        if let es = mut self.entities[d] {
+            es.list.end_owner()
+            if let regions = mut es.regions {
+                regions.value.return_random(k, used)
+            }
+        }
+    }
+
+    fn run_mob_turns(mut self, d: usize, before: u64, ready: List<usize>, f: Facts) {
+        self.renavigate(d)
+        self.portal_known_of.clear()
+        let now = self.level_followers(d, f)
+        let lf = self.living_facts.take() else panic("missing mob facts")
+        let away = self.away_followers(d, lf, f)
+        let min_y = self.world.dims[d].min_y
+        let base = self.levels[d].lend_random()
+        var es = self.take_entities(d)
+        var regions = es.regions.take() else panic("missing entity owners")
+        var turns = List<MobTurn>()
+        for k in ready {
+            let players = regions.value.followers(k, now)
+            var ctx = es.list.lend_turn(k)
+            ctx.value.away = away.copy()
+            ctx.value.players_now = players.copy()
+            ctx.value.frozen = false
+            ctx.value.tracing = false
+            ctx.value.trace_controls = false
+            ctx.value.crash_test = none
+            ctx.value.level_random = some(regions.value.lend_random(k, base))
+            turns.push(MobTurn { owner: k, list: ctx, blocks: self.levels[d].mob_view(), players: players })
+        }
+        self.levels[d].give_back_random(base)
+        parallel for turn in mut turns {
+            turn.run(before, f, self.movement!, self.item_facts!, lf, self.items!, min_y)
+        }
+        // Publish all completed stages before any callback can visit a row.
+        // The next wave starts only after their effects and resumes have run.
+        for turn in mut turns {
+            let k = turn.owner
+            self.levels[d].accept_mob_reads(turn.blocks.value)
+            regions.value.return_random(k, turn.list.value.level_random.take()!)
+            es.list.publish_turn(k, mut turn.list.value)
+        }
+        regions.value.mob_width = regions.value.mob_width.max(turns.len())
+        es.regions = some(regions)
+        self.put_entities(d, es)
+        self.living_facts = some(lf)
     }
 
     fn owner_followers(mut self, d: usize, f: Facts, owner: usize) -> List<Follower> {
@@ -27439,7 +27685,7 @@ impl Network {
         return now
     }
 
-    fn tick_owner(mut self, d: usize, before: u64, owner: usize) {
+    fn tick_owner(mut self, d: usize, before: u64, owner: usize, single: bool) {
         var any_work = false
         if let es_ref = self.entities[d] {
             any_work = es_ref.list.has_work_before(before)
@@ -27500,7 +27746,7 @@ impl Network {
             var ticking_one: i32? = none
             var sounds_one = List<EntitySound>()
             var ghast_syncs_one = List<GhastSync>()
-            if not self.tracing and self.world.dims[d].raids.raids.is_empty() and self.held_grants.is_empty() {
+            if not single and not self.tracing and self.world.dims[d].raids.raids.is_empty() and self.held_grants.is_empty() {
                 let (done_all, yielded_for_slow, f_ticking, f_sounds, f_syncs) = self.tick_items_fast(d, before, f, min_y, fast, players)
                 if done_all {
                     break
@@ -27527,6 +27773,18 @@ impl Network {
                 var again = self.take_entities(d)
                 again.list.players_now = players.copy()
                 self.put_entities(d, again)
+            }
+            if single {
+                var more = false
+                if let current = mut self.entities[d] {
+                    if current.list.has_pending_rider() {
+                        _ = current.list.prepare_next_rider(f, self.movement!, self.levels[d])
+                    }
+                    more = current.list.continuing()
+                }
+                if not more {
+                    return
+                }
             }
         }
         // The blocks sent again, which the entities have read, let go (CAL-157).
@@ -28058,6 +28316,10 @@ impl Network {
                     self.send_level_events(d)
                 }
             }
+        } else if coming.list.yielded_id() != none {
+            // The worker has already entered this turn. Its result may
+            // itself have changed equipment or touched a portal.
+            need_pre_read = false
         } else if let id = ticking {
             need_pre_read = coming.list.may_enter_portal(id) or coming.list.is_species(id, CREAKING)
             let unfrozen = not coming.list.frozen or coming.list.carries_a_player(id)
@@ -39960,6 +40222,10 @@ impl Network {
     // `located_wear`; a mob's or an armor stand's, `wear_living`.
     fn owner_hand_worn(mut self, es: own LevelEntities, d: usize, owner: Shooter, amount: i32) -> LevelEntities {
         var all = es
+        if owner.remote and all.list.sender() != none {
+            all.list.mail(EntityMail.Wear(owner.id, amount))
+            return all
+        }
         if let s = owner.slot {
             var con = self.connections[s].take() else return all
             self.put_entities(d, all)
@@ -41959,6 +42225,12 @@ impl Network {
     // in the others; an armor stand's is read by nothing.
     fn owner_hurt_mob(mut self, list: mut Entities, d: usize, by: Shooter?, target: i32, living: bool) {
         let o = by else return
+        if list.sender() != none and (o.remote or (o.mob and list.owner_slot(o.id) != list.sender())) {
+            if o.mob or o.player != none {
+                list.mail(EntityMail.Hurt(o.id, if living { some(target) } else { none }, o.player != none))
+            }
+            return
+        }
         if o.mob {
             if let lent = list.lend_mob(o.id) {
                 var m = lent
@@ -41986,8 +42258,12 @@ impl Network {
             return
         }
         let slot = o.slot else return
+        self.player_hurt_target(slot, if living { some(target) } else { none })
+    }
+
+    fn player_hurt_target(mut self, slot: usize, target: i32?) {
         var con = self.connections[slot].take() else return
-        con.player.hurt_mob = if living { some(target) } else { none }
+        con.player.hurt_mob = target
         con.player.hurt_mob_stamp = con.player.own_ticks
         self.connections[slot] = some(con)
     }
@@ -41998,6 +42274,13 @@ impl Network {
     // `getEntityInAnyDimension`, `unliving_owner`. None where nothing has it, or the arrow does,
     // which is then its own attacker.
     fn hit_owner(mut self, es: LevelEntities, d: usize, uuid: (i64, i64)?, arrow: i32) -> Shooter? {
+        if let k = es.list.sender() {
+            if let u = uuid {
+                if let observed = self.shooters.find((d, k, u)) {
+                    return some(observed.copy())
+                }
+            }
+        }
         if let s = self.shooter_of(d, es.list, uuid) {
             return some(s)
         }
@@ -43226,7 +43509,11 @@ impl Network {
         let all = es
         let o = by.copy() else return all
         var weapon: Tag? = none
-        if o.player != none {
+        if o.remote {
+            if let snapshot = o.loot {
+                weapon = snapshot.hand.copy()
+            }
+        } else if o.player != none {
             if let slot = o.slot {
                 if let c = self.connections[slot] {
                     weapon = held_in(c, 0)
@@ -43360,7 +43647,9 @@ impl Network {
                 // what it wears done to it where alive, `doPostAttackEffects` (CAL-401, CAL-1423).
                 if living_owner and not self.hit_alive(all.list, target) {
                     if let o = by {
-                        if o.mob {
+                        if o.remote and all.list.sender() != none {
+                            all.list.mail(EntityMail.Heal(o.id))
+                        } else if o.mob {
                             if let lf = self.living_facts.take() {
                                 if all.list.is_mob(o.id) {
                                     if let lent = all.list.lend_mob(o.id) {
@@ -92811,46 +93100,53 @@ impl Network {
                     self.grants_due_slots()
                 }
             },
-            Picked.Entity(d, id) => {
-                var es = self.take_entities(d)
-                // The players here where they are now, which a happy ghast boarded looks for above
-                // it (CAL-950).
-                es.list.players_now = self.players_as_targets(d)
-                let before_pos = es.list.place(id)
-                on = es.list.start_riding(id, vid, true)
-                // Its `ENTITY_MOUNT` where it boarded and the triggers of the players riding
-                // that, `startRiding(vehicle, true, true)` (CAL-1106): what a baby piglin rides on
-                // a hoglin where it boarded that, `Piglin.startRiding` (CAL-1203).
-                var events = List<RideEvent>()
-                if on {
-                    let boarded = es.list.vehicle_of(id) ?? vid
-                    if let p = es.list.ridden_place(boarded) {
-                        events.push(RideEvent { mount: true, at: p, by: id, riders: es.list.indirect_player_riders(boarded) })
-                    }
-                    es = self.follow_listeners(d, es, none)
-                    if es.list.place(id) != before_pos {
-                        es = self.waypoint_moved(es, d, id)
-                    }
-                }
-                let said = es.list.take_said()
-                let synced = es.list.take_synced()
-                self.put_entities(d, es)
-                // What boarding it was heard to do, sent as it's played (CAL-977).
-                let heard = not said.is_empty()
-                self.play_said(d, said, synced)
-                if heard {
-                    self.send_level_events(d)
-                }
-                self.post_rides(d, events)
-                // Then a leashed mob's leash let go, `Mob.startRiding`'s `dropLeash` (CAL-1136).
-                self.show_outside_tick(d)
-            },
+            Picked.Entity(d, id) => on = self.mount_entity(d, id, vid, true),
         }
         if not on {
             fail Failure.alone(Component.translatable("commands.ride.mount.failure.generic", [name, vname]))
         }
         self.success(source, Component.translatable("commands.ride.mount.success", [name, vname]), true)
         return 1
+    }
+
+    fn mount_entity(mut self, d: usize, id: i32, vid: i32, force: bool) -> bool {
+        var es = self.take_entities(d)
+        // The players here where they are now, which a happy ghast boarded looks for above
+        // it (CAL-950).
+        es.list.players_now = self.players_as_targets(d)
+        let before_pos = es.list.place(id)
+        let on = es.list.start_riding(id, vid, force)
+        if on and es.list.vehicle_of(id) == none {
+            self.put_entities(d, es)
+            return true
+        }
+        // Its `ENTITY_MOUNT` where it boarded and the triggers of the players riding
+        // that, `startRiding(vehicle, true, true)` (CAL-1106): what a baby piglin rides on
+        // a hoglin where it boarded that, `Piglin.startRiding` (CAL-1203).
+        var events = List<RideEvent>()
+        if on {
+            let boarded = es.list.vehicle_of(id) ?? vid
+            if let p = es.list.ridden_place(boarded) {
+                events.push(RideEvent { mount: true, at: p, by: id, riders: es.list.indirect_player_riders(boarded) })
+            }
+            es = self.follow_listeners(d, es, none)
+            if es.list.place(id) != before_pos {
+                es = self.waypoint_moved(es, d, id)
+            }
+        }
+        let said = es.list.take_said()
+        let synced = es.list.take_synced()
+        self.put_entities(d, es)
+        // What boarding it was heard to do, sent as it's played (CAL-977).
+        let heard = not said.is_empty()
+        self.play_said(d, said, synced)
+        if heard {
+            self.send_level_events(d)
+        }
+        self.post_rides(d, events)
+        // Then a leashed mob's leash let go, `Mob.startRiding`'s `dropLeash` (CAL-1136).
+        self.show_outside_tick(d)
+        return on
     }
 
     // `damage`, `DamageCommand` (CAL-165): the one entity named hurt, `hurtServer`, by `amount` of
@@ -107812,6 +108108,16 @@ impl Network {
     // then in the others, each as `shooter_in` finds it; a player gone to another level, or a mob
     // gone through a portal, still owns what they threw or shot (CAL-953).
     fn shooter_of(mut self, d: usize, list: Entities, owner: (i64, i64)?) -> Shooter? {
+        if let k = list.sender() {
+            if let u = owner {
+                if let observed = self.shooters.find((d, k, u)) {
+                    if observed.player != none or observed.living != none {
+                        return some(observed.copy())
+                    }
+                    return none
+                }
+            }
+        }
         if let s = self.shooter_in(d, list, owner) {
             return some(s)
         }
