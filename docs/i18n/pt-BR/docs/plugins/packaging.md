@@ -13,6 +13,12 @@ version = "1.0.0"
 api_version = "1.0"
 ```
 
+## Versões no diretório de plugins {#plugin-directory-versions}
+
+Para publicar no diretório, use `version = "1.2.3"` em `plugin.toml`, não `version = "v1.2.3"`. O analisador do manifesto ignora o `v` inicial ao comparar versões, mas o esquema do diretório exige que `approval.version` comece com um dígito.
+
+A aprovação exige uma correspondência exata entre os dados aprovados e o ID do plugin, o texto da versão no manifesto (incluindo o sufixo `+build`, se houver) e o SHA-256 do arquivo `.calcite`. Se o manifesto indicar `v1.2.3`, corrija a versão antes de empacotar. Se o arquivo já tiver sido aprovado, empacote-o novamente e solicite uma nova aprovação. Não remova o `v` apenas da entrada do diretório.
+
 ## Criar e inspecionar o arquivo {#create-and-inspect-the-archive}
 
 Execute estes comandos com `zip` e `unzip` do Info-ZIP. Use uma pasta `package/` nova a cada vez, pois atualizar um ZIP existente pode deixar binários antigos no arquivo. Se `mkdir` falhar, pare e escolha outra pasta nova.
