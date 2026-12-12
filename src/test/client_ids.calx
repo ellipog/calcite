@@ -15,6 +15,7 @@ import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData}
 import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_BEE_HIVES, DEBUG_GAME_EVENT_LISTENERS, DebugGameEvent, DebugHive, DebugUpdate, DebugValue}
 import protocol.play.{ClientboundPlaceGhostRecipe, ClientboundRecipeBookAdd, ClientboundSetEntityData, ClientboundUpdateAdvancements}
+import protocol.play.{ClientboundSetActionBarText, ClientboundSetScore, ClientboundSetSubtitleText, ClientboundSetTitleText, ClientboundSystemChat, ScoreValue}
 import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, CommandNode, CustomSuggestion, ItemSet, NodeKind, Particle, Point, SentAttribute, SentModifier, SoundHolder, SpawnInfo}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, write_packet}
@@ -29,7 +30,7 @@ import server.client_ids.{client_explosion, client_falling_body, client_menu_slo
 import server.commands.{tree}
 import server.configuration.{Configuration}
 import server.log.{Entry}
-import server.network.{advancement_name, dialog_holder, named_weapon, shown_stack}
+import server.network.{advancement_name, dialog_holder, encode_play, encode_play_with, named_weapon, shown_stack}
 import storage.entities.{EntityChunk, write_entities}
 import storage.world.{gzipped, read_gzipped}
 import world.advancements.{Advancement, Advancements, DisplayInfo, SentAdvancements}
@@ -38,6 +39,7 @@ import world.blocks.{STATE_COUNT, first_states}
 import world.body.{Body}
 import world.combat.{item_display_name, stack_display_name}
 import world.effects.{effect_facts}
+import world.entity_data.{COMPONENT, CUSTOM_NAME, DISPLAY_TEXT, ITEM_STACK, OPTIONAL_COMPONENT, armor_stand_data, text_display_data}
 import world.entity_data.{CLOUD_PARTICLE, DISPLAY_BLOCK_STATE, DISPLAY_TRANSLATION, EFFECT_PARTICLES, FRAME_ITEM, FRAME_ROTATION, HANGING_DIRECTION, SLEEPING_POS, Value, block_display_data, cloud_data, enderman_data, frame_data, villager_data, zombie_villager_data}
 import world.falling_block.{FallingBlock}
 import world.inventory.{Inventory}
@@ -1237,6 +1239,8 @@ fn items() {
     bundle_depth(mut codecs, streams, Loot.new(bound.copy()))
     lock_predicates(codecs, streams, bound.value)
     hover_items(codecs, streams, bound.value)
+    packet_text(bound)
+    metadata_text(codecs, streams)
     default_names(codecs)
     book_predicates(codecs, streams, bound.value)
     advancement_text(codecs, streams, bound)
@@ -1441,6 +1445,83 @@ fn hover_text(local: bool) -> String {
     let inner = "\{text:\"inner\",hover_event:\{action:\"show_item\",id:\"test:gear\",components:\{{removed}\"test:speed\":7\}\}\}"
     let patch = "\{{added}\"!test:speed\":\{\},\"minecraft:custom_name\":{inner},\"test:raw\":\{components:\{\"test:local\":42\}\}\}"
     return "\{text:\"outer\",hover_event:\{action:\"show_item\",id:\"test:gear\",components:{patch}\}\}"
+}
+
+fn packet_text(regs: Shared<Registries>) {
+    let text = Component.from_nbt(parse(hover_text(true))!)!
+    let saved = text.to_nbt()
+    let clean = Component.from_nbt(parse(hover_text(false))!)!.to_nbt()
+    let chat = ClientboundSystemChat { content: text.copy(), overlay: false }
+    let open = ClientboundOpenScreen { container_id: 300, menu_type: 5, title: text.copy() }
+    let world = some(regs.copy())
+    let outgoing = [
+        encode_play_with(chat, world),
+        encode_play_with(ClientboundSetTitleText { text: text.copy() }, world),
+        encode_play_with(ClientboundSetSubtitleText { text: text.copy() }, world),
+        encode_play_with(ClientboundSetActionBarText { text: text.copy() }, world),
+        encode_play_with(open, world),
+        encode_play_with(ClientboundSetScore { owner: "a", objective: "b", value: ScoreValue { value: 7, display: some(saved.copy()) } }, world),
+    ]
+    for packet in outgoing {
+        for mapped in [false, true] {
+            let c = if mapped { client(200) } else { ConnHooks() }
+            var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), none, none)!)
+            let id = rd.varint()!
+            if id == ClientboundOpenScreen.id(State.Play) {
+                check(rd.varint()! == 300 and rd.varint()! == if mapped { 200 } else { 5 }, "mapped menu before filtered title")
+            } else if id == ClientboundSetScore.id(State.Play) {
+                check(rd.string(32767)! == "a" and rd.string(32767)! == "b" and rd.varint()! == 7 and rd.bool()!, "score header")
+            }
+            check(rd.nbt(Accounter.unlimited())!.java_equals(clean), "filtered packet text {id}")
+            if id == ClientboundSystemChat.id(State.Play) or id == ClientboundSetScore.id(State.Play) {
+                check(not rd.bool()!, "overlay or number format")
+            }
+            check(rd.left() == 0, "text packet tail {id}")
+        }
+    }
+    var raw = Reader.new(encode_play(chat))
+    check(raw.varint()! == ClientboundSystemChat.id(State.Play) and raw.nbt(Accounter.unlimited())!.java_equals(saved), "original chat without plugins")
+    check(open.title.to_nbt() == saved and not saved.java_equals(clean), "original container title")
+}
+
+fn metadata_text(codecs: ItemCodecs, streams: Streams) {
+    let saved = parse(hover_text(true))!
+    let clean = parse(hover_text(false))!
+    for display in [false, true] {
+        var data = if display { text_display_data() } else { armor_stand_data() }
+        data.set(CUSTOM_NAME, Value.Name(saved.copy()))
+        if display {
+            data.set(DISPLAY_TEXT, Value.Component(saved.copy()))
+        }
+        // A later mapped field must be read at the original offset, not the filtered length.
+        let slot = if display { 28usize } else { 22usize }
+        data.define(ITEM_STACK, Value.Stack([0]))
+        data.set(slot, Value.Stack([1, 5, 0, 0]))
+        let initial = data.pack_non_default()!
+        for dirty in [false, true] {
+            let fields = if dirty { data.pack_dirty()! } else { initial.copy() }
+            let packet = encode_play(ClientboundSetEntityData { entity_id: 300, items: fields.copy() })
+            for mapped in [false, true] {
+                let c = if mapped { client(200) } else { ConnHooks() }
+                var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!)
+                check(rd.varint()! == ClientboundSetEntityData.id(State.Play) and rd.varint()! == 300, "metadata header")
+                check(rd.u8()! == 2 and rd.varint()! == OPTIONAL_COMPONENT and rd.bool()!, "present custom name")
+                check(rd.nbt(Accounter.unlimited())!.java_equals(clean), "filtered name")
+                if display {
+                    check(rd.u8()! == 23 and rd.varint()! == COMPONENT and rd.nbt(Accounter.unlimited())!.java_equals(clean), "filtered text display")
+                }
+                check(rd.u8()! == u8.wrap(slot) and rd.varint()! == ITEM_STACK and rd.varint()! == 1, "following stack")
+                check(rd.varint()! == if mapped { 200 } else { 5 }, "mapped stack after text")
+                check(rd.rest() == [0, 0, 255], "metadata terminator")
+            }
+            check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet and data.pack_non_default()! == initial, "shared metadata and saved text unchanged")
+        }
+        data.set(CUSTOM_NAME, Value.Empty)
+        data.set(slot, Value.Stack([1, 5, 0, 0]))
+        let cleared = encode_play(ClientboundSetEntityData { entity_id: 300, items: data.pack_dirty()! })
+        let tail: List<u8> = [2, 6, 0, u8.wrap(slot), 7, 1, 200, 1, 0, 0, 255]
+        check(client_packet(client(200), NetHooks(), State.Play, cleared, some(codecs.copy()), some(streams.copy()))! == play(ClientboundSetEntityData.id(State.Play), play(300, tail)), "absent name followed by mapped stack")
+    }
 }
 
 fn default_names(codecs: ItemCodecs) {

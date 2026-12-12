@@ -18,10 +18,10 @@ import protocol.play.{ClientboundPlaceGhostRecipe, ClientboundRecipeBookAdd, Cli
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries}
 import registry.components.{ItemCodecs}
-import registry.streams.{Stream, Streams}
+import registry.streams.{Stream, Streams, WirePart}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
-import world.entity_data.{BLOCK_STATE, BOOLEAN, BYTE, DIRECTION, FLOAT, INT, ITEM_STACK, OPTIONAL_BLOCK_POS, OPTIONAL_BLOCK_STATE, OPTIONAL_COMPONENT, PARTICLE, PARTICLES, POSE, QUATERNION, VECTOR3, VILLAGER_DATA}
+import world.entity_data.{BLOCK_STATE, BOOLEAN, BYTE, COMPONENT, DIRECTION, FLOAT, HUMANOID_ARM, INT, ITEM_STACK, OPTIONAL_BLOCK_POS, OPTIONAL_BLOCK_STATE, OPTIONAL_COMPONENT, PARTICLE, PARTICLES, POSE, QUATERNION, RESOLVABLE_PROFILE, STRING, VECTOR3, VILLAGER_DATA}
 import world.falling_block.{FallingBlock}
 import world.item_tracker.{Tracker}
 import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
@@ -645,6 +645,15 @@ fn effect_particles(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) -> 
     return true
 }
 
+// Pairing and dirty packets share packed server values, including saved hover items.
+pub fn filter_metadata(items: ItemCodecs?, state: State, id: i32) -> bool {
+    if state != State.Play or id != ClientboundSetEntityData.id(state) {
+        return false
+    }
+    let codecs = items else return false
+    return codecs.has_wire_filters()
+}
+
 // Walk only known serializers. Leave an unknown value and the entire remaining
 // tail alone, never scan for a stack inside unframed metadata.
 fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
@@ -654,14 +663,33 @@ fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: I
         let kind = try r.varint()
         match kind {
             BYTE | BOOLEAN => _ = try r.u8(),
-            INT | DIRECTION | POSE => _ = try r.varint(),
+            INT | DIRECTION | POSE | HUMANOID_ARM => _ = try r.varint(),
+            STRING => _ = try r.string(32767),
             FLOAT => _ = try r.i32(),
             VECTOR3 => _ = try r.bytes(12),
             QUATERNION => _ = try r.bytes(16),
-            OPTIONAL_COMPONENT => {
-                if try r.bool() {
-                    _ = try r.nbt(Accounter.unlimited())
+            COMPONENT | OPTIONAL_COMPONENT => {
+                if kind == OPTIONAL_COMPONENT and not try r.bool() {
+                    continue
                 }
+                let at = r.position()
+                var text = try r.nbt(Accounter.unlimited())
+                if let codecs = items {
+                    if codecs.has_wire_filters() and codecs.filter_update(mut text, WirePart.Text) {
+                        let end = r.position()
+                        r.rewind(at)
+                        try copy_read(mut r, mut w, start)
+                        w.nbt(text)
+                        r.rewind(end)
+                        start = end
+                    }
+                }
+            },
+            RESOLVABLE_PROFILE => {
+                // A mannequin's profile can precede its optional description.
+                let codecs = items else break
+                let s = streams else break
+                try codecs.skip_component("minecraft:profile", mut r, s)
             },
             OPTIONAL_BLOCK_POS => {
                 if try r.bool() {
@@ -720,11 +748,22 @@ fn mapped_stacks(c: ConnHooks, h: NetHooks) -> bool {
 }
 
 pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u8>, items: ItemCodecs?, streams: Streams?) -> List<u8> ! DecodeError {
-    if not mapped(c, h) or (state != State.Play and state != State.Configuration) {
+    let remap = mapped(c, h)
+    if state != State.Play and state != State.Configuration {
         return packet
+    }
+    if not remap {
+        let codecs = items else return packet
+        if not codecs.has_wire_filters() {
+            return packet
+        }
     }
     var r = Reader.new(packet)
     let id = try r.varint()
+    let filter = filter_metadata(items, state, id)
+    if not remap and not filter {
+        return r.into_bytes()
+    }
     var w = Writer.new()
     w.varint(id)
     if state == State.Configuration and id == ClientboundRegistryData.id(state) {
@@ -877,7 +916,7 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             }
         }
         commands.write(mut w)
-    } else if id == ClientboundSetEntityData.id(state) and (mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE) or has(c, h, REGISTRY_VILLAGER_PROFESSION)) {
+    } else if id == ClientboundSetEntityData.id(state) and (filter or mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE) or has(c, h, REGISTRY_VILLAGER_PROFESSION)) {
         try entity_data(c, h, mut r, mut w, items, streams)
     } else if not mapped_stacks(c, h) {
         return r.into_bytes()
