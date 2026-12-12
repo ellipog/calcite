@@ -64,7 +64,7 @@ import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{entry_handle}
 import world.entity_data.{GLOWING_FLAG}
-import plugin.text.{markup as rank_text}
+import plugin.text.{markup as rank_text, read_component}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
@@ -10040,6 +10040,7 @@ impl WholeTick for Network {
         let p_net_0 = self.profiler.clock_ns()
         self.console_inputs()
         self.travel()
+        self.plugin_handoffs()
         self.tick_player_list()
         self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
         // The debug views asked for, `debugSubscribers.tick` (CAL-505), after the players and
@@ -17872,7 +17873,7 @@ impl Network {
         if self.net_hooks.active() {
             var joined = List<usize>()
             let slots = self.by_joining()
-            let online = self.player_directory(slots, false, mut joined)
+            let (online, _) = self.player_directory(slots, false, mut joined)
             let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
             if let d = mut self.driver {
                 d.host.bindings.net_players = some(online)
@@ -17987,7 +17988,7 @@ impl Network {
         self.send_bytes(mut con, packet)
     }
 
-    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>) -> Shared<List<OnlinePlayer>> {
+    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
         var online = List<OnlinePlayer>()
         var online_slots = List<usize>()
         for slot in slots {
@@ -18010,6 +18011,7 @@ impl Network {
         }
         // A join precedes the next barrier. Include the joining players without
         // moving any live actor state or allocating permanent region IDs.
+        var snapshot: Shared<Owners>? = none
         if not joined.is_empty() {
             let placed = self.placed_players()
             var layout = Layout.new()
@@ -18029,8 +18031,9 @@ impl Network {
                     online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
                 }
             }
+            snapshot = some(Shared(Owners.of_layout(layout, placed)))
         }
-        return Shared(online)
+        return (Shared(online), snapshot)
     }
 
     fn player_callbacks(mut self, tick_start: bool) {
@@ -18042,13 +18045,14 @@ impl Network {
         } else { return }
         let slots = self.by_joining()
         var joined = List<usize>()
-        let directory = self.player_directory(slots, joins, mut joined)
+        let (directory, snapshot) = self.player_directory(slots, joins, mut joined)
         let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver {
             d.host.bindings.profiles = some(profiles)
             d.host.bindings.online = some(directory.copy())
-            if net { d.host.bindings.net_players = some(directory.copy()) }
+            d.host.bindings.worlds = self.world.dims.len()
+            d.host.bindings.owners = snapshot
             for i in joined {
                 d.host.bindings.region = directory.value[i].region
                 d.host.bindings.region_world = directory.value[i].info.world
@@ -18056,6 +18060,9 @@ impl Network {
                 d.host.bindings.region = 0
                 d.host.bindings.region_world = 0
             }
+            d.host.bindings.owners = none
+            d.host.bindings.worlds = 0
+            if net { d.host.bindings.net_players = d.host.bindings.online.copy() }
             if tick_start and d.host.listens(EVENT_TICK_START) {
                 _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, player_event("tick", self.world.game_time))
             }
@@ -18072,6 +18079,34 @@ impl Network {
     fn plugin_enabled(self, owner: usize) -> bool {
         let d = self.driver else return false
         return owner < d.host.plugins.len() and d.host.plugins[owner].enabled
+    }
+
+    fn plugin_handoffs(mut self) {
+        var pending = List<(usize, u64, PluginLocation)>()
+        if let driver = mut self.driver {
+            if driver.handoffs.is_empty() { return }
+            pending = driver.handoffs.copy()
+            driver.handoffs.clear()
+        }
+        for (owner, raw, to) in pending {
+            if not self.plugin_enabled(owner) { continue }
+            self.plugin_handoff(raw, to)
+        }
+    }
+
+    fn plugin_handoff(mut self, raw: u64, to: PluginLocation) {
+        let d = usize((AbiHandle { raw: to.world }).index())
+        if d >= self.levels.len() or self.plugin_slot(raw) == none { return }
+        // Load every chunk under the player's feet, including across chunk edges.
+        // The main-thread pass can process a disconnect, so resolve the slot again.
+        if not self.held_area_now(d, mth_floor(to.x - 0.3), mth_floor(to.z - 0.3), mth_floor(to.x + 0.3), mth_floor(to.z + 0.3)) { return }
+        self.plugin_teleport(raw, to)
+    }
+
+    fn plugin_teleport(mut self, raw: u64, to: PluginLocation) {
+        let slot = self.plugin_slot(raw) else return
+        let d = usize((AbiHandle { raw: to.world }).index())
+        if let err(_) = self.perform_teleport(slot, d, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, true) { return }
     }
 
     fn plugin_slot(self, raw: u64) -> usize? {
@@ -18137,6 +18172,30 @@ impl Network {
                         c.player.rank = some(Rank { owner: owner, prefix: text })
                     }
                 }
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.Teleport(raw, to) => self.plugin_teleport(raw, to),
+            PlayerChange.Handoff(raw, to) => {
+                if let driver = mut self.driver { driver.handoffs.push((owner, raw, to)) }
+            },
+            // As `/gamemode` changes it, without the command's feedback.
+            PlayerChange.Mode(raw, mode) => {
+                let slot = self.plugin_slot(raw) else return
+                _ = self.change_mode(slot, mode)
+            },
+            // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
+            PlayerChange.Send(raw, text, overlay) => {
+                let slot = self.plugin_slot(raw) else return
+                let message = match read_component(text) {
+                    ok(m) => m,
+                    err(_) => return,
+                }
+                if not overlay {
+                    self.tell_slot(slot, message)
+                    return
+                }
+                var c = self.connections[slot].take() else return
+                self.send(mut c, ClientboundSystemChat { content: message, overlay: true }, State.Play)
                 self.connections[slot] = some(c)
             },
             PlayerChange.Level(raw, level) => {
@@ -122116,6 +122175,60 @@ fn ticking_server(net: Net) -> (Network, usize) {
     con.player = Player { entity_id: 2, entered: 2, x: 8.0, y: 64.0, z: 8.0, inventory: Inventory.empty(), entity_data: player_data(), worn: unworn() }
     server.connections[conn.slot()] = some(con)
     return (server, conn.slot())
+}
+
+@test
+fn plugin_entity_handoff() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Traveler", properties: [] })
+    c.carried.adopting = true
+    server.enter_level(mut c)
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    var joined = List<usize>()
+    let (before, _) = server.player_directory([slot], true, mut joined)
+    let original = before.value[0].snapshot.entity
+    let to = PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw, x: 8.0, y: 72.0, z: 8.0 }
+    server.plugin_handoff(raw, to)
+    assert(original != 0 and server.connections[slot]!.player.dim == 1)
+    assert(server.connections[slot]!.player.plugin_entity == 0)
+    // Rebuild the region directory as for a subsequent join.
+    if let moved = mut server.connections[slot] { moved.player.join_sent = false }
+    joined.clear()
+    let (after, _) = server.player_directory([slot], true, mut joined)
+    assert(after.value[0].info.player == raw and after.value[0].info.world == to.world)
+    assert(after.value[0].snapshot.entity != 0 and after.value[0].snapshot.entity != original)
+}
+
+@test
+fn plugin_teleport_handoff() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Traveler", properties: [] })
+    c.carried.adopting = true
+    c.player.vy = 0.5
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    let to = PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, x: 1600.0, y: 75.0, z: -16.0, yaw: 405.0f32, pitch: 110.0f32 }
+    assert(not server.levels[0].full(ChunkPos { x: 100, z: -1 }))
+    server.plugin_handoff(raw, to)
+    for x in 99..=100 {
+        for z in -2..=-1 {
+            assert(server.levels[0].full(ChunkPos { x: x, z: z }))
+        }
+    }
+    var moved = server.connections[slot].take()!
+    assert(moved.player.x == to.x and moved.player.y == to.y and moved.player.z == to.z)
+    assert(moved.player.on_ground and moved.player.vy == 0.0 and moved.player.y_rot == 45.0f32 and moved.player.x_rot == 90.0f32)
+    moved.accepted += 1
+    server.connections[slot] = some(moved)
+    server.plugin_handoff(raw, PluginLocation { world: to.world, x: 3208.0 })
+    assert(server.connections[slot]!.player.x == to.x and not server.levels[0].full(ChunkPos { x: 200, z: 0 }))
 }
 
 @test

@@ -5,8 +5,9 @@ import chat.chat_type.{load_chat_types}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
-import plugin.abi_v1.{AbiHandle, EVENT_PLAYER_JOIN, EntitySnapshot, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, EntitySnapshot, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
 import plugin.host.{OnlinePlayer, PlayerChange}
+import plugin.isolation.{Budget}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{ConnHooks, connection_handle}
@@ -25,14 +26,16 @@ import std.path.{join}
 import std.process.{Command, current_exe, which}
 import storage.chunk.{ChunkData}
 import storage.world_gen.{WorldGenSettings}
-import test.play.{session_revocation}
+import test.play.{plugin_game_mode, plugin_teleports, session_revocation}
 import test.plugin_net_hooks.{loaded_tcp}
 import world.blocks.{STATE_COUNT}
 
 fn plugin_source() -> String {
     return String(#"
 import calcite.abi
-import calcite.{EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Player, RegionCtx, SCOPE_GLOBAL, STATUS_NOT_FOUND}
+import calcite.{EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, Player, RegionCtx, SCOPE_GLOBAL, STATUS_NOT_FOUND}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag}
 
 const CURRENT: u64 = 0x0900000000000000
 
@@ -88,6 +91,21 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         let online = region.server_players()!
         let player = Player { raw: online[0].player }
         let name = region.player_name(player)!
+        if name == "Traveler" or name == "FailedMove" {
+            let before = region.player_entity(player)!
+            let local = Location { world: online[0].world, x: 3.5, y: 90.0, z: -4.5, yaw: 45.0f32, pitch: 90.0f32 }
+            region.player_teleport(player, Location { world: local.world, x: local.x, y: local.y, z: local.z, yaw: 405.0f32, pitch: 110.0f32 })!
+            if region.player_location(player)! != local or region.server_players()![0].x != local.x { return -18 }
+            let moved = region.entity_snapshot(before)!
+            if moved.entity != before.raw or moved.x != local.x or moved.y != local.y or moved.z != local.z or moved.yaw != local.yaw or moved.pitch != local.pitch { return -22 }
+            let nether = Location { world: local.world + 1, x: 1600.0, y: 72.0, z: -16.0 }
+            region.player_teleport(player, nether)!
+            if region.player_location(player)! != local { return -19 }
+            if region.player_entity(player)!.raw != before.raw or region.entity_snapshot(before)! != moved { return -23 }
+            region.player_set_game_mode(player, 2)!
+            if name == "FailedMove" { return -20 }
+            return 0
+        }
         if name == String("\u{73a9}").repeat(6) {
             if online[0].name_len != 0 or online[0].name.len() != 16 { return -13 }
             for b in online[0].name {
@@ -95,6 +113,15 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             }
             region.team_create("forwarded")!
             return 0
+        }
+        if name == "Alex" {
+            if online[0].game_mode != 2 { region.player_set_game_mode(player, 2)! }
+            return 0
+        }
+        if name == "Rollback" {
+            region.player_send(player, to_bytes(Tag.String(String("discard"))), false)!
+            region.player_set_game_mode(player, 2)!
+            return -30
         }
         if name != "Steve" or online[0].name_len != 5 { return -10 }
         if region.player_by_name("sTEVE")!.raw != player.raw or not region.player_online(player)! { return -15 }
@@ -111,6 +138,8 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         region.player_set_team(player, "blue")!
         region.player_set_prefix(player, "[Mod] ")!
         region.player_set_op_level(player, 0)!
+        region.player_send(player, to_bytes(Tag.String(String("welcome"))), true)!
+        region.player_send(player, to_bytes(Tag.String(String("joined"))), false)!
         return 0
     }
     if kind == 0 and target == u64(EVENT_TICK_START) {
@@ -120,7 +149,7 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         for info in global.server_players()! {
             let player = Player { raw: info.player }
             let name = global.player_name(player)!
-            if name == "Alex" { continue }
+            if name == "Alex" or name == "Traveler" or name == "FailedMove" { continue }
             if name != "Steve" { return -12 }
             if info.game_mode == 0 {
                 global.player_set_op_level(player, 2)!
@@ -193,7 +222,14 @@ fn build(dir: String, calx: String, id: str, wasm: bool) {
     // Instrument the host, not the fixture builds. wasm32 has no return-address hook.
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     check(result.status.success(), "{result.text()}{result.error_text()}")
-    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\", \"modded_clients\", \"raw_packets\", \"events\", \"world_write\", \"virtual\", \"session_op\"]\n")!
+    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\", \"modded_clients\", \"raw_packets\", \"events\", \"world_write\", \"virtual\", \"session_op\", \"player_admin\"]\n")!
+}
+
+// Fault tests need separate windows and native mappings. A library stays bound until exit.
+fn isolated_host(settings: own Settings, path: String) -> PluginHost {
+    copy_dir_all(settings.dir.copy(), path.copy())!
+    settings.dir = path.copy()
+    return PluginHost.before_packs(settings)
 }
 
 fn exercise(dir: String, wasm: bool) {
@@ -204,7 +240,7 @@ fn exercise(dir: String, wasm: bool) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["broken", "testmod"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     settings.budgets.tick_ms = 500
     settings.fault_limit = 2
-    var host = PluginHost.before_packs(settings)
+    var host = PluginHost.before_packs(settings.copy())
     host.bind_registries(regs)
     var trapped = false
     for n in host.take_notices() {
@@ -216,18 +252,24 @@ fn exercise(dir: String, wasm: bool) {
         }
     }
     check(trapped and host.load_order == [String("testmod")], "only testmod loads")
-    check(host.plugins[host.find("testmod")!].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
+    let testmod = host.find("testmod")!
+    check(host.plugins[testmod].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
     let snapshot = EntitySnapshot { entity: AbiHandle.make(HANDLE_ENTITY, 1, 7).raw, flags: 192 }
     let info = PlayerInfo { player: player, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }
-    host.bindings.region = 1
+    host.bindings.region = 3
     host.bindings.region_world = info.world
-    host.bindings.online = some(Shared([OnlinePlayer { info: info, name: "Steve", region: 1, snapshot: snapshot }]))
+    host.bindings.online = some(Shared([OnlinePlayer { info: info.copy(), name: "Steve", region: 3, snapshot: snapshot }]))
     _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [])
     host.bindings.net_players = host.bindings.online.take()
     host.bindings.region = 0
     host.bindings.region_world = 0
-    check(host.player_changes.len() == 5, "player controls from the loaded SDK")
+    check(host.player_changes.len() == 7, "player controls from the loaded SDK")
+    let welcome = match host.player_changes[5].1 {
+        PlayerChange.Send(p, _, overlay) => p == player and overlay,
+        _ => false,
+    }
+    check(welcome, "a hotbar message through the SDK")
     check(host.player_changes[2].1 == PlayerChange.Membership(player, "blue") and host.player_changes[3].1 == PlayerChange.Prefix(player, "[Mod] "), "separate team and cosmetic changes")
     check(host.player_changes[4].1 == PlayerChange.Level(player, some(0)), "suppress on join")
     host.player_changes.clear()
@@ -257,7 +299,19 @@ fn exercise(dir: String, wasm: bool) {
     _ = hooks.next_task_with(mut driver, mut con, 0)
     check(con.network_id(hooks, REGISTRY_BLOCK, 5) == 9, "per-connection remap")
     let loaded = driver.take()!
-    loaded_tcp(session_revocation(loaded.host))
+    loaded_tcp(session_revocation(plugin_game_mode(loaded.host)))
+    var rollback = isolated_host(settings.copy(), join(dir.copy(), "rollback"))
+    rollback.bind_registries(regs)
+    rollback.bindings.region = 3
+    rollback.bindings.region_world = info.world
+    rollback.bindings.online = some(Shared([OnlinePlayer { info: info, name: "Rollback", region: 3 }]))
+    let owner = rollback.find("testmod")!
+    let refused = rollback.call(owner, "join", SCOPE_REGION, Budget.Tick, CALL_KIND_EVENT, u64(EVENT_PLAYER_JOIN), [])
+    check(refused.status == some(-30) and rollback.player_changes.is_empty(), "discard messages and mode changes from a failed join callback")
+    var transfers = isolated_host(settings, join(dir.copy(), "transfers"))
+    transfers.bind_registries(regs)
+    check(transfers.load_order == [String("testmod")], "load teleport fixture")
+    plugin_teleports(transfers)
 }
 
 pub fn main() {

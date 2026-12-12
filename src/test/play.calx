@@ -21,6 +21,7 @@ import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKi
 import auth.profile.{GameProfile}
 import auth.services.{KeySet, Services}
 import chat.component.{Argument, ClickEvent, Component}
+import protocol.play.{ClientboundPlayerPosition}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse as parse_snbt}
@@ -1760,6 +1761,98 @@ fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
     expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
 }
 
+pub fn plugin_teleports(host: own PluginHost) {
+    let moved = teleport_session(host, "Traveler")
+    let failed = teleport_session(moved, "FailedMove")
+    assert(failed.plugins[failed.find("testmod")!].guard.faults == 1)
+}
+
+fn teleport_session(host: own PluginHost, name: String) -> PluginHost {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    let client = rig.join(name)
+    rig.clients[client].drain()
+    rig.server.install_plugins(host)
+    rig.tick(50)
+    var moves = List<(f64, f64, f64)>()
+    var respawn = false
+    var changed = false
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" { break }
+        assert(got.name != "closed")
+        if got.name == "game_event" and got.body == fields(ClientboundGameEvent { event: 3, param: 2.0f32 }) {
+            assert(not changed and not respawn and moves == [(3.5, 90.0, -4.5)], "mode change follows the local move")
+            changed = true
+        }
+        if got.name == "respawn" {
+            assert(changed and moves == [(3.5, 90.0, -4.5)], "apply mode before the handoff")
+            respawn = true
+        }
+        if got.name == "player_position" {
+            var r = Reader.new(got.body.copy())
+            let p = ClientboundPlayerPosition.read(mut r)!
+            moves.push((p.x, p.y, p.z))
+        }
+    }
+    let driver = rig.server.driver.take()!
+    let published = driver.host.bindings.net_players!.value[0].copy()
+    let snapshot = published.snapshot
+    assert(snapshot.entity != 0 and snapshot.x == published.info.x and snapshot.y == published.info.y and snapshot.z == published.info.z)
+    assert(snapshot.yaw == published.yaw and snapshot.pitch == published.pitch)
+    if name == "FailedMove" {
+        assert(not changed and not respawn and moves.is_empty() and driver.host.bindings.net_players!.value[0].info.x == 0.5, "failed callback changed the player")
+    } else {
+        assert(snapshot.x == 3.5 and snapshot.yaw == 45.0f32 and snapshot.pitch == 90.0f32, "local move not published before handoff")
+        assert(respawn and moves == [(3.5, 90.0, -4.5), (1600.0, 72.0, -16.0)], "missing plugin teleport")
+    }
+    return driver.host
+}
+
+// Both join callbacks see the same snapshot. Only the first change should send packets.
+pub fn plugin_game_mode(host: own PluginHost) -> PluginHost {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    let alex = rig.join("Alex")
+    let steve = rig.join("Steve")
+    rig.clients[alex].drain()
+    rig.clients[steve].drain()
+    rig.server.install_plugins(host)
+    rig.tick(50)
+    expect_mode(mut rig, alex, "Alex", GameType.Adventure, Abilities.of(GameType.Adventure))
+    expect_bytes(mut rig, steve, "player_info_update", mode_entry("Alex", GameType.Adventure))
+    check(rig.next(alex).name, "set_player_team")
+    return rig.server.driver.take()!.host
+}
+
+// Join messages can arrive on either side of the permission update.
+fn join_packets(rig: mut Rig, client: usize, hidden: bool) -> ClientboundCommands {
+    var granted: ClientboundCommands? = none
+    var overlay = false
+    var chat = false
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" { break }
+        assert(got.name != "closed", "connection closed on join")
+        if got.name == "commands" {
+            var reader = Reader.new(got.body)
+            granted = some(ClientboundCommands.read(mut reader)!)
+        } else if got.name == "system_chat" {
+            var reader = Reader.new(got.body)
+            let message = ClientboundSystemChat.read(mut reader)!
+            if message.content == Component.literal("welcome") { overlay = message.overlay }
+            if message.content == Component.literal("joined") {
+                assert(not message.overlay, "chat line sent over the hotbar")
+                chat = true
+            }
+        }
+    }
+    assert(overlay and chat != hidden, "plugin messages must respect chat visibility")
+    return granted!
+}
+
 pub fn session_revocation(host: own PluginHost) -> PluginHost {
     let cleared = revoke_session(host, some(GameType.Creative))
     // Net.socket and Net.pair are Unix-only.
@@ -1773,13 +1866,24 @@ fn revoke_session(host: own PluginHost, mode: GameType?) -> PluginHost {
     let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
     var rig = new_rig_with(ctx, mojang_keys(mojang))
     let (steve, alex) = two(mut rig)
+    let hidden = mode == some(GameType.Creative)
+    if hidden {
+        var options = information()
+        options.chat_visibility = ChatVisibility.Hidden
+        rig.send(steve, play(ServerboundClientInformation { information: options }))
+        rig.tick(50)
+    }
     let key = RsaKey.generate(2048)
     let session = session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS)
     rig.send(steve, play(ServerboundChatSessionUpdate { session: session.copy() }))
     assert(host.bindings.permissions == none)
     rig.server.install_plugins(host)
     rig.tick(50)
-    let granted = changed_tree(mut rig, steve)
+    let granted = join_packets(mut rig, steve, hidden)
+    if hidden {
+        rig.send(steve, play(ServerboundClientInformation { information: information() }))
+        rig.tick(50)
+    }
     assert(literal_child(granted, granted.root, "say") != none, "missing session grant")
     let pending = MessageBody { content: "revoked  message", time_stamp: CLOCK_MS, salt: 12, last_seen: [] }
     let first = sign_message("Steve", key, session, 0, pending)
