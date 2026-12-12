@@ -25,8 +25,9 @@ import storage.regions.{RegionStorage, unpack_root}
 import storage.world.{read_gzipped}
 import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, open_server, packet, stopped, use_item, use_on, with_registries}
 import world.digging.{START_DESTROY_BLOCK}
+import world.drops.{set_stack_component}
 import world.inventory.{EnderChest, Inventory}
-import world.menu.{CHEST_MENU, Clicker, Effect, FURNACE_MENU, Menu, PICKUP, QUICK_MOVE, SHULKER_MENU, SWAP, Slots, place_recipe}
+import world.menu.{CHEST_MENU, Clicker, Effect, FURNACE_MENU, Menu, PICKUP, QUICK_MOVE, SHULKER_MENU, SWAP, Slots, count_of, place_recipe, with_count}
 import world.pos.{BlockPos, ChunkPos}
 import world.recipes.{Ingredient, Placing}
 
@@ -282,6 +283,16 @@ fn nested_commands(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs) {
     assert(after.items[3] == inv.items[3] and after.items[4] == inv.items[4], "modifier sources did not reload")
 }
 
+fn saved_entities(folder: String) -> EntityChunk {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    var regions = RegionStorage.new("{folder}/dim0/entities", false)
+    let stored = regions.read_stored(pos, mut lines)! else panic("missing entity chunk")
+    regions.close()!
+    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
+    return EntityChunk.read(pos, root, mut lines)
+}
+
 fn entity_slots(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
     let folder = "build/test_entity_slots_{extra}"
     var rig = saving(v, rsa, folder, true)
@@ -324,13 +335,7 @@ fn entity_slots(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
     for i in 0usize..3 {
         assert(after.items[i] == (if extra == 0 { none } else { inv.items[i].copy() }), "entity transfer source {i} extra {extra}")
     }
-    let pos = ChunkPos { x: 0, z: 0 }
-    var lines = List<Entry>()
-    var regions = RegionStorage.new("{folder}/dim0/entities", false)
-    let stored = regions.read_stored(pos, mut lines)! else panic("missing entity chunk")
-    regions.close()!
-    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
-    let chunk = EntityChunk.read(pos, root, mut lines)
+    let chunk = saved_entities(folder)
     assert(not chunk.failed and chunk.entities.len() == (if extra == 0 { 5usize } else { 4usize }), "unrelated entity lost")
     for e in chunk.entities {
         if e.tag["id"] == Tag.Str("minecraft:item_frame") {
@@ -389,13 +394,7 @@ fn passengers(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32, levels: i
     let after = Inventory.read(player(folder), codecs)
     assert(after.items[1] == inv.items[1], "command source")
     assert(after.items[0] == (if equip_first or extra != 0 { inv.items[0].copy() } else { none }), "interaction source")
-    let pos = ChunkPos { x: 0, z: 0 }
-    var lines = List<Entry>()
-    var regions = RegionStorage.new("{folder}/dim0/entities", false)
-    let stored = regions.read_stored(pos, mut lines)! else panic("missing passenger chunk")
-    regions.close()!
-    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
-    let chunk = EntityChunk.read(pos, root, mut lines)
+    let chunk = saved_entities(folder)
     var marker = false
     var found = false
     for e in chunk.entities {
@@ -482,13 +481,7 @@ fn packing(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
     } else {
         assert(after.items == inv.items, "unsafe pick changed inventory")
     }
-    let pos = ChunkPos { x: 0, z: 0 }
-    var lines = List<Entry>()
-    var regions = RegionStorage.new("{folder}/dim0/entities", false)
-    let stored = regions.read_stored(pos, mut lines)! else panic("missing entity chunk")
-    regions.close()!
-    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
-    let chunk = EntityChunk.read(pos, root, mut lines)
+    let chunk = saved_entities(folder)
     var marker = false
     var boxes = 0
     var loose = 0
@@ -509,6 +502,119 @@ fn packing(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
         }
     }
     assert(not chunk.failed and marker and boxes == 2 - extra and loose == extra, "lost marker or wrong drop count: {boxes} boxes, {loose} loose")
+}
+
+fn decorated(codecs: ItemCodecs, back: Tag) -> Tag {
+    var sides = JavaHashMap<String, Tag>()
+    sides.insert("back", codecs.template(back)!)
+    for side in ["left", "right", "front"] {
+        sides.insert(String(side), parse(#"{id:"minecraft:brick"}"#)!)
+    }
+    return set_stack_component(codecs, parse(#"{id:"minecraft:decorated_pot",count:1}"#)!, "minecraft:pot_decorations", Tag.Compound(sides))
+}
+
+// Count individual items, even if nearby drops merged before the save.
+fn check_drops(folder: String, expected: own List<Tag>) {
+    let chunk = saved_entities(folder)
+    var missing = expected
+    var marker = false
+    for e in chunk.entities {
+        if e.tag["id"] == Tag.Str("minecraft:marker") {
+            marker = true
+        } else if e.tag["id"] == Tag.Str("minecraft:item") {
+            let one = with_count(e.tag["Item"], 1)!
+            for _ in 0..count_of(some(e.tag["Item"].copy())) {
+                var i = 0usize
+                while i < missing.len() and missing[i] != one {
+                    i += 1
+                }
+                assert(i < missing.len(), "{folder}: unexpected or duplicated drop")
+                _ = missing.remove(i)
+            }
+        }
+    }
+    assert(not chunk.failed and marker and missing.is_empty(), "{folder}: lost marker or {missing.len()} items")
+}
+
+fn pot_break(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_pot_break_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    let sherd = stack("arms_up_pottery_sherd", 504 + extra)
+    let pot = decorated(codecs, sherd)
+    var inv = Inventory.empty()
+    inv.items[0] = some(pot.copy())
+    inv.items[1] = some(pot.copy())
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("attribute Tester minecraft:block_break_speed base set 1024")
+    rig.console("summon marker 4 -60 4")
+    let brick = parse(#"{id:"minecraft:brick",count:1}"#)!
+    var expected = List<Tag>()
+    for x in [2, 3] {
+        rig.send(c, packet(ServerboundSetCarriedItem { slot: i16.wrap(x - 2) }, State.Play))
+        rig.send(c, use_on(BlockPos { x: x, y: -61, z: 2 }, x * 2))
+        rig.tick()
+        rig.console("item replace block {x} -60 2 container.0 with diamond")
+        let intact = "block {x} -60 2 decorated_pot[cracked=false] if data block {x} -60 2 sherds.back.components.\"test:raw\" if data block {x} -60 2 item"
+        assert(answer(mut rig, "execute if {intact}").contains("Test passed"), "pot or contents missing at {x}")
+        if x == 3 {
+            rig.console("item replace entity Tester weapon.mainhand with diamond_pickaxe")
+        }
+        rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: 2 }, direction: 1, sequence: x * 2 + 1 }, State.Play))
+        rig.tick()
+        if extra == 1 and x == 2 {
+            assert(answer(mut rig, "execute if {intact} unless entity @e[type=item]").contains("Test passed"), "unsafe break changed the pot")
+            rig.console("setblock 2 -60 2 air destroy")
+            rig.tick()
+        }
+        assert(answer(mut rig, "execute if block {x} -60 2 air").contains("Test passed"), "pot not removed at {x}")
+        expected.push(parse(#"{id:"minecraft:diamond",count:1}"#)!)
+        if x == 2 and extra == 0 {
+            expected.push(pot.copy())
+        } else {
+            expected.extend([sherd.copy(), brick.copy(), brick.copy(), brick.copy()])
+        }
+    }
+    stopped(mut rig)
+    check_drops(folder, expected)
+}
+
+fn crafter_pots(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_crafter_pots_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("brick", 504 + extra))
+    seed(folder, inv, EnderChest.empty())
+    _ = rig.join("Tester")
+    rig.console("summon marker 4 -60 4")
+    // One faces air, the other a chest whose slotted list adds one more level.
+    rig.console("setblock 9 -60 7 chest")
+    var before = List<String>()
+    for x in [3, 9] {
+        rig.console("setblock {x} -60 6 crafter[orientation=south_up]")
+        rig.console("item replace block {x} -60 6 container.1 from entity Tester hotbar.0")
+        for slot in [3, 5, 7] {
+            rig.console("item replace block {x} -60 6 container.{slot} with brick")
+        }
+        assert(answer(mut rig, "execute if data block {x} -60 6 Items[0].components.\"test:raw\" if data block {x} -60 6 Items[3]").contains("Test passed"), "incomplete grid")
+        before.push(answer(mut rig, "data get block {x} -60 6 Items"))
+        rig.console("setblock {x} -59 6 redstone_block")
+    }
+    rig.tick_n(5)
+    var expected = List<Tag>()
+    for (i, x) in [3, 9].enumerate() {
+        if extra == 0 {
+            assert(answer(mut rig, "execute if block {x} -60 6 crafter[crafting=true] unless data block {x} -60 6 Items[0]").contains("Test passed"), "craft did not consume the grid")
+            expected.push(decorated(codecs, inv.items[0]!))
+        } else {
+            assert(answer(mut rig, "execute if block {x} -60 6 crafter[crafting=false]").contains("Test passed"), "rejected craft started")
+            assert(answer(mut rig, "data get block {x} -60 6 Items") == before[i], "rejected craft changed inputs")
+        }
+    }
+    assert(answer(mut rig, "execute unless data block 9 -60 7 Items[0]").contains("Test passed"), "chest accepted deep pot")
+    stopped(mut rig)
+    check_drops(folder, expected)
 }
 
 fn other_destinations(codecs: ItemCodecs) {
@@ -576,6 +682,8 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     nested_commands(v, rsa, codecs)
     for extra in 0..2 {
+        pot_break(v, rsa, codecs, extra)
+        crafter_pots(v, rsa, codecs, extra)
         packing(v, rsa, codecs, extra)
         passengers(v, rsa, codecs, extra, 1, false)
         passengers(v, rsa, codecs, extra, 1, true)
