@@ -1,0 +1,94 @@
+/// A persisted hold excludes a plugin and its hard dependent until release (CAL-1631).
+module test.plugin_quarantine
+
+import auth.services.{Services}
+import calcite.{held_plugins, plugin_settings}
+import chat.component.{Component}
+import chat.language.{Language}
+import plugin.datapacks.{find_packs}
+import plugin.loader.{PluginHost}
+import registry.registries.{Registries}
+import server.config.{CalciteConfig}
+import server.configuration.{Configuration}
+import server.i18n.{Locale}
+import server.link.{Link}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World}
+import server.quarantine.{QUARANTINE_FILE, Quarantine}
+import server.status.{ServerStatus}
+import std.fs.{current_dir, make_dir_all, remove_dir_all, set_current_dir, temp_dir, write, write_text}
+import std.net.{Net}
+import test.plugin_loader.{drain_events, fake_runtime}
+
+@handle
+struct ServerDir {
+    previous: String
+    path: String
+}
+
+impl ServerDir {
+    fn drop(mut self) {
+        set_current_dir(self.previous.copy())!
+        remove_dir_all(self.path.copy())!
+    }
+}
+
+fn server(after: String?) -> Network {
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("Test"), 20, none), motd: "Test" }
+    let login = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var network = Network.new(Link.live(Net.new()!), status, login, Language.empty(), Services.offline(), configuration, World.defaults())
+    network.load_quarantine(after)
+    return network
+}
+
+fn plugin(id: str, dependencies: str) {
+    make_dir_all("plugins/{id}/data")!
+    write("plugins/{id}.wasm", [0u8])!
+    write_text("plugins/{id}.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n{dependencies}")!
+}
+
+fn check_start(expected: String, loads: String) {
+    var rx = Receiver<String>()
+    let settings = plugin_settings(CalciteConfig.defaults(), false, held_plugins(none), Locale.En)
+    var host = PluginHost.start(settings, [fake_runtime(rx.sender())])
+    let order = host.load_order.join(",")
+    let found = find_packs(host)
+    var packs = List<String>()
+    for pack in found.packs {
+        packs.push(pack.plugin.copy())
+    }
+    let events = drain_events(mut rx).join(",")
+    host.shutdown()
+    assert(order == expected, "loaded {order}, expected {expected}")
+    assert(events == loads, "runtime calls: {events}, expected {loads}")
+    assert(found.problems.is_empty() and packs.join(",") == expected, "packs: {packs}, problems: {found.problems}")
+}
+
+fn exercise() {
+    plugin("dependent", "[dependencies]\nprovider = \"*\"\n")
+    plugin("healthy", "")
+    plugin("provider", "")
+    write_text("crash.txt", "while: plugin:provider:on_load\n")!
+    let startup = server(some(String("crash.txt")))
+    assert(startup.quarantined_plugins() == [String("provider")], "attribute the crash to the provider")
+
+    // Neither the server nor the loader gets the crash report again.
+    let saved = Quarantine.load(String(QUARANTINE_FILE))!
+    assert(saved.held.len() == 1 and saved.plugins() == [String("provider")], "persist the provider hold")
+    var next = server(none)
+    assert(next.quarantined_plugins() == saved.plugins(), "restore the hold on restart")
+    check_start(String("healthy"), String("load:1"))
+
+    let (message, released) = next.quarantine_release(saved.held[0].id)
+    assert(released, message)
+    assert(Quarantine.load(String(QUARANTINE_FILE))!.held.is_empty(), "persist the release")
+    check_start(String("healthy,provider,dependent"), String("load:1,load:2,load:3"))
+}
+
+pub fn main() {
+    let dir = ServerDir { previous: current_dir()!, path: temp_dir()! }
+    set_current_dir(dir.path.copy())!
+    exercise()
+    println("ok")
+}
