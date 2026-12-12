@@ -29,3 +29,4 @@ On Linux and macOS, players stay connected while the server restarts into a new 
 7. [Recording and replay](recording.md)
 8. [Worlds and vanilla](vanilla.md)
 9. [Profiling](profiling.md)
+10. [Your first native Calx plugin](../plugins/first-plugin.md)
