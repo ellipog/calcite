@@ -1,0 +1,111 @@
+module test.plugin_config_reload
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{CAPS_GRANTED, SCOPE_GLOBAL, SCOPE_REGION, STATUS_OK}
+import plugin.service_host.{ServiceHost, World}
+import plugin.services.{Finder, Place, Target}
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.path
+
+struct EmptyWorld {}
+
+impl World for EmptyWorld {
+    fn player_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn op_level(self, handle: u64) -> i32 {
+        return 0
+    }
+
+    fn entity_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? {
+        return none
+    }
+
+    fn world_name(self, handle: u64) -> String? {
+        return none
+    }
+}
+
+impl Finder for EmptyWorld {
+    fn place_of(self, target: Target) -> Place {
+        return Place.Gone
+    }
+}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn expect(host: mut ServiceHost, id: str, expected: str) {
+    for scope in [SCOPE_GLOBAL, SCOPE_REGION] {
+        let region = if scope == SCOPE_REGION { some(7u32) } else { none }
+        let ctx = host.begin(String(id), scope, region, false, [])
+        var text = String()
+        check(host.config_read(ctx, mut text) == STATUS_OK, "read {id} in scope {scope}")
+        _ = host.end(ctx)
+        check(text == expected, "{id} in scope {scope}: got {text}, expected {expected}")
+    }
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let plugins = path.join(dir.copy(), "plugins")
+    var host = ServiceHost.new(dir.copy(), plugins.copy(), 7, false, EmptyWorld {})
+    for id in ["homes", "chat", "map"] {
+        let folder = path.join(plugins.copy(), id)
+        make_dir_all(folder.copy())!
+        if id != "map" {
+            write_text(path.join(folder.copy(), "config.toml"), String("n = 1\n"))!
+        }
+        check(host.add_plugin(String(id), folder, CAPS_GRANTED) == none, "add {id}")
+    }
+    let homes = path.join(path.join(plugins.copy(), "homes"), "config.toml")
+    let chat = path.join(path.join(plugins.copy(), "chat"), "config.toml")
+    let map_file = path.join(path.join(plugins, "map"), "config.toml")
+    let batch: List<String> = [String("homes"), String("homes"), String("chat")]
+
+    write_text(homes.copy(), String("n = 2\n"))!
+    check(host.reload_config(String("homes")) == none, String("stage a single reload"))
+    write_text(homes.copy(), String("n = 3\n"))!
+    write_text(chat.copy(), String("n = ["))!
+    let invalid = host.reload_configs(batch.copy()) ?? panic("accepted broken TOML")
+    check(invalid.starts_with("{chat}:"), invalid)
+    check(host.reload_configs([]) == none, String("empty batch"))
+    expect(mut host, "homes", "n = 1\n")
+    expect(mut host, "chat", "n = 1\n")
+    _ = host.barrier(EmptyWorld {})
+    expect(mut host, "homes", "n = 2\n")
+    expect(mut host, "chat", "n = 1\n")
+
+    let missing = host.reload_configs([String("homes"), String("map"), String("chat")]) ?? panic("accepted missing file")
+    check(missing.starts_with("{map_file}:"), missing)
+    let unknown = host.reload_configs([String("homes"), String("other"), String("map")]) ?? panic("accepted unknown plugin")
+    check(unknown == "there's no plugin other", unknown)
+    _ = host.barrier(EmptyWorld {})
+    expect(mut host, "homes", "n = 2\n")
+    expect(mut host, "map", "")
+
+    write_text(homes.copy(), String("# retry\nn = 4\n"))!
+    write_text(chat.copy(), String("n = 5\n"))!
+    write_text(map_file, String("n = 6\n"))!
+    check(host.reload_configs(batch) == none, String("retry the selected plugins"))
+    expect(mut host, "homes", "n = 2\n")
+    expect(mut host, "chat", "n = 1\n")
+    write_text(homes.copy(), String("n = 7\n"))!
+    write_text(chat, String("n = ["))!
+    _ = host.barrier(EmptyWorld {})
+    expect(mut host, "homes", "# retry\nn = 4\n")
+    expect(mut host, "chat", "n = 5\n")
+    expect(mut host, "map", "")
+    check(read_text(homes)! == some(String("n = 7\n")), String("the barrier left the file alone"))
+    host.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

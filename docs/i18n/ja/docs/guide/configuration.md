@@ -105,9 +105,16 @@ Calcite では同一 Minecraft バージョン内の更新と、新しい Minecr
 
 | 置くもの | 読み込まれ方 |
 | --- | --- |
-| `name.calcite` | バンドル：`plugin.toml`、`native/<システム>.so`、`.dll` または `.dylib` と、必要に応じて `plugin.wasm`、`src/`、`data/`、`assets/` を含む zip |
+| `name.calcite` | `plugin.toml` と、`plugin.wasm`、`native/` 内のネイティブライブラリ、`src/` 内のソースのうち少なくとも 1 つを含む zip。`data/` と `assets/` は任意です |
+| `name.wasm` | 単体の WASM モジュール。同じフォルダーにマニフェスト `name.toml` を置けます |
 | `name.so`、`name.dll`、`name.dylib` | ネイティブライブラリ。`plugin.toml` がある場合は隣に `name.toml` として置きます |
 | `plugin.toml` と `calx.toml` のあるフォルダー | 信頼済みのソース。`compile-source-plugins` が有効か `--dev` で起動したときにビルドされ、`cache/plugins/` にキャッシュされます |
+
+WASM プラグインの導入方法は**どちらか一方**を選びます。zip の直下に `plugin.toml` と `plugin.wasm` だけを入れた `plugins/hello.calcite` を置くか、`plugins/hello.wasm` と `plugins/hello.toml` を並べて置きます。
+
+Calcite はサーバーの OS と CPU に合うネイティブライブラリ（例：`native/linux-x64.so`）を優先します。この場合、プラグイン ID が `trusted-plugins` にないと、WASM に切り替えずにバンドルの読み込みを拒否します。一致するライブラリがなければ、`plugin.wasm` がある場合はそれを使います。
+
+Wasmtime はプラグインのマニフェストとは別の共有ライブラリです。最初の WASM プラグインを読み込む際、サーバーは `CALCITE_WASMTIME` が指すファイルを確認し、なければサーバーの実行ファイルと同じ場所で `libwasmtime.so`、`wasmtime.dll` または `libwasmtime.dylib` を探します。自動ダウンロードはしません。
 
 バンドル内の項目名は重複できません。バンドルのサイズは展開前も展開後も 512 MiB 以内、展開後の各項目は 128 MiB 以内（`plugin.toml` は 1 MiB 以内）です。ネイティブプラグインのログは呼び出しごとに最大 128 行、64 KiB で、メッセージ内の改行も数えます。
 
@@ -128,3 +135,11 @@ heap-mb = 512
 開発時はソースを信頼できるプラグインの ID だけを `trusted-source-plugins` にカンマ区切りで指定してください。`--safe-only` でのビルドが許可されますが、ホストの追加権限やビルド済みライブラリの読み込みは許可されません。サンドボックスではないので、補助モジュールからでもファイルへの書き込みやサーバーの終了が可能です。`unsafe`、`extern`、C（`[c]`）や追加の依存関係を使う場合は、代わりに `trusted-plugins` が必要です。
 
 `--dev` も `compile-source-plugins` も信頼設定を変更しません。Calcite はフォルダー、バンドル内のソース、キャッシュ済みのビルドのいずれでも信頼設定を確認し、キャッシュしたライブラリをビルド記録と照合します。`plugins/` と `cache/plugins/` はサーバー側で管理してください。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。
+
+### プラグインファイルの移行 {#migrating-plugin-files}
+
+プラグインのファイル API が `plugins/<id>/` を直接使っていたバージョンからアップグレードしても、Calcite は既存のファイルを自動で移行しません。
+
+1. サーバーを停止し、`plugins/` をバックアップします。
+2. プラグインがファイル API 経由でアクセスするデータファイルだけを `plugins/<id>/files/` に移します。マニフェスト（`plugin.toml`）、バイナリ、設定（`config.toml`）、SQLite データベース（`plugin.sqlite`）は元の場所に残します。
+3. 相対パスは変えません。例えば、必要に応じて `plugins/maps/files/tiles/` を作成し、`plugins/maps/tiles/spawn.json` を `plugins/maps/files/tiles/spawn.json` に移します。移行先に同名のファイルがある場合は上書きせず、両方を比較して競合を解消してからサーバーを再起動します。

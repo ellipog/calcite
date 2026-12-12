@@ -48,7 +48,7 @@ export const SERVER_JA: ServerDict = {
 		docs: 'ドキュメント',
 	},
 	docPage: {
-		groups: { running: 'サーバーの運用', pluginsDone: 'プラグイン', pluginsDesign: 'プラグイン（設計中）' },
+		groups: { running: 'サーバーの運用', pluginsDone: 'プラグイン', pluginsDesign: 'プラグイン（設計中）', reference: 'プラグイン ABI リファレンス（英語）' },
 		colSetting: '設定',
 		colDefault: '既定値',
 		colWhatItDoes: '内容',

@@ -234,7 +234,11 @@ interface Argument {
 
 ## 插件 I/O {#plugin-io}
 
-用于 HTTP 请求、读写插件专属目录中的文件以及访问数据库：
+`async_file` 现在以 `plugins/<id>/files/` 而非 `plugins/<id>/` 为根目录解析路径。仍然传入 `tiles/spawn.json`，不要改成 `files/tiles/spawn.json`。这样，`maps` 插件读取的就是 `plugins/maps/files/tiles/spawn.json`。
+
+请在[升级说明](../../docs/guide/configuration.md#migrating-plugin-files)中列出插件使用的相对路径。只迁移通过文件 API 访问的数据。清单、二进制文件、配置和 SQLite 数据库都保留在原处。如果目标文件已存在，请比较两个文件，不要覆盖。
+
+HTTP 请求、文件操作和数据库操作遵循以下规则：
 
 - `http.get(url) then |response| { }` 等调用会在游戏刻线程之外执行 I/O。
 - 结果在后续某个游戏刻作为输入返回并记入输入日志，确保回放时直接复用记录的结果而不再发起真实 I/O（D21）。

@@ -28,6 +28,8 @@ import server.contain.{ContainTest}
 import server.flat_settings.{FlatSettings}
 import server.functions.{FunctionFiles}
 import server.properties.{ServerProperties}
+import plugin.abi_v1.{REGISTRY_BLOCK}
+import plugin.registries.{PluginRegistries}
 import storage.chunk.{ChunkFormat}
 import storage.region.{Compression}
 import storage.symlinks.{AllowList}
@@ -432,6 +434,8 @@ pub struct World {
     /// each dimension's mobs, in `dims`' order (D317).
     pub seed: i64 = 0
     pub natural_source: NaturalSource? = none
+    custom_blocks: Shared<PluginRegistries>? = none
+    spawn_templates: List<u32> = List<u32>()
     pub natural: Natural? = none
     pub mobs: List<Mobs> = List<Mobs>()
     /// Each biome's climate, made with what natural spawning reads, which the levels read where
@@ -551,9 +555,21 @@ impl World {
     /// dimensions as `stems`, `level.dat`'s, have them; its generators log in the server's
     /// language, `lang`.
     pub fn load(props: ServerProperties, seed: i64, registries: Shared<Registries>, chat_types: own List<Decoration>, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, lang: Shared<Language>) -> World ! String {
+        return try World.load_with_plugins(props, seed, registries, chat_types, stems, data, lang, none)
+    }
+
+    pub fn load_with_plugins(props: ServerProperties, seed: i64, registries: Shared<Registries>, chat_types: own List<Decoration>, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, lang: Shared<Language>, custom: Shared<PluginRegistries>?) -> World ! String {
         let blocks = try flat_blocks(registries.value)
-        let table = try block_states(registries.value)
-        let format = try ChunkFormat.new(registries.value)
+        var table = try block_states(registries.value)
+        var format = try ChunkFormat.new(registries.value)
+        var extra: Shared<PluginRegistries>? = none
+        if let r = custom {
+            if r.value.custom_count(REGISTRY_BLOCK) > 0 {
+                format.states = r.value.states_codec(format.states)
+                table = r.value.states_table(table, format.states)
+                extra = some(r.copy())
+            }
+        }
         let settings = PlaySettings.from(props, seed, synced_ids(registries.value, "world_clock"))
         let chat = try synced_id(registries.value, "chat_type", "chat")
         if usize.wrap(chat) >= chat_types.len() {
@@ -561,6 +577,7 @@ impl World {
         }
         let compression = Compression.from_name(props.region_file_compression) ?? Compression.Deflate
         var world = World.new(FlatWorld.new(blocks, table.copy()), settings, chat_types, chat)
+        world.custom_blocks = extra
         if let r = registries.value.find(String("world_clock")) {
             world.clocks = Clocks.new(registries.value.synced[r].entries)
         }
@@ -674,9 +691,14 @@ impl World {
             return true
         }
         let source = self.natural_source.take() else return false
-        let facts = match Facts.new(source.blocks, source.fluids, source.table.copy()) {
+        var facts = match Facts.new(source.blocks, source.fluids, source.table.copy()) {
             ok(f) => f,
             err(_) => return false,
+        }
+        if let custom = self.custom_blocks.take() {
+            let codec = if let context = self.dims[0].context { context.format.states.copy() } else { return false }
+            self.spawn_templates = custom.value.spawn_templates(codec)
+            facts = custom.value.world_facts(facts, codec, source.table)
         }
         let ticks = match RandomTicks.new(facts) {
             ok(t) => t,
@@ -686,7 +708,7 @@ impl World {
             ok(p) => p,
             err(_) => return false,
         }
-        let natural = match Natural.new(facts) {
+        let natural = match Natural.new(facts, self.spawn_templates) {
             ok(n) => n,
             err(_) => return false,
         }
@@ -753,7 +775,7 @@ impl World {
             _ => {},
         }
         let facts = n.facts.retagged(registries.builtin[b], registries.builtin[f])
-        let natural = match Natural.new(facts.copy()) {
+        let natural = match Natural.new(facts.copy(), self.spawn_templates) {
             ok(made) => made,
             err(_) => n,
         }

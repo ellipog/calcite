@@ -72,6 +72,7 @@ import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
 import plugin.notices.{entries, ops_chat}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
@@ -811,7 +812,7 @@ fn baked_stems(stems: JavaHashMap<String, Tag>, data: Shared<Data>?) -> JavaHash
 // `ServerAdvancementManager` puts them in their tree as the world's data loads, and then what
 // reading the functions logged, `function_lines`, as `ServerFunctionLibrary.reload` reads them
 // after that, so after `Loaded N advancements` and before the server is made (CAL-755).
-fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, pre_advs: own Shared<Advancements>?, pre_recs: own Shared<Recipes>?, function_lines: List<Entry>, language: mut Language, world: mut World?, text_filter: mut TextFilter?, out: mut Log) -> Configuration? {
+fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, pre_advs: own Shared<Advancements>?, pre_recs: own Shared<Recipes>?, function_lines: List<Entry>, language: mut Language, world: mut World?, text_filter: mut TextFilter?, plugins: mut PluginHost, out: mut Log) -> Configuration? {
     language = boot.language
     // Shared, not copied, so the generators read items against them too (D367).
     let registries = Shared(boot.registries)
@@ -879,7 +880,8 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
         }
     }
     let features = feature_ids(boot.features)
-    var made_world = match World.load(props, seed, registries.copy(), boot.chat_types, stems, data, Shared(language.copy())) {
+    plugins.bind_registries(registries)
+    var made_world = match World.load_with_plugins(props, seed, registries.copy(), boot.chat_types, stems, data, Shared(language.copy()), some(plugins.bindings.custom.copy())) {
         ok(w) => w,
         err(message) => {
             join_config_tasks(mut adv_task, mut rec_task)
@@ -1640,21 +1642,6 @@ fn absolute_path(path: String) -> String {
 // returns only if it can't start, or once it's replayed an input log. `arguments` are Calcite's
 // own options, and `given` the rest, vanilla's, which are read as vanilla's `Main` reads them.
 fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: mut Log) ! String {
-    // Pack discovery needs loaded plugins. Unload them even if a later boot step fails.
-    var plugins = PluginHost.empty()
-    let problem: String? = match serve_with_plugins(arguments, given, replaying, mut out, mut plugins) {
-        ok => none,
-        err(e) => some(e),
-    }
-    if not plugins.load_order.is_empty() {
-        plugins.shutdown()
-    }
-    if let e = problem {
-        fail e
-    }
-}
-
-fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: String?, out: mut Log, plugins: mut PluginHost) ! String {
     let options = match parse(given) {
         ok(o) => o,
         err(e) => {
@@ -1813,7 +1800,7 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
     // Plugin packs depend on on_load. Use the recording path's handoff-first
     // protocol rather than run that code while the old process owns the world.
-    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(plugins.settings.dir)
+    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(Settings {}.dir)
     var warm_control: Control? = none
     var adoption: Adoption? = none
     var net: Net? = none
@@ -2102,8 +2089,10 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
         picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
     }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
-    if not prewarming {
-        plugins = PluginHost.start(plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash"))), [])
+    var plugins = if prewarming {
+        PluginHost.empty()
+    } else {
+        PluginHost.before_packs(plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale))
     }
     let plugin_packs = find_packs(plugins)
     for issue in plugin_packs.problems {
@@ -2223,7 +2212,7 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
     var language = Language.empty()
     var loaded_world: World? = none
     var text_filter: TextFilter? = none
-    let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, pre_advs, pre_recs, function_lines, mut language, mut loaded_world, mut text_filter, mut out) else return
+    let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, pre_advs, pre_recs, function_lines, mut language, mut loaded_world, mut text_filter, mut plugins, mut out) else return
     var world = loaded_world else return
     if let d = world_data {
         world.set_data(d)
@@ -2475,6 +2464,7 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
     network.set_locale(server_locale, locale_auto)
+    network.install_plugins(plugins)
     if let facts = warm_facts.take() {
         network.take_facts(facts)
     }
@@ -2741,7 +2731,7 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
     // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
     // recording had meanwhile.
-    plugin_notices(mut plugins, mut network, mut out)
+    plugin_notices(mut network, mut out)
     say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
     let level_from = unsafe { Instant.now() }.nanos_since(start)
     if let n = net {
@@ -2751,8 +2741,8 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
     }
     let took = unsafe { Instant.now() }.nanos_since(start)
     say(mut out, Level.Info, "Done ({seconds(took - level_from)})! For help, type \"help\"", Look.Quiet)
-    plugins.post_listen()
-    plugin_notices(mut plugins, mut network, mut out)
+    if let d = mut network.driver { d.host.post_listen() }
+    plugin_notices(mut network, mut out)
     if let announce = props.announce_player_achievements {
         network.announce_achievements(announce)
     }
@@ -2914,7 +2904,7 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
     }
 
     if let path = replaying {
-        try replay(mut network, mut plugins, path, mut out)
+        try replay(mut network, path, mut out)
         if let saved = network.finish_cli_profile() {
             info(mut out, "Wrote replay profile to {saved}")
         }
@@ -2958,9 +2948,9 @@ fn serve_with_plugins(arguments: List<String>, given: List<String>, replaying: S
     let auto_update_mode = if config.rig_gate or not config.level_random_seed.is_empty() or heartbeat_suppressed_by_env() { String("off") } else { config.auto_update.copy() }
     var updater: Updater? = some(Updater.start_in(update_exe.copy(), world_path.copy(), auto_update_mode, config.auto_upgrade, server_locale))
     var cold_exec = false
-    run(net!, mut network, mut plugins, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
-    plugins.shutdown()
-    plugin_notices(mut plugins, mut network, mut out)
+    run(net!, mut network, start, typed, jobs, mut recorder, mut rcon, mut query, bar, flag(arguments, "--tick-times"), rng_tape, entity_trace, watching, mut restarter, mut updater, update_exe.copy(), config.auto_update_when.copy(), mut cold_exec, mut out)
+    if let d = mut network.driver { d.host.shutdown() }
+    plugin_notices(mut network, mut out)
     if let saved = network.finish_cli_profile() {
         info(mut out, "Wrote profile to {saved}")
     }
@@ -3051,15 +3041,15 @@ fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
 }
 
 /// Replays the remaining input, unloading plugins before reporting any divergence.
-pub fn replay(network: mut Network, plugins: mut PluginHost, path: String, out: mut Log) ! String {
+pub fn replay(network: mut Network, path: String, out: mut Log) ! String {
     while network.replay_step() {
         for e in network.take_logs() {
             out.entry("Server thread", e)
         }
     }
     let report = network.report()
-    plugins.shutdown()
-    plugin_notices(mut plugins, mut network, mut out)
+    if let d = mut network.driver { d.host.shutdown() }
+    plugin_notices(mut network, mut out)
     if not report.same() {
         fail "the replay of {path} went another way: {report.to_string()}"
     }
@@ -3207,7 +3197,7 @@ const DRAIN_NS: u64 = 3000000000
 // for the bar and the benchmark alone: nothing the server does depends on them. With
 // `--rng-tape FILE`, what the levels' randoms drew is written to the file as it ends (D312), and
 // with `--entity-trace FILE`, each mob's state as each of its ticks was done (CAL-159).
-fn run(net: Net, network: mut Network, plugins: mut PluginHost, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
+fn run(net: Net, network: mut Network, start: Instant, typed: own Receiver<ConsoleInput>, jobs: own Receiver<Job>?, recorder: mut Sender<List<u8>>?, rcon: mut Rcon?, query: mut Query?, dashboard: own Sender<ToConsole>?, tick_times: own String?, rng_tape: own String?, entity_trace: own String?, watchdog: own Sender<Watch>?, restarter: mut Restarter, updater: mut Updater?, update_exe: String, auto_update_when: String, cold_exec: mut bool, out: mut Log) {
     var console = typed
     var rpc_jobs = jobs
     var bar = dashboard
@@ -3573,12 +3563,9 @@ fn run(net: Net, network: mut Network, plugins: mut PluginHost, start: Instant, 
                     }
                     watch = some(s)
                 }
-                plugins.new_tick()
                 network.tick(now)
                 network.sweep(now)
-                if plugins.has_notices() {
-                    plugin_notices(mut plugins, mut network, mut out)
-                }
+                plugin_notices(mut network, mut out)
                 // The crash keeper told how the server is, every 5 seconds (CAL-1044).
                 network.tell_keeper()
                 let done = unsafe { Instant.now() }.nanos_since(start)
@@ -3793,8 +3780,10 @@ pub fn held_plugins(after: String?) -> List<String> {
 
 /// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
 /// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
-pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>) -> Settings {
+pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale) -> Settings {
     var s = Settings {}
+    s.wasm = some(WasmConfig {})
+    s.locale = locale
     s.compile_source = config.compile_source_plugins or dev
     s.trusted_source = parse_trusted(config.trusted_source_plugins.copy())
     s.trusted = parse_trusted(config.trusted_plugins.copy())
@@ -3812,10 +3801,13 @@ pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>) -> 
 
 // Logs what the plugin host has to say, and tells the operators in play, each in their own
 // language, of a plugin disabled for its faults (CAL-1563).
-fn plugin_notices(plugins: mut PluginHost, network: mut Network, out: mut Log) {
-    let limit = usize.wrap(plugins.settings.fault_limit)
-    let window = plugins.settings.fault_window_seconds
-    for n in plugins.take_notices() {
+fn plugin_notices(network: mut Network, out: mut Log) {
+    network.flush_plugin_posts()
+    let (limit, window, notices) = if let d = mut network.driver {
+        if not d.host.has_notices() { return }
+        (usize.wrap(d.host.settings.fault_limit), d.host.settings.fault_window_seconds, d.host.take_notices())
+    } else { return }
+    for n in notices {
         if let Notice.Faulted(f) = n {
             if f.disabled {
                 network.disable_plugin_pack(f.plugin)

@@ -6,7 +6,7 @@ import { Markdown } from '@/components/markdown';
 import { Accordion, Table } from '@/components/ui/feedback';
 import { docHref, routes } from '@/lib/docs';
 import { getClientDict } from '@/lib/i18n/client';
-import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
+import { DEFAULT_LOCALE, HTML_LANG, localePath, type Locale } from '@/lib/i18n/config';
 import { getServerDict } from '@/lib/i18n/server';
 import { SETTING_ABOUT } from '@/lib/i18n/settings-docs';
 import { headings, parse, plain } from '@/lib/markdown';
@@ -68,7 +68,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 	const dp = getServerDict(locale).docPage;
 	return (
 		<div className="grid grid-cols-1 gap-x-14 xl:grid-cols-[minmax(0,1fr)_200px]">
-			<article className="min-w-0 pt-8 lg:pt-0">
+			<article lang={doc.sourcePath === doc.path ? 'en' : undefined} className="min-w-0 pt-8 [overflow-wrap:anywhere] lg:pt-0">
 				<h1 className="font-display text-[clamp(40px,6vw,68px)] leading-[0.92] font-extrabold tracking-title text-balance">{doc.title}</h1>
 				<p className="mt-5 mb-8 max-w-[60ch] text-lg leading-normal md:text-xl">{doc.description}</p>
 				{actions.length > 0 && (
@@ -84,7 +84,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 					sectionLinkAria={dp.sectionLinkAria}
 					directives={{ 'calcite.properties': <Settings locale={locale} />, differences: <Differences locale={locale} /> }}
 				/>
-				<nav aria-label={dp.morePagesAria} className="mt-16 grid grid-cols-1 gap-4 rule-t pt-6 sm:grid-cols-2">
+				<nav lang={HTML_LANG[locale]} aria-label={dp.morePagesAria} className="mt-16 grid grid-cols-1 gap-4 rule-t pt-6 sm:grid-cols-2">
 					{prev ? (
 						<Link href={docHref(prev, locale)} className="group grid gap-1.5 rule p-4">
 							<span className="font-mono text-xs">{dp.prev}</span>
@@ -100,7 +100,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 						</Link>
 					)}
 				</nav>
-				<p className="mt-6 font-mono text-xs leading-normal">
+				<p lang={HTML_LANG[locale]} className="mt-6 font-mono text-xs leading-normal">
 					{dp.sourcePrefix}
 					<a href={SITE.blob + doc.sourcePath} className="link">
 						{doc.sourcePath}
@@ -110,7 +110,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 			</article>
 			{toc.length > 2 && (
 				<aside className="max-xl:hidden">
-					<nav aria-label={dp.onThisPage} className="sticky top-24">
+					<nav aria-label={dp.onThisPage} className="sticky top-24 max-h-[calc(100svh-7rem)] overflow-y-auto [overflow-wrap:anywhere]">
 						<p className="label mb-3">{dp.onThisPage}</p>
 						<ul className="grid gap-2 text-sm leading-snug">
 							{toc.map((h) => (

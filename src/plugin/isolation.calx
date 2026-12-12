@@ -22,11 +22,12 @@ module plugin.isolation
 
 import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.capabilities.{Budgets}
+import plugin.host.{Effects, collect_effects}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
 import std.fs.{exists}
 import std.panic.{Panic, isolate, pop_context}
-import std.plugin.{Heap, Stop}
+import std.plugin.{Heap, Slots, Stop}
 import std.pool.{workers}
 import std.time.{Instant, Timestamp}
 
@@ -97,6 +98,7 @@ pub struct Fault {
 
 /// What a call came to.
 pub struct Outcome {
+    pub effects: Effects = Effects()
     /// What the plugin returned, or none where it didn't: it faulted, was disabled already, or its
     /// tick budget was spent.
     pub status: i32?
@@ -146,6 +148,15 @@ impl FaultWindow {
     }
 }
 
+/// Lifetime counters for one guard and its current native heap usage.
+pub struct GuardMetrics {
+    pub calls: u64
+    pub faults: u64
+    pub busy_ns: u64
+    pub budget_hits: u64
+    pub heap_bytes: usize
+}
+
 /// One plugin's calls: its heap, budgets, fault window and counters.
 pub struct Guard {
     pub id: String
@@ -156,9 +167,12 @@ pub struct Guard {
     pub calls: u64 = 0
     pub faults: u64 = 0
     pub busy_micros: u64 = 0
+    busy_ns: u64 = 0
+    budget_hits: u64 = 0
     /// Where its fault reports go.
     pub reports: String = REPORTS_DIR
     heap: Heap? = none
+    slots: Slots? = none
     window: FaultWindow
     tick_spent_ns: u64 = 0
     epoch: Instant
@@ -171,6 +185,14 @@ pub fn native_heap(bytes: usize) -> Heap? {
         ok(h) => some(h),
         err(_) => none,
     }
+}
+
+fn record_load(at: u64, status: i32) -> bool {
+    unsafe {
+        let cell: [u64; 1] = [at]
+        cell.as_ptr().cast<*i32>().read().write(status)
+    }
+    return status >= 0
 }
 
 impl Guard {
@@ -216,9 +238,20 @@ impl Guard {
         }
     }
 
+    /// Unlike `busy_micros`, the total here includes each call's fractional microsecond.
+    pub fn metrics(self) -> GuardMetrics {
+        return GuardMetrics {
+            calls: self.calls,
+            faults: self.faults,
+            busy_ns: self.busy_ns,
+            budget_hits: self.budget_hits,
+            heap_bytes: self.heap_used(),
+        }
+    }
+
     /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
     /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is.
-    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F) -> Outcome {
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false) -> Outcome {
         if self.disabled {
             return Outcome { status: none, fault: none, micros: 0 }
         }
@@ -230,16 +263,45 @@ impl Guard {
         let start = unsafe { Instant.now() }
         var returned: i32? = none
         var stop: Stop? = none
+        var fresh: Slots? = none
+        let fuel = ms * FUEL_PER_MS
         match self.heap {
-            some(h) => match h.run(f, fuel: ms * FUEL_PER_MS) {
-                ok(s) => returned = some(s),
-                err(e) => stop = some(e),
+            some(h) => {
+                if loading {
+                    // Slots.start returns only acceptance. Preserve the exact ABI status in
+                    // caller storage, borrowed exclusively until the synchronous call returns.
+                    var status: [i32; 1] = [0]
+                    let at = unsafe { u64(status.as_mut_ptr().addr()) }
+                    match Slots.start(h, || record_load(at, f()), fuel) {
+                        ok(slots) => {
+                            fresh = slots
+                            returned = some(status[0])
+                        },
+                        err(e) => stop = some(e),
+                    }
+                } else if let slots = self.slots {
+                    match slots.run(h, f, fuel) {
+                        ok(s) => returned = some(s),
+                        err(e) => stop = some(e),
+                    }
+                } else {
+                    match h.run(f, fuel) {
+                        ok(s) => returned = some(s),
+                        err(e) => stop = some(e),
+                    }
+                }
             },
             none => stop = some(Stop.Stopped),
         }
+        let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         let ns = unsafe { Instant.now() }.nanos_since(start)
         pop_context()
-        return self.settle(handler, budget, status_faults, ms, returned, stop, ns)
+        var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
+        if out.fault == none and out.code() >= 0 {
+            out.effects = effects
+            if loading { self.slots = fresh }
+        }
+        return out
     }
 
     /// Counts a call that ran `ns` nanoseconds on `budget`, of which it had `ms` milliseconds, and
@@ -247,6 +309,7 @@ impl Guard {
     /// what it came to. `run` settles each call it makes; a `Runtime` that runs a call itself, as Wasmtime does, has its call settled with this.
     pub fn settle(mut self, handler: String, budget: Budget, status_faults: bool, ms: i64, returned: i32?, stop: Stop?, ns: u64) -> Outcome {
         self.calls += 1
+        self.busy_ns += ns
         let micros = ns / 1000
         self.busy_micros += micros
         if budget == Budget.Tick {
@@ -284,12 +347,16 @@ impl Guard {
     /// Disables it now, freeing its heap, as a hot unload or an operator would.
     pub fn disable(mut self) {
         self.disabled = true
+        self.slots = none
         self.heap = none
     }
 
     // Counts a fault in `handler`, writes its report, and disables the plugin past its limit.
     fn fault(mut self, handler: String, kind: FaultKind, message: own String, micros: u64, p: Panic?) -> Fault {
         self.faults += 1
+        if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
+            self.budget_hits += 1
+        }
         let now = unsafe { Instant.now() }.nanos_since(self.epoch)
         let count = self.window.record(now)
         let disabled = self.window.trips(count)

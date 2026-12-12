@@ -1,0 +1,129 @@
+/// Discover packaged SDK guests with no native or source trust.
+module test.plugin_wasm_bundle
+
+import plugin.abi_v1.{LOG_LEVEL_INFO, SCOPE_GLOBAL}
+import plugin.bundle.{Kind, native_ext, target}
+import plugin.isolation.{Budget}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, which}
+import std.zip.{Writer}
+
+const GUEST: str = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    return abi.log(ctx, 2, "started")
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    var input = List<u8>()
+    if kind != 2 or target != 40 or input_len != 2 or abi.invocation_input(ctx, mut input) != 2 {
+        return -1
+    }
+    return abi.invocation_output(ctx, [input[1], input[0]])
+}
+
+@export_c("calcite_v1_on_unload")
+fn on_unload(ctx: u64) -> i32 {
+    return abi.log(ctx, 2, "stopped")
+}
+"#
+
+fn build(dir: String, calx: String) -> List<u8> {
+    copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+    let src = join(dir.copy(), "guest")
+    make_dir_all(src.copy())!
+    write_text(join(src.copy(), "calx.toml"), #"
+[package]
+name = "guest"
+version = "1.0.0"
+allow_unsafe_modules = ["calcite.abi"]
+[dependencies]
+calcite = { path = "../sdk" }
+"#)!
+    write_text(join(src.copy(), "guest.calx"), String(GUEST))!
+    // Stack instrumentation belongs to the host, not the wasm32 guest.
+    let result = Command.new(calx).args(["build", "--target", "wasm32", "guest.calx", "-o", "plugin.wasm"]).dir(src.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).timeout(600000).output()!
+    if not result.status.success() { panic("{result.text()}{result.error_text()}") }
+    return read(join(src, "plugin.wasm"))!
+}
+
+fn bundle(dir: String, id: str, wasm: List<u8>, native: String?) {
+    var zip = Writer.new()
+    zip.add("plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n".to_bytes())
+    zip.add("plugin.wasm", wasm.copy())
+    if let name = native {
+        zip.add("native/{name}", [1u8])
+    }
+    write(join(dir, "{id}.calcite"), zip.finish())!
+}
+
+fn check(okay: bool, detail: String) {
+    if not okay { panic(detail) }
+}
+
+fn exercise(dir: String, wasm: List<u8>) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    make_dir_all(settings.dir.copy())!
+    bundle(settings.dir, "portable", wasm, none)
+    var disabled = PluginHost.start(settings.copy(), [])
+    let notices = disabled.take_notices()
+    // NoRuntime lists the bundle's native targets. This one has none.
+    check(disabled.load_order.is_empty() and notices.contains(Notice.Refused("portable", Problem.NoRuntime(""))), "no bundle runtime: {notices}")
+    disabled.shutdown()
+
+    let ci = variable("CI") != none
+    var notes = List<String>()
+    let library = match locate(none, ci, "cache", mut notes) {
+        ok(path) => path,
+        err(e) => {
+            if ci { panic("Wasmtime sidecar: {e}") }
+            println("no Wasmtime sidecar ({e}), skipping bundled guest execution")
+            return
+        },
+    }
+    let other = if target() == "windows-arm64" { "windows-x64" } else { "windows-arm64" }
+    bundle(settings.dir, "foreign", wasm, some("{other}.dll"))
+    bundle(settings.dir, "matching", wasm, some("{target()}.{native_ext()}"))
+    settings.wasm = some(WasmConfig { library: some(library) })
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    check(startup.contains(Notice.Refused("matching", Problem.UntrustedBinary)), "no fallback from untrusted native: {startup}")
+    let ids: List<String> = ["foreign", "portable"]
+    check(host.load_order == ids, "bundled WASM load order: {host.load_order}, {startup}")
+    for id in ids {
+        let i = host.find(id)!
+        check(host.plugins[i].artifact.kind == Kind.Bundle and host.plugins[i].runtime == "wasm" and not host.plugins[i].trusted, "{id} runs as untrusted WASM")
+        check(startup.contains(Notice.Log(id.copy(), LOG_LEVEL_INFO, "started")), "{id} on_load")
+        let out = host.call(i, "reverse", SCOPE_GLOBAL, Budget.Tick, 2, 40, [7u8, 9])
+        check(out.status == some(0) and host.output(i) == [9u8, 7], "{id} reversed the input")
+    }
+    host.shutdown()
+    let shutdown = host.take_notices()
+    check(host.load_order.is_empty() and shutdown.len() == 2, "clean shutdown: {shutdown}")
+    for id in ids {
+        check(shutdown.contains(Notice.Log(id.copy(), LOG_LEVEL_INFO, "stopped")), "{id} on_unload")
+    }
+}
+
+pub fn main() {
+    let given = variable("CALX") ?? String("")
+    let compiler = if given.is_empty() { which("calx") } else { some(given) }
+    if compiler == none or which("wasm-ld") == none {
+        println("no calx or wasm-ld, skipping WASM bundle checks")
+    } else {
+        let dir = temp_dir()!
+        let wasm = build(dir, compiler!)
+        exercise(dir, wasm)
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

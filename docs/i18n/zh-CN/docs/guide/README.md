@@ -29,3 +29,4 @@ Calcite 已通过其[开发计划](../PLAN.md)中第 0 至第 5 阶段的验收�
 7. [录制与回放](recording.md)
 8. [世界与原版兼容性](vanilla.md)
 9. [性能分析](profiling.md)
+10. [编写第一个原生 Calx 插件](../plugins/first-plugin.md)

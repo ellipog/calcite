@@ -87,6 +87,7 @@ export interface NightlyPrevious {
 
 export interface Nightly {
 	tag?: string;
+	plugin_api?: string;
 	kind?: 'nightly' | 'maintenance' | 'custom';
 	minecraft?: string;
 	branch?: string;
@@ -111,6 +112,13 @@ export interface ReleaseBuild {
 	committedDate: string;
 	htmlUrl: string;
 	nightly: Nightly | null;
+}
+
+export function buildPluginApi(build: ReleaseBuild): string | undefined {
+	const meta = build.nightly;
+	if (meta?.tag !== build.tag || typeof meta.plugin_api !== 'string') return;
+	const match = /^([1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.0$/.exec(meta.plugin_api);
+	if (match && Number(match[1]) <= 65535 && Number(match[2]) <= 65535) return meta.plugin_api;
 }
 
 export interface VersionLine {

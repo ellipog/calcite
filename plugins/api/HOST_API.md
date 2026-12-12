@@ -234,7 +234,11 @@ Typed constants for everything in vanilla's registries, generated from vanilla's
 
 ## Plugin I/O
 
-For HTTP, files in the plugin's own folder and databases:
+`async_file` now resolves paths under `plugins/<id>/files/` instead of `plugins/<id>/`. Keep passing `tiles/spawn.json`, not `files/tiles/spawn.json`. The `maps` plugin now reads `plugins/maps/files/tiles/spawn.json`.
+
+List the relative paths your plugin uses in your [upgrade instructions](../../docs/guide/configuration.md#migrating-plugin-files). Only file API data moves. Leave manifests, binaries, configuration and SQLite databases in place. If the destination exists, compare both copies instead of overwriting it.
+
+For HTTP, file and database operations:
 
 - `http.get(url) then |response| { }` and the like start the I/O off the tick threads.
 - The result comes back in a later tick as an input, recorded in the input log, so a replay gives the same result without doing the I/O again (D21).

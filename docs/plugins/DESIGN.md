@@ -55,6 +55,8 @@ Tracked on `aaen-studios/clx`. Quarry ([CLX-75](https://acta.aaenz.no/aaen-studi
 2. **Per-plugin isolated heap and zero-leak panic isolation ([CLX-74](https://acta.aaenz.no/aaen-studios/clx#CLX-74)):**
    - Region and worldgen worker dispatches use a scratch/arena heap reset after each dispatch (near-zero allocation overhead, nothing leaked on panic).
    - Global plugin instances use a dedicated plugin heap destroyed wholesale on panic, disable, or hot reload.
+   - `std.registration.set(index, handle)` assigns an integer handle once during `on_load` (indices 0 to 255). After a successful load, `std.registration.get(index)` reads the frozen value in callbacks and `on_unload`. Reload starts with empty slots. Wasmtime workers share the loaded instance's slots, not its linear memory.
+   - Native host callbacks allocate on the host heap and spend the plugin's live fuel. Rebuild older metered plugins if the runtime reports that they lack metered host callbacks.
    - Panics unwind via `setjmp`/`longjmp` to the host dispatch trampoline (extending `std.panic.isolate`), recording a full Calx stack trace + context frames, freeing 100% of the plugin's heap, and leaving the host and tick untouched.
 3. **Compiler-inserted tick budgets ([CLX-6](https://acta.aaenz.no/aaen-studios/clx#CLX-6)):**
    - In `--plugin` builds, the compiler emits a cheap fuel decrement check at loop back-edges and recursion entries (`if (--*cx_fuel <= 0) cx_budget_exceeded()`), trapping through the same isolation path as a panic (G7.3).
@@ -160,7 +162,7 @@ pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Handlers for one event share a priority and run in field order. The host sends the event ID, not a separate ID for each handler.
+Handlers for one event can use different priorities. The SDK subscribes once per priority and runs matching handlers in field order. For a single priority the callback target remains the event ID. For multiple priorities the high 32 bits hold the priority plus one and the low 32 bits hold the event ID.
 
 ## 5. Four-tier extensibility surface
 
@@ -212,6 +214,8 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
 - **Scheduling and messaging:** region-bound delayed/repeating tasks on players/entities/chunks (follow owner across regions); global `@every` timers; deterministic `std.mail` messages (`offline: keep`, `region_at(load: true|false)`).
 
 ### Tier 4: `.calcite` bundle format, capabilities, dev source compilation, and safety budgets (`CAL-1563`)
+
+See [Packaging a native plugin](packaging.md) for commands to create and inspect a bundle.
 
 - **Bundle format (`.calcite`):** standard ZIP archive containing:
   ```text

@@ -234,7 +234,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `event` | 0 | An event. The target is the event ID and the input its fields as an NBT compound. |
+| `event` | 0 | An event. The target is the event ID. Only when this plugin subscribes to the same event at multiple priorities, the high 32 bits hold the priority plus one. The input is an NBT compound of event fields. |
 | `command` | 1 | A command. The target is the command handle and the input its arguments as an NBT compound. |
 | `task` | 2 | A task fired. The target is the callback number given to `task_schedule` and the input its captures. |
 | `message` | 3 | A message arrived. The target is its channel and the input its payload. |
@@ -242,7 +242,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `service` | 5 | Another plugin called an exported service. The target is the service handle; the input starts with the function index. |
 | `async` | 6 | An async operation completed. The target is the callback number; read the result with `async_result`. |
 | `packet` | 7 | An intercepted packet. The target is the subscription handle; read it with `packet_read`. |
-| `config_task` | 8 | A configuration task step. The target is the config task handle and the input the client's custom payload, empty when the task starts. |
+| `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
 
 ### MoveCause
 

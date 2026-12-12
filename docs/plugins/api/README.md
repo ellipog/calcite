@@ -99,7 +99,7 @@ The context token is a `u64` minted by the host for each invocation: the invocat
 
 ## Handles
 
-A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bits 32 to 55 and the handle kind in bits 56 to 63. Zero is the null handle. A handle whose generation no longer matches its slot gives `stale_handle`. For a `registry_entry` handle the index is the entry's runtime numeric ID in its registry, which bulk buffers carry as a `u32`.
+A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bits 32 to 55 and the handle kind in bits 56 to 63. Zero is the null handle. A handle whose generation no longer matches its slot gives `stale_handle`. For a `registry_entry` handle the index is the entry's runtime numeric ID in its registry, which bulk buffers carry as a `u32`, except during pack discovery. A custom entry in a pack-backed registry then has bit 31 set in its index. Its handle remains valid for `id_name`; resolve the name again after load for the numeric ID.
 
 | Kind | Code | Storable | Is |
 | --- | --- | --- | --- |
@@ -108,10 +108,10 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 | `world` | 3 | yes | A loaded world (a dimension). |
 | `chunk` | 4 | yes | A chunk column, for chunk data and chunk tasks. |
 | `inventory` | 5 | no | A container's or player's inventory, or a virtual container. |
-| `registry_entry` | 6 | yes | An entry resolved by namespaced ID, valid for this server run. Its index is the entry's runtime numeric ID. |
+| `registry_entry` | 6 | yes | An entry valid for this server run. Its index is the runtime ID unless bit 31 is set during pack discovery. Resolve the name after load for the final ID. |
 | `task` | 7 | yes | A scheduled task. |
 | `scratch` | 8 | no | A host-owned scratch buffer holding a large result, read in slices from an offset with `scratch_read` and released with `scratch_free` (or when the invocation ends). |
-| `connection` | 9 | no | A client connection, from the handshake on. |
+| `connection` | 9 | no | A client connection, from the handshake on. In a net call, `0x0900000000000000` (kind 9, generation and slot zero) names the current connection. Region and global calls require a live handle. |
 | `config_task` | 10 | yes | A configuration task the plugin registered. |
 | `virtual_object` | 11 | yes | A packet-only object shown to chosen players. |
 | `async_op` | 12 | yes | An async I/O operation in flight or completed. |
