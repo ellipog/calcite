@@ -39,6 +39,8 @@ A replay that goes another way stops at the first difference and says where, suc
 
 The files the server reads as it starts aren't in the log, so replay with the same settings and world. A replay writes nothing to the world and logs to the console alone.
 
+For the plugin host's separate replay path, see [Async file reads](../plugins/async-io.md).
+
 ## Why it works
 
 The server's tick is deterministic: given the same inputs, in the same order, it does the same thing, on one thread or many. Everything from outside the server comes through one place, which the log records and a replay stands in for. Every network test in Calcite's own suite records its scenario and replays it, so each path the tests take is checked to replay exactly.
