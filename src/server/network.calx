@@ -145,7 +145,7 @@ import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WOR
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -27589,13 +27589,30 @@ impl Network {
         return (level == none or level == some(d)) and self.playing(slot) and self.player_health(slot) > 0.0f32
     }
 
-    // The projectile has already impacted. Losing the direct target cannot
-    // cancel its land event, explosion or cloud.
-    fn deliver_impact(mut self, d: usize, source: i32, target: i32, uuid: (i64, i64), hit: Shown) {
+    fn deliver_impact(mut self, d: usize, target: i32, uuid: (i64, i64), hit: Impact) {
         let valid = self.entities[d]!.list.impact_uuid(target) == some(uuid) or self.live_player(target, uuid, some(d))
-        let struck = (if valid { some(hit.copy()) } else { missed_impact(hit) }) else return
         let es = self.take_entities(d)
-        let back = self.show(es, d, source, struck)
+        let back = match hit {
+            // A fireball's explosion or cloud follows its direct damage even
+            // if that target is gone. Neither needs a live projectile tracker.
+            Impact.Fireball(h) => {
+                var struck = h.copy()
+                if not valid {
+                    struck.target = none
+                }
+                self.show(es, d, h.id, Shown.Fireballed(struck))
+            },
+            Impact.Throw(h, kind, amount) => {
+                if valid {
+                    let hurt = self.thrown_hurts(es, d, h, target, kind, amount)
+                    let shown = self.bursts_now(hurt, d)
+                    self.grants_with(shown, d)
+                } else {
+                    es
+                }
+            },
+            Impact.Redirect(owner, momentum) => if valid { self.redirect(es, d, target, owner, momentum) } else { es },
+        }
         self.put_entities(d, back)
         self.send_level_events(d)
     }
@@ -27605,11 +27622,9 @@ impl Network {
             return
         }
         var hits = List<ArrowHit>()
-        var skip = List<i32>()
         for (h, who) in pending {
             if h.player {
                 if not self.live_player(h.target, who!, some(d)) {
-                    skip.push(h.target)
                     continue
                 }
             } else if who == none or self.entities[d]!.list.impact_uuid(h.target) != who {
@@ -27619,12 +27634,14 @@ impl Network {
         }
         let es = self.take_entities(d)
         var back = self.show(es, d, id, Shown.Shot(hits))
-        back.list.continue_arrow(id)
+        if back.list.uuid_of(id) == some(uuid) {
+            back.list.continue_arrow(id)
+        }
         self.put_entities(d, back)
         // Resume only this pause, including any further piercing or block
         // callbacks. Never start another entity turn at the barrier.
+        let players = List<Follower>()
         while self.entities[d]!.list.arrow_waiting() {
-            let players = self.level_followers(d, f).filter(|p| not skip.contains(p.id))
             let (going, ticking, sounds, syncs) = self.tick_one(d, 0, f, players, false)
             if not going {
                 break
@@ -27768,7 +27785,7 @@ impl Network {
                 // A resumed hit can itself send draws or awards. Drain these
                 // before the next hit, without entering a simulation turn.
                 let resumes = match note {
-                    EntityMail.Area(_, _, _) | EntityMail.Impact(_, _, _, _) | EntityMail.Arrow(_, _, _) => true,
+                    EntityMail.Area(_, _, _) | EntityMail.Impact(_, _, _) | EntityMail.Arrow(_, _, _) => true,
                     _ => false,
                 }
                 if resumes {
@@ -27779,7 +27796,7 @@ impl Network {
                 match note {
                     EntityMail.Shooter(id, uuid, effect) => self.deliver_shooter(id, uuid, effect.value),
                     EntityMail.Area(id, uuid, effect) => self.deliver_area(d, id, uuid, effect.value),
-                    EntityMail.Impact(source, target, uuid, hit) => self.deliver_impact(d, source, target, uuid, hit.value),
+                    EntityMail.Impact(target, uuid, hit) => self.deliver_impact(d, target, uuid, hit.value),
                     EntityMail.Arrow(id, uuid, pending) => self.deliver_arrow(d, id, uuid, pending, shared.value.facts),
                     EntityMail.Skull(id, uuid, params) => {
                         let home = if let (level, none) = self.mail_recipient(id, uuid) { some(level) } else { none }
@@ -30667,6 +30684,11 @@ impl Network {
             some(target) => self.redirect(es, d, target, splash.owner, none),
             none => es,
         }
+        if all.list.sender() != none {
+            var frozen = splash.copy()
+            frozen.loot = self.freeze_subject(d, splash.loot)
+            return self.splash(all, d, frozen)
+        }
         return self.splash(all, d, splash)
     }
 
@@ -30697,8 +30719,7 @@ impl Network {
                 let dmg = f32.nearest(ice_ball_damage(landed.speed))
                 all = self.thrown_hurts(all, d, landed.copy(), target, "minecraft:ice_ball", dmg)
             } else {
-                let blaze = all.list.is_mob(target) and all.list.mob(target).species == BLAZE
-                all = self.thrown_hurts(all, d, landed.copy(), target, "minecraft:snowball", if blaze { 3.0f32 } else { 0.0f32 })
+                all = self.thrown_hurts(all, d, landed.copy(), target, "minecraft:snowball", 0.0f32)
             }
         }
         // Its `PROJECTILE_LAND`, `super.onHit` (CAL-953).
@@ -30794,8 +30815,17 @@ impl Network {
                 err(thrown) => self.levels[d].unimplemented(thrown.message),
             }
         }
+        if not burst.remote.is_empty() {
+            var frozen = burst.copy()
+            frozen.remote.clear()
+            frozen.hurts.clear()
+            frozen.loot = self.freeze_subject(d, burst.loot)
+            for (uuid, hit) in burst.remote {
+                all.list.mail_area(hit.0, uuid, AreaEffect.Rocket(frozen.copy(), hit, burst.attached == some(hit.0)))
+            }
+        }
         for h in burst.hurts {
-            all = self.rocket_hurt(all, d, burst.copy(), h)
+            all = self.rocket_hurt(all, d, burst, h)
         }
         return all
     }
@@ -30834,6 +30864,15 @@ impl Network {
     // `show_one`'s `Shown.Fireballed`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_fireballed(mut self, es: own LevelEntities, d: usize, id: i32, struck: FireballHit) -> LevelEntities {
+        if let target = struck.target {
+            if let uuid = es.list.remote_impact(target) {
+                var all = es
+                var frozen = struck.copy()
+                frozen.loot = self.freeze_subject(d, struck.loot)
+                all.list.mail(EntityMail.Impact(target, uuid, Box(Impact.Fireball(frozen))))
+                return all
+            }
+        }
         self.send_level_events(d)
         // A redirectable projectile it hit sent on first, `onRedirectProjectile`
         // (CAL-416).
@@ -108871,7 +108910,11 @@ impl Network {
     // bullet went, `momentum`, `getKnownSpeed`, made a unit long, `MOMENTUM_DEFLECT` (CAL-700),
     // and theirs now.
     fn redirect(self, es: own LevelEntities, _d: usize, target: i32, owner: (i64, i64)?, momentum: (f64, f64, f64)?) -> LevelEntities {
-        let all = es
+        var all = es
+        if let uuid = all.list.remote_impact(target) {
+            all.list.mail(EntityMail.Impact(target, uuid, Box(Impact.Redirect(owner, momentum))))
+            return all
+        }
         if not all.list.redirects(target) {
             return all
         }
@@ -109019,7 +109062,17 @@ impl Network {
 
     // `onHitEntity` of the thrown item `h` of the type `kind`, an ender pearl's or a snowball's
     // (CAL-201), its hit on the entity `target` hurting it by `amount`, as `pearl_hurts` says.
-    fn thrown_hurts(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, amount: f32) -> LevelEntities {
+    fn thrown_hurts(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, damage: f32) -> LevelEntities {
+        // Only the target's part waits. Land, hatch, sound and particles
+        // still run before item_gone drops the tracker and scoreboard entry.
+        if let uuid = es.list.remote_impact(target) {
+            var pending = es
+            var frozen = h.copy()
+            frozen.loot = self.freeze_subject(d, h.loot)
+            pending.list.mail(EntityMail.Impact(target, uuid, Box(Impact.Throw(frozen, kind_name, damage))))
+            return pending
+        }
+        let amount = if kind_name == "minecraft:snowball" and es.list.is_species(target, BLAZE) { 3.0f32 } else { damage }
         // A redirectable projectile it hit sent on first, `onRedirectProjectile` (CAL-257).
         var all = self.redirect(es, d, target, h.owner, none)
         var kind = -1
@@ -115463,38 +115516,6 @@ fn profile_tag(p: GameProfile) -> Tag {
         m.insert(String("properties"), Tag.List(props))
     }
     return Tag.Compound(m)
-}
-
-// Keep the rest of onHit when the selected entity disappeared before delivery.
-fn missed_impact(hit: Shown) -> Shown? {
-    match hit {
-        Shown.Fireballed(h) => {
-            var other = h.copy()
-            other.target = none
-            return some(Shown.Fireballed(other))
-        },
-        Shown.Burst(h) => {
-            var other = h.copy()
-            other.target = none
-            return some(Shown.Burst(other))
-        },
-        Shown.Splashed(h) => {
-            var other = h.copy()
-            other.entity = none
-            return some(Shown.Splashed(other))
-        },
-        Shown.Snowballed(h) => return some(Shown.Snowballed(missed_throw(h))),
-        Shown.Pearled(h) => return some(Shown.Pearled(missed_throw(h))),
-        Shown.Egged(h) => return some(Shown.Egged((missed_throw(h.0), h.1, h.2, h.3.copy()))),
-        Shown.Bottled(h) => return some(Shown.Bottled((missed_throw(h.0), h.1, h.2, h.3))),
-        _ => return none,
-    }
-}
-
-fn missed_throw(hit: PearlHit) -> PearlHit {
-    var other = hit.copy()
-    other.entity = none
-    return other
 }
 
 // What `asks` asks of `e` that it hasn't, so what its caller read isn't read again (CAL-674).

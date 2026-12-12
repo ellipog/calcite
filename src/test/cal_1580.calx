@@ -598,7 +598,18 @@ fn pending_impacts(v: Vanilla, rsa: RsaKey, piercing: bool) {
         let z = if piercing { 2.5 } else { 1.8 }
         rig.console("summon pig {x}.5 -60 {z} \{NoAI:1b,Tags:[\"tail{x}\"]\}")
     }
+    if piercing {
+        rig.console("summon pig 1030 -60 1.2 \{NoAI:1b,Tags:[\"late\"]\}")
+        rig.console("summon pig 1024.5 -60 1.9 \{NoAI:1b,UUID:[I;82,1,1,1],Tags:[\"original\"]\}")
+        rig.console("summon arrow 12 -54 5 \{Tags:[\"blockShot\"],PierceLevel:2b\}")
+        rig.console("summon pig 1032.5 -60 0.5 \{NoAI:1b,Tags:[\"beforeBlock\"]\}")
+        rig.console("setblock 1032 -60 3 target")
+    }
     rig.tick()
+    if piercing {
+        rig.console("tp @e[tag=blockShot] 1032.5 -59.5 -1.0")
+        rig.console("data merge entity @e[tag=blockShot,limit=1] \{Motion:[0d,0d,4.5d]\}")
+    }
     for x in [0, 1024] {
         rig.console("tp @e[tag=source{x}] {1024 - x}.5 -59.5 -1.0")
         rig.console("data merge entity @e[tag=source{x},limit=1] \{Motion:[0d,0d,4.5d]\}")
@@ -613,10 +624,27 @@ fn pending_impacts(v: Vanilla, rsa: RsaKey, piercing: bool) {
     rig.console("kill West")
     if not piercing {
         rig.console("kill East")
+    } else {
+        // Move an entrant onto the ray and a genuine hit off it. Replace a
+        // third candidate with a new network ID but the same UUID.
+        rig.console("tp @e[tag=late] 1024.5 -60 1.2")
+        rig.console("tp @e[tag=tail1024] 1030 -60 2.5")
+        let old = tagged(rig, "original")
+        rig.console("execute in minecraft:the_nether run tp @e[tag=original] 0 65 0")
+        rig.console("summon pig 1024.5 -60 1.9 \{NoAI:1b,UUID:[I;82,1,1,1],Tags:[\"replacement\"]\}")
+        let replacement = tagged(rig, "replacement")
+        check(replacement.id != old.id and replacement.uuid == old.uuid, "did not replace the pending hit")
+        check(answer(mut rig, "execute if block 1032 -60 3 target[power=0]").contains("Test passed"), "early block callback")
     }
     rig.server.barrier()
     if piercing {
         check(rig.server.living_turn(0, players[1])!.1 < 20.0f32, "missed first piercing hit")
+        check(rig.server.living_turn(0, tagged(rig, "beforeBlock").id)!.1 < 10.0f32, "missed hit before block")
+        check(answer(mut rig, "execute if block 1032 -60 3 target[power=15]").contains("Test passed"), "lost block callback")
+        check((tagged(rig, "blockShot").z - 2.95).abs() < 0.001, "arrow did not land after the block callback")
+        for tag in ["late", "replacement"] {
+            check(rig.server.living_turn(0, tagged(rig, String(tag)).id)!.1 == 10.0f32, "piercing resume hit {tag}")
+        }
     }
     for x in [0, 1024] {
         let hp = rig.server.living_turn(0, tagged(rig, "tail{x}").id)!.1
@@ -711,14 +739,9 @@ fn attached_rocket(v: Vanilla, rsa: RsaKey) {
     stopped(mut rig)
 }
 
-fn combat_predicates(v: Vanilla, rsa: RsaKey) {
+fn with_criteria(v: Vanilla, checks: List<(str, str)>) -> Vanilla {
     var reg = v.registries.value.copy()
     let book = reg.find_reloadable("advancement")!
-    let checks = [
-        ("hurt", #"{criteria:{hit:{trigger:"minecraft:player_hurt_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["survivor"]},"minecraft:slots":{"armor.head":{items:"minecraft:diamond_helmet"}},"minecraft:passenger":{"minecraft:team":"before"}}},damage:{type:{direct_entity:{"minecraft:nbt":{Tags:["shot"]}},source_entity:{"minecraft:team":"before"}}}}}},requirements:[["hit"]]}"#),
-        ("killed", #"{criteria:{hit:{trigger:"minecraft:player_killed_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["fatal"]},"minecraft:slots":{"armor.head":{items:"minecraft:diamond_helmet"}}}},killing_blow:{direct_entity:{"minecraft:nbt":{Tags:["shot"]}},source_entity:{"minecraft:team":"before"}}}}},requirements:[["hit"]]}"#),
-        ("target", #"{criteria:{hit:{trigger:"minecraft:target_hit",conditions:{projectile:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["bullseye"]}}}}}},requirements:[["hit"]]}"#),
-    ]
     for (name, text) in checks {
         let tag = snbt(String(text))!
         var bytes = List<u8>()
@@ -731,6 +754,77 @@ fn combat_predicates(v: Vanilla, rsa: RsaKey) {
     let adv = Shared(Advancements.of(altered.registries.value, mut logs))
     altered.advancements = adv.copy()
     altered.world.advancements = some(adv)
+    return altered
+}
+
+fn throwable_impacts(v: Vanilla, rsa: RsaKey) {
+    let checks: List<(str, str)> = [
+        ("hurt", #"{criteria:{hit:{trigger:"minecraft:player_hurt_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["survivor"]}}},damage:{type:{direct_entity:{"minecraft:team":"shots","minecraft:entity_type":"minecraft:snowball"}}}}}},requirements:[["hit"]]}"#),
+        ("killed", #"{criteria:{hit:{trigger:"minecraft:player_killed_entity",conditions:{killing_blow:{direct_entity:{"minecraft:team":"shots","minecraft:entity_type":"minecraft:snowball"}}}}},requirements:[["hit"]]}"#),
+    ]
+    let (made, _) = split_players(with_criteria(v, checks), rsa, "cal1580-throw")
+    var rig = made
+    rig.console("team add shots")
+    // West tracks every source. Compare local and remote snowballs,
+    // then valid and departed remote targets for eggs and rockets.
+    let lanes = [("snowball", 4), ("snowball", 8), ("egg", 12), ("firework_rocket", 16)]
+    for x in [0, 1024] {
+        for (kind, z) in lanes {
+            let lane = if x == 0 { 5 } else { 12 }
+            let home = if kind == "snowball" { x } else { 1024 }
+            let health = if z == 8 { 1 } else { 10 }
+            let name = if x == 0 { "West" } else { "East" }
+            let tag = if z == 4 { "survivor" } else { "other" }
+            rig.console("summon blaze {home + lane} -60 {z} \{NoAI:1b,Health:{health}f,Tags:[\"victim{x}_{z}\",\"{tag}\"]\}")
+            rig.console("summon {kind} {lane - 2} -59 {z} \{NoGravity:1b,ShotAtAngle:1b,LifeTime:50,Tags:[\"shot{x}_{z}\"],Owner:{player_owner(name)}\}")
+        }
+    }
+    rig.tick()
+    rig.console("team join shots @e[type=snowball]")
+    var tracked = List<(i32, i8)>()
+    for (kind, z) in lanes {
+        rig.console("tp @e[tag=victim1024_{z}] 12 -60 {z}")
+        if kind != "snowball" {
+            rig.console("tp @e[tag=victim0_{z}] 5 -60 {z}")
+        }
+        for x in [0, 1024] {
+            let id = tagged(rig, "shot{x}_{z}").id
+            check(rig.clients[0].seen.contains(id), "untracked {kind} {id}")
+            tracked.push((id, if kind == "firework_rocket" { 17i8 } else { 3i8 }))
+            rig.console("data merge entity @e[tag=shot{x}_{z},limit=1] \{Motion:[3d,0d,0d]\}")
+        }
+    }
+    rig.clients[0].listening = true
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, tagged(rig, "victim0_4").id)!.1 == 7.0f32, "local snowball missed")
+    check(rig.server.living_turn(0, tagged(rig, "victim1024_4").id)!.1 == 10.0f32, "early remote snowball")
+    for (name, _) in checks {
+        check(answer(mut rig, "execute if entity @a[name=West,advancements=\{test:{name}=true\}]").contains("Test passed"), "missing local {name}")
+        check(not answer(mut rig, "execute if entity @a[name=East,advancements=\{test:{name}=true\}]").contains("Test passed"), "early remote {name}")
+    }
+    for z in [12, 16] {
+        rig.console("execute in minecraft:the_nether run tp @e[tag=victim1024_{z}] 0 65 {z}")
+        check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 {z} if entity @e[tag=victim1024_{z},distance=..2]").contains("Test passed"), "target {z} did not leave")
+    }
+    rig.server.barrier()
+    rig.tick()
+    for (name, _) in checks {
+        check(answer(mut rig, "execute if entity @a[name=East,advancements=\{test:{name}=true\}]").contains("Test passed"), "missing remote {name}")
+    }
+    for (id, event) in tracked {
+        let packets = rig.clients[0].entity_events.filter(|p| p.0 == id)
+        check(packets == [(id, some(event)), (id, none)], "impact event {event} and removal for {id}: {packets}")
+    }
+    stopped(mut rig)
+}
+
+fn combat_predicates(v: Vanilla, rsa: RsaKey) {
+    let checks: List<(str, str)> = [
+        ("hurt", #"{criteria:{hit:{trigger:"minecraft:player_hurt_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["survivor"]},"minecraft:slots":{"armor.head":{items:"minecraft:diamond_helmet"}},"minecraft:passenger":{"minecraft:team":"before"}}},damage:{type:{direct_entity:{"minecraft:nbt":{Tags:["shot"]}},source_entity:{"minecraft:team":"before"}}}}}},requirements:[["hit"]]}"#),
+        ("killed", #"{criteria:{hit:{trigger:"minecraft:player_killed_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["fatal"]},"minecraft:slots":{"armor.head":{items:"minecraft:diamond_helmet"}}}},killing_blow:{direct_entity:{"minecraft:nbt":{Tags:["shot"]}},source_entity:{"minecraft:team":"before"}}}}},requirements:[["hit"]]}"#),
+        ("target", #"{criteria:{hit:{trigger:"minecraft:target_hit",conditions:{projectile:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["bullseye"]}}}}}},requirements:[["hit"]]}"#),
+    ]
+    let altered = with_criteria(v, checks)
     let (made, _) = split_players(altered, rsa, "cal1580-combat")
     var rig = made
     rig.console("team add before")
@@ -1577,6 +1671,7 @@ pub fn main() {
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
+    throwable_impacts(v, rsa)
     crossing_mobs(v, rsa)
     detonations(v, rsa)
     dimension_pearls(v, rsa)

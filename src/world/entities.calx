@@ -51,7 +51,7 @@ import world.cloud.{Breather, Dose, EffectCloud}
 import world.crystal.{EndCrystal}
 import world.dragon.{BODY, HEAD, NECK, PARTS, part_index, part_size}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
-import world.fireball.{Fireball, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
+import world.fireball.{Fireball, FireballHit, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat}
 import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
@@ -602,12 +602,18 @@ pub enum EntityMail {
     Mount(i32, i32, bool)
     Pearl(usize, i32, (i64, i64), (f64, f64, f64))
     PlayerPearl(i32, Box<PearlHit>)
-    Impact(i32, i32, (i64, i64), Box<Shown>)
+    Impact(i32, (i64, i64), Box<Impact>)
     Arrow(i32, (i64, i64), List<(ArrowHit, (i64, i64)?)>)
     Boost(i32, (i64, i64), (f64, f64, f64))
     Skull(i32, (i64, i64), Box<LootParams>)
     Shooter(i32, (i64, i64), Box<ShooterEffect>)
     Area(i32, (i64, i64), Box<AreaEffect>)
+}
+
+pub enum Impact {
+    Throw(PearlHit, str, f32)
+    Redirect((i64, i64)?, (f64, f64, f64)?)
+    Fireball(FireballHit)
 }
 
 pub enum AreaEffect {
@@ -1275,23 +1281,6 @@ impl Entities {
     pub fn defer_callback(mut self, source: i32, what: Shown) -> bool {
         if self.running == none or self.commanding {
             return false
-        }
-        let hit = match what {
-            Shown.Fireballed(h) => h.target,
-            Shown.Snowballed(h) => h.entity,
-            Shown.Pearled(h) => h.entity,
-            Shown.SpitHit(h) => h.entity,
-            Shown.Egged(h) => h.0.entity,
-            Shown.Bottled(h) => h.0.entity,
-            Shown.Splashed(h) => h.entity,
-            Shown.Burst(h) => h.target,
-            Shown.Redirected(h) => some(h.0),
-            _ => none,
-        }
-        if let target = hit {
-            let uuid = self.remote_impact(target) else return false
-            self.mail(EntityMail.Impact(source, target, uuid, Box(what.copy())))
-            return true
         }
         let id = match what {
             Shown.Attack(h) => h.0,
@@ -15451,10 +15440,8 @@ impl Entities {
         let hurts = self.rocket_hurts(p, f, m, blocks, players, mut remote)
         let snap = snapshot_looted(String("minecraft:firework_rocket"), p.body, p.saved(), none)
         var burst = RocketBurst { id: id, uuid: p.body.uuid, name: name, owner: p.owner, at: (p.body.x, p.body.y, p.body.z), hurts: [], seen: seen, target: target, burning: p.body.burning(false), loot: some(snap) }
-        for (uuid, hit) in remote {
-            let attached = p.attached == some(hit.0) and p.stuck_gone == none
-            self.mail_area(hit.0, uuid, AreaEffect.Rocket(burst.copy(), hit, attached))
-        }
+        burst.remote = remote
+        burst.attached = if p.stuck_gone == none { p.attached } else { none }
         burst.hurts = hurts
         self.shown.push(Shown.Burst(burst))
         self.shown_by.push(id)
@@ -15979,7 +15966,7 @@ impl Entities {
         let deflected = a.deflected_now
         a.deflected_now = false
         if not a.body.removed and a.pierce() > 0i8 and not deflected {
-            let owner = self.owner_of(a.owner, players)
+            let owner = if self.delivering == none { self.owner_of(a.owner, players) } else { none }
             self.arrow_steps(i, a, owner, f, m, t, codecs, blocks, min_y, fast_lava, players, mut sounds)
             return
         }
@@ -15999,8 +15986,15 @@ impl Entities {
         if not a.body.removed {
             let from = (a.body.x, a.body.y, a.body.z)
             let end = (a.way.x, a.way.y, a.way.z)
-            let targets = self.targets_of(a, owner, players)
-            let hits = a.hits(f, m, blocks, targets, from, end, self.border ?? widest_border())
+            // hits covers the whole segment to way, not just the first stop.
+            // Delivery consumed its frozen intersections. Only the remaining
+            // movement and block callbacks can still run, even on another resume.
+            let hits = if self.delivering != none {
+                List<ArrowHit>()
+            } else {
+                let targets = self.targets_of(a, owner, players)
+                a.hits(f, m, blocks, targets, from, end, self.border ?? widest_border())
+            }
             if hits.is_empty() {
                 a.body.x = a.way.x
                 a.body.y = a.way.y
