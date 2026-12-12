@@ -1754,6 +1754,53 @@ fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
     expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
 }
 
+pub fn session_revocation(host: own PluginHost) -> PluginHost {
+    let rx = Receiver<CapturePacket>()
+    let mojang = RsaKey.generate(1024)
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    var rig = new_rig_with(ctx, mojang_keys(mojang))
+    let (steve, alex) = two(mut rig)
+    let key = RsaKey.generate(2048)
+    let session = session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS)
+    rig.send(steve, play(ServerboundChatSessionUpdate { session: session.copy() }))
+    assert(host.bindings.permissions == none)
+    rig.server.install_plugins(host)
+    rig.tick(50)
+    let granted = changed_tree(mut rig, steve)
+    assert(literal_child(granted, granted.root, "say") != none, "missing session grant")
+    let pending = MessageBody { content: "revoked", time_stamp: CLOCK_MS, salt: 12, last_seen: [] }
+    let first = sign_message("Steve", key, session, 0, pending)
+    let in_flight = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: first }], last_seen: LastSeenUpdate.empty() })
+
+    // The plugin clears the survival grant before the signed packet arrives.
+    rig.send(steve, command("gamemode creative"))
+    rig.tick(50)
+    let revoked = changed_tree(mut rig, steve)
+    assert(literal_child(revoked, revoked.root, "say") == none, "session grant survived creative")
+    rig.clients[steve].drain()
+    rig.clients[alex].drain()
+    rig.send(steve, in_flight)
+    let denial = chat_sent(mut rig, steve)
+    assert(denial.contains("command.unknown.command") and not denial.contains("invalid_command_signature"), "revoked session command: {denial}")
+    check(rig.next(alex).name, "nothing")
+    let after = MessageBody { content: "still here", time_stamp: CLOCK_MS + 1000, salt: 13, last_seen: [] }
+    let second = sign_message("Steve", key, session, 1, after)
+    rig.send(steve, chat_packet(after, some(second.copy()), LastSeenUpdate.empty()))
+    let got = rig.next(alex)
+    check(got.name, "player_chat")
+    var reader = Reader.new(got.body)
+    let chat = ClientboundPlayerChat.read(mut reader)!
+    assert(chat.index == 1 and chat.signature == some(second) and chat.body.content == after.content, "lost signed chat after session revocation")
+    rig.clients[steve].drain()
+    rig.send(steve, command("say revoked"))
+    assert(chat_sent(mut rig, steve).contains("command.unknown.command"), "unsigned command survived session revocation")
+    let wrong = sign_message("Steve", key, session, 2, after)
+    rig.send(steve, play(ServerboundChatCommandSigned { command: "say altered", time_stamp: after.time_stamp, salt: after.salt, argument_signatures: [ArgumentSignature { name: "message", signature: wrong }], last_seen: LastSeenUpdate.empty() }))
+    expect_bytes(mut rig, steve, "system_chat", refused("chat.disabled.invalid_signature"))
+    check(rig.next(alex).name, "nothing")
+    return rig.server.driver.take()!.host
+}
+
 fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaKey, rank_file: String?) {
     let key = RsaKey.generate(2048)
     let session = session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS)
