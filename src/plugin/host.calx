@@ -20,6 +20,11 @@ extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 pub const LOG_BYTES: usize = 65536
 pub const LOG_LINES: usize = 128
 
+// Charge staged data separately from the guest heap. Even an empty send needs
+// list capacity, an entry and allocator headers.
+pub const EFFECT_BYTES: usize = 8 * 1048576
+const EFFECT_OVERHEAD: usize = 256
+
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
 /// around, is refused.
@@ -163,6 +168,7 @@ pub struct CoreState {
     bindings: Bindings? = none
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
+    effect_left: usize = 0
     // The token of the invocation running now, or 0 between calls.
     live: u64 = 0
     serial: u32 = 0
@@ -191,6 +197,7 @@ impl CoreState {
         }
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
+        self.effect_left = EFFECT_BYTES
         self.input.clear()
         self.input.extend(input)
         self.out.clear()
@@ -209,6 +216,14 @@ impl CoreState {
         self.live = 0
         self.kept.clear()
         self.kept_set = false
+    }
+
+    fn reserve(mut self, bytes: usize) -> bool {
+        if self.effect_left < EFFECT_OVERHEAD or bytes > self.effect_left - EFFECT_OVERHEAD {
+            return false
+        }
+        self.effect_left -= EFFECT_OVERHEAD + bytes
+        return true
     }
 
     fn changes(mut self) -> Box<Effects> {
@@ -299,7 +314,7 @@ unsafe fn state_at(addr: u64) -> Box<CoreState> {
 }
 
 // Called after the guest returns or traps, before ending the invocation.
-pub fn collect_effects(addr: u64) -> Effects {
+pub fn collect_effects(addr: u64, keep: bool) -> Effects {
     if addr == 0 {
         return Effects()
     }
@@ -308,10 +323,15 @@ pub fn collect_effects(addr: u64) -> Effects {
     if s.value.effects != 0 {
         let e = s.value.changes()
         s.value.effects = 0
-        result = e.value.copy()
+        if keep { result = e.value.copy() }
     }
     unsafe { _ = s.into_ptr() }
     return result
+}
+
+fn exhausted(s: own Box<CoreState>) -> i32 {
+    unsafe { _ = s.into_ptr() }
+    return STATUS_BUDGET_EXCEEDED
 }
 
 fn leave(s: own Box<CoreState>, e: own Box<Effects>, status: i32) -> i32 {
@@ -381,6 +401,7 @@ impl HostV1 for CoreHost {
 
     fn registry_register(mut self, ctx: CtxToken, registry: u32, name: String, definition: List<u8>, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(self.id.len() + name.len() * 2 + definition.len()) { return exhausted(s) }
         var e = s.value.registration()
         let (status, h) = if let reg = mut e.value.load { reg.custom.register(s.value.bindings!.plugin, self.id, registry, name, definition) } else { panic("no load") }
         if status == STATUS_OK {
@@ -391,6 +412,7 @@ impl HostV1 for CoreHost {
 
     fn block_states_register(mut self, ctx: CtxToken, block: AbiHandle, properties: List<u8>, out: mut u32) -> i32 {
         var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(properties.len()) { return exhausted(s) }
         var e = s.value.registration()
         let (status, first) = if let reg = mut e.value.load {
             let item = reg.custom.entry(REGISTRY_BLOCK, block.index())
@@ -406,6 +428,7 @@ impl HostV1 for CoreHost {
 
     fn channel_register(mut self, ctx: CtxToken, channel: String, states: u32) -> i32 {
         var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(channel.len()) { return exhausted(s) }
         var e = s.value.registration()
         let status = if let reg = mut e.value.load {
             reg.hooks.register_channel(s.value.bindings!.plugin, channel, states)
@@ -415,6 +438,7 @@ impl HostV1 for CoreHost {
 
     fn config_task_register(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(self.id.len() + name.len()) { return exhausted(s) }
         var e = s.value.registration()
         let (status, h) = if let reg = mut e.value.load {
             reg.hooks.register_task(s.value.bindings!.plugin, self.id, name)
@@ -428,6 +452,7 @@ impl HostV1 for CoreHost {
             return STATUS_UNSUPPORTED
         }
         var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.registration()
         let status = if let reg = mut e.value.load {
             out = AbiHandle.make(HANDLE_SUBSCRIPTION, reg.next_subscription, 1)
@@ -479,6 +504,7 @@ impl HostV1 for CoreHost {
 
     fn registry_remap(mut self, ctx: CtxToken, connection: AbiHandle, registry: u32, mapping: List<u8>) -> i32 {
         var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(mapping.len()) { return exhausted(s) }
         var e = s.value.changes()
         let net = s.value.bindings!.net
         var status = net.check(connection)
@@ -493,6 +519,7 @@ impl HostV1 for CoreHost {
             return STATUS_BAD_ARGUMENT
         }
         var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(channel.len() + payload.len()) { return exhausted(s) }
         var e = s.value.changes()
         let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
         return leave(s, e, status)

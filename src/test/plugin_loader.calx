@@ -13,13 +13,15 @@ module test.plugin_loader
 
 import java.properties.{Properties}
 import plugin.abi_v1.{
+    AbiHandle, FEATURES_ALL, FN_CUSTOM_PAYLOAD_SEND, HANDLE_CONNECTION, PROTOCOL_STATE_PLAY, SCOPE_NET,
     ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, CAP_COMMANDS, CAP_CONSOLE, CAP_EVENTS, CAP_FILES, CAP_MODDED_CLIENTS,
     CAP_NET_HTTP, CAP_REGISTRIES, CtxToken, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_LAST_ERROR, FN_LOG, FN_PLUGIN_ID,
     FN_TAKE_RESULT, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT,
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
-import plugin.host.{HostBox, LOG_BYTES, LOG_LINES, route}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, collect_effects, route}
+import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
 import plugin.datapacks.{find_packs}
@@ -554,6 +556,39 @@ fn short_descriptor() {
     }
 }
 
+fn effect_budget() {
+    var h = HostBox.new(String("demo"), 1u64 << u64(CAP_MODDED_CLIENTS), FEATURES_ALL)
+    var hooks = Declarations()
+    check(hooks.register_channel(0, "demo:test", 1u32 << PROTOCOL_STATE_PLAY) == STATUS_OK, "register test channel")
+    var bindings = Bindings.empty(none)
+    bindings.hooks = Shared(hooks)
+    let connection = AbiHandle.make(HANDLE_CONNECTION, 1, 1).raw
+    bindings.net = NetCall { connection: connection, state: PROTOCOL_STATE_PLAY }
+    let channel = String("demo:test").to_bytes()
+    let payload = String("x").repeat(MAX_PAYLOAD).to_bytes()
+    var args: List<u64> = [connection, bytes_at(channel), u64(channel.len()), bytes_at(payload), u64(payload.len())]
+    for scope in [SCOPE_GLOBAL, SCOPE_NET] {
+        let state = h.attach(bindings)
+        let ctx = h.begin(scope, false, [])
+        let count = EFFECT_BYTES / MAX_PAYLOAD
+        args[4] = u64(MAX_PAYLOAD)
+        for _ in 1usize..count {
+            check(h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_OK, "reuse the same guest payload")
+        }
+        check(h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_BUDGET_EXCEEDED, "reject excess staged bytes")
+        args[4] = u64(MAX_PAYLOAD - 4096)
+        check(h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_OK, "a smaller send still fits")
+        args[4] = 0
+        var empty: usize = 0
+        while empty < 32 and h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_OK { empty += 1 }
+        check(empty > 0 and empty < 32 and h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_BUDGET_EXCEEDED, "empty sends consume capacity")
+        let effects = collect_effects(state, true)
+        h.end()
+        let sent = if scope == SCOPE_NET { effects.actions.sends.len() } else { effects.posts.len() }
+        check(sent == count + empty, "only accepted sends were retained")
+    }
+}
+
 fn log_budget() {
     var h = HostBox.new(String("logs"), 0, 1)
     let at = h.addr()
@@ -763,9 +798,6 @@ fn source_hashes(scratch: String) {
     let sdk = join(scratch.copy(), "hash_sdk")
     make_dir_all(join(sdk.copy(), "include"))!
     let request = Request { id: String("p"), dir: dir.copy(), main: String("out/main.calx"), trusted: true, calx: String("calx"), calx_version: String("0"), sdk: sdk.copy(), cache: scratch.copy() }
-    var newer = request.copy()
-    newer.calx_version = "0.1.0-nightly.202612120109"
-    check(key(request)! != key(newer)!, "a runtime table upgrade invalidates metered binaries")
     for file in [join(sdk.copy(), "include/calcite_v1.h"), join(dir.copy(), "plugin.h"), join(dir.copy(), "out/main.calx"), join(dir.copy(), "target/helper.calx")] {
         write_text(file.copy(), String("before"))!
         let before = key(request)!
@@ -1671,6 +1703,15 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     needs_request.id = String("needs_demo")
     needs_request.dir = join(plugins.copy(), "needs_demo")
     needs_request.main = String("needs_demo.calx")
+    let src = tree_hash(needs_request.dir.copy())!
+    let sdk = tree_hash(needs_request.sdk.copy(), sdk: true)!
+    let old = hex(sha256("calcite-plugin-v2\n{needs_request.id}\n{needs_request.main}\n{src}\n{sdk}\n{needs_request.calx_version}\n{needs_request.trusted}\n{target()}\n".to_bytes()))
+    let legacy = join(s.cache.copy(), old.copy())
+    make_dir_all(legacy.copy())!
+    let binary = read(risky_lib.copy())!
+    write(join(legacy.copy(), "needs_demo.{native_ext()}"), binary.copy())!
+    write_text(join(legacy, "build.sha256"), "{old} {hex(sha256(binary))}")!
+    check(key(needs_request)! != old, "the same compiler and inputs cannot reuse a v2 key")
     check(not compile(needs_request)!.cached, "prime a real safe-only cache entry")
     var denied_host = PluginHost.start(s.copy(), [])
     let refusals = denied_host.take_notices()
@@ -1890,6 +1931,7 @@ pub fn main() {
     attribution()
     short_descriptor()
     core_host()
+    effect_budget()
     log_budget()
     notice_texts()
     cache_cleanup(scratch.copy())

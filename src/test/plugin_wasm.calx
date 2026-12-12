@@ -15,14 +15,16 @@ import plugin.abi_v1.{
     Invocation, SCOPE_GLOBAL, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_MISSING_CAPABILITY,
     STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, status_name,
 }
-import plugin.wasm.{PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, event_call, wasmtime_version}
+import plugin.isolation.{native_heap}
+import plugin.wasm.{EXPORT_ON_LOAD, PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, event_call, wasmtime_version}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, pin_for, pins}
 import server.i18n.{Locale}
 import server.log.{Level}
-import std.env.{script, variable}
+import std.env.{os, script, variable}
 import std.fs.{current_dir, is_file, read, read_text, remove_dir_all, temp_dir, write_text}
 import std.path
+import std.plugin.{Heap}
 import std.process.{Command, Output, which}
 import std.time.{Instant}
 
@@ -731,6 +733,9 @@ fn worker_pools(rt: WasmRuntime, bytes: List<u8>) {
     var slot2: (dyn HostV1)? = some(second)
     check(p.on_load(mut slot, load_ctx())! == 0 and other.on_load(mut slot2, load_ctx())! == 0, "two loads of the same module")
     same(other.on_call(mut slot2, region_call(15, 0))!, 777, "the other instance has independent slots")
+    var checked = worker(mut p, SCOPE_REGION, 0)
+    same(checked.call_export(mut slot2, EXPORT_ON_LOAD, [load_ctx().raw], 5000)!, STATUS_UNSUPPORTED, "workers cannot run load")
+    same(ok_call(mut checked, mut slot2, 15, 0, "worker after refused load"), 1234, "the worker kept the global snapshot")
     p.size_pool(SCOPE_REGION, 4)
     var jobs = List<Job>()
     var want = 100
@@ -765,6 +770,22 @@ fn worker_pools(rt: WasmRuntime, bytes: List<u8>) {
     let wgen = worker(mut p, SCOPE_WORLDGEN, 0)
     check(wgen.calls == 0 and p.pooled(SCOPE_REGION) == 4, "worldgen's pool is apart from the regions'")
     p.give_worker(SCOPE_WORLDGEN, 0, wgen)
+}
+
+fn exhausted_rollback(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
+    // Only Linux reserves the heap slots without committing a MiB per heap.
+    if os() != "linux" { return }
+    let source = String(NO_ON_CALL).replace("return 0\n", "return -10\n")
+    let rejected = build(calx, dir, "rejected", "{source}\n@export_c(\"calcite_v1_on_call\")\nfn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 \{ return 0 \}\n")
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    var p = load(rt, "full", v1, CAPS_GRANTED, WasmLimits {})
+    same(p.on_load(mut slot, load_ctx())!, 0, "load before exhausting heaps")
+    var occupied = List<Heap>()
+    while let heap = native_heap(1048576) { occupied.push(heap) }
+    let result = rt.reload(p, rejected, mut slot, global_ctx(), load_ctx())
+    check(result.error == none and result.status == -10 and result.plugin.healthy(), "rollback reuses the previous heap slot")
+    var restored = result.plugin
+    same(restored.on_call(mut slot, region_call(15, 0))!, 1234, "rollback restored callable slots")
 }
 
 fn hot_reload(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
@@ -962,6 +983,7 @@ fn with_wasmtime(calx: String, root: String) {
     imports_and_results(rt, basic.copy())
     faults_and_budgets(rt, basic.copy())
     worker_pools(rt, basic.copy())
+    exhausted_rollback(rt, calx.copy(), dir.copy(), basic.copy())
     hot_reload(rt, calx.copy(), dir.copy(), basic.copy())
     cross_runtime(rt, basic)
     load_errors(rt, calx, dir.copy())
