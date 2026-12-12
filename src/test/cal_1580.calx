@@ -1,5 +1,6 @@
 module test.cal_1580
 
+import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import random.xoroshiro.{mix_stafford13}
 import server.entity_regions.{EntityRegions}
@@ -47,8 +48,11 @@ impl EntityTicking for Active {
     }
 }
 
-fn lineage() {
-    let base = TapedRandom.new(7919)
+fn lineage(tape: bool) {
+    var base = TapedRandom.new(7919)
+    if tape {
+        base.tape("test")
+    }
     var regions = EntityRegions()
     var list = Entities.new()
     var layout = Layout.new()
@@ -76,6 +80,7 @@ fn lineage() {
     let first = regions.homes[1]
     var survivor = regions.lend_random(first, base)
     _ = survivor.next_long()
+    base.collect_lines(mut survivor)
     var copy = survivor.copy()
     regions.return_random(first, survivor)
     placed[1].x = 0
@@ -83,6 +88,7 @@ fn lineage() {
     _ = layout.update(placed)
     var merged = regions.merged_random(layout.regions[0].id, base)
     check(merged.next_long() == copy.next_long(), "merged level lost survivor state")
+    check(merged.take_lines().lines().len() == if tape { 4 } else { 0 }, "missing or duplicate draws across merge")
 }
 
 fn crossing() {
@@ -362,6 +368,115 @@ fn retaliated(rig: mut Rig, tag: String) {
     check(f64.parse(hp[colon + 2..hp.len() - 1])! < 20.0, "no remote thorns: {hp}")
 }
 
+fn just_hurt(rig: mut Rig, tag: String) {
+    let timer = answer(mut rig, "data get entity @e[tag={tag},limit=1] HurtTime")
+    check(timer.ends_with(": 10s"), "{tag} hurt before its own turn or not delivered: {timer}")
+}
+
+fn traced_seed(trace: String, id: i32) -> i64 {
+    for line in trace.lines() {
+        let fields = line.split(" ")
+        if fields.len() >= 26 and fields[1] == "{id}" {
+            return i64.parse(fields[fields.len() - 1])!
+        }
+    }
+    panic("missing trace for {id}: {trace}")
+}
+
+// Compare against the same shooters with misses. The trace is taken at
+// the end of each mob's turn, before any remote draw or hurt is delivered.
+fn remote_hits(v: Vanilla, rsa: RsaKey, hit: bool) -> List<i64> {
+    let (made, _) = one_player(v, rsa, "cal1580-remote", "West")
+    var rig = made
+    let east = rig.join("East")
+    rig.server.seed_entities(715)
+    rig.server.reseed_levels(0, 197)
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    rig.console("gamerule spawn_mobs false")
+    rig.console("difficulty normal")
+    rig.console("time set midnight")
+    rig.console("tp East 1024 -60 0")
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    // Hold East behind more worker waves than the entire West queue.
+    // West's projectiles now hit before East's shooters and both area
+    // recipients tick, and East's hit after West has finished.
+    for i in 0..16 {
+        rig.console("summon pig {1034 + i % 4 * 2} -60 {20 + i / 4 * 2} \{NoAI:1b\}")
+    }
+    for x in [0, 1024] {
+        rig.console("summon frostbite {x + 2} -60 2 \{NoAI:1b,UUID:[I;81,1,1,{x}],Tags:[\"ice{x}\"],equipment:\{head:\{id:\"minecraft:iron_helmet\"\}\}\}")
+        rig.console("summon zombie {x + 2} -60 4 \{NoAI:1b,UUID:[I;82,1,1,{x}],Tags:[\"spit{x}\"],equipment:\{head:\{id:\"minecraft:iron_helmet\"\}\}\}")
+        rig.console("summon pig {x + 3} -60 6 \{NoAI:1b,Tags:[\"splash{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 9 \{NoAI:1b,Tags:[\"blast{x}\"]\}")
+    }
+    rig.tick()
+    let before = rig.server.take_trace()
+    var shooters = List<i32>()
+    for x in [0, 1024] {
+        for (p, _, _, _, _) in rig.server.entity_turns(0) {
+            if p.tags.contains("ice{x}") or p.tags.contains("spit{x}") {
+                shooters.push(p.id)
+            }
+        }
+        let y = 1024 - x
+        let vx = if hit { 1.5 } else { -1.5 }
+        for z in 10..18 {
+            rig.console("summon villager {y + 5} -60 {z} \{NoAI:1b,Health:1f\}")
+            rig.console("summon ice_ball {y + 4} -59.5 {z} \{Owner:[I;81,1,1,{x}],Motion:[{vx}d,0d,0d]\}")
+        }
+        rig.console("summon pig {y + 5} -60 5 \{NoAI:1b,Tags:[\"thorn{y}\"],equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}")
+        rig.console("summon llama_spit {y + 4} -59.5 5 \{Owner:[I;82,1,1,{x}],Motion:[{vx}d,0d,0d]\}")
+        rig.console("tp @e[tag=splash{x}] {y + 10} -60 6")
+        rig.console("tp @e[tag=blast{x}] {y + 13} -60 12")
+        rig.console("summon splash_potion {y + 10} -59 6 \{Motion:[0d,-2d,0d],Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:harming\"\}\}\}\}")
+        rig.console("summon tnt {y + 14} -60 12 \{fuse:1s,explosion_power:1f\}")
+    }
+    check(shooters.len() == 4, "missing shooters: {shooters}")
+    rig.tick()
+    let trace = rig.server.take_trace()
+    var seeds = List<i64>()
+    var order = Map<i32, usize>()
+    for line in trace.lines() {
+        let fields = line.split(" ")
+        if fields.len() == 26 {
+            let pos = order.len()
+            order.insert(i32.parse(fields[1])!, pos)
+        }
+    }
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains("thorn0") {
+            check(order[p.id] < order[shooters[2]], "East shooter ran ahead of the West projectiles")
+        }
+    }
+    for id in shooters {
+        seeds.push(traced_seed(trace, id))
+    }
+    for x in [0, 1024] {
+        just_hurt(mut rig, "splash{x}")
+        just_hurt(mut rig, "blast{x}")
+        if not hit {
+            continue
+        }
+        just_hurt(mut rig, "spit{x}")
+        var r = LegacyRandom.from_raw(traced_seed(before, shooters[if x == 0 { 0 } else { 2 }]))
+        let y = 1024 - x
+        var converted = 0
+        for z in 10..18 {
+            let expected = not r.next_boolean()
+            let found = rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:zombie_villager" and (row.0.x - f64(y + 5)).abs() < 1.0 and (row.0.z - f64(z) - 0.5).abs() < 0.5)
+            check(expected == found, "ice ball conversion from {x} at {z}: expected {expected}, got {found}")
+            if found {
+                converted += 1
+            }
+        }
+        check(converted > 0 and converted < 8, "conversion did not advance")
+    }
+    stopped(mut rig)
+    return seeds
+}
+
 fn projectiles(v: Vanilla, rsa: RsaKey) {
     let (made, a) = one_player(v, rsa, "cal1580-shots", "Left")
     var rig = made
@@ -589,13 +704,67 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
     return (results, bytes)
 }
 
+fn diagnostics(v: Vanilla, rsa: RsaKey, threads: usize, trace: bool, tape: bool) -> (List<String>, String, String) {
+    set_workers(threads)
+    let (made, _) = one_player(v, rsa, "cal1580-diag", "West")
+    var rig = made
+    let east = rig.join("East")
+    rig.server.seed_entities(1555)
+    rig.server.reseed_levels(0, 915)
+    rig.console("gamerule spawn_mobs false")
+    if trace {
+        rig.server.trace_entities()
+        rig.server.trace_mob_controls()
+    }
+    if tape {
+        rig.server.tape_levels()
+    }
+    var results = List<String>()
+    rig.console("tp East 1024 -60 0")
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    for x in [0, 1024] {
+        rig.console("summon villager {x + 2} -60 2")
+        rig.console("summon pig {x + 5} -60 2 \{equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1\}\}\}")
+        rig.console("summon pig {x + 7} -60 2")
+    }
+    for _ in 0..12 {
+        step(mut rig, mut results)
+        check(rig.server.mob_turn_width(0) == 2, "diagnostics bypassed a worker wave")
+        let (builds, rows) = rig.server.mob_turn_cost(0)
+        check(builds == 1 and rows <= 36, "mixed turn costs: {builds} builds, {rows} rows")
+    }
+    rig.console("tp East 4 -60 0")
+    rig.accept_pending(east)
+    for _ in 0..8 {
+        step(mut rig, mut results)
+    }
+    check(rig.server.entity_region(0, rig.clients[east].id) == none, "diagnostic run did not merge")
+    let traced = rig.server.take_trace()
+    let recorded = rig.server.take_tape(false)
+    check(traced.contains("P ") == trace, "missing control trace")
+    check(recorded.contains("entities:") == tape, "missing owner draws")
+    stopped(mut rig)
+    return (results, traced, recorded)
+}
+
 pub fn main() {
     let original = unsafe { workers() }
-    lineage()
+    lineage(false)
+    lineage(true)
     crossing()
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
+    let (plain, _, _) = diagnostics(v, rsa, 1, false, false)
+    let (traced, lines, _) = diagnostics(v, rsa, 1, true, false)
+    let (taped, _, draws) = diagnostics(v, rsa, 1, false, true)
+    let (both, again, repeated) = diagnostics(v, rsa, 4, true, true)
+    check(plain == traced and plain == taped and plain == both, "diagnostics changed entity results")
+    check(lines == again and draws == repeated, "diagnostic output changed with worker count")
+    let control = remote_hits(v, rsa, false)
+    let hits = remote_hits(v, rsa, true)
+    check(control == hits, "remote hit changed a shooter before delivery: {control}, {hits}")
     projectiles(v, rsa)
     let (one, saved_one) = live(v, rsa, 1)
     markers()

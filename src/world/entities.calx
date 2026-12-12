@@ -59,6 +59,7 @@ import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motio
 import world.entity_data.{FALL_FLYING_FLAG, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, TICKS_FROZEN, Value}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
 import world.effects.{ActiveEffect, HERO_OF_THE_VILLAGE}
+import world.explosion.{Explosion}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, can_merge}
 import world.knot.{LeashKnot}
 import world.hanging.{Hanging}
@@ -93,7 +94,7 @@ import world.loot.{Asks, Attacked, LootEntity}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
-import world.thrown.{Hooked, RocketBurst, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt}
+import world.thrown.{Doser, Hooked, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, mark_hurt}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -467,6 +468,22 @@ pub struct Reached {
     pub kind: i32
     pub invisible: bool
     pub resistance: f64
+    pub remote_dragon: (i32, (i64, i64))? = none
+}
+
+// Resolve exposure before an explosion changes any blocks, even when
+// the victim's own turn must finish before the hurt and push.
+pub struct Blasted {
+    pub id: i32
+    pub slot: usize? = none
+    pub kind: i32
+    pub dist: f64
+    pub dist_sqr: f64
+    pub exposure: f32
+    pub way: (f64, f64, f64)
+    pub resistance: f64
+    pub flying: bool = false
+    pub spared: bool = false
 }
 
 /// A level's entities.
@@ -538,6 +555,14 @@ pub enum EntityMail {
     Mount(i32, i32, bool)
     Pearl(usize, i32, (i64, i64), (f64, f64, f64))
     Shooter(i32, (i64, i64), Box<ShooterEffect>)
+    Area(i32, (i64, i64), Box<AreaEffect>)
+}
+
+pub enum AreaEffect {
+    Potion(Doser, ActiveEffect, f64, ActiveEffect?)
+    Water(Splash, bool, bool)
+    Rehydrate
+    Blast(Explosion, Damage, Blasted)
 }
 
 impl EntityStore {
@@ -596,7 +621,9 @@ pub struct Entities {
     width: usize = 1
     running: usize? = none
     reading: bool = false
-    // Arrow callbacks run after close_cut. Keep just their remote cause
+    pub commanding: bool = false
+    pub dependency_rows: usize = 0
+    // Projectile callbacks run after close_cut. Keep just their remote cause
     // frozen for nested damage, loot and game-event queries.
     shot_cause: usize? = none
     departed: List<(i32, usize, (i64, i64))> = List<(i32, usize, (i64, i64))>()
@@ -1052,7 +1079,7 @@ impl Entities {
     // (commands, saves, tracking) runs between turns and sees committed state.
     fn source(self, i: usize) -> usize {
         let k = self.home[i]
-        if (self.reading and self.running != some(k)) or self.shot_cause == some(i) {
+        if not self.commanding and ((self.reading and self.running != some(k)) or self.shot_cause == some(i)) {
             return self.width + k
         }
         return k
@@ -1097,6 +1124,10 @@ impl Entities {
 
     pub fn sender(self) -> usize? {
         return self.running
+    }
+
+    fn nonlocal(self, i: usize) -> bool {
+        return self.running != none and not self.commanding and self.running != some(self.home[i])
     }
 
     pub fn observe_cause(mut self, id: i32?) {
@@ -1605,6 +1636,16 @@ impl Entities {
             Entity.Thrown(p) => (true, p.owner),
             Entity.Fireball(b) => (true, b.owner),
             _ => (false, none),
+        }
+    }
+
+    pub fn effect_owner(self, id: i32) -> (i64, i64)? {
+        let i = self.at.get(id) else return none
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        return match row.value! {
+            Entity.Fangs(b) => b.owner,
+            Entity.Cloud(c) => c.owner,
+            _ => self.projectile_owner(id).1,
         }
     }
 
@@ -3957,6 +3998,10 @@ impl Entities {
     /// The living entity of the UUID `uuid` here, a mob or an armor stand, not gone, by its ID,
     /// as `EntityReference.getLivingEntity` finds an owner (CAL-200).
     pub fn living_by_uuid(self, uuid: (i64, i64)) -> i32? {
+        if self.width > 1 {
+            let id = self.id_with_uuid(uuid) else return none
+            return if self.is_mob(id) or self.is_stand(id) { some(id) } else { none }
+        }
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
@@ -9916,7 +9961,48 @@ impl Entities {
             return none
         }
         let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
-        return some(match e.value! {
+        return some(Entities.reach_of(e.value!, resistance))
+    }
+
+    // The live section index may have moved since the cut. Area effects
+    // deliberately include nonlocal rows, but only at their frozen bounds.
+    pub fn remote_area(self, area: Aabb, except: i32, resistance: u32?) -> List<((i64, i64), Reached)> {
+        var out = List<((i64, i64), Reached)>()
+        let sender = self.sender() else return out
+        if self.commanding {
+            return out
+        }
+        for k in 0..self.width {
+            if k == sender {
+                continue
+            }
+            for row in self.stores[self.width + k].rows {
+                let e = row else continue
+                let b = body_of(e.value!)
+                if b.removed or b.id == except or not b.bounding_box().intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                    continue
+                }
+                if not self.chunk_accessible(ChunkPos.containing(b.x, b.z).pack()) {
+                    continue
+                }
+                if let Entity.Mob(m) = e.value {
+                    let skip = if resistance == none { m.living.dead_or_dying() } else { m.ignores_explosion() }
+                    if skip {
+                        continue
+                    }
+                }
+                let r = Entities.reach_of(e.value!, resistance ?? 0)
+                let kinds = if resistance == none { 12 } else { 2047 | FALLING | BOATS | CARTS | PROPS | KNOTS | HANGING }
+                if r.kind & kinds != 0 {
+                    out.push((b.uuid, r))
+                }
+            }
+        }
+        return out
+    }
+
+    fn reach_of(entity: Entity, resistance: u32) -> Reached {
+        return match entity {
             Entity.Item(i) => reached_body(i.body, 1, false, 0.0),
             Entity.Orb(o) => reached_body(o.body, 2, false, 0.0),
             Entity.Stand(a) => reached_body(a.living.body, 4, a.invisible, a.living.attributes.value(resistance)),
@@ -9938,7 +10024,7 @@ impl Entities {
             Entity.Bolt(k) => reached_body(k.body, 32768, false, 0.0),
             Entity.Omen(k) => reached_body(k.body, OMENS, false, 0.0),
             Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
-        })
+        }
     }
 
     /// `pushFromExplosion` of the entity `id`, `Entity.push`: its motion more by x, y, z where
@@ -10058,7 +10144,9 @@ impl Entities {
             if owner == except or not self.at.contains(owner) {
                 continue
             }
-            let slot = self.stores[self.source(self.at[owner])].rows[self.offset[self.at[owner]]] else continue
+            let idx = self.at[owner]
+            let store = if self.nonlocal(idx) { self.width + self.home[idx] } else { self.source(idx) }
+            let slot = self.stores[store].rows[self.offset[idx]] else continue
             let Entity.Mob(m) = slot.value else continue
             let dr = m.dragon else continue
             let i = usize.wrap(id - owner - 1)
@@ -10068,7 +10156,8 @@ impl Entities {
             }
             let (x, y, z) = dr.parts[i]
             let (_, h) = part_size(i)
-            out.push(Reached { id: id, bounds: bounds, x: x, y: y, z: z, eyes: f64(h * 0.85f32), mover: Mover { y: y, fall: 0.0 }, kind: 1024, invisible: false, resistance: 0.0 })
+            let remote = if self.nonlocal(idx) { some((owner, m.living.body.uuid)) } else { none }
+            out.push(Reached { id: id, bounds: bounds, x: x, y: y, z: z, eyes: f64(h * 0.85f32), mover: Mover { y: y, fall: 0.0 }, kind: 1024, invisible: false, resistance: 0.0, remote_dragon: remote })
         }
         return out
     }
@@ -10623,7 +10712,7 @@ impl Entities {
                             // A teleport may already have changed sections, but
                             // only the next handoff admits it to local physics,
                             // breeding and other bounded queries (D53).
-                            if self.reading and self.running != some(self.home[idx]) {
+                            if self.nonlocal(idx) {
                                 continue
                             }
                             let e = self.stores[self.source(idx)].rows[self.offset[idx]] else {
@@ -14390,9 +14479,10 @@ impl Entities {
     /// The UUIDs that the shulker bullets here home on and that are neither among `players` nor
     /// any entity here nor a player in another level, `away`, for the server to look for in its
     /// other levels, `far_homing` (CAL-1202).
-    pub fn homing_wanted(self, players: List<Follower>) -> List<(i64, i64)> {
+    pub fn homing_wanted(mut self, players: List<Follower>, only: i32? = none) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
-        for row in 0..self.home.len() {
+        let (first, end) = self.away_range(only)
+        for row in first..end {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Fireball(b) = e.value else continue
             if b.kind != SHULKER_BULLET {
@@ -14422,6 +14512,18 @@ impl Entities {
             if p.uuid == some(u) {
                 return some(Homing { id: p.id, x: p.x, y: p.y, z: p.z, height: p.height, alive: not p.dead and not p.spectator })
             }
+        }
+        if self.width > 1 {
+            let id = self.id_with_uuid(u) else return none
+            let i = self.at[id]
+            let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+            let b = body_of(e.value!)
+            let alive = match e.value! {
+                Entity.Mob(o) => o.living.alive(),
+                Entity.Stand(o) => o.living.alive(),
+                _ => true,
+            }
+            return some(Homing { id: id, x: b.x, y: b.y, z: b.z, height: b.height, alive: alive })
         }
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
@@ -14463,6 +14565,11 @@ impl Entities {
                 k = 0
             }
             k += 1
+            if let idx = self.at.get(dragon) {
+                if self.nonlocal(idx) {
+                    continue
+                }
+            }
             if own_root != none and some(self.root_of(dragon)) == own_root {
                 continue
             }
@@ -14585,7 +14692,13 @@ impl Entities {
         var out = List<Breather>()
         // `getEntitiesOfClass(LivingEntity, box)`: the players among the mobs, in their sections'
         // order (CAL-462), spectators left out.
-        for id in self.found(b, c.body.id, 8 | PLAYERS) {
+        var ids = self.found(b, c.body.id, 8 | PLAYERS)
+        for (_, r) in self.remote_area(b, c.body.id, none) {
+            if r.kind == 8 and self.at.contains(r.id) {
+                ids.push(r.id)
+            }
+        }
+        for id in ids {
             if self.players_in.contains(id) {
                 for pl in players {
                     if pl.id != id or pl.spectator {
@@ -15662,15 +15775,17 @@ impl Entities {
     /// The IDs its mobs hold as targets, `getTarget`, and an iron golem's found player, that
     /// aren't in this level, which its level looks for in the others, as a mob's target may be in
     /// another level (CAL-757, CAL-820).
-    fn away_range(self, only: i32?) -> (usize, usize) {
+    fn away_range(mut self, only: i32?) -> (usize, usize) {
         if let id = only {
             let i = self.at.get(id) else return (0, 0)
+            self.dependency_rows += 1
             return (i, i + 1)
         }
+        self.dependency_rows += self.home.len()
         return (0, self.home.len())
     }
 
-    pub fn targets_away(self, only: i32? = none) -> List<i32> {
+    pub fn targets_away(mut self, only: i32? = none) -> List<i32> {
         var out = List<i32>()
         let (first, end) = self.away_range(only)
         for row in first..end {
@@ -15689,7 +15804,7 @@ impl Entities {
     /// The UUIDs of the owners of its tame animals and arrows/tridents that aren't a mob or armor
     /// stand here, for the server to look for among the other levels' living entities, as
     /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419).
-    pub fn owners_away(self, only: i32? = none) -> List<(i64, i64)> {
+    pub fn owners_away(mut self, only: i32? = none) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
         let (first, end) = self.away_range(only)
         for row in first..end {
