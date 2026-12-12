@@ -9,9 +9,9 @@ import java.text.{string_hash}
 import java.uuid.{Uuid}
 import json.tree.{Json, Member}
 import nbt.snbt.{parse as parse_snbt}
-import nbt.tag.{Accounter, FLIGHT, Tag, flight_duration, is_calcite_mark}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, FLIGHT, Tag, flight_duration, is_calcite_mark}
 import protocol.wire.{DecodeError, Reader, Writer}
-import registry.codec.{Codecs, Refs}
+import registry.codec.{Codec, Codecs, Read, Refs, Then}
 import registry.registries.{Registries}
 import resources.identifier.{Identifier}
 
@@ -892,10 +892,10 @@ impl Streams {
             Stream.Unit => {},
             Stream.Nbt => w.nbt(value),
             Stream.Decoded(name, _) => {
-                match name {
-                    "component minecraft:lock" => write_filtered(value, WirePart.Matcher, r, mut w),
-                    "text" => write_filtered(value, WirePart.Text, r, mut w),
-                    _ => w.nbt(value),
+                if let part = filtered_part(name) {
+                    write_filtered(value, part, r, mut w)
+                } else {
+                    w.nbt(value)
                 }
             },
             Stream.Compound => w.nbt(value),
@@ -1239,7 +1239,7 @@ impl Streams {
             Stream.Unit => return Json.Object(List<Member>()),
             Stream.Nbt => return (try read_nbt_tag(mut rd, Accounter.with_quota(2097152))).to_typed_json(),
             Stream.Decoded(name, trusted) => {
-                let tag = try read_nbt_tag(mut rd, if trusted { Accounter.unlimited() } else { Accounter.with_quota(2097152) })
+                let tag = try read_nbt_tag(mut rd, if trusted { Accounter.unlimited() } else { Accounter.with_quota(DEFAULT_QUOTA) })
                 let codec = c.find(name.copy()) else fail DecodeError { message: "Calcite reads the stream of {name} not yet" }
                 var refs = Refs.new()
                 var got = c.read(codec, tag.to_typed_json(), r, mut refs)
@@ -1538,7 +1538,7 @@ impl Streams {
                     let id = try rd.varint()
                     let registry = if test { String("minecraft:data_component_predicate_type") } else { String("minecraft:data_component_type") }
                     let name = entry_of(r, registry, id) else fail no_value(id)
-                    let v = (try read_nbt_tag(mut rd, Accounter.with_quota(2097152))).to_typed_json()
+                    let v = (try read_nbt_tag(mut rd, Accounter.with_quota(DEFAULT_QUOTA))).to_typed_json()
                     put_member(mut members, name, v)
                 }
                 return Json.Object(members)
@@ -1925,12 +1925,44 @@ pub enum WirePart {
     TestMarker
 }
 
+fn filtered_part(name: String) -> WirePart? {
+    return match name {
+        "component minecraft:lock" => some(WirePart.Matcher),
+        "text" => some(WirePart.Text),
+        _ => predicate_part(name),
+    }
+}
+
 fn predicate_part(key: String) -> WirePart? {
     return match key {
         "minecraft:container" | "minecraft:bundle_contents" => some(WirePart.Contents),
         "minecraft:written_book_content" => some(WirePart.WrittenPredicate),
         _ => none,
     }
+}
+
+// A decoded field or partial predicate has one quota for the entire filtered
+// tag, not one per embedded component. Install this only for bounded streams.
+pub fn bounded_nbt(c: mut Codecs, at: usize, name: String) -> usize {
+    let regs = c.registries.copy() else return at
+    if not has_components(regs.value) or filtered_part(name) == none {
+        return at
+    }
+    return c.add(Codec.Then(Then { of: at, then: check_filtered, with: Tag.Str(name.copy()) }))
+}
+
+fn check_filtered(c: Codecs, value: Tag, with: Tag) -> Read {
+    let part = filtered_part(text_of(with)) else return Read.bad("missing NBT stream name")
+    var w = Writer.new()
+    write_filtered(value, part, c.registries!.value, mut w)
+    if let problem = w.problem() {
+        return Read.bad(problem)
+    }
+    var rd = Reader.new(w.into_bytes())
+    if let err(e) = read_nbt_tag(mut rd, Accounter.with_quota(DEFAULT_QUOTA)) {
+        return Read.bad(e.message)
+    }
+    return Read.ok(value.copy())
 }
 
 pub fn has_components(r: Registries) -> bool {

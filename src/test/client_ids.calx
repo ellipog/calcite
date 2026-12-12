@@ -5,7 +5,7 @@ import chat.component.{Component}
 import java.uuid.{Uuid}
 import json.tree.{Json, parse as parse_json}
 import nbt.snbt.{parse}
-import nbt.tag.{Accounter, Tag as Nbt, read_unnamed}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, Tag as Nbt, read_unnamed}
 import pack.resources.{KnownPack}
 import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION}
 import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
@@ -1244,6 +1244,7 @@ fn items() {
     registry_stacks(codecs, streams)
     persistent_strings(mut codecs, streams)
     nbt_quota(codecs, streams, bound.value)
+    lock_quota(codecs, streams, bound.value)
     persistent_depth(mut codecs, streams)
     drop_depth(mut codecs, streams)
     bundle_depth(mut codecs, streams, Loot.new(bound.copy()))
@@ -1781,6 +1782,54 @@ fn lock_predicates(codecs: ItemCodecs, streams: Streams, regs: Registries) {
         check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))! == packet, "no-map {name}")
         let restored = reload_stack(some(saved.copy()), codecs)
         check(restored == saved, "persistent {name} keeps local component")
+    }
+}
+
+fn lock_quota(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    // The two compounds and their keys add 260 bytes. Only 8 remain at
+    // 40324 entries, so even the small archive must be filtered before accounting.
+    let gear = parse(#"{id:"test:gear",count:1}"#)!
+    var entries = List<Nbt>()
+    for _ in 0..40324 {
+        entries.push(Nbt.Compound(JavaHashMap<String, Nbt>()))
+    }
+    for n in [40324, 40325, 40329] {
+        while entries.len() < usize.wrap(n) {
+            entries.push(Nbt.Compound(JavaHashMap<String, Nbt>()))
+        }
+        let lock = with_component(parse(#"{components:{"test:archive":42}}"#)!, "test:raw", Nbt.List(entries.copy()))
+        let saved = codecs.stack(with_component(gear, "minecraft:lock", lock.copy()), false)
+        if n > 40324 {
+            check(saved == none, "reject oversized lock with {n} entries before inventory sync")
+            if n == 40329 {
+                let predicate = parse("\{predicates:\{\"minecraft:container\":\{items:\{contains:[{lock.to_snbt()}]\}\}\}\}")!
+                check(codecs.component_error("minecraft:can_break", predicate) != none, "partial predicate has its own NBT quota")
+                let hover = with_component(parse(#"{action:"show_item",id:"test:gear"}"#)!, "test:raw", Nbt.List(entries.copy()))
+                let text = parse("\{text:\"outer\",hover_event:{hover.to_snbt()}\}")!
+                check(codecs.component_error("minecraft:custom_name", text) != none, "hover data counts toward the text quota")
+            }
+            continue
+        }
+        let stack = saved else panic("filtered lock within quota")
+        check(codecs.component(reload_stack(some(stack.copy()), codecs), "minecraft:lock") == some(lock), "archive retained on disk")
+        var w = Writer.new()
+        let id = ClientboundSetCursorItem.id(State.Play)
+        w.varint(id)
+        streams.write_stack(some(stack), Json.Null, regs, mut w)
+        check(w.problem() == none, "write lock at quota")
+        let packet = w.into_bytes()
+        for mapped in [false, true] {
+            var c = ConnHooks()
+            if mapped {
+                check(c.remap.set(REGISTRY_ITEM, swap(1, 9)) == 0, "map lock at quota")
+            }
+            var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!)
+            let item = if mapped { 9u8 } else { 1u8 }
+            check(rd.varint()! == id and rd.bytes(4)! == [1, item, 1, 0], "lock stack header")
+            check(rd.varint()! == codecs.builtin_id("data_component_type", "minecraft:lock")!, "lock type")
+            let wire = rd.nbt(Accounter.with_quota(DEFAULT_QUOTA))!
+            check(rd.left() == 0 and wire == with_component(parse(#"{}"#)!, "test:raw", Nbt.List(entries.copy())), "only synced data in lock")
+        }
     }
 }
 
