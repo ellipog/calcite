@@ -242,7 +242,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `service` | 5 | Another plugin called an exported service. The target is the service handle; the input starts with the function index. |
 | `async` | 6 | An async operation completed. The target is the callback number; read the result with `async_result`. |
 | `packet` | 7 | An intercepted packet. The target is the subscription handle; read it with `packet_read`. |
-| `config_task` | 8 | A configuration task step. The target is the config task handle and the input the client's custom payload, empty when the task starts. |
+| `config_task` | 8 | A configuration task step. The target is the task handle. At start, input is the client's NUL-separated channel list (possibly empty). On reply it is the channel as a protocol string followed by the payload. |
 
 ### MoveCause
 

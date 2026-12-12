@@ -14,6 +14,8 @@ import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
+import plugin.isolation.{Budget}
+import plugin.loader.{PluginHost, Settings}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, NetActions, NetHooks, NetPlugins, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, split_channels, split_host}
 import protocol.codec.{Codec}
@@ -32,6 +34,7 @@ import server.link.{Link}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
+import std.fs.{remove_dir_all, temp_dir}
 import std.net.{Net, Conn, Event}
 
 fn check(got: String, want: String, what: String) {
@@ -456,12 +459,19 @@ impl Rig {
 
 // A server with `hooks`, if any, and a client logged in, in configuration.
 fn joined(with: NetHooks?) -> Rig {
+    return connect(with, none)
+}
+
+fn connect(with: NetHooks?, host: own PluginHost?) -> Rig {
     let net = Net.new()!
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     var server = Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), World.defaults())
     if let h = with {
         server.set_net_hooks(h.copy())
+    }
+    if let plugins = host {
+        server.install_plugins(plugins)
     }
     let port = server.listen("127.0.0.1", 0)!
     let conn = net.connect("127.0.0.1", port)!
@@ -474,6 +484,64 @@ fn joined(with: NetHooks?) -> Rig {
     check(rig.client.next()[..2], "2:", "the login's finished")
     rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
     return rig
+}
+
+/// Exercise a loader-backed configuration task through the real socket and packet loop.
+pub fn loaded_tcp(host: own PluginHost) {
+    var rig = connect(none, some(host))
+    opening(mut rig, some(String("testmod:handshake")))
+    check(rig.client.next(), payload("testmod:handshake", "hello"), "loaded task's question")
+    check(rig.client.next(), "nothing", "waiting for the loaded task")
+    var live = 0u64
+    for slot in 0..16usize {
+        let handle = connection_handle(slot, 0).raw
+        if rig.server.plugin_send(handle, "unknown:channel", []) == STATUS_NOT_FOUND {
+            live = handle
+            break
+        }
+    }
+    yes(live != 0, "a live connection")
+    for scope in [1u32, 2] {
+        if let d = mut rig.server.driver {
+            let index = d.host.find("testmod")!
+            let out = d.host.call(index, "task", scope, Budget.Tick, 2, live, [])
+            yes(out.code() == STATUS_OK, "region/global handler")
+        }
+        rig.server.flush_plugin_posts()
+        rig.tick(50)
+        check(rig.client.next(), payload("testmod:handshake", "post"), "region/global payload")
+    }
+    rig.send(packet(ServerboundCustomPayload { channel: Identifier { namespace: "testmod", path: "handshake" }, payload: bytes("ok") }, State.Configuration))
+    rig.tick(50)
+    check(rig.client.next(), "3:", "the loaded task finished")
+    var driver = rig.server.driver.take()
+    var h = driver!.host.bindings.net_hooks()
+    var spent = ConnHooks { handle: connection_handle(0, 9).raw }
+    h.begin_configuration(mut spent)
+    if let d = mut driver {
+        d.host.new_tick()
+        let index = d.host.find("testmod")!
+        let ms = d.host.plugins[index].guard.budget_ms(Budget.Tick)
+        _ = d.host.plugins[index].guard.settle("spent", Budget.Tick, false, ms, some(0), none, u64.wrap(ms) * 1000000)
+    }
+    yes(h.next_task_with(mut driver, mut spent, 0) == TaskStep.Refused([]), "a skipped call can't start a negotiation")
+    if let d = mut driver {
+        d.host.new_tick()
+    }
+    var first = ConnHooks { handle: connection_handle(1, 10).raw }
+    var other = ConnHooks { handle: connection_handle(2, 11).raw }
+    h.begin_configuration(mut first)
+    h.begin_configuration(mut other)
+    yes(h.next_task_with(mut driver, mut first, 0) == TaskStep.Waiting, "first client waiting")
+    yes(h.next_task_with(mut driver, mut other, 0) == TaskStep.Waiting, "second client waiting")
+    // The fixture returns a failure for this reply and disables on its first fault.
+    let channel = Identifier { namespace: "testmod", path: "handshake" }
+    let failed = h.payload_with(mut driver, mut first, PROTOCOL_STATE_CONFIGURATION, channel, bytes("bad"), 1)
+    yes(failed == some(TaskStep.Refused([])) and first.running(h) == none, "failed task doesn't wait for timeout")
+    yes(other.owner_disabled(h, driver), "another in-flight negotiation lost its owner")
+    var later = ConnHooks { handle: connection_handle(3, 12).raw }
+    h.begin_configuration(mut later)
+    yes(h.next_task_with(mut driver, mut later, 2) == TaskStep.Done, "disabled plugin doesn't block later clients")
 }
 
 fn clientbound_id(state: State, name: String) -> usize {
@@ -511,6 +579,13 @@ fn over_tcp() {
     var plain = joined(none)
     opening(mut plain, none)
     check(plain.client.next(), "3:", "configuration ends")
+    let empty = temp_dir()!
+    let host = PluginHost.boot(Settings { dir: empty.copy(), cache: "" }, [], some(Shared(Registries { synced: [], builtin: [] })))
+    yes(host.load_order.is_empty() and not host.bindings.net_hooks().active(), "empty plugin directory")
+    var unmodded = connect(none, some(host))
+    opening(mut unmodded, none)
+    check(unmodded.client.next(), "3:", "same configuration with the empty production host")
+    remove_dir_all(empty)!
 
     // A modded client: the plugin's task asks, the client answers, and configuration goes on.
     var modded = joined(some(hooks(Scripted())))

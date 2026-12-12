@@ -26,19 +26,24 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, FEATURE_CORE, SCOPE_GLOBAL}
-import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, SCOPE_GLOBAL, SCOPE_NET}
+import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
-import plugin.host.{LogLine}
+import plugin.host.{Bindings, HostBox, LogLine, NetCall, collect_effects}
 import plugin.isolation.{Budget, Fault, Guard, Outcome}
 import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
+import plugin.net_hooks.{NetActions, NetPlugins}
 import plugin.source_compiler.{Request, calx_version, compile}
+import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
+import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import protocol.ids.{PROTOCOL_VERSION}
+import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
+import server.i18n.{Locale}
 import std.fs.{list}
-import std.panic.{pop_context}
+import std.panic.{Panic, pop_context}
 import std.path.{join}
 import std.plugin.{Stop}
 import std.time.{Instant}
@@ -70,6 +75,8 @@ pub struct Settings {
     pub calx: String = "calx"
     /// The features this host provides, one bit each.
     pub features: u64 = 1
+    pub wasm: WasmConfig? = none
+    pub locale: Locale = Locale.En
     /// Plugins `/quarantine` holds, which don't load.
     pub quarantined: List<String> = List<String>()
 }
@@ -186,6 +193,7 @@ pub enum Work {
 enum Backend {
     None
     Native(NativeLib)
+    Wasm(WasmPlugin, HostBox)
     Foreign(usize, u64)
 }
 
@@ -422,7 +430,11 @@ pub fn made_manifest(a: Artifact) -> Manifest {
 }
 
 /// The plugins, loaded or not, and everything else the host keeps about them.
+@handle
 pub struct PluginHost {
+    pub bindings: Bindings
+    wasm: WasmRuntime? = none
+    pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
     pub settings: Settings
     pub plugins: List<Plugin>
     /// Plugin IDs in the order they loaded.
@@ -433,16 +445,61 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
+    // Startup can return before or after Network takes ownership. Explicit shutdown
+    // drains load_order, so the fallback never unloads a plugin twice.
+    fn drop(mut self) {
+        self.shutdown()
+    }
+
     pub fn empty() -> PluginHost {
-        return PluginHost { settings: Settings {}, plugins: [] }
+        return PluginHost { settings: Settings {}, plugins: [], bindings: Bindings.empty(none) }
+    }
+
+    /// Only successfully loaded plugins contribute packs. Built-in IDs are already
+    /// fixed here, but pack-backed registries won't be numbered until selection.
+    pub fn before_packs(settings: own Settings) -> PluginHost {
+        return PluginHost.load(settings, [], none, true)
+    }
+
+    pub fn bind_registries(mut self, registries: Shared<Registries>) {
+        self.bindings.before_packs = false
+        self.bindings.vanilla = some(registries.copy())
+        self.freeze()
     }
 
     /// Finds, checks, orders, prepares and loads the plugins in `settings.dir`, with `runtimes`
     /// for those that aren't native.
     pub fn start(settings: own Settings, runtimes: own List<dyn Runtime>) -> PluginHost {
+        return PluginHost.boot(settings, runtimes, none)
+    }
+
+    pub fn boot(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?) -> PluginHost {
+        var host = PluginHost.load(settings, runtimes, vanilla)
+        host.freeze()
+        return host
+    }
+
+    fn freeze(mut self) {
+        var custom = self.bindings.custom.value.copy()
+        if let regs = self.bindings.vanilla {
+            custom.bind_packs(regs.value)
+        }
+        custom.freeze()
+        self.bindings.custom = Shared(custom)
+        var hooks = self.bindings.net_hooks()
+        hooks.freeze()
+        self.bindings.hooks = Shared(hooks.registered)
+    }
+
+    fn load(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
-        var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes }
+        var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS)
         let (found, unreadable) = discover(host.settings.dir.copy())
+        if before_packs and not found.is_empty() {
+            host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
+            host.bindings.before_packs = true
+        }
         var refused = 0usize
         for u in unreadable {
             let problem = match u {
@@ -578,6 +635,9 @@ impl PluginHost {
     fn prepare(self, candidates: mut List<Candidate>, load_order: List<usize>) {
         var needs_compiler = false
         for c in mut candidates {
+            if self.settings.wasm != none and (c.artifact.kind == Kind.Wasm or c.artifact.wasm) {
+                c.foreign = true
+            }
             for r in self.runtimes {
                 if r.accepts(c.artifact.copy()) {
                     c.foreign = true
@@ -636,9 +696,9 @@ impl PluginHost {
         // Only the selected owner takes an open heap. Release it before its guard
         // claims a slot, so the last slot always goes to the first ready plugin.
         var native: NativeLib? = none
+        let features = if c.manifest.protocol.is_empty() { self.settings.features & ~(1u64 << FEATURE_RAW_PACKETS) } else { self.settings.features }
         if let mapped = c.mapped.take() {
             let start = unsafe { Instant.now() }
-            let features = self.settings.features | (1u64 << u64(FEATURE_CORE))
             match mapped.start(c.granted, features) {
                 ok(lib) => native = some(lib),
                 err(e) => {
@@ -677,6 +737,19 @@ impl PluginHost {
                 }
                 break
             }
+            if not loaded and self.settings.wasm != none {
+                runtime = String("wasm")
+                match self.open_wasm(c.artifact, id, c.granted, budgets) {
+                    ok(instance) => {
+                        backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features))
+                        loaded = true
+                    },
+                    err(e) => {
+                        self.notices.push(Notice.Refused(id.copy(), Problem.LoadFailed(e)))
+                        return false
+                    },
+                }
+            }
             if not loaded {
                 self.notices.push(Notice.Refused(id.copy(), Problem.NoRuntime(String(c.artifact.kind.name()))))
                 return false
@@ -698,7 +771,8 @@ impl PluginHost {
             backend: backend,
             cache_entry: c.cache_entry.copy(),
         }
-        let out = invoke(mut p, mut self.runtimes, String("on_load"), Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        self.bindings.plugin = u32.wrap(self.plugins.len())
+        var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         p.load_micros = out.micros
         self.drain_logs(mut p)
         var ok_load = false
@@ -711,6 +785,10 @@ impl PluginHost {
             ok_load = true
         }
         if ok_load {
+            if let registration = out.effects.load.take() {
+                self.bindings.commit(registration)
+            }
+            self.posts.extend(out.effects.posts)
             p.enabled = true
             let total = p.ready_micros + p.load_micros
             self.notices.push(Notice.Loaded(id.copy(), "{p.manifest.version}", runtime, total))
@@ -725,11 +803,29 @@ impl PluginHost {
                     self.runtimes[r].unload(handle)
                     p.backend = Backend.None
                 },
+                Backend.Wasm(_, _) => p.backend = Backend.None,
                 _ => {},
             }
         }
         self.plugins.push(p)
         return ok_load
+    }
+
+    fn open_wasm(mut self, a: Artifact, id: String, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
+        if self.wasm == none {
+            let config = self.settings.wasm.copy() else fail id.copy()
+            self.wasm = some(match unsafe { WasmRuntime.open(config) } {
+                ok(runtime) => runtime,
+                err(e) => fail e.message(self.settings.locale),
+            })
+        }
+        let engine = self.wasm else fail id.copy()
+        let bytes = try wasm_bytes(a)
+        let limits = WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576 }
+        return match engine.load(id.copy(), bytes, granted, limits) {
+            ok(instance) => instance,
+            err(e) => fail e.message(self.settings.locale),
+        }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -749,12 +845,17 @@ impl PluginHost {
         if i >= self.plugins.len() or not self.plugins[i].enabled {
             return Outcome { status: none, fault: none, micros: 0 }
         }
-        let out = invoke(mut self.plugins[i], mut self.runtimes, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        self.bindings.plugin = u32.wrap(i)
+        let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
         if let f = out.fault {
             if f.disabled {
                 p.enabled = false
+                if let Backend.Wasm(_, _) = p.backend {
+                    p.backend = Backend.None
+                }
             }
             self.notices.push(Notice.Faulted(f.copy()))
         }
@@ -766,6 +867,7 @@ impl PluginHost {
     pub fn output(self, i: usize) -> List<u8> {
         return match self.plugins[i].backend {
             Backend.Native(lib) => lib.output(),
+            Backend.Wasm(_, host) => host.output(),
             _ => [],
         }
     }
@@ -839,7 +941,9 @@ impl PluginHost {
             at -= 1
             let i = self.find(self.load_order[at].copy()) else continue
             if self.plugins[i].enabled {
-                let out = invoke(mut self.plugins[i], mut self.runtimes, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                self.bindings.plugin = u32.wrap(i)
+                let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                self.posts.extend(out.effects.posts)
                 if let f = out.fault {
                     self.notices.push(Notice.Faulted(f.copy()))
                 }
@@ -873,6 +977,7 @@ impl PluginHost {
     fn drain_logs(mut self, p: mut Plugin) {
         let lines: List<LogLine> = match mut p.backend {
             Backend.Native(lib) => lib.take_logs(),
+            Backend.Wasm(_, host) => host.take_logs(),
             _ => [],
         }
         for l in lines {
@@ -926,7 +1031,7 @@ fn prepare_one(c: mut Candidate, s: Settings, calx_text: String) {
         },
         Kind.Bundle => {
             if not a.native_entry.is_empty() {
-                let to = join(join(join(s.cache.copy(), "bundles"), a.hash.copy()), "{target()}.{native_ext()}")
+                let to = join(join(join(s.cache.copy(), "bundles"), a.hash.copy()), "{native_target()}.{native_ext()}")
                 if let err(e) = extract_entry(a.copy(), a.native_entry.copy(), to.copy()) {
                     c.problem = some(match e {
                         ExtractError.Changed => Problem.BundleChanged(a.path.copy()),
@@ -1011,31 +1116,72 @@ fn build(c: mut Candidate, s: Settings, calx_text: String, dir: String) -> Nativ
 
 /// Runs `entry` of plugin `p` through its guard: an invocation begun in `scope` (the load flag if
 /// `load`), its call in its heap on `budget`, then the invocation ended.
-fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+fn invoke_wasm(wasm: mut WasmPlugin, api: mut (dyn HostV1)?, entry: Entry, call: EndpointCall) -> i32 ! PluginFault {
+    return match entry {
+        Entry.Load => try wasm.on_load(mut api, call.ctx),
+        Entry.Unload => try wasm.on_unload(mut api, call.ctx),
+        Entry.Call => try wasm.on_call(mut api, call),
+    }
+}
+
+fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
     let status_faults = entry == Entry.Call
     return match mut p.backend {
         Backend.Native(lib) => {
+            let state = lib.attach(bindings)
             let token = lib.begin(scope, load, input.copy()).raw
             let n = u32.wrap(input.len())
             let out = match entry {
                 Entry.Load => {
                     let at = lib.load_entry()
-                    p.guard.run(handler, budget, status_faults, || run_entry(at, token))
+                    p.guard.run(handler, budget, status_faults, || run_entry(at, token), state)
                 },
                 Entry.Unload => {
                     let at = lib.unload_entry()
                     if at == 0 {
                         Outcome { status: some(0), fault: none, micros: 0 }
                     } else {
-                        p.guard.run(handler, budget, status_faults, || run_entry(at, token))
+                        p.guard.run(handler, budget, status_faults, || run_entry(at, token), state)
                     }
                 },
                 Entry.Call => {
                     let at = lib.call_entry()
-                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n))
+                    p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state)
                 },
             }
             lib.end()
+            out
+        },
+        Backend.Wasm(wasm, host) => {
+            let ms = p.guard.budget_ms(budget)
+            if p.guard.disabled or ms <= 0 {
+                return Outcome { status: none, fault: none, micros: 0 }
+            }
+            let state = host.attach(bindings)
+            let ctx = host.begin(scope, load, input)
+            var api: (dyn HostV1)? = some(host.wasm_host())
+            push_plugin_context(p.manifest.id, handler)
+            let start = unsafe { Instant.now() }
+            wasm.limits.tick_ms = u32.wrap(ms)
+            let call = EndpointCall { ctx: ctx, kind: kind, target: subject, input_len: u32.wrap(input.len()) }
+            var returned: i32? = none
+            var stop: Stop? = none
+            match invoke_wasm(mut wasm, mut api, entry, call) {
+                ok(status) => returned = some(status),
+                err(f) => {
+                    let detail = Panic { message: f.what(Locale.En), location: "wasm", trace: "", thread: "", context: [] }
+                    stop = some(match f.kind {
+                        WasmFault.Fuel(_) | WasmFault.Time(_) => Stop.OutOfFuel(detail),
+                        _ => Stop.Panicked(detail),
+                    })
+                },
+            }
+            let effects = collect_effects(state)
+            host.end()
+            let ns = unsafe { Instant.now() }.nanos_since(start)
+            pop_context()
+            var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
+            if out.fault == none and out.code() >= 0 { out.effects = effects }
             out
         },
         Backend.Foreign(r, handle) => {
@@ -1057,5 +1203,31 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, handler: String, entry
             }
         },
         Backend.None => Outcome { status: none, fault: none, micros: 0 },
+    }
+}
+
+/// The network borrows the same loader that runs global callbacks and owns the guards.
+pub struct Driver {
+    pub host: PluginHost
+    state: u32 = 0
+}
+
+impl NetPlugins for Driver {
+    fn enabled(self, plugin: u32) -> bool {
+        return usize(plugin) < self.host.plugins.len() and self.host.plugins[usize(plugin)].enabled
+    }
+
+    fn in_state(mut self, state: u32) {
+        self.state = state
+    }
+
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        self.host.bindings.net = NetCall { connection: connection, state: self.state, kind: kind, target: target }
+        let out = self.host.call(usize(plugin), String("net"), SCOPE_NET, Budget.Tick, kind, target, input)
+        self.host.bindings.net = NetCall()
+        if out.fault != none or out.status == none or out.code() < 0 {
+            return NetActions { failed: true }
+        }
+        return out.effects.actions
     }
 }

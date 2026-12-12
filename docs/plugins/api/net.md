@@ -150,7 +150,7 @@ Returns 0 on success.
 
 ## custom_payload_send
 
-Sends a custom payload on a registered channel.
+Sends a custom payload on a registered channel. In region and global calls, success means queued, not delivered. After a successful invocation the network drops the payload if the connection is stale, the protocol state changed to one the channel does not support, or the client has not announced the channel in play.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
