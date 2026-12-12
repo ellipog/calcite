@@ -29,12 +29,14 @@ import server.client_ids.{client_explosion, client_falling_body, client_menu_slo
 import server.commands.{tree}
 import server.configuration.{Configuration}
 import server.log.{Entry}
+import server.network.{advancement_name, dialog_holder, named_weapon, shown_stack}
 import storage.entities.{EntityChunk, write_entities}
 import storage.world.{gzipped, read_gzipped}
+import world.advancements.{Advancement, Advancements, DisplayInfo, SentAdvancements}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
 import world.blocks.{STATE_COUNT, first_states}
 import world.body.{Body}
-import world.combat.{item_display_name}
+import world.combat.{item_display_name, stack_display_name}
 import world.effects.{effect_facts}
 import world.entity_data.{CLOUD_PARTICLE, DISPLAY_BLOCK_STATE, DISPLAY_TRANSLATION, EFFECT_PARTICLES, FRAME_ITEM, FRAME_ROTATION, HANGING_DIRECTION, SLEEPING_POS, Value, block_display_data, cloud_data, enderman_data, frame_data, villager_data, zombie_villager_data}
 import world.falling_block.{FallingBlock}
@@ -1202,6 +1204,13 @@ fn items() {
         let (status, _) = plugins.register(1, "test", key, String(name), bytes)
         check(status == 0, plugins.last_error)
     }
+    for name in ["custom_name", "item_name"] {
+        let definition = "\{components:\{\"minecraft:{name}\":{hover_text(true)}\}\}"
+        var bytes = List<u8>()
+        parse(definition)!.write_any(mut bytes)!
+        let (status, _) = plugins.register(1, "test", REGISTRY_ITEM, String(name), bytes)
+        check(status == 0, plugins.last_error)
+    }
     plugins.freeze()
     var extended = plugins.with_items(r)!.value.copy()
     // Append vanilla entries without changing the fixture's custom wire IDs.
@@ -1213,6 +1222,7 @@ fn items() {
     var predicates = Registry.new(Identifier.parse("data_component_predicate_type")!, false)
     predicates.add(Identifier.parse("container")!, none)
     predicates.add(Identifier.parse("bundle_contents")!, none)
+    predicates.add(Identifier.parse("written_book_content")!, none)
     extended.builtin.push(predicates)
     let bound = Shared(extended)
     var codecs = ItemCodecs.new(bound.copy())
@@ -1227,6 +1237,10 @@ fn items() {
     bundle_depth(mut codecs, streams, Loot.new(bound.copy()))
     lock_predicates(codecs, streams, bound.value)
     hover_items(codecs, streams, bound.value)
+    default_names(codecs)
+    book_predicates(codecs, streams, bound.value)
+    advancement_text(codecs, streams, bound)
+    dialog_entries(bound.value)
     let input = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8\}\}")!
     let saved = codecs.stack(input, false) else panic("custom NBT")
     check(codecs.max_stack_size(saved) == 12, "custom max stack")
@@ -1417,6 +1431,135 @@ fn bundle_depth(codecs: mut ItemCodecs, streams: Streams, loot: Loot) {
                 check(list.len() == 1 and list[0] == gear!, "depth 512 bundle survives player save")
             }
         }
+    }
+}
+
+// A nested hover, a removal and an addition, plus identical keys in opaque NBT.
+fn hover_text(local: bool) -> String {
+    let added = if local { "\"test:local\":8," } else { "" }
+    let removed = if local { "\"!test:local\":\{\}," } else { "" }
+    let inner = "\{text:\"inner\",hover_event:\{action:\"show_item\",id:\"test:gear\",components:\{{removed}\"test:speed\":7\}\}\}"
+    let patch = "\{{added}\"!test:speed\":\{\},\"minecraft:custom_name\":{inner},\"test:raw\":\{components:\{\"test:local\":42\}\}\}"
+    return "\{text:\"outer\",hover_event:\{action:\"show_item\",id:\"test:gear\",components:{patch}\}\}"
+}
+
+fn default_names(codecs: ItemCodecs) {
+    for name in ["custom_name", "item_name"] {
+        let stack = parse("\{id:\"test:{name}\",count:1\}")!
+        let custom = name == "custom_name"
+        let visible = Component.from_nbt(parse(hover_text(false))!)!
+        let want = stack_display_name(stack, visible, custom, none, false).to_nbt()
+        check(shown_stack(codecs, stack.copy()).to_nbt().java_equals(want), "filtered default {name}")
+        if custom {
+            check(named_weapon(some(stack.copy()), codecs)!.to_nbt().java_equals(want), "filtered default weapon")
+        }
+        check(codecs.default_component("test:{name}", "minecraft:{name}")!.java_equals(parse(hover_text(true))!), "default {name} unchanged")
+    }
+}
+
+fn book_predicates(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    for name in ["lock", "can_break", "can_place_on"] {
+        var encoded = List<List<u8>>()
+        for local in [true, false] {
+            let page = hover_text(local)
+            let pages = "\{contains:[{page}],count:[\{test:{page},count:1\}]\}"
+            let predicate = "\{predicates:\{\"minecraft:written_book_content\":\{pages:{pages}\}\}\}"
+            let input = parse("\{id:\"test:gear\",components:\{\"minecraft:{name}\":{predicate}\}\}")!
+            let saved = codecs.stack(input, false) else panic("saved {name} pages")
+            var w = Writer.new()
+            streams.write_stack(some(saved.copy()), Json.Null, regs, mut w)
+            check(w.problem() == none, "write {name} pages")
+            let packet = play(ClientboundSetCursorItem.id(State.Play), w.into_bytes())
+            check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet, "no-map {name} pages")
+            encoded.push(packet)
+            check(reload_stack(some(saved.copy()), codecs) == saved and saved.to_snbt().contains("\"!test:local\"") == local, "saved {name} pages intact")
+        }
+        check(encoded[0] == encoded[1], "filtered {name} pages")
+        var rd = Reader.new(encoded[0].copy())
+        _ = rd.varint()!
+        _ = rd.bytes(4)!
+        check(rd.varint()! == codecs.builtin_id("data_component_type", "minecraft:{name}")!, "book predicate type")
+        if name != "lock" {
+            check(rd.bytes(8)! == [1, 0, 0, 0, 0, 1, 1, 2], "written book partial stream")
+        }
+        let wire = rd.nbt(Accounter.unlimited())!.to_snbt()
+        check(rd.left() == 0 and wire.contains("contains") and wire.contains("test:local\":42") and wire.contains("test:speed\":7") and wire.contains("!test:speed"), "mixed {name} pages")
+    }
+}
+
+fn advancement_text(codecs: ItemCodecs, streams: Streams, regs: Shared<Registries>) {
+    let icon = parse(#"{id:"test:gear"}"#)!
+    let title = parse(hover_text(true))!
+    let desc = parse("\{text:\"description\",extra:[{hover_text(true)}]\}")!
+    let shown = DisplayInfo { title: title.copy(), description: desc.copy(), icon: icon.copy() }
+    let clean = DisplayInfo { title: parse(hover_text(false))!, description: parse("\{text:\"description\",extra:[{hover_text(false)}]\}")!, icon: icon }
+    var logs = List<Entry>()
+    let a = Advancements.made([Advancement { id: "test:display", display: some(shown.copy()) }], mut logs)
+    var w = Writer.new()
+    SentAdvancements.of(a, true, [0], [], [], true, streams, regs.value).write(mut w)
+    check(w.problem() == none, "write advancement display")
+    let packet = play(ClientboundUpdateAdvancements.id(State.Play), w.into_bytes())
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet, "no-map display")
+    for mapped in [false, true] {
+        var c = ConnHooks()
+        if mapped {
+            check(c.remap.set(REGISTRY_ITEM, swap(1, 200)) == 0, "map icon")
+        }
+        var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!)
+        _ = rd.varint()!
+        check(rd.bytes(2)! == [1, 1] and rd.string(32767)! == "test:display" and rd.bytes(2)! == [0, 1], "advancement header")
+        check(rd.nbt(Accounter.unlimited())!.java_equals(clean.title) and rd.nbt(Accounter.unlimited())!.java_equals(clean.description), "filtered advancement texts")
+        check(rd.varint()! == if mapped { 200 } else { 1 }, "recipient icon ID")
+    }
+    check(advancement_name(shown, some(regs.copy())).to_nbt().java_equals(advancement_name(clean, none).to_nbt()), "filtered announcement tooltip")
+    let kept = a.all[0].display.copy()!
+    check(kept.title == title and kept.description == desc, "advancement definition unchanged")
+}
+
+fn dialog_entries(regs: Registries) {
+    let packs: List<KnownPack?> = [some(KnownPack { namespace: "minecraft", id: "core", version: "26.4" })]
+    let item = "\{id:\"test:gear\",components:\{\"test:local\":8,\"test:speed\":3,\"minecraft:custom_name\":{hover_text(true)}\}\}"
+    let dialog = "\{type:\"minecraft:notice\",title:{hover_text(true)},body:[\{type:\"minecraft:item\",item:{item}\}]\}"
+    let particle = "\{type:\"minecraft:item\",item:{item}\}"
+    let biome = "\{attributes:\{\"minecraft:visual/ambient_particles\":\{modifier:\"append\",argument:[\{particle:{particle},probability:1.0f\}]\}\}\}"
+    let timeline = "\{tracks:\{\"minecraft:visual/default_dripstone_particle\":\{keyframes:[\{ticks:1,value:{particle}\}]\}\}\}"
+    let tool = "\{type:\"minecraft:match_tool\",predicate:{item}\}"
+    let entity = "\{type:\"minecraft:entity_properties\",predicate:\{\"minecraft:equipment\":\{head:{item}\}\}\}"
+    let conditional = "\{effect:\{type:\"minecraft:spawn_particles\",particle:{particle}\},requirements:\{type:\"minecraft:all_of\",terms:[{tool},{entity}]\}\}"
+    let enchantment = "\{description:{hover_text(true)},effects:\{\"minecraft:tick\":[{conditional}]\}\}"
+    let archetype = "\{location_based_effects:[{conditional}]\}"
+    let described = "\{description:{hover_text(true)}\}"
+    let painting = "\{title:{hover_text(true)},author:{hover_text(true)}\}"
+    let chat = "\{chat:\{style:{hover_text(true)}\}\}"
+    for (key, source) in [
+        ("dialog", dialog), ("instrument", described), ("painting_variant", painting), ("chat_type", chat),
+        ("enchantment", enchantment), ("sulfur_cube_archetype", archetype), ("worldgen/biome", biome), ("timeline", timeline),
+    ] {
+        var registry = Registry.new(Identifier.parse(String(key))!, true)
+        var bytes = List<u8>()
+        parse(source)!.write_any(mut bytes)!
+        registry.add(Identifier.parse("test:known")!, some(0))
+        registry.add(Identifier.parse("test:other")!, none)
+        registry.contents = [bytes.copy(), bytes.copy()]
+        let r = Registries { synced: [registry], builtin: [], item_extensions: regs.item_extensions.copy() }
+        let config = Configuration.new("calcite", [], [], r, packs)
+        let expected = parse(source.replace("\"test:local\":8,", "").replace("\"!test:local\":\{\},", ""))!
+        if key == "dialog" {
+            let shared = some(Shared(r.copy()))
+            check(dialog_holder(parse(source)!, shared).inline!.java_equals(expected), "filtered inline dialog")
+            check(dialog_holder(Nbt.Str("test:other"), shared).id == 2, "registered dialog ID")
+        }
+        for known in [true, false] {
+            var rd = Reader.new(if known { config.synced[0].copy() } else { config.full[0].copy() })
+            check(rd.varint()! == ClientboundRegistryData.id(State.Configuration), "registry packet")
+            let data = ClientboundRegistryData.read(mut rd)!
+            check(rd.left() == 0 and data.entries.len() == 2 and (data.entries[0].data == none) == known, "known {key}")
+            check(data.entries[1].data.copy()!.java_equals(expected), "filtered nonomitted {key}")
+            if not known {
+                check(data.entries[0].data.copy()!.java_equals(expected), "filtered full {key}")
+            }
+        }
+        check(r.synced[0].contents == [bytes.copy(), bytes.copy()], "saved {key} entries unchanged")
     }
 }
 

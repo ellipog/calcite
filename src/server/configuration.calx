@@ -14,6 +14,7 @@ import chat.component.{Component}
 import java.uri.{Uri}
 import java.uuid.{Uuid}
 import json.tree.{parse}
+import nbt.tag.{Accounter, read_any}
 import pack.resources.{KnownPack}
 import plugin.registries.{PluginRegistries, REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundCustomPayload, ClientboundServerLinks, ClientboundUpdateTags, LinkKind, RegistryTags, ServerLink, TagIds}
@@ -22,6 +23,7 @@ import protocol.state.{State}
 import protocol.wire.{MAX_STRING, Packet, Reader, Wire, Writer, write_packet}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
+import registry.streams.{WirePart, filter_wire, has_components, write_filtered}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import server.properties.{ServerProperties}
@@ -479,6 +481,22 @@ fn packet<T: Wire + Packet>(p: T) -> List<u8> {
     return w.into_bytes()
 }
 
+// Only network codecs with typed text or item fields need to inspect cached NBT.
+fn registry_part(name: Identifier, registries: Registries) -> WirePart? {
+    if not has_components(registries) or name.namespace != "minecraft" {
+        return none
+    }
+    return match name.path {
+        "dialog" => some(WirePart.Dialog),
+        "chat_type" => some(WirePart.ChatType),
+        "painting_variant" => some(WirePart.Painting),
+        "instrument" | "jukebox_song" | "trim_material" | "trim_pattern" => some(WirePart.Described),
+        "enchantment" | "sulfur_cube_archetype" => some(WirePart.Enchantment),
+        "worldgen/biome" | "dimension_type" | "timeline" => some(WirePart.Environment),
+        _ => none,
+    }
+}
+
 // Each synchronized registry's `registry_data`, its entries in ID order, even a registry with
 // none, as vanilla's `packRegistries` sends them: an entry by its name alone if `known`, as the
 // client has every known pack, and it's from one, or else with its contents. The packet is
@@ -488,6 +506,7 @@ fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool
     let id = ClientboundRegistryData.id(State.Configuration)
     var out = List<List<u8>>()
     for r in registries.synced {
+        let part = registry_part(r.name, registries)
         var w = Writer.new()
         w.varint(id)
         r.name.write(mut w)
@@ -504,7 +523,11 @@ fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool
                     for e in plugins.value.custom(key) {
                         extra.string(e.name, MAX_STRING)
                         extra.bool(true)
-                        extra.nbt(e.definition)
+                        if let typed = part {
+                            write_filtered(e.definition, typed, registries, mut extra)
+                        } else {
+                            extra.nbt(e.definition)
+                        }
                         if let problem = extra.problem() {
                             fail problem
                         }
@@ -524,6 +547,18 @@ fn registry_packets(registries: Registries, packs: List<KnownPack?>, known: bool
                 w.bool(false)
             } else {
                 w.bool(true)
+                if let typed = part {
+                    var at: usize = 0
+                    var acc = Accounter.unlimited()
+                    var entry = match read_any(r.contents[k], mut at, mut acc) {
+                        ok(t) => t,
+                        err(e) => fail e.message,
+                    }
+                    if filter_wire(mut entry, typed, registries) {
+                        w.nbt(entry)
+                        continue
+                    }
+                }
                 w.raw(r.contents[k])
             }
         }

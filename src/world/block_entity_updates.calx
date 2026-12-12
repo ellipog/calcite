@@ -24,6 +24,8 @@ module world.block_entity_updates
 import nbt.tag.{Tag}
 import protocol.play.{BlockEntityInfo}
 import registry.builtin.{builtin_entries}
+import registry.components.{ItemCodecs}
+import registry.streams.{WirePart}
 import server.log.{Entry}
 import world.pos.{BlockPos}
 
@@ -217,13 +219,13 @@ const BLOCK_ENTITY_CLASSES: [(str, str); 49] = [
 /// of those whose block is a trial spawner that's active, and `hits` the side each brushable block
 /// being brushed was first brushed from, which its update tag holds (CAL-747). One of a type the
 /// registry hasn't isn't sent.
-pub fn block_entity_infos(map: OpenHashMap<BlockPos, Tag>, active: Set<i64>, hits: Map<i64, i32>, ids: OpenHashMap<String, i32>) -> List<BlockEntityInfo> {
+pub fn block_entity_infos(map: OpenHashMap<BlockPos, Tag>, active: Set<i64>, hits: Map<i64, i32>, ids: OpenHashMap<String, i32>, items: Shared<ItemCodecs>?) -> List<BlockEntityInfo> {
     var out = List<BlockEntityInfo>()
     for (pos, saved) in map {
         let tags = compound_of(saved) else continue
         let kind = text_at(tags, "id") else continue
         let id = ids.get(kind) else continue
-        var update = update_tag(kind.copy(), tags, active.contains(pos.pack()))
+        var update = update_tag(kind.copy(), tags, active.contains(pos.pack()), items)
         if kind == "minecraft:brushable_block" {
             if let hit = hits.get(pos.pack()) {
                 update = with_hit_direction(update, hit)
@@ -268,7 +270,59 @@ pub fn with_hit_direction(update: own JavaHashMap<String, Tag>, hit: i32) -> Jav
 
 /// The update tag of the block entity of type `kind` that saved `saved`, as its class's
 /// `getUpdateTag` writes it; `active` for a trial spawner whose block's state is active.
-pub fn update_tag(kind: String, saved: JavaHashMap<String, Tag>, active: bool) -> JavaHashMap<String, Tag> {
+pub fn update_tag(kind: String, saved: JavaHashMap<String, Tag>, active: bool, items: Shared<ItemCodecs>?) -> JavaHashMap<String, Tag> {
+    var update = update_fields(kind, saved, active)
+    filter_update_fields(kind, mut update, items)
+    return update
+}
+
+/// Only fields read with item, component or text codecs. Spawn data and other custom NBT
+/// are opaque, even when they contain keys with the same names.
+pub fn filter_update_fields(kind: String, update: mut JavaHashMap<String, Tag>, items: Shared<ItemCodecs>?) {
+    let codecs = items else return
+    if not codecs.value.has_wire_filters() {
+        return
+    }
+    match kind {
+        "minecraft:campfire" | "minecraft:shelf" => filter_field(mut update, "Items", WirePart.Template, codecs.value),
+        "minecraft:brushable_block" => filter_field(mut update, "item", WirePart.Template, codecs.value),
+        "minecraft:decorated_pot" => {
+            filter_field(mut update, "item", WirePart.Template, codecs.value)
+            filter_field(mut update, "sherds", WirePart.Decorations, codecs.value)
+        },
+        "minecraft:vault" => filter_field(mut update, "shared_data", WirePart.VaultShared, codecs.value),
+        "minecraft:sign" | "minecraft:hanging_sign" => {
+            filter_field(mut update, "front_text", WirePart.Sign, codecs.value)
+            filter_field(mut update, "back_text", WirePart.Sign, codecs.value)
+        },
+        "minecraft:banner" => {
+            filter_field(mut update, "components", WirePart.Components, codecs.value)
+            filter_field(mut update, "CustomName", WirePart.Text, codecs.value)
+        },
+        "minecraft:beacon" => {
+            filter_field(mut update, "lock", WirePart.Matcher, codecs.value)
+            filter_field(mut update, "CustomName", WirePart.Text, codecs.value)
+        },
+        "minecraft:skull" => filter_field(mut update, "custom_name", WirePart.Text, codecs.value),
+        "minecraft:test_instance_block" => {
+            filter_field(mut update, "data", WirePart.ErrorMessage, codecs.value)
+            filter_field(mut update, "errors", WirePart.TestMarker, codecs.value)
+        },
+        "minecraft:command_block" => {
+            filter_field(mut update, "CustomName", WirePart.Text, codecs.value)
+            filter_field(mut update, "LastOutput", WirePart.Text, codecs.value)
+        },
+        _ => {},
+    }
+}
+
+fn filter_field(update: mut JavaHashMap<String, Tag>, key: str, part: WirePart, items: ItemCodecs) {
+    if update.contains(key) {
+        items.filter_update(mut update[key], part)
+    }
+}
+
+fn update_fields(kind: String, saved: JavaHashMap<String, Tag>, active: bool) -> JavaHashMap<String, Tag> {
     var out = JavaHashMap<String, Tag>()
     for name in ["minecraft:beacon", "minecraft:conduit", "minecraft:creaking_heart", "minecraft:decorated_pot", "minecraft:jigsaw", "minecraft:piston", "minecraft:sign", "minecraft:hanging_sign", "minecraft:skull", "minecraft:structure_block", "minecraft:test_block", "minecraft:test_instance_block", "minecraft:end_gateway"] {
         if kind == String(name) {

@@ -1206,8 +1206,8 @@ impl Streams {
                         w.refuse("no component test {k}")
                         return
                     }
-                    if k == "minecraft:container" or k == "minecraft:bundle_contents" {
-                        write_filtered(m[k], WirePart.Contents, r, mut w)
+                    if let part = predicate_part(k) {
+                        write_filtered(m[k], part, r, mut w)
                     } else {
                         w.nbt(m[k])
                     }
@@ -1866,9 +1866,21 @@ fn synced_predicate(r: Registries, key: String) -> bool {
 
 // Predicates and hover items travel as NBT, bypassing write_exact and write_patch.
 // Only follow codec fields: an opaque payload can itself look like text or an item.
-enum WirePart {
+pub enum WirePart {
     Text
     Hover
+    ChatType
+    Decoration
+    Environment
+    Attributes
+    Particle
+    Enchantment
+    Effects
+    Conditional
+    Effect
+    Condition
+    EntityTest
+    Equipment
     DialogAction
     Dialog
     DialogField
@@ -1887,44 +1899,62 @@ enum WirePart {
     Contents
     Collection
     Count
+    WrittenPredicate
+    Pages
+    PageCount
     Slot
     Decorations
+    VaultShared
+    ErrorMessage
+    TestMarker
 }
 
-fn has_components(r: Registries) -> bool {
+fn predicate_part(key: String) -> WirePart? {
+    return match key {
+        "minecraft:container" | "minecraft:bundle_contents" => some(WirePart.Contents),
+        "minecraft:written_book_content" => some(WirePart.WrittenPredicate),
+        _ => none,
+    }
+}
+
+pub fn has_components(r: Registries) -> bool {
     let ext = r.item_extensions else return false
     return not ext.value.components.is_empty()
 }
 
-fn write_filtered(value: Tag, part: WirePart, r: Registries, w: mut Writer) {
+pub fn write_filtered(value: Tag, part: WirePart, r: Registries, w: mut Writer) {
     if not has_components(r) {
         w.nbt(value)
         return
     }
     var wire = value.copy()
-    filter_wire(mut wire, part, r)
+    _ = filter_wire(mut wire, part, r)
     w.nbt(wire)
 }
 
-/// Filter a server-generated hover template before its display name and patch are copied.
-pub fn tooltip_stack(stack: own Tag, r: Registries) -> Tag {
-    var wire = stack
+/// Filter an outgoing copy, never the server's definition or saved value.
+pub fn for_wire(value: own Tag, part: WirePart, r: Registries) -> Tag {
+    var wire = value
     if has_components(r) {
-        filter_wire(mut wire, WirePart.Template, r)
+        _ = filter_wire(mut wire, part, r)
     }
     return wire
 }
 
-fn filter_wire(value: mut Tag, part: WirePart, r: Registries) {
+/// Returns whether a component was removed so cached NBT can otherwise go out verbatim.
+pub fn filter_wire(value: mut Tag, part: WirePart, r: Registries) -> bool {
+    var changed = false
     if let Tag.List(entries) = mut value {
         for entry in mut entries {
-            filter_wire(mut entry, part, r)
+            if filter_wire(mut entry, part, r) {
+                changed = true
+            }
         }
-        return
+        return changed
     }
-    let Tag.Compound(fields) = mut value else return
+    let Tag.Compound(fields) = mut value else return false
     if part == WirePart.Hover and not fields.contains("action") {
-        return
+        return false
     }
     var keys = List<String>()
     for (key, _) in fields {
@@ -1933,6 +1963,7 @@ fn filter_wire(value: mut Tag, part: WirePart, r: Registries) {
     for key in keys {
         if (part == WirePart.Components and not synced_component(r, key)) or (part == WirePart.Predicates and not synced_predicate(r, key)) {
             _ = fields.remove(key)
+            changed = true
             continue
         }
         let child = match part {
@@ -1948,6 +1979,64 @@ fn filter_wire(value: mut Tag, part: WirePart, r: Registries) {
                 "show_entity" => if key == "name" { WirePart.Text } else { continue },
                 _ => continue,
             },
+            WirePart.ChatType => if key == "chat" or key == "narration" { WirePart.Decoration } else { continue },
+            WirePart.Decoration => if key == "style" { WirePart.Text } else { continue },
+            WirePart.Environment => if key == "attributes" or key == "tracks" { WirePart.Attributes } else { continue },
+            WirePart.Attributes => match key {
+                "minecraft:visual/default_dripstone_particle" | "minecraft:visual/ambient_particles" => WirePart.Particle,
+                _ => continue,
+            },
+            // An attribute can be a direct particle, an ambient list, a modifier argument
+            // or a timeline track. Only the item particle has an item template.
+            WirePart.Particle => match key {
+                "keyframes" | "value" | "argument" | "particle" => WirePart.Particle,
+                "item" if fields.contains("type") and text_of(fields["type"]) == "minecraft:item" => WirePart.Template,
+                _ => continue,
+            },
+            WirePart.Enchantment => match key {
+                "description" => WirePart.Text,
+                "effects" => WirePart.Effects,
+                "location_based_effects" => WirePart.Conditional,
+                _ => continue,
+            },
+            WirePart.Effects => WirePart.Conditional,
+            WirePart.Conditional => match key {
+                "effect" => WirePart.Effect,
+                "requirements" => WirePart.Condition,
+                _ => continue,
+            },
+            WirePart.Effect => match key {
+                "effects" => WirePart.Effect,
+                "particle" | "small_particle" | "large_particle" | "block_particles" => WirePart.Particle,
+                _ => continue,
+            },
+            WirePart.Condition => match key {
+                "term" | "terms" => WirePart.Condition,
+                "components" => WirePart.Components,
+                "predicates" => WirePart.Predicates,
+                "predicate" if fields.contains("type") => match text_of(fields["type"]) {
+                    "minecraft:match_tool" => WirePart.Matcher,
+                    "minecraft:entity_properties" | "minecraft:location_check" | "minecraft:damage_source_properties" => WirePart.EntityTest,
+                    _ => continue,
+                },
+                "value" if fields.contains("attribute") => match text_of(fields["attribute"]) {
+                    "minecraft:visual/default_dripstone_particle" | "minecraft:visual/ambient_particles" => WirePart.Particle,
+                    "minecraft:gameplay/bed_rule" | "minecraft:gameplay/straw_bed_rule" => WirePart.ErrorMessage,
+                    _ => continue,
+                },
+                _ => continue,
+            },
+            WirePart.EntityTest => match key {
+                "minecraft:components" => WirePart.Components,
+                "minecraft:predicates" => WirePart.Predicates,
+                "minecraft:equipment" | "minecraft:slots" => WirePart.Equipment,
+                "block" => WirePart.Matcher,
+                "minecraft:vehicle" | "minecraft:passenger" | "minecraft:targeted_entity" | "direct_entity" | "source_entity" => WirePart.EntityTest,
+                "minecraft:location" | "minecraft:stepping_on" | "minecraft:movement_affected_by" => WirePart.EntityTest,
+                "minecraft:type_specific/player" | "looking_at" | "minecraft:type_specific/lightning" | "entity_struck" => WirePart.EntityTest,
+                _ => continue,
+            },
+            WirePart.Equipment => WirePart.Matcher,
             WirePart.DialogAction => if key == "dialog" { WirePart.Dialog } else { continue },
             WirePart.Dialog => match key {
                 "title" | "external_title" => WirePart.Text,
@@ -1990,9 +2079,9 @@ fn filter_wire(value: mut Tag, part: WirePart, r: Registries) {
             WirePart.Trim => if key == "material" or key == "pattern" { WirePart.Described } else { continue },
             WirePart.Described => if key == "description" { WirePart.Text } else { continue },
             WirePart.Painting => if key == "title" or key == "author" { WirePart.Text } else { continue },
-            WirePart.Predicates => match key {
-                "minecraft:container" | "minecraft:bundle_contents" => WirePart.Contents,
-                _ => continue,
+            WirePart.Predicates => match predicate_part(key) {
+                some(p) => p,
+                none => continue,
             },
             WirePart.Contents => if key == "items" { WirePart.Collection } else { continue },
             WirePart.Collection => match key {
@@ -2001,14 +2090,27 @@ fn filter_wire(value: mut Tag, part: WirePart, r: Registries) {
                 _ => continue,
             },
             WirePart.Count => if key == "test" { WirePart.Matcher } else { continue },
+            WirePart.WrittenPredicate => if key == "pages" { WirePart.Pages } else { continue },
+            WirePart.Pages => match key {
+                "contains" => WirePart.Text,
+                "count" => WirePart.PageCount,
+                _ => continue,
+            },
+            WirePart.PageCount => if key == "test" { WirePart.Text } else { continue },
+            WirePart.VaultShared => if key == "display_item" { WirePart.Template } else { continue },
+            WirePart.ErrorMessage => if key == "error_message" { WirePart.Text } else { continue },
+            WirePart.TestMarker => if key == "text" { WirePart.Text } else { continue },
             WirePart.Slot => if key == "item" { WirePart.Template } else { continue },
             WirePart.Decorations => match key {
                 "back" | "left" | "right" | "front" => WirePart.Template,
                 _ => continue,
             },
         }
-        filter_wire(mut fields[key], child, r)
+        if filter_wire(mut fields[key], child, r) {
+            changed = true
+        }
     }
+    return changed
 }
 
 // What `IdMap.byIdOrThrow` throws for an ID that isn't there.

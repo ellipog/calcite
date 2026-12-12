@@ -63,7 +63,7 @@ import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.tags.{TagFiles, build_tags, tag_entries}
-import registry.streams.{Streams}
+import registry.streams.{Streams, WirePart, for_wire}
 import random.source.{RandomSource, shuffle}
 import random.taped.{TapedRandom}
 import resources.identifier.{Identifier}
@@ -2494,7 +2494,7 @@ fn shown_may_invalidate_followers(w: Shown) -> bool {
 // `ItemStack.getDisplayName` of `stack`, as `ItemStack.CODEC` writes it, with the items' codecs
 // `items` (CAL-165): its name, `getHoverName`, its custom name, in italics, else a written book's
 // title, else its item's name, `getName`; in its rarity's color, raised where it's enchanted.
-fn shown_stack(items: ItemCodecs, saved: own Tag) -> Component {
+pub fn shown_stack(items: ItemCodecs, saved: own Tag) -> Component {
     let stack = items.for_tooltip(saved)
     // An empty stack's, air's: no custom name, as it has no components, but its item's own name,
     // `AirItem.getName`, from the item's components; in brackets with no color and nothing to
@@ -2506,7 +2506,7 @@ fn shown_stack(items: ItemCodecs, saved: own Tag) -> Component {
     }
     var hover = item_name(items, stack.copy())
     var custom = false
-    if let named = items.component(stack.copy(), String("minecraft:custom_name")) {
+    if let named = items.tooltip_text(stack, "minecraft:custom_name") {
         custom = true
         match Component.from_nbt(named) {
             ok(c) => hover = c,
@@ -2615,7 +2615,7 @@ fn item_name(items: ItemCodecs, stack: Tag) -> Component {
             return Component.translatable("item.minecraft.shield.{color}", [])
         }
     }
-    if let named = items.component(stack, String("minecraft:item_name")) {
+    if let named = items.tooltip_text(stack, "minecraft:item_name") {
         match Component.from_nbt(named) {
             ok(c) => return c,
             err(_) => {},
@@ -20760,8 +20760,7 @@ impl Network {
     fn grant(mut self, con: mut Connection, a: Advancements, at: usize) {
         self.clear_tick_followers()
         self.reward(mut con, a, at)
-        let adv = a.all[at].copy()
-        if let shown = adv.display {
+        if let shown = a.all[at].display.copy() {
             if shown.announce and self.world.show_advancement_messages {
                 let frame = if shown.frame == 1 {
                     "challenge"
@@ -20770,7 +20769,7 @@ impl Network {
                 } else {
                     "task"
                 }
-                let name = advancement_name(shown)
+                let name = advancement_name(shown, self.world.registries)
                 if let profile = con.profile.copy() {
                     // Everyone's told, the player too, who's among them.
                     let message = Component.translatable("chat.type.advancement.{frame}", [self.player_name(profile), name])
@@ -64929,14 +64928,8 @@ impl Network {
                     }
                 }
             } else if action == "show_dialog" {
-                var holder = DialogHolder {}
-                if let Tag.Str(id) = event.find("dialog") {
-                    holder.id = self.dialog_id(id.copy()) + 1
-                } else if let other = event.find("dialog") {
-                    holder.inline = some(other.copy())
-                } else {
-                    continue
-                }
+                let dialog = event.find("dialog") else continue
+                let holder = dialog_holder(dialog, self.world.registries)
                 self.send(mut con, ClientboundShowDialog { dialog: holder }, State.Play)
             }
         }
@@ -88194,10 +88187,7 @@ impl Network {
         }
         var holder = DialogHolder {}
         if let d = shown {
-            match d {
-                Tag.Str(id) => holder.id = self.dialog_id(id.copy()) + 1,
-                other => holder.inline = some(other.copy()),
-            }
+            holder = dialog_holder(d, self.world.registries)
         }
         for slot in who {
             var con = self.connections[slot].take() else continue
@@ -88217,23 +88207,6 @@ impl Network {
         }
         self.success(source, said, true)
         return count
-    }
-
-    // The network ID of the dialog called `id` in the synced `dialog` registry, its place there
-    // (CAL-165); the argument found it there, so it's there.
-    fn dialog_id(self, id: String) -> i32 {
-        if let r = self.world.registries {
-            if let at = r.value.find(String("dialog")) {
-                var i = 0
-                for e in r.value.synced[at].entries {
-                    if e.to_string() == id {
-                        return i
-                    }
-                    i += 1
-                }
-            }
-        }
-        return 0
     }
 
     // `stopwatch` as `StopwatchCommand` runs it (CAL-165), by the server's millisecond clock,
@@ -91292,7 +91265,7 @@ impl Network {
                 chosen.push(i)
             }
         }
-        let shown_one = advancement_holder_name(shared.value, chosen[0])
+        let shown_one = advancement_holder_name(shared.value, chosen[0], self.world.registries)
         if let c = criterion {
             let at = chosen[0]
             var has = false
@@ -116338,11 +116311,28 @@ const PLAYERS: i32 = 7
 // `SoundSource.RECORDS`, an instrument's sounds' (CAL-214).
 const RECORDS: i32 = 2
 
+/// Commands and sign clicks can show a registered dialog by ID or send its contents inline.
+pub fn dialog_holder(dialog: Tag, registries: Shared<Registries>?) -> DialogHolder {
+    if let Tag.Str(id) = dialog {
+        if let r = registries {
+            if let at = r.value.find("dialog") {
+                return DialogHolder { id: (r.value.synced[at].id_named(id) ?? 0) + 1 }
+            }
+        }
+        return DialogHolder { id: 1 }
+    }
+    let inline = match registries {
+        some(r) => for_wire(dialog.copy(), WirePart.Dialog, r.value),
+        none => dialog.copy(),
+    }
+    return DialogHolder { inline: some(inline) }
+}
+
 // The advancement `i`'s name, `Advancement.name`: how it's shown in chat, `advancement_name`,
 // or, where it isn't shown, its ID.
-fn advancement_holder_name(a: Advancements, i: usize) -> Component {
+fn advancement_holder_name(a: Advancements, i: usize, registries: Shared<Registries>?) -> Component {
     if let shown = a.all[i].display.copy() {
-        return advancement_name(shown)
+        return advancement_name(shown, registries)
     }
     return Component.literal(a.all[i].id.copy())
 }
@@ -116366,13 +116356,18 @@ fn next_double_between(random: mut LegacyRandom, low: f64, high: f64) -> f64 {
 // An advancement's name in chat, `Advancement.decorateName` of how it's shown, `shown`: its
 // title in square brackets, in its frame's colour, green, or dark purple for a challenge, which
 // hovered shows its title in that colour, unless it has its own, a line and its description.
-fn advancement_name(shown: DisplayInfo) -> Component {
+pub fn advancement_name(shown: own DisplayInfo, registries: Shared<Registries>?) -> Component {
     let colour = if shown.frame == 1 { "dark_purple" } else { "green" }
-    let title = match Component.from_nbt(shown.title) {
+    var display = shown
+    if let r = registries {
+        display.title = for_wire(display.title, WirePart.Text, r.value)
+        display.description = for_wire(display.description, WirePart.Text, r.value)
+    }
+    let title = match Component.from_nbt(display.title) {
         ok(c) => c,
         err(_) => Component.literal(String()),
     }
-    let description = match Component.from_nbt(shown.description) {
+    let description = match Component.from_nbt(display.description) {
         ok(c) => c,
         err(_) => Component.literal(String()),
     }
@@ -118312,10 +118307,10 @@ fn vanishing(items: ItemCodecs, stack: Tag) -> bool {
 }
 
 // `weapon_name` with the items' codecs `items` (CAL-159).
-fn named_weapon(held: own Tag?, items: ItemCodecs) -> Component? {
+pub fn named_weapon(held: own Tag?, items: ItemCodecs) -> Component? {
     let saved = held else return none
     let stack = items.for_tooltip(saved)
-    let custom = items.component(stack.copy(), String("minecraft:custom_name")) else return none
+    let custom = items.tooltip_text(stack, "minecraft:custom_name") else return none
     let name = match Component.from_nbt(custom) {
         ok(c) => c,
         err(_) => return none,
