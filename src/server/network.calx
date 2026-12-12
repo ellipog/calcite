@@ -880,6 +880,8 @@ struct Player {
     // `attackStrengthTicker`, and what was there as it last looked, `lastItemInMainHand` (D416).
     attack_ticker: i32 = 0
     last_main_hand: Tag? = none
+    // Unlike the villager's item observation, count identical replacements too.
+    hand_epoch: u64 = 0
     // Which stack their main hand holds, as vanilla's objects tell one from another, which a
     // villager showing its trades keeps hold of, `playerItemStack` (CAL-1308): a number for it,
     // the last given and the hotbar slot it was in; its item by its name's hash as last looked,
@@ -1964,6 +1966,7 @@ struct Shooter {
     may_build: bool = true
     mob: bool = false
     remote: bool = false
+    hand_epoch: u64 = 0
     // A mob's kind, `world.mob`'s, -1 for what isn't one (CAL-401).
     species: i32 = -1
     living: (i64, i64)? = none
@@ -27549,6 +27552,7 @@ impl Network {
         let random = c.player.random ?? LegacyRandom.new(self.entity_seed(id))
         let luck = f32.nearest(c.player.attributes.value(attribute_id(String("luck")) ?? 0))
         by.remote = true
+        by.hand_epoch = c.player.hand_epoch
         self.shooter_ids.insert((d, by.player!), id)
         self.shooter_gear.insert((d, id), ShooterGear { by: some(Box(by)), worn: worn, me: me, at: (c.player.x, c.player.y, c.player.z), random: random, luck: luck })
         self.connections[slot] = some(c)
@@ -27713,7 +27717,10 @@ impl Network {
                 let s = slot else return
                 self.target_hit(s, level, projectile, hit, strength)
             },
-            ShooterEffect.Wear(amount) => {
+            ShooterEffect.Wear(held, epoch, amount) => {
+                if not self.owner_holds(d, recipient, held, epoch) {
+                    return
+                }
                 let es = self.take_entities(d)
                 let back = self.owner_hand_worn(es, d, recipient, amount)
                 self.put_entities(d, back)
@@ -27975,7 +27982,14 @@ impl Network {
         }
         let es = self.take_entities(d)
         let back = match effect {
-            AreaEffect.PlayerHurt(_, _, _, _) | AreaEffect.MobHit(_) | AreaEffect.Smash(_, _) | AreaEffect.Callback(_, _, _) | AreaEffect.Aura(_, _, _) => es,
+            AreaEffect.PlayerHurt(_, _, _, _) | AreaEffect.MobHit(_) | AreaEffect.Callback(_, _, _) | AreaEffect.Aura(_, _, _) => es,
+            AreaEffect.Smash(px, pz) => {
+                var here = es
+                if here.list.is_living(id) {
+                    here.list.push_entity(id, px, f64(0.7f32), pz)
+                }
+                here
+            },
             AreaEffect.Beat(source, hit) => self.dragon_beat(es, d, source, hit),
             AreaEffect.Potion(by, e, scale, lasting) => self.splash_mob(es, d, by, id, e, scale, lasting.copy()),
             AreaEffect.Water(s, hurts, puts_out) => self.splash_water(es, d, s, hurts, puts_out, some(id)),
@@ -36187,7 +36201,7 @@ impl Network {
     // sounds; then `knockback`: level event 2013 of 750 at the block the player's on, `getOnPos`,
     // and each living entity whose box meets theirs 3.5 larger each way, but the mob, them and a
     // marker armor stand, pushed away from them, `smash_push`, the other players in reach first,
-    // `smash_players` (CAL-185).
+    // `smash_bystanders` (CAL-185).
     fn mob_hurt_enemy(mut self, con: mut Connection, d: usize, mob: mut Mob, fell: f64) {
         let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         mob.living.body.vy = f64(0.01f32)
@@ -36218,7 +36232,7 @@ impl Network {
         let side = mob.allegiance()
         let hit = self.player_side(con)
         var es = self.take_entities(d)
-        self.smash_players(mut es.list, d, side, mob.living.body.id, them, (tx, ty, tz), around, fell)
+        self.smash_bystanders(mut es.list, d, side, mob.living.body.id, them, hit.uuid, (tx, ty, tz), around, fell)
         let lf = self.living_facts.take() else {
             self.put_entities(d, es)
             return
@@ -36296,7 +36310,7 @@ impl Network {
         self.levels[d].level_event(2013, ox, oy, oz, 750)
         self.send_level_events(d)
         let around = hit.bounding_box().inflate(3.5, 3.5, 3.5)
-        self.smash_players(mut all.list, d, side, id, target, (hit.x, hit.y, hit.z), around, fell)
+        self.smash_bystanders(mut all.list, d, side, id, target, some(hit.uuid), (hit.x, hit.y, hit.z), around, fell)
         let lf = self.living_facts.take() else return all
         for near in all.list.find_living(around, target) {
             if near == id {
@@ -41457,17 +41471,28 @@ impl Network {
         return self.item_source_post_attack(all, d, h, by, weapon, context, arrow, own_copy, unliving)
     }
 
+    fn owner_holds(self, d: usize, owner: Shooter, held: Tag, epoch: u64) -> bool {
+        if let slot = owner.slot {
+            let c = self.connections[slot] else return false
+            return c.player.hand_epoch == epoch and self.same_weapon(held_in(c, 0), held)
+        }
+        let es = self.entities[d] else return false
+        if owner.mob {
+            return self.holds_weapon(es.list.mob(owner.id), held, some(epoch))
+        }
+        if es.list.is_stand(owner.id) {
+            let stand = es.list.stand(owner.id)
+            return stand.hand_epoch == epoch and self.same_weapon(stand.living.equipment[0], held)
+        }
+        return false
+    }
+
     // `change_item_damage` of what `owner` of the level `d`, of `es`, holds in its main hand,
     // `getWeaponItem`, the weapon of a hit of a projectile of theirs that keeps no copy of it, as
     // `EnchantedItemInUse(source, MAINHAND, attacker)` has it (CAL-675): a player's,
     // `located_wear`; a mob's or an armor stand's, `wear_living`.
     fn owner_hand_worn(mut self, es: own LevelEntities, d: usize, owner: Shooter, amount: i32) -> LevelEntities {
         var all = es
-        if owner.remote {
-            let uuid = owner.player ?? owner.living else return all
-            all.list.mail(EntityMail.Shooter(owner.id, uuid, Box(ShooterEffect.Wear(amount))))
-            return all
-        }
         if let s = owner.slot {
             var con = self.connections[s].take() else return all
             self.put_entities(d, all)
@@ -41839,6 +41864,8 @@ impl Network {
                                         let breaks = if living { ShotBreak.Owner } else { ShotBreak.Kill }
                                         let (back, _) = self.projectile_weapon_worn(all, d, direct, truncated(n), item_owner.copy(), breaks)
                                         all = back
+                                    } else if let (id, uuid) = remote_shooter(item_owner) {
+                                        all.list.mail(EntityMail.Shooter(id, uuid, Box(ShooterEffect.Wear(w.copy(), item_owner!.hand_epoch, truncated(n)))))
                                     } else if let o = by.copy() {
                                         all = self.owner_hand_worn(all, d, o, truncated(n))
                                     }
@@ -43625,12 +43652,12 @@ impl Network {
             // A tame wolf's owner, whom what it causes makes the player responsible,
             // `resolvePlayerResponsibleForDamage`, a wolf's alone (CAL-1111).
             let tamed = m.wolf_owner()
-            return some(Shooter { id: id, mob: true, species: m.species, living: some((most, least)), name: some(name), weapon: self.weapon_name(m.living.equipment[0].copy()), loot: some(self.entities_brief(d, list, id, m.loot_entity())), tamed_by: tamed })
+            return some(Shooter { id: id, mob: true, species: m.species, living: some((most, least)), name: some(name), weapon: self.weapon_name(m.living.equipment[0].copy()), hand_epoch: m.hand_epoch, loot: some(self.entities_brief(d, list, id, m.loot_entity())), tamed_by: tamed })
         }
         if list.is_stand(id) {
             let s = list.stand(id)
             let name = self.shown_in_own_team(living_display_name(s.living, String("minecraft:armor_stand")), s.living.body.uuid)
-            return some(Shooter { id: id, living: some((most, least)), name: some(name), weapon: self.weapon_name(s.living.equipment[0].copy()), loot: some(self.entities_brief(d, list, id, s.loot_entity())) })
+            return some(Shooter { id: id, living: some((most, least)), name: some(name), weapon: self.weapon_name(s.living.equipment[0].copy()), hand_epoch: s.hand_epoch, loot: some(self.entities_brief(d, list, id, s.loot_entity())) })
         }
         return none
     }
@@ -71580,8 +71607,12 @@ impl Network {
             }
         }
         if found >= 0 and found < 9 {
+            if con.player.selected != found {
+                con.player.hand_epoch += 1
+            }
             con.player.selected = found
         } else if found >= 9 {
+            con.player.hand_epoch += 1
             con.player.selected = suitable_hotbar_slot(con)
             let sel = con.player.selected
             let sel_menu = usize.wrap(sel + 36)
@@ -71598,6 +71629,7 @@ impl Network {
             // A riptide spin's trident goes with its stack (CAL-680).
             con.player.spin_slot = spin_after_pick(con.player.spin_slot, sel, found, -1)
         } else if con.player.abilities.instabuild {
+            con.player.hand_epoch += 1
             con.player.selected = suitable_hotbar_slot(con)
             let sel = con.player.selected
             let sel_menu = usize.wrap(sel + 36)
@@ -73547,8 +73579,11 @@ impl Network {
             // let be where it's another (D519); another is warned of.
             PlayIn.SetCarriedItem(c) => {
                 if c.slot >= 0 and c.slot < 9 {
-                    if con.player.selected != i32(c.slot) and used_hand(con) == 0 {
-                        self.stop_using(mut con)
+                    if con.player.selected != i32(c.slot) {
+                        con.player.hand_epoch += 1
+                        if used_hand(con) == 0 {
+                            self.stop_using(mut con)
+                        }
                     }
                     con.player.selected = i32(c.slot)
                     self.acted(mut con)
@@ -75764,7 +75799,7 @@ impl Network {
     // players' sounds; then `knockback`: level event 2013 of 750 at the block it's on, `getOnPos`,
     // and each living entity whose box meets its own 3.5 larger each way, but it, them, a marker
     // armor stand, their allies and the tame animals of what it hit (CAL-517), pushed away from
-    // it, `smash_push`, the players in reach first, `smash_players` (CAL-185).
+    // it, `smash_push`, the players in reach first, `smash_bystanders` (CAL-185).
     fn hurt_enemy(mut self, con: mut Connection, d: usize, target: Body) {
         if stack_item(attack_weapon(con)) != "minecraft:mace" or not can_smash(con) {
             return
@@ -75800,7 +75835,7 @@ impl Network {
         let around = target.bounding_box().inflate(3.5, 3.5, 3.5)
         let mine = self.player_side(con)
         var es = self.take_entities(d)
-        self.smash_players(mut es.list, d, mine, me, target.id, (target.x, target.y, target.z), around, fell)
+        self.smash_bystanders(mut es.list, d, mine, me, target.id, some(target.uuid), (target.x, target.y, target.z), around, fell)
         let lf = self.living_facts.take() else {
             self.put_entities(d, es)
             return
@@ -75862,7 +75897,7 @@ impl Network {
     // their distance, times 0.7 and twice that where what struck fell more than 5 blocks, less
     // their knockback resistance's share, and up 0.7, where that's more than 0, and their motion
     // sent them, `ClientboundSetEntityMotionPacket`.
-    fn smash_players(mut self, list: mut Entities, d: usize, striker: Allegiance, attacker: i32, target: i32, at: (f64, f64, f64), around: Aabb, fell: f64) {
+    fn smash_bystanders(mut self, list: mut Entities, d: usize, striker: Allegiance, attacker: i32, target: i32, victim: (i64, i64)?, at: (f64, f64, f64), around: Aabb, fell: f64) {
         // Keep slot order, but never consult the live connection for a
         // remote player, even one outside the splash at the cut.
         var remote = Map<usize, i32>()
@@ -75899,6 +75934,18 @@ impl Network {
                 }
             }
             self.connections[slot] = some(c)
+        }
+        // Local find_living excludes other stores. Freeze their eligibility
+        // and impulse together, even if they move again before delivery.
+        let lf = self.living_facts else return
+        let targets = AreaTargets.Smash(lf.knockback_resistance, striker, victim)
+        for (uuid, r) in list.remote_area(around, target, targets) {
+            if r.id == attacker {
+                continue
+            }
+            if let (px, pz) = smash_impulse(at, around, fell, r.bounds, (r.x, r.y, r.z), r.resistance) {
+                list.mail_area(r.id, uuid, AreaEffect.Smash(px, pz))
+            }
         }
     }
 
@@ -111680,10 +111727,11 @@ impl Network {
     // equip epoch and all other components, not its previous damage value.
     fn holds_weapon(self, mob: Mob, held: Tag, epoch: u64?) -> bool {
         let original = epoch else return true
-        if mob.hand_epoch != original {
-            return false
-        }
-        let current = mob.living.equipment[0] else return false
+        return mob.hand_epoch == original and self.same_weapon(mob.living.equipment[0], held)
+    }
+
+    fn same_weapon(self, hand: Tag?, held: Tag) -> bool {
+        let current = hand else return false
         let items = self.items else return false
         return same_stack(some(with_damage(current, 0, items)), some(with_damage(held, 0, items)))
     }
@@ -117530,7 +117578,7 @@ fn can_smash(con: Connection) -> bool {
     return con.player.fall > 1.5 and not gliding(con)
 }
 
-// The horizontal push, computed identically for a live player and a frozen one.
+// The horizontal push for players and frozen bystanders.
 fn smash_impulse(at: (f64, f64, f64), around: Aabb, fell: f64, b: Aabb, pos: (f64, f64, f64), resistance: f64) -> (f64, f64)? {
     let (dx, dy, dz) = (pos.0 - at.0, pos.1 - at.1, pos.2 - at.2)
     let square = dx * dx + dy * dy + dz * dz
@@ -119069,6 +119117,7 @@ fn left_hand(left: List<(i64, i32)>) -> [(i64, i32); 4] {
 // looked at first.
 fn hand_moving(con: mut Connection) {
     observe_hand(mut con)
+    con.player.hand_epoch += 1
     con.player.hand_moved = true
 }
 
