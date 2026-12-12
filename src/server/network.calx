@@ -740,6 +740,13 @@ fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, messag
     return event_message(outcome, message)
 }
 
+fn deferred_join(host: mut PluginHost, player: OnlinePlayer, c: mut Connection) -> (u64, Component)? {
+    let message = player_message(mut host, EVENT_PLAYER_JOIN, player, c.player.join_message.take()) else return none
+    // Adoption has finished by the time the callback runs, even if it replaced the message.
+    if c.player.join_silent { return none }
+    return some((c.player.joined, message))
+}
+
 fn saved_glowing(player: Player) -> bool {
     let kept = player.data else return false
     return kept.contains("Glowing") and (kept["Glowing"].number_int() ?? 0) != 0
@@ -18118,9 +18125,7 @@ impl Network {
             for i in joined {
                 let slot = usize(AbiHandle { raw: directory.value[i].info.player }.index())
                 let c = mut self.connections[slot] else continue
-                let message = player_message(mut d.host, EVENT_PLAYER_JOIN, directory.value[i], c.player.join_message.take())
-                if c.player.join_silent { continue }
-                if let m = message { said.push((c.player.joined, m)) }
+                if let notice = deferred_join(mut d.host, directory.value[i], mut c) { said.push(notice) }
             }
             d.host.bindings.owners = none
             d.host.bindings.worlds = 0
@@ -114477,7 +114482,7 @@ impl Network {
             var other = self.connections[i].take() else continue
             // A deferred join originally ran with the joining connection out of its
             // slot and before any later joins in this same batch.
-            if other.player.joined < (before_join ?? u64.MAX) and other.information.chat_visibility != ChatVisibility.Hidden {
+            if (before_join == none or other.player.joined < before_join!) and other.information.chat_visibility != ChatVisibility.Hidden {
                 self.send_system_chat(mut other, packet.copy())
             }
             self.connections[i] = some(other)
@@ -122548,6 +122553,39 @@ fn plugin_teleport_scaled_sleeper() {
     server.plugin_handoff(raw, to)
     assert(server.connections[slot]!.player.sleeping == none and server.connections[slot]!.player.x == to.x)
     assert(server.levels[0].full(ChunkPos { x: 99, z: 0 }))
+}
+
+@test
+fn plugin_deferred_join_audience() {
+    let net = Net.new()!
+    let (network, first) = ticking_server(net)
+    var server = network
+    let (other, second) = ticking_server(net)
+    var another = other
+    while server.connections.len() <= second { server.connections.push(none) }
+    server.connections[second] = another.connections[second].take()
+    let dir = temp_dir()!
+    var host = PluginHost.start(PluginSettings { dir: dir.copy() }, [])
+    remove_dir_all(dir)!
+    var notices = List<(u64, Component)>()
+    for slot in [first, second] {
+        let c = mut server.connections[slot] else panic("missing player")
+        c.carried.adopting = true
+        c.player.joined = if slot == first { 1 } else { 2 }
+        c.player.join_message = some(Component.literal("joined {slot}"))
+        let player = OnlinePlayer { info: DirectoryInfo { player: plugin_player(c) }, name: "P{slot}" }
+        notices.push(deferred_join(mut host, player, mut c)!)
+        c.player.join_silent = true
+        c.player.join_message = some(Component.literal("adopted"))
+        assert(deferred_join(mut host, player, mut c) == none, "hot restart join after adoption")
+    }
+    for (at, message) in notices {
+        server.broadcast_system(message.copy(), Look.Quiet, some(at))
+    }
+    let packet = server.system_chat_bytes(Component.literal("joined {second}")).bytes
+    assert(server.connections[first]!.carried.captured == [packet])
+    assert(server.connections[second]!.carried.captured.is_empty())
+    host.shutdown()
 }
 
 @test

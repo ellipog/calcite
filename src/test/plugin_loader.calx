@@ -15,6 +15,8 @@ import java.uuid.{Uuid as ProfileId}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag, put_byte_array_entry, put_entry}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_EXPLOSION, EVENT_PLAYER_QUIT}
+import plugin.host.{EventCall}
 import server.access.{Named}
 import server.layout.{Layout, Placed}
 import server.regions.{Owners}
@@ -167,6 +169,7 @@ fn capabilities() {
     player_teleports()
     player_modes()
     player_messages()
+    event_fields()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
     let p = Policy.parse(String(#"
@@ -837,6 +840,57 @@ fn hover_message(depth: usize) -> List<u8> {
     let data = "{"\{a:".repeat(depth)}0{"\}".repeat(depth)}"
     let hover = String(#"{text:"ok",hover_event:{action:"show_item",id:"minecraft:stone",components:{"minecraft:custom_data":"DATA"}}}"#)
     return message_nbt(hover.replace("DATA", data))
+}
+
+fn event_fields() {
+    var bindings = Bindings.empty(none)
+    bindings.prepare_text()
+    var h = HostBox.new("events", CAPS_GRANTED, FEATURES_ALL)
+    bindings.event = some(EventCall { event: EVENT_PLAYER_QUIT, mutable: true, writable: false, cancelled: false })
+    let state = h.attach(bindings)
+    let input = message_nbt(#"{player:7L,message:"left"}"#)
+    let ctx = h.begin(SCOPE_REGION, false, input)
+    var host = h.wasm_host()
+    let flags = message_nbt(#"{nbt:"a",storage:"rig:s",interpret:1b,plain:1b}"#)
+    let selector = message_nbt(#"{type:"selector",selector:"@q"}"#)
+    for invalid in [flags, selector, nested_message(33), nested_message(257), padded_message(MAX_PAYLOAD + 1), hover_message(509)] {
+        check(host.event_set_field(ctx, "message", invalid) == STATUS_BAD_ARGUMENT, "invalid or over-limit event text")
+    }
+    // A standalone list fits the guest quota, but its normalized text/extra form does not.
+    var parts = List<Tag>()
+    for _ in 0..16 { parts.push(Tag.Str("x".repeat(65514))) }
+    var large = List<u8>()
+    Tag.List(parts).write_any(mut large)!
+    check(host.event_set_field(ctx, "message", large) == STATUS_BAD_ARGUMENT, "normalized event quota")
+    var seen = List<u8>()
+    _ = host.invocation_input(ctx, mut seen)
+    check(seen == input and collect_effects(state, true).touched.is_empty(), "failures leave input and effects untouched")
+    check(host.event_set_field(ctx, "message", nested_message(32)) == STATUS_OK, "at codec depth")
+    check(host.event_set_field(ctx, "message", hover_message(508)) == STATUS_OK, "depth 512 including event compound")
+    let styled = message_nbt(#"{text:"hello",color:"red",ignored:1b}"#)
+    check(host.event_set_field(ctx, "message", styled) == STATUS_OK, "styled event text")
+    let expected = message_nbt(#"{player:7L,message:{text:"hello",color:"red"}}"#)
+    check(collect_effects(state, true).event_input == expected, "only the normalized component is staged")
+    h.end()
+
+    for event in [EVENT_BLOCK_BREAK, EVENT_EXPLOSION] {
+        bindings.event = some(EventCall { event: event, mutable: true, writable: true, cancelled: false })
+        _ = h.attach(bindings)
+        let token = h.begin(SCOPE_REGION, false, [10, 0])
+        let blocks = event == EVENT_EXPLOSION
+        let field = if blocks { String("blocks") } else { String("drops") }
+        let item = parse_compound(#"{id:"minecraft:stone"}"#)!
+        let valid = if blocks { Tag.IntArray([1, 2, 3]) } else { item }
+        let wrong = if blocks { Tag.IntArray([1, 2]) } else { Tag.Str("stone") }
+        var bad = List<u8>()
+        Tag.List([valid.copy(), wrong]).write_any(mut bad)!
+        check(host.event_set_field(token, field, bad) == STATUS_BAD_ARGUMENT, "every list element must fit the schema")
+        var good = List<u8>()
+        Tag.List([valid]).write_any(mut good)!
+        check(host.event_set_field(token, field, good) == STATUS_OK, "matching list")
+        _ = collect_effects(state, true)
+        h.end()
+    }
 }
 
 fn player_messages() {
