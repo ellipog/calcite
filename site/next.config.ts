@@ -35,9 +35,11 @@ export default function config(phase: string): NextConfig {
 				},
 			];
 		},
-		// The roadmap page is gone; links to it land on the home page.
 		async redirects() {
-			return [{ source: '/roadmap', destination: '/', permanent: true }];
+			return [
+				{ source: '/roadmap', destination: '/', permanent: true },
+				{ source: '/discord', destination: 'https://discord.gg/NcmFHKeacQ', permanent: false },
+			];
 		},
 		// Canonical English lives at / without a locale prefix; internally serve it from app/[locale]
 		// via afterFiles rewrites so host binding (-H 127.0.0.1 vs Host: calcitemc.com) never turns

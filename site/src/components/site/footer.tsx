@@ -22,6 +22,7 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 	];
 	const out = [
 		{ href: SITE.github, label: 'GitHub' },
+		{ href: SITE.discord, label: 'Discord' },
 		{ href: SITE.calx, label: d.footer.calxTheLanguage },
 	];
 	return (
