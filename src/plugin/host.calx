@@ -9,6 +9,7 @@
 module plugin.host
 
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import registry.registries.{Registries}
@@ -78,6 +79,7 @@ pub struct LogLine {
 }
 
 pub struct Registration {
+    pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
     pub hooks: Declarations
@@ -110,13 +112,25 @@ pub struct EventCall {
 }
 
 pub struct Effects {
+    pub invalidate: bool = false
     pub cancelled: bool? = none
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
 }
 
+pub struct PermissionSubject {
+    pub player: u64
+    pub mode: u32
+    pub uuid: Uuid
+    pub location: Location
+    pub dimension: String
+}
+
 pub struct Bindings {
+    pub permissions: u32? = none
+    pub subject: PermissionSubject? = none
+    pub permission_version: u64 = 0
     pub before_packs: bool = false
     pub vanilla: Shared<Registries>?
     pub custom: Shared<PluginRegistries>
@@ -182,6 +196,7 @@ pub struct CoreState {
     serial: u32 = 0
     input: List<u8> = List<u8>()
     out: List<u8> = List<u8>()
+    targets: List<u8> = List<u8>()
     kept: List<u8> = List<u8>()
     kept_set: bool = false
     error: List<u8> = List<u8>()
@@ -362,7 +377,89 @@ pub struct CoreHost {
     state: u64
 }
 
+impl CoreHost {
+    fn permission_subject(self) -> PermissionSubject? {
+        let s = unsafe { state_at(self.state) }
+        let subject = if let b = s.value.bindings { b.subject.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        return subject
+    }
+}
+
 impl HostV1 for CoreHost {
+    // The SDK publishes its target map on load. Slot zero belongs to this
+    // plugin's host, not the current invocation or the shared bindings.
+    fn scratch_read(mut self, ctx: CtxToken, buffer: AbiHandle, offset: u64, len: u32, out: mut List<u8>) -> i32 {
+        _ = ctx
+        if buffer.raw != AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw { return STATUS_BAD_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let size = u64(s.value.targets.len())
+        out.clear()
+        if offset < size {
+            let end = (offset + u64(len)).min(size)
+            out = s.value.targets[usize.wrap(offset)..usize.wrap(end)].copy()
+        }
+        unsafe { _ = s.into_ptr() }
+        return STATUS_OK
+    }
+
+    fn provider_claim(mut self, ctx: CtxToken, provider: u32, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
+        if provider != PROVIDER_PERMISSIONS { return STATUS_UNSUPPORTED }
+        // The SDK's default "*" and the ABI's empty target both mean all permissions.
+        if (not target.is_empty() and target != "*") or mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        var e = s.value.registration()
+        if e.value.load!.permission_priority != none { return leave(s, e, STATUS_CONFLICT) }
+        if let reg = mut e.value.load { reg.permission_priority = some(priority) }
+        out = AbiHandle.make(HANDLE_PROVIDER, plugin, 1)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn permission_invalidate(mut self, ctx: CtxToken) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let allowed = if let b = s.value.bindings { b.permissions == some(b.plugin) and b.subject == none } else { false }
+        if allowed {
+            var e = s.value.changes()
+            e.value.invalidate = true
+            return leave(s, e, STATUS_OK)
+        }
+        unsafe { _ = s.into_ptr() }
+        return STATUS_DENIED
+    }
+
+    fn player_uuid(mut self, ctx: CtxToken, player: AbiHandle, out: mut Uuid) -> i32 {
+        let p = self.permission_subject() else return STATUS_UNSUPPORTED
+        if p.player != player.raw { return STATUS_STALE_HANDLE }
+        out = p.uuid
+        return STATUS_OK
+    }
+
+    fn player_location(mut self, ctx: CtxToken, player: AbiHandle, out: mut Location) -> i32 {
+        let p = self.permission_subject() else return STATUS_UNSUPPORTED
+        if p.player != player.raw { return STATUS_STALE_HANDLE }
+        out = p.location
+        return STATUS_OK
+    }
+
+    fn player_game_mode(mut self, ctx: CtxToken, player: AbiHandle, out: mut u32) -> i32 {
+        let p = self.permission_subject() else return STATUS_UNSUPPORTED
+        if p.player != player.raw { return STATUS_STALE_HANDLE }
+        out = p.mode
+        return STATUS_OK
+    }
+
+    fn world_name(mut self, ctx: CtxToken, world: AbiHandle, out: mut String) -> i32 {
+        let p = self.permission_subject() else return STATUS_UNSUPPORTED
+        if p.location.world != world.raw { return STATUS_STALE_HANDLE }
+        out = p.dimension
+        return STATUS_OK
+    }
+
     fn id_resolve(mut self, ctx: CtxToken, registry: u32, name: String, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
         var found = s.value.resolve(registry, name)
@@ -823,7 +920,8 @@ impl HostBox {
     }
 
     /// Ends the invocation.
-    pub fn end(mut self) {
+    pub fn end(mut self, loaded: bool = false) {
+        if loaded { self.state.value.targets = self.state.value.output() }
         self.state.value.end()
     }
 

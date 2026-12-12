@@ -1110,4 +1110,12 @@ int32_t calcite_v1_take_result(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
     return t->take_result(t->host, ctx, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_permission_invalidate(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 136u || (size_t)t->struct_size < offsetof(CalciteHostV1, permission_invalidate) + sizeof(t->permission_invalidate) || t->permission_invalidate == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->permission_invalidate(t->host, ctx);
+}
+
 #endif

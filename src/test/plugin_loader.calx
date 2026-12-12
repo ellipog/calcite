@@ -13,6 +13,7 @@ module test.plugin_loader
 
 import java.properties.{Properties}
 import plugin.abi_v1.{
+    FN_COUNT, FN_PERMISSION_INVALIDATE, FN_SCRATCH_READ, HANDLE_SCRATCH, STATUS_BAD_HANDLE,
     CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CAP_RAW_PACKETS, FN_CONFIG_TASK_FINISH, FN_HANDSHAKE_REPLACE, FN_PACKET_REPLACE, STATUS_WRONG_PHASE,
     AbiHandle, FEATURES_ALL, FN_CUSTOM_PAYLOAD_SEND, HANDLE_CONNECTION, PROTOCOL_STATE_PLAY, SCOPE_NET,
     ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, CAP_COMMANDS, CAP_CONSOLE, CAP_EVENTS, CAP_FILES, CAP_MODDED_CLIENTS,
@@ -28,7 +29,7 @@ import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Sett
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
 import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor, run_call}
-import plugin.native_v1.{TABLE_BYTES, TABLE_WORDS, table}
+import plugin.native_v1.{TABLE_BYTES, TABLE_HEADER_WORDS, TABLE_WORDS, table}
 import plugin.notices.{entries, ops_chat, took, why}
 import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
 import protocol.ids.{PROTOCOL_VERSION}
@@ -678,8 +679,11 @@ fn log_budget() {
 fn core_host() {
     var h = HostBox.new(String("demo"), 1u64 << u64(CAP_CONSOLE), 1)
     let t = table(h.addr(), 1)
-    check(t.len() == TABLE_WORDS and TABLE_BYTES == 1120 and t[3] == h.addr(), "the host table's header")
-    check(t[0] == u64(ABI_MAJOR) | (u64(ABI_MINOR) << 32) and t[4] != 0 and t[TABLE_WORDS - 1] != 0, "its version and slots")
+    let words = TABLE_HEADER_WORDS + usize(FN_COUNT)
+    check(t.len() == words and TABLE_WORDS == words and usize(TABLE_BYTES) == words * 8 and t[3] == h.addr(), "the host table's header")
+    check(t[1] == u64(TABLE_BYTES) | (u64(FN_COUNT) << 32), "its size and function count")
+    check(t[0] == u64(ABI_MAJOR) | (u64(ABI_MINOR) << 32) and t[TABLE_HEADER_WORDS] != 0 and t[words - 1] != 0, "its version and slots")
+    check(t[TABLE_HEADER_WORDS + usize(FN_PERMISSION_INVALIDATE)] != 0, "permission_invalidate slot")
     let ctx = h.begin(SCOPE_GLOBAL, true, String("in").to_bytes())
     var out: List<u8> = []
     out.reserve(64)
@@ -698,6 +702,9 @@ fn core_host() {
         out.set_len(usize.wrap(error_len))
     }
     check(String.from_utf8(out.copy())! == "log: bad_argument", "last_error keeps the failure across a successful call")
+    let targets = String("targets").to_bytes()
+    check(h.dispatch(FN_INVOCATION_OUTPUT, ctx, [bytes_at(targets), u64(targets.len())]) == STATUS_OK, "load output")
+    h.end(loaded: true)
     let big: List<u8> = String("x").repeat(300).to_bytes()
     let ctx2 = h.begin(SCOPE_REGION, false, big.copy())
     check(h.dispatch(FN_LAST_ERROR, ctx2, [bytes_at(out), 64]) == 0, "a new invocation clears last_error")
@@ -708,6 +715,18 @@ fn core_host() {
     whole.reserve(400)
     check(h.dispatch(FN_TAKE_RESULT, ctx2, [bytes_at(whole), 400]) == 300, "take_result gives what was kept")
     check(h.dispatch(FN_INVOCATION_OUTPUT, ctx2, [bytes_at(msg.to_bytes()), u64(msg.len())]) == STATUS_OK and h.output() == msg.to_bytes(), "invocation_output")
+    let scratch = AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw
+    let part: List<u8> = [0, 0, 0]
+    check(h.dispatch(FN_SCRATCH_READ, ctx2, [scratch, 4, 0xffffffff, bytes_at(part), 3]) == 3 and part == String("ets").to_bytes(), "load targets survive subsequent outputs")
+    check(h.dispatch(FN_SCRATCH_READ, ctx2, [scratch, 0xffffffffffffffff, 1, 0, 0]) == 0, "offset past the end")
+    check(h.dispatch(FN_SCRATCH_READ, ctx2, [scratch + 1, 0, 1, 0, 0]) == STATUS_BAD_HANDLE, "unknown scratch slot")
+    var other = HostBox.new(String("other"), 0, 1)
+    let rejected = other.begin_load()
+    check(other.dispatch(FN_INVOCATION_OUTPUT, rejected, [bytes_at(targets), u64(targets.len())]) == STATUS_OK, "rejected load output")
+    other.end()
+    let call = other.begin(SCOPE_REGION, false, [])
+    check(other.dispatch(FN_SCRATCH_READ, call, [scratch, 0, 7, 0, 0]) == 0, "no targets from a failed load or another plugin")
+    other.end()
     check(h.dispatch(FN_LOG, ctx, [u64(LOG_LEVEL_INFO), 0, 0]) == STATUS_STALE_CONTEXT, "an earlier invocation's token is stale")
     h.end()
     check(h.dispatch(FN_LOG, ctx2, [u64(LOG_LEVEL_INFO), 0, 0]) == STATUS_STALE_CONTEXT, "an ended invocation's token is stale")

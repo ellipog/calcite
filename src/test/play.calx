@@ -15,6 +15,9 @@
 /// validation can read their chat as a 26.3 client does (`ChatCheck`).
 module test.play
 
+import plugin.loader.{PluginHost}
+import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKind, ServerboundCommandSuggestion}
+
 import auth.profile.{GameProfile}
 import auth.services.{KeySet, Services}
 import chat.component.{Argument, ClickEvent, Component}
@@ -39,6 +42,7 @@ import protocol.state.{State, Bound}
 import protocol.status.{ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer, Wire, Packet, write_packet}
 import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
@@ -1578,6 +1582,300 @@ fn nbt_elements(ctx: PlayCtx) {
     check(rig.logs(), "Failed to parse component: \{score:\{name:\"@a\",objective:\"o\"\}\}\ncom.mojang.brigadier.exceptions.CommandSyntaxException: argument.entity.toomany|")
     rig.replays(Services.offline())
     println("ok nbt_elements")
+}
+
+fn literal_child(t: ClientboundCommands, parent: i32, name: str) -> i32? {
+    for i in t.nodes[usize.wrap(parent)].children {
+        if let NodeKind.Literal(s) = t.nodes[usize.wrap(i)].kind {
+            if s == name { return some(i) }
+        }
+    }
+    return none
+}
+
+fn permission_tree(rig: mut Rig, client: usize) -> ClientboundCommands {
+    let got = rig.clients[client].after(["login", "change_difficulty", "player_abilities", "set_held_slot", "update_recipes", "entity_event"])
+    check(got.name, "commands")
+    var reader = Reader.new(got.body)
+    return ClientboundCommands.read(mut reader)!
+}
+
+fn changed_tree(rig: mut Rig, client: usize) -> ClientboundCommands {
+    var seen = List<String>()
+    loop {
+        let got = rig.next(client)
+        if got.name == "commands" {
+            var reader = Reader.new(got.body)
+            return ClientboundCommands.read(mut reader)!
+        }
+        seen.push(got.name.copy())
+        assert(got.name != "nothing" and got.name != "closed", "missing changed command tree: {rig.server.rcon_reply()} {seen}")
+    }
+}
+
+pub fn permission_adoption(host: own PluginHost, warning: String) {
+    if os() == "windows" { return } // Net.socket and Net.pair are Unix-only.
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    var old = new_rig(ctx)
+    let steve = old.join("Steve")
+    let alex = old.join("Alex")
+    var handed = old.server.handed(old.net, -1, old.port, none, CLOCK_MS, old.now)
+    assert(handed.players.len() == 2, "missing restart players")
+    var rig = new_rig(ctx)
+    // Stand in for inherited descriptors, leaving the original sockets with old.net.
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        p.locale_override = "es"
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, own_capture: none, slot: ctx.slot, tx: ctx.tx.copy() })
+    }
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+    rig.server.install_plugins(host)
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.notice_after_crash_text("unrelated join notice", CLOCK_MS + HOUR_MS)
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick(50)
+    }
+    assert(rig.server.staged_ready(), "restart players not ready")
+    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 2, "missing adopted players")
+    rig.settle()
+    check(chat_sent(mut rig, steve), Component.literal(warning.copy()).colored("red").to_json())
+    check(chat_sent(mut rig, alex), "")
+}
+
+pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
+    let rx = Receiver<CapturePacket>()
+    let mojang = RsaKey.generate(1024)
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    var chat = Registry.new(Identifier { namespace: "minecraft", path: "chat_type" }, true)
+    chat.add(Identifier { namespace: "minecraft", path: "say_command" }, none)
+    var world = World.defaults()
+    world.registries = some(Shared(Registries { synced: [chat], builtin: builtin_registries() }))
+    let net = Net.new()!
+    let server = new_server_in(Link.record(net), mojang_keys(mojang), 0, 0, world, ctx.rsa.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx }
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access.copy())
+    rig.server.install_plugins(host)
+    let steve = rig.join("Steve")
+    let admin = permission_tree(mut rig, steve)
+    check("{literal_child(admin, admin.root, "give") == none}", "true")
+    check("{literal_child(admin, admin.root, "tell") == none}", "true")
+    check("{literal_child(admin, admin.root, "stop") != none}", "true")
+    let warning = chat_sent(mut rig, steve)
+    assert(warning.contains("ranks") and warning.contains("policy"), "operator missed provider conflict: {warning}")
+    let alex = rig.join("Alex")
+    let player = permission_tree(mut rig, alex)
+    let gm = literal_child(player, player.root, "gamemode")!
+    assert(literal_child(player, player.root, "say") != none, "missing say grant")
+    check("{literal_child(player, gm, "creative") != none}", "true")
+    check("{literal_child(player, gm, "survival") == none}", "true")
+    check("{literal_child(player, player.root, "gms") == none}", "true")
+    check("{literal_child(player, player.root, "stop") == none}", "true")
+    rig.clients[steve].drain()
+    assert(not chat_sent(mut rig, alex).contains("policy"), "provider conflict sent to non-operator")
+    rig.send(steve, command("help"))
+    let admin_help = chat_sent(mut rig, steve)
+    assert(admin_help.contains("/stop") and not admin_help.contains("/give") and not admin_help.contains("/gamemode survival"), "operator help: {admin_help}")
+    rig.send(alex, play(ServerboundCommandSuggestion { request: 3, command: "/gamemode " }))
+    let got = rig.next(alex)
+    check(got.name, "command_suggestions")
+    var reader = Reader.new(got.body)
+    let choices = ClientboundCommandSuggestions.read(mut reader)!
+    check_int(i64.wrap(choices.suggestions.len()), 1)
+    check(choices.suggestions[0].text, "creative")
+    rig.send(alex, play(ServerboundChatCommandSigned { command: "w Steve hi", time_stamp: CLOCK_MS, salt: 1, argument_signatures: [], last_seen: seen_last(0, 0) }))
+    check(rig.next(alex).name, "system_chat")
+    rig.clients[alex].drain()
+    check(rig.next(steve).name, "nothing")
+    for denied in ["gamemode survival", "gms", "gamemode creative @a", "execute run gamemode survival", "tell Steve hello", "w Steve hello"] {
+        rig.send(alex, command(String(denied)))
+        check(rig.next(alex).name, "system_chat")
+        rig.clients[alex].drain()
+    }
+    rig.send(steve, command("give Steve stone"))
+    var denied_give = Component.empty().colored("red")
+    denied_give.extra.push(Component.translatable("command.unknown.command", []))
+    expect_bytes(mut rig, steve, "system_chat", system(denied_give))
+    rig.clients[steve].drain()
+    rig.send(alex, command("execute run gamemode creative"))
+    expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
+    rig.clients[alex].drain()
+    let sam = rig.join("Sam")
+    rig.clients[sam].drain()
+    permission_context(mut rig, sam)
+    permission_message(mut rig, steve, alex, mojang, rank_file)
+    permission_packets(mut rig, steve, alex)
+    let kai = rig.join("Kai")
+    for c in mut rig.clients { c.drain() }
+    if let d = mut rig.server.driver { d.host.shutdown() }
+    rig.send(sam, command("gmc"))
+    expect_bytes(mut rig, sam, "commands", fields(tree(0, 0)))
+    check(rig.next(sam).name, "system_chat")
+    // The active cursor was partway through the four players. Grow the
+    // connection table after the first two restoration visits.
+    rig.tick(50)
+    _ = rig.join("Jo")
+    for client in [steve, alex, kai] {
+        let restored = changed_tree(mut rig, client)
+        let op = client == steve
+        assert((literal_child(restored, restored.root, "give") != none) == op, "vanilla give")
+        assert((literal_child(restored, restored.root, "gmc") != none) == op, "vanilla gmc")
+        assert(literal_child(restored, restored.root, "tell") != none, "missing vanilla tell")
+    }
+}
+
+fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
+    // Creative is granted only from survival in the overworld. The packet
+    // must use the same vote as the command, not the player's operator level.
+    rig.server.command("gamemode adventure Steve")
+    rig.tick(50)
+    rig.clients[steve].drain()
+    _ = rig.logs()
+    rig.send(steve, play(ServerboundChangeGameMode { mode: 1 }))
+    rig.tick(50)
+    assert(rig.logs().contains("Player Steve tried to change game mode to selectWorld.gameMode.creative without required permissions"), "operator bypassed creative denial")
+    assert(not rig.clients[steve].names().contains(" player_abilities"), "operator changed mode")
+    rig.server.command("gamemode survival Alex")
+    rig.tick(50)
+    rig.tick(50)
+    rig.clients[alex].drain()
+    rig.send(alex, play(ServerboundChangeGameMode { mode: 1 }))
+    rig.tick(50)
+    expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
+}
+
+fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaKey, rank_file: String?) {
+    let key = RsaKey.generate(2048)
+    let session = session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS)
+    rig.send(sender, play(ServerboundChatSessionUpdate { session: session.copy() }))
+    let alex = session_of("Alex", mojang, key, CLOCK_MS + HOUR_MS)
+    if rank_file != none { rig.send(listener, play(ServerboundChatSessionUpdate { session: alex.copy() })) }
+    rig.tick(50)
+    rig.clients[sender].drain()
+    rig.clients[listener].drain()
+
+    // Only say has a vote left. Message text must not request a help scan.
+    if let d = mut rig.server.driver { d.host.new_tick() }
+    rig.send(sender, play(ServerboundCommandSuggestion { request: 5, command: "/say " }))
+    check(rig.next(sender).name, "command_suggestions")
+    let owner = usize(rig.server.driver!.host.bindings.permissions!)
+    let budget = rig.server.driver!.host.plugins[owner].guard.budgets.tick_ms
+    if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = 0 }
+    let body = MessageBody { content: "please run help", time_stamp: CLOCK_MS, salt: 11, last_seen: [] }
+    let signature = sign_message("Steve", key, session, 0, body)
+    let args: List<ArgumentSignature> = [ArgumentSignature { name: "message", signature: signature.copy() }]
+    rig.send(sender, play(ServerboundChatCommandSigned { command: "say please run help", time_stamp: body.time_stamp, salt: body.salt, argument_signatures: args, last_seen: LastSeenUpdate.empty() }))
+    let got = rig.next(listener)
+    check(got.name, "player_chat")
+    var reader = Reader.new(got.body)
+    let chat = ClientboundPlayerChat.read(mut reader)!
+    assert(chat.signature == some(signature.copy()) and chat.body.content == body.content, "lost signed message")
+    rig.clients[sender].drain()
+    if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = budget }
+
+    // Only the trusted fixture reads a local rank file. Neither the payload
+    // nor its sender selects a player, a permission or a vote.
+    let version = rig.server.driver!.host.bindings.permission_version
+    let tick = rig.server.driver!.host.permission_tick
+    let pending = MessageBody { content: "revoked", time_stamp: CLOCK_MS + 1000, salt: 12, last_seen: [signature.copy()] }
+    let second = sign_message("Steve", key, session, 1, pending)
+    let in_flight = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: second }], last_seen: seen_last(1, 1) })
+    let delayed = sign_message("Alex", key, alex, 0, pending)
+    let delayed_command = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: delayed }], last_seen: seen_last(1, 1) })
+    if let path = rank_file { write(path.copy(), [1])! }
+    rig.send(listener, play(ServerboundCustomPayload { channel: Identifier { namespace: "ranks", path: "refresh" }, payload: [] }))
+    assert(rig.server.driver!.host.bindings.permission_version == version + 1, "net callback did not invalidate")
+    if rank_file != none {
+        rig.send(sender, in_flight)
+        let revoked = changed_tree(mut rig, sender)
+        assert(literal_child(revoked, revoked.root, "say") == none, "revoked command still visible")
+        let denial = chat_sent(mut rig, sender)
+        assert(denial.contains("command.unknown.command") and not denial.contains("invalid_command_signature"), "revoked command: {denial}")
+        check(rig.next(listener).name, "nothing")
+        assert(rig.server.driver!.host.permission_tick == tick, "rank test crossed a tick")
+        // The revoked command still consumed link 1, but nobody received it.
+        let after = MessageBody { content: "still here", time_stamp: CLOCK_MS + 2000, salt: 13, last_seen: [signature] }
+        let third = sign_message("Steve", key, session, 2, after)
+        rig.send(sender, chat_packet(after, some(third.copy()), seen_last(1, 0)))
+        expect_bytes(mut rig, listener, "player_chat", signed_player_chat("Steve", after, 1, 2, third, [cached(0)]))
+        rig.clients[sender].drain()
+        rig.send(sender, command("say revoked"))
+        assert(chat_sent(mut rig, sender).contains("command.unknown.command"), "unsigned command survived revocation")
+        // Recovering the old argument must not bypass verification of its contents.
+        let wrong = sign_message("Steve", key, session, 3, after)
+        rig.send(sender, play(ServerboundChatCommandSigned { command: "say altered", time_stamp: after.time_stamp, salt: after.salt, argument_signatures: [ArgumentSignature { name: "message", signature: wrong }], last_seen: seen_last(1, 0) }))
+        expect_bytes(mut rig, sender, "system_chat", refused("chat.disabled.invalid_signature"))
+        check(rig.next(listener).name, "nothing")
+
+        // Alex signed before the same revocation, but a completion request
+        // reaches the server first, after the polling budget ran out.
+        if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = 0 }
+        rig.send(listener, play(ServerboundCommandSuggestion { request: 6, command: "/say " }))
+        let empty = changed_tree(mut rig, listener)
+        assert(empty.nodes[usize.wrap(empty.root)].children.is_empty(), "partial command tree")
+        check(rig.next(listener).name, "command_suggestions")
+        if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = budget }
+        // Polling visits at most two of the three players each tick.
+        rig.tick(50)
+        rig.tick(50)
+        let complete = changed_tree(mut rig, listener)
+        assert(literal_child(complete, complete.root, "help") != none and literal_child(complete, complete.root, "say") == none, "missing completed revocation")
+        rig.clients[sender].drain()
+        rig.send(listener, delayed_command)
+        let refused_chat = chat_sent(mut rig, listener)
+        assert(refused_chat.contains("command.unknown.command") and not refused_chat.contains("invalid_command_signature"), "delayed command: {refused_chat}")
+        check(rig.next(sender).name, "nothing")
+        let next = sign_message("Alex", key, alex, 1, after)
+        rig.send(listener, chat_packet(after, some(next.copy()), seen_last(1, 0)))
+        expect_bytes(mut rig, sender, "player_chat", signed_player_chat("Alex", after, 2, 1, next, [cached(1)]))
+    }
+}
+
+fn permission_context(rig: mut Rig, player: usize) {
+    rig.send(player, command("help"))
+    let help = chat_sent(mut rig, player)
+    assert(help.contains("/gamemode creative") and help.contains("/gmc") and not help.contains("/gms") and not help.contains("/stop"), "player help: {help}")
+    rig.send(player, command("help gamemode"))
+    let modes = chat_sent(mut rig, player)
+    assert(modes.contains("/gamemode creative") and not modes.contains("survival"), "mode help: {modes}")
+    // No rank invalidation: the same provider changes its answer with the
+    // player's mode. Idle ticks update the tree only when visibility changes.
+    let version = rig.server.driver!.host.bindings.permission_version
+    rig.send(player, command("gmc"))
+    expect_mode(mut rig, player, "Sam", GameType.Creative, Abilities.of(GameType.Creative))
+    rig.clients[player].drain()
+    rig.tick(50)
+    rig.tick(50)
+    let lost = changed_tree(mut rig, player)
+    assert(literal_child(lost, lost.root, "gmc") == none, "creative no longer granted")
+    assert(rig.server.driver!.host.bindings.permission_version == version, "unexpected invalidation")
+    rig.tick(50)
+    assert(not rig.clients[player].names().contains(" commands"), "unchanged permissions resent")
+    rig.send(player, play(ServerboundCommandSuggestion { request: 4, command: "/gm" }))
+    let reply = rig.next(player)
+    check(reply.name, "command_suggestions")
+    var suggestions = Reader.new(reply.body)
+    for s in ClientboundCommandSuggestions.read(mut suggestions)!.suggestions {
+        assert(s.text != "gmc" and s.text != "gamemode", "suggested revoked {s.text}")
+    }
+    rig.send(player, play(ServerboundChatCommandSigned { command: "gmc", time_stamp: CLOCK_MS, salt: 2, argument_signatures: [], last_seen: seen_last(0, 0) }))
+    check(rig.next(player).name, "system_chat")
+    rig.clients[player].drain()
+    // Only this exact Nether position and rotation grants creative again.
+    rig.server.rcon(String("execute in minecraft:the_nether run tp Sam 8.5 70 12.5 45 15"))
+    rig.settle()
+    let destination = changed_tree(mut rig, player)
+    assert(literal_child(destination, destination.root, "gmc") != none, "cross-world tree used the old pose")
 }
 
 fn commands(ctx: PlayCtx) {

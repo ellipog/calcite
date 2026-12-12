@@ -27,7 +27,11 @@
 module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
+import plugin.host.{PermissionSubject}
+import plugin.permissions.{Answer}
+import std.bytes.{put_u32_le, put_u64_le}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.host.{Bindings, EventCall, HostBox, LogLine, NetCall, collect_effects}
@@ -42,11 +46,12 @@ import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
 import server.i18n.{Locale}
-import std.fs.{list}
+import std.fs.{kind as file_kind, list, read_text}
 import std.panic.{Panic, pop_context}
 import std.path.{join}
 import std.plugin.{Stop}
 import std.time.{Instant}
+import std.toml
 
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
 /// slow.
@@ -173,6 +178,8 @@ pub enum Notice {
     Refused(String, Problem)
     /// Capabilities a plugin asked for and wasn't granted, and names that aren't capabilities.
     Denied(String, List<String>, List<String>)
+    PermissionConflict(String, List<String>)
+    InvalidPermissionOverride
     /// A line a plugin logged: its ID, level and text.
     Log(String, u32, String)
     /// A fault in a plugin's call.
@@ -212,6 +219,7 @@ pub struct Plugin {
     pub ready_micros: u64
     pub load_micros: u64
     pub guard: Guard
+    permission_priority: i32? = none
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
@@ -429,9 +437,33 @@ pub fn made_manifest(a: Artifact) -> Manifest {
     }
 }
 
+fn permission_override(dir: String) -> String? ! String {
+    let file = join(dir.copy(), "overrides.toml")
+    match file_kind(file) {
+        ok(none) => return none,
+        ok(some(_)) => {},
+        err(e) => fail "{e}",
+    }
+    let text = match read_text(file) {
+        ok(some(t)) => t,
+        ok(none) => fail "UTF-8",
+        err(e) => fail "{e}",
+    }
+    let doc = match toml.parse(text) {
+        ok(d) => d,
+        err(e) => fail "{e}",
+    }
+    let value = doc.get(String("permissions")) else return none
+    let id = value.as_str() else fail "permissions"
+    if let problem = id_problem(id.copy()) { fail problem }
+    return some(id)
+}
+
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
+    pub permission_tick: u64 = 0
+    pub permission_conflict: Notice? = none
     // Plugin index and priority mask in successful load order, per built-in event.
     events: Map<u32, List<(usize, u32)>> = Map<u32, List<(usize, u32)>>()
     pub bindings: Bindings
@@ -496,7 +528,7 @@ impl PluginHost {
     fn load(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -562,6 +594,7 @@ impl PluginHost {
             }
             refused += 1
         }
+        host.select_permissions()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -788,6 +821,7 @@ impl PluginHost {
         }
         if ok_load {
             if let registration = out.effects.load.take() {
+                p.permission_priority = registration.permission_priority
                 for (event, mask) in registration.events {
                     if not self.events.contains(event) { self.events.insert(event, []) }
                     self.events[event].push((self.plugins.len(), mask))
@@ -853,11 +887,13 @@ impl PluginHost {
         }
         self.bindings.plugin = u32.wrap(i)
         let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        if out.effects.invalidate { self.bindings.permission_version += 1 }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
         if let f = out.fault {
             if f.disabled {
+                if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
                 p.enabled = false
                 if let Backend.Wasm(_, _) = p.backend {
                     p.backend = Backend.None
@@ -900,8 +936,78 @@ impl PluginHost {
         }
     }
 
+    // Only committed claims compete. Keep the first in dependency load order
+    // on equal priority, and announce the final choice, not interim winners.
+    fn select_permissions(mut self) {
+        var claims = List<usize>()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].permission_priority != none { claims.push(i) }
+        }
+        if claims.is_empty() { return }
+        var winner = claims[0]
+        for i in claims {
+            if self.plugins[i].permission_priority! > self.plugins[winner].permission_priority! { winner = i }
+        }
+        match permission_override(self.settings.dir) {
+            ok(some(id)) => {
+                var found = false
+                for i in claims {
+                    if self.plugins[i].manifest.id == id {
+                        winner = i
+                        found = true
+                        break
+                    }
+                }
+                if not found { self.notices.push(Notice.InvalidPermissionOverride) }
+            },
+            ok(none) => {},
+            err(_) => self.notices.push(Notice.InvalidPermissionOverride),
+        }
+        self.bindings.permissions = some(u32.wrap(winner))
+        self.bindings.permission_version += 1
+        if claims.len() > 1 {
+            var others = List<String>()
+            for i in claims {
+                if i != winner { others.push(self.plugins[i].manifest.id.copy()) }
+            }
+            let notice = Notice.PermissionConflict(self.plugins[winner].manifest.id.copy(), others)
+            self.permission_conflict = some(notice.copy())
+            self.notices.push(notice)
+        }
+    }
+
+    fn drop_permissions(mut self) {
+        self.permission_conflict = none
+        self.bindings.permissions = none
+        self.bindings.permission_version += 1
+    }
+
+    /// Leave half the tick for on-demand checks and other handlers when polling client trees.
+    pub fn permission_budget(self, polling: bool) -> bool {
+        let owner = self.bindings.permissions else return false
+        return self.plugins[usize(owner)].guard.tick_below_percent(if polling { 50 } else { 90 })
+    }
+
+    /// Missing budget or a fault is not a provider vote. Never publish a partial tree.
+    pub fn command_answer(mut self, subject: PermissionSubject, node: String, polling: bool = false) -> Answer? {
+        let owner = self.bindings.permissions else return none
+        if not self.permission_budget(polling) { return none }
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_PERMISSIONS_OP_CHECK)
+        put_u64_le(mut input, subject.player)
+        input.extend(node.to_bytes())
+        self.bindings.subject = some(subject.copy())
+        let claim = AbiHandle.make(HANDLE_PROVIDER, owner, 1)
+        let out = self.call(usize(owner), String("permissions.check"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
+        self.bindings.subject = none
+        if out.fault != none or out.status == none { return none }
+        let data = self.output(usize(owner))
+        return some(if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default })
+    }
+
     /// Starts a new tick for every plugin's tick budget.
     pub fn new_tick(mut self) {
+        self.permission_tick += 1
         for p in mut self.plugins {
             p.guard.new_tick()
         }
@@ -964,6 +1070,7 @@ impl PluginHost {
     /// Unloads every plugin, in the reverse of the order they loaded: each one's `on_unload`, then
     /// its runtime's unload.
     pub fn shutdown(mut self) {
+        if self.bindings.permissions != none { self.drop_permissions() }
         var at = self.load_order.len()
         while at > 0 {
             at -= 1
@@ -1181,7 +1288,7 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
                     p.guard.run(handler, budget, status_faults, || run_call(at, token, kind, subject, n), state)
                 },
             }
-            lib.end()
+            lib.end(load and out.fault == none and out.code() >= 0)
             out
         },
         Backend.Wasm(wasm, host) => {
@@ -1209,10 +1316,10 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
                 },
             }
             let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
-            host.end()
             let ns = unsafe { Instant.now() }.nanos_since(start)
             pop_context()
             var out = p.guard.settle(handler, budget, status_faults, ms, returned, stop, ns)
+            host.end(load and out.fault == none and out.code() >= 0)
             if out.fault == none and out.code() >= 0 { out.effects = effects }
             out
         },
