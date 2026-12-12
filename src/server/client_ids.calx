@@ -2,22 +2,23 @@
 /// chunk compression cache always hold server IDs.
 module server.client_ids
 
-import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{ConnHooks, NetHooks}
 import plugin.registries.{REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
-import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet}
+import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.components.{ItemCodecs}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
 
 pub fn mapped(c: ConnHooks, h: NetHooks) -> bool {
-    return c.remap.count != 0 or h.server_remap.count != 0
+    return c.remap.count != 0 or h.server_remap.count != 0 or h.server_remap.biome_bits != 0
 }
 
 fn has(c: ConnHooks, h: NetHooks, key: u32) -> bool {
@@ -25,7 +26,7 @@ fn has(c: ConnHooks, h: NetHooks, key: u32) -> bool {
 }
 
 pub fn mapped_chunks(c: ConnHooks, h: NetHooks) -> bool {
-    return has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_BIOME)
+    return has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_BIOME) or h.server_remap.biome_bits != 0
 }
 
 pub fn plain_chunk(body: own List<u8>, threshold: i32, packet: own List<u8>?) -> List<u8> ! DecodeError {
@@ -40,6 +41,44 @@ pub fn plain_chunk(body: own List<u8>, threshold: i32, packet: own List<u8>?) ->
 
 fn translate(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
     return i32.wrap(c.network_id(h, key, u32.wrap(id)))
+}
+
+fn holder(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
+    if id == 0 {
+        return 0
+    }
+    return i32.wrap(i64(translate(c, h, key, id - 1)) + 1)
+}
+
+// Particle options have no length prefix. Translate while their boundaries are known.
+pub fn client_explosion(c: ConnHooks, h: NetHooks, packet: own ClientboundExplode) -> ClientboundExplode {
+    var out = packet
+    if has(c, h, REGISTRY_PARTICLE_TYPE) {
+        if let p = mut out.particle {
+            p.id = translate(c, h, REGISTRY_PARTICLE_TYPE, p.id)
+        }
+        for i in 0..out.block_particles.len() {
+            out.block_particles[i].particle.id = translate(c, h, REGISTRY_PARTICLE_TYPE, out.block_particles[i].particle.id)
+        }
+    }
+    if let sound = mut out.sound {
+        sound.id = holder(c, h, REGISTRY_SOUND_EVENT, sound.id)
+    }
+    return out
+}
+
+// Compare server values before translating. The menu kind isn't in the packet.
+pub fn client_menu_slot(c: ConnHooks, h: NetHooks, kind: i32, index: usize, value: i32, previous: List<i32>, all: bool) -> i16? {
+    if not all and index < previous.len() and previous[index] == value {
+        return none
+    }
+    var sent = value
+    if kind == ENCHANTMENT_MENU and index >= 4 and index <= 6 and value >= 0 {
+        sent = translate(c, h, REGISTRY_ENCHANTMENT, value)
+    } else if kind == BEACON_MENU and (index == 1 or index == 2) and value > 0 {
+        sent = holder(c, h, REGISTRY_MOB_EFFECT, value)
+    }
+    return some(i16.wrap(sent))
 }
 
 fn registry_key(c: ConnHooks, h: NetHooks, name: Identifier, synced: bool) -> u32? {
@@ -101,8 +140,8 @@ fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! 
     let blocks = key == REGISTRY_BLOCK
     let size: usize = if blocks { 4096 } else { BIOME_ENTRIES }
     let bits = try r.u8()
-    w.u8(bits)
     if bits == 0 {
+        w.u8(bits)
         w.varint(i32.wrap(try palette_id(c, h, key, u32.wrap(try r.varint()))))
         return
     }
@@ -112,6 +151,8 @@ fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! 
     let per = 64usize / usize(bits)
     let words = (size + per - 1) / per
     let local = if blocks { bits <= 8 } else { i32(bits) <= BIOME_MAX_BITS }
+    let width = if not blocks and not local and h.server_remap.biome_bits > bits { h.server_remap.biome_bits } else { bits }
+    w.u8(width)
     if local {
         let n = try r.count(size)
         w.count(n)
@@ -119,26 +160,29 @@ fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! 
             w.varint(i32.wrap(try palette_id(c, h, key, u32.wrap(try r.varint()))))
         }
     }
-    if local or not has(c, h, key) {
+    if local or (width == bits and not has(c, h, key)) {
         w.raw(try r.bytes(words * 8))
         return
     }
     let mask = (1u64 << u32(bits)) - 1
-    for i in 0..words {
-        var word = u64.wrap(try r.i64())
-        for j in 0..per {
-            if i * per + j >= size {
-                break
-            }
-            let shift = u32.wrap(j) * u32(bits)
-            let id = u32.wrap((word >> shift) & mask)
-            let client = u64(try palette_id(c, h, key, id))
-            if client > mask {
-                fail DecodeError { message: "mapped ID {client} exceeds {bits} bits" }
-            }
-            word = (word & ~(mask << shift)) | (client << shift)
+    // The stored and synchronized registries can fit different numbers of IDs per long.
+    let out_per = 64usize / usize(width)
+    var word = 0u64
+    var out = 0u64
+    for i in 0..size {
+        if i % per == 0 {
+            word = u64.wrap(try r.i64())
         }
-        w.i64(i64.wrap(word))
+        let id = u32.wrap((word >> (u32.wrap(i % per) * u32(bits))) & mask)
+        let client = u64(try palette_id(c, h, key, id))
+        if client >= (1u64 << u32(width)) {
+            fail DecodeError { message: "mapped ID {client} exceeds {width} bits" }
+        }
+        out |= client << (u32.wrap(i % out_per) * u32(width))
+        if (i + 1) % out_per == 0 or i + 1 == size {
+            w.i64(i64.wrap(out))
+            out = 0
+        }
     }
 }
 
@@ -264,7 +308,7 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             fail DecodeError { message: "mapped chunk exceeds section limit" }
         }
         w.byte_array(data)
-    } else if id == ClientboundChunksBiomes.id(state) and has(c, h, REGISTRY_BIOME) {
+    } else if id == ClientboundChunksBiomes.id(state) and (has(c, h, REGISTRY_BIOME) or h.server_remap.biome_bits != 0) {
         let max_chunks = r.left()
         let n = try r.count(max_chunks)
         w.count(n)
@@ -282,11 +326,11 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
     } else if id == ClientboundLevelParticles.id(state) {
         w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, try r.varint()))
     } else if id == ClientboundSound.id(state) or id == ClientboundSoundEntity.id(state) {
-        let holder = try r.varint()
-        if holder == 0 {
+        let sound = try r.varint()
+        if sound == 0 {
             return r.into_bytes()
         }
-        w.varint(i32.wrap(i64(translate(c, h, REGISTRY_SOUND_EVENT, holder - 1)) + 1))
+        w.varint(holder(c, h, REGISTRY_SOUND_EVENT, sound))
     } else if id == ClientboundUpdateMobEffect.id(state) or id == ClientboundRemoveMobEffect.id(state) {
         w.varint(try r.varint())
         w.varint(translate(c, h, REGISTRY_MOB_EFFECT, try r.varint()))

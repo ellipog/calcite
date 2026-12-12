@@ -27,9 +27,10 @@ import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
 import plugin.value_codec.{Codec, ComponentDef, str_key}
-import protocol.wire.{Writer}
+import protocol.wire.{MAX_STRING, Writer}
 import registry.registries.{ItemExtensions, Registries}
 import resources.identifier.{Identifier}
+import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
 import world.state_shapes.{StateRow}
@@ -242,11 +243,13 @@ pub struct RemapTable {
     // Server block starts followed by the total, taken from the frozen registry.
     starts: List<u32> = List<u32>()
     client_starts: List<u32> = List<u32>()
+    // Nonzero only if plugin biomes widen the pack's global wire palette.
+    pub biome_bits: u8 = 0
 }
 
 impl RemapTable {
     /// Validate the little-endian server/client pairs before committing a plugin's actions.
-    pub fn decode(registry: u32, mapping: List<u8>) -> Map<u32, u32>? {
+    pub fn decode(self, registry: u32, mapping: List<u8>) -> Map<u32, u32>? {
         if registry >= REGISTRY_COUNT or mapping.len() % 8 != 0 {
             return none
         }
@@ -263,18 +266,29 @@ impl RemapTable {
             seen.insert(to)
             at += 8
         }
+        if registry == REGISTRY_BLOCK and not map.is_empty() {
+            if self.starts.is_empty() {
+                var vanilla = first_states()
+                vanilla.push(STATE_COUNT)
+                if not valid_blocks(vanilla, map, seen) {
+                    return none
+                }
+            } else if not valid_blocks(self.starts, map, seen) {
+                return none
+            }
+        }
         return some(map)
     }
 
     /// Replace a registry's map, or clear it with an empty mapping.
     pub fn set(mut self, registry: u32, mapping: List<u8>) -> i32 {
-        let map = RemapTable.decode(registry, mapping) else return STATUS_BAD_ARGUMENT
+        let map = self.decode(registry, mapping) else return STATUS_BAD_ARGUMENT
         self.install(registry, map)
         return STATUS_OK
     }
 
     pub fn set_for_client(mut self, server: RemapTable, registry: u32, mapping: List<u8>) -> i32 {
-        let map = RemapTable.decode(registry, mapping) else return STATUS_BAD_ARGUMENT
+        let map = server.decode(registry, mapping) else return STATUS_BAD_ARGUMENT
         if registry == REGISTRY_BLOCK {
             self.starts = server.starts.copy()
         }
@@ -324,9 +338,7 @@ impl RemapTable {
         }
         let map = self.maps[usize(REGISTRY_BLOCK)] else return []
         for (from, to) in map {
-            if usize(from) < widths.len() and usize(to) < widths.len() {
-                widths[usize(to)] = self.starts[usize(from) + 1] - self.starts[usize(from)]
-            }
+            widths[usize(to)] = self.starts[usize(from) + 1] - self.starts[usize(from)]
         }
         var start: u32 = 0
         for i in 0..widths.len() {
@@ -337,7 +349,7 @@ impl RemapTable {
         var starts = List<u32>()
         for i in 0..widths.len() {
             let to = usize(map.get(u32.wrap(i)) ?? u32.wrap(i))
-            starts.push(if to < widths.len() { widths[to] } else { u32.MAX })
+            starts.push(widths[to])
         }
         return starts
     }
@@ -359,11 +371,7 @@ impl RemapTable {
                 hi = mid
             }
         }
-        let start = self.client_starts[lo]
-        if start == u32.MAX {
-            return none
-        }
-        return some(start + (state - self.starts[lo]))
+        return some(self.client_starts[lo] + (state - self.starts[lo]))
     }
 
     /// The client's ID for the server's `id` in the registry, `id` itself where nothing maps it.
@@ -381,6 +389,30 @@ impl RemapTable {
     pub fn has(self, registry: u32) -> bool {
         return usize(registry) < self.maps.len() and self.maps[usize(registry)] != none
     }
+}
+
+// Cycles reorder whole blocks. A sparse alias leaves the target's own ID in use,
+// so it can only reuse existing state ranges, not resize or shift them.
+fn valid_blocks(starts: List<u32>, map: Map<u32, u32>, targets: Set<u32>) -> bool {
+    let count = starts.len() - 1
+    for (from, to) in map {
+        if usize(from) >= count or usize(to) >= count {
+            return false
+        }
+    }
+    for (from, _) in map {
+        if targets.contains(from) {
+            continue
+        }
+        var at = from
+        while let next = map.get(at) {
+            if starts[usize(at) + 1] - starts[usize(at)] != starts[usize(next) + 1] - starts[usize(next)] {
+                return false
+            }
+            at = next
+        }
+    }
+    return true
 }
 
 /// Every plugin's custom entries.
@@ -403,7 +435,7 @@ pub struct PluginRegistries {
 
 impl PluginRegistries {
     /// Extend only the world's item view. Pack IDs and the host's vanilla bases stay fixed.
-    pub fn with_items(self, vanilla: Shared<Registries>) -> Shared<Registries> {
+    pub fn with_items(self, vanilla: Shared<Registries>) -> Shared<Registries> ! String {
         if self.custom_count(REGISTRY_ITEM) == 0 and self.custom_count(REGISTRY_DATA_COMPONENT_TYPE) == 0 {
             return vanilla.copy()
         }
@@ -413,6 +445,9 @@ impl PluginRegistries {
             let (name, _) = registry_name(key)
             let at = r.find_builtin(name) else continue
             for e in self.entries[usize(key)] {
+                if r.builtin[at].id_named(e.name) != none {
+                    fail "duplicate {name} entry {e.name} in built-in and plugin registry"
+                }
                 let id = Identifier.parse(e.name.copy())!
                 r.builtin[at].add(id, none)
                 match e.def {
@@ -496,6 +531,12 @@ impl PluginRegistries {
             return
         }
         self.number_last_block()
+        let biomes = usize(self.base(REGISTRY_BIOME))
+        let pack_bits = ceil_log2(biomes)
+        let bits = ceil_log2(biomes + usize(self.custom_count(REGISTRY_BIOME)))
+        if pack_bits > BIOME_MAX_BITS and bits > pack_bits {
+            self.server_remap.biome_bits = u8.wrap(bits)
+        }
         if self.custom_count(REGISTRY_BLOCK) != 0 {
             var first = if self.vanilla_states == STATE_COUNT { first_states() } else { List<u32>() }
             for entry in self.entries[usize(REGISTRY_BLOCK)] {
@@ -548,6 +589,9 @@ impl PluginRegistries {
             return self.failed(STATUS_BAD_ARGUMENT, "{full} isn't in the namespace {namespace}")
         }
         let key = id.to_string()
+        if key.utf16_len() > usize.wrap(MAX_STRING) {
+            return self.failed(STATUS_BAD_ARGUMENT, "registry entry ID exceeds {MAX_STRING} characters")
+        }
         if self.by_name[usize(registry)].contains(key) {
             return self.failed(STATUS_CONFLICT, "{key} is already registered")
         }

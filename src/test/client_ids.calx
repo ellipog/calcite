@@ -11,7 +11,7 @@ import plugin.registries.{PluginRegistries, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData}
-import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, SpawnInfo}
+import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, Particle, Point, SoundHolder, SpawnInfo}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -20,10 +20,11 @@ import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
-import server.client_ids.{client_packet, plain_chunk}
+import server.client_ids.{client_explosion, client_menu_slot, client_packet, mapped_chunks, plain_chunk}
 import server.configuration.{Configuration}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
 import world.blocks.{STATE_COUNT, first_states}
+import world.menu.{BEACON_MENU, ENCHANTMENT_MENU, FURNACE_MENU}
 import world.modes.{GameType, PreviousGameType}
 
 fn check(okay: bool, what: String) {
@@ -91,6 +92,57 @@ fn recipes(item: i32) -> List<u8> {
     return w.into_bytes()
 }
 
+fn blast(particle: i32, sound: SoundHolder?) -> ClientboundExplode {
+    let dust = Particle { id: particle, option: [5, 6, 128, 1] }
+    let shown: List<BlastParticle> = [BlastParticle { particle: Particle { id: 3, option: [] }, scaling: 0.5, speed: 0.25, weight: 1 }, BlastParticle { particle: dust.copy(), scaling: 1.0, speed: 0.0, weight: 5 }]
+    return ClientboundExplode { center: Point { x: 1.0, y: 2.0, z: 3.0 }, radius: 4.0, block_count: 5, particle: some(dust), sound: sound.copy(), block_particles: shown }
+}
+
+fn encoded_blast(packet: ClientboundExplode) -> List<u8> {
+    var w = Writer.new()
+    w.varint(ClientboundExplode.id(State.Play))
+    packet.write(mut w)
+    return w.into_bytes()
+}
+
+fn explosions() {
+    let h = NetHooks()
+    let direct = SoundHolder { name: "test:direct", range: some(16.0) }
+    let sounds: List<SoundHolder?> = [some(SoundHolder { id: 6 }), some(direct), none]
+    for sound in sounds {
+        let source = blast(5, sound)
+        for target in [9u8, 200] {
+            let c = client(target)
+            let sent = client_explosion(c, h, source.copy())
+            let expected = if sound == sounds[0] { some(SoundHolder { id: i32(target) + 1 }) } else { sound.copy() }
+            check(client_packet(c, h, State.Play, encoded_blast(sent), none, none)! == encoded_blast(blast(i32(target), expected)), "explosion options and sound holder")
+        }
+        check(encoded_blast(client_explosion(ConnHooks(), h, source.copy())) == encoded_blast(source), "unmapped explosion")
+    }
+}
+
+fn menus() {
+    var c = client(200)
+    check(c.remap.set(REGISTRY_ENCHANTMENT, swap(5, 9)) == 0, "clue map")
+    let h = NetHooks()
+    let offers: List<i32> = [5, 5, 5, 5, 5, -1, 9, 5, 5, 5]
+    let expected: List<i16> = [5, 5, 5, 5, 9, -1, 5, 5, 5, 5]
+    for i in 0..offers.len() {
+        check(client_menu_slot(c, h, ENCHANTMENT_MENU, i, offers[i], offers, true) == some(expected[i]), "initial offer {i}")
+        check(client_menu_slot(c, h, ENCHANTMENT_MENU, i, offers[i], offers, false) == none, "unchanged offer {i}")
+    }
+    check(client_menu_slot(c, h, ENCHANTMENT_MENU, 5, 5, offers, false) == some(9), "changed clue")
+    check(client_menu_slot(c, h, ENCHANTMENT_MENU, 4, -1, offers, false) == some(-1), "removed clue")
+    let powers: List<i32> = [6, 6, 0]
+    for (i, value) in [(0usize, 6i16), (1, 201), (2, 0)] {
+        check(client_menu_slot(c, h, BEACON_MENU, i, powers[i], [], true) == some(value), "initial beacon {i}")
+        check(client_menu_slot(c, h, BEACON_MENU, i, powers[i], powers, false) == none, "unchanged beacon {i}")
+    }
+    check(client_menu_slot(c, h, BEACON_MENU, 2, 6, powers, false) == some(201), "changed secondary")
+    check(client_menu_slot(c, h, BEACON_MENU, 1, 0, powers, false) == some(0), "removed primary")
+    check(client_menu_slot(c, h, FURNACE_MENU, 1, 6, [], true) == some(6), "other menu")
+}
+
 fn swap(a: u32, b: u32) -> List<u8> {
     var bytes = List<u8>()
     for v in [a, b, b, a] {
@@ -137,14 +189,21 @@ fn blocks() {
         check(status == 0, plugins.last_error)
     }
     plugins.freeze()
-    let hooks = NetHooks { server_remap: plugins.server_remap.copy() }
+    var hooks = NetHooks { server_remap: plugins.server_remap.copy() }
     var actions = NetActions()
-    check(actions.remap(REGISTRY_BLOCK, swap(base, base + 1)) == 0, "custom state map")
+    let invalid = swap(base, 5000)
+    check(actions.remap_with(hooks.server_remap, REGISTRY_BLOCK, invalid) != 0 and actions.remaps.is_empty(), "reject unknown client layout before queueing")
+    check(actions.remap_with(hooks.server_remap, REGISTRY_BLOCK, swap(base, base + 1)) == 0, "custom state map")
     var c = ConnHooks()
     _ = hooks.apply(mut c, 1, 0, actions)
+    check(c.remap.set_for_client(hooks.server_remap, REGISTRY_BLOCK, invalid) != 0, "reject without replacing connection map")
     let first = i32.wrap(STATE_COUNT)
     let block = ClientboundBlockUpdate.id(s)
     check(client_packet(c, hooks, s, block_packet(block, first + 2), none, none)! == block_packet(block, first + 3), "custom property offset")
+    check(hooks.server_remap.set(REGISTRY_BLOCK, swap(base, base + 1)) == 0, "server custom map")
+    check(hooks.server_remap.set(REGISTRY_BLOCK, invalid) != 0, "reject without replacing server map")
+    check(hooks.server_remap.set(REGISTRY_BLOCK, [8, 0, 0, 0, 9, 0, 0, 0]) != 0, "alias cannot change state width")
+    check(client_packet(ConnHooks(), hooks, s, block_packet(block, first + 3), none, none)! == block_packet(block, first), "server custom state")
 }
 
 fn chunk(state: i32) -> List<u8> {
@@ -199,9 +258,31 @@ fn chunks() {
     for full in [true, false] {
         check(client_packet(biomes, NetHooks(), State.Play, mixed(full, 9, 0), none, none)! == mixed(full, 9, 400), "mixed biome palettes")
     }
+    var registry = Registry.new(Identifier.parse("worldgen/biome")!, true)
+    for i in 0..512 {
+        registry.add(Identifier.parse("base:b{i}")!, none)
+        registry.contents.push([10, 0])
+    }
+    let regs = Registries { builtin: [], synced: [registry] }
+    var plugins = PluginRegistries.of(regs, 0)
+    let (status, _) = plugins.register(1, "test", REGISTRY_BIOME, "extra", [10, 0])
+    check(status == 0, plugins.last_error)
+    plugins.freeze()
+    let hooks = NetHooks { server_remap: plugins.server_remap.copy() }
+    let config = Configuration.with_plugins("calcite", [], [], regs, [], some(Shared(plugins)))!
+    var rd = Reader.new(config.full[0].copy())
+    _ = rd.varint()!
+    check(ClientboundRegistryData.read(mut rd)!.entries.len() == 513, "synchronized biome count")
+    check(mapped_chunks(ConnHooks(), hooks), "bypass compressed pack-only chunks")
+    check(biomes.remap.set(REGISTRY_BIOME, swap(0, 512)) == 0, "map to plugin biome")
+    for full in [true, false] {
+        let packet = mixed(full, 9, 0)
+        check(client_packet(ConnHooks(), hooks, State.Play, packet.copy(), none, none)! == mixed(full, 9, 0, 513), "global biome width without remapping")
+        check(client_packet(biomes, hooks, State.Play, packet.copy(), none, none)! == mixed(full, 9, 512, 513), "global biome width with remapping")
+    }
 }
 
-fn mixed(full: bool, state: i32, first: u32) -> List<u8> {
+fn mixed(full: bool, state: i32, first: u32, count: u32 = 512) -> List<u8> {
     var data = Writer.new()
     for n in [2usize, 16, 256, 300] {
         if full {
@@ -213,7 +294,7 @@ fn mixed(full: bool, state: i32, first: u32) -> List<u8> {
         for i in 0..BIOME_ENTRIES {
             values.push(if i % n == 0 { first } else { u32.wrap(i % n) })
         }
-        let container = BiomeContainer.from_values(first, 512, values)
+        let container = BiomeContainer.from_values(first, count, values)
         var encoded = List<u8>()
         container.write(mut encoded)
         data.raw(encoded)
@@ -267,6 +348,14 @@ fn configuration() {
     check(original.full == empty.full and original.synced == empty.synced, "no plugins")
     var definition = List<u8>()
     parse("\{value:5\}")!.write_any(mut definition)!
+    let (too_long, _) = plugins.register(1, "test", REGISTRY_BIOME, "x".repeat(32763), definition)
+    check(too_long != 0 and plugins.custom_count(REGISTRY_BIOME) == 0, "reject oversized qualified name before assigning an ID")
+    var invalid = r.copy()
+    invalid.synced[0].add(Identifier.parse("x".repeat(32768))!, none)
+    invalid.synced[0].contents.push([10, 0])
+    if let ok(_) = Configuration.with_plugins("calcite", [], [], invalid, packs, none) {
+        panic("published registry after writer failure")
+    }
     for key in keys {
         let (status, _) = plugins.register(1, "test", key, "test:custom", definition)
         check(status == 0, plugins.last_error)
@@ -315,11 +404,32 @@ fn configuration() {
     _ = tags.varint()!
     let update = ClientboundUpdateTags.read(mut tags)!
     check(update.registries[0].tags[0].ids == [0, 1], "swapped tag")
-    config.reoffer(r, [])
+    let before = config.synced.copy()
+    if let ok = config.reoffer(invalid, []) {
+        panic("published invalid reoffer")
+    }
+    check(config.synced == before and config.known.len() == 1, "failed reoffer leaves cache intact")
+    config.reoffer(r, [])!
     check(config.synced == config.full, "reoffer preserves plugin entries")
 }
 
 fn items() {
+    for (key, name, snbt) in [(REGISTRY_ITEM, "stone", "\{\}"), (REGISTRY_DATA_COMPONENT_TYPE, "damage", "\{codec:varint\}")] {
+        let (path, _) = registry_name(key)
+        var builtin = Registry.new(Identifier.parse(path)!, false)
+        builtin.add(Identifier.parse(String(name))!, none)
+        let vanilla = Shared(Registries { synced: [], builtin: [builtin] })
+        var collision = PluginRegistries.of(vanilla.value, 0)
+        var definition = List<u8>()
+        parse(String(snbt))!.write_any(mut definition)!
+        let (status, _) = collision.register(1, "minecraft", key, String(name), definition)
+        check(status == 0, collision.last_error)
+        collision.freeze()
+        match collision.with_items(vanilla) {
+            ok(_) => panic("plugin replaced {name}"),
+            err(e) => check(e.contains("minecraft:{name}") and vanilla.value.builtin[0].id_named(String(name)) == some(0), "builtin collision"),
+        }
+    }
     var base = Registry.new(Identifier.parse("item")!, false)
     base.add(Identifier.parse("air")!, none)
     let types = Registry.new(Identifier.parse("data_component_type")!, false)
@@ -337,7 +447,7 @@ fn items() {
         check(status == 0, plugins.last_error)
     }
     plugins.freeze()
-    let bound = plugins.with_items(r)
+    let bound = plugins.with_items(r)!
     var codecs = ItemCodecs.new(bound.copy())
     codecs.bind_defaults()
     let streams = Streams.new()
@@ -412,6 +522,8 @@ fn trades(c: ConnHooks, codecs: ItemCodecs, streams: Streams, regs: Registries) 
 
 pub fn main() {
     packets()
+    explosions()
+    menus()
     blocks()
     chunks()
     configuration()
