@@ -24,6 +24,7 @@ import storage.region.{unpack}
 import storage.regions.{RegionStorage, unpack_root}
 import storage.world.{read_gzipped}
 import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, open_server, packet, stopped, use_item, use_on, with_registries}
+import world.advancements.{Advancement, Advancements}
 import world.digging.{START_DESTROY_BLOCK}
 import world.drops.{set_stack_component}
 import world.inventory.{EnderChest, Inventory}
@@ -298,21 +299,150 @@ fn saved_entities(folder: String) -> EntityChunk {
     return EntityChunk.read(pos, root, mut lines)
 }
 
-fn loot_tables(v: Vanilla) -> Vanilla {
+fn loot_tables(v: Vanilla, empty: bool = false) -> Vanilla {
     var regs = v.registries.value.copy()
     let place = regs.find_reloadable("loot_table")!
     let tool = #"{type:"minecraft:item",name:"minecraft:diamond",modifier:{type:"minecraft:copy_components",source:"tool",include:["test:raw"]}}"#
     let packed = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:copy_components",source:"block_entity",include:["minecraft:container"]}}"#
     let slot = #"{type:"minecraft:slots",slot_source:{type:"minecraft:slot_range",source:"this",slots:"hotbar.0"}}"#
     let nested = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[#{slot}]}}"#
-    for (name, entry) in [("blocks/dirt", String(tool)), ("blocks/sunflower", String(tool)), ("blocks/chest", String(packed)), ("chests/abandoned_mineshaft", String(slot)), ("chests/simple_dungeon", nested), ("carve/pumpkin", String(tool)), ("archaeology/desert_pyramid", String(tool))] {
+    var entries: List<(str, String)> = [("blocks/chest", String(packed)), ("chests/abandoned_mineshaft", String(slot)), ("chests/simple_dungeon", nested)]
+    for name in ["blocks/dirt", "blocks/sunflower", "carve/pumpkin", "harvest/beehive", "till/rooted_dirt", "shearing/sheep", "shearing/bogged", "shearing/snow_golem", "shearing/mooshroom", "brush/armadillo", "gameplay/fishing", "archaeology/desert_pyramid"] {
+        entries.push((name, String(tool)))
+    }
+    for (name, entry) in entries {
         let id = regs.reloadable[place].id_named("minecraft:{name}")!
         var bytes = List<u8>()
         let sibling = if name == "archaeology/desert_pyramid" { "" } else { #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"}]},"# }
-        parse(#"{pools:[#{sibling}{rolls:1,entries:[#{entry}]}]}"#)!.write_any(mut bytes)!
+        let pools = if empty { String(#"{pools:[]}"#) } else { #"{pools:[#{sibling}{rolls:1,entries:[#{entry}]}]}"# }
+        parse(pools)!.write_any(mut bytes)!
         regs.reloadable[place].contents[usize.wrap(id)] = bytes
     }
-    return with_registries(v, regs)
+    var out = with_registries(v, regs)
+    var all = v.advancements.value.all.copy()
+    for trigger in ["player_generates_container_loot", "item_used_on_block", "any_block_use", "player_interacted_with_entity", "fishing_rod_hooked"] {
+        let conditions = if trigger == "player_generates_container_loot" { #"loot_tables:["minecraft:chests/abandoned_mineshaft","minecraft:chests/simple_dungeon"]"# } else { "" }
+        let adv = parse(#"{criteria:{used:{trigger:"minecraft:#{trigger}",conditions:{#{conditions}}}},requirements:[["used"]]}"#)!
+        all.push(Advancement.of("test:{trigger}", adv))
+    }
+    var logs = List<Entry>()
+    out.advancements = Shared(Advancements.made(all, mut logs))
+    out.world.advancements = some(out.advancements.copy())
+    return out
+}
+
+fn awarded(rig: mut Rig, trigger: str, expected: bool) {
+    let result = answer(mut rig, "execute if entity @a[name=Tester,advancements=\{test:{trigger}=true\}]")
+    assert(result.contains("Test passed") == expected, "{trigger} expected {expected}: {result}")
+}
+
+fn interact(id: i32) -> List<u8> {
+    var w = Writer.new()
+    w.f32(0.0f32)
+    w.f32(0.25f32)
+    w.f32(0.0f32)
+    w.bool(false)
+    return packet(ServerboundInteract { entity_id: id, hand: 0, rest: w.into_bytes() }, State.Play)
+}
+
+fn action_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: i32, empty: bool = false) {
+    let folder = "build/test_action_roll_{target}_{extra}_{empty}"
+    var rig = saving(v, rsa, folder, true)
+    let tool = if target == "rooted_dirt" { "wooden_hoe" } else if target == "armadillo" { "brush" } else { "shears" }
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack(tool, 507 + extra))
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("summon marker 4 -60 4")
+    let success = extra == 0 or empty
+    let observer = rig.join("Observer")
+    rig.console("gamemode spectator Observer")
+    rig.clients[observer].listening = true
+    if target == "pumpkin" or target == "beehive" or target == "rooted_dirt" {
+        let before = if target == "beehive" { "beehive[honey_level=5]" } else { target }
+        let after = if target == "beehive" { "beehive[honey_level=0]" } else if target == "pumpkin" { "carved_pumpkin" } else { "dirt" }
+        rig.console("scoreboard objectives add uses minecraft.used:minecraft.{tool}")
+        rig.console("scoreboard players set Tester uses 0")
+        rig.console("setblock 2 -60 2 {before}")
+        rig.send(c, use_on(BlockPos { x: 2, y: -60, z: 2 }, 1))
+        rig.tick()
+        let block = if success { after } else { before }
+        let count = if success { 1 } else { 0 }
+        assert(answer(mut rig, "execute if block 2 -60 2 {block} if score Tester uses matches {count}").contains("Test passed"), "{folder} block or stat")
+        awarded(mut rig, "item_used_on_block", success)
+        awarded(mut rig, "any_block_use", success)
+    } else {
+        rig.console("summon {target} 2.5 -60 2.5 \{NoAI:1b\}")
+        rig.tick()
+        let id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+        rig.send(c, interact(id))
+        rig.tick()
+        awarded(mut rig, "player_interacted_with_entity", success)
+        if target == "sheep" {
+            let flag = if success { 1 } else { 0 }
+            assert(answer(mut rig, "execute if entity @e[type=sheep,nbt=\{Sheared:{flag}b\}]").contains("Test passed"), "{folder} wool")
+        } else if not success {
+            assert(answer(mut rig, "execute if entity @e[type={target}]").contains("Test passed"), "{folder} lost mob")
+        }
+    }
+    assert(rig.clients[observer].heard.contains("swing_animation") == success, "{folder} swing")
+    stopped(mut rig)
+    let saved = Inventory.read(player(folder), codecs)
+    if success {
+        assert(codecs.component(saved.items[0]!, "minecraft:damage") == some(Tag.Int(1)), "{folder} wear")
+    } else {
+        assert(saved.items == inv.items, "{folder} changed tool")
+    }
+    var drops = List<Tag>()
+    if success and not empty {
+        drops.extend([stack("diamond", 507), parse(#"{id:"minecraft:coal",count:1}"#)!])
+    }
+    check_drops(folder, drops)
+}
+
+fn fishing(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs) {
+    let folder = "build/test_fishing_depth"
+    var rig = saving(v, rsa, folder, true)
+    rig.server.seed_entities(123)
+    var rods = EnderChest.empty()
+    rods.items[0] = some(stack("fishing_rod", 508))
+    rods.items[1] = some(stack("fishing_rod", 507))
+    seed(folder, Inventory.empty(), rods)
+    let c = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("fill -4 -62 2 4 -61 12 water")
+    rig.console("item replace entity Tester hotbar.0 with fishing_rod[enchantments=\{lure:3\}]")
+    let splash = codecs.builtin_id("sound_event", "minecraft:entity.fishing_bobber.splash")!
+    rig.clients[c].listening = true
+    rig.send(c, use_item(1, 0.0f32, 20.0f32))
+    for _ in 0..750 {
+        rig.tick_step()
+        if rig.clients[c].sound_ids.contains(splash) {
+            break
+        }
+    }
+    assert(rig.clients[c].sound_ids.contains(splash), "no bite")
+    rig.clients[c].listening = false
+    // Both rods roll coal followed by a diamond copying the rod's component.
+    // Only the second rod's copy fits. Reel again within the same bite.
+    rig.console("item replace entity Tester hotbar.0 from entity Tester enderchest.0")
+    rig.console("item replace entity Tester hotbar.1 from entity Tester enderchest.1")
+    rig.send(c, use_item(2, 0.0f32, 20.0f32))
+    rig.tick()
+    let failed = answer(mut rig, "execute if entity @e[type=fishing_bobber] unless entity @e[type=item] unless entity @e[type=experience_orb] unless data entity Tester SelectedItem.components.\"minecraft:damage\"")
+    assert(failed.contains("Test passed"), "partial catch or lost hook: {failed}")
+    awarded(mut rig, "fishing_rod_hooked", false)
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.send(c, use_item(3, 0.0f32, 20.0f32))
+    rig.tick()
+    let caught = answer(mut rig, "execute unless entity @e[type=fishing_bobber] if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:coal\"\}\}] if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:diamond\"\}\}] if entity @e[type=experience_orb]")
+    assert(caught.contains("Test passed"), "failed to retrieve retained hook: {caught}")
+    awarded(mut rig, "fishing_rod_hooked", true)
+    stopped(mut rig)
+    let saved = Inventory.read(player(folder), codecs)
+    assert(saved.items[0] == rods.items[0] and codecs.component(saved.items[1]!, "minecraft:damage") == some(Tag.Int(1)), "wrong rod wear")
 }
 
 fn block_loot(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
@@ -435,18 +565,14 @@ fn container_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: String, dep
             rig.console("summon pig 1.5 -60 1.5 \{NoAI:1b\}")
             rig.console("ride @e[type=chest_minecart,limit=1] mount @e[type=pig,limit=1]")
         }
-        var w = Writer.new()
-        w.f32(0.0f32)
-        w.f32(0.25f32)
-        w.f32(0.0f32)
-        w.bool(false)
-        rig.send(c, packet(ServerboundInteract { entity_id: id, hand: 0, rest: w.into_bytes() }, State.Play))
+        rig.send(c, interact(id))
     } else {
         rig.console("setblock 1 -60 2 {kind}{tag}")
         rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
     }
     rig.tick()
     assert((rig.clients[c].container > 0) == (extra == 0), "{kind} menu at {depth} + {extra}")
+    awarded(mut rig, "player_generates_container_loot", extra == 0)
     stopped(mut rig)
     assert(Inventory.read(player(folder), codecs).items == inv.items, "loot changed inventory")
     let chunk = saved_entities(folder)
@@ -879,6 +1005,16 @@ pub fn main() {
     other_destinations(codecs)
     let rsa = RsaKey.generate(1024)
     let loot = loot_tables(v)
+    let empty = loot_tables(v, true)
+    for target in ["pumpkin", "beehive", "rooted_dirt", "sheep"] {
+        action_roll(loot, rsa, codecs, target, 1)
+        action_roll(loot, rsa, codecs, target, 0)
+        action_roll(empty, rsa, codecs, target, 1, true)
+    }
+    for target in ["mooshroom", "bogged", "snow_golem", "armadillo"] {
+        action_roll(loot, rsa, codecs, target, 1)
+    }
+    fishing(loot, rsa, codecs)
     forced_loot(loot, rsa)
     for kind in ["chest", "chest_minecart"] {
         // 502 fits the final slots. At 505 the modifier itself fails before a batch exists.

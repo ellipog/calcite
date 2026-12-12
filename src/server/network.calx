@@ -21596,14 +21596,13 @@ impl Network {
     }
 
     // `RandomizableContainer.unpackLootTable` of the container at x, y, z in the player's level,
-    // for them (CAL-295): where it has a loot table, `GENERATE_LOOT` for them, then its loot
-    // made with their luck, them its `THIS_ENTITY`.
+    // for them (CAL-295): make its loot with their luck, them its `THIS_ENTITY`, and award
+    // `GENERATE_LOOT` only for a completed fill.
     fn unpack_for(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
         let d = con.player.dim
         let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
         let table = loot_table_of(self.levels[d].block_entity_tag(x, y, z)) else return true
-        self.generate_loot(mut con, table.copy())
         let me = self.brief(con)
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
@@ -21613,12 +21612,18 @@ impl Network {
             self.give_context_with(con, d, shared.value, Tag.Str(table), mut params)
         }
         self.lend_maps(d)
-        let ready = match unpack_loot(f, mut self.levels[d], state, x, y, z, params) {
-            ok(_) => true,
-            err(thrown) => self.unpack_error(d, thrown),
+        let generated = match unpack_loot(f, mut self.levels[d], state, x, y, z, params) {
+            ok(name) => name,
+            err(thrown) => {
+                self.take_back_maps(d)
+                return self.unpack_error(d, thrown)
+            },
         }
         self.take_back_maps(d)
-        return ready
+        if let name = generated {
+            self.generate_loot(mut con, name)
+        }
+        return true
     }
 
     // The world's maps lent to the level `d` while its loot's rolled, so it makes exploration
@@ -48318,19 +48323,19 @@ impl Network {
     // A mooshroom sheared into a cow, `MushroomCow.shear` (CAL-179), its shearing heard already:
     // the mooshroom `id` of the level `d` made a cow as `convertTo` makes it,
     // `ConversionParams.single(mob, false, false)`, `converted_from`; an explosion where its
-    // middle is; its mushrooms rolled, `shearing/mooshroom`, with `tool`, each one of them made
+    // middle is; its mushrooms already rolled, `shearing/mooshroom`, each one of them made
     // at its top, `new ItemEntity`, with no pick-up delay, and added; then the cow added, taking
     // what rode it and what it rode, and the mooshroom gone, its removal sent at once. The player
     // `con`, who sheared it, is out of the connections, so sees each of them here.
-    fn shear_mooshroom(mut self, d: usize, id: i32, tool: Tag?, con: mut Connection) {
-        let (made, params, x, y, z, h) = self.mooshroom_cow(d, id, tool) else return
+    fn shear_mooshroom(mut self, d: usize, id: i32, batch: List<Tag?>, con: mut Connection) {
+        let (made, _, x, y, z, h) = self.mooshroom_cow(d, id, none) else return
         var c = made
         self.send_level_events_with(d, mut con)
         let rode = self.rider_over(d, id, mut c)
         self.levels[d].send_particle(String("explosion"), x, y + h * 0.5, z)
         self.send_level_events_with(d, mut con)
         let me = con.player.entity_id
-        for s in self.roll_entity_loot_with(con, d, String("minecraft:shearing/mooshroom"), params, 0) {
+        for s in batch {
             if let stack = s {
                 for _ in 0..count_of(stack.copy()) {
                     let item_id = self.take_entity_id()
@@ -64803,7 +64808,9 @@ impl Network {
         if not suppressed {
             block_took = self.block_used(mut con, d, f, p, state, x, y, z, who, mut handed)
         }
-        self.hand_over(mut con, hand, handed)
+        if not self.hand_over(mut con, hand, handed) {
+            return false
+        }
         // `ITEM_USED_ON_BLOCK` of the stack as it was, where a use with it consumed the click,
         // or `DEFAULT_BLOCK_USE` where the block's use without it did (CAL-164). Flush sounds,
         // level events, and synchronous neighbor drops first so advancement chat does not precede
@@ -64945,26 +64952,44 @@ impl Network {
     // `drop(stack, false, PREDICTED)` drops it, once the rest's done, `drop_unfit`, held in a
     // mob's use till its level's entities are back (CAL-1226). A shut shulker box whose lid has
     // no room opens nothing and counts no stat, `ShulkerBoxBlock.canOpen` (CAL-489).
-    fn hand_over(mut self, con: mut Connection, hand: i32, handed: List<Handed>) {
+    fn hand_over(mut self, con: mut Connection, hand: i32, handed: List<Handed>) -> bool {
         if handed.is_empty() {
-            return
+            return true
         }
         var shut = false
+        // Resolve the block's cancellable action before borrowing the codecs or applying
+        // the accompanying wear, stats and swing. Refusal is not a pass to the item.
         for h in handed {
-            if let Handed.Open(o) = h {
-                if let room = o.room {
-                    shut = not self.lid_has_room(con.player.dim, room)
-                }
+            let accepted = match h {
+                Handed.Open(o) => {
+                    if let room = o.room {
+                        shut = not self.lid_has_room(con.player.dim, room)
+                    }
+                    true
+                },
+                Handed.Honeycomb(x, y, z) => {
+                    let tool = held_in(con, hand)
+                    self.drop_honeycomb(mut con, x, y, z, tool)
+                },
+                Handed.Carved(x, y, z, toward) => {
+                    let tool = held_in(con, hand)
+                    self.carve_pumpkin(mut con, x, y, z, toward, tool)
+                },
+                Handed.Berries(x, y, z) => self.pick_berries(mut con, x, y, z),
+                Handed.Vault(x, y, z) => self.vault_insert(mut con, hand, x, y, z),
+                _ => true,
+            }
+            if not accepted {
+                return false
             }
         }
-        let items = self.items.take() else return
+        let items = self.items.take() else return true
         let who = Clicker { infinite: con.player.abilities.instabuild, creative: con.player.mode == GameType.Creative, selected: con.player.selected, levels: con.player.status.xp_level }
         var overflow = List<(Tag, bool)>()
         var opening_now: Opening? = none
         var bed: (i32, i32, i32)? = none
         var anchor: (i32, i32, i32)? = none
         var harvested: (i32, i32, i32, bool)? = none
-        var vault: (i32, i32, i32)? = none
         var wear = 0
         for h in handed {
             let held = if hand == 0 { con.player.inventory.selected(con.player.selected) } else { con.player.inventory.menu_slot(45) }
@@ -65018,13 +65043,9 @@ impl Network {
                     self.send_level_events_with(sd, mut con)
                 },
                 Handed.Harvested(hx, hy, hz, sheared) => harvested = some((hx, hy, hz, sheared)),
-                Handed.Honeycomb(hx, hy, hz) => self.drop_honeycomb(mut con, hx, hy, hz, held.copy()),
-                Handed.Carved(cx, cy, cz, toward) => {
-                    if not self.carve_pumpkin(mut con, cx, cy, cz, toward, held.copy()) {
-                        break
-                    }
-                },
-                Handed.Berries(bx, by, bz) => self.pick_berries(mut con, bx, by, bz),
+                Handed.Honeycomb(_, _, _) => {},
+                Handed.Carved(_, _, _, _) => {},
+                Handed.Berries(_, _, _) => {},
                 Handed.SignEdit(sx, sy, sz, front) => self.open_sign_editor(mut con, sx, sy, sz, front),
                 Handed.ClickDisabled => self.send(mut con, ClientboundSystemChat { content: Component.translatable("sign.click_actions_disabled", []).colored("red"), overlay: true }, State.Play),
                 Handed.SignClicks(at, events) => {
@@ -65040,7 +65061,7 @@ impl Network {
                     self.revive_statue(rd, sx, sy, sz, hand, mut con)
                     _ = self.items.take()
                 },
-                Handed.Vault(vx, vy, vz) => vault = some((vx, vy, vz)),
+                Handed.Vault(_, _, _) => {},
                 Handed.CommandBlock(cx, cy, cz) => {
                     // `ServerPlayer.openCommandBlock` (CAL-503): its data, `saveCustomOnly`.
                     if let packet = self.levels[con.player.dim].custom_only_packet(cx, cy, cz) {
@@ -65130,9 +65151,7 @@ impl Network {
             self.post_by_player_at(mut con, if sheared { "minecraft:shear" } else { "minecraft:fluid_pickup" }, (f64(hx) + 0.5, f64(hy) + 0.5, f64(hz) + 0.5))
             self.harvest_hive(mut con, hx, hy, hz)
         }
-        if let (vx, vy, vz) = vault {
-            self.vault_insert(mut con, hand, vx, vy, vz)
-        }
+        return true
     }
 
     // `VaultBlockEntity.Server.tryInsertKey` of what the player holds in `hand` into the active
@@ -65146,41 +65165,41 @@ impl Network {
     // put off 14 ticks, and unlocking, `setVaultState`, its sound heard; they're among those it's
     // rewarded, its first forgotten past 128; and its connected players found again within its
     // deactivation range. What changed is saved, and sent with its next tick, as vanilla marks it.
-    fn vault_insert(mut self, con: mut Connection, hand: i32, x: i32, y: i32, z: i32) {
+    fn vault_insert(mut self, con: mut Connection, hand: i32, x: i32, y: i32, z: i32) -> bool {
         let d = con.player.dim
-        let shared = self.levels[d].shared_env() else return
+        let shared = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = shared.value
-        let state = self.block_at(d, f, x, y, z) else return
+        let state = self.block_at(d, f, x, y, z) else return false
         let now = f.get_name(state, String("vault_state")) ?? String(VAULT_INACTIVE)
-        let saved = self.spawner_data(d, x, y, z) else return
+        let saved = self.spawner_data(d, x, y, z) else return false
         let config = VaultConfig.of(saved)
         if not config.can_eject(now.copy()) {
-            return
+            return true
         }
         var server = VaultServer.of(saved)
         var vs = VaultShared.of(saved)
         let time = self.levels[d].game_time
         let held = if hand == 0 { con.player.inventory.selected(con.player.selected) } else { con.player.inventory.menu_slot(45) }
-        let stack = held else return
+        let stack = held else return false
         let key = config.key.copy() ?? Tag.End
         let place = "{d} {x} {y} {z}"
         let who = match con.profile {
             some(p) => (p.id.most, p.id.least),
-            none => return,
+            none => return false,
         }
         if not same_components(some(stack.copy()), some(key.copy())) or count_of(stack) < count_of(key) {
             self.vault_fail(d, x, y, z, "block.vault.insert_item_fail", mut con)
-            return
+            return true
         }
         if server.rewarded.contains(who) {
             self.vault_fail(d, x, y, z, "block.vault.reject_rewarded_player", mut con)
-            return
+            return true
         }
-        let me = self.looted(con) else return
+        let me = self.looted(con) else return false
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
         let params = LootParams { origin: some((f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)), this_entity: true, this: some(me), has_tool: true, tool: some(stack.copy()), luck: luck }
         // The vault nests its reward list under server_data.
-        let rolled = self.checked_loot_with(con, d, config.loot_table.copy(), params, 0, CONTAINER_STACK_DEPTH + 1) else return
+        let rolled = self.checked_loot_with(con, d, config.loot_table.copy(), params, 0, CONTAINER_STACK_DEPTH + 1) else return false
         var stacks = List<Tag>()
         for s in rolled {
             if let t = s {
@@ -65188,7 +65207,7 @@ impl Network {
             }
         }
         if stacks.is_empty() {
-            return
+            return true
         }
         con.player.stats.award(String("minecraft:used"), stack_item(some(stack.copy())), 1)
         if not con.player.abilities.instabuild {
@@ -65225,6 +65244,7 @@ impl Network {
         }
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
+        return true
     }
 
     // `playInsertFailSound` of `sound` by the vault at x, y, z (CAL-458): heard where it last was
@@ -67340,18 +67360,20 @@ impl Network {
     // (CAL-333): `harvest/beehive` rolled as a block interaction's loot, from the hive's state and
     // middle, drawn from its random sequence, each stack popped, `popResource`, and made; then
     // `beehive.shear` for everyone where the player is.
-    fn drop_honeycomb(mut self, con: mut Connection, x: i32, y: i32, z: i32, tool: Tag?) {
+    fn drop_honeycomb(mut self, con: mut Connection, x: i32, y: i32, z: i32, tool: Tag?) -> bool {
         let d = con.player.dim
-        let env = self.levels[d].shared_env() else return
+        let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let params = self.block_interact_params(con, d, state, x, y, z, tool)
-        for stack in self.roll_entity_loot_with(con, d, String("minecraft:harvest/beehive"), params, 0) {
+        let batch = self.checked_loot_with(con, d, String("minecraft:harvest/beehive"), params, 0, ENTITY_ITEM_DEPTH) else return false
+        for stack in batch {
             pop_resource(mut self.levels[d], x, y, z, stack.copy())
         }
         self.make_drops_for(mut con)
         self.levels[d].play_sound_except(String("block.beehive.shear"), con.player.x, con.player.y, con.player.z, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
         self.send_level_events_with(d, mut con)
+        return true
     }
 
     // The pumpkin at x, y, z carved by the player of `con` toward `toward`, `PumpkinBlock.useItemOn`
@@ -67396,15 +67418,15 @@ impl Network {
     // `SweetBerryBushBlock.useWithoutItem` and `CaveVines.use` (CAL-310): `harvest/sweet_berry_bush`
     // or `harvest/cave_vine` rolled as a block interaction's loot, from its state and middle, drawn
     // from its random sequence, each stack popped, `popResource`, and made; then `picked_berries`.
-    fn pick_berries(mut self, con: mut Connection, x: i32, y: i32, z: i32) {
+    fn pick_berries(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
         let d = con.player.dim
-        let env = self.levels[d].shared_env() else return
+        let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
         let state = self.block_at(d, f, x, y, z) ?? f.ids.air_state
         let sweet = f.is_a(f.block(state), "SweetBerryBushBlock")
         let table = if sweet { String("minecraft:harvest/sweet_berry_bush") } else { String("minecraft:harvest/cave_vine") }
         let params = self.block_interact_params(con, d, state, x, y, z, none)
-        let batch = self.checked_loot_with(con, d, table, params, 0, ENTITY_ITEM_DEPTH) else return
+        let batch = self.checked_loot_with(con, d, table, params, 0, ENTITY_ITEM_DEPTH) else return false
         for stack in batch {
             pop_resource(mut self.levels[d], x, y, z, stack.copy())
         }
@@ -67412,6 +67434,7 @@ impl Network {
         self.levels[d].picked_berries(x, y, z, sweet, event_source_of(con))
         self.maps_release(d, lent_maps)
         self.make_drops_for(mut con)
+        return true
     }
 
     // The drop of the glow berries of the cave vines at x, y, z a fox picked, `CaveVines.use`
@@ -68081,7 +68104,7 @@ impl Network {
         let state = self.block_at(d, f, x, y, z) else return false
         if not f.is_a(f.block(state), "GrowingPlantHeadBlock") or (f.get_int(state, String("age")) ?? 25) == 25 {
             // `super.useOn` (CAL-1209).
-            return self.base_use_on(mut con, hand, held, c)
+            return self.base_use_on(mut con, hand, held, c) ?? false
         }
         let grown = match f.with_int(state, String("age"), 25) {
             ok(s) => s,
@@ -68259,9 +68282,9 @@ impl Network {
     // where it has one (CAL-434), else nothing. Every item's own use with no `useOn` is this one,
     // and a block item's that didn't place, a compass's off a lodestone, a filled map's off a
     // banner and shears' off a growing plant's head that isn't grown come to it, `super.useOn`
-    // (CAL-1209). Whether it did.
-    fn base_use_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement) -> bool {
-        let t = self.stack_component(held.copy(), String("minecraft:block_transformer")) else return false
+    // (CAL-1209). A rejected roll (`none`) must not fall through to a consumable.
+    fn base_use_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement) -> bool? {
+        let t = self.stack_component(held.copy(), String("minecraft:block_transformer")) else return some(false)
         return self.transform_on(mut con, hand, held, c, t)
     }
 
@@ -68274,18 +68297,18 @@ impl Network {
     // used where it says, `consume`, else the tool worn; the state set with flags 11; its sound
     // and particle's level event for all but them; `BLOCK_CHANGE` by them of the state; and, a
     // copper chest's, the same game event and particle at its other half. Whether it did.
-    fn transform_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement, given: Tag) -> bool {
+    fn transform_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement, given: Tag) -> bool? {
         if hand == 0 and not c.sneaking {
             if let off = con.player.inventory.menu_slot(45) {
                 if self.stack_component(off, String("minecraft:blocks_attacks")) != none {
-                    return false
+                    return some(false)
                 }
             }
         }
         let d = con.player.dim
-        let shared = self.levels[d].shared_env() else return false
+        let shared = self.levels[d].shared_env() else return some(false)
         let Env { facts: f, .. } = shared.value
-        let which = self.read_transformer(d, f, given) else return false
+        let which = self.read_transformer(d, f, given) else return some(false)
         let (x, y, z) = (c.clicked_x, c.clicked_y, c.clicked_z)
         var random = self.levels[d].lend_level_random()
         var failed: String? = none
@@ -68299,10 +68322,17 @@ impl Network {
         self.levels[d].give_back_level_random(random)
         if let message = failed {
             self.levels[d].unimplemented(message)
-            return false
+            return some(false)
         }
-        let (i, made) = found else return false
+        let (i, made) = found else return some(false)
         let t = self.transformers.list[which][i].copy()
+        let old = self.block_at(d, f, x, y, z) ?? f.ids.air_state
+        var batch = List<Tag?>()
+        if let table = t.loot {
+            let params = self.block_interact_params(con, d, old, x, y, z, some(held.copy()))
+            let rolled = self.checked_loot_with(con, d, table.copy(), params, 0, ENTITY_ITEM_DEPTH) else return none
+            batch = rolled
+        }
         var state = made
         if t.update_shape {
             state = match update_from_neighbours(shared.value, mut self.levels[d], made, x, y, z) {
@@ -68314,12 +68344,8 @@ impl Network {
             }
         }
         self.location_trigger(mut con, "minecraft:item_used_on_block", x, y, z, true, some(held.copy()))
-        let old = self.block_at(d, f, x, y, z) ?? f.ids.air_state
-        if let table = t.loot {
-            // `dropFromBlockInteractLootTable`: the player the interacting entity, not this one,
-            // with the block entity there (CAL-1209).
-            let params = self.block_interact_params(con, d, old, x, y, z, some(held.copy()))
-            for stack in self.roll_entity_loot_with(con, d, table.copy(), params, 0) {
+        if t.loot != none {
+            for stack in batch {
                 if t.from_face {
                     self.pop_from_face(mut con, d, x, y, z, c.face, stack.copy())
                 } else {
@@ -68360,7 +68386,7 @@ impl Network {
         }
         self.send_level_events_with(d, mut con)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
-        return true
+        return some(true)
     }
 
     // The place among those read of the transformer `given` names, or writes out (CAL-495),
@@ -68564,7 +68590,7 @@ impl Network {
         let kind = p.kind_of(c.item)
         if kind.is_empty() {
             if self.stack_component(held.copy(), String("minecraft:block_transformer")) != none {
-                return self.base_use_on(mut con, hand, held, c)
+                return self.base_use_on(mut con, hand, held, c) ?? false
             }
             if item.ends_with("minecart") and not is_minecart_kind(item.copy()) {
                 self.levels[d].unimplemented("Using {item} on blocks")
@@ -68581,7 +68607,8 @@ impl Network {
         }
         // `BlockItem.useOn`'s `super.useOn` where it didn't place (CAL-1209); `SolidBucketItem`
         // replaces the stack with an empty bucket whenever `super.useOn` consumes (CAL-1441).
-        if self.base_use_on(mut con, hand, held.copy(), c) {
+        let transformed = self.base_use_on(mut con, hand, held.copy(), c) else return false
+        if transformed {
             if kind == "SolidBucketItem" and not con.player.abilities.instabuild {
                 set_held(mut con, hand, some(bucket_stack()))
             }
@@ -68786,7 +68813,7 @@ impl Network {
         let state = self.block_at(d, f, x, y, z) else return false
         if some(f.block(state)) != f.block_named(String("minecraft:lodestone")) {
             // `super.useOn` (CAL-1209).
-            return self.base_use_on(mut con, hand, held, c)
+            return self.base_use_on(mut con, hand, held, c) ?? false
         }
         self.levels[d].play_sound_from_source(String("item.lodestone_compass.lock"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, PLAYERS_SOURCE, 1.0f32, 1.0f32)
         // Heard at once, before a compass that drops is seen, as vanilla sends a sound as it's
@@ -68826,7 +68853,7 @@ impl Network {
         let state = self.block_at(d, f, x, y, z) else return false
         if not f.in_set(state, f.tag_or_empty(String("minecraft:banners"))) {
             // `super.useOn` (CAL-1209).
-            return self.base_use_on(mut con, hand, held, c)
+            return self.base_use_on(mut con, hand, held, c) ?? false
         }
         if let id = map_of(some(held.copy())) {
             self.ready_map(id)
@@ -75247,17 +75274,19 @@ impl Network {
     }
 
     // `ContainerEntity.unpackChestVehicleLootTable` of the chest boat or chest minecart `id` of the
-    // level `d` for the player of `con` (CAL-388): where it has a loot table, `GENERATE_LOOT` for
-    // them, then its fill, `fill_vehicle`, with their luck, them its `THIS_ENTITY`.
+    // level `d` for the player of `con` (CAL-388): `GENERATE_LOOT` after `fill_vehicle`
+    // succeeds with their luck, them its `THIS_ENTITY`.
     fn unpack_vehicle_for(mut self, con: mut Connection, d: usize, id: i32) -> bool {
         let table = self.vehicle_table(d, id) else return true
-        self.generate_loot(mut con, table)
         let me = self.brief(con)
         let luck = f32.nearest(con.player.attributes.value(attribute_id(String("luck")) ?? 0))
         let lent = self.lend_player(con)
         let ready = self.fill_vehicle(d, id, some(me), luck)
         var back = con.copy()
         self.take_lent(mut back, lent)
+        if ready {
+            self.generate_loot(mut con, table)
+        }
         return ready
     }
 
@@ -78554,7 +78583,51 @@ impl Network {
                 }
             }
         }
+        let shown_before = mob.living.shown.len()
         var done = if let name = tag_name { mob.named_by(name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
+        self.living_facts = some(lf)
+        // Only the winning interaction rolls. Keep its drops staged until the usual spawn
+        // point, but reject before sounds, wear, game events or a mooshroom conversion.
+        var batch = List<Tag?>()
+        if done.shorn or done.dropped != none {
+            let table = if let laid = done.dropped { some(laid.table.copy()) } else {
+                match mob.species {
+                    SHEEP => some(String("minecraft:shearing/sheep")),
+                    BOGGED => some(String("minecraft:shearing/bogged")),
+                    SNOW_GOLEM => some(String("minecraft:shearing/snow_golem")),
+                    MOOSHROOM => some(String("minecraft:shearing/mooshroom")),
+                    _ => none,
+                }
+            }
+            if let name = table {
+                // The mob is lent out, so supply its requested slots, NBT and relations
+                // from this list. A snow golem's table sees it without its pumpkin.
+                let entity = if mob.species == SNOW_GOLEM {
+                    var bare = mob.copy()
+                    bare.set_pumpkin(false)
+                    self.mob_table_asked_in(d, es.list, bare, bare.loot_entity(), name.copy(), some(con.copy()))
+                } else {
+                    self.mob_table_asked_in(d, es.list, mob, mob.loot_entity(), name.copy(), some(con.copy()))
+                }
+                let params = if done.shorn {
+                    LootParams { origin: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), this_entity: true, this: some(entity), has_tool: true, tool: held.copy() }
+                } else {
+                    LootParams { target: some(entity), interacting: self.looted(con), has_tool: true, tool: held.copy() }
+                }
+                let rolled = self.checked_loot_with(con, d, name, params, 0, ENTITY_ITEM_DEPTH) else {
+                    // Brushing queues the armadillo's own event in `interact`.
+                    while mob.living.shown.len() > shown_before {
+                        _ = mob.living.shown.pop()
+                        _ = mob.living.shown_after.pop()
+                    }
+                    es.list.give_back_mob(mob)
+                    self.put_entities(d, es)
+                    self.holding_drops = false
+                    return true
+                }
+                batch = rolled
+            }
+        }
         // A copper golem's waxing's level event, before its sound (CAL-317).
         var extra_heard = false
         if let (event, at) = done.level_event {
@@ -78564,7 +78637,6 @@ impl Network {
                 extra_heard = true
             }
         }
-        self.living_facts = some(lf)
         // When feeding a baby `Horse`/`Donkey`/`Mule`/`Camel`/`Llama` brings `age` from `< 0` to
         // `>= 0` inside `mob.interact` (`AgeableMob.setAge` -> `refreshDimensions` ->
         // `fudgePositionAfterSizeChange` + `ageBoundaryReached` -> `stopRiding`), synchronously
@@ -78720,8 +78792,7 @@ impl Network {
         }
         if done.shorn and mob.species == SHEEP {
             self.levels[d].play_from_entity(String("entity.sheep.shear"), mob.living.body.id, mx, my, mz, PLAYERS, 1.0f32, 1.0f32, -1)
-            let params = LootParams { origin: some((mx, my, mz)), this_entity: true, this: some(self.mob_table_asked(d, some(con.copy()), mob, String("minecraft:shearing/sheep"))), has_tool: true, tool: held.copy() }
-            for s in self.roll_entity_loot_with(con, d, String("minecraft:shearing/sheep"), params, 0) {
+            for s in batch {
                 if let stack = s {
                     for _ in 0..count_of(stack.copy()) {
                         let one = with_count(stack.copy(), 1) ?? stack.copy()
@@ -78739,8 +78810,7 @@ impl Network {
         var top = my + f64(mob.living.body.height)
         if done.shorn and mob.species == BOGGED {
             self.levels[d].play_from_entity(String("entity.bogged.shear"), mob.living.body.id, mx, my, mz, PLAYERS, 1.0f32, 1.0f32, -1)
-            let params = LootParams { origin: some((mx, my, mz)), this_entity: true, this: some(self.mob_table_asked(d, some(con.copy()), mob, String("minecraft:shearing/bogged"))), has_tool: true, tool: held.copy() }
-            for s in self.roll_entity_loot_with(con, d, String("minecraft:shearing/bogged"), params, 0) {
+            for s in batch {
                 if let stack = s {
                     mushrooms.push(stack.copy())
                 }
@@ -78754,8 +78824,7 @@ impl Network {
             self.levels[d].play_from_entity(String("entity.snow_golem.shear"), mob.living.body.id, mx, my, mz, PLAYERS, 1.0f32, 1.0f32, -1)
             mob.set_pumpkin(false)
             top = my + f64(mob.living.body.eyes)
-            let params = LootParams { origin: some((mx, my, mz)), this_entity: true, this: some(self.mob_table_asked(d, some(con.copy()), mob, String("minecraft:shearing/snow_golem"))), has_tool: true, tool: held.copy() }
-            for s in self.roll_entity_loot_with(con, d, String("minecraft:shearing/snow_golem"), params, 0) {
+            for s in batch {
                 if let stack = s {
                     mushrooms.push(stack.copy())
                 }
@@ -78952,7 +79021,7 @@ impl Network {
             // fits; one in their hand or dropped is tested (CAL-1226).
             let one = if let s = held.copy() { count_of(s) <= 1 } else { true }
             let unfit = self.held_drops.len()
-            self.hand_over(mut con, hand, [Handed.Filled(stack.copy(), limit)])
+            _ = self.hand_over(mut con, hand, [Handed.Filled(stack.copy(), limit)])
             let dropped = self.held_drops.len() > unfit
             let tested = if con.player.abilities.instabuild { limit } else { one or dropped }
             if done.bucketed and tested {
@@ -79169,7 +79238,7 @@ impl Network {
             self.egg_baby(d, born, parts, hatch_loot, mut con)
         }
         if mooshroom_shorn {
-            self.shear_mooshroom(d, id, held.copy(), mut con)
+            self.shear_mooshroom(d, id, batch, mut con)
         }
         // A fish taken in a bucket, its pickup heard first, then the bucket it filled dropped where
         // it had no room, and the player's `FILLED_BUCKET` (CAL-1226), then its leash let go,
@@ -79344,16 +79413,8 @@ impl Network {
             }
         }
         if let laid = done.dropped.take() {
-            // `dropFromEntityInteractLootTable` (CAL-519): its table rolled with it as the target,
-            // `ENTITY_INTERACT`, the player of `con` interacting and what they used as the tool,
-            // from its random sequence, each stack dropped where it is; no origin, as
-            // `ENTITY_INTERACT` has none (CAL-1136).
-            let them = self.take_entities(d)
-            let target = if them.list.is_mob(p.entity_id) { some(them.list.mob(p.entity_id).loot_entity()) } else { none }
-            self.put_entities(d, them)
-            let params = LootParams { target: target, interacting: self.looted(con), has_tool: true, tool: held.copy() }
             let me = con.player.entity_id
-            for s in self.roll_entity_loot_with(con, d, laid.table.copy(), params, 0) {
+            for s in batch {
                 let stack = s else continue
                 if let made = self.make_drop(d, Dropped.Item(laid.x, laid.y, laid.z, stack.copy()), some(me)) {
                     self.item_sees(d, made, mut con)
@@ -104884,7 +104945,7 @@ impl Network {
         }
         let before = count_of(held.copy())
         let placed = can_place and self.place_block_item(mut con, hand, held.copy(), placement.copy())
-        let transformed = not placed and self.base_use_on(mut con, hand, held.copy(), placement)
+        let transformed = if placed { some(false) } else { self.base_use_on(mut con, hand, held.copy(), placement) } else return true
         if not placed and not transformed {
             if let tag = self.stack_component(held.copy(), String("minecraft:consumable")) {
                 if self.start_consuming(mut con, hand, held.copy(), tag, false) {
@@ -106060,7 +106121,7 @@ impl Network {
         let one = count_of(held.copy()) <= 1
         let unfit = self.held_drops.len()
         self.holding_drops = true
-        self.hand_over(mut con, hand, [Handed.Stat(String("minecraft:used"), stack_item(some(held.copy()))), Handed.Filled(filled.copy(), true)])
+        _ = self.hand_over(mut con, hand, [Handed.Stat(String("minecraft:used"), stack_item(some(held.copy()))), Handed.Filled(filled.copy(), true)])
         self.holding_drops = false
         let dropped = self.held_drops.len() > unfit
         self.drop_kept(d, mut con)
@@ -107367,7 +107428,7 @@ impl Network {
     // returns early where it's the same stack, as a player with infinite materials keeps theirs,
     // whose new one, where it's given, goes as the inventory's changes do.
     fn turned_into(mut self, con: mut Connection, hand: i32, held: Tag, result: own Tag) {
-        self.hand_over(mut con, hand, [Handed.Stat(String("minecraft:used"), stack_item(some(held.copy()))), Handed.Filled(result, true)])
+        _ = self.hand_over(mut con, hand, [Handed.Stat(String("minecraft:used"), stack_item(some(held.copy()))), Handed.Filled(result, true)])
         self.after_use(mut con, hand, held.copy())
         if held_in(con, hand) != some(held.copy()) {
             self.send_inventory(mut con)

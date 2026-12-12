@@ -23,17 +23,22 @@ import protocol.wire.{Reader, Writer, write_packet}
 import registry.builtin.{builtin_entries}
 import registry.codec.{Codecs}
 import registry.components.{ItemCodecs}
-import registry.registries.{Registries, builtin_registries}
+import registry.load.{reload_registries}
+import registry.registries.{Registries}
 import registry.registry.{Registry, Tag}
-import registry.streams.{Streams}
+import registry.streams.{Streams, entry_of, network_id}
 import resources.identifier.{Identifier}
 import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, mapped_chunks, plain_chunk}
 import server.commands.{tree}
 import server.configuration.{Configuration}
 import server.log.{Entry}
 import server.network.{advancement_name, dialog_holder, encode_play, encode_play_with, named_weapon, shown_stack}
+import server.play.{World}
+import server.properties.{ServerProperties}
 import storage.entities.{EntityChunk, write_entities}
 import storage.world.{gzipped, read_gzipped}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{load_vanilla_data}
 import world.advancements.{Advancement, Advancements, DisplayInfo, SentAdvancements}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
 import world.blocks.{STATE_COUNT, first_states}
@@ -841,43 +846,83 @@ fn synchronized_maps() {
     }
 }
 
-fn enchanted_stacks(regs: Registries, streams: Streams) -> List<u8> {
+fn enchanted_stacks(regs: Registries, codecs: ItemCodecs, streams: Streams, first: String) -> List<u8> {
     var w = Writer.new()
     w.varint(ClientboundContainerSetContent.id(State.Play))
     w.raw([1, 0, 2])
     for (item, component) in [("diamond_sword", "enchantments"), ("enchanted_book", "stored_enchantments")] {
-        let stack = parse("\{id:\"minecraft:{item}\",components:\{\"minecraft:{component}\":\{\"minecraft:base\":3,\"test:custom\":150\}\}\}")!
-        streams.write_stack(some(stack), Json.Null, regs, mut w)
+        let stack = parse("\{id:\"minecraft:{item}\",count:1,components:\{\"minecraft:{component}\":\{\"{first}\":3,\"test:custom\":150\}\}\}")!
+        let saved = codecs.stack(stack, false) else panic("unknown plugin enchantment")
+        streams.write_stack(some(saved), Json.Null, regs, mut w)
     }
     w.varint(0)
     check(w.problem() == none, "write enchanted stacks")
     return w.into_bytes()
 }
 
-fn enchantments(packet: List<u8>) {
+fn enchantments() {
+    let v = load_vanilla_data()
+    let at = v.registries.value.find("enchantment")!
+    let pack = v.registries.value.synced[at].entries.copy()
+    let base = pack.len()
+    var plugins = PluginRegistries.new([], 0)
+    for name in ["extra", "custom"] {
+        let (status, _) = plugins.register(1, "test", REGISTRY_ENCHANTMENT, String(name), [10, 0])
+        check(status == 0, plugins.last_error)
+    }
+    plugins.bind_packs(v.registries.value)
+    plugins.freeze()
+    let custom = some(Shared(plugins))
+    let gen = WorldGenSettings.new_world(1, false, "minecraft:flat")
+    let world = World.load_with_plugins(ServerProperties.defaults(), 1, v.registries, v.chat_types.copy(), gen.dimensions, none, v.lang, custom)!
+    let loaded = world.registries!
+    let packs: List<KnownPack?> = [some(v.configuration.known[0].copy())]
+    var config = Configuration.with_plugins("calcite", [], [], loaded.value, packs, custom.copy())!
+    var logs = List<Entry>()
+    let reloaded = Shared(reload_registries(v.resources, loaded.value, some(v.lang.value.copy()), mut logs)!)
     var c = ConnHooks()
-    check(c.remap.set(REGISTRY_ENCHANTMENT, swap(0, 1)) == 0, "enchantment-only map")
+    check(c.remap.set(REGISTRY_ENCHANTMENT, swap(0, u32.wrap(base + 1))) == 0, "enchantment-only map")
     let streams = Streams.new()
-    var server = List<u8>()
-    var codecs: ItemCodecs? = none
-    for recipient in [ConnHooks(), c] {
-        var rd = Reader.new(client_packet(recipient, NetHooks(), State.Configuration, packet.copy(), none, none)!)
-        _ = rd.varint()!
-        let data = ClientboundRegistryData.read(mut rd)!
-        var reg = Registry.new(Identifier.parse("enchantment")!, true)
-        for entry in data.entries {
-            reg.add(entry.id.copy(), none)
-            reg.contents.push([10, 0])
+    for reload in [false, true] {
+        let regs = if reload { reloaded.copy() } else { loaded.copy() }
+        if reload {
+            config.reoffer(regs.value, [])!
         }
-        let regs = Registries { synced: [reg], builtin: builtin_registries() }
-        let expected = enchanted_stacks(regs, streams)
-        if server.is_empty() {
-            server = expected.copy()
-            codecs = some(ItemCodecs.new(Shared(regs)))
-        } else {
-            check(expected != server, "configuration reversed enchantment IDs")
+        check(regs.value.synced[at].entries == pack, "pack order and size unchanged")
+        for (i, name) in [(base, "test:extra"), (base + 1, "test:custom")] {
+            check(network_id(regs.value, "enchantment", String(name)) == some(i32.wrap(i)), "plugin offset")
+            check(entry_of(regs.value, "enchantment", i32.wrap(i)) == some(String(name)), "inverse plugin offset")
         }
-        check(client_packet(recipient, NetHooks(), State.Play, server.copy(), codecs, some(streams.copy()))! == expected, "enchantment keys match configuration, levels unchanged")
+        check(entry_of(regs.value, "enchantment", i32.wrap(base + 2)) == none, "unknown enchantment")
+        let codecs = ItemCodecs.new(regs.copy())
+        let server = enchanted_stacks(regs.value, codecs, streams, pack[0].to_string())
+        for mapped in [false, true] {
+            let recipient = if mapped { c.copy() } else { ConnHooks() }
+            var rd = Reader.new(client_packet(recipient, NetHooks(), State.Configuration, config.synced[at].copy(), none, none)!)
+            _ = rd.varint()!
+            let data = ClientboundRegistryData.read(mut rd)!
+            check(data.entries.len() == base + 2 and data.entries[base].id.to_string() == "test:extra", "plugin entries appended once")
+            check(data.entries[if mapped { 0usize } else { base + 1 }].id.to_string() == "test:custom", "enchantment remapped only for the mapped client")
+            var content = Reader.new(client_packet(recipient, NetHooks(), State.Play, server.copy(), some(codecs.copy()), some(streams.copy()))!)
+            _ = content.varint()!
+            _ = content.varint()!
+            _ = content.varint()!
+            check(content.varint()! == 2, "two stacks")
+            for _ in 0..2 {
+                check(content.varint()! == 1, "stack count")
+                _ = content.varint()!
+                check(content.varint()! == 1 and content.varint()! == 0, "one component")
+                _ = content.varint()!
+                check(content.varint()! == 2, "two enchantments")
+                var levels = Map<String, i32>()
+                for _ in 0..2 {
+                    let key = data.entries[usize.wrap(content.varint()!)].id.to_string()
+                    levels.insert(key, content.varint()!)
+                }
+                check(levels.get(pack[0].to_string()) == some(3) and levels.get("test:custom") == some(150), "enchantment keys match configuration, levels unchanged")
+            }
+            check(content.varint()! == 0 and content.left() == 0, "empty cursor")
+        }
     }
 }
 
@@ -925,7 +970,6 @@ fn configuration() {
     plugins.freeze()
     r.synced[0].tags.push(Tag { name: Identifier.parse("test:places")!, values: [1, 0] })
     var config = Configuration.with_plugins("calcite", [], [], r, packs, some(Shared(plugins)))!
-    enchantments(config.synced[1])
     let s = State.Configuration
     for i in 0..keys.len() {
         for known in [true, false] {
@@ -2022,6 +2066,7 @@ pub fn main() {
     block_entities()
     chunks()
     synchronized_maps()
+    enchantments()
     configuration()
     items()
     println("ok")
