@@ -1,0 +1,350 @@
+/// Checks `MovementStates.colliders` sweep flags, read sequence, and lazy grid-table alignment
+/// across air, faces, unit blocks, large shapes, shulkers, lava, pistons, special shapes, and skips.
+module test.collider_sweep
+
+import registry.builtin.{builtin_entries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.movement.{Mover, MovementStates, collide_with, swept}
+import worldgen.facts.{Facts}
+
+const READ_EDGE: i32 = 1
+const READ_STATE: i32 = 2
+const READ_COLLISION: i32 = 3
+
+fn check(got: bool, what: str) {
+    if not got {
+        panic(what)
+    }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+fn facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn state(f: Facts, name: str) -> u32 {
+    let block = f.block_named(String(name)) else panic("no block {name}")
+    return f.default_state(block)
+}
+
+fn with_int(f: Facts, s: u32, name: str, value: i32) -> u32 {
+    return match f.with_int(s, String(name), value) {
+        ok(v) => v,
+        err(_) => panic("no {name} of {s}"),
+    }
+}
+
+fn with_bool(f: Facts, s: u32, name: str, value: bool) -> u32 {
+    return match f.with_bool(s, String(name), value) {
+        ok(v) => v,
+        err(_) => panic("no {name} of {s}"),
+    }
+}
+
+fn with_name(f: Facts, s: u32, name: str, value: str) -> u32 {
+    return match f.with_name(s, String(name), String(value)) {
+        ok(v) => v,
+        err(_) => panic("no {name}={value} of {s}"),
+    }
+}
+
+fn key(x: i32, y: i32, z: i32) -> i64 {
+    return (i64(x) & 0xFFFFF) << 40 | (i64(y) & 0xFFFFF) << 20 | (i64(z) & 0xFFFFF)
+}
+
+struct RecordingWorld {
+    placed: Map<i64, u32>
+    shulkers: Map<i64, f32>
+    moving: bool = false
+    pieces: Map<i64, List<(u32, f64, f64, f64)>> = Map<i64, List<(u32, f64, f64, f64)>>()
+    reads: Sender<(i32, i32, i32, i32)>
+}
+
+impl CollisionBlocks for RecordingWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        var tx = self.reads.share()
+        tx.send((READ_COLLISION, x, y, z))
+        let k = key(x, y, z)
+        return some(if self.placed.contains(k) { self.placed[k] } else { 0u32 })
+    }
+
+    fn swept_state(self, x: i32, y: i32, z: i32) -> u32? {
+        var tx = self.reads.share()
+        tx.send((READ_STATE, x, y, z))
+        let k = key(x, y, z)
+        return some(if self.placed.contains(k) { self.placed[k] } else { 0u32 })
+    }
+
+    fn swept_edge(self, x: i32, y: i32, z: i32) {
+        var tx = self.reads.share()
+        tx.send((READ_EDGE, x, y, z))
+    }
+
+    fn has_moving(self) -> bool {
+        return self.moving
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        let k = key(x, y, z)
+        if self.pieces.contains(k) {
+            return some(self.pieces[k].copy())
+        }
+        return none
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        let k = key(x, y, z)
+        return if self.shulkers.contains(k) { self.shulkers[k] } else { 0.0f32 }
+    }
+}
+
+fn drain(rx: mut Receiver<(i32, i32, i32, i32)>) -> List<(i32, i32, i32, i32)> {
+    var out = List<(i32, i32, i32, i32)>()
+    while let v = rx.next() {
+        out.push(v)
+    }
+    return out
+}
+
+fn expected_reads(b: Aabb, moving: bool) -> List<(i32, i32, i32, i32)> {
+    let x0 = i32.saturate((b.min_x - 1.0e-7).floor()) - 1
+    let x1 = i32.saturate((b.max_x + 1.0e-7).floor()) + 1
+    let y0 = i32.saturate((b.min_y - 1.0e-7).floor()) - 1
+    let y1 = i32.saturate((b.max_y + 1.0e-7).floor()) + 1
+    let z0 = i32.saturate((b.min_z - 1.0e-7).floor()) - 1
+    let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
+    var out = List<(i32, i32, i32, i32)>()
+    for z in z0..=z1 {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                var edges = 0
+                if x == x0 or x == x1 {
+                    edges += 1
+                }
+                if y == y0 or y == y1 {
+                    edges += 1
+                }
+                if z == z0 or z == z1 {
+                    edges += 1
+                }
+                if edges >= 3 {
+                    continue
+                }
+                if edges == 2 and not moving {
+                    out.push((READ_EDGE, x, y, z))
+                } else {
+                    out.push((READ_STATE, x, y, z))
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn same(got: f64, want: f64) -> bool {
+    return got.to_bits() == want.to_bits()
+}
+
+fn check_read_sequence(f: Facts, m: MovementStates) {
+    let stone = state(f, "minecraft:stone")
+    let box = Aabb.of(0.25, 1.0, 0.25, 0.75, 1.5, 0.75)
+
+    // All-air sweep with moving=false must issue every edge/state read in exact Cursor3D order.
+    var rx_air = Receiver<(i32, i32, i32, i32)>()
+    let w_air = RecordingWorld { placed: Map<i64, u32>(), shulkers: Map<i64, f32>(), reads: rx_air.sender() }
+    let c_air = m.colliders(f, w_air, box, Mover { y: box.min_y, fall: 0.0 })
+    check(c_air.is_empty(), "all-air sweep must be empty")
+    check(c_air.table == none, "empty sweep should not copy grid table")
+    check(drain(mut rx_air) == expected_reads(box, false), "all-air read sequence changed")
+
+    // Unit-stone sweep with moving=false must keep the exact same read sequence and skip grid table.
+    var rx_stone = Receiver<(i32, i32, i32, i32)>()
+    var placed = Map<i64, u32>()
+    placed.insert(key(0, 1, 0), stone)
+    placed.insert(key(0, 0, 0), stone)
+    let w_stone = RecordingWorld { placed: placed, shulkers: Map<i64, f32>(), reads: rx_stone.sender() }
+    let c_stone = m.colliders(f, w_stone, box, Mover { y: box.min_y, fall: 0.0 })
+    check(c_stone.len() == 1 and c_stone.at == [(0, 1, 0)], "unit-stone interior hit and face skip")
+    check(c_stone.table == none and c_stone.grids.is_empty(), "unit-only sweep should skip grids and table")
+    check(drain(mut rx_stone) == expected_reads(box, false), "stone read sequence changed")
+
+    // With moving=true, edges must call swept_state (never swept_edge) in the same order.
+    var rx_mov = Receiver<(i32, i32, i32, i32)>()
+    let w_mov = RecordingWorld { placed: Map<i64, u32>(), shulkers: Map<i64, f32>(), moving: true, reads: rx_mov.sender() }
+    let c_mov = m.colliders(f, w_mov, box, Mover { y: box.min_y, fall: 0.0 })
+    check(c_mov.is_empty(), "empty moving=true sweep")
+    check(drain(mut rx_mov) == expected_reads(box, true), "moving=true read sequence changed")
+}
+
+fn check_face_and_air_flags(f: Facts, m: MovementStates) {
+    let stone = state(f, "minecraft:stone")
+    let slab = state(f, "minecraft:oak_slab")
+    let fence = state(f, "minecraft:oak_fence")
+    let shulker = with_name(f, state(f, "minecraft:shulker_box"), "facing", "up")
+    let cave_air = state(f, "minecraft:cave_air")
+    let lava_src = with_int(f, state(f, "minecraft:lava"), "level", 0)
+    let lava_flow = with_int(f, state(f, "minecraft:lava"), "level", 1)
+
+    // Swept box sits in y=[1.1, 1.6], so y=0 is a face cell (edges==1) and y=1 is interior (edges==0).
+    let b = Aabb.of(0.25, 1.1, 0.25, 0.75, 1.6, 0.75)
+
+    // Air, cave_air, and flowing lava on interior produce nothing even for lava-standing movers.
+    var rx_empty = Receiver<(i32, i32, i32, i32)>()
+    var placed_empty = Map<i64, u32>()
+    placed_empty.insert(key(0, 1, 0), cave_air)
+    placed_empty.insert(key(0, 0, 0), stone)
+    placed_empty.insert(key(1, 1, 0), slab)
+    let w_empty = RecordingWorld { placed: placed_empty, shulkers: Map<i64, f32>(), reads: rx_empty.sender() }
+    let c_empty = m.colliders(f, w_empty, b, Mover { y: b.min_y, fall: 0.0, stands_on_lava: true })
+    check(c_empty.is_empty(), "cave_air interior and non-large stone/slab faces must not collide")
+    check(drain(mut rx_empty) == expected_reads(b, false), "empty face/air read sequence must not invoke on_lava")
+
+    // Flowing lava on interior produces nothing and does not query above.
+    var rx_flow = Receiver<(i32, i32, i32, i32)>()
+    var placed_flow = Map<i64, u32>()
+    placed_flow.insert(key(0, 1, 0), lava_flow)
+    let w_flow = RecordingWorld { placed: placed_flow, shulkers: Map<i64, f32>(), reads: rx_flow.sender() }
+    let c_flow = m.colliders(f, w_flow, b, Mover { y: 1.6, fall: 0.0, stands_on_lava: true })
+    check(c_flow.is_empty(), "flowing lava never collides")
+    check(drain(mut rx_flow) == expected_reads(b, false), "flowing lava must not read above")
+
+    // Source lava on interior collides at y+0.5 when stands_on_lava and air is above.
+    let rx_lava = Receiver<(i32, i32, i32, i32)>()
+    var placed_lava = Map<i64, u32>()
+    placed_lava.insert(key(0, 1, 0), lava_src)
+    let w_lava = RecordingWorld { placed: placed_lava, shulkers: Map<i64, f32>(), reads: rx_lava.sender() }
+    let c_lava_on = m.colliders(f, w_lava, b, Mover { y: 1.6, fall: 0.0, stands_on_lava: true })
+    check(c_lava_on.len() == 1 and same(c_lava_on.boxes[0].max_y, 1.5), "strider stands on lava source top half")
+    let c_lava_off = m.colliders(f, w_lava, b, Mover { y: 1.6, fall: 0.0, stands_on_lava: false })
+    check(c_lava_off.is_empty(), "non-strider falls through lava source")
+
+    // Fence (LARGE_COLLISION) on face y=0 reaches to y=1.5 and stops a downward move.
+    let rx_fence = Receiver<(i32, i32, i32, i32)>()
+    var placed_fence = Map<i64, u32>()
+    placed_fence.insert(key(0, 0, 0), fence)
+    let w_fence = RecordingWorld { placed: placed_fence, shulkers: Map<i64, f32>(), reads: rx_fence.sender() }
+    let feet = Aabb.of(0.375, 1.6, 0.375, 0.625, 1.85, 0.625)
+    let c_fence = m.colliders(f, w_fence, swept(feet, 0.0, -0.3, 0.0), Mover { y: feet.min_y, fall: 0.0 })
+    check(c_fence.len() == 1 and c_fence.at == [(0, 0, 0)] and c_fence.table != none, "fence on face must collide with grid table")
+    let (_, dy_fence, _) = collide_with(c_fence, feet, 0.0, -0.3, 0.0)
+    check(same(feet.min_y + dy_fence, 1.5), "fence on face stops at y=1.5")
+
+    // Open shulker box on face y=0 reaches to y=1.5 even without static LARGE_COLLISION.
+    let rx_shulker = Receiver<(i32, i32, i32, i32)>()
+    var placed_shulker = Map<i64, u32>()
+    placed_shulker.insert(key(0, 0, 0), shulker)
+    var lids = Map<i64, f32>()
+    lids.insert(key(0, 0, 0), 1.0f32)
+    let w_shulker = RecordingWorld { placed: placed_shulker, shulkers: lids, reads: rx_shulker.sender() }
+    let c_shulker = m.colliders(f, w_shulker, swept(feet, 0.0, -0.3, 0.0), Mover { y: feet.min_y, fall: 0.0 })
+    check(c_shulker.len() == 1 and c_shulker.at == [(0, 0, 0)], "open shulker on face must collide")
+    let (_, dy_shulker, _) = collide_with(c_shulker, feet, 0.0, -0.3, 0.0)
+    check(same(feet.min_y + dy_shulker, 1.5), "open shulker on face stops at y=1.5")
+}
+
+fn check_mixed_grids_pistons_specials(f: Facts, m: MovementStates) {
+    let stone = state(f, "minecraft:stone")
+    let stairs = state(f, "minecraft:oak_stairs")
+    let slab = state(f, "minecraft:oak_slab")
+    let shulker = with_name(f, state(f, "minecraft:shulker_box"), "facing", "up")
+    let moving_piston = state(f, "minecraft:moving_piston")
+    let bamboo = state(f, "minecraft:bamboo")
+    let scaffold_unstable = with_bool(f, with_int(f, state(f, "minecraft:scaffolding"), "distance", 1), "bottom", true)
+    let powder_snow = state(f, "minecraft:powder_snow")
+
+    // Mixed sequence: unit stone -> shulker -> multi-box stairs -> unit stone.
+    // Verifies lazy `out.grids` padding keeps every grid entry aligned with its shape index.
+    let rx_mix = Receiver<(i32, i32, i32, i32)>()
+    var placed_mix = Map<i64, u32>()
+    placed_mix.insert(key(0, 0, 0), stone)
+    placed_mix.insert(key(1, 0, 0), shulker)
+    placed_mix.insert(key(2, 0, 0), stairs)
+    placed_mix.insert(key(3, 0, 0), stone)
+    let w_mix = RecordingWorld { placed: placed_mix, shulkers: Map<i64, f32>(), reads: rx_mix.sender() }
+    let span = Aabb.of(0.1, 0.1, 0.1, 3.9, 0.9, 0.9)
+    let c_mix = m.colliders(f, w_mix, span, Mover { y: span.min_y, fall: 0.0 })
+    check(c_mix.len() == 4, "mixed sweep expected 4 shapes")
+    check(c_mix.table != none, "mixed sweep with stairs needs grid table")
+    check(c_mix.grids.len() == 3, "grids padded through stairs, trailing unit stone omitted")
+    check(c_mix.grids[0] == none and c_mix.grids[1] == none and c_mix.grids[2] != none, "grid entries misaligned")
+
+    // Moving piston on an edge cell (edges==2) and on an interior cell after a unit stone block.
+    let rx_piston = Receiver<(i32, i32, i32, i32)>()
+    var placed_piston = Map<i64, u32>()
+    placed_piston.insert(key(0, 0, 0), stone)
+    placed_piston.insert(key(1, 0, 0), moving_piston)
+    placed_piston.insert(key(-1, -1, 0), moving_piston)
+    var pieces = Map<i64, List<(u32, f64, f64, f64)>>()
+    pieces.insert(key(1, 0, 0), [(slab, 0.0, 0.0, 0.0)])
+    pieces.insert(key(-1, -1, 0), [(stone, 1.0, 1.0, 0.0)])
+    let w_piston = RecordingWorld { placed: placed_piston, shulkers: Map<i64, f32>(), moving: true, pieces: pieces, reads: rx_piston.sender() }
+    let pbox = Aabb.of(0.25, 0.1, 0.25, 1.75, 0.9, 0.75)
+    let c_piston = m.colliders(f, w_piston, pbox, Mover { y: pbox.min_y, fall: 0.0 })
+    check(c_piston.len() == 3, "piston sweep expected edge piston + stone + interior piston")
+    check(c_piston.table != none and c_piston.grids.len() == 3, "piston sweep grids and table")
+    check(c_piston.grids[0] != none and c_piston.grids[1] == none and c_piston.grids[2] != none, "piston grid alignment")
+
+    // Thin box (< 1.0e-7) still collides with a whole unit block and not with a slab.
+    let rx_thin = Receiver<(i32, i32, i32, i32)>()
+    var placed_thin = Map<i64, u32>()
+    placed_thin.insert(key(0, 0, 0), stone)
+    placed_thin.insert(key(0, 1, 0), slab)
+    let w_thin = RecordingWorld { placed: placed_thin, shulkers: Map<i64, f32>(), reads: rx_thin.sender() }
+    let thin_stone = Aabb.of(0.5, 0.2, 0.5, 0.5 + 1.0e-8, 0.4, 0.5 + 1.0e-8)
+    let c_thin_stone = m.colliders(f, w_thin, thin_stone, Mover { y: 0.2, fall: 0.0 })
+    check(c_thin_stone.len() == 1, "thin box still hits unit stone")
+    let thin_slab = Aabb.of(0.5, 1.1, 0.5, 0.5 + 1.0e-8, 1.3, 0.5 + 1.0e-8)
+    let c_thin_slab = m.colliders(f, w_thin, thin_slab, Mover { y: 1.1, fall: 0.0 })
+    check(c_thin_slab.is_empty(), "thin box misses non-unit slab")
+
+    // Special states: offset bamboo, unstable scaffolding, powder snow, and skip_a/skip_b.
+    let rx_spec = Receiver<(i32, i32, i32, i32)>()
+    var placed_spec = Map<i64, u32>()
+    placed_spec.insert(key(0, 0, 0), bamboo)
+    placed_spec.insert(key(2, 0, 0), scaffold_unstable)
+    placed_spec.insert(key(4, 0, 0), powder_snow)
+    placed_spec.insert(key(6, 0, 0), stone)
+    placed_spec.insert(key(7, 0, 0), slab)
+    let w_spec = RecordingWorld { placed: placed_spec, shulkers: Map<i64, f32>(), reads: rx_spec.sender() }
+    let c_bamboo = m.colliders(f, w_spec, Aabb.of(0.0, 0.1, 0.0, 1.0, 0.9, 1.0), Mover { y: 0.1, fall: 0.0 })
+    check(c_bamboo.len() == 1 and c_bamboo.table != none, "moved bamboo collides")
+    let c_scaf = m.colliders(f, w_spec, Aabb.of(2.2, 0.0, 0.2, 2.8, 0.5, 0.8), Mover { y: 0.2, fall: 0.0 })
+    check(c_scaf.len() == 1 and same(c_scaf.boxes[0].max_y, 2.0 / 16.0), "unstable scaffolding bottom collides")
+    let c_snow_hit = m.colliders(f, w_spec, Aabb.of(4.2, 0.5, 0.2, 4.8, 1.5, 0.8), Mover { y: 1.0, fall: 0.0, walks_on_snow: true })
+    check(c_snow_hit.len() == 1, "leather boots stand on powder snow")
+    let c_snow_miss = m.colliders(f, w_spec, Aabb.of(4.2, 0.5, 0.2, 4.8, 1.5, 0.8), Mover { y: 1.0, fall: 0.0 })
+    check(c_snow_miss.is_empty(), "bare feet sink in powder snow")
+    let skip_box = Aabb.of(6.1, 0.1, 0.1, 7.9, 0.4, 0.9)
+    let c_skip = m.colliders(f, w_spec, skip_box, Mover { y: 0.1, fall: 0.0, skip_a: some((6, 0, 0)), skip_b: some((7, 0, 0)) })
+    check(c_skip.is_empty(), "skip_a and skip_b skip both unit and non-unit blocks")
+}
+
+pub fn main() {
+    let f = facts()
+    let m = MovementStates.new(f)
+    check_read_sequence(f, m)
+    check_face_and_air_flags(f, m)
+    check_mixed_grids_pistons_specials(f, m)
+    println("ok")
+}
