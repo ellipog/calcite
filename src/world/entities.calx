@@ -51,7 +51,7 @@ import world.cloud.{Breather, Dose, EffectCloud}
 import world.crystal.{EndCrystal}
 import world.dragon.{BODY, HEAD, NECK, PARTS, part_index, part_size}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
-import world.fireball.{Fireball, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
+import world.fireball.{Fireball, FireballHit, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat}
 import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
@@ -556,10 +556,19 @@ struct MobEffect {
     ticking: (i32, i32?)?
 }
 
+// A hurt as a criterion's damage predicate reads it (CAL-164, CAL-675).
+pub struct Hit {
+    pub attacker: LootEntity? = none
+    pub direct: LootEntity? = none
+    pub is_direct: bool = false
+    pub tags: u32 = 0u32
+    pub kind: i32 = -1
+}
+
 pub enum ShooterEffect {
     Hurt(i32?)
     Dealt(f32, f32)
-    Shot(LootEntity, LootEntity?, f32, f32, u32, i32)
+    Shot(LootEntity, f32, f32, bool, Hit)
     Killed(LootEntity, String?, Component?, i32, u32, LootEntity?, LootEntity?, bool)
     KillStat(String)
     Arrow(List<LootEntity>, Tag?)
@@ -582,6 +591,9 @@ pub enum EntityMail {
     Mount(i32, i32, bool)
     Pearl(usize, i32, (i64, i64), (f64, f64, f64))
     PlayerPearl(i32, Box<PearlHit>)
+    Impact((i64, i64), Box<FireballHit>)
+    Arrow(i32, (i64, i64), List<(ArrowHit, (i64, i64)?)>)
+    Boost(i32, (i64, i64), (f64, f64, f64))
     Shooter(i32, (i64, i64), Box<ShooterEffect>)
     Area(i32, (i64, i64), Box<AreaEffect>)
 }
@@ -590,14 +602,14 @@ pub enum AreaEffect {
     Potion(Doser, ActiveEffect, f64, ActiveEffect?)
     Water(Splash, bool, bool)
     Rehydrate
-    Blast(Explosion, Damage, Blasted)
+    Blast(Explosion, Damage, Blasted, (i32, LootEntity)?)
     Fangs(Fanged, Damage, LootEntity?, Blame)
     PlayerHurt(Damage, f32, Blame, LootEntity?)
     Callback(i32, Box<Shown>)
     Thrown(PearlHit, str, f32)
     Beat(i32, Beat)
     Aura(i32?, ActiveEffect, bool?)
-    Rocket(RocketBurst, (i32, f64, f64, f32))
+    Rocket(RocketBurst, (i32, f64, f64, f32), bool)
     Falling(Damage, f32, LootEntity)
     Thunder(i32)
     Roar(Damage, LootEntity, f64, f64)
@@ -957,7 +969,6 @@ pub struct Entities {
     // The arrow whose tick stopped at the entities its way met, its handle, which the next
     // `tick_next` goes on with once its level's dealt the hits (CAL-159).
     paused_arrow: usize? = none
-    mailed_arrow: i32? = none
     // The fishing hook whose tick stopped at the block it struck, its handle, which the
     // next `tick_next` goes on with once its level's dealt what the block does of it (CAL-491).
     paused_hook: usize? = none
@@ -1218,7 +1229,12 @@ impl Entities {
             Shown.Breath(target) => target,
             Shown.Grace(target) => target,
             Shown.Blinded(target) => target,
-            Shown.Fireballed(h) => h.target ?? -1,
+            Shown.Fireballed(h) => {
+                let target = h.target else return false
+                let uuid = self.remote_player(target) else return false
+                self.mail(EntityMail.Impact(uuid, Box(h.copy())))
+                return true
+            },
             _ => return false,
         }
         let uuid = self.remote_player(id) else return false
@@ -1226,11 +1242,47 @@ impl Entities {
         return true
     }
 
-    pub fn defer_arrow(mut self, source: i32, hit: ArrowHit) -> bool {
-        let uuid = self.remote_player(hit.target) else return false
-        self.mail_area(hit.target, uuid, AreaEffect.Callback(source, Box(Shown.Shot([hit]))))
-        self.mailed_arrow = some(source)
-        return true
+    // Transfer the pause itself, not just the first recipient. The next
+    // owner turn must not finish this arrow before the barrier has its hits.
+    pub fn defer_arrow(mut self, source: i32, hits: List<ArrowHit>, start: usize) {
+        let uuid = self.uuid_of(source) else return
+        var pending = List<(ArrowHit, (i64, i64)?)>()
+        for i in start..hits.len() {
+            let h = hits[i]
+            var who = self.uuid_of(h.target)
+            if h.player {
+                let player = self.area_players.find(h.target) else continue
+                who = some(player.uuid)
+            }
+            pending.push((h, who))
+        }
+        self.paused_arrow = none
+        self.mail(EntityMail.Arrow(source, uuid, pending))
+    }
+
+    pub fn continue_arrow(mut self, id: i32) {
+        if self.is_arrow(id) {
+            self.paused_arrow = self.at.get(id)
+        }
+    }
+
+    pub fn arrow_waiting(self) -> bool {
+        return self.paused_arrow != none
+    }
+
+    pub fn remote_player_anywhere(self, id: i32) -> (i64, i64)? {
+        if self.running == none or self.commanding {
+            return none
+        }
+        if self.area_players.contains(id) {
+            return self.remote_player(id)
+        }
+        for (player, there) in self.stuck_elsewhere {
+            if player == id {
+                return there.uuid
+            }
+        }
+        return none
     }
 
     // These two auras use distance to the player's feet, not box overlap.
@@ -1264,8 +1316,19 @@ impl Entities {
         }
     }
 
+    pub fn observed_cause(self) -> i32? {
+        let i = self.shot_cause else return none
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        return some(id_of(row.value!))
+    }
+
     pub fn frozen_cause(self, id: i32) -> bool {
         return self.shot_cause != none and self.shot_cause == self.at.get(id)
+    }
+
+    pub fn remote_entity(self, id: i32) -> bool {
+        let i = self.at.get(id) else return false
+        return self.nonlocal(i)
     }
 
     pub fn mail(mut self, note: own EntityMail) {
@@ -1774,6 +1837,8 @@ impl Entities {
         return match row.value! {
             Entity.Fangs(b) => b.owner,
             Entity.Cloud(c) => c.owner,
+            Entity.Tnt(t) => t.owner,
+            Entity.Cart(c) => c.ignited_by,
             _ => self.projectile_owner(id).1,
         }
     }
@@ -14990,9 +15055,13 @@ impl Entities {
                     old.vz = boost.2
                     p.stuck_gone = some(old)
                 } else if let a = p.attached {
-                    self.shown.push(Shown.Boosted((a, boost.0, boost.1, boost.2)))
-                    self.shown_by.push(p.body.id)
-                    self.shown_after.push(sounds.len())
+                    if let uuid = self.remote_player_anywhere(a) {
+                        self.mail(EntityMail.Boost(a, uuid, boost))
+                    } else {
+                        self.shown.push(Shown.Boosted((a, boost.0, boost.1, boost.2)))
+                        self.shown_by.push(p.body.id)
+                        self.shown_after.push(sounds.len())
+                    }
                 }
             }
             let targets = self.thrown_targets(p, owner, players)
@@ -15275,7 +15344,8 @@ impl Entities {
         let snap = snapshot_looted(String("minecraft:firework_rocket"), p.body, p.saved(), none)
         var burst = RocketBurst { id: id, uuid: p.body.uuid, name: name, owner: p.owner, at: (p.body.x, p.body.y, p.body.z), hurts: [], seen: seen, target: target, burning: p.body.burning(false), loot: some(snap) }
         for (uuid, hit) in remote {
-            self.mail_area(hit.0, uuid, AreaEffect.Rocket(burst.copy(), hit))
+            let attached = p.attached == some(hit.0) and p.stuck_gone == none
+            self.mail_area(hit.0, uuid, AreaEffect.Rocket(burst.copy(), hit, attached))
         }
         burst.hurts = hurts
         self.shown.push(Shown.Burst(burst))
@@ -15318,7 +15388,11 @@ impl Entities {
                 for (id, there) in self.stuck_elsewhere {
                     if id == a {
                         stuck_to = a
-                        out.push((a, there.x, there.z, amount))
+                        if let uuid = self.remote_player_anywhere(a) {
+                            remote.push((uuid, (a, there.x, there.z, amount)))
+                        } else {
+                            out.push((a, there.x, there.z, amount))
+                        }
                     }
                 }
             }
@@ -15786,12 +15860,6 @@ impl Entities {
     // the end of its tick, `tick_end`, as `stepMoveAndHit`'s loop goes on.
     fn arrow_on<B: CollisionBlocks + Rain + Gateways, S: StackSizes>(mut self, i: usize, arrow: own Arrow, f: Facts, m: MovementStates, t: BodyFacts, codecs: S, blocks: B, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) {
         var a = arrow
-        // Hold the impact velocity until delivery. A piercing arrow must not
-        // rediscover this player before the hit has recorded their ID.
-        if self.mailed_arrow.take() == some(a.body.id) {
-            self.arrow_done(i, a, sounds.len())
-            return
-        }
         if let state = a.block_due.take() {
             if not a.body.removed {
                 a.hit_block(state, codecs.state_saved(state), mut sounds)

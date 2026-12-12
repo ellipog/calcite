@@ -1,6 +1,9 @@
 module test.cal_1580
 
 import java.uuid.{Uuid}
+import nbt.snbt.{parse as snbt}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundPlayerLoaded, ServerboundUseItem}
+import protocol.state.{State}
 import random.legacy.{LegacyRandom}
 import random.taped.{RecordedRandom, TapedRandom}
 import random.xoroshiro.{mix_stafford13}
@@ -16,14 +19,14 @@ import std.json.{Json, parse}
 import std.net.{Net}
 import std.pool.{set_workers, workers}
 import storage.regions.{RegionStorage}
-import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, stopped, with_enchantment_effect}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, packet, stopped, with_enchantment_effect, with_registries}
 import world.boat.{Boat}
 import world.body.{EntitySound}
 import world.brain.{Told}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.display.{MARKER, Prop}
-import world.entities.{Entities, EntityMail, EntityTicking}
+import world.entities.{Entities, EntityMail, EntityTicking, Picking}
 import world.entity_facts.{MONSTER, WATER_CREATURE}
 import world.leash.{Held}
 import world.living.{LivingFacts}
@@ -536,6 +539,122 @@ fn crossing_damage(v: Vanilla, rsa: RsaKey) {
     }
 }
 
+fn tagged(rig: Rig, tag: String) -> Picking {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains(tag) {
+            return p.copy()
+        }
+    }
+    panic("missing {tag}")
+}
+
+fn pending_impacts(v: Vanilla, rsa: RsaKey, piercing: bool) {
+    let (made, players) = split_players(v, rsa, "cal1580-impact-{piercing}")
+    var rig = made
+    let kind = if piercing { "arrow" } else { "fireball" }
+    for x in [0, 1024] {
+        rig.console("summon {kind} {x + 10} -54 5 \{Tags:[\"source{x}\"],PierceLevel:3b,ExplosionPower:2b\}")
+        let z = if piercing { 2.5 } else { 1.8 }
+        rig.console("summon pig {x}.5 -60 {z} \{NoAI:1b,Tags:[\"tail{x}\"]\}")
+    }
+    rig.tick()
+    for x in [0, 1024] {
+        rig.console("tp @e[tag=source{x}] {1024 - x}.5 -59.5 -1.0")
+        rig.console("data merge entity @e[tag=source{x},limit=1] \{Motion:[0d,0d,4.5d]\}")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 == 20.0f32, "early {kind} impact")
+    }
+    for x in [0, 1024] {
+        check(rig.server.living_turn(0, tagged(rig, "tail{x}").id)!.1 == 10.0f32, "early {kind} tail")
+    }
+    rig.console("kill West")
+    if not piercing {
+        rig.console("kill East")
+    }
+    rig.server.barrier()
+    if piercing {
+        check(rig.server.living_turn(0, players[1])!.1 < 20.0f32, "missed first piercing hit")
+    }
+    for x in [0, 1024] {
+        let hp = rig.server.living_turn(0, tagged(rig, "tail{x}").id)!.1
+        check(hp < 10.0f32, "lost {kind} tail at {x}: {hp}")
+        if piercing {
+            let at = tagged(rig, "source{x}").z
+            let motion = answer(mut rig, "data get entity @e[tag=source{x},limit=1] Motion")
+            check((at - 3.5).abs() < 0.001 and motion.contains("-0.05") and motion.contains("4.455"), "arrow didn't finish exactly once: {at}, {motion}")
+        }
+    }
+    stopped(mut rig)
+}
+
+fn pvp(v: Vanilla, rsa: RsaKey, lethal: bool) {
+    let (made, players) = split_players(v, rsa, "cal1580-pvp-{lethal}")
+    var rig = made
+    rig.console("scoreboard objectives add kills playerKillCount")
+    rig.console("scoreboard players set @a kills 0")
+    rig.console("advancement revoke @a everything")
+    let damage = if lethal { 30 } else { 1 }
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        rig.console("summon arrow {x}.5 -59 -0.5 \{Owner:{player_owner(name)},Motion:[0d,0d,1.5d],damage:{damage}d\}")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        let hp = rig.server.living_turn(0, id)!.1
+        check(hp < 20.0f32 and (hp <= 0.0f32) == lethal, "unexpected PvP health: {hp}")
+    }
+    for delivered in [false, true] {
+        if delivered {
+            rig.server.barrier()
+        }
+        for name in ["East", "West"] {
+            let got = answer(mut rig, "execute if entity @a[name={name},advancements=\{minecraft:adventure/shoot_arrow=true\}]")
+            check(got.contains("Test passed") == delivered, "PvP advancement {name} delivered={delivered}: {got}")
+            let n = if delivered and lethal { 1 } else { 0 }
+            let score = answer(mut rig, "execute if score {name} kills matches {n}")
+            check(score.contains("Test passed"), "PvP score {name} expected {n}: {score}")
+        }
+    }
+    stopped(mut rig)
+}
+
+fn attached_rocket(v: Vanilla, rsa: RsaKey) {
+    let (made, players) = split_players(v, rsa, "cal1580-attached")
+    var rig = made
+    rig.console("forceload add 0 0")
+    rig.console("forceload add 1024 0")
+    rig.console("item replace entity West armor.chest with elytra")
+    rig.console("item replace entity West weapon.mainhand with firework_rocket[minecraft:fireworks=\{flight_duration:2,explosions:[\{shape:\"small_ball\"\}]\}]")
+    rig.console("tp West 0.5 -40 0.5 -90 20")
+    rig.accept_pending(0)
+    rig.tick()
+    rig.send(0, packet(ServerboundMovePlayerPos { x: 0.5, y: -40.2, z: 0.5, flags: 0u8 }, State.Play))
+    rig.send(0, packet(ServerboundPlayerCommand { entity_id: 0, action: 6, data: 0 }, State.Play))
+    rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: -90.0f32, x_rot: 20.0f32 }, State.Play))
+    rig.send(0, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.console("tp @e[type=firework_rocket] 1024.5 -40 0.5")
+    rig.server.barrier()
+    before_delivery(mut rig)
+    let waiting = answer(mut rig, "data get entity West Motion")
+    rig.server.barrier()
+    let boosted = answer(mut rig, "data get entity West Motion")
+    check(waiting != boosted, "missing boost at delivery: {waiting}, {boosted}")
+    rig.console("execute in minecraft:the_nether run fill -1 64 -1 1 67 1 air")
+    rig.console("execute in minecraft:the_nether run tp West 0.5 65 0.5")
+    rig.accept_pending(0)
+    rig.send(0, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.tick()
+    rig.console("data merge entity @e[type=firework_rocket,limit=1] \{LifeTime:0\}")
+    before_delivery(mut rig)
+    check(rig.server.living_turn(1, players[0])!.1 == 20.0f32, "early cross-level rocket")
+    rig.server.barrier()
+    let hp = rig.server.living_turn(1, players[0])!.1
+    check(hp == 13.0f32, "cross-level rocket health: {hp}")
+    stopped(mut rig)
+}
+
 // Large binomials can consume a cached Gaussian without changing the
 // seed. The owner can also have advanced independently before delivery.
 fn replay_draws() {
@@ -557,8 +676,97 @@ fn replay_draws() {
     check(owner.next_gaussian() == expected.next_gaussian() and owner.raw_seed() == expected.raw_seed(), "lost owner draws at delivery")
 }
 
+fn death_predicates(v: Vanilla, rsa: RsaKey) {
+    var reg = v.registries.value.copy()
+    let tables = reg.find_reloadable("loot_table")!
+    let pig = reg.reloadable[tables].id_named("minecraft:entities/pig")!
+    let table = snbt(String(#"{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond",condition:{type:"minecraft:entity_properties",entity:"attacking_player",predicate:{"minecraft:slots":{"weapon.mainhand":{items:"minecraft:diamond_sword"}}}}},{type:"minecraft:item",name:"minecraft:emerald",condition:{type:"minecraft:entity_properties",entity:"direct_attacker",predicate:{"minecraft:entity_type":"minecraft:tnt"}}}]}]}"#))!
+    var bytes = List<u8>()
+    table.write_any(mut bytes)!
+    reg.reloadable[tables].contents[usize.wrap(pig)] = bytes
+    let (made, _) = split_players(with_registries(v, reg), rsa, "cal1580-death")
+    var rig = made
+    rig.console("item replace entity @a weapon.mainhand with diamond_sword")
+    rig.console("setblock 8 -61 0 redstone_block")
+    rig.console("setblock 8 -60 0 activator_rail[powered=true]")
+    rig.console(String(#"summon command_block_minecart 8.5 -59.5 0.5 {Command:"item replace entity @a weapon.mainhand with dirt"}"#))
+    for x in [0, 1024] {
+        rig.console("summon pig {x + 5} -60 10 \{Tags:[\"blast{x}\"],NoAI:1b,Health:1f\}")
+    }
+    rig.tick_n(3)
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        rig.console("tp @e[tag=blast{1024 - x}] {x + 5} -60 10")
+        rig.console("summon tnt {x + 5} -60 10 \{fuse:1s,explosion_power:1f\}")
+        rig.console("summon pig {x + 5} -60 5 \{NoAI:1b,Health:1f\}")
+        rig.console("summon arrow {x + 4} -59.5 5 \{Owner:{player_owner(name)},Motion:[1.5d,0d,0d]\}")
+    }
+    before_delivery(mut rig)
+    for name in ["West", "East"] {
+        check(answer(mut rig, "data get entity {name} SelectedItem").contains("minecraft:dirt"), "missing gear change")
+    }
+    for (kind, n) in [("diamond", 2), ("emerald", 0)] {
+        let got = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{kind}\"\}\}]")
+        check(if n == 2 { got.contains("2") } else { not got.contains("Test passed") }, "early {kind} count: {got}")
+    }
+    rig.server.barrier()
+    let drops = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:emerald\"\}\}]")
+    check(drops.contains("2"), "missing direct TNT predicate: {drops}")
+    stopped(mut rig)
+}
+
+fn indirect_draws(v: Vanilla, rsa: RsaKey, rocket: bool) {
+    let (made, players) = split_players(v, rsa, "cal1580-indirect-{rocket}")
+    var rig = made
+    var owners = List<i32>()
+    if rocket {
+        for x in [0, 1024] {
+            rig.console("summon pig {x + 1} -60 3 \{NoAI:1b,UUID:[I;72,1,1,{x}],Tags:[\"owner{x}\"]\}")
+            owners.push(tagged(rig, "owner{x}").id)
+        }
+    } else {
+        owners = players.copy()
+    }
+    let who = if rocket { "@e[type=pig]" } else { "@a" }
+    rig.console("item replace entity {who} weapon.mainhand with diamond_sword[enchantments=\{\"minecraft:sharpness\":1\}]")
+    rig.tick()
+    var seeds = List<i64>()
+    for id in owners {
+        seeds.push(rig.server.living_turn(0, id)!.0)
+    }
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        for z in [6, 14, 22] {
+            rig.console("summon pig {x + 6} -60 {z} \{NoAI:1b,Health:1f,DeathLootTable:\"minecraft:empty\",equipment:\{head:\{id:\"minecraft:stone\",count:1\}\},drop_chances:\{mainhand:0f,offhand:0f,feet:0f,legs:0f,chest:0f,head:1f,body:0f,saddle:0f\}\}")
+            if rocket {
+                rig.console("summon firework_rocket {x + 6} -59 {z} \{LifeTime:0,Owner:[I;72,1,1,{1024 - x}],FireworksItem:\{id:\"minecraft:firework_rocket\",count:1,components:\{\"minecraft:fireworks\":\{explosions:[\{shape:\"small_ball\"\}]\}\}\}\}")
+            } else {
+                rig.console("summon tnt {x + 6} -60 {z} \{fuse:1s,explosion_power:1f,owner:{player_owner(name)}\}")
+            }
+        }
+    }
+    before_delivery(mut rig)
+    for i in 0..owners.len() {
+        let seed = rig.server.living_turn(0, owners[i])!.0
+        if not rocket {
+            check(seeds[i] == seed, "TNT consumed the live player RNG")
+        }
+        seeds[i] = seed
+    }
+    rig.server.barrier()
+    for i in 0..owners.len() {
+        var r = LegacyRandom.from_raw(seeds[i])
+        for _ in 0..3 {
+            _ = r.next_float()
+        }
+        let seed = rig.server.living_turn(0, owners[i])!.0
+        check(seed == r.raw_seed(), "indirect draws rocket={rocket} owner={i}: {seed} != {r.raw_seed()}")
+    }
+    stopped(mut rig)
+}
+
 fn shooter_effects(v: Vanilla, rsa: RsaKey) {
     let gear = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:equipment_drops", #"[{enchanted:"attacker",effect:{type:"minecraft:remove_binomial",chance:0.5f}}]"#)
+    indirect_draws(gear, rsa, false)
+    indirect_draws(gear, rsa, true)
     var enchanted = with_enchantment_effect(gear, "minecraft:thorns", "minecraft:post_attack", #"[{enchanted:"victim",affected:"attacker",effect:{type:"minecraft:run_function",function:"test:struck"}},{enchanted:"victim",affected:"attacker",effect:{type:"minecraft:explode",damage_type:"minecraft:magic",radius:1.0f,block_interaction:"none",small_particle:{type:"minecraft:explosion"},large_particle:{type:"minecraft:explosion_emitter"},sound:"minecraft:entity.generic.explode"}}]"#)
     enchanted.world.functions.files.push((Identifier { namespace: "test", path: "struck" }, String("tag @s add struck")))
     let (made, players) = split_players(enchanted, rsa, "cal1580-gear")
@@ -1082,6 +1290,12 @@ pub fn main() {
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
+    pending_impacts(v, rsa, true)
+    pending_impacts(v, rsa, false)
+    pvp(v, rsa, false)
+    pvp(v, rsa, true)
+    attached_rocket(v, rsa)
+    death_predicates(v, rsa)
     crossing_sources(v, rsa)
     crossing_damage(v, rsa)
     replay_draws()
