@@ -126,7 +126,7 @@ import storage.rescue.{JournalSetup, remove_journals}
 import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
-import std.bytes.{hex as bytes_hex}
+import std.bytes.{hex as bytes_hex, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
@@ -18122,9 +18122,8 @@ impl Network {
 
     fn expire_provider_changes(mut self, con: mut Connection) {
         let slots = self.by_joining()
-        // A nested call (e.g. a spectator following a dimension change) can
-        // have another player out of their slot. Keep the rank viewers until
-        // the next command or end-of-tick sync, but revoke levels immediately.
+        // Keep rank viewers until all detached players are available. Each
+        // outer player finishes the pass as their spectators return.
         self.permission_cleanup_pending = self.entity_slot.len() > slots.len() + 1
         self.expire_player_change(mut con)
         // Publish the caller as a viewer, not a second cleanup target.
@@ -26282,7 +26281,7 @@ impl Network {
     fn change_dimension_by(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
         let from = con.player.dim
         if self.change_dimension_core(mut con, to, x, y, z, y_rot, x_rot, relatives) {
-            self.spectators_follow(from, con.player.entity_id, to, x, y, z, y_rot, x_rot, relatives, false, none)
+            self.spectators_follow_player(mut con, from, x, y, z, y_rot, x_rot, relatives, false, none)
         }
     }
 
@@ -63026,7 +63025,7 @@ impl Network {
         self.level_lines()
         self.levels[exit.to].dispatch()
         if changed {
-            self.spectators_follow(from, con.player.entity_id, exit.to, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, true, exit.found)
+            self.spectators_follow_player(mut con, from, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, true, exit.found)
         }
     }
 
@@ -63380,7 +63379,7 @@ impl Network {
             self.level_lines()
             self.levels[to].dispatch()
             if changed {
-                self.spectators_follow(from, con.player.entity_id, to, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, true, none)
+                self.spectators_follow_player(mut con, from, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, true, none)
             }
             return
         }
@@ -88832,6 +88831,14 @@ impl Network {
         if con.player.shift {
             self.set_camera(mut con, none, self_id, true)
         }
+    }
+
+    // A spectator's command refresh can disable the provider while the player
+    // they follow is out of their slot. Revoke that player's grants before
+    // returning to gameplay, with the spectators back to receive rank clears.
+    fn spectators_follow_player(mut self, con: mut Connection, from: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, portal: bool, found: (i32, i32, i32)?) {
+        self.spectators_follow(from, con.player.entity_id, con.player.dim, x, y, z, y_rot, x_rot, relatives, portal, found)
+        if self.permission_cleanup_pending { self.expire_provider_changes(mut con) }
     }
 
     // `Entity.teleportSpectators` (CAL-701, CAL-1437): each player of the level `from` whose
@@ -122105,30 +122112,38 @@ fn plugin_permission_fault_clears_ranks() {
 }
 
 fn check_permission_fault(nested: bool, next_command: bool) {
-    let dir = temp_dir()!
-    write_bytes("{dir}/ranks.wasm", [0, 97, 115, 109])!
-    write_bytes("{dir}/ranks.toml", String("id = \"ranks\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n").to_bytes())!
-    var host = PluginHost.start(PluginSettings { dir: dir.copy(), cache: "{dir}/cache", fault_limit: 1 }, [FaultingProvider {}])
-    assert(host.load_order == [String("ranks")])
-    host.bindings.permissions = some(0)
-    remove_dir_all(dir)!
-
     let net = Net.new()!
     let (network, steve) = ticking_server(net)
     var server = network
-    server.install_plugins(host)
     let (other, alex) = ticking_server(net)
     var second = other
     var viewer = second.connections[alex].take()!
     viewer.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
     viewer.player.entity_id = 3
     while server.connections.len() <= alex { server.connections.push(none) }
+    if nested { server.enter_level(mut viewer) }
     server.connections[alex] = some(viewer)
     let id = Uuid.new(1, 2)
     var ranked = server.connections[steve].take()!
     ranked.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
     ranked.player.rank = some(Rank { owner: 0, prefix: Component.literal("[Mod] "), viewers: [3] })
+    if nested {
+        ranked.player.mode = GameType.Spectator
+        ranked.player.camera = some(Picked.Player(alex))
+        ranked.player.camera_id = 3
+        server.enter_level(mut ranked)
+    }
     server.connections[steve] = some(ranked)
+    let caller = if nested { steve } else { alex }
+    let dir = temp_dir()!
+    write_bytes("{dir}/ranks.wasm", [0, 97, 115, 109])!
+    write_bytes("{dir}/ranks.toml", String("id = \"ranks\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n").to_bytes())!
+    let provider = FaultingProvider { player: plugin_player(server.connections[caller]!) }
+    var host = PluginHost.start(PluginSettings { dir: dir.copy(), cache: "{dir}/cache", fault_limit: 1, budgets: Budgets { tick_ms: 5000 } }, [provider])
+    assert(host.load_order == [String("ranks")])
+    host.bindings.permissions = some(0)
+    remove_dir_all(dir)!
+    server.install_plugins(host)
     for slot in [steve, alex] {
         if let c = mut server.connections[slot] {
             server.entity_slot.insert(c.player.entity_id, slot)
@@ -122138,22 +122153,25 @@ fn check_permission_fault(nested: bool, next_command: bool) {
         }
     }
 
-    // Alex is the viewer missing from the table, either as the caller or
-    // because Steve's command refresh is nested inside Alex's handler.
-    let outer = if nested { server.connections[alex].take() } else { none }
-    let caller = if nested { steve } else { alex }
-    server.refresh_commands(caller, some(String("gamemode creative")))
-    assert(not may_change_mode(server.connections[caller]!, GameType.Creative))
-    assert(not server.plugin_enabled(0) and server.driver!.host.bindings.permissions == none)
     if nested {
-        server.connections[alex] = outer
+        // Steve's refresh faults while following Alex. Check Alex before the
+        // next command or rank sync has a chance to repair stale authority.
+        var outer = server.connections[alex].take()!
+        server.change_dimension(mut outer, 1, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+        assert(server.connections[steve]!.player.dim == 1 and not server.plugin_enabled(0))
+        assert(outer.player.session_level == none and outer.player.level == 0, "detached player retained session authority")
+        assert(outer.command_access == none and not server.con_is_op(outer) and not may_change_mode(outer, GameType.Creative))
+        server.connections[alex] = some(outer)
+        check_op_feedback(mut server, alex, false)
         if next_command {
             server.refresh_commands(alex, some(String("gamemode creative")))
-            assert(not may_change_mode(server.connections[alex]!, GameType.Creative))
         }
     } else {
-        assert(not may_change_mode(server.connections[steve]!, GameType.Creative))
+        server.refresh_commands(alex, some(String("gamemode creative")))
     }
+    assert(not server.plugin_enabled(0) and server.driver!.host.bindings.permissions == none)
+    assert(not may_change_mode(server.connections[steve]!, GameType.Creative))
+    assert(not may_change_mode(server.connections[alex]!, GameType.Creative))
     server.sync_ranks()
     let clear = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_DISPLAY_NAME, entries: [PlayerEntry { id: id, display_name: none }] } })
     let remove = encode_play(ClientboundRemoveEntities { entity_ids: [-2] })
@@ -122162,22 +122180,26 @@ fn check_permission_fault(nested: bool, next_command: bool) {
         assert(c.player.session_level == none and c.player.level == 0 and c.command_access == none)
         assert(c.player.rank == none)
         let packets = c.carried.captured.copy()
-        assert(packets.contains(remove) == (slot == alex), "only Alex saw Steve's overhead label")
-        assert(packets.contains(clear), "missing tab clear for slot {slot}")
-        assert(packets.contains(encode_play(ClientboundEntityEvent { entity_id: c.player.entity_id, event: 24 })))
-        assert(packets.contains(encode_play(tree(0, server.world_features()))))
-        assert(packets.len() == (if slot == alex { 4usize } else { 3usize }))
+        assert(packets.filter(|p| p == remove).len() == (if slot == alex { 1usize } else { 0usize }), "only Alex saw Steve's overhead label")
+        assert(packets.filter(|p| p == clear).len() == 1, "expected one tab clear for slot {slot}")
+        let event = encode_play(ClientboundEntityEvent { entity_id: c.player.entity_id, event: 24 })
+        let commands = encode_play(tree(0, server.world_features()))
+        assert(packets.filter(|p| p == event).len() == 1)
+        assert(packets.filter(|p| p == commands).len() == 1)
+        if not nested { assert(packets.len() == (if slot == alex { 4usize } else { 3usize })) }
     }
 }
 
-struct FaultingProvider {}
+struct FaultingProvider {
+    player: u64
+}
 
 impl Runtime for FaultingProvider {
     fn name(self) -> String { return "faulting" }
     fn accepts(self, a: Artifact) -> bool { return true }
     fn load(mut self, a: Artifact, m: Manifest, granted: u64, budgets: Budgets) -> u64 ! String { return 1 }
     fn call(mut self, handle: u64, entry: PluginEntry, scope: u32, kind: u32, subject: u64, input: List<u8>, budget_ms: i64) -> i32 ! Stop {
-        return if entry == PluginEntry.Call { -1 } else { 0 }
+        return if entry == PluginEntry.Call and u64_le(input, 4) == self.player { -1 } else { 0 }
     }
     fn unload(mut self, handle: u64) {}
 }
