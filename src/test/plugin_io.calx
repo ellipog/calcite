@@ -442,8 +442,12 @@ fn worker_failures(dir: String) {
 }
 
 fn sql_result(host: mut ServiceHost, ctx: CtxToken, sql: String) -> String {
+    return bound_sql_result(mut host, ctx, sql, [])
+}
+
+fn bound_sql_result(host: mut ServiceHost, ctx: CtxToken, sql: String, params: List<u8>) -> String {
     var op = AbiHandle { raw: 0 }
-    same(host.async_sql(ctx, sql, [], 33, mut op), STATUS_OK, "SQL submitted")
+    same(host.async_sql(ctx, sql, params, 33, mut op), STATUS_OK, "SQL submitted")
     var tape = MemoryTape.recording()
     for _ in 0..5000 {
         let batch = host.cut(mut tape)
@@ -470,6 +474,29 @@ fn confined_sql(dir: String) {
     }
     let returning = String("INSERT INTO t VALUES (1) RETURNING printf('%070000d', 1)")
     check(sql_result(mut host, ctx, String("CREATE TABLE t(x)")).contains("ok:1b"), String("create table"))
+    var value = LinkedMap<String, Tag>()
+    value.insert(String("int"), Tag.Long(7))
+    let params = nbt(Tag.List([Tag.Compound(value)]))
+    for name in ["$foo(--)", ":ns::foo(/*)", "@a$1(';--)", "#foo(--)", "\u{feff}$foo(--)", "$foo + abs(-2) - 2 /* ; */"] {
+        let selected = bound_sql_result(mut host, ctx, "SELECT {name};", params)
+        check(selected.contains("int:7L"), "bind {name}: {selected}")
+        let rejected = bound_sql_result(mut host, ctx, "INSERT INTO t VALUES ({name}); -- tail", params)
+        check(rejected.contains("expected one SQL statement"), "reject tail after {name}: {rejected}")
+    }
+    check(sql_result(mut host, ctx, String("SELECT count(*) FROM t")).contains("int:0L"), String("rejected bound writes did not execute"))
+    check(sql_result(mut host, ctx, String("BEGIN")).contains("ok:1b"), String("begin bound insert"))
+    check(bound_sql_result(mut host, ctx, String("INSERT INTO t VALUES ($foo(--));"), params).contains("ok:1b"), String("allow bound insert without tail"))
+    check(sql_result(mut host, ctx, String("SELECT x FROM t")).contains("int:7L"), String("inserted bound value"))
+    check(sql_result(mut host, ctx, String("ROLLBACK")).contains("ok:1b"), String("roll back bound insert"))
+    for suffix in ["; SELECT 2", "; -- tail", "; /* tail */", " RETURNING x"] {
+        let result = sql_result(mut host, ctx, "INSERT INTO t VALUES (1){suffix}")
+        check(result.contains("ok:0b"), "refuse write before step: {suffix}: {result}")
+    }
+    check(sql_result(mut host, ctx, String("SELECT '; -- literal' /* ; */; \u{a0}\n")).contains("ok:1b"), String("quoted semicolons and trailing whitespace"))
+    check(sql_result(mut host, ctx, String("SELECT ?")).contains("wrong SQL parameter count"), String("missing bind value"))
+    check(sql_result(mut host, ctx, String("SELECT ?1025")).contains("1024"), String("bind slot limit"))
+    let text = sql_result(mut host, ctx, String("SELECT CAST(x'FF' AS TEXT), CAST(x'EFBFBD' AS TEXT)"))
+    check(text.contains("rows:[[\{text:\"\"\},\{text:\"\u{fffd}\"\}]]"), "invalid UTF-8 and literal replacement character: {text}")
     check(sql_result(mut host, ctx, returning).contains("ok:0b"), String("reject returning"))
     check(sql_result(mut host, ctx, String("SELECT count(*) FROM t")).contains("int:0L"), String("failed insert did not commit"))
     _ = host.add_plugin(String("away"), "{plugins}/away", CAPS_GRANTED)
@@ -495,7 +522,10 @@ fn confined_sql(dir: String) {
     unsafe { sleep(5000000) }
     same(host.async_sql(other, String("INSERT INTO t VALUES (2)"), [], 35, mut queued), STATUS_OK, "queue write")
     same(host.async_cancel(other, queued), STATUS_OK, "cancel queued write")
+    let cancelled = unsafe { Instant.now() }
     same(host.async_cancel(ctx, running), STATUS_OK, "cancel running statement")
+    check(sql_result(mut host, ctx, String("SELECT count(*) FROM t")).contains("int:1L"), String("reuse cancelled connection and transaction"))
+    check(unsafe { Instant.now() }.nanos_since(cancelled) < 450000000, String("cancel without waiting for the query deadline"))
     check(sql_result(mut host, other, String("SELECT count(*) FROM t")).contains("int:1L"), String("other plugin progresses without cancelled insert"))
     same(host.async_sql(ctx, forever, [], 36, mut running), STATUS_OK, "start before unload")
     _ = host.cut(mut tape)
@@ -560,6 +590,7 @@ fn recorded_and_replayed(dir: String) {
     p.push(Tag.Compound(y))
     r.live(Act.Sql(String("INSERT INTO homes VALUES (?, ?)"), nbt(Tag.List(p))))
     r.until(1, "insert")
+    check(r.seen[7].contains("last_insert_id:1L"), "insert id: {r.seen[7]}")
     r.live(Act.Sql(String("SELECT name, y FROM homes"), []))
     r.until(1, "select")
     check(r.seen[8].contains(#"rows:[[{text:"base"},{int:64L}]]"#), "the rows: {r.seen[8]}")
