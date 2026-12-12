@@ -48,6 +48,7 @@ import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
 import server.configuration.{Configuration}
 import server.gate.{ack_channel}
+import server.handoff.{HandedServer, Received, from_blob}
 import server.link.{Link}
 import server.log.{Entry}
 import server.management.{Job}
@@ -1621,21 +1622,28 @@ pub fn permission_adoption(host: own PluginHost, warning: String) {
     let steve = old.join("Steve")
     let alex = old.join("Alex")
     var handed = old.server.handed(old.net, -1, old.port, none, CLOCK_MS, old.now)
-    assert(handed.players.len() == 2, "missing restart players")
     var rig = new_rig(ctx)
-    // Stand in for inherited descriptors, leaving the original sockets with old.net.
-    for p in mut handed.players {
-        let (conn, socket) = rig.net.pair()!
-        p.socket = socket
-        p.locale_override = "es"
-        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, own_capture: none, slot: ctx.slot, tx: ctx.tx.copy() })
-    }
+    for p in mut handed.players { p.locale_override = "es" }
     var access = Access.empty(false)
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access)
     rig.server.install_plugins(host)
-    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
     rig.server.notice_after_crash_text("unrelated join notice", CLOCK_MS + HOUR_MS)
+    adopt_players(mut rig, handed)
+    check(chat_sent(mut rig, steve), Component.literal(warning.copy()).colored("red").to_json())
+    check(chat_sent(mut rig, alex), "")
+}
+
+fn adopt_players(rig: mut Rig, restart: own HandedServer) {
+    var handed = restart
+    assert(handed.players.len() == 2, "missing restart players")
+    // Stand in for inherited descriptors, leaving the original sockets with old.net.
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, own_capture: none, slot: rig.ctx.slot, tx: rig.ctx.tx.copy() })
+    }
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
     rig.server.continue_counts(handed)
     rig.server.stage_handed(handed.players, rig.now)
     for _ in 0..100 {
@@ -1645,8 +1653,6 @@ pub fn permission_adoption(host: own PluginHost, warning: String) {
     assert(rig.server.staged_ready(), "restart players not ready")
     assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 2, "missing adopted players")
     rig.settle()
-    check(chat_sent(mut rig, steve), Component.literal(warning.copy()).colored("red").to_json())
-    check(chat_sent(mut rig, alex), "")
 }
 
 pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
@@ -1755,6 +1761,13 @@ fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
 }
 
 pub fn session_revocation(host: own PluginHost) -> PluginHost {
+    let cleared = revoke_session(host, some(GameType.Creative))
+    // Net.socket and Net.pair are Unix-only.
+    let restarted = if os() == "windows" { cleared } else { revoke_session(cleared, none) }
+    return revoke_session(restarted, some(GameType.Adventure))
+}
+
+fn revoke_session(host: own PluginHost, mode: GameType?) -> PluginHost {
     let rx = Receiver<CapturePacket>()
     let mojang = RsaKey.generate(1024)
     let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
@@ -1768,20 +1781,34 @@ pub fn session_revocation(host: own PluginHost) -> PluginHost {
     rig.tick(50)
     let granted = changed_tree(mut rig, steve)
     assert(literal_child(granted, granted.root, "say") != none, "missing session grant")
-    let pending = MessageBody { content: "revoked", time_stamp: CLOCK_MS, salt: 12, last_seen: [] }
+    let pending = MessageBody { content: "revoked  message", time_stamp: CLOCK_MS, salt: 12, last_seen: [] }
     let first = sign_message("Steve", key, session, 0, pending)
-    let in_flight = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: first }], last_seen: LastSeenUpdate.empty() })
+    let in_flight = play(ServerboundChatCommandSigned { command: "say {pending.content}", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: first }], last_seen: LastSeenUpdate.empty() })
 
-    // The plugin clears the survival grant before the signed packet arrives.
-    rig.send(steve, command("gamemode creative"))
-    rig.tick(50)
-    let revoked = changed_tree(mut rig, steve)
-    assert(literal_child(revoked, revoked.root, "say") == none, "session grant survived creative")
+    var previous: PluginHost? = none
+    if let next = mode {
+        rig.send(steve, command("gamemode {next.name()}"))
+        rig.tick(50)
+        let cleared = changed_tree(mut rig, steve)
+        assert(literal_child(cleared, cleared.root, "say") == none, "session grant survived clear")
+        if next == GameType.Adventure {
+            let lowered = changed_tree(mut rig, steve)
+            assert(literal_child(lowered, lowered.root, "say") == none, "level 1 granted say")
+        }
+    } else {
+        // The replacement server inherits the chain but not the granting plugin.
+        let blob = rig.server.handed(rig.net, -1, rig.port, none, CLOCK_MS, rig.now).to_blob()
+        let Received.Handed(handed) = from_blob(blob) else panic("restart refused")
+        previous = some(rig.server.driver.take()!.host)
+        rig = new_rig_with(ctx, mojang_keys(mojang))
+        adopt_players(mut rig, handed)
+        rig.tick(50)
+    }
     rig.clients[steve].drain()
     rig.clients[alex].drain()
     rig.send(steve, in_flight)
     let denial = chat_sent(mut rig, steve)
-    assert(denial.contains("command.unknown.command") and not denial.contains("invalid_command_signature"), "revoked session command: {denial}")
+    assert(denial.contains("command.unknown.command") and not denial.contains("invalid_command_signature"), "revoked session command ({mode}): {denial}")
     check(rig.next(alex).name, "nothing")
     let after = MessageBody { content: "still here", time_stamp: CLOCK_MS + 1000, salt: 13, last_seen: [] }
     let second = sign_message("Steve", key, session, 1, after)
@@ -1798,7 +1825,7 @@ pub fn session_revocation(host: own PluginHost) -> PluginHost {
     rig.send(steve, play(ServerboundChatCommandSigned { command: "say altered", time_stamp: after.time_stamp, salt: after.salt, argument_signatures: [ArgumentSignature { name: "message", signature: wrong }], last_seen: LastSeenUpdate.empty() }))
     expect_bytes(mut rig, steve, "system_chat", refused("chat.disabled.invalid_signature"))
     check(rig.next(alex).name, "nothing")
-    return rig.server.driver.take()!.host
+    return previous ?? rig.server.driver.take()!.host
 }
 
 fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaKey, rank_file: String?) {
@@ -1837,8 +1864,11 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
     let pending = MessageBody { content: "revoked", time_stamp: CLOCK_MS + 1000, salt: 12, last_seen: [signature.copy()] }
     let second = sign_message("Steve", key, session, 1, pending)
     let in_flight = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: second }], last_seen: seen_last(1, 1) })
-    let delayed = sign_message("Alex", key, alex, 0, pending)
-    let delayed_command = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: delayed }], last_seen: seen_last(1, 1) })
+    // Alex's level-0 grant reads selector syntax as literal message text.
+    var literal = pending.copy()
+    literal.content = "revoked @a["
+    let delayed = sign_message("Alex", key, alex, 0, literal)
+    let delayed_command = play(ServerboundChatCommandSigned { command: "say {literal.content}", time_stamp: literal.time_stamp, salt: literal.salt, argument_signatures: [ArgumentSignature { name: "message", signature: delayed }], last_seen: seen_last(1, 1) })
     if let path = rank_file { write(path.copy(), [1])! }
     rig.send(listener, play(ServerboundCustomPayload { channel: Identifier { namespace: "ranks", path: "refresh" }, payload: [] }))
     assert(rig.server.driver!.host.bindings.permission_version == version + 1, "net callback did not invalidate")

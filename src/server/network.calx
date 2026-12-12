@@ -67,7 +67,7 @@ import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
 import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots}
 import server.commands.{packet as command_packet}
-import command.dispatcher.{Node as DispatchNode}
+import command.dispatcher.{Node as DispatchNode, signed_spans}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
@@ -477,9 +477,6 @@ enum LoginState {
 
 struct Connection {
     command_access: CommandAccess? = none
-    // The last two completed trees can straddle a command already in flight.
-    // Only signature decoding consults them, never command execution.
-    advertised_commands: List<Decisions> = []
     conn: Conn
     codec: Decoder
     // What it's to send, and whether it's on the list of connections to flush.
@@ -700,14 +697,6 @@ struct Rank {
     viewers: List<i32> = []
     synced_through: u64 = 0
     position: (f64, f64, f64)? = none
-}
-
-fn remember_commands(history: mut List<Decisions>, access: own Decisions) {
-    // An empty placeholder can't supply signed arguments. Don't let it
-    // evict the pre-invalidation tree when the provider scan finishes.
-    if not access.ready { return }
-    if history.len() == 2 { _ = history.pop() }
-    history.insert(0, access)
 }
 
 fn plugin_player(con: Connection) -> u64 {
@@ -17900,11 +17889,6 @@ impl Network {
         let level = con.player.level
         if not provider {
             if force or con.command_access != none {
-                // A vanilla tree has no votes. Re-sending the same level
-                // must not displace the previous distinct tree.
-                if con.command_access != none or con.advertised_commands.is_empty() or con.advertised_commands[0].level != level {
-                    remember_commands(mut con.advertised_commands, Decisions { level: level, ready: true })
-                }
                 con.command_access = none
                 let commands = tree(level, self.world_features())
                 self.send(mut con, commands, State.Play)
@@ -17953,7 +17937,6 @@ impl Network {
         let packet = encode_play(command_packet(t, level))
         if let a = mut con.command_access {
             if a.packet != packet {
-                remember_commands(mut con.advertised_commands, access)
                 a.packet = packet.copy()
             } else if not force { return }
         }
@@ -83054,19 +83037,13 @@ impl Network {
         self.ready_commands()
         var set = self.commands.take() else return List<(String, String)>()
         set.project(con)
-        var out = signable_in(set.tree, command, con.player.level, set.types)
-        // A revocation can hide an argument between signing and this task.
-        // Recover only the expected name and text, then verify as usual.
-        if signed and out.is_empty() {
-            for advertised in con.advertised_commands {
-                set = set.restore()
-                set.original = some(set.tree.nodes.copy())
-                advertised.apply(mut set.tree)
-                out = signable_in(set.tree, command, advertised.level, set.types)
-                if not out.is_empty() { break }
-            }
-        }
+        let out = signable_in(set.tree, command, con.player.level, set.types)
         self.commands = some(set.restore())
+        // A signed packet can outlive any number of permission changes or a restart.
+        // Recover only names and source text. Execution parses again with live access.
+        if signed and out.is_empty() {
+            return signed_spans(self.commands!.tree, command, OWNERS, self.commands!.types)
+        }
         return out
     }
 
