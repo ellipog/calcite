@@ -10198,21 +10198,29 @@ impl Entities {
         return self.found(b, except, BLAST_KINDS)
     }
 
-    // Explosion callbacks run after tick_next closes the cut. Reopen it only
+    pub fn blast_targets(mut self, area: Aabb, except: i32, resistance: u32, remote: mut Map<i32, ((i64, i64), Reached)>) -> List<i32> {
+        return self.impact_targets(area, except, BLAST_KINDS, some(resistance), mut remote)
+    }
+
+    pub fn breath_targets(mut self, area: Aabb, remote: mut Map<i32, ((i64, i64), Reached)>) -> List<i32> {
+        return self.impact_targets(area, -1, 12 | PLAYERS, none, mut remote)
+    }
+
+    // Impact callbacks run after tick_next closes the cut. Reopen it only
     // for the query, so the section order, bounds and UUIDs agree even if a
     // remote owner has already moved or removed a victim.
-    pub fn blast_targets(mut self, area: Aabb, except: i32, resistance: u32, remote: mut Map<i32, ((i64, i64), Reached)>) -> List<i32> {
-        let sender = self.sender() else return self.find_every_and_players(area, except)
+    fn impact_targets(mut self, area: Aabb, except: i32, kinds: i32, blast: u32?, remote: mut Map<i32, ((i64, i64), Reached)>) -> List<i32> {
+        let sender = self.sender() else return self.found(area, except, kinds)
         if self.commanding {
-            return self.find_every_and_players(area, except)
+            return self.found(area, except, kinds)
         }
         let previous = self.at.reader
         self.read_cut(sender)
         var ids = List<i32>()
-        for id in self.ordered_found(area, except, BLAST_KINDS) {
+        for id in self.ordered_found(area, except, kinds) {
             if let uuid = self.remote_player(id) {
                 let p = self.area_players[id]
-                if p.dead or p.spectator or not p.reach.bounds.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                if (blast != none and p.dead) or p.spectator or not p.reach.bounds.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
                     continue
                 }
                 remote.insert(id, (uuid, p.reach))
@@ -10220,10 +10228,10 @@ impl Entities {
                 let i = self.at[id]
                 let row = self.stores[self.source(i)].rows[self.offset[i]] else continue
                 let body = body_of(row.value!)
-                if body.removed or self.ignores_explosion(id) {
+                if body.removed or (blast != none and self.ignores_explosion(id)) {
                     continue
                 }
-                remote.insert(id, (body.uuid, Entities.reach_of(row.value!, resistance)))
+                remote.insert(id, (body.uuid, Entities.reach_of(row.value!, blast ?? 0)))
             }
             ids.push(id)
         }
@@ -10338,9 +10346,9 @@ impl Entities {
         return some(Entities.reach_of(e.value!, resistance))
     }
 
-    // The live section index may have moved since the cut. Area effects
-    // deliberately include nonlocal rows, but only at their frozen bounds.
-    pub fn remote_area(self, area: Aabb, except: i32, targets: AreaTargets) -> List<((i64, i64), Reached)> {
+    // Mail in frozen section and arrival order, including players among the
+    // other victims. A rocket may already have the cut open during its tick.
+    pub fn remote_area(mut self, area: Aabb, except: i32, targets: AreaTargets) -> List<((i64, i64), Reached)> {
         var out = List<((i64, i64), Reached)>()
         let sender = self.sender() else return out
         if self.commanding {
@@ -10352,39 +10360,32 @@ impl Entities {
             AreaTargets.Bite(_) => (8, 0u32),
             _ => (12, 0u32),
         }
-        for (id, p) in self.area_players {
-            if id == except or p.home == sender or p.dead {
-                continue
-            }
-            let b = p.reach.bounds
-            if not b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
-                continue
-            }
-            let skip = match targets {
-                // Smash handles players separately, in connection order.
-                AreaTargets.Smash(_, _, _) => true,
-                AreaTargets.Thunder | AreaTargets.Roar(_) => false,
-                AreaTargets.Bite(side) => p.spectator or (side != none and side!.allied(p.side)),
-                AreaTargets.Survival => p.spectator or p.creative,
-                _ => p.spectator,
-            }
-            if not skip {
+        let previous = self.at.reader
+        self.read_cut(sender)
+        for id in self.frozen_found(area, except, kinds | PLAYERS) {
+            if let p = self.area_players.find(id) {
+                if p.dead or not p.reach.bounds.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+                    continue
+                }
+                let skip = match targets {
+                    // Smash handles players separately, in connection order.
+                    AreaTargets.Smash(_, _, _) => true,
+                    AreaTargets.Thunder | AreaTargets.Roar(_) => false,
+                    AreaTargets.Bite(side) => p.spectator or (side != none and side!.allied(p.side)),
+                    AreaTargets.Survival => p.spectator or p.creative,
+                    _ => p.spectator,
+                }
+                if skip {
+                    continue
+                }
                 var reach = p.reach
                 reach.team = p.side.team
                 out.push((p.uuid, reach))
-            }
-        }
-        for k in 0..self.width {
-            if k == sender {
-                continue
-            }
-            for row in self.stores[self.width + k].rows {
-                let e = row else continue
+            } else {
+                let i = self.at[id]
+                let e = self.stores[self.source(i)].rows[self.offset[i]] else continue
                 let b = body_of(e.value!)
-                if b.removed or b.id == except or not b.bounding_box().intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
-                    continue
-                }
-                if not self.chunk_accessible(ChunkPos.containing(b.x, b.z).pack()) {
+                if b.removed {
                     continue
                 }
                 if let Entity.Mob(m) = e.value {
@@ -10428,14 +10429,13 @@ impl Entities {
                     }
                 }
                 var r = Entities.reach_of(e.value!, resistance)
-                if r.kind & kinds != 0 {
-                    if let AreaTargets.Survival = targets {
-                        r.team = if let Entity.Mob(m) = e.value { m.get_team() } else { self.team_of_uuid(b.uuid) }
-                    }
-                    out.push((b.uuid, r))
+                if let AreaTargets.Survival = targets {
+                    r.team = if let Entity.Mob(m) = e.value { m.get_team() } else { self.team_of_uuid(b.uuid) }
                 }
+                out.push((b.uuid, r))
             }
         }
+        self.at.reader = previous
         return out
     }
 
@@ -15159,6 +15159,10 @@ impl Entities {
         }
     }
 
+    fn frozen_found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
+        return self.found_in(b, except, kinds, self.cut_chunks, self.cut_sections, true)
+    }
+
     // A cloud can expire on its first dose, equally near projectile hits
     // keep the first candidate, and a charged creeper drops just one skull.
     // Merge by section and arrival, not by owner.
@@ -15167,7 +15171,7 @@ impl Entities {
         if self.at.reader == none or self.commanding {
             return local
         }
-        let remote = self.found_in(b, except, kinds, self.cut_chunks, self.cut_sections, true)
+        let remote = self.frozen_found(b, except, kinds)
         if local.is_empty() {
             return remote
         }
@@ -15642,7 +15646,7 @@ impl Entities {
     // `distanceToSqr`, that it sees from where it is, to their feet or halfway up them, `clip` with
     // `ClipContext.Block.COLLIDER`: by that times the root of how far within 5 they are, in
     // fifths, `distanceTo` in floats. Each one's ID, where it is across and by how much.
-    fn rocket_hurts<B: CollisionBlocks>(self, p: ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, remote: mut List<((i64, i64), (i32, f64, f64, f32))>) -> List<(i32, f64, f64, f32)> {
+    fn rocket_hurts<B: CollisionBlocks>(mut self, p: ThrownItem, f: Facts, m: MovementStates, blocks: B, players: List<Follower>, remote: mut List<((i64, i64), (i32, f64, f64, f32))>) -> List<(i32, f64, f64, f32)> {
         var out = List<(i32, f64, f64, f32)>()
         if p.explosions <= 0 {
             return out
