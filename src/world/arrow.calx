@@ -55,6 +55,7 @@ import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_PORTAL_DELAY, bool_o
 import world.uuids.{uuid_of, uuid_tag}
 import world.clip.{BlockHit, clip_including_border}
 import world.collision.{Aabb, CollisionBlocks}
+import world.damage.{Aim}
 import world.effects.{contents_color, contents_empty}
 import world.entity_data.{AIR_SUPPLY, ARROW_FLAGS, CRIT_FLAG, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EFFECT_COLOR, EntityData, FOIL, LOYALTY, spectral_data, trident_data, GLOWING_FLAG, IN_GROUND, NO_GRAVITY, NO_PHYSICS_FLAG, ON_FIRE_FLAG, PIERCE_LEVEL, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, arrow_data}
 import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_told, touch_block}
@@ -138,6 +139,24 @@ pub struct ArrowHit {
     pub y: f64
     pub z: f64
     pub player: bool
+}
+
+// One collision can queue several hits. Keep their inputs, not a second
+// writable arrow: piercing history, motion and random draws stay live.
+pub struct ArrowAttack {
+    pub owner: (i64, i64)?
+    pub owner_id: i32? = none
+    pub owner_aim: Aim? = none
+    pub direct: LootEntity
+    pub aim: Aim
+    pub weapon: Tag?
+    pub damage: f64
+    pub crit: bool
+    pub pierce: i8
+    pub burns: bool
+    pub duration: i32
+    pub silent: bool
+    pub sound: String
 }
 
 /// The block a projectile struck, which its level deals, `onProjectileHit` (CAL-159, CAL-491):
@@ -954,6 +973,11 @@ impl Arrow {
         self.blocks_act(f, t, blocks, moves, mut sounds)
     }
 
+    pub fn attack(self, aim: Aim) -> ArrowAttack {
+        let direct = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), some(self.item.copy()))
+        return ArrowAttack { owner: self.owner, direct: direct, aim: aim, weapon: self.weapon.copy(), damage: self.base_damage, crit: self.crit(), pierce: self.pierce(), burns: self.body.fire > 0, duration: self.duration, silent: self.silent(), sound: self.sound.copy() }
+    }
+
     /// The damage its hit on the entity `id` deals, `onHitEntity` up to the hurt, `damage` its
     /// damage before its speed, its weapon's enchantments as its level made them: the ceiling of
     /// its speed, a float, times it, within an int; for a piercing arrow, what it kills kept from
@@ -961,15 +985,20 @@ impl Arrow {
     /// when it's gone and deals none; for a crit one, a draw of up to half that and 2 more added.
     pub fn strike(mut self, id: i32, damage: f64) -> i32? {
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
-        let pow = f32.nearest((vx * vx + vy * vy + vz * vz).sqrt())
+        let (pierce, crit) = (self.pierce(), self.crit())
+        return self.strike_with(id, damage, vx * vx + vy * vy + vz * vz, pierce, crit)
+    }
+
+    pub fn strike_with(mut self, id: i32, damage: f64, speed_sqr: f64, pierce: i8, crit: bool) -> i32? {
+        let pow = f32.nearest(speed_sqr.sqrt())
         let raw = f64(pow) * damage
         let held = if raw < 0.0 { 0.0 } else if raw > 2.147483647e9 { 2.147483647e9 } else { raw }
         var dealt = i32.saturate(held.ceil())
-        if self.pierce() > 0i8 {
+        if pierce > 0i8 {
             var ids = self.pierced.take() ?? List<i32>()
             let killed = self.pierced_killed.take() ?? List<LootEntity>()
             self.pierced_killed = some(killed)
-            if ids.len() >= usize.wrap(i32(self.pierce()) + 1) {
+            if ids.len() >= usize.wrap(i32(pierce) + 1) {
                 self.pierced = some(ids)
                 self.body.removed = true
                 return none
@@ -977,7 +1006,7 @@ impl Arrow {
             ids.push(id)
             self.pierced = some(ids)
         }
-        if self.crit() {
+        if crit {
             let more = i64(self.body.random.next_int_below(dealt / 2 + 2))
             let sum = more + i64(dealt)
             dealt = if sum > 2147483647 { 2147483647 } else { i32.wrap(sum) }
@@ -991,12 +1020,18 @@ impl Arrow {
     /// tenth as fast the other way, and nearly stopped, gone. Whether it then drops itself, where
     /// it may be picked up by anyone, `spawnAtLocation`.
     pub fn struck(mut self, hurt: bool, sounds: mut List<EntitySound>) -> bool {
+        return self.struck_with(hurt, mut sounds, none)
+    }
+
+    pub fn struck_with(mut self, hurt: bool, sounds: mut List<EntitySound>, captured: Box<ArrowAttack>?) -> bool {
         if self.trident {
             // `ThrownTrident.onHitEntity`'s end (CAL-200): hurt or not, its hit heard at pitch 1,
             // and turned back, `deflect(REVERSE)` by 0.02, 0.2 and 0.02, half round and up to 20
             // degrees more, drawn, its owner still its owner.
-            if not self.silent() {
-                sounds.push(EntitySound { sound: String("item.trident.hit"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 1.0f32, pitch: 1.0f32, source: self.body.sound_source })
+            let silent = if let shot = captured { shot.value.silent } else { self.silent() }
+            if not silent {
+                let (x, y, z) = if let shot = captured { shot.value.direct.at! } else { (self.body.x, self.body.y, self.body.z) }
+                sounds.push(EntitySound { sound: String("item.trident.hit"), x: x, y: y, z: z, volume: 1.0f32, pitch: 1.0f32, source: self.body.sound_source })
             }
             let turn = 170.0f32 + self.body.random.next_float() * 20.0f32
             self.body.vx = self.body.vx * -(0.02 * 0.5)
@@ -1007,8 +1042,9 @@ impl Arrow {
             return false
         }
         if hurt {
-            self.play_hit(mut sounds)
-            if self.pierce() <= 0i8 {
+            self.play_hit(mut sounds, captured)
+            let pierce = if let shot = captured { shot.value.pierce } else { self.pierce() }
+            if pierce <= 0i8 {
                 self.body.removed = true
             }
             return false
@@ -1037,9 +1073,14 @@ impl Arrow {
     }
 
     // `playSound` of its hit sound, at full volume, its pitch drawn whether it's heard or not.
-    fn play_hit(mut self, sounds: mut List<EntitySound>) {
+    fn play_hit(mut self, sounds: mut List<EntitySound>, captured: Box<ArrowAttack>?) {
         let pitch = 1.2f32 / (self.body.random.next_float() * 0.2f32 + 0.9f32)
-        if not self.silent() {
+        if let shot = captured {
+            if not shot.value.silent {
+                let (x, y, z) = shot.value.direct.at!
+                sounds.push(EntitySound { sound: plain(shot.value.sound), x: x, y: y, z: z, volume: 1.0f32, pitch: pitch, source: self.body.sound_source })
+            }
+        } else if not self.silent() {
             sounds.push(EntitySound { sound: plain(self.sound), x: self.body.x, y: self.body.y, z: self.body.z, volume: 1.0f32, pitch: pitch, source: self.body.sound_source })
         }
     }
@@ -1059,7 +1100,7 @@ impl Arrow {
         self.body.vx = 0.0
         self.body.vy = 0.0
         self.body.vz = 0.0
-        self.play_hit(mut sounds)
+        self.play_hit(mut sounds, none)
         self.set_in_ground(true)
         self.shake = 7
         self.set_flag(CRIT_FLAG, false)

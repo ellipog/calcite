@@ -316,6 +316,8 @@ struct TestClient {
     finished: bool = false
     entity_id: i32 = -1
     last_added_entity: i32 = -1
+    last_spawn: (i32, f64, f64, f64)? = none
+    pong: i64 = 0
     last_container_id: i32 = 0
     pending_tp: bool = false
     teleport_id: i32 = 0
@@ -397,10 +399,17 @@ impl TestClient {
                             self.events.push(String("block_destruction"))
                         } else if name == "damage_event" {
                             self.events.push(String("damage_event"))
+                        } else if name == "pong_response" {
+                            self.pong = r.i64()!
                         } else if name == "add_entity" {
                             if let ok(eid) = r.varint() {
                                 self.last_added_entity = eid
-                                self.events.push("add_entity:{eid}")
+                                _ = r.i64()!
+                                _ = r.i64()!
+                                let kind = r.varint()!
+                                let spawn = (kind, r.f64()!, r.f64()!, r.f64()!)
+                                self.last_spawn = some(spawn)
+                                self.events.push("add_entity:{eid}:{spawn}")
                             }
                         } else if name == "level_event" {
                             if let ok(ev) = r.i32() {
@@ -416,6 +425,7 @@ impl TestClient {
 
     fn clear_logs(mut self) {
         self.events.clear()
+        self.last_spawn = none
     }
 }
 
@@ -472,12 +482,12 @@ impl Harness {
         return Harness { net: net, port: port, server: server, folder: folder.copy() }
     }
 
-    fn settle(mut self) {
+    fn settle(mut self, wait_ms: i64 = 0) {
         var quiet = 0
         loop {
             let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
             var events = List<Event>()
-            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
+            self.net.poll(if busy { 2i64 } else if quiet == 0 { wait_ms } else { 0i64 }, mut events)
             if events.is_empty() {
                 quiet += 1
                 if (not busy and quiet >= 1) or quiet >= 2000 {
@@ -505,6 +515,21 @@ impl Harness {
         for i in 0..self.clients.len() {
             self.clients[i].drain(self.net)
         }
+    }
+
+    // An empty nonblocking poll doesn't mean the previous tick's packets arrived.
+    fn fence(mut self, idx: usize) {
+        let token = self.clients[idx].pong + 1
+        var w = Writer.new()
+        w.i64(token)
+        self.send(idx, named_packet(String("ping_request"), w))
+        for _ in 0..200 {
+            if self.clients[idx].pong == token {
+                return
+            }
+            self.settle(5)
+        }
+        panic("missing loopback pong {token}")
     }
 
     fn tick(mut self) {
@@ -651,10 +676,11 @@ fn click_container(cid: i32, slot: i16, button: i8, input: i32) -> List<u8> {
 fn run_loopback(v: Vanilla) {
     let dir = "{TEST_DIR}/world"
     var h = Harness.start(v, dir.copy())
+    // Joining already ticks the flat world, where slimes can spawn.
+    _ = h.console(String("gamerule minecraft:spawn_mobs false"))
     let alice = h.join(String("Alice"))
     let bob = h.join(String("Bob"))
     _ = h.console(String("gamerule minecraft:random_tick_speed 0"))
-    _ = h.console(String("gamerule minecraft:spawn_mobs false"))
     _ = h.console(String("gamerule minecraft:natural_health_regeneration false"))
     _ = h.console(String("gamerule minecraft:show_advancement_messages true"))
     _ = h.console(String("gamerule minecraft:tnt_explodes true"))
@@ -704,15 +730,21 @@ fn run_loopback(v: Vanilla) {
     h.send(alice, make_packet(ServerboundMovePlayerPos { x: 3.88, y: -57.0, z: 0.5, flags: 0u8 }, State.Play))
     h.send(alice, named_packet(String("client_tick_end"), Writer.new()))
     h.tick()
+    h.fence(alice)
     h.clients[alice].clear_logs()
     h.send(alice, make_packet(ServerboundMovePlayerPos { x: 3.88, y: -59.0625, z: 0.5, flags: 1u8 }, State.Play))
     h.send(alice, named_packet(String("client_tick_end"), Writer.new()))
     h.tick()
+    h.fence(alice)
     let tr_ev1 = find_event(h.clients[alice].events, String("level_event:2001"), 0)
     let tr_add = find_prefix(h.clients[alice].events, String("add_entity:"), 0)
     let tr_ev2 = if tr_ev1 >= 0 { find_event(h.clients[alice].events, String("level_event:2001"), usize.wrap(tr_ev1) + 1) } else { -1 }
     let tr_dmg = find_event(h.clients[alice].events, String("damage_event"), 0)
     check(tr_ev1 >= 0 and tr_add >= 0 and tr_ev2 >= 0, "player_trample pitcher_crop must emit 2 LevelEvent(2001) and AddEntity: {h.clients[alice].events}")
+    check(find_prefix(h.clients[alice].events, String("add_entity:"), usize.wrap(tr_add) + 1) < 0, "player_trample expected exactly one drop: {h.clients[alice].events}")
+    let item = v.registries.builtin[v.registries.find_builtin(String("entity_type"))!].id(Identifier { namespace: "minecraft", path: "item" })!
+    let (kind, x, y, z) = h.clients[alice].last_spawn!
+    check(kind == item and x >= 4.0 and x < 5.0 and y >= -59.0 and y < -58.0 and z >= 0.0 and z < 1.0, "player_trample expected an item at the lower crop: {h.clients[alice].events}")
     check(tr_ev1 < tr_add and tr_add < tr_ev2, "player_trample must interleave LevelEvent(lower) < AddEntity < LevelEvent(upper): {h.clients[alice].events}")
     check(tr_dmg < 0 or tr_add < tr_dmg, "player_trample AddEntity must precede fall damage_event: {h.clients[alice].events}")
     _ = h.console(String("kill @e[type=!minecraft:player]"))

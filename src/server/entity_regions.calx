@@ -1,0 +1,223 @@
+/// Entity handoffs and natural spawning in the world phase (CAL-1580).
+module server.entity_regions
+
+import random.taped.{TapedRandom}
+import random.xoroshiro.{mix_stafford13}
+import server.layout.{Layout}
+import server.lent.{Common, Lent, MobCounts, Retired}
+import server.regions.{GLOBAL, Owners}
+import world.entities.{Entities}
+import world.entity_facts.{MISC}
+import world.experience_orb.{Follower}
+import world.natural.{SpawnState, spawning_categories}
+
+/// Slots are local to one dimension and one layout. Slot zero holds unclaimed chunks.
+pub struct EntityRegions {
+    pub ids: List<u32> = [GLOBAL]
+    slots: Map<u32, usize> = Map<u32, usize>()
+    pub homes: Map<i32, usize> = Map<i32, usize>()
+    pub players: List<Follower> = List<Follower>()
+    counts: List<Lent> = List<Lent>()
+    previous: Common = Common()
+    pub allowed: List<List<i32>> = List<List<i32>>()
+    pub decided: List<u32> = List<u32>()
+    pub streams: Map<u32, TapedRandom> = Map<u32, TapedRandom>()
+    pub mob_width: usize = 0
+    pub mob_views: usize = 0
+}
+
+fn fork(seed: i64, id: u32) -> TapedRandom {
+    return TapedRandom.new(mix_stafford13(seed ^ i64(id).wrapping_mul(-7046029254386353131)))
+}
+
+impl EntityRegions {
+    // Resolve forks before retiring any stream or letting the parent draw
+    // again. Layout remembers ticket-only splits as well as player splits.
+    pub fn split_streams(mut self, d: usize, layout: Layout, base: TapedRandom) {
+        for r in layout.regions {
+            if r.dim != d or self.streams.contains(r.id) {
+                continue
+            }
+            var seed = base.given_back().seed
+            if let parent = r.parent {
+                if let stream = self.streams.find(parent) {
+                    seed = stream.given_back().seed
+                }
+            }
+            self.streams.insert(r.id, fork(seed, r.id))
+        }
+    }
+
+    pub fn merged_random(mut self, id: u32, base: own TapedRandom) -> TapedRandom {
+        var level = base
+        if let held = self.streams.remove(id) {
+            level.put_back(held.given_back())
+        }
+        return level
+    }
+
+    // Fork without advancing the coordinator. The same stream goes through
+    // worker stages, coordinator callbacks and subsequent player cuts.
+    pub fn lend_random(mut self, k: usize, base: TapedRandom) -> TapedRandom {
+        let id = self.ids[k]
+        var r = self.streams.remove(id) ?? fork(base.given_back().seed, id)
+        r.record_like(base)
+        return r
+    }
+
+    pub fn return_random(mut self, k: usize, r: own TapedRandom) {
+        self.streams.insert(self.ids[k], r)
+    }
+
+    pub fn slot(self, actor: u32) -> usize {
+        return self.slots.get(actor) ?? 0
+    }
+
+    // Keep player order, but refresh only the players this owner can observe
+    // directly. A remote player killed during this phase is still in the cut.
+    pub fn followers(self, k: usize, now: List<Follower>) -> List<Follower> {
+        var out = List<Follower>()
+        for p in self.players {
+            if self.homes.get(p.id) == some(k) {
+                for live in now {
+                    if live.id == p.id {
+                        out.push(live.copy())
+                        break
+                    }
+                }
+            } else {
+                out.push(p.copy())
+            }
+        }
+        for live in now {
+            if (self.homes.get(live.id) ?? 0) == k and not self.players.any(|p| p.id == live.id) {
+                out.push(live.copy())
+            }
+        }
+        return out
+    }
+
+    /// Rebuild from the new claims even if no region split or merged. A teleport can
+    /// change the owner without changing a single ticket.
+    pub fn barrier(mut self, d: usize, layout: Layout, owners: Owners, list: mut Entities) {
+        self.ids = [GLOBAL]
+        self.slots.clear()
+        self.homes.clear()
+        for r in layout.regions {
+            if r.dim == d {
+                let k = self.ids.len()
+                self.slots.insert(r.id, k)
+                self.ids.push(r.id)
+                for player in r.players {
+                    self.homes.insert(player, k)
+                }
+            }
+        }
+        var retained = Map<u32, TapedRandom>()
+        for id in self.ids {
+            if let stream = self.streams.remove(id) {
+                retained.insert(id, stream)
+            }
+        }
+        self.streams = retained
+        self.assign(d, owners, mut list, false)
+        list.migrate(self.homes, self.ids.len())
+        self.start_counts(d)
+    }
+
+    pub fn admit(mut self, d: usize, owners: Owners, list: mut Entities) {
+        self.assign(d, owners, mut list, true)
+    }
+
+    // Global commands can join two established groups after the last
+    // barrier. Re-resolve their links, not the positions of resident roots:
+    // a plain teleport still hands off only at the next barrier.
+    pub fn reconcile(mut self, d: usize, owners: Owners, list: mut Entities) {
+        for id in list.ids() {
+            if list.vehicle_of(id) != none or list.leash_holder_of(id) != none {
+                _ = self.homes.remove(id)
+            }
+        }
+        self.admit(d, owners, mut list)
+    }
+
+    /// Follow mounts and leads to their root, including a player holder. Memoize
+    /// whole paths. A cycle in saved data stays together at its first member.
+    fn assign(mut self, d: usize, owners: Owners, list: mut Entities, incoming: bool) {
+        var path = List<i32>()
+        for id in list.ids() {
+            if self.homes.contains(id) {
+                continue
+            }
+            path.clear()
+            var at = id
+            var k = 0usize
+            loop {
+                if let known = self.homes.get(at) {
+                    k = known
+                    break
+                }
+                let (x, z) = list.entity_chunk(at) else break
+                k = self.slot(owners.of(d, x, z))
+                // A provisional home also breaks cycles without a quadratic path scan.
+                self.homes.insert(at, k)
+                path.push(at)
+                if let vehicle = list.vehicle_of(at) {
+                    at = vehicle
+                } else if let holder = list.leash_holder_of(at) {
+                    at = holder
+                } else {
+                    break
+                }
+            }
+            for member in path {
+                self.homes.insert(member, k)
+                if incoming {
+                    list.admit(member, k)
+                }
+            }
+        }
+    }
+
+    pub fn start_counts(mut self, d: usize) {
+        self.counts.clear()
+        for _ in self.ids {
+            self.counts.push(Lent { counts: [(d, MobCounts { counts: [0; usize.wrap(MISC)] })] })
+        }
+    }
+
+    // Kept (undecoded) mobs have no live row. Remember their first claim too.
+    pub fn count(mut self, id: i32, fallback: u32, category: i32) {
+        if category >= 0 and category < MISC {
+            let k = self.homes.get(id) ?? self.slot(fallback)
+            self.homes.insert(id, k)
+            self.counts[k].counts[0].1.counts[usize.wrap(category)] += 1
+        }
+    }
+
+    pub fn publish(mut self) {
+        self.previous.count(mut self.counts, self.ids, List<Retired>())
+    }
+
+    /// Vanilla filters once before shuffling chunks. Keep the dimension's chunk
+    /// denominator and local charges, but give each owner its own category mask.
+    pub fn categories(mut self, d: usize, chunks: i32, enemies: bool, persistent: bool) -> List<i32> {
+        self.decided = self.ids.copy()
+        self.allowed.clear()
+        var union = List<i32>()
+        for k in 0..self.ids.len() {
+            var total = self.previous.others(self.ids[k], d)
+            total.add(self.counts[k].counts[0].1)
+            var state = SpawnState.new(chunks, [])
+            state.counts = total.counts
+            let allowed = spawning_categories(enemies, persistent, state)
+            for c in allowed {
+                if not union.contains(c) {
+                    union.push(c)
+                }
+            }
+            self.allowed.push(allowed)
+        }
+        return union
+    }
+}

@@ -1,0 +1,2644 @@
+module test.cal_1580
+
+import java.uuid.{Uuid}
+import nbt.snbt.{parse as snbt}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundPlayerLoaded, ServerboundSetCarriedItem, ServerboundUseItem}
+import protocol.state.{State}
+import random.legacy.{LegacyRandom}
+import random.taped.{RecordedRandom, TapedRandom}
+import random.xoroshiro.{mix_stafford13}
+import resources.identifier.{Identifier}
+import server.entity_regions.{EntityRegions}
+import server.layout.{Layout, Placed}
+import server.level.{Level}
+import server.log.{Entry}
+import server.regions.{Owners}
+import std.crypto.{RsaKey}
+import std.fs.{read_text}
+import std.json.{Json, parse}
+import std.net.{Net}
+import std.pool.{set_workers, workers}
+import storage.regions.{RegionStorage}
+import test.cal_1448.{BrightPen, NoWear}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, packet, stopped, with_enchantment_effect, with_registries}
+import world.advancements.{Advancements}
+import world.boat.{Boat}
+import world.body.{BodyFacts, EntitySound, HOSTILE_SOURCE}
+import world.brain.{Told}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.display.{MARKER, Prop}
+import world.entities.{Entities, EntityMail, EntityTicking, Picking, Stabber}
+import world.entity_facts.{MONSTER, WATER_CREATURE}
+import world.experience_orb.{Follower}
+import world.leash.{Held}
+import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, Shown, StabDue}
+import world.mob.{ENDER_DRAGON, Mob, PIG}
+import world.movement.{MovementStates, Mover}
+import world.path_finder.{Seeker, default_maluses, find_path}
+import world.paths.{PathStates, PathTypeCache}
+import world.pos.{ChunkPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct Active {}
+
+impl EntityTicking for Active {
+    fn listed(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+
+    fn ticks_entities(self, chunk_x: i32, chunk_z: i32) -> bool {
+        _ = (chunk_x, chunk_z)
+        return true
+    }
+}
+
+fn lineage(tape: bool) {
+    var base = TapedRandom.new(7919)
+    if tape {
+        base.tape("test")
+    }
+    var regions = EntityRegions()
+    var list = Entities.new()
+    var layout = Layout.new()
+    var placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }, Placed { player: 2, dim: 0, x: 0, z: 0, simulation: 2 }, Placed { player: 3, dim: 0, x: 0, z: 0, simulation: 2 }]
+    _ = layout.update(placed)
+    placed[1].x = 64
+    placed[2].x = 64
+    _ = layout.update(placed)
+    regions.split_streams(0, layout, base)
+    regions.barrier(0, layout, Owners.of_layout(layout, placed), mut list)
+    let parent = regions.homes[2]
+    var r = regions.lend_random(parent, base)
+    _ = r.next_long()
+    let seed = r.given_back().seed
+    regions.return_random(parent, r)
+    placed[2].x = 128
+    _ = layout.update(placed)
+    regions.split_streams(0, layout, base)
+    regions.barrier(0, layout, Owners.of_layout(layout, placed), mut list)
+    let child = regions.homes[3]
+    var expected = TapedRandom.new(mix_stafford13(seed ^ i64(regions.ids[child]).wrapping_mul(-7046029254386353131)))
+    var forked = regions.lend_random(child, base)
+    check(forked.next_long() == expected.next_long(), "nested split used coordinator seed")
+    regions.return_random(child, forked)
+    let first = regions.homes[1]
+    var survivor = regions.lend_random(first, base)
+    _ = survivor.next_long()
+    base.collect_lines(mut survivor)
+    var copy = survivor.copy()
+    regions.return_random(first, survivor)
+    placed[1].x = 0
+    placed[2].x = 0
+    _ = layout.update(placed)
+    var merged = regions.merged_random(layout.regions[0].id, base)
+    check(merged.next_long() == copy.next_long(), "merged level lost survivor state")
+    check(merged.take_lines().lines().len() == if tape { 4 } else { 0 }, "missing or duplicate draws across merge")
+}
+
+fn crossing() {
+    var layout = Layout.new()
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 2 }, Placed { player: 2, dim: 0, x: 64, z: 0, simulation: 2 }]
+    _ = layout.update(placed)
+    let owners = Owners.of_layout(layout, placed)
+    var list = Entities.new()
+    var root = Boat.placed(10, 100, 0.0, 64.0, 0.0, 0.0f32, String("minecraft:oak_boat"))
+    root.body.passengers.push(11)
+    var rider = Prop.new(MARKER, 11, 101, 0)
+    rider.body.vehicle = some(10)
+    var tied = Boat.placed(12, 102, 0.0, 64.0, 0.0, 0.0f32, String("minecraft:oak_boat"))
+    _ = tied.tie(Held { id: 10, uuid: root.body.uuid })
+    list.add_boat(tied)
+    list.add_prop(rider)
+    list.add_boat(root)
+    var regions = EntityRegions()
+    regions.barrier(0, layout, owners, mut list)
+    var moving = list.lend_boat(10)!
+    moving.body.x = 1024.0
+    list.give_back_boat(moving)
+    check(regions.homes[10] == regions.homes[1], "handoff before barrier")
+    regions.barrier(0, layout, owners, mut list)
+    for id in [10, 11, 12] {
+        check(list.owner_slot(id) == some(regions.homes[2]), "lost member {id} in handoff")
+    }
+    let east = owners.of(0, 64, 0)
+    for id in 100..170 {
+        regions.count(id, east, MONSTER)
+    }
+    regions.publish()
+    regions.start_counts(0)
+    _ = regions.categories(0, 289, true, true)
+    check(not regions.allowed[regions.homes[1]].contains(MONSTER), "ignored remote cap")
+    check(regions.allowed[regions.homes[2]].contains(MONSTER), "counted local mobs twice")
+    // One of the seventy teleports west after publication but before spawning.
+    // Both owners must still see exactly seventy, not 69 and 71.
+    regions.start_counts(0)
+    for id in 100..170 {
+        regions.count(id, if id == 100 { owners.of(0, 0, 0) } else { east }, MONSTER)
+    }
+    _ = regions.categories(0, 289, true, true)
+    check(not regions.allowed[regions.homes[2]].contains(MONSTER), "source lost a teleport before handoff")
+    regions.start_counts(0)
+    for id in 100..170 {
+        regions.count(id, if id == 100 { owners.of(0, 0, 0) } else { east }, MONSTER)
+    }
+    _ = regions.categories(0, 294, true, true)
+    check(regions.allowed[regions.homes[1]].contains(MONSTER), "destination double-counted a teleport")
+}
+
+fn markers() {
+    var list = Entities.new()
+    var homes = Map<i32, usize>()
+    for i in 0..256 {
+        var p = Prop.new(MARKER, i, i64(i), 0)
+        p.body.entered = u64.wrap(i)
+        list.add_prop(p)
+        homes.insert(i, usize.wrap(i % 8))
+    }
+    list.migrate(homes, 8)
+    list.begin_tick()
+    list.tick_props(128, Active())
+    for k in 0usize..8 {
+        list.begin_owner(k)
+        check(list.next_up(128) == none, "completed marker still queued")
+        list.end_owner()
+    }
+    for i in 0..256 {
+        let p = list.lend_prop(i)!
+        check(p.body.tick_count == (if i < 128 { 1 } else { 0 }), "marker {i} crossed player cut")
+        list.give_back_prop(p)
+    }
+    list.tick_props(u64.MAX, Active())
+    for i in 0..256 {
+        let p = list.lend_prop(i)!
+        check(p.body.tick_count == 1, "marker {i} ticked {p.body.tick_count} times")
+        list.give_back_prop(p)
+    }
+    list.end_tick()
+}
+
+struct Step {
+    stone: u32
+}
+
+impl CollisionBlocks for Step {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        return some(if y < 0 or (x == 3 and y == 0 and z == 0) { self.stone } else { 0u32 })
+    }
+}
+
+// The first wave jumps the step. A coordinator turn shrinks the border
+// before the next wave uses the same terrain and has to go around it.
+fn border_waves(f: Facts) {
+    var level = Level.new(2, 2)
+    var view = Box(Level.new(0, 0))
+    let terrain = level.mob_terrain(none)
+    let blocks = Step { stone: f.default_state(f.block_named("minecraft:stone")!) }
+    let paths = PathStates.new(f)
+    let movement = MovementStates.new(f)
+    for wide in [true, false] {
+        level.mob_view(mut view, terrain)
+        let border = view.value.border_edges()
+        check(border == level.border_edges(), "stale worker border: {border}")
+        let bounds = Aabb { min_x: 0.2, min_y: 0.0, min_z: 0.2, max_x: 0.8, max_y: 1.95, max_z: 0.8 }
+        let seeker = Seeker { x: 0.5, y: 0.0, z: 0.5, bounds: bounds, width: 0.6f32, height: 1.95f32, on_ground: true, maluses: default_maluses(), border: border }
+        var cache = PathTypeCache.new()
+        var random = LegacyRandom.new(0)
+        let path = find_path(paths, movement, f, blocks, mut cache, mut random, seeker, -64, [(6, 0, 0)], 16.0f32, 1, 256, 1.0f32)!
+        check(path.reached and path.nodes.any(|n| n.y == 1) == wide, "wrong path after border change: {wide}")
+        level.place.border_min_x = -2.0
+        level.place.border_max_x = 2.0
+        level.place.border_min_z = -2.0
+        level.place.border_max_z = 2.0
+    }
+}
+
+fn boat_handoff(lf: LivingFacts, kinds: MobFacts, extra: i32) {
+    let pig = Mob.made(lf, kinds, PIG, 0, 1, 1, 0.5, 5.0, 0.5)
+    var list = Entities.new()
+    var homes = Map<i32, usize>()
+    list.add_mob(pig.copy())
+    homes.insert(1, 0)
+    for id in 2..3 + extra {
+        list.add_boat(Boat.placed(id, i64(id), 1024.0, 5.0, 0.5, 0.0f32, "minecraft:oak_boat"))
+        homes.insert(id, 1)
+    }
+    list.migrate(homes, 2)
+    var moved = list.lend_boat(2)!
+    moved.body.x = 0.5
+    list.give_back_boat(moved)
+    list.begin_tick()
+    list.begin_owner(0)
+    check(list.hard_boxes_about(pig).is_empty(), "{extra} unrelated boats: collision before handoff")
+    check(list.teleport_colliders(1).is_empty(), "{extra} unrelated boats: teleport collision before handoff")
+    list.end_owner()
+    list.end_tick()
+    homes.insert(2, 0)
+    list.migrate(homes, 2)
+    list.begin_tick()
+    list.begin_owner(0)
+    check(list.hard_boxes_about(pig).len() == 1, "{extra} unrelated boats: missed local collision")
+    check(list.teleport_colliders(1).len() == 1, "{extra} unrelated boats: missed local teleport collision")
+    list.end_owner()
+    list.end_tick()
+}
+
+fn dragon_stabs(f: Facts, lf: LivingFacts, kinds: MobFacts) {
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let blocks = BrightPen { stone: 1 }
+    var list = Entities.new()
+    list.add_mob(Mob.made(lf, kinds, ENDER_DRAGON, 0, 10, 10, 0.5, 5.0, 3.5))
+    var homes = Map<i32, usize>()
+    homes.insert(10, 1)
+    list.migrate(homes, 2)
+    var sounds = List<EntitySound>()
+    let me = Stabber { id: 1, vehicle: none, mover: Mover { y: 5.0, fall: 0.0 }, factor: 1.0, whole: true }
+    let due = StabDue {
+        ticks: 0,
+        eye: (0.5, 6.0, 0.0),
+        look: (0.0, 0.0, 1.0),
+        head_look: (0.0, 0.0, 1.0),
+        speed: (0.0, 0.0, 0.0),
+        movement: (0.0, 0.0, 0.0),
+        reach: Reach { least: 0.0, most: 6.0, margin: 0.25 },
+        kinetic: Kinetic { damage: some(KineticCondition { max_ticks: 100 }) },
+        base_damage: 2.0,
+    }
+    // Populate the part index, then query the same cut on either side of
+    // the dragon's turn. Only its own owner sees the new bounds.
+    list.begin_tick()
+    list.begin_owner(1)
+    check(list.tick_next(u64.MAX, f, m, t, lf, NoWear {}, blocks, -64, false, List<Follower>(), mut sounds), "dragon warmup")
+    list.end_owner()
+    list.end_tick()
+    list.begin_tick()
+    for moved in [false, true] {
+        if moved {
+            list.begin_owner(1)
+            var dragon = list.lend_mob(10)!
+            dragon.living.body.x += 40.0
+            list.give_back_mob(dragon)
+            check(list.tick_next(u64.MAX, f, m, t, lf, NoWear {}, blocks, -64, false, List<Follower>(), mut sounds), "dragon turn")
+            list.end_owner()
+        }
+        for owner in 0usize..2 {
+            list.begin_owner(owner)
+            var kept: List<(i32, i64)>? = none
+            var unliving = List<i32>()
+            let hits = list.stabs_along(me, mut kept, mut unliving, due, f, m, blocks, List<Follower>())
+            check(hits.any(|s| s.target == 10) == (owner == 0 or not moved), "dragon stab owner {owner}, moved {moved}")
+            list.end_owner()
+        }
+    }
+    list.end_tick()
+}
+
+fn brain_mail(v: Vanilla) {
+    let blocks = v.registries.value.find_builtin(String("block"))!
+    let fluids = v.registries.value.find_builtin(String("fluid"))!
+    let f = Facts.new(v.registries.value.builtin[blocks].copy(), v.registries.value.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    border_waves(f)
+    let lf = LivingFacts.new(f)
+    let kinds = MobFacts.vanilla(4, [1], [2])
+    let original = unsafe { workers() }
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        boat_handoff(lf, kinds, 0)
+        boat_handoff(lf, kinds, 64)
+        dragon_stabs(f, lf, kinds)
+    }
+    set_workers(original)
+    var list = Entities.new()
+    var homes = Map<i32, usize>()
+    for id in [1, 2] {
+        list.add_mob(Mob.made(lf, kinds, PIG, 0, id, i64(id), 0.5, 5.0, 0.5))
+        homes.insert(id, usize.wrap(id))
+    }
+    list.migrate(homes, 3)
+    list.begin_tick()
+    var sounds = List<EntitySound>()
+    for id in [1, 2] {
+        list.begin_owner(usize.wrap(id))
+        check(list.mob(id).leader == none, "earlier sender leaked into the recipient turn")
+        list.tell_others([Told.Lead((id, 7)), Told.Lead((3 - id, id))], f, mut sounds)
+        check(list.mob(id).leader == some(7), "local brain change was delayed")
+        list.end_owner()
+    }
+    list.end_tick()
+    for id in [1, 2] {
+        check(list.mob(id).leader == some(7), "remote brain change before barrier")
+    }
+    for k in 1usize..3 {
+        for note in list.take_mail(k) {
+            let EntityMail.Brain(told) = note else panic("unexpected mail")
+            list.tell_others([told], f, mut sounds)
+        }
+    }
+    check(list.mob(1).leader == some(2) and list.mob(2).leader == some(1), "lost remote brain changes")
+}
+
+fn age(rig: mut Rig, tag: str) -> String {
+    return answer(mut rig, "data get entity @e[tag={tag},limit=1] Age").trim().copy()
+}
+
+fn saved(folder: String, x: i32, tag: str) -> List<u8> {
+    var storage = RegionStorage.new("{WORLDS}/{folder}/dim0/entities", false)
+    var lines = List<Entry>()
+    var bytes = List<u8>()
+    let root = storage.read(ChunkPos { x: x, z: 0 }, mut lines)! else panic("missing entity chunk {x}")
+    storage.close()!
+    let text = root.to_snbt()
+    check(text.contains(tag), "missing {tag} in save: {text}")
+    root.write_unnamed(mut bytes)
+    return bytes
+}
+
+fn step(rig: mut Rig, results: mut List<String>) {
+    rig.tick_step()
+    var line = "{rig.server.spawn_masks(0)}"
+    for (p, owner, ticks, mount, leash) in rig.server.entity_turns(0) {
+        line.push_str(" {p.id}:{p.kind}:{p.uuid}:{p.tags}:{owner}:{ticks}:{mount}:{leash}:{p.x},{p.y},{p.z}:{p.x_rot},{p.y_rot}:{p.alive}")
+    }
+    results.push(line)
+}
+
+fn convoy(rig: Rig, expected: u32?) {
+    var root: i32? = none
+    var rider: i32? = none
+    var holder: i32? = none
+    for (p, owner, _, mount, leash) in rig.server.entity_turns(0) {
+        if p.tags.contains("root") {
+            root = some(p.id)
+        } else if p.tags.contains("rider") {
+            rider = mount
+        } else if p.tags.contains("tied") {
+            holder = leash
+        } else {
+            continue
+        }
+        check(owner == expected, "wrong convoy owner: {p.tags}, {owner}, expected {expected}")
+    }
+    check(root != none and root == rider and root == holder, "broken group: {root}, {rider}, {holder}")
+}
+
+fn callbacks(rig: mut Rig, results: mut List<String>) {
+    for x in [8, 10, 12, 15] {
+        rig.console("setblock {x} -61 0 redstone_block")
+        rig.console("setblock {x} -60 0 activator_rail[powered=true]")
+    }
+    rig.console(String(#"summon command_block_minecart 8.5 -59.5 0.5 {Command:"tp @e[tag=high] 2 -60 1"}"#))
+    rig.console(String(#"summon command_block_minecart 10.5 -59.5 0.5 {Command:"ride @e[tag=across,limit=1] mount @e[tag=moving,limit=1]"}"#))
+    rig.console(String(#"summon command_block_minecart 12.5 -59.5 0.5 {Command:"ride @e[tag=late,limit=1] mount @e[tag=seat,limit=1]"}"#))
+    rig.console(String(#"summon command_block_minecart 15.5 -59.5 0.5 {Command:"kill @e[tag=aim]"}"#))
+    rig.console(String("setblock 1039 -61 0 redstone_block"))
+    rig.console(String("setblock 1039 -60 0 activator_rail[powered=true]"))
+    rig.console(String(#"summon command_block_minecart 1039.5 -59.5 0.5 {Command:"kill @e[tag=reverse_aim]"}"#))
+    // The carts first execute on tick four. Add both targets after tick three.
+    for _ in 0..3 {
+        step(mut rig, mut results)
+    }
+    rig.console(String(#"summon zombie 2 100 1 {Tags:["high"],NoAI:1b}"#))
+    rig.console(String(#"summon oak_boat 4 -60 4 {Tags:["seat"]}"#))
+    rig.console(String(#"summon marker 4 -60 4 {Tags:["late"]}"#))
+    rig.console(String(#"summon pig 3 -60 5 {UUID:[I;1,2,3,4],Tags:["aim"]}"#))
+    rig.console(String(#"summon armor_stand 6 -60 9 {UUID:[I;21,22,23,24],Tags:["aim"]}"#))
+    rig.console(String(#"summon pig 1030 -60 9 {NoAI:1b,Tags:["victim"]}"#))
+    rig.console(String(#"summon arrow 1029 -59.5 9 {Owner:[I;21,22,23,24],Motion:[1.0d,0.0d,0.0d]}"#))
+    rig.console(String(#"summon armor_stand 1030 -60 11 {UUID:[I;31,32,33,34],Tags:["reverse_aim"]}"#))
+    rig.console(String(#"summon pig 6 -60 11 {NoAI:1b,Tags:["reverse_victim"]}"#))
+    rig.console(String(#"summon arrow 5 -59.5 11 {Owner:[I;31,32,33,34],Motion:[1.0d,0.0d,0.0d]}"#))
+    rig.console(String(#"summon oak_boat 6 -55 7 {Tags:["moving"],Motion:[0.3d,0.0d,0.0d]}"#))
+    rig.console(String(#"summon marker 1030 -60 7 {Tags:["across"]}"#))
+    // The same UUID, observed after the west cart kills its target. Only the
+    // remote observer should still accelerate rather than start falling.
+    for x in [4, 1028] {
+        rig.console("summon shulker_bullet {x} -45 3 \{Tags:[\"observer\"],Target:[I;1,2,3,4],Steps:20,TXD:0.5d\}")
+    }
+    step(mut rig, mut results)
+    var moved = false
+    var seated = false
+    var local = false
+    var remote = false
+    var boat: i32? = none
+    var boarded: i32? = none
+    for (p, _, ticks, mount, _) in rig.server.entity_turns(0) {
+        check(not p.tags.contains("reverse_aim") and not (p.tags.contains("aim") and p.kind.contains("armor_stand")), "remote shooter not removed")
+        if p.tags.contains("moving") {
+            check(ticks == 1 and p.x > 6.0, "cross-owner mount rewound vehicle: {ticks}, {p.x}")
+            boat = some(p.id)
+        }
+        if p.tags.contains("across") {
+            check(ticks == 1, "cross-owner rider ticked {ticks} times")
+            boarded = mount
+        }
+        if p.tags.contains("high") {
+            moved = p.y < -59.0 and ticks == 1
+        }
+        if p.tags.contains("late") {
+            seated = mount != none and ticks == 1
+        }
+        if p.tags.contains("observer") {
+            if p.x < 100.0 {
+                local = p.y < -45.0
+            } else {
+                remote = p.x > 1028.0 and p.y == -45.0
+            }
+        }
+    }
+    check(moved and seated, "cart turn order: {results[results.len() - 1]}")
+    check(local and remote, "target cut: {results[results.len() - 1]}")
+    check(boat != none and boarded == boat, "cross-owner mount lost")
+    let by = answer(mut rig, "data get entity @e[tag=victim,limit=1] last_hurt_by_mob")
+    check(by.contains("21, 22, 23, 24"), "lost removed remote shooter: {by}")
+    let reverse = answer(mut rig, "data get entity @e[tag=reverse_victim,limit=1] last_hurt_by_mob")
+    check(reverse.contains("31, 32, 33, 34"), "lost reverse remote shooter: {reverse}")
+}
+
+fn cap_crossing(rig: mut Rig, results: mut List<String>, west: u32, east: u32) {
+    // Two disjoint 17x17 player footprints give a water creature cap of ten.
+    for i in 0..9 {
+        rig.console("summon squid {1025 + i} -60 12 \{NoAI:1b,Tags:[\"s{i}\"]\}")
+    }
+    step(mut rig, mut results)
+    rig.console(String("tp @e[tag=s0] 5 -60 12"))
+    step(mut rig, mut results)
+    var allowed = false
+    for (actor, mask) in rig.server.spawn_masks(0) {
+        if actor == west {
+            allowed = mask.contains(WATER_CREATURE)
+        }
+    }
+    check(allowed, "destination counted nine squid as ten")
+    rig.console(String("summon squid 1035 -60 12 \{NoAI:1b\}"))
+    step(mut rig, mut results)
+    rig.console(String("tp @e[tag=s1] 6 -60 12"))
+    step(mut rig, mut results)
+    var blocked = false
+    for (actor, mask) in rig.server.spawn_masks(0) {
+        if actor == east {
+            blocked = not mask.contains(WATER_CREATURE)
+        }
+    }
+    check(blocked, "source counted ten squid as nine")
+}
+
+fn ejected(rig: Rig) {
+    for (p, _, _, mount, _) in rig.server.entity_turns(0) {
+        if p.tags.contains("ejected") {
+            check(mount == none, "activator left a dangling vehicle")
+            return
+        }
+    }
+    panic("lost ejected passenger")
+}
+
+fn retaliated(rig: mut Rig, tag: String) {
+    let hp = answer(mut rig, "data get entity @e[tag={tag},limit=1] Health")
+    let colon = hp.find(": ") ?? panic(hp)
+    check(f64.parse(hp[colon + 2..hp.len() - 1])! < 20.0, "no remote thorns: {hp}")
+}
+
+fn just_hurt(rig: mut Rig, tag: String) {
+    let timer = answer(mut rig, "data get entity @e[tag={tag},limit=1] HurtTime")
+    check(timer.ends_with(": 10s"), "{tag} hurt before its own turn or not delivered: {timer}")
+}
+
+fn traced_seed(trace: String, id: i32) -> i64 {
+    for line in trace.lines() {
+        let fields = line.split(" ")
+        if fields.len() >= 26 and fields[1] == "{id}" {
+            return i64.parse(fields[fields.len() - 1])!
+        }
+    }
+    panic("missing trace for {id}: {trace}")
+}
+
+fn before_delivery(rig: mut Rig) {
+    rig.now += 50000000
+    check(rig.server.packet_phase(rig.now), "tick paused")
+    rig.server.global_phase(rig.now)
+    rig.server.world_phase(rig.now)
+}
+
+fn player_owner(name: str) -> String {
+    let u = Uuid.name_based("OfflinePlayer:{name}".to_bytes()).ints()
+    return "[I;{u[0]},{u[1]},{u[2]},{u[3]}]"
+}
+
+fn split_players(v: Vanilla, rsa: RsaKey, folder: String) -> (Rig, List<i32>) {
+    let (made, west) = one_player(v, rsa, folder, "West")
+    var rig = made
+    let east = rig.join("East")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("gamerule fire_spread_radius_around_player 0")
+    rig.console("difficulty normal")
+    rig.console("gamemode survival @a")
+    rig.console("tp West 0.5 -60 0.5")
+    rig.accept_pending(west)
+    rig.console("tp East 1024.5 -60 0.5")
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    let players: List<i32> = [rig.clients[west].id, rig.clients[east].id]
+    check(rig.server.entity_region(0, players[0]) != rig.server.entity_region(0, players[1]), "players did not split")
+    return (rig, players)
+}
+
+// Move the source, not the victims. Both directions must wait even if the
+// live section already lists the player in the source's new box.
+fn crossing_sources(v: Vanilla, rsa: RsaKey) {
+    let (made, players) = split_players(v, rsa, "cal1580-sources")
+    var rig = made
+    rig.console("team add friends")
+    for x in [0, 1024] {
+        rig.console("summon cow {x}.5 -60 0.5 \{NoAI:1b,Tags:[\"friend\"]\}")
+        rig.console("summon pig {x}.5 -60 8 \{NoAI:1b,UUID:[I;91,1,1,{x}],Tags:[\"caster\"]\}")
+        rig.console("summon evoker_fangs {x}.5 -60 6 \{Warmup:-6,Owner:[I;91,1,1,{x}],Tags:[\"fang{x}\"]\}")
+    }
+    rig.tick()
+    rig.console("team join friends @e[tag=caster]")
+    rig.console("team join friends @e[tag=friend]")
+    for x in [0, 1024] {
+        rig.console("tp @e[tag=fang{x}] {1024 - x}.5 -60 0.5")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 == 20.0f32, "player {id} bitten before delivery")
+    }
+    rig.server.barrier()
+    for id in players {
+        let hp = rig.server.living_turn(0, id)!.1
+        check(hp == 14.0f32, "missing bite on {id}: {hp}")
+    }
+    var friends = 0
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains("friend") {
+            friends += 1
+            check(rig.server.living_turn(0, p.id)!.1 == 10.0f32, "new teammate bitten: {p.id}")
+        }
+    }
+    check(friends == 2, "missing teammates")
+    stopped(mut rig)
+}
+
+fn species_hit(v: Vanilla, rsa: RsaKey, threads: usize, kind: str, blocked: bool, change: bool, replace: bool = true) -> (f32, String, String, i64) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-{kind}-{threads}-{blocked}-{change}-{replace}")
+    var rig = made
+    rig.server.reseed_levels(0, 915)
+    let hog = kind == "hoglin" or kind == "zoglin"
+    let hand = #"diamond_sword[damage=7,enchantments={"minecraft:sharpness":1,"minecraft:fire_aspect":1}]"#
+    if hog {
+        rig.console("summon {kind} 0.5 -60 7.5 \{Tags:[\"hit\"],attributes:[\{id:\"minecraft:movement_speed\",base:0d\}]\}")
+        rig.console("damage @e[tag=hit,limit=1] 1 minecraft:player_attack by West")
+    }
+    if blocked {
+        rig.console("item replace entity West weapon.mainhand with shield")
+        rig.tick()
+        rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    }
+    rig.tick_n(30)
+    if hog {
+        // Let the brain see West, then give East ownership for just the attack tick.
+        before_delivery(mut rig)
+        rig.console("tp @e[tag=hit] 1030.5 -60 0.5")
+        rig.server.barrier()
+    } else {
+        rig.console("summon {kind} 1030.5 -60 0.5 \{Tags:[\"hit\"],NoAI:1b\}")
+        rig.tick()
+        if tagged(rig, "hit").id % 2 != 0 {
+            rig.tick()
+        }
+    }
+    let id = tagged(rig, "hit").id
+    check(rig.server.entity_region(0, id) == rig.server.entity_region(0, players[1]), "{kind} not east")
+    rig.console("tp @e[tag=hit] 0.5 -60 1.5 180 0")
+    if not hog {
+        let west = player_owner("West")
+        rig.console("data merge entity @e[tag=hit,limit=1] \{NoAI:0b,anger_end_time:1000L,angry_at:{west}\}")
+        rig.console("damage @e[tag=hit,limit=1] 1 minecraft:player_attack by West")
+    }
+    if kind == "iron_golem" {
+        rig.console("item replace entity @e[tag=hit] weapon.mainhand with {hand}")
+    }
+    rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_damage base set 4.99999999")
+    if hog {
+        rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_knockback base set 2.123456789")
+    }
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32, "{kind} early")
+    if change {
+        rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_damage base set 0")
+        rig.console("tp @e[tag=hit] 5.5 -60 0.5")
+        if hog {
+            rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_knockback base set 0")
+            rig.console("data merge entity @e[tag=hit,limit=1] \{Age:-100,IsBaby:1b\}")
+        }
+        if kind == "iron_golem" {
+            rig.console("item replace entity @e[tag=hit] weapon.mainhand with dirt")
+            if replace {
+                rig.console("item replace entity @e[tag=hit] weapon.mainhand with {hand}")
+            }
+        }
+    }
+    let before = rig.server.living_turn(0, id)!.0
+    rig.server.tape_levels()
+    rig.server.barrier()
+    let draws = rig.server.take_tape(false)
+    let hp = rig.server.living_turn(0, players[0])!.1
+    let motion = answer(mut rig, "data get entity West Motion")
+    check(if blocked { hp == 20.0f32 and not motion.ends_with(", 0.0d]") } else { hp < 20.0f32 }, "{kind} blocked={blocked} change={change}: {hp} {motion}")
+    if kind == "bee" {
+        check(hp == 16.0f32, "sting: {hp}")
+    }
+    if kind == "iron_golem" {
+        let fire = answer(mut rig, "data get entity West Fire")
+        check(fire.ends_with(": 80s"), "golem fire aspect: {fire}")
+        if replace {
+            let wear = answer(mut rig, #"data get entity @e[tag=hit,limit=1] equipment.mainhand.components."minecraft:damage""#)
+            check(wear.ends_with(if change { ": 7" } else { ": 8" }), "golem wear: {wear}")
+        } else {
+            check(answer(mut rig, "data get entity @e[tag=hit,limit=1] equipment.mainhand.id").contains("dirt"), "golem restored old hand")
+        }
+    }
+    let seed = rig.server.living_turn(0, id)!.0
+    if hog {
+        check(seed == before and not draws.is_empty(), "{kind} must draw from the level")
+    }
+    stopped(mut rig)
+    return (hp, motion, draws, if hog { 0i64 } else { seed })
+}
+
+fn split_catch(v: Vanilla, rsa: RsaKey, threads: usize, stale: bool) {
+    set_workers(threads)
+    let (made, _) = split_players(v, rsa, "cal1580-catch-{threads}-{stale}")
+    var rig = made
+    rig.console(#"summon frog 0.5 -60 4.5 {NoAI:1b,Tags:["frog"],attributes:[{id:"minecraft:attack_damage",base:4d}]}"#)
+    rig.console(#"summon slime 0.5 -60 3.5 {Size:0,NoAI:1b,Tags:["pull"]}"#)
+    rig.console(#"summon slime 0.5 -60 5.5 {Size:0,NoAI:1b,Tags:["eat"]}"#)
+    rig.console(#"summon pig 2.5 -60 4.5 {NoAI:1b,Tags:["survives"]}"#)
+    rig.console(#"summon pig 4.5 -60 4.5 {NoAI:1b,Tags:["dying"]}"#)
+    rig.console(#"summon slime 6.5 -60 4.5 {Size:0,NoAI:1b,Tags:["old"],UUID:[I;53,1,2,3]}"#)
+    rig.tick()
+    let frog = tagged(rig, "frog").id
+    let pull = tagged(rig, "pull").id
+    let eat = tagged(rig, "eat").id
+    let survives = tagged(rig, "survives").id
+    let dying = tagged(rig, "dying").id
+    let old = tagged(rig, "old")
+    before_delivery(mut rig)
+    rig.console("tp @e[tag=frog] 1030.5 -60 4.5")
+    rig.server.barrier()
+    check(rig.server.entity_region(0, frog) != rig.server.entity_region(0, pull), "catch did not split")
+    rig.console("tp @e[tag=frog] 0.5 -60 4.5")
+    rig.clients[0].listening = true
+    rig.server.stage_mob_callback(0, frog, Shown.Tongued((pull, -0.25, 0.0, 0.5)))
+    rig.server.stage_mob_callback(0, frog, Shown.Tongued((pull, 0.25, 0.0, 0.5)))
+    rig.server.stage_mob_callback(0, frog, Shown.Tongued((old.id, 0.25, 0.0, 0.5)))
+    for prey in [eat, survives, dying, old.id] {
+        rig.server.stage_mob_callback(0, frog, Shown.Eaten((prey, 0.5, -60.0, 4.5)))
+    }
+    before_delivery(mut rig)
+    let motion = "data get entity @e[tag=pull,limit=1] Motion[0]"
+    check(answer(mut rig, motion).ends_with(": 0.0d"), "early tongue pull")
+    check(rig.server.living_turn(0, eat)!.1 == 1.0f32, "early meal")
+    check(rig.server.living_turn(0, survives)!.1 == 10.0f32, "early bite")
+    rig.console("attribute @e[tag=frog,limit=1] minecraft:attack_damage base set 0")
+    rig.console("damage @e[tag=dying,limit=1] 20")
+    check(rig.server.living_turn(0, dying)!.1 == 0.0f32, "prey did not die before delivery")
+    rig.console("execute in minecraft:the_nether run tp @e[tag=old] 0 65 0")
+    rig.console(#"summon slime 6.5 -60 4.5 {Size:0,NoAI:1b,Tags:["new"],UUID:[I;53,1,2,3]}"#)
+    let replacement = tagged(rig, "new")
+    check(replacement.id != old.id and replacement.uuid == old.uuid, "did not replace prey")
+    if stale {
+        rig.console("execute in minecraft:the_nether run tp @e[tag=frog] 0 65 0")
+    }
+    rig.server.barrier()
+    check(answer(mut rig, motion).ends_with(if stale { ": 0.0d" } else { ": 0.25d" }), "wrong tongue pull")
+    check((rig.server.living_turn(0, eat) == none) == not stale, "wrong meal removal")
+    check(rig.server.living_turn(0, survives)!.1 == (if stale { 10.0f32 } else { 6.0f32 }), "wrong bite damage")
+    check(rig.server.living_turn(0, dying) != none, "removed prey killed by a different hit")
+    check(rig.server.living_turn(0, replacement.id)!.1 == 1.0f32 and answer(mut rig, "data get entity @e[tag=new,limit=1] Motion[0]").ends_with(": 0.0d"), "caught replacement prey")
+    rig.tick()
+    let packets = rig.clients[0].entity_events.filter(|p| p.0 == eat)
+    check(if stale { packets.is_empty() } else { packets == [(eat, some(3i8)), (eat, none)] }, "meal event and removal: {packets}")
+    stopped(mut rig)
+}
+
+fn trade_wear(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let (made, _) = split_players(v, rsa, "cal1580-trade-wear-{threads}")
+    var rig = made
+    rig.console("item replace entity East weapon.mainhand with emerald")
+    rig.console("fill 1026 -60 -1 1028 -60 1 oak_fence")
+    rig.console("setblock 1027 -60 0 air")
+    let offer = #"{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:diamond_sword",count:1,components:{"minecraft:damage":7,"minecraft:enchantments":{"minecraft:sharpness":1}}}}"#
+    rig.console("summon villager 1027.5 -60 0.5 \{UUID:[I;54,2,2,3],VillagerData:\{profession:\"minecraft:weaponsmith\",level:1,type:\"minecraft:plains\"\},Xp:1,Offers:\{Recipes:[{offer},{offer}]\}\}")
+    let query = #"data get entity @e[type=villager,limit=1] equipment.mainhand.components."minecraft:damage""#
+    for _ in 0..100 {
+        rig.tick_step()
+        if answer(mut rig, query).ends_with(": 7") {
+            break
+        }
+    }
+    check(answer(mut rig, query).ends_with(": 7"), "villager did not show the first sword")
+    // The first display tick counts as one. Tick 40 swaps identical offers;
+    // on tick 41 the same hand stays in place and must take the wear.
+    rig.tick_n(38)
+    for z in [4, 8] {
+        rig.console("summon evoker_fangs 0.5 -60 {z}.5 \{Warmup:-7,Owner:[I;54,2,2,3]\}")
+        rig.console("summon pig 0.5 -60 {z}.5 \{NoAI:1b,Tags:[\"bite{z}\"]\}")
+        before_delivery(mut rig)
+        check(rig.server.living_turn(0, tagged(rig, "bite{z}").id)!.1 == 4.0f32, "missing trade bite {z}")
+        check(answer(mut rig, query).ends_with(": 7"), "early trade wear")
+        rig.server.barrier()
+        let wear = answer(mut rig, query)
+        check(wear.ends_with(if z == 4 { ": 7" } else { ": 8" }), "{threads} trade bite {z}: {wear}")
+    }
+    stopped(mut rig)
+}
+
+fn split_wear(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
+    set_workers(threads)
+    let (made, _) = split_players(v, rsa, "cal1580-wear-{threads}-{mode}")
+    var rig = made
+    if mode == "hotbar" or mode == "controls" {
+        rig.send(1, packet(ServerboundSetCarriedItem { slot: 4 }, State.Play))
+        rig.tick()
+        check(answer(mut rig, "data get entity East SelectedItemSlot").ends_with(": 4"), "wrong hotbar slot")
+        // Give puts a damaged stack in the first free slot.
+        for i in 0..4 {
+            rig.console("item replace entity East hotbar.{i} with stone")
+        }
+    }
+    let hand = #"diamond_sword[damage=7,enchantments={"minecraft:sharpness":1}]"#
+    rig.console(#"summon pig 1024.5 -60 4.5 {NoAI:1b,Tags:["caster"],UUID:[I;54,1,2,3]}"#)
+    rig.console(#"summon armor_stand 1024.5 -60 8.5 {ShowArms:1b,Tags:["stand"],UUID:[I;54,1,2,4]}"#)
+    let owners = ["@e[tag=caster,limit=1]", "@e[tag=stand,limit=1]", "East"]
+    let uuids = [String("[I;54,1,2,3]"), String("[I;54,1,2,4]"), player_owner("East")]
+    for i in 0..owners.len() {
+        if mode == "mending" and owners[i] == "East" {
+            rig.console(#"item replace entity East weapon.mainhand with diamond_sword[damage=7,enchantments={"minecraft:sharpness":1,"minecraft:mending":1}]"#)
+        } else {
+            rig.console("item replace entity {owners[i]} weapon.mainhand with {hand}")
+        }
+        let z = 4 + i * 4
+        rig.console("summon evoker_fangs 0.5 -60 {z}.5 \{Warmup:-7,Owner:{uuids[i]}\}")
+        rig.console("summon pig 0.5 -60 {z}.5 \{NoAI:1b,Tags:[\"bitten{i}\"]\}")
+        if mode != "single" {
+            rig.console("summon cow 0.5 -60 {z}.5 \{NoAI:1b\}")
+        }
+    }
+    if mode == "mending" {
+        // Pickup runs on East's turn, after the shooter cut and before delivery.
+        rig.console("summon experience_orb 1024.5 -60 0.5 \{Value:2s\}")
+    }
+    before_delivery(mut rig)
+    var queries = List<(String, i32)>()
+    for i in 0..owners.len() {
+        let slot = if owners[i] == "East" { "SelectedItem" } else { "equipment.mainhand" }
+        let query = "data get entity {owners[i]} {slot}.components.\"minecraft:damage\""
+        let early = answer(mut rig, query)
+        let damage = if mode == "mending" and owners[i] == "East" { 3 } else { 7 }
+        check(early.ends_with(": {damage}"), "early owner wear: {early}")
+        check(rig.server.living_turn(0, tagged(rig, "bitten{i}").id)!.1 == 4.0f32, "missing bite {i}")
+        queries.push((query, damage))
+        if mode == "different" or mode == "identical" {
+            rig.console("item replace entity {owners[i]} weapon.mainhand with iron_sword[damage=7]")
+            if mode == "identical" {
+                rig.console("item replace entity {owners[i]} weapon.mainhand with {hand}")
+            }
+        }
+    }
+    let replaced = mode == "clear" or mode == "hotbar"
+    if replaced {
+        rig.console("clear East diamond_sword")
+        check(not answer(mut rig, queries[2].0).ends_with(": 7"), "sword not cleared")
+        rig.console("give East {hand}")
+        check(answer(mut rig, queries[2].0).ends_with(": 7"), "sword not restored")
+    } else if mode == "controls" {
+        rig.console("clear East diamond_sword 0")
+        rig.console("clear East iron_sword")
+        rig.console("clear East stone")
+        rig.console("give East {hand}")
+    }
+    rig.server.barrier()
+    for i in 0..queries.len() {
+        let (query, damage) = queries[i].copy()
+        let hits = if mode == "single" { 1 } else if mode == "different" or mode == "identical" or (replaced and owners[i] == "East") { 0 } else { 2 }
+        let wear = answer(mut rig, query)
+        check(wear.ends_with(": {damage + hits}"), "{threads} {mode} {query}: {wear}")
+    }
+    stopped(mut rig)
+}
+
+fn remote_attack_sound(v: Vanilla, rsa: RsaKey, threads: usize, player_silent: bool) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-attack-sound-{threads}-{player_silent}")
+    var rig = made
+    rig.console(#"summon pig 0.5 -60 4.5 {NoAI:1b,Tags:["prey"]}"#)
+    for z in [1, 5] {
+        let silent = if (z == 1) == player_silent { 1 } else { 0 }
+        rig.console("summon rabbit 1024.5 -60 {z}.5 \{NoAI:1b,RabbitType:99,Silent:{silent}b,Tags:[\"rabbit{z}\"]\}")
+    }
+    rig.tick()
+    let prey = tagged(rig, "prey").id
+    rig.clients[0].listening = true
+    for (z, target) in [(1, players[0]), (5, prey)] {
+        let id = tagged(rig, "rabbit{z}").id
+        rig.console("tp @e[tag=rabbit{z}] 0.5 -60 {z}.5")
+        rig.server.stage_mob_callback(0, id, Shown.Attack((target, 0.5, -60.0, f64(z) + 0.5)))
+    }
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32 and rig.server.living_turn(0, prey)!.1 == 10.0f32, "early rabbit hit")
+    var seeds = List<(i32, i64)>()
+    for z in [1, 5] {
+        let id = tagged(rig, "rabbit{z}").id
+        let silent = if (z == 1) == player_silent { 0 } else { 1 }
+        rig.console("tp @e[tag=rabbit{z}] 6.5 -60 {z}.5")
+        rig.console("data merge entity @e[tag=rabbit{z},limit=1] \{RabbitType:0,Silent:{silent}b\}")
+        check(answer(mut rig, "data get entity @e[tag=rabbit{z},limit=1] RabbitType").ends_with(": 0"), "rabbit stayed hostile")
+        var random = LegacyRandom.from_raw(rig.server.living_turn(0, id)!.0)
+        _ = random.next_float()
+        _ = random.next_float()
+        seeds.push((id, random.raw_seed()))
+    }
+    rig.server.barrier()
+    check(rig.server.living_turn(0, players[0])!.1 < 20.0f32 and rig.server.living_turn(0, prey)!.1 < 10.0f32, "missing rabbit hit")
+    for (id, seed) in seeds {
+        check(rig.server.living_turn(0, id)!.0 == seed, "rabbit pitch draws: {id}")
+    }
+    rig.tick()
+    let sounds = v.registries.value.find_builtin("sound_event")!
+    let attack = v.registries.value.builtin[sounds].id_named("entity.rabbit.attack")! + 1
+    var at = List<(i32, i32, i32)>()
+    for s in rig.clients[0].sounds {
+        if s.sound.id == attack {
+            check(s.source == HOSTILE_SOURCE, "rabbit attack category: {s.source}")
+            at.push((s.x, s.y, s.z))
+        }
+    }
+    check(at == [(4, -480, if player_silent { 44 } else { 12 })], "{threads} player silent={player_silent}: {at}")
+    stopped(mut rig)
+}
+
+fn remote_smash_origin(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-smash-origin-{threads}")
+    var rig = made
+    rig.console(#"summon zombie 1024.5 -58 1.5 {Tags:["striker"],NoAI:1b,NoGravity:1b,equipment:{mainhand:{id:"minecraft:mace",count:1}}}"#)
+    rig.tick()
+    let id = tagged(rig, "striker").id
+    rig.console("tp @e[tag=striker] 0.5 -58 1.5")
+    rig.console("data merge entity @e[tag=striker,limit=1] \{fall_distance:3.0d\}")
+    rig.clients[0].listening = true
+    rig.server.stage_mob_callback(0, id, Shown.Attack((players[0], 0.5, -58.0, 1.5)))
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32, "early player smash")
+    rig.console("tp @e[tag=striker] 0.5 -50 1.5")
+    rig.server.barrier()
+    let impact = answer(mut rig, "data get entity @e[tag=striker,limit=1] current_explosion_impact_pos")
+    rig.tick()
+    let sounds = v.registries.value.find_builtin("sound_event")!
+    let smash = v.registries.value.builtin[sounds].id_named("item.mace.smash_ground")! + 1
+    var at = List<(i32, i32, i32)>()
+    for s in rig.clients[0].sounds {
+        if s.sound.id == smash {
+            at.push((s.x, s.y, s.z))
+        }
+    }
+    check(impact.ends_with(": [0.5d, -58.0d, 1.5d]") and at == [(4, -464, 12)], "{threads} smash: {impact}, sounds {at}")
+    stopped(mut rig)
+}
+
+fn smash_motion(rig: mut Rig, tag: str) -> f64 {
+    let motion = answer(mut rig, "data get entity @e[tag={tag},limit=1] Motion[0]")
+    return f64.parse(motion[(motion.find(": ") ?? panic(motion)) + 2..motion.len() - 1])!
+}
+
+fn split_smash(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-smash-{threads}-{mode}")
+    var rig = made
+    rig.console(#"summon zombie 0.5 -58 1.5 {Tags:["striker"],NoAI:1b,NoGravity:1b,equipment:{mainhand:{id:"minecraft:mace",count:1}}}"#)
+    rig.console(#"summon cow 0.5 -60 2.5 {Tags:["victim"],NoAI:1b,UUID:[I;55,1,2,3]}"#)
+    rig.console(#"summon pig -2.5 -60 1.5 {Tags:["local"],NoAI:1b}"#)
+    rig.console(#"summon pig 1026.5 -60 2.5 {Tags:["pushed"],NoAI:1b}"#)
+    rig.console(#"summon armor_stand 1026.5 -60 4.5 {Tags:["stand"]}"#)
+    rig.console(#"summon armor_stand 1026.5 -60 6.5 {Tags:["marker"],Marker:1b}"#)
+    rig.console(#"summon pig 1026.5 -60 8.5 {Tags:["ally"],NoAI:1b}"#)
+    rig.console(#"summon pig 1026.5 -60 10.5 {Tags:["old"],NoAI:1b,UUID:[I;55,1,2,4]}"#)
+    let owner = if mode == "player" { player_owner("West") } else { String("[I;55,1,2,3]") }
+    rig.console("summon wolf 1026.5 -60 12.5 \{Tags:[\"pet\"],NoAI:1b,Owner:{owner}\}")
+    rig.tick()
+    let id = tagged(rig, "striker").id
+    let target = if mode == "player" { players[0] } else { tagged(rig, "victim").id }
+    let old = tagged(rig, "old")
+    let z = if mode == "player" { 0 } else { 2 }
+    rig.console("team add friends")
+    rig.console("team join friends @e[tag=striker]")
+    rig.console("team join friends @e[tag=ally]")
+    rig.console("tp @e[tag=pushed] -1.5 -60 {z}.5")
+    rig.console("tp @e[tag=stand] 2.5 -60 {z}.5")
+    rig.console("tp @e[tag=old] 3.5 -60 {z}.5")
+    rig.console("tp @e[tag=marker] 1.5 -60 {z}.5")
+    rig.console("tp @e[tag=ally] -0.5 -60 -0.5")
+    rig.console("tp @e[tag=pet] -0.5 -60 3.5")
+    rig.console("attribute @e[tag=pushed,limit=1] minecraft:knockback_resistance base set 0.5")
+    rig.console("tp East 2.5 -60 1.5")
+    rig.accept_pending(1)
+    rig.console("attribute East minecraft:knockback_resistance base set 0.5")
+    rig.console("data merge entity @e[tag=striker,limit=1] \{fall_distance:3.0d\}")
+    rig.clients[1].listening = true
+    rig.server.stage_mob_callback(0, id, Shown.Attack((target, 0.5, -58.0, 1.5)))
+    before_delivery(mut rig)
+    let motion = "data get entity East Motion[0]"
+    let early = answer(mut rig, motion)
+    check(early.ends_with(": 0.0d") and rig.clients[1].self_motions == 0, "early smash: {early}")
+    check(smash_motion(mut rig, "local") < 0.0, "delayed local mob")
+    for tag in ["pushed", "stand", "old", "marker", "ally", "pet"] {
+        check(smash_motion(mut rig, tag) == 0.0, "early smash on {tag}")
+    }
+    rig.console("attribute @e[tag=pushed,limit=1] minecraft:knockback_resistance base set 1")
+    rig.console("tp @e[tag=stand] 8.5 -60 4.5")
+    rig.console("execute in minecraft:the_nether run tp @e[tag=old] 0 65 0")
+    rig.console(#"summon pig 3.5 -60 1.5 {Tags:["new"],NoAI:1b,UUID:[I;55,1,2,4]}"#)
+    let new = tagged(rig, "new")
+    check(new.id != old.id and new.uuid == old.uuid, "did not replace bystander")
+    if mode != "player" {
+        check(not answer(mut rig, "data get entity West Motion[2]").ends_with(": 0.0d"), "delayed local bystander")
+    }
+    rig.console("attribute East minecraft:knockback_resistance base set 1")
+    if mode == "stale" {
+        rig.console("execute in minecraft:the_nether run tp East 0 65 0")
+        check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 0 if entity @a[name=East,distance=..2]").contains("Test passed"), "East did not leave")
+    }
+    rig.server.barrier()
+    let pig = smash_motion(mut rig, "pushed")
+    let stand = smash_motion(mut rig, "stand")
+    check(pig < -0.524 and pig > -0.526 and stand > 1.049 and stand < 1.051, "{threads} {mode} smash: pig {pig}, stand {stand}")
+    for tag in ["new", "ally", "marker", "pet"] {
+        check(smash_motion(mut rig, tag) == 0.0, "smashed {tag}")
+    }
+    let pushed = answer(mut rig, motion)
+    let dx = f64.parse(pushed[(pushed.find(": ") ?? panic(pushed)) + 2..pushed.len() - 1])!
+    check(if mode == "stale" { dx == 0.0 } else { dx > 0.395 and dx < 0.397 }, "wrong smash: {pushed}")
+    rig.tick()
+    check(rig.clients[1].self_motions == (if mode == "stale" { 0usize } else { 1usize }), "{mode} smash motions: {rig.clients[1].self_motions}")
+    stopped(mut rig)
+}
+
+fn remembered_prey(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-prey-{threads}")
+    var rig = made
+    rig.console("gamemode creative West")
+    rig.console(#"summon pig 0.5 -60 0.5 {Tags:["prey"],NoAI:1b}"#)
+    rig.console(#"summon hoglin 0.5 -60 7.5 {Tags:["hunter"],attributes:[{id:"minecraft:movement_speed",base:0d},{id:"minecraft:attack_damage",base:1d}]}"#)
+    rig.console("damage @e[tag=hunter,limit=1] 1 minecraft:mob_attack by @e[tag=prey,limit=1]")
+    rig.tick_n(30)
+    before_delivery(mut rig)
+    rig.console("tp @e[tag=hunter] 1030.5 -60 0.5")
+    rig.server.barrier()
+    let prey = tagged(rig, "prey").id
+    let hunter = tagged(rig, "hunter").id
+    check(rig.server.entity_region(0, hunter) == rig.server.entity_region(0, players[1]) and rig.server.entity_region(0, prey) != rig.server.entity_region(0, hunter), "hunter did not split from prey")
+    rig.console("tp @e[tag=hunter] 0.5 -60 1.5 180 0")
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, prey)!.1 == 10.0f32, "early hoglin hit")
+    rig.console("attribute @e[tag=hunter,limit=1] minecraft:attack_damage base set 0")
+    rig.console("attribute @e[tag=hunter,limit=1] minecraft:attack_knockback base set 0")
+    rig.console("data merge entity @e[tag=hunter,limit=1] \{Age:-100\}")
+    rig.server.barrier()
+    let hp = rig.server.living_turn(0, prey)!.1
+    check(hp == 9.5f32, "remembered prey health: {hp}")
+    check(not answer(mut rig, "data get entity @e[tag=prey,limit=1] Motion[1]").ends_with(": 0.0d"), "missing hoglin throw")
+    stopped(mut rig)
+}
+
+fn crossing_callback(v: Vanilla, rsa: RsaKey, threads: usize, kind: str, change: bool) -> (String, String) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-{kind}-{threads}-{change}")
+    var rig = made
+    rig.console(#"summon pig 0.5 -60 3.5 {Tags:["prey"],NoAI:1b}"#)
+    rig.console("summon {kind} 1030.5 -60 0.5 \{Tags:[\"hit\"],NoAI:1b,attributes:[\{id:\"minecraft:attack_damage\",base:4d\},\{id:\"minecraft:movement_speed\",base:1d\}]\}")
+    rig.tick()
+    let prey = tagged(rig, "prey").id
+    let id = tagged(rig, "hit").id
+    rig.console("tp @e[tag=hit] 0.5 -60 1.5 0 0")
+    rig.console(#"item replace entity @e[tag=hit] weapon.mainhand with stick[enchantments={"minecraft:sharpness":1}]"#)
+    // Replay the end of each goal without waiting for a random ram or charge.
+    for target in [players[0], prey] {
+        let what = match kind {
+            "guardian" => Shown.Beamed((target, 1.0f32, 0.5, -60.0, 1.5)),
+            "goat" => Shown.Ram((target, 1.0, 0.0, -1.0)),
+            _ => Shown.Charge(target),
+        }
+        rig.server.stage_mob_callback(0, id, what)
+    }
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32 and rig.server.living_turn(0, prey)!.1 == 10.0f32, "early {kind} callback")
+    if change {
+        rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_damage base set 0")
+        rig.console("attribute @e[tag=hit,limit=1] minecraft:movement_speed base set 0")
+        rig.console("effect give @e[tag=hit] slowness 20 3")
+        rig.console("tp @e[tag=hit] 5.5 -60 0.5 180 0")
+        rig.console("item replace entity @e[tag=hit] weapon.mainhand with dirt")
+    }
+    rig.server.barrier()
+    let damage = if kind == "guardian" { 5.0f32 } else { 4.0f32 }
+    let player_hp = rig.server.living_turn(0, players[0])!.1
+    let mob_hp = rig.server.living_turn(0, prey)!.1
+    check(player_hp == 20.0f32 - damage and mob_hp == 10.0f32 - damage, "{kind} health: {player_hp} {mob_hp}")
+    let motion = (answer(mut rig, "data get entity West Motion"), answer(mut rig, "data get entity @e[tag=prey,limit=1] Motion"))
+    stopped(mut rig)
+    return motion
+}
+
+fn replaced_strikers(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-replaced-{threads}")
+    var rig = made
+    let hand = #"diamond_sword[damage=7,enchantments={"minecraft:sharpness":1,"minecraft:fire_aspect":1}]"#
+    rig.console(#"summon goat 1030.5 -60 0.5 {NoAI:1b,Tags:["ram"],UUID:[I;52,1,2,3]}"#)
+    rig.console(#"summon iron_golem 1030.5 -60 3.5 {NoAI:1b,Tags:["golem"]}"#)
+    rig.console(#"summon pig 0.5 -60 3.5 {NoAI:1b,Tags:["prey"],Health:100f,attributes:[{id:"minecraft:max_health",base:100d}]}"#)
+    rig.console(#"summon illusioner 1030.5 -60 6.5 {NoAI:1b,Tags:["caster"]}"#)
+    rig.tick()
+    let old = tagged(rig, "ram")
+    let golem = tagged(rig, "golem").id
+    let prey = tagged(rig, "prey").id
+    rig.console("item replace entity @e[tag=golem] weapon.mainhand with {hand}")
+    rig.server.stage_mob_callback(0, old.id, Shown.Ram((players[0], 1.0, 0.0, -1.0)))
+    rig.server.stage_mob_callback(0, golem, Shown.Attack((prey, 1030.5, -60.0, 3.5)))
+    let caster = tagged(rig, "caster").id
+    rig.server.stage_mob_callback(0, caster, Shown.Blinded(prey))
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, prey)!.1 == 100.0f32, "early golem hit")
+    check(not answer(mut rig, "data get entity @e[tag=prey,limit=1] active_effects").contains("blindness"), "early blindness")
+    rig.console("execute in minecraft:the_nether run tp @e[tag=ram] 0 65 0")
+    rig.console(#"summon goat 1030.5 -60 0.5 {NoAI:1b,Tags:["newRam"],UUID:[I;52,1,2,3]}"#)
+    let replacement = tagged(rig, "newRam")
+    check(replacement.id != old.id and replacement.uuid == old.uuid, "did not replace goat")
+    rig.console("item replace entity @e[tag=golem] weapon.mainhand with dirt")
+    rig.console("item replace entity @e[tag=golem] weapon.mainhand with {hand}")
+    rig.console("attribute @e[tag=golem,limit=1] minecraft:attack_damage base set 0")
+    rig.server.barrier()
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32, "replacement rammed West")
+    check(rig.server.living_turn(0, prey)!.1 < 100.0f32, "missing golem hit")
+    check(answer(mut rig, "data get entity @e[tag=prey,limit=1] active_effects").contains("blindness"), "missing blindness")
+    let wear = answer(mut rig, #"data get entity @e[tag=golem,limit=1] equipment.mainhand.components."minecraft:damage""#)
+    check(wear.ends_with(": 7"), "wore replacement hand: {wear}")
+    check(answer(mut rig, "data get entity @e[tag=prey,limit=1] Fire").ends_with(": 80s"), "lost golem enchantment")
+    stopped(mut rig)
+}
+
+fn crossing_melee(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-melee-{threads}")
+    var rig = made
+    rig.tick_n(20)
+    rig.console(#"summon zombie 1030.5 -60 0.5 {Tags:["melee"],NoAI:1b,attributes:[{id:"minecraft:attack_damage",base:5d},{id:"minecraft:attack_knockback",base:2d}],equipment:{head:{id:"minecraft:iron_helmet",count:1},mainhand:{id:"minecraft:stick",count:1,components:{"minecraft:enchantments":{"minecraft:sharpness":1}}}}}"#)
+    rig.tick()
+    // The target and melee goals both start on a full selector tick.
+    if tagged(rig, "melee").id % 2 != 0 {
+        rig.tick()
+    }
+    rig.console("tp @e[tag=melee] 0.5 -60 -0.5 0 0")
+    rig.console("data merge entity @e[tag=melee,limit=1] \{NoAI:0b\}")
+    rig.console("damage @e[tag=melee,limit=1] 1 minecraft:player_attack by West")
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32, "early melee")
+    rig.console("item replace entity @e[tag=melee] weapon.mainhand with dirt")
+    rig.console("tp @e[tag=melee] 0.5 -60 -0.5 180 0")
+    rig.console("attribute @e[tag=melee,limit=1] minecraft:attack_damage base set 10")
+    rig.console("attribute @e[tag=melee,limit=1] minecraft:attack_knockback base set 4")
+    rig.server.barrier()
+    let hp = rig.server.living_turn(0, players[0])!.1
+    check(hp == 14.0f32, "melee health: {hp}")
+    let motion = answer(mut rig, "data get entity West Motion[2]")
+    let colon = motion.find(": ") ?? panic(motion)
+    let dz = f64.parse(motion[colon + 2..motion.len() - 1])!
+    check(dz > 1.19 and dz < 1.21, "melee knockback: {motion}")
+    check(answer(mut rig, "data get entity @e[tag=melee,limit=1] equipment.mainhand.id").contains("dirt"), "melee restored old hand")
+    stopped(mut rig)
+}
+
+fn spearman(rig: mut Rig) {
+    // Keep the zombie facing West beyond its reach while it starts using the spear.
+    rig.console(#"summon zombie 0.5 -60 -7.5 {Tags:["pole"],attributes:[{id:"minecraft:movement_speed",base:0d}],equipment:{head:{id:"minecraft:iron_helmet",count:1},mainhand:{id:"minecraft:iron_spear",count:1,components:{"minecraft:enchantments":{"minecraft:sharpness":1},"minecraft:kinetic_weapon":{damage_conditions:{max_duration_ticks:200},knockback_conditions:{max_duration_ticks:200},damage_multiplier:0f},"minecraft:attack_range":{min_reach:0f,max_reach:5f,mob_factor:1f}}}}}"#)
+}
+
+pub fn local_strikes(v: Vanilla, rsa: RsaKey) {
+    let breaking = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:10000f}}]"#)
+    let (made, west) = one_player(breaking, rsa, "cal1580-local-strikes", "West")
+    var rig = made
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival West")
+    rig.console("tp West 0.5 -60 0.5")
+    rig.accept_pending(west)
+    rig.tick_n(3)
+    spearman(mut rig)
+    rig.tick_n(20)
+    rig.console(#"summon pig 0.5 -59 -6 {NoGravity:1b,NoAI:1b,Tags:["first"]}"#)
+    rig.console(#"summon pig 0.5 -59 -4 {NoGravity:1b,NoAI:1b,Tags:["second"]}"#)
+    rig.tick()
+    let first = rig.server.living_turn(0, tagged(rig, "first").id)!.1
+    let second = rig.server.living_turn(0, tagged(rig, "second").id)!.1
+    check(first == 6.0f32 and second == 7.0f32, "local hits after break: {first}, {second}")
+    check(not answer(mut rig, "data get entity @e[tag=pole,limit=1] equipment.mainhand").contains("iron_spear"), "first hit did not break spear")
+    stopped(mut rig)
+}
+
+fn lethal_strike(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let enchanted = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:equipment_drops", #"[{enchanted:"attacker",effect:{type:"minecraft:remove_binomial",chance:1f}}]"#)
+    var reg = enchanted.registries.value.copy()
+    let tables = reg.find_reloadable("loot_table")!
+    let pig = reg.reloadable[tables].id_named("minecraft:entities/pig")!
+    let table = snbt(String(#"
+    {pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond",
+        condition:{type:"minecraft:entity_properties",entity:"attacker",predicate:{"minecraft:team":"before","minecraft:slots":{"weapon.mainhand":{items:"minecraft:iron_spear"}}}}
+    }]}]}
+    "#))!
+    var bytes = List<u8>()
+    table.write_any(mut bytes)!
+    reg.reloadable[tables].contents[usize.wrap(pig)] = bytes
+    let (made, _) = split_players(with_registries(enchanted, reg), rsa, "cal1580-lethal-{threads}")
+    var rig = made
+    rig.console(#"summon pig 1028 -60 12 {NoAI:1b,NoGravity:1b,Tags:["tip"],Health:1f,equipment:{head:{id:"minecraft:stone",count:1}},drop_chances:{mainhand:0f,offhand:0f,feet:0f,legs:0f,chest:0f,head:2f,body:0f,saddle:0f}}"#)
+    spearman(mut rig)
+    rig.console("team add before")
+    rig.console("team join before @e[tag=pole]")
+    rig.tick_n(20)
+    let pole = tagged(rig, "pole").id
+    rig.console("tp @e[tag=tip] 0.5 -59 -3.5")
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, tagged(rig, "tip").id)!.1 == 1.0f32, "early lethal stab")
+    rig.console("team leave @e[tag=pole]")
+    rig.console("item replace entity @e[tag=pole] weapon.mainhand with dirt")
+    rig.console("tp @e[tag=pole] 5.5 -60 -7.5")
+    // A preserved slot with base chance 2 consumes exactly two killer draws.
+    var expected = LegacyRandom.from_raw(rig.server.living_turn(0, pole)!.0)
+    _ = expected.next_float()
+    _ = expected.next_float()
+    rig.server.barrier()
+    check(rig.server.living_turn(0, pole)!.0 == expected.raw_seed(), "lethal stab killer draws")
+    let diamond = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:diamond"}}]"#)
+    let stone = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:stone"}}]"#)
+    check(diamond.contains("Test passed") and not stone.contains("Test passed"), "lethal stab loot: {diamond}, {stone}")
+    stopped(mut rig)
+}
+
+fn crossing_strikes(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-strikes-{threads}-{mode}")
+    var rig = made
+    rig.console("summon pig 1028 -60 4 \{NoAI:1b,Tags:[\"wing\"]\}")
+    rig.console("summon armor_stand 1028 -60 6 \{Tags:[\"stand\"]\}")
+    rig.console("summon armor_stand 1028 -60 8 \{Tags:[\"gone\"]\}")
+    rig.console("summon armor_stand 1028 -60 10 \{Tags:[\"shaft\"]\}")
+    rig.console("summon pig 1028 -60 12 \{NoAI:1b,NoGravity:1b,Tags:[\"tip\"]\}")
+    rig.console("summon pig -8 -60 -12 \{NoAI:1b,NoGravity:1b,Tags:[\"local\"]\}")
+    spearman(mut rig)
+    rig.tick_n(19)
+    if mode != "stale" {
+        rig.console("summon shulker_bullet 1028 -58 14 \{NoGravity:1b,Tags:[\"bullet\"]\}")
+    }
+    rig.tick()
+    let pole = tagged(rig, "pole").id
+    let pig = tagged(rig, "wing").id
+    let tip = tagged(rig, "tip").id
+    let local = tagged(rig, "local").id
+    let gone = tagged(rig, "gone").id
+    rig.console("tp @e[tag=wing] 11.5 -60 8.5")
+    rig.console("tp @e[tag=stand] 12.5 -60 8.5")
+    rig.console("summon ender_dragon 8.5 -58 8.5 \{DragonPhase:0,Rotation:[0f,0f]\}")
+    // The first remote recipient disappears before delivery. In the stale
+    // case it is the only recipient, so there must be no event at all.
+    rig.console("tp @e[tag=gone] 0.5 -60 -6.7")
+    if mode != "stale" {
+        rig.console("tp @e[tag=bullet] 0.5 -58.4 -6.1")
+        rig.console("tp @e[tag=shaft] 0.5 -60 -5.5")
+        rig.console("tp @e[tag=tip] 0.5 -59 -3.5")
+        rig.console("tp East 0.5 -60 -4.5")
+        rig.accept_pending(1)
+    }
+    if mode == "mixed" {
+        rig.console("tp @e[tag=local] 0.5 -59 -6")
+    }
+    rig.clients[0].listening = true
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, pig)!.1 == 10.0f32, "early dragon strike")
+    check(rig.server.living_turn(0, players[1])!.1 == 20.0f32, "early stab")
+    check(rig.server.living_turn(0, tip)!.1 == 10.0f32, "early pig stab")
+    let local_hp = rig.server.living_turn(0, local)!.1
+    check(local_hp == (if mode == "mixed" { 6.0f32 } else { 10.0f32 }), "{mode} local stab health: {local_hp}")
+    let motion = "data get entity @e[tag=shaft,limit=1] Motion[2]"
+    check(answer(mut rig, motion).ends_with("0.0d"), "early stand stab")
+    if mode != "stale" {
+        check(tagged(rig, "bullet").x == 0.5, "early nonliving stab")
+    }
+    rig.console("kill @e[tag=gone]")
+    check(rig.server.living_turn(0, gone) == none, "stale stand still present")
+    if mode == "mixed" {
+        rig.console(#"item replace entity @e[tag=pole] weapon.mainhand with diamond_sword[damage=7,enchantments={"minecraft:sharpness":5}]"#)
+        rig.console("tp @e[tag=pole] 1.5 -60 -7.5 180 0")
+        rig.console("attribute @e[tag=pole,limit=1] minecraft:attack_knockback base set 4")
+    }
+    let before = answer(mut rig, "data get entity @e[tag=stand,limit=1] Motion[0]")
+    rig.server.barrier()
+    check(rig.server.living_turn(0, pig)!.1 == 5.0f32, "missed wing damage")
+    let after = answer(mut rig, "data get entity @e[tag=stand,limit=1] Motion[0]")
+    check(before.ends_with("0.0d") and before != after, "stand push: {before}, {after}")
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        check(not p.tags.contains("bullet"), "missed nonliving stab")
+    }
+    let hp = rig.server.living_turn(0, players[1])!.1
+    if mode != "stale" {
+        check(hp == 16.0f32, "remote stab health: {hp}")
+        check(rig.server.living_turn(0, tip)!.1 == 6.0f32, "missed pig stab")
+        let pushed = answer(mut rig, motion)
+        let colon = pushed.find(": ") ?? panic(pushed)
+        let dz = f64.parse(pushed[colon + 2..pushed.len() - 1])!
+        check(dz > 0.39 and dz < 0.41, "stand used later facing or knockback: {pushed}")
+        let wear = answer(mut rig, #"data get entity @e[tag=pole,limit=1] equipment.mainhand.components."minecraft:damage""#)
+        if mode == "mixed" {
+            check(tagged(rig, "pole").x == 1.5, "stab restored actor position")
+            check(answer(mut rig, "data get entity @e[tag=pole,limit=1] equipment.mainhand.id").contains("diamond_sword"), "stab restored actor equipment")
+            check(wear.ends_with(": 7"), "replacement sword worn by deferred spear: {wear}")
+        } else {
+            check(wear.ends_with(": 4"), "missing repeated spear wear: {wear}")
+        }
+    } else {
+        check(hp == 20.0f32, "unexpected player stab")
+    }
+    rig.tick()
+    let hits = rig.clients[0].entity_events.filter(|p| p.0 == pole and p.1 == some(2i8))
+    check(hits.len() == (if mode == "stale" { 0usize } else { 1usize }), "{mode} stab events: {hits}")
+    stopped(mut rig)
+}
+
+fn crossing_damage(v: Vanilla, rsa: RsaKey) {
+    let cases: List<(String, String, String)> = [
+        ("ravager", "-60", "RoarTick:12"),
+        ("lightning_bolt", "-60", "Silent:1b"),
+        ("firework_rocket", "-59", #"LifeTime:1,FireworksItem:{id:"minecraft:firework_rocket",count:1,components:{"minecraft:fireworks":{explosions:[{shape:"small_ball"}]}}}"#),
+        ("splash_potion", "-60", #"Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:harming"}}}"#),
+        ("falling_block", "-60", #"BlockState:{Name:"minecraft:anvil"},HurtEntities:1b,FallHurtAmount:2f,fall_distance:5d"#),
+        ("area_effect_cloud", "-60", #"Age:3,WaitTime:0,potion_contents:{potion:"minecraft:harming"}"#),
+        ("tnt", "-60", "fuse:2s,explosion_power:1f"),
+        ("arrow", "-59", "NoGravity:1b"),
+        ("small_fireball", "-59", "NoGravity:1b"),
+    ]
+    for (kind, y, data) in cases {
+        let (made, players) = split_players(v, rsa, "cal1580-{kind}")
+        var rig = made
+        for x in [0, 1024] {
+            rig.console("summon {kind} {x + 10} -54 5 \{Tags:[\"source{x}\"],{data}\}")
+        }
+        rig.tick()
+        for x in [0, 1024] {
+            if kind == "arrow" or kind == "small_fireball" {
+                rig.console("tp @e[tag=source{x}] {1025 - x}.5 {y} 0.5")
+                rig.console("data merge entity @e[tag=source{x},limit=1] \{Motion:[-1.5d,0d,0d]\}")
+            } else {
+                rig.console("tp @e[tag=source{x}] {1024 - x}.5 {y} 0.5")
+            }
+        }
+        before_delivery(mut rig)
+        for id in players {
+            let hp = rig.server.living_turn(0, id)!.1
+            check(hp == 20.0f32, "{kind} hit {id} early: {hp}")
+        }
+        rig.server.barrier()
+        for id in players {
+            let hp = rig.server.living_turn(0, id)!.1
+            check(hp < 20.0f32, "{kind} missed {id}: {hp}")
+        }
+        stopped(mut rig)
+    }
+}
+
+fn tagged(rig: Rig, tag: String) -> Picking {
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains(tag) {
+            return p.copy()
+        }
+    }
+    panic("missing {tag}")
+}
+
+fn crossing_mobs(v: Vanilla, rsa: RsaKey) {
+    let (made, players) = split_players(v, rsa, "cal1580-mob-impact")
+    var rig = made
+    // In one lane the player is behind the pig, in the others there is no
+    // player on the ray. The projectile still belongs to the opposite store.
+    let lanes = [("arrow", 0), ("arrow", 4), ("small_fireball", 8), ("trident", 12), ("snowball", 16)]
+    for x in [0, 1024] {
+        for (kind, lane) in lanes {
+            rig.console("summon {kind} {x + 10} -54 {lane} \{Tags:[\"shot{x}_{lane}\"],NoGravity:1b\}")
+            let mob = if kind == "snowball" { "blaze" } else { "pig" }
+            rig.console("summon {mob} {x + lane}.5 -60 -1.5 \{Health:10f,NoAI:1b,Tags:[\"near{x}_{lane}\"]\}")
+        }
+    }
+    rig.tick()
+    for x in [0, 1024] {
+        for (_, lane) in lanes {
+            rig.console("tp @e[tag=shot{x}_{lane}] {1024 - x + lane}.5 -59.5 -3.0")
+            rig.console("data merge entity @e[tag=shot{x}_{lane},limit=1] \{Motion:[0d,0d,4d]\}")
+        }
+    }
+    before_delivery(mut rig)
+    for x in [0, 1024] {
+        for (kind, lane) in lanes {
+            let id = tagged(rig, "near{x}_{lane}").id
+            check(rig.server.living_turn(0, id)!.1 == 10.0f32, "early {kind} hit at {x}/{lane}")
+        }
+    }
+    rig.server.barrier()
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 == 20.0f32, "arrow skipped nearer pig")
+    }
+    for x in [0, 1024] {
+        for (kind, lane) in lanes {
+            let id = tagged(rig, "near{x}_{lane}").id
+            check(rig.server.living_turn(0, id)!.1 < 10.0f32, "missed {kind} at {x}/{lane}")
+        }
+    }
+    stopped(mut rig)
+}
+
+fn pending_impacts(v: Vanilla, rsa: RsaKey, piercing: bool) {
+    let (made, players) = split_players(v, rsa, "cal1580-impact-{piercing}")
+    var rig = made
+    let kind = if piercing { "arrow" } else { "fireball" }
+    for x in [0, 1024] {
+        rig.console("summon {kind} {x + 10} -54 5 \{Tags:[\"source{x}\"],PierceLevel:3b,ExplosionPower:2b\}")
+        let z = if piercing { 2.5 } else { 1.8 }
+        rig.console("summon pig {x}.5 -60 {z} \{NoAI:1b,Tags:[\"tail{x}\"]\}")
+    }
+    if piercing {
+        rig.console("summon pig 1030 -60 1.2 \{NoAI:1b,Tags:[\"late\"]\}")
+        rig.console("summon pig 1024.5 -60 1.9 \{NoAI:1b,UUID:[I;82,1,1,1],Tags:[\"original\"]\}")
+        rig.console("summon arrow 12 -54 5 \{Tags:[\"blockShot\"],PierceLevel:2b\}")
+        rig.console("summon pig 1032.5 -60 0.5 \{NoAI:1b,Tags:[\"beforeBlock\"]\}")
+        rig.console("setblock 1032 -60 3 target")
+    }
+    rig.tick()
+    if piercing {
+        rig.console("tp @e[tag=blockShot] 1032.5 -59.5 -1.0")
+        rig.console("data merge entity @e[tag=blockShot,limit=1] \{Motion:[0d,0d,4.5d]\}")
+    }
+    for x in [0, 1024] {
+        rig.console("tp @e[tag=source{x}] {1024 - x}.5 -59.5 -1.0")
+        rig.console("data merge entity @e[tag=source{x},limit=1] \{Motion:[0d,0d,4.5d]\}")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 == 20.0f32, "early {kind} impact")
+    }
+    for x in [0, 1024] {
+        check(rig.server.living_turn(0, tagged(rig, "tail{x}").id)!.1 == 10.0f32, "early {kind} tail")
+    }
+    rig.console("kill West")
+    if not piercing {
+        rig.console("kill East")
+    } else {
+        // Move an entrant onto the ray and a genuine hit off it. Replace a
+        // third candidate with a new network ID but the same UUID.
+        rig.console("tp @e[tag=late] 1024.5 -60 1.2")
+        rig.console("tp @e[tag=tail1024] 1030 -60 2.5")
+        let old = tagged(rig, "original")
+        rig.console("execute in minecraft:the_nether run tp @e[tag=original] 0 65 0")
+        rig.console("summon pig 1024.5 -60 1.9 \{NoAI:1b,UUID:[I;82,1,1,1],Tags:[\"replacement\"]\}")
+        let replacement = tagged(rig, "replacement")
+        check(replacement.id != old.id and replacement.uuid == old.uuid, "did not replace the pending hit")
+        check(answer(mut rig, "execute if block 1032 -60 3 target[power=0]").contains("Test passed"), "early block callback")
+    }
+    rig.server.barrier()
+    if piercing {
+        check(rig.server.living_turn(0, players[1])!.1 < 20.0f32, "missed first piercing hit")
+        check(rig.server.living_turn(0, tagged(rig, "beforeBlock").id)!.1 < 10.0f32, "missed hit before block")
+        check(answer(mut rig, "execute if block 1032 -60 3 target[power=15]").contains("Test passed"), "lost block callback")
+        check((tagged(rig, "blockShot").z - 2.95).abs() < 0.001, "arrow did not land after the block callback")
+        for tag in ["late", "replacement"] {
+            check(rig.server.living_turn(0, tagged(rig, String(tag)).id)!.1 == 10.0f32, "piercing resume hit {tag}")
+        }
+    }
+    for x in [0, 1024] {
+        let hp = rig.server.living_turn(0, tagged(rig, "tail{x}").id)!.1
+        check(hp < 10.0f32, "lost {kind} tail at {x}: {hp}")
+        if piercing {
+            let at = tagged(rig, "source{x}").z
+            let motion = answer(mut rig, "data get entity @e[tag=source{x},limit=1] Motion")
+            check((at - 3.5).abs() < 0.001 and motion.contains("-0.05") and motion.contains("4.455"), "arrow didn't finish exactly once: {at}, {motion}")
+        }
+    }
+    stopped(mut rig)
+}
+
+fn pvp(v: Vanilla, rsa: RsaKey, lethal: bool) {
+    let (made, players) = split_players(v, rsa, "cal1580-pvp-{lethal}")
+    var rig = made
+    rig.console("scoreboard objectives add kills playerKillCount")
+    rig.console("scoreboard players set @a kills 0")
+    rig.console("advancement revoke @a everything")
+    if lethal {
+        rig.console("gamerule keep_inventory false")
+        rig.console("xp set @a 5 levels")
+        for x in [0, 1024] {
+            rig.console("setblock {x} -60 2 sculk_catalyst")
+        }
+    }
+    let damage = if lethal { 30 } else { 1 }
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        rig.console("summon arrow {x}.5 -59 -0.5 \{Owner:{player_owner(name)},Motion:[0d,0d,1.5d],damage:{damage}d\}")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        let hp = rig.server.living_turn(0, id)!.1
+        check(hp < 20.0f32 and (hp <= 0.0f32) == lethal, "unexpected PvP health: {hp}")
+    }
+    for delivered in [false, true] {
+        if delivered {
+            rig.server.barrier()
+        }
+        for name in ["East", "West"] {
+            let got = answer(mut rig, "execute if entity @a[name={name},advancements=\{minecraft:adventure/shoot_arrow=true\}]")
+            check(got.contains("Test passed") == delivered, "PvP advancement {name} delivered={delivered}: {got}")
+            let catalyst = answer(mut rig, "execute if entity @a[name={name},advancements=\{minecraft:adventure/kill_mob_near_sculk_catalyst=true\}]")
+            check(catalyst.contains("Test passed") == (lethal and delivered), "PvP catalyst {name} delivered={delivered}: {catalyst}")
+            let n = if delivered and lethal { 1 } else { 0 }
+            let score = answer(mut rig, "execute if score {name} kills matches {n}")
+            check(score.contains("Test passed"), "PvP score {name} expected {n}: {score}")
+        }
+    }
+    stopped(mut rig)
+}
+
+fn attached_rocket(v: Vanilla, rsa: RsaKey) {
+    let (made, players) = split_players(v, rsa, "cal1580-attached")
+    var rig = made
+    rig.console("item replace entity West armor.chest with elytra")
+    rig.console("item replace entity West weapon.mainhand with firework_rocket[minecraft:fireworks=\{flight_duration:2,explosions:[\{shape:\"small_ball\"\}]\}]")
+    rig.console("tp West 0.5 -40 0.5 -90 20")
+    rig.accept_pending(0)
+    rig.tick()
+    rig.send(0, packet(ServerboundMovePlayerPos { x: 0.5, y: -40.2, z: 0.5, flags: 0u8 }, State.Play))
+    rig.send(0, packet(ServerboundPlayerCommand { entity_id: 0, action: 6, data: 0 }, State.Play))
+    rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: -90.0f32, x_rot: 20.0f32 }, State.Play))
+    rig.send(0, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    rig.console("tp @e[type=firework_rocket] 1024.5 -40 0.5")
+    rig.server.barrier()
+    before_delivery(mut rig)
+    let waiting = answer(mut rig, "data get entity West Motion")
+    rig.server.barrier()
+    let boosted = answer(mut rig, "data get entity West Motion")
+    check(waiting != boosted, "missing boost at delivery: {waiting}, {boosted}")
+    rig.console("execute in minecraft:the_nether run fill -1 64 -1 1 67 1 air")
+    rig.console("execute in minecraft:the_nether run tp West 0.5 65 0.5")
+    rig.accept_pending(0)
+    rig.send(0, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.console("tp East 10 -60 10")
+    rig.accept_pending(1)
+    rig.tick()
+    check(rig.server.entity_region(0, players[1]) == none, "Overworld still split")
+    before_delivery(mut rig)
+    let flying = answer(mut rig, "data get entity West Motion")
+    rig.server.barrier()
+    let faster = answer(mut rig, "data get entity West Motion")
+    check(flying != faster, "missing single-owner boost at delivery: {flying}, {faster}")
+    rig.console("data merge entity @e[type=firework_rocket,limit=1] \{LifeTime:0\}")
+    before_delivery(mut rig)
+    check(rig.server.living_turn(1, players[0])!.1 == 20.0f32, "early cross-level rocket")
+    rig.server.barrier()
+    let hp = rig.server.living_turn(1, players[0])!.1
+    check(hp == 13.0f32, "cross-level rocket health: {hp}")
+    stopped(mut rig)
+}
+
+fn with_criteria(v: Vanilla, checks: List<(str, str)>) -> Vanilla {
+    var reg = v.registries.value.copy()
+    let book = reg.find_reloadable("advancement")!
+    for (name, text) in checks {
+        let tag = snbt(String(text))!
+        var bytes = List<u8>()
+        tag.write_any(mut bytes)!
+        reg.reloadable[book].add(Identifier { namespace: "test", path: String(name) }, none)
+        reg.reloadable[book].contents.push(bytes)
+    }
+    var altered = with_registries(v, reg)
+    var logs = List<Entry>()
+    let adv = Shared(Advancements.of(altered.registries.value, mut logs))
+    altered.advancements = adv.copy()
+    altered.world.advancements = some(adv)
+    return altered
+}
+
+pub fn queued_arrows(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let checks: List<(str, str)> = [
+        ("stand", #"{criteria:{hit:{trigger:"minecraft:entity_hurt_player",conditions:{damage:{type:{source_entity:{"minecraft:entity_type":"minecraft:armor_stand","minecraft:nbt":{Tags:["archer"]}}}}}}},requirements:[["hit"]]}"#),
+        ("glow", #"{criteria:{hit:{trigger:"minecraft:effects_changed",conditions:{source:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["archer"]}}}}}},requirements:[["hit"]]}"#),
+        ("shot", #"{criteria:{hit:{trigger:"minecraft:entity_hurt_player",conditions:{damage:{type:{source_entity:{"minecraft:entity_type":"minecraft:player"},direct_entity:{"minecraft:nbt":{damage:1.0d}}}}}}},requirements:[["hit"]]}"#),
+    ]
+    let (made, players) = split_players(with_criteria(v, checks), rsa, "cal1580-queued-arrows-{threads}")
+    var rig = made
+    rig.console(#"summon armor_stand 6 -60 5 {UUID:[I;81,2,3,4],Tags:["archer"]}"#)
+    rig.console(#"summon spectral_arrow 1034 -54 5 {Owner:[I;81,2,3,4],Tags:["westbound"]}"#)
+    rig.console("summon arrow 10 -54 5 \{Owner:{player_owner("West")},Tags:[\"eastbound\"],PierceLevel:2b,damage:1d\}")
+    rig.console(#"summon pig 1024.5 -60 2.5 {NoAI:1b,Tags:["tail"]}"#)
+    rig.tick()
+    for (tag, x) in [("westbound", 0), ("eastbound", 1024)] {
+        rig.console("tp @e[tag={tag}] {x}.5 -59.5 -1.0")
+        rig.console("data merge entity @e[tag={tag},limit=1] \{Motion:[0d,0d,4.5d]\}")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 == 20.0f32, "early queued arrow")
+    }
+    rig.console("kill @e[tag=archer]")
+    check(answer(mut rig, "execute unless entity @e[tag=archer]").contains("Test passed"), "stand still present")
+    rig.console(#"data merge entity @e[tag=eastbound,limit=1] {Owner:[I;81,2,3,5],damage:7d,Motion:[0d,0d,1d]}"#)
+    check(answer(mut rig, "data get entity @e[tag=eastbound,limit=1] damage").ends_with(": 7.0d"), "arrow unchanged")
+    rig.server.barrier()
+    for (name, _) in checks {
+        let player = if name == "shot" { "East" } else { "West" }
+        let got = answer(mut rig, "execute if entity @a[name={player},advancements=\{test:{name}=true\}]")
+        check(got.contains("Test passed"), "{threads} missing queued arrow predicate {name}: {got}")
+    }
+    let credit = answer(mut rig, "execute if entity @a[name=West,advancements=\{minecraft:adventure/shoot_arrow=true\}]")
+    check(credit.contains("Test passed"), "{threads} lost arrow owner: {credit}")
+    let hp = rig.server.living_turn(0, players[1])!.1
+    let tail = rig.server.living_turn(0, tagged(rig, "tail").id)!.1
+    check(hp == 15.0f32 and tail == 5.0f32, "{threads} queued arrow damage: hp={hp}, tail={tail}")
+    let motion = answer(mut rig, "data get entity @e[tag=eastbound,limit=1] Motion")
+    check(motion.contains("-0.05") and motion.contains("0.99"), "{threads} lost live motion: {motion}")
+    stopped(mut rig)
+}
+
+fn discarded_sources(v: Vanilla, rsa: RsaKey) {
+    let checks: List<(str, str)> = [
+        ("hurt", #"{criteria:{hit:{trigger:"minecraft:player_hurt_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["survivor"]}}},damage:{type:{direct_entity:{"minecraft:team":"clouds","minecraft:entity_type":"minecraft:area_effect_cloud"}}}}}},requirements:[["hit"]]}"#),
+        ("killed", #"{criteria:{hit:{trigger:"minecraft:player_killed_entity",conditions:{killing_blow:{direct_entity:{"minecraft:team":"clouds","minecraft:entity_type":"minecraft:area_effect_cloud"}}}}},requirements:[["hit"]]}"#),
+        ("landed", #"{criteria:{hit:{trigger:"minecraft:entity_hurt_player",conditions:{damage:{type:{direct_entity:{"minecraft:team":"blocks","minecraft:entity_type":"minecraft:falling_block"}}}}}},requirements:[["hit"]]}"#),
+        ("blast", #"{criteria:{hit:{trigger:"minecraft:entity_hurt_player",conditions:{damage:{type:{direct_entity:{"minecraft:team":"blocks","minecraft:entity_type":"minecraft:tnt"}}}}}},requirements:[["hit"]]}"#),
+    ]
+    let (made, _) = split_players(with_criteria(v, checks), rsa, "cal1580-last-dose")
+    var rig = made
+    rig.console("team add clouds")
+    rig.console("team add blocks")
+    rig.console("summon tnt 10 -54 5 \{fuse:2s,explosion_power:1f\}")
+    rig.console(#"summon falling_block 1034 -54 5 {BlockState:{Name:"minecraft:anvil"},HurtEntities:1b,FallHurtAmount:2f,fall_distance:5d}"#)
+    let owner = player_owner("West")
+    for (z, tag, health) in [(5, "survivor", 10), (12, "fatal", 1)] {
+        rig.console("summon pig 1028 -60 {z} \{NoAI:1b,Health:{health}f,Tags:[\"{tag}\"]\}")
+        rig.console("summon area_effect_cloud 4 -60 {z} \{Age:3,WaitTime:0,Radius:2f,RadiusOnUse:-2f,Owner:{owner},potion_contents:\{potion:\"minecraft:harming\"\}\}")
+    }
+    rig.tick()
+    rig.console("team join clouds @e[type=area_effect_cloud]")
+    rig.console("team join blocks @e[type=falling_block]")
+    rig.console("team join blocks @e[type=tnt]")
+    rig.console("tp @e[type=tnt] 1024.5 -60 0.5")
+    rig.console("tp @e[type=falling_block] 0.5 -60 0.5")
+    rig.console("tp @e[tag=survivor] 4 -60 5")
+    rig.console("tp @e[tag=fatal] 4 -60 12")
+    before_delivery(mut rig)
+    check(answer(mut rig, "execute unless entity @e[type=area_effect_cloud]").contains("Test passed"), "cloud survived last dose")
+    for delivered in [false, true] {
+        if delivered {
+            rig.server.barrier()
+        }
+        for (name, _) in checks {
+            let player = if name == "blast" { "East" } else { "West" }
+            let got = answer(mut rig, "execute if entity @a[name={player},advancements=\{test:{name}=true\}]")
+            check(got.contains("Test passed") == delivered, "discarded source {name} delivered={delivered}: {got}")
+        }
+    }
+    stopped(mut rig)
+}
+
+fn throwable_impacts(v: Vanilla, rsa: RsaKey) {
+    let checks: List<(str, str)> = [
+        ("hurt", #"{criteria:{hit:{trigger:"minecraft:player_hurt_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["survivor"]}}},damage:{type:{direct_entity:{"minecraft:team":"shots","minecraft:entity_type":"minecraft:snowball"}}}}}},requirements:[["hit"]]}"#),
+        ("killed", #"{criteria:{hit:{trigger:"minecraft:player_killed_entity",conditions:{killing_blow:{direct_entity:{"minecraft:team":"shots","minecraft:entity_type":"minecraft:snowball"}}}}},requirements:[["hit"]]}"#),
+    ]
+    let (made, _) = split_players(with_criteria(v, checks), rsa, "cal1580-throw")
+    var rig = made
+    rig.console("team add shots")
+    // West tracks every source. Compare local and remote snowballs,
+    // then valid and departed remote targets for eggs and rockets.
+    let lanes = [("snowball", 4), ("snowball", 8), ("egg", 12), ("firework_rocket", 16)]
+    for x in [0, 1024] {
+        for (kind, z) in lanes {
+            let lane = if x == 0 { 5 } else { 12 }
+            let home = if kind == "snowball" { x } else { 1024 }
+            let health = if z == 8 { 1 } else { 10 }
+            let name = if x == 0 { "West" } else { "East" }
+            let tag = if z == 4 { "survivor" } else { "other" }
+            rig.console("summon blaze {home + lane} -60 {z} \{NoAI:1b,Health:{health}f,Tags:[\"victim{x}_{z}\",\"{tag}\"]\}")
+            rig.console("summon {kind} {lane - 2} -59 {z} \{NoGravity:1b,ShotAtAngle:1b,LifeTime:50,Tags:[\"shot{x}_{z}\"],Owner:{player_owner(name)}\}")
+        }
+    }
+    rig.tick()
+    rig.console("team join shots @e[type=snowball]")
+    var tracked = List<(i32, i8)>()
+    for (kind, z) in lanes {
+        rig.console("tp @e[tag=victim1024_{z}] 12 -60 {z}")
+        if kind != "snowball" {
+            rig.console("tp @e[tag=victim0_{z}] 5 -60 {z}")
+        }
+        for x in [0, 1024] {
+            let id = tagged(rig, "shot{x}_{z}").id
+            check(rig.clients[0].seen.contains(id), "untracked {kind} {id}")
+            tracked.push((id, if kind == "firework_rocket" { 17i8 } else { 3i8 }))
+            rig.console("data merge entity @e[tag=shot{x}_{z},limit=1] \{Motion:[3d,0d,0d]\}")
+        }
+    }
+    rig.clients[0].listening = true
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, tagged(rig, "victim0_4").id)!.1 == 7.0f32, "local snowball missed")
+    check(rig.server.living_turn(0, tagged(rig, "victim1024_4").id)!.1 == 10.0f32, "early remote snowball")
+    for (name, _) in checks {
+        check(answer(mut rig, "execute if entity @a[name=West,advancements=\{test:{name}=true\}]").contains("Test passed"), "missing local {name}")
+        check(not answer(mut rig, "execute if entity @a[name=East,advancements=\{test:{name}=true\}]").contains("Test passed"), "early remote {name}")
+    }
+    for z in [12, 16] {
+        rig.console("execute in minecraft:the_nether run tp @e[tag=victim1024_{z}] 0 65 {z}")
+        check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 {z} if entity @e[tag=victim1024_{z},distance=..2]").contains("Test passed"), "target {z} did not leave")
+    }
+    rig.server.barrier()
+    rig.tick()
+    for (name, _) in checks {
+        check(answer(mut rig, "execute if entity @a[name=East,advancements=\{test:{name}=true\}]").contains("Test passed"), "missing remote {name}")
+    }
+    for (id, event) in tracked {
+        let packets = rig.clients[0].entity_events.filter(|p| p.0 == id)
+        check(packets == [(id, some(event)), (id, none)], "impact event {event} and removal for {id}: {packets}")
+    }
+    stopped(mut rig)
+}
+
+fn combat_predicates(v: Vanilla, rsa: RsaKey) {
+    let checks: List<(str, str)> = [
+        ("hurt", #"{criteria:{hit:{trigger:"minecraft:player_hurt_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["survivor"]},"minecraft:slots":{"armor.head":{items:"minecraft:diamond_helmet"}},"minecraft:passenger":{"minecraft:team":"before"}}},damage:{type:{direct_entity:{"minecraft:nbt":{Tags:["shot"]}},source_entity:{"minecraft:team":"before"}}}}}},requirements:[["hit"]]}"#),
+        ("killed", #"{criteria:{hit:{trigger:"minecraft:player_killed_entity",conditions:{entity:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["fatal"]},"minecraft:slots":{"armor.head":{items:"minecraft:diamond_helmet"}}}},killing_blow:{direct_entity:{"minecraft:nbt":{Tags:["shot"]}},source_entity:{"minecraft:team":"before"}}}}},requirements:[["hit"]]}"#),
+        ("target", #"{criteria:{hit:{trigger:"minecraft:target_hit",conditions:{projectile:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["bullseye"]}}}}}},requirements:[["hit"]]}"#),
+    ]
+    let altered = with_criteria(v, checks)
+    let (made, _) = split_players(altered, rsa, "cal1580-combat")
+    var rig = made
+    rig.console("team add before")
+    rig.console("team join before East")
+    rig.console(String(#"summon pig 5 -60 4 {Tags:["survivor"],NoAI:1b,Passengers:[{id:"minecraft:chicken",Tags:["rider"],NoAI:1b}]}"#))
+    rig.console(String(#"summon pig 5 -60 8 {Tags:["fatal"],NoAI:1b,Health:1f,drop_chances:{head:0f}}"#))
+    rig.console("team join before @e[tag=rider]")
+    rig.console("item replace entity @e[type=pig] armor.head with diamond_helmet")
+    rig.console("setblock 5 -60 12 target")
+    rig.console("summon arrow 4 -59.5 12 \{Tags:[\"bullseye\"],Owner:{player_owner("East")},Motion:[1.5d,0d,0d]\}")
+    for z in [4, 8] {
+        rig.console("summon arrow 4 -59.5 {z} \{Tags:[\"shot\"],Owner:{player_owner("East")},Motion:[1.5d,0d,0d]\}")
+    }
+    before_delivery(mut rig)
+    for (name, _) in checks {
+        check(not answer(mut rig, "execute if entity @a[name=East,advancements=\{test:{name}=true\}]").contains("Test passed"), "early {name}")
+    }
+    rig.console("team empty before")
+    rig.console("tag @e[tag=bullseye] remove bullseye")
+    check(not answer(mut rig, "execute if entity @e[tag=bullseye]").contains("Test passed"), "projectile tag still set")
+    rig.console("item replace entity @e[tag=survivor] armor.head with dirt")
+    check(answer(mut rig, "data get entity @e[tag=survivor,limit=1] equipment.head").contains("minecraft:dirt"), "victim gear did not change")
+    rig.console("ride @e[tag=rider,limit=1] dismount")
+    rig.console("execute in minecraft:the_nether run tp @e[tag=survivor] 0 65 0")
+    check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 0 if entity @e[tag=survivor,distance=..2]").contains("Test passed"), "victim did not leave")
+    rig.server.barrier()
+    for (name, _) in checks {
+        check(answer(mut rig, "execute if entity @a[name=East,advancements=\{test:{name}=true\}]").contains("Test passed"), "missing deferred {name}")
+    }
+    stopped(mut rig)
+}
+
+fn remote_criteria(v: Vanilla, rsa: RsaKey) {
+    // Remove the weather requirement, not the trident, bolt or conversion.
+    let storm = with_enchantment_effect(v, "minecraft:channeling", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"victim",effect:{type:"minecraft:summon_entity",entity:"minecraft:lightning_bolt"}}]"#)
+    let (made, _) = split_players(storm, rsa, "cal1580-criteria")
+    var rig = made
+    rig.console("advancement revoke East everything")
+    rig.console("setblock 5 -60 6 sculk_catalyst")
+    rig.console("summon pig 5 -60 4 \{NoAI:1b,Health:1f\}")
+    let east = player_owner("East")
+    rig.console("summon arrow 4 -59.5 4 \{Owner:{east},Motion:[1.5d,0d,0d]\}")
+    before_delivery(mut rig)
+    let catalyst = String("execute if entity @a[name=East,advancements=\{minecraft:adventure/kill_mob_near_sculk_catalyst=true\}]")
+    check(not answer(mut rig, catalyst.copy()).contains("Test passed"), "early mob catalyst award")
+    check(answer(mut rig, "execute if block 5 -60 6 sculk_catalyst[bloom=true]").contains("Test passed"), "catalyst did not take XP locally")
+    rig.server.barrier()
+    check(answer(mut rig, catalyst).contains("Test passed"), "missing mob catalyst award")
+    rig.console("summon villager 6 -60 14 \{NoAI:1b\}")
+    rig.console("summon trident 5 -59.5 14 \{Owner:{east},Motion:[1.5d,0d,0d],item:\{id:\"minecraft:trident\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:channeling\":1\}\}\}\}")
+    rig.tick()
+    before_delivery(mut rig)
+    let channel = String("execute if entity @a[name=East,advancements=\{minecraft:adventure/very_very_frightening=true\}]")
+    check(answer(mut rig, "execute if entity @e[type=witch]").contains("Test passed"), "missing villager conversion")
+    check(not answer(mut rig, channel.copy()).contains("Test passed"), "early channeling award")
+    rig.server.barrier()
+    check(answer(mut rig, channel).contains("Test passed"), "lost converted channeling victim")
+    stopped(mut rig)
+}
+
+fn detonations(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = split_players(v, rsa, "cal1580-detonations")
+    var rig = made
+    rig.console("time set midnight")
+    rig.console("gamerule mob_griefing false")
+    for x in [0, 1024] {
+        for z in [7, 9] {
+            rig.console("summon zombie {x + 8} -60 {z} \{Tags:[\"away{x}\"],NoAI:1b,Health:1f,DeathLootTable:\"minecraft:empty\"\}")
+        }
+    }
+    rig.tick()
+    for x in [0, 1024] {
+        rig.console("tp @e[tag=away{1024 - x}] {x + 9} -60 8")
+        // A local pig must leave the claim for the two remote zombies.
+        // A local zombie must consume it before either remote victim dies.
+        let local = if x == 0 { "pig" } else { "zombie" }
+        rig.console("summon {local} {x + 7} -60 8 \{NoAI:1b,Health:1f,DeathLootTable:\"minecraft:empty\"\}")
+        rig.console("summon creeper {x + 8} -60 8 \{powered:1b,Fuse:1s,ignited:1b\}")
+    }
+    before_delivery(mut rig)
+    check(not answer(mut rig, "execute if entity @e[type=creeper]").contains("Test passed"), "creeper did not detonate")
+    var deferred = List<i32>()
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains("away0") or p.tags.contains("away1024") {
+            check(rig.server.living_turn(0, p.id)!.1 == 1.0f32, "early blast on {p.id}")
+            deferred.push(p.id)
+        }
+    }
+    check(deferred.len() == 4, "missing remote blast victims")
+    for x in [0, 1024] {
+        let got = answer(mut rig, "execute if entity @e[type=item,x={x},y=-60,z=5,dx=16,dy=3,dz=6,nbt=\{Item:\{id:\"minecraft:zombie_head\"\}\}]")
+        check(got.contains("Test passed") == (x != 0), "early skulls at {x}: {got}")
+    }
+    rig.server.barrier()
+    for id in deferred {
+        check(rig.server.living_turn(0, id)!.1 == 0.0f32, "remote zombie survived: {id}")
+    }
+    for x in [0, 1024] {
+        let got = answer(mut rig, "execute if entity @e[type=item,x={x},y=-60,z=5,dx=16,dy=3,dz=6,nbt=\{Item:\{id:\"minecraft:zombie_head\"\}\}]")
+        check(got.contains("Test passed") and got.contains("1"), "skulls after detonation at {x}: {got}")
+    }
+    stopped(mut rig)
+}
+
+fn charged_skulls(v: Vanilla, rsa: RsaKey) {
+    let (made, _) = split_players(v, rsa, "cal1580-skulls")
+    var rig = made
+    rig.console("time set midnight")
+    rig.console("summon creeper 1030 -60 4 \{NoAI:1b,powered:1b,UUID:[I;75,1,1,1]\}")
+    rig.tick()
+    for turn in [0, 1] {
+        for z in [4, 8, 12] {
+            let kind = if z == 4 { "pig" } else { "zombie" }
+            let x = 5 + turn * 6
+            rig.console("summon {kind} {x} -60 {z} \{NoAI:1b,Health:1f,DeathLootTable:\"minecraft:empty\"\}")
+            rig.console("summon arrow {x - 1} -59.5 {z} \{Owner:[I;75,1,1,1],Motion:[1.5d,0d,0d]\}")
+        }
+        before_delivery(mut rig)
+        let skulls = String("execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:zombie_head\"\}\}]")
+        let early = answer(mut rig, skulls.copy())
+        check(early.contains("Test passed") == (turn == 1), "skull before owner claim: {early}")
+        rig.server.barrier()
+        let after = answer(mut rig, skulls)
+        check(after.contains("Test passed") and after.contains("1"), "skull count on turn {turn}: {after}")
+    }
+    stopped(mut rig)
+}
+
+// Large binomials can consume a cached Gaussian without changing the
+// seed. The owner can also have advanced independently before delivery.
+fn replay_draws() {
+    var cut = LegacyRandom.new(627)
+    _ = cut.next_gaussian()
+    var sent = RecordedRandom { random: cut }
+    check(sent.next_gaussian() == cut.next_gaussian(), "lost cached draw at cut")
+    _ = sent.next_float()
+    _ = sent.next_gaussian()
+    _ = sent.next_float()
+    var owner = LegacyRandom.new(627)
+    _ = owner.next_int()
+    var expected = owner
+    _ = expected.next_gaussian()
+    _ = expected.next_float()
+    _ = expected.next_gaussian()
+    _ = expected.next_float()
+    RecordedRandom.replay(mut owner, sent.runs)
+    check(owner.next_gaussian() == expected.next_gaussian() and owner.raw_seed() == expected.raw_seed(), "lost owner draws at delivery")
+}
+
+fn death_predicates(v: Vanilla, rsa: RsaKey) {
+    var reg = v.registries.value.copy()
+    let tables = reg.find_reloadable("loot_table")!
+    let pig = reg.reloadable[tables].id_named("minecraft:entities/pig")!
+    // Independent pools: one deferred kill must pass all four predicates,
+    // and the last one only rolls with the original player's luck.
+    let table = snbt(String(#"
+    {pools:[
+        {rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond",condition:{type:"minecraft:entity_properties",entity:"attacking_player",predicate:{"minecraft:slots":{"weapon.mainhand":{items:"minecraft:diamond_sword"}}}}}]},
+        {rolls:1,entries:[{type:"minecraft:item",name:"minecraft:emerald",condition:{type:"minecraft:entity_properties",entity:"direct_attacker",predicate:{"minecraft:entity_type":"minecraft:tnt"}}}]},
+        {rolls:1,entries:[{type:"minecraft:item",name:"minecraft:iron_ingot",condition:{type:"minecraft:entity_properties",entity:"attacker",predicate:{"minecraft:team":"before"}}}]},
+        {rolls:0,bonus_rolls:1,entries:[{type:"minecraft:item",name:"minecraft:gold_ingot",condition:{type:"minecraft:entity_properties",entity:"attacker",predicate:{"minecraft:slots":{"weapon.mainhand":{items:"minecraft:diamond_sword"}}}}}]}
+    ]}
+    "#))!
+    var bytes = List<u8>()
+    table.write_any(mut bytes)!
+    reg.reloadable[tables].contents[usize.wrap(pig)] = bytes
+    let (made, _) = split_players(with_registries(v, reg), rsa, "cal1580-death")
+    var rig = made
+    rig.console("team add before")
+    rig.console("team join before @a")
+    rig.console("item replace entity @a weapon.mainhand with diamond_sword")
+    for name in ["West", "East"] {
+        rig.console("attribute {name} minecraft:luck base set 1")
+    }
+    rig.console("setblock 8 -61 0 redstone_block")
+    rig.console("setblock 8 -60 0 activator_rail[powered=true]")
+    rig.console(String(#"summon command_block_minecart 8.5 -59.5 0.5 {Command:"item replace entity @a weapon.mainhand with dirt"}"#))
+    for x in [0, 1024] {
+        rig.console("summon pig {x + 5} -60 10 \{Tags:[\"blast{x}\"],NoAI:1b,Health:1f\}")
+    }
+    rig.tick_n(3)
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        rig.console("tp @e[tag=blast{1024 - x}] {x + 5} -60 10")
+        rig.console("summon tnt {x + 5} -60 10 \{fuse:1s,explosion_power:1f,owner:{player_owner(name)}\}")
+        rig.console("summon pig {x + 5} -60 5 \{NoAI:1b,Health:1f\}")
+        rig.console("summon arrow {x + 4} -59.5 5 \{Owner:{player_owner(name)},Motion:[1.5d,0d,0d]\}")
+    }
+    before_delivery(mut rig)
+    rig.console("team leave @a")
+    for name in ["West", "East"] {
+        check(answer(mut rig, "data get entity {name} SelectedItem").contains("minecraft:dirt"), "missing gear change")
+        rig.console("attribute {name} minecraft:luck base set 0")
+    }
+    for (kind, n) in [("diamond", 2), ("emerald", 0)] {
+        let got = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{kind}\"\}\}]")
+        check(if n == 2 { got.contains("2") } else { not got.contains("Test passed") }, "early {kind} count: {got}")
+    }
+    rig.server.barrier()
+    for kind in ["diamond", "emerald", "gold_ingot", "iron_ingot"] {
+        let drops = answer(mut rig, "execute if entity @e[type=item,x=0,y=-60,z=10,dx=1100,dy=2,dz=1,nbt=\{Item:\{id:\"minecraft:{kind}\"\}\}]")
+        check(drops.contains("2"), "missing deferred TNT predicate for {kind}: {drops}")
+    }
+    stopped(mut rig)
+}
+
+fn indirect_draws(v: Vanilla, rsa: RsaKey, rocket: bool) {
+    let (made, players) = split_players(v, rsa, "cal1580-indirect-{rocket}")
+    var rig = made
+    var owners = List<i32>()
+    if rocket {
+        for x in [0, 1024] {
+            rig.console("summon pig {x + 1} -60 3 \{NoAI:1b,UUID:[I;72,1,1,{x}],Tags:[\"owner{x}\"]\}")
+            owners.push(tagged(rig, "owner{x}").id)
+        }
+    } else {
+        owners = players.copy()
+    }
+    let who = if rocket { "@e[type=pig]" } else { "@a" }
+    rig.console("item replace entity {who} weapon.mainhand with diamond_sword[enchantments=\{\"minecraft:sharpness\":1\}]")
+    // A chance above one also drops equipment on a non-player kill.
+    let draws = if rocket { 2 } else { 1 }
+    let equipment = "NoAI:1b,Health:1f,DeathLootTable:\"minecraft:empty\",equipment:\{head:\{id:\"minecraft:stone\",count:1\}\},drop_chances:\{mainhand:0f,offhand:0f,feet:0f,legs:0f,chest:0f,head:{draws}f,body:0f,saddle:0f\}"
+    for x in [0, 1024] {
+        for z in [14, 22] {
+            rig.console("summon pig {x + 6} -60 {z} \{Tags:[\"victim{x}_{z}\"],{equipment}\}")
+        }
+    }
+    rig.tick()
+    var seeds = List<i64>()
+    for id in owners {
+        seeds.push(rig.server.living_turn(0, id)!.0)
+    }
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        for z in [6, 14, 22] {
+            if z == 6 {
+                rig.console("summon pig {x + 6} -60 {z} \{{equipment}\}")
+            } else {
+                rig.console("tp @e[tag=victim{1024 - x}_{z}] {x + 6} -60 {z}")
+            }
+            if rocket {
+                rig.console("summon firework_rocket {x + 6} -59 {z} \{LifeTime:0,Owner:[I;72,1,1,{1024 - x}],FireworksItem:\{id:\"minecraft:firework_rocket\",count:1,components:\{\"minecraft:fireworks\":\{explosions:[\{shape:\"small_ball\"\}]\}\}\}\}")
+            } else {
+                rig.console("summon tnt {x + 6} -60 {z} \{fuse:1s,explosion_power:1f,owner:{player_owner(name)}\}")
+            }
+        }
+    }
+    before_delivery(mut rig)
+    let cuts = seeds.copy()
+    for i in 0..owners.len() {
+        let seed = rig.server.living_turn(0, owners[i])!.0
+        if not rocket {
+            check(seeds[i] == seed, "TNT consumed the live player RNG")
+        }
+        let owner = if rocket { "@e[tag=owner{i * 1024},limit=1]" } else if i == 0 { String("West") } else { String("East") }
+        rig.console("item replace entity {owner} weapon.mainhand with dirt")
+        rig.console(if rocket { "damage {owner} 1" } else { "give {owner} apple" })
+        seeds[i] = rig.server.living_turn(0, owners[i])!.0
+        check(seeds[i] != seed, "missing intervening owner draws for {owner}")
+        for z in [14, 22] {
+            let victim = tagged(rig, "victim{i * 1024}_{z}")
+            check(rig.server.living_turn(0, victim.id)!.1 > 0.0f32, "early kill: {victim.id}")
+        }
+    }
+    rig.server.barrier()
+    for i in 0..owners.len() {
+        var r = LegacyRandom.from_raw(seeds[i])
+        var cut = LegacyRandom.from_raw(cuts[i])
+        let x = if i == 0 { 1024 } else { 0 }
+        for _ in 0..3 * draws {
+            _ = r.next_float()
+        }
+        let seed = rig.server.living_turn(0, owners[i])!.0
+        check(seed == r.raw_seed(), "indirect draws rocket={rocket} owner={i}: {seed} != {r.raw_seed()} from {seeds[i]}")
+        for z in [6, 14, 22] {
+            if z != 6 {
+                let victim = tagged(rig, "victim{i * 1024}_{z}")
+                check(rig.server.living_turn(0, victim.id)!.1 <= 0.0f32, "missing deferred hit rocket={rocket} x={x} z={z}")
+            }
+            var removed = true
+            for _ in 0..draws {
+                removed = cut.next_float() < 0.5f32 and removed
+            }
+            let dropped = answer(mut rig, "execute if entity @e[type=item,x={x + 5},y=-62,z={z - 1},dx=2,dy=4,dz=2,nbt=\{Item:\{id:\"minecraft:stone\"\}\}]").contains("Test passed")
+            check(dropped != removed, "wrong indirect drop rocket={rocket} x={x} z={z} dropped={dropped} cut={cuts[i]}")
+        }
+    }
+    stopped(mut rig)
+}
+
+fn shooter_effects(v: Vanilla, rsa: RsaKey) {
+    let gear = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:equipment_drops", #"[{enchanted:"attacker",effect:{type:"minecraft:remove_binomial",chance:0.5f}}]"#)
+    indirect_draws(gear, rsa, false)
+    indirect_draws(gear, rsa, true)
+    var enchanted = with_enchantment_effect(gear, "minecraft:thorns", "minecraft:post_attack", #"[{enchanted:"victim",affected:"attacker",effect:{type:"minecraft:run_function",function:"test:struck"}},{enchanted:"victim",affected:"attacker",effect:{type:"minecraft:explode",damage_type:"minecraft:magic",radius:1.0f,block_interaction:"none",small_particle:{type:"minecraft:explosion"},large_particle:{type:"minecraft:explosion_emitter"},sound:"minecraft:entity.generic.explode"}}]"#)
+    enchanted.world.functions.files.push((Identifier { namespace: "test", path: "struck" }, String("tag @s add struck")))
+    let (made, players) = split_players(enchanted, rsa, "cal1580-gear")
+    var rig = made
+    rig.console("item replace entity @a weapon.mainhand with diamond_sword[enchantments=\{\"minecraft:sharpness\":1\}]")
+    // This coordinator command runs on the fourth tick, after the cut
+    // and before the arrows. Live equipment would give all three drops.
+    rig.console("setblock 8 -61 0 redstone_block")
+    rig.console("setblock 8 -60 0 activator_rail[powered=true]")
+    rig.console(String(#"summon command_block_minecart 8.5 -59.5 0.5 {Command:"item replace entity @a weapon.mainhand with dirt"}"#))
+    rig.tick_n(3)
+    var seeds = List<i64>()
+    for id in players {
+        seeds.push(rig.server.living_turn(0, id)!.0)
+    }
+    // Each kill has one nonzero slot, hence one draw. Its item drops
+    // exactly when that draw is not removed by the enchantment.
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        for z in [4, 8, 12] {
+            rig.console("summon pig {x + 5} -60 {z} \{NoAI:1b,Health:1f,DeathLootTable:\"minecraft:empty\",equipment:\{head:\{id:\"minecraft:stone\",count:1\}\},drop_chances:\{mainhand:0f,offhand:0f,feet:0f,legs:0f,chest:0f,head:1f,body:0f,saddle:0f\}\}")
+            rig.console("summon arrow {x + 4} -59.5 {z} \{Owner:{player_owner(name)},Motion:[1.5d,0d,0d]\}")
+        }
+    }
+    before_delivery(mut rig)
+    for i in 0..players.len() {
+        let seed = rig.server.living_turn(0, players[i])!.0
+        check(seed == seeds[i], "remote drops drew before delivery: {seed}, {seeds[i]}")
+    }
+    rig.server.barrier()
+    for name in ["West", "East"] {
+        let hand = answer(mut rig, "data get entity {name} SelectedItem")
+        check(hand.contains("minecraft:dirt"), "equipment did not change after the cut: {hand}")
+    }
+    for i in 0..players.len() {
+        var r = LegacyRandom.from_raw(seeds[i])
+        let x = if i == 0 { 1024 } else { 0 }
+        for z in [4, 8, 12] {
+            let kept = r.next_float() < 0.5f32
+            let dropped = rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item" and (row.0.x - f64(x + 5)).abs() < 1.0 and (row.0.z - f64(z)).abs() < 1.0)
+            check(dropped != kept, "drop {x} {z}: {dropped}, expected kept={kept}")
+        }
+        check(rig.server.living_turn(0, players[i])!.0 == r.raw_seed(), "wrong draw count for {i}")
+    }
+    for (x, name) in [(0, "East"), (1024, "West")] {
+        rig.console("summon pig {x + 5} -60 16 \{NoAI:1b,equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":1\}\}\}\}\}")
+        rig.console("summon arrow {x + 4} -59.5 16 \{Owner:{player_owner(name)},Motion:[1.5d,0d,0d]\}")
+    }
+    before_delivery(mut rig)
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 == 20.0f32, "early enchantment explosion")
+    }
+    rig.server.barrier()
+    for id in players {
+        check(rig.server.living_turn(0, id)!.1 < 20.0f32, "missing enchantment explosion on {id}")
+    }
+    for name in ["West", "East"] {
+        let tags = answer(mut rig, "tag {name} list")
+        check(tags.contains("struck"), "missing function: {tags}")
+    }
+    stopped(mut rig)
+}
+
+fn dimension_pearls(v: Vanilla, rsa: RsaKey) {
+    let (made, players) = split_players(v, rsa, "cal1580-dimension-pearls")
+    var rig = made
+    rig.console("execute in minecraft:the_nether run fill -1 64 -1 4 67 1 air")
+    rig.console("execute in minecraft:the_nether run fill -1 64 -1 4 64 1 stone")
+    rig.console("execute in minecraft:the_nether run tp West 0.5 65 0.5")
+    rig.accept_pending(0)
+    rig.send(0, packet(ServerboundPlayerLoaded {}, State.Play))
+    rig.console("tp East 0.5 -60 0.5")
+    rig.accept_pending(1)
+    rig.tick_n(2)
+    check(rig.server.entity_region(0, players[1]) == none and rig.server.entity_region(1, players[0]) == none, "expected one region per level")
+    rig.console("execute in minecraft:the_nether run summon pig 3 65 0 \{NoAI:1b,Tags:[\"away\"],UUID:[I;96,1,1,1]\}")
+    rig.console("summon pig 3 -60 0 \{NoAI:1b,Tags:[\"here\"],UUID:[I;97,1,1,1]\}")
+    rig.console("summon ender_pearl 6.5 -59 8.5 \{Owner:{player_owner("West")},Motion:[0d,-2d,0d]\}")
+    rig.console("summon ender_pearl 8.5 -59 8.5 \{Owner:[I;96,1,1,1],Motion:[0d,-2d,0d]\}")
+    rig.console("summon ender_pearl 10.5 -59 8.5 \{Owner:[I;97,1,1,1],Motion:[0d,-2d,0d]\}")
+    rig.console("summon ender_pearl 12.5 -59 8.5 \{Owner:{player_owner("East")},Motion:[0d,-2d,0d]\}")
+    before_delivery(mut rig)
+    check(rig.server.living_turn(1, players[0])!.2 == 0.5, "early cross-level player")
+    check(answer(mut rig, "execute in minecraft:the_nether if entity @e[tag=away,distance=..200]").contains("Test passed"), "early cross-level pig")
+    let local = (tagged(rig, "here").x, rig.server.living_turn(0, players[1])!.2)
+    check(local == (10.5, 12.5), "delayed local pearl: {local}")
+    rig.server.barrier()
+    let (_, hp, x, _) = rig.server.living_turn(0, players[0])!
+    check(x == 6.5 and hp == 15.0f32, "cross-level player: {x} {hp}")
+    check(tagged(rig, "away").x == 8.5, "missing cross-level pig")
+    stopped(mut rig)
+}
+
+fn player_pearls(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, "cal1580-pearl", "First")
+    var rig = made
+    rig.console("gamerule spawn_mobs false")
+    // Enter before the second player, so the pearl lands before their turn.
+    rig.console("summon ender_pearl 8.5 -59 8.5 \{Tags:[\"waiting\"],NoGravity:1b,Owner:{player_owner("Later")}\}")
+    let b = rig.join("Later")
+    rig.console("gamemode survival @a")
+    rig.console("tp First 0.5 -60 0.5")
+    rig.accept_pending(a)
+    rig.console("tp Later 1024.5 -60 0.5")
+    rig.accept_pending(b)
+    rig.tick_n(3)
+    rig.console("summon oak_boat 0.5 -60 0.5")
+    rig.console("ride First mount @e[type=oak_boat,limit=1]")
+    rig.console("summon ender_pearl 1032.5 -59 8.5 \{Owner:{player_owner("First")},Motion:[0d,-2d,0d]\}")
+    rig.console("data merge entity @e[tag=waiting,limit=1] \{Motion:[0d,-2d,0d]\}")
+    let first = rig.clients[a].id
+    let later = rig.clients[b].id
+    before_delivery(mut rig)
+    let (_, hp, x, ride) = rig.server.living_turn(0, first)!
+    let (_, other, y, _) = rig.server.living_turn(0, later)!
+    check(ride != none and x < 5.0 and hp == 20.0f32, "early dismount or landing: {ride} {x} {hp}")
+    check(y > 1020.0 and other == 20.0f32, "early landing before player turn: {y} {other}")
+    rig.server.barrier()
+    for (id, expected) in [(first, 1032.5), (later, 8.5)] {
+        let (_, health, landed, mount) = rig.server.living_turn(0, id)!
+        check(mount == none and landed == expected and health == 15.0f32, "landing {id}: {landed} {health} {mount}")
+    }
+    stopped(mut rig)
+}
+
+// Compare against the same shooters with misses. The trace is taken at
+// the end of each mob's turn, before any remote draw or hurt is delivered.
+fn remote_hits(v: Vanilla, rsa: RsaKey, hit: bool) -> List<i64> {
+    let (made, west) = one_player(v, rsa, "cal1580-remote", "West")
+    var rig = made
+    let east = rig.join("East")
+    rig.server.seed_entities(715)
+    rig.server.reseed_levels(0, 197)
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    rig.console("gamerule spawn_mobs false")
+    // Test the bolt hit, not a later turn stepping into a newly lit block.
+    rig.console("gamerule fire_spread_radius_around_player 0")
+    rig.console("difficulty normal")
+    rig.console("time set midnight")
+    rig.console("gamemode survival @a")
+    rig.console("tp West 0 -60 0")
+    rig.accept_pending(west)
+    rig.console("tp East 1024 -60 0")
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    // Hold East behind more worker waves than the entire West queue.
+    // West's projectiles now hit before East's shooters and both area
+    // recipients tick, and East's hit after West has finished.
+    for i in 0..16 {
+        rig.console("summon pig {1034 + i % 4 * 2} -60 {20 + i / 4 * 2} \{NoAI:1b\}")
+    }
+    for x in [0, 1024] {
+        rig.console("summon frostbite {x + 2} -60 2 \{NoAI:1b,UUID:[I;81,1,1,{x}],Tags:[\"ice{x}\"],equipment:\{head:\{id:\"minecraft:iron_helmet\"\}\}\}")
+        rig.console("summon zombie {x + 2} -60 4 \{NoAI:1b,UUID:[I;82,1,1,{x}],Tags:[\"spit{x}\"],equipment:\{head:\{id:\"minecraft:iron_helmet\"\}\}\}")
+        rig.console("summon pig {x + 3} -60 6 \{NoAI:1b,Tags:[\"splash{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 9 \{NoAI:1b,Tags:[\"blast{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 18 \{NoAI:1b,Tags:[\"bite{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 20 \{NoAI:1b,Tags:[\"burst{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 25 \{NoAI:1b,Tags:[\"roar{x}\"]\}")
+        rig.console("summon cow {x + 3} -60 27 \{NoAI:1b,Tags:[\"bolt{x}\"]\}")
+        rig.console("summon armor_stand {x + 3} -60 23 \{UUID:[I;83,1,1,{x}],Tags:[\"stand{x}\"]\}")
+    }
+    rig.tick()
+    let before = rig.server.take_trace()
+    var shooters = List<i32>()
+    var stands = List<i32>()
+    var crossing_ids = List<i32>()
+    for x in [0, 1024] {
+        for (p, _, _, _, _) in rig.server.entity_turns(0) {
+            if p.tags.contains("ice{x}") or p.tags.contains("spit{x}") {
+                shooters.push(p.id)
+            }
+            if p.tags.contains("stand{x}") {
+                stands.push(p.id)
+            }
+            if p.tags.contains("bite{x}") or p.tags.contains("burst{x}") or p.tags.contains("roar{x}") or p.tags.contains("bolt{x}") {
+                crossing_ids.push(p.id)
+            }
+        }
+        let y = 1024 - x
+        let vx = if hit { 1.5 } else { -1.5 }
+        for z in 10..18 {
+            rig.console("summon villager {y + 5} -60 {z} \{NoAI:1b,Health:1f\}")
+            rig.console("summon ice_ball {y + 4} -59.5 {z} \{Owner:[I;81,1,1,{x}],Motion:[{vx}d,0d,0d]\}")
+        }
+        rig.console("summon pig {y + 5} -60 5 \{NoAI:1b,Tags:[\"thorn{y}\"],equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}")
+        rig.console("summon llama_spit {y + 4} -59.5 5 \{Owner:[I;82,1,1,{x}],Motion:[{vx}d,0d,0d]\}")
+        let player = player_owner(if x == 0 { "West" } else { "East" })
+        for (z, owner) in [(21, "[I;83,1,1,{x}]"), (24, player)] {
+            rig.console("summon pig {y + 5} -60 {z} \{NoAI:1b,equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}")
+            rig.console("summon arrow {y + 4} -59.5 {z} \{Owner:{owner},Motion:[{vx}d,0d,0d]\}")
+        }
+        rig.console("tp @e[tag=bite{x}] {y + 21} -60 5")
+        rig.console("tp @e[tag=burst{x}] {y + 22} -60 16")
+        rig.console("tp @e[tag=roar{x}] {y + 22} -60 25")
+        rig.console("tp @e[tag=bolt{x}] {y + 4} -60 29")
+        rig.console("summon ravager {y + 25} -60 25 \{RoarTick:11\}")
+        rig.console("summon lightning_bolt {y + 4} -60 29")
+        rig.console("summon evoker_fangs {y + 21} -60 5 \{Warmup:-7\}")
+        rig.console("summon firework_rocket {y + 22} -59 16 \{LifeTime:0,FireworksItem:\{id:\"minecraft:firework_rocket\",count:1,components:\{\"minecraft:fireworks\":\{explosions:[\{shape:\"small_ball\"\}]\}\}\}\}")
+        rig.console("tp @e[tag=splash{x}] {y + 10} -60 6")
+        rig.console("tp @e[tag=blast{x}] {y + 13} -60 12")
+        rig.console("summon splash_potion {y + 10} -59 6 \{Motion:[0d,-2d,0d],Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:harming\"\}\}\}\}")
+        rig.console("summon tnt {y + 14} -60 12 \{fuse:1s,explosion_power:1f\}")
+    }
+    check(shooters.len() == 4, "missing shooters: {shooters}")
+    check(stands.len() == 2 and crossing_ids.len() == 8, "missing remote recipients")
+    before_delivery(mut rig)
+    let trace = rig.server.take_trace()
+    var seeds = List<i64>()
+    let players = [rig.clients[west].id, rig.clients[east].id]
+    for id in stands {
+        seeds.push(rig.server.living_turn(0, id)!.0)
+    }
+    for id in players {
+        let (seed, hp, _, _) = rig.server.living_turn(0, id)!
+        check(hp == 20.0f32, "player {id} took thorns before delivery: {hp}")
+        seeds.push(seed)
+    }
+    for id in crossing_ids {
+        let state = rig.server.living_turn(0, id)!
+        check(state.1 == 10.0f32, "early area damage: {id} {state}")
+    }
+    rig.server.barrier()
+    for i in 0..stands.len() {
+        let stand = rig.server.living_turn(0, stands[i])!
+        let player = rig.server.living_turn(0, players[i])!
+        check((stand.0 != seeds[i]) == hit, "stand {i} retaliation draw: {stand}")
+        check((player.0 != seeds[i + 2] and player.1 < 20.0f32) == hit, "player {i} retaliation: {player}")
+    }
+    var order = Map<i32, usize>()
+    for line in trace.lines() {
+        let fields = line.split(" ")
+        if fields.len() == 26 {
+            let pos = order.len()
+            order.insert(i32.parse(fields[1])!, pos)
+        }
+    }
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains("thorn0") {
+            check(order[p.id] < order[shooters[2]], "East shooter ran ahead of the West projectiles")
+        }
+    }
+    for id in shooters {
+        seeds.push(traced_seed(trace, id))
+    }
+    for x in [0, 1024] {
+        just_hurt(mut rig, "splash{x}")
+        just_hurt(mut rig, "blast{x}")
+        just_hurt(mut rig, "bite{x}")
+        just_hurt(mut rig, "burst{x}")
+        just_hurt(mut rig, "roar{x}")
+        just_hurt(mut rig, "bolt{x}")
+        if not hit {
+            continue
+        }
+        just_hurt(mut rig, "spit{x}")
+        var r = LegacyRandom.from_raw(traced_seed(before, shooters[if x == 0 { 0 } else { 2 }]))
+        let y = 1024 - x
+        var converted = 0
+        for z in 10..18 {
+            let expected = not r.next_boolean()
+            let found = rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:zombie_villager" and (row.0.x - f64(y + 5)).abs() < 1.0 and (row.0.z - f64(z) - 0.5).abs() < 0.5)
+            check(expected == found, "ice ball conversion from {x} at {z}: expected {expected}, got {found}")
+            if found {
+                converted += 1
+            }
+        }
+        check(converted > 0 and converted < 8, "conversion did not advance")
+    }
+    stopped(mut rig)
+    return seeds
+}
+
+fn projectiles(v: Vanilla, rsa: RsaKey) {
+    let (made, a) = one_player(v, rsa, "cal1580-shots", "Left")
+    var rig = made
+    let b = rig.join("Right")
+    rig.server.seed_entities(316)
+    rig.server.reseed_levels(0, 197)
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival @a")
+    rig.console("tp Left 0.5 -60 0.5")
+    rig.accept_pending(a)
+    rig.console("tp Right 1024.5 -60 0.5")
+    rig.accept_pending(b)
+    rig.tick_n(3)
+    rig.console("difficulty hard")
+    rig.console("time set midnight")
+    rig.console("item replace entity @a armor.chest with diamond_chestplate[enchantments=\{\"minecraft:thorns\":7\}]")
+    for x in [0, 1024] {
+        let y = 1024 - x
+        rig.console("summon drowned {x + 2} -60 2 \{NoAI:1b,UUID:[I;91,1,1,{x}],Tags:[\"d{x}\"]\}")
+        rig.console("summon villager {y + 5} -60 2 \{NoAI:1b,Health:1f\}")
+        rig.console("summon trident {y + 4} -59.5 2 \{Owner:[I;91,1,1,{x}],Motion:[1.5d,0d,0d],item:\{id:\"minecraft:trident\",count:1\}\}")
+        rig.console("summon pig {y + 5} -60 5 \{NoAI:1b,Tags:[\"thorn{x}\"],equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:thorns\":7\}\}\}\}\}")
+        rig.console("summon arrow {y + 4} -59.5 5 \{Owner:[I;91,1,1,{x}],Motion:[1.5d,0d,0d]\}")
+        rig.console("summon zombie {x + 10} -60 2 \{NoAI:1b,UUID:[I;92,1,1,{x}],Tags:[\"z{x}\"]\}")
+        rig.console("summon arrow {y + 1} -59.5 0 \{Owner:[I;92,1,1,{x}],Motion:[-1.5d,0d,0d]\}")
+        rig.console("summon ender_pearl {y + 8} -59 8 \{Owner:[I;93,1,1,{x}],Motion:[0d,-2d,0d]\}")
+        rig.console("summon ender_pearl {x + 9} -59 8 \{Owner:[I;94,1,1,{x}],Motion:[0d,-2d,0d]\}")
+    }
+    // Teleport clears motion. Only a local recipient gets its gravity step
+    // after landing; a remote one must finish its turn before delivery.
+    for x in [0, 1024] {
+        rig.console("summon pig {x + 7} -60 7 \{UUID:[I;93,1,1,{x}],Tags:[\"p{x}\"]\}")
+        rig.console("summon pig {x + 9} -60 7 \{UUID:[I;94,1,1,{x}],Tags:[\"local{x}\"]\}")
+    }
+    rig.tick()
+    for x in [0, 1024] {
+        var converted = false
+        var taken = false
+        var immediate = false
+        for (p, _, ticks, _, _) in rig.server.entity_turns(0) {
+            if p.tags.contains("p{x}") {
+                taken = p.x == f64(1032 - x) + 0.5 and p.y == -59.0 and ticks == 1
+            }
+            if p.tags.contains("local{x}") {
+                immediate = p.x == f64(x + 9) + 0.5 and p.y == -59.0 and ticks == 1
+            }
+            if p.kind == "minecraft:zombie_villager" and (p.x - f64(x + 5)).abs() < 1.0 {
+                converted = true
+            }
+        }
+        let remote = answer(mut rig, "data get entity @e[tag=p{x},limit=1] Motion[1]")
+        let local = answer(mut rig, "data get entity @e[tag=local{x},limit=1] Motion[1]")
+        check(taken and remote.ends_with(": 0.0d"), "pearl from {x} did not land after owner's tick: {remote}")
+        check(immediate and local.contains(": -0."), "local pearl at {x} did not land before owner's tick: {local}")
+        check(converted, "no drowned conversion at {x}")
+        retaliated(mut rig, "d{x}")
+        retaliated(mut rig, "z{x}")
+        let armor = answer(mut rig, "data get entity @e[tag=thorn{x},limit=1] equipment.chest.components.\"minecraft:damage\"")
+        check(armor.ends_with(": 2") or armor.ends_with(": 3"), "no victim wear: {armor}")
+    }
+    // Repeated normal-difficulty kills draw from the cut, not from whichever
+    // drowned has already ticked. Each sender advances its own observation.
+    rig.console("difficulty normal")
+    for x in [0, 1024] {
+        for z in 10..18 {
+            rig.console("summon villager {x + 5} -60 {z} \{NoAI:1b,Health:1f\}")
+            rig.console("summon trident {x + 4} -59.5 {z} \{Owner:[I;91,1,1,{1024 - x}],Motion:[1.5d,0d,0d],item:\{id:\"minecraft:trident\",count:1\}\}")
+        }
+    }
+    rig.tick()
+    for x in [0, 1024] {
+        var conversions = 0
+        for (p, _, _, _, _) in rig.server.entity_turns(0) {
+            if p.kind == "minecraft:zombie_villager" and p.z >= 10.0 and (p.x - f64(x + 5)).abs() < 1.0 {
+                conversions += 1
+            }
+        }
+        check(conversions > 0 and conversions < 8, "normal conversions at {x}: {conversions}")
+    }
+    rig.console("setblock 7 -61 3 redstone_block")
+    rig.console("setblock 7 -60 3 activator_rail[powered=true]")
+    rig.console(#"summon minecart 7.5 -59.9 3.5 {Tags:["ejector"]}"#)
+    rig.console(#"summon pig 1030 -60 3 {Tags:["ejected"],NoAI:1b}"#)
+    rig.tick()
+    rig.console("ride @e[tag=ejected,limit=1] mount @e[tag=ejector,limit=1]")
+    check(rig.server.entity_turns(0).any(|row| row.0.tags.contains("ejected") and row.3 != none), "pre-cut ride failed")
+    rig.tick()
+    ejected(rig)
+    stopped(mut rig)
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, "{WORLDS}/cal1580-shots", false)
+    let port = server.listen("127.0.0.1", 0)!
+    var reopened = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = reopened.join("Left")
+    let east = reopened.join("Right")
+    reopened.console("tp Right 1024 -60 0")
+    reopened.accept_pending(east)
+    reopened.tick_n(3)
+    ejected(reopened)
+    stopped(mut reopened)
+}
+
+fn profile_samples(path: String) {
+    let text = read_text(path)!!
+    let report = parse(text)!
+    let Json.Array(rows) = report.get("entities")! else panic("missing actor samples")
+    for row in rows {
+        if row.get("type")!.as_str() == some(String("minecraft:pig")) {
+            let calls = row.get("calls")!.as_i64()!
+            check(calls == 2 and row.get("total_ns")!.as_i64()! > 0, "pig samples: {calls}")
+            return
+        }
+    }
+    panic("no profiled pigs")
+}
+
+fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
+    set_workers(threads)
+    let folder = "cal1580-{threads}"
+    let (made, a) = one_player(v, rsa, folder.copy(), String("West"))
+    var rig = made
+    let b = rig.join(String("East"))
+    rig.server.seed_entities(123123)
+    rig.server.reseed_levels(0, 5779)
+    rig.console(String("tp East 1024 -60 0"))
+    rig.accept_pending(b)
+    rig.tick_n(3)
+    let west = rig.server.entity_region(0, rig.clients[a].id)
+    let east = rig.server.entity_region(0, rig.clients[b].id)
+    check(west != none and east != none and west != east, "no live split: {west}, {east}")
+    var results = List<String>()
+    rig.console(String("summon pig 1 -60 1 \{Age:-100,Tags:[\"first\"]\}"))
+    rig.console(String("summon pig 1025 -60 1 \{Age:-200,Tags:[\"second\"]\}"))
+    if threads == 4 {
+        rig.server.start_cli_profile("{WORLDS}/{folder}/actors.json")
+    }
+    step(mut rig, mut results)
+    check(rig.server.mob_turn_width(0) == 2, "two mob-only queues did not simulate together")
+    check(rig.server.mob_views_created(0) == 2, "allocated more than one view per owner")
+    if threads == 4 {
+        profile_samples(rig.server.finish_cli_profile()!)
+    }
+    rig.console(String(#"summon oak_boat 1028 -60 4 {UUID:[I;10,20,30,40],Tags:["root"],Passengers:[{id:"minecraft:pig",NoAI:1b,Tags:["rider"]}]}"#))
+    rig.console(String(#"summon pig 1031 -60 4 {NoAI:1b,Tags:["tied"],leash:{UUID:[I;10,20,30,40]}}"#))
+    for _ in 0..3 {
+        step(mut rig, mut results)
+    }
+    check(age(mut rig, "first").ends_with(": -96") and age(mut rig, "second").ends_with(": -196"), "pig turns")
+    check(rig.server.spawn_masks(0).len() == 3, "missing live category masks")
+    convoy(rig, east)
+    stopped(mut rig)
+    var bytes = saved(folder, 0, "first")
+    bytes.extend(saved(folder, 64, "second"))
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, "{WORLDS}/{folder}", false)
+    let port = server.listen("127.0.0.1", 0)!
+    var reopened = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    reopened.server.seed_entities(991)
+    reopened.server.reseed_levels(0, 5780)
+    let w = reopened.join(String("West"))
+    let e = reopened.join(String("East"))
+    reopened.console(String("tp East 1024 -60 0"))
+    reopened.accept_pending(e)
+    for _ in 0..4 {
+        step(mut reopened, mut results)
+    }
+    let left = reopened.server.entity_region(0, reopened.clients[w].id)
+    let right = reopened.server.entity_region(0, reopened.clients[e].id)
+    check(left != right and right != none, "did not reload split")
+    convoy(reopened, right)
+    var pig = -1
+    for (p, owner, _, _, _) in reopened.server.entity_turns(0) {
+        if p.tags.contains("second") {
+            pig = p.id
+            check(owner == right, "reloaded in wrong region")
+        }
+    }
+    check(pig >= 0, "missing saved pig")
+    reopened.console(String("tp @e[tag=second] 3 -60 1"))
+    reopened.console(String("tp @e[tag=root] 6 -60 4"))
+    reopened.console(String("tp @e[tag=tied] 9 -60 4"))
+    check(reopened.server.entity_region(0, pig) == right, "ownership changed mid-tick")
+    convoy(reopened, right)
+    step(mut reopened, mut results)
+    check(reopened.server.entity_region(0, pig) == left, "pig failed to cross")
+    convoy(reopened, left)
+    check(reopened.server.entity_region(0, reopened.clients[e].id) == right, "layout merged before handoff")
+    callbacks(mut reopened, mut results)
+    reopened.console(String(#"summon cow 8.5 -60 6.5 {InLove:600,Tags:["parent"]}"#))
+    reopened.console(String(#"summon cow 8.8 -60 6.5 {InLove:600,Tags:["parent"]}"#))
+    for _ in 0..80 {
+        step(mut reopened, mut results)
+    }
+    var children = 0
+    for (p, owner, _, _, _) in reopened.server.entity_turns(0) {
+        if p.kind == "minecraft:cow" and not p.tags.contains("parent") {
+            check(owner == left, "calf in wrong region")
+            children += 1
+        }
+    }
+    check(children == 1, "synchronized parents produced {children} calves")
+    cap_crossing(mut reopened, mut results, left!, right!)
+    reopened.console(String("time set midnight"))
+    reopened.server.reseed_levels(0, 1234)
+    var spawned = false
+    let hostile: List<String> = ["minecraft:zombie", "minecraft:skeleton", "minecraft:creeper", "minecraft:spider", "minecraft:slime"]
+    for _ in 0..30 {
+        step(mut reopened, mut results)
+        for (p, owner, _, _, _) in reopened.server.entity_turns(0) {
+            if p.tags.is_empty() and hostile.contains(p.kind) {
+                check(owner != none, "unowned natural spawn")
+                spawned = true
+            }
+        }
+    }
+    check(spawned, "no natural spawns to compare")
+    reopened.console(String("tp East 4 -60 0"))
+    reopened.accept_pending(e)
+    step(mut reopened, mut results)
+    step(mut reopened, mut results)
+    check(reopened.server.entity_region(0, reopened.clients[w].id) == none, "no live merge")
+    convoy(reopened, none)
+    results.push(age(mut reopened, "second"))
+    stopped(mut reopened)
+    return (results, bytes)
+}
+
+fn diagnostics(v: Vanilla, rsa: RsaKey, threads: usize, trace: bool, tape: bool) -> (List<String>, String, String) {
+    set_workers(threads)
+    let (made, _) = one_player(v, rsa, "cal1580-diag", "West")
+    var rig = made
+    let east = rig.join("East")
+    rig.server.seed_entities(1555)
+    rig.server.reseed_levels(0, 915)
+    rig.console("gamerule spawn_mobs false")
+    if trace {
+        rig.server.trace_entities()
+        rig.server.trace_mob_controls()
+    }
+    if tape {
+        rig.server.tape_levels()
+    }
+    var results = List<String>()
+    rig.console("tp East 1024 -60 0")
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    for x in [0, 1024] {
+        rig.console("summon villager {x + 2} -60 2")
+        rig.console("summon pig {x + 5} -60 2 \{equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1\}\}\}")
+        rig.console("summon pig {x + 7} -60 2")
+    }
+    for _ in 0..12 {
+        step(mut rig, mut results)
+        check(rig.server.mob_turn_width(0) == 2, "diagnostics bypassed a worker wave")
+        let (builds, rows) = rig.server.mob_turn_cost(0)
+        check(builds == 1 and rows <= 36, "mixed turn costs: {builds} builds, {rows} rows")
+    }
+    rig.console("tp East 4 -60 0")
+    rig.accept_pending(east)
+    for _ in 0..8 {
+        step(mut rig, mut results)
+    }
+    check(rig.server.entity_region(0, rig.clients[east].id) == none, "diagnostic run did not merge")
+    let traced = rig.server.take_trace()
+    let recorded = rig.server.take_tape(false)
+    check(traced.contains("P ") == trace, "missing control trace")
+    check(recorded.contains("entities:") == tape, "missing owner draws")
+    stopped(mut rig)
+    return (results, traced, recorded)
+}
+
+// Each combat entry runs its own worlds in a separate suite process.
+pub fn attack_data() -> (Vanilla, Vanilla, RsaKey) {
+    let v = load_vanilla_data()
+    let wearing = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:1f}}]"#)
+    return (v, wearing, RsaKey.generate(1024))
+}
+
+pub fn species_cases(v: Vanilla, wearing: Vanilla, rsa: RsaKey, threads: usize) {
+    for silent in [false, true] {
+        remote_attack_sound(v, rsa, threads, silent)
+    }
+    for stale in [false, true] {
+        split_catch(v, rsa, threads, stale)
+    }
+    remembered_prey(v, rsa, threads)
+    for kind in ["iron_golem", "bee", "hoglin", "zoglin"] {
+        for blocked in [false, true] {
+            if blocked and kind != "hoglin" and kind != "zoglin" {
+                continue
+            }
+            let control = species_hit(wearing, rsa, threads, kind, blocked, false)
+            let changed = species_hit(wearing, rsa, threads, kind, blocked, true)
+            check(control == changed, "{kind} blocked={blocked}: {control} != {changed}")
+            if kind == "iron_golem" {
+                check(control == species_hit(wearing, rsa, threads, kind, false, true, false), "golem lost attack hand")
+            }
+        }
+    }
+}
+
+pub fn melee_cases(v: Vanilla, wearing: Vanilla, rsa: RsaKey, threads: usize) {
+    remote_smash_origin(v, rsa, threads)
+    for mode in ["mob", "player", "stale"] {
+        split_smash(v, rsa, threads, mode)
+    }
+    replaced_strikers(wearing, rsa, threads)
+    for kind in ["guardian", "goat", "nautilus"] {
+        let control = crossing_callback(v, rsa, threads, kind, false)
+        let changed = crossing_callback(v, rsa, threads, kind, true)
+        check(control == changed, "{kind} motion: {control} != {changed}")
+    }
+    crossing_melee(v, rsa, threads)
+    lethal_strike(v, rsa, threads)
+    for mode in ["remote", "mixed", "stale"] {
+        crossing_strikes(wearing, rsa, threads, mode)
+    }
+}
+
+pub fn wear_cases(wearing: Vanilla, rsa: RsaKey, threads: usize) {
+    trade_wear(wearing, rsa, threads)
+    for mode in ["mending", "clear", "hotbar", "controls", "single", "repeated", "different", "identical"] {
+        split_wear(wearing, rsa, threads, mode)
+    }
+}
+
+pub fn shooter_cases(v: Vanilla, rsa: RsaKey) {
+    discarded_sources(v, rsa)
+    throwable_impacts(v, rsa)
+    detonations(v, rsa)
+    combat_predicates(v, rsa)
+    attached_rocket(v, rsa)
+    remote_criteria(v, rsa)
+    charged_skulls(v, rsa)
+    death_predicates(v, rsa)
+    replay_draws()
+    shooter_effects(v, rsa)
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    lineage(false)
+    lineage(true)
+    crossing()
+    let v = load_vanilla_data()
+    brain_mail(v)
+    let rsa = RsaKey.generate(1024)
+    crossing_mobs(v, rsa)
+    dimension_pearls(v, rsa)
+    pending_impacts(v, rsa, true)
+    pending_impacts(v, rsa, false)
+    pvp(v, rsa, false)
+    pvp(v, rsa, true)
+    crossing_sources(v, rsa)
+    crossing_damage(v, rsa)
+    player_pearls(v, rsa)
+    let (plain, _, _) = diagnostics(v, rsa, 1, false, false)
+    let (traced, lines, _) = diagnostics(v, rsa, 1, true, false)
+    let (taped, _, draws) = diagnostics(v, rsa, 1, false, true)
+    let (both, again, repeated) = diagnostics(v, rsa, 4, true, true)
+    check(plain == traced and plain == taped and plain == both, "diagnostics changed entity results")
+    check(lines == again and draws == repeated, "diagnostic output changed with worker count")
+    let control = remote_hits(v, rsa, false)
+    let hits = remote_hits(v, rsa, true)
+    check(control == hits, "remote hit changed a shooter before delivery: {control}, {hits}")
+    projectiles(v, rsa)
+    let (one, saved_one) = live(v, rsa, 1)
+    markers()
+    let (many, saved_many) = live(v, rsa, 4)
+    markers()
+    set_workers(original)
+    check(one.len() == many.len(), "different number of ticks")
+    for i in 0..one.len() {
+        check(one[i] == many[i], "tick {i}: 1 worker {one[i]}, 4 workers {many[i]}")
+    }
+    check(saved_one == saved_many, "entity chunk NBT changed with the worker count")
+    println("ok")
+}
