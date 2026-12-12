@@ -62,6 +62,9 @@ import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
+import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
+import plugin.registries.{entry_handle}
+import world.entity_data.{GLOWING_FLAG}
 import plugin.text.{markup as rank_text}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
@@ -705,6 +708,28 @@ fn plugin_player(con: Connection) -> u64 {
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
 }
 
+fn plugin_snapshot(player: mut Player, info: DirectoryInfo, sequence: mut u64, kind: u64) -> EntitySnapshot {
+    // A fresh Player on login or respawn starts without a handle. A transfer clears
+    // it even if the player comes back before the next callback.
+    if player.plugin_entity == 0 {
+        sequence += 1
+        player.plugin_entity = AbiHandle.make(HANDLE_ENTITY, u32.wrap(sequence), u32.wrap(sequence >> 32)).raw
+    }
+    let shared = i32(player.entity_data.byte(SHARED_FLAGS))
+    var flags = 192u32
+    if player.on_ground { flags |= 1 }
+    if shared & CROUCHING_FLAG != 0 { flags |= 2 }
+    if shared & SPRINTING_FLAG != 0 { flags |= 4 }
+    if shared & ON_FIRE_FLAG != 0 { flags |= 8 }
+    if shared & INVISIBLE_FLAG != 0 { flags |= 16 }
+    if shared & GLOWING_FLAG != 0 { flags |= 32 }
+    return EntitySnapshot {
+        entity: player.plugin_entity, kind: kind, uuid_most: info.uuid_most, uuid_least: info.uuid_least,
+        x: info.x, y: info.y, z: info.z, vx: player.vx, vy: player.vy, vz: player.vz,
+        yaw: player.y_rot, pitch: player.x_rot, health: player.entity_data.float(HEALTH), flags: flags,
+    }
+}
+
 fn player_event(key: own String, value: i64) -> List<u8> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(key, Tag.Long(value))
@@ -715,6 +740,7 @@ fn player_event(key: own String, value: i64) -> List<u8> {
 
 struct Player {
     join_sent: bool = false
+    plugin_entity: u64 = 0
     rank: Rank? = none
     session_level: (usize, i32)? = none
     entity_id: i32 = 0
@@ -3529,6 +3555,8 @@ pub struct Network {
     // every connection, as `PacketProcessor` holds them (CAL-150).
     scheduled: Deque<Scheduled> = Deque<Scheduled>()
     joins: u64 = 0
+    plugin_entities: u64 = 0
+    plugin_player_kind: u64 = 0
     // How many times a player has come into a level, which orders each level's players.
     entries: u64 = 0
     level_name: String = "world"
@@ -17977,7 +18005,7 @@ impl Network {
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), yaw: c.player.y_rot, pitch: c.player.x_rot, abilities: plugin_abilities(c.player.abilities) })
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), yaw: c.player.y_rot, pitch: c.player.x_rot })
                 if joins { online_slots.push(slot) }
             }
         }
@@ -17992,8 +18020,16 @@ impl Network {
             for r in layout.regions {
                 for slot in r.slots { owners.insert(slot, r.id) }
             }
+            // Only region callbacks can read entities. Skip snapshots on net and global ticks.
+            if self.plugin_player_kind == 0 {
+                self.plugin_player_kind = entry_handle(REGISTRY_ENTITY_TYPE, player_kind()).raw
+            }
             for i in 0..online.len() {
                 online[i].region = owners.get(online_slots[i]) ?? 0
+                if let c = mut self.connections[online_slots[i]] {
+                    online[i].abilities = plugin_abilities(c.player.abilities)
+                    online[i].snapshot = plugin_snapshot(mut c.player, online[i].info, mut self.plugin_entities, self.plugin_player_kind)
+                }
             }
         }
         return Shared(online)
@@ -26407,6 +26443,7 @@ impl Network {
             con.player.entered_nether = some((con.player.x, con.player.y, con.player.z))
         }
         con.player.dim = to
+        con.player.plugin_entity = 0
         self.teleport_by(mut con, x, y, z, y_rot, x_rot, relatives)
         // The provider reads the absolute position and rotation computed by teleport_by.
         if provider { self.send_commands(mut con) }
@@ -122408,6 +122445,38 @@ fn plugin_session_game_rule_feedback() {
     var reader = Reader.new(sender.carried.captured[0].copy())
     assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
     assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("commands.gamerule.set"))
+}
+
+@test
+fn plugin_entity_lifetime() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.carried.adopting = true
+    server.enter_level(mut c)
+    let kind = entry_handle(REGISTRY_ENTITY_TYPE, player_kind()).raw
+    let info = DirectoryInfo { uuid_most: 1, uuid_least: 2 }
+    var sequence = 0u64
+    c.player.vx = 0.5
+    c.player.on_ground = true
+    c.player.entity_data.set_flag(SHARED_FLAGS, SPRINTING_FLAG, true)
+    let first = plugin_snapshot(mut c.player, info, mut sequence, kind)
+    assert(first.flags == 197 and first.vx == 0.5 and first.health == c.player.entity_data.float(HEALTH))
+    server.change_dimension(mut c, 0, 9.0, 64.0, 8.0, 0.0f32, 0.0f32)
+    assert(plugin_snapshot(mut c.player, info, mut sequence, kind).entity == first.entity)
+    server.change_dimension(mut c, 1, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+    assert(c.player.plugin_entity == 0)
+    server.change_dimension(mut c, 0, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+    let back = plugin_snapshot(mut c.player, info, mut sequence, kind)
+    assert(back.entity != first.entity)
+    c.player = respawned_player(c.player, c.information.copy(), LegacyRandom.new(0), 0, true, false)
+    let respawn = plugin_snapshot(mut c.player, info, mut sequence, kind)
+    assert(respawn.entity != back.entity and respawn.entity != first.entity)
+    var rejoined = Player { entity_id: c.player.entity_id, entity_data: player_data() }
+    let next = plugin_snapshot(mut rejoined, info, mut sequence, kind)
+    assert(next.entity != respawn.entity and next.entity != first.entity)
 }
 
 @test

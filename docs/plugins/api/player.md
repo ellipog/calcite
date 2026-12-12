@@ -420,7 +420,7 @@ Returns 0 on success.
 
 ## player_entity
 
-A player's entity, so the entity functions (healing, effects, damage, NBT, velocity) work on players too. The handle lasts while the player stays in the world: respawning or changing worlds makes a new one.
+Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. Other entity calls may return `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

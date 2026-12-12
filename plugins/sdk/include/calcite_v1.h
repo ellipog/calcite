@@ -1085,9 +1085,8 @@ CALCITE_V1_IMPORT("player_set_prefix") int32_t calcite_v1_player_set_prefix(uint
 CALCITE_V1_IMPORT("player_set_op_level") int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
 /* Queue removal of your override, restoring the current persistent operator level. (ID 143) */
 CALCITE_V1_IMPORT("player_clear_op_level") int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
-/* A player's entity, so the entity functions (healing, effects, damage, NBT, velocity) work on
- * players too. The handle lasts while the player stays in the world: respawning or changing worlds
- * makes a new one. (ID 144)
+/* Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or
+ * disconnecting invalidates the handle. Other entity calls may return `unsupported`. (ID 144)
  */
 CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 /* A player's abilities: whether they may fly and are flying, whether they're invulnerable, and
