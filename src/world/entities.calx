@@ -37,6 +37,7 @@ import world.arrow.{Arrow, BlockStruck, OwnerView, Target}
 import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
 import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, push_between}
 import server.log.{Entry}
+import std.time.{Instant}
 import world.uuids.{uuid_of}
 import world.event_source.{EventSource, Landing}
 import world.brain.{Behavior, Deed, GlobalPos, activity_name, ITEM, MEMORY_HUNTED_RECENTLY, MEMORY_HURT_BY, MEMORY_HURT_BY_ENTITY, MEMORY_INTERACTION_TARGET, MEMORY_LOOK_TARGET, MEMORY_NEAREST_LIVING_ENTITIES, MEMORY_NEAREST_VISIBLE_PLAYER, MEMORY_WALK_TARGET, Told, Near, OTHER, PLAYER, Tracker}
@@ -53,7 +54,7 @@ import world.falling_block.{FallingBlock}
 import world.boat.{Boat}
 import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
 import world.tnt.{PrimedTnt}
-import world.damage.{Aim, DamageTypes, NO_WOLF_RETALIATION}
+import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
 import world.entity_data.{FALL_FLYING_FLAG, INVISIBLE_FLAG, POSE_ID, SHARED_FLAGS, STANDING, TICKS_FROZEN, Value}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
@@ -88,7 +89,7 @@ import world.pos.{BlockPos, ChunkPos}
 import world.vibrations.{EntityListener}
 import std.panic.{pop_context, push_context_values}
 import world.lodestone.{TrackerTick, lodestone_tick}
-import world.loot.{Asks, LootEntity}
+import world.loot.{Asks, Attacked, LootEntity}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.placing.{stack_item}
@@ -512,11 +513,21 @@ struct EntityStore {
 
 struct MobEffect {
     at: usize
+    sample: ((i32, i32, i32), u64)? = none
     pause: MobPause?
     sounds: List<EntitySound>
     shown: List<Shown>
     after: List<usize>
     ticking: (i32, i32?)?
+}
+
+pub enum ShooterEffect {
+    Draws(usize)
+    SelfDamage(String, f32, f32)
+    Retaliate(Damage, LootEntity, Tag?, f32, f32)
+    Player(i32, String, f32, f32)
+    Apply(i32, Attacked, i32?)
+    Broken(Tag)
 }
 
 pub enum EntityMail {
@@ -525,20 +536,30 @@ pub enum EntityMail {
     Heal(i32)
     Wear(i32, i32)
     Mount(i32, i32, bool)
+    Pearl(usize, i32, (i64, i64), (f64, f64, f64))
+    Shooter(i32, (i64, i64), Box<ShooterEffect>)
 }
 
 impl EntityStore {
-    fn tick_props(mut self, prefix: List<(usize, bool)>) {
+    fn tick_props(mut self, prefix: List<(usize, bool)>, profile: bool) -> List<(i32, u64)> {
+        var samples = List<(i32, u64)>()
         for (i, ticks) in prefix {
             if ticks {
                 if let row = mut self.rows[i] {
                     if let Entity.Prop(p) = mut row.value {
-                        p.tick()
+                        if profile {
+                            let start = unsafe { Instant.now() }
+                            p.tick()
+                            samples.push((p.body.id, unsafe { Instant.now() }.nanos_since(start)))
+                        } else {
+                            p.tick()
+                        }
                     }
                 }
             }
             self.cursor += 1
         }
+        return samples
     }
 }
 
@@ -575,6 +596,9 @@ pub struct Entities {
     width: usize = 1
     running: usize? = none
     reading: bool = false
+    // Arrow callbacks run after close_cut. Keep just their remote cause
+    // frozen for nested damage, loot and game-event queries.
+    shot_cause: usize? = none
     departed: List<(i32, usize, (i64, i64))> = List<(i32, usize, (i64, i64))>()
     at: Map<i32, usize> = Map<i32, usize>()
     by_uuid: Map<(i64, i64), i32> = Map<(i64, i64), i32>()
@@ -1028,7 +1052,7 @@ impl Entities {
     // (commands, saves, tracking) runs between turns and sees committed state.
     fn source(self, i: usize) -> usize {
         let k = self.home[i]
-        if self.reading and self.running != some(k) {
+        if (self.reading and self.running != some(k)) or self.shot_cause == some(i) {
             return self.width + k
         }
         return k
@@ -1073,6 +1097,19 @@ impl Entities {
 
     pub fn sender(self) -> usize? {
         return self.running
+    }
+
+    pub fn observe_cause(mut self, id: i32?) {
+        self.shot_cause = none
+        if let cause = id {
+            if self.running != none and self.owner_slot(cause) != self.running {
+                self.shot_cause = self.at.get(cause)
+            }
+        }
+    }
+
+    pub fn frozen_cause(self, id: i32) -> bool {
+        return self.shot_cause != none and self.shot_cause == self.at.get(id)
     }
 
     pub fn mail(mut self, note: own EntityMail) {
@@ -1163,42 +1200,71 @@ impl Entities {
         return a.living.body.vehicle == none and a.living.body.passengers.is_empty() and a.species != CREAKING and blocks.ticks_entities(pos.x, pos.z)
     }
 
-    fn take_store(mut self, k: usize) -> EntityStore {
-        self.stores.push(EntityStore())
-        self.stores.swap(k, self.stores.len() - 1)
-        return self.stores.pop()!
+    // Resolve neighbors against the one cut, with this owner's latest rows
+    // and section index. Only the prepared mob moves to the worker. It never
+    // needs a replica of the directory, the frozen rows or the tick queues.
+    pub fn lend_turn<B: EntityTicking + MobLight, W: Wearing>(mut self, k: usize, ctx: mut Entities, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>) -> usize {
+        self.begin_owner(k)
+        self.read_cut(k)
+        while self.scheduled(self.cursor) == none {
+            self.cursor += 1
+        }
+        let id = self.scheduled(self.cursor)!
+        self.cursor += 1
+        let i = self.at[id]
+        var row = self.stores[k].rows[self.offset[i]].take()!
+        if let Entity.Mob(a) = mut row.value {
+            if self.prepare_mob(mut a, true, false, lf, f, blocks, items, players) != none {
+                panic("unready mob turn")
+            }
+        } else {
+            panic("not a mob turn")
+        }
+        self.close_cut(k)
+        self.end_owner()
+        if ctx.home.is_empty() {
+            ctx.home.push(0)
+            ctx.offset.push(0)
+            ctx.stores[0].worker = true
+            ctx.running = some(0)
+        }
+        ctx.stores[0].rows.push(some(row))
+        ctx.ticking = some((id, none))
+        ctx.sensor_range = self.sensor_range
+        ctx.crossbow_sounds = self.crossbow_sounds
+        ctx.shown.clear()
+        ctx.shown_after.clear()
+        ctx.shown_by.clear()
+        if ctx.sent_seen != self.sent_seen {
+            ctx.sent_seen = self.sent_seen
+            ctx.path_types = PathTypeCache()
+        }
+        return i
     }
 
-    // Copy the lookup and spatial indexes, not the live entities. Only k's
-    // actual rows move into this context. All other reads use the tick cut.
-    pub fn lend_turn(mut self, k: usize) -> Box<Entities> {
-        var held = List<EntityStore>()
-        while let store = self.stores.pop() {
-            held.push(store)
-        }
-        var ctx = Box(self.copy())
-        while let store = held.pop() {
-            self.stores.push(store)
-        }
-        for _ in 0..self.width {
-            ctx.value.stores.push(EntityStore())
-        }
-        for j in 0..self.width {
-            ctx.value.stores.push(if j == k { EntityStore() } else { self.stores[self.width + j].copy() })
-        }
-        ctx.value.stores[k] = self.take_store(k)
-        ctx.value.stores[k].worker = true
-        ctx.value.begin_owner(k)
-        return ctx
+    pub fn run_turn<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>) {
+        self.enter(0)
+        var sounds = List<EntitySound>()
+        let row = self.stores[0].rows[0].take()!
+        self.tick_mob_box(0, row, MobStage.Prepared, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+        pop_context()
+        self.framed = false
     }
 
-    pub fn publish_turn(mut self, k: usize, ctx: mut Entities) {
-        ctx.end_owner()
-        self.stores[k] = ctx.take_store(k)
-        self.stores[k].worker = false
-        if self.stores[k].yielded == none {
-            panic("mob turn did not yield")
+    pub fn publish_turn(mut self, k: usize, i: usize, ctx: mut Entities, sample: (i32, i32, i32)?, elapsed: u64) {
+        self.stores[k].rows[self.offset[i]] = ctx.stores[0].rows.pop()!
+        var effect = ctx.stores[0].yielded.take()!
+        effect.value.at = i
+        if let info = sample {
+            effect.value.sample = some((info, elapsed))
         }
+        self.stores[k].yielded = some(effect)
+    }
+
+    pub fn turn_sample(self) -> ((i32, i32, i32), u64)? {
+        let k = self.running else return none
+        let pending = self.stores[k].yielded else return none
+        return pending.value.sample
     }
 
     pub fn yielded_id(self) -> i32? {
@@ -1233,6 +1299,10 @@ impl Entities {
     // Only a prefix with no possible callback is independent. Stop across
     // owners too: a command cart can mount a prop in a later queue.
     pub fn tick_props<B: EntityTicking>(mut self, before: u64, blocks: B) {
+        _ = self.tick_props_timed(before, blocks, false)
+    }
+
+    pub fn tick_props_timed<B: EntityTicking>(mut self, before: u64, blocks: B, profile: bool) -> List<(i32, i32, i32, u64)> {
         var prefixes = List<List<(usize, bool)>>()
         var stop = false
         var any = false
@@ -1268,11 +1338,24 @@ impl Entities {
                 break
             }
         }
+        var out = List<(i32, i32, i32, u64)>()
         if any {
+            var timings = List<List<(i32, u64)>>()
+            for _ in prefixes {
+                timings.push(List<(i32, u64)>())
+            }
             parallel for k in 0usize..prefixes.len() {
-                self.stores[k].tick_props(prefixes[k])
+                timings[k] = self.stores[k].tick_props(prefixes[k], profile)
+            }
+            for samples in timings {
+                for (id, ns) in samples {
+                    if let (kind, cx, cz) = self.type_and_chunk(id) {
+                        out.push((kind, cx, cz, ns))
+                    }
+                }
             }
         }
+        return out
     }
 
     fn scheduled(self, place: usize) -> i32? {
@@ -4815,7 +4898,7 @@ impl Entities {
             return none
         }
         let i = self.at[id]
-        if self.reading and self.running != some(self.home[i]) {
+        if self.source(i) != self.home[i] {
             return none
         }
         var taken_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return none
@@ -15579,9 +15662,18 @@ impl Entities {
     /// The IDs its mobs hold as targets, `getTarget`, and an iron golem's found player, that
     /// aren't in this level, which its level looks for in the others, as a mob's target may be in
     /// another level (CAL-757, CAL-820).
-    pub fn targets_away(self) -> List<i32> {
+    fn away_range(self, only: i32?) -> (usize, usize) {
+        if let id = only {
+            let i = self.at.get(id) else return (0, 0)
+            return (i, i + 1)
+        }
+        return (0, self.home.len())
+    }
+
+    pub fn targets_away(self, only: i32? = none) -> List<i32> {
         var out = List<i32>()
-        for row in 0..self.home.len() {
+        let (first, end) = self.away_range(only)
+        for row in first..end {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Mob(o) = e.value else continue
             for held in [o.target, o.targets.defended()] {
@@ -15597,9 +15689,10 @@ impl Entities {
     /// The UUIDs of the owners of its tame animals and arrows/tridents that aren't a mob or armor
     /// stand here, for the server to look for among the other levels' living entities, as
     /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419).
-    pub fn owners_away(self) -> List<(i64, i64)> {
+    pub fn owners_away(self, only: i32? = none) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
-        for row in 0..self.home.len() {
+        let (first, end) = self.away_range(only)
+        for row in first..end {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             match e.value! {
                 Entity.Mob(o) => {
@@ -16106,6 +16199,8 @@ impl Entities {
                     is_mob = true
                     res = match stage {
                         MobStage.Apply => self.apply_turn(i, mut sounds),
+                        MobStage.AfterRest((entered, bred, stopped)) => self.after_rest(mut a, entered, bred, false, stopped, lf, f, m, blocks, min_y, players, sounds),
+                        MobStage.Prepared => self.tick_prepared(mut a, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds),
                         MobStage.Start(ticks) => self.tick_mob_start_in(mut a, ticks, false, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds),
                         MobStage.StartAfterDespawn => self.tick_mob_start_in(mut a, true, true, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds),
                         MobStage.Used(bred) => self.tick_mob_used_in(mut a, bred, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds),
@@ -16128,6 +16223,14 @@ impl Entities {
                 return
             }
             match res {
+                MobPause.AfterRest(info) => {
+                    bx = self.stores[self.home[i]].rows[self.offset[i]].take()!
+                    stage = MobStage.AfterRest(info)
+                },
+                MobPause.NeedsBase(bred) => {
+                    bx = self.stores[self.home[i]].rows[self.offset[i]].take()!
+                    stage = MobStage.AfterBase(bred)
+                },
                 MobPause.NeedsLevel(bred) => {
                     let next_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
                     bx = next_bx
@@ -16344,6 +16447,13 @@ impl Entities {
 
     // Stage 1: `checkDespawn`, environment/sensor setup, and `tick_start` in place on `a: mut Mob`.
     fn tick_mob_start_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> MobPause {
+        if let pause = self.prepare_mob(mut a, ticks, after_despawn, lf, f, blocks, items, players) {
+            return pause
+        }
+        return self.tick_prepared(mut a, lf, f, m, t, blocks, items, min_y, fast_lava, players, mut sounds)
+    }
+
+    fn prepare_mob<B: EntityTicking + MobLight, W: Wearing>(mut self, a: mut Mob, ticks: bool, after_despawn: bool, lf: LivingFacts, f: Facts, blocks: B, items: W, players: List<Follower>) -> MobPause? {
         let id = a.living.body.id
         if not after_despawn {
             if let lent = self.level_random.take() {
@@ -16357,10 +16467,10 @@ impl Entities {
             if a.check_despawn(self.peaceful, nearest) {
                 a.living.body.removed = true
                 if not ticks {
-                    return MobPause.PutBack((id, true))
+                    return some(MobPause.PutBack((id, true)))
                 }
                 if not a.living.body.passengers.is_empty() {
-                    return MobPause.DespawnRiders((id, a.living.body.passengers.copy()))
+                    return some(MobPause.DespawnRiders((id, a.living.body.passengers.copy())))
                 }
             }
         }
@@ -16392,7 +16502,7 @@ impl Entities {
         }
         if not ticks {
             a.living.body.others.clear()
-            return MobPause.PutBack((id, false))
+            return some(MobPause.PutBack((id, false)))
         }
         a.carries_mob = false
         a.controlled = false
@@ -16584,6 +16694,11 @@ impl Entities {
             none => false,
         }
         a.read_saddle(items)
+        return none
+    }
+
+    fn tick_prepared<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> MobPause {
+        let id = a.living.body.id
         a.settle_growth(f, m, blocks)
         if a.tick_start(lf, f, m, blocks, min_y, mut sounds) {
             let bred = self.keep_shown(id, mut a)
@@ -16638,6 +16753,9 @@ impl Entities {
 
     // Stage 3: `base_tick_rest`, `tick_used`, and spear stabs in place on `a: mut Mob`.
     fn tick_mob_after_base_in<B: CollisionBlocks + EntityTicking + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, a: mut Mob, bred_before: bool, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, items: W, min_y: i32, fast_lava: bool, players: List<Follower>, sounds: mut List<EntitySound>) -> MobPause {
+        if self.stores[0].worker and (a.last_hurt_mob != none or a.stab_due != none) {
+            return MobPause.NeedsBase(bred_before)
+        }
         let id = a.living.body.id
         let crossbows = a.species == PILLAGER or a.species == PIGLIN
         if crossbows {
@@ -16685,7 +16803,7 @@ impl Entities {
         // POI access can load records from disk, and these special turns
         // update shared boss, shoulder or raid state while thinking.
         if let k = self.running {
-            if self.stores[k].worker and (villages or a.brain != none or a.species == ENDER_DRAGON or a.species == PARROT or raider_kind(a.species)) {
+            if self.stores[k].worker and (villages or a.brain != none or a.species == ENDER_DRAGON or a.species == PARROT or raider_kind(a.species) or a.raid != none or a.banner_item >= 0 or a.species == FOX or a.species == SULFUR_CUBE or llama_kind(a.species) or a.species == PANDA or a.species == DOLPHIN) {
                 return MobPause.NeedsLevel(bred_before)
             }
         }
@@ -17198,6 +17316,15 @@ impl Entities {
             a.banner_take = -1
             bred_now = self.take_banner(mut a, item, lf, items, mut sounds) or bred_now
         }
+        if self.stores[0].worker {
+            return MobPause.AfterRest((entered, bred_now, stopped))
+        }
+        return self.after_rest(mut a, entered, bred_now, after_squid, stopped, lf, f, m, blocks, min_y, players, sounds)
+    }
+
+    fn after_rest<B: CollisionBlocks + NavLevel>(mut self, a: mut Mob, entered: bool, bred_now: bool, after_squid: bool, stopped: bool, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32, players: List<Follower>, sounds: List<EntitySound>) -> MobPause {
+        let id = a.living.body.id
+        let brained = a.brain != none
         self.tramples(mut a.living, a.mob_griefing, a.species == BAT)
         if stopped {
             let told = a.told.copy()
@@ -22982,6 +23109,8 @@ fn unbox_entity(bx: own Box<Entity?>) -> Entity {
 // Stage & pause state for zero-move in-place mob ticking inside `Box<Entity?>` (CAL-589).
 enum MobStage {
     Apply
+    Prepared
+    AfterRest((bool, bool, bool))
     Start(bool)
     StartAfterDespawn
     Used(bool)
@@ -23030,6 +23159,8 @@ struct MobDone {
 }
 
 enum MobPause {
+    NeedsBase(bool)
+    AfterRest((bool, bool, bool))
     NeedsLevel(bool)
     PutBack((i32, bool))
     DespawnRiders((i32, List<i32>))
