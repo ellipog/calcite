@@ -3,17 +3,17 @@ module test.client_ids
 
 import json.tree.{Json}
 import nbt.snbt.{parse}
-import nbt.tag.{Accounter, Tag as Nbt}
+import nbt.tag.{Accounter, Tag as Nbt, read_unnamed}
 import pack.resources.{KnownPack}
-import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData}
-import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, Particle, Point, SentAttribute, SentModifier, SoundHolder, SpawnInfo}
+import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, CommandNode, CustomSuggestion, ItemSet, NodeKind, Particle, Point, SentAttribute, SentModifier, SoundHolder, SpawnInfo}
 import protocol.state.{State}
-import protocol.wire.{Reader, Writer}
+import protocol.wire.{Reader, Writer, write_packet}
 import registry.codec.{Codecs}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
@@ -21,6 +21,7 @@ import registry.registry.{Registry, Tag}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, mapped_chunks, plain_chunk}
+import server.commands.{tree}
 import server.configuration.{Configuration}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
 import world.blocks.{STATE_COUNT, first_states}
@@ -81,6 +82,39 @@ fn packets() {
     check(client_packet(ConnHooks(), h, s, play(cursor, [1, 5, 0, 0]), none, none)! == play(cursor, [1, 7, 0, 0]), "server fallback")
     check(client_packet(client(9), h, s, play(cursor, [1, 6, 0, 0]), none, none)! == play(cursor, [1, 6, 0, 0]), "client replaces whole registry")
     check(client_packet(client(200), h, s, recipes(5), none, none)! == recipes(200), "recipe ingredients")
+}
+
+fn command_packet(integer: i32, entity: i32) -> List<u8> {
+    let suggestions = CustomSuggestion { kind: 4, literals: ["one", "two"] }
+    let commands = ClientboundCommands { root: 0, nodes: [
+        CommandNode { kind: NodeKind.Root, children: [1] },
+        CommandNode { kind: NodeKind.Literal("test"), children: [2, 3, 4] },
+        CommandNode { kind: NodeKind.Argument { name: "amount", parser: integer, properties: [1, 0, 0, 0, 12], suggestions: some(suggestions) }, children: [], executable: true },
+        CommandNode { kind: NodeKind.Argument { name: "target", parser: entity, properties: [2], suggestions: none }, children: [], restricted: true, redirect: some(1) },
+        // Even a non-minimal context key VarInt must survive a parser remap unchanged.
+        CommandNode { kind: NodeKind.Argument { name: "context", parser: 7, properties: [152, 0], suggestions: none }, children: [], executable: true },
+    ] }
+    var w = Writer.new()
+    write_packet(commands, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn command_ids() {
+    let packet = command_packet(24, 12)
+    var h = NetHooks()
+    check(h.server_remap.set(REGISTRY_COMMAND_ARGUMENT_TYPE, swap(24, 12)) == 0, "server parser swap")
+    check(client_packet(ConnHooks(), h, State.Play, packet.copy(), none, none)! == command_packet(12, 24), "server parser fallback")
+    for (target, entity) in [(12u32, 24), (200, 12)] {
+        var c = ConnHooks()
+        check(c.remap.set(REGISTRY_COMMAND_ARGUMENT_TYPE, swap(24, target)) == 0, "client parser map")
+        check(client_packet(c, h, State.Play, packet.copy(), none, none)! == command_packet(i32.wrap(target), entity), "parser layout {target}")
+    }
+    var w = Writer.new()
+    write_packet(tree(4, 0), State.Play, mut w)
+    let vanilla = w.into_bytes()
+    check(client_packet(ConnHooks(), h, State.Play, vanilla.copy(), none, none)! != vanilla, "map vanilla command tree")
+    check(client_packet(ConnHooks(), NetHooks(), State.Play, vanilla.copy(), none, none)! == vanilla, "unmapped vanilla command tree")
+    check(client_packet(client(9), NetHooks(), State.Play, vanilla.copy(), none, none)! == vanilla, "unrelated registry map")
 }
 
 fn recipes(item: i32) -> List<u8> {
@@ -584,6 +618,8 @@ fn items() {
         (REGISTRY_DATA_COMPONENT_TYPE, "key", "\{codec:id\}"),
         (REGISTRY_DATA_COMPONENT_TYPE, "raw", "\{codec:nbt\}"),
         (REGISTRY_DATA_COMPONENT_TYPE, "nested", "\{codec:\{type:record,fields:[\{name:tags,type:\{type:list,of:nbt\}\}]\}\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "lines", "\{codec:\{type:record,fields:[\{name:lines,type:\{type:list,of:string\}\}]\}\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "hint", "\{codec:string,persistent:0b\}"),
     ] {
         var bytes = List<u8>()
         parse(String(snbt))!.write_any(mut bytes)!
@@ -595,6 +631,7 @@ fn items() {
     var codecs = ItemCodecs.new(bound.copy())
     codecs.bind_defaults()
     let streams = Streams.new()
+    persistent_strings(mut codecs, streams)
     let input = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8\}\}")!
     let saved = codecs.stack(input, false) else panic("custom NBT")
     check(codecs.max_stack_size(saved) == 12, "custom max stack")
@@ -661,6 +698,49 @@ fn items() {
     check(disk_reader.left() == 0 and codecs.component(restored, "test:raw") == some(Nbt.Byte(7)) and codecs.component(restored, "test:speed") == some(Nbt.Int(42)), "NBT and following component survive persistence")
 }
 
+fn persistent_strings(codecs: mut ItemCodecs, streams: Streams) {
+    let limit = "\u{754c}".repeat(21845)
+    for name in ["test:text", "test:lines", "test:hint"] {
+        let id = codecs.builtin_id("data_component_type", name)!
+        for extra in ["", "x"] {
+            let text = "{limit}{extra}"
+            var payload = Writer.new()
+            let value = if name == "test:lines" {
+                payload.count(1)
+                var fields = JavaHashMap<String, Nbt>()
+                fields.insert("lines", Nbt.List([Nbt.Str(text.copy())]))
+                Nbt.Compound(fields)
+            } else { Nbt.Str(text.copy()) }
+            payload.string(text, 32767)
+            check(payload.problem() == none, "valid wire string")
+            var w = Writer.new()
+            w.raw([1, 1, 1, 0])
+            w.varint(id)
+            w.byte_array(payload.into_bytes())
+            var rd = Reader.new(w.into_bytes())
+            if name == "test:hint" {
+                let stack = codecs.read_untrusted(mut rd, streams)! else panic("wire-only text")
+                check(codecs.component(stack, name) == none, "wire-only text omitted")
+                continue
+            }
+            check((codecs.component_error(name, value) == none) == extra.is_empty(), "modified UTF-8 limit for {name}")
+            if not extra.is_empty() {
+                if let ok(_) = codecs.read_untrusted(mut rd, streams) {
+                    panic("accepted oversized persistent {name}")
+                }
+                continue
+            }
+            let stack = codecs.read_untrusted(mut rd, streams)! else panic("valid persistent {name}")
+            var bytes = List<u8>()
+            stack.write_unnamed(mut bytes)
+            var at = 0usize
+            var acc = Accounter.with_quota(2097152)
+            let restored = read_unnamed(bytes, mut at, mut acc)!
+            check(at == bytes.len() and codecs.component(restored, name) == some(value.copy()), "saved {name} at 65535 bytes")
+        }
+    }
+}
+
 fn trades(c: ConnHooks, codecs: ItemCodecs, streams: Streams, regs: Registries) {
     let input = parse("\{Recipes:[\{buy:\{id:\"test:gear\",count:3,components:\{\"test:speed\":300,\"test:local\":8\}\},buyB:\{id:\"test:gear\",components:\{\"test:local\":1\}\},sell:\{id:\"test:gear\",count:2,components:\{\"test:speed\":5\}\}\}]\}")!
     let Nbt.Compound(saved) = codecs.offers(input)! else panic("saved offers")
@@ -696,6 +776,7 @@ fn trades(c: ConnHooks, codecs: ItemCodecs, streams: Streams, regs: Registries) 
 
 pub fn main() {
     packets()
+    command_ids()
     attributes_and_stats()
     explosions()
     menus()
