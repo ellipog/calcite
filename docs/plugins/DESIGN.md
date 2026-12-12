@@ -215,6 +215,8 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
 
 ### Tier 4: `.calcite` bundle format, capabilities, dev source compilation, and safety budgets (`CAL-1563`)
 
+See [Packaging a native plugin](packaging.md) for commands to create and inspect a bundle.
+
 - **Bundle format (`.calcite`):** standard ZIP archive containing:
   ```text
   myplugin.calcite
