@@ -13,6 +13,7 @@ module test.plugin_loader
 
 import java.properties.{Properties}
 import plugin.abi_v1.{
+    CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CAP_RAW_PACKETS, FN_CONFIG_TASK_FINISH, FN_HANDSHAKE_REPLACE, FN_PACKET_REPLACE, STATUS_WRONG_PHASE,
     AbiHandle, FEATURES_ALL, FN_CUSTOM_PAYLOAD_SEND, HANDLE_CONNECTION, PROTOCOL_STATE_PLAY, SCOPE_NET,
     ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, CAP_COMMANDS, CAP_CONSOLE, CAP_EVENTS, CAP_FILES, CAP_MODDED_CLIENTS,
     CAP_NET_HTTP, CAP_REGISTRIES, CtxToken, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_LAST_ERROR, FN_LOG, FN_PLUGIN_ID,
@@ -557,8 +558,9 @@ fn short_descriptor() {
 }
 
 fn effect_budget() {
-    var h = HostBox.new(String("demo"), 1u64 << u64(CAP_MODDED_CLIENTS), FEATURES_ALL)
+    var h = HostBox.new(String("demo"), (1u64 << u64(CAP_MODDED_CLIENTS)) | (1u64 << u64(CAP_RAW_PACKETS)), FEATURES_ALL)
     var hooks = Declarations()
+    let (_, task) = hooks.register_task(0, "demo", "check")
     check(hooks.register_channel(0, "demo:test", 1u32 << PROTOCOL_STATE_PLAY) == STATUS_OK, "register test channel")
     var bindings = Bindings.empty(none)
     bindings.hooks = Shared(hooks)
@@ -586,6 +588,41 @@ fn effect_budget() {
         h.end()
         let sent = if scope == SCOPE_NET { effects.actions.sends.len() } else { effects.posts.len() }
         check(sent == count + empty, "only accepted sends were retained")
+    }
+    let large = String("x").repeat(EFFECT_BYTES + 1).to_bytes()
+    let ptr = bytes_at(large)
+    for kind in [CALL_KIND_PACKET, CALL_KIND_CONFIG_TASK] {
+        bindings.net.kind = kind
+        bindings.net.target = task.raw
+        let state = h.attach(bindings)
+        let ctx = h.begin(SCOPE_NET, false, [])
+        let size = u64(large.len())
+        let finish: List<u64> = [connection, task.raw, 0, ptr, size]
+        if kind == CALL_KIND_PACKET {
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_WRONG_PHASE, "phase checked before reason size")
+            check(h.dispatch(FN_HANDSHAKE_REPLACE, ctx, [ptr, size]) == STATUS_BUDGET_EXCEEDED, "oversized handshake")
+            check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, 1]) == STATUS_OK, "a small replacement fits")
+        } else {
+            check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, size]) == STATUS_WRONG_PHASE, "phase checked before packet size")
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_BUDGET_EXCEEDED, "oversized reason")
+        }
+        args[4] = u64(MAX_PAYLOAD)
+        check(h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_OK, "send before another action")
+        let rest = u64(EFFECT_BYTES - MAX_PAYLOAD)
+        if kind == CALL_KIND_PACKET {
+            check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, rest]) == STATUS_BUDGET_EXCEEDED, "packet and send share a budget")
+        } else {
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, [connection, task.raw, 0, ptr, rest]) == STATUS_BUDGET_EXCEEDED, "reason and send share a budget")
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, [connection, task.raw, 0, ptr, 1]) == STATUS_OK, "a smaller reason fits")
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_WRONG_PHASE, "already finished")
+        }
+        let effects = collect_effects(state, true)
+        h.end()
+        if kind == CALL_KIND_PACKET {
+            check(effects.actions.handshake!.len() == 1, "rejected replacement kept the previous packet")
+        } else {
+            check(effects.actions.finished.len() == 1 and effects.actions.finished[0].reason.len() == 1, "only the accepted finish was staged")
+        }
     }
 }
 

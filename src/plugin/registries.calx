@@ -24,6 +24,7 @@ module plugin.registries
 
 import chat.component.{Component}
 import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import protocol.play.{ClientboundBlockEntityData, ClientboundOpenScreen}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -651,6 +652,11 @@ impl PluginRegistries {
     /// `bad_argument` for a registry that isn't one, a name in another namespace or one that isn't
     /// an ID, or a definition that doesn't read, and `conflict` for a name that's taken.
     pub fn register(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>) -> (i32, AbiHandle) {
+        var left = usize.wrap(0xffffffffffffffffu64)
+        return self.register_budgeted(plugin, namespace, registry, name, definition, mut left)
+    }
+
+    pub fn register_budgeted(mut self, plugin: u32, namespace: String, registry: u32, name: String, definition: List<u8>, left: mut usize) -> (i32, AbiHandle) {
         if self.frozen {
             return self.failed(STATUS_WRONG_PHASE, String("custom entries are added while plugins load"))
         }
@@ -673,39 +679,30 @@ impl PluginRegistries {
             ok(t) => t,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
-        let def = match read_def(registry, tag) {
+        var def = match read_def(registry, tag) {
             ok(d) => d,
             err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s definition: {e}"),
         }
-        if registry == REGISTRY_BLOCK {
-            // A block's `states` and `default` are read now, even where it's numbered later.
-            if let Def.Block(b) = def.copy() {
-                var probe = b
-                match read_states(mut probe, tag) {
-                    ok => {},
-                    err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s states: {e}"),
-                }
+        if let Def.Block(b) = mut def {
+            // Validate and pay for the default state now, even if numbered later.
+            match read_states(mut b, tag, mut left) {
+                ok(false) => return (STATUS_BUDGET_EXCEEDED, AbiHandle { raw: 0 }),
+                ok(true) => {},
+                err(e) => return self.failed(STATUS_BAD_ARGUMENT, "{key}'s states: {e}"),
             }
             self.number_last_block()
+            if let Tag.Compound(m) = tag {
+                if m.contains("properties") {
+                    b.first_state = self.states
+                    b.numbered = true
+                    self.states += u32.wrap(b.states.len())
+                }
+            }
         }
         let index = u32.wrap(self.entries[usize(registry)].len())
         let runtime = self.bases[usize(registry)] + index
         self.by_name[usize(registry)].insert(key.copy(), index)
         self.entries[usize(registry)].push(Entry { registry: registry, name: key.copy(), id: runtime, plugin: plugin, definition: tag, def: def })
-        // A block whose definition gives its properties is numbered now.
-        if registry == REGISTRY_BLOCK {
-            if let Tag.Compound(m) = self.entries[usize(registry)][usize(index)].definition.copy() {
-                if m.contains("properties") {
-                    let (status, _) = self.number_block(usize(index), Tag.Compound(m))
-                    // A block whose states don't read isn't added.
-                    if status != STATUS_OK {
-                        _ = self.entries[usize(registry)].pop()
-                        _ = self.by_name[usize(registry)].remove(key)
-                        return (status, AbiHandle { raw: 0 })
-                    }
-                }
-            }
-        }
         return (STATUS_OK, entry_handle(registry, runtime))
     }
 
@@ -718,6 +715,11 @@ impl PluginRegistries {
     /// a custom block, `wrong_phase` once loading is over or for a block whose states are
     /// numbered, and `bad_argument` for properties that don't read.
     pub fn block_states(mut self, block: AbiHandle, properties: List<u8>) -> (i32, u32) {
+        var left = usize.wrap(0xffffffffffffffffu64)
+        return self.block_states_budgeted(block, properties, mut left)
+    }
+
+    pub fn block_states_budgeted(mut self, block: AbiHandle, properties: List<u8>, left: mut usize) -> (i32, u32) {
         if self.frozen {
             let (s, _) = self.failed(STATUS_WRONG_PHASE, String("custom blocks' states are given while plugins load"))
             return (s, 0)
@@ -739,7 +741,7 @@ impl PluginRegistries {
                 return (s, 0)
             },
         }
-        return self.number_block(index, tag)
+        return self.number_block(index, tag, mut left)
     }
 
     /// The runtime ID of the custom entry `name` in the registry, or none: what `id_resolve`
@@ -923,7 +925,7 @@ impl PluginRegistries {
     }
 
     // Numbers the custom block at `index` from `tag`'s properties, defaults and states.
-    fn number_block(mut self, index: usize, tag: Tag) -> (i32, u32) {
+    fn number_block(mut self, index: usize, tag: Tag, left: mut usize) -> (i32, u32) {
         if index + 1 != self.entries[usize(REGISTRY_BLOCK)].len() {
             let (s, _) = self.failed(STATUS_WRONG_PHASE, String("a block's states are given before the next block is registered"))
             return (s, 0)
@@ -935,8 +937,9 @@ impl PluginRegistries {
             return (s, 0)
         }
         var def = b
-        match read_states(mut def, tag) {
-            ok => {},
+        match read_states(mut def, tag, mut left) {
+            ok(false) => return (STATUS_BUDGET_EXCEEDED, 0),
+            ok(true) => {},
             err(message) => {
                 let (s, _) = self.failed(STATUS_BAD_ARGUMENT, "{e.name}'s states: {message}")
                 return (s, 0)
@@ -958,15 +961,11 @@ impl PluginRegistries {
         if n == 0 {
             return
         }
-        let numbered = match self.entries[usize(REGISTRY_BLOCK)][n - 1].def {
-            Def.Block(b) => b.numbered,
-            _ => true,
-        }
-        if not numbered {
-            let tag = self.entries[usize(REGISTRY_BLOCK)][n - 1].definition.copy()
-            let (status, _) = self.number_block(n - 1, tag)
-            if status != STATUS_OK {
-                _ = self.number_block(n - 1, Tag.Compound(JavaHashMap<String, Tag>()))
+        if let Def.Block(b) = mut self.entries[usize(REGISTRY_BLOCK)][n - 1].def {
+            if not b.numbered {
+                b.first_state = self.states
+                b.numbered = true
+                self.states += u32.wrap(b.states.len())
             }
         }
     }
@@ -1202,7 +1201,7 @@ fn read_def(registry: u32, tag: Tag) -> Def ! String {
 }
 
 // A block's states from `tag`'s `properties`, `default` and `states`, into `b`.
-fn read_states(b: mut BlockDef, tag: Tag) ! String {
+fn read_states(b: mut BlockDef, tag: Tag, left: mut usize) -> bool ! String {
     let Tag.Compound(m) = tag else fail "not a compound"
     var props = List<(String, List<String>)>()
     if m.contains("properties") {
@@ -1251,7 +1250,12 @@ fn read_states(b: mut BlockDef, tag: Tag) ! String {
         let Tag.Compound(dm) = m["default"] else fail "default isn't a compound"
         default_offset = try offset_of(props, dm)
     }
+    // Include the optional fields and list headers, then each copied nested allocation.
+    let stride = 256usize + nested_bytes(b.base)
+    if usize(count) > left / stride { return false }
+    var remaining = left - usize(count) * stride
     var states = List<StateSettings>()
+    states.reserve(usize(count))
     for _ in 0..count {
         states.push(b.base.copy())
     }
@@ -1265,8 +1269,11 @@ fn read_states(b: mut BlockDef, tag: Tag) ! String {
                 when = wm.copy()
             }
             let settings = try read_settings(om)
+            let extra = nested_bytes(settings)
             for s in 0..count {
                 if try matches(props, s, when) {
+                    if extra > remaining { return false }
+                    remaining -= extra
                     states[usize(s)] = merged(states[usize(s)], settings)
                 }
             }
@@ -1275,6 +1282,18 @@ fn read_states(b: mut BlockDef, tag: Tag) ! String {
     b.properties = props
     b.default_offset = default_offset
     b.states = states
+    left = remaining
+    return true
+}
+
+fn nested_bytes(settings: StateSettings) -> usize {
+    // Each box has a list header and six doubles. Signals have six bytes each.
+    var bytes = 0usize
+    if let boxes = settings.collision { bytes += boxes.len() * 128 }
+    if let boxes = settings.outline { bytes += boxes.len() * 128 }
+    if settings.weak != none { bytes += 32 }
+    if settings.strong != none { bytes += 32 }
+    return bytes
 }
 
 // The state offset whose values `values` names, each property it leaves out at its first value.
