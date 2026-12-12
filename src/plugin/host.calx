@@ -9,6 +9,7 @@
 module plugin.host
 
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import registry.registries.{Registries}
@@ -78,6 +79,7 @@ pub struct LogLine {
 }
 
 pub struct Registration {
+    pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
     pub hooks: Declarations
@@ -109,14 +111,64 @@ pub struct EventCall {
     pub writable: bool
 }
 
+pub enum PlayerChange {
+    Create(String)
+    Remove(String)
+    Format(String, i32, String, String)
+    Membership(u64, String)
+    Prefix(u64, String)
+    Level(u64, i32?)
+}
+
+fn valid_team(name: String) -> bool {
+    if name.is_empty() or name.len() > 16 { return false }
+    for b in name.to_bytes() {
+        if not ((b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-') { return false }
+    }
+    return true
+}
+
 pub struct Effects {
+    pub players: List<PlayerChange> = []
+    pub invalidate: bool = false
     pub cancelled: bool? = none
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
 }
 
+pub struct OnlinePlayer {
+    pub info: PlayerInfo
+    pub name: String
+}
+
+impl OnlinePlayer {
+    // A forwarded profile can have a UTF-8 name that the v1 ASCII field can't hold.
+    fn record(self) -> PlayerInfo {
+        var info = self.info.copy()
+        if self.name.len() > 16 { return info }
+        for i in 0..self.name.len() {
+            if self.name.byte_at(i) >= 128 { return info }
+        }
+        info.name = self.name.to_bytes()
+        info.name_len = u32.wrap(info.name.len())
+        return info
+    }
+}
+
+pub struct PermissionSubject {
+    pub player: u64
+    pub mode: u32
+    pub uuid: Uuid
+    pub location: Location
+    pub dimension: String
+}
+
 pub struct Bindings {
+    pub online: Shared<List<OnlinePlayer>>? = none
+    pub permissions: u32? = none
+    pub subject: PermissionSubject? = none
+    pub permission_version: u64 = 0
     pub before_packs: bool = false
     pub vanilla: Shared<Registries>?
     pub custom: Shared<PluginRegistries>
@@ -182,6 +234,7 @@ pub struct CoreState {
     serial: u32 = 0
     input: List<u8> = List<u8>()
     out: List<u8> = List<u8>()
+    targets: List<u8> = List<u8>()
     kept: List<u8> = List<u8>()
     kept_set: bool = false
     error: List<u8> = List<u8>()
@@ -362,7 +415,165 @@ pub struct CoreHost {
     state: u64
 }
 
+impl CoreHost {
+    fn directory(self) -> Shared<List<OnlinePlayer>>? {
+        let s = unsafe { state_at(self.state) }
+        let online = if let b = s.value.bindings { b.online.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        return online
+    }
+
+    fn lookup(self, player: AbiHandle) -> OnlinePlayer? {
+        let online = self.directory() else return none
+        for p in online.value {
+            if p.info.player == player.raw { return some(p.copy()) }
+        }
+        return none
+    }
+
+    fn queue_player(self, change: own PlayerChange, bytes: usize, target: AbiHandle? = none) -> i32 {
+        if let h = target {
+            if self.lookup(h) == none { return STATUS_STALE_HANDLE }
+        } else if self.directory() == none { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.players.push(change)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn permission_subject(self) -> PermissionSubject? {
+        let s = unsafe { state_at(self.state) }
+        let subject = if let b = s.value.bindings { b.subject.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        return subject
+    }
+}
+
 impl HostV1 for CoreHost {
+    fn server_players(mut self, ctx: CtxToken, out: mut List<PlayerInfo>) -> i32 {
+        let online = self.directory() else return STATUS_WRONG_PHASE
+        for p in online.value { out.push(p.record()) }
+        return STATUS_OK
+    }
+
+    fn player_name(mut self, ctx: CtxToken, player: AbiHandle, out: mut String) -> i32 {
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        out = p.name.copy()
+        return STATUS_OK
+    }
+
+    fn player_uuid(mut self, ctx: CtxToken, player: AbiHandle, out: mut Uuid) -> i32 {
+        if let subject = self.permission_subject() {
+            if subject.player != player.raw { return STATUS_STALE_HANDLE }
+            out = subject.uuid
+            return STATUS_OK
+        }
+        let p = self.lookup(player) else return STATUS_STALE_HANDLE
+        out = Uuid { most: p.info.uuid_most, least: p.info.uuid_least }
+        return STATUS_OK
+    }
+
+    fn team_create(mut self, ctx: CtxToken, team: String) -> i32 {
+        if not valid_team(team) { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Create(team.copy()), team.len())
+    }
+
+    fn team_remove(mut self, ctx: CtxToken, team: String) -> i32 {
+        if not valid_team(team) { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Remove(team.copy()), team.len())
+    }
+
+    fn team_format(mut self, ctx: CtxToken, team: String, color: i32, prefix: String, suffix: String) -> i32 {
+        if not valid_team(team) or color < -1 or color > 15 or prefix.len() > 256 or suffix.len() > 256 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Format(team.copy(), color, prefix.copy(), suffix.copy()), team.len() + prefix.len() + suffix.len())
+    }
+
+    fn player_set_team(mut self, ctx: CtxToken, player: AbiHandle, team: String) -> i32 {
+        if not team.is_empty() and not valid_team(team) { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Membership(player.raw, team.copy()), team.len(), some(player))
+    }
+
+    fn player_set_prefix(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
+        if prefix.len() > 256 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Prefix(player.raw, prefix.copy()), prefix.len(), some(player))
+    }
+
+    fn player_set_op_level(mut self, ctx: CtxToken, player: AbiHandle, level: i32) -> i32 {
+        if level < 0 or level > 4 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Level(player.raw, some(level)), 0, some(player))
+    }
+
+    fn player_clear_op_level(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        return self.queue_player(PlayerChange.Level(player.raw, none), 0, some(player))
+    }
+
+    // The SDK publishes its target map on load. Slot zero belongs to this
+    // plugin's host, not the current invocation or the shared bindings.
+    fn scratch_read(mut self, ctx: CtxToken, buffer: AbiHandle, offset: u64, len: u32, out: mut List<u8>) -> i32 {
+        _ = ctx
+        if buffer.raw != AbiHandle.make(HANDLE_SCRATCH, 0, 1).raw { return STATUS_BAD_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let size = u64(s.value.targets.len())
+        out.clear()
+        if offset < size {
+            let end = (offset + u64(len)).min(size)
+            out = s.value.targets[usize.wrap(offset)..usize.wrap(end)].copy()
+        }
+        unsafe { _ = s.into_ptr() }
+        return STATUS_OK
+    }
+
+    fn provider_claim(mut self, ctx: CtxToken, provider: u32, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
+        if provider != PROVIDER_PERMISSIONS { return STATUS_UNSUPPORTED }
+        // The SDK's default "*" and the ABI's empty target both mean all permissions.
+        if (not target.is_empty() and target != "*") or mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        if not ctx.in_load() or s.value.bindings == none {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let plugin = s.value.bindings!.plugin
+        var e = s.value.registration()
+        if e.value.load!.permission_priority != none { return leave(s, e, STATUS_CONFLICT) }
+        if let reg = mut e.value.load { reg.permission_priority = some(priority) }
+        out = AbiHandle.make(HANDLE_PROVIDER, plugin, 1)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn permission_invalidate(mut self, ctx: CtxToken) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let allowed = if let b = s.value.bindings { b.permissions == some(b.plugin) and b.subject == none } else { false }
+        if allowed {
+            var e = s.value.changes()
+            e.value.invalidate = true
+            return leave(s, e, STATUS_OK)
+        }
+        unsafe { _ = s.into_ptr() }
+        return STATUS_DENIED
+    }
+
+    fn player_location(mut self, ctx: CtxToken, player: AbiHandle, out: mut Location) -> i32 {
+        let p = self.permission_subject() else return STATUS_UNSUPPORTED
+        if p.player != player.raw { return STATUS_STALE_HANDLE }
+        out = p.location
+        return STATUS_OK
+    }
+
+    fn player_game_mode(mut self, ctx: CtxToken, player: AbiHandle, out: mut u32) -> i32 {
+        let p = self.permission_subject() else return STATUS_UNSUPPORTED
+        if p.player != player.raw { return STATUS_STALE_HANDLE }
+        out = p.mode
+        return STATUS_OK
+    }
+
+    fn world_name(mut self, ctx: CtxToken, world: AbiHandle, out: mut String) -> i32 {
+        let p = self.permission_subject() else return STATUS_UNSUPPORTED
+        if p.location.world != world.raw { return STATUS_STALE_HANDLE }
+        out = p.dimension
+        return STATUS_OK
+    }
+
     fn id_resolve(mut self, ctx: CtxToken, registry: u32, name: String, out: mut AbiHandle) -> i32 {
         var s = unsafe { state_at(self.state) }
         var found = s.value.resolve(registry, name)
@@ -823,7 +1034,8 @@ impl HostBox {
     }
 
     /// Ends the invocation.
-    pub fn end(mut self) {
+    pub fn end(mut self, loaded: bool = false) {
+        if loaded { self.state.value.targets = self.state.value.output() }
         self.state.value.end()
     }
 

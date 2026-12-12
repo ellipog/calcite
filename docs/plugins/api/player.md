@@ -285,3 +285,135 @@ int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t*
 | `port` | `u32` | The server's port. |
 
 Returns 0 on success.
+
+## team_create
+
+Queue creation of a persistent scoreboard team if absent.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 137 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `team` | `str` | Team name, 1 to 16 ASCII letters, digits, dots, underscores or hyphens. |
+
+Returns 0 on success.
+
+## team_remove
+
+Queue removal of a real team and its memberships if present.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 138 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `team` | `str` | Team name. |
+
+Returns 0 on success.
+
+## team_format
+
+Queue a real team's formatting. Missing teams are ignored. Other team options stay unchanged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 139 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `team` | `str` | Team name. |
+| `color` | `i32` | Vanilla color 0 to 15, or -1 to reset. |
+| `prefix` | `str` | Markup before each member's name, up to 256 bytes. |
+| `suffix` | `str` | Markup after each member's name, up to 256 bytes. |
+
+Returns 0 on success.
+
+## player_set_team
+
+Queue a real membership change, replacing any previous team. Missing teams are ignored.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 140 | 1.0 | global, region | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `team` | `str` | Team name, or empty to leave. |
+
+Returns 0 on success.
+
+## player_set_prefix
+
+Queue a session prefix for the chat sender, tab list and a separate overhead label. Does not touch teams or signed content.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 141 | 1.0 | global, region | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `prefix` | `str` | Markup up to 256 bytes, or empty to clear your prefix. |
+
+Returns 0 on success.
+
+## player_set_op_level
+
+Queue a session-only operator level until cleared, disconnected or unloaded. Does not write ops.json.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 142 | 1.0 | global, region | `session_op` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+| `level` | `i32` | Effective operator level, 0 through 4. |
+
+Returns 0 on success.
+
+## player_clear_op_level
+
+Queue removal of your override, restoring the current persistent operator level.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 143 | 1.0 | global, region | `session_op` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Online player. |
+
+Returns 0 on success.

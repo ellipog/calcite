@@ -13,6 +13,12 @@ version = "1.0.0"
 api_version = "1.0"
 ```
 
+## Versões no diretório de plugins {#plugin-directory-versions}
+
+Para publicar no diretório, use `version = "1.2.3"` em `plugin.toml`, não `version = "v1.2.3"`. O analisador do manifesto ignora o `v` inicial ao comparar versões, mas o esquema do diretório exige que `approval.version` comece com um dígito.
+
+A aprovação exige uma correspondência exata entre os dados aprovados e o ID do plugin, o texto da versão no manifesto (incluindo o sufixo `+build`, se houver) e o SHA-256 do arquivo `.calcite`. Se o manifesto indicar `v1.2.3`, corrija a versão antes de empacotar. Se o arquivo já tiver sido aprovado, empacote-o novamente e solicite uma nova aprovação. Não remova o `v` apenas da entrada do diretório.
+
 ## Criar e inspecionar o arquivo {#create-and-inspect-the-archive}
 
 Execute estes comandos com `zip` e `unzip` do Info-ZIP. Use uma pasta `package/` nova a cada vez, pois atualizar um ZIP existente pode deixar binários antigos no arquivo. Se `mkdir` falhar, pare e escolha outra pasta nova.
@@ -50,4 +56,12 @@ Com o servidor parado, copie apenas `package/hello.calcite` para `plugins/hello.
 
 Se o Calcite recusar a biblioteca pré-compilada, procure o ID do manifesto em [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente com `--safe-only` quando a compilação a partir do código-fonte está habilitada. Essa opção não autoriza bibliotecas pré-compiladas, nem com `--dev`.
 
-O código nativo pode ser executado assim que a biblioteca é aberta. `trusted-plugins` concede todas as capacidades solicitadas e confia no ID, não em um arquivo específico. Só adicione o ID à lista separada por vírgulas se confiar no binário (`trusted-plugins=hello` se a lista estiver vazia). Verifique cada substituição antes de reiniciar. Confira no log de inicialização se `hello` foi carregado no ambiente de execução nativo.
+O código nativo pode ser executado assim que a biblioteca é aberta. `trusted-plugins` concede todas as capacidades solicitadas exceto `session_op` e confia no ID, não em um arquivo específico. Só adicione o ID à lista separada por vírgulas se confiar no binário (`trusted-plugins=hello` se a lista estiver vazia). Verifique cada substituição antes de reiniciar. Confira no log de inicialização se `hello` foi carregado no ambiente de execução nativo.
+
+## Cargos dos jogadores
+
+Plugins nativos e WASM podem usar `player_join` ou `tick_start` global. As alterações de chamadas bem-sucedidas entram em vigor na ordem das chamadas antes do tick. Use o identificador do evento ou de `server_players`. Só o último plugin que definiu cada valor pode removê-lo.
+
+- Com `virtual`, `player_set_prefix(player, "[Mod] ")` decora o nome do remetente no chat assinado e na lista e mostra uma etiqueta separada acima do nome. Não altera o texto assinado nem as regras da equipe. Use `""` para remover.
+- Com `world_write`, crie equipes persistentes com `team_create("blue")` e `team_format("blue", 9, "[B] ", "!")`. `player_set_team(player, "blue")` substitui a equipe anterior. Use `""` para sair e `team_remove("blue")` para excluir a equipe. Cores: 0 a 15 ou -1 para restaurar.
+- Solicite `session_op` e defina `grant = ["session_op"]` em `[plugins.ranks]` no arquivo `plugins/capabilities.toml` para o plugin `ranks`. `player_admin` não basta. `player_set_op_level(player, 0)` suspende as permissões de operador. Os níveis 1 a 4 permitem comandos que podem fazer alterações persistentes. `player_clear_op_level(player)`, a desconexão ou o descarregamento restauram o nível atual de `ops.json`. O nível temporário não é salvo.

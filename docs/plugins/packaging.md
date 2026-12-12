@@ -13,6 +13,12 @@ version = "1.0.0"
 api_version = "1.0"
 ```
 
+## Plugin directory versions
+
+For a directory release, use `version = "1.2.3"` in `plugin.toml`, not `version = "v1.2.3"`. The manifest parser ignores a leading `v` when comparing versions, but the directory schema requires `approval.version` to start with a digit.
+
+Approval covers the exact plugin ID, manifest version string (including any `+build` suffix) and SHA-256 of the `.calcite` archive. If the manifest says `v1.2.3`, change it before packaging. If the archive was already approved, repackage it and get fresh approval. Do not strip `v` only from the directory entry.
+
 ## Create and inspect the archive
 
 Run these commands with Info-ZIP `zip` and `unzip`. Use a new `package/` directory each time: updating an existing ZIP can leave old binaries in it. If `mkdir` fails, stop and choose a fresh directory.
@@ -50,4 +56,12 @@ With the server stopped, copy only `package/hello.calcite` to `plugins/hello.cal
 
 If Calcite refuses the prebuilt library, check the manifest ID in [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permits local `--safe-only` builds when source compilation is enabled. It does not authorize prebuilt libraries, even with `--dev`.
 
-Native code can run as soon as the library opens. `trusted-plugins` grants every requested capability and trusts the ID, not a specific file. Only if you trust this binary, add its ID to the comma-separated list (`trusted-plugins=hello` for an otherwise empty list). Verify each replacement before restarting. Check the startup log for `hello` and the native runtime.
+Native code can run as soon as the library opens. `trusted-plugins` grants every requested capability except `session_op` and trusts the ID, not a specific file. Only if you trust this binary, add its ID to the comma-separated list (`trusted-plugins=hello` for an otherwise empty list). Verify each replacement before restarting. Check the startup log for `hello` and the native runtime.
+
+## Player ranks
+
+Native and WASM plugins can use `player_join` or global `tick_start`. Changes from successful callbacks apply in order before the tick runs. Use the player handle from the event or `server_players`. The last writer owns each override and only that plugin can clear it.
+
+- Request `virtual` for `player_set_prefix(player, "[Mod] ")`. It decorates the signed chat sender and tab name and shows a separate label above the name. It changes neither the signed body nor team rules. Pass `""` to clear.
+- Request `world_write` for persistent teams: `team_create("blue")`, `team_format("blue", 9, "[B] ", "!")`, `player_set_team(player, "blue")`. This replaces membership. Pass `""` to leave. `team_remove("blue")` deletes the team. Colors are 0 to 15 or -1 to reset.
+- Request `session_op` and set `grant = ["session_op"]` under `[plugins.ranks]` in `plugins/capabilities.toml` for a plugin named `ranks`. `player_admin` is not enough. `player_set_op_level(player, 0)` suppresses operator access. Levels 1 to 4 grant real command authority, including commands that can make persistent changes. `player_clear_op_level(player)`, disconnect or unload restores the current level from `ops.json`. The override itself is never saved.

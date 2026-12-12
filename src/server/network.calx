@@ -54,7 +54,20 @@ import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
-import plugin.loader.{Driver, PluginHost}
+import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Runtime, Settings as PluginSettings}
+import plugin.bundle.{Artifact}
+import plugin.capabilities.{Budgets}
+import plugin.manifest.{Manifest}
+import std.plugin.{Stop}
+import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
+import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
+import plugin.text.{markup as rank_text}
+import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
+import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
+import plugin.notices.{ops_chat}
+import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots}
+import server.commands.{packet as command_packet}
+import command.dispatcher.{Node as DispatchNode, signed_spans}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
@@ -114,7 +127,7 @@ import storage.rescue.{JournalSetup, remove_journals}
 import server.waypoints.{Beacon, Told, Waypoints, receives, transmits}
 import std.io.{is_terminal}
 import std.crypto.{RsaPublicKey, X25519Key, compare_digest}
-import std.bytes.{hex as bytes_hex}
+import std.bytes.{hex as bytes_hex, u64_le}
 import std.hash.{Algorithm, digest}
 import std.net.{Conn, Event, Net, NetError, Address, Ip, Waker, close_socket}
 import std.process.{memory as process_memory, memory_limit as process_memory_limit, processors as process_processors}
@@ -464,6 +477,7 @@ enum LoginState {
 }
 
 struct Connection {
+    command_access: CommandAccess? = none
     conn: Conn
     codec: Decoder
     // What it's to send, and whether it's on the list of connections to flush.
@@ -677,7 +691,32 @@ struct OpenContainer {
     threw: bool = false
 }
 
+struct Rank {
+    owner: usize
+    prefix: Component
+    tab: Tag? = none
+    viewers: List<i32> = []
+    synced_through: u64 = 0
+    position: (f64, f64, f64)? = none
+}
+
+fn plugin_player(con: Connection) -> u64 {
+    let h = connection_handle(con.conn.slot(), con.accepted)
+    return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
+}
+
+fn player_event(key: own String, value: i64) -> List<u8> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(key, Tag.Long(value))
+    var out = List<u8>()
+    Tag.Compound(fields).write_any(mut out)!
+    return out
+}
+
 struct Player {
+    join_sent: bool = false
+    rank: Rank? = none
+    session_level: (usize, i32)? = none
     entity_id: i32 = 0
     // The debug views they asked for, by their IDs in `debug_subscription`,
     // `requestDebugSubscriptions`, which only an op is sent.
@@ -1955,6 +1994,7 @@ enum ReadEntity {
 // hand, where that has one of its own; and it to loot, as what it hits reads it.
 struct Shooter {
     id: i32
+    is_op: bool = false
     foreign_level: usize? = none
     player: (i64, i64)? = none
     // A tame wolf's owner, `resolvePlayerResponsibleForDamage` (CAL-1111).
@@ -2784,8 +2824,29 @@ enum Queued {
 
 // Every command, and the entity types a selector may name (CAL-165).
 struct CommandSet {
+    original: List<DispatchNode>? = none
     tree: Tree
     types: Registry
+}
+
+fn may_change_mode(con: Connection, mode: GameType) -> bool {
+    if let a = con.command_access { return a.current.game_mode(mode.name()) }
+    return con.player.level >= GAMEMASTERS
+}
+
+impl CommandSet {
+    fn project(mut self, con: Connection) {
+        if let access = con.command_access {
+            self.original = some(self.tree.nodes.copy())
+            access.current.apply(mut self.tree)
+        }
+    }
+
+    fn restore(own self) -> CommandSet {
+        var set = self
+        if let nodes = set.original.take() { set.tree.nodes = nodes }
+        return set
+    }
 }
 
 // A message a command sends as its source's, `OutgoingChatMessage`: one the player sent, signed
@@ -2908,6 +2969,8 @@ struct Pose {
 }
 
 struct Source {
+    // A sign has the player's output and entity, but its own command authority.
+    permission_player: usize? = none
     output: Output
     entity: usize?
     // The entity it runs as where that isn't a player, by its level and ID, `execute as`
@@ -3262,6 +3325,10 @@ pub struct Network {
     // till the plugin loader sets them (CAL-1565).
     net_hooks: NetHooks = NetHooks()
     pub driver: Driver? = none
+    permission_paths: Paths? = none
+    permission_cursor: usize = 0
+    permission_restore: usize = 0
+    permission_cleanup_pending: bool = false
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
     parse_panics: Budget = Budget { site: Site.CommandParse }
@@ -4597,8 +4664,7 @@ impl Network {
                 continue
             }
             var con = self.connections[slot].take() else continue
-            let op = if let p = con.profile { self.access.is_op(p.id) } else { false }
-            if op {
+            if self.con_is_op(con) {
                 let loc = self.player_locale(con)
                 for i in 0..locales.len() {
                     if locales[i] == loc and i < texts.len() {
@@ -5070,6 +5136,17 @@ impl Network {
     pub fn handed(mut self, sockets: Net, listener: i64, port: u16, ip: String?, frozen_ms: i64, now: u64) -> HandedServer {
         let ms = millis(now)
         var players = List<HandedPlayer>()
+        // Packet-only rank displays have no tracker. Include them in each viewer's
+        // removal list even when the new process won't load the rank plugin.
+        var labels = OpenHashMap<i32, List<i32>>()
+        for connection in self.connections {
+            let c = connection else continue
+            let rank = c.player.rank else continue
+            for viewer in rank.viewers {
+                if not labels.contains(viewer) { labels.insert(viewer, List<i32>()) }
+                labels[viewer].push(-c.player.entity_id)
+            }
+        }
         for slot in self.by_joining() {
             var con = self.connections[slot].take() else continue
             let fd = sockets.socket(con.conn) ?? -1
@@ -5085,7 +5162,7 @@ impl Network {
                 let unsent = sockets.unsent(con.conn)
                 con.carried.unsent = unsent.copy()
                 con.carried.handed = true
-                var entities = List<i32>()
+                var entities = labels.remove(con.player.entity_id) ?? List<i32>()
                 let d = con.player.dim
                 if d < self.entities.len() {
                     if let es = self.entities[d] {
@@ -5517,6 +5594,23 @@ impl Network {
             var con = self.connections[slot].take() else continue
             self.items_see(mut con, true)
             self.connections[slot] = some(con)
+        }
+        self.player_callbacks(false)
+        // Join chat stays discarded. Send the notice after restoring session levels.
+        for (slot, _) in slots {
+            var con = self.connections[slot].take() else continue
+            self.warn_permission_conflict(mut con)
+            self.connections[slot] = some(con)
+        }
+        // The captured joins saw no peers. Refresh just the names after all
+        // join callbacks, including explicit clears for ranks not restored.
+        var entries = List<PlayerEntry>()
+        for (slot, _) in slots {
+            let c = self.connections[slot] else continue
+            if let e = self.tab_entry(c) { entries.push(e) }
+        }
+        if not entries.is_empty() {
+            self.broadcast(encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_DISPLAY_NAME, entries: entries } }))
         }
         self.status_due = 0
         self.flush()
@@ -8535,6 +8629,7 @@ impl Network {
         if let d = mut self.driver {
             d.host.new_tick()
         }
+        self.refresh_command_trees()
         self.flush_plugin_posts()
         self.clock_handed(now)
         self.work_gate.ticked()
@@ -8793,6 +8888,9 @@ impl Network {
             self.flush()
             return
         }
+        // A hot restart adopts its players between preparation and the first
+        // gameplay tick. They need to see team broadcasts from that first callback.
+        self.player_callbacks(true)
         self.profiler.begin_tick(self.ticks + 1, now, self.clock.unix_ms)
         let p_between_0 = self.profiler.clock_ns()
         // What the text filter answered while the server waited for the tick, as its `pollTask`
@@ -8939,6 +9037,7 @@ impl Network {
         self.stop_if_due()
         self.profiler.add_phase_since(PHASE_BETWEEN, p_tail_0)
         let p_flush_0 = self.profiler.clock_ns()
+        self.sync_ranks()
         self.dispatch_all()
         self.flush_by_joining()
         self.profiler.add_phase_since(PHASE_NETWORK, p_flush_0)
@@ -9015,8 +9114,7 @@ impl Network {
                 continue
             }
             let c = self.connections[slot] else continue
-            let p = c.profile else continue
-            if self.access.is_op(p.id) and c.player.debug_subscriptions.contains(id) {
+            if self.debug_asks(c, id) {
                 out.push(slot)
             }
         }
@@ -9052,8 +9150,7 @@ impl Network {
     // Whether the player of `c` asks for the debug view `sub` and may have it,
     // `ServerPlayer.debugSubscriptions`: an op's, as `hasRequiredPermissions` has it (CAL-505).
     fn debug_asks(self, c: Connection, sub: i32) -> bool {
-        let p = c.profile else return false
-        return c.player.debug_subscriptions.contains(sub) and self.access.is_op(p.id)
+        return c.player.debug_subscriptions.contains(sub) and self.con_is_op(c)
     }
 
     // The debug views a playing op asks for, `ServerDebugSubscribers.tick`, as the tick ends
@@ -16339,7 +16436,7 @@ impl Network {
         var entries = List<PlayerEntry>()
         for slot in self.by_joining() {
             if let c = self.connections[slot] {
-                if let e = entry(c, c.player.mode, self.clock.unix_ms) {
+                if let e = base_tab_entry(c, c.player.mode, self.clock.unix_ms) {
                     entries.push(e)
                 }
             }
@@ -16706,6 +16803,7 @@ impl Network {
             self.close(mut con)
         }
         self.connections[slot] = some(con)
+        self.expire_network_changes()
         self.run_queued()
     }
 
@@ -17493,6 +17591,7 @@ impl Network {
             Task.Plugins => {
                 let now_ms = millis(self.handed_at)
                 let step = self.net_hooks.next_task_with(mut self.driver, mut con.hooks, now_ms)
+                self.expire_network_changes()
                 self.plugin_step(mut con, step)
             },
             Task.CodeOfConduct => {
@@ -17962,8 +18061,435 @@ impl Network {
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
+        if self.driver != none { self.clear_plugin_players() }
         self.set_net_hooks(host.bindings.net_hooks())
         self.driver = some(Driver { host: host })
+        if self.permission_paths != none { self.permission_restore = self.connections.len() }
+        self.permission_paths = none
+        for c in mut self.connections {
+            if let con = mut c {
+                if let access = mut con.command_access { access.version = 0 }
+            }
+        }
+    }
+
+    fn refresh_commands(mut self, slot: usize, attempt: String? = none, suggesting: bool = false) {
+        var con = self.connections[slot].take() else return
+        self.send_commands(mut con, false, attempt, suggesting)
+        self.connections[slot] = some(con)
+    }
+
+    fn refresh_command_trees(mut self) {
+        let active = if let d = self.driver { d.host.bindings.permissions != none } else { false }
+        if not active and self.permission_paths != none {
+            self.permission_restore = self.connections.len()
+            self.permission_paths = none
+        }
+        if not active and self.permission_restore == 0 { return }
+        // Bound even a sparse connection table. Advance past the player that
+        // spent the polling allowance so the next tick starts with a new one.
+        var players = 0
+        let count = self.connections.len()
+        for _ in 0..count.min(64) {
+            let slot = if not active {
+                // Count down over the original slots. New connections already
+                // receive vanilla trees and must not consume a restoration.
+                if self.permission_restore == 0 { break }
+                self.permission_restore -= 1
+                self.permission_restore
+            } else {
+                if let d = self.driver {
+                    if not d.host.permission_budget(true) { break }
+                }
+                let next = self.permission_cursor % count
+                self.permission_cursor = next + 1
+                next
+            }
+            if not self.playing(slot) { continue }
+            self.refresh_commands(slot)
+            players += 1
+            if players == 2 { break }
+        }
+    }
+
+    fn send_commands(mut self, con: mut Connection, force: bool = true, attempt: String? = none, suggesting: bool = false) {
+        if self.permission_cleanup_pending and attempt != none { self.expire_provider_changes(mut con) }
+        let provider = if let d = self.driver { d.host.bindings.permissions != none } else { false }
+        let level = con.player.level
+        if not provider {
+            if force or con.command_access != none {
+                con.command_access = none
+                let commands = tree(level, self.world_features())
+                self.send(mut con, commands, State.Play)
+            }
+            return
+        }
+        let features = self.world_features()
+        if self.permission_paths == none { self.permission_paths = some(command_paths(full_tree_for(features))) }
+        if attempt != none { self.ready_commands() }
+        let dim = con.player.dim
+        let player = plugin_player(con)
+        let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(dim), 1)
+        let id = con.profile!.id
+        let uuid = PluginUuid { most: u64.wrap(id.most), least: u64.wrap(id.least) }
+        let loc = PluginLocation { world: world.raw, x: con.player.x, y: con.player.y, z: con.player.z, yaw: con.player.y_rot, pitch: con.player.x_rot }
+        let subject = PermissionSubject { player: player, mode: u32.wrap(con.player.mode.id()), uuid: uuid, location: loc, dimension: self.world.dims[dim].id.to_string() }
+        var projection: Decisions? = none
+        if let d = mut self.driver {
+            let version = d.host.bindings.permission_version
+            let stale = if let a = con.command_access { a.version != version or a.level != level or a.subject.location.world != world.raw } else { true }
+            if stale {
+                let packet = if let old = con.command_access.take() { old.packet } else { List<u8>() }
+                con.command_access = some(CommandAccess { version: version, level: level, current: Decisions { level: level }, subject: subject.copy(), packet: packet })
+            }
+            if let access = mut con.command_access {
+                access.begin(d.host, subject)
+                if let input = attempt {
+                    let branches = command_roots(self.commands!.tree, self.commands!.types, input, suggesting)
+                    access.current.resolve(mut d.host, subject, self.permission_paths!, branches)
+                }
+                if stale or force or attempt == none {
+                    projection = access.scan(mut d.host, self.permission_paths!, force)
+                }
+            }
+        }
+        // The provider can disable itself during a check while this connection
+        // is out of its slot. Restore its grants before running the command.
+        if self.driver!.host.bindings.permissions == none {
+            self.expire_provider_changes(mut con)
+            if con.command_access != none { self.send_commands(mut con) }
+            return
+        }
+        let access = projection else return
+        var t = full_tree_for(features)
+        access.apply(mut t)
+        let packet = encode_play(command_packet(t, level))
+        if let a = mut con.command_access {
+            if a.packet != packet {
+                a.packet = packet.copy()
+            } else if not force { return }
+        }
+        self.send_bytes(mut con, packet)
+    }
+
+    fn player_callbacks(mut self, tick_start: bool) {
+        let active = if let d = self.driver {
+            d.host.listens(EVENT_PLAYER_JOIN) or (tick_start and d.host.listens(EVENT_TICK_START))
+        } else { false }
+        if not active { return }
+        let slots = self.by_joining()
+        var online = List<OnlinePlayer>()
+        var joined = List<u64>()
+        for slot in slots {
+            if let c = mut self.connections[slot] {
+                if c.closing or c.gone { continue }
+                let handle = plugin_player(c)
+                if not c.player.join_sent {
+                    joined.push(handle)
+                    c.player.join_sent = true
+                }
+                let p = c.profile else continue
+                let info = DirectoryInfo {
+                    player: handle, world: AbiHandle.make(HANDLE_WORLD, u32.wrap(c.player.dim), 1).raw,
+                    uuid_most: u64.wrap(p.id.most), uuid_least: u64.wrap(p.id.least),
+                    x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
+                    ping_ms: u32.wrap(c.latency),
+                }
+                online.push(OnlinePlayer { info: info, name: p.name.copy() })
+            }
+        }
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver {
+            d.host.bindings.online = some(Shared(online))
+            if d.host.listens(EVENT_PLAYER_JOIN) {
+                for handle in joined {
+                    _ = d.host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, player_event("player", i64.wrap(handle)))
+                }
+            }
+            if tick_start and d.host.listens(EVENT_TICK_START) {
+                _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, player_event("tick", self.world.game_time))
+            }
+            d.host.bindings.online = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        for (owner, change) in pending {
+            if self.plugin_enabled(owner) { self.player_change(owner, change) }
+        }
+        self.expire_player_changes(slots)
+    }
+
+    fn plugin_enabled(self, owner: usize) -> bool {
+        let d = self.driver else return false
+        return owner < d.host.plugins.len() and d.host.plugins[owner].enabled
+    }
+
+    fn plugin_slot(self, raw: u64) -> usize? {
+        let slot = usize(AbiHandle { raw: raw }.index())
+        if slot >= self.connections.len() { return none }
+        let c = self.connections[slot] else return none
+        if not in_world(c) or c.closing or c.gone or plugin_player(c) != raw { return none }
+        return some(slot)
+    }
+
+    fn player_change(mut self, owner: usize, change: PlayerChange) {
+        match change {
+            PlayerChange.Create(name) => {
+                if self.world.scoreboard.teams.contains(name) { return }
+                self.world.scoreboard.add_team(name.copy())
+                let params = team_params(self.world.scoreboard.teams[name])
+                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 0, params: some(params) } }))
+            },
+            PlayerChange.Remove(name) => {
+                if not self.world.scoreboard.teams.contains(name) { return }
+                let t = self.world.scoreboard.teams[name].copy()
+                self.world.scoreboard.remove_team(name.copy())
+                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 1 } }))
+                self.remake_team_waypoints(t)
+            },
+            PlayerChange.Format(name, color, prefix, suffix) => {
+                if not self.world.scoreboard.teams.contains(name) { return }
+                var t = self.world.scoreboard.teams[name].copy()
+                t.color = if color < 0 { none } else { some(color) }
+                t.prefix = rank_text(prefix).to_nbt()
+                t.suffix = rank_text(suffix).to_nbt()
+                self.world.scoreboard.change_team(t.copy())
+                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 2, params: some(team_params(t)) } }))
+                self.remake_team_waypoints(t)
+            },
+            PlayerChange.Membership(raw, team) => {
+                let slot = self.plugin_slot(raw) else return
+                let name = player_name(self.connections[slot]!)
+                if not team.is_empty() and not self.world.scoreboard.teams.contains(team) { return }
+                if (self.world.scoreboard.team_name(name.copy()) ?? String()) == team { return }
+                if let left = self.world.scoreboard.leave_team(name.copy()) {
+                    self.broadcast(encode_play(ClientboundSetPlayerTeam { name: left, body: TeamBody { method: 4, players: [name.copy()] } }))
+                }
+                if not team.is_empty() {
+                    _ = self.world.scoreboard.join_team(name.copy(), team.copy())
+                    self.broadcast(encode_play(ClientboundSetPlayerTeam { name: team.copy(), body: TeamBody { method: 3, players: [name.copy()] } }))
+                }
+                self.remake_waypoint_of(name)
+            },
+            PlayerChange.Prefix(raw, prefix) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                let clear = prefix.is_empty()
+                let text = rank_text(prefix)
+                let allowed = if let r = c.player.rank {
+                    if clear { r.owner == owner } else { r.owner != owner or r.prefix != text }
+                } else { not clear }
+                if allowed {
+                    self.drop_rank(mut c)
+                    if clear {
+                        self.tab_rank(mut c, none)
+                    } else {
+                        c.player.rank = some(Rank { owner: owner, prefix: text })
+                    }
+                }
+                self.connections[slot] = some(c)
+            },
+            PlayerChange.Level(raw, level) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                let id = player_id(c)
+                let before = c.player.level
+                let was_op = self.con_is_op(c)
+                if let n = level {
+                    c.player.session_level = some((owner, n))
+                } else if let (source, _) = c.player.session_level {
+                    if source == owner { c.player.session_level = none }
+                }
+                let changed = before != self.effective_level(c, id) or was_op != self.con_is_op(c)
+                self.connections[slot] = some(c)
+                if changed { self.permissions_changed(id) }
+            },
+        }
+    }
+
+    fn effective_level(self, c: Connection, id: Uuid) -> i32 {
+        if let (_, level) = c.player.session_level { return level }
+        return self.access.level(id)
+    }
+
+    fn refresh_authority(mut self, con: mut Connection, id: Uuid, leaving: bool = false) {
+        con.player.level = self.effective_level(con, id)
+        // Neither the connection slot nor the UUID identifies a session after disconnect.
+        if not leaving and self.con_is_op(con) { return }
+        // These recipients are cached until tick end. Revoke access before the
+        // next sample or tracked entity update, but keep the client's requests.
+        let slot = con.conn.slot()
+        self.tick_time_subscribers.retain(|s| s != slot)
+        // A transfer can change the player's dimension before revocation.
+        for level in mut self.levels {
+            for subscribers in mut level.debug_views.subscribed {
+                subscribers.retain(|u| u != id)
+            }
+        }
+    }
+
+    // Only a disabling fault warrants a pass over the players. Run it with the
+    // receiving connection back in its slot so it sees other players' removals.
+    fn expire_network_changes(mut self) {
+        if let d = mut self.driver {
+            if not d.disabled_during_dispatch { return }
+            d.disabled_during_dispatch = false
+        } else { return }
+        let slots = self.by_joining()
+        self.expire_player_changes(slots)
+    }
+
+    fn expire_provider_changes(mut self, con: mut Connection) {
+        let slots = self.by_joining()
+        // Keep rank viewers until all detached players are available. Each
+        // outer player finishes the pass as their spectators return.
+        self.permission_cleanup_pending = self.entity_slot.len() > slots.len() + 1
+        self.expire_player_change(mut con)
+        // Publish the caller as a viewer, not a second cleanup target.
+        let lent = self.lend_player(con)
+        self.expire_player_changes(slots)
+        self.take_lent(mut con, lent)
+    }
+
+    fn expire_player_change(mut self, c: mut Connection) {
+        if let (owner, _) = c.player.session_level {
+            if not self.plugin_enabled(owner) {
+                c.player.session_level = none
+                let id = player_id(c)
+                self.send_permissions(mut c, id)
+            }
+        }
+        if self.permission_cleanup_pending { return }
+        let clear = if let r = c.player.rank { not self.plugin_enabled(r.owner) } else { false }
+        if clear {
+            self.drop_rank(mut c)
+            self.tab_rank(mut c, none)
+        }
+    }
+
+    fn expire_player_changes(mut self, slots: List<usize>) {
+        for slot in slots {
+            var c = self.connections[slot].take() else continue
+            self.expire_player_change(mut c)
+            self.connections[slot] = some(c)
+        }
+    }
+
+    pub fn clear_plugin_players(mut self) {
+        if self.driver == none { return }
+        let driver = self.driver.take()
+        self.permission_cleanup_pending = false
+        let slots = self.by_joining()
+        self.expire_player_changes(slots)
+        self.driver = driver
+    }
+
+    fn ranked_name(self, c: Connection, profile: GameProfile) -> Component {
+        let name = self.player_name(profile)
+        let r = c.player.rank else return name
+        var shown = Component.empty()
+        shown.extra.push(r.prefix.copy())
+        shown.extra.push(name)
+        return shown
+    }
+
+    fn tab_rank(mut self, c: mut Connection, name: Component?) {
+        let e = PlayerEntry { id: player_id(c), display_name: name.copy() }
+        let packet = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_DISPLAY_NAME, entries: [e] } })
+        self.broadcast(packet.copy())
+        self.send_bytes(mut c, packet)
+    }
+
+    fn tab_entry(self, other: Connection) -> PlayerEntry? {
+        var listed = base_tab_entry(other, other.player.mode, self.clock.unix_ms) else return none
+        if other.player.rank != none {
+            if let p = other.profile { listed.display_name = some(self.ranked_name(other, p)) }
+        }
+        return some(listed)
+    }
+
+    fn drop_rank(mut self, c: mut Connection) {
+        let r = c.player.rank.take() else return
+        self.send_to_seen(r.viewers, encode_play(ClientboundRemoveEntities { entity_ids: [-c.player.entity_id] }))
+    }
+
+    // A team prefix cannot vary by member. Track a packet-only text display instead,
+    // with no passengers, collision, scoreboard entry or change to the player's UUID.
+    fn sync_ranks(mut self) {
+        if self.driver == none { return }
+        if self.permission_cleanup_pending {
+            self.permission_cleanup_pending = false
+            let slots = self.by_joining()
+            self.expire_player_changes(slots)
+        }
+        for slot in 0..self.connections.len() {
+            let ranked = if let c = self.connections[slot] { in_world(c) and c.player.rank != none } else { false }
+            if not ranked { continue }
+            var c = self.connections[slot].take() else continue
+            if let p = c.profile.copy() {
+                let tab = self.ranked_name(c, p)
+                let tag = tab.to_nbt()
+                var r = c.player.rank.take()!
+                if r.tab != some(tag.copy()) {
+                    r.tab = some(tag)
+                    self.tab_rank(mut c, some(tab))
+                }
+                self.sync_label(c, mut r)
+                c.player.rank = some(r)
+            }
+            self.connections[slot] = some(c)
+        }
+    }
+
+    fn sync_label(mut self, c: Connection, r: mut Rank) {
+        let id = -c.player.entity_id
+        let pos = (c.player.x, c.player.y + 1.8 * f64(c.player.scale) + 0.6, c.player.z)
+        var viewers = List<i32>()
+        var added = List<i32>()
+        var moved = List<i32>()
+        let team = self.world.scoreboard.team_name(player_name(c))
+        let rule = if let name = team { self.world.scoreboard.teams[name].name_tags } else { RULE_ALWAYS }
+        if not c.player.removed and not c.player.shift and c.player.mode != GameType.Spectator and i32(c.player.entity_data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0 {
+            for v in self.seen_of(c.player.dim, c.player.entity_id) {
+                let slot = self.slot_of_entity(v) else continue
+                let other = self.connections[slot] else continue
+                let same = rule != RULE_ALWAYS and self.allied(c, other)
+                let dx = other.player.x - c.player.x
+                let dy = other.player.y - c.player.y
+                let dz = other.player.z - c.player.z
+                if dx * dx + dy * dy + dz * dz >= 4096.0 { continue }
+                if rule == RULE_ALWAYS or (rule == RULE_OTHER_TEAMS and same) or (rule == RULE_OWN_TEAM and not same) {
+                    viewers.push(v)
+                    // A viewer can leave and re-enter between syncs with the same ID
+                    // but without the displays from their previous level.
+                    if other.player.entered > r.synced_through or not r.viewers.contains(v) { added.push(v) }
+                    else if r.position != some(pos) { moved.push(v) }
+                }
+            }
+        }
+        var gone = List<i32>()
+        for v in r.viewers {
+            if not viewers.contains(v) { gone.push(v) }
+        }
+        if not gone.is_empty() {
+            self.send_to_seen(gone, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
+        }
+        if not added.is_empty() {
+            let kind = self.entity_type("minecraft:text_display")
+            let b = Body { id: id, uuid: (0, i64(id)), x: pos.0, y: pos.1, z: pos.2, width: 0.0f32, height: 0.0f32, eyes: 0.0f32, gravity: 0.0, random: LegacyRandom.new(0) }
+            let body = Tracker.add_entity_at(b, kind, pos.0, pos.1, pos.2)
+            var data = text_display_data()
+            data.set(DISPLAY_BILLBOARD, Value.Byte(3))
+            data.set(DISPLAY_TEXT, Value.Component(r.prefix.to_nbt()))
+            self.send_to_seen(added, encode_play(ClientboundAddEntity { entity_id: id, body: body }))
+            self.send_to_seen(added, encode_play(ClientboundSetEntityData { entity_id: id, items: data.pack_non_default()! }))
+        }
+        if not moved.is_empty() {
+            self.send_to_seen(moved, encode_play(ClientboundEntityPositionSync { entity_id: id, kind: 0, x: pos.0, y: pos.1, z: pos.2, y_rot: 0.0f32, x_rot: 0.0f32, y_head_rot: 0.0f32, on_ground: false }))
+        }
+        r.viewers = viewers
+        r.synced_through = self.entries
+        r.position = some(pos)
     }
 
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
@@ -18048,7 +18574,10 @@ impl Network {
 
     // A custom payload `con`'s client sent in `state`, for the plugins (CAL-1565).
     fn plugin_payload(mut self, con: mut Connection, state: u32, c: ServerboundCustomPayload, now_ms: i64) {
-        if let step = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms) {
+        let result = self.net_hooks.payload_with(mut self.driver, mut con.hooks, state, c.channel, c.payload, now_ms)
+        // Decoding continues on this player before the receive loop restores its slot.
+        if state == PROTOCOL_STATE_PLAY { self.expire_player_change(mut con) }
+        if let step = result {
             self.plugin_step(mut con, step)
         } else {
             self.flush_hooks(mut con)
@@ -18526,8 +19055,7 @@ impl Network {
         self.send(mut con, update, State.Play)
         let level = con.player.level
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        let commands = tree(level, self.world_features())
-        self.send(mut con, commands, State.Play)
+        self.send_commands(mut con)
         self.send_recipe_book(mut con)
         self.send_scoreboard(mut con)
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
@@ -18576,13 +19104,13 @@ impl Network {
         var others = List<PlayerEntry>()
         for at in self.by_joining() {
             if let other = self.connections[at] {
-                if let e = entry(other, other.player.mode, self.clock.unix_ms) {
+                if let e = self.tab_entry(other) {
                     others.push(e)
                 }
             }
         }
         self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing(others) }, State.Play)
-        if let e = entry(con, con.player.mode, self.clock.unix_ms) {
+        if let e = base_tab_entry(con, con.player.mode, self.clock.unix_ms) {
             let packet = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing([e]) })
             self.broadcast(packet.copy())
             self.send_bytes(mut con, packet)
@@ -18622,6 +19150,16 @@ impl Network {
         }
         con.out.flush_now()
         return true
+    }
+
+    // Startup notices are normally drained before any operator joins.
+    fn warn_permission_conflict(mut self, con: mut Connection) {
+        if not self.con_is_op(con) { return }
+        let warning = if let d = self.driver {
+            let conflict = d.host.permission_conflict else return
+            ops_chat(conflict, self.player_locale(con), d.host.settings.fault_window_seconds)
+        } else { none }
+        if let text = warning { self.system_message(mut con, Component.literal(text).colored("red")) }
     }
 
     // `ServerLevel.addPlayer` of the joining player `con`, whose UUID is `who` (CAL-816): where an
@@ -25977,7 +26515,7 @@ impl Network {
     fn change_dimension_by(mut self, con: mut Connection, to: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
         let from = con.player.dim
         if self.change_dimension_core(mut con, to, x, y, z, y_rot, x_rot, relatives) {
-            self.spectators_follow(from, con.player.entity_id, to, x, y, z, y_rot, x_rot, relatives, false, none)
+            self.spectators_follow_player(mut con, from, x, y, z, y_rot, x_rot, relatives, false, none)
         }
     }
 
@@ -26003,8 +26541,8 @@ impl Network {
         self.send(mut con, ClientboundChangeDifficulty { difficulty: difficulty, locked: locked }, State.Play)
         let (level, id) = (con.player.level, con.player.entity_id)
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        let commands = tree(level, self.world_features())
-        self.send(mut con, commands, State.Play)
+        let provider = if let d = self.driver { d.host.bindings.permissions != none } else { false }
+        if not provider { self.send_commands(mut con) }
         // Out of the old level, as `removePlayerImmediately` takes them: the chunks of their view
         // are dropped, as `applyChunkTrackingView` drops them for an empty view, then their
         // tickets go, and the far chunks read for them. Their client's told to forget none of
@@ -26047,6 +26585,8 @@ impl Network {
         }
         con.player.dim = to
         self.teleport_by(mut con, x, y, z, y_rot, x_rot, relatives)
+        // The provider reads the absolute position and rotation computed by teleport_by.
+        if provider { self.send_commands(mut con) }
         reset_position(mut con)
         self.enter_level(mut con)
         self.dimension_changed(mut con, from)
@@ -43648,8 +44188,10 @@ impl Network {
     // owns it, a minecart as well as a mob (CAL-953), where mob griefing's on.
     fn may_interact(mut self, d: usize, list: Entities, owner: (i64, i64)?, x: i32, z: i32) -> bool {
         let by = self.shooter_of(d, list, owner) else return not self.owned_by_any(d, list, owner) or self.world.mob_griefing
-        let (most, least) = by.player else return self.world.mob_griefing
-        return self.may_interact_at(some(Uuid.new(most, least)), d, x, z)
+        if by.player == none {
+            return self.world.mob_griefing
+        }
+        return self.may_interact_at(by.is_op, d, x, z)
     }
 
     // Whether an entity of the UUID `uuid` is in the level `d`, whose entities are `list`, or any
@@ -43680,13 +44222,13 @@ impl Network {
     // `ServerPlayer.mayInteract` of the player at the block `x`, `z` of the level `d`: out of spawn
     // protection and within the world border, `ServerLevel.mayInteract` (CAL-159, CAL-172).
     fn player_may_interact(self, con: Connection, d: usize, x: i32, z: i32) -> bool {
-        return self.may_interact_at(if let p = con.profile { some(p.id) } else { none }, d, x, z)
+        return self.may_interact_at(self.con_is_op(con), d, x, z)
     }
 
-    fn may_interact_at(self, player: Uuid?, d: usize, x: i32, z: i32) -> bool {
+    fn may_interact_at(self, is_op: bool, d: usize, x: i32, z: i32) -> bool {
         let (west, north, east, south) = self.border_of(d)
         let (bx, bz) = (f64(x), f64(z))
-        return not self.protected_from(player, d, x, z) and bx >= west and bx < east and bz >= north and bz < south
+        return not self.protected_from(is_op, d, x, z) and bx >= west and bx < east and bz >= north and bz < south
     }
 
     // `Projectile.mayBreak` of the projectile that struck `s` in the level `d` (CAL-159): one of
@@ -43826,7 +44368,7 @@ impl Network {
     // The player in the slot `slot` as what owns a projectile, `shooter_of` (CAL-159), or what
     // wears or holds an enchanted item, `item.owner()` (CAL-716); none where no one's there.
     fn player_cause(self, c: Connection, slot: usize, p: GameProfile) -> Shooter {
-        return Shooter { id: c.player.entity_id, player: some((p.id.most, p.id.least)), slot: some(slot), creative: c.player.mode == GameType.Creative, adventure: c.player.mode == GameType.Adventure, may_build: c.player.abilities.may_build, name: some(self.player_name(p)), weapon: self.weapon_name(held_in(c, 0)) }
+        return Shooter { id: c.player.entity_id, is_op: self.con_is_op(c), player: some((p.id.most, p.id.least)), slot: some(slot), creative: c.player.mode == GameType.Creative, adventure: c.player.mode == GameType.Adventure, may_build: c.player.abilities.may_build, name: some(self.player_name(p)), weapon: self.weapon_name(held_in(c, 0)) }
     }
 
     fn player_shooter(mut self, slot: usize) -> Shooter? {
@@ -64496,7 +65038,7 @@ impl Network {
         self.level_lines()
         self.levels[exit.to].dispatch()
         if changed {
-            self.spectators_follow(from, con.player.entity_id, exit.to, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, true, exit.found)
+            self.spectators_follow_player(mut con, from, exit.x, exit.y, exit.z, exit.y_rot, 0.0f32, 504, true, exit.found)
         }
     }
 
@@ -64850,7 +65392,7 @@ impl Network {
             self.level_lines()
             self.levels[to].dispatch()
             if changed {
-                self.spectators_follow(from, con.player.entity_id, to, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, true, none)
+                self.spectators_follow_player(mut con, from, ex, ey, ez, 90.0f32, 0.0f32, END_RELATIVES, true, none)
             }
             return
         }
@@ -67873,11 +68415,7 @@ impl Network {
         self.held_admin = some(List<Component>())
         self.start_test_runner(server)
         let told = self.held_admin.take() ?? List<Component>()
-        var op = false
-        if let p = con.profile {
-            op = self.access.is_op(p.id)
-        }
-        if op {
+        if self.con_is_op(con) {
             for line in told {
                 self.system_message(mut con, line.copy())
             }
@@ -70695,10 +71233,7 @@ impl Network {
             cart.body.extras.insert(String("CustomName"), name.copy())
             cart.data.set(CUSTOM_NAME, Value.Name(name.copy()))
         }
-        var op = false
-        if let p = con.profile {
-            op = self.access.is_op(p.id)
-        }
+        let op = self.con_is_op(con)
         self.cart_from_stack(mut cart, held.copy(), op)
         self.new_cart_on_rails(d, mut cart)
         // None where a minecart is in its box already, where carts move the new way.
@@ -71693,11 +72228,7 @@ impl Network {
             }
             // The rule by its short name, `id`'s `toShortString`.
             let message = Component.translatable_args("commands.gamerule.set", [named_text(name.copy()), named_text(shown)])
-            let sender_op = match con.profile {
-                some(p) => self.access.is_op(p.id),
-                none => false,
-            }
-            if sender_op {
+            if self.con_is_op(con) {
                 self.system_message(mut con, message.copy())
             }
             for slot in 0..self.connections.len() {
@@ -71705,11 +72236,7 @@ impl Network {
                     continue
                 }
                 var c = self.connections[slot].take() else continue
-                let op = match c.profile {
-                    some(p) => self.access.is_op(p.id),
-                    none => false,
-                }
-                if op {
+                if self.con_is_op(c) {
                     self.system_message(mut c, message.copy())
                 }
                 self.connections[slot] = some(c)
@@ -72694,22 +73221,17 @@ impl Network {
     // across or along.
     // The spawn's the one moved inside the border, `getRespawnData` (CAL-705).
     fn spawn_protected(self, con: Connection, d: usize, x: i32, z: i32) -> bool {
-        return self.protected_from(if let p = con.profile { some(p.id) } else { none }, d, x, z)
+        return self.protected_from(self.con_is_op(con), d, x, z)
     }
 
-    fn protected_from(self, player: Uuid?, d: usize, x: i32, z: i32) -> bool {
+    fn protected_from(self, is_op: bool, d: usize, x: i32, z: i32) -> bool {
         let here = self.world.dims[d].id.copy()
         let spawn = self.effective_respawn.copy()
         if spawn.dimension.namespace != here.namespace or spawn.dimension.path != here.path {
             return false
         }
-        if not self.access.has_ops() {
+        if not self.access.has_ops() or is_op {
             return false
-        }
-        if let uuid = player {
-            if self.access.is_op(uuid) {
-                return false
-            }
         }
         let radius = self.world.settings.spawn_protection
         if radius <= 0 {
@@ -73880,7 +74402,7 @@ impl Network {
                 update_options(mut con.player.entity_data, c.information)
                 // Their hat shown or hidden, everyone told, `UPDATE_HAT` (CAL-506).
                 if (con.information.model_customisation & 64 != 0) != hat_was {
-                    if let e = entry(con, con.player.mode, self.clock.unix_ms) {
+                    if let e = base_tab_entry(con, con.player.mode, self.clock.unix_ms) {
                         let packet = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_HAT, entries: [e] } })
                         self.broadcast(packet.copy())
                         self.send_bytes(mut con, packet)
@@ -74013,7 +74535,8 @@ impl Network {
             // `handleChangeGameMode`: a player who may use `gamemode` has it run for them.
             PlayIn.ChangeGameMode(c) => {
                 let mode = GameType.by_id(c.mode)
-                if con.player.level < GAMEMASTERS {
+                self.send_commands(mut con, false, some(String("gamemode")))
+                if not may_change_mode(con, mode) {
                     let short = Component.translatable("selectWorld.gameMode.{mode.name()}", []).get_string(self.lang)
                     self.logs.push(Entry.warn("Player {player_name(con)} tried to change game mode to {short} without required permissions"))
                 } else {
@@ -81946,6 +82469,7 @@ impl Network {
         var run: (String, List<(String, ChatMessage)>)? = none
         match command {
             PlayerCommand.Unsigned(text) => {
+                self.send_commands(mut con, false, some(text.copy()))
                 if self.secure_for(con) and not self.signable_of(con, text.copy()).is_empty() {
                     self.logs.push(Entry.error("Received unsigned command packet from {player_name(con)}, but the command requires signable arguments: {text}"))
                     self.system_message(mut con, Component.translatable("chat.disabled.invalid_command_signature", []).colored("red"))
@@ -81954,6 +82478,7 @@ impl Network {
                 }
             },
             PlayerCommand.Signed(c, seen) => {
+                self.send_commands(mut con, false, some(c.command.copy()))
                 if let signed = self.signed_arguments(mut con, c, seen) {
                     run = some((c.command.copy(), signed))
                 }
@@ -82013,6 +82538,9 @@ impl Network {
                     if not self.decode(mut con, now) {
                         self.close(mut con)
                     }
+                    self.connections[slot] = some(con)
+                    self.expire_network_changes()
+                    continue
                 }
             }
             self.connections[slot] = some(con)
@@ -82142,6 +82670,12 @@ impl Network {
             // A join lets what came after it be read; an end of configuration that failed leaves
             // the connection reading nothing, as vanilla's never gets its play protocol.
             if open and con.held and con.phase == Phase.Play {
+                // Publish the placed player and apply join effects before decoding
+                // any play packets buffered behind FinishConfiguration.
+                self.connections[slot] = some(con)
+                self.player_callbacks(false)
+                con = self.connections[slot].take()!
+                self.warn_permission_conflict(mut con)
                 con.held = false
                 open = self.decode(mut con, now)
             }
@@ -82150,6 +82684,7 @@ impl Network {
             }
             let keep_wp_cache = is_move_packet and open and not con.closing and not con.gone and con.player.dim == wp_dim and con.player.attributes.version() == wp_attr_ver and Network.is_default_waypoint_player(con) and not self.has_pending_cleanup()
             self.connections[slot] = some(con)
+            if not is_play { self.expire_network_changes() }
             if not keep_wp_cache {
                 self.waypoint_defaults_valid = false
                 self.waypoint_defaults_dim.clear()
@@ -82288,7 +82823,10 @@ impl Network {
                 // Of a packet, `handleChangeGameMode`, which `processQueuedPackets` handles
                 // outside a task (CAL-613).
                 Queued.Mode(slot, mode) => {
-                    if self.change_mode(slot, mode) {
+                    if slot >= self.connections.len() { continue }
+                    self.refresh_commands(slot, some(String("gamemode")))
+                    let allowed = if let c = self.connections[slot] { may_change_mode(c, mode) } else { false }
+                    if allowed and self.change_mode(slot, mode) {
                         if let source = self.player_source(slot) {
                             self.log_mode_change(source, slot, mode)
                         }
@@ -82404,19 +82942,21 @@ impl Network {
     // node before the cursor suggests, a custom provider's as Calcite runs it, all as one
     // (CAL-165).
     fn suggestions_for(mut self, slot: usize, command: String) -> Suggestions {
+        self.refresh_commands(slot, some(command.trim_prefix("/")), true)
         let level = match self.connections[slot] {
             some(c) => c.player.level,
             none => return Suggestions { start: 0, end: 0, list: [] },
         }
         self.ready_commands()
-        let set = self.commands.take() else return Suggestions { start: 0, end: 0, list: [] }
+        var set = self.commands.take() else return Suggestions { start: 0, end: 0, list: [] }
+        set.project(self.connections[slot]!)
         let units = units_of(command)
         let at: usize = if not units.is_empty() and units[0] == '/' { 1 } else { 0 }
         // A panic as it's parsed is contained, and suggests nothing (CAL-1046).
         let p = match isolate(|| parse_from(set.tree, command.copy(), at, level, set.types)) {
             ok(p) => p,
             err(e) => {
-                self.commands = some(set)
+                self.commands = some(set.restore())
                 self.parse_panics.spend(e)
                 for line in contained_report(Site.CommandParse, e, [(String("Suggestions for"), command.copy())], String("Server thread")) {
                     self.logs.push(line.copy())
@@ -82440,6 +82980,7 @@ impl Network {
         // regard to case keep (CAL-1281).
         var parts = List<Suggestions>()
         for child in set.tree.nodes[parent].children {
+            if set.original != none and set.tree.nodes[child].level > level { continue }
             var b = Builder.new(command.copy(), start)
             match set.tree.nodes[child].suggestions {
                 some(s) => if s.kind == 4 {
@@ -82451,7 +82992,7 @@ impl Network {
             }
             parts.push(create(command.copy(), b.list.copy()))
         }
-        self.commands = some(set)
+        self.commands = some(set.restore())
         return merge(command, parts)
     }
 
@@ -82962,28 +83503,31 @@ impl Network {
 
     fn run_command_in(mut self, source: Source, input: String, signed: List<(String, ChatMessage)>) {
         self.ready_commands()
-        let set = self.commands.take() else return
+        var set = self.commands.take() else return
+        if let slot = source.permission_player {
+            if let con = self.connections[slot] { set.project(con) }
+        }
         let level = source.level
         let test = self.world.settings.contain_test.parse
         // A panic as it's parsed is contained: parsing changes nothing (CAL-1046).
         let (got, failed) = match isolate(|| parse_contained(set.tree, input, level, set.types, test)) {
             ok(r) => r,
             err(p) => {
-                self.commands = some(set)
+                self.commands = some(set.restore())
                 self.parse_panicked(source, input, p)
                 return
             },
         }
         match parsed_or(got, failed) {
             ok(typed) => {
-                self.commands = some(set)
+                self.commands = some(set.restore())
                 // The loot tables and item modifiers it gives whole decoded for this run alone,
                 // what each makes in it sharing their predicates (CAL-665).
                 let p = stamped(typed, 0, self.adventure_kept.fresh())
                 self.run_parsed(source, p, signed, input)
             },
             err(f) => {
-                self.commands = some(set)
+                self.commands = some(set.restore())
                 self.command_failed(source, f)
             },
         }
@@ -84657,11 +85201,17 @@ impl Network {
 
     // The message arguments of `command` as it reads for the player in `con`, each with what was
     // written for it, which their client signs, `SignableCommand.of` (CAL-165).
-    fn signable_of(mut self, con: Connection, command: String) -> List<(String, String)> {
+    fn signable_of(mut self, con: Connection, command: String, signed: bool = false) -> List<(String, String)> {
         self.ready_commands()
-        let set = self.commands.take() else return List<(String, String)>()
+        var set = self.commands.take() else return List<(String, String)>()
+        set.project(con)
         let out = signable_in(set.tree, command, con.player.level, set.types)
-        self.commands = some(set)
+        self.commands = some(set.restore())
+        // A signed packet can outlive any number of permission changes or a restart.
+        // Recover only names and source text. Execution parses again with live access.
+        if signed and out.is_empty() {
+            return signed_spans(self.commands!.tree, command, OWNERS, self.commands!.types)
+        }
         return out
     }
 
@@ -84691,7 +85241,10 @@ impl Network {
     // nothing fails (CAL-165).
     fn help(mut self, source: Source, command: String?) -> i32 ! Failure {
         self.ready_commands()
-        let set = self.commands.take() else return 0
+        var set = self.commands.take() else return 0
+        if let slot = source.permission_player {
+            if let con = self.connections[slot] { set.project(con) }
+        }
         let level = source.level
         var lines = List<String>()
         var failed = false
@@ -84712,7 +85265,7 @@ impl Network {
                 }
             },
         }
-        self.commands = some(set)
+        self.commands = some(set.restore())
         if failed {
             fail Failure.alone(Component.translatable("commands.help.failed", []))
         }
@@ -84792,7 +85345,7 @@ impl Network {
             return none
         }
         if let c = self.connections[slot] {
-            return some(Source { output: Output.Player(slot), entity: some(slot), x: c.player.x, y: c.player.y, z: c.player.z, x_rot: c.player.x_rot, y_rot: c.player.y_rot, dim: c.player.dim, level: c.player.level })
+            return some(Source { permission_player: some(slot), output: Output.Player(slot), entity: some(slot), x: c.player.x, y: c.player.y, z: c.player.z, x_rot: c.player.x_rot, y_rot: c.player.y_rot, dim: c.player.dim, level: c.player.level })
         }
         return none
     }
@@ -84919,13 +85472,22 @@ impl Network {
         self.connections[slot] = some(con)
     }
 
+    fn chat_sender(mut self, source: Source) -> Component {
+        if let slot = source.entity {
+            if let c = self.connections[slot] {
+                if let p = c.profile { return self.ranked_name(c, p) }
+            }
+        }
+        return self.source_name(source)
+    }
+
     // `me`, `EmoteCommands`, and `say`, `SayCommand`: the message argument `argument`, as the
     // source's, to every player, as `broadcastChatMessage` sends it with the chat type `kind`, and
     // logged, giving 1 (CAL-165).
     fn broadcast_command(mut self, source: Source, kind: str, argument: str, m: Message, signed: List<(String, ChatMessage)>) -> i32 ! Failure {
         let chat_type = self.chat_type_id(kind) else return 1
         let out = try self.resolved(source, argument, m, signed)
-        let bound = ChatTypeBound { chat_type: chat_type, name: self.source_name(source), target_name: none }
+        let bound = ChatTypeBound { chat_type: chat_type, name: self.chat_sender(source), target_name: none }
         let said = Said.All(bound)
         if not self.filter_command(source, out, said.copy()) {
             self.said(source, out, said)
@@ -84945,7 +85507,7 @@ impl Network {
         let incoming = self.chat_type_id("msg_command_incoming") else return count
         let outgoing = self.chat_type_id("msg_command_outgoing") else return count
         let out = try self.resolved(source, "message", m, signed)
-        let name = self.source_name(source)
+        let name = self.chat_sender(source)
         var named = List<(usize, Conn)>()
         for slot in who {
             if let c = self.connections[slot] {
@@ -85008,7 +85570,7 @@ impl Network {
         let incoming = self.chat_type_id("team_msg_command_incoming") else return count
         let outgoing = self.chat_type_id("team_msg_command_outgoing") else return count
         let team_name = team_formatted(t)
-        let name = self.source_name(source)
+        let name = self.chat_sender(source)
         let out = try self.resolved(source, "message", m, signed)
         var mates = List<(usize, Conn)>()
         for slot in receivers {
@@ -90435,6 +90997,14 @@ impl Network {
         }
     }
 
+    // A spectator's command refresh can disable the provider while the player
+    // they follow is out of their slot. Revoke that player's grants before
+    // returning to gameplay, with the spectators back to receive rank clears.
+    fn spectators_follow_player(mut self, con: mut Connection, from: usize, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, portal: bool, found: (i32, i32, i32)?) {
+        self.spectators_follow(from, con.player.entity_id, con.player.dim, x, y, z, y_rot, x_rot, relatives, portal, found)
+        if self.permission_cleanup_pending { self.expire_provider_changes(mut con) }
+    }
+
     // `Entity.teleportSpectators` (CAL-701, CAL-1437): each player of the level `from` whose
     // camera is the entity `id`, gone to the level `to`, taken there as it was, to x, y, z turned
     // `y_rot`, `x_rot`, along what `relatives` makes relative, `ServerPlayer.teleport` (including
@@ -90957,26 +91527,29 @@ impl Network {
     }
 
     // `sendPlayerPermissionLevel`, of the player with the UUID `id` where they're on (CAL-361):
-    // their level as ops.json gives it now, sent as an entity event from 24 up, then the
+    // their effective level, sent as an entity event from 24 up, then the
     // commands it lets them use.
     fn permissions_changed(mut self, id: Uuid) {
         let slot = self.player_with(id) else return
         var con = self.connections[slot].take() else return
-        con.player.level = self.access.level(id)
-        let (level, entity) = (con.player.level, con.player.entity_id)
-        self.send(mut con, ClientboundEntityEvent { entity_id: entity, event: i8.wrap(24 + level) }, State.Play)
-        let commands = tree(level, self.world_features())
-        self.send(mut con, commands, State.Play)
+        self.send_permissions(mut con, id)
         self.connections[slot] = some(con)
     }
 
-    // The level of the player with the UUID `id`, where they're on, as ops.json gives it now, with
+    fn send_permissions(mut self, con: mut Connection, id: Uuid) {
+        self.refresh_authority(mut con, id)
+        let (level, entity) = (con.player.level, con.player.entity_id)
+        self.send(mut con, ClientboundEntityEvent { entity_id: entity, event: i8.wrap(24 + level) }, State.Play)
+        self.send_commands(mut con)
+    }
+
+    // The effective level of the player with the UUID `id`, where they're on, with
     // nothing sent them: vanilla asks the list each time it checks (`getProfilePermissions`), and
     // sends the level only where `sendPlayerPermissionLevel` is called.
     fn permission_level_refreshed(mut self, id: Uuid) {
         let slot = self.player_with(id) else return
         var con = self.connections[slot].take() else return
-        con.player.level = self.access.level(id)
+        self.refresh_authority(mut con, id)
         self.connections[slot] = some(con)
     }
 
@@ -100670,12 +101243,7 @@ impl Network {
             if from == some(slot) {
                 continue
             }
-            var op = false
-            if let c = self.connections[slot] {
-                if let p = c.profile {
-                    op = self.access.is_op(p.id)
-                }
-            }
+            let op = if let c = self.connections[slot] { self.con_is_op(c) } else { false }
             if op {
                 var line = Component.translatable("chat.type.admin", [by.copy(), Component.literal(notice.render(self.slot_locale(slot)))]).colored("gray")
                 line.style.italic = some(true)
@@ -100741,12 +101309,7 @@ impl Network {
             if from == some(slot) {
                 continue
             }
-            var op = false
-            if let c = self.connections[slot] {
-                if let p = c.profile {
-                    op = self.access.is_op(p.id)
-                }
-            }
+            let op = if let c = self.connections[slot] { self.con_is_op(c) } else { false }
             if op {
                 self.tell_slot(slot, line.copy())
             }
@@ -100882,7 +101445,7 @@ impl Network {
     // is checked on the player's chain, and one the command hasn't breaks it. None where one
     // doesn't match or doesn't check, and the command isn't run.
     fn signed_arguments(mut self, con: mut Connection, c: ServerboundChatCommandSigned, seen: List<MessageSignature>) -> List<(String, ChatMessage)>? {
-        let expected = self.signable_of(con, c.command.copy())
+        let expected = self.signable_of(con, c.command.copy(), not c.argument_signatures.is_empty())
         var signed = List<(String, ChatMessage)>()
         if c.argument_signatures.is_empty() {
             for (name, value) in expected {
@@ -101062,11 +101625,7 @@ impl Network {
         }
         // An operator may go over, `isOp`, as a dedicated server has no single player owner
         // (D709).
-        var op = false
-        if let p = con.profile {
-            op = self.access.is_op(p.id)
-        }
-        if not under and not op {
+        if not under and not self.con_is_op(con) {
             self.disconnect(mut con, Component.translatable("disconnect.spam", []))
             return false
         }
@@ -101083,7 +101642,7 @@ impl Network {
             found = some(p.copy())
         }
         let profile = found else return
-        let sender = self.player_name(profile)
+        let sender = self.ranked_name(con, profile)
         let shown = self.world.chat_decoration().decorate(Component.literal(message.body.content), sender, none)
         let signed = message.trusted(self.clock.unix_ms)
         let look = Look.Chat { name: profile.name.copy(), words: message.body.content.copy(), signed: signed }
@@ -108163,10 +108722,7 @@ impl Network {
         // A type that isn't a mob, `other_from_item`, its `entity_data` taken whatever it's of
         // where the player's an operator, `isOp` (CAL-528), seen by them too.
         if not bucket and species_named(name.copy()) == none {
-            var op = false
-            if let p = con.profile {
-                op = self.access.is_op(p.id)
-            }
+            let op = self.con_is_op(con)
             let (spawned, id) = self.other_from_item(d, f, name, held, x, y, z, move_down, moved_up, op)
             if let seen = id {
                 if not con.player.removed {
@@ -109271,8 +109827,10 @@ impl Network {
         self.spawner_keep(d, x, y, z, "SpawnPotentials", Tag.List(list))
     }
 
-    // Whether the player `con` is on the ops list, at any level, `PlayerList.isOp`.
+    // Gameplay follows the session override. Without one, vanilla's PlayerList.isOp
+    // checks membership even for a level-zero entry in ops.json.
     fn con_is_op(self, con: Connection) -> bool {
+        if let (_, level) = con.player.session_level { return level > 0 }
         if let p = con.profile {
             return self.access.is_op(p.id)
         }
@@ -115065,7 +115623,13 @@ impl Network {
         let head = random.next_float() * 360.0f32
         let keeps = keep_all or self.world.keep_inventory or con.player.mode == GameType.Spectator
         let old_effects = con.player.effects.list.copy()
+        let rank = con.player.rank.take()
+        let level_owner = con.player.session_level
+        let notified = con.player.join_sent
         con.player = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
+        con.player.rank = rank
+        con.player.session_level = level_owner
+        con.player.join_sent = notified
         self.filter_respawn(mut con)
         con.player.last_action = millis(self.now)
         // Another player, whose pearls none are yet, as vanilla's new `ServerPlayer` has none of
@@ -115122,8 +115686,7 @@ impl Network {
         self.level_info(mut con)
         let (level, id) = (con.player.level, con.player.entity_id)
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        let commands = tree(level, self.world_features())
-        self.send(mut con, commands, State.Play)
+        self.send_commands(mut con)
         self.enter_level(mut con)
         self.init_inventory(mut con)
         if not keep_all {
@@ -116150,6 +116713,10 @@ impl Network {
     }
 
     fn take_out_with(mut self, con: mut Connection, goodbye: bool, journal_fresh: bool) -> bool {
+        self.drop_rank(mut con)
+        con.player.session_level = none
+        let id = player_id(con)
+        self.refresh_authority(mut con, id, leaving: true)
         var fresh = journal_fresh
         let woken = goodbye and con.player.sleeping != none
         var profile: GameProfile? = none
@@ -118679,7 +119246,7 @@ fn tab_of(book: RecipeBook, t: usize) -> BookTab {
 // The player's tab list entry, as `ClientboundPlayerInfoUpdatePacket.Entry` makes it from them
 // as of `now`: listed, with their chat session, their latency and game mode, no name of their
 // own, and their hat if their skin shows it.
-fn entry(con: Connection, mode: GameType, now: i64) -> PlayerEntry? {
+fn base_tab_entry(con: Connection, mode: GameType, now: i64) -> PlayerEntry? {
     if let p = con.profile {
         return some(PlayerEntry { id: p.id, name: p.name.copy(), properties: p.properties.copy(), chat_session: live_session(con, now), game_type: mode, listed: true, latency: con.latency, show_hat: con.information.model_customisation & 64 != 0 })
     }
@@ -123851,6 +124418,452 @@ fn ticking_server(net: Net) -> (Network, usize) {
     con.player = Player { entity_id: 2, entered: 2, x: 8.0, y: 64.0, z: 8.0, inventory: Inventory.empty(), entity_data: player_data(), worn: unworn() }
     server.connections[conn.slot()] = some(con)
     return (server, conn.slot())
+}
+
+@test
+fn plugin_session_authority() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let id = Uuid.new(1, 2)
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    c.carried.adopting = true
+    c.player.debug_subscriptions = [debug_subscription_id("dedicated_server_tick_time")]
+    let spawn = server.effective_respawn.pos
+    server.access.op(Uuid.new(3, 4), 1)
+    assert(server.spawn_protected(c, 0, spawn.x, spawn.z))
+    let h = plugin_player(c)
+    server.connections[slot] = some(c)
+    server.player_change(0, PlayerChange.Level(h, some(4)))
+    assert(server.access.level(id) == 0 and server.player_source(slot)!.level == 4)
+    assert(not server.spawn_protected(server.connections[slot]!, 0, spawn.x, spawn.z))
+    let granted = server.player_shooter(slot)!
+    assert(server.tick_time_ops() == [slot] and not server.access.is_op(id))
+    let sent = server.connections[slot]!.carried.captured.copy()
+    assert(sent.len() == 2)
+    assert(sent[0] == encode_play(ClientboundEntityEvent { entity_id: 2, event: 28 }))
+    assert(sent[1] == encode_play(tree(4, server.world_features())))
+    server.access.op(id, 3)
+    server.permissions_changed(id)
+    assert(server.player_source(slot)!.level == 4)
+    server.tick_time_subscribers = server.tick_time_ops()
+    server.levels[0].debug_views.ready()
+    server.levels[0].debug_views.subscribed[0].push(id)
+    server.player_change(0, PlayerChange.Level(h, some(0)))
+    assert(server.tick_time_subscribers.is_empty() and server.levels[0].debug_views.subscribed[0].is_empty())
+    server.permission_level_refreshed(id)
+    assert(server.player_source(slot)!.level == 0)
+    assert(server.spawn_protected(server.connections[slot]!, 0, spawn.x, spawn.z))
+    // A remote projectile retains its owner's permission from before the change.
+    let denied = server.player_shooter(slot)!
+    assert(server.may_interact_at(granted.is_op, 0, spawn.x, spawn.z))
+    assert(not server.may_interact_at(denied.is_op, 0, spawn.x, spawn.z))
+    assert(server.tick_time_ops().is_empty() and server.access.is_op(id))
+    server.player_change(1, PlayerChange.Level(h, none))
+    assert(server.player_source(slot)!.level == 0)
+    server.player_change(0, PlayerChange.Level(h, none))
+    assert(server.player_source(slot)!.level == 3)
+    assert(not server.spawn_protected(server.connections[slot]!, 0, spawn.x, spawn.z))
+    assert(server.tick_time_ops() == [slot])
+    server.player_change(0, PlayerChange.Level(h, some(1)))
+    server.expire_player_changes([slot])
+    assert(server.player_source(slot)!.level == 3 and server.access.level(id) == 3)
+    var next = server.connections[slot].take()!
+    next.accepted += 1
+    server.connections[slot] = some(next)
+    server.player_change(0, PlayerChange.Level(h, some(4)))
+    assert(server.player_source(slot)!.level == 3)
+}
+
+@test
+fn plugin_disconnect_clears_debug_recipients() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let profile = GameProfile.offline("Steve")
+    var old = server.connections[slot].take()!
+    old.profile = some(profile.copy())
+    server.enter_level(mut old)
+    old.player.session_level = some((0, 4))
+    old.player.level = 4
+    server.tick_time_subscribers.push(slot)
+    server.levels[0].debug_views.ready()
+    server.levels[0].debug_views.awake = true
+    server.levels[0].debug_views.subscribed[1].push(profile.id)
+    server.take_out(mut old, false)
+    assert(old.player.session_level == none and old.player.level == 0)
+
+    // A replacement connection can enter before the next debug tick.
+    let (replacement, next) = ticking_server(net)
+    var other = replacement
+    var fresh = other.connections[next].take()!
+    fresh.profile = some(profile)
+    fresh.player.entity_id = 3
+    server.enter_level(mut fresh)
+    assert(not server.con_is_op(fresh))
+    assert(not server.levels[0].debug_views.subscribed[1].contains(player_id(fresh)), "replacement inherited debug access")
+    assert(not server.tick_time_subscribers.contains(slot))
+}
+
+@test
+fn plugin_permission_fault_clears_ranks() {
+    check_permission_fault(false, false)
+    check_permission_fault(true, false)
+    check_permission_fault(true, true)
+}
+
+fn check_permission_fault(nested: bool, next_command: bool) {
+    let net = Net.new()!
+    let (network, steve) = ticking_server(net)
+    var server = network
+    let (other, alex) = ticking_server(net)
+    var second = other
+    var viewer = second.connections[alex].take()!
+    viewer.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    viewer.player.entity_id = 3
+    while server.connections.len() <= alex { server.connections.push(none) }
+    if nested { server.enter_level(mut viewer) }
+    server.connections[alex] = some(viewer)
+    let id = Uuid.new(1, 2)
+    var ranked = server.connections[steve].take()!
+    ranked.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    ranked.player.rank = some(Rank { owner: 0, prefix: Component.literal("[Mod] "), viewers: [3] })
+    if nested {
+        ranked.player.mode = GameType.Spectator
+        ranked.player.camera = some(Picked.Player(alex))
+        ranked.player.camera_id = 3
+        server.enter_level(mut ranked)
+    }
+    server.connections[steve] = some(ranked)
+    let caller = if nested { steve } else { alex }
+    let dir = temp_dir()!
+    write_bytes("{dir}/ranks.wasm", [0, 97, 115, 109])!
+    write_bytes("{dir}/ranks.toml", String("id = \"ranks\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n").to_bytes())!
+    let provider = FaultingProvider { player: plugin_player(server.connections[caller]!) }
+    var host = PluginHost.start(PluginSettings { dir: dir.copy(), cache: "{dir}/cache", fault_limit: 1, budgets: Budgets { tick_ms: 5000 } }, [provider])
+    assert(host.load_order == [String("ranks")])
+    host.bindings.permissions = some(0)
+    remove_dir_all(dir)!
+    server.install_plugins(host)
+    for slot in [steve, alex] {
+        if let c = mut server.connections[slot] {
+            server.entity_slot.insert(c.player.entity_id, slot)
+            c.carried.adopting = true
+            c.player.session_level = some((0, 4))
+            c.player.level = 4
+        }
+    }
+
+    if nested {
+        // Steve's refresh faults while following Alex. Check Alex before the
+        // next command or rank sync has a chance to repair stale authority.
+        var outer = server.connections[alex].take()!
+        let viewer_id = player_id(outer)
+        server.levels[0].debug_views.ready()
+        server.levels[0].debug_views.awake = true
+        server.levels[0].debug_views.subscribed[1].push(viewer_id)
+        server.change_dimension(mut outer, 1, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+        assert(server.connections[steve]!.player.dim == 1 and not server.plugin_enabled(0))
+        assert(outer.player.session_level == none and outer.player.level == 0, "detached player retained session authority")
+        assert(outer.command_access == none and not server.con_is_op(outer) and not may_change_mode(outer, GameType.Creative))
+        assert(not server.levels[0].debug_views.subscribed[1].contains(viewer_id))
+        server.connections[alex] = some(outer)
+        check_op_feedback(mut server, alex, false)
+        if next_command {
+            server.refresh_commands(alex, some(String("gamemode creative")))
+        }
+    } else {
+        server.refresh_commands(alex, some(String("gamemode creative")))
+    }
+    assert(not server.plugin_enabled(0) and server.driver!.host.bindings.permissions == none)
+    assert(not may_change_mode(server.connections[steve]!, GameType.Creative))
+    assert(not may_change_mode(server.connections[alex]!, GameType.Creative))
+    server.sync_ranks()
+    let clear = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_DISPLAY_NAME, entries: [PlayerEntry { id: id, display_name: none }] } })
+    let remove = encode_play(ClientboundRemoveEntities { entity_ids: [-2] })
+    for slot in [steve, alex] {
+        let c = server.connections[slot] else panic("missing player")
+        assert(c.player.session_level == none and c.player.level == 0 and c.command_access == none)
+        assert(c.player.rank == none)
+        let packets = c.carried.captured.copy()
+        assert(packets.filter(|p| p == remove).len() == (if slot == alex { 1usize } else { 0usize }), "only Alex saw Steve's overhead label")
+        assert(packets.filter(|p| p == clear).len() == 1, "expected one tab clear for slot {slot}")
+        let event = encode_play(ClientboundEntityEvent { entity_id: c.player.entity_id, event: 24 })
+        let commands = encode_play(tree(0, server.world_features()))
+        assert(packets.filter(|p| p == event).len() == 1)
+        assert(packets.filter(|p| p == commands).len() == 1)
+        if not nested { assert(packets.len() == (if slot == alex { 4usize } else { 3usize })) }
+    }
+    if nested and not next_command {
+        // Return before the debug synchronizers rebuild their recipients.
+        var returning = server.connections[alex].take()!
+        server.change_dimension(mut returning, 0, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+        assert(returning.player.dim == 0 and not server.levels[0].debug_views.subscribed[1].contains(player_id(returning)), "revoked viewer retained debug access on re-entry")
+        server.connections[alex] = some(returning)
+    }
+}
+
+struct FaultingProvider {
+    player: u64
+}
+
+impl Runtime for FaultingProvider {
+    fn name(self) -> String { return "faulting" }
+    fn accepts(self, a: Artifact) -> bool { return true }
+    fn load(mut self, a: Artifact, m: Manifest, granted: u64, budgets: Budgets) -> u64 ! String { return 1 }
+    fn call(mut self, handle: u64, entry: PluginEntry, scope: u32, kind: u32, subject: u64, input: List<u8>, budget_ms: i64) -> i32 ! Stop {
+        return if entry == PluginEntry.Call and u64_le(input, 4) == self.player { -1 } else { 0 }
+    }
+    fn unload(mut self, handle: u64) {}
+}
+
+@test
+fn plugin_session_feedback() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let id = Uuid.new(1, 2)
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.connections[slot] = some(c)
+    server.player_locales.insert(id.to_string(), Locale.Es)
+
+    server.player_change(0, PlayerChange.Level(h, some(2)))
+    check_op_feedback(mut server, slot, true)
+    server.player_change(0, PlayerChange.Level(h, none))
+    check_op_feedback(mut server, slot, false)
+    server.access.op(id, 3)
+    server.permissions_changed(id)
+    server.player_change(0, PlayerChange.Level(h, some(0)))
+    check_op_feedback(mut server, slot, false)
+    server.player_change(0, PlayerChange.Level(h, none))
+    check_op_feedback(mut server, slot, true)
+}
+
+fn check_op_feedback(server: mut Network, slot: usize, expected: bool) {
+    let before = server.connections[slot]!.carried.captured.len()
+    let source = server.console_source()
+    server.success(source, Component.translatable("commands.banip.success", [Component.literal("192.0.2.1"), Component.literal("test")]), true)
+    server.success_i18n(source, AdminNotice.UpdateApply, true)
+    server.tell_ops(["en", "zh", "ja", "es", "pt"])
+    let recipient = server.connections[slot] else panic("missing recipient")
+    if not expected {
+        assert(recipient.carried.captured.len() == before)
+        return
+    }
+    assert(recipient.carried.captured.len() == before + 3)
+    let messages = [String("192.0.2.1"), cmd_update_applying(Locale.Es), String("es")]
+    for i in 0..messages.len() {
+        var reader = Reader.new(recipient.carried.captured[before + i].copy())
+        assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
+        let chat = ClientboundSystemChat.read(mut reader)!
+        assert(chat.content.to_json().contains(messages[i]))
+    }
+}
+
+@test
+fn plugin_session_game_rule_feedback() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let id = Uuid.new(1, 2)
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.connections[slot] = some(c)
+    server.access.op(id, 3)
+    server.player_change(0, PlayerChange.Level(h, some(0)))
+    let before = server.connections[slot]!.carried.captured.len()
+
+    let (other, at) = ticking_server(net)
+    var second = other
+    var sender = second.connections[at].take()!
+    sender.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    sender.player.session_level = some((0, GAMEMASTERS))
+    sender.player.level = GAMEMASTERS
+    sender.carried.adopting = true
+    let rule = Identifier { namespace: "minecraft", path: "keep_inventory" }
+    server.set_game_rules(mut sender, ServerboundSetGameRule { entries: [RuleEntry { rule: rule, value: "true" }] })
+    assert(server.connections[slot]!.carried.captured.len() == before)
+    assert(sender.carried.captured.len() == 1)
+    var reader = Reader.new(sender.carried.captured[0].copy())
+    assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
+    assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("commands.gamerule.set"))
+}
+
+@test
+fn plugin_rank_across_dimensions() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let (other, watching) = ticking_server(net)
+    var second = other
+    var viewer = second.connections[watching].take()!
+    viewer.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    viewer.player.entity_id = 3
+    viewer.carried.adopting = true
+    var sender = server.connections[slot].take()!
+    sender.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    sender.carried.adopting = true
+    var rank = Rank { owner: 0, prefix: Component.literal("[Mod] ") }
+    let chunk = ChunkPos { x: 0, z: 0 }
+    for d in 0usize..2 {
+        _ = server.levels[d].set_forced(chunk, true)
+        _ = server.levels[d].take_full_changes()
+        server.levels[d].shown(chunk)
+        assert(server.levels[d].accessible(chunk) and not server.levels[d].ready_to_send(chunk))
+    }
+    while server.connections.len() <= watching { server.connections.push(none) }
+    server.enter_level(mut viewer)
+    server.connections[watching] = some(viewer)
+    server.enter_level(mut sender)
+    server.sync_label(sender, mut rank)
+    assert(rank.viewers == [3])
+
+    // Both re-pair before the next label sync, at the same coordinates and with the same IDs.
+    viewer = server.connections[watching].take()!
+    server.change_dimension(mut viewer, 1, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+    server.connections[watching] = some(viewer)
+    server.change_dimension(mut sender, 1, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+    assert(server.seen_of(1, 2) == [3])
+    if let watching_now = mut server.connections[watching] { watching_now.carried.captured.clear() }
+    server.sync_label(sender, mut rank)
+    let packets = server.connections[watching]!.carried.captured.copy()
+    assert(packets.len() == 2)
+    var spawn = Reader.new(packets[0].copy())
+    assert(spawn.varint()! == ClientboundAddEntity.id(State.Play))
+    assert(ClientboundAddEntity.read(mut spawn)!.entity_id == -2)
+    var metadata = Reader.new(packets[1].copy())
+    assert(metadata.varint()! == ClientboundSetEntityData.id(State.Play))
+    assert(ClientboundSetEntityData.read(mut metadata)!.entity_id == -2)
+    server.sync_label(sender, mut rank)
+    assert(server.connections[watching]!.carried.captured.len() == 2)
+}
+
+@test
+fn plugin_rank_and_signed_chat() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let id = Uuid.new(1, 2)
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    var tr = Tracker.of_player(tracked_body(c), 0.0f32, none)
+    let (other, at) = ticking_server(net)
+    var second = other
+    var viewer = second.connections[at].take()!
+    viewer.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    viewer.player.entity_id = 3
+    viewer.carried.adopting = true
+    let watching = server.connections.len()
+    server.connections.push(some(viewer))
+    tr.add_viewer(3, watching)
+    var es = server.take_entities(0)
+    es.trackers.insert(2, tr)
+    server.put_entities(0, es)
+    server.connections[slot] = some(c)
+    server.player_change(0, PlayerChange.Create("blue"))
+    server.player_change(0, PlayerChange.Membership(h, "blue"))
+    var t = server.world.scoreboard.team("Steve")!
+    t.friendly_fire = false
+    t.name_tags = RULE_OTHER_TEAMS
+    t.collision = RULE_OWN_TEAM
+    server.world.scoreboard.change_team(t)
+    server.player_change(0, PlayerChange.Format("blue", 9, "[B] ", "!"))
+    let before = server.world.scoreboard.team("Steve")!
+    assert(before.color == some(9) and not before.friendly_fire and before.name_tags == RULE_OTHER_TEAMS and before.collision == RULE_OWN_TEAM)
+    server.player_change(0, PlayerChange.Prefix(h, "[Mod] "))
+    var sender = server.connections[slot].take()!
+    let listed = server.tab_entry(sender)!
+    assert(listed.display_name!.get_string(server.lang) == "[Mod] [B] Steve!")
+    var r = sender.player.rank.take()!
+    server.sync_label(sender, mut r)
+    assert(r.viewers.is_empty())
+    _ = server.world.scoreboard.join_team("Alex", "blue")
+    server.sync_label(sender, mut r)
+    assert(r.viewers == [3])
+    // Where sockets can pass to a new process, adoption must remove the label
+    // for Alex even if the new server has no rank plugin.
+    if net.socket(sender.conn) != none {
+        sender.player.rank = some(r)
+        server.connections[slot] = some(sender)
+        let handoff = server.handed(net, -1, 0, none, 0, 0)
+        assert(handoff.players.len() == 2)
+        assert(handoff.players[0].entities.is_empty() and handoff.players[1].entities.contains(-2))
+        check_carried_tabs(handoff.players.copy())
+        sender = server.connections[slot].take()!
+        r = sender.player.rank.take()!
+    }
+    sender.player.shift = true
+    server.sync_label(sender, mut r)
+    assert(r.viewers.is_empty())
+    _ = server.world.scoreboard.leave_team("Alex")
+    sender.player.rank = some(r)
+    var message = ChatMessage.unsigned(id, "original", 1234)
+    message.body.salt = 918
+    message.index = 7
+    message.signature = some(MessageSignature { bytes: String("a").repeat(256).to_bytes() })
+    sender.carried.captured.clear()
+    server.broadcast_chat(mut sender, message)
+    var reader = Reader.new(sender.carried.captured[0].copy())
+    assert(reader.varint()! == ClientboundPlayerChat.id(State.Play))
+    let chat = ClientboundPlayerChat.read(mut reader)!
+    assert(chat.chat_type.name.get_string(server.lang) == "[Mod] [B] Steve!")
+    assert(chat.signature == message.signature and chat.unsigned_content == none and chat.index == 7)
+    assert(chat.body.content == "original" and chat.body.salt == 918 and chat.body.time_stamp == 1234)
+    server.connections[slot] = some(sender)
+    server.expire_player_changes([slot])
+    assert(server.tab_entry(server.connections[slot]!)!.display_name == none)
+    assert(server.world.scoreboard.team("Steve") == some(before))
+    server.player_change(0, PlayerChange.Membership(h, ""))
+    assert(server.world.scoreboard.team("Steve") == none)
+    server.player_change(0, PlayerChange.Remove("blue"))
+    assert(not server.world.scoreboard.teams.contains("blue"))
+}
+
+fn check_carried_tabs(handed: own List<HandedPlayer>) {
+    let net = Net.new()!
+    let (network, _, _) = connected_server(net)
+    var server = network
+    var players = handed
+    var clients = List<Conn>()
+    for p in mut players {
+        // Give the new server its own descriptors, not the old Net's live sockets.
+        let (client, socket) = net.pair()!
+        p.socket = socket
+        clients.push(client)
+    }
+    server.stage_handed(players, 0)
+    assert(server.staged_ready())
+    assert(server.adopt_handed(net, players, [], 0) == 2)
+    for client in clients {
+        var decoder = Decoder.new()
+        var cleared = List<Uuid>()
+        for _ in 0..20 {
+            var events = List<Event>()
+            net.poll(10, mut events)
+            server.sent()
+            _ = decoder.read_from(net, client)
+            while let packet = decoder.next()! {
+                var reader = Reader.new(packet)
+                if reader.varint()! != ClientboundPlayerInfoUpdate.id(State.Play) { continue }
+                let update = ClientboundPlayerInfoUpdate.read(mut reader)!
+                if update.info.actions & UPDATE_DISPLAY_NAME == 0 { continue }
+                for e in update.info.entries {
+                    assert(e.display_name == none)
+                    cleared.push(e.id)
+                }
+            }
+            if cleared.contains(players[0].profile.id) and cleared.contains(players[1].profile.id) { break }
+        }
+        assert(cleared.contains(players[0].profile.id) and cleared.contains(players[1].profile.id))
+    }
 }
 
 @test
