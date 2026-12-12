@@ -23,10 +23,12 @@ import resources.identifier.{Identifier}
 import server.client_ids.{client_explosion, client_falling_body, client_menu_slot, client_packet, mapped_chunks, plain_chunk}
 import server.commands.{tree}
 import server.configuration.{Configuration}
+import storage.world.{gzipped, read_gzipped}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
 import world.blocks.{STATE_COUNT, first_states}
 import world.body.{Body}
 import world.falling_block.{FallingBlock}
+import world.inventory.{Inventory}
 import world.item_tracker.{Tracker}
 import world.menu.{BEACON_MENU, ENCHANTMENT_MENU, FURNACE_MENU}
 import world.modes.{GameType, PreviousGameType}
@@ -620,6 +622,7 @@ fn items() {
         (REGISTRY_DATA_COMPONENT_TYPE, "nested", "\{codec:\{type:record,fields:[\{name:tags,type:\{type:list,of:nbt\}\}]\}\}"),
         (REGISTRY_DATA_COMPONENT_TYPE, "lines", "\{codec:\{type:record,fields:[\{name:lines,type:\{type:list,of:string\}\}]\}\}"),
         (REGISTRY_DATA_COMPONENT_TYPE, "hint", "\{codec:string,persistent:0b\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "temporary", "\{codec:nbt,persistent:0b\}"),
     ] {
         var bytes = List<u8>()
         parse(String(snbt))!.write_any(mut bytes)!
@@ -632,6 +635,7 @@ fn items() {
     codecs.bind_defaults()
     let streams = Streams.new()
     persistent_strings(mut codecs, streams)
+    persistent_depth(mut codecs, streams)
     let input = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8\}\}")!
     let saved = codecs.stack(input, false) else panic("custom NBT")
     check(codecs.max_stack_size(saved) == 12, "custom max stack")
@@ -696,6 +700,58 @@ fn items() {
     var disk_reader = Reader.new(encoded.into_bytes())
     let restored = disk_reader.nbt(Accounter.new(2097152, 512))!
     check(disk_reader.left() == 0 and codecs.component(restored, "test:raw") == some(Nbt.Byte(7)) and codecs.component(restored, "test:speed") == some(Nbt.Int(42)), "NBT and following component survive persistence")
+}
+
+fn persistent_depth(codecs: mut ItemCodecs, streams: Streams) {
+    // A record and its list cost two levels. A list element with only the empty key
+    // needs another compound on disk so the reader won't unwrap the element itself.
+    for (name, key, limit) in [("test:raw", "x", 508), ("test:nested", "x", 506), ("test:nested", "", 505), ("test:temporary", "x", 508)] {
+        let id = codecs.builtin_id("data_component_type", name)!
+        for extra in [0, 1] {
+            var tag = Nbt.Int(42)
+            for _ in 0..(limit + extra) {
+                var m = JavaHashMap<String, Nbt>()
+                m.insert(String(key), tag)
+                tag = Nbt.Compound(m)
+            }
+            var payload = Writer.new()
+            if name == "test:nested" {
+                payload.count(1)
+            }
+            payload.nbt(tag)
+            let value = if name == "test:nested" {
+                var fields = JavaHashMap<String, Nbt>()
+                fields.insert("tags", Nbt.List([tag]))
+                Nbt.Compound(fields)
+            } else { tag }
+            var w = Writer.new()
+            w.raw([1, 1, 1, 0])
+            w.varint(id)
+            w.byte_array(payload.into_bytes())
+            var rd = Reader.new(w.into_bytes())
+            if name == "test:temporary" {
+                let transient = codecs.read_untrusted(mut rd, streams)! else panic("wire-only NBT")
+                check(codecs.component(transient, name) == none, "wire-only NBT omitted")
+                continue
+            }
+            if extra == 1 {
+                check(codecs.component_error(name, value) != none, "reject unsavable {name}")
+                if let ok(_) = codecs.read_untrusted(mut rd, streams) {
+                    panic("accepted {name} beyond player save depth")
+                }
+                continue
+            }
+            var inv = Inventory.empty()
+            inv.items[0] = codecs.read_untrusted(mut rd, streams)!
+            var player = JavaHashMap<String, Nbt>()
+            inv.write(mut player, 0)
+            var acc = Accounter.unlimited()
+            let data = read_gzipped(gzipped(Nbt.Compound(player)), mut acc)!
+            let restored = Inventory.read(data, codecs)
+            let stack = restored.items[0] else panic("missing {name} stack after reload")
+            check(rd.left() == 0 and codecs.component(stack, name) == some(value), "saved {name} at player depth 512")
+        }
+    }
 }
 
 fn persistent_strings(codecs: mut ItemCodecs, streams: Streams) {
