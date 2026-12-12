@@ -16,6 +16,7 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
+import test.play.{plugin_service_session}
 
 const PLUGIN: str = #"
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
@@ -80,15 +81,63 @@ fn ping_global(ctx: GlobalCtx, m: Ping) ! AbiError {
 }
 "#
 
-fn build(dir: String, calx: String) {
-    let src = join(dir.copy(), "live")
+// No event subscriptions. Both the directory and delivery of effects must be independent of them.
+const TIMERS: str = #"
+import calcite.{CALL_KIND_MESSAGE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, Player, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    if ctx.server_tick()! != 4000 or ctx.server_now_millis()! <= 0 { return -1 }
+    if not ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "closed")!.is_empty() {
+        ctx.log(LOG_LEVEL_INFO, "reopened")!
+    }
+    _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 0, 1, 1, [])!
+    return 0
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "closed", [10, 0])!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    if target == 1 {
+        let ctx = GlobalCtx { token: token }
+        if ctx.server_now_millis()! != 1761696000000 { return -2 }
+        for p in ctx.server_players()! {
+            if ctx.server_tick()! == 4002 {
+                ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, 2, [], 0)!
+                _ = ctx.task_schedule(TASK_OWNER_PLAYER, p.player, 1, 0, 3, [])!
+            }
+        }
+        return 0
+    }
+    let ctx = RegionCtx { token: token }
+    let player = Player { raw: ctx.server_players()![0].player }
+    _ = ctx.player_abilities(player)!
+    let text = if kind == CALL_KIND_MESSAGE { "message" } else { "timer" }
+    ctx.player_send(player, to_bytes(Tag.String("{text} {ctx.server_tick()!}")), false)!
+    return 0
+}
+"#
+
+fn build(dir: String, calx: String, id: str, source: str, dest: String) {
+    let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
-    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"live\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
-    write_text(join(src.copy(), "live.calx"), String(PLUGIN))!
-    let args: List<String> = ["build", String("--plugin"), String("live.calx"), String("-o"), join(dir.copy(), "plugins/live.{native_ext()}")]
+    make_dir_all(dest.copy())!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src.copy(), "{id}.calx"), String(source))!
+    let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    write_text(join(dir.copy(), "plugins/live.toml"), "id = \"live\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"]\n")!
+    write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"]\n")!
 }
 
 fn join_input(handle: u64) -> List<u8> {
@@ -116,6 +165,31 @@ fn lines(host: mut PluginHost) -> List<String> {
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
+    if let mode = variable("CALCITE_LIVE_SESSION") {
+        let hot = mode.starts_with("hot")
+        let reopen = mode.ends_with("again")
+        let flush = mode == "flush"
+        if flush { settings.universe = join(dir.copy(), "flush") }
+        if hot {
+            settings.dir = join(settings.dir.copy(), "timers-only")
+            settings.trusted = ["timers"]
+        }
+        settings.game_time = 4000
+        let root = settings.universe.copy()
+        var session = plugin_service_session(PluginHost.start(settings, []), root, hot, reopen, flush)
+        let logs = lines(mut session)
+        if hot {
+            assert(logs.contains("timers: reopened") == reopen, "hot restart: {logs}")
+        } else if flush {
+            assert(logs.contains("live: hello visits 1 session 1"), "save-all: {logs}")
+        } else if reopen {
+            assert(logs.contains("live: hello visits 3 session 1"), "reopen: {logs}")
+        } else {
+            assert(logs.contains("live: hello visits 1 session 1") and logs.contains("live: hello visits 2 session 1"), "reconnect: {logs}")
+            assert(logs.contains("live: ping 2"), "packet to global within the same tick: {logs}")
+        }
+        return
+    }
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
@@ -183,7 +257,8 @@ pub fn main() {
         let calx = variable("CALX") ?? which("calx") else panic("the live services fixture needs calx")
         make_dir_all(plugins.copy())!
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
-        build(dir, calx)
+        build(dir, calx, "live", PLUGIN, plugins)
+        build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
             copy_dir_all(plugins, root)!
             remove_dir_all(dir)!
@@ -193,6 +268,10 @@ pub fn main() {
     // The child releases the mapped library before the parent removes the fixture.
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
+    for mode in ["stop", "stop-again", "hot", "hot-again", "flush"] {
+        let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!
+        assert(run.status.success(), "{mode}: {run.text()}{run.error_text()}")
+    }
     remove_dir_all(dir)!
     println("ok")
 }
