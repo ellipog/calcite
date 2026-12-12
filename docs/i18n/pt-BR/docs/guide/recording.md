@@ -39,6 +39,8 @@ Um replay que segue outro caminho para na primeira diferença e diz onde, como `
 
 Os arquivos que o servidor lê ao iniciar não estão no log, então faça o replay com as mesmas configurações e o mesmo mundo. O replay não escreve nada no mundo e só registra no console.
 
+Para saber como o host de plugins faz o replay separadamente, veja [Leitura assíncrona de arquivos](../plugins/async-io.md).
+
 ## Por que funciona {#why-it-works}
 
 O tick do servidor é determinístico: com as mesmas entradas, na mesma ordem, ele faz a mesma coisa, com uma thread ou com várias. Tudo o que vem de fora do servidor passa por um único ponto, que o log grava e que o replay substitui. Todo teste de rede da suíte do próprio Calcite grava seu cenário e o reproduz, então cada caminho percorrido pelos testes é conferido para ser reproduzido com exatidão.
