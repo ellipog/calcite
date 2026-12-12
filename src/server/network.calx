@@ -221,7 +221,7 @@ import world.movement.{AXIS_Y, MovementStates, Mover, collide_along, lit_campfir
 import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, table_atan2, table_cos, table_sin}
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
-import world.tickets.{saved_id as tickets_id}
+import world.tickets.{Ticket, TicketType, saved_id as tickets_id}
 import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, saved_id as weather_id}
 import world.flat.{SURFACE_Y}
 import world.brewing.{brewing_data, potions_match}
@@ -18080,6 +18080,8 @@ impl Network {
             d.host.bindings.owners = none
             d.host.bindings.worlds = 0
             if tick_start and d.host.listens(EVENT_TICK_START) {
+                // Only regional callbacks see local moves made during joins.
+                d.host.bindings.online = some(directory)
                 _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, player_event("tick", self.world.game_time))
             }
             d.host.bindings.online = none
@@ -18088,7 +18090,10 @@ impl Network {
             d.host.player_changes.clear()
         }
         for (owner, change) in pending {
-            if self.plugin_enabled(owner) { self.player_change(owner, change) }
+            // The loader already published accepted local moves to other callbacks.
+            // A later fault can revoke queued effects, but not those moves.
+            let committed = match change { PlayerChange.Teleport(_, _) => true, _ => false }
+            if committed or self.plugin_enabled(owner) { self.player_change(owner, change) }
         }
         self.expire_player_changes(slots)
     }
@@ -18120,8 +18125,19 @@ impl Network {
             let pose = if c.player.sleeping != none { STANDING } else { c.player.entity_data.number(POSE_ID) }
             scaled_pose_box(pose, c.player.scale, to.x, to.y, to.z)
         } else { return }
+        let (x0, z0) = (mth_floor(bounds.min_x), mth_floor(bounds.min_z))
+        let (x1, z1) = (mth_floor(bounds.max_x), mth_floor(bounds.max_z))
+        // A cached FULL peek has no ticket. Pin the whole footprint before a
+        // neighbor's load can settle pending ticket removals.
+        self.levels[d].take_reads()
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            for cx in (x0 >> 4)..=(x1 >> 4) {
+                let pos = ChunkPos { x: cx, z: cz }
+                _ = self.levels[d].dm.add_ticket(pos.pack(), Ticket.new(TicketType.Unknown, FULL_STATUS_LEVEL))
+            }
+        }
+        if not self.read_area_now(d, x0, z0, x1, z1) or not self.area_full(d, x0, z0, x1, z1) { return }
         // The main-thread pass can process a disconnect, so resolve the slot again.
-        if not self.held_area_now(d, mth_floor(bounds.min_x), mth_floor(bounds.min_z), mth_floor(bounds.max_x), mth_floor(bounds.max_z)) { return }
         self.plugin_teleport(raw, to)
     }
 
@@ -122259,6 +122275,32 @@ fn plugin_teleport_handoff() {
     server.connections[slot] = some(moved)
     server.plugin_handoff(raw, PluginLocation { world: to.world, x: 3208.0 })
     assert(server.connections[slot]!.player.x == to.x and not server.levels[0].full(ChunkPos { x: 200, z: 0 }))
+}
+
+@test
+fn plugin_teleport_boundary_ticket() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile.offline("Traveler"))
+    c.carried.adopting = true
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    let west = ChunkPos { x: 99, z: 0 }
+    let east = ChunkPos { x: 100, z: 0 }
+    let ticket = Ticket.with_radius(TicketType.Pregen, 0)
+    assert(server.levels[0].dm.add_ticket(west.pack(), ticket))
+    server.levels[0].pump()
+    // A collision peek caches the full chunk without an UNKNOWN ticket. The
+    // removal is still pending when the handoff starts loading its neighbor.
+    assert(server.levels[0].peek_chunk(west))
+    assert(server.levels[0].dm.remove_ticket(west.pack(), ticket))
+    assert(server.levels[0].full(west) and not server.levels[0].full(east))
+    let to = PluginLocation { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, x: 1600.0, y: 75.0, z: 8.0 }
+    server.plugin_handoff(raw, to)
+    assert(server.connections[slot]!.player.x == to.x)
+    assert(server.levels[0].full(west) and server.levels[0].full(east))
 }
 
 @test
