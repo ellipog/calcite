@@ -26,11 +26,11 @@
 /// their budgets, faults, reports and auto-disable go through the same `Guard`.
 module plugin.loader
 
-import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, SCOPE_GLOBAL, SCOPE_NET}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
-import plugin.host.{Bindings, HostBox, LogLine, NetCall, collect_effects}
+import plugin.host.{Bindings, EventCall, HostBox, LogLine, NetCall, collect_effects}
 import plugin.isolation.{Budget, Fault, Guard, Outcome}
 import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
@@ -432,6 +432,8 @@ pub fn made_manifest(a: Artifact) -> Manifest {
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
+    // Plugin index and priority mask in successful load order, per built-in event.
+    events: Map<u32, List<(usize, u32)>> = Map<u32, List<(usize, u32)>>()
     pub bindings: Bindings
     wasm: WasmRuntime? = none
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
@@ -786,6 +788,10 @@ impl PluginHost {
         }
         if ok_load {
             if let registration = out.effects.load.take() {
+                for (event, mask) in registration.events {
+                    if not self.events.contains(event) { self.events.insert(event, []) }
+                    self.events[event].push((self.plugins.len(), mask))
+                }
                 self.bindings.commit(registration)
             }
             self.posts.extend(out.effects.posts)
@@ -861,6 +867,28 @@ impl PluginHost {
         }
         self.plugins.insert(i, p)
         return out
+    }
+
+    /// Dispatch a built-in event and return its final cancellation state. Only a plugin
+    /// subscribing at multiple priorities needs a tag in the high word of the target.
+    pub fn dispatch_event(mut self, event: u32, scope: u32, input: List<u8>) -> bool {
+        if not self.events.contains(event) { return false }
+        let info = event_info(event) else return false
+        if info.scopes & scope_bit(scope) == 0 { return false }
+        var cancelled = false
+        for priority in 0..=PRIORITY_OBSERVE {
+            let bit = 1u32 << priority
+            for i in 0..self.events[event].len() {
+                let (plugin, mask) = self.events[event][i]
+                if mask & bit == 0 { continue }
+                let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
+                self.bindings.event = some(EventCall { cancelled: cancelled, writable: info.cancellable and priority != PRIORITY_OBSERVE })
+                let out = self.call(plugin, String(info.name), scope, Budget.Tick, CALL_KIND_EVENT, target, input)
+                self.bindings.event = none
+                cancelled = out.effects.cancelled ?? cancelled
+            }
+        }
+        return cancelled
     }
 
     /// The output plugin `i`'s last call set.
@@ -962,6 +990,7 @@ impl PluginHost {
             }
         }
         self.load_order.clear()
+        self.events.clear()
     }
 
     /// Whether there are notices to take.

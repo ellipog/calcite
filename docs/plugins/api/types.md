@@ -234,7 +234,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `event` | 0 | An event. The target is the event ID and the input its fields as an NBT compound. |
+| `event` | 0 | An event. The target is the event ID. Only when this plugin subscribes to the same event at multiple priorities, the high 32 bits hold the priority plus one. The input is an NBT compound of event fields. |
 | `command` | 1 | A command. The target is the command handle and the input its arguments as an NBT compound. |
 | `task` | 2 | A task fired. The target is the callback number given to `task_schedule` and the input its captures. |
 | `message` | 3 | A message arrived. The target is its channel and the input its payload. |

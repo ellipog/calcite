@@ -162,7 +162,7 @@ pub fn on_move(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-Handlers for one event share a priority and run in field order. The host sends the event ID, not a separate ID for each handler.
+Handlers for one event can use different priorities. The SDK subscribes once per priority and runs matching handlers in field order. For a single priority the callback target remains the event ID. For multiple priorities the high 32 bits hold the priority plus one and the low 32 bits hold the event ID.
 
 ## 5. Four-tier extensibility surface
 
