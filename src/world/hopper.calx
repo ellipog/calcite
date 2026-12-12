@@ -129,26 +129,33 @@ pub fn hopper_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
 /// `hopper_world` between `eject` and `suck`, CAL-1475), or `none` if the hopper was on cooldown
 /// or disabled.
 pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, hoppers: mut Hoppers) -> bool? ! Thrown {
-    let had = level.block_entity_int(x, y, z, "TransferCooldown") ?? -1
-    let cooldown = had - 1
-    hoppers.ticked.insert(BlockPos { x: x, y: y, z: z }.pack(), level.time_now())
-    if cooldown > 0 {
-        level.keep_block_entity_value(x, y, z, "TransferCooldown", Tag.Int(cooldown))
-        return none
-    }
-    if had != 0 {
-        level.keep_block_entity_value(x, y, z, "TransferCooldown", Tag.Int(0))
-    }
+    let pos = BlockPos { x: x, y: y, z: z }
+    hoppers.ticked.insert(pos.pack(), level.time_now())
+    let occupied = level.tick_hopper_cooldown(pos) else return none
     if not f.get_bool(state, "enabled") {
         return none
     }
+    if not occupied {
+        return some(false)
+    }
     if level.block_entity_has(x, y, z, "LootTable") {
         try level.unpack_container_loot(f, x, y, z)
+        if level.block_entity_list_len(x, y, z, "Items") == 0 {
+            return some(false)
+        }
     }
-    var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: items_at(level, x, y, z, 5) }
+    // A merge that only adjusts two existing counts needs no slot arrays. Keep
+    // both notifications: tryMoveInItem and ejectItems each call setChanged.
+    let (into, side) = output_of(f, state, pos)
+    if try level.merge_hopper_item(f, pos, into) {
+        try touch(f, mut level, into.x, into.y, into.z)
+        try touch(f, mut level, into.x, into.y, into.z)
+        return some(true)
+    }
+    var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: level.container_items(x, y, z, 5) }
     var changed = false
     if not is_empty(me) {
-        changed = try eject(f, mut level, mut me, hoppers)
+        changed = try eject(f, mut level, mut me, into, side, hoppers)
     }
     return some(changed)
 }
@@ -157,14 +164,17 @@ pub fn hopper_tick_eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>
 /// `hopper_world` (seeing any items dropped during `ejectItems`) and applies the 8-tick cooldown
 /// and `setChanged` when either phase moved an item (CAL-1475).
 pub fn hopper_tick_suck<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, ejected: bool, hoppers: Hoppers) ! Thrown {
-    var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: items_at(level, x, y, z, 5) }
     var changed = ejected
-    let full = match level.world_loot() {
-        some(shared) => hopper_full(me, shared.value),
-        none => false,
-    }
-    if not full {
-        if try suck(f, mut level, mut me, hoppers) {
+    // With a slot free, check the live sources before materializing the hopper again.
+    // A possibly full hopper must check its inventory before asking for the chunk above.
+    let possibly_full = level.block_entity_list_len(x, y, z, "Items") >= 5
+    if possibly_full or level.has_hopper_entities(x, y, z) or not level.is_loaded(x, y + 1, z) or (try level.state(f, x, y + 1, z)) != f.ids.air_state {
+        var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: level.container_items(x, y, z, 5) }
+        let full = possibly_full and match level.world_loot() {
+            some(shared) => hopper_full(me, shared.value),
+            none => false,
+        }
+        if not full and try suck(f, mut level, mut me, hoppers) {
             changed = true
         }
     }
@@ -210,7 +220,8 @@ fn move_items<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
     var me = Store { kind: HOPPER, parts: [Part { x: x, y: y, z: z, slots: 5 }], state: state, slots: items_at(level, x, y, z, 5) }
     var changed = false
     if not is_empty(me) {
-        changed = try eject(f, mut level, mut me, hoppers)
+        let (into, side) = output_of(f, state, BlockPos { x: x, y: y, z: z })
+        changed = try eject(f, mut level, mut me, into, side, hoppers)
     }
     let full = match level.world_loot() {
         some(shared) => hopper_full(me, shared.value),
@@ -231,27 +242,35 @@ fn move_items<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
     }
 }
 
+// The destination and the side it receives from, opposite the hopper's facing.
+pub fn output_of(f: Facts, state: u32, pos: BlockPos) -> (BlockPos, i32) {
+    let facing = f.get_name(state, "facing") ?? String("down")
+    let (dx, dy, dz, side) = match facing {
+        "north" => (0, 0, -1, 3),
+        "south" => (0, 0, 1, 2),
+        "west" => (-1, 0, 0, 5),
+        "east" => (1, 0, 0, 4),
+        _ => (0, -1, 0, UP),
+    }
+    return (BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }, side)
+}
+
 // `ejectItems`: into the container the hopper faces, where it has one and isn't full from the
 // side it's reached from, `isFullContainer`, one of the first of the hopper's stacks that goes in.
-fn eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, me: mut Store, hoppers: Hoppers) -> bool ! Thrown {
-    let (x, y, z) = (me.parts[0].x, me.parts[0].y, me.parts[0].z)
-    let facing = f.get_name(me.state, "facing") ?? String("down")
-    let (dx, dy, dz) = if facing == "north" { (0, 0, -1) } else if facing == "south" { (0, 0, 1) } else if facing == "west" { (-1, 0, 0) } else if facing == "east" { (1, 0, 0) } else { (0, -1, 0) }
-    let reached = match try reach_store(f, mut level, x + dx, y + dy, z + dz) {
+fn eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, me: mut Store, into: BlockPos, side: i32, hoppers: Hoppers) -> bool ! Thrown {
+    let reached = match try reach_store(f, mut level, into.x, into.y, into.z) {
         some(found) => some(found),
-        none => entity_store(f, mut level, x + dx, y + dy, z + dz),
+        none => entity_store(f, mut level, into.x, into.y, into.z),
     }
     var target = reached else return false
     let shared = level.world_loot() else return false
-    // The side it's reached from, the way the hopper faces turned round.
-    let side = if facing == "north" { 3 } else if facing == "south" { 2 } else if facing == "west" { 5 } else if facing == "east" { 4 } else { UP }
     if try full_opening(f, mut level, mut target, side, shared.value) {
         return false
     }
     for slot in 0usize..5 {
         // Its predicates its own first, which the one split off shares (CAL-764).
-        let stack = level.adventure_marked(me.slots[slot].copy()) else continue
-        let had = count_of(some(stack.copy()))
+        let had = count_of(me.slots[slot])
+        let stack = level.adventure_marked(me.slots[slot].take()) else continue
         // `removeItem(slot, 1)`, which a hopper's own doesn't `setChanged`.
         me.slots[slot] = with_count(stack, had - 1)
         try save(f, mut level, me)
@@ -487,40 +506,41 @@ fn add_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, le
 // time some goes in a hopper that was empty and isn't waiting longer than 8 ticks, that hopper
 // waits 8, or 7 where `from` is a hopper, `from_hopper`, that ticked no later; then `into`'s
 // `setChanged`. What's left of `stack`, none where it all went in.
-fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: Tag, side: i32, loot: Loot, hoppers: Hoppers) -> Tag? ! Thrown {
-    var left: Tag? = some(stack.copy())
+fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: own Tag, side: i32, loot: Loot, hoppers: Hoppers) -> Tag? ! Thrown {
     if not fits_store(into, stack, loot) {
-        return left
+        return some(stack)
     }
+    var left: Tag? = some(stack)
     let slots = if side == NO_SIDE or not worldly(into) { all_slots(into) } else { slots_for(into, side) }
     for slot in slots {
-        let given = left.copy() else break
-        // `getItem(slot)`, then `isEmpty`, each making loot to come as they read.
-        try open_slot(f, mut level, mut into, slot)
-        if not can_place(into, slot, given, loot) or (side != NO_SIDE and not can_place_through(into, slot, given, loot)) {
-            continue
+        if let given = left {
+            // `getItem(slot)`, then `isEmpty`, each making loot to come as they read.
+            try open_slot(f, mut level, mut into, slot)
+            if not can_place(into, slot, given, loot) or (side != NO_SIDE and not can_place_through(into, slot, given, loot)) {
+                continue
+            }
+        } else {
+            break
         }
         let was_empty = try empty_opening(f, mut level, mut into)
-        let here = into.slots[slot].copy()
         var moved = false
-        if let there = here.copy() {
-            if count_of(here) <= loot.items.max_stack_size(there) and same_components(here, left) {
-                let room = loot.items.max_stack_size(given) - count_of(here)
-                let n = min(count_of(left), room)
-                if n > 0 {
-                    into.slots[slot] = with_count(there, count_of(here) + n)
-                    left = with_count(given, count_of(left) - n)
-                    try save(f, mut level, into)
-                    moved = true
-                }
+        if into.slots[slot] != none {
+            let n = merge_amount(into.slots[slot], left, loot)
+            if n > 0 {
+                let count = count_of(into.slots[slot]) + n
+                set_count(mut into.slots[slot], count)
+                let remaining = count_of(left) - n
+                set_count(mut left, remaining)
+                try save(f, mut level, into)
+                moved = true
             }
         } else {
             // `setItem`, which makes a crafter's loot to come before it sets the slot.
             try set_opening(f, mut level, mut into, slot)
-            into.slots[slot] = some(given.copy())
-            left = none
+            into.slots[slot] = left.copy()
             try save(f, mut level, into)
-            try set_item_changed(f, mut level, mut into, slot, none, some(given.copy()))
+            try set_item_changed(f, mut level, mut into, slot, none, left)
+            left = none
             moved = true
         }
         if moved {
@@ -542,6 +562,27 @@ fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         }
     }
     return left
+}
+
+// Like with_count, but these stacks already belong to the transfer.
+fn set_count(stack: mut Tag?, count: i32) {
+    if count > 0 {
+        if let Tag.Compound(fields) = mut stack {
+            fields.insert(String("count"), Tag.Int(count))
+            return
+        }
+    }
+    stack = none
+}
+
+fn merge_amount(here: Tag?, left: Tag?, loot: Loot) -> i32 {
+    let there = here else return 0
+    let given = left else return 0
+    let count = count_of(here)
+    if count > loot.items.max_stack_size(there) or not same_components(here, left) {
+        return 0
+    }
+    return min(count_of(left), loot.items.max_stack_size(given) - count)
 }
 
 // The container at x, y, z a hopper reaches, `getContainerAt`'s block's: a large chest's halves,
@@ -647,7 +688,7 @@ fn store_of<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: 
     }
     for i in 0..store.parts.len() {
         let p = store.parts[i]
-        if tags_at(level, p.x, p.y, p.z).contains("LootTable") {
+        if level.block_entity_has(p.x, p.y, p.z, "LootTable") {
             store.parts[i].pending = true
             // Its slots empty till the loot's made, as a crafter's are read before it is: a
             // `LootTable` loads in place of `Items`, `tryLoadLootTable`.
@@ -667,8 +708,10 @@ fn store_of<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: 
             store.slots.push(if tags.contains("RecordItem") { some(tags["RecordItem"].copy()) } else { none })
             continue
         }
-        for s in items_at(level, p.x, p.y, p.z, p.slots) {
-            store.slots.push(s.copy())
+        if store.parts.len() == 1 {
+            store.slots = level.container_items(p.x, p.y, p.z, p.slots)
+        } else {
+            store.slots.extend(level.container_items(p.x, p.y, p.z, p.slots))
         }
     }
     return some(store)
@@ -755,8 +798,8 @@ fn empty_opening<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fact
 fn full_opening<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, s: mut Store, side: i32, loot: Loot) -> bool ! Thrown {
     for slot in slots_for(s, side) {
         try open_slot(f, mut level, mut s, slot)
-        let stack = s.slots[slot].copy() else return false
-        if count_of(some(stack.copy())) < loot.items.max_stack_size(stack) {
+        let stack = s.slots[slot] else return false
+        if count_of(s.slots[slot]) < loot.items.max_stack_size(stack) {
             return false
         }
     }
@@ -818,6 +861,7 @@ fn most_of(s: Store) -> i32 {
 
 fn all_slots(s: Store) -> List<usize> {
     var out = List<usize>()
+    out.reserve(s.slots.len())
     for i in 0..s.slots.len() {
         out.push(i)
     }
@@ -829,9 +873,9 @@ fn all_slots(s: Store) -> List<usize> {
 // `max_stack_size` leaves it, isn't full, where `isFullContainer`, `full_opening`, counts it so
 // (CAL-1108); an empty one isn't.
 fn hopper_full(s: Store, loot: Loot) -> bool {
-    for slot in all_slots(s) {
-        let stack = s.slots[slot].copy() else return false
-        if count_of(some(stack.copy())) != loot.items.max_stack_size(stack) {
+    for slot in s.slots {
+        let stack = slot else return false
+        if count_of(slot) != loot.items.max_stack_size(stack) {
             return false
         }
     }
@@ -863,7 +907,6 @@ fn fits_store(s: Store, stack: Tag, loot: Loot) -> bool {
 // potion where it's empty; a shelf's slot not yet holding as much as it holds of it; anything
 // anywhere else.
 fn can_place(s: Store, slot: usize, stack: Tag, loot: Loot) -> bool {
-    let item = item_of(some(stack.copy()))
     if s.kind == JUKEBOX {
         return s.slots[slot] == none and loot.items.component(stack, String("minecraft:jukebox_playable")) != none
     }
@@ -905,7 +948,7 @@ fn can_place(s: Store, slot: usize, stack: Tag, loot: Loot) -> bool {
         if slot == 0 {
             return true
         }
-        return loot.items.component(stack, String("minecraft:cooking_fuel")) != none or (item == "minecraft:bucket" and item_of(s.slots[1].copy()) != "minecraft:bucket")
+        return loot.items.component(stack, String("minecraft:cooking_fuel")) != none or (item_of(some(stack.copy())) == "minecraft:bucket" and item_of(s.slots[1].copy()) != "minecraft:bucket")
     }
     if s.kind == BREWING {
         if slot == 4 {
@@ -1074,6 +1117,10 @@ fn save<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, s: Store) ! Thrown 
         // One whose loot's still to come keeps its `LootTable`, not `Items`, `trySaveLootTable`.
         if p.pending {
             at += p.slots
+            continue
+        }
+        if s.parts.len() == 1 and s.kind != SHULKER and s.kind != POT and s.kind != JUKEBOX {
+            level.keep_block_entity_value(p.x, p.y, p.z, "Items", items_of(s.slots))
             continue
         }
         var slots = List<Tag?>()

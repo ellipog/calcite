@@ -1,0 +1,139 @@
+module test.plugin_task_snapshot
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK}
+import plugin.services.{Follows, MAX_TASKS, Scheduler, SchedulerSnapshot}
+
+fn check(okay: bool, why: str) {
+    if not okay {
+        panic(why)
+    }
+}
+
+fn submit(s: mut Scheduler, region: u32? = none) -> u64 {
+    let (status, id) = s.schedule("extra", Follows.Global, 10, 4, 0, 99, [], region)
+    check(status == STATUS_OK, "schedule extra task")
+    return id
+}
+
+fn continuation(regions: List<u32>) -> SchedulerSnapshot {
+    var live = Scheduler.new(2)
+    let owner = Follows.Player(Uuid.new(1, 2))
+    let chunk = Follows.Chunk("world", -2, 5)
+    let (_, repeat_id) = live.schedule("clock", owner, 10, 2, 2, 1, [0, 255])
+    for r in regions {
+        let (status, _) = live.schedule("clock", chunk, 10, 4, 0, 2, [3], some(r))
+        check(status == STATUS_OK, "provisional task")
+    }
+    check(live.snapshot() == none, "pending submissions prevent a snapshot")
+    let rejected = live.barrier()
+    check(rejected == [(String("clock"), 0x100000007u64)], "region zero wins the last slot")
+    let later = submit(mut live)
+    let gone = submit(mut live)
+    check(live.cancel("extra", gone, some(8)) == STATUS_OK, "queue cancellation")
+    check(live.snapshot() == none and live.count("extra") == 2, "do not apply queued cancellations")
+    check(live.barrier().is_empty() and live.count("extra") == 1, "barrier still cancels")
+    let canceled = submit(mut live, some(9))
+    check(live.cancel("extra", canceled, some(9)) == STATUS_OK, "cancel provisional task")
+    _ = live.schedule("drop", owner, 10, 2, 0, 3, [], some(11))
+    live.drop_plugin("drop")
+    let saved = live.snapshot() ?? panic("settled")
+    check(saved.order == 4 and saved.next_id == 4, "retain counters beyond live tasks")
+    var resumed = Scheduler.restore(saved) ?? panic("restore")
+    check(resumed.snapshot() == some(saved.copy()) and live.snapshot() == some(saved.copy()), "stable snapshot")
+    check(resumed.schedule("clock", owner, 10, 1, 0, 4, []).0 == STATUS_BAD_ARGUMENT, "restored quota")
+    check(resumed.cancel("clock", rejected[0].1) == STATUS_NOT_FOUND, "rejection survives")
+    for r in [0u32, 7, 9, 11] {
+        let id = submit(mut resumed, some(r))
+        check(id == submit(mut live, some(r)) and id == (2u64 << 32) + u64(r), "resume regional serial")
+        check(live.cancel("extra", id, some(r)) == STATUS_OK and resumed.cancel("extra", id, some(r)) == STATUS_OK, "cancel by handle")
+    }
+    let next = submit(mut resumed)
+    check(next == 4 and next == submit(mut live), "resume global allocator")
+    check(resumed.snapshot() == live.snapshot(), "continue issue order")
+    for tick in [11i64, 12, 13, 14, 15, 16] {
+        let hits = resumed.due(tick)
+        check(hits == live.due(tick), "identical firings")
+        if tick == 12 {
+            check(hits.len() == 1 and hits[0].id == repeat_id and hits[0].captures == [0u8, 255], "first firing")
+        }
+        if tick == 14 {
+            check(hits.len() == 4 and hits[0].id == repeat_id and hits[1].follows == chunk and hits[2].id == later and hits[3].id == next, "order, not handle, breaks ties")
+            resumed.drop_owner(owner)
+            live.drop_owner(owner)
+        }
+    }
+    check(resumed.count("clock") == 0 and resumed.snapshot() == live.snapshot(), "owner cleanup")
+    var other = Scheduler.restore(saved) ?? panic("independent restore")
+    check(other.cancel("clock", 0x100000000) == STATUS_OK and other.cancel("extra", later) == STATUS_OK, "cancel restored tasks")
+    check(other.due(14).len() == 1, "only the repeating task remains")
+    return saved
+}
+
+fn invalid(saved: SchedulerSnapshot) {
+    var bad = saved.copy()
+    bad.tasks[1].0 = bad.tasks[0].0
+    check(Scheduler.restore(bad) == none, "duplicate handle")
+    bad = saved.copy()
+    bad.tasks[1].1.order = bad.tasks[0].1.order
+    check(Scheduler.restore(bad) == none, "duplicate order")
+    bad = saved.copy()
+    bad.tasks[0].1.order = 0
+    check(Scheduler.restore(bad) == none, "uncommitted order")
+    bad = saved.copy()
+    bad.serials.push((0, 1))
+    check(Scheduler.restore(bad) == none, "duplicate region")
+    bad = saved.copy()
+    bad.serials[0] = (0, 0)
+    check(Scheduler.restore(bad) == none, "regional handle ahead of serial")
+    bad = saved.copy()
+    bad.limit = 1
+    check(Scheduler.restore(bad) == none, "over quota")
+    bad.limit = MAX_TASKS + 1
+    check(Scheduler.restore(bad) == none, "invalid limit")
+    bad = saved.copy()
+    for n in [0u64, 2, 5, 0x100000001] {
+        bad.next_id = n
+        check(Scheduler.restore(bad) == none, "invalid global counter")
+    }
+    bad = saved.copy()
+    for n in [2u64, 3, 9] {
+        bad.order = n
+        check(Scheduler.restore(bad) == none, "impossible order counter")
+    }
+    check(Scheduler.restore(saved) != none, "original still restores")
+}
+
+fn empty() {
+    let disabled = Scheduler.new(0)
+    check(Scheduler.restore(disabled.snapshot() ?? panic("disabled")) != none, "zero quota")
+    let fresh = Scheduler.new()
+    var saved = fresh.snapshot() ?? panic("empty")
+    var s = Scheduler.restore(saved) ?? panic("restore empty")
+    check(submit(mut s) == 1, "first handle")
+    let zero = submit(mut s, some(0))
+    s.drop_plugin("extra")
+    saved = s.snapshot() ?? panic("all dropped")
+    s = Scheduler.restore(saved) ?? panic("restore dropped")
+    check(submit(mut s) == 2 and submit(mut s, some(0)) != zero, "no surviving handles")
+    saved.next_id = 0xffffffff
+    saved.order = 0xfffffffe
+    saved.serials = [(0, 0xfffffd)]
+    s = Scheduler.restore(saved) ?? panic("last handles")
+    check(submit(mut s) == 0xffffffff and submit(mut s, some(0)) == 0xfffffe00000000, "last valid handles")
+    check(s.barrier().is_empty(), "commit last handle")
+    saved = s.snapshot() ?? panic("last tasks")
+    s = Scheduler.restore(saved) ?? panic("exhausted")
+    check(s.schedule("p", Follows.Global, 0, 1, 0, 0, []).0 == STATUS_BAD_ARGUMENT, "global exhaustion")
+    check(s.schedule("p", Follows.Global, 0, 1, 0, 0, [], some(0)).0 == STATUS_BAD_ARGUMENT, "regional exhaustion")
+    saved.serials = [(0, 0xffffff)]
+    check(Scheduler.restore(saved) == none, "serial too wide")
+}
+
+pub fn main() {
+    let saved = continuation([0, 7])
+    check(saved == continuation([7, 0]), "independent of region submission order")
+    invalid(saved)
+    empty()
+    println("ok")
+}

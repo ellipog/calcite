@@ -1,0 +1,88 @@
+module test.plugin_manifest_digest
+
+import plugin.abi_v1.{SCOPE_GLOBAL}
+import plugin.capabilities.{CAPABILITIES_FILE}
+import plugin.isolation.{Budget}
+import plugin.loader.{PluginHost, Settings}
+import plugin.manifest_digest.{manifest_digest}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import test.plugin_loader.{fake_runtime}
+
+fn settings(root: String) -> Settings {
+    make_dir_all("{root}/plugins")!
+    return Settings { dir: "{root}/plugins", cache: "{root}/cache", reports: "{root}/reports", fault_limit: 1 }
+}
+
+fn wasm(s: Settings, id: str) {
+    write("{s.dir}/{id}.wasm", [0u8, 97, 115, 109])!
+}
+
+fn pair(root: String) -> String {
+    let s = settings(root)
+    wasm(s, "app")
+    wasm(s, "zeta")
+    let path = "{s.dir}/app.toml"
+    let text = String("id = \"app\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n[dependencies]\nzeta = \"*\"\n")
+    write_text(path.copy(), text.copy())!
+    write_text("{s.dir}/zeta.toml", String("id = \"zeta\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n"))!
+    let rx = Receiver<String>()
+    var host = PluginHost.start(s.copy(), [fake_runtime(rx.sender())])
+    assert(host.load_order == [String("zeta"), String("app")], "dependency before app")
+    let digest = manifest_digest(host)
+    assert(digest == "v1:sha256:1de4f662505de14033d3ab466653779810f435533e1ef264b8f7c73a564e0b3c", "v1 dependency-order vector: {digest}")
+    write_text(path, "{text}# changed\n")!
+    _ = host.call(0, String("tick"), SCOPE_GLOBAL, Budget.Tick, 1, 1, [])
+    assert(manifest_digest(host) == digest, "uses captured bytes, not disk or tick state")
+    host.shutdown()
+    var next = PluginHost.start(s, [fake_runtime(rx.sender())])
+    assert(next.load_order.len() == 2 and manifest_digest(next) != digest, "comments count on next load")
+    next.shutdown()
+    return digest
+}
+
+fn exclusions(root: String) {
+    var s = settings(root)
+    let rx = Receiver<String>()
+    var empty = PluginHost.start(s.copy(), [fake_runtime(rx.sender())])
+    let baseline = manifest_digest(empty)
+    empty.shutdown()
+    for id in ["bad_load", "broken", "held", "live"] {
+        wasm(s, id)
+    }
+    s.quarantined = [String("held")]
+    var host = PluginHost.start(s, [fake_runtime(rx.sender())])
+    assert(host.load_order == [String("live")] and manifest_digest(host) != baseline, "only live loads")
+    let i = host.find(String("live"))!
+    let failed = host.call(i, String("fail"), SCOPE_GLOBAL, Budget.Tick, 5, 0, [])
+    assert(failed.fault!.disabled and manifest_digest(host) == baseline, "failed, disabled and held plugins contribute nothing")
+    host.shutdown()
+}
+
+fn loose(root: String, id: str, policy: str, trusted: bool = false) -> String {
+    var s = settings(root)
+    wasm(s, id)
+    if trusted {
+        s.trusted = [String(id)]
+    }
+    write_text("{s.dir}/{CAPABILITIES_FILE}", "[plugins.{id}]\n{policy}\n")!
+    let rx = Receiver<String>()
+    var host = PluginHost.start(s, [fake_runtime(rx.sender())])
+    assert(host.load_order == [String(id)] and host.plugins[0].artifact.manifest == none, "synthesized {id}")
+    let digest = manifest_digest(host)
+    host.shutdown()
+    return digest
+}
+
+pub fn main() {
+    let root = temp_dir()!
+    assert(pair("{root}/first") == pair("{root}/second"), "same inputs across roots")
+    exclusions("{root}/exclusions")
+    let base = loose("{root}/base", "demo", "")
+    assert(base != loose("{root}/other", "other", ""), "loose identity")
+    assert(base != loose("{root}/trusted", "demo", "", trusted: true), "trust")
+    for (name, change) in [("grant", "deny = [\"files\"]"), ("tick", "tick-budget-ms = 20"), ("world", "worldgen-budget-ms = 600"), ("heap", "heap-mb = 64")] {
+        assert(base != loose("{root}/{name}", "demo", change), "effective {name}")
+    }
+    remove_dir_all(root)!
+    println("ok")
+}

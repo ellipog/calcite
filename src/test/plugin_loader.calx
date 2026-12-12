@@ -6,20 +6,23 @@
 /// notices in all five languages, and source builds' hashes. Then, end to end with a calx that
 /// builds `--plugin` libraries: source plugins built and cached, a bundle and a loose library
 /// loaded in parallel and in dependency order, calls through the real host table, a runaway loop
-/// stopped by its fuel, a panic contained with its heap freed, auto-disable after 5 faults with
+/// and recursion stopped by fuel, a panic contained with its heap freed, auto-disable after 5 faults with
 /// its operator alert, an untrusted library refused and loaded once trusted, and a quarantined
 /// plugin and source builds turned off refused.
 module test.plugin_loader
 
 import java.properties.{Properties}
 import plugin.abi_v1.{
+    CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CAP_RAW_PACKETS, FN_CONFIG_TASK_FINISH, FN_HANDSHAKE_REPLACE, FN_PACKET_REPLACE, STATUS_WRONG_PHASE,
+    AbiHandle, FEATURES_ALL, FN_CUSTOM_PAYLOAD_SEND, HANDLE_CONNECTION, PROTOCOL_STATE_PLAY, SCOPE_NET,
     ABI_MAJOR, ABI_MINOR, CAPS_GRANTED, CAP_COMMANDS, CAP_CONSOLE, CAP_EVENTS, CAP_FILES, CAP_MODDED_CLIENTS,
     CAP_NET_HTTP, CAP_REGISTRIES, CtxToken, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_LAST_ERROR, FN_LOG, FN_PLUGIN_ID,
     FN_TAKE_RESULT, LOG_LEVEL_INFO, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_STALE_CONTEXT,
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
-import plugin.host.{HostBox, LOG_BYTES, LOG_LINES, route}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, collect_effects, route}
+import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
 import plugin.datapacks.{find_packs}
@@ -42,6 +45,7 @@ import std.panic.{Context, Panic, context, pop_context}
 import std.path.{join, parent_dir}
 import std.plugin.{Heap, Stop, memory}
 import std.process.{Command, Output, current_exe, which}
+import std.registration
 import std.toml
 import std.zip.{Writer}
 
@@ -476,6 +480,20 @@ fn guards(scratch: String) {
     check(fault.message.contains("10.400000 ms / 10 ms") and t.budget_ms(Budget.Tick) == 0, "the fault reports the tick total: {fault.message}")
 }
 
+fn slot_lifecycle() {
+    var guard = Guard.new("slots", Budgets {}, 5, 60)!
+    for value in [7i64, 11i64] {
+        let refused = guard.run("refuse", Budget.Load, false, || if registration.set(0, 99) { -17i32 } else { -18i32 }, loading: true)
+        check(refused.status == some(-17), "a refused load returns its exact status")
+        let before = guard.run("read", Budget.Load, true, || i32.wrap(registration.get(0) ?? 0))
+        check(before.status == some(if value == 7 { 0 } else { 7 }), "refusal does not publish or overwrite slots")
+        let accepted = guard.run("load", Budget.Load, false, || if registration.set(0, value) { 3i32 } else { -1i32 }, loading: true)
+        check(accepted.status == some(3), "each load starts empty")
+        let got = guard.run("read", Budget.Load, true, || i32.wrap(registration.get(0) ?? 0))
+        check(got.status == some(i32.wrap(value)) and registration.get(0) == none, "only callbacks see the new slots")
+    }
+}
+
 fn attribution() {
     let frames: List<Context> = [Context { what: String("plugin:homes:on_call"), values: [] }, Context { what: String("entity"), values: [1, 2, 3] }]
     let c = culprit_of(frames.copy())!
@@ -539,31 +557,96 @@ fn short_descriptor() {
     }
 }
 
+fn effect_budget() {
+    var h = HostBox.new(String("demo"), (1u64 << u64(CAP_MODDED_CLIENTS)) | (1u64 << u64(CAP_RAW_PACKETS)), FEATURES_ALL)
+    var hooks = Declarations()
+    let (_, task) = hooks.register_task(0, "demo", "check")
+    check(hooks.register_channel(0, "demo:test", 1u32 << PROTOCOL_STATE_PLAY) == STATUS_OK, "register test channel")
+    var bindings = Bindings.empty(none)
+    bindings.hooks = Shared(hooks)
+    let connection = AbiHandle.make(HANDLE_CONNECTION, 1, 1).raw
+    bindings.net = NetCall { connection: connection, state: PROTOCOL_STATE_PLAY }
+    let channel = String("demo:test").to_bytes()
+    let payload = String("x").repeat(MAX_PAYLOAD).to_bytes()
+    var args: List<u64> = [connection, bytes_at(channel), u64(channel.len()), bytes_at(payload), u64(payload.len())]
+    for scope in [SCOPE_GLOBAL, SCOPE_NET] {
+        let state = h.attach(bindings)
+        let ctx = h.begin(scope, false, [])
+        let count = EFFECT_BYTES / MAX_PAYLOAD
+        args[4] = u64(MAX_PAYLOAD)
+        for _ in 1usize..count {
+            check(h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_OK, "reuse the same guest payload")
+        }
+        check(h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_BUDGET_EXCEEDED, "reject excess staged bytes")
+        args[4] = u64(MAX_PAYLOAD - 4096)
+        check(h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_OK, "a smaller send still fits")
+        args[4] = 0
+        var empty: usize = 0
+        while empty < 32 and h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_OK { empty += 1 }
+        check(empty > 0 and empty < 32 and h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_BUDGET_EXCEEDED, "empty sends consume capacity")
+        let effects = collect_effects(state, true)
+        h.end()
+        let sent = if scope == SCOPE_NET { effects.actions.sends.len() } else { effects.posts.len() }
+        check(sent == count + empty, "only accepted sends were retained")
+    }
+    let large = String("x").repeat(EFFECT_BYTES + 1).to_bytes()
+    let ptr = bytes_at(large)
+    for kind in [CALL_KIND_PACKET, CALL_KIND_CONFIG_TASK] {
+        bindings.net.kind = kind
+        bindings.net.target = task.raw
+        let state = h.attach(bindings)
+        let ctx = h.begin(SCOPE_NET, false, [])
+        let size = u64(large.len())
+        let finish: List<u64> = [connection, task.raw, 0, ptr, size]
+        if kind == CALL_KIND_PACKET {
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_WRONG_PHASE, "phase checked before reason size")
+            check(h.dispatch(FN_HANDSHAKE_REPLACE, ctx, [ptr, size]) == STATUS_BUDGET_EXCEEDED, "oversized handshake")
+            check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, 1]) == STATUS_OK, "a small replacement fits")
+        } else {
+            check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, size]) == STATUS_WRONG_PHASE, "phase checked before packet size")
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_BUDGET_EXCEEDED, "oversized reason")
+        }
+        args[4] = u64(MAX_PAYLOAD)
+        check(h.dispatch(FN_CUSTOM_PAYLOAD_SEND, ctx, args) == STATUS_OK, "send before another action")
+        let rest = u64(EFFECT_BYTES - MAX_PAYLOAD)
+        if kind == CALL_KIND_PACKET {
+            check(h.dispatch(FN_PACKET_REPLACE, ctx, [ptr, rest]) == STATUS_BUDGET_EXCEEDED, "packet and send share a budget")
+        } else {
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, [connection, task.raw, 0, ptr, rest]) == STATUS_BUDGET_EXCEEDED, "reason and send share a budget")
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, [connection, task.raw, 0, ptr, 1]) == STATUS_OK, "a smaller reason fits")
+            check(h.dispatch(FN_CONFIG_TASK_FINISH, ctx, finish) == STATUS_WRONG_PHASE, "already finished")
+        }
+        let effects = collect_effects(state, true)
+        h.end()
+        if kind == CALL_KIND_PACKET {
+            check(effects.actions.handshake!.len() == 1, "rejected replacement kept the previous packet")
+        } else {
+            check(effects.actions.finished.len() == 1 and effects.actions.finished[0].reason.len() == 1, "only the accepted finish was staged")
+        }
+    }
+}
+
 fn log_budget() {
     var h = HostBox.new(String("logs"), 0, 1)
-    let heap = Heap.new(1048576)
     let at = h.addr()
     let ctx = h.begin_load()
     let line = String("x").repeat(1024).to_bytes()
     let ptr = bytes_at(line)
-    let huge = String("x").repeat(heap.limit()).to_bytes()
+    let huge = String("x").repeat(1048576).to_bytes()
     let big_ptr = bytes_at(huge)
     let big_len = u64(huge.len())
-    check(heap.run(|| route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), big_ptr, big_len]))! == STATUS_BUDGET_EXCEEDED, "reject oversized logs before copying")
-    let status = heap.run(|| {
-        for _ in 0usize..LOG_BYTES / 1024 {
-            check(route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), ptr, 1024]) == STATUS_OK, "within the byte budget")
-        }
-        route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), ptr, 1])
-    })!
-    check(status == STATUS_BUDGET_EXCEEDED and heap.used() == 0, "cumulative log byte budget")
+    check(route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), big_ptr, big_len]) == STATUS_BUDGET_EXCEEDED, "reject oversized logs before copying")
+    for _ in 0usize..LOG_BYTES / 1024 {
+        check(route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), ptr, 1024]) == STATUS_OK, "within the byte budget")
+    }
+    check(route(at, FN_LOG, ctx.raw, [u64(LOG_LEVEL_INFO), ptr, 1]) == STATUS_BUDGET_EXCEEDED, "cumulative log byte budget")
     var error = String(" ").repeat(64).to_bytes()
     let n = h.dispatch(FN_LAST_ERROR, ctx, [bytes_at(error), 64])
     error.truncate(usize.wrap(n))
     check(String.from_utf8(error)! == "log: budget_exceeded", "log budget updates last_error")
     h.end()
     let logs = h.take_logs()
-    check(logs.len() == LOG_BYTES / 1024 and logs.all(|l| l.text.to_bytes() == line), "only complete lines survive the plugin heap")
+    check(logs.len() == LOG_BYTES / 1024 and logs.all(|l| l.text.to_bytes() == line), "only complete lines are retained")
     let multi = h.begin_load()
     let breaks = String("\r\n").repeat(LOG_LINES - 3).to_bytes()
     let tail = String("a\rb\n").to_bytes()
@@ -1170,6 +1253,7 @@ fn run(calx: String, args: List<String>, dir: String) -> Output {
 
 const DEMO: str = #"
 import calcite.abi
+import std.registration
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
@@ -1179,11 +1263,15 @@ fn on_load(ctx: u64) -> i32 {
         return n
     }
     let name = String.from_utf8(id) ?? String("?")
+    if not registration.set(255, i64.wrap(name.len())) or registration.set(255, 0) or registration.get(255) != some(i64.wrap(name.len())) {
+        return -55
+    }
     return abi.log(ctx, 2, "hello {name}")
 }
 
 @export_c("calcite_v1_on_unload")
 fn on_unload(ctx: u64) -> i32 {
+    if registration.get(255) == none or registration.set(1, 0) { return -56 }
     return abi.log(ctx, 2, String("bye"))
 }
 
@@ -1197,6 +1285,13 @@ fn spin() -> i32 {
             names.clear()
         }
     }
+}
+
+fn fib(n: u64) -> i32 {
+    if n < 2 {
+        return i32.wrap(n)
+    }
+    return fib(n - 1) + fib(n - 2)
 }
 
 fn grow(n: u64) -> i32 {
@@ -1235,6 +1330,18 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     }
     if kind == 7 {
         return grow(target)
+    }
+    if kind == 8 {
+        return if registration.set(1, 42) { -1 } else { i32.wrap(registration.get(255) ?? -2) }
+    }
+    if kind == 9 {
+        var input: List<u8> = []
+        let n = abi.invocation_input(ctx, mut input)
+        if n < 0 {
+            return n
+        }
+        let result = fib(target)
+        return result + i32(input[0])
     }
     return 0
 }
@@ -1277,11 +1384,35 @@ fn on_load(ctx: u64) -> i32 {
     return abi.log(ctx, 2, "risky {n}")
 }
 
+@export_c("nested_work")
+fn work(n: u32) -> i32 {
+    var sum = 0
+    for _ in 0..n { sum += 1 }
+    return sum
+}
+
 @export_c("calcite_v1_on_call")
-fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
+fn on_call(_ctx: u64, kind: u32, target: u64, n: u32) -> i32 {
+    if kind == 99 {
+        let nested: extern "C" fn(u32) -> i32 = work
+        unsafe {
+            let cell: [u64; 1] = [target]
+            let callback = cell.as_ptr().cast<extern "C" fn(u64, u32) -> i32>().read()
+            return callback(u64(nested.addr()), if n == 0 { 6000000 } else { n })
+        }
+    }
     return 0
 }
 "#
+
+@export_c("calcite_test_reenter", host: true)
+fn reenter(at: u64, n: u32) -> i32 {
+    unsafe {
+        let cell: [u64; 1] = [at]
+        let work = cell.as_ptr().cast<extern "C" fn(u32) -> i32>().read()
+        return work(n) + work(n)
+    }
+}
 
 const SPIN_BODY: str = #"
     var i: u64 = 0
@@ -1493,6 +1624,29 @@ fn heap_exhaustion(scratch: String, demo: String) {
     recovered.disable()
 }
 
+// The SDK table belongs to one mapping. Exercise its read-only export concurrently
+// without rebinding the table or touching a shared invocation token.
+fn concurrent_slots(scratch: String, demo: String) {
+    let file = join(scratch, "readers.{native_ext()}")
+    copy(demo, file.copy())!
+    let library = NativeLib.open(NativeInput.Prebuilt(file), "readers", 0, 1, true)!
+    let entry = library.call_entry()
+    var readers = List<Guard>()
+    for handle in [17i64, 31i64] {
+        var g = Guard.new("reader{handle}", Budgets {}, 5, 60)!
+        let load = g.run("load", Budget.Load, false, || if registration.set(255, handle) { 0i32 } else { -1i32 }, loading: true)
+        check(load.status == some(0), "load a logical native instance")
+        readers.push(g)
+    }
+    parallel for guard in mut readers {
+        let want = if guard.id == "reader17" { 17 } else { 31 }
+        for _ in 0..16 {
+            let out = guard.run("read", Budget.Load, true, || run_call(entry, 0, 8, 0, 0))
+            check(out.status == some(want), "concurrent native reads keep their instance")
+        }
+    }
+}
+
 fn native_aliases(scratch: String, demo: String) {
     let dir = join(scratch.copy(), "aliases")
     make_dir_all(dir.copy())!
@@ -1602,6 +1756,15 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     needs_request.id = String("needs_demo")
     needs_request.dir = join(plugins.copy(), "needs_demo")
     needs_request.main = String("needs_demo.calx")
+    let src = tree_hash(needs_request.dir.copy())!
+    let sdk = tree_hash(needs_request.sdk.copy(), sdk: true)!
+    let old = hex(sha256("calcite-plugin-v2\n{needs_request.id}\n{needs_request.main}\n{src}\n{sdk}\n{needs_request.calx_version}\n{needs_request.trusted}\n{target()}\n".to_bytes()))
+    let legacy = join(s.cache.copy(), old.copy())
+    make_dir_all(legacy.copy())!
+    let binary = read(risky_lib.copy())!
+    write(join(legacy.copy(), "needs_demo.{native_ext()}"), binary.copy())!
+    write_text(join(legacy, "build.sha256"), "{old} {hex(sha256(binary))}")!
+    check(key(needs_request)! != old, "the same compiler and inputs cannot reuse a v2 key")
     check(not compile(needs_request)!.cached, "prime a real safe-only cache entry")
     var denied_host = PluginHost.start(s.copy(), [])
     let refusals = denied_host.take_notices()
@@ -1640,7 +1803,8 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
 
     let demo = host.find(String("demo"))!
     check(host.call(demo, String("kind1"), SCOPE_REGION, Budget.Tick, 1, 40, [1u8, 2]).status == some(42), "a call's arguments reach the plugin")
-    let echo: List<u8> = String("e").repeat(1000).to_bytes()
+    check(host.call(demo, String("slots"), SCOPE_REGION, Budget.Tick, 8, 0, []).status == some(4), "native callbacks read the load value and cannot write")
+    let echo: List<u8> = String("e").repeat(16384).to_bytes()
     check(host.call(demo, String("echo"), SCOPE_REGION, Budget.Tick, 2, 0, echo.copy()).status == some(0) and host.output(demo) == echo, "input past 256 bytes comes through take_result, and output back")
     check(host.call(demo, String("cap"), SCOPE_GLOBAL, Budget.Tick, 6, u64(CAP_CONSOLE), []).status == some(1), "capabilities.toml granted console")
     check(host.call(demo, String("cap"), SCOPE_GLOBAL, Budget.Tick, 6, u64(CAP_NET_HTTP), []).status == some(0), "net_http wasn't asked for")
@@ -1691,6 +1855,7 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     // The same sources are cached: built again, nothing is.
     let again = compile(demo_request)!
     check(again.cached and again.is_safe_only(), "an unchanged source plugin retains its safe build")
+    concurrent_slots(scratch.copy(), again.library_path())
     native_aliases(scratch.copy(), again.library_path())
 
     // A bundle and a loose library made from demo's build load in parallel, in ID order.
@@ -1714,6 +1879,24 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
     let ns2 = host2.take_notices()
     check(host2.load_order == [String("bundled"), String("loose"), String("risky")], "a bundle, a loose library and a trusted one: {host2.load_order}")
     check(has_log(ns2, "bundled", "hello bundled") and has_log(ns2, "loose", "hello loose") and has_log(ns2, "risky", "risky 3"), "each loaded as itself")
+    for i in [0usize, 1usize, 0usize] {
+        let got = host2.call(i, "read", SCOPE_GLOBAL, Budget.Load, 8, 0, [])
+        check(got.status == some(if i == 0 { 7 } else { 5 }), "two copies of the same native library have independent slots")
+    }
+    // Exponential calls but only 36 levels deep. Keep the input allocation live across the stop.
+    host2.new_tick()
+    let recursive = host2.call(0, "fib", SCOPE_REGION, Budget.Tick, 9, 36, [1u8])
+    let rf = recursive.fault!
+    check(recursive.status == none and rf.kind == FaultKind.OutOfFuel and rf.report != none and host2.plugins[0].enabled, "recursive calls exhaust fuel: {rf.message}")
+    check(host2.plugins[0].guard.heap_used() == 0, "the recursive call's heap is freed")
+    host2.new_tick()
+    check(host2.call(0, "fib", SCOPE_REGION, Budget.Tick, 9, 8, [1u8]).status == some(22), "the same plugin answers after recursive fuel exhaustion")
+    let callback: extern "C" fn(u64, u32) -> i32 = reenter
+    let address = unsafe { u64(callback.addr()) }
+    check(host2.call(2, "nested", SCOPE_GLOBAL, Budget.Tick, 99, address, [0u8; 10]).status == some(20), "a callback can reenter a bound export")
+    host2.new_tick()
+    let nested = host2.call(2, "nested", SCOPE_GLOBAL, Budget.Tick, 99, address, [])
+    check(nested.fault!.kind == FaultKind.OutOfFuel, "two nested exports spend the same live budget")
     check(is_file(join(join(join(s2.cache.copy(), "bundles"), host2.plugins[0].artifact.hash.copy()), "{target()}.{native_ext()}")), "the bundle's library was extracted to the cache")
     host2.post_listen()
     var deferred = false
@@ -1802,9 +1985,14 @@ pub fn main() {
     bundle_limits(scratch.copy())
     fault_window()
     guards(scratch.copy())
+    slot_lifecycle()
+    var empty = PluginHost.start(Settings { dir: join(scratch.copy(), "empty") }, [])
+    check(empty.load_order.is_empty() and memory() == (0usize, 0usize), "no plugins require no heaps")
+    empty.shutdown()
     attribution()
     short_descriptor()
     core_host()
+    effect_budget()
     log_budget()
     notice_texts()
     cache_cleanup(scratch.copy())

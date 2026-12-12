@@ -39,6 +39,8 @@ Una reproducción que diverge se detiene en la primera diferencia e indica dónd
 
 Los archivos que el servidor lee al iniciar no están en el registro, así que reproduce con los mismos ajustes y el mismo mundo. Una reproducción no escribe nada en el mundo y solo registra en la consola.
 
+El entorno de plugins tiene su propio mecanismo de reproducción. Consulta [Lecturas asíncronas de archivos](../plugins/async-io.md).
+
 ## Por qué funciona {#why-it-works}
 
 El tick del servidor es determinista: dadas las mismas entradas en el mismo orden, hace exactamente lo mismo en un hilo o en varios. Todo lo que llega desde fuera del servidor pasa por un único punto, que el registro graba y la reproducción sustituye. Cada prueba de red de la propia suite de Calcite graba su escenario y lo reproduce, de modo que cada ruta cubierta por las pruebas se verifica para reproducirse con exactitud.

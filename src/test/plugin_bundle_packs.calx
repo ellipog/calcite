@@ -1,0 +1,147 @@
+module test.plugin_bundle_packs
+
+import pack.repository.{PluginPack, Setup, discover, fingerprint}
+import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR}
+import plugin.bundle.{native_ext, target}
+import plugin.datapacks.{find_packs}
+import plugin.loader.{PluginHost, Settings}
+import server.log.{Entry}
+import std.env.{variable}
+import std.fs.{is_dir, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import std.zip.{Writer, Zip}
+import storage.level.{DataPacks}
+import storage.symlinks.{AllowList}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn calx_path() -> String? {
+    if let given = variable("CALX") {
+        if not given.is_empty() {
+            return some(given)
+        }
+    }
+    return which("calx")
+}
+
+const EXPORTS: str = #"
+@export_c("calcite_v1_bind")
+fn plugin_bind(_table: u64) -> u32 {
+    return 1
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(_ctx: u64) -> i32 {
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
+    return 0
+}
+"#
+
+fn build(dir: String) -> List<u8> {
+    let abi = (ABI_MAJOR << 16) | ABI_MINOR
+    write_text(join(dir, "sample.calx"), "@export_c(\"calcite_v1_plugin_abi\")\nfn plugin_abi() -> u32 \{\n    return {abi}\n\}\n{EXPORTS}")!
+    let lib = join(dir, "sample.{native_ext()}")
+    let result = Command.new(calx_path()!).args(["build", "--plugin", "sample.calx", "-o", lib.copy()]).dir(dir).env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").timeout(600000).output()!
+    check(result.status.success(), "{result.text()}{result.error_text()}")
+    return read(lib)!
+}
+
+fn bundle(lib: List<u8>, value: String) -> List<u8> {
+    var zip = Writer.new()
+    zip.add("plugin.toml", "id = \"sample\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n".to_bytes())
+    zip.add("native/{target()}.{native_ext()}", lib.copy())
+    zip.add("data/sample/recipe/item.json", value.to_bytes())
+    return zip.finish()
+}
+
+fn verify(world: String, packs: List<PluginPack>, expected: String) -> String {
+    check(packs.len() == 1 and packs[0].plugin == "sample", "one sample pack")
+    let setup = Setup {
+        datapacks: world.copy(), make: true, safe: false, init: true, features: 1,
+        config: DataPacks { enabled: ["vanilla"], disabled: [] }, plugins: packs.copy(),
+    }
+    var vanilla = Writer.new()
+    vanilla.add("data/minecraft/dimension_type/overworld.json", "vanilla".to_bytes())
+    var logs = List<Entry>()
+    var allow = AllowList.nothing()
+    let repo = discover(Zip.open(vanilla.finish())!, setup, mut allow, mut logs)
+    let selection = repo.select(setup, mut logs)
+    let resources = repo.open(selection, mut logs)
+    let files = resources.list(String("recipe"), String(".json"), mut logs)!
+    check(files.len() == 1 and files[0].id.path == "recipe/item.json", "repository lists the recipe")
+    check(resources.read(files[0])! == expected.to_bytes(), "repository reads {expected}")
+    return fingerprint(setup)!
+}
+
+fn exercise(dir: String) {
+    let lib = build(dir)
+    let world = join(dir, "datapacks")
+    make_dir_all(world)!
+    var settings = Settings { dir: join(dir, "plugins"), cache: join(dir, "cache"), reports: join(dir, "reports") }
+    make_dir_all(settings.dir)!
+    let path = join(settings.dir, "sample.calcite")
+    let first = bundle(lib, "first")
+    write(path, first)!
+    var refused = PluginHost.start(settings.copy(), [])
+    check(refused.load_order.is_empty() and find_packs(refused).packs.is_empty(), "no pack without binary trust")
+    refused.shutdown()
+
+    settings.trusted = ["sample"]
+    var host = PluginHost.start(settings.copy(), [])
+    check(host.load_order == [String("sample")], "trusted native bundle loaded")
+    let root = join(join(join(settings.cache, "bundles"), host.plugins[0].artifact.hash), "pack")
+    let second = bundle(lib, "second")
+    write(path, second)!
+    let changed = find_packs(host)
+    check(changed.packs.is_empty() and changed.problems.len() == 1 and not is_dir(join(root, "data")), "changed archive leaves no pack")
+    write(path, first)!
+    let found = find_packs(host)
+    check(found.problems.is_empty() and found.packs[0].root == root, "pack beside the cached library")
+    host.post_listen()
+    let before = verify(world, found.packs, "first")
+    host.plugins[0].enabled = false
+    check(find_packs(host).packs.is_empty(), "disabled plugin contributes nothing")
+    host.shutdown()
+
+    write(path, second)!
+    var updated = PluginHost.start(settings.copy(), [])
+    let after = verify(world, find_packs(updated).packs, "second")
+    check(before != after, "updated bundle invalidates the pack fingerprint")
+    let local = join(settings.dir, "sample")
+    check(not is_dir(local), "no operator directory created")
+    make_dir_all(local)!
+    let data = join(local, "data")
+    write_text(data, "invalid")!
+    let invalid = find_packs(updated)
+    check(invalid.packs.is_empty() and invalid.problems.len() == 1, "invalid local data blocks fallback")
+    remove_file(data)!
+    let recipes = join(data, "sample/recipe")
+    make_dir_all(recipes)!
+    write_text(join(recipes, "item.json"), "local")!
+    _ = verify(world, find_packs(updated).packs, "local")
+    updated.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TEST_BUNDLE_PACK_DIR") {
+        exercise(dir)
+    } else if calx_path() != none {
+        // Mapped DLLs must be released before the parent removes the fixture.
+        let scratch = temp_dir()!
+        let child = Command.new(current_exe()).arg("plugin_bundle_packs").env("CALCITE_TEST_BUNDLE_PACK_DIR", scratch.copy()).output()!
+        remove_dir_all(scratch)!
+        check(child.status.success(), "{child.text()}{child.error_text()}")
+    } else {
+        println("no calx, so the native bundle pack checks are skipped")
+    }
+    println("ok")
+}

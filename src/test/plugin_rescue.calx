@@ -1,0 +1,192 @@
+/// The threaded saver journals plugin files and level.dat together. A torn batch must roll
+/// all three back to the same tick (CAL-1637).
+module test.plugin_rescue
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{
+    AbiHandle, CAPS_GRANTED, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, HANDLE_PLAYER, LIFETIME_SAVED, LIFETIME_SESSION,
+    SCOPE_GLOBAL, SCOPE_REGION, STATUS_OK,
+}
+import plugin.service_host.{ServiceHost, World}
+import plugin.services.{Finder, Place, Target}
+import plugin.storage.{Owner}
+import protocol.ids.{DATA_VERSION}
+import server.log.{Entry}
+import server.saving.{Save, Saving}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.nbt.{NbtFile, Tag as StdTag, encode_any}
+import std.net.{Net}
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover}
+import storage.world.{gzipped}
+
+const STEVE: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+
+fn player() -> u64 {
+    return AbiHandle.make(HANDLE_PLAYER, 1, 1).raw
+}
+
+fn uuid() -> Uuid {
+    return Uuid.parse(String(STEVE)) ?? panic("bad player UUID")
+}
+
+struct TestWorld {}
+
+impl World for TestWorld {
+    fn player_uuid(self, handle: u64) -> Uuid? {
+        return if handle == player() { some(uuid()) } else { none }
+    }
+
+    fn op_level(self, handle: u64) -> i32 {
+        return 0
+    }
+
+    fn entity_uuid(self, handle: u64) -> Uuid? {
+        return none
+    }
+
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? {
+        return none
+    }
+
+    fn world_name(self, handle: u64) -> String? {
+        return none
+    }
+}
+
+impl Finder for TestWorld {
+    fn place_of(self, target: Target) -> Place {
+        return match target {
+            Target.Global => Place.Global,
+            Target.Player(id) => if id == uuid() { Place.Region(7) } else { Place.Offline },
+            Target.Chunk(_, _, _) => Place.Unloaded,
+            Target.Entity(_) => Place.Gone,
+        }
+    }
+}
+
+fn host(root: String) -> ServiceHost {
+    var h = ServiceHost.new(root.copy(), "{root}/plugins", 7, false, TestWorld {})
+    assert(h.add_plugin(String("homes"), "{root}/plugins/homes", CAPS_GRANTED) == none, "load global data")
+    assert(h.joined(Owner.Player(uuid())).is_empty(), "load player data")
+    return h
+}
+
+fn level(tick: i32) -> Tag {
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("LevelName"), Tag.Str(String("world")))
+    data.insert(String("DataVersion"), Tag.Int(DATA_VERSION))
+    data.insert(String("Time"), Tag.Long(i64(tick)))
+    return Tag.Compound(data)
+}
+
+fn level_file(tick: i32) -> List<u8> {
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("Data"), level(tick))
+    return gzipped(Tag.Compound(root))
+}
+
+fn record(value: i32) -> List<u8> {
+    var data = LinkedMap<String, StdTag>()
+    data.insert(String("n"), StdTag.Int(value))
+    var out = List<u8>()
+    encode_any(StdTag.Compound(data), mut out)
+    return out
+}
+
+fn wait_for_saves(saving: mut Saving) {
+    saving.wait()
+    for lines in saving.take_done() {
+        assert(lines.is_empty(), "saver: {lines.len()} unexpected log entries")
+    }
+    assert(saving.away() == 0, "all saves completed")
+}
+
+fn check_files(root: String, tick: i32) {
+    assert(read("{root}/world/level.dat")! == level_file(tick), "level.dat at tick {tick}")
+    assert(not exists("{root}/world/plugins-data"), "plugin files stay outside the world")
+    for name in [String("global.dat"), "players/{STEVE}.dat"] {
+        let file = NbtFile.decode(read("{root}/plugins-data/homes/{name}")!)!
+        assert(not file.root.to_snbt().contains("Warmup"), "session record in {name} at tick {tick}")
+    }
+}
+
+fn save_ticks(root: String, baseline: List<u8>) -> List<u8> {
+    let world = "{root}/world"
+    let folder = "{root}/rescue/world"
+    make_dir_all("{world}/players/data")!
+    write("{world}/level.dat", baseline.copy())!
+    var h = host(root)
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{world}/players/data" }, world.copy(), net.waker()!)
+    saving.open_journal(JournalSetup { folder: folder.copy(), level: String("world"), max_bytes: 1 << 30, id: String("0042"), started_ms: 1, prefix: String("journal") })
+    wait_for_saves(mut saving)
+    for tick in [20, 40] {
+        _ = h.tick(i64(tick), i64(tick) * 50)
+        let g = h.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+        assert(h.data_write(g, DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, String("Count"), record(tick)) == STATUS_OK, "global write")
+        _ = h.end(g)
+        let r = h.begin(String("homes"), SCOPE_REGION, some(7), false, [])
+        assert(h.data_write(r, DATA_OWNER_PLAYER, player(), LIFETIME_SAVED, String("Homes"), record(tick + 1)) == STATUS_OK, "player write")
+        assert(h.data_write(r, DATA_OWNER_PLAYER, player(), LIFETIME_SESSION, String("Warmup"), record(tick + 2)) == STATUS_OK, "session write")
+        _ = h.end(r)
+        _ = h.barrier(TestWorld {})
+        saving.tick = u64.wrap(tick)
+        saving.hold()
+        h.flush(mut saving)
+        saving.save(Save.Level(level(tick)))
+        saving.release()
+        wait_for_saves(mut saving)
+        check_files(root, tick)
+        let ctx = h.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+        var out = List<u8>()
+        assert(h.data_read(ctx, DATA_OWNER_PLAYER, player(), LIFETIME_SESSION, String("Warmup"), mut out) > 0 and out == record(tick + 2), "session survives flush")
+        _ = h.end(ctx)
+    }
+    h.stop()
+    let files = journal_files(folder, String("journal"))
+    assert(files.len() == 1, "one saver journal")
+    return read(files[0].1.copy())!
+}
+
+fn crash(root: String, baseline: List<u8>, journal: List<u8>, tick: i32) {
+    let world = "{root}/world"
+    let folder = "{root}/rescue/world"
+    make_dir_all(world.copy())!
+    make_dir_all(folder.copy())!
+    write("{world}/level.dat", baseline.copy())!
+    write("{folder}/journal-1.bin", journal.copy())!
+    var lines = List<Entry>()
+    match recover(folder.copy(), world.copy(), String("world"), String("2026-12-12_12-00-00"), none, mut lines) {
+        Recovery.Done(a) => assert(a.tick == u64.wrap(tick) and a.levels == 1 and a.plugins == 2, "recovered tick {a.tick}, {a.levels} levels and {a.plugins} plugin files"),
+        _ => panic("recovery failed for tick {tick}: {lines.len()} log entries"),
+    }
+    check_files(root, tick)
+    var h = host(root)
+    let g = h.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    var out = List<u8>()
+    assert(h.data_read(g, DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, String("Count"), mut out) > 0 and out == record(tick), "global count at tick {tick}")
+    assert(h.data_read(g, DATA_OWNER_PLAYER, player(), LIFETIME_SAVED, String("Homes"), mut out) > 0 and out == record(tick + 1), "player homes at tick {tick}")
+    assert(h.data_read(g, DATA_OWNER_PLAYER, player(), LIFETIME_SESSION, String("Warmup"), mut out) == 0, "session absent after recovery")
+    _ = h.end(g)
+    h.stop()
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let baseline = level_file(0)
+    let journal = save_ticks("{dir}/original", baseline)
+    let log = read_journal(journal)
+    assert(log.problem == none and log.torn == 0 and log.batches.len() == 2, "two complete batches")
+    for batch in log.batches {
+        assert(batch.records.len() == 3, "level and both plugin files at tick {batch.tick}")
+        for entry in batch.records {
+            assert(entry.tick == batch.tick, "{entry.key} belongs to tick {batch.tick}")
+        }
+    }
+    crash("{dir}/intact", baseline, journal, 40)
+    crash("{dir}/torn", baseline, journal[..journal.len() - 1].copy(), 20)
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -79,18 +79,29 @@ export function changed(path: string): string | undefined {
 }
 
 export const GUIDE = 'docs/guide/README.md';
+const ABI_DIR = 'docs/plugins/api';
+const builtDocs = new Map<Locale, Doc[]>();
 
-/** The guide's pages, in the order its README lists them, then the host API sketch. */
+/** Keep each index's reading order. The ABI has distinct pages with the same title. */
 export function docs(locale: Locale = DEFAULT_LOCALE): Doc[] {
+	const cached = builtDocs.get(locale);
+	if (cached) return cached;
 	const index = read(GUIDE);
 	const list = index.slice(index.indexOf('## Pages'));
 	const pages = [...list.matchAll(/^\d+\. \[[^\]]+\]\(([^)]+)\)$/gm)].map((m) => posix.join('docs/guide', m[1]));
 	const slug = (p: string) => posix.basename(p, '.md');
 	const g = getServerDict(locale).docPage.groups;
-	return [
+	const reference = doc('plugin-api', `${ABI_DIR}/README.md`, g.reference, locale);
+	const files = [...reference.body.matchAll(/^\| \[[^\]]+\]\(([\w-]+\.md)\) \|/gm)].map((m) => m[1]);
+	if (!files.length) throw new Error(`No reference pages found in ${reference.path}`);
+	const result = [
 		...pages.map((p) => doc(slug(p), p, g.running, locale)),
 		doc('host-api', 'plugins/api/HOST_API.md', phases().phases.find((p) => p.n === 7)?.state === 'done' ? g.pluginsDone : g.pluginsDesign, locale),
+		reference,
+		...files.map((file) => doc(`plugin-api-${slug(file)}`, `${ABI_DIR}/${file}`, g.reference, locale)),
 	];
+	if (process.env.NODE_ENV === 'production') builtDocs.set(locale, result);
+	return result;
 }
 
 export function guideIndex(locale: Locale = DEFAULT_LOCALE): Doc {
@@ -332,7 +343,8 @@ export function scenarioNames(): string[] {
 }
 
 export function compatibilityIndex(locale: Locale) {
-	const pages = docs(locale).filter((doc) => doc.slug !== 'host-api');
+	const running = getServerDict(locale).docPage.groups.running;
+	const pages = docs(locale).filter((doc) => doc.group === running);
 	const status = section(guideIndex(locale).body, '#what-works-today');
 	const guides = parse(status).flatMap((block) => block.t === 'list' ? block.items.flatMap((item) =>
 		item.flatMap((part) => part.t === 'p' ? [{

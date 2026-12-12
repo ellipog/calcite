@@ -14,17 +14,17 @@ module plugin.service_host
 import java.uuid.{Uuid}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
-    DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_TASK,
+    DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
-    MESSAGE_TARGET_PLAYER, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE,
+    MESSAGE_TARGET_PLAYER, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape}
 import plugin.commands.{CommandRegistry}
 import plugin.config.{PluginConfig}
-import plugin.manifest.{id_problem}
-import plugin.permissions.{PermissionProvider, Permissions, RegionCache}
+import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
+import plugin.permissions.{PermissionProvider, Permissions, RegionCache, valid_node}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Post, Randoms, Scheduler, Target}
 import plugin.storage.{DiskFiles, Owner, Pending, Store}
 import plugin.text.{component_bytes, markup as parse_markup, plain, read_component}
@@ -48,12 +48,22 @@ pub interface World {
     fn world_name(self, handle: u64) -> String?
 }
 
-// A plugin as the services know it: its folder, config and granted capabilities.
+// Pending exports reserve names and count against the same per-provider limit.
+const MAX_SERVICES: usize = 256
+
+struct Service {
+    name: String
+    version: Version
+    handle: AbiHandle
+    pending: u64?
+}
+
 struct Plugin {
     folder: String
     config: PluginConfig
     granted: u64
     targets: List<u8> = []
+    services: List<Service> = []
 }
 
 /// An invocation: its token, its plugin, the region it runs in (`none` for the global phase), its
@@ -90,6 +100,7 @@ pub struct ServiceHost {
     serial: u32
     next_slot: u32
     next_command: u32
+    next_service: u64
     pending: SortedMap<u32, Pending>
     queues: SortedMap<u32, IoQueue>
     caches: Map<u32, RegionCache>
@@ -122,6 +133,7 @@ impl ServiceHost {
             serial: 0,
             next_slot: 1,
             next_command: 1,
+            next_service: 1,
             pending: SortedMap<u32, Pending>(),
             queues: SortedMap<u32, IoQueue>(),
             caches: Map<u32, RegionCache>(),
@@ -136,14 +148,29 @@ impl ServiceHost {
             return some(why)
         }
         let (config, problem) = PluginConfig.open(folder.copy())
+        self.invalidate_calls(id)
         self.plugins.insert(id.copy(), Plugin { folder: folder.copy(), config: config, granted: granted })
         let loaded = self.store.load(self.files, id, Owner.Global)
         return problem ?? loaded
     }
 
-    /// Drops plugin `id` as it unloads: its commands, nodes, tasks, mail, I/O and streams. Its
+    // An old invocation must never acquire a replacement plugin's grants or publish its exports.
+    fn invalidate_calls(mut self, id: String) {
+        var slots = List<u32>()
+        for (slot, call) in self.calls {
+            if call.plugin == id {
+                slots.push(slot)
+            }
+        }
+        for slot in slots {
+            _ = self.calls.remove(slot)
+        }
+    }
+
+    /// Drops plugin `id` as it unloads: its exports, commands, nodes, tasks, mail, I/O and streams. Its
     /// saved data stays with the host.
     pub fn remove_plugin(mut self, id: String) {
+        self.invalidate_calls(id)
         _ = self.plugins.remove(id.copy())
         self.commands.unregister(id)
         self.permissions.unregister(id)
@@ -236,8 +263,17 @@ impl ServiceHost {
         return token
     }
 
-    /// Ends the invocation `token` names: what it gave back, or `none` for one that's ended.
+    /// Ends a successful invocation, publishing its load result and exports.
     pub fn end(mut self, token: CtxToken) -> Call? {
+        return self.finish(token, true)
+    }
+
+    /// Ends a failed invocation without publishing its load result or exports.
+    pub fn abort(mut self, token: CtxToken) {
+        _ = self.finish(token, false)
+    }
+
+    fn finish(mut self, token: CtxToken, success: bool) -> Call? {
         let call = self.calls.remove(token.slot()) else return none
         if call.token.raw != token.raw {
             self.calls.insert(token.slot(), call)
@@ -245,7 +281,16 @@ impl ServiceHost {
         }
         if token.in_load() {
             if let p = mut self.plugins.find(call.plugin) {
-                p.targets = call.output.copy()
+                if success {
+                    p.targets = call.output.copy()
+                    for service in mut p.services {
+                        if service.pending == some(token.raw) {
+                            service.pending = none
+                        }
+                    }
+                } else {
+                    p.services.retain(|s| s.pending != some(token.raw))
+                }
             }
         }
         return some(call)
@@ -306,6 +351,27 @@ impl ServiceHost {
             return some("there's no plugin {plugin}")
         }
         return self.plugins[plugin].config.reload()
+    }
+
+    /// Stages all selected configs for the barrier, or keeps even earlier pending reloads
+    /// intact. Checks each plugin once, returning the first problem in caller order.
+    pub fn reload_configs(mut self, plugins: List<String>) -> String? {
+        var candidates = Map<String, PluginConfig>()
+        for id in plugins {
+            if candidates.contains(id) {
+                continue
+            }
+            let plugin = self.plugins.find(id) else return some("there's no plugin {id}")
+            var config = plugin.config.copy()
+            if let problem = config.reload() {
+                return some(problem)
+            }
+            candidates.insert(id.copy(), config)
+        }
+        for (id, config) in candidates {
+            self.plugins[id].config = config.copy()
+        }
+        return none
     }
 
     // The invocation `ctx` names, which `dispatch` has checked is live.
@@ -709,6 +775,50 @@ impl HostV1 for ServiceHost {
         let from = self.region_of(ctx)
         self.post.send(from, Message { plugin: plugin.copy(), from_plugin: self.plugin_of(ctx), target: Target.Global, channel: channel, payload: payload.copy(), flags: 0 })
         return STATUS_OK
+    }
+
+    fn service_export(mut self, ctx: CtxToken, name: String, version: String, out: mut AbiHandle) -> i32 {
+        // Service names use the same bounded dotted identifiers as permission nodes.
+        if not valid_node(name) or version.len() > 128 {
+            return STATUS_BAD_ARGUMENT
+        }
+        let parsed = match Version.parse(version) {
+            ok(v) => v,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        let id = self.plugin_of(ctx)
+        let p = mut self.plugins.find(id) else return STATUS_NOT_FOUND
+        for service in p.services {
+            if service.name == name {
+                return STATUS_CONFLICT
+            }
+        }
+        // handle_of adds one to the upper 24 bits for the generation. Never wrap it.
+        if p.services.len() >= MAX_SERVICES or self.next_service >= 0xffffff00000000 {
+            return STATUS_BUDGET_EXCEEDED
+        }
+        out = handle_of(HANDLE_SERVICE, self.next_service)
+        self.next_service += 1
+        p.services.push(Service { name: name.copy(), version: parsed, handle: out, pending: some(ctx.raw) })
+        return STATUS_OK
+    }
+
+    fn service_lookup(mut self, ctx: CtxToken, plugin: String, name: String, version: String, out: mut AbiHandle) -> i32 {
+        if plugin.len() > ID_MAX or id_problem(plugin) != none or not valid_node(name) or version.len() > 256 {
+            return STATUS_BAD_ARGUMENT
+        }
+        let req = match VersionReq.parse(version) {
+            ok(r) => r,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        let p = self.plugins.find(plugin) else return STATUS_NOT_FOUND
+        for service in p.services {
+            if service.pending == none and service.name == name and req.matches(service.version) {
+                out = service.handle
+                return STATUS_OK
+            }
+        }
+        return STATUS_NOT_FOUND
     }
 
     fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
