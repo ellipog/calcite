@@ -59,7 +59,7 @@ import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.tags.{TagFiles, build_tags, tag_entries}
 import registry.streams.{Streams}
@@ -73,7 +73,7 @@ import server.users.{UserCache}
 import server.build_info.{BUILD_TAG, short_commit}
 import server.chat.{Chain, ChatMessage, LastSeenValidator, MOST_PENDING, MessageBody, SignatureCache, Throttler, is_illegal, signed_by_services}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
-import server.contain.{Budget, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
+import server.contain.{Budget, CODEC_MARKER, PACKET_MARKER, PARSE_MARKER, Site, contained_report}
 import server.chunks.{ChunkSender, Spiral, chunks_held, column}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk, ProfileAction, ComputeFrom, TestAction, TestNear, TestPick, DebugAction, ProfileAsk, TickAction, WhitelistAction, SOUND_SOURCES, PostEffectAction, CLONE_MOVE, CLONE_NORMAL, CloneFilter, ADVANCEMENT_EVERYTHING, ADVANCEMENT_FROM, ADVANCEMENT_THROUGH, ADVANCEMENT_UNTIL, BossBarAction, Condition, DamageFrom, DataAction, ForceLoadAction, DataPackAction, PackPlace, ItemAction, ItemFrom, ItemTarget, SlotsGiven, DataHow, DataSource, DataTarget, Destination, ExecuteEnd, ExecuteStep, Facing, Failure, FunctionArgs, ScheduleAction, TimeAction, GAMEMASTERS, NumberFormatGiven, OWNERS, Parsed, PregenCommand, ScoreboardAction, StoreTarget, TeamAction, TeamChange, TitleAction, WaypointAction, BorderAction, LootSource, LootTarget, LootTool, DialogAction, ParticleGiven, StopwatchAction, SAVE_ALL, SAVE_FLUSH, SAVE_OFF, TriggerChange, WeatherKind, failure_context, full_tree_for, registry_resource_names, help_node, parse_in, signable_in, tree, usage}
 import server.command_safety.{FunctionSafety, analyze_functions}
@@ -97,7 +97,7 @@ import server.regions.{Contents as RegionContents, Owners, Regions, WholeTick}
 import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
 import server.restart_transfer.{COOKIE_KEY, MOST_COOKIE, SECRET_FILE, answers as target_answers, REMOUNT_REACH, REMOUNT_TICKS, Place, Rejection, Rejoin, Restarts, Secret, from_unsigned, open as open_token, parse_address, read_secret, seal, secret_at, token_for, transfer_host, unsigned}
 import server.proxy.{INFO, Offer, PHASE, PROFILE, Resume, gate_hello, phase_byte}
-import server.sending.{Outbox, Sending, written as write_encoded}
+import server.sending.{INLINE_BYTES, Outbox, Sending, written as write_encoded}
 import server.status.{PlayerSample, ServerStatus}
 import server.text_filter.{FilteredText, Filtering, TextFilter}
 import server.play.{environment_with, World, WorldState, component_of as text_of, damage_types_of, entity_tag_kinds, poi_tag_bits, synced_tag_names, item_tag_names, synced_id, team_display_name, level_random_seed, mob_facts_of, temptations_of, archetypes_of}
@@ -131,7 +131,7 @@ import storage.players.{PlayerFiles, SavedPosition, saved_position}
 import storage.progress.{ProgressFiles}
 import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
-import std.fs.{disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, write as write_bytes}
+import std.fs.{current_dir, disk_usage, is_dir, is_file, make_dir, make_dir_all, read_text, remove_dir_all, set_current_dir, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter}
 import storage.world.{join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
@@ -139,7 +139,7 @@ import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, 
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
 import world.clocks.{saved_id as clocks_id}
-import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
+import world.chunk.{BlockStates, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WORLD_SURFACE}
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
@@ -61486,6 +61486,9 @@ impl Network {
         let (lf, m, t) = lent
         var body = body_of(mut con, lf, self.world.portal_delay == 0)
         body.equipment = worn_by(con)
+        // The cached values can still be current after the player drained dirty queues.
+        // Freezing writes the attributes back, so it must start with the live queues.
+        body.attributes = con.player.attributes.copy()
         let hurt = body.ai_end(lf, f, t, self.levels[d])
         body.equipment = List<Tag?>()
         con.player.attributes = body.attributes.copy()
@@ -114159,10 +114162,12 @@ impl Network {
             }
             let slot = c.slot()
             var problems = List<String>()
+            var panicked = false
             if let con = mut self.connections[slot] {
                 self.sending.arrived(e, mut con.out, mut problems, self.link)
+                panicked = con.out.panicked != none
             }
-            if not problems.is_empty() {
+            if panicked or not problems.is_empty() {
                 var con = self.connections[slot].take() else continue
                 self.failed(mut con, problems)
                 self.connections[slot] = some(con)
@@ -121286,4 +121291,152 @@ struct Fanout {
     threshold: i32
     framed: List<u8>?
     shared: Shared<List<u8>>?
+}
+
+fn connected_server(net: Net) -> (Network, Conn, Conn) {
+    let port = net.listen("127.0.0.1", 0)!
+    let client = net.connect("127.0.0.1", port)!
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: 256, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
+    let configuration = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
+    var server = Network.new(Link.live(net), status, settings, Language.empty(), Services.offline(), configuration, World.defaults())
+    var events = List<Event>()
+    for _ in 0..5 {
+        net.poll(1000, mut events)
+        for e in events {
+            if let Event.Accepted(c) = e {
+                _ = server.handle(e, 0)
+                return (server, c, client)
+            }
+        }
+    }
+    panic("no connection")
+}
+
+@test
+fn worker_panic_on_wake() {
+    // Each @test has its own process. Keep the contained crash report out of the server's files.
+    let original = current_dir()!
+    let folder = temp_dir()!
+    set_current_dir(folder)!
+    let net = Net.new()!
+    let (network, conn, client) = connected_server(net)
+    var server = network
+    server.sending.contain_test = true
+    var body = CODEC_MARKER.to_bytes()
+    while body.len() <= INLINE_BYTES {
+        body.push(0)
+    }
+    var con = server.connections[conn.slot()].take()!
+    con.out.packet(body)
+    server.list(mut con)
+    server.connections[conn.slot()] = some(con)
+    server.flush()
+    assert(server.sends_away() == 1)
+    var events = List<Event>()
+    var closed = false
+    for _ in 0..5 {
+        net.poll(1000, mut events)
+        for e in events {
+            if let Event.Closed(c) = e {
+                if c == client {
+                    closed = true
+                }
+            }
+            _ = server.handle(e, 0)
+        }
+        if closed {
+            break
+        }
+    }
+    assert(closed and server.sends_away() == 0)
+    let ended = server.connections[conn.slot()].take()!
+    assert(ended.closing and ended.out.panicked == none)
+    assert(ended.reason!.value.to_json().contains("EncoderException"))
+    assert(server.codec_panics != Budget.new(Site.PacketEncode))
+    let logs = server.take_logs()
+    assert(logs.len() == 1 and logs[0].message.contains("Contained a panic at packet_encode") and logs[0].message.contains("its report is at"))
+    set_current_dir(original)!
+    remove_dir_all(folder)!
+}
+
+fn ticking_server(net: Net) -> (Network, usize) {
+    let (network, conn, _) = connected_server(net)
+    var server = network
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let bi = r.find_builtin(String("block"))!
+    let fi = r.find_builtin(String("fluid"))!
+    let f = Facts.new(r.builtin[bi], r.builtin[fi], BlockStates.new([1], [1], 1))!
+    server.items = some(codecs_of(Shared(r), server.lang))
+    server.levels[0].set_env(Env { facts: f, ctx: GenContext { min_y: -64, depth: 384, sea: 63 }, sky_light: true, gen_depth: 384 })
+    var con = server.connections[conn.slot()].take()!
+    con.phase = Phase.Play
+    con.outbound = State.Play
+    con.player = Player { entity_id: 2, entered: 2, x: 8.0, y: 64.0, z: 8.0, inventory: Inventory.empty(), entity_data: player_data(), worn: unworn() }
+    server.connections[conn.slot()] = some(con)
+    return (server, conn.slot())
+}
+
+@test
+fn freezing_after_attribute_drain() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var con = server.connections[slot].take()!
+    let armor = attribute_id_str("armor")!
+    let speed = attribute_id_str("movement_speed")!
+    con.player.attributes.set_base(armor, 4.0)
+    con.player.attributes.set_base(WAYPOINT_TRANSMIT_RANGE_ID, 32.0)
+    con.player.entity_data.set(TICKS_FROZEN, Value.Number(20))
+    server.player_freezing(mut con)
+    assert(con.player.attributes.take_updated().contains(WAYPOINT_TRANSMIT_RANGE_ID))
+    assert(con.player.attributes.take_synced().len() >= 2)
+    server.player_freezing(mut con)
+    let updated = con.player.attributes.take_updated()
+    let synced = con.player.attributes.take_synced()
+    assert(updated.len() == 1 and updated[0] == speed)
+    assert(synced.len() == 1 and synced[0].attribute == speed)
+}
+
+@test
+fn followers_across_player_turn() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let chunk = ChunkPos { x: 0, z: 0 }
+    _ = server.levels[0].set_forced(chunk, true)
+    server.levels[0].pump()
+    assert(server.levels[0].take_newly_listed().contains(chunk.pack()))
+    if let con = mut server.connections[slot] {
+        con.player.invulnerable_time = 1
+    }
+    var es = server.take_entities(0)
+    es.list.add_orb(ExperienceOrb.new(1, 11, 5.0, 64.0, 8.0, 1))
+    es.list.add_orb(ExperienceOrb.new(3, 13, 11.0, 64.0, 8.0, 2))
+    es.list.set_entered(1, 1)
+    es.list.set_entered(3, 3)
+    server.put_entities(0, es)
+
+    // Each orb retains the actual follower it saw on its side of the player's turn.
+    server.begin_items(0)
+    server.tick_items(0, 2)
+    assert(server.entities[0]!.list.orb(1).followed!.invulnerable)
+    assert(server.entities[0]!.list.orb(3).followed == none)
+    server.player_tick(0, slot)
+    assert(not server.entities[0]!.list.players_now[0].invulnerable)
+    // Mark an input the orb ignores to distinguish reuse from a full rebuild.
+    if let cached = mut server.tick_followers {
+        assert(not cached[0].invulnerable)
+        cached[0].input_forward = true
+    }
+    if let level = mut server.entities[0] {
+        level.list.player_pushes.push((2, 0.25, -0.5))
+    }
+    server.tick_items(0, u64.MAX)
+    let seen = server.entities[0]!.list.orb(3).followed!
+    assert(seen.input_forward and not seen.invulnerable and seen.vx == 0.0)
+    let cached_after = server.tick_followers.take()!
+    assert(cached_after[0].vx == 0.25 and cached_after[0].vz == -0.5)
+    assert(server.entities[0]!.list.players_now[0].vx == 0.25 and server.entities[0]!.list.players_now[0].vz == -0.5)
+    server.end_items(0)
 }
