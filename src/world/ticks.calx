@@ -495,7 +495,8 @@ impl LevelTicks {
             }
             let e = self.due_heap.pop() else break
             let at = self.next_tick.get(e.chunk) else continue
-            if at != e.trigger or at > time or not self.containers.contains(e.chunk) {
+            // A stalled chunk can return to a former owner with an old heap entry.
+            if at != e.trigger or at > time or not self.containers.contains(e.chunk) or self.stalled_set.contains(e.chunk) {
                 continue
             }
             if let first = self.containers[e.chunk].peek() {
@@ -701,5 +702,109 @@ impl LevelTicks {
                 queue.push(Due { priority: first.priority, sub: first.sub, chunk: k })
             }
         }
+    }
+}
+
+/// A full chunk in transit at a barrier, not unloaded or repacked.
+pub struct TickTransfer {
+    pub chunk: i64
+    ticks: ChunkTicks
+    stalled: bool
+}
+
+/// One owner's queues and the candidates it found for the current drain.
+pub struct TickShard {
+    pub id: u32
+    pub ticks: LevelTicks
+    due: List<i64> = List<i64>()
+}
+
+impl TickShard {
+    pub fn new(id: u32) -> TickShard {
+        return TickShard { id: id, ticks: LevelTicks.new() }
+    }
+
+    pub fn release(mut self, chunk: i64) -> TickTransfer {
+        let stalled = self.ticks.stalled_set.contains(chunk)
+        let ticks = self.ticks.remove_container(chunk) else panic("missing tick container")
+        return TickTransfer { chunk: chunk, ticks: ticks, stalled: stalled }
+    }
+
+    pub fn adopt(mut self, item: own TickTransfer) {
+        let k = item.chunk
+        let stalled = item.stalled
+        self.ticks.add_container(k, item.ticks)
+        if stalled {
+            self.ticks.defer_stalled(k)
+        }
+    }
+
+    fn prepare(mut self, time: i64, ticking: OpenHashSet<i64>, recheck: bool) {
+        self.due.clear()
+        for k in self.ticks.due_fast(time, recheck) {
+            if ticking.contains(k) {
+                self.due.push(k)
+            } else {
+                self.ticks.defer_stalled(k)
+            }
+        }
+    }
+}
+
+/// The level-wide `nextTickForContainer` order survives ownership changes. Only ticking,
+/// due containers are lent to the level for the capped drain. In particular, rebuilding
+/// this table from the regions each tick would change ties between unpacked ticks.
+pub struct TickOrder {
+    drain: LevelTicks
+}
+
+impl TickOrder {
+    pub fn new() -> TickOrder {
+        return TickOrder { drain: LevelTicks.new() }
+    }
+
+    /// Record a chunk after loading, scheduling or unpacking, in level input order.
+    pub fn track(mut self, chunk: i64, owner: LevelTicks) {
+        if let at = owner.next_tick.get(chunk) {
+            self.drain.next_tick.insert(chunk, at)
+        } else {
+            self.forget(chunk)
+        }
+    }
+
+    pub fn forget(mut self, chunk: i64) {
+        _ = self.drain.next_tick.remove(chunk)
+    }
+
+    pub fn collect(mut self, shards: mut List<TickShard>, time: i64, max: usize, ticking: OpenHashSet<i64>, recheck: bool) -> List<ScheduledTick> {
+        if shards.len() == 1 {
+            shards[0].prepare(time, ticking, recheck)
+        } else {
+            parallel for i in 0usize..shards.len() {
+                shards[i].prepare(time, ticking, recheck)
+            }
+        }
+        var active = OpenHashSet<i64>()
+        for i in 0..shards.len() {
+            for j in 0..shards[i].due.len() {
+                let k = shards[i].due[j]
+                let ticks = shards[i].ticks.remove_container(k) else panic("missing due chunk")
+                self.drain.containers.insert(k, ticks)
+                active.insert(k)
+            }
+        }
+        if active.is_empty() {
+            return List<ScheduledTick>()
+        }
+        let run = self.drain.collect_fast(time, max, active)
+        // Only the owners use due_fast. Their heaps get the new heads on return.
+        self.drain.due_heap = PriorityQueue<DueChunk>()
+        for i in 0..shards.len() {
+            while let k = shards[i].due.pop() {
+                let ticks = self.drain.containers.remove(k) else panic("missing lent chunk")
+                shards[i].ticks.add_container(k, ticks)
+            }
+        }
+        return run
     }
 }

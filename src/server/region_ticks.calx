@@ -1,0 +1,99 @@
+/// One dimension's scheduled ticks of one kind (block or fluid). The barrier moves
+/// containers, never individual ticks. The level arbitrates only the due heads.
+module server.region_ticks
+
+import server.regions.{GLOBAL, Owners}
+import storage.chunk.{SavedTick}
+import world.pos.{ChunkPos}
+import world.ticks.{ChunkTicks, ScheduledTick, TickOrder, TickShard, TickTransfer}
+
+pub struct RegionTicks {
+    dim: usize
+    order: TickOrder
+    locals: List<TickShard> = List<TickShard>()
+    slots: Map<u32, usize> = Map<u32, usize>()
+    chunks: Map<i64, u32> = Map<i64, u32>()
+}
+
+impl RegionTicks {
+    pub fn new(dim: usize, owners: Owners) -> RegionTicks {
+        var out = RegionTicks { dim: dim, order: TickOrder.new() }
+        out.barrier(owners)
+        return out
+    }
+
+    /// Call when the layout changes, with no outstanding work from the previous phase.
+    pub fn barrier(mut self, owners: Owners) {
+        var ids = owners.regions_in(self.dim)
+        if ids.len() != 1 {
+            ids.push(GLOBAL)
+        }
+        var changed = List<(u32, TickTransfer)>()
+        for (k, from) in self.chunks {
+            let to = owners.of(self.dim, i32.wrap(k), i32.wrap(k >> 32))
+            if from != to {
+                changed.push((to, self.locals[self.slots[from]].release(k)))
+            }
+        }
+        // Retain unchanged queues, including their stalled sets and heap entries.
+        var kept = Map<u32, TickShard>()
+        while let old = self.locals.pop() {
+            kept.insert(old.id, old)
+        }
+        self.slots.clear()
+        for id in ids {
+            self.slots.insert(id, self.locals.len())
+            self.locals.push(kept.remove(id) ?? TickShard.new(id))
+        }
+        while let (to, item) = changed.pop() {
+            self.chunks.insert(item.chunk, to)
+            self.locals[self.slots[to]].adopt(item)
+        }
+    }
+
+    pub fn add_container(mut self, owners: Owners, chunk: i64, ticks: own ChunkTicks) {
+        let id = owners.of(self.dim, i32.wrap(chunk), i32.wrap(chunk >> 32))
+        self.chunks.insert(chunk, id)
+        let i = self.slots[id]
+        self.locals[i].ticks.add_container(chunk, ticks)
+        self.order.track(chunk, self.locals[i].ticks)
+    }
+
+    pub fn remove_container(mut self, chunk: i64) -> ChunkTicks? {
+        let id = self.chunks.remove(chunk) else return none
+        self.order.forget(chunk)
+        return self.locals[self.slots[id]].ticks.remove_container(chunk)
+    }
+
+    pub fn pack(self, chunk: i64, time: i64) -> List<SavedTick>? {
+        let id = self.chunks.get(chunk) else return none
+        return self.locals[self.slots[id]].ticks.pack(chunk, time)
+    }
+
+    pub fn unpack(mut self, chunk: i64, time: i64) {
+        let id = self.chunks.get(chunk) else return
+        let i = self.slots[id]
+        self.locals[i].ticks.unpack(chunk, time)
+        self.order.track(chunk, self.locals[i].ticks)
+    }
+
+    pub fn schedule(mut self, tick: ScheduledTick) -> bool {
+        let k = ChunkPos { x: tick.x >> 4, z: tick.z >> 4 }.pack()
+        let id = self.chunks.get(k) else return false
+        let i = self.slots[id]
+        let loaded = self.locals[i].ticks.schedule(tick)
+        self.order.track(k, self.locals[i].ticks)
+        return loaded
+    }
+
+    /// The owner accompanies each tick in level order, so dispatch can preserve the
+    /// subsequence for each region without giving every region its own tick limit.
+    pub fn collect(mut self, time: i64, max: usize, ticking: OpenHashSet<i64>, recheck: bool) -> List<(u32, ScheduledTick)> {
+        var out = List<(u32, ScheduledTick)>()
+        for tick in self.order.collect(mut self.locals, time, max, ticking, recheck) {
+            let k = ChunkPos { x: tick.x >> 4, z: tick.z >> 4 }.pack()
+            out.push((self.chunks[k], tick))
+        }
+        return out
+    }
+}

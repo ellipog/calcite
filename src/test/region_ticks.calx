@@ -1,0 +1,151 @@
+module test.region_ticks
+
+import std.pool.{set_workers, workers}
+import server.layout.{Layout, Placed, TicketAnchor}
+import server.region_ticks.{RegionTicks}
+import server.regions.{GLOBAL, Owners, WHOLE}
+import storage.chunk.{SavedTick}
+import world.pos.{ChunkPos}
+import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
+
+fn key(x: i32) -> i64 {
+    return ChunkPos { x: x >> 4, z: -1 }.pack()
+}
+
+fn layout(l: mut Layout, centers: List<i32>) -> Owners {
+    var anchors = List<TicketAnchor>()
+    for x in centers {
+        anchors.push(TicketAnchor { dim: 1, x: x, z: -1, radius: 0 })
+    }
+    _ = l.update_with_tickets(List<Placed>(), anchors)
+    return Owners.of_layout(l, List<Placed>())
+}
+
+fn compare(q: mut RegionTicks, reference: mut LevelTicks, owners: Owners, time: i64, limit: usize, ticking: OpenHashSet<i64>, recheck: bool) -> List<(u32, ScheduledTick)> {
+    let run = q.collect(time, limit, ticking, recheck)
+    let want = reference.collect(time, limit, ticking)
+    assert(run.len() == want.len(), "wrong count at {time}")
+    for i in 0..run.len() {
+        let t = want[i]
+        assert(run[i] == (owners.of(1, t.x >> 4, -1), t), "wrong order or owner at {time}, tick {i}")
+    }
+    for x in [-1, 0, 320] {
+        assert(q.pack(key(x), time) == reference.pack(key(x), time), "save differs at {time}, x={x}")
+    }
+    return run
+}
+
+// A radius-zero ticket owns x=-1, its neighbour x=0 belongs to GLOBAL, and
+// a second ticket keeps a distant region active. Use fixture-local kind IDs.
+fn boundary(kind: u32, delay: i32, priority: i32) -> List<List<(u32, ScheduledTick)>> {
+    var l = Layout.new()
+    let whole = Owners.whole(WHOLE)
+    var q = RegionTicks.new(1, whole)
+    var reference = LevelTicks.new()
+    var ticking = OpenHashSet<i64>()
+    var log = List<List<(u32, ScheduledTick)>>()
+    for x in [-1, 0, 320] {
+        let s = SavedTick { kind: kind, x: x, y: 64, z: -1, delay: delay, priority: priority }
+        q.add_container(whole, key(x), ChunkTicks.saved([s]))
+        reference.add_container(key(x), ChunkTicks.saved([s]))
+        ticking.insert(key(x))
+    }
+    let split = layout(mut l, [-1, 20])
+    assert(split.of(1, -1, -1) != GLOBAL and split.of(1, 0, -1) == GLOBAL and split.regions_in(1).len() == 2, "missing ticket boundary")
+    q.barrier(split)
+    let now = 100 + i64(delay)
+    for x in [320, -1, 0] {
+        assert(q.pack(key(x), 100) == reference.pack(key(x), 100), "changed pending ticks")
+        let duplicate = ScheduledTick { kind: kind, x: x, y: 64, z: -1, trigger: 99, priority: -3, sub: 0 }
+        assert(q.schedule(duplicate) and reference.schedule(duplicate), "loaded chunk rejected")
+        q.unpack(key(x), 100)
+        reference.unpack(key(x), 100)
+        for y in 65..68 {
+            let t = ScheduledTick { kind: kind, x: x, y: y, z: -1, trigger: now + i64(y - 65), priority: if y == 66 { -3 } else { priority }, sub: i64(y * 1000 + x) }
+            assert(q.schedule(t) and reference.schedule(t), "could not schedule")
+        }
+    }
+    log.push(compare(mut q, mut reference, split, now - 1, 10, ticking, false))
+    log.push(compare(mut q, mut reference, split, now, 1, ticking, false))
+    ticking.remove(key(0))
+    log.push(compare(mut q, mut reference, split, now + 1, 2, ticking, false))
+    let merged = layout(mut l, [-1, 0])
+    assert(merged.sole(1) != none, "expected merge")
+    q.barrier(merged)
+    assert(q.collect(now + 2, 0, ticking, false).is_empty(), "zero budget")
+    log.push(compare(mut q, mut reference, merged, now + 2, 2, ticking, false))
+    let again = layout(mut l, [-1, 20])
+    q.barrier(again)
+    ticking.insert(key(0))
+    log.push(compare(mut q, mut reference, again, now + 3, 3, ticking, true))
+    q.barrier(whole)
+    log.push(compare(mut q, mut reference, whole, now + 4, 100, ticking, true))
+    _ = q.remove_container(key(-1))
+    assert(q.pack(key(-1), now) == none, "unloaded chunk retained")
+    return log
+}
+
+// Equal saved sub-orders depend on the level's table, including after growth and
+// capped drains. A fresh table assembled in owner order gives a different result.
+fn saved_ties() {
+    var l = Layout.new()
+    let split = layout(mut l, [-1, 20])
+    let whole = Owners.whole(WHOLE)
+    var q = RegionTicks.new(1, whole)
+    var reference = LevelTicks.new()
+    var ticking = OpenHashSet<i64>()
+    for i in 0..64 {
+        let x = ((i * 13) % 64 - 32) * 16
+        let k = key(x)
+        let s = SavedTick { kind: 2, x: x, y: 64, z: -1, delay: 5, priority: 0 }
+        q.add_container(whole, k, ChunkTicks.saved([s]))
+        reference.add_container(k, ChunkTicks.saved([s]))
+        q.unpack(k, 0)
+        reference.unpack(k, 0)
+        ticking.insert(k)
+    }
+    _ = compare(mut q, mut reference, whole, 5, 7, ticking, false)
+    q.barrier(split)
+    _ = compare(mut q, mut reference, split, 6, 11, ticking, false)
+    q.barrier(whole)
+    let rest = compare(mut q, mut reference, whole, 7, 64, ticking, false)
+    assert(rest.len() == 46, "lost tied ticks")
+}
+
+fn stalled_transfer() {
+    var l = Layout.new()
+    let split = layout(mut l, [-1, 20])
+    let shifted = layout(mut l, [0, 20])
+    var q = RegionTicks.new(1, split)
+    let k = key(0)
+    q.add_container(split, k, ChunkTicks.new())
+    let water = ScheduledTick { kind: 2, x: 0, y: 64, z: -1, trigger: 5, priority: 0, sub: 1 }
+    assert(q.schedule(water), "schedule water")
+    // Leave an old heap entry at GLOBAL, stall under the ticket, then return to GLOBAL.
+    q.barrier(shifted)
+    var ticking = OpenHashSet<i64>()
+    assert(q.collect(5, 1, ticking, false).is_empty(), "ran outside ticking chunks")
+    q.barrier(split)
+    ticking.insert(k)
+    assert(q.collect(6, 1, ticking, false).is_empty(), "transfer woke stalled water")
+    assert(q.collect(7, 1, ticking, true) == [(GLOBAL, water)], "lost stalled water")
+    assert(q.schedule(water), "drain did not free position")
+    let saved = q.remove_container(k) else panic("lost container")
+    assert(not q.schedule(water), "scheduled after unload")
+    q.add_container(split, k, saved)
+    assert(q.collect(8, 1, ticking, false) == [(GLOBAL, water)], "reload lost water")
+}
+
+pub fn main() {
+    let prior = unsafe { workers() }
+    set_workers(1)
+    stalled_transfer()
+    let repeater = boundary(1, 2, -1)
+    let water = boundary(2, 5, 0)
+    set_workers(3)
+    saved_ties()
+    assert(boundary(1, 2, -1) == repeater, "repeater order changed")
+    assert(boundary(2, 5, 0) == water, "water order changed")
+    set_workers(prior)
+    println("ok")
+}
