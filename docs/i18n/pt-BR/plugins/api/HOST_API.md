@@ -218,7 +218,9 @@ A closure de uma tarefa só pode capturar valores que podem ser enviados (D43). 
 
 - `@permission("node", default: everyone | op | op(level))` declara um nó.
 - `p.has(node)` confere a permissão.
-- Um plugin de permissões pode assumir o controle exportando a interface `PermissionProvider`. O host passa a consultá-lo, na região do jogador, e guarda as respostas em cache até ele avisar que mudaram.
+- Plugins nativos e WASM com `providers` podem chamar `provider_claim(PROVIDER_PERMISSIONS, "", PROVIDER_MODE_REPLACE, 0)` durante o carregamento. Só um provedor pode assumir. O destino de `CALL_KIND_PROVIDER` é o identificador da reserva. `invocation_input` contém a operação `u32` (consulta = 0) e o identificador do jogador `u64`, ambos em little-endian, seguidos do nó em UTF-8. Na região, consulte `player_uuid`, `player_location` e `world_name`. Escreva um byte com `invocation_output`: 1 permite, 0 nega e 2 herda do pai.
+- Os nós do vanilla começam com `minecraft.command.<command>` e acrescentam um segmento por literal consecutivo. Os quatro modos de `gamemode` também têm nós: `minecraft.command.gamemode.creative` inclui `gmc`. `tell` e `w` usam `minecraft.command.msg`. O filho tem prioridade. Sem decisão ou sem provedor, valem os requisitos do vanilla. A permissão não muda o nível de operador nem libera seletores. `execute run` verifica o comando interno separadamente.
+- Ao mudar um cargo ou grupo, chame `permission_invalidate()` em um callback global ou regional fora da consulta. Se ele terminar com sucesso, os comandos do mesmo tick já usam as novas decisões. Todos os jogadores conectados recebem a árvore atualizada. Mudanças de mundo, nível de operador e provedor também atualizam a árvore. Os comandos ficam indisponíveis enquanto a árvore aguarda tempo de execução no próximo tick.
 
 ## Itens e conteúdo customizado {#items-and-custom-content}
 

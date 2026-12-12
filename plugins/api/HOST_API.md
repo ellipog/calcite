@@ -218,7 +218,9 @@ A task's closure can capture only values that can be sent (D43). The library enc
 
 - `@permission("node", default: everyone | op | op(level))` declares a node.
 - `p.has(node)` checks it.
-- A permissions plugin can take over by exporting the `PermissionProvider` interface. The host then asks it, in the player's region, and caches answers until it says they changed.
+- Native and WASM plugins with `providers` can call `provider_claim(PROVIDER_PERMISSIONS, "", PROVIDER_MODE_REPLACE, 0)` during load. Only one claim can succeed. In `CALL_KIND_PROVIDER`, the target is the claim. Read `invocation_input`: little-endian `u32` operation (check = 0), little-endian `u64` player handle, then the UTF-8 node. Use `player_uuid`, `player_location` and `world_name` in that region callback. Write one byte with `invocation_output`: 1 grants, 0 denies, 2 leaves the decision to the parent.
+- Vanilla nodes start with `minecraft.command.<command>`. Each consecutive literal adds a segment. `gamemode` also names its four modes: `minecraft.command.gamemode.creative` covers `gmc`. `tell` and `w` use `minecraft.command.msg`. A child overrides its parent. With no decision or no provider, vanilla requirements apply. A grant does not change the player's operator level or grant selectors. `execute run` checks the nested command separately.
+- After changing a rank or group, call `permission_invalidate()` from a global or region callback outside a check. Once the callback succeeds, even same-tick commands use fresh decisions. All online players get updated trees without reconnecting. World, operator level and provider changes also refresh trees. Commands are unavailable while a tree waits for more plugin tick budget.
 
 ## Items and custom content
 

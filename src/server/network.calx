@@ -55,6 +55,11 @@ import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
 import plugin.loader.{Driver, PluginHost}
+import plugin.abi_v1.{HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, Uuid as PluginUuid}
+import plugin.host.{PermissionSubject}
+import server.command_permissions.{Decisions, command_paths}
+import server.commands.{packet as command_packet}
+import command.dispatcher.{Node as DispatchNode}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{ItemCodecs}
@@ -463,6 +468,7 @@ enum LoginState {
 }
 
 struct Connection {
+    command_access: Decisions? = none
     conn: Conn
     codec: Decoder
     // What it's to send, and whether it's on the list of connections to flush.
@@ -2717,8 +2723,29 @@ enum Queued {
 
 // Every command, and the entity types a selector may name (CAL-165).
 struct CommandSet {
+    original: List<DispatchNode>? = none
     tree: Tree
     types: Registry
+}
+
+fn may_change_mode(con: Connection, mode: GameType) -> bool {
+    if let a = con.command_access { return a.game_mode(mode.name()) }
+    return con.player.level >= GAMEMASTERS
+}
+
+impl CommandSet {
+    fn project(mut self, con: Connection) {
+        if let access = con.command_access {
+            self.original = some(self.tree.nodes.copy())
+            access.apply(mut self.tree)
+        }
+    }
+
+    fn restore(own self) -> CommandSet {
+        var set = self
+        if let nodes = set.original.take() { set.tree.nodes = nodes }
+        return set
+    }
 }
 
 // A message a command sends as its source's, `OutgoingChatMessage`: one the player sent, signed
@@ -3195,6 +3222,7 @@ pub struct Network {
     // till the plugin loader sets them (CAL-1565).
     net_hooks: NetHooks = NetHooks()
     pub driver: Driver? = none
+    permission_paths: List<String> = List<String>()
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
     parse_panics: Budget = Budget { site: Site.CommandParse }
@@ -8468,6 +8496,7 @@ impl Network {
         if let d = mut self.driver {
             d.host.new_tick()
         }
+        self.refresh_command_trees()
         self.flush_plugin_posts()
         self.clock_handed(now)
         self.work_gate.ticked()
@@ -17736,6 +17765,75 @@ impl Network {
     pub fn install_plugins(mut self, host: own PluginHost) {
         self.set_net_hooks(host.bindings.net_hooks())
         self.driver = some(Driver { host: host })
+        self.permission_paths.clear()
+        for c in mut self.connections {
+            if let con = mut c {
+                if let access = mut con.command_access { access.version = 0 }
+            }
+        }
+    }
+
+    fn commands_stale(self, con: Connection) -> bool {
+        if let d = self.driver {
+            if d.host.bindings.permissions != none {
+                let a = con.command_access else return true
+                return a.version != d.host.bindings.permission_version or a.dimension != con.player.dim or a.level != con.player.level
+            }
+        }
+        return con.command_access != none
+    }
+
+    fn refresh_commands(mut self, slot: usize, resume: bool = false) {
+        if let c = self.connections[slot] {
+            let pending = if let a = c.command_access { not a.ready } else { false }
+            if not self.commands_stale(c) and not (resume and pending) { return }
+        }
+        var con = self.connections[slot].take() else return
+        self.send_commands(mut con)
+        self.connections[slot] = some(con)
+    }
+
+    fn refresh_command_trees(mut self) {
+        if self.driver == none and self.permission_paths.is_empty() { return }
+        for slot in 0..self.connections.len() {
+            if self.playing(slot) { self.refresh_commands(slot, true) }
+        }
+    }
+
+    fn send_commands(mut self, con: mut Connection, destination: usize? = none) {
+        let dim = destination ?? con.player.dim
+        let features = self.world_features()
+        let level = con.player.level
+        var filtered: Tree? = none
+        if let d = mut self.driver {
+            if d.host.bindings.permissions != none {
+                let version = d.host.bindings.permission_version
+                var access = con.command_access.take() ?? Decisions()
+                let resume = access.version == version and access.dimension == dim and access.level == level and not access.ready
+                if not resume { access = Decisions { version: version, dimension: dim, level: level } }
+                var t = full_tree_for(features)
+                if self.permission_paths.is_empty() { self.permission_paths = command_paths(t) }
+                if let profile = con.profile {
+                    let player = AbiHandle.make(HANDLE_PLAYER, u32.wrap(con.player.entity_id), 1)
+                    let world = AbiHandle.make(HANDLE_WORLD, u32.wrap(dim), 1)
+                    let uuid = PluginUuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
+                    let loc = PluginLocation { world: world.raw, x: con.player.x, y: con.player.y, z: con.player.z, yaw: con.player.y_rot, pitch: con.player.x_rot }
+                    let subject = PermissionSubject { player: player.raw, mode: u32.wrap(con.player.mode.id()), uuid: uuid, location: loc, dimension: self.world.dims[dim].id.to_string() }
+                    access.resolve(mut d.host, subject, self.permission_paths)
+                }
+                let publish = not resume or access.ready
+                if publish { access.apply(mut t) }
+                con.command_access = some(access)
+                if not publish { return }
+                filtered = some(t)
+            }
+        }
+        if let t = filtered {
+            self.send(mut con, command_packet(t, level), State.Play)
+            return
+        }
+        con.command_access = none
+        self.send(mut con, tree(level, features), State.Play)
     }
 
     /// Region and global calls enqueue owned payloads. Only the network touches live slots.
@@ -18298,8 +18396,7 @@ impl Network {
         self.send(mut con, update, State.Play)
         let level = con.player.level
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        let commands = tree(level, self.world_features())
-        self.send(mut con, commands, State.Play)
+        self.send_commands(mut con)
         self.send_recipe_book(mut con)
         self.send_scoreboard(mut con)
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
@@ -25760,8 +25857,7 @@ impl Network {
         self.send(mut con, ClientboundChangeDifficulty { difficulty: difficulty, locked: locked }, State.Play)
         let (level, id) = (con.player.level, con.player.entity_id)
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        let commands = tree(level, self.world_features())
-        self.send(mut con, commands, State.Play)
+        self.send_commands(mut con, some(to))
         // Out of the old level, as `removePlayerImmediately` takes them: the chunks of their view
         // are dropped, as `applyChunkTrackingView` drops them for an empty view, then their
         // tickets go, and the far chunks read for them. Their client's told to forget none of
@@ -71979,7 +72075,8 @@ impl Network {
             // `handleChangeGameMode`: a player who may use `gamemode` has it run for them.
             PlayIn.ChangeGameMode(c) => {
                 let mode = GameType.by_id(c.mode)
-                if con.player.level < GAMEMASTERS {
+                if self.commands_stale(con) { self.send_commands(mut con) }
+                if not may_change_mode(con, mode) {
                     let short = Component.translatable("selectWorld.gameMode.{mode.name()}", []).get_string(self.lang)
                     self.logs.push(Entry.warn("Player {player_name(con)} tried to change game mode to {short} without required permissions"))
                 } else {
@@ -79776,6 +79873,7 @@ impl Network {
         let slot = conn.slot()
         var con = self.connections[slot].take() else return false
         var run: (String, List<(String, ChatMessage)>)? = none
+        if self.commands_stale(con) { self.send_commands(mut con) }
         match command {
             PlayerCommand.Unsigned(text) => {
                 if self.secure_for(con) and not self.signable_of(con, text.copy()).is_empty() {
@@ -80120,7 +80218,10 @@ impl Network {
                 // Of a packet, `handleChangeGameMode`, which `processQueuedPackets` handles
                 // outside a task (CAL-613).
                 Queued.Mode(slot, mode) => {
-                    if self.change_mode(slot, mode) {
+                    if slot >= self.connections.len() { continue }
+                    self.refresh_commands(slot)
+                    let allowed = if let c = self.connections[slot] { may_change_mode(c, mode) } else { false }
+                    if allowed and self.change_mode(slot, mode) {
                         if let source = self.player_source(slot) {
                             self.log_mode_change(source, slot, mode)
                         }
@@ -80236,19 +80337,21 @@ impl Network {
     // node before the cursor suggests, a custom provider's as Calcite runs it, all as one
     // (CAL-165).
     fn suggestions_for(mut self, slot: usize, command: String) -> Suggestions {
+        self.refresh_commands(slot)
         let level = match self.connections[slot] {
             some(c) => c.player.level,
             none => return Suggestions { start: 0, end: 0, list: [] },
         }
         self.ready_commands()
-        let set = self.commands.take() else return Suggestions { start: 0, end: 0, list: [] }
+        var set = self.commands.take() else return Suggestions { start: 0, end: 0, list: [] }
+        set.project(self.connections[slot]!)
         let units = units_of(command)
         let at: usize = if not units.is_empty() and units[0] == '/' { 1 } else { 0 }
         // A panic as it's parsed is contained, and suggests nothing (CAL-1046).
         let p = match isolate(|| parse_from(set.tree, command.copy(), at, level, set.types)) {
             ok(p) => p,
             err(e) => {
-                self.commands = some(set)
+                self.commands = some(set.restore())
                 self.parse_panics.spend(e)
                 for line in contained_report(Site.CommandParse, e, [(String("Suggestions for"), command.copy())], String("Server thread")) {
                     self.logs.push(line.copy())
@@ -80272,6 +80375,7 @@ impl Network {
         // regard to case keep (CAL-1281).
         var parts = List<Suggestions>()
         for child in set.tree.nodes[parent].children {
+            if set.original != none and set.tree.nodes[child].level > level { continue }
             var b = Builder.new(command.copy(), start)
             match set.tree.nodes[child].suggestions {
                 some(s) => if s.kind == 4 {
@@ -80283,7 +80387,7 @@ impl Network {
             }
             parts.push(create(command.copy(), b.list.copy()))
         }
-        self.commands = some(set)
+        self.commands = some(set.restore())
         return merge(command, parts)
     }
 
@@ -80794,28 +80898,32 @@ impl Network {
 
     fn run_command_in(mut self, source: Source, input: String, signed: List<(String, ChatMessage)>) {
         self.ready_commands()
-        let set = self.commands.take() else return
+        var set = self.commands.take() else return
+        if let Output.Player(slot) = source.output {
+            self.refresh_commands(slot)
+            if let con = self.connections[slot] { set.project(con) }
+        }
         let level = source.level
         let test = self.world.settings.contain_test.parse
         // A panic as it's parsed is contained: parsing changes nothing (CAL-1046).
         let (got, failed) = match isolate(|| parse_contained(set.tree, input, level, set.types, test)) {
             ok(r) => r,
             err(p) => {
-                self.commands = some(set)
+                self.commands = some(set.restore())
                 self.parse_panicked(source, input, p)
                 return
             },
         }
         match parsed_or(got, failed) {
             ok(typed) => {
-                self.commands = some(set)
+                self.commands = some(set.restore())
                 // The loot tables and item modifiers it gives whole decoded for this run alone,
                 // what each makes in it sharing their predicates (CAL-665).
                 let p = stamped(typed, 0, self.adventure_kept.fresh())
                 self.run_parsed(source, p, signed, input)
             },
             err(f) => {
-                self.commands = some(set)
+                self.commands = some(set.restore())
                 self.command_failed(source, f)
             },
         }
@@ -82491,9 +82599,10 @@ impl Network {
     // written for it, which their client signs, `SignableCommand.of` (CAL-165).
     fn signable_of(mut self, con: Connection, command: String) -> List<(String, String)> {
         self.ready_commands()
-        let set = self.commands.take() else return List<(String, String)>()
+        var set = self.commands.take() else return List<(String, String)>()
+        set.project(con)
         let out = signable_in(set.tree, command, con.player.level, set.types)
-        self.commands = some(set)
+        self.commands = some(set.restore())
         return out
     }
 
@@ -82523,7 +82632,10 @@ impl Network {
     // nothing fails (CAL-165).
     fn help(mut self, source: Source, command: String?) -> i32 ! Failure {
         self.ready_commands()
-        let set = self.commands.take() else return 0
+        var set = self.commands.take() else return 0
+        if let Output.Player(slot) = source.output {
+            if let con = self.connections[slot] { set.project(con) }
+        }
         let level = source.level
         var lines = List<String>()
         var failed = false
@@ -82544,7 +82656,7 @@ impl Network {
                 }
             },
         }
-        self.commands = some(set)
+        self.commands = some(set.restore())
         if failed {
             fail Failure.alone(Component.translatable("commands.help.failed", []))
         }
@@ -88785,8 +88897,7 @@ impl Network {
         con.player.level = self.access.level(id)
         let (level, entity) = (con.player.level, con.player.entity_id)
         self.send(mut con, ClientboundEntityEvent { entity_id: entity, event: i8.wrap(24 + level) }, State.Play)
-        let commands = tree(level, self.world_features())
-        self.send(mut con, commands, State.Play)
+        self.send_commands(mut con)
         self.connections[slot] = some(con)
     }
 
@@ -112757,8 +112868,7 @@ impl Network {
         self.level_info(mut con)
         let (level, id) = (con.player.level, con.player.entity_id)
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        let commands = tree(level, self.world_features())
-        self.send(mut con, commands, State.Play)
+        self.send_commands(mut con)
         self.enter_level(mut con)
         self.init_inventory(mut con)
         if not keep_all {

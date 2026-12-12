@@ -27,7 +27,11 @@
 module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
+import plugin.host.{PermissionSubject}
+import plugin.permissions.{Answer}
+import std.bytes.{put_u32_le, put_u64_le}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.host.{Bindings, EventCall, HostBox, LogLine, NetCall, collect_effects}
@@ -496,7 +500,7 @@ impl PluginHost {
     fn load(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -853,11 +857,13 @@ impl PluginHost {
         }
         self.bindings.plugin = u32.wrap(i)
         let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        if out.effects.invalidate { self.bindings.permission_version += 1 }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
         if let f = out.fault {
             if f.disabled {
+                if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
                 p.enabled = false
                 if let Backend.Wasm(_, _) = p.backend {
                     p.backend = Backend.None
@@ -898,6 +904,28 @@ impl PluginHost {
             Backend.Wasm(_, host) => host.output(),
             _ => [],
         }
+    }
+
+    fn drop_permissions(mut self) {
+        self.bindings.permissions = none
+        self.bindings.permission_version += 1
+    }
+
+    /// Missing budget or a fault is not a provider vote. Never publish a partial tree.
+    pub fn command_answer(mut self, subject: PermissionSubject, node: String) -> Answer? {
+        let owner = self.bindings.permissions else return none
+        if self.plugins[usize(owner)].guard.budget_ms(Budget.Tick) <= 0 { return none }
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_PERMISSIONS_OP_CHECK)
+        put_u64_le(mut input, subject.player)
+        input.extend(node.to_bytes())
+        self.bindings.subject = some(subject.copy())
+        let claim = AbiHandle.make(HANDLE_PROVIDER, owner, 1)
+        let out = self.call(usize(owner), String("permissions.check"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
+        self.bindings.subject = none
+        if out.fault != none or out.status == none { return none }
+        let data = self.output(usize(owner))
+        return some(if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default })
     }
 
     /// Starts a new tick for every plugin's tick budget.
@@ -964,6 +992,7 @@ impl PluginHost {
     /// Unloads every plugin, in the reverse of the order they loaded: each one's `on_unload`, then
     /// its runtime's unload.
     pub fn shutdown(mut self) {
+        if self.bindings.permissions != none { self.drop_permissions() }
         var at = self.load_order.len()
         while at > 0 {
             at -= 1

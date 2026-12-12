@@ -1,0 +1,133 @@
+module test.plugin_command_permissions
+
+import command.dispatcher.{entity_types}
+import plugin.abi_v1.{AbiHandle, HANDLE_PLAYER, HANDLE_WORLD, Location, Uuid}
+import plugin.bundle.{native_ext}
+import plugin.host.{PermissionSubject}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate}
+import server.command_permissions.{Decisions, command_paths}
+import server.commands.{full_tree, parse_in, signable_in}
+import std.env.{variable}
+import std.fs.{current_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, which}
+import test.play.{permission_commands}
+
+const PROVIDER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS}
+import std.bytes
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    var claim: u64 = 0
+    return abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return abi.permission_invalidate(ctx) }
+    var input = List<u8>()
+    if target == 0 or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(input_len) or bytes.u32_le(input, 0) != 0 { return -1 }
+    let player = bytes.u64_le(input, 4)
+    var key = List<u8>()
+    for i in 12..input.len() { key.push(input[i]) }
+    let name = String.from_utf8(key) else return -2
+    if name == "minecraft.command.gamemode.creative" {
+        var uuid = List<u8>()
+        var location = List<u8>()
+        var world = List<u8>()
+        var mode: u32 = 0
+        if abi.player_uuid(ctx, player, mut uuid) < 0 or uuid.len() != 16 or abi.player_location(ctx, player, mut location) < 0 { return -3 }
+        if abi.world_name(ctx, bytes.u64_le(location, 0), mut world) < 0 or abi.player_game_mode(ctx, player, mut mode) < 0 { return -4 }
+        return abi.invocation_output(ctx, [if mode == 0 and world == String("minecraft:overworld").to_bytes() { 1u8 } else { 0u8 }])
+    }
+    if name == "minecraft.command.execute" { return abi.invocation_output(ctx, [1]) }
+    if name == "minecraft.command.say" or name == "minecraft.command.experience.query" { return abi.invocation_output(ctx, [1]) }
+    if name == "minecraft.command.gamerule.keep_inventory" { return abi.invocation_output(ctx, [0]) }
+    if name == "minecraft.command.give" or name == "minecraft.command.msg" or name == "minecraft.command.gamemode" { return abi.invocation_output(ctx, [0]) }
+    return abi.invocation_output(ctx, [2])
+}
+"#
+
+fn parsing(host: mut PluginHost) {
+    let subject = PermissionSubject {
+        player: AbiHandle.make(HANDLE_PLAYER, 7, 1).raw,
+        uuid: Uuid { least: 7 },
+        location: Location { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw },
+        dimension: String("minecraft:overworld"),
+        mode: 0,
+    }
+    let types = entity_types()
+    var t = full_tree()
+    var permissions = Decisions()
+    permissions.resolve(mut host, subject, command_paths(t))
+    permissions.apply(mut t)
+    if not permissions.ready { panic("incomplete permission snapshot") }
+    for text in ["xp query Steve levels", "experience query Steve points", "execute run gmc", "gamemode creative"] {
+        if let err(_) = parse_in(t, String(text), 0, types) { panic("denied {text}") }
+    }
+    for text in ["xp add Steve 1", "execute run gms", "gamemode survival", "stop"] {
+        if let ok(_) = parse_in(t, String(text), 0, types) { panic("allowed {text}") }
+    }
+    if signable_in(t, String("say hello"), 0, types).len() != 1 { panic("missing granted signed argument") }
+    for text in ["tell Steve hello", "msg Steve hello", "w Steve hello"] {
+        if not signable_in(t, String(text), 0, types).is_empty() { panic("signed denied {text}") }
+    }
+    var op = full_tree()
+    permissions.level = 4
+    permissions.apply(mut op)
+    for text in ["gamerule keep_inventory", "gamerule minecraft:keep_inventory", "execute run give Steve stone"] {
+        if let ok(_) = parse_in(op, String(text), 4, types) { panic("operator allowed {text}") }
+    }
+}
+
+fn exercise(root: String, scratch: String, wasm: bool) {
+    let ext = if wasm { String("wasm") } else { String(native_ext()) }
+    let dir = join(scratch.copy(), ext.copy())
+    make_dir_all(dir.copy())!
+    let sdk = join(root.copy(), "plugins/sdk").replace("\\", "/")
+    write_text(join(dir.copy(), "calx.toml"), "[package]\nname = \"ranks\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
+    write_text(join(dir.copy(), "ranks.calx"), String(PROVIDER))!
+    write_text(join(dir.copy(), "ranks.toml"), String("id = \"ranks\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n"))!
+    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\"]\n"))!
+    var args: List<String> = [String("build")]
+    if wasm {
+        args.push(String("--target"))
+        args.push(String("wasm32"))
+    } else {
+        args.push(String("--plugin"))
+    }
+    args.extend([String("ranks.calx"), String("-o"), "ranks.{ext}"])
+    let built = Command.new(variable("CALX") ?? which("calx")!).args(args).dir(dir.copy()).output()!
+    if not built.status.success() { panic("{built.text()}{built.error_text()}") }
+    var settings = Settings { dir: dir, cache: join(scratch.copy(), "cache"), trusted: [String("ranks")] }
+    settings.budgets.tick_ms = 5000
+    if wasm {
+        var notes = List<String>()
+        let lib = match locate(none, true, join(root.copy(), "cache"), mut notes) {
+            ok(path) => path,
+            err(_) => {
+                if variable("CI") != none { panic("missing Wasmtime") }
+                println("no Wasmtime sidecar, skipping live WASM")
+                return
+            },
+        }
+        settings.wasm = some(WasmConfig { library: some(lib) })
+    }
+    var host = PluginHost.start(settings, [])
+    if host.bindings.permissions == none { panic("provider failed to load: {host.take_notices()}") }
+    parsing(mut host)
+    permission_commands(host)
+    println("ok live {ext} command permissions")
+}
+
+pub fn main() {
+    let root = current_dir()!
+    let scratch = temp_dir()!
+    exercise(root, scratch, false)
+    if which("wasm-ld") != none { exercise(root, scratch, true) }
+    remove_dir_all(scratch)!
+}

@@ -218,7 +218,9 @@ Phase 7 の初回完全セットではさらに、参加・退出、ブロック
 
 - `@permission("node", default: everyone | op | op(level))` で権限ノードを宣言します。
 - `p.has(node)` で権限を確認します。
-- 権限管理プラグインは `PermissionProvider` インターフェースをエクスポートすることで権限判定を引き継げます。ホストはプレイヤーのリージョン内でプロバイダに問い合わせ、変更通知があるまで結果をキャッシュします。
+- `providers` 権限を持つネイティブおよび WASM プラグインはロード時に `provider_claim(PROVIDER_PERMISSIONS, "", PROVIDER_MODE_REPLACE, 0)` を呼びます。登録できるのは一つだけです。`CALL_KIND_PROVIDER` の対象は登録ハンドルです。`invocation_input` はリトルエンディアンの `u32` 操作番号（確認は 0）、同形式の `u64` プレイヤーハンドル、UTF-8 のノード名の順です。リージョンのコールバックで `player_uuid`、`player_location`、`world_name` を使えます。`invocation_output` に 1 バイトを書き込みます。1 は許可、0 は拒否、2 は親に従います。
+- バニラのノードは `minecraft.command.<command>` で始まり、連続するリテラルごとに区切りを追加します。`gamemode` の 4 モードにもノードがあり、`minecraft.command.gamemode.creative` は `gmc` を含みます。`tell` と `w` は `minecraft.command.msg` を使います。子の判定が優先され、判定やプロバイダがなければバニラの条件に従います。許可しても OP レベルやセレクターの権限は変わりません。`execute run` の内側は別に判定します。
+- ランクやグループの変更後、確認処理以外のグローバルまたはリージョンのコールバックで `permission_invalidate()` を呼びます。正常終了後は同じティックでも再判定し、接続中の全員に新しいツリーを送ります。ワールド、OP レベル、プロバイダの変更時にも更新します。プラグインの次のティックの処理枠を待つ間はコマンドを使えません。
 
 ## アイテムとカスタムコンテンツ {#items-and-custom-content}
 

@@ -218,7 +218,9 @@ La clausura de una tarea solo puede capturar valores enviables (D43). La bibliot
 
 - `@permission("node", default: everyone | op | op(level))` declara un nodo.
 - `p.has(node)` lo comprueba.
-- Un plugin de permisos puede tomar el control exportando la interfaz `PermissionProvider`. El host le consulta entonces en la región del jugador y cachea las respuestas hasta que el plugin indique que cambiaron.
+- Los plugins nativos y WASM con `providers` pueden llamar a `provider_claim(PROVIDER_PERMISSIONS, "", PROVIDER_MODE_REPLACE, 0)` durante la carga. Solo se admite un proveedor. El destino de `CALL_KIND_PROVIDER` es el identificador de la reserva. `invocation_input` contiene la operación `u32` (consulta = 0) y el identificador de jugador `u64`, ambos en little-endian, seguidos del nodo en UTF-8. En la región se pueden consultar `player_uuid`, `player_location` y `world_name`. Escribe un byte con `invocation_output`: 1 permite, 0 deniega y 2 hereda del padre.
+- Los nodos de vanilla empiezan por `minecraft.command.<command>` y añaden un segmento por cada literal consecutivo. Los cuatro modos de `gamemode` también tienen nodos: `minecraft.command.gamemode.creative` incluye `gmc`. `tell` y `w` usan `minecraft.command.msg`. El hijo tiene prioridad. Sin decisión o sin proveedor se aplican los requisitos de vanilla. Un permiso no cambia el nivel de operador ni habilita selectores. `execute run` comprueba por separado el comando anidado.
+- Al cambiar un rango o grupo, llama a `permission_invalidate()` desde una llamada global o regional fuera de la consulta. Si termina correctamente, los comandos del mismo tick ya usan las nuevas decisiones. Todos los jugadores conectados reciben el árbol actualizado. También se actualiza al cambiar de mundo, nivel de operador o proveedor. Los comandos no están disponibles mientras el árbol espera tiempo de ejecución del siguiente tick.
 
 ## Objetos y contenido personalizado {#items-and-custom-content}
 

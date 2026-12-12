@@ -1,0 +1,142 @@
+module server.command_permissions
+
+import command.dispatcher.{Kind, Node, Tree}
+import command.tree.{NODES}
+import plugin.host.{PermissionSubject}
+import plugin.loader.{PluginHost}
+import plugin.permissions.{Answer, valid_node}
+
+const HIDDEN: i32 = 5
+
+// Only the literal prefix is stable. Never turn player input into permission names.
+fn paths(t: Tree, at: usize, path: String, out: mut List<String>) {
+    out.push(path.copy())
+    if path == "minecraft.command.gamemode" {
+        for m in ["creative", "survival", "adventure", "spectator"] {
+            out.push("{path}.{m}")
+        }
+    }
+    for c in t.nodes[at].children {
+        if let Kind.Literal = t.nodes[c].kind {
+            // Vanilla registers both spellings of a game rule.
+            if t.nodes[c].name.starts_with("minecraft:") { continue }
+            let child = "{path}.{t.nodes[c].name}"
+            if valid_node(child) { paths(t, c, child, mut out) }
+        }
+    }
+}
+
+pub fn command_paths(t: Tree) -> List<String> {
+    var out = List<String>()
+    for c in t.nodes[0].children {
+        if c < NODES and t.nodes[c].redirect == none {
+            paths(t, c, "minecraft.command.{t.nodes[c].name}", mut out)
+        }
+    }
+    return out
+}
+
+pub struct Decisions {
+    pub version: u64 = 0
+    pub dimension: usize = 0
+    pub level: i32 = 0
+    pub ready: bool = false
+    next: usize = 0
+    votes: Map<String, bool> = Map<String, bool>()
+}
+
+impl Decisions {
+    pub fn game_mode(self, mode: String) -> bool {
+        let base = String("minecraft.command.gamemode")
+        let parent = self.votes.get(base) ?? (self.level >= 2)
+        return self.ready and (self.votes.get("{base}.{mode}") ?? parent)
+    }
+
+    // Resume after a tick budget boundary rather than mixing new and expired answers.
+    pub fn resolve(mut self, host: mut PluginHost, subject: PermissionSubject, names: List<String>) {
+        while self.next < names.len() {
+            let name = names[self.next].copy()
+            let answer = host.command_answer(subject, name) else return
+            match answer {
+                Answer.Granted => self.votes.insert(name, true),
+                Answer.Denied => self.votes.insert(name, false),
+                Answer.Default => {},
+            }
+            self.next += 1
+        }
+        self.ready = true
+    }
+
+    // A denied parent can still lead to a granted child. Keep that route, but
+    // not its own executable bit, redirects or unrelated argument branches.
+    fn visit(self, t: mut Tree, at: usize, path: String, parent: bool) -> bool {
+        let allowed = self.votes.get(path) ?? (parent and t.nodes[at].level <= self.level)
+        var visible = allowed
+        if not allowed {
+            t.nodes[at].executable = false
+            t.nodes[at].redirect = none
+        }
+        if path == "minecraft.command.gamemode" {
+            let argument = t.nodes[at].children[0]
+            let children = t.nodes[argument].children.copy()
+            var modes = List<String>()
+            for m in ["survival", "creative", "adventure", "spectator"] {
+                if self.game_mode(String(m)) { modes.push(String(m)) }
+            }
+            visible = not modes.is_empty()
+            if modes.len() != 4 {
+                t.nodes[at].children.clear()
+                for m in modes {
+                    var literal = Node.literal("", true, 0)
+                    literal.name = m.copy()
+                    literal.children = children.copy()
+                    _ = t.add(at, literal)
+                }
+            }
+        } else {
+            let children = t.nodes[at].children.copy()
+            for c in children {
+                if let Kind.Literal = t.nodes[c].kind {
+                    let name = t.nodes[c].name.replace("minecraft:", "")
+                    let child = "{path}.{name}"
+                    if valid_node(child) {
+                        if self.visit(mut t, c, child, allowed) { visible = true }
+                        continue
+                    }
+                }
+                if not allowed { t.nodes[c].level = HIDDEN }
+            }
+        }
+        if not visible {
+            t.nodes[at].level = HIDDEN
+        } else if t.nodes[at].level > self.level {
+            t.nodes[at].level = 0
+        }
+        return visible
+    }
+
+    pub fn apply(self, t: mut Tree) {
+        let roots = t.nodes[0].children.copy()
+        if not self.ready {
+            t.nodes[0].children.clear()
+            return
+        }
+        if self.votes.is_empty() { return }
+        for c in roots {
+            if c < NODES and t.nodes[c].redirect == none {
+                let path = "minecraft.command.{t.nodes[c].name}"
+                _ = self.visit(mut t, c, path, true)
+            }
+        }
+        for c in roots {
+            if c < NODES {
+                if let to = t.nodes[c].redirect { t.nodes[c].level = t.nodes[to].level }
+            }
+        }
+        for (alias, mode) in [("gmc", "creative"), ("gms", "survival"), ("gma", "adventure"), ("gmsp", "spectator")] {
+            if let at = t.literal_under(0, alias) {
+                t.nodes[at].level = if self.game_mode(String(mode)) { self.level.min(2) } else { HIDDEN }
+            }
+        }
+    }
+}

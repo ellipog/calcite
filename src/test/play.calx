@@ -15,6 +15,11 @@
 /// validation can read their chat as a 26.3 client does (`ChatCheck`).
 module test.play
 
+import plugin.abi_v1.{CALL_KIND_EVENT, SCOPE_GLOBAL}
+import plugin.isolation.{Budget}
+import plugin.loader.{PluginHost}
+import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKind, ServerboundCommandSuggestion}
+
 import auth.profile.{GameProfile}
 import auth.services.{KeySet, Services}
 import chat.component.{Argument, ClickEvent, Component}
@@ -1578,6 +1583,85 @@ fn nbt_elements(ctx: PlayCtx) {
     check(rig.logs(), "Failed to parse component: \{score:\{name:\"@a\",objective:\"o\"\}\}\ncom.mojang.brigadier.exceptions.CommandSyntaxException: argument.entity.toomany|")
     rig.replays(Services.offline())
     println("ok nbt_elements")
+}
+
+fn literal_child(t: ClientboundCommands, parent: i32, name: str) -> i32? {
+    for i in t.nodes[usize.wrap(parent)].children {
+        if let NodeKind.Literal(s) = t.nodes[usize.wrap(i)].kind {
+            if s == name { return some(i) }
+        }
+    }
+    return none
+}
+
+fn permission_tree(rig: mut Rig, client: usize) -> ClientboundCommands {
+    let got = rig.clients[client].after(["login", "change_difficulty", "player_abilities", "set_held_slot", "update_recipes", "entity_event"])
+    check(got.name, "commands")
+    var reader = Reader.new(got.body)
+    return ClientboundCommands.read(mut reader)!
+}
+
+pub fn permission_commands(host: own PluginHost) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access.copy())
+    rig.server.install_plugins(host)
+    let steve = rig.join("Steve")
+    let admin = permission_tree(mut rig, steve)
+    check("{literal_child(admin, admin.root, "give") == none}", "true")
+    check("{literal_child(admin, admin.root, "tell") == none}", "true")
+    check("{literal_child(admin, admin.root, "stop") != none}", "true")
+    let alex = rig.join("Alex")
+    let player = permission_tree(mut rig, alex)
+    let gm = literal_child(player, player.root, "gamemode")!
+    check("{literal_child(player, gm, "creative") != none}", "true")
+    check("{literal_child(player, gm, "survival") == none}", "true")
+    check("{literal_child(player, player.root, "gms") == none}", "true")
+    check("{literal_child(player, player.root, "stop") == none}", "true")
+    rig.clients[steve].drain()
+    rig.clients[alex].drain()
+    rig.send(alex, play(ServerboundCommandSuggestion { request: 3, command: "/gamemode " }))
+    let got = rig.next(alex)
+    check(got.name, "command_suggestions")
+    var reader = Reader.new(got.body)
+    let choices = ClientboundCommandSuggestions.read(mut reader)!
+    check_int(i64.wrap(choices.suggestions.len()), 1)
+    check(choices.suggestions[0].text, "creative")
+    rig.send(alex, play(ServerboundChatCommandSigned { command: "w Steve hi", time_stamp: CLOCK_MS, salt: 1, argument_signatures: [], last_seen: seen_last(0, 0) }))
+    check(rig.next(alex).name, "system_chat")
+    rig.clients[alex].drain()
+    check(rig.next(steve).name, "nothing")
+    for denied in ["gamemode survival", "gms", "gamemode creative @a", "execute run gamemode survival", "tell Steve hello", "w Steve hello"] {
+        rig.send(alex, command(String(denied)))
+        check(rig.next(alex).name, "system_chat")
+        rig.clients[alex].drain()
+    }
+    rig.send(steve, command("give Steve stone"))
+    var denied_give = Component.empty().colored("red")
+    denied_give.extra.push(Component.translatable("command.unknown.command", []))
+    expect_bytes(mut rig, steve, "system_chat", system(denied_give))
+    rig.clients[steve].drain()
+    rig.send(alex, command("execute run gamemode creative"))
+    expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
+    rig.clients[alex].drain()
+    // The provider now denies creative. No network tick between the calls.
+    if let d = mut rig.server.driver {
+        let before = d.host.bindings.permission_version
+        let out = d.host.call(0, String("rank"), SCOPE_GLOBAL, Budget.Tick, CALL_KIND_EVENT, 0, [])
+        check_int(i64(out.code()), 0)
+        check("{d.host.bindings.permission_version > before}", "true")
+    }
+    rig.send(alex, command("gmc"))
+    let revoked = permission_tree(mut rig, alex)
+    check("{literal_child(revoked, revoked.root, "gmc") == none}", "true")
+    check(rig.next(alex).name, "system_chat")
+    rig.clients[alex].drain()
+    if let d = mut rig.server.driver { d.host.shutdown() }
+    rig.send(alex, command("gmc"))
+    expect_bytes(mut rig, alex, "commands", fields(tree(0, 0)))
+    check(rig.next(alex).name, "system_chat")
 }
 
 fn commands(ctx: PlayCtx) {

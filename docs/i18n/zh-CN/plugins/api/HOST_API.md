@@ -218,7 +218,9 @@ interface Argument {
 
 - `@permission("node", default: everyone | op | op(level))` 声明一个权限节点。
 - `p.has(node)` 校验权限。
-- 权限管理插件可以通过导出 `PermissionProvider` 接口接管权限判定；宿主会在玩家所在区域向其查询并缓存结果，直至该插件通知变更。
+- 拥有 `providers` 权限的原生和 WASM 插件可在加载时调用 `provider_claim(PROVIDER_PERMISSIONS, "", PROVIDER_MODE_REPLACE, 0)`，仅一个插件能成功。`CALL_KIND_PROVIDER` 的目标是该声明句柄。`invocation_input` 依次为小端 `u32` 操作码（检查为 0）、小端 `u64` 玩家句柄和 UTF-8 节点名。区域回调中可调用 `player_uuid`、`player_location` 和 `world_name`。通过 `invocation_output` 写入一个字节：1 允许，0 拒绝，2 继承父节点。
+- 原版节点以 `minecraft.command.<command>` 开头，每个连续的字面量增加一段。`gamemode` 的四种模式也有节点，`minecraft.command.gamemode.creative` 包括 `gmc`。`tell` 和 `w` 使用 `minecraft.command.msg`。子节点优先。没有决定或提供者时沿用原版要求。授权不会改变管理员等级或授予选择器权限。`execute run` 单独检查嵌套命令。
+- 等级或组变更后，在检查以外的全局或区域回调中调用 `permission_invalidate()`。回调成功后，即使同一刻的命令也会使用新决定。所有在线玩家无需重连即可收到新命令树。世界、管理员等级或提供者变化也会刷新命令树。等待插件下一刻的执行预算时，命令暂不可用。
 
 ## 物品与自定义内容 {#items-and-custom-content}
 
