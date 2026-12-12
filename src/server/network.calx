@@ -154,7 +154,7 @@ import world.vault.{VAULT_ACTIVE, VAULT_EJECTING, VAULT_INACTIVE, VAULT_UNLOCKIN
 import world.trial_spawner.{ACTIVE, COOLDOWN, EJECTING_REWARD, INACTIVE, TrialConfig, TrialData, TrialFull, WAITING_FOR_PLAYERS, WAITING_FOR_REWARD_EJECTION, empty_spawn, entity_of, full_numbers, names_entity}
 import world.block_entity_updates.{be_after_pre_remove}
 import world.currents.{InFluids, apply_impulses, current_impulse, fluids_seen_in, normalize}
-import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, resists}
+import world.damage.{damage_tag_names, Aim, BYPASSES_ARMOR, BYPASSES_COOLDOWN, BYPASSES_EFFECTS, BYPASSES_ENCHANTMENTS, BYPASSES_INVULNERABILITY, BYPASSES_RESISTANCE, DAMAGES_HELMET, Damage, DamageTypes, IS_FALL, IS_FIRE, IS_FREEZING, IS_EXPLOSION, IS_PROJECTILE, NO_ANGER, NO_WOLF_RETALIATION, NO_IMPACT, NO_KNOCKBACK, ShotAim, resists}
 import world.experience_orb.{ExperienceOrb, Follower, Mask, orb_values}
 import world.entity_errors.{entity_field_errors, player_field_errors}
 import world.entity_classes.{entity_simple_name}
@@ -1964,6 +1964,7 @@ struct Shooter {
     may_build: bool = true
     mob: bool = false
     remote: bool = false
+    aim: Aim? = none
     hand_epoch: u64 = 0
     // A mob's kind, `world.mob`'s, -1 for what isn't one (CAL-401).
     species: i32 = -1
@@ -1975,9 +1976,22 @@ struct Shooter {
     loot: LootEntity? = none
 }
 
+impl Shooter {
+    // The owner UUID selected this shooter. Also check the ID before
+    // applying a queued aim. Immediate local damage keeps its live lookup.
+    fn aim_damage(self, source: mut Damage, captured: ShotAim?) {
+        if let shot = captured {
+            source.aim = if shot.id == self.id { shot.aim } else { none }
+            source.aim_captured = true
+        } else if self.remote {
+            source.aim = self.aim
+            source.aim_captured = true
+        }
+    }
+}
+
 struct ShooterGear {
     by: Box<Shooter>? = none
-    aim: Aim? = none
     worn: List<Tag?>
     me: LootEntity
     at: (f64, f64, f64)
@@ -27612,7 +27626,8 @@ impl Network {
         by.hand_epoch = c.player.inventory.watch_hand(c.player.selected)
         self.shooter_ids.insert((d, by.player!), id)
         let aim = player_aim(c)
-        self.shooter_gear.insert((d, id), ShooterGear { by: some(Box(by)), aim: some(aim), worn: worn, me: me, at: aim.feet, random: random, luck: luck })
+        by.aim = some(aim)
+        self.shooter_gear.insert((d, id), ShooterGear { by: some(Box(by)), worn: worn, me: me, at: aim.feet, random: random, luck: luck })
         self.connections[slot] = some(c)
     }
 
@@ -27640,6 +27655,9 @@ impl Network {
 
     fn snapshot_shooter(mut self, d: usize, es: LevelEntities, uuid: (i64, i64), id: i32) -> Shooter? {
         var by = self.hit_owner(es, d, some(uuid), id) else return none
+        // The cut reader closes before show. A departed shooter no
+        // longer has a row there, even for an immediate hit.
+        by.aim = self.collision_aim(d, es.list, by)
         by.remote = true
         if es.list.uuid_of(by.id) == some(uuid) {
             by.loot = some(self.shooter_subject(d, d, es.list, by))
@@ -27953,7 +27971,7 @@ impl Network {
             },
             Impact.Throw(h, kind, amount, way, aim) => {
                 if valid {
-                    let hurt = self.throw_impact(es, d, h, target, kind, amount, way, aim)
+                    let hurt = self.throw_impact(es, d, h, target, kind, amount, way, some(aim))
                     let shown = self.bursts_now(hurt, d)
                     self.grants_with(shown, d)
                 } else {
@@ -31361,6 +31379,7 @@ impl Network {
             frozen.remote.clear()
             frozen.hurts.clear()
             frozen.loot = self.freeze_subject(d, burst.loot)
+            frozen.owner_aim = some(self.queued_aim(all, d, burst.owner, id))
             for (uuid, hit) in burst.remote {
                 all.list.mail_area(hit.0, uuid, AreaEffect.Rocket(frozen.copy(), hit, burst.attached == some(hit.0)))
             }
@@ -31415,6 +31434,7 @@ impl Network {
                 var all = es
                 var frozen = struck.copy()
                 frozen.loot = self.freeze_subject(d, struck.loot)
+                frozen.owner_aim = some(self.queued_aim(all, d, struck.owner, id))
                 all.list.mail(EntityMail.Impact(target, uuid, Box(Impact.Fireball(frozen, way))))
                 return all
             }
@@ -31468,6 +31488,7 @@ impl Network {
         if es.list.sender() != none {
             var frozen = dose.copy()
             frozen.by.loot = self.freeze_subject(d, dose.by.loot)
+            frozen.by.owner_aim = some(self.queued_aim(es, d, dose.by.owner, dose.by.id))
             return self.cloud_doses(es, d, frozen)
         }
         return self.cloud_doses(es, d, dose)
@@ -36676,9 +36697,8 @@ impl Network {
                 var shot = a.attack(aim_of(a.body))
                 shot.direct = self.with_teams(shot.direct, true)
                 if let owner = self.hit_owner(all, d, shot.owner, id) {
-                    shot.owner_id = some(owner.id)
                     shot.owner_redirects = owner.mob or owner.player != none
-                    shot.owner_aim = self.collision_aim(d, all.list, owner)
+                    shot.owner_aim = some(ShotAim { id: owner.id, aim: self.collision_aim(d, all.list, owner) })
                 }
                 all.list.give_back_arrow(a)
                 all.list.defer_arrow(id, shot, hits, i)
@@ -36794,7 +36814,8 @@ impl Network {
         // A redirectable projectile it hit sent on first, `onRedirectProjectile`, by what
         // owns it (CAL-416); it's hurt by nothing, so the arrow's turned back, or the trident.
         var all = if captured != none {
-            let way = if shot.owner_redirects and shot.owner_aim != none { some(shot.owner_aim!.look) } else { none }
+            let aim = if let owner = shot.owner_aim { owner.aim } else { none }
+            let way = if shot.owner_redirects and aim != none { some(aim!.look) } else { none }
             self.redirect_along(es, h.target, shot.owner, if h.redirect { some(Redirect { way: way }) } else { none })
         } else {
             self.redirect(es, h.target, shot.owner)
@@ -36817,7 +36838,7 @@ impl Network {
         // A UUID that was unowned at collision cannot acquire a shooter at
         // delivery, nor can a new entity with that UUID inherit the hit.
         var by = self.hit_owner(all, d, shot.owner, a.body.id)
-        if captured != none and by != none and some(by!.id) != shot.owner_id {
+        if captured != none and by != none and (shot.owner_aim == none or by!.id != shot.owner_aim!.id) {
             by = none
         }
         if let o = by {
@@ -36860,7 +36881,7 @@ impl Network {
             source.mob = o.living
             source.cause_species = o.species
             source.cause_uuid = o.cause_uuid
-            source.aim = shot.owner_aim
+            o.aim_damage(mut source, shot.owner_aim)
             blame.cause = o.name.copy()
             blame.weapon = o.weapon.copy()
             attacker = o.loot.copy()
@@ -43887,7 +43908,7 @@ impl Network {
         // How what caused it aims, where its hurt may knock a sulfur cube back its own way,
         // `SulfurCube.knockback` (CAL-1138).
         var source = given
-        if source.aim == none and source.cause >= 0 and all.list.is_mob(target) and all.list.mob(target).species == SULFUR_CUBE {
+        if not source.aim_captured and source.aim == none and source.cause >= 0 and all.list.is_mob(target) and all.list.mob(target).species == SULFUR_CUBE {
             // Even an immediate hit can have a shooter in another region.
             if let who = source.player {
                 source.aim = self.remote_player_aim(all.list, who)
@@ -44677,7 +44698,10 @@ impl Network {
     // unless that ends within 20 ticks, `endsWithin`, its icon shown where it is.
     fn splash_effects(mut self, es: own LevelEntities, d: usize, s: Splash, effects: List<ActiveEffect>) -> LevelEntities {
         var all = es
-        let by = s.doser()
+        var by = s.doser()
+        if all.list.sender() != none {
+            by.owner_aim = some(self.queued_aim(all, d, s.owner, s.id))
+        }
         var duration_scale = 1.0f32
         if let t = self.stack_component(s.item.copy(), String("minecraft:potion_duration_scale")) {
             duration_scale = t.number_float() ?? 1.0f32
@@ -44769,6 +44793,7 @@ impl Network {
         var by_player = false
         if let o = by {
             source.kind = types.id("player_explosion")
+            o.aim_damage(mut source, s.owner_aim)
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
@@ -44825,6 +44850,7 @@ impl Network {
         var attacker: LootEntity? = none
         var stand_by = StandHurter {}
         if let o = by {
+            o.aim_damage(mut source, b.owner_aim)
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
@@ -44908,6 +44934,7 @@ impl Network {
         var attacker: LootEntity? = none
         var stand_by = StandHurter {}
         if let o = by {
+            o.aim_damage(mut source, s.owner_aim)
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
@@ -45332,6 +45359,7 @@ impl Network {
         var by_player = false
         if let o = by {
             source.kind = kind
+            o.aim_damage(mut source, s.owner_aim)
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
@@ -45393,6 +45421,7 @@ impl Network {
         var by_player = false
         if let o = by {
             source.kind = kind
+            o.aim_damage(mut source, s.owner_aim)
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
@@ -45525,6 +45554,7 @@ impl Network {
         var attacker: LootEntity? = none
         var stand_by = StandHurter {}
         if let o = by {
+            o.aim_damage(mut source, s.owner_aim)
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
@@ -46198,6 +46228,7 @@ impl Network {
         var blame = Blame { cause: some(potion_name.copy()), direct: some(potion_name) }
         var attacker: LootEntity? = none
         if let o = self.shooter_of(d, list, s.owner) {
+            o.aim_damage(mut source, s.owner_aim)
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
@@ -79501,19 +79532,28 @@ impl Network {
     // own region sees that turn when resolving a projectile collision.
     fn remote_player_aim(self, list: Entities, who: (i64, i64)) -> Aim? {
         let id = self.remote_player_shooter(list, who) else return none
-        return self.shooter_gear[(list.combat_level, id)].aim
+        return self.shooter_gear[(list.combat_level, id)].by!.value.aim
     }
 
     // At delivery even the projectile's local player reads as remote.
     // Capture the collision's view before the target's part is queued.
     fn collision_aim(self, d: usize, list: Entities, owner: Shooter) -> Aim? {
-        let slot = owner.slot else return self.cause_aim(d, list, owner.id)
-        if let aim = self.remote_player_aim(list, owner.player!) {
-            return some(aim)
+        if owner.remote {
+            return owner.aim
+        }
+        let slot = owner.slot else {
+            let uuid = owner.living ?? owner.cause_uuid else return none
+            return if list.uuid_of(owner.id) == some(uuid) { self.cause_aim(d, list, owner.id) } else { none }
         }
         // A player can still redirect from another level.
         let c = self.connections[slot] else return none
-        return if c.player.entity_id == owner.id { some(player_aim(c)) } else { none }
+        let p = c.profile else return none
+        return if c.player.entity_id == owner.id and owner.player == some((p.id.most, p.id.least)) { some(player_aim(c)) } else { none }
+    }
+
+    fn queued_aim(mut self, es: LevelEntities, d: usize, uuid: (i64, i64)?, id: i32) -> ShotAim {
+        let by = self.hit_owner(es, d, uuid, id) else return ShotAim { id: -1, aim: none }
+        return ShotAim { id: by.id, aim: self.collision_aim(d, es.list, by) }
     }
 
     fn remote_gear_id(self, list: Entities, who: (i64, i64)) -> i32? {
@@ -110283,6 +110323,12 @@ impl Network {
         if let aim = self.remote_player_aim(list, u) {
             return some(aim.look)
         }
+        if let by = self.observed_shooter(list, u) {
+            return if by.mob and by.aim != none { some(by.aim!.look) } else { none }
+        }
+        if self.missing_shooter(list, u) {
+            return none
+        }
         if let slot = self.slot_of_uuid_anywhere(u) {
             let c = self.connections[slot] else return none
             return some(view_vector(c.player.x_rot, c.player.y_rot))
@@ -110427,7 +110473,7 @@ impl Network {
         // Only the target's part waits. Land, hatch, sound and particles
         // still run before item_gone drops the tracker and scoreboard entry.
         if let uuid = es.list.remote_impact(target) {
-            let aim = if let owner = self.hit_owner(es, d, h.owner, h.id) { self.collision_aim(d, es.list, owner) } else { none }
+            let aim = self.queued_aim(es, d, h.owner, h.id)
             var pending = es
             var frozen = h.copy()
             frozen.loot = self.freeze_subject(d, h.loot)
@@ -110437,7 +110483,7 @@ impl Network {
         return self.throw_impact(es, d, h, target, kind_name, damage, way, none)
     }
 
-    fn throw_impact(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, damage: f32, way: Redirect?, aim: Aim?) -> LevelEntities {
+    fn throw_impact(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, damage: f32, way: Redirect?, aim: ShotAim?) -> LevelEntities {
         let amount = if kind_name == "minecraft:snowball" and es.list.is_species(target, BLAZE) { 3.0f32 } else { damage }
         // A redirectable projectile it hit sent on first, `onRedirectProjectile` (CAL-257).
         var all = self.redirect_along(es, target, h.owner, way)
@@ -110483,7 +110529,7 @@ impl Network {
             source.mob = o.living
             source.cause_species = o.species
             source.cause_uuid = o.cause_uuid
-            source.aim = aim
+            o.aim_damage(mut source, aim)
             blame.cause = o.name.copy()
             attacker = o.loot.copy()
         }
