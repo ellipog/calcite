@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 0u
-#define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 144u
+#define CALCITE_V1_ABI_MINOR 1u
+#define CALCITE_V1_ABI_VERSION 0x10001u
+#define CALCITE_V1_FN_COUNT 145u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -701,6 +701,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_set_prefix)(void* host, uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
     int32_t (*player_set_op_level)(void* host, uint64_t ctx, uint64_t player, int32_t level);
     int32_t (*player_clear_op_level)(void* host, uint64_t ctx, uint64_t player);
+    int32_t (*player_entity)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1071,6 +1072,11 @@ CALCITE_V1_IMPORT("player_set_prefix") int32_t calcite_v1_player_set_prefix(uint
 CALCITE_V1_IMPORT("player_set_op_level") int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
 /* Queue removal of your override, restoring the current persistent operator level. (ID 143) */
 CALCITE_V1_IMPORT("player_clear_op_level") int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
+/* A player's entity, so the entity functions (healing, effects, damage, NBT, velocity) work on
+ * players too. The handle lasts while the player stays in the world: respawning or changing worlds
+ * makes a new one. (ID 144)
+ */
+CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
