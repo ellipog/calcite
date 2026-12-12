@@ -13,7 +13,7 @@ module test.plugin_loader
 
 import java.uuid.{Uuid as ProfileId}
 import nbt.snbt.{parse_compound}
-import nbt.tag.{Tag, put_byte_array_entry, put_entry}
+import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_entry, read_unnamed}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
 import server.access.{Named}
 import server.layout.{Layout, Placed}
@@ -31,13 +31,16 @@ import plugin.abi_v1.{
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
-import plugin.host.{InventoryChange, PlayerItems, inventory_handle}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import std.bytes.{u64_le}
+import world.inventory.{Inventory}
 import plugin.abi_v1.{FN_INVENTORY_GET, FN_INVENTORY_SET, FN_INVENTORY_SIZE, FN_PLAYER_INVENTORY, HANDLE_INVENTORY}
 import plugin.abi_v1.{HANDLE_WORLD, Location, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid}
 import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_TELEPORT}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, route}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
@@ -635,13 +638,30 @@ fn stack_at(h: mut HostBox, ctx: CtxToken, inventory: u64, slot: u64) -> (i32, L
     return (n, out)
 }
 
+fn denied_inventory(h: mut HostBox, ctx: CtxToken, inv: u64, status: i32) {
+    check(h.dispatch(FN_INVENTORY_SIZE, ctx, [inv]) == status, "denied size")
+    let (result, _) = stack_at(mut h, ctx, inv, 40)
+    check(result == status, "denied read")
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 40, 0, 0]) == status, "denied clear")
+}
+
+fn nested_stack(depth: usize) -> List<u8> {
+    let data = "{"\{a:".repeat(depth)}0{"\}".repeat(depth)}"
+    let item = String(#"{id:"minecraft:stone",components:{"minecraft:custom_data":"DATA"}}"#)
+    return message_nbt(item.replace("DATA", data))
+}
+
 fn inventory_effects() {
     let player = AbiHandle.make(HANDLE_PLAYER, 3, 7).raw
     var slots = List<Tag?>()
     for _ in 0..41 { slots.push(none) }
     slots[40] = some(stack_of("minecraft:shield", 1))
     var bindings = Bindings.empty(none)
-    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player }, name: "Steve" }]))
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    bindings.region = 3
+    bindings.region_world = world
+    let info = PlayerInfo { player: player, world: world }
+    bindings.online = some(Shared([OnlinePlayer { info: info.copy(), name: "Steve", region: 3 }]))
     var h = HostBox.new("kits", 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
     // Outside a call that has the inventories, there's nothing to read.
     _ = h.attach(bindings)
@@ -657,13 +677,21 @@ fn inventory_effects() {
     _ = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
     check(h.dispatch(FN_PLAYER_INVENTORY, ctx, [player, bytes_at(handle)]) == STATUS_OK, "player_inventory")
-    var raw: u64 = 0
-    for i in 0..handle.len() { raw |= u64(handle[i]) << u64(i * 8) }
-    let inv = inventory_handle(player, 0).raw
-    check(raw == inv and AbiHandle { raw: raw }.kind() == HANDLE_INVENTORY, "the inventory's handle: {raw}")
+    let inv = u64_le(handle, 0)
+    check(AbiHandle { raw: inv }.kind() == HANDLE_INVENTORY, "the inventory's handle: {inv}")
     check(h.dispatch(FN_PLAYER_INVENTORY, ctx, [AbiHandle.make(HANDLE_PLAYER, 3, 6).raw, bytes_at(handle)]) == STATUS_STALE_HANDLE, "an old session")
     check(h.dispatch(FN_INVENTORY_SIZE, ctx, [inv]) == 41, "41 slots")
-    check(h.dispatch(FN_INVENTORY_SIZE, ctx, [inventory_handle(player, 3).raw]) == STATUS_STALE_HANDLE, "no container open")
+    denied_inventory(mut h, ctx, inv ^ 1, STATUS_STALE_HANDLE)
+    // Keep the inventory snapshot and grant but change the directory under it.
+    for (region, dimension, removed) in [(4u32, world, false), (0u32, world, false), (3u32, AbiHandle.make(HANDLE_WORLD, 1, 1).raw, false), (3u32, world, true)] {
+        var changed = bindings.copy()
+        changed.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player, world: dimension }, name: "Steve", region: region, removed: removed }]))
+        _ = h.attach(changed)
+        let status = if removed { STATUS_STALE_HANDLE } else { STATUS_OUT_OF_REGION }
+        check(h.dispatch(FN_PLAYER_INVENTORY, ctx, [player, bytes_at(handle)]) == status, "no inventory for remote or removed players")
+        denied_inventory(mut h, ctx, inv, status)
+    }
+    _ = h.attach(bindings)
     let (empty, nothing) = stack_at(mut h, ctx, inv, 0)
     check(empty == 0 and nothing.is_empty(), "an empty slot")
     let (n, shield) = stack_at(mut h, ctx, inv, 40)
@@ -685,14 +713,56 @@ fn inventory_effects() {
     check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 1, bytes_at(unnamed), u64(unnamed.len())]) == STATUS_BAD_ARGUMENT, "no item")
     check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 41, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_BAD_ARGUMENT, "set past the last slot")
     let changes = collect_effects(state, true).inventory
-    check(changes == [InventoryChange { inventory: inv, slot: 0, stack: some(stack_of("minecraft:diamond", 3)) }, InventoryChange { inventory: inv, slot: 40, stack: none }], "queued stacks: {changes.len()}")
+    check(changes == [InventoryChange { player: player, slot: 0, stack: some(stack_of("minecraft:diamond", 3)) }, InventoryChange { player: player, slot: 40, stack: none }], "queued stacks: {changes.len()}")
     h.end()
+    bindings.items = some(Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    _ = h.attach(bindings)
+    let next = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_INVENTORY, next, [player, bytes_at(handle)]) == STATUS_OK, "fresh grant")
+    let fresh = u64_le(handle, 0)
+    denied_inventory(mut h, next, inv, STATUS_STALE_HANDLE)
+    let deep = nested_stack(509)
+    let limit = nested_stack(508)
+    for slot in [0u64, 40u64] {
+        check(h.dispatch(FN_INVENTORY_SET, next, [fresh, slot, bytes_at(deep), u64(deep.len())]) == STATUS_BAD_ARGUMENT, "normalized stack too deep to save")
+        check(h.dispatch(FN_INVENTORY_SET, next, [fresh, slot, bytes_at(limit), u64(limit.len())]) == STATUS_OK, "exact saved depth")
+    }
+    let accepted = collect_effects(state, true).inventory
+    check(accepted.len() == 2, "only saveable stacks queued")
+    var saved = Inventory.empty()
+    saved.set_slot(0, 0, accepted[0].stack.copy())
+    saved.set_slot(99, 0, accepted[1].stack.copy())
+    var data = JavaHashMap<String, Tag>()
+    saved.write(mut data, 0)
+    var bytes = List<u8>()
+    Tag.Compound(data).write_unnamed(mut bytes)
+    var pos = 0usize
+    var acc = Accounter.unlimited()
+    let Tag.Compound(restored) = read_unnamed(bytes, mut pos, mut acc)! else panic("saved player")
+    check(Inventory.read(restored, bindings.items!.value) == saved, "both exact-limit stacks survive a player save")
+    h.end()
+    var other = HostBox.new("other", CAPS_GRANTED, FEATURES_ALL)
+    // The first host ran two calls before its first grant. Match its context
+    // exactly so a handle derived solely from the context cannot pass.
+    for _ in 0..2 {
+        _ = other.begin(SCOPE_GLOBAL, false, [])
+        other.end()
+    }
+    _ = other.attach(bindings)
+    let first = other.begin(SCOPE_REGION, false, [])
+    check(first == ctx, "same context serial in different plugins")
+    check(other.dispatch(FN_PLAYER_INVENTORY, first, [player, bytes_at(handle)]) == STATUS_OK, "other plugin's grant")
+    denied_inventory(mut other, first, inv, STATUS_STALE_HANDLE)
+    denied_inventory(mut other, first, fresh, STATUS_STALE_HANDLE)
+    other.end()
     var reader = HostBox.new("viewer", 0, FEATURES_ALL)
     _ = reader.attach(bindings)
     let look = reader.begin(SCOPE_REGION, false, [])
-    let (shown, _) = stack_at(mut reader, look, inv, 40)
+    check(reader.dispatch(FN_PLAYER_INVENTORY, look, [player, bytes_at(handle)]) == STATUS_OK, "read-only grant")
+    let view = u64_le(handle, 0)
+    let (shown, _) = stack_at(mut reader, look, view, 40)
     check(shown > 0, "reading needs no capability")
-    check(reader.dispatch(FN_INVENTORY_SET, look, [inv, 0, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_MISSING_CAPABILITY, "writing needs world_write")
+    check(reader.dispatch(FN_INVENTORY_SET, look, [view, 0, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_MISSING_CAPABILITY, "writing needs world_write")
     reader.end()
 }
 
