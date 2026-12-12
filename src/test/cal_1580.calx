@@ -592,7 +592,7 @@ fn crossing_sources(v: Vanilla, rsa: RsaKey) {
 
 fn species_hit(v: Vanilla, rsa: RsaKey, threads: usize, kind: str, blocked: bool, change: bool, replace: bool = true) -> (f32, String, String, i64) {
     set_workers(threads)
-    let (made, players) = split_players(v, rsa, "cal1580-{kind}-{threads}-{blocked}-{change}")
+    let (made, players) = split_players(v, rsa, "cal1580-{kind}-{threads}-{blocked}-{change}-{replace}")
     var rig = made
     rig.server.reseed_levels(0, 915)
     let hog = kind == "hoglin" or kind == "zoglin"
@@ -734,6 +734,39 @@ fn split_catch(v: Vanilla, rsa: RsaKey, threads: usize, stale: bool) {
     stopped(mut rig)
 }
 
+fn trade_wear(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let (made, _) = split_players(v, rsa, "cal1580-trade-wear-{threads}")
+    var rig = made
+    rig.console("item replace entity East weapon.mainhand with emerald")
+    rig.console("fill 1026 -60 -1 1028 -60 1 oak_fence")
+    rig.console("setblock 1027 -60 0 air")
+    let offer = #"{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:diamond_sword",count:1,components:{"minecraft:damage":7,"minecraft:enchantments":{"minecraft:sharpness":1}}}}"#
+    rig.console("summon villager 1027.5 -60 0.5 \{UUID:[I;54,2,2,3],VillagerData:\{profession:\"minecraft:weaponsmith\",level:1,type:\"minecraft:plains\"\},Xp:1,Offers:\{Recipes:[{offer},{offer}]\}\}")
+    let query = #"data get entity @e[type=villager,limit=1] equipment.mainhand.components."minecraft:damage""#
+    for _ in 0..100 {
+        rig.tick_step()
+        if answer(mut rig, query).ends_with(": 7") {
+            break
+        }
+    }
+    check(answer(mut rig, query).ends_with(": 7"), "villager did not show the first sword")
+    // The first display tick counts as one. Tick 40 swaps identical offers;
+    // on tick 41 the same hand stays in place and must take the wear.
+    rig.tick_n(38)
+    for z in [4, 8] {
+        rig.console("summon evoker_fangs 0.5 -60 {z}.5 \{Warmup:-7,Owner:[I;54,2,2,3]\}")
+        rig.console("summon pig 0.5 -60 {z}.5 \{NoAI:1b,Tags:[\"bite{z}\"]\}")
+        before_delivery(mut rig)
+        check(rig.server.living_turn(0, tagged(rig, "bite{z}").id)!.1 == 4.0f32, "missing trade bite {z}")
+        check(answer(mut rig, query).ends_with(": 7"), "early trade wear")
+        rig.server.barrier()
+        let wear = answer(mut rig, query)
+        check(wear.ends_with(if z == 4 { ": 7" } else { ": 8" }), "{threads} trade bite {z}: {wear}")
+    }
+    stopped(mut rig)
+}
+
 fn split_wear(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     set_workers(threads)
     let (made, _) = split_players(v, rsa, "cal1580-wear-{threads}-{mode}")
@@ -753,7 +786,11 @@ fn split_wear(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     let owners = ["@e[tag=caster,limit=1]", "@e[tag=stand,limit=1]", "East"]
     let uuids = [String("[I;54,1,2,3]"), String("[I;54,1,2,4]"), player_owner("East")]
     for i in 0..owners.len() {
-        rig.console("item replace entity {owners[i]} weapon.mainhand with {hand}")
+        if mode == "mending" and owners[i] == "East" {
+            rig.console(#"item replace entity East weapon.mainhand with diamond_sword[damage=7,enchantments={"minecraft:sharpness":1,"minecraft:mending":1}]"#)
+        } else {
+            rig.console("item replace entity {owners[i]} weapon.mainhand with {hand}")
+        }
         let z = 4 + i * 4
         rig.console("summon evoker_fangs 0.5 -60 {z}.5 \{Warmup:-7,Owner:{uuids[i]}\}")
         rig.console("summon pig 0.5 -60 {z}.5 \{NoAI:1b,Tags:[\"bitten{i}\"]\}")
@@ -761,15 +798,20 @@ fn split_wear(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
             rig.console("summon cow 0.5 -60 {z}.5 \{NoAI:1b\}")
         }
     }
+    if mode == "mending" {
+        // Pickup runs on East's turn, after the shooter cut and before delivery.
+        rig.console("summon experience_orb 1024.5 -60 0.5 \{Value:2s\}")
+    }
     before_delivery(mut rig)
-    var queries = List<String>()
+    var queries = List<(String, i32)>()
     for i in 0..owners.len() {
         let slot = if owners[i] == "East" { "SelectedItem" } else { "equipment.mainhand" }
         let query = "data get entity {owners[i]} {slot}.components.\"minecraft:damage\""
         let early = answer(mut rig, query)
-        check(early.ends_with(": 7"), "early owner wear: {early}")
+        let damage = if mode == "mending" and owners[i] == "East" { 3 } else { 7 }
+        check(early.ends_with(": {damage}"), "early owner wear: {early}")
         check(rig.server.living_turn(0, tagged(rig, "bitten{i}").id)!.1 == 4.0f32, "missing bite {i}")
-        queries.push(query)
+        queries.push((query, damage))
         if mode == "different" or mode == "identical" {
             rig.console("item replace entity {owners[i]} weapon.mainhand with iron_sword[damage=7]")
             if mode == "identical" {
@@ -780,9 +822,9 @@ fn split_wear(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     let replaced = mode == "clear" or mode == "hotbar"
     if replaced {
         rig.console("clear East diamond_sword")
-        check(not answer(mut rig, queries[2]).ends_with(": 7"), "sword not cleared")
+        check(not answer(mut rig, queries[2].0).ends_with(": 7"), "sword not cleared")
         rig.console("give East {hand}")
-        check(answer(mut rig, queries[2]).ends_with(": 7"), "sword not restored")
+        check(answer(mut rig, queries[2].0).ends_with(": 7"), "sword not restored")
     } else if mode == "controls" {
         rig.console("clear East diamond_sword 0")
         rig.console("clear East iron_sword")
@@ -791,11 +833,59 @@ fn split_wear(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     }
     rig.server.barrier()
     for i in 0..queries.len() {
-        let query = queries[i].copy()
-        let expected = if mode == "single" { 8 } else if mode == "different" or mode == "identical" or (replaced and owners[i] == "East") { 7 } else { 9 }
+        let (query, damage) = queries[i].copy()
+        let hits = if mode == "single" { 1 } else if mode == "different" or mode == "identical" or (replaced and owners[i] == "East") { 0 } else { 2 }
         let wear = answer(mut rig, query)
-        check(wear.ends_with(": {expected}"), "{threads} {mode} {query}: {wear}")
+        check(wear.ends_with(": {damage + hits}"), "{threads} {mode} {query}: {wear}")
     }
+    stopped(mut rig)
+}
+
+fn remote_attack_sound(v: Vanilla, rsa: RsaKey, threads: usize, player_silent: bool) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-attack-sound-{threads}-{player_silent}")
+    var rig = made
+    rig.console(#"summon pig 0.5 -60 4.5 {NoAI:1b,Tags:["prey"]}"#)
+    for z in [1, 5] {
+        let silent = if (z == 1) == player_silent { 1 } else { 0 }
+        rig.console("summon rabbit 1024.5 -60 {z}.5 \{NoAI:1b,RabbitType:99,Silent:{silent}b,Tags:[\"rabbit{z}\"]\}")
+    }
+    rig.tick()
+    let prey = tagged(rig, "prey").id
+    rig.clients[0].listening = true
+    for (z, target) in [(1, players[0]), (5, prey)] {
+        let id = tagged(rig, "rabbit{z}").id
+        rig.console("tp @e[tag=rabbit{z}] 0.5 -60 {z}.5")
+        rig.server.stage_mob_callback(0, id, Shown.Attack((target, 0.5, -60.0, f64(z) + 0.5)))
+    }
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32 and rig.server.living_turn(0, prey)!.1 == 10.0f32, "early rabbit hit")
+    var seeds = List<(i32, i64)>()
+    for z in [1, 5] {
+        let id = tagged(rig, "rabbit{z}").id
+        let silent = if (z == 1) == player_silent { 0 } else { 1 }
+        rig.console("tp @e[tag=rabbit{z}] 6.5 -60 {z}.5")
+        rig.console("data merge entity @e[tag=rabbit{z},limit=1] \{Silent:{silent}b\}")
+        var random = LegacyRandom.from_raw(rig.server.living_turn(0, id)!.0)
+        _ = random.next_float()
+        _ = random.next_float()
+        seeds.push((id, random.raw_seed()))
+    }
+    rig.server.barrier()
+    check(rig.server.living_turn(0, players[0])!.1 < 20.0f32 and rig.server.living_turn(0, prey)!.1 < 10.0f32, "missing rabbit hit")
+    for (id, seed) in seeds {
+        check(rig.server.living_turn(0, id)!.0 == seed, "rabbit pitch draws: {id}")
+    }
+    rig.tick()
+    let sounds = v.registries.value.find_builtin("sound_event")!
+    let attack = v.registries.value.builtin[sounds].id_named("entity.rabbit.attack")! + 1
+    var at = List<(i32, i32, i32)>()
+    for s in rig.clients[0].sounds {
+        if s.sound.id == attack {
+            at.push((s.x, s.y, s.z))
+        }
+    }
+    check(at == [(4, -480, if player_silent { 44 } else { 12 })], "{threads} player silent={player_silent}: {at}")
     stopped(mut rig)
 }
 
@@ -1046,7 +1136,7 @@ fn spearman(rig: mut Rig) {
     rig.console(#"summon zombie 0.5 -60 -7.5 {Tags:["pole"],attributes:[{id:"minecraft:movement_speed",base:0d}],equipment:{head:{id:"minecraft:iron_helmet",count:1},mainhand:{id:"minecraft:iron_spear",count:1,components:{"minecraft:enchantments":{"minecraft:sharpness":1},"minecraft:kinetic_weapon":{damage_conditions:{max_duration_ticks:200},knockback_conditions:{max_duration_ticks:200},damage_multiplier:0f},"minecraft:attack_range":{min_reach:0f,max_reach:5f,mob_factor:1f}}}}}"#)
 }
 
-fn local_strikes(v: Vanilla, rsa: RsaKey) {
+pub fn local_strikes(v: Vanilla, rsa: RsaKey) {
     let breaking = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:10000f}}]"#)
     let (made, west) = one_player(breaking, rsa, "cal1580-local-strikes", "West")
     var rig = made
@@ -2401,6 +2491,74 @@ fn diagnostics(v: Vanilla, rsa: RsaKey, threads: usize, trace: bool, tape: bool)
     return (results, traced, recorded)
 }
 
+// Each combat entry runs its own worlds in a separate suite process.
+pub fn attack_data() -> (Vanilla, Vanilla, RsaKey) {
+    let v = load_vanilla_data()
+    let wearing = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:1f}}]"#)
+    return (v, wearing, RsaKey.generate(1024))
+}
+
+pub fn species_cases(v: Vanilla, wearing: Vanilla, rsa: RsaKey, threads: usize) {
+    for silent in [false, true] {
+        remote_attack_sound(v, rsa, threads, silent)
+    }
+    for stale in [false, true] {
+        split_catch(v, rsa, threads, stale)
+    }
+    remembered_prey(v, rsa, threads)
+    for kind in ["iron_golem", "bee", "hoglin", "zoglin"] {
+        for blocked in [false, true] {
+            if blocked and kind != "hoglin" and kind != "zoglin" {
+                continue
+            }
+            let control = species_hit(wearing, rsa, threads, kind, blocked, false)
+            let changed = species_hit(wearing, rsa, threads, kind, blocked, true)
+            check(control == changed, "{kind} blocked={blocked}: {control} != {changed}")
+            if kind == "iron_golem" {
+                check(control == species_hit(wearing, rsa, threads, kind, false, true, false), "golem lost attack hand")
+            }
+        }
+    }
+}
+
+pub fn melee_cases(v: Vanilla, wearing: Vanilla, rsa: RsaKey, threads: usize) {
+    remote_smash_origin(v, rsa, threads)
+    for mode in ["mob", "player", "stale"] {
+        split_smash(v, rsa, threads, mode)
+    }
+    replaced_strikers(wearing, rsa, threads)
+    for kind in ["guardian", "goat", "nautilus"] {
+        let control = crossing_callback(v, rsa, threads, kind, false)
+        let changed = crossing_callback(v, rsa, threads, kind, true)
+        check(control == changed, "{kind} motion: {control} != {changed}")
+    }
+    crossing_melee(v, rsa, threads)
+    lethal_strike(v, rsa, threads)
+    for mode in ["remote", "mixed", "stale"] {
+        crossing_strikes(wearing, rsa, threads, mode)
+    }
+}
+
+pub fn wear_cases(wearing: Vanilla, rsa: RsaKey, threads: usize) {
+    trade_wear(wearing, rsa, threads)
+    for mode in ["mending", "clear", "hotbar", "controls", "single", "repeated", "different", "identical"] {
+        split_wear(wearing, rsa, threads, mode)
+    }
+}
+
+pub fn shooter_cases(v: Vanilla, rsa: RsaKey) {
+    discarded_sources(v, rsa)
+    throwable_impacts(v, rsa)
+    detonations(v, rsa)
+    combat_predicates(v, rsa)
+    attached_rocket(v, rsa)
+    remote_criteria(v, rsa)
+    charged_skulls(v, rsa)
+    death_predicates(v, rsa)
+    replay_draws()
+    shooter_effects(v, rsa)
+}
+
 pub fn main() {
     let original = unsafe { workers() }
     lineage(false)
@@ -2409,67 +2567,14 @@ pub fn main() {
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
-    let wearing = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:1f}}]"#)
-    for threads in [1usize, 4usize] {
-        remote_smash_origin(v, rsa, threads)
-        for mode in ["clear", "hotbar", "controls", "single", "repeated", "different", "identical"] {
-            split_wear(wearing, rsa, threads, mode)
-        }
-        for stale in [false, true] {
-            split_catch(v, rsa, threads, stale)
-        }
-        for mode in ["mob", "player", "stale"] {
-            split_smash(v, rsa, threads, mode)
-        }
-        replaced_strikers(wearing, rsa, threads)
-        remembered_prey(v, rsa, threads)
-        for kind in ["guardian", "goat", "nautilus"] {
-            let control = crossing_callback(v, rsa, threads, kind, false)
-            let changed = crossing_callback(v, rsa, threads, kind, true)
-            check(control == changed, "{kind} motion: {control} != {changed}")
-        }
-        for kind in ["iron_golem", "bee", "hoglin", "zoglin"] {
-            for blocked in [false, true] {
-                if blocked and kind != "hoglin" and kind != "zoglin" {
-                    continue
-                }
-                let control = species_hit(wearing, rsa, threads, kind, blocked, false)
-                let changed = species_hit(wearing, rsa, threads, kind, blocked, true)
-                check(control == changed, "{kind} blocked={blocked}: {control} != {changed}")
-                if kind == "iron_golem" {
-                    check(control == species_hit(wearing, rsa, threads, kind, false, true, false), "golem lost attack hand")
-                }
-            }
-        }
-    }
-    crossing_melee(v, rsa, 1)
-    crossing_melee(v, rsa, 4)
-    local_strikes(v, rsa)
-    lethal_strike(v, rsa, 1)
-    lethal_strike(v, rsa, 4)
-    for mode in ["remote", "mixed", "stale"] {
-        crossing_strikes(wearing, rsa, 1, mode)
-        crossing_strikes(wearing, rsa, 4, mode)
-    }
-    set_workers(original)
-    discarded_sources(v, rsa)
-    throwable_impacts(v, rsa)
     crossing_mobs(v, rsa)
-    detonations(v, rsa)
     dimension_pearls(v, rsa)
-    combat_predicates(v, rsa)
     pending_impacts(v, rsa, true)
     pending_impacts(v, rsa, false)
     pvp(v, rsa, false)
     pvp(v, rsa, true)
-    attached_rocket(v, rsa)
-    remote_criteria(v, rsa)
-    charged_skulls(v, rsa)
-    death_predicates(v, rsa)
     crossing_sources(v, rsa)
     crossing_damage(v, rsa)
-    replay_draws()
-    shooter_effects(v, rsa)
     player_pearls(v, rsa)
     let (plain, _, _) = diagnostics(v, rsa, 1, false, false)
     let (traced, lines, _) = diagnostics(v, rsa, 1, true, false)
