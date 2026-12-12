@@ -34,7 +34,7 @@ import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, Tag, flight_duration, merge_compound, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
-import protocol.codec.{Decoder}
+import protocol.codec.{Decoder, preframe_plain}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive}
 import protocol.configuration.{ClientboundCodeOfConduct, ClientboundFinishConfiguration, ConfigurationIn}
 import protocol.handshake.{ClientIntent, ClientIntention, ConnectionDetails, HandshakeIn}
@@ -12205,15 +12205,12 @@ impl Network {
                             Sent.Dirty => {},
                             Sent.Velocity(mvx, mvy, mvz) => {
                                 let packet = encode_play(ClientboundSetEntityMotion { entity_id: id, motion: lp_vec3_bytes(mvx, mvy, mvz) })
-                                let pid = leading_varint(packet)
-                                let is_boss = pid == ClientboundBossEvent.id(State.Play)
-                                let is_bad = unwritable(packet) != none
-                                let shared = Shared(packet)
+                                var fan = self.fanout_of(packet)
                                 for p in seen_by {
                                     let pslot = self.slot_of_entity(p) else continue
-                                    self.send_shared_slot(pslot, shared.copy(), pid, is_boss, is_bad)
+                                    self.send_fanout_slot(pslot, mut fan, packet)
                                 }
-                                self.send_shared_slot(slot, shared, pid, is_boss, is_bad)
+                                self.send_fanout_slot(slot, mut fan, packet)
                             },
                             _ => {
                                 if not seen_by.is_empty() {
@@ -14375,10 +14372,7 @@ impl Network {
     // at `d` with it on the edge of their view (D342).
     fn broadcast_light_change(mut self, d: usize, c: LightChanges) {
         let packet = encode_play(ClientboundLightUpdate { x: c.chunk.x, z: c.chunk.z, light: c.light.copy() })
-        let pid = leading_varint(packet)
-        let is_boss = pid == ClientboundBossEvent.id(State.Play)
-        let is_bad = unwritable(packet) != none
-        let shared = Shared(packet)
+        var fan = self.fanout_of(packet)
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue
@@ -14388,7 +14382,7 @@ impl Network {
                 none => false,
             }
             if send {
-                self.send_shared_slot(i, shared.copy(), pid, is_boss, is_bad)
+                self.send_fanout_slot(i, mut fan, packet)
             }
         }
     }
@@ -14396,19 +14390,15 @@ impl Network {
     // A section's blocks set, to each player in the level at `d` who has its chunk (D321).
     fn broadcast_block_change(mut self, d: usize, c: SectionChanges) {
         let packet = change_packet(c)
-        let pid = leading_varint(packet)
-        let is_boss = pid == ClientboundBossEvent.id(State.Play)
-        let is_bad = unwritable(packet) != none
-        let shared = Shared(packet)
+        var fan = self.fanout_of(packet)
         // Then each block's block entity's update packet, `broadcastBlockEntityIfNeeded`,
         // where its class sends one (CAL-115).
-        var entities = List<(Shared<List<u8>>, i32, bool, bool)>()
+        var entity_packets = List<List<u8>>()
+        var entity_fans = List<Fanout>()
         for e in c.block_entities {
             let ep = encode_play(e)
-            let epid = leading_varint(ep)
-            let eboss = epid == ClientboundBossEvent.id(State.Play)
-            let ebad = unwritable(ep) != none
-            entities.push((Shared(ep), epid, eboss, ebad))
+            entity_fans.push(self.fanout_of(ep))
+            entity_packets.push(ep)
         }
         for i in 0..self.connections.len() {
             if not self.playing(i) {
@@ -14419,9 +14409,9 @@ impl Network {
                 none => false,
             }
             if send {
-                self.send_shared_slot(i, shared.copy(), pid, is_boss, is_bad)
-                for (es, epid, eboss, ebad) in entities {
-                    self.send_shared_slot(i, es.copy(), epid, eboss, ebad)
+                self.send_fanout_slot(i, mut fan, packet)
+                for j in 0..entity_packets.len() {
+                    self.send_fanout_slot(i, mut entity_fans[j], entity_packets[j])
                 }
             }
         }
@@ -16226,10 +16216,7 @@ impl Network {
     // A packet to every player in the world in the dimension at `d`, as `broadcastAll` with a
     // dimension sends it.
     fn broadcast_in(mut self, d: usize, packet: List<u8>) {
-        let pid = leading_varint(packet)
-        let is_boss = pid == ClientboundBossEvent.id(State.Play)
-        let is_bad = unwritable(packet) != none
-        let shared = Shared(packet.copy())
+        var fan = self.fanout_of(packet)
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue
@@ -16239,7 +16226,7 @@ impl Network {
                 none => false,
             }
             if matches {
-                self.send_shared_slot(i, shared.copy(), pid, is_boss, is_bad)
+                self.send_fanout_slot(i, mut fan, packet)
             }
         }
     }
@@ -50119,37 +50106,63 @@ impl Network {
         }
     }
 
-    fn send_shared_slot(mut self, slot: usize, packet: own Shared<List<u8>>, pid: i32, is_boss_id: bool, is_unwritable: bool) {
-        let needs_slow = not self.rider_pending.is_empty() or is_unwritable or self.world.settings.rig_gate or match self.connections[slot] {
-            some(c) => c.gone or c.closing or c.carried.adopting or c.player.stats.has_scored() or (c.outbound == State.Play and is_boss_id),
-            none => return,
-        }
-        if not needs_slow {
-            let link_live = not self.link.recording() and not self.link.replaying()
+    fn fanout_of(self, packet: List<u8>) -> Fanout {
+        let pid = leading_varint(packet)
+        let is_boss = pid == ClientboundBossEvent.id(State.Play)
+        let is_bad = unwritable(packet) != none
+        let global_slow = not self.rider_pending.is_empty() or is_bad or self.world.settings.rig_gate
+        let link_live = not self.link.recording() and not self.link.replaying()
+        let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
+        let framed = if not global_slow and not self.sending.contain_test { preframe_plain(packet, threshold) } else { none }
+        return Fanout { pid: pid, is_boss: is_boss, global_slow: global_slow, link_live: link_live, threshold: threshold, framed: framed, shared: none }
+    }
+
+    fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
+        if not fan.global_slow {
+            var do_slow = false
             var list_conn: Conn? = none
             var link_conn: Conn? = none
-            let link_pkt = if not link_live { packet.value.copy() } else { List<u8>() }
             if let con = mut self.connections[slot] {
                 if con.gone or con.closing {
                     return
                 }
-                if not link_live {
-                    link_conn = some(con.conn)
+                if con.carried.adopting or con.player.stats.has_scored() or (con.outbound == State.Play and fan.is_boss) {
+                    do_slow = true
+                } else {
+                    if not fan.link_live {
+                        link_conn = some(con.conn)
+                    }
+                    con.last_sent = (con.outbound, fan.pid)
+                    var pushed = false
+                    if let f = fan.framed {
+                        pushed = con.out.push_preframed(f, packet.len(), fan.threshold)
+                    }
+                    if not pushed {
+                        if fan.shared == none {
+                            fan.shared = some(Shared(packet.copy()))
+                        }
+                        if let s = fan.shared {
+                            con.out.shared_packet(s.copy())
+                        }
+                        Network.gate_records(mut con)
+                    }
+                    if not con.listed {
+                        con.listed = true
+                        list_conn = some(con.conn)
+                    }
                 }
-                con.last_sent = (con.outbound, pid)
-                con.out.shared_packet(packet)
-                if not con.listed {
-                    con.listed = true
-                    list_conn = some(con.conn)
+            } else {
+                return
+            }
+            if not do_slow {
+                if let lc = link_conn {
+                    self.link.sent(lc, packet)
                 }
+                if let fc = list_conn {
+                    self.to_flush.push(fc)
+                }
+                return
             }
-            if let lc = link_conn {
-                self.link.sent(lc, link_pkt)
-            }
-            if let fc = list_conn {
-                self.to_flush.push(fc)
-            }
-            return
         }
         let skip = match self.connections[slot] {
             some(c) => c.gone or c.closing,
@@ -50160,7 +50173,7 @@ impl Network {
         }
         var con = self.connections[slot].take() else return
         if not con.closing {
-            self.send_bytes(mut con, packet.value.copy())
+            self.send_bytes(mut con, packet.copy())
         }
         self.connections[slot] = some(con)
     }
@@ -50236,10 +50249,7 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        let pid = leading_varint(packet)
-        let is_boss = pid == ClientboundBossEvent.id(State.Play)
-        let is_bad = unwritable(packet) != none
-        let shared = Shared(packet.copy())
+        var fan = self.fanout_of(packet)
         for i in 0..tr.seen_by.len() {
             let id = tr.seen_by[i]
             let cached = tr.seen_slots[i]
@@ -50249,7 +50259,7 @@ impl Network {
                 none => false,
             }
             let slot = (if valid { some(cached) } else { self.slot_of_entity(id) }) else continue
-            self.send_shared_slot(slot, shared.copy(), pid, is_boss, is_bad)
+            self.send_fanout_slot(slot, mut fan, packet)
         }
     }
 
@@ -50257,13 +50267,10 @@ impl Network {
         if seen.is_empty() {
             return
         }
-        let pid = leading_varint(packet)
-        let is_boss = pid == ClientboundBossEvent.id(State.Play)
-        let is_bad = unwritable(packet) != none
-        let shared = Shared(packet.copy())
+        var fan = self.fanout_of(packet)
         for p in seen {
             let slot = self.slot_of_entity(p) else continue
-            self.send_shared_slot(slot, shared.copy(), pid, is_boss, is_bad)
+            self.send_fanout_slot(slot, mut fan, packet)
         }
     }
 
@@ -50272,20 +50279,17 @@ impl Network {
         if seen.is_empty() {
             return
         }
-        let pid = leading_varint(packet)
-        let is_boss = pid == ClientboundBossEvent.id(State.Play)
-        let is_bad = unwritable(packet) != none
-        let shared = Shared(packet.copy())
+        var fan = self.fanout_of(packet)
         let me = con.player.entity_id
         for p in seen {
             if p == me {
                 if not con.closing {
-                    self.send_bytes(mut con, shared.value.copy())
+                    self.send_bytes(mut con, packet.copy())
                 }
                 continue
             }
             let slot = self.slot_of_entity(p) else continue
-            self.send_shared_slot(slot, shared.copy(), pid, is_boss, is_bad)
+            self.send_fanout_slot(slot, mut fan, packet)
         }
     }
 
@@ -113143,13 +113147,12 @@ impl Network {
 
     // Sends a packet, its ID and fields, to every player in the world but the one being handled.
     fn broadcast(mut self, packet: List<u8>) {
+        var fan = self.fanout_of(packet)
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue
             }
-            var other = self.connections[i].take() else continue
-            self.send_bytes(mut other, packet.copy())
-            self.connections[i] = some(other)
+            self.send_fanout_slot(i, mut fan, packet)
         }
     }
 
@@ -120914,4 +120917,14 @@ pub fn with_chat_index(pid: i32, index: i32, tail: List<u8>) -> List<u8> {
     var out = w.into_bytes()
     out.extend(tail)
     return out
+}
+
+struct Fanout {
+    pid: i32
+    is_boss: bool
+    global_slow: bool
+    link_live: bool
+    threshold: i32
+    framed: List<u8>?
+    shared: Shared<List<u8>>?
 }

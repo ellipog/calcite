@@ -22,6 +22,7 @@
 module server.sending
 
 import protocol.codec.{Encoder, frame_body_into}
+import protocol.frame.{MAX_FRAME}
 import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight, LightData}
 import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
@@ -113,9 +114,11 @@ pub struct Outbox {
     // The connection's encoder, or `none` while it's away on a codec thread.
     encoder: Encoder?
     steps: Deque<Step>?
-    // Pre-framed wire bytes accumulated directly while `steps` is empty on an unencrypted
+    // Pre-framed wire bytes accumulated directly at the tail of an unencrypted, ungated
     // connection, avoiding per-recipient `Step` queue entries and `Shared` atomic refcount traffic.
     raw_buf: List<u8> = List<u8>()
+    effective_encrypted: bool = false
+    effective_threshold: i32 = -1
     // How many bytes of packets the steps hold, and the most one of them has.
     bytes: usize
     largest: usize = 0
@@ -224,6 +227,7 @@ impl Outbox {
 
     /// Compresses the packets queued after this with `threshold`, or none if it's negative.
     pub fn start_compression(mut self, threshold: i32) {
+        self.effective_threshold = if threshold < 0 { -1 } else { threshold }
         self.has_special = true
         self.push_step(Step.Compress(threshold))
     }
@@ -234,6 +238,7 @@ impl Outbox {
         cipher.extend(out_iv)
         cipher.extend(in_key)
         cipher.extend(in_iv)
+        self.effective_encrypted = true
         self.has_special = true
         self.push_step(Step.Encrypt(cipher))
     }
@@ -248,6 +253,9 @@ impl Outbox {
 
     /// Has what's queued go in the gate's records, or not.
     pub fn set_gated(mut self, on: bool) {
+        if on {
+            self.flush_raw_to_steps()
+        }
         self.gated = on
     }
 
@@ -295,18 +303,17 @@ impl Outbox {
     }
 
     /// Appends already-framed wire bytes directly when this outbox is plain, unencrypted,
-    /// ungated, idle (`steps` empty), and shares `threshold` with `payload_len` below threshold.
+    /// ungated, not ending, and shares `threshold` with `payload_len` below threshold.
     pub fn push_preframed(mut self, framed: List<u8>, payload_len: usize, threshold: i32) -> bool {
-        if self.ending or self.now or self.gated or self.has_steps() {
+        let norm = if threshold < 0 { -1 } else { threshold }
+        if self.ending or self.ended or self.gated or self.effective_encrypted or self.effective_threshold != norm {
             return false
         }
-        var can_push = false
-        if let e = self.encoder {
-            if not e.is_encrypted() and e.compression() == threshold and (threshold < 0 or payload_len < usize.wrap(threshold)) {
-                can_push = true
+        if norm < 0 {
+            if payload_len > MAX_FRAME {
+                return false
             }
-        }
-        if not can_push {
+        } else if payload_len >= usize.wrap(norm) or payload_len + 1 > MAX_FRAME {
             return false
         }
         self.raw_buf.extend(framed)
@@ -318,6 +325,7 @@ impl Outbox {
             return
         }
         var buf = List<u8>()
+        buf.reserve(self.raw_buf.len())
         buf.extend(self.raw_buf)
         self.raw_buf.clear()
         self.bytes += buf.len()
@@ -340,7 +348,10 @@ impl Outbox {
     /// that doesn't read (CAL-909).
     pub fn from_handed(encoder: own List<u8>) -> Outbox? {
         let e = Encoder.from_handed(encoder) else return none
-        return some(Outbox { encoder: some(e), steps: some(Deque<Step>()), bytes: 0, ending: false, ended: false })
+        let enc = e.is_encrypted()
+        let raw_t = e.compression()
+        let thr = if raw_t < 0 { -1 } else { raw_t }
+        return some(Outbox { encoder: some(e), steps: some(Deque<Step>()), effective_encrypted: enc, effective_threshold: thr, bytes: 0, ending: false, ended: false })
     }
 
     fn push_step(mut self, step: own Step) {
@@ -740,13 +751,17 @@ impl Sending {
                         link.write(conn, self.inline_buf)
                     }
                     if fast_ok {
+                        if not out.raw_buf.is_empty() {
+                            link.write(conn, out.raw_buf)
+                            out.raw_buf.clear()
+                        }
                         out.reset_counts()
                         out.now = false
                         return
                     }
                 }
             }
-            if not out.now and not out.plain_inline() and (out.bytes > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, out.bytes) {
+            if not out.now and not out.plain_inline() and (out.bytes > INLINE_BYTES or out.compresses()) and self.can_hand_over(link, out.bytes + out.raw_buf.len()) {
                 let steps = out.take_steps()
                 let encoder = out.encoder.take()!
                 let size = out.bytes
