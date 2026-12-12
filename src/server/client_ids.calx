@@ -17,7 +17,7 @@ import registry.components.{ItemCodecs}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
-import world.entity_data.{BOOLEAN, BYTE, FLOAT, INT, ITEM_STACK, OPTIONAL_COMPONENT, POSE, QUATERNION, VECTOR3}
+import world.entity_data.{BLOCK_STATE, BOOLEAN, BYTE, FLOAT, INT, ITEM_STACK, OPTIONAL_BLOCK_STATE, OPTIONAL_COMPONENT, POSE, QUATERNION, VECTOR3}
 import world.falling_block.{FallingBlock}
 import world.item_tracker.{Tracker}
 import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
@@ -234,11 +234,33 @@ fn block_entities(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) ! Dec
     }
 }
 
+fn copy_read(r: mut Reader, w: mut Writer, start: usize) ! DecodeError {
+    let length = r.position() - start
+    r.rewind(start)
+    w.raw(try r.bytes(length))
+}
+
+// Partial predicates use either a predicate ID or a component ID followed by
+// opaque NBT. Only the latter IDs share the component registry.
+fn partial_predicates(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) ! DecodeError {
+    let n = try r.count(64)
+    w.count(n)
+    for _ in 0..n {
+        let predicate = try r.bool()
+        w.bool(predicate)
+        let id = try r.varint()
+        w.varint(if predicate { id } else { translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, id) })
+        let start = r.position()
+        _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
+        try copy_read(mut r, mut w, start)
+    }
+}
+
 // Both exact predicates and stack patches contain undelimited values. Use the
 // server type to find each boundary, keeping the original bytes on the wire.
 fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bool, items: ItemCodecs?, streams: Streams?, depth: i32 = 0) ! DecodeError {
     if depth >= MAX_DEPTH {
-        fail DecodeError { message: "item template nesting exceeds {MAX_DEPTH}" }
+        fail DecodeError { message: "item component nesting exceeds {MAX_DEPTH}" }
     }
     let limit = r.left()
     let added = try r.count(limit)
@@ -254,14 +276,33 @@ fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bo
         let codecs = items else fail DecodeError { message: "missing item codecs" }
         let s = streams else fail DecodeError { message: "missing item streams" }
         let name = codecs.builtin_name("data_component_type", type_id) else fail DecodeError { message: "unknown component type {type_id}" }
+        if name == "minecraft:can_break" or name == "minecraft:can_place_on" {
+            let n = try r.count(limit)
+            w.count(n)
+            for _ in 0..n {
+                let at = r.position()
+                try codecs.skip_block_filter(mut r, s)
+                try copy_read(mut r, mut w, at)
+                try components(c, h, mut r, mut w, false, items, streams, depth + 1)
+                try partial_predicates(c, h, mut r, mut w)
+            }
+            continue
+        }
+        if name == "minecraft:enchantments" or name == "minecraft:stored_enchantments" {
+            let n = try r.count(limit)
+            w.count(n)
+            for _ in 0..n {
+                w.varint(translate(c, h, REGISTRY_ENCHANTMENT, try r.varint()))
+                w.varint(try r.varint())
+            }
+            continue
+        }
         let start = r.position()
         let group = try s.templates(name, mut r)
         if group == none {
             try codecs.skip_component(name, mut r, s)
         }
-        let length = r.position() - start
-        r.rewind(start)
-        w.raw(try r.bytes(length))
+        try copy_read(mut r, mut w, start)
         if let (n, optional) = group {
             for _ in 0..n {
                 if optional {
@@ -317,10 +358,18 @@ fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: I
                     _ = try r.nbt(Accounter.unlimited())
                 }
             },
+            BLOCK_STATE | OPTIONAL_BLOCK_STATE => {
+                try copy_read(mut r, mut w, start)
+                let state = try r.varint()
+                if kind == OPTIONAL_BLOCK_STATE and state == 0 {
+                    w.varint(0)
+                } else {
+                    w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(state))))
+                }
+                start = r.position()
+            },
             ITEM_STACK => {
-                let length = r.position() - start
-                r.rewind(start)
-                w.raw(try r.bytes(length))
+                try copy_read(mut r, mut w, start)
                 try slot(c, h, mut r, mut w, items, streams)
                 start = r.position()
             },
@@ -328,6 +377,10 @@ fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: I
         }
     }
     r.rewind(start)
+}
+
+fn mapped_stacks(c: ConnHooks, h: NetHooks) -> bool {
+    return has(c, h, REGISTRY_ITEM) or has(c, h, REGISTRY_DATA_COMPONENT_TYPE) or has(c, h, REGISTRY_ENCHANTMENT)
 }
 
 pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u8>, items: ItemCodecs?, streams: Streams?) -> List<u8> ! DecodeError {
@@ -484,10 +537,10 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             }
             set.write(mut w)
         }
-    } else if not has(c, h, REGISTRY_ITEM) and not has(c, h, REGISTRY_DATA_COMPONENT_TYPE) {
-        return r.into_bytes()
-    } else if id == ClientboundSetEntityData.id(state) {
+    } else if id == ClientboundSetEntityData.id(state) and (has(c, h, REGISTRY_BLOCK) or mapped_stacks(c, h)) {
         try entity_data(c, h, mut r, mut w, items, streams)
+    } else if not mapped_stacks(c, h) {
+        return r.into_bytes()
     } else if id == ClientboundMerchantOffers.id(state) {
         w.varint(try r.varint())
         let limit = r.left()

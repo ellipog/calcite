@@ -7,7 +7,7 @@ import nbt.tag.{Accounter, Tag}
 import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE}
 import plugin.registries.{PluginRegistries}
 import protocol.ids.{DATA_VERSION}
-import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundSetCarriedItem}
+import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCarriedItem}
 import protocol.state.{State}
 import protocol.wire.{Writer}
 import registry.components.{ItemCodecs}
@@ -23,9 +23,10 @@ import storage.players.{PlayerFiles}
 import storage.region.{unpack}
 import storage.regions.{RegionStorage, unpack_root}
 import storage.world.{read_gzipped}
-import test.support.hostile.{Rig, Vanilla, click_slot, load_vanilla_data, open_server, packet, stopped, use_item, use_on, with_registries}
+import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, open_server, packet, stopped, use_item, use_on, with_registries}
+import world.digging.{START_DESTROY_BLOCK}
 import world.inventory.{EnderChest, Inventory}
-import world.menu.{CHEST_MENU, Clicker, Effect, FURNACE_MENU, Menu, PICKUP, QUICK_MOVE, SWAP, Slots, place_recipe}
+import world.menu.{CHEST_MENU, Clicker, Effect, FURNACE_MENU, Menu, PICKUP, QUICK_MOVE, SHULKER_MENU, SWAP, Slots, place_recipe}
 import world.pos.{BlockPos, ChunkPos}
 import world.recipes.{Ingredient, Placing}
 
@@ -360,6 +361,93 @@ fn passengers(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32, levels: i
     assert(not chunk.failed and marker and found, "passenger or unrelated entity lost")
 }
 
+fn check_packed(codecs: ItemCodecs, packed: Tag, original: Tag) {
+    let Tag.List(slots) = codecs.component(packed, "minecraft:container")! else panic("missing contents")
+    assert(slots.len() == 1, "duplicated contents")
+    let Tag.Compound(entry) = slots[0] else panic("missing slot")
+    assert(codecs.component(entry["item"], "test:raw") == codecs.component(original, "test:raw"), "packed component changed")
+}
+
+fn packing(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let folder = "build/test_packing_{extra}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    inv.items[0] = some(stack("diamond", 503 + extra))
+    inv.items[1] = some(stack("coal", 504 + extra))
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("gamemode creative Tester")
+    rig.console("summon marker 4 -60 4")
+    rig.console("setblock 1 -60 2 chest")
+    rig.console("item replace block 1 -60 2 container.0 from entity Tester hotbar.1")
+    rig.send(c, packet(ServerboundPickItemFromBlock { pos: BlockPos { x: 1, y: -60, z: 2 }, include_data: true }, State.Play))
+    rig.tick()
+    rig.console("setblock 5 -60 2 shulker_box")
+    rig.console("setblock 5 -59 2 hopper[facing=down]")
+    rig.console("item replace block 5 -59 2 container.0 from entity Tester hotbar.0")
+    rig.tick_n(9)
+    for y in [-60, -59] {
+        let expected = if y == -60 + extra { "if" } else { "unless" }
+        let reply = answer(mut rig, "execute {expected} data block 5 {y} 2 Items[0]")
+        assert(reply.contains("Test passed"), "hopper transfer at {y}, extra {extra}: {reply}")
+    }
+    for x in [2, 3] {
+        rig.console("setblock {x} -60 2 red_shulker_box")
+        // Simulate a box saved before insertions accounted for the packed depth.
+        rig.console("data modify block {x} -60 2 Items append from entity Tester Inventory[0]")
+        assert(answer(mut rig, "execute if data block {x} -60 2 Items[0]").contains("Test passed"), "missing legacy contents")
+        if x == 3 {
+            rig.console("gamemode survival Tester")
+            rig.console("attribute Tester minecraft:block_break_speed base set 1024")
+        }
+        rig.send(c, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: x, y: -60, z: 2 }, direction: 1, sequence: x }, State.Play))
+        rig.tick()
+        let condition = if extra == 0 { "block {x} -60 2 air" } else { "data block {x} -60 2 Items[0]" }
+        let reply = answer(mut rig, "execute if {condition}")
+        assert(reply.contains("Test passed"), "break at {x}, extra {extra}: {reply}")
+    }
+    if extra == 1 {
+        rig.console("loot spawn 6 -60 2 mine 2 -60 2")
+        rig.console("setblock 2 -60 2 air destroy")
+        rig.tick()
+    }
+    stopped(mut rig)
+    let after = Inventory.read(player(folder), codecs)
+    assert(after.items[0] == inv.items[0] and after.items[1] == inv.items[1], "pick changed source")
+    if extra == 0 {
+        check_packed(codecs, after.items[2]!, inv.items[1]!)
+    } else {
+        assert(after.items == inv.items, "unsafe pick changed inventory")
+    }
+    let pos = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    var regions = RegionStorage.new("{folder}/dim0/entities", false)
+    let stored = regions.read_stored(pos, mut lines)! else panic("missing entity chunk")
+    regions.close()!
+    let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing root")
+    let chunk = EntityChunk.read(pos, root, mut lines)
+    var marker = false
+    var boxes = 0
+    var loose = 0
+    for e in chunk.entities {
+        if e.tag["id"] == Tag.Str("minecraft:marker") {
+            marker = true
+        } else if e.tag["id"] == Tag.Str("minecraft:item") {
+            if e.tag["Item"] == inv.items[0]! {
+                loose += 1
+                continue
+            }
+            if extra == 0 {
+                check_packed(codecs, e.tag["Item"], inv.items[0]!)
+            } else {
+                assert(e.tag["Item"] == parse("\{id:\"minecraft:red_shulker_box\",count:1\}")!, "forced break duplicated contents")
+            }
+            boxes += 1
+        }
+    }
+    assert(not chunk.failed and marker and boxes == 2 - extra and loose == extra, "lost marker or wrong drop count: {boxes} boxes, {loose} loose")
+}
+
 fn other_destinations(codecs: ItemCodecs) {
     let who = Clicker { infinite: false, creative: false, selected: 0 }
     var fx = List<Effect>()
@@ -374,6 +462,15 @@ fn other_destinations(codecs: ItemCodecs) {
     assert(menu.carried == none and EnderChest.read(data, codecs).items[0] == deep, "ender chest keeps the player limit")
 
     for extra in 0..2 {
+        let inner = some(stack("diamond", 503 + extra))
+        var box = Slots { inv: Inventory.empty(), container: [none], kind: SHULKER_MENU }
+        var cursor = Menu { carried: inner.copy() }
+        _ = cursor.click(mut box, codecs, who, 0, 0, PICKUP, mut fx)
+        if extra == 0 {
+            assert(cursor.carried == none and box.container[0] == inner, "packed shulker at limit")
+        } else {
+            assert(cursor.carried == inner and box.container[0] == none, "shulker preserves cursor")
+        }
         let given = some(stack("diamond", 504 + extra))
         var vehicle = Slots { inv: Inventory.empty(), container: [none], kind: CHEST_MENU, passenger_depth: 2 }
         var carried = Menu { carried: given.copy() }
@@ -415,6 +512,7 @@ pub fn main() {
     other_destinations(codecs)
     let rsa = RsaKey.generate(1024)
     for extra in 0..2 {
+        packing(v, rsa, codecs, extra)
         passengers(v, rsa, codecs, extra, 1, false)
         passengers(v, rsa, codecs, extra, 1, true)
         passengers(v, rsa, codecs, extra, 2, true)

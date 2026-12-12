@@ -57,7 +57,7 @@ import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS
 import plugin.loader.{Driver, PluginHost}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
-import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
+import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
 import registry.registries.{Registries}
@@ -182,7 +182,7 @@ import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
-import world.drops.{award_experience, clone_with_block_entity, get_drops_at_or_throw, holds_items, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
+import world.drops.{award_experience, clone_with_block_entity, get_drops_at_or_throw, holds_items, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spawn_after_break, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
 import world.strict_stack.{strict_error}
@@ -50524,6 +50524,19 @@ impl Network {
         return items.fits_in_save(stack, ENTITY_ITEM_DEPTH + passenger_depth)
     }
 
+    fn packed_drops(mut self, d: usize, f: Facts, state: u32, x: i32, y: i32, z: i32, be: Tag?, breaker: i32, held: Tag?) -> List<Tag?>? {
+        let origin = (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5)
+        let ok(drops) = get_drops_at_or_throw(f, mut self.levels[d], state, origin, be, some(breaker), held) else return none
+        for drop in drops {
+            if let stack = drop {
+                if not self.can_drop(stack) {
+                    return none
+                }
+            }
+        }
+        return some(drops)
+    }
+
     // `createItemStackToDrop(stack, false, thrown)` for the player `con`, out of the connections,
     // then `addFreshEntity`: the item as it's made, `DROP_ANY`; for them alone to pick up at once,
     // `DROP_THEIRS`; or a fake one, `DROP_FAKE`, which no one can pick up and goes after a tick,
@@ -69344,6 +69357,11 @@ impl Network {
     // materials gets it there, what was there moved to the first free slot, `addAndPickItem`.
     // Then the slot they hold sent, `ClientboundSetHeldSlot`, and the inventory's changes.
     fn try_pick(mut self, con: mut Connection, stack: Tag) {
+        if let items = self.packet_items {
+            if not items.fits_in_save(stack, PLAYER_STACK_DEPTH) {
+                return
+            }
+        }
         var found = -1
         for i in 0..36 {
             if found < 0 {
@@ -70509,6 +70527,9 @@ impl Network {
                                     props.insert(String("honey_level"), Tag.Str("{honey}"))
                                     stack = set_stack_component(items, stack, String("minecraft:block_state"), Tag.Compound(props))
                                 }
+                                if not self.can_drop(stack) {
+                                    return false
+                                }
                                 let off = if box { 0.5 } else { 0.0 }
                                 self.levels[d].add_dropped(f64(x) + off, f64(y) + off, f64(z) + off, stack)
                             }
@@ -70524,6 +70545,20 @@ impl Network {
         // Any container removed or comparator updated as the block breaks may roll an
         // exploration map, so the world's maps are moved to the level for the break (#10, CAL-1443).
         let lent_maps = self.maps_acquire(d)
+        // A shulker from an older save can fit in the chunk but not in its drop.
+        // Roll once while we can still leave the box intact, then pop only on removal.
+        var packed: List<Tag?>? = none
+        if not instabuild and correct and f.is_a(block, "ShulkerBoxBlock") and self.levels[d].drops_on() {
+            let custom = if let items = self.packet_items { items.has_custom_components() } else { false }
+            if custom {
+                packed = self.packed_drops(d, f, state, x, y, z, be, con.player.entity_id, held)
+                if packed == none {
+                    self.take_back_entity(d)
+                    self.maps_release(d, lent_maps)
+                    return false
+                }
+            }
+        }
         let adjusted = match will_destroy_body(shared.value, mut self.levels[d], as_broken, x, y, z, by, held, instabuild, correct) {
             ok(r) => r,
             err(thrown) => {
@@ -70568,7 +70603,12 @@ impl Network {
             if not con.player.abilities.invulnerable {
                 con.player.status.exhaust(0.005f32)
             }
-            if not f.is_a(f.block(adjusted), "DoublePlantBlock") {
+            if let drops = packed {
+                for drop in drops {
+                    pop_resource(mut self.levels[d], x, y, z, drop.copy())
+                }
+                spawn_after_break(f, mut self.levels[d], adjusted, x, y, z, held, true)
+            } else if not f.is_a(f.block(adjusted), "DoublePlantBlock") {
                 // The player its `THIS_ENTITY`, as loot reads them (CAL-678), with the block entity
                 // as `preRemoveSideEffects` left it (emptied slots on spilling containers, CAL-1434).
                 let drop_be: Tag? = match be.copy() {
@@ -88258,7 +88298,16 @@ impl Network {
         }
         let items = self.items.take() else fail Failure.alone(Component.literal(cmd_cant_make_items(self.active_cmd_locale)))
         var shown = List<(i32, Component)>()
+        // /loot mine can copy a whole box without removing the source. Slots
+        // with less room also check their own depth before accepting the stack.
+        let depth = if let LootTarget.Spawn(_) = target { ENTITY_ITEM_DEPTH } else { PLAYER_STACK_DEPTH }
         for drop in drops {
+            if let stack = drop {
+                if not items.fits_in_save(stack, depth) {
+                    self.items = some(items)
+                    fail Failure.alone(Component.translatable("command.failed", []))
+                }
+            }
             shown.push(match drop.copy() {
                 some(st) => (count_of(st), shown_stack(items, st)),
                 none => (0, shown_stack(items, air_stack())),
