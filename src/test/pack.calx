@@ -10,11 +10,11 @@ module test.pack
 
 import pack.meta.{read_filter}
 import pack.resources.{Pack, Resources}
-import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE}
+import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM}
 import plugin.registries.{PluginRegistries}
 import std.zip.{Zip}
 import registry.components.{ItemCodecs}
-import registry.load.{load_registries, reload_registries}
+import registry.load.{load_registries, load_with_plugins, reload_registries}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import registry.tags.{TagFiles, read_tag_files, tag_entries_present}
@@ -873,16 +873,43 @@ fn reloads() {
 }
 
 fn reload_components(base: Registries) {
-    var plugins = PluginRegistries.of(base, 0)
-    var definition = List<u8>()
-    parse("\{codec:string\}")!.write_any(mut definition)!
-    let (status, _) = plugins.register(1, "rig", REGISTRY_DATA_COMPONENT_TYPE, "label", definition)
-    check("{status}", "0")
-    plugins.freeze()
-    let frozen = plugins.with_items(Shared(base.copy()))!
+    var plugins = PluginRegistries.new([], 0)
+    for (key, name, snbt) in [
+        (REGISTRY_ITEM, "gear", "\{max_stack:12\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "label", "\{codec:string\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "count", "\{codec:varint\}"),
+        (REGISTRY_DATA_COMPONENT_TYPE, "stats", "\{codec:\{type:record,fields:[\{name:scores,type:\{type:list,of:int\}\},\{name:total,type:\{type:optional,of:long\}\}]\}\}"),
+    ] {
+        var definition = List<u8>()
+        parse(String(snbt))!.write_any(mut definition)!
+        let (status, _) = plugins.register(1, "rig", key, String(name), definition)
+        check("{status}", "0")
+    }
+    let custom = some(Shared(plugins.copy()))
     var logs = List<Entry>()
-    let valid = opened([made("valid", [entry("recipe", labelled_recipe("\"hello\""))])])
-    let loaded = reload_registries(valid, frozen.value, none, mut logs) else panic("reload failed: {logs[0].message}")
+    let valid = opened([made("valid", plus(variants(), [
+        file("data/rig/tags/item/gears.json", "\{\"values\":[\"rig:gear\"]\}"),
+        entry("recipe", labelled_recipe("\"hello\"", "42", "42")),
+    ]))])
+    let cold = load_with_plugins(valid, none, mut logs, custom) else panic("cold load failed: {logs[0].message}")
+    plugins.bind_packs(cold)
+    plugins.freeze()
+    let first = registry_named(base, "data_component_type").entries.len()
+    check("{plugins.base(REGISTRY_DATA_COMPONENT_TYPE)}", "{first}")
+    check("{registry_named(cold, "data_component_type").entries.len()}", "{first + 3}")
+    check("{plugins.base(REGISTRY_ITEM)}", "{registry_named(base, "item").entries.len()}")
+    check_label(cold)
+    let loaded = reload_registries(valid, cold, none, mut logs) else panic("reload failed: {logs[0].message}")
+    check_label(loaded)
+    for (label, count, score) in [("42", "42", "42"), ("\"hello\"", "1.5", "42"), ("\"hello\"", "2147483648", "42"), ("\"hello\"", "42", "-2147483649"), ("\"hello\"", "42", "42.000000000000001")] {
+        let invalid = opened([made("invalid", plus(variants(), [entry("recipe", labelled_recipe(label, count, score))]))])
+        check("{load_with_plugins(invalid, none, mut logs, custom) == none}", "true")
+        check("{reload_registries(invalid, loaded, none, mut logs) == none}", "true")
+    }
+}
+
+fn check_label(loaded: Registries) {
+    check(tag(registry_named(loaded, "item"), "gears"), "[gear]")
     let recipes = loaded.find_reloadable("recipe")!
     var pos = 0usize
     var acc = Accounter.unlimited()
@@ -894,12 +921,14 @@ fn reload_components(base: Registries) {
     pos = 0
     let restored = codecs.stack(read_any(bytes, mut pos, mut acc)!, false)!
     check(codecs.component(restored, "rig:label")!.to_snbt(), "\"hello\"")
-    let invalid = opened([made("invalid", [entry("recipe", labelled_recipe("42"))])])
-    check("{reload_registries(invalid, loaded, none, mut logs) == none}", "true")
+    check(codecs.component(restored, "rig:count")!.to_snbt(), "42")
+    check(codecs.component(restored, "rig:stats")!.to_snbt(), "\{scores:[42,-2147483648],total:9007199254740993L\}")
+    check("{codecs.stack(parse("\{id:torch,components:\{\"rig:count\":42b\}\}")!, false) == none}", "true")
 }
 
-fn labelled_recipe(value: str) -> String {
-    return "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stick\"],\"result\":\{\"id\":\"minecraft:torch\",\"components\":\{\"rig:label\":{value}\}\}\}"
+fn labelled_recipe(value: str, count: str, score: str) -> String {
+    let stats = "\{\"scores\":[{score},-2147483648],\"total\":9007199254740993\}"
+    return "\{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"rig:gear\"],\"result\":\{\"id\":\"minecraft:torch\",\"components\":\{\"rig:label\":{value},\"rig:count\":{count},\"rig:stats\":{stats}\}\}\}"
 }
 
 // Holder sets in loot (CAL-1085): an int and a float provider's `inputs` a tag of providers; a

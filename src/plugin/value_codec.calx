@@ -1,5 +1,7 @@
 module plugin.value_codec
 
+import json.gson.{exact_long}
+import json.tree.{Json}
 import nbt.tag.{Accounter, Tag}
 import protocol.wire.{DecodeError, Reader, Writer}
 import resources.identifier.{Identifier}
@@ -7,6 +9,27 @@ import resources.identifier.{Identifier}
 // Unit and empty records consume no bytes. Bound their expansion across the
 // entire value, not per list: nested lists can share a very small wire payload.
 const MAX_EMPTY_VALUES: usize = 16384
+
+fn integer(input: Json, low: i64, high: i64) -> i64 ! String {
+    let Json.Number(text) = input else fail "expected an integer"
+    let n = exact_long(text) else fail "not a signed integer: {text}"
+    if n < low or n > high {
+        fail "{text} outside {low}..{high}"
+    }
+    return n
+}
+
+fn int_array(input: Json, size: usize) -> Tag ! String {
+    let Json.Array(values) = input else fail "expected an integer array"
+    if values.len() != size {
+        fail "expected {size} integers"
+    }
+    var out = List<i32>()
+    for value in values {
+        out.push(i32.wrap(try integer(value, i64(i32.MIN), i64(i32.MAX))))
+    }
+    return Tag.IntArray(out)
+}
 
 /// A value's shape on the wire and in NBT, which a custom data component type, particle,
 /// recipe serializer or argument type gives for its values (`DataComponentType`'s
@@ -72,6 +95,66 @@ impl Codec {
                 return try simple_codec(kind)
             },
             _ => fail "a codec is a string or a compound, not {tag.type_name()}",
+        }
+    }
+
+    /// Plain JSON has no numeric widths. Assign them before the usual save and wire checks.
+    pub fn from_json(self, input: Json) -> Tag ! String {
+        match self {
+            Codec.Byte => return Tag.Byte(i8.wrap(try integer(input, -128, 127))),
+            Codec.Short => return Tag.Short(i16.wrap(try integer(input, -32768, 32767))),
+            Codec.Int | Codec.VarInt => return Tag.Int(i32.wrap(try integer(input, i64(i32.MIN), i64(i32.MAX)))),
+            Codec.Long | Codec.VarLong => return Tag.Long(try integer(input, i64.MIN, i64.MAX)),
+            Codec.Float => {
+                let Json.Number(text) = input else fail "expected a float"
+                let n = f32.parse(text) else fail "invalid float: {text}"
+                if not n.is_finite() {
+                    fail "float out of range: {text}"
+                }
+                return Tag.Float(n)
+            },
+            Codec.Double => {
+                let Json.Number(text) = input else fail "expected a double"
+                let n = f64.parse(text) else fail "invalid double: {text}"
+                if not n.is_finite() {
+                    fail "double out of range: {text}"
+                }
+                return Tag.Double(n)
+            },
+            Codec.Bool => {
+                let Json.Bool(b) = input else fail "expected a boolean"
+                return Tag.Byte(if b { 1 } else { 0 })
+            },
+            Codec.Uuid => return try int_array(input, 4),
+            Codec.BlockPos => return try int_array(input, 3),
+            Codec.Optional(of) => return try of.value.from_json(input),
+            Codec.List(of) => {
+                let Json.Array(values) = input else fail "expected a list"
+                var out = List<Tag>()
+                for value in values {
+                    out.push(try of.value.from_json(value))
+                }
+                return Tag.List(out)
+            },
+            Codec.Record(fields) => {
+                let Json.Object(members) = input else fail "expected a record"
+                var out = JavaHashMap<String, Tag>()
+                for member in members {
+                    var known = false
+                    for (name, shape) in fields {
+                        if member.key == name {
+                            out.insert(name.copy(), try shape.from_json(member.value))
+                            known = true
+                            break
+                        }
+                    }
+                    if not known {
+                        out.insert(member.key.copy(), Tag.from_json(member.value))
+                    }
+                }
+                return Tag.Compound(out)
+            },
+            _ => return Tag.from_json(input),
         }
     }
 

@@ -13,7 +13,7 @@ import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
 import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, NodeKind}
 import protocol.state.{State}
-import protocol.play.{ClientboundSetEntityData, Particle}
+import protocol.play.{ClientboundPlaceGhostRecipe, ClientboundRecipeBookAdd, ClientboundSetEntityData, ClientboundUpdateAdvancements, Particle}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.builtin.{builtin_entries}
 import registry.components.{ItemCodecs}
@@ -358,21 +358,8 @@ fn stream_value(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: 
             }
         },
         Stream.HolderSet(name) => {
-            let n = try r.varint()
-            if n == 0 {
-                _ = try Identifier.read(mut r)
-                try copy_read(mut r, mut w, start)
-            } else {
-                if n < 0 or usize.wrap(n - 1) > r.left() {
-                    fail DecodeError { message: "invalid holder set size {n}" }
-                }
-                let key = registry_key(c, h, Identifier.parse(name.copy())!, false)
-                w.varint(n)
-                for _ in 1..n {
-                    let id = try r.varint()
-                    w.varint(if let k = key { translate(c, h, k, id) } else { id })
-                }
-            }
+            let key = registry_key(c, h, Identifier.parse(name.copy())!, false)
+            try holder_set(c, h, mut r, mut w, key)
         },
         Stream.Record(fields) => {
             for field in fields {
@@ -433,11 +420,7 @@ fn stream_value(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: 
             _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
             try copy_read(mut r, mut w, data)
         },
-        Stream.Template => {
-            w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
-            w.varint(try r.varint())
-            try components(c, h, mut r, mut w, true, items, streams, depth + 1)
-        },
+        Stream.Template => try template(c, h, mut r, mut w, items, streams, depth + 1),
         Stream.Patch => try components(c, h, mut r, mut w, true, items, streams, depth + 1),
         Stream.Exact => try components(c, h, mut r, mut w, false, items, streams, depth + 1),
         Stream.Partial => try partial_predicates(c, h, mut r, mut w),
@@ -478,6 +461,137 @@ fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bo
     }
     for _ in 0..removed {
         w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, try r.varint()))
+    }
+}
+
+// Unlike a slot, a template puts the item before the count, even for an empty patch.
+fn template(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?, depth: i32 = 0) ! DecodeError {
+    w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+    w.varint(try r.varint())
+    try components(c, h, mut r, mut w, true, items, streams, depth)
+}
+
+fn list_size(r: mut Reader, w: mut Writer) -> usize ! DecodeError {
+    let limit = r.left()
+    let n = try r.count(limit)
+    w.count(n)
+    return n
+}
+
+fn holder_set(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, key: u32?) ! DecodeError {
+    let start = r.position()
+    let n = try r.varint()
+    if n == 0 {
+        _ = try Identifier.read(mut r)
+        try copy_read(mut r, mut w, start)
+        return
+    }
+    if n < 0 or usize.wrap(n - 1) > r.left() {
+        fail DecodeError { message: "invalid holder set size {n}" }
+    }
+    w.varint(n)
+    for _ in 1..n {
+        let id = try r.varint()
+        w.varint(if let k = key { translate(c, h, k, id) } else { id })
+    }
+}
+
+// The discriminants are the server's slot_display IDs, never client item IDs.
+fn slot_display(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?, depth: i32 = 0) ! DecodeError {
+    if depth >= MAX_DEPTH {
+        fail DecodeError { message: "slot display nesting exceeds {MAX_DEPTH}" }
+    }
+    let kind = try r.varint()
+    w.varint(kind)
+    let children = match kind {
+        0 => 0usize, // empty
+        1 => 0usize, // any_fuel
+        2 => 1usize, // with_any_potion
+        3 => 1usize, // only_with_component
+        4 => {
+            w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+            return
+        },
+        5 => {
+            try template(c, h, mut r, mut w, items, streams)
+            return
+        },
+        6 => {
+            try holder_set(c, h, mut r, mut w, some(REGISTRY_ITEM))
+            return
+        },
+        7 => 2usize, // dyed
+        8 => 2usize, // smithing_trim
+        9 => 2usize, // with_remainder
+        10 => try list_size(mut r, mut w),
+        _ => fail DecodeError { message: "unknown slot display {kind}" },
+    }
+    for _ in 0..children {
+        try slot_display(c, h, mut r, mut w, items, streams, depth + 1)
+    }
+    if kind == 3 {
+        w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, try r.varint()))
+    } else if kind == 8 {
+        let s = streams else fail DecodeError { message: "missing trim pattern stream" }
+        try stream_value(c, h, mut r, mut w, items, streams, 0, s.trim_pattern_layout())
+    }
+}
+
+fn recipe_display(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    let kind = try r.varint()
+    w.varint(kind)
+    if kind == 1 {
+        w.varint(try r.varint())
+        w.varint(try r.varint())
+    }
+    let inputs = match kind {
+        0 => try list_size(mut r, mut w),
+        1 => try list_size(mut r, mut w),
+        2 => 2usize, // furnace input and fuel
+        3 => 1usize, // stonecutter
+        4 => 3usize, // smithing
+        _ => fail DecodeError { message: "unknown recipe display {kind}" },
+    }
+    // Result and station follow the inputs.
+    for _ in 0..inputs + 2 {
+        try slot_display(c, h, mut r, mut w, items, streams)
+    }
+    if kind == 2 {
+        w.varint(try r.varint())
+        w.raw(try r.bytes(4))
+    }
+}
+
+fn advancements(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    w.bool(try r.bool())
+    let added = try list_size(mut r, mut w)
+    for _ in 0..added {
+        var start = r.position()
+        _ = try r.string(32767)
+        if try r.bool() {
+            _ = try r.string(32767)
+        }
+        if try r.bool() {
+            _ = try r.nbt(Accounter.unlimited())
+            _ = try r.nbt(Accounter.unlimited())
+            try copy_read(mut r, mut w, start)
+            try template(c, h, mut r, mut w, items, streams)
+            start = r.position()
+            _ = try r.varint()
+            let flags = try r.i32()
+            if (flags & 1) != 0 {
+                _ = try r.string(32767)
+            }
+        }
+        let groups = try r.count(2147483647)
+        for _ in 0..groups {
+            let names = try r.count(2147483647)
+            for _ in 0..names {
+                _ = try r.string(32767)
+            }
+        }
+        _ = try r.bytes(9) // telemetry and position
+        try copy_read(mut r, mut w, start)
     }
 }
 
@@ -747,10 +861,34 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             }
         }
         commands.write(mut w)
-    } else if id == ClientboundUpdateRecipes.id(state) and has(c, h, REGISTRY_ITEM) {
-        let limit = r.left()
-        let n = try r.count(limit)
-        w.count(n)
+    } else if id == ClientboundSetEntityData.id(state) and (mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE) or has(c, h, REGISTRY_VILLAGER_PROFESSION)) {
+        try entity_data(c, h, mut r, mut w, items, streams)
+    } else if not mapped_stacks(c, h) {
+        return r.into_bytes()
+    } else if id == ClientboundUpdateAdvancements.id(state) {
+        try advancements(c, h, mut r, mut w, items, streams)
+    } else if id == ClientboundPlaceGhostRecipe.id(state) {
+        w.varint(try r.varint())
+        try recipe_display(c, h, mut r, mut w, items, streams)
+    } else if id == ClientboundRecipeBookAdd.id(state) {
+        let entries = try list_size(mut r, mut w)
+        for _ in 0..entries {
+            w.varint(try r.varint())
+            try recipe_display(c, h, mut r, mut w, items, streams)
+            w.varint(try r.varint())
+            w.varint(try r.varint())
+            let placed = try r.bool()
+            w.bool(placed)
+            if placed {
+                let count = try list_size(mut r, mut w)
+                for _ in 0..count {
+                    try holder_set(c, h, mut r, mut w, some(REGISTRY_ITEM))
+                }
+            }
+            w.u8(try r.u8())
+        }
+    } else if id == ClientboundUpdateRecipes.id(state) {
+        let n = try list_size(mut r, mut w)
         for _ in 0..n {
             var set = try ItemSet.read(mut r)
             for i in 0..set.items.len() {
@@ -758,10 +896,11 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             }
             set.write(mut w)
         }
-    } else if id == ClientboundSetEntityData.id(state) and (mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE) or has(c, h, REGISTRY_VILLAGER_PROFESSION)) {
-        try entity_data(c, h, mut r, mut w, items, streams)
-    } else if not mapped_stacks(c, h) {
-        return r.into_bytes()
+        let cuts = try list_size(mut r, mut w)
+        for _ in 0..cuts {
+            try holder_set(c, h, mut r, mut w, some(REGISTRY_ITEM))
+            try slot_display(c, h, mut r, mut w, items, streams)
+        }
     } else if id == ClientboundMerchantOffers.id(state) {
         w.varint(try r.varint())
         let limit = r.left()
