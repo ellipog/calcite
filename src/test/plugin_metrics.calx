@@ -1,0 +1,56 @@
+module test.plugin_metrics
+
+import plugin.capabilities.{Budgets}
+import plugin.isolation.{Budget, FaultKind, Guard}
+import std.fs.{remove_dir_all, temp_dir}
+import std.panic.{Panic}
+import std.plugin.{Stop}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+pub fn main() {
+    let scratch = temp_dir()!
+    var guard = Guard.new("clock", Budgets { tick_ms: 1 }, 5, 60, native: false)!
+    guard.reports = "{scratch}/clock"
+    var other = Guard.new("other", Budgets { heap_mb: 8 }, 1, 60)!
+    other.reports = "{scratch}/other"
+
+    _ = guard.settle("a", Budget.Tick, false, 1, some(0), none, 600)
+    _ = guard.settle("b", Budget.Tick, false, 1, some(0), none, 700)
+    let small = guard.metrics()
+    check(small.calls == 2 and small.busy_ns == 1300 and guard.busy_micros == 0, "only the legacy counter truncates each call")
+    check(small.heap_bytes == 0 and other.metrics().calls == 0, "guards do not share calls or heaps")
+
+    let exact = guard.settle("exact", Budget.Tick, false, 1, some(0), none, 998700)
+    check(exact.fault == none and guard.budget_ms(Budget.Tick) == 0, "the exact limit exhausts the tick without a fault")
+    let skipped = guard.run("spent", Budget.Tick, false, || 1i32)
+    check(skipped.status == none and guard.metrics().calls == 3 and guard.metrics().budget_hits == 0, "a spent tick skips calls")
+    guard.new_tick()
+    check(guard.budget_ms(Budget.Tick) == 1 and guard.metrics().busy_ns == 1000000, "a new tick resets only the budget")
+    _ = guard.settle("first", Budget.Tick, false, 1, some(0), none, 999999)
+    let late = guard.settle("late", Budget.Tick, true, 1, some(-1), none, 2)
+    check(late.fault!.kind == FaultKind.OverBudget and guard.metrics().budget_hits == 1, "one nanosecond over takes precedence over a failed status")
+
+    let detail = Panic { message: "fuel", location: "test", thread: "", trace: "", context: [] }
+    let fuel = guard.settle("fuel", Budget.Worldgen, false, 1, none, some(Stop.OutOfFuel(detail.copy())), 1000001)
+    check(fuel.fault!.kind == FaultKind.OutOfFuel, "fuel takes precedence over the clock")
+    let totals = guard.metrics()
+    check(totals.calls == 6 and totals.busy_ns == 3000002 and guard.busy_micros == 2997, "faulted calls contribute time once")
+    check(totals.faults == 2 and totals.budget_hits == 2, "overlapping limits count once")
+    _ = guard.settle("early", Budget.Worldgen, false, 1, none, some(Stop.OutOfFuel(detail)), 1)
+    check(guard.metrics().budget_hits == 3, "fuel alone counts even before the clock limit")
+
+    check(other.metrics().heap_bytes == other.heap_used(), "the snapshot reads the native heap")
+    let failed = other.settle("failed", Budget.Load, true, 1, some(-1), none, 42)
+    check(failed.fault!.kind == FaultKind.Failed and other.disabled, "a failed status can disable a plugin")
+    let disabled = other.run("disabled", Budget.Load, false, || 1i32)
+    let final = other.metrics()
+    check(disabled.status == none and final.calls == 1 and final.busy_ns == 42, "disabled calls are not counted")
+    check(final.faults == 1 and final.budget_hits == 0 and final.heap_bytes == 0, "a failed status is not a budget hit")
+    remove_dir_all(scratch)!
+    println("ok")
+}
