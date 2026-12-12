@@ -470,6 +470,9 @@ enum LoginState {
 
 struct Connection {
     command_access: CommandAccess? = none
+    // The last two distinct trees can straddle a command already in flight.
+    // Only signature decoding consults them, never command execution.
+    advertised_commands: List<Decisions> = []
     conn: Conn
     codec: Decoder
     // What it's to send, and whether it's on the list of connections to flush.
@@ -5430,6 +5433,8 @@ impl Network {
                     self.send_bytes(mut con, packet.copy())
                 }
             }
+            // Join chat stays discarded. Send just the operator notice on the restored stream.
+            self.warn_permission_conflict(mut con)
             // What this process tells clients in game, which may have changed since they joined:
             // the view distance, then the chunks the view it gives them needs, or those it no
             // longer has let go; the simulation distance; and what three game rules decide that
@@ -17823,6 +17828,11 @@ impl Network {
         let level = con.player.level
         if not provider {
             if force or con.command_access != none {
+                if con.command_access != none {
+                    if con.advertised_commands.len() > 1 { _ = con.advertised_commands.pop() }
+                } else {
+                    con.advertised_commands.clear()
+                }
                 con.command_access = none
                 let commands = tree(level, self.world_features())
                 self.send(mut con, commands, State.Play)
@@ -17863,8 +17873,11 @@ impl Network {
         access.apply(mut t)
         let packet = encode_play(command_packet(t, level))
         if let a = mut con.command_access {
-            if not force and a.packet == packet { return }
-            a.packet = packet.copy()
+            if a.packet != packet {
+                if con.advertised_commands.len() == 2 { _ = con.advertised_commands.pop() }
+                con.advertised_commands.insert(0, access)
+                a.packet = packet.copy()
+            } else if not force { return }
         }
         self.send_bytes(mut con, packet)
     }
@@ -18453,15 +18466,7 @@ impl Network {
         } else {
             self.logs.push(Entry.info("{profile.name} is back after the restart").calcite(Look.Quiet))
         }
-        // Startup notices are normally drained before any operator joins.
-        if self.access.is_op(profile.id) {
-            let warning = if let d = self.driver {
-                if let conflict = d.host.permission_conflict {
-                    ops_chat(conflict, self.player_locale(con), d.host.settings.fault_window_seconds)
-                } else { none }
-            } else { none }
-            if let text = warning { self.system_message(mut con, Component.literal(text).colored("red")) }
-        }
+        if not con.carried.adopting { self.warn_permission_conflict(mut con) }
         // `crash-messages`: the player's told the server was started again after a crash
         // (CAL-1038).
         if self.clock.unix_ms < self.crash_notice_until {
@@ -18533,6 +18538,16 @@ impl Network {
         }
         con.out.flush_now()
         return true
+    }
+
+    // Startup notices are normally drained before any operator joins.
+    fn warn_permission_conflict(mut self, con: mut Connection) {
+        if not self.access.is_op(player_id(con)) { return }
+        let warning = if let d = self.driver {
+            let conflict = d.host.permission_conflict else return
+            ops_chat(conflict, self.player_locale(con), d.host.settings.fault_window_seconds)
+        } else { none }
+        if let text = warning { self.system_message(mut con, Component.literal(text).colored("red")) }
     }
 
     // `ServerLevel.addPlayer` of the joining player `con`, whose UUID is `who` (CAL-816): where an
@@ -82642,11 +82657,23 @@ impl Network {
 
     // The message arguments of `command` as it reads for the player in `con`, each with what was
     // written for it, which their client signs, `SignableCommand.of` (CAL-165).
-    fn signable_of(mut self, con: Connection, command: String) -> List<(String, String)> {
+    fn signable_of(mut self, con: Connection, command: String, signed: bool = false) -> List<(String, String)> {
         self.ready_commands()
         var set = self.commands.take() else return List<(String, String)>()
         set.project(con)
-        let out = signable_in(set.tree, command, con.player.level, set.types)
+        var out = signable_in(set.tree, command, con.player.level, set.types)
+        // A revocation can hide an argument between signing and this task.
+        // Recover only the expected name and text, then verify as usual.
+        if signed and out.is_empty() {
+            for advertised in con.advertised_commands {
+                if not advertised.ready { continue }
+                set = set.restore()
+                set.original = some(set.tree.nodes.copy())
+                advertised.apply(mut set.tree)
+                out = signable_in(set.tree, command, advertised.level, set.types)
+                if not out.is_empty() { break }
+            }
+        }
         self.commands = some(set.restore())
         return out
     }
@@ -98842,7 +98869,7 @@ impl Network {
     // is checked on the player's chain, and one the command hasn't breaks it. None where one
     // doesn't match or doesn't check, and the command isn't run.
     fn signed_arguments(mut self, con: mut Connection, c: ServerboundChatCommandSigned, seen: List<MessageSignature>) -> List<(String, ChatMessage)>? {
-        let expected = self.signable_of(con, c.command.copy())
+        let expected = self.signable_of(con, c.command.copy(), not c.argument_signatures.is_empty())
         var signed = List<(String, ChatMessage)>()
         if c.argument_signatures.is_empty() {
             for (name, value) in expected {

@@ -1613,6 +1613,42 @@ fn changed_tree(rig: mut Rig, client: usize) -> ClientboundCommands {
     }
 }
 
+pub fn permission_adoption(host: own PluginHost, warning: String) {
+    if os() == "windows" { return } // Net.socket and Net.pair are Unix-only.
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    var old = new_rig(ctx)
+    let steve = old.join("Steve")
+    let alex = old.join("Alex")
+    var handed = old.server.handed(old.net, -1, old.port, none, CLOCK_MS, old.now)
+    assert(handed.players.len() == 2, "missing restart players")
+    var rig = new_rig(ctx)
+    // Stand in for inherited descriptors, leaving the original sockets with old.net.
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        p.locale_override = "es"
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, own_capture: none, slot: ctx.slot, tx: ctx.tx.copy() })
+    }
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+    rig.server.install_plugins(host)
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.notice_after_crash_text("unrelated join notice", CLOCK_MS + HOUR_MS)
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick(50)
+    }
+    assert(rig.server.staged_ready(), "restart players not ready")
+    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 2, "missing adopted players")
+    rig.settle()
+    check(chat_sent(mut rig, steve), Component.literal(warning.copy()).colored("red").to_json())
+    check(chat_sent(mut rig, alex), "")
+}
+
 pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     let rx = Receiver<CapturePacket>()
     let mojang = RsaKey.generate(1024)
@@ -1740,7 +1776,7 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
     check(got.name, "player_chat")
     var reader = Reader.new(got.body)
     let chat = ClientboundPlayerChat.read(mut reader)!
-    assert(chat.signature == some(signature) and chat.body.content == body.content, "lost signed message")
+    assert(chat.signature == some(signature.copy()) and chat.body.content == body.content, "lost signed message")
     rig.clients[sender].drain()
     if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = budget }
 
@@ -1748,16 +1784,33 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
     // nor its sender selects a player, a permission or a vote.
     let version = rig.server.driver!.host.bindings.permission_version
     let tick = rig.server.driver!.host.permission_tick
+    let pending = MessageBody { content: "revoked", time_stamp: CLOCK_MS + 1000, salt: 12, last_seen: [signature.copy()] }
+    let second = sign_message("Steve", key, session, 1, pending)
+    let in_flight = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: second }], last_seen: seen_last(1, 1) })
     if let path = rank_file { write(path.copy(), [1])! }
     rig.send(listener, play(ServerboundCustomPayload { channel: Identifier { namespace: "ranks", path: "refresh" }, payload: [] }))
     assert(rig.server.driver!.host.bindings.permission_version == version + 1, "net callback did not invalidate")
     if rank_file != none {
-        rig.send(sender, command("say revoked"))
+        rig.send(sender, in_flight)
         let revoked = changed_tree(mut rig, sender)
         assert(literal_child(revoked, revoked.root, "say") == none, "revoked command still visible")
-        check(rig.next(sender).name, "system_chat")
+        let denial = chat_sent(mut rig, sender)
+        assert(denial.contains("command.unknown.command") and not denial.contains("invalid_command_signature"), "revoked command: {denial}")
         check(rig.next(listener).name, "nothing")
         assert(rig.server.driver!.host.permission_tick == tick, "rank test crossed a tick")
+        // The revoked command still consumed link 1, but nobody received it.
+        let after = MessageBody { content: "still here", time_stamp: CLOCK_MS + 2000, salt: 13, last_seen: [signature] }
+        let third = sign_message("Steve", key, session, 2, after)
+        rig.send(sender, chat_packet(after, some(third.copy()), seen_last(1, 0)))
+        expect_bytes(mut rig, listener, "player_chat", signed_player_chat("Steve", after, 1, 2, third, [cached(0)]))
+        rig.clients[sender].drain()
+        rig.send(sender, command("say revoked"))
+        assert(chat_sent(mut rig, sender).contains("command.unknown.command"), "unsigned command survived revocation")
+        // Recovering the old argument must not bypass verification of its contents.
+        let wrong = sign_message("Steve", key, session, 3, after)
+        rig.send(sender, play(ServerboundChatCommandSigned { command: "say altered", time_stamp: after.time_stamp, salt: after.salt, argument_signatures: [ArgumentSignature { name: "message", signature: wrong }], last_seen: seen_last(1, 0) }))
+        expect_bytes(mut rig, sender, "system_chat", refused("chat.disabled.invalid_signature"))
+        check(rig.next(listener).name, "nothing")
     }
 }
 
