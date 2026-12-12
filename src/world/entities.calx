@@ -471,6 +471,7 @@ pub struct Reached {
     pub invisible: bool
     pub resistance: f64
     pub remote_dragon: (i32, (i64, i64))? = none
+    pub team: i32? = none
     pub flying: bool = false
 }
 
@@ -639,9 +640,9 @@ pub enum EntityMail {
 }
 
 pub enum Impact {
-    Throw(PearlHit, str, f32)
+    Throw(PearlHit, str, f32, (f64, f64, f64)?)
     Redirect((i64, i64)?, (f64, f64, f64)?)
-    Fireball(FireballHit)
+    Fireball(FireballHit, (f64, f64, f64)?)
 }
 
 pub enum AreaEffect {
@@ -654,7 +655,7 @@ pub enum AreaEffect {
     MobHit(Box<(MobAttack, Shown)>)
     Smash(f64, f64)
     Callback(i32, (i64, i64), Box<Shown>)
-    Beat(i32, Beat)
+    Beat(Box<MobAttack>, Beat)
     Aura(LootEntity?, ActiveEffect, bool?)
     Rocket(RocketBurst, (i32, f64, f64, f32), bool)
     Falling(Damage, f32, LootEntity)
@@ -10307,7 +10308,9 @@ impl Entities {
                 _ => p.spectator,
             }
             if not skip {
-                out.push((p.uuid, p.reach))
+                var reach = p.reach
+                reach.team = p.side.team
+                out.push((p.uuid, reach))
             }
         }
         for k in 0..self.width {
@@ -10364,8 +10367,11 @@ impl Entities {
                         }
                     }
                 }
-                let r = Entities.reach_of(e.value!, resistance)
+                var r = Entities.reach_of(e.value!, resistance)
                 if r.kind & kinds != 0 {
+                    if let AreaTargets.Survival = targets {
+                        r.team = if let Entity.Mob(m) = e.value { m.get_team() } else { self.team_of_uuid(b.uuid) }
+                    }
                     out.push((b.uuid, r))
                 }
             }
@@ -11036,14 +11042,6 @@ impl Entities {
     // among the rest, whose box the caller tests (CAL-201).
     fn found(self, b: Aabb, except: i32, kinds: i32, merging: bool = false) -> List<i32> {
         return self.found_in(b, except, kinds, self.chunk_sections, self.sections, false, merging)
-    }
-
-    fn projectile_found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
-        var out = self.found(b, except, kinds)
-        if self.at.reader != none and not self.commanding {
-            out.extend(self.found_in(b, except, kinds, self.cut_chunks, self.cut_sections, true))
-        }
-        return out
     }
 
     fn found_in(self, b: Aabb, except: i32, kinds: i32, chunks: Map<i64, List<i64>>, sections: Map<i64, List<i32>>, remote: bool, merging: bool = false) -> List<i32> {
@@ -15101,14 +15099,14 @@ impl Entities {
         }
     }
 
-    // A cloud can expire on its first dose. Merge local and remote candidates
-    // in section order, retaining the cut's arrival order within each section.
-    fn cloud_order(self, b: Aabb, except: i32) -> List<i32> {
-        var local = self.found(b, except, 8 | PLAYERS)
+    // A cloud can expire on its first dose, and equally near projectile hits
+    // keep the first candidate. Merge by section and arrival, not by owner.
+    fn ordered_found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
+        var local = self.found(b, except, kinds)
         if self.at.reader == none or self.commanding {
             return local
         }
-        let remote = self.found_in(b, except, 8 | PLAYERS, self.cut_chunks, self.cut_sections, true)
+        let remote = self.found_in(b, except, kinds, self.cut_chunks, self.cut_sections, true)
         if local.is_empty() {
             return remote
         }
@@ -15157,7 +15155,7 @@ impl Entities {
     fn cloud_near(self, c: EffectCloud, effects: List<ActiveEffect>, lf: LivingFacts, players: List<Follower>) -> List<Breather> {
         let b = c.body.bounding_box()
         var out = List<Breather>()
-        for id in self.cloud_order(b, c.body.id) {
+        for id in self.ordered_found(b, c.body.id, 8 | PLAYERS) {
             if self.players_in.contains(id) {
                 if self.remote_player(id) != none {
                     let p = self.area_players[id]
@@ -15952,7 +15950,7 @@ impl Entities {
     fn hook_targets(self, p: ThrownItem, owner: OwnerView?, players: List<Follower>) -> List<Target> {
         let reach = p.reach()
         var out = self.projectile_targets(reach, p.body.id, p.left_owner, owner, players, true, true)
-        for found in self.projectile_found(reach, p.body.id, 1) {
+        for found in self.ordered_found(reach, p.body.id, 1) {
             let slot = self.stores[self.source(self.at[found])].rows[self.offset[self.at[found]]] else continue
             if let Entity.Item(e) = slot.value {
                 if not e.body.removed {
@@ -15982,7 +15980,7 @@ impl Entities {
             }
         }
         let kinds = (if redirectable { 700 } else { 140 }) | (if vehicles { BOATS | CARTS } else { 0 }) | UNLIVING_KINDS
-        for found in self.projectile_found(reach, id, kinds) {
+        for found in self.ordered_found(reach, id, kinds) {
             if own_root != none and some(self.root_of(found)) == own_root {
                 continue
             }
@@ -16556,7 +16554,7 @@ impl Entities {
                 own_root = some(self.root_of(o.id))
             }
         }
-        for id in self.projectile_found(reach, a.body.id, 700 | BOATS | CARTS | UNLIVING_KINDS) {
+        for id in self.ordered_found(reach, a.body.id, 700 | BOATS | CARTS | UNLIVING_KINDS) {
             if own_root != none and some(self.root_of(id)) == own_root {
                 continue
             }
@@ -17735,7 +17733,7 @@ impl Entities {
         // and whether it's an interaction, which may ride with it.
         var found = List<(i32, Aabb, bool, (f64, f64, f64), bool, bool)>()
         // As for projectiles, use the frozen sections and rows for every remote kind.
-        let candidates = self.projectile_found(area, me.id, 12 | 16 | 32 | 128 | 512 | PLAYERS | PROPS | BOATS | CARTS | UNLIVING_KINDS)
+        let candidates = self.ordered_found(area, me.id, 12 | 16 | 32 | 128 | 512 | PLAYERS | PROPS | BOATS | CARTS | UNLIVING_KINDS)
         for id in candidates {
             if self.players_in.contains(id) {
                 for p in players {

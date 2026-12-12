@@ -3,7 +3,7 @@ module test.cal_1580_effects
 import std.crypto.{RsaKey}
 import std.pool.{set_workers, workers}
 import test.cal_1580.{before_delivery, split_players, tagged, with_criteria}
-import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -74,13 +74,15 @@ fn awarded(rig: mut Rig, player: str) -> bool {
     return answer(mut rig, "execute if entity @a[name={player},advancements=\{test:source=true\}]").contains("Test passed")
 }
 
-fn thrown(v: Vanilla, rsa: RsaKey, threads: usize, kind: str) {
-    let (made, _) = split_players(v, rsa, "cal1580-effect-{kind}-{threads}")
+fn thrown(v: Vanilla, rsa: RsaKey, threads: usize, kind: str, late: bool) {
+    let (made, players) = split_players(v, rsa, "cal1580-effect-{kind}-{threads}-{late}")
     var rig = made
     for x in [0, 1024] {
         let item = if kind == "splash_potion" { #",Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:swiftness"}}}"# } else { "" }
-        rig.console("summon armor_stand {x + 6} -60 5 \{UUID:[I;82,2,3,{x}],Tags:[\"caster\",\"owner{x}\"]\}")
-        rig.console("summon {kind} {x + 10} -54 5 \{Owner:[I;82,2,3,{x}],Tags:[\"shot{x}\"]{item}\}")
+        if not late {
+            rig.console("summon armor_stand {x + 6} -60 5 \{UUID:[I;82,2,3,{x}],Tags:[\"caster\",\"owner{x}\"]\}")
+        }
+        rig.console("summon {kind} {x + 10} -54 5 \{Owner:[I;82,2,3,{x}],Tags:[\"shot{x}\",\"projectile\"]{item}\}")
     }
     rig.tick()
     for x in [0, 1024] {
@@ -88,13 +90,103 @@ fn thrown(v: Vanilla, rsa: RsaKey, threads: usize, kind: str) {
         rig.console("data merge entity @e[tag=shot{x},limit=1] \{Motion:[-1.5d,0d,0d]\}")
     }
     before_delivery(mut rig)
-    rig.console("kill @e[tag=owner0]")
-    rig.console("tag @e[tag=owner1024] remove caster")
-    check(answer(mut rig, "execute unless entity @e[tag=caster]").contains("Test passed"), "unchanged {kind} casters")
+    if late {
+        rig.console(#"summon armor_stand 6 -60 5 {UUID:[I;82,2,3,0],Tags:["caster"]}"#)
+    } else {
+        rig.console("kill @e[tag=owner0]")
+        rig.console("tag @e[tag=owner1024] remove caster")
+        check(answer(mut rig, "execute unless entity @e[tag=caster]").contains("Test passed"), "unchanged {kind} casters")
+    }
     check(not awarded(mut rig, "West") and not awarded(mut rig, "East"), "early {kind}")
     rig.server.barrier()
     for player in ["West", "East"] {
-        check(awarded(mut rig, player), "{threads} {kind} source missing for {player}")
+        check(awarded(mut rig, player) != late, "{threads} {kind} caster for {player}, late={late}")
+        let shot = answer(mut rig, "execute if entity @a[name={player},advancements=\{test:shot=true\}]")
+        check(shot.contains("Test passed") == late, "{threads} {kind} projectile for {player}, late={late}: {shot}")
+    }
+    if late and kind == "wither_skull" {
+        // West has no matching owner even at delivery. Both take magic
+        // damage followed by the same explosion, not an owned skull's 8.
+        let west = rig.server.living_turn(0, players[0])!.1
+        let east = rig.server.living_turn(0, players[1])!.1
+        check(west > 12.0f32 and west <= 15.0f32 and east == west, "{threads} skull health {west}, {east}")
+    }
+    stopped(mut rig)
+}
+
+fn ties(v: Vanilla, rsa: RsaKey, threads: usize, mixed: bool) -> List<f32> {
+    var rig = if mixed {
+        split_players(v, rsa, "cal1580-ties-{threads}").0
+    } else {
+        one_player(v, rsa, "cal1580-ties-local-{threads}", "West").0
+    }
+    rig.console("gamerule spawn_mobs false")
+    rig.console("difficulty normal")
+    rig.console("tp West 0.5 -60 0.5")
+    rig.accept_pending(0)
+    rig.tick_n(3)
+    // Enter the same section in a known order. The first two lanes
+    // have a remote first arrival, the last two a local first arrival.
+    for (kind, z) in [("arrow", 3), ("snowball", 7), ("arrow", 11), ("snowball", 15)] {
+        for i in [0, 1] {
+            let home = if mixed and (i == 0) == (z < 10) { 1030 } else { -6 }
+            rig.console("summon blaze {home} -60 {z} \{NoAI:1b,NoGravity:1b,Tags:[\"target{z}_{i}\"]\}")
+        }
+        rig.console("summon {kind} 4 -59 {z} \{NoGravity:1b,Tags:[\"shot{z}\"]\}")
+    }
+    rig.tick()
+    for z in [3, 7, 11, 15] {
+        for i in [0, 1] {
+            rig.console("tp @e[tag=target{z}_{i}] 6 -60 {z}")
+        }
+        rig.console("data merge entity @e[tag=shot{z},limit=1] \{Motion:[3d,0d,0d]\}")
+    }
+    before_delivery(mut rig)
+    rig.server.barrier()
+    var health = List<f32>()
+    for z in [3, 7, 11, 15] {
+        for i in [0, 1] {
+            health.push(rig.server.living_turn(0, tagged(rig, "target{z}_{i}").id)!.1)
+        }
+    }
+    stopped(mut rig)
+    return health
+}
+
+fn redirects(v: Vanilla, rsa: RsaKey, threads: usize) {
+    let (made, _) = split_players(v, rsa, "cal1580-redirects-{threads}")
+    var rig = made
+    let lanes = [("arrow", 3, 1), ("splash_potion", 6, 1), ("snowball", 9, 3), ("small_fireball", 12, 1), ("shulker_bullet", 15, 1), ("arrow", 18, 2), ("splash_potion", 21, 2), ("arrow", 24, 3)]
+    rig.console(#"summon pig 8 -60 -5 {NoAI:1b,Rotation:[0f,0f],UUID:[I;83,2,3,1],Tags:["aim"]}"#)
+    rig.console(#"summon pig 10 -60 -5 {NoAI:1b,Rotation:[0f,0f],UUID:[I;83,2,3,3],Tags:["depart"]}"#)
+    for (kind, z, owner) in lanes {
+        rig.console("summon fireball 1030 -57 {z} \{Tags:[\"ball{z}\"]\}")
+        // Two steps give the bullet a nonzero known velocity along X.
+        let x = if kind == "shulker_bullet" { -2 } else { 4 }
+        let vx = if kind == "shulker_bullet" { 3 } else { 0 }
+        rig.console("summon {kind} {x} -56.5 {z} \{NoGravity:1b,Motion:[{vx}d,0d,0d],Owner:[I;83,2,3,{owner}],Tags:[\"shot{z}\"]\}")
+    }
+    rig.tick_n(2)
+    for (kind, z, _) in lanes {
+        rig.console("tp @e[tag=ball{z}] 6 -57 {z}")
+        if kind != "shulker_bullet" {
+            rig.console("data merge entity @e[tag=shot{z},limit=1] \{Motion:[3d,0d,0d]\}")
+        }
+    }
+    before_delivery(mut rig)
+    for (_, z, _) in lanes {
+        check(answer(mut rig, "data get entity @e[tag=ball{z},limit=1] Motion").ends_with("[0.0d, 0.0d, 0.0d]"), "early redirect at {z}")
+    }
+    rig.console("tp @e[tag=aim] 8 -60 -5 180 0")
+    rig.console("execute in minecraft:the_nether run tp @e[tag=depart] 0 65 0")
+    check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 0 if entity @e[tag=depart,distance=..2]").contains("Test passed"), "shooter did not leave")
+    rig.console(#"summon pig 12 -60 -5 {NoAI:1b,Rotation:[0f,0f],UUID:[I;83,2,3,2]}"#)
+    rig.server.barrier()
+    for (kind, z, by) in lanes {
+        let motion = answer(mut rig, "data get entity @e[tag=ball{z},limit=1] Motion")
+        let owner = answer(mut rig, "data get entity @e[tag=ball{z},limit=1] Owner")
+        let expected = if kind == "shulker_bullet" { "[1.0d, 0.0d, 0.0d]" } else if by == 2 { "[0.0d, 0.0d, 0.0d]" } else { "[0.0d, 0.0d, 1.0d]" }
+        check(motion.ends_with(expected) and owner.ends_with("[I; 83, 2, 3, {by}]"), "{threads} {kind} at {z}: {motion} {owner}")
     }
     stopped(mut rig)
 }
@@ -127,15 +219,23 @@ fn aura(v: Vanilla, rsa: RsaKey, threads: usize, kind: str) {
 pub fn main() {
     let original = unsafe { workers() }
     let v = load_vanilla_data()
-    let altered = with_criteria(v, [("source", #"{criteria:{hit:{trigger:"minecraft:effects_changed",conditions:{source:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["caster"]}}}}}},requirements:[["hit"]]}"#)])
+    let altered = with_criteria(v, [
+        ("source", #"{criteria:{hit:{trigger:"minecraft:effects_changed",conditions:{source:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["caster"]}}}}}},requirements:[["hit"]]}"#),
+        ("shot", #"{criteria:{hit:{trigger:"minecraft:effects_changed",conditions:{source:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["projectile"]}}}}}},requirements:[["hit"]]}"#),
+    ])
     let rsa = RsaKey.generate(1024)
     for threads in [1usize, 4usize] {
         set_workers(threads)
+        let local = ties(v, rsa, threads, false)
+        let mixed = ties(v, rsa, threads, true)
+        check(local == mixed and local == [14.0f32, 20.0f32, 17.0f32, 20.0f32, 14.0f32, 20.0f32, 17.0f32, 20.0f32], "{threads} tied impacts: {local} vs {mixed}")
+        redirects(v, rsa, threads)
         bounced(v, rsa, threads)
         last_dose(v, rsa, threads, false)
         last_dose(v, rsa, threads, true)
         for kind in ["splash_potion", "wither_skull", "shulker_bullet"] {
-            thrown(altered, rsa, threads, kind)
+            thrown(altered, rsa, threads, kind, false)
+            thrown(altered, rsa, threads, kind, true)
         }
         for kind in ["warden", "elder_guardian"] {
             aura(altered, rsa, threads, kind)
