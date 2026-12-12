@@ -1,0 +1,254 @@
+/// Parity checks for `world.inside`'s lazy visited set and single-cell paths: exact block read
+/// order, `Inside` records, cursors, debug intersections, step budget, and edge coordinates.
+module test.inside_walk_cost
+
+import java.long_set.{LongOpenHashSet}
+import registry.registries.{Registries, builtin_registries}
+import test.support.fluids.{with_fluid_tags}
+import world.chunk.{AIR_STATE, BlockStates}
+import world.collision.{Aabb, CollisionBlocks}
+import world.inside.{Inside, Movement, box_clip, fluid_met, inside_shape, inside_told_by, intersected, swept_into}
+import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
+
+struct RecordingWorld {
+    states: Map<(i32, i32, i32), u32>
+    tx: Sender<(i32, i32, i32)>
+}
+
+impl CollisionBlocks for RecordingWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        var tx = self.tx.share()
+        tx.send((x, y, z))
+        return some(self.states.get((x, y, z)) ?? AIR_STATE)
+    }
+}
+
+fn drain(rx: mut Receiver<(i32, i32, i32)>) -> List<(i32, i32, i32)> {
+    var out = List<(i32, i32, i32)>()
+    while let p = rx.next() {
+        out.push(p)
+    }
+    return out
+}
+
+fn box_at(x: f64, y: f64, z: f64, width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?) -> Aabb {
+    if let (x0, y0, z0, x1, y1, z1) = shape {
+        return Aabb { min_x: x + x0, min_y: y + y0, min_z: z + z0, max_x: x + x1, max_y: y + y1, max_z: z + z1 }
+    }
+    let half = f64(width / 2.0f32)
+    return Aabb { min_x: x - half, min_y: y, min_z: z - half, max_x: x + half, max_y: y + f64(high), max_z: z + half }
+}
+
+fn pos_key(x: i32, y: i32, z: i32) -> i64 {
+    return ((i64(x) & 0x3FFFFFF) << 38) | ((i64(z) & 0x3FFFFFF) << 12) | (i64(y) & 0xFFF)
+}
+
+fn ref_center_hits(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, from: (f64, f64, f64), to: (f64, f64, f64)) -> bool {
+    let (fx, fy, fz) = from
+    if fx >= x0 and fx <= x1 and fy >= y0 and fy <= y1 and fz >= z0 and fz <= z1 {
+        return true
+    }
+    return box_clip(x0, y0, z0, x1, y1, z1, from, to) != none
+}
+
+fn ref_walk<B: CollisionBlocks>(f: Facts, blocks: B, from: (f64, f64, f64), to: (f64, f64, f64), width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?, fall: f64, visited: mut LongOpenHashSet, most: i32, out: mut List<Inside>, debug: bool, seen: mut List<(BlockPos, i32)>) -> i32 {
+    let (tx, ty, tz) = to
+    let (fx, fy, fz) = from
+    let target = box_at(tx, ty, tz, width, high, shape).deflate(f64(1.0e-5f32))
+    let start = box_at(fx, fy, fz, width, high, shape)
+    let (dx, dy, dz) = (tx - fx, ty - fy, tz - fz)
+    let far = dx * dx + dy * dy + dz * dz > 0.9999900000002526 * 0.9999900000002526
+    var last = 0
+    var walked = intersected(from, to, target)
+    let first = out.len()
+    var groups = List<usize>()
+    for m in walked.met {
+        if m.step >= most {
+            walked.ends[m.group] = (m.x, m.y, m.z)
+            break
+        }
+        let (x, y, z, step) = (m.x, m.y, m.z, m.step)
+        last = step
+        let state = blocks.collision_state(x, y, z) ?? 0
+        if f.is_air(state) {
+            if debug {
+                seen.push((BlockPos { x: x, y: y, z: z }, 2))
+            }
+            continue
+        }
+        var block = true
+        var center = false
+        if let boxes = inside_shape(f, state, fall) {
+            block = swept_into(start, dx, dy, dz, boxes, x, y, z)
+            if block {
+                for b in boxes {
+                    if ref_center_hits(f64(x) + b.min_x, f64(y) + b.min_y, f64(z) + b.min_z, f64(x) + b.max_x, f64(y) + b.max_y, f64(z) + b.max_z, from, to) {
+                        center = true
+                        break
+                    }
+                }
+            }
+        } else {
+            center = ref_center_hits(f64(x), f64(y), f64(z), f64(x + 1), f64(y + 1), f64(z + 1), from, to)
+        }
+        let fluid = fluid_met(f, blocks, state, x, y, z, start, dx, dy, dz)
+        if (block or fluid) and visited.add(pos_key(x, y, z)) {
+            let precise = far or target.intersects(f64(x), f64(y), f64(z), f64(x + 1), f64(y + 1), f64(z + 1))
+            out.push(Inside { x: x, y: y, z: z, state: state, step: step, block: block, fluid: fluid, precise: precise, cursor: (x, y, z), met: seen.len(), center_inside: center })
+            groups.push(m.group)
+            if debug {
+                seen.push((BlockPos { x: x, y: y, z: z }, if fluid { 1 } else { 0 }))
+            }
+        }
+    }
+    for i in 0..groups.len() {
+        out[first + i].cursor = walked.ends[groups[i]]
+    }
+    return last + 1
+}
+
+fn ref_inside_walk<B: CollisionBlocks>(f: Facts, blocks: B, moves: List<Movement>, width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?, fall: f64, debug: bool) -> (List<Inside>, List<(BlockPos, i32)>) {
+    var out = List<Inside>()
+    var met = List<(BlockPos, i32)>()
+    var visited = LongOpenHashSet.new()
+    for mv in moves {
+        let (fx, fy, fz) = mv.from
+        let (tx, ty, tz) = mv.to
+        let (dx, dy, dz) = (tx - fx, ty - fy, tz - fz)
+        var left = 16
+        if let (ax, _, az) = mv.asked {
+            if dx * dx + dy * dy + dz * dz > 0.0 {
+                let order: List<i32> = if ax.abs() < az.abs() { [1, 2, 0] } else { [1, 0, 2] }
+                var px = fx
+                var py = fy
+                var pz = fz
+                for axis in order {
+                    let along = if axis == 0 { dx } else if axis == 1 { dy } else { dz }
+                    if along != 0.0 {
+                        let (nx, ny, nz) = if axis == 0 { (px + along, py, pz) } else if axis == 1 { (px, py + along, pz) } else { (px, py, pz + along) }
+                        left -= ref_walk(f, blocks, (px, py, pz), (nx, ny, nz), width, high, shape, fall, mut visited, left, mut out, debug, mut met)
+                        px = nx
+                        py = ny
+                        pz = nz
+                    }
+                }
+            } else {
+                left -= ref_walk(f, blocks, mv.from, mv.to, width, high, shape, fall, mut visited, 16, mut out, debug, mut met)
+            }
+        } else {
+            left -= ref_walk(f, blocks, mv.from, mv.to, width, high, shape, fall, mut visited, 16, mut out, debug, mut met)
+        }
+        if left <= 0 {
+            _ = ref_walk(f, blocks, mv.to, mv.to, width, high, shape, fall, mut visited, 1, mut out, debug, mut met)
+        }
+    }
+    return (out, met)
+}
+
+fn inside_eq(a: Inside, b: Inside) -> bool {
+    return a.x == b.x and a.y == b.y and a.z == b.z and a.state == b.state and a.step == b.step and a.block == b.block and a.fluid == b.fluid and a.precise == b.precise and a.cursor == b.cursor and a.met == b.met and a.center_inside == b.center_inside
+}
+
+fn check_case(name: str, f: Facts, states: Map<(i32, i32, i32), u32>, moves: List<Movement>, width: f32, high: f32, shape: (f64, f64, f64, f64, f64, f64)?, fall: f64) {
+    for debug in [false, true] {
+        var rx1 = Receiver<(i32, i32, i32)>()
+        let w1 = RecordingWorld { states: states.copy(), tx: rx1.sender() }
+        let (got_inside, got_told) = inside_told_by(f, w1, moves.copy(), width, high, shape, fall, debug)
+        let got_reads = drain(mut rx1)
+
+        var rx2 = Receiver<(i32, i32, i32)>()
+        let w2 = RecordingWorld { states: states.copy(), tx: rx2.sender() }
+        let (want_inside, want_met) = ref_inside_walk(f, w2, moves.copy(), width, high, shape, fall, debug)
+        let want_reads = drain(mut rx2)
+
+        if got_reads != want_reads {
+            panic("{name} (debug={debug}): reads differ: got {got_reads.len()} vs want {want_reads.len()}")
+        }
+        if got_inside.len() != want_inside.len() {
+            panic("{name} (debug={debug}): inside len differs: got {got_inside.len()} vs want {want_inside.len()}")
+        }
+        for i in 0..got_inside.len() {
+            if not inside_eq(got_inside[i], want_inside[i]) {
+                panic("{name} (debug={debug}): inside[{i}] differs")
+            }
+        }
+        if got_told.met != want_met {
+            panic("{name} (debug={debug}): debug met differs: got {got_told.met.len()} vs want {want_met.len()}")
+        }
+    }
+}
+
+pub fn main() {
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let blocks = r.builtin[r.find_builtin(String("block"))!].copy()
+    let fluids = with_fluid_tags(r.builtin[r.find_builtin(String("fluid"))!].copy())
+    let f = Facts.new(blocks, fluids, BlockStates.new([1], [1], 1))!
+
+    let cobweb = f.default_state(f.block_named(String("minecraft:cobweb"))!)
+    let fire = f.default_state(f.block_named(String("minecraft:fire"))!)
+    let water = f.default_state(f.block_named(String("minecraft:water"))!)
+    let lava = f.default_state(f.block_named(String("minecraft:lava"))!)
+    let portal = f.default_state(f.block_named(String("minecraft:end_portal"))!)
+    let tripwire = f.default_state(f.block_named(String("minecraft:tripwire"))!)
+    let snow = f.default_state(f.block_named(String("minecraft:powder_snow"))!)
+    let cauldron = f.default_state(f.block_named(String("minecraft:water_cauldron"))!)
+
+    var states = Map<(i32, i32, i32), u32>()
+    states.insert((0, 0, 0), cobweb)
+    states.insert((1, 0, 0), fire)
+    states.insert((2, 0, 0), water)
+    states.insert((3, 0, 0), lava)
+    states.insert((4, 0, 0), portal)
+    states.insert((5, 0, 0), tripwire)
+    states.insert((6, 0, 0), snow)
+    states.insert((7, 0, 0), cauldron)
+    states.insert((2, 1, 0), water)
+    states.insert((0, 1, 0), fire)
+    states.insert((30000005, 0, 0), cobweb)
+
+    // 1. Stationary single-cell air (no asked, and asked with zero actual move).
+    check_case("still_air_none", f, states, [Movement { from: (0.5, -60.0, 0.5), to: (0.5, -60.0, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("still_air_asked_zero", f, states, [Movement { from: (0.5, -60.0, 0.5), to: (0.5, -60.0, 0.5), asked: some((0.0, -0.04, 0.0)) }], 0.25f32, 0.25f32, none, 0.0)
+
+    // 2. Stationary single-cell non-air across full, partial-shape, and fluid blocks.
+    check_case("still_cobweb", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (0.5, 0.1, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("still_water", f, states, [Movement { from: (2.5, 0.1, 0.5), to: (2.5, 0.1, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("still_lava", f, states, [Movement { from: (3.5, 0.1, 0.5), to: (3.5, 0.1, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("still_portal_hit", f, states, [Movement { from: (4.5, 0.4, 0.5), to: (4.5, 0.4, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("still_portal_miss", f, states, [Movement { from: (4.5, 0.05, 0.5), to: (4.5, 0.05, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("still_tripwire", f, states, [Movement { from: (5.5, 0.1, 0.5), to: (5.5, 0.1, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("still_snow_fall0", f, states, [Movement { from: (6.5, 0.92, 0.5), to: (6.5, 0.92, 0.5) }], 0.25f32, 0.05f32, none, 0.0)
+    check_case("still_snow_fall3", f, states, [Movement { from: (6.5, 0.92, 0.5), to: (6.5, 0.92, 0.5) }], 0.25f32, 0.05f32, none, 3.0)
+    check_case("still_cauldron", f, states, [Movement { from: (7.5, 0.2, 0.5), to: (7.5, 0.2, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+
+    // 3. Tiny displacement below epsilon with asked=none vs asked=some (must split axes when asked!).
+    check_case("tiny_move_none", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (0.5 + 1.0e-6, 0.1, 0.5 + 1.0e-6) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("tiny_move_asked", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (0.5 + 1.0e-6, 0.1 + 1.0e-6, 0.5 + 1.0e-6), asked: some((1.0, 0.0, 2.0)) }], 0.25f32, 0.25f32, none, 0.0)
+
+    // 4. Stationary multi-cell boxes, custom shape, and negative dimensions.
+    check_case("still_multi_cow", f, states, [Movement { from: (0.5, 0.0, 0.5), to: (0.5, 0.0, 0.5) }], 0.9f32, 1.4f32, none, 0.0)
+    check_case("still_straddle", f, states, [Movement { from: (1.0, 0.0, 0.0), to: (1.0, 0.0, 0.0) }], 0.9f32, 1.4f32, none, 0.0)
+    check_case("still_custom_shape", f, states, [Movement { from: (0.5, 0.0, 0.5), to: (0.5, 0.0, 0.5) }], 0.0f32, 0.0f32, some((-0.2, 0.1, -0.2, 0.2, 0.4, 0.2)), 0.0)
+    check_case("still_negative_dim", f, states, [Movement { from: (0.5, 0.2, 0.5), to: (0.5, 0.2, 0.5) }], -0.5f32, -0.5f32, none, 0.0)
+
+    // 5. Moving single-cell interior stretches (air, non-air, axis-aligned, diagonal, far inside one cell).
+    check_case("move_single_air", f, states, [Movement { from: (0.3, -59.5, 0.3), to: (0.7, -59.2, 0.6), asked: some((0.4, 0.3, 0.3)) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("move_single_cobweb", f, states, [Movement { from: (0.3, 0.1, 0.3), to: (0.6, 0.4, 0.6), asked: some((0.1, 0.3, 0.3)) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("move_single_water", f, states, [Movement { from: (2.3, 0.1, 0.3), to: (2.6, 0.4, 0.6) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("move_single_far_diag", f, states, [Movement { from: (0.15, 0.1, 0.15), to: (0.85, 0.8, 0.85) }], 0.05f32, 0.05f32, none, 0.0)
+
+    // 6. Boundary edges and large coordinates that must fall back to `intersected`.
+    check_case("edge_exact_int_from", f, states, [Movement { from: (0.125, 0.0, 0.5), to: (0.125, 0.5, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("edge_near_zero", f, states, [Movement { from: (0.5, 0.0, 0.5), to: (0.5, 0.0 + 1.0e-4, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("edge_large_coord", f, states, [Movement { from: (30000005.3, 0.1, 0.3), to: (30000005.6, 0.2, 0.5) }], 0.25f32, 0.25f32, none, 0.0)
+
+    // 7. Multi-axis asked order ties and negatives, multi-move dedup, and 16-step budget exhaustion.
+    check_case("asked_x_less_z", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (2.5, 1.1, 1.5), asked: some((0.5, 1.0, -2.0)) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("asked_x_eq_z", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (2.5, 1.1, 1.5), asked: some((-1.0, 1.0, 1.0)) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("multi_move_dedup", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (0.5, 0.1, 0.5) }, Movement { from: (0.4, 0.1, 0.4), to: (0.6, 0.2, 0.6), asked: some((0.2, 0.1, 0.2)) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("budget_exhausted", f, states, [Movement { from: (0.5, 0.1, 0.5), to: (20.5, 0.1, 2.5), asked: some((20.0, 0.0, 2.0)) }], 0.25f32, 0.25f32, none, 0.0)
+    check_case("empty_moves", f, states, List<Movement>(), 0.25f32, 0.25f32, none, 0.0)
+
+    println("ok")
+}
