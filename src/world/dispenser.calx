@@ -8,7 +8,7 @@ import random.source.{RandomSource}
 import world.attributes.{broken, slot_names}
 import world.block_entity_ticks.{BEE_RELEASED, empty_hive}
 import world.block_facts.{place_sound_names, place_sound_pitches, place_sound_volumes}
-import world.block_level.{BlockLevel, update_output_signal}
+import world.block_level.{BlockLevel, PendingShear, update_output_signal}
 import world.block_updates.{fire_state}
 import world.block_use.{item_stack, water_bottle, water_potion}
 import world.boat.{is_boat_kind}
@@ -17,7 +17,7 @@ import world.bucket.{Poured, empty_contents, pickup_block}
 import world.collision.{Aabb}
 import world.containers.{items_at}
 import world.digging.{java_int, with_damage}
-import world.drops.{DropLevel, interaction_drops, pop_resource}
+import world.drops.{DropLevel, interaction_drops, loot_too_deep, pop_resource}
 import world.event_source.{EventSource}
 import world.game_events.{post}
 import world.golem_building.{can_spawn_golem, can_spawn_wither, check_wither_spawn}
@@ -27,6 +27,7 @@ import world.loot.{item_filtered_value}
 import world.menu.{count_of, same_components, with_count}
 import world.minecart.{is_minecart_kind}
 import world.placing.{component_of, direction_segment, sound_id_of, stack_item}
+import world.pos.{BlockPos}
 import world.rails.{is_rail, rail_shape}
 import worldgen.access.{BlockAccess}
 import worldgen.facts.{DOWN, EAST, Facts, NORTH, SOUTH, UP, WEST, direction_name, opposite, step_x, step_y, step_z}
@@ -43,6 +44,7 @@ pub const DISPENSER_FAIL: i32 = 1001
 // and plays failure sound; Failure continues to the next behavior in the list.
 enum DispenseResult {
     Success(Tag?)
+    Shear(i32)
     StoppingFailure
     Failure
 }
@@ -89,8 +91,12 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
     let stack = level.adventure_marked(slots[at].copy()) ?? Tag.End
     let front = facing(f, state)
     let behaviors = resolve_behaviors(level, stack, dropper)
-    let left = try run_behaviors(e, mut level, x, y, z, front, stack, behaviors, mut slots, at)
-    slots[at] = left
+    if try run_behaviors(e, mut level, x, y, z, front, stack, behaviors, mut slots, at) {
+        try store_slots(f, mut level, state, x, y, z, slots)
+    }
+}
+
+fn store_slots<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, slots: List<Tag?>) ! Thrown {
     var items = List<Tag>()
     for i in 0usize..9 {
         let s = slots[i].copy() else continue
@@ -237,8 +243,8 @@ fn fallback_behaviors(stack: Tag, dropper: bool) -> List<Tag> {
 }
 
 // `DispenseBehavior.dispense`: runs each behavior in order until one returns Success or
-// StoppingFailure; if none stops, plays default failure sound + default animation.
-fn run_behaviors<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, behaviors: List<Tag>, slots: mut List<Tag?>, at: usize) -> Tag? ! Thrown {
+// StoppingFailure; returns false when the server must finish the slot instead.
+fn run_behaviors<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, behaviors: List<Tag>, slots: mut List<Tag?>, at: usize) -> bool ! Thrown {
     for b in behaviors {
         let Tag.Compound(cfg) = b else continue
         let kind = if cfg.contains("type") {
@@ -254,19 +260,26 @@ fn run_behaviors<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env,
             DispenseResult.Success(remaining) => {
                 play_animation(mut level, x, y, z, front, kind.copy())
                 play_success_sound(mut level, x, y, z, front, kind, cfg)
-                return remaining
+                slots[at] = remaining
+                return true
+            },
+            DispenseResult.Shear(id) => {
+                level.add_shear(id, PendingShear { pos: BlockPos { x: x, y: y, z: z }, front: front, slot: at, tool: stack.copy() })
+                return false
             },
             DispenseResult.StoppingFailure => {
                 play_animation(mut level, x, y, z, front, kind.copy())
                 play_failure_sound(mut level, x, y, z, kind)
-                return some(stack.copy())
+                slots[at] = some(stack.copy())
+                return true
             },
             DispenseResult.Failure => {},
         }
     }
     level.level_event(DISPENSER_FAIL, x, y, z, 0)
     level.level_event(DISPENSER_SMOKE, x, y, z, front)
-    return some(stack.copy())
+    slots[at] = some(stack.copy())
+    return true
 }
 
 fn play_animation<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, front: i32, kind: String) {
@@ -405,7 +418,15 @@ fn execute_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, l
             return DispenseResult.Failure
         }
         let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
-        let (done, left) = try level.dispense_transform(e, transformer_id, stack, tx, ty, tz, opposite(front))
+        let (done, left) = match level.dispense_transform(e, transformer_id, stack, tx, ty, tz, opposite(front)) {
+            ok(result) => result,
+            err(thrown) => {
+                if thrown == loot_too_deep() {
+                    return DispenseResult.StoppingFailure
+                }
+                fail thrown
+            },
+        }
         return if done { DispenseResult.Success(left) } else { DispenseResult.Failure }
     }
     if kind == "minecraft:brush_armadillo" {
@@ -796,8 +817,9 @@ fn exec_shear<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
     let target = try level.state(f, tx, ty, tz)
     let hive = f.in_set(target, f.tag("minecraft:beehives")) and f.is_a(f.block(target), "BeehiveBlock")
     if hive and (f.get_int(target, "honey_level") ?? 0) >= 5 {
+        let batch = interaction_drops(f, mut level, String("minecraft:harvest/beehive"), target, tx, ty, tz, stack.copy()) else return DispenseResult.StoppingFailure
         level.play_sound_at(f64(tx) + 0.5, f64(ty) + 0.5, f64(tz) + 0.5, String("block.beehive.shear"), 1.0f32, 1.0f32)
-        for dropped in interaction_drops(f, mut level, String("minecraft:harvest/beehive"), target, tx, ty, tz, stack.copy()) {
+        for dropped in batch {
             pop_resource(mut level, tx, ty, tz, dropped.copy())
         }
         let tags = level.block_entity_tag(tx, ty, tz)
@@ -816,12 +838,28 @@ fn exec_shear<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
             return DispenseResult.Success(worn(f, mut level, stack))
         }
         if ts[idx].ready {
-            level.add_shear(ts[idx].id, stack.copy())
-            try dispensed_event(f, mut level, "minecraft:shear", tx, ty, tz)
-            return DispenseResult.Success(worn(f, mut level, stack))
+            return DispenseResult.Shear(ts[idx].id)
         }
     }
     return DispenseResult.Failure
+}
+
+/// Resume the dispenser before another block tick can change its slot.
+pub fn finish_shear<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, shear: PendingShear, success: bool) ! Thrown {
+    let (x, y, z) = (shear.pos.x, shear.pos.y, shear.pos.z)
+    let front = shear.front
+    if not success {
+        level.level_event(DISPENSER_SMOKE, x, y, z, front)
+        level.level_event(DISPENSER_FAIL, x, y, z, 0)
+        return
+    }
+    let state = try level.state(f, x, y, z)
+    var slots = items_at(level, x, y, z, 9)
+    try dispensed_event(f, mut level, "minecraft:shear", x + step_x(front), y + step_y(front), z + step_z(front))
+    slots[shear.slot] = worn(f, mut level, shear.tool)
+    level.level_event(DISPENSER_SMOKE, x, y, z, front)
+    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
+    try store_slots(f, mut level, state, x, y, z, slots)
 }
 
 fn is_portal<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32) -> bool ! Thrown {

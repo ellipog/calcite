@@ -164,7 +164,7 @@ import world.fangs.{EvokerFangs}
 import world.lightning.{BoltDue, LightningBolt}
 import world.omen_spawner.{OmenDue, OminousItemSpawner}
 import world.display.{BLOCK_DISPLAY, DISPLAY_UPDATE_INTERVAL, INTERACTION, INTERACTION_UPDATE_INTERVAL, ITEM_DISPLAY, MARKER, PROP_TRACKING_RANGE, Prop as PropEntity, TEXT_DISPLAY, air_state, prop_kind, prop_type}
-import world.dispenser.{shot_of}
+import world.dispenser.{finish_shear, shot_of}
 import world.leash.{Held, LeashStep, center as box_middle, lead_stack, leash_area}
 import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALLOWED, trident_item}
 import math.joml.{Quatf, Vec3f}
@@ -20853,28 +20853,24 @@ impl Network {
         let me = self.looted(con) else return
         let params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me) }
         self.sequences_to(d)
-        var changes = false
+        // All tables belong to one reward. Don't grant an earlier stack if a later
+        // one would make the player's save unreadable.
+        var batch = List<Tag?>()
         for t in tables {
-            match t {
-                Tag.Str(name) => {
-                    for s in self.roll_entity_loot_with(con, d, name.copy(), params.copy(), 0) {
-                        if let stack = s {
-                            if self.give_reward(mut con, stack) {
-                                changes = true
-                            }
-                        }
-                    }
-                },
-                Tag.Compound(_) => {
-                    for s in self.roll_inline_loot_with(con, d, t.copy(), params.copy()) {
-                        if let stack = s {
-                            if self.give_reward(mut con, stack) {
-                                changes = true
-                            }
-                        }
-                    }
-                },
-                _ => {},
+            let rolled = match t {
+                Tag.Str(name) => self.checked_loot_with(con, d, name.copy(), params, 0, PLAYER_STACK_DEPTH),
+                Tag.Compound(_) => self.roll_inline_loot_with(con, d, t, params),
+                _ => continue,
+            }
+            let stacks = rolled else return
+            batch.extend(stacks)
+        }
+        var changes = false
+        for s in batch {
+            if let stack = s {
+                if self.give_reward(mut con, stack) {
+                    changes = true
+                }
             }
         }
         if changes {
@@ -24766,8 +24762,12 @@ impl Network {
                 self.dispensed_brush(d, id, tool)
                 return none
             },
-            Dropped.Shear(id, tool) => {
-                self.dispensed_shear(d, id, tool)
+            Dropped.Shear(id, shear) => {
+                let env = self.levels[d].shared_env() else return none
+                let success = self.dispensed_shear(d, id, shear.tool)
+                if let err(thrown) = finish_shear(env.value.facts, mut self.levels[d], shear, success) {
+                    self.levels[d].unimplemented(thrown.message)
+                }
                 return none
             },
             Dropped.CrafterCrafted(x, y, z, at, grid) => {
@@ -25543,11 +25543,26 @@ impl Network {
     // be made at its height, then it's sheared; a snow golem's, its pumpkin off, then what it
     // drops rolled, `shearing/snow_golem`, to be made at its eyes. The sound goes first, then
     // each item, picked up after 10 ticks. A copper golem's antenna item comes off (CAL-653).
-    fn dispensed_shear(mut self, d: usize, id: i32, tool: Tag) {
+    fn dispensed_shear(mut self, d: usize, id: i32, tool: Tag) -> bool {
         var es = self.take_entities(d)
-        let taken = es.list.lend_mob(id)
-        self.put_entities(d, es)
-        var mob = taken else return
+        var mob = es.list.lend_mob(id) else {
+            self.put_entities(d, es)
+            return false
+        }
+        var batch = List<Tag?>()
+        if let name = shearing_table(mob.species) {
+            let params = self.shear_params(d, es.list, mob, name, some(tool.copy()), none)
+            self.put_entities(d, es)
+            let rolled = self.checked_entity_loot(d, name, params, 0, ENTITY_ITEM_DEPTH) else {
+                var back = self.take_entities(d)
+                back.list.give_back_mob(mob)
+                self.put_entities(d, back)
+                return false
+            }
+            batch = rolled
+        } else {
+            self.put_entities(d, es)
+        }
         let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         var drops = List<(Tag, f64, (f64, f64, f64)?)>()
         // A sulfur cube's, `SulfurCube.shear` (CAL-402): the block it held dropped at its top,
@@ -25560,19 +25575,16 @@ impl Network {
                 ejected = true
             }
         }
-        let params = LootParams { origin: some((mx, my, mz)), this_entity: true, this: some(mob.loot_entity()), has_tool: true, tool: some(tool.copy()) }
         if mob.species == MOOSHROOM {
             self.levels[d].play_from_entity(String("entity.mooshroom.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
             var given = self.take_entities(d)
             given.list.give_back_mob(mob)
             self.put_entities(d, given)
-            self.shear_mooshroom_out(d, id, some(tool.copy()))
-            return
+            return self.shear_mooshroom_out(d, id, batch)
         }
         if mob.species == SHEEP {
             self.levels[d].play_from_entity(String("entity.sheep.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
-            let p_shear = LootParams { origin: params.origin, this_entity: true, this: some(self.mob_table_asked(d, none, mob, String("minecraft:shearing/sheep"))), has_tool: true, tool: params.tool.copy() }
-            for s in self.roll_entity_loot(d, String("minecraft:shearing/sheep"), p_shear, 0) {
+            for s in batch {
                 if let stack = s {
                     for _ in 0..count_of(stack.copy()) {
                         let one = with_count(stack.copy(), 1) ?? stack.copy()
@@ -25584,8 +25596,7 @@ impl Network {
         } else if mob.species == BOGGED {
             self.levels[d].play_from_entity(String("entity.bogged.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
             let top = my + f64(mob.living.body.height)
-            let p_shear = LootParams { origin: params.origin, this_entity: true, this: some(self.mob_table_asked(d, none, mob, String("minecraft:shearing/bogged"))), has_tool: true, tool: params.tool.copy() }
-            for s in self.roll_entity_loot(d, String("minecraft:shearing/bogged"), p_shear, 0) {
+            for s in batch {
                 if let stack = s {
                     drops.push((stack.copy(), top, none))
                 }
@@ -25606,8 +25617,7 @@ impl Network {
             self.levels[d].play_from_entity(String("entity.snow_golem.shear"), id, mx, my, mz, BLOCKS_SOURCE, 1.0f32, 1.0f32, -1)
             mob.set_pumpkin(false)
             let top = my + f64(mob.living.body.eyes)
-            let p_shear = LootParams { origin: params.origin, this_entity: true, this: some(self.mob_table_asked(d, none, mob, String("minecraft:shearing/snow_golem"))), has_tool: true, tool: params.tool.copy() }
-            for s in self.roll_entity_loot(d, String("minecraft:shearing/snow_golem"), p_shear, 0) {
+            for s in batch {
                 if let stack = s {
                     drops.push((stack.copy(), top, none))
                 }
@@ -25638,6 +25648,7 @@ impl Network {
         if ejected {
             self.levels[d].play_sound_from_source(String("entity.sulfur_cube.eject"), mx, my, mz, NEUTRAL_SOURCE, 1.0f32, 1.0f32)
         }
+        return true
     }
 
     // `LivingEntity.onEquipItem` for the player putting `stack` in the equipment slot `worn`, a
@@ -48338,7 +48349,7 @@ impl Network {
     // what rode it and what it rode, and the mooshroom gone, its removal sent at once. The player
     // `con`, who sheared it, is out of the connections, so sees each of them here.
     fn shear_mooshroom(mut self, d: usize, id: i32, batch: List<Tag?>, con: mut Connection) {
-        let (made, _, x, y, z, h) = self.mooshroom_cow(d, id, none) else return
+        let (made, x, y, z, h) = self.mooshroom_cow(d, id) else return
         var c = made
         self.send_level_events_with(d, mut con)
         let rode = self.rider_over(d, id, mut c)
@@ -48377,15 +48388,15 @@ impl Network {
         }
     }
 
-    // `shear_mooshroom` of the mooshroom `id` of the level `d` by a dispenser's shears `tool`, no
+    // `shear_mooshroom` of the mooshroom `id` of the level `d` by a dispenser's shears, no
     // player out of the connections (CAL-378).
-    fn shear_mooshroom_out(mut self, d: usize, id: i32, tool: Tag?) {
-        let (made, params, x, y, z, h) = self.mooshroom_cow(d, id, tool) else return
+    fn shear_mooshroom_out(mut self, d: usize, id: i32, batch: List<Tag?>) -> bool {
+        let (made, x, y, z, h) = self.mooshroom_cow(d, id) else return false
         var c = made
         let rode = self.rider_over(d, id, mut c)
         self.levels[d].send_particle(String("explosion"), x, y + h * 0.5, z)
         self.send_level_events(d)
-        for s in self.roll_entity_loot(d, String("minecraft:shearing/mooshroom"), params, 0) {
+        for s in batch {
             if let stack = s {
                 for _ in 0..count_of(stack.copy()) {
                     let item_id = self.take_entity_id()
@@ -48406,12 +48417,13 @@ impl Network {
         let after = self.take_entities(d)
         let gone = self.gone_now(after, d, id)
         self.put_entities(d, gone)
+        return true
     }
 
-    // `shear_mooshroom`'s cow: the mooshroom `id` made a cow as `convertTo` makes it, with the
-    // shearing's loot parameters, where it is and its height. The explosion where its middle is
+    // `shear_mooshroom`'s cow: the mooshroom `id` made a cow as `convertTo` makes it, with
+    // where it is and its height. The explosion where its middle is
     // is the caller's, after its rider's gone over to the cow, `mooshroom_burst` (CAL-1119).
-    fn mooshroom_cow(mut self, d: usize, id: i32, tool: Tag?) -> (Mob, LootParams, f64, f64, f64, f64)? {
+    fn mooshroom_cow(mut self, d: usize, id: i32) -> (Mob, f64, f64, f64, f64)? {
         if not self.mob_facts_ready() {
             return none
         }
@@ -48443,14 +48455,13 @@ impl Network {
         self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
-        let params = LootParams { origin: some((x, y, z)), this_entity: true, this: some(old.loot_entity()), has_tool: true, tool: tool.copy() }
         let from = old.living.body.uuid
         var back = self.take_entities(d)
         back.list.give_back_mob(old)
         self.put_entities(d, back)
         var c = made else return none
         c.team = self.carry_team(from, c.living.body.uuid)
-        return some((c, params, x, y, z, h))
+        return some((c, x, y, z, h))
     }
 
     // The entity event 18 of the parent `parent` of the level `d` as it's bred,
@@ -77888,7 +77899,7 @@ impl Network {
 
     // `roll_inline_loot` while `con` is out of `self.connections`, lending `con` back for the roll
     // so `give_context` and `resolve_for_looted` read it (CAL-29).
-    fn roll_inline_loot_with(mut self, con: Connection, d: usize, table: Tag, given_params: LootParams) -> List<Tag?> {
+    fn roll_inline_loot_with(mut self, con: Connection, d: usize, table: Tag, given_params: LootParams) -> List<Tag?>? {
         let lent = self.lend_player(con)
         let out = self.roll_inline_loot(d, table, given_params)
         var back = con.copy()
@@ -77911,28 +77922,21 @@ impl Network {
         return out
     }
 
-    // Populates what the loot table `table` asks of a lent-out `mob` (when `self.entities[d]` is
-    // still in place), including related entities and optional out-of-list player `con` (CAL-29).
-    fn mob_table_asked(mut self, d: usize, con: Connection?, mob: Mob, table: String) -> LootEntity {
-        let base = mob.loot_entity()
-        let shared = self.levels[d].world_loot() else return base
-        let asks = asks_of(shared.value, Tag.Str(table.copy()))
-        if not entities_asked(asks) {
-            return base
+    // A snow golem's table sees it without its pumpkin, even though a refused
+    // roll must leave it on. Both players and dispensers use the same snapshot.
+    fn shear_params(mut self, d: usize, list: Entities, mob: Mob, name: String, tool: Tag?, con: Connection?) -> LootParams {
+        let entity = if mob.species == SNOW_GOLEM {
+            var bare = mob.copy()
+            bare.set_pumpkin(false)
+            self.mob_table_asked_in(d, list, bare, bare.loot_entity(), name, con)
+        } else {
+            self.mob_table_asked_in(d, list, mob, mob.loot_entity(), name, con)
         }
-        let out = mob_asked(mob, base, asks.copy())
-        var extra = List<(i32, LootEntity)>()
-        if asks.related {
-            if let c = con {
-                if let e = self.looted(c) {
-                    extra.push((c.player.entity_id, self.player_asked_of(c, e, asks.copy())))
-                }
-            }
-        }
-        return self.lent_related(d, out, mob.living.body, mob.target, true, asks, extra)
+        return LootParams { origin: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), this_entity: true, this: some(entity), has_tool: true, tool: tool.copy() }
     }
 
-    // `mob_table_asked` with the level's entities `list` in hand (CAL-29).
+    // What the table asks of a lent-out mob, including related entities and any
+    // out-of-list player, with the level's entities `list` in hand (CAL-29).
     fn mob_table_asked_in(mut self, d: usize, list: Entities, mob: Mob, base: own LootEntity, table: String, con: Connection?) -> LootEntity {
         let shared = self.levels[d].world_loot() else return base
         let asks = asks_of(shared.value, Tag.Str(table.copy()))
@@ -77954,8 +77958,8 @@ impl Network {
     // `getRandomItems` of the table `table` given in full, as `roll_entity_loot` rolls one of the
     // world's (CAL-497): from its own `random_sequence` where it names one, else the level's
     // random.
-    fn roll_inline_loot(mut self, d: usize, table: Tag, given_params: LootParams) -> List<Tag?> {
-        var out = List<Tag?>()
+    fn roll_inline_loot(mut self, d: usize, table: Tag, given_params: LootParams) -> List<Tag?>? {
+        var out: List<Tag?>? = some(List<Tag?>())
         let shared = self.levels[d].world_loot() else return out
         let env = self.levels[d].shared_env() else return out
         let Env { facts: f, .. } = env.value
@@ -77979,14 +77983,14 @@ impl Network {
                     return out
                 }
                 let lent_maps = self.maps_acquire(d)
-                out = roll_exploring(shared.value, f, mut self.levels[d], mut random, params, table.copy(), none, mut missing)
+                out = checked_roll(shared.value, f, mut self.levels[d], mut random, params, table.copy(), none, mut missing, PLAYER_STACK_DEPTH)
                 self.maps_release(d, lent_maps)
                 self.levels[d].give_back_sequence(name, random)
             },
             none => {
                 var random = self.levels[d].lend_level_random()
                 let lent_maps = self.maps_acquire(d)
-                out = roll_exploring(shared.value, f, mut self.levels[d], mut random, params, table.copy(), none, mut missing)
+                out = checked_roll(shared.value, f, mut self.levels[d], mut random, params, table.copy(), none, mut missing, PLAYER_STACK_DEPTH)
                 self.maps_release(d, lent_maps)
                 self.levels[d].give_back_level_random(random)
             },
@@ -78600,26 +78604,10 @@ impl Network {
         // point, but reject before sounds, wear, game events or a mooshroom conversion.
         var batch = List<Tag?>()
         if done.shorn or done.dropped != none {
-            let table = if let laid = done.dropped { some(laid.table.copy()) } else {
-                match mob.species {
-                    SHEEP => some(String("minecraft:shearing/sheep")),
-                    BOGGED => some(String("minecraft:shearing/bogged")),
-                    SNOW_GOLEM => some(String("minecraft:shearing/snow_golem")),
-                    MOOSHROOM => some(String("minecraft:shearing/mooshroom")),
-                    _ => none,
-                }
-            }
+            let table = if let laid = done.dropped { some(laid.table.copy()) } else { shearing_table(mob.species) }
             if let name = table {
                 let staged = if done.shorn {
-                    // A snow golem's table sees it without its pumpkin.
-                    let entity = if mob.species == SNOW_GOLEM {
-                        var bare = mob.copy()
-                        bare.set_pumpkin(false)
-                        self.mob_table_asked_in(d, es.list, bare, bare.loot_entity(), name.copy(), some(con.copy()))
-                    } else {
-                        self.mob_table_asked_in(d, es.list, mob, mob.loot_entity(), name.copy(), some(con.copy()))
-                    }
-                    let params = LootParams { origin: some((mob.living.body.x, mob.living.body.y, mob.living.body.z)), this_entity: true, this: some(entity), has_tool: true, tool: held.copy() }
+                    let params = self.shear_params(d, es.list, mob, name, held, some(con.copy()))
                     self.checked_loot_with(con, d, name, params, 0, ENTITY_ITEM_DEPTH)
                 } else {
                     // The brushing player's sight ray and relations need the whole list,
@@ -115113,6 +115101,16 @@ fn player_push(con: mut Connection, xa: f64, ya: f64, za: f64) {
         con.player.vy = con.player.vy + ya
         con.player.vz = con.player.vz + za
         con.player.needs_sync = true
+    }
+}
+
+fn shearing_table(species: i32) -> String? {
+    return match species {
+        SHEEP => some(String("minecraft:shearing/sheep")),
+        BOGGED => some(String("minecraft:shearing/bogged")),
+        SNOW_GOLEM => some(String("minecraft:shearing/snow_golem")),
+        MOOSHROOM => some(String("minecraft:shearing/mooshroom")),
+        _ => none,
     }
 }
 

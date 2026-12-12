@@ -25,6 +25,7 @@ import storage.regions.{RegionStorage, unpack_root}
 import storage.world.{read_gzipped}
 import test.support.hostile.{Rig, Vanilla, answer, click_slot, load_vanilla_data, open_server, packet, stopped, use_item, use_on, with_registries}
 import world.advancements.{Advancement, Advancements}
+import world.containers.{slots_of}
 import world.digging.{START_DESTROY_BLOCK}
 import world.drops.{set_stack_component}
 import world.inventory.{EnderChest, Inventory}
@@ -299,7 +300,72 @@ fn saved_entities(folder: String) -> EntityChunk {
     return EntityChunk.read(pos, root, mut lines)
 }
 
-fn loot_tables(v: Vanilla, empty: bool = false) -> Vanilla {
+fn reward_tables(v: Vanilla) -> Vanilla {
+    var regs = v.registries.value.copy()
+    let place = regs.find_reloadable("loot_table")!
+    let first = #"{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"}]}]}"#
+    let second = #"{random_sequence:"test:reward",pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond",modifier:#{copy_raw(0)}}]}]}"#
+    let named = #"["minecraft:chests/simple_dungeon","minecraft:chests/abandoned_mineshaft"]"#
+    for (name, table) in [("simple_dungeon", String(first)), ("abandoned_mineshaft", second.copy())] {
+        let id = regs.reloadable[place].id_named("minecraft:chests/{name}")!
+        var bytes = List<u8>()
+        parse(table)!.write_any(mut bytes)!
+        regs.reloadable[place].contents[usize.wrap(id)] = bytes
+    }
+    let at = regs.find_reloadable("advancement")!
+    for (kind, tables) in [("named", String(named)), ("inline", "[{first},{second}]")] {
+        let adv = parse(#"{criteria:{used:{trigger:"minecraft:impossible"}},requirements:[["used"]],rewards:{loot:#{tables}}}"#)!
+        var bytes = List<u8>()
+        adv.write_any(mut bytes)!
+        regs.reloadable[at].add(Identifier.parse("test:{kind}")!, none)
+        regs.reloadable[at].contents.push(bytes)
+    }
+    var out = with_registries(v, regs)
+    out.advancements = Shared(Advancements.of_unchecked(out.registries.value))
+    out.world.advancements = some(out.advancements.copy())
+    return out
+}
+
+fn reward_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, kind: str, extra: i32, overflow: bool = false) {
+    let folder = "build/test_reward_{kind}_{extra}_{overflow}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    // custom_data.v adds one level. The first table's coal must not be
+    // granted when the second table would reach depth 513.
+    inv.items[0] = some(stack("stone", 507 + extra))
+    if overflow {
+        for i in 2usize..inv.items.len() {
+            inv.items[i] = some(parse(#"{id:"minecraft:dirt",count:64}"#)!)
+        }
+    }
+    seed(folder, inv, EnderChest.empty())
+    _ = rig.join("Tester")
+    rig.console("gamemode survival Tester")
+    rig.console("advancement grant Tester only test:{kind}")
+    awarded(mut rig, kind, true)
+    if extra != 0 {
+        assert(answer(mut rig, "execute unless data entity Tester Inventory[1]").contains("Test passed"), "{folder}: partial grant")
+    }
+    stopped(mut rig)
+    var again = saving(v, rsa, folder, false)
+    _ = again.join("Tester")
+    stopped(mut again)
+    let saved = player(folder)
+    if extra == 0 {
+        inv.items[1] = some(parse(#"{id:"minecraft:coal",count:1}"#)!)
+        var custom = JavaHashMap<String, Tag>()
+        custom.insert("v", codecs.component(inv.items[0]!, "test:raw")!)
+        let reward = set_stack_component(codecs, parse(#"{id:"minecraft:diamond",count:1}"#)!, "minecraft:custom_data", Tag.Compound(custom))
+        if overflow {
+            assert(saved["calcite:pending_returns"] == Tag.List([reward]), "{folder}: player-only reward cannot drop")
+        } else {
+            inv.items[2] = some(reward)
+        }
+    }
+    assert(Inventory.read(saved, codecs).items == inv.items and saved.contains("calcite:pending_returns") == overflow, "{folder}: wrong saved batch")
+}
+
+fn loot_tables(v: Vanilla, empty: bool = false, pack_tool: bool = false) -> Vanilla {
     var regs = v.registries.value.copy()
     let place = regs.find_reloadable("loot_table")!
     let tool = #"{type:"minecraft:item",name:"minecraft:diamond",modifier:{type:"minecraft:copy_components",source:"tool",include:["test:raw"]}}"#
@@ -310,8 +376,9 @@ fn loot_tables(v: Vanilla, empty: bool = false) -> Vanilla {
     // A 257th stack rejects the roll even without a player or a tool in the loot context.
     let overflow = #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[{type:"minecraft:item",name:"minecraft:stone",modifier:{type:"minecraft:set_count",count:16448}}]}}"#
     entries.push(("chests/desert_pyramid", String(overflow)))
+    let from_tool = if pack_tool { #"{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[#{tool}]}}"# } else { String(tool) }
     for name in ["blocks/dirt", "blocks/sunflower", "carve/pumpkin", "harvest/beehive", "till/rooted_dirt", "shearing/sheep", "shearing/bogged", "shearing/snow_golem", "shearing/mooshroom", "brush/armadillo", "gameplay/fishing", "archaeology/desert_pyramid"] {
-        entries.push((name, String(tool)))
+        entries.push((name, from_tool.copy()))
     }
     for (name, entry) in entries {
         let id = regs.reloadable[place].id_named("minecraft:{name}")!
@@ -338,6 +405,61 @@ fn loot_tables(v: Vanilla, empty: bool = false) -> Vanilla {
 fn awarded(rig: mut Rig, trigger: str, expected: bool) {
     let result = answer(mut rig, "execute if entity @a[name=Tester,advancements=\{test:{trigger}=true\}]")
     assert(result.contains("Test passed") == expected, "{trigger} expected {expected}: {result}")
+}
+
+fn dispense_shear(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: i32, empty: bool = false) {
+    let folder = "build/test_dispense_shear_{target}_{extra}_{empty}"
+    var rig = saving(v, rsa, folder, true)
+    var inv = Inventory.empty()
+    // A slotted chest adds four levels to the copied tool component.
+    inv.items[0] = some(stack("shears", 503 + extra))
+    seed(folder, inv, EnderChest.empty())
+    let c = rig.join("Tester")
+    rig.console("summon marker 4 -60 4")
+    rig.console("setblock 2 -60 3 dispenser[facing=north]")
+    rig.console("item replace block 2 -60 3 container.0 from entity Tester hotbar.0")
+    if target == "beehive" {
+        rig.console(#"setblock 2 -60 2 beehive[facing=north,honey_level=5]{bees:[{entity_data:{id:"minecraft:bee"},min_ticks_in_hive:600,ticks_in_hive:0}]}"#)
+    } else {
+        rig.console("summon {target} 2.5 -60 2.5 \{NoAI:1b\}")
+    }
+    rig.clients[c].listening = true
+    rig.console("setblock 2 -60 4 redstone_block")
+    rig.tick_n(6)
+    let success = extra == 0 or empty
+    let expected = if target == "beehive" {
+        let sound = codecs.builtin_id("sound_event", "minecraft:block.beehive.shear")!
+        assert(rig.clients[c].sound_ids.contains(sound) == success, "{folder}: hive sound")
+        if success { String("if block 2 -60 2 beehive[honey_level=0] unless data block 2 -60 2 bees[0]") } else { String("if block 2 -60 2 beehive[honey_level=5] if data block 2 -60 2 bees[0] unless entity @e[type=bee]") }
+    } else if target == "sheep" {
+        assert(rig.clients[c].heard.contains("sound_entity") == success, "{folder}: sheep sound")
+        let flag = if success { 1 } else { 0 }
+        "if entity @e[type=sheep,nbt=\{Sheared:{flag}b\}]"
+    } else if target == "bogged" {
+        String("if entity @e[type=bogged,nbt=\{sheared:0b\}]")
+    } else if target == "snow_golem" {
+        String("if entity @e[type=snow_golem,nbt=\{Pumpkin:1b\}]")
+    } else {
+        "if entity @e[type={target}]"
+    }
+    assert(answer(mut rig, "execute {expected}").contains("Test passed"), "{folder}: target")
+    stopped(mut rig)
+    let box = saved_block(folder, ChunkFormat.new(v.registries.value)!, "minecraft:dispenser")
+    let slots = slots_of(Tag.Compound(box), 9)
+    let tool = if success { set_stack_component(codecs, inv.items[0]!, "minecraft:damage", Tag.Int(1)) } else { inv.items[0].copy()! }
+    assert(slots[0] == some(tool), "{folder}: tool")
+    var drops = List<Tag>()
+    if success and not empty {
+        var slot = JavaHashMap<String, Tag>()
+        slot.insert("slot", Tag.Int(0))
+        let Tag.Compound(diamond) = stack("diamond", 503) else panic("missing stack")
+        var template = diamond.copy()
+        _ = template.remove("count")
+        slot.insert("item", Tag.Compound(template))
+        drops.push(set_stack_component(codecs, parse(#"{id:"minecraft:chest",count:1}"#)!, "minecraft:container", Tag.List([Tag.Compound(slot)])))
+        drops.push(parse(#"{id:"minecraft:coal",count:1}"#)!)
+    }
+    check_drops(folder, drops)
 }
 
 fn interact(id: i32, secondary: bool = false) -> List<u8> {
@@ -1415,6 +1537,22 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let loot = loot_tables(v)
     let empty = loot_tables(v, true)
+    let rewards = reward_tables(v)
+    let packed = loot_tables(v, false, true)
+    for kind in ["named", "inline"] {
+        for extra in 0..2 {
+            reward_roll(rewards, rsa, codecs, kind, extra)
+        }
+    }
+    reward_roll(rewards, rsa, codecs, "named", 0, true)
+    for target in ["beehive", "sheep"] {
+        dispense_shear(packed, rsa, codecs, target, 1)
+        dispense_shear(packed, rsa, codecs, target, 0)
+        dispense_shear(empty, rsa, codecs, target, 1, true)
+    }
+    for target in ["mooshroom", "bogged", "snow_golem"] {
+        dispense_shear(packed, rsa, codecs, target, 1)
+    }
     for extra in 0..2 {
         golem_pickup(loot, rsa, codecs, extra)
     }
