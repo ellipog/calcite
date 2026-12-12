@@ -816,6 +816,7 @@ struct Player {
     // What's in their inventory and on them (D372), and their inventory menu's cursor and what
     // the server knows of their client's slots (D374).
     inventory: Inventory = Inventory()
+    pending_returns: List<Tag> = List<Tag>()
     menu: Menu = Menu()
     // The container's menu they have open, `containerMenu` where it isn't the inventory menu,
     // and the last container ID given, `containerCounter`; and what they keep in ender chests
@@ -7532,7 +7533,22 @@ impl Network {
     fn player_saves(self, con: Connection, stats: PlayerStats, progress: bool) -> Deque<Save> {
         var out = Deque<Save>()
         let p = con.profile else return out
-        let tag = self.saved_player(con, p.id)
+        var tag = self.saved_player(con, p.id)
+        // Disconnect saves before removing the menus. Snapshot only what cannot
+        // become an item entity, at the same depth as Inventory and EnderItems.
+        var pending = con.player.pending_returns.copy()
+        if let items = self.packet_items {
+            if items.has_custom_components() {
+                for stack in menu_drops(con.player) {
+                    if not self.can_drop(stack) {
+                        pending.push(bundle_unmarked(stack).0)
+                    }
+                }
+            }
+        }
+        if not pending.is_empty() {
+            tag.insert("calcite:pending_returns", Tag.List(pending))
+        }
         out.push_last(Save.Player(p.id, p.name.copy(), Tag.Compound(tag)))
         if not progress {
             return out
@@ -17821,6 +17837,9 @@ impl Network {
         self.joins += 1
         self.entity_slot.insert(id, con.conn.slot())
         con.player = Player { entity_id: id, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, y_rot: y_rot, x_rot: x_rot, last_seen: LastSeenValidator.new(), chat_spam: chat_spam, command_spam: command_spam, data: saved_data, mode: mode, previous_mode: previous, abilities: kept, level: self.access.level(profile.id), joined: self.joins, sender: ChunkSender.with_rate(self.world.settings.chunk_send_cap, self.world.settings.chunk_send_multiplier, self.world.settings.chunk_send_boost).in_batches(self.world.settings.chunk_send_batches), dim: con.prepare.dim, selected: selected, inventory: inventory, ender: ender, attributes: attributes, worn: unworn(), entity_data: player_data(), random: some(random) }
+        if let items = self.items {
+            con.player.pending_returns = saved_returns(con.player.data, items)
+        }
         // A player a hot restart carries on has the chat session their client told the old
         // server, as their client still has it, before the tab list entry of them is made
         // (CAL-909).
@@ -25991,6 +26010,19 @@ impl Network {
                 con.player.invulnerable_time -= 1
             }
             con.player.own_ticks += 1
+            if not con.player.pending_returns.is_empty() and con.player.own_ticks % 20 == 1 {
+                if let items = self.packet_items {
+                    var who = clicker(con)
+                    who.infinite = false
+                    var left = List<Tag>()
+                    for stack in con.player.pending_returns {
+                        if let rest = add_item(mut con.player.inventory, stack, items, who) {
+                            left.push(rest)
+                        }
+                    }
+                    con.player.pending_returns = left
+                }
+            }
             con.player.old_x = con.player.x
             con.player.old_y = con.player.y
             con.player.old_z = con.player.z
@@ -50498,7 +50530,10 @@ impl Network {
                 if let items = self.packet_items {
                     var who = clicker(con)
                     who.infinite = false
-                    _ = add_item(mut con.player.inventory, marked, items, who)
+                    let (stack, _) = bundle_unmarked(marked)
+                    if let rest = add_item(mut con.player.inventory, stack, items, who) {
+                        con.player.pending_returns.push(rest)
+                    }
                 }
             }
             return
@@ -57807,7 +57842,7 @@ impl Network {
                 self.put_entities(d, all)
                 return
             }
-            if h.body.removed or stack_item(some(stack.copy())) == "minecraft:air" {
+            if h.body.removed or stack_item(some(stack.copy())) == "minecraft:air" or not self.can_drop(stack) {
                 all.list.give_back_hanging(h)
                 self.put_entities(d, all)
                 return
@@ -77431,14 +77466,26 @@ impl Network {
             self.put_entities(d, es)
             return true
         }
-        mob.interacted()
-        let (kind, duration) = self.interact_animation(con, hand)
         let held = held_marked(con, hand)
         let lf = self.living_facts.take() else {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
             return true
         }
+        var fits_mob = true
+        if let given = held {
+            if let items = self.packet_items {
+                fits_mob = items.fits_equipment(given) or not mob.keeps_given(lf, items, given)
+            }
+        }
+        if not fits_mob {
+            self.living_facts = some(lf)
+            es.list.give_back_mob(mob)
+            self.put_entities(d, es)
+            return true
+        }
+        mob.interacted()
+        let (kind, duration) = self.interact_animation(con, hand)
         // What the use gives the player that has no room, held till its level's entities are back
         // (CAL-1226).
         self.holding_drops = true
@@ -85168,6 +85215,13 @@ impl Network {
             return took
         }
         let (d, id) = r.entity else return self.put_player_slot(r.owner, r.id, stack)
+        // Slot zero is a direct item field except on chest vehicles. Check
+        // before changing a display, notifying a frame or unpacking loot.
+        if let given = stack {
+            if not self.fits_entity_slot(d, id, r.id, given) {
+                return false
+            }
+        }
         // An item display's item, its slot 0 set as it's given, `setItemStack` (CAL-515).
         if r.id == 0 {
             var es = self.take_entities(d)
@@ -85212,6 +85266,17 @@ impl Network {
         // Its `EQUIP` or `UNEQUIP`, after its sound (CAL-953).
         self.post_shown(d, posted)
         return took
+    }
+
+    fn fits_entity_slot(self, d: usize, id: i32, slot: i32, stack: Tag) -> bool {
+        let items = self.packet_items else return true
+        if slot == 0 {
+            let es = self.entities[d] else return false
+            if not es.list.is_cart(id) and not es.list.is_boat(id) {
+                return items.fits_in_save(stack, ENTITY_ITEM_DEPTH)
+            }
+        }
+        return items.fits_equipment(stack)
     }
 
     // `getSlot(0).set(stack)` of the entity `id` of the level `d` where it's one whose slot 0 is
@@ -103038,6 +103103,18 @@ impl Network {
         }
         let d = con.player.dim
         let item = stack_item(some(held.copy()))
+        // Thrown items keep the stack directly in their entity compound.
+        if not self.can_drop(held) {
+            for thrown in [
+                "minecraft:splash_potion", "minecraft:lingering_potion", "minecraft:ender_pearl",
+                "minecraft:snowball", "minecraft:ice_ball", "minecraft:egg", "minecraft:blue_egg",
+                "minecraft:brown_egg", "minecraft:experience_bottle", "minecraft:firework_rocket", "minecraft:ender_eye",
+            ] {
+                if item == thrown {
+                    return
+                }
+            }
+        }
         if item == "minecraft:splash_potion" or item == "minecraft:lingering_potion" {
             self.throw_potion(mut con, hand, held, item == "minecraft:lingering_potion")
             return
@@ -104303,7 +104380,7 @@ impl Network {
         if riptide > 0.0f32 and not (self.in_water_or_rain(con) and con.player.vehicle == none) {
             return
         }
-        if self.next_damage_breaks(held.copy()) {
+        if self.next_damage_breaks(held.copy()) or (riptide <= 0.0f32 and not self.can_drop(held)) {
             return
         }
         let sound = self.trident_sound(held.copy())
@@ -104503,7 +104580,15 @@ impl Network {
     fn crossbow_fires(mut self, con: mut Connection, hand: i32, weapon: Tag) {
         let d = con.player.dim
         let charged = charged_of(weapon.copy())
-        set_held(mut con, hand, some(without_component(weapon.copy(), "minecraft:charged_projectiles")))
+        let unloaded = without_component(weapon.copy(), "minecraft:charged_projectiles")
+        if not self.can_drop(unloaded) {
+            for p in charged {
+                if stack_item(some(p.copy())) != "minecraft:firework_rocket" {
+                    return
+                }
+            }
+        }
+        set_held(mut con, hand, some(unloaded))
         if charged.is_empty() {
             return
         }
@@ -104715,6 +104800,9 @@ impl Network {
         let hand = used_hand(con)
         let bow = held_in(con, hand) else return
         let (slot, projectile) = self.projectile_for(con, false) else return
+        if not self.can_drop(bow) or not self.can_drop(projectile) {
+            return
+        }
         let pow = bow_power(72000 - con.player.use_remaining)
         if f64(pow) < 0.1 {
             return
@@ -105512,7 +105600,7 @@ impl Network {
     // `ServerPlayerGameMode.useItemOn` puts its count back then, `hasInfiniteMaterials`; and their
     // `ITEM_USED`, as `ItemStack.useOn` counts it.
     fn rocket_on(mut self, con: mut Connection, hand: i32, held: Tag, c: Placement) -> bool {
-        if gliding(con) {
+        if gliding(con) or not self.can_drop(held) {
             return false
         }
         let d = con.player.dim
@@ -111846,6 +111934,7 @@ impl Network {
         let keeps = keep_all or self.world.keep_inventory or con.player.mode == GameType.Spectator
         let old_effects = con.player.effects.list.copy()
         var next = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all)
+        next.pending_returns = con.player.pending_returns.copy()
         if not keeps {
             // Only stacks that could not become entities survive drop_all.
             for i in 0..con.player.inventory.items.len() {
@@ -113047,28 +113136,18 @@ impl Network {
         // table's grid (CAL-147); they're dropped as items once the player's saved, as
         // `PlayerList.remove` saves them first (CAL-148). Then its `stopOpen`, its closing heard
         // at once, as `playSound` broadcasts it, before the tab lists are told (CAL-1354).
-        var drops = List<Tag>()
-        if let c = con.player.menu.take_carried_marked() {
-            drops.push(c)
-        }
+        let drops = menu_drops(con.player)
+        _ = con.player.menu.take_carried_marked()
         for n in 1usize..5 {
-            if let stack = menu_slot_marked(con.player.inventory, n) {
-                drops.push(stack)
-            }
-        }
-        if let open = con.player.container {
-            if let c = open.menu.carried_marked() {
-                drops.push(c)
-            }
-            let (first, last) = menu_removed_range(open.opening.kind, open.held.len())
-            for n in first..last {
-                if let stack = open.held[n].copy() {
-                    drops.push(stack)
-                }
-            }
+            con.player.inventory.set_menu_slot(n, none)
         }
         var random = con.player.random ?? LegacyRandom.new(0)
         for stack in drops {
+            if not self.can_drop(stack) {
+                // Already included in the save. Keep it for leave_again too.
+                con.player.pending_returns.push(bundle_unmarked(stack).0)
+                continue
+            }
             if let e = self.made_drop(con.player, mut random, none, stack, false) {
                 self.add_item(d, e, none)
             }
@@ -113774,6 +113853,45 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
         data.insert(String("ShoulderEntityRight"), t)
     }
     return data
+}
+
+fn saved_returns(saved: JavaHashMap<String, Tag>?, items: ItemCodecs) -> List<Tag> {
+    var out = List<Tag>()
+    let data = saved else return out
+    if not data.contains("calcite:pending_returns") {
+        return out
+    }
+    let Tag.List(pending) = data["calcite:pending_returns"] else return out
+    for stack in pending {
+        if let parsed = items.stack(stack, false) {
+            out.push(parsed)
+        }
+    }
+    return out
+}
+
+fn menu_drops(player: Player) -> List<Tag> {
+    var drops = List<Tag>()
+    if let c = player.menu.carried_marked() {
+        drops.push(c)
+    }
+    for n in 1usize..5 {
+        if let stack = menu_slot_marked(player.inventory, n) {
+            drops.push(stack)
+        }
+    }
+    if let open = player.container {
+        if let c = open.menu.carried_marked() {
+            drops.push(c)
+        }
+        let (first, last) = menu_removed_range(open.opening.kind, open.held.len())
+        for n in first..last {
+            if let stack = open.held[n].copy() {
+                drops.push(stack)
+            }
+        }
+    }
+    return drops
 }
 
 // `key` of `parts` put into `data` where it's there.
