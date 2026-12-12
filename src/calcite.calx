@@ -69,8 +69,9 @@ import server.access.{Access, Converted, Named, OfflineLookup, convert_old_users
 import server.users.{UserCache}
 import server.boot.{Boot, cache_key, cache_path, load_boot, save_boot}
 import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
+import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
-import plugin.loader.{PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import plugin.notices.{entries, ops_chat}
 import server.config.{CalciteConfig, default_text}
@@ -811,7 +812,7 @@ fn baked_stems(stems: JavaHashMap<String, Tag>, data: Shared<Data>?) -> JavaHash
 // `ServerAdvancementManager` puts them in their tree as the world's data loads, and then what
 // reading the functions logged, `function_lines`, as `ServerFunctionLibrary.reload` reads them
 // after that, so after `Loaded N advancements` and before the server is made (CAL-755).
-fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, pre_advs: own Shared<Advancements>?, pre_recs: own Shared<Recipes>?, function_lines: List<Entry>, language: mut Language, world: mut World?, text_filter: mut TextFilter?, settings: own Settings, plugins: mut PluginHost?, out: mut Log) -> Configuration? {
+fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<String, Tag>, data: Shared<Data>?, offer: own ResourcePack?, boot: own Boot, pre_advs: own Shared<Advancements>?, pre_recs: own Shared<Recipes>?, function_lines: List<Entry>, language: mut Language, world: mut World?, text_filter: mut TextFilter?, plugins: mut PluginHost, out: mut Log) -> Configuration? {
     language = boot.language
     // Shared, not copied, so the generators read items against them too (D367).
     let registries = Shared(boot.registries)
@@ -879,11 +880,10 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
         }
     }
     let features = feature_ids(boot.features)
-    var host = PluginHost.boot(settings, [], some(registries.copy()))
-    var made_world = match World.load_with_plugins(props, seed, registries.copy(), boot.chat_types, stems, data, Shared(language.copy()), some(host.bindings.custom.copy())) {
+    plugins.bind_registries(registries)
+    var made_world = match World.load_with_plugins(props, seed, registries.copy(), boot.chat_types, stems, data, Shared(language.copy()), some(plugins.bindings.custom.copy())) {
         ok(w) => w,
         err(message) => {
-            host.shutdown()
             join_config_tasks(mut adv_task, mut rec_task)
             out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
             return none
@@ -929,7 +929,6 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
         },
     }
     world = some(made_world)
-    plugins = some(host)
     return some(configuration)
 }
 
@@ -1799,7 +1798,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     // One that records its inputs takes the handoff first, as without, so its recording has the
     // world as the old server left it.
     let warm_asked = handoff_flag != none and arguments.contains("--prewarm")
-    let prewarming = warm_asked and not config.record_inputs
+    // Plugin packs depend on on_load. Use the recording path's handoff-first
+    // protocol rather than run that code while the old process owns the world.
+    let prewarming = warm_asked and not config.record_inputs and not may_have_plugins(Settings {}.dir)
     var warm_control: Control? = none
     var adoption: Adoption? = none
     var net: Net? = none
@@ -2088,8 +2089,16 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         picks = DataPacks { enabled: split_trimmed(props.initial_enabled_packs, 44), disabled: split_trimmed(props.initial_disabled_packs, 44) }
     }
     // Plugins' data packs, `plugins/<id>/data/`, load after the world's (CAL-1564).
-    let plugin_packs = find_packs(join(universe.copy(), String("plugins"))).packs
-    let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags, plugins: plugin_packs }
+    var plugins = if prewarming {
+        PluginHost.empty()
+    } else {
+        PluginHost.before_packs(plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale))
+    }
+    let plugin_packs = find_packs(plugins)
+    for issue in plugin_packs.problems {
+        out.log("ServerMain", Level.Warn, issue.copy())
+    }
+    let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags, plugins: plugin_packs.packs }
     // The generator's settings level.dat held as the boot read it, which a pre-warmed hot restart's
     // new process checks are the same once the old server's frozen (CAL-909).
     let booted_gen = older_gen.copy()
@@ -2203,9 +2212,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var language = Language.empty()
     var loaded_world: World? = none
     var text_filter: TextFilter? = none
-    var plugins: PluginHost? = none
-    let plugin_config = plugin_settings(config, arguments.contains("--dev"), flag(arguments, "--after-crash"), server_locale)
-    let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, pre_advs, pre_recs, function_lines, mut language, mut loaded_world, mut text_filter, plugin_config, mut plugins, mut out) else return
+    let configuration = load_configuration(props, seed, stems, world_data.copy(), pack, boot, pre_advs, pre_recs, function_lines, mut language, mut loaded_world, mut text_filter, mut plugins, mut out) else return
     var world = loaded_world else return
     if let d = world_data {
         world.set_data(d)
@@ -2298,6 +2305,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
             _ = store_properties(mut out, p)
         }
         var warm_problem: String? = none
+        if may_have_plugins(plugins.settings.dir) {
+            warm_problem = some(String("plugins changed as the new process started"))
+        }
         if let held = folder.take() {
             var f = held
             match f.relock() {
@@ -2454,7 +2464,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     let world_kind = language.get_or_default("generator.minecraft.{preset}", String(preset))
     var network = Network.new(link, status_info(props, none), settings, language, services, configuration, world)
     network.set_locale(server_locale, locale_auto)
-    network.install_plugins(plugins.take()!)
+    network.install_plugins(plugins)
     if let facts = warm_facts.take() {
         network.take_facts(facts)
     }
@@ -3749,9 +3759,28 @@ fn same_gen(a: own JavaHashMap<String, Tag>?, b: own JavaHashMap<String, Tag>?) 
     }
 }
 
+// Read only the plugin holds before packs load. Network.load_quarantine still
+// resolves world-dependent frames, persists the report and logs the holds.
+pub fn held_plugins(after: String?) -> List<String> {
+    var q = match Quarantine.load(String(QUARANTINE_FILE)) {
+        ok(held) => held,
+        err(_) => Quarantine(),
+    }
+    if let report = after {
+        if let ok(some(text)) = read_text(report.copy()) {
+            if let c = culprit_of(frames_in(text)) {
+                if c.kind == "plugin" {
+                    _ = q.add(c, String(), String(), report.copy(), String())
+                }
+            }
+        }
+    }
+    return q.plugins()
+}
+
 /// The plugin host's settings from calcite.properties (CAL-1563): `--dev` builds source plugins,
 /// `CALX` names the calx that builds them, and the plugins `/quarantine` holds don't load.
-pub fn plugin_settings(config: CalciteConfig, dev: bool, after: String?, locale: Locale) -> Settings {
+pub fn plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, locale: Locale) -> Settings {
     var s = Settings {}
     s.wasm = some(WasmConfig {})
     s.locale = locale
@@ -3766,22 +3795,7 @@ pub fn plugin_settings(config: CalciteConfig, dev: bool, after: String?, locale:
             s.calx = calx
         }
     }
-    // The network records the crash once levels and functions exist. Check its plugin
-    // before mapping libraries, even when writing the quarantine file would fail.
-    var q = match Quarantine.load(String(QUARANTINE_FILE)) {
-        ok(list) => list,
-        err(_) => Quarantine(),
-    }
-    if let report = after {
-        if let ok(some(text)) = read_text(report.copy()) {
-            if let c = culprit_of(frames_in(text)) {
-                if c.kind == "plugin" {
-                    _ = q.add(c, String(), String(), report.copy(), String())
-                }
-            }
-        }
-    }
-    s.quarantined = q.plugins()
+    s.quarantined = held.copy()
     return s
 }
 
@@ -3794,6 +3808,11 @@ fn plugin_notices(network: mut Network, out: mut Log) {
         (usize.wrap(d.host.settings.fault_limit), d.host.settings.fault_window_seconds, d.host.take_notices())
     } else { return }
     for n in notices {
+        if let Notice.Faulted(f) = n {
+            if f.disabled {
+                network.disable_plugin_pack(f.plugin)
+            }
+        }
         for e in entries(n.copy(), out.locale(), limit, window) {
             out.entry(String("Server thread"), e)
         }

@@ -1,0 +1,288 @@
+/// The lent state's counters (D52, `server.lent`): an actor's entity network IDs, its unique
+/// random seeds, and its share of a counter the global actor gives out, such as map IDs, with what
+/// takes them back and hands them out again at the barrier. They're apart from `server.lent` so
+/// what makes entities and maps in world and worldgen code can be lent them (CAL-1578).
+module server.counters
+
+import random.xoroshiro.{mix_stafford13}
+import world.uuids.{seeded}
+
+/// The fewest entity IDs an actor of several has on hand as a tick starts.
+pub const BLOCK: i32 = 256
+
+/// What an actor's seed stream and its sequence forks mix its ID with, so no two actors' match.
+pub const GOLDEN: i64 = -7046029254386353131
+
+/// An actor's entity IDs. Held alone, the server's counter itself: each ID is the one after the
+/// last, as `ENTITY_COUNTER.incrementAndGet` gives it. Shared, the IDs of the blocks the barrier
+/// handed this actor, then, if a tick takes more than those, the actor's own stride past every
+/// block: `over + step * n` for the nth, `step` being how many actors there are and `over` this
+/// actor's place among them past the last block, so no two actors' strides meet. An idle actor,
+/// in a tick another holds the counter, has none.
+pub struct IdBlock {
+    solo: bool = false
+    idle: bool = false
+    // The block being drawn from, `next` until `end`, and the one handed after it.
+    next: i32 = 0
+    end: i32 = 0
+    queued: (i32, i32)? = none
+    // The stride: its first ID, its step, and how many of it this tick took.
+    over: i32 = 0
+    step: i32 = 1
+    over_taken: i32 = 0
+    // How many IDs this tick took, which sets how many the barrier hands for the next.
+    taken: i32 = 0
+}
+
+impl IdBlock {
+    /// The counter held alone, the last ID it gave `last`, as one actor ticking holds it.
+    pub fn alone(last: i32) -> IdBlock {
+        return IdBlock { solo: true, next: last + 1, end: i32.MAX }
+    }
+
+    /// The last ID it gave where it holds the counter alone, as `ENTITY_COUNTER.get` reads it;
+    /// none where it draws from blocks, whose IDs don't follow each other.
+    pub fn last(self) -> i32? {
+        if self.solo {
+            return some(self.next - 1)
+        }
+        return none
+    }
+
+    /// The next entity ID, as `ENTITY_COUNTER.incrementAndGet` in the `Entity` constructor.
+    pub fn take(mut self) -> i32 {
+        if self.idle {
+            panic("an idle actor took an entity ID while another held the counter")
+        }
+        self.taken += 1
+        if self.solo {
+            let id = self.next
+            self.next += 1
+            return id
+        }
+        if self.next >= self.end {
+            if let (n, e) = self.queued.take() {
+                self.next = n
+                self.end = e
+            }
+        }
+        if self.next < self.end {
+            let id = self.next
+            self.next += 1
+            return id
+        }
+        let id = self.over + self.step * self.over_taken
+        self.over_taken += 1
+        return id
+    }
+
+    /// How many IDs it can give before it reaches its stride.
+    pub fn on_hand(self) -> i32 {
+        if self.solo {
+            return i32.MAX
+        }
+        if self.idle {
+            return 0
+        }
+        var n = self.end - self.next
+        if let (a, b) = self.queued {
+            n += b - a
+        }
+        return n
+    }
+}
+
+/// The server's entity IDs: the last one given out, vanilla's `ENTITY_COUNTER`, which with several
+/// actors is the last that any block or stride reaches.
+pub struct EntityIds {
+    pub last: i32 = 0
+}
+
+impl EntityIds {
+    /// The actors' `blocks`, in actor ID order, and any `gone` actors' blocks, taken back and
+    /// handed out again at the barrier, `solo` being the place of the one actor that holds the
+    /// counter for the next tick, if one does. That one draws on from the last ID anyone took, and
+    /// the others are idle. Otherwise, the counter moves past every stride an actor took from, and
+    /// each actor is topped up with a block, queued after the one it's drawing from, so it has at
+    /// least twice what it took this tick, and `BLOCK` at least, on hand.
+    pub fn rehand(mut self, blocks: mut List<IdBlock>, gone: List<IdBlock>, solo: usize?) {
+        var most_over: i32 = 0
+        var step: i32 = 1
+        for b in blocks {
+            if b.solo {
+                self.last = self.last.max(b.next - 1)
+            } else if b.over_taken > 0 {
+                most_over = most_over.max(b.over_taken)
+                step = b.step
+            }
+        }
+        for b in gone {
+            if b.solo {
+                self.last = self.last.max(b.next - 1)
+            } else if b.over_taken > 0 {
+                most_over = most_over.max(b.over_taken)
+                step = b.step
+            }
+        }
+        // Each stride `over + step * n`, for `n` below `most_over`, from `last + 1`.
+        self.last += step * most_over
+        let count = i32.wrap(blocks.len())
+        for k in 0..blocks.len() {
+            var b = blocks[k]
+            let wanted = BLOCK.max(b.taken * 2)
+            b.taken = 0
+            b.over_taken = 0
+            if let s = solo {
+                b = if s == k { IdBlock { solo: true, next: self.last + 1, end: i32.MAX } } else { IdBlock { idle: true } }
+            } else {
+                if b.solo or b.idle {
+                    b = IdBlock()
+                }
+                if b.on_hand() < wanted and b.queued == none {
+                    let start = self.last + 1
+                    self.last += wanted
+                    if b.next >= b.end {
+                        b.next = start
+                        b.end = self.last + 1
+                    } else {
+                        b.queued = some((start, self.last + 1))
+                    }
+                }
+                b.step = count
+            }
+            blocks[k] = b
+        }
+        if solo == none {
+            for k in 0..blocks.len() {
+                blocks[k].over = self.last + 1 + i32.wrap(k)
+            }
+        }
+    }
+}
+
+/// Unique random seeds, `RandomSupport.generateUniqueSeed`, which seed every entity's random and
+/// UUID. With `base`, `level-random-seed`'s, a seed is its entity's ID mixed with it, as the rig's
+/// agent seeds vanilla's, so it follows the IDs. Otherwise it's the next of a stream, which an
+/// actor of several forks by its ID. An idle actor, in a tick another holds the stream, has none.
+pub struct Seeds {
+    pub base: i64? = none
+    pub next: i64 = 0
+    idle: bool = false
+}
+
+impl Seeds {
+    /// An idle actor's, in a tick another holds the stream of `base`.
+    pub fn idle_with(base: i64?) -> Seeds {
+        return Seeds { base: base, idle: true }
+    }
+
+    /// The seed of the new entity `id`, the stream started from `now`, the tick's recorded clock,
+    /// the first time (D54).
+    pub fn take(mut self, id: i32, now: u64) -> i64 {
+        if self.idle {
+            panic("an idle actor took a seed while another held the stream")
+        }
+        let (seed, next) = seeded(self.base, self.next, now, id)
+        self.next = next
+        return seed
+    }
+
+    /// The stream of the actor `actor` of several, forked from this one.
+    pub fn fork(self, actor: u32) -> Seeds {
+        return Seeds { base: self.base, next: mix_stafford13(self.next ^ (i64(actor) * GOLDEN)) }
+    }
+}
+
+/// An actor's share of a counter the global actor gives out, such as `MapIndex`'s map IDs. Held
+/// alone, the counter itself, lent for the tick. Shared, what the actor asked for this tick, each
+/// by a tag of its own, and what the barrier gave for what it asked the tick before. An idle actor,
+/// in a tick another holds the counter, has none.
+pub struct Drawn {
+    solo: bool = false
+    idle: bool = false
+    last: i32 = 0
+    asks: List<u64> = List<u64>()
+    /// What the barrier gave for the asks of the tick before, by tag, in the order asked.
+    pub answers: List<(u64, i32)> = List<(u64, i32)>()
+}
+
+impl Drawn {
+    /// The counter held alone, the last value given `last`, as one actor ticking holds it.
+    pub fn alone(last: i32) -> Drawn {
+        return Drawn { solo: true, last: last }
+    }
+
+    /// Where it's held alone, the counter going on from `last`, as `MapIndex` is read from the
+    /// world's save the first time a map's ID is needed.
+    pub fn read(mut self, last: i32) {
+        if not self.solo {
+            panic("an actor read in a counter it doesn't hold alone")
+        }
+        self.last = last
+    }
+
+    /// The next value, at once when it's held alone. Shared, none: it's asked for as `tag`, and
+    /// comes in `answers` after the barrier.
+    pub fn take(mut self, tag: u64) -> i32? {
+        if self.idle {
+            panic("an idle actor took from a counter while another held it")
+        }
+        if self.solo {
+            self.last += 1
+            return some(self.last)
+        }
+        self.asks.push(tag)
+        return none
+    }
+}
+
+/// A counter the global actor gives out: the last value given, as `MapIndex.lastMapId`.
+pub struct Counter {
+    pub last: i32 = -1
+}
+
+impl Counter {
+    /// The actors' shares `drawn`, `ids` theirs, ascending, and any `gone` actors' shares as
+    /// `(id, heir, share)`, ascending by ID, taken back and handed out again, `solo` being the
+    /// place of the one that holds the counter next, if one does: what one drew alone is the
+    /// counter, and what several asked for is given in actor ID order, then in the order asked, a
+    /// gone actor's answers delivered to its heir. `reset_answers` clears the previous tick's
+    /// answers at the barrier; mid-tick relends keep unread answers and append any new ones.
+    pub fn rehand(mut self, drawn: mut List<Drawn>, ids: List<u32>, gone: List<(u32, usize, Drawn)>, solo: usize?, reset_answers: bool) {
+        for d in drawn {
+            if d.solo {
+                self.last = d.last
+            }
+        }
+        for (_, _, d) in gone {
+            if d.solo {
+                self.last = d.last
+            }
+        }
+        var answers = List<List<(u64, i32)>>()
+        for k in 0..drawn.len() {
+            answers.push(if reset_answers { List<(u64, i32)>() } else { drawn[k].answers.copy() })
+        }
+        var i: usize = 0
+        var g: usize = 0
+        while i < drawn.len() or g < gone.len() {
+            if g >= gone.len() or (i < drawn.len() and ids[i] < gone[g].0) {
+                for tag in drawn[i].asks {
+                    self.last += 1
+                    answers[i].push((tag, self.last))
+                }
+                i += 1
+            } else {
+                let heir = gone[g].1
+                for tag in gone[g].2.asks {
+                    self.last += 1
+                    answers[heir].push((tag, self.last))
+                }
+                g += 1
+            }
+        }
+        for k in 0..drawn.len() {
+            drawn[k] = Drawn { solo: solo == some(k), idle: solo != none and solo != some(k), last: self.last, answers: answers[k].copy() }
+        }
+    }
+}

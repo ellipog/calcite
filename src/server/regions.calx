@@ -22,6 +22,10 @@
 /// keeps its chunk tickets, loading, generation, light and unloading, which regions ask for by
 /// mail and the barrier answers.
 ///
+/// `Regions.whole` keeps one region, `WHOLE`, holding every chunk of every dimension and the lent
+/// state alone, however the layout splits the players, as the server runs while it keeps what
+/// regions own itself (CAL-1578).
+///
 /// What a region holds is the server's `Contents`, and what it does each phase is the server's
 /// `Work`, so this module is only the order things happen in: the same input log gives the same
 /// result on any number of threads (D21, D22).
@@ -30,11 +34,16 @@ module server.regions
 import std.mail.{Inbox, Mail, Outbox}
 import server.layout.{Layout, Placed, TicketAnchor, normalize_tickets, same_tickets}
 import server.log.{Entry}
+import server.counters.{Seeds}
 import server.lent.{Common, Lent, Places, Retired, SpawnTo}
+import world.random_sequences.{RandomSequences}
 import world.spawners.{SpawnerView}
 
 /// The global actor's ID: the global phase runs as it, and it owns what no region does.
 pub const GLOBAL: u32 = 0
+
+/// The ID of the one region that holds every chunk of every dimension in `Regions.whole`.
+pub const WHOLE: u32 = 1
 
 // The side of a square of chunks the owners keep claims by.
 const CELL: i32 = 16
@@ -69,6 +78,16 @@ pub interface Work<C: Contents, M: Send> {
     fn world(self, actor: mut Actor<C, M>, view: View)
 }
 
+/// In whole mode the server owns both the actors and their live state. Borrow it once for
+/// each phase instead of sending it to workers or borrowing its Regions twice.
+pub interface WholeTick {
+    /// False when the packet phase left the tick paused or waiting for a respawn.
+    fn packet_phase(mut self, now: u64) -> bool
+    fn global_phase(mut self, now: u64)
+    fn world_phase(mut self, now: u64)
+    fn barrier(mut self)
+}
+
 /// A letter between actors: something that crossed into the receiver's chunks, which it adopts at
 /// the barrier, or anything else, which goes in its inbox for its next phase.
 pub enum Msg<I, M> {
@@ -79,7 +98,7 @@ pub enum Msg<I, M> {
 /// An actor: the global one, or a region.
 pub struct Actor<C: Contents, M: Send> {
     pub id: u32
-    /// Its dimension, none for the global actor.
+    /// Its dimension, none for the global actor and `WHOLE`.
     pub dim: usize?
     /// Its players, by entity ID, ascending, and where the server keeps each, as the layout has
     /// them.
@@ -139,6 +158,7 @@ struct Claim {
 /// none, the global actor. The simulation footprints of two regions' players are always more than
 /// `MERGE_DISTANCE` chunks apart (D47, D2272), so no chunk is claimed twice; were it, the smaller
 /// ID would have it. Their views can overlap past those footprints, on chunks that don't tick.
+/// In `Regions.whole`, one region owns every chunk of every dimension.
 pub struct Owners {
     // Each dimension's regions, by ID, ascending.
     dims: List<List<u32>> = List<List<u32>>()
@@ -147,9 +167,16 @@ pub struct Owners {
     cells: List<Map<i64, List<Claim>>> = List<Map<i64, List<Claim>>>()
     // In a dimension of several regions, every claim in that dimension, by region ID, ascending.
     dim_claims: List<List<Claim>> = List<List<Claim>>()
+    // The one region that owns every chunk of every dimension, if one does.
+    all: u32? = none
 }
 
 impl Owners {
+    /// Every chunk of every dimension owned by the region `id`.
+    pub fn whole(id: u32) -> Owners {
+        return Owners { all: some(id) }
+    }
+
     /// The owners of the layout `layout`, whose players are `placed`, in any order: player
     /// simulation footprints claim chunks out to `Placed.simulation` and non-player ticking ticket
     /// anchors on each region claim chunks out to `TicketAnchor.radius` (D47, D2272).
@@ -204,6 +231,9 @@ impl Owners {
 
     /// The ID of the actor that owns the chunk `x`, `z` of the dimension `dim`.
     pub fn of(self, dim: usize, x: i32, z: i32) -> u32 {
+        if let a = self.all {
+            return a
+        }
         if dim >= self.dims.len() or self.dims[dim].is_empty() {
             return GLOBAL
         }
@@ -222,6 +252,9 @@ impl Owners {
 
     /// The regions in the dimension `dim`, by ID, ascending.
     pub fn regions_in(self, dim: usize) -> List<u32> {
+        if let a = self.all {
+            return [a]
+        }
         if dim >= self.dims.len() {
             return List<u32>()
         }
@@ -231,6 +264,9 @@ impl Owners {
     /// The one region that has the dimension `dim` to itself, if it does: it runs the dimension's
     /// per-world lent state, such as its custom spawners, as vanilla's level does (D52).
     pub fn sole(self, dim: usize) -> u32? {
+        if self.all != none {
+            return self.all
+        }
         if dim < self.dims.len() and self.dims[dim].len() == 1 {
             return some(self.dims[dim][0])
         }
@@ -239,6 +275,9 @@ impl Owners {
 
     /// How many regions exist across all dimensions.
     pub fn total_regions(self) -> usize {
+        if self.all != none {
+            return 1
+        }
         var n: usize = 0
         for d in 0..self.dims.len() {
             n += self.dims[d].len()
@@ -248,6 +287,9 @@ impl Owners {
 
     /// The one region across the entire server, if there is only one.
     pub fn sole_region(self) -> u32? {
+        if self.all != none {
+            return self.all
+        }
         var found: u32? = none
         for d in 0..self.dims.len() {
             for id in self.dims[d] {
@@ -262,6 +304,9 @@ impl Owners {
 
     /// Whether any dimension other than `dim` has at least one region.
     pub fn has_other_dim_regions(self, dim: usize) -> bool {
+        if self.all != none {
+            return false
+        }
         for d in 0..self.dims.len() {
             if d != dim and not self.dims[d].is_empty() {
                 return true
@@ -275,6 +320,9 @@ impl Owners {
     pub fn owns_chunk_box(self, dim: usize, actor: u32, x0: i32, z0: i32, x1: i32, z1: i32) -> bool {
         if x0 > x1 or z0 > z1 {
             return true
+        }
+        if let a = self.all {
+            return actor == a
         }
         if dim >= self.dims.len() or self.dims[dim].is_empty() {
             return actor == GLOBAL
@@ -309,6 +357,9 @@ impl Owners {
     /// owned by a region other than `actor` in dimension `dim`, or `none` if no other region
     /// exists in `dim` (D51).
     pub fn distance_to_other_region_sqr(self, dim: usize, actor: u32, x: f64, z: f64) -> f64? {
+        if let a = self.all {
+            return if actor == a { none } else { some(0.0) }
+        }
         if dim >= self.dims.len() or self.dims[dim].is_empty() {
             return none
         }
@@ -336,6 +387,9 @@ impl Owners {
     /// not owned by `actor` in dimension `dim` (including unclaimed chunks owned by `GLOBAL`), or
     /// `none` if `actor` owns every chunk in `dim` (D51).
     pub fn distance_to_outside_sqr(self, dim: usize, actor: u32, x: f64, z: f64) -> f64? {
+        if let a = self.all {
+            return if actor == a { none } else { some(0.0) }
+        }
         if dim >= self.dims.len() or self.dims[dim].is_empty() {
             return if actor == GLOBAL { none } else { some(0.0) }
         }
@@ -486,7 +540,8 @@ fn pack(x: i32, z: i32) -> i64 {
     return (i64(x) & 0xFFFFFFFF) | ((i64(z) & 0xFFFFFFFF) << 32)
 }
 
-/// The world's actors: the global one, then a region for each of the layout's, by ID, ascending.
+/// The world's actors: the global one, then a region for each of the layout's, by ID, ascending;
+/// or, `whole`, the global one and `WHOLE`.
 pub struct Regions<C: Contents, M: Send> {
     pub layout: Layout = Layout()
     pub view: View = View()
@@ -498,6 +553,8 @@ pub struct Regions<C: Contents, M: Send> {
     laid: bool = false
     // The place of the actor that holds the lent state alone, if one does.
     held_by: usize? = none
+    // Whether `WHOLE` holds every chunk of every dimension whatever the layout, as `whole` has it.
+    one_region: bool = false
 }
 
 impl<C: Contents, M: Send> Regions<C, M> {
@@ -506,6 +563,28 @@ impl<C: Contents, M: Send> Regions<C, M> {
         var r = Regions<C, M> { view: View { common: common }, actors: [Actor<C, M>.new(GLOBAL, none)], mail: Mail.new() }
         r.relend(false, List<Retired>())
         return r
+    }
+
+    /// The global actor and one region, `WHOLE`, that holds every chunk of every dimension, every
+    /// player, and the lent state `common` alone, so each phase draws from it as vanilla's one
+    /// thread does (D52). The layout's still worked out at each barrier, its regions all in
+    /// `WHOLE`, so what goes by them, such as the order chunks are sent in, still does. This is how
+    /// the server runs while it keeps what regions own itself (CAL-1578).
+    pub fn whole(common: own Common) -> Regions<C, M> {
+        var r = Regions<C, M> { view: View { common: common, owners: Owners.whole(WHOLE) }, actors: [Actor<C, M>.new(GLOBAL, none), Actor<C, M>.new(WHOLE, none)], mail: Mail.new(), one_region: true }
+        r.relend(false, List<Retired>())
+        return r
+    }
+
+    /// Drive the whole server on its owning thread. Only a completed tick is saved and tallied.
+    pub fn tick_whole<T: WholeTick>(server: mut T, now: u64) -> bool {
+        if not server.packet_phase(now) {
+            return false
+        }
+        server.global_phase(now)
+        server.world_phase(now)
+        server.barrier()
+        return true
     }
 
     /// The place in `actors` of the actor the global phase draws lent state from, such as entity
@@ -663,6 +742,10 @@ impl<C: Contents, M: Send> Regions<C, M> {
         }
         self.laid = true
         let changed = self.layout.update_with_tickets(now.copy(), now_tickets.copy())
+        if self.one_region {
+            self.hold_all(now, now_tickets)
+            return (changed, List<Retired>())
+        }
         self.view.owners = Owners.of_layout(self.layout, now)
         self.placed = now
         self.tickets = now_tickets
@@ -780,10 +863,75 @@ impl<C: Contents, M: Send> Regions<C, M> {
         return none
     }
 
+    // Every player placed `now`, by entity ID, and every ticket anchor `tickets` in `WHOLE`, which
+    // owns every chunk, and what the global actor holds handed to it.
+    fn hold_all(mut self, now: own List<Placed>, tickets: own List<TicketAnchor>) {
+        var players = List<i32>()
+        var slots = List<usize>()
+        for p in now {
+            players.push(p.player)
+            slots.push(p.slot)
+        }
+        self.actors[1].players = players
+        self.actors[1].slots = slots
+        self.actors[1].tickets = tickets.copy()
+        self.placed = now
+        self.tickets = tickets
+        var strays = self.actors[0].contents.strays(GLOBAL, self.view.owners)
+        strays.reverse()
+        while let (to, item) = strays.pop() {
+            self.actors[0].outbox.send(to, Msg.Handoff(item))
+        }
+        self.mail.collect(GLOBAL, mut self.actors[0].outbox)
+        self.deliver()
+    }
+
+    /// The entity IDs going on from `last`, the last given, as a hot restart's new process takes
+    /// them over from the old one's before it makes anything (CAL-909).
+    pub fn continue_ids(mut self, last: i32) {
+        self.view.common.ids.last = last
+        self.relend(false, List<Retired>())
+    }
+
+    /// The unique seeds' stream started as `seeds`, as the server starts it before its first tick
+    /// (CAL-148, CAL-917): held by the actor that holds the lent state alone, or forked by each.
+    pub fn reseed(mut self, seeds: Seeds) {
+        self.view.common.seeds = seeds
+        for k in 0..self.actors.len() {
+            if self.held_by == some(k) {
+                self.actors[k].lent.seeds = seeds
+            } else if self.held_by == none {
+                self.actors[k].lent.seeds = seeds.fork(self.actors[k].id)
+            }
+        }
+    }
+
+    /// The server's random sequences as the world's save had them, none where it gave none (CAL-153),
+    /// held by the actor that holds the lent state alone, or kept for the actors to fork from.
+    pub fn hold_sequences(mut self, sequences: own RandomSequences?) {
+        if let k = self.held_by {
+            self.actors[k].lent.sequences.kept = sequences
+        } else {
+            self.view.common.sequences = sequences
+        }
+    }
+
+    /// The last entity ID given, as a hot restart hands it to the new process (CAL-909): the
+    /// counter of the actor that holds it alone, else the last that any block or stride reached as
+    /// of the last barrier.
+    pub fn last_entity_id(self) -> i32 {
+        if let k = self.held_by {
+            if let n = self.actors[k].lent.ids.last() {
+                return n
+            }
+        }
+        return self.view.common.ids.last
+    }
+
     // The lent state taken back and handed out again, held alone by the sole actor if there is one,
     // and at the barrier, what each actor counted of its mobs kept for the others.
-    // Each actor's share is moved out and back, not copied, as it can hold the scoreboard and the
-    // map data.
+    // Each actor's share is moved out and back, not copied, as it can hold the scoreboard, the
+    // map data and the random sequences.
     fn relend(mut self, barrier: bool, retired: own List<Retired>) {
         let solo = self.sole_actor()
         var gone = retired

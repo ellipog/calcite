@@ -1,0 +1,429 @@
+/// Checks the server's tick as the region runtime runs it, one region holding everything
+/// (CAL-1578, D50, D52): `Regions.whole` keeps the global actor and `WHOLE`, which owns every chunk
+/// of every dimension and every player, however the layout splits them; the lent state draws in
+/// one stream through every phase and barrier, as vanilla's one thread does, while the layout's
+/// regions split and merge; what the server sets up before its first tick, the entity IDs a hot
+/// restart carries, the unique seeds and the saved random sequences, goes to the one region; the
+/// sequences lend out whole to a level and back; a map index read from the save sets the map IDs,
+/// even below where they start; and a network hands its entity IDs on across a hot restart.
+module test.cal_1578
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import protocol.play.{ServerboundCommandSuggestion}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.counters.{Drawn, IdBlock, Seeds}
+import server.layout.{Placed}
+import server.lent.{Common, Sequences}
+import server.log.{Entry}
+import server.regions.{Actor, Contents, GLOBAL, Owners, Regions, View, WHOLE, WholeTick, Work}
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import test.support.hostile.{Rig, answer, load_vanilla_data, new_server, one_player, packet, stopped}
+import world.maps.{Maps, next_map_id}
+import world.random_sequences.{RandomSequences}
+import world.uuids.{seeded}
+
+const TABLE: str = "minecraft:entities/zombie"
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn at(player: i32, dim: usize, x: i32, z: i32) -> Placed {
+    return Placed { player: player, dim: dim, x: x, z: z, simulation: 6, slot: usize.wrap(player) * 2 }
+}
+
+// What an actor holds: what it drew, in order.
+struct Drew {
+    draws: List<i64> = List<i64>()
+}
+
+impl Contents for Drew {
+    type Item = i32
+
+    fn empty() -> Drew {
+        return Drew()
+    }
+
+    fn is_empty(self) -> bool {
+        return self.draws.is_empty()
+    }
+
+    fn strays(mut self, me: u32, owners: Owners) -> List<(u32, i32)> {
+        _ = me
+        _ = owners
+        return List<(u32, i32)>()
+    }
+
+    fn adopt(mut self, item: own i32, from: u32) {
+        _ = item
+        _ = from
+    }
+}
+
+// What the one region draws in each phase, as the server's tick does: IDs and a seed in the
+// packet phase, as a player's packet summons something; IDs, seeds, loot and a map ID in the
+// world phase. The global actor draws nothing, as it holds nothing.
+struct Drawer {
+    now: u64 = 0
+}
+
+impl Work<Drew, i64> for Drawer {
+    fn packets(self, actor: mut Actor<Drew, i64>, view: View) {
+        _ = view
+        if actor.id != WHOLE {
+            return
+        }
+        let id = actor.lent.ids.take()
+        actor.contents.draws.push(i64(id))
+        actor.contents.draws.push(actor.lent.seeds.take(id, self.now))
+    }
+
+    fn world(self, actor: mut Actor<Drew, i64>, view: View) {
+        if actor.id != WHOLE {
+            return
+        }
+        for _ in 0..3 {
+            let id = actor.lent.ids.take()
+            actor.contents.draws.push(i64(id))
+            actor.contents.draws.push(actor.lent.seeds.take(id, self.now))
+        }
+        var r = actor.lent.sequences.lend(String(TABLE), view.common.world_seed, view.common.sequences)
+        actor.contents.draws.push(r.next_long())
+        actor.lent.sequences.give_back(String(TABLE), r)
+        actor.contents.draws.push(i64(actor.lent.maps.take(7) ?? panic("the one region's map ID didn't come at once")))
+    }
+}
+
+fn common() -> Common {
+    var c = Common()
+    c.world_seed = 424242
+    c.ids.last = 41
+    c.maps.last = 4
+    return c
+}
+
+// Every chunk of every dimension is `WHOLE`'s, and every player, by entity ID, whatever regions the
+// layout puts them in.
+fn whole_owns_everything() {
+    var r = Regions<Drew, i64>.whole(common())
+    check(r.actors.len() == 2 and r.actors[0].id == GLOBAL and r.actors[1].id == WHOLE, "the actors aren't the global one and WHOLE")
+    check(r.solo() == some(WHOLE), "WHOLE doesn't hold the lent state alone before anyone's joined")
+    check(r.drawer() == 1, "the global phase doesn't draw from WHOLE")
+    let placed: List<Placed> = [at(9, 0, 0, 0), at(3, 0, 400, 0), at(5, 1, -70, 900), at(4, 0, 2, 1)]
+    check(r.barrier(placed), "the first layout didn't change the regions")
+    check(r.layout.regions.len() == 3, "the layout has {r.layout.regions.len()} regions, not 3")
+    check(r.actors.len() == 2, "a layout of 3 regions made {r.actors.len()} actors, not the 2 of one region holding everything")
+    check(r.actors[1].players == [3, 4, 5, 9], "WHOLE's players are {r.actors[1].players}")
+    check(r.actors[1].slots == [6usize, 8, 10, 18], "WHOLE's slots are {r.actors[1].slots}")
+    for dim in 0usize..4 {
+        for (x, z) in [(0, 0), (400, 0), (-70, 900), (100000, -100000)] {
+            check(r.view.owners.of(dim, x, z) == WHOLE, "chunk {x}, {z} of dimension {dim} isn't WHOLE's")
+        }
+        check(r.view.owners.regions_in(dim) == [WHOLE], "dimension {dim}'s regions are {r.view.owners.regions_in(dim)}")
+        check(r.view.owners.sole(dim) == some(WHOLE), "dimension {dim} isn't WHOLE's alone")
+    }
+    check(r.owner(1, 5, 5) == 1, "a chunk's owner isn't WHOLE's place")
+    // What a command's escalation asks of the owners: nothing is outside the one region (D51).
+    let o = r.view.owners.copy()
+    check(o.total_regions() == 1 and o.sole_region() == some(WHOLE) and not o.has_other_dim_regions(0), "the owners don't count one region")
+    check(o.owns_chunk_box(1, WHOLE, -300, -300, 300, 300) and not o.owns_chunk_box(1, GLOBAL, 0, 0, 0, 0), "WHOLE doesn't own a box of chunks alone")
+    check(o.distance_to_outside_sqr(0, WHOLE, 5.0, 5.0) == none and o.distance_to_other_region_sqr(0, WHOLE, 5.0, 5.0) == none, "there's something outside the one region")
+    check(r.solo() == some(WHOLE), "WHOLE doesn't hold the lent state alone with three regions laid out")
+    // Everyone gone: the layout has none, and WHOLE holds on.
+    _ = r.barrier(List<Placed>())
+    check(r.layout.regions.is_empty() and r.actors.len() == 2 and r.actors[1].players.is_empty(), "everyone gone left actors {r.actors.len()}, regions {r.layout.regions.len()}")
+    check(r.solo() == some(WHOLE), "WHOLE doesn't hold the lent state alone with no one on")
+}
+
+// The lent state draws in one stream, as `ENTITY_COUNTER`, the seed stream, the random sequences
+// and `MapIndex` do in vanilla, through the packet phase, the global phase, the world phase and
+// the barrier, while the players split into regions and merge again.
+struct Server {
+    r: Regions<Drew, i64>
+    globals: List<i32> = List<i32>()
+    t: i32 = 0
+    paused: bool = true
+}
+
+impl WholeTick for Server {
+    fn packet_phase(mut self, now: u64) -> bool {
+        self.r.packet_phase(Drawer { now: now })
+        return not self.paused
+    }
+
+    fn global_phase(mut self, now: u64) {
+        _ = now
+        let k = self.r.drawer()
+        check(k == 1, "the global phase draws from {k} at tick {self.t}")
+        self.globals.push(self.r.actors[k].lent.ids.take())
+    }
+
+    fn world_phase(mut self, now: u64) {
+        self.r.world_phase(Drawer { now: now })
+    }
+
+    fn barrier(mut self) {
+        let t = self.t
+        let far = if (t / 10) % 2 == 0 { 600 } else { 3 }
+        _ = self.r.barrier([at(1, 0, 0, 0), at(2, 0, far, 0), at(3, 1, t, -t)])
+        self.t += 1
+    }
+}
+
+fn whole_draws_as_one_thread() {
+    var server = Server { r: Regions<Drew, i64>.whole(common()) }
+    var want = List<i64>()
+    var ids: i32 = 41
+    var maps: i32 = 4
+    var stream = 0i64
+    var seq = RandomSequences.fresh()
+    var global_want = List<i32>()
+    check(not Regions<Drew, i64>.tick_whole(mut server, 99), "a paused tick ran to completion")
+    ids += 1
+    want.push(i64(ids))
+    let (first, next) = seeded(none, stream, 99, ids)
+    want.push(first)
+    stream = next
+    check(server.t == 0 and server.globals.is_empty() and server.r.last_entity_id() == ids, "a paused tick ran past packets")
+    server.paused = false
+    for t in 0..60 {
+        let now = 100u64 + u64.wrap(t)
+        check(Regions<Drew, i64>.tick_whole(mut server, now), "tick {t} stopped after packets")
+        ids += 1
+        want.push(i64(ids))
+        let (packet_seed, after_packet) = seeded(none, stream, now, ids)
+        want.push(packet_seed)
+        stream = after_packet
+        // The global phase summons something.
+        ids += 1
+        global_want.push(ids)
+        for _ in 0..3 {
+            ids += 1
+            want.push(i64(ids))
+            let (world_seed, after_world) = seeded(none, stream, now, ids)
+            want.push(world_seed)
+            stream = after_world
+        }
+        var s = seq.lend(String(TABLE), 424242)
+        want.push(s.next_long())
+        seq.give_back(String(TABLE), s)
+        maps += 1
+        want.push(i64(maps))
+        // Two players come together and go apart every ten ticks, in two dimensions.
+        let apart = (t / 10) % 2 == 0
+        check(server.r.layout.regions.len() == (if apart { 3usize } else { 2 }), "tick {t}'s layout has {server.r.layout.regions.len()} regions")
+        check(server.r.actors.len() == 2 and server.r.solo() == some(WHOLE), "tick {t} has {server.r.actors.len()} actors, WHOLE not alone")
+    }
+    let r = server.r
+    check(r.actors[0].contents.draws.is_empty(), "the global actor drew")
+    check(r.actors[1].contents.draws == want, "the one region's draws differ from one thread's:\n{r.actors[1].contents.draws}\n{want}")
+    check(server.globals == global_want, "the global phase's IDs {server.globals}, not {global_want}")
+    check(r.last_entity_id() == ids, "the last entity ID is {r.last_entity_id()}, not {ids}")
+    check(r.view.common.ids.last == ids and r.view.common.maps.last == maps, "the common counters are {r.view.common.ids.last} and {r.view.common.maps.last}, not {ids} and {maps}")
+    let held = r.actors[1].lent.sequences.held()
+    check(held.pack().to_snbt() == seq.pack().to_snbt(), "the held sequences aren't one thread's")
+}
+
+// What the server sets up before its first tick goes to the one region: the IDs a hot restart
+// carries on from, the seed stream, and the saved random sequences, or none.
+fn set_up_before_the_first_tick() {
+    var r = Regions<Drew, i64>.whole(Common())
+    r.continue_ids(345)
+    check(r.last_entity_id() == 345, "the IDs go on from {r.last_entity_id()}, not 345")
+    check(r.actors[1].lent.ids.take() == 346, "the next ID after a hot restart isn't 346")
+    check(r.last_entity_id() == 346, "the last ID isn't the one taken")
+    r.reseed(Seeds { base: some(77), next: 0 })
+    let (based, _) = seeded(some(77i64), 0, 5, 12)
+    check(r.actors[1].lent.seeds.take(12, 5) == based, "a seed with `level-random-seed` isn't its ID's")
+    r.reseed(Seeds { base: none, next: 1234 })
+    let (streamed, _) = seeded(none, 1234, 5, 12)
+    check(r.actors[1].lent.seeds.take(12, 5) == streamed, "a seed of the server's own stream isn't the next of it")
+    check(r.actors[1].lent.sequences.held().dirty, "the sequences before any were given weren't made afresh")
+    var saved = RandomSequences()
+    saved.salt = 9
+    var drawn = saved.lend(String(TABLE), 1)
+    _ = drawn.next_long()
+    saved.give_back(String(TABLE), drawn)
+    let packed = saved.pack().to_snbt()
+    r.hold_sequences(some(saved))
+    check(r.actors[1].lent.sequences.held().pack().to_snbt() == packed, "the one region doesn't hold the saved sequences")
+    _ = r.barrier([at(1, 0, 0, 0)])
+    check(r.actors[1].lent.sequences.held().pack().to_snbt() == packed, "the barrier changed the held sequences")
+    r.hold_sequences(none)
+    check(r.actors[1].lent.sequences.kept == none, "none given left some held")
+}
+
+// The sequences lent out whole, as to a level's tick, draw on from where they were, none left
+// behind meanwhile, and come back as drawn to.
+fn sequences_lend_out_whole() {
+    var home = Sequences.alone(RandomSequences.fresh())
+    var reference = RandomSequences.fresh()
+    var lent = home.lend_out()
+    check(home.kept == none, "lending them out left them at home")
+    for _ in 0..5 {
+        var a = lent.lend(String(TABLE), 31, none)
+        var b = reference.lend(String(TABLE), 31)
+        check(a.next_long() == b.next_long(), "the lent-out sequences drew apart from the server's")
+        lent.give_back(String(TABLE), a)
+        reference.give_back(String(TABLE), b)
+    }
+    home.put_back(lent)
+    var a = home.lend(String(TABLE), 31, none)
+    var b = reference.lend(String(TABLE), 31)
+    check(a.next_long() == b.next_long(), "the sequences put back don't go on from where they were drawn to")
+    home.give_back(String(TABLE), a)
+    check(home.held().dirty, "drawing didn't mark them to be saved")
+}
+
+// Reload two interleaved streams in a new region, then draw in the opposite order.
+fn saved_loot_continues() {
+    let other = String("minecraft:blocks/stone")
+    var old = Regions<Drew, i64>.whole(common())
+    var reference = RandomSequences.fresh()
+    for name in [String(TABLE), other.copy(), String(TABLE)] {
+        var level = old.actors[1].lent.sequences.lend_out()
+        var actual = level.lend(name.copy(), 424242, none)
+        var expected = reference.lend(name.copy(), 424242)
+        check(actual.next_long() == expected.next_long(), "wrong draw for {name} before saving")
+        level.give_back(name.copy(), actual)
+        reference.give_back(name.copy(), expected)
+        old.actors[1].lent.sequences.put_back(level)
+    }
+    _ = old.barrier(List<Placed>())
+    let data = old.actors[1].lent.sequences.take_save() else panic("no save after drawing loot")
+    let packed = data.to_snbt()
+    check(old.actors[1].lent.sequences.take_save() == none, "unchanged loot was saved twice")
+    let Tag.Compound(root) = parse("\{data:{packed}\}")! else panic("invalid sequence save")
+    var lines = List<Entry>()
+    var resumed = Regions<Drew, i64>.whole(common())
+    resumed.hold_sequences(some(RandomSequences.load(root, mut lines)))
+    check(lines.is_empty(), "loading the saved streams reported errors")
+    _ = resumed.barrier([at(1, 0, 0, 0), at(2, 1, 600, 0)])
+    check(resumed.actors[1].lent.sequences.take_save() == none, "the barrier dirtied the loaded streams")
+    for name in [other.copy(), String(TABLE)] {
+        var actual = resumed.actors[1].lent.sequences.lend(name.copy(), 424242, none)
+        var expected = reference.lend(name.copy(), 424242)
+        check(actual.next_long() == expected.next_long(), "the saved stream for {name} didn't continue")
+        resumed.actors[1].lent.sequences.give_back(name.copy(), actual)
+        reference.give_back(name.copy(), expected)
+    }
+    let changed = resumed.actors[1].lent.sequences.take_save() else panic("drawing after loading didn't dirty the streams")
+    check(changed.to_snbt() == reference.pack().to_snbt(), "the second save lost the latest draws")
+}
+
+// A map index read from the save sets the one region's map IDs, even below where they'd start,
+// and the barrier keeps it, as `MapIndex.lastMapId` is the counter.
+fn map_index_read() {
+    var r = Regions<Drew, i64>.whole(common())
+    r.actors[1].lent.maps.read(-5)
+    var maps = Maps()
+    check(next_map_id(mut maps, mut r.actors[1].lent.maps, 1) == some(-4), "the map ID after an index of -5 isn't -4")
+    check(maps.last == -4 and maps.index_dirty, "the index didn't move on to -4")
+    _ = r.barrier([at(1, 0, 0, 0)])
+    check(r.actors[1].lent.maps.take(2) == some(-3), "the barrier didn't keep the map IDs going on from -4")
+    var alone = Drawn.alone(10)
+    check(alone.take(3) == some(11), "a counter held alone at 10 doesn't give 11")
+    check(IdBlock.alone(10).last() == some(10) and IdBlock().last() == none, "an ID block's last isn't its counter's")
+}
+
+fn command_results(rig: mut Rig, c: usize) {
+    // Separate sends pump the server queue between requests. Submit all three together.
+    rig.clients[c].listening = true
+    var burst = List<u8>()
+    for id in 1..4 {
+        let p = packet(ServerboundCommandSuggestion { request: id, command: "/t" }, State.Play)
+        for byte in rig.clients[c].codec.encode(p)! {
+            burst.push(byte)
+        }
+    }
+    rig.net.write(rig.clients[c].conn, burst)
+    for _ in 0..100 {
+        rig.wait_step()
+        if not rig.clients[c].suggestion_ids.is_empty() {
+            break
+        }
+    }
+    check(rig.clients[c].suggestion_ids == [3], "answers to one burst: {rig.clients[c].suggestion_ids}")
+    rig.tick()
+    rig.send(c, packet(ServerboundCommandSuggestion { request: 4, command: "/t" }, State.Play))
+    for _ in 0..100 {
+        if rig.clients[c].suggestion_ids.contains(4) {
+            break
+        }
+        rig.wait_step()
+    }
+    rig.clients[c].listening = false
+    check(rig.clients[c].suggestion_ids == [3, 4], "suggestion budget after a tick: {rig.clients[c].suggestion_ids}")
+    let missing = answer(mut rig, String("function #test:missing"))
+    check(missing == "Unknown function tag 'test:missing'", "missing tag: {missing}")
+    let modified = answer(mut rig, String("item modify entity First enderchest.26 \{type:\"minecraft:set_count\",count:5\}"))
+    check(modified == "Modified 1 slot(s) on First", "modifying an empty slot: {modified}")
+    var value = String()
+    for _ in 0..16000 {
+        value.push_str("x")
+    }
+    let failed = answer(mut rig, "function test:long \{x:\"{value}\"\}")
+    check(failed.contains("Failed to instantiate function test:long: While instantiating macro test:long: Some commands failed validation: Command too long: 2000004 characters"), "macro validation: {failed}")
+}
+
+// A console summon runs at the barrier, after this tick's entities. The next server
+// must continue from the ID sent to the first client, not the previous barrier's count.
+fn network_hands_ids_on() {
+    var v = load_vanilla_data()
+    var text = String("$say ")
+    for _ in 0..126 {
+        text.push_str("$(x)")
+    }
+    v.world.functions.files.push((Identifier { namespace: "test", path: "long" }, text))
+    let rsa = RsaKey.generate(1024)
+    let (made, c) = one_player(v, rsa, String("cal1578-first"), String("First"))
+    var rig = made
+    command_results(mut rig, c)
+    let player = rig.clients[c].id
+    rig.server.command(String("summon minecraft:pig 0.5 -60 2.5 \{Age:-100,Tags:[\"barrier_pig\"]\}"))
+    rig.tick()
+    let age = String("data get entity @e[tag=barrier_pig,limit=1] Age")
+    let born = answer(mut rig, age.copy())
+    check(born.trim().ends_with(": -100"), "the pig already ticked in the summoning tick: {born}")
+    rig.tick()
+    let older = answer(mut rig, age)
+    check(older.trim().ends_with(": -99"), "the next world phase didn't tick the pig exactly once: {older}")
+    // Allow loopback delivery without advancing the simulation again.
+    for _ in 0..100 {
+        if rig.clients[c].seen.contains(player + 1) {
+            break
+        }
+        rig.wait_step()
+    }
+    check(rig.clients[c].seen.contains(player + 1), "the client didn't see the next entity ID after {player}")
+    let back = rig.server.handed(rig.net, -1, rig.port, none, 1000, rig.now)
+    check(back.entity_ids == player + 1, "the network handed on {back.entity_ids}, expected {player + 1}")
+    stopped(mut rig)
+
+    let net = Net.new()!
+    var server = new_server(v, net, rsa, String("build/hostile/cal1578-next"))
+    server.continue_counts(back)
+    let port = server.listen("127.0.0.1", 0)!
+    var resumed = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let second = resumed.join(String("Second"))
+    check(resumed.clients[second].id == player + 2, "the new server assigned ID {resumed.clients[second].id} after {back.entity_ids}")
+    let counts = resumed.server.handed(net, -1, port, none, 2000, resumed.now)
+    check(counts.joins == back.joins + 1 and counts.accepts == back.accepts + 1, "join and accept counts didn't continue")
+    stopped(mut resumed)
+}
+
+pub fn main() {
+    whole_owns_everything()
+    whole_draws_as_one_thread()
+    set_up_before_the_first_tick()
+    sequences_lend_out_whole()
+    saved_loot_continues()
+    map_index_read()
+    network_hands_ids_on()
+    println("ok")
+}

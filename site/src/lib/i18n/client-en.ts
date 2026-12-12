@@ -1,6 +1,14 @@
 import type { Dashboard, Difficulty, GameMode, WorldType } from '@/lib/setup/settings';
 
 export interface ClientDict {
+	tools: {
+		plan: string; radius: string; estimate: string;
+		search: string; tests: string; differences: string; empty: string; coverage: string; more: string; reset: string;
+		run: string;
+		options: string; review: string; appearance: string; eula: string;
+		findDocs: string; noDocs: string;
+		sdk: string; simulation: string; permission: string; denied: string; full: string; saved: string; source: string;
+	};
 	nav: {
 		docs: string;
 		benchmarks: string;
@@ -22,10 +30,10 @@ export interface ClientDict {
 	};
 	flyover: {
 		label: string;
-		pointToSteer: string;
 		chunks: string;
-		generatedRate: string;
-		moreBelow: string;
+		shuffle: string;
+		pause: string;
+		resume: string;
 	};
 	ground: {
 		label: string;
@@ -34,6 +42,8 @@ export interface ClientDict {
 		minedMany: string;
 	};
 	genSteps: {
+		all: string;
+		details: [string, string, string, string, string, string, string];
 		label: string;
 		cases: string;
 	};
@@ -236,10 +246,7 @@ export interface ClientDict {
 			inServerList: string;
 			serverListAria: string;
 			defaultServerName: string;
-			summaryPrefix: string;
-			summaryWith: string;
-			summaryAnd: string;
-			summarySuffix: string;
+			configured: string;
 			beforeYouStart: string;
 			warnOnlineOff: string;
 			warnWhitelistEmpty: string;
@@ -270,6 +277,17 @@ export interface ClientDict {
 }
 
 export const CLIENT_EN: ClientDict = {
+	tools: {
+		plan: 'Pregeneration time', radius: 'Square radius in blocks', estimate: 'Estimates use the selected benchmark rates. Disk speed, terrain and online players can change the result.',
+		search: 'Search for redstone, proxies, locate…', tests: 'Test scenarios', differences: 'Differences', empty: 'No matches. This does not mean the feature is unsupported.',
+		coverage: 'A test scenario shows what we check, not whether it passed.', more: 'Show more', reset: 'Reset',
+		run: 'Run',
+		findDocs: 'Search docs', noDocs: 'No matching pages or sections.',
+		options: 'Settings', review: 'Review', appearance: 'Server message and icon',
+		eula: 'The first run stops. If you agree to Minecraft’s EULA, set eula=true in eula.txt and start Calcite again.',
+		sdk: 'Calx SDK preview', simulation: 'Try the SDK test for /sethome. This browser simulation saves up to three names for Alex.',
+		permission: 'Allow Alex to set homes', denied: 'Alex cannot use /sethome.', full: 'You already have 3 homes.', saved: 'Home {name} set.', source: 'SDK test source',
+	},
 	nav: {
 		docs: 'Docs',
 		benchmarks: 'Benchmarks',
@@ -290,11 +308,11 @@ export const CLIENT_EN: ClientDict = {
 		copyFailed: 'Couldn’t copy: the browser said no',
 	},
 	flyover: {
-		label: 'A world of blocks flown over, its chunks generated as fast as Calcite generates them',
-		pointToSteer: 'point to steer',
+		label: 'An interactive flight over a simulated block world',
 		chunks: '{n} chunks',
-		generatedRate: 'generated at {n} a second, Calcite’s rate',
-		moreBelow: 'more below',
+		shuffle: 'New terrain',
+		pause: 'Pause',
+		resume: 'Resume',
 	},
 	ground: {
 		label: 'The ground under the page: grass and trees, dirt, stone, deepslate and bedrock, with caves and ores. Hold the pointer on a block to mine it.',
@@ -303,6 +321,16 @@ export const CLIENT_EN: ClientDict = {
 		minedMany: '{n} blocks mined',
 	},
 	genSteps: {
+		all: 'All stages',
+		details: [
+			'The seed determines where structures such as villages can start.',
+			'Temperature, humidity and other climate values determine the biome at each location.',
+			'Noise functions shape the terrain, separating solid rock from air and water.',
+			'Surface rules cover exposed rock with grass, sand or other blocks for the biome.',
+			'Carvers cut tunnels and ravines through the rock.',
+			'Features add ore veins underground and vegetation on the surface.',
+			'Skylight and light from blocks spread through the finished terrain.',
+		],
 		label: "A strip of a world, each chunk a step further through vanilla's generation than the one before: structure starts, biomes, noise, surface, carvers, features and light",
 		cases: '{n} cases',
 	},
@@ -401,7 +429,7 @@ export const CLIENT_EN: ClientDict = {
 		showLess: 'Show less',
 	},
 	setup: {
-		startFrom: 'Start from',
+		startFrom: 'Preset',
 		changed: '{name}, changed',
 		presets: {
 			vanilla: { name: 'Vanilla', about: "Calcite's defaults: survival on easy, 20 players, whitelist off." },
@@ -496,8 +524,8 @@ export const CLIENT_EN: ClientDict = {
 		access: {
 			whitelist: 'Whitelist: only the players below can join',
 			onlineMode: 'Check accounts with Mojang',
-			helpOnline: 'Everyone you add goes in whitelist.json, and those marked op in ops.json, at level 4, so they can run every command. Each name is looked up with Mojang as you type it, for its UUID.',
-			helpOffline: 'Everyone you add goes in whitelist.json, and those marked op in ops.json, at level 4, so they can run every command. With accounts not checked, the UUIDs are made from the names, as the server makes them.',
+			helpOnline: 'Names are checked with Mojang as you type. Operators can run every command.',
+			helpOffline: 'Anyone can use an operator’s name when account checks are off.',
 			addPlayer: 'Add a player',
 			playerPlaceholder: 'their Minecraft name',
 			add: 'add',
@@ -529,10 +557,7 @@ export const CLIENT_EN: ClientDict = {
 			inServerList: 'In the server list',
 			serverListAria: 'How the server list will show it',
 			defaultServerName: 'Minecraft Server',
-			summaryPrefix: 'The nightly, unpacking to ',
-			summaryWith: ', with {files} in it. It’s put together here, in your browser.',
-			summaryAnd: ' and ',
-			summarySuffix: '',
+			configured: 'Download configured server for {label}',
 			beforeYouStart: 'Before you start it',
 			warnOnlineOff: 'Online mode is off: anyone can join under any name, an op’s included. Keep the server to your own machine, or a network you trust.',
 			warnWhitelistEmpty: 'The whitelist is on and nobody is on it, so nobody can join yet. Add yourself under Whitelist and ops, or turn the whitelist off.',
@@ -541,7 +566,7 @@ export const CLIENT_EN: ClientDict = {
 			copyLink: 'Copy a link to this setup',
 			copyLinkToast: 'Copied a link to this setup',
 			copyLinkNoIconToast: 'Copied a link to this setup, without the icon',
-			justFiles: 'Just the files, for a server you have',
+			justFiles: 'Download settings only',
 			howToStart: 'How to start it',
 			theFiles: 'The files',
 			notWrittenWhitelist: 'Not written: nobody is listed.',

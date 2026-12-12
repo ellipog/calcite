@@ -2,23 +2,21 @@
 
 // The hero: a world of blocks flown over (src/lib/brand/hero.ts). It draws in a worker, on a
 // canvas the page hands over, so the flight never holds up scrolling or input; where a worker
-// can't draw, it draws on the page. Under it, for visitors who don't scroll, a block is mined.
+// can't draw, it draws on the page.
 
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
-import { ordered } from '@/lib/dither/bayer';
-import { surface } from '@/lib/dither/canvas';
-import { PAPER, rgb } from '@/lib/dither/math';
 import { still } from '@/lib/dither/motion';
-import { hash } from '@/lib/brand/blocks';
-import { cracks } from '@/lib/brand/slab';
 import { Hero } from '@/lib/brand/hero';
 import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
 
-type Message = { type: 'size'; w: number; h: number; dpr: number } | { type: 'point'; p: [number, number] | null } | { type: 'wake' } | { type: 'show'; on: boolean };
+type Message = { type: 'size'; w: number; h: number; dpr: number } | { type: 'point'; p: [number, number] | null } | { type: 'wake' } | { type: 'show'; on: boolean } | { type: 'pause'; on: boolean };
 
-export function Flyover({ className, cue = false, cps = 2000 }: { className?: string; cue?: boolean; cps?: number }) {
+export function Flyover({ className, cps = 2000 }: { className?: string; cps?: number }) {
+	const [world, setWorld] = useState(0);
+	const [paused, setPaused] = useState(false);
+	const pause = useRef<(on: boolean) => void>(() => {});
 	const fly = useRef<HTMLDivElement>(null), count = useRef<HTMLSpanElement>(null);
 	const { dict, intl } = useLocale();
 	const chunkTpl = useRef(dict.flyover.chunks);
@@ -61,6 +59,7 @@ export function Flyover({ className, cue = false, cps = 2000 }: { className?: st
 				if (m.type === 'size') hero.resize(m.w, m.h, m.dpr);
 				else if (m.type === 'point') hero.point(m.p);
 				else if (m.type === 'wake') hero.wake();
+				else if (m.type === 'pause') hero.pause(m.on);
 				else hero.show(m.on);
 			};
 			end = () => hero.stop();
@@ -87,10 +86,16 @@ export function Flyover({ className, cue = false, cps = 2000 }: { className?: st
 				local();
 				if (size) send(size);
 				if (show) send(show);
+				send({ type: 'pause', on: frozen });
 			};
 			send = (m) => w.postMessage(m);
 			end = () => w.terminate();
 		} else local();
+		let frozen = false;
+		pause.current = (on) => {
+			frozen = on;
+			send({ type: 'pause', on });
+		};
 		const post = (m: Message) => {
 			if (m.type === 'size') size = m;
 			if (m.type === 'show') show = m;
@@ -142,103 +147,25 @@ export function Flyover({ className, cue = false, cps = 2000 }: { className?: st
 			end();
 			canvas.remove();
 		};
-	}, [cps]);
+	}, [cps, world]);
+
+	useEffect(() => pause.current(paused), [paused, world]);
 
 	return (
 		<div ref={fly} className={cn('relative min-h-[260px]', className)}>
-			<span className="pointer-events-none absolute top-4 right-(--side) z-10 rule bg-paper pointer-coarse:hidden motion-reduce:hidden px-2.5 py-2 font-mono text-xs leading-none">{dict.flyover.pointToSteer}</span>
-			<div className="pointer-events-none absolute bottom-5 left-(--side) z-10 flex flex-wrap gap-2 font-mono text-xs leading-none max-sm:hidden">
-				<span ref={count} className="rule bg-paper px-2.5 py-2 tabular-nums">
+			<div className="absolute inset-x-(--gutter) bottom-5 flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+				<span ref={count} className="bg-ink px-3 py-2 text-paper tabular-nums max-sm:hidden">
 					{t(dict.flyover.chunks, { n: 0 })}
 				</span>
-				<span className="rule bg-paper px-2.5 py-2">{t(dict.flyover.generatedRate, { n: Math.round(cps).toLocaleString(intl) })}</span>
+				<div className="ml-auto flex border border-ink bg-paper">
+					<button type="button" className="px-3 py-3 hover:bg-ink hover:text-paper" onClick={() => setWorld((w) => w + 1)}>
+						<span aria-hidden>↻ </span>{dict.flyover.shuffle}
+					</button>
+					<button type="button" className="rule-l px-3 py-3 hover:bg-ink hover:text-paper motion-reduce:hidden" onClick={() => setPaused(!paused)}>
+						{paused ? dict.flyover.resume : dict.flyover.pause}
+					</button>
+				</div>
 			</div>
-			{cue && <MineCue moreBelow={dict.flyover.moreBelow} />}
 		</div>
-	);
-}
-
-// A chip at the bottom of the hero with a block in it, mined in ten stages of cracks as a player
-// mines one, that crumbles away and leaves an arrow down. It appears when the page has sat still
-// at the top for a few seconds, goes as soon as the reader scrolls, and takes them down if they
-// press it.
-const BLOCK = 16, STAGES = 10, MINE = 1.6, CRUMBLE = 0.45;
-const PAPER_RGB = rgb(PAPER);
-
-function MineCue({ moreBelow }: { moreBelow: string }) {
-	const [on, setOn] = useState(false);
-	const cv = useRef<HTMLCanvasElement>(null);
-
-	useEffect(() => {
-		const off = () => window.scrollY > 8;
-		if (off()) return;
-		const id = window.setTimeout(() => !off() && setOn(true), 3500);
-		const gone = () => {
-			if (!off()) return;
-			setOn(false);
-			clearTimeout(id);
-			removeEventListener('scroll', gone);
-		};
-		addEventListener('scroll', gone, { passive: true });
-		return () => {
-			clearTimeout(id);
-			removeEventListener('scroll', gone);
-		};
-	}, []);
-
-	useEffect(() => {
-		if (!on) return;
-		const S = surface(cv.current!, 2), n = S.cols, bits = new Uint8Array(n * S.rows), crack = cracks(BLOCK, STAGES);
-		// the block's face: stone, its cells a little lighter or darker, framed in ink
-		const face = new Float32Array(BLOCK * BLOCK);
-		for (let y = 0; y < BLOCK; y++) for (let x = 0; x < BLOCK; x++) face[y * BLOCK + x] = x === 0 || y === 0 || x === BLOCK - 1 || y === BLOCK - 1 ? 1 : 0.28 + hash(x, y + 40) * 0.22;
-		const faceBits = ordered(face, BLOCK, BLOCK, 4);
-		const t0 = performance.now();
-		let raf = 0;
-		const put = (x: number, y: number) => {
-			if (x >= 0 && y >= 0 && x < n && y < S.rows) bits[y * n + x] = 1;
-		};
-		const frame = (now: number) => {
-			const t = still() ? MINE + CRUMBLE : (now - t0) / 1000;
-			bits.fill(0);
-			if (t < MINE + CRUMBLE) {
-				// the block, cracking, then crumbling away cell by cell
-				const stage = Math.min(STAGES - 1, Math.floor((t / MINE) * STAGES)), cs = new Set(crack[stage]), gone = Math.max(0, (t - MINE) / CRUMBLE);
-				for (let y = 0; y < BLOCK; y++)
-					for (let x = 0; x < BLOCK; x++) {
-						const i = y * BLOCK + x;
-						if ((cs.has(i) || faceBits[i]) && hash(x + 7, y) >= gone) put(x, y);
-					}
-			} else {
-				// the arrow left where the block was, bobbing a cell
-				const bob = Math.floor((t * 2) % 2);
-				for (let y = 2; y < 12; y++) for (const x of [7, 8]) put(x, y + bob);
-				for (let i = 0; i < 6; i++) for (const x of [2 + i, 3 + i, 13 - i, 12 - i]) put(x, 6 + i + bob);
-			}
-			S.bits(bits, undefined, PAPER_RGB);
-			S.flush();
-			if (still() || t > 40) return;
-			// every frame while the block breaks; once the arrow is up, only when it bobs
-			if (t < MINE + CRUMBLE) raf = requestAnimationFrame(frame);
-			else id = window.setTimeout(() => (raf = requestAnimationFrame(frame)), 500);
-		};
-		let id = 0;
-		raf = requestAnimationFrame(frame);
-		return () => {
-			cancelAnimationFrame(raf);
-			clearTimeout(id);
-		};
-	}, [on]);
-
-	if (!on) return null;
-	return (
-		<button
-			type="button"
-			className="group absolute bottom-5 left-1/2 flex -translate-x-1/2 animate-dis-in items-center gap-2.5 rule bg-paper py-1.5 pr-3 pl-1.5 font-mono text-xs leading-none hover:[border-style:solid]"
-			onClick={() => document.getElementById('more')?.scrollIntoView({ behavior: still() ? 'auto' : 'smooth' })}
-		>
-			<canvas ref={cv} className="size-8" aria-hidden />
-			<span className="group-hover:underline group-hover:decoration-2 group-hover:underline-offset-4">{moreBelow}</span>
-		</button>
 	);
 }

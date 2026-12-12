@@ -7,32 +7,25 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { Button, buttonClass } from '@/components/ui/button';
-import { Table } from '@/components/ui/feedback';
-import { Segmented } from '@/components/ui/form';
+import { Disclosure, Table } from '@/components/ui/feedback';
+import { Segmented, Select } from '@/components/ui/form';
 import { CodeBlock, useToast } from '@/components/ui/overlay';
-import { Panel } from '@/components/ui/text';
 import {
-	ARCH_OPTIONS,
 	DEFAULT_RELEASE_LINE,
 	detectTarget,
 	mb,
-	OS_OPTIONS,
 	RELEASE_LINES,
 	releaseDownloadBase,
 	startCommand,
 	TARGET_LIST,
-	targetFor,
+	releasePageUrl,
 	TARGETS,
-	type Arch,
 	type BuildTarget,
 	type Nightly,
-	type Os,
 	type ReleaseLine,
 	type TargetId,
 } from '@/lib/downloads';
 import { t as tpl, type ClientDict } from '@/lib/i18n/client-en';
-
-const OS_LABELS = OS_OPTIONS.map((o) => o.label);
 
 function localizedRequirements(target: BuildTarget, n: Nightly | null, d: ClientDict['downloads']): string {
 	if (target.id === 'windows-x64') return d.reqWin64;
@@ -43,23 +36,26 @@ function localizedRequirements(target: BuildTarget, n: Nightly | null, d: Client
 }
 
 export function Downloads({
+	selected,
+	setupTitle,
 	nightly,
 	release = DEFAULT_RELEASE_LINE,
 	releaseLines = RELEASE_LINES,
 	onReleaseChange,
 	onTargetChange,
 }: {
+	selected: TargetId;
+	setupTitle: string;
 	nightly: Nightly | null;
 	release?: ReleaseLine;
 	releaseLines?: readonly ReleaseLine[];
 	onReleaseChange?: (tag: string) => void;
-	onTargetChange?: (id: TargetId) => void;
+	onTargetChange: (id: TargetId) => void;
 }) {
-	const [selected, setSelected] = useState<TargetId>('windows-x64');
 	const [detected, setDetected] = useState<TargetId | null>(null);
 	const manual = useRef(false);
 	const toast = useToast();
-	const { dict } = useLocale();
+	const { dict, href } = useLocale();
 	const d = dict.downloads;
 	const releaseOptions = releaseLines.map((r) => ({ value: r.tag, label: r.version }));
 
@@ -68,10 +64,7 @@ export function Downloads({
 		detectTarget().then((res) => {
 			if (!live || !res.detected) return;
 			setDetected(res.target);
-			if (!manual.current) {
-				setSelected(res.target);
-				onTargetChange?.(res.target);
-			}
+			if (!manual.current) onTargetChange(res.target);
 		});
 		return () => {
 			live = false;
@@ -80,25 +73,13 @@ export function Downloads({
 
 	const choose = (id: TargetId) => {
 		manual.current = true;
-		setSelected(id);
-		onTargetChange?.(id);
+		onTargetChange(id);
 	};
 
 	const target = TARGETS[selected];
 	const asset = nightly?.assets.find((a) => a.name === target.file) ?? null;
 	const missing = nightly !== null && asset === null;
 	const downloadBase = releaseDownloadBase(release.tag);
-
-	const pickOs = (label: string) => {
-		const nextOs = (OS_OPTIONS.find((o) => o.label === label)?.id ?? 'windows') as Os;
-		const nextArch: Arch = nextOs === 'macos' ? 'arm64' : target.arch;
-		choose(targetFor(nextOs, nextArch));
-	};
-
-	const pickArch = (label: string) => {
-		const nextArch = (ARCH_OPTIONS[target.os].find((a) => a.label === label)?.id ?? 'x64') as Arch;
-		choose(targetFor(target.os, nextArch));
-	};
 
 	const copyHash = async (hash: string, file: string) => {
 		try {
@@ -112,70 +93,36 @@ export function Downloads({
 	const activeIndex = TARGET_LIST.findIndex((t) => t.id === selected);
 
 	return (
-		<div className="grid gap-10">
-			<Panel label={detected === selected ? `${target.label} · ${d.thisMachine}` : target.label}>
-				<div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] lg:items-start">
-					<div className="grid content-start gap-5">
-						<div className="flex flex-wrap items-end gap-x-6 gap-y-4">
-							<Segmented label={d.minecraft} name="dl-mc" options={releaseOptions} value={release.tag} onChange={onReleaseChange} className="max-w-full!" />
-							<Segmented label={d.system} name="dl-os" options={OS_LABELS} value={target.osLabel} onChange={pickOs} className="max-w-full!" />
-							{target.os === 'macos' ? (
-								<div className="grid gap-1.5">
-									<span className="label">{d.architecture}</span>
-									<span className="justify-self-start bg-ink px-3.5 py-[9px] font-mono text-[13px] leading-none text-paper">{d.appleSilicon}</span>
-								</div>
-							) : (
-								<Segmented
-									label={d.architecture}
-									name="dl-arch"
-									options={ARCH_OPTIONS[target.os].map((a) => a.label)}
-									value={target.archLabel}
-									onChange={pickArch}
-									className="max-w-full!"
-								/>
-							)}
-						</div>
-
-						<p className="leading-normal">{localizedRequirements(target, nightly, d)}</p>
-
-						<div className="grid justify-items-start gap-2.5">
-							{missing ? (
-								<>
-									<Button disabled>{tpl(d.downloadFor, { label: target.label })}</Button>
-									<p className="font-mono text-xs text-soft">{d.publishedNextNightly}</p>
-								</>
-							) : (
-								<a href={downloadBase + target.file} className={buttonClass()}>
-									{tpl(d.downloadFor, { label: target.label })}
-									{asset && <span className="font-mono text-xs font-normal">{mb(asset.size)}</span>}
-								</a>
-							)}
-						</div>
-
-						{target.os === 'macos' && (
-							<p className="max-w-[54ch] text-sm leading-normal text-soft">
-								{d.macosQuarantineBefore}
-								<code className="font-mono text-[0.9em] text-ink">xattr -dr com.apple.quarantine calcite</code>
-								{d.macosQuarantineAfter}
-							</p>
-						)}
+		<>
+			<div className="grid grid-cols-1 gap-7 rule-t py-7 lg:grid-cols-[1.1fr_1fr] lg:gap-14 lg:py-10">
+				<div className="grid min-w-0 content-center gap-5">
+					<div className="grid gap-3 sm:grid-cols-2 [&_select]:h-11">
+						<Select label={d.system} className="min-w-0 max-w-none!" value={selected} onChange={(e) => choose(e.target.value as TargetId)}>
+							{TARGET_LIST.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+						</Select>
+						<Segmented label={d.minecraft} name="dl-mc" options={releaseOptions} value={release.tag} onChange={onReleaseChange}
+							className="min-w-0 max-w-none! [&_[role=radiogroup]]:h-11 [&_[role=radiogroup]]:w-full [&_label]:flex-1 [&_label>span]:grid [&_label>span]:h-full [&_label>span]:place-items-center" />
 					</div>
-
-					<div className="grid min-w-0 content-start gap-4">
-						<span className="label">{d.howToStart}</span>
-						<CodeBlock code={startCommand(target)} lang={target.lang} comment={null} />
-						{asset && (
-							<div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 font-mono text-xs leading-normal">
-								<span className="label">sha-256</span>
-								<span className="min-w-0 break-all text-deep">{asset.sha256}</span>
-							</div>
+					<p className="text-sm">{missing ? d.publishedNextNightly : localizedRequirements(target, nightly, d)}</p>
+					<div className="grid auto-rows-fr gap-3 text-center sm:grid-cols-2">
+						{missing ? <Button disabled>{dict.nav.download}</Button> : (
+							<a href={downloadBase + target.file} aria-label={tpl(d.downloadFor, { label: target.label })} className={buttonClass()}>
+								{dict.nav.download}
+								{asset && <span className="font-mono text-xs font-normal">{mb(asset.size)}</span>}
+							</a>
 						)}
+						<a href="#setup" className={buttonClass({ variant: 'secondary' })}>{setupTitle} ↓</a>
 					</div>
 				</div>
-			</Panel>
-
-			<div className="grid gap-3">
-				<span className="label">{d.allBuilds}</span>
+				<div className="grid min-w-0 content-center gap-3 rule p-5 sm:p-7">
+					<h2 className="font-display text-2xl font-bold tracking-tight">{d.howToStart}</h2>
+					<CodeBlock code={startCommand(target)} lang={target.lang} comment={null} className="[&_pre]:whitespace-pre-wrap [&_pre]:[overflow-wrap:anywhere]" />
+					<p className="text-sm leading-normal">{dict.tools.eula} <a href={href('/docs/start')} className="link">{dict.nav.docs} →</a></p>
+				</div>
+			</div>
+			<Disclosure big className="rule-t" summary={`${d.allBuilds} · SHA-256`}>
+				<a className="link mb-4 inline-block text-sm" href={releasePageUrl(release.tag)}>{d.releaseNotes} ↗</a>
+				{asset && <p className="mb-4 break-all font-mono text-xs">{target.file} · {asset.sha256}</p>}
 				<Table
 					stack
 					strong={activeIndex}
@@ -216,7 +163,7 @@ export function Downloads({
 						];
 					})}
 				/>
-			</div>
-		</div>
+			</Disclosure>
+		</>
 	);
 }

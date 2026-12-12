@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { CpuBars, ThreadsChart } from '@/components/site/bench-charts';
 import { SectionHead } from '@/components/site/parts';
+import { PregenPlan } from '@/components/site/pregen-plan';
 import { WorldgenRace } from '@/components/site/worldgen-race';
 import { Table } from '@/components/ui/feedback';
 import { Switch } from '@/components/ui/form';
@@ -57,7 +58,8 @@ export function WorldgenBench({
 }) {
 	const [withPacks, setWithPacks] = useState(false);
 	const [threads, setThreads] = useState(32);
-	const { intl } = useLocale();
+	const { intl, dict } = useLocale();
+	const threadLabel = (n: number) => tpl(n === 1 ? dict.benchCharts.threadsOne : dict.benchCharts.threadsMany, { n });
 
 	const f1 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 	const f2 = (v: number) => v.toLocaleString(intl, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -99,7 +101,10 @@ export function WorldgenBench({
 		...(showMemory ? [{ label: copy.memCol, num: true }] : []),
 	];
 	const rows = calcite.map((r, i) => [
-		r.threads,
+		<button key="threads" type="button" aria-label={threadLabel(r.threads)} aria-pressed={threads === r.threads}
+			className="min-w-9 rule py-1 hover:underline aria-pressed:bg-ink aria-pressed:text-paper" onClick={() => setThreads(r.threads)}>
+			{r.threads}
+		</button>,
 		<b key="c">{f1(r.cps)}</b>,
 		f1(c2me[i].cps),
 		f1(paper[i].cps),
@@ -141,15 +146,14 @@ export function WorldgenBench({
 					<WorldgenRace which={which} threads={threads} onThreadsChange={setThreads} />
 				</Fig>
 				<Fig title={copy.figCpuTitle} note={copy.figCpuNote}>
-					<p className="mb-2 font-mono text-xs">{copy.oneThread}</p>
-					<CpuBars t={1} which={which} />
-					<p className="mt-5 mb-2 font-mono text-xs">{copy.eightThreads}</p>
-					<CpuBars t={8} which={which} />
+					<p className="mb-2 font-mono text-xs">{threadLabel(threads)}</p>
+					<CpuBars t={threads} which={which} />
 				</Fig>
 			</div>
+			<PregenPlan threads={threads} packs={withPacks} />
 
 			<div className="mt-10 overflow-x-auto">
-				<Table className={NUMS} columns={columns} rows={rows} />
+				<Table className={NUMS} columns={columns} rows={rows} strong={calcite.findIndex((r) => r.threads === threads)} />
 			</div>
 
 			<div className="mt-12">

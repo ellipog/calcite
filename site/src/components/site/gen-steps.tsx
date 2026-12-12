@@ -4,7 +4,7 @@
 // vanilla's generation, from structure starts on the frame's left edge to light, with the chunks
 // not yet begun to the left of them and finished ones to the right, out to the window's edges.
 // Each step's chunk replays its step, all of them at once, as a server makes many chunks at once.
-// Pointing at one holds it finished. Under each is the rig's count of cases for that step.
+// Selecting a stage shows the entire strip at that point in generation.
 //
 // Where the window is too narrow for seven chunks at a readable size, the strip scrolls sideways.
 
@@ -72,10 +72,11 @@ function layout(box: HTMLElement, frame: HTMLElement): Layout {
 	return { view: { cols, rows: oy + 3, s, ox, oy }, cell, before, chunks, scroll, width: cols * cell };
 }
 
-export function GenSteps({ steps, className }: { steps: GenStep[]; className?: string }) {
+export function GenSteps({ steps, overview, className }: { steps: GenStep[]; overview: string; className?: string }) {
 	const box = useRef<HTMLDivElement>(null), frame = useRef<HTMLDivElement>(null), cv = useRef<HTMLCanvasElement>(null);
 	const [lay, setLay] = useState<Layout | null>(null);
 	const [hover, setHover] = useState(-1);
+	const [selected, setSelected] = useState<number | null>(null);
 	const hoverRef = useRef(-1);
 	const { dict, intl } = useLocale();
 
@@ -105,8 +106,9 @@ export function GenSteps({ steps, className }: { steps: GenStep[]; className?: s
 		let S: Surface | null = null, world: Slab | null = null, raf = 0, on = false, last = -1;
 		const bits = new Uint8Array(view.cols * view.rows);
 		const st = new Int8Array(chunks), pr = new Float32Array(chunks);
-		for (let k = 0; k < chunks; k++) st[k] = k < before ? Step.Empty : k < before + SHOWN ? k - before + 1 : Step.Light;
-		const calm = still(), t0 = performance.now(), was = new Int16Array(chunks).fill(-1);
+		if (selected !== null) st.fill(selected + 1);
+		else for (let k = 0; k < chunks; k++) st[k] = k < before ? Step.Empty : k < before + SHOWN ? k - before + 1 : Step.Light;
+		const calm = still() || selected !== null, t0 = performance.now(), was = new Int16Array(chunks).fill(-1);
 		const paint = (t: number, force = false) => {
 			if (!world || !S) return;
 			// blocks change a few at a time, so a frame where no chunk has moved a 64th isn't drawn
@@ -153,11 +155,11 @@ export function GenSteps({ steps, className }: { steps: GenStep[]; className?: s
 			io.disconnect();
 			cancelAnimationFrame(raf);
 		};
-	}, [lay]);
+	}, [lay, selected]);
 
 	// which step's chunk the pointer is over
 	const point = (e: React.PointerEvent) => {
-		if (!lay) return;
+		if (!lay || selected !== null) return;
 		const r = cv.current!.getBoundingClientRect(), cx = (e.clientX - r.left) / lay.cell;
 		const i = Math.floor((cx - lay.view.ox) / (16 * lay.view.s)) - lay.before;
 		hoverRef.current = i >= 0 && i < SHOWN ? i : -1;
@@ -176,27 +178,37 @@ export function GenSteps({ steps, className }: { steps: GenStep[]; className?: s
 					<canvas
 						ref={cv}
 						role="img"
-						aria-label={dict.genSteps.label}
+						aria-label={selected === null ? dict.genSteps.label : steps[selected].name}
 						className="block w-full"
 						style={{ height: v && lay ? v.rows * lay.cell : 'clamp(240px, 21vw, 460px)' }}
 						onPointerMove={point}
 						onPointerLeave={() => setHover((hoverRef.current = -1))}
 					/>
-					<ol className="relative h-[68px]">
+					<ol className="relative h-24">
 						{steps.map((st, i) => (
 							<li
 								key={st.name}
-								className={cn('absolute top-0 grid gap-1.5 border-t pt-3 pr-3', hover === i ? 'border-solid border-ink' : 'border-dotted border-ink')}
+								className="absolute top-0"
 								style={v && lay ? { left: (v.ox + (lay.before + i) * 16 * v.s) * lay.cell, width: 16 * v.s * lay.cell } : { left: `${(i / SHOWN) * 100}%`, width: `${100 / SHOWN}%` }}
 							>
-								<span className={cn('label leading-none', hover === i && 'font-medium')}>
-									<span className="tabular-nums">{String(i + 1).padStart(2, '0')}</span> {st.name}
-								</span>
-								<span className="font-mono text-xs leading-none tabular-nums">{t(dict.genSteps.cases, { n: st.cases.toLocaleString(intl) })}</span>
+								<button
+									type="button"
+									aria-pressed={selected === i}
+									onClick={() => setSelected(selected === i ? null : i)}
+									className={cn('grid min-h-22 w-full content-start gap-1.5 border-t px-2 py-3 text-left hover:underline focus-visible:-outline-offset-2',
+										selected === i ? 'border-ink bg-ink text-paper focus-visible:outline-paper' : hover === i ? 'border-ink' : 'border-dotted border-ink')}
+								>
+									<span className="label [overflow-wrap:anywhere]">{st.name}</span>
+									<span className="font-mono text-xs tabular-nums">{t(dict.genSteps.cases, { n: st.cases.toLocaleString(intl) })}</span>
+								</button>
 							</li>
 						))}
 					</ol>
 				</div>
+			</div>
+			<div className="wrap flex min-h-20 items-start justify-between gap-5 pt-3">
+				<p aria-live="polite" className="max-w-[65ch]">{selected === null ? overview : dict.genSteps.details[selected]}</p>
+				{selected !== null && <button type="button" className="link shrink-0" onClick={() => setSelected(null)}>{dict.genSteps.all}</button>}
 			</div>
 		</div>
 	);
