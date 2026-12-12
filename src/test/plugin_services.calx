@@ -22,7 +22,7 @@ import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.service_host.{ServiceHost, World}
 import plugin.storage.{Owner}
-import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, Message, Place, Post, Randoms, Scheduler, Target, mix}
+import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked, plain}
 import protocol.chat.{FilterMask}
 import protocol.play.{ClientboundCommands, NodeKind}
@@ -526,15 +526,15 @@ fn deterministic() {
     check(s.due(200).is_empty() and s.count(String("homes")) == 0, String("Steve's repeating task dropped as he left"))
 
     var post = Post.new()
-    post.send(5, message(Target.Player(uid(STEVE)), 50, 0))
-    post.send(1, message(Target.Global, 10, 0))
-    post.send(5, message(Target.Player(uid(STEVE)), 51, 0))
-    post.send(0, message(Target.Global, 0, 0))
-    post.send(1, message(Target.Player(uid(ALEX)), 11, KEEP_OFFLINE))
-    post.send(1, message(Target.Player(uid(ALEX)), 12, 0))
-    post.send(3, message(Target.Chunk(String("minecraft:overworld"), 3, 4), 30, LOAD_CHUNK))
-    post.send(3, message(Target.Chunk(String("minecraft:overworld"), 3, 4), 31, 0))
-    post.send(3, message(Target.Entity(uid(STEVE)), 32, 0))
+    post.send(some(5), message(Target.Player(uid(STEVE)), 50, 0))
+    post.send(some(1), message(Target.Global, 10, 0))
+    post.send(some(5), message(Target.Player(uid(STEVE)), 51, 0))
+    post.send(none, message(Target.Global, 0, 0))
+    post.send(some(1), message(Target.Player(uid(ALEX)), 11, KEEP_OFFLINE))
+    post.send(some(1), message(Target.Player(uid(ALEX)), 12, 0))
+    post.send(some(3), message(Target.Chunk(String("minecraft:overworld"), 3, 4), 30, LOAD_CHUNK))
+    post.send(some(3), message(Target.Chunk(String("minecraft:overworld"), 3, 4), 31, 0))
+    post.send(some(3), message(Target.Entity(uid(STEVE)), 32, 0))
     check(post.waiting() == 9, String("nine waiting"))
     let delivered = post.deliver(Places {})
     var order = List<u32>()
@@ -546,6 +546,28 @@ fn deterministic() {
     check(post.dropped == 3 and post.waiting() == 2, "dropped what can't wait, kept what asked to: {post.dropped} dropped")
     check(post.chunks_to_load() == [(String("minecraft:overworld"), 3, 4)], String("the chunk a message waits on, to load"))
     let later = post.deliver(Joined {})
+    for i in 0..MAX_RETAINED {
+        post.send(none, message(Target.Player(uid(ALEX)), u32.wrap(i), KEEP_OFFLINE))
+    }
+    _ = post.deliver(Places {})
+    post.send(some(0), message(Target.Player(uid(ALEX)), 9999, KEEP_OFFLINE))
+    _ = post.deliver(Places {})
+    check(post.waiting() == MAX_RETAINED and post.dropped == 4, String("retention bounded across ticks"))
+    let backlog = post.deliver(Joined {})
+    check(backlog.len() == MAX_RETAINED and backlog[MAX_RETAINED - 1].message.channel != 9999, String("oldest mail wins"))
+    for i in 0..8 {
+        var large = message(Target.Player(uid(ALEX)), u32.wrap(i), KEEP_OFFLINE)
+        large.payload = [0u8; 1048576]
+        post.send(none, large)
+    }
+    _ = post.deliver(Places {})
+    post.send(some(7), message(Target.Player(uid(ALEX)), 99, KEEP_OFFLINE))
+    _ = post.deliver(Places {})
+    check(post.waiting() == 8 and post.dropped == 5, String("one byte over 8 MiB is dropped"))
+    check(post.deliver(Joined {}).len() == 8, String("all messages within the byte cap survive"))
+    post.send(none, message(Target.Player(uid(ALEX)), 100, KEEP_OFFLINE))
+    _ = post.deliver(Places {})
+    check(post.waiting() == 1, String("delivered payloads free the byte budget"))
     check(later.len() == 2 and later[0].message.channel == 11 and later[0].to == Place.Region(2) and later[1].message.channel == 30, String("kept messages delivered once their targets are there"))
 }
 
@@ -583,7 +605,51 @@ impl World for TestWorld {
     }
 }
 
+fn scheduled(dir: String, regions: List<u32>) -> List<u64> {
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+    _ = h.add_plugin(String("homes"), "{dir}/plugins/homes", CAPS_GRANTED)
+    _ = h.tick(1, 0)
+    for r in regions {
+        let ctx = h.begin(String("homes"), SCOPE_REGION, some(r), false, [])
+        var task = AbiHandle { raw: 0 }
+        for n in [2u32, 1, 0] {
+            same(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 1, 0, r * 10 + n, [], mut task), STATUS_OK, "region task")
+        }
+        same(h.task_cancel(ctx, task), STATUS_OK, "cancel before barrier")
+        same(h.message_send_plugin(ctx, String("homes"), r, []), STATUS_OK, "regional mail")
+        _ = h.end(ctx)
+    }
+    let g = h.begin(String("homes"), SCOPE_GLOBAL, none, false, [])
+    same(h.message_send_plugin(g, String("homes"), 99, []), STATUS_OK, "global mail")
+    check(h.scheduler.count(String("homes")) == 0, String("not active until barrier"))
+    let mail = h.barrier(Places {})
+    check(mail.len() == 3 and mail[0].from == none and mail[1].from == some(0) and mail[2].from == some(7), String("global is not region zero"))
+    var ids = List<u64>()
+    var callbacks = List<u32>()
+    for t in h.tick(2, 0) {
+        ids.push(t.id)
+        callbacks.push(t.callback)
+    }
+    check(callbacks == [2u32, 1, 72, 71], "barrier order {callbacks}")
+    h.scheduler = Scheduler.new(1)
+    var handles = Map<u32, AbiHandle>()
+    for r in regions {
+        let ctx = h.begin(String("homes"), SCOPE_REGION, some(r), false, [])
+        var task = AbiHandle { raw: 0 }
+        same(h.task_schedule(ctx, TASK_OWNER_GLOBAL, 0, 1, 0, r, [], mut task), STATUS_OK, "provisional task")
+        handles.insert(r, task)
+        _ = h.end(ctx)
+    }
+    _ = h.barrier(Places {})
+    check(h.logs.len() == 1 and h.logs[0].0 == "homes" and h.logs[0].2.contains("{handles[7].raw}"), String("the rejected handle is reported"))
+    same(h.task_cancel(g, handles[7]), STATUS_STALE_HANDLE, "overflow handle is stale")
+    let due = h.tick(3, 0)
+    check(due.len() == 1 and due[0].callback == 0, String("region zero wins the final slot regardless of execution order"))
+    return ids
+}
+
 fn host(dir: String) {
+    check(scheduled(dir, [7, 0]) == scheduled(dir, [0, 7]), String("stable regional handles"))
     let universe = path.join(dir.copy(), "host")
     let plugins = path.join(universe.copy(), "plugins")
     var h = ServiceHost.new(universe.copy(), plugins.copy(), 7, false, TestWorld {})
@@ -683,6 +749,7 @@ fn host(dir: String) {
     same(h.task_cancel(t_tpa, other_task), STATUS_STALE_HANDLE, "another plugin can't cancel it")
     same(h.task_cancel(g, other_task), STATUS_OK, "its plugin can")
     same(h.task_cancel(g, AbiHandle.make(HANDLE_PLAYER, 1, 1)), STATUS_BAD_HANDLE, "a player's handle as a task's")
+    _ = h.barrier(Places {})
     check(h.tick(401, 0).is_empty(), String("not due yet"))
     let due = h.tick(402, 0)
     check(due.len() == 1 and due[0].callback == 77 and due[0].captures == [4u8, 5] and due[0].follows == Follows.Player(uid(STEVE)), String("Steve's task fires with its captures"))
@@ -691,7 +758,7 @@ fn host(dir: String) {
     same(h.message_send_plugin(g, String("tpa"), 4, [2]), STATUS_OK, "a message to another plugin")
     same(h.message_send_plugin(g, String("nope"), 4, [2]), STATUS_NOT_FOUND, "a plugin there isn't")
     let mail = h.barrier(Places {})
-    check(mail.len() == 2 and mail[0].message.plugin == "tpa" and mail[0].from == 0 and mail[1].to == Place.Region(7) and mail[1].from == 7, String("the global phase's message first, then region 7's"))
+    check(mail.len() == 2 and mail[0].message.plugin == "tpa" and mail[0].from == none and mail[1].to == Place.Region(7) and mail[1].from == some(7), String("the global phase's message first, then region 7's"))
     let ended = h.end(r7) ?? panic("region 7's call ends")
     check(ended.replies.len() == 1 and ended.replies[0].1, String("the call's reply, as a failure"))
     check(h.end(r7) == none, String("an ended call is gone"))
