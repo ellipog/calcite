@@ -1,0 +1,836 @@
+module bench.hoppers
+
+// Portable hopper and mixed-tick benchmark for Calcite and vanilla Java servers (CAL-1615).
+//
+// Builds a 100x100 field of 1 to 10 barrel-and-hopper layers in a fresh flat world bound to
+// 127.0.0.1, runs a 128-tick warmup sprint followed by five 64-tick timed sprint samples, reports
+// per-sample and median timings, and verifies every saved barrel, hopper, furnace timer/smelt,
+// and the live entity counts before and after the timed phase.
+//
+// Usage:
+//     calx bench/hoppers.calx --server /abs/path/to/calcite --dir /path/to/new-run --eula-file /path/to/eula.txt
+//     calx bench/hoppers.calx --server /abs/path/to/server.jar --dir /path/to/new-run --eula-file /path/to/eula.txt --layers 5 --mixed
+//
+// Options:
+//     --server PATH    Absolute path to a Calcite binary or Minecraft server .jar (required).
+//     --dir PATH       New nonexistent scratch directory to create for this run (required).
+//     --eula-file PATH Existing eula.txt from a server you have configured.
+//     --layers N       Number of 100x100 barrel+hopper layers, 1 to 10 (default: 1).
+//     --mixed          Add stone roof/rim, 768 furnaces/blast furnaces/smokers, 256 pigs,
+//                      256 coal items, and 32 chest minecarts (skips empty-hopper phase).
+//     --feed           With --mixed, drop another 256 coal directly into the field.
+//     --port N         Loopback TCP port on 127.0.0.1, 1 to 65535 (default: 26832).
+//     --java PATH      Optional Java executable for .jar servers (defaults to JAVA_HOME or PATH).
+
+import std.cli.{cli}
+import std.env.{os, variable}
+import std.fs.{append_text, copy, current_dir, exists, is_file, make_dir, make_dir_all, write_text}
+import std.io.{flush}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.path
+import std.process.{Child, Command, Stdio, exit, which}
+import std.regex.{Regex}
+import std.time.{Instant, Timestamp}
+
+const WIDTH: i32 = 100
+const MIN_LAYERS: i32 = 1
+const MAX_LAYERS: i32 = 10
+const WARMUP_TICKS: i32 = 128
+const SAMPLE_TICKS: i32 = 64
+const SAMPLE_COUNT: i32 = 5
+const BOOT_TIMEOUT_MS: i64 = 300000
+const CMD_TIMEOUT_MS: i64 = 300000
+const STOP_TIMEOUT_MS: i64 = 180000
+const PROC_TIMEOUT_MS: u64 = 1800000
+const JVM_XMX: str = "-Xmx4G"
+
+fn die(message: String) -> never {
+    eprintln(message)
+    exit(1)
+}
+
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+fn is_ascii_letter(ch: u8) -> bool {
+    return (ch >= 65u8 and ch <= 90u8) or (ch >= 97u8 and ch <= 122u8)
+}
+
+fn is_absolute(p: String) -> bool {
+    if p.starts_with("/") or p.starts_with("\\") {
+        return true
+    }
+    let b = p.to_bytes()
+    if b.len() >= 3 and is_ascii_letter(b[0]) and b[1] == 58u8 and (b[2] == 47u8 or b[2] == 92u8) {
+        return true
+    }
+    return false
+}
+
+fn median_f64(values: List<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0
+    }
+    var out = values.copy()
+    let n = out.len()
+    var i: usize = 1
+    while i < n {
+        let key = out[i]
+        var j = i
+        while j > 0 and out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    let mid = n / 2
+    if n % 2 == 1 {
+        return out[mid]
+    }
+    return (out[mid - 1] + out[mid]) * 0.5
+}
+
+fn find_java(explicit: String) -> String {
+    if not explicit.is_empty() {
+        if not is_file(explicit.copy()) {
+            die("hoppers: --java not found or not a file: {explicit}")
+        }
+        return explicit.copy()
+    }
+    let exe_suffix = if os() == "windows" { ".exe" } else { "" }
+    if let home = variable("JAVA_HOME") {
+        if not home.is_empty() {
+            let candidate = path.join(home, "bin/java{exe_suffix}")
+            if is_file(candidate.copy()) {
+                return candidate
+            }
+        }
+    }
+    if let found = which("java") {
+        return found
+    }
+    die("hoppers: java executable not found; pass --java PATH or set JAVA_HOME")
+}
+
+fn prepare_dir(raw: String) -> String {
+    let resolved = if is_absolute(raw.copy()) {
+        path.normalize(raw)
+    } else {
+        let cwd = match current_dir() {
+            ok(d) => d,
+            err(e) => die("hoppers: reading current directory: {e}"),
+        }
+        path.normalize(path.join(cwd, raw))
+    }
+    if exists(resolved.copy()) {
+        die("hoppers: --dir already exists (refusing to overwrite or reuse): {resolved}")
+    }
+    if let parent = path.parent_dir(resolved.copy()) {
+        if not parent.is_empty() and not exists(parent.copy()) {
+            match make_dir_all(parent.copy()) {
+                ok => {},
+                err(e) => die("hoppers: creating parent directory {parent}: {e}"),
+            }
+        }
+    }
+    match make_dir(resolved.copy()) {
+        ok => {},
+        err(e) => die("hoppers: creating {resolved}: {e}"),
+    }
+    return resolved
+}
+
+fn make_regex(pattern: str) -> Regex {
+    return match Regex.new(pattern) {
+        ok(r) => r,
+        err(e) => die("hoppers: invalid regex {pattern}: {e}"),
+    }
+}
+
+fn write_file(file: String, body: String) {
+    match write_text(file.copy(), body) {
+        ok => {},
+        err(e) => die("hoppers: writing {file}: {e}"),
+    }
+}
+
+fn log_line(file: String, text: String) {
+    match append_text(file.copy(), text) {
+        ok => {},
+        err(e) => die("hoppers: appending {file}: {e}"),
+    }
+}
+
+fn tail_text(text: String, max_lines: usize) -> String {
+    var lines: List<String> = []
+    for line in text.lines() {
+        lines.push(line.copy())
+    }
+    let start = if lines.len() > max_lines { lines.len() - max_lines } else { 0 }
+    var out = String("")
+    var i = start
+    while i < lines.len() {
+        if i > start {
+            out.push_str("\n")
+        }
+        out.push_str(lines[i])
+        i += 1
+    }
+    return out
+}
+
+struct Server {
+    proc: Child
+    log: String
+    seq: i32 = 0
+}
+
+impl Server {
+    fn abort(mut self, message: String) -> never {
+        self.proc.kill()
+        _ = self.proc.wait()
+        die("{message}\nSee log: {self.log}")
+    }
+
+    fn wait_for(mut self, key: String, timeout_ms: i64) -> String {
+        let deadline = now_ms() + timeout_ms
+        var lines = String("")
+        while now_ms() < deadline {
+            if let line = self.proc.read_line(250) {
+                log_line(self.log.copy(), "{now_ms()} {line}\n")
+                lines.push_str("{line}\n")
+                if line.contains(key.copy()) {
+                    return lines
+                }
+            } else if self.proc.ended() {
+                break
+            }
+        }
+        self.abort("hoppers: timed out or exited waiting for `{key}`:\n{tail_text(lines, 20)}")
+    }
+
+    fn send(mut self, command: String) {
+        log_line(self.log.copy(), "{now_ms()} > {command}\n")
+        match self.proc.write_text("{command}\n") {
+            ok => {},
+            err(e) => self.abort("hoppers: sending `{command}`: {e}"),
+        }
+    }
+
+    fn ask(mut self, command: String) -> String {
+        self.seq += 1
+        let key = "end_hopper_{self.seq}_ok"
+        self.send(command)
+        self.send("say {key}")
+        return self.wait_for(key, CMD_TIMEOUT_MS)
+    }
+
+    fn sprint(mut self, ticks: i32) -> String {
+        self.send("tick sprint {ticks}")
+        return self.wait_for(String("Sprint completed"), CMD_TIMEOUT_MS)
+    }
+
+    fn stop_and_wait(mut self) {
+        self.send(String("stop"))
+        let deadline = now_ms() + STOP_TIMEOUT_MS
+        while now_ms() < deadline {
+            if let line = self.proc.read_line(250) {
+                log_line(self.log.copy(), "{now_ms()} {line}\n")
+            } else if self.proc.ended() {
+                break
+            }
+        }
+        if not self.proc.ended() {
+            self.abort("hoppers: server did not shut down within {STOP_TIMEOUT_MS / 1000} s")
+        }
+        let status = self.proc.wait().status
+        if status.code != some(0) {
+            die("hoppers: server exited with {status}\nSee log: {self.log}")
+        }
+    }
+}
+
+struct PhaseResult {
+    mode: String
+    elapsed_ticks: i64
+    total_wall_ms: f64
+    sample_mspts: List<f64>
+    median_mspt: f64
+    median_tps: f64
+    median_wall_ms: f64
+}
+
+fn setup_server(server_path: String, is_jar: bool, java_bin: String, dir: String, port: i32) -> Server {
+    let props = "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nwhite-list=true\nlevel-type=minecraft\\:flat\nlevel-seed=1614\ngenerate-structures=false\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\npause-when-empty-seconds=0\n"
+    write_file(path.join(dir.copy(), "server.properties"), props)
+    let cmd = if is_jar {
+        Command.new(java_bin).args([
+            String(JVM_XMX),
+            String("-Duser.language=en"),
+            String("-Duser.country=US"),
+            String("-jar"),
+            server_path.copy(),
+            String("nogui"),
+        ])
+    } else {
+        write_file(
+            path.join(dir.copy(), "calcite.properties"),
+            String("console-style=vanilla\nconsole-dashboard=off\nheartbeat=false\ncrash-guard=false\nrescue-journal=false\nlanguage=en\n"),
+        )
+        Command.new(server_path.copy())
+    }
+    let proc = match cmd.dir(dir.copy()).timeout(PROC_TIMEOUT_MS).ends_with_this().stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
+        ok(c) => c,
+        err(e) => die("hoppers: launching server {server_path}: {e}"),
+    }
+    return Server { proc: proc, log: path.join(dir, "session.log") }
+}
+
+fn fill_expect(s: mut Server, command: String, expected_blocks: i32) {
+    let out = s.ask(command.copy())
+    if not out.contains("{expected_blocks} block") {
+        s.abort("hoppers: expected {expected_blocks} blocks from `{command}`, got:\n{tail_text(out, 10)}")
+    }
+}
+
+fn fill_layer(s: mut Server, last: i32, y: i32, block: String) {
+    fill_expect(mut s, "fill 0 {y} 0 {last} {y} {last} {block}", (last + 1) * (last + 1))
+}
+
+fn query_gametime(s: mut Server, time_rx: mut Regex) -> i64 {
+    let out = s.ask(String("time query gametime"))
+    for line in out.lines() {
+        if let m = time_rx.captures(line.copy()) {
+            if let raw = m.get(1) {
+                if let val = i64.parse(raw) {
+                    return val
+                }
+            }
+        }
+    }
+    s.abort("hoppers: could not parse game time from:\n{tail_text(out, 10)}")
+}
+
+fn parse_sprint(s: mut Server, reply: String, sprint_rx: mut Regex) -> (f64, f64) {
+    for line in reply.lines() {
+        if let m = sprint_rx.captures(line.copy()) {
+            let tps_str = m.get(1) ?? String("")
+            let mspt_str = m.get(2) ?? String("")
+            if let tps = f64.parse(tps_str.copy()) {
+                if let mspt = f64.parse(mspt_str.copy()) {
+                    return (tps, mspt)
+                }
+            }
+        }
+    }
+    s.abort("hoppers: could not parse sprint report from:\n{tail_text(reply, 10)}")
+}
+
+fn check_census(s: mut Server, census_rx: mut Regex, stage: str, drops: i32) {
+    let expected: List<(str, i32)> = [
+        ("pig", 256),
+        ("item", drops),
+        ("chest_minecart", 32),
+    ]
+    for (kind, want) in expected {
+        let out = s.ask("execute if entity @e[type=minecraft:{kind}]")
+        var got: i32 = -1
+        for line in out.lines() {
+            if let m = census_rx.captures(line.copy()) {
+                if let raw = m.get(1) {
+                    got = i32.parse(raw) ?? -1
+                }
+            }
+        }
+        if got != want {
+            s.abort("hoppers: {stage} census mismatch for minecraft:{kind}: expected {want}, got {got}\n{tail_text(out, 10)}")
+        }
+    }
+    println("  census ({stage}): 256 pigs, {drops} items, 32 chest_minecarts")
+    flush()
+}
+
+fn setup_mixed(s: mut Server, census_rx: mut Regex, feed: bool) {
+    // A roof with a two-block rim keeps the herd in the loaded area.
+    let roof_cmds: List<(str, i32)> = [
+        ("fill 0 48 0 99 48 99 stone", 10000),
+        ("fill 0 49 0 99 50 0 stone", 200),
+        ("fill 0 49 99 99 50 99 stone", 200),
+        ("fill 0 49 1 0 50 98 stone", 196),
+        ("fill 99 49 1 99 50 98 stone", 196),
+    ]
+    for (cmd, count) in roof_cmds {
+        fill_expect(mut s, String(cmd), count)
+    }
+    let cookers: List<(str, str, i32)> = [
+        ("furnace", "cobblestone", 42),
+        ("blast_furnace", "raw_iron", 44),
+        ("smoker", "porkchop", 46),
+    ]
+    for (kind, food, y) in cookers {
+        let cmd = "fill 0 {y} 0 15 {y} 15 minecraft:{kind}\{Items:[\{Slot:0b,id:\"minecraft:{food}\",count:16\},\{Slot:1b,id:\"minecraft:coal\",count:4\}]\}"
+        fill_expect(mut s, cmd, 256)
+    }
+    for i in 0..16 {
+        for j in 0..16 {
+            let x = 3 + i * 6
+            let z = 3 + j * 6
+            s.send("summon minecraft:pig {x}.5 49 {z}.5 \{PersistenceRequired:1b\}")
+            s.send("summon minecraft:item {x + 2}.5 49 {z}.5 \{Item:\{id:\"minecraft:coal\",count:1\}\}")
+            if feed {
+                s.send("summon minecraft:item {x}.5 2.5 {z}.5 \{Item:\{id:\"minecraft:coal\",count:1\}\}")
+            }
+            if i < 2 {
+                s.send("summon minecraft:chest_minecart {x + 4}.5 49 {z}.5")
+            }
+        }
+        _ = s.ask(String("time query gametime"))
+    }
+    check_census(mut s, mut census_rx, "before", if feed { 512 } else { 256 })
+}
+
+fn run_phase(s: mut Server, mode: str, sprint_rx: mut Regex, time_rx: mut Regex) -> PhaseResult {
+    let before = query_gametime(mut s, mut time_rx)
+    let phase_start = unsafe { Instant.now() }
+
+    let warm_start = unsafe { Instant.now() }
+    let warm_reply = s.sprint(WARMUP_TICKS)
+    let warm_ms = unsafe { Instant.now() }.secs_since(warm_start) * 1000.0
+    let (warm_tps, warm_mspt) = parse_sprint(mut s, warm_reply, mut sprint_rx)
+    println("  {mode} warmup ({WARMUP_TICKS} ticks): {warm_mspt:.2} ms/tick ({warm_tps:.0} TPS), wall {warm_ms:.1} ms")
+    flush()
+
+    var mspts: List<f64> = []
+    var tpss: List<f64> = []
+    var walls: List<f64> = []
+    for i in 1..(SAMPLE_COUNT + 1) {
+        let t0 = unsafe { Instant.now() }
+        let reply = s.sprint(SAMPLE_TICKS)
+        let wall_ms = unsafe { Instant.now() }.secs_since(t0) * 1000.0
+        let (tps, mspt) = parse_sprint(mut s, reply, mut sprint_rx)
+        let wall_mspt = wall_ms / f64(SAMPLE_TICKS)
+        println("  {mode} sample {i}/{SAMPLE_COUNT} ({SAMPLE_TICKS} ticks): {mspt:.2} ms/tick ({tps:.0} TPS), wall {wall_ms:.1} ms ({wall_mspt:.2} ms/tick)")
+        flush()
+        mspts.push(mspt)
+        tpss.push(tps)
+        walls.push(wall_ms)
+    }
+
+    let total_wall_ms = unsafe { Instant.now() }.secs_since(phase_start) * 1000.0
+    _ = s.ask(String("tick query"))
+    let after = query_gametime(mut s, mut time_rx)
+    let elapsed = after - before
+    // Each sprint also advances the tick reporting its completion.
+    let expected_ticks = i64(WARMUP_TICKS + 1 + SAMPLE_COUNT * (SAMPLE_TICKS + 1))
+    if elapsed != expected_ticks {
+        s.abort("hoppers: {mode} phase advanced {elapsed} ticks, expected {expected_ticks}")
+    }
+
+    let med_mspt = median_f64(mspts.copy())
+    let med_tps = median_f64(tpss)
+    let med_wall = median_f64(walls)
+    let med_wall_mspt = med_wall / f64(SAMPLE_TICKS)
+    let summary = "  {mode} median: {med_mspt:.2} ms/tick ({med_tps:.0} TPS), wall {med_wall:.1} ms ({med_wall_mspt:.2} ms/tick); {elapsed} ticks in {total_wall_ms:.1} ms"
+    println(summary)
+    log_line(s.log.copy(), "{summary}\n")
+    flush()
+    return PhaseResult {
+        mode: String(mode),
+        elapsed_ticks: elapsed,
+        total_wall_ms: total_wall_ms,
+        sample_mspts: mspts,
+        median_mspt: med_mspt,
+        median_tps: med_tps,
+        median_wall_ms: med_wall,
+    }
+}
+
+fn open_overworld_region(dir: String) -> RegionFile {
+    let region_path = path.join(dir, "world/dimensions/minecraft/overworld/region/r.0.0.mca")
+    return match RegionFile.open_read(region_path.copy()) {
+        ok(r) => r,
+        err(e) => die("hoppers: opening region {region_path}: {e}"),
+    }
+}
+
+fn verify_hoppers(dir: String, layers: i32, elapsed_ticks: i64, feed: bool) -> i32 {
+    let reg = open_overworld_region(dir)
+    let pairs = WIDTH * WIDTH * layers
+    let pairs_u = usize.wrap(pairs)
+    var filled: List<i32> = []
+    for _ in 0..(pairs * 2) {
+        filled.push(-1)
+    }
+    let chunks_per_side = (WIDTH + 15) / 16
+    for cx in 0..chunks_per_side {
+        for cz in 0..chunks_per_side {
+            let chunk_opt = match reg.read(cx, cz) {
+                ok(c) => c,
+                err(e) => die("hoppers: reading chunk ({cx}, {cz}): {e}"),
+            }
+            let chunk = chunk_opt ?? die("hoppers: missing saved chunk ({cx}, {cz})")
+            let Tag.List(entities) = chunk.get("block_entities") ?? die("hoppers: chunk ({cx}, {cz}) missing block_entities") else {
+                die("hoppers: chunk ({cx}, {cz}) block_entities is not a list")
+            }
+            for e in entities {
+                let id = (e.get("id") ?? Tag.End).as_str() ?? String("")
+                if id != "minecraft:hopper" and id != "minecraft:barrel" {
+                    continue
+                }
+                let x = i32.wrap((e.get("x") ?? Tag.End).as_int() ?? die("hoppers: block entity missing x"))
+                let y = i32.wrap((e.get("y") ?? Tag.End).as_int() ?? die("hoppers: block entity missing y"))
+                let z = i32.wrap((e.get("z") ?? Tag.End).as_int() ?? die("hoppers: block entity missing z"))
+                let is_hopper = id == "minecraft:hopper"
+                if x < 0 or x >= WIDTH or z < 0 or z >= WIDTH or y < 0 or y >= 4 * layers {
+                    die("hoppers: unexpected {id} at ({x}, {y}, {z})")
+                }
+                if y % 4 != (if is_hopper { 1 } else { 0 }) {
+                    die("hoppers: misplaced {id} at ({x}, {y}, {z})")
+                }
+                let idx = usize.wrap(x + WIDTH * (z + WIDTH * (y / 4)) + (if is_hopper { pairs } else { 0 }))
+                if filled[idx] != -1 {
+                    die("hoppers: duplicate {id} at ({x}, {y}, {z})")
+                }
+                let items = e.get("Items") ?? die("hoppers: {id} at ({x}, {y}, {z}) missing Items")
+                let item = items.at(0) ?? die("hoppers: empty {id} at ({x}, {y}, {z})")
+                let fed = feed and is_hopper and y == 1 and x <= 93 and z <= 93 and x % 6 == 3 and z % 6 == 3
+                let slots = if fed { 2usize } else { 1usize }
+                if items.len() != slots or (item.get("Slot") ?? Tag.End).as_int() != some(0i64) or (item.get("id") ?? Tag.End).as_str() != some(String("minecraft:stone")) {
+                    die("hoppers: expected one stone stack in slot zero of {id} at ({x}, {y}, {z})")
+                }
+                if fed {
+                    let coal = items.at(1)!
+                    if coal.get("Slot")!.as_int()! != 1 or coal.get("id")!.as_str()! != "minecraft:coal" or coal.get("count")!.as_int()! != 1 {
+                        die("hoppers: expected one picked-up coal in slot one at ({x}, {y}, {z})")
+                    }
+                }
+                filled[idx] = i32.wrap((item.get("count") ?? Tag.End).as_int() ?? die("hoppers: item missing count at ({x}, {y}, {z})"))
+            }
+        }
+    }
+    let expected_moved = i32.wrap((elapsed_ticks + 7) / 8)
+    if expected_moved <= 0 or expected_moved >= 64 {
+        die("hoppers: expected moved count {expected_moved} out of range (1..63) for {elapsed_ticks} ticks")
+    }
+    for i in 0usize..pairs_u {
+        let barrel_count = filled[i]
+        let hopper_count = filled[i + pairs_u]
+        if barrel_count != expected_moved {
+            die("hoppers: barrel #{i} has {barrel_count} stone, expected {expected_moved}")
+        }
+        if hopper_count + expected_moved != 64 {
+            die("hoppers: hopper #{i} has {hopper_count} stone, expected {64 - expected_moved}")
+        }
+    }
+    let total_moved = i64(pairs) * i64(expected_moved)
+    println("  verified {pairs} hopper/barrel pairs: {expected_moved} stone per barrel, {64 - expected_moved} per hopper ({total_moved} transferred)")
+    return expected_moved
+}
+
+fn verify_cooking(dir: String, elapsed_ticks: i32) -> i64 {
+    let reg = open_overworld_region(dir)
+    let chunk_opt = match reg.read(0, 0) {
+        ok(c) => c,
+        err(e) => die("hoppers: reading chunk (0, 0) for furnaces: {e}"),
+    }
+    let chunk = chunk_opt ?? die("hoppers: missing saved chunk (0, 0)")
+    let Tag.List(entities) = chunk.get("block_entities") ?? die("hoppers: chunk (0, 0) missing block_entities") else {
+        die("hoppers: chunk (0, 0) block_entities is not a list")
+    }
+    let block_ids = ["minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker"]
+    let input_ids = ["minecraft:cobblestone", "minecraft:raw_iron", "minecraft:porkchop"]
+    let output_ids = ["minecraft:stone", "minecraft:iron_ingot", "minecraft:cooked_porkchop"]
+    var totals = [0, 0, 0]
+    var seen: List<bool> = []
+    for _ in 0..768 {
+        seen.push(false)
+    }
+    var total_smelted: i64 = 0
+    for e in entities {
+        let y = i32.wrap((e.get("y") ?? Tag.End).as_int() ?? die("hoppers: block entity missing y"))
+        if y < 42 {
+            continue
+        }
+        if y != 42 and y != 44 and y != 46 {
+            die("hoppers: unexpected block entity at y={y}")
+        }
+        let k = usize.wrap((y - 42) / 2)
+        let id = (e.get("id") ?? Tag.End).as_str() ?? String("")
+        if id != block_ids[k] {
+            die("hoppers: expected {block_ids[k]} at y={y}, got `{id}`")
+        }
+        let x = i32.wrap((e.get("x") ?? Tag.End).as_int() ?? die("hoppers: furnace missing x"))
+        let z = i32.wrap((e.get("z") ?? Tag.End).as_int() ?? die("hoppers: furnace missing z"))
+        if x < 0 or x >= 16 or z < 0 or z >= 16 {
+            die("hoppers: unexpected {id} at ({x}, {y}, {z})")
+        }
+        let seen_idx = k * 256 + usize.wrap(x + 16 * z)
+        if seen[seen_idx] {
+            die("hoppers: duplicate {id} at ({x}, {y}, {z})")
+        }
+        seen[seen_idx] = true
+
+        let duration = if k == 0 { 200 } else { 100 }
+        // /fill with only Items starts at cooking_total_time=0 on both
+        // servers, so the first result is already produced at tick one.
+        let made = 1 + (elapsed_ticks - 1) / duration
+        let items = e.get("Items") ?? die("hoppers: {id} at ({x}, {y}, {z}) missing Items")
+        if items.len() != 3 {
+            die("hoppers: {id} at ({x}, {y}, {z}) has {items.len()} item slots, expected 3")
+        }
+        var seen_slots = [false, false, false]
+        for i in 0usize..3usize {
+            let item = items.at(i) ?? die("hoppers: {id} at ({x}, {y}, {z}) missing slot entry {i}")
+            let slot = (item.get("Slot") ?? Tag.End).as_int() ?? die("hoppers: {id} at ({x}, {y}, {z}) missing Slot")
+            let item_id = (item.get("id") ?? Tag.End).as_str() ?? String("")
+            let count = (item.get("count") ?? Tag.End).as_int() ?? die("hoppers: {id} at ({x}, {y}, {z}) missing count")
+            if slot == 0 {
+                if seen_slots[0] or item_id != input_ids[k] or count != i64(16 - made) {
+                    die("hoppers: {id} at ({x}, {y}, {z}) slot 0 got {count}x `{item_id}`, expected {16 - made}x `{input_ids[k]}`")
+                }
+                seen_slots[0] = true
+            } else if slot == 1 {
+                if seen_slots[1] or item_id != "minecraft:coal" or count != 3 {
+                    die("hoppers: {id} at ({x}, {y}, {z}) slot 1 got {count}x `{item_id}`, expected 3x `minecraft:coal`")
+                }
+                seen_slots[1] = true
+            } else if slot == 2 {
+                if seen_slots[2] or item_id != output_ids[k] or count != i64(made) {
+                    die("hoppers: {id} at ({x}, {y}, {z}) slot 2 got {count}x `{item_id}`, expected {made}x `{output_ids[k]}`")
+                }
+                seen_slots[2] = true
+            } else {
+                die("hoppers: {id} at ({x}, {y}, {z}) unexpected slot {slot}")
+            }
+        }
+        if not seen_slots[0] or not seen_slots[1] or not seen_slots[2] {
+            die("hoppers: {id} at ({x}, {y}, {z}) incomplete slots")
+        }
+
+        let cook_spent = (e.get("cooking_time_spent") ?? Tag.End).as_int() ?? die("hoppers: {id} at ({x}, {y}, {z}) missing cooking_time_spent")
+        let cook_total = (e.get("cooking_total_time") ?? Tag.End).as_int() ?? die("hoppers: {id} at ({x}, {y}, {z}) missing cooking_total_time")
+        let lit_rem = (e.get("lit_time_remaining") ?? Tag.End).as_int() ?? die("hoppers: {id} at ({x}, {y}, {z}) missing lit_time_remaining")
+        let lit_total = (e.get("lit_total_time") ?? Tag.End).as_int() ?? die("hoppers: {id} at ({x}, {y}, {z}) missing lit_total_time")
+        let want_spent = i64((elapsed_ticks - 1) % duration)
+        let want_total = i64(duration)
+        let want_lit_rem = i64(8 * duration - elapsed_ticks + 1)
+        let want_lit_total = i64(8 * duration)
+        if cook_spent != want_spent or cook_total != want_total or lit_rem != want_lit_rem or lit_total != want_lit_total {
+            die("hoppers: {id} at ({x}, {y}, {z}) timer mismatch: spent={cook_spent}/{want_spent} total={cook_total}/{want_total} lit={lit_rem}/{want_lit_rem} lit_total={lit_total}/{want_lit_total}")
+        }
+        totals[k] += 1
+        total_smelted += i64(made)
+    }
+    if totals[0] != 256 or totals[1] != 256 or totals[2] != 256 {
+        die("hoppers: expected 256 of each furnace type, got [{totals[0]}, {totals[1]}, {totals[2]}]")
+    }
+    println("  verified 768 cooking blocks (256 furnace, 256 blast_furnace, 256 smoker): {total_smelted} smelts and all timers exact after {elapsed_ticks} ticks")
+    return total_smelted
+}
+
+fn verify_entities(dir: String, elapsed: i64) {
+    let region = RegionFile.open_read("{dir}/world/dimensions/minecraft/overworld/entities/r.0.0.mca")!
+    var pigs = 0
+    var moved = 0
+    var drops = 0
+    var carts = 0
+    for (cx, cz) in region.chunks() {
+        let chunk = region.read(cx, cz)!!
+        let Tag.List(entities) = chunk.get("Entities")! else continue
+        for entity in entities {
+            let kind = entity.get("id")!.as_str()!
+            if kind == "minecraft:pig" {
+                pigs += 1
+                let pos = entity.get("Pos")!
+                let x = pos.at(0)!.as_float()!
+                let z = pos.at(2)!.as_float()!
+                if x != x.floor() + 0.5 or z != z.floor() + 0.5 {
+                    moved += 1
+                }
+            } else if kind == "minecraft:item" {
+                let item = entity.get("Item")!
+                if entity.get("Age")!.as_int()! != elapsed or item.get("id")!.as_str()! != "minecraft:coal" or item.get("count")!.as_int()! != 1 {
+                    die("hoppers: expected one coal aged {elapsed} ticks at chunk ({cx}, {cz})")
+                }
+                drops += 1
+            } else if kind == "minecraft:chest_minecart" {
+                carts += 1
+            }
+        }
+    }
+    if pigs != 256 or moved == 0 or drops != 256 or carts != 32 {
+        die("hoppers: unexpected saved entities: {pigs} pigs ({moved} moved), {drops} items, {carts} chest minecarts")
+    }
+    println("  saved entities: {moved}/{pigs} pigs off spawn grid, {drops} coal aged {elapsed} ticks, {carts} chest minecarts")
+}
+
+@cli(name: "hoppers")
+struct Args {
+    /// Absolute path to a Calcite binary or Minecraft server .jar.
+    server: String = ""
+    /// New nonexistent scratch directory to create for this run.
+    dir: String = ""
+    /// Existing eula.txt to copy from your server.
+    eula_file: String
+    /// Number of 100x100 barrel+hopper layers (1 to 10).
+    layers: i32 = 1
+    /// Add mixed workload (roof/rim, 768 furnaces, 256 pigs, 256 items, 32 chest minecarts).
+    mixed: bool
+    /// With --mixed, verify 256 additional item pickups into the bottom layer.
+    feed: bool
+    /// Loopback TCP port on 127.0.0.1 (1 to 65535).
+    port: i32 = 26832
+    /// Optional Java executable for .jar servers (defaults to JAVA_HOME or PATH).
+    java: String = ""
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.feed and not args.mixed {
+        die("hoppers: --feed requires --mixed")
+    }
+    if not is_file(args.eula_file.copy()) {
+        die("hoppers: --eula-file must point to an existing eula.txt")
+    }
+    if args.server.is_empty() {
+        die("hoppers: --server is required (absolute path to a Calcite binary or server .jar)")
+    }
+    if not is_absolute(args.server.copy()) {
+        die("hoppers: --server must be an absolute path: {args.server}")
+    }
+    if not is_file(args.server.copy()) {
+        die("hoppers: --server not found or not a file: {args.server}")
+    }
+    if args.dir.is_empty() {
+        die("hoppers: --dir is required (path to a new nonexistent scratch directory)")
+    }
+    if args.layers < MIN_LAYERS or args.layers > MAX_LAYERS {
+        die("hoppers: --layers must be between {MIN_LAYERS} and {MAX_LAYERS}, got {args.layers}")
+    }
+    if args.port < 1 or args.port > 65535 {
+        die("hoppers: --port must be between 1 and 65535, got {args.port}")
+    }
+
+    let is_jar = args.server.to_lower_root().ends_with(".jar")
+    let java_bin = if is_jar { find_java(args.java.copy()) } else { String("") }
+    let dir = prepare_dir(args.dir.copy())
+    if let err(e) = copy(args.eula_file.copy(), path.join(dir.copy(), "eula.txt")) {
+        die("hoppers: copying eula.txt: {e}")
+    }
+
+    var sprint_rx = make_regex(#"Sprint completed with (\d+) ticks per second, or ([0-9]+(?:\.[0-9]+)?) ms per tick"#)
+    var time_rx = make_regex(#"The game time is (\d+)"#)
+    var census_rx = make_regex(#"Test passed\. Count: (\d+)"#)
+
+    let pairs = WIDTH * WIDTH * args.layers
+    let kind_label = if is_jar { "java-jar" } else { "native" }
+    let workload_label = if args.feed { "mixed + pickups" } else if args.mixed { "mixed" } else { "hoppers" }
+    println("hoppers: {kind_label} {workload_label}, {WIDTH}x{WIDTH} x {args.layers} layer(s) ({pairs} pairs), dir={dir}")
+    flush()
+
+    var s = setup_server(args.server.copy(), is_jar, java_bin, dir.copy(), args.port)
+    let boot_start = unsafe { Instant.now() }
+    _ = s.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
+    let boot_s = unsafe { Instant.now() }.secs_since(boot_start)
+    println("  server ready in {boot_s:.2} s")
+    flush()
+
+    let last = WIDTH - 1
+    let fl_out = s.ask("forceload add 0 0 {last} {last}")
+    if not fl_out.contains("force loaded") {
+        s.abort("hoppers: forceload failed:\n{tail_text(fl_out, 10)}")
+    }
+    _ = s.sprint(64)
+    let freeze_out = s.ask(String("tick freeze"))
+    if not freeze_out.contains("frozen") {
+        s.abort("hoppers: tick freeze failed:\n{tail_text(freeze_out, 10)}")
+    }
+    _ = s.ask(String("forceload query"))
+
+    // Vanilla can finish the first sprint before the chunk worker catches up.
+    let chunks_per_side = (WIDTH + 15) / 16
+    for cx in 0..chunks_per_side {
+        for cz in 0..chunks_per_side {
+            var retries = 0
+            while not s.ask("execute if loaded {cx * 16} 0 {cz * 16}").contains("Test passed") {
+                if retries >= 16 {
+                    s.abort("hoppers: chunk ({cx}, {cz}) failed to load after {retries} retries")
+                }
+                _ = s.sprint(32)
+                retries += 1
+            }
+        }
+    }
+
+    for layer in 0..args.layers {
+        fill_layer(mut s, last, layer * 4, String("minecraft:barrel"))
+    }
+
+    var results: List<PhaseResult> = []
+    var active_elapsed: i64 = 0
+    for active in [false, true] {
+        if args.mixed and not active {
+            continue
+        }
+        let mode = if active { "active" } else { "empty" }
+        for layer in 0..args.layers {
+            let y = 1 + layer * 4
+            if active and not args.mixed {
+                fill_layer(mut s, last, y, String("air"))
+            }
+            let nbt = if active {
+                String("\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:64\}]\}")
+            } else {
+                String("")
+            }
+            fill_layer(mut s, last, y, "minecraft:hopper[facing=down]{nbt}")
+        }
+        if args.mixed {
+            setup_mixed(mut s, mut census_rx, args.feed)
+        }
+        let res = run_phase(mut s, mode, mut sprint_rx, mut time_rx)
+        if active {
+            active_elapsed = res.elapsed_ticks
+        }
+        results.push(res)
+    }
+
+    if args.mixed {
+        check_census(mut s, mut census_rx, "after", 256)
+    }
+
+    s.stop_and_wait()
+    let moved = verify_hoppers(dir.copy(), args.layers, active_elapsed, args.feed)
+    let smelted = if args.mixed { verify_cooking(dir.copy(), i32.wrap(active_elapsed)) } else { 0i64 }
+    if args.mixed {
+        verify_entities(dir, active_elapsed)
+    }
+
+    let total_moved = i64(pairs) * i64(moved)
+    var done_msg = "Verified {pairs} hopper/barrel pairs, {moved} stone per barrel ({total_moved} transferred)"
+    if args.mixed {
+        done_msg.push_str(", 768 furnaces ({smelted} smelts), 256 pigs, 256 items, 32 chest_minecarts")
+    }
+    if args.feed {
+        done_msg.push_str(", 256 additional coal picked up")
+    }
+    log_line(s.log.copy(), "{done_msg}\n")
+
+    println("\nSummary ({kind_label}, {workload_label}, {args.layers} layer(s), {pairs} pairs):")
+    for r in results {
+        let wall_mspt = r.median_wall_ms / f64(SAMPLE_TICKS)
+        var sample_list = String("")
+        for i in 0usize..r.sample_mspts.len() {
+            if i > 0 {
+                sample_list.push_str(", ")
+            }
+            sample_list.push_str("{r.sample_mspts[i]:.2}")
+        }
+        println("  {r.mode}: median {r.median_mspt:.2} ms/tick ({r.median_tps:.0} TPS), samples [{sample_list}] ms/tick, wall {r.median_wall_ms:.1} ms ({wall_mspt:.2} ms/tick), {r.elapsed_ticks} ticks in {r.total_wall_ms:.1} ms")
+    }
+    println("  {done_msg}")
+    println("  log: {s.log}")
+}
