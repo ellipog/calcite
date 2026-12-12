@@ -176,7 +176,21 @@ impl Pending {
 }
 
 fn record_key(plugin: String, owner: Owner, lifetime: u32, name: String) -> String {
-    return "{plugin}\u{0}{owner.session_key()}\u{0}{lifetime}\u{0}{name}"
+    // Double embedded NULs so a world name can't absorb the lifetime and part of the record name.
+    let who = owner.session_key().replace("\u{0}", "\u{0}\u{0}")
+    return "{plugin}\u{0}{who}\u{0}{lifetime}\u{0}{name}"
+}
+
+/// One session record, independent of the store's private lookup key.
+pub struct SessionRecord {
+    pub plugin: String
+    pub owner: Owner
+    pub name: String
+    pub nbt: List<u8>
+}
+
+fn valid_record(plugin: String, name: String, nbt: List<u8>) -> bool {
+    return valid_plugin(plugin) and not name.is_empty() and name.len() <= 256 and nbt.len() <= MAX_RECORD
 }
 
 /// The writer's acknowledgement for a single generation of a file.
@@ -208,8 +222,8 @@ pub struct Store {
     departed: Set<String>
     // Session records, by plugin, owner, lifetime and name.
     sessions: Map<String, Tag>
-    // The owner of each session record, by its key, so an owner going drops its records.
-    session_owners: Map<String, String>
+    // Keep the fields for owner cleanup and snapshots without parsing the lookup key.
+    session_owners: Map<String, (String, Owner, String)>
 }
 
 impl Store {
@@ -225,7 +239,7 @@ impl Store {
             done: Shared(Receiver<(String, u64, bool)>()),
             departed: Set<String>(),
             sessions: Map<String, Tag>(),
-            session_owners: Map<String, String>(),
+            session_owners: Map<String, (String, Owner, String)>(),
         }
     }
 
@@ -334,7 +348,7 @@ impl Store {
     /// `bad_layout` where `nbt` isn't one NBT compound, and `bad_argument` for a name that's empty
     /// or one past `MAX_RECORD` bytes.
     pub fn write(mut self, files: dyn DataFiles, pending: mut Pending?, plugin: String, owner: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
-        if not valid_plugin(plugin) or name.is_empty() or name.len() > 256 or nbt.len() > MAX_RECORD or (lifetime != LIFETIME_SAVED and lifetime != LIFETIME_SESSION) {
+        if not valid_record(plugin, name, nbt) or (lifetime != LIFETIME_SAVED and lifetime != LIFETIME_SESSION) {
             return STATUS_BAD_ARGUMENT
         }
         let tag = compound_of(nbt) else return STATUS_BAD_LAYOUT
@@ -398,7 +412,7 @@ impl Store {
             match tag {
                 some(t) => {
                     self.sessions.insert(key.copy(), t)
-                    self.session_owners.insert(key, owner.session_key())
+                    self.session_owners.insert(key, (plugin.copy(), owner.copy(), name.copy()))
                 },
                 none => {
                     _ = self.sessions.remove(key.copy())
@@ -446,10 +460,9 @@ impl Store {
     /// Drops the session records `owner` has, of every plugin, as it goes away: a player logging
     /// out, an entity removed, a chunk unloading.
     pub fn end_session(mut self, owner: Owner) {
-        let who = owner.session_key()
         var gone = List<String>()
-        for (k, v) in self.session_owners {
-            if v == who {
+        for (k, (_, who, _)) in self.session_owners {
+            if who == owner {
                 gone.push(k.copy())
             }
         }
@@ -530,18 +543,40 @@ impl Store {
         return not self.dirty.is_empty()
     }
 
-    /// The session records, as a hot restart's handoff carries them, in key order.
-    pub fn session_records(self) -> List<(String, List<u8>)> {
+    /// The session records in key order.
+    pub fn session_records(self) -> List<SessionRecord> {
         var keys = List<String>()
         for (k, _) in self.sessions {
             keys.push(k.copy())
         }
         keys.sort()
-        var out = List<(String, List<u8>)>()
+        var out = List<SessionRecord>()
         for k in keys {
-            out.push((k.copy(), to_bytes(self.sessions[k])))
+            let (plugin, owner, name) = self.session_owners[k]
+            out.push(SessionRecord { plugin: plugin.copy(), owner: owner.copy(), name: name.copy(), nbt: to_bytes(self.sessions[k]) })
         }
         return out
+    }
+
+    /// Replace only session data. A duplicate or invalid record leaves the whole store unchanged.
+    pub fn restore_session_records(mut self, records: List<SessionRecord>) -> i32 {
+        var sessions = Map<String, Tag>()
+        var owners = Map<String, (String, Owner, String)>()
+        for r in records {
+            if not valid_record(r.plugin, r.name, r.nbt) {
+                return STATUS_BAD_ARGUMENT
+            }
+            let key = record_key(r.plugin, r.owner, LIFETIME_SESSION, r.name)
+            if sessions.contains(key) {
+                return STATUS_BAD_ARGUMENT
+            }
+            let tag = compound_of(r.nbt) else return STATUS_BAD_LAYOUT
+            sessions.insert(key.copy(), tag)
+            owners.insert(key, (r.plugin.copy(), r.owner.copy(), r.name.copy()))
+        }
+        self.sessions = sessions
+        self.session_owners = owners
+        return STATUS_OK
     }
 }
 

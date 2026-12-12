@@ -12,7 +12,7 @@ import plugin.abi_v1.{
     LIFETIME_SAVED, LIFETIME_SESSION, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_IO_ERROR, STATUS_NOT_FOUND,
     STATUS_OK,
 }
-import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, Store, file_problem, slug, valid_plugin}
+import plugin.storage.{DataFiles, DiskFiles, MAX_RECORD, Owner, Pending, SessionRecord, Store, file_problem, slug, valid_plugin}
 import protocol.ids.{DATA_VERSION}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
@@ -178,6 +178,86 @@ fn sessions() {
     s.end_session(steve)
     check(s.read(files, String("homes"), steve, LIFETIME_SESSION, String("Warmup")).is_empty() and s.read(files, String("tpa"), steve, LIFETIME_SESSION, String("Ask")).is_empty(), String("a player who left has none, of any plugin"))
     check(s.read(files, String("homes"), alex, LIFETIME_SESSION, String("Warmup")) == record("left", 5), String("another player keeps theirs"))
+}
+
+fn session(plugin: str, owner: Owner, name: str, value: i32) -> SessionRecord {
+    return SessionRecord { plugin: String(plugin), owner: owner.copy(), name: String(name), nbt: record("n", value) }
+}
+
+fn restore_sessions() {
+    let files = no_files()
+    var direct: Pending? = none
+    let player = Owner.Player(uuid(STEVE))
+    let world = Owner.World(String("my world"))
+    // These two world records would have identical keys with unescaped NUL separators.
+    let other = Owner.World(String("my world\u{0}1\u{0}part"))
+    let expected: List<SessionRecord> = [
+        session("homes", Owner.Chunk(String("my world\u{0} 2"), -3, 7), "Claim", 1),
+        session("homes", Owner.Entity(uuid(STEVE)), "Warmup", 2),
+        session("homes", Owner.Global, "Count", 3),
+        session("homes", player, "Warmup", 4),
+        session("homes", other, "Count", 5),
+        session("homes", world, "part\u{0}1\u{0}Count", 6),
+        session("tpa", player, "Warmup", 7),
+    ]
+    var source = Store.new()
+    for i in 0..expected.len() {
+        let r = expected[expected.len() - 1 - i].copy()
+        same(source.write(files, mut direct, r.plugin, r.owner, LIFETIME_SESSION, r.name, r.nbt), STATUS_OK, "write snapshot source")
+    }
+    let snapshot = source.session_records()
+    check(snapshot == expected, String("snapshot sorted by key regardless of write order"))
+
+    var dest = Store.new()
+    let old = session("homes", player, "Old", 9)
+    same(dest.write(files, mut direct, old.plugin, player, LIFETIME_SESSION, old.name, old.nbt), STATUS_OK, "previous session")
+    same(dest.write(files, mut direct, old.plugin, player, LIFETIME_SAVED, old.name, old.nbt), STATUS_OK, "dirty saved record")
+    same(dest.restore_session_records(snapshot), STATUS_OK, "restore session")
+    check(dest.session_records() == expected, String("restore replaces the previous session"))
+    for r in expected {
+        check(dest.read(files, r.plugin, r.owner, LIFETIME_SESSION, r.name) == r.nbt, "restored {r.plugin} {r.name}")
+    }
+    dest.end_session(player)
+    source.end_session(player)
+    check(dest.session_records().len() == 5 and dest.session_records() == source.session_records(), String("cleanup matches the original store"))
+    for r in expected {
+        check(dest.read(files, r.plugin, r.owner, LIFETIME_SESSION, r.name).is_empty() == (r.owner == player), "cleanup of {r.plugin} {r.name}")
+    }
+    check(dest.changed() and dest.read(files, old.plugin, player, LIFETIME_SAVED, old.name) == old.nbt, String("saved record stays dirty"))
+    let flushed = dest.flush()
+    check(flushed.len() == 1 and flushed[0].0 == player.file(old.plugin), String("only saved data flushed"))
+    same(dest.restore_session_records([]), STATUS_OK, "empty snapshot")
+    check(dest.session_records().is_empty() and not dest.changed(), String("empty restore clears only sessions"))
+    flushed[0].2.copy().finish(flushed[0].0.copy(), false)
+    dest.collect()
+    check(dest.changed(), String("failed flush still retries after restore"))
+}
+
+fn rejected_sessions() {
+    var dest = Store.new()
+    let old = session("homes", Owner.Player(uuid(STEVE)), "Old", 1)
+    let original: List<SessionRecord> = [old.copy()]
+    same(dest.restore_session_records(original), STATUS_OK, "initial session")
+    let first = session("homes", Owner.Global, "Count", 2)
+    var bad = session("homes", Owner.Global, "Next", 3)
+    bad.nbt.push(0)
+    same(dest.restore_session_records([first.copy(), bad.copy()]), STATUS_BAD_LAYOUT, "trailing bytes")
+    check(dest.session_records() == original, String("invalid second record rolls back the first"))
+    bad.nbt = [3, 0, 0, 0, 1]
+    same(dest.restore_session_records([bad.copy()]), STATUS_BAD_LAYOUT, "not a compound")
+    bad.nbt = [10]
+    same(dest.restore_session_records([bad.copy()]), STATUS_BAD_LAYOUT, "truncated compound")
+    bad.nbt = [0u8; MAX_RECORD + 1]
+    same(dest.restore_session_records([bad]), STATUS_BAD_ARGUMENT, "oversized record")
+    same(dest.restore_session_records([first.copy(), session("homes", Owner.Global, "Count", 4)]), STATUS_BAD_ARGUMENT, "duplicate key")
+    same(dest.restore_session_records([session("../bad", Owner.Global, "Count", 1)]), STATUS_BAD_ARGUMENT, "invalid plugin")
+    same(dest.restore_session_records([session("homes", Owner.Global, "", 1)]), STATUS_BAD_ARGUMENT, "empty name")
+    bad = first
+    bad.name = "a".repeat(257)
+    same(dest.restore_session_records([bad]), STATUS_BAD_ARGUMENT, "long name")
+    check(dest.session_records() == original and not dest.changed(), String("rejected snapshots leave the original records intact"))
+    dest.end_session(old.owner)
+    check(dest.session_records().is_empty(), String("original owner cleanup survives rollback"))
 }
 
 // Files flushed, read back by a store that loads them, grouped by region for chunks, and empty
@@ -533,6 +613,8 @@ pub fn main() {
     basics()
     regions()
     sessions()
+    restore_sessions()
+    rejected_sessions()
     saved_limits()
     flushing()
     let dir = temp_dir()!
