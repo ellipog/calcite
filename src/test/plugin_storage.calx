@@ -233,6 +233,62 @@ fn restore_sessions() {
     check(dest.changed(), String("failed flush still retries after restore"))
 }
 
+// A list containing a compound. Each 32768-byte field grows to 65535 bytes with one
+// ASCII byte, or 65536 without it, when raw zeros become two-byte modified UTF-8.
+fn session_fields(key_over: bool, value_over: bool) -> List<u8> {
+    var out: List<u8> = [10, 9, 0, 0, 10, 0, 0, 0, 1, 8]
+    for over in [key_over, value_over] {
+        out.push(128)
+        out.push(0)
+        out.push(if over { 0u8 } else { 97u8 })
+        out.extend([0u8; 32767])
+    }
+    out.push(0)
+    out.push(0)
+    return out
+}
+
+fn session_strings(over: bool) -> List<u8> {
+    var out: List<u8> = [10, 9, 0, 0, 8, 0, 0, 0, 16]
+    // 42 bytes of framing plus 16 * 65534 bytes, less one per ASCII byte.
+    let ascii = if over { 9 } else { 10 }
+    for i in 0..16 {
+        out.push(127)
+        out.push(255)
+        out.push(if i < ascii { 97u8 } else { 0u8 })
+        out.extend([0u8; 32766])
+    }
+    out.push(0)
+    return out
+}
+
+fn session_limits() {
+    let files = no_files()
+    var dest = Store.new()
+    var direct: Pending? = none
+    var r = session("homes", Owner.Player(uuid(STEVE)), "Old", 1)
+    let saved = r.nbt.copy()
+    same(dest.write(files, mut direct, r.plugin, r.owner, LIFETIME_SAVED, r.name, saved), STATUS_OK, "saved before restore")
+    for (bytes, size) in [(session_fields(false, false), 131086usize), (session_strings(false), MAX_RECORD), (nested(512), nested(512).len())] {
+        r.nbt = bytes.copy()
+        same(dest.restore_session_records([r.copy()]), STATUS_OK, "at canonical limit")
+        let snapshot = dest.session_records()
+        check(snapshot[0].nbt.len() == size, String("canonical size"))
+        same(dest.restore_session_records(snapshot), STATUS_OK, "restore canonical snapshot")
+        check(dest.read(files, r.plugin, r.owner, LIFETIME_SESSION, r.name) == snapshot[0].nbt, String("read canonical record"))
+    }
+    let original = dest.session_records()
+    for bytes in [session_fields(true, false), session_fields(false, true), session_strings(true)] {
+        r.nbt = bytes.copy()
+        same(dest.restore_session_records([session("homes", Owner.Global, "First", 2), r.copy()]), STATUS_BAD_LAYOUT, "canonical overflow")
+        check(dest.session_records() == original, String("overflow rolls back the batch"))
+        check(dest.read(files, r.plugin, r.owner, LIFETIME_SESSION, r.name) == original[0].nbt, String("previous session readable"))
+        check(dest.changed() and dest.read(files, r.plugin, r.owner, LIFETIME_SAVED, r.name) == saved, String("saved record stays dirty"))
+    }
+    dest.end_session(r.owner)
+    check(dest.session_records().is_empty(), String("owner index survives overflow"))
+}
+
 fn rejected_sessions() {
     var dest = Store.new()
     let old = session("homes", Owner.Player(uuid(STEVE)), "Old", 1)
@@ -614,6 +670,7 @@ pub fn main() {
     regions()
     sessions()
     restore_sessions()
+    session_limits()
     rejected_sessions()
     saved_limits()
     flushing()

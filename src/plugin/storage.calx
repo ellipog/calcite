@@ -30,6 +30,7 @@ import plugin.manifest.{id_problem}
 import std.fs.{FsError, read}
 import std.nbt.{NbtFile, Tag, decode_any, encode_any}
 import std.path
+import std.text.mutf8
 
 /// The folder plugins' data is in, beside the world's.
 pub const FOLDER: str = "plugins-data"
@@ -571,6 +572,11 @@ impl Store {
                 return STATUS_BAD_ARGUMENT
             }
             let tag = compound_of(r.nbt) else return STATUS_BAD_LAYOUT
+            // The root kind precedes the payload. A raw zero decodes but takes two bytes on write.
+            var size = 1usize
+            if not fits_payload(tag, mut size) {
+                return STATUS_BAD_LAYOUT
+            }
             sessions.insert(key.copy(), tag)
             owners.insert(key, (r.plugin.copy(), r.owner.copy(), r.name.copy()))
         }
@@ -608,6 +614,73 @@ fn compound_of(nbt: List<u8>) -> Tag? {
     }
 }
 
+fn mixed_list(items: List<Tag>) -> bool {
+    for child in items {
+        if child.id() != items[0].id() {
+            return true
+        }
+    }
+    return false
+}
+
+// std.nbt unwraps these on read. Ordinary compounds are never wrapped.
+fn wrapped_item(child: Tag, mixed: bool) -> bool {
+    return match child {
+        Tag.Compound(m) => m.len() == 1 and m.contains(""),
+        _ => mixed,
+    }
+}
+
+// Count the decoded tree (already depth limited by std.nbt) without allocating an encoding.
+// encode_any panics if a key or string no longer fits its unsigned short length.
+fn fits_payload(t: Tag, size: mut usize) -> bool {
+    match t {
+        Tag.End => return false,
+        Tag.Byte(_) => size += 1,
+        Tag.Short(_) => size += 2,
+        Tag.Int(_) => size += 4,
+        Tag.Long(_) => size += 8,
+        Tag.Float(_) => size += 4,
+        Tag.Double(_) => size += 8,
+        Tag.ByteArray(v) => size += 4 + v.len(),
+        Tag.IntArray(v) => size += 4 + 4 * v.len(),
+        Tag.LongArray(v) => size += 4 + 8 * v.len(),
+        Tag.String(s) => {
+            let n = mutf8.encoded_len(s)
+            if n > 65535 {
+                return false
+            }
+            size += 2 + n
+        },
+        Tag.Compound(m) => {
+            size += 1 // end
+            for (key, child) in m {
+                let n = mutf8.encoded_len(key)
+                if n > 65535 {
+                    return false
+                }
+                size += 3 + n
+                if not fits_payload(child, mut size) {
+                    return false
+                }
+            }
+        },
+        Tag.List(items) => {
+            size += 5
+            let mixed = mixed_list(items)
+            for child in items {
+                if wrapped_item(child, mixed) {
+                    size += 4 // kind, empty key and end
+                }
+                if not fits_payload(child, mut size) {
+                    return false
+                }
+            }
+        },
+    }
+    return size <= MAX_RECORD
+}
+
 // std.nbt counts containers only, including empty lists and compounds.
 fn fits_depth(t: Tag, remaining: i32) -> bool {
     match t {
@@ -625,20 +698,9 @@ fn fits_depth(t: Tag, remaining: i32) -> bool {
             if remaining == 0 {
                 return false
             }
-            var mixed = false
+            let mixed = mixed_list(items)
             for child in items {
-                if child.id() != items[0].id() {
-                    mixed = true
-                    break
-                }
-            }
-            for child in items {
-                // std.nbt unwraps these on read. Ordinary compounds are never wrapped.
-                let wrapped = match child {
-                    Tag.Compound(m) => m.len() == 1 and m.contains(""),
-                    _ => mixed,
-                }
-                let cost = if wrapped { 2 } else { 1 }
+                let cost = if wrapped_item(child, mixed) { 2 } else { 1 }
                 if remaining < cost or not fits_depth(child, remaining - cost) {
                     return false
                 }
