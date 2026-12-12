@@ -59,9 +59,9 @@ import plugin.bundle.{Artifact}
 import plugin.capabilities.{Budgets}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
-import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
-import plugin.text.{markup as rank_text, read_component}
+import plugin.abi_v1.{CAPS_GRANTED, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
+import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects}
+import plugin.text.{markup as rank_text}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
@@ -18120,10 +18120,11 @@ impl Network {
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
                 let slot = self.plugin_slot(raw) else return
-                let message = match read_component(text) {
-                    ok(m) => m,
-                    err(_) => return,
-                }
+                // player_send writes checked wire NBT. Normalizing a list to text/extra
+                // can cost more than the guest input quota even when the bytes fit.
+                var reader = Reader.new(text.copy())
+                let ok(message) = Component.read(mut reader) else return
+                if reader.left() != 0 { return }
                 if not overlay {
                     self.tell_slot(slot, message)
                     return
@@ -122108,6 +122109,49 @@ fn ticking_server(net: Net) -> (Network, usize) {
     con.player = Player { entity_id: 2, entered: 2, x: 8.0, y: 64.0, z: 8.0, inventory: Inventory.empty(), entity_data: player_data(), worn: unworn() }
     server.connections[conn.slot()] = some(con)
     return (server, conn.slot())
+}
+
+@test
+fn plugin_message_quota() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.carried.adopting = true
+    let player = AbiHandle { raw: plugin_player(c) }
+    server.connections[slot] = some(c)
+
+    var bindings = Bindings.empty(none)
+    bindings.prepare_text()
+    bindings.region = 1
+    bindings.region_world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = DirectoryInfo { player: player.raw, world: bindings.region_world }
+    bindings.online = some(Shared([OnlinePlayer { info: info, name: "Steve", region: 1 }]))
+    var h = HostBox.new("chat", CAPS_GRANTED, FEATURES_ALL)
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+
+    // The list costs 2,097,124 bytes against the guest quota, its text/extra form 2,097,314.
+    var parts = List<Tag>()
+    for _ in 0..16 { parts.push(Tag.Str("x".repeat(65514))) }
+    let list = Tag.List(parts)
+    var input = List<u8>()
+    list.write_any(mut input)!
+    assert(host.player_send(ctx, player, input, true) == STATUS_OK)
+    let changes = collect_effects(state, true).players
+    assert(changes.len() == 1)
+    let PlayerChange.Send(_, checked, _) = changes[0] else panic("missing message")
+    assert(host.player_send(ctx, player, checked, true) == STATUS_BAD_LAYOUT)
+    h.end()
+
+    server.player_change(0, changes[0])
+    var sent = server.connections[slot].take()!.carried.captured
+    assert(sent.len() == 1)
+    var reader = Reader.new(sent.pop()!)
+    assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
+    let chat = ClientboundSystemChat.read(mut reader)!
+    assert(chat.overlay and chat.content == Component.from_nbt(list)! and reader.left() == 0)
 }
 
 @test
