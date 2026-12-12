@@ -15,6 +15,7 @@ import plugin.abi_v1.{
     Invocation, SCOPE_GLOBAL, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_MISSING_CAPABILITY,
     STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, status_name,
 }
+import plugin.host.{HostBox}
 import plugin.isolation.{native_heap}
 import plugin.wasm.{EXPORT_ON_LOAD, PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, event_call, wasmtime_version}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
@@ -406,6 +407,13 @@ fn spin(seed: u64) -> i32 {
     return i32.wrap(x)
 }
 
+fn recurse(depth: u32) -> i32 {
+    if depth == 0 {
+        return 1
+    }
+    return 100 / recurse(depth - 1)
+}
+
 fn leak(mib: u32) -> i32 {
     var big = List<u8>()
     big.reserve(usize(mib) * 1048576)
@@ -508,6 +516,7 @@ fn on_call(ctx: u64, _kind: u32, target: u64, input_len: u32) -> i32 {
         13 => print_hello(),
         14 => random_pair(),
         15 => if registration.set(1, 42) { -1 } else { i32.wrap(registration.get(0) ?? -2) },
+        16 => recurse(u32.wrap(read_input(ctx).len())),
         _ => 0,
     }
 }
@@ -644,6 +653,40 @@ fn imports_and_results(rt: WasmRuntime, bytes: List<u8>) {
     generous.granted = 0xFFFFFFFFFFFFFFFF
     var generous_slot: (dyn HostV1)? = some(generous)
     same(ok_call(mut s, mut generous_slot, 2, 0, "a host that grants everything"), STATUS_MISSING_CAPABILITY, "the runtime gates capabilities whatever the host's invocation grants")
+}
+
+fn recursive_call(inst: mut WasmInstance, host: mut HostBox, slot: mut (dyn HostV1)?, depth: u32) -> i32 ! PluginFault {
+    let ctx = host.begin(SCOPE_REGION, false, String("x").repeat(usize(depth)).to_bytes())
+    let call = EndpointCall { ctx: ctx, kind: CALL_KIND_SERVICE, target: 16, input_len: depth }
+    let result = match inst.on_call(mut slot, call) {
+        ok(v) => v,
+        err(f) => {
+            host.end()
+            fail f
+        },
+    }
+    host.end()
+    return result
+}
+
+fn guest_stack(rt: WasmRuntime, bytes: List<u8>) {
+    // Leave fuel and time to spare so only Wasmtime's guest stack limit should fire.
+    var stack = load(rt, "stack", bytes, CAPS_GRANTED, WasmLimits { tick_ms: 500 })
+    var host = HostBox.new(String("stack"), CAPS_GRANTED, FEATURES_ALL)
+    var slot: (dyn HostV1)? = some(host.wasm_host())
+    var deep = worker(mut stack, SCOPE_REGION, 0)
+    match recursive_call(mut deep, mut host, mut slot, 100000) {
+        ok(v) => panic("deep recursion returned {v}"),
+        err(f) => match f.kind {
+            Trap(message) => check(message.contains("call stack exhausted"), "expected a guest stack trap: {message}"),
+            other => panic("deep recursion gave {other}"),
+        },
+    }
+    check(deep.poisoned and slot != none, "the guest stack trap poisons the worker and returns the host")
+    stack.give_worker(SCOPE_REGION, 0, deep)
+    check(stack.pooled(SCOPE_REGION) == 0, "a worker with an exhausted stack isn't pooled")
+    var replacement = worker(mut stack, SCOPE_REGION, 0)
+    same(recursive_call(mut replacement, mut host, mut slot, 5)!, 100, "a fresh worker can recurse")
 }
 
 fn faults_and_budgets(rt: WasmRuntime, bytes: List<u8>) {
@@ -982,6 +1025,7 @@ fn with_wasmtime(calx: String, root: String) {
     let basic = build(calx.copy(), dir.copy(), "basic", plugin_source(1, 0x10000))
     imports_and_results(rt, basic.copy())
     faults_and_budgets(rt, basic.copy())
+    guest_stack(rt, basic.copy())
     worker_pools(rt, basic.copy())
     exhausted_rollback(rt, calx.copy(), dir.copy(), basic.copy())
     hot_reload(rt, calx.copy(), dir.copy(), basic.copy())
