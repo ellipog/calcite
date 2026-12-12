@@ -8,18 +8,22 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
+import chat.component.{Component}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
-import protocol.play.{Abilities as PlayerAbilities}
-import server.regions.{Owners}
+import nbt.path.{too_deep}
+import nbt.tag.{MAX_DEPTH}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{component_tag}
+import protocol.wire.{Reader}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
+import protocol.play.{Abilities as PlayerAbilities}
+import server.regions.{Owners}
 import server.users.{Profiles}
 import world.blocks.{STATE_COUNT}
 import world.modes.{GameType}
@@ -34,6 +38,9 @@ pub const LOG_LINES: usize = 128
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
 const EFFECT_OVERHEAD: usize = 256
+
+// The recursive text codec uses several stack frames per level of guest NBT.
+const MAX_MESSAGE_DEPTH: usize = 32
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -712,6 +719,8 @@ impl HostV1 for CoreHost {
             ok(t) => t,
             err(_) => return STATUS_BAD_LAYOUT,
         }
+        // Check layout first. too_deep counts from the supplied depth up to MAX_DEPTH.
+        if too_deep(tag, usize.wrap(MAX_DEPTH) - 1 - MAX_MESSAGE_DEPTH) { return STATUS_BAD_ARGUMENT }
         let s = unsafe { state_at(self.state) }
         let codecs = if let b = s.value.bindings { b.text_codecs.copy() } else { none }
         unsafe { _ = s.into_ptr() }
@@ -725,7 +734,12 @@ impl HostV1 for CoreHost {
         if let err(_) = message.to_nbt().write_any(mut checked) { return STATUS_BAD_ARGUMENT }
         if checked.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let bytes = if checked.len() > text.len() { checked.len() } else { text.len() }
-        return self.queue_player(PlayerChange.Send(player.raw, checked, overlay), bytes)
+        // Normalizing SNBT in a hover item can exceed the wire depth limit. Use
+        // delivery's trusted decoder, not the guest byte quota, before charging.
+        var reader = Reader.new(checked)
+        if let err(_) = Component.read(mut reader) { return STATUS_BAD_ARGUMENT }
+        if reader.left() != 0 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Send(player.raw, reader.into_bytes(), overlay), bytes)
     }
 
     fn team_create(mut self, ctx: CtxToken, team: String) -> i32 {

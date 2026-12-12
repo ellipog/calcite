@@ -16,13 +16,14 @@
 module test.play
 
 import plugin.loader.{PluginHost}
+import plugin.net_hooks.{NetHooks}
 import protocol.play.{ClientboundEntityEvent}
 import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKind, ServerboundCommandSuggestion}
 
 import auth.profile.{GameProfile}
 import auth.services.{KeySet, Services}
 import chat.component.{Argument, ClickEvent, Component}
-import protocol.play.{ClientboundPlayerPosition}
+import protocol.play.{ClientboundPlayerPosition, ClientboundSetPlayerTeam}
 import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse as parse_snbt}
@@ -1762,22 +1763,33 @@ fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
     expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
 }
 
-pub fn plugin_teleports(host: own PluginHost) {
+pub fn plugin_teleports(host: own PluginHost, priorities: own PluginHost) {
     let moved = teleport_session(host, "Traveler")
-    let failed = teleport_session(moved, "FailedMove")
+    let without_hooks = teleport_session(moved, "Traveler", false)
+    let failed = teleport_session(without_hooks, "FailedMove")
     assert(failed.plugins[failed.find("testmod")!].guard.faults == 1)
+    let kept = teleport_session(priorities, "KeptMove")
+    assert(not kept.plugins[kept.find("mover")!].enabled, "late fault did not disable the mover")
 }
 
-fn teleport_session(host: own PluginHost, name: String) -> PluginHost {
+fn teleport_session(host: own PluginHost, name: String, hooks: bool = true) -> PluginHost {
     let rx = Receiver<CapturePacket>()
     var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
     rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
     let client = rig.join(name)
     rig.clients[client].drain()
     rig.server.install_plugins(host)
+    if not hooks {
+        rig.server.set_net_hooks(NetHooks())
+        if let driver = mut rig.server.driver {
+            driver.host.bindings.net_players = none
+            driver.host.bindings.net_profiles = none
+        }
+    }
     rig.tick(50)
     var moves = List<(f64, f64, f64)>()
     var abilities = List<Abilities>()
+    var teams = List<String>()
     var respawn = false
     var changed = false
     loop {
@@ -1787,6 +1799,9 @@ fn teleport_session(host: own PluginHost, name: String) -> PluginHost {
         if got.name == "player_abilities" {
             var r = Reader.new(got.body.copy())
             abilities.push(ClientboundPlayerAbilities.read(mut r)!.abilities)
+        } else if got.name == "set_player_team" {
+            var r = Reader.new(got.body.copy())
+            teams.push(ClientboundSetPlayerTeam.read(mut r)!.name)
         }
         if got.name == "game_event" and got.body == fields(ClientboundGameEvent { event: 3, param: 2.0f32 }) {
             assert(not changed and not respawn and moves == [(3.5, 90.0, -4.5)], "mode change follows the local move")
@@ -1803,15 +1818,25 @@ fn teleport_session(host: own PluginHost, name: String) -> PluginHost {
         }
     }
     let driver = rig.server.driver.take()!
-    let published = driver.host.bindings.net_players!.value[0].copy()
-    let snapshot = published.snapshot
-    assert(snapshot.entity != 0 and snapshot.x == published.info.x and snapshot.y == published.info.y and snapshot.z == published.info.z)
-    assert(snapshot.yaw == published.yaw and snapshot.pitch == published.pitch)
-    assert(published.info.x == 0.5, "teleport changed the frozen network snapshot")
-    assert(published.info.game_mode == 0 and published.abilities.flags == 0 and published.abilities.walk_speed == 0.1f32, "mode or abilities changed the frozen network snapshot")
+    if hooks {
+        let published = driver.host.bindings.net_players!.value[0].copy()
+        let snapshot = published.snapshot
+        let info = published.info
+        assert(snapshot.entity != 0 and snapshot.x == info.x and snapshot.y == info.y and snapshot.z == info.z)
+        assert(snapshot.yaw == published.yaw and snapshot.pitch == published.pitch)
+        assert(info.x == 0.5 and info.y == -60.0 and info.z == 0.5, "teleport changed the frozen network snapshot")
+        assert(info.game_mode == 0 and published.abilities.flags == 0 and published.abilities.walk_speed == 0.1f32, "mode or abilities changed the frozen network snapshot")
+    } else {
+        assert(driver.host.bindings.net_players == none)
+    }
+    assert(teams.contains("first_tick"), "global callback did not see the original position and mode")
     if name == "FailedMove" {
         assert(abilities.is_empty(), "failed callback sent ability packets")
         assert(not changed and not respawn and moves.is_empty(), "failed callback changed the player")
+    } else if name == "KeptMove" {
+        assert(teams.contains("observed") and moves == [(3.5, 90.0, -4.5)], "player did not land at the observed position")
+        assert(changed and not respawn, "accepted mode lost or deferred handoff applied")
+        assert(abilities == [Abilities(), Abilities()])
     } else {
         let flying = Abilities { flying: true, may_fly: true, flying_speed: 0.25f32, walking_speed: 0.125f32 }
         let adventure = Abilities { flying_speed: 0.25f32, walking_speed: 0.125f32 }
