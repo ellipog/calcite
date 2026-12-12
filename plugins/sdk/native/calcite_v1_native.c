@@ -1174,4 +1174,12 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player) {
     return t->player_clear_op_level(t->host, ctx, player);
 }
 
+int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 144u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_entity) + sizeof(t->player_entity) || t->player_entity == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_entity(t->host, ctx, player, out);
+}
+
 #endif

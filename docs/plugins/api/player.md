@@ -417,3 +417,21 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 | `player` | [`handle:player`](README.md#handles) | Online player. |
 
 Returns 0 on success.
+
+## player_entity
+
+Returns a local player's entity for `entity_snapshot`. Respawning, changing worlds or disconnecting invalidates the handle. Other entity calls may return `unsupported`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 144 | 1.0 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`handle:entity`](README.md#handles). The player's entity.
