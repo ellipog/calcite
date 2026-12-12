@@ -58,7 +58,7 @@ import plugin.loader.{Driver, PluginHost}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo as OnlinePlayer, SCOPE_GLOBAL, SCOPE_REGION}
 import plugin.host.{PlayerChange}
 import plugin.text.{markup as rank_text}
-import protocol.play.{UPDATE_DISPLAY_NAME}
+import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
@@ -4559,8 +4559,7 @@ impl Network {
                 continue
             }
             var con = self.connections[slot].take() else continue
-            let op = if let p = con.profile { self.access.is_op(p.id) } else { false }
-            if op {
+            if self.con_is_op(con) {
                 let loc = self.player_locale(con)
                 for i in 0..locales.len() {
                     if locales[i] == loc and i < texts.len() {
@@ -66205,11 +66204,7 @@ impl Network {
         self.held_admin = some(List<Component>())
         self.start_test_runner(server)
         let told = self.held_admin.take() ?? List<Component>()
-        var op = false
-        if let p = con.profile {
-            op = self.access.is_op(p.id)
-        }
-        if op {
+        if self.con_is_op(con) {
             for line in told {
                 self.system_message(mut con, line.copy())
             }
@@ -70022,11 +70017,7 @@ impl Network {
             }
             // The rule by its short name, `id`'s `toShortString`.
             let message = Component.translatable_args("commands.gamerule.set", [named_text(name.copy()), named_text(shown)])
-            let sender_op = match con.profile {
-                some(p) => self.access.is_op(p.id),
-                none => false,
-            }
-            if sender_op {
+            if self.con_is_op(con) {
                 self.system_message(mut con, message.copy())
             }
             for slot in 0..self.connections.len() {
@@ -70034,11 +70025,7 @@ impl Network {
                     continue
                 }
                 var c = self.connections[slot].take() else continue
-                let op = match c.profile {
-                    some(p) => self.access.is_op(p.id),
-                    none => false,
-                }
-                if op {
+                if self.con_is_op(c) {
                     self.system_message(mut c, message.copy())
                 }
                 self.connections[slot] = some(c)
@@ -98843,12 +98830,7 @@ impl Network {
             if from == some(slot) {
                 continue
             }
-            var op = false
-            if let c = self.connections[slot] {
-                if let p = c.profile {
-                    op = self.access.is_op(p.id)
-                }
-            }
+            let op = if let c = self.connections[slot] { self.con_is_op(c) } else { false }
             if op {
                 var line = Component.translatable("chat.type.admin", [by.copy(), Component.literal(notice.render(self.slot_locale(slot)))]).colored("gray")
                 line.style.italic = some(true)
@@ -98914,12 +98896,7 @@ impl Network {
             if from == some(slot) {
                 continue
             }
-            var op = false
-            if let c = self.connections[slot] {
-                if let p = c.profile {
-                    op = self.access.is_op(p.id)
-                }
-            }
+            let op = if let c = self.connections[slot] { self.con_is_op(c) } else { false }
             if op {
                 self.tell_slot(slot, line.copy())
             }
@@ -121893,6 +121870,83 @@ fn plugin_session_authority() {
     server.connections[slot] = some(next)
     server.player_change(0, PlayerChange.Level(h, some(4)))
     assert(server.player_source(slot)!.level == 3)
+}
+
+@test
+fn plugin_session_feedback() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let id = Uuid.new(1, 2)
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.connections[slot] = some(c)
+    server.player_locales.insert(id.to_string(), Locale.Es)
+
+    server.player_change(0, PlayerChange.Level(h, some(2)))
+    check_op_feedback(mut server, slot, true)
+    server.player_change(0, PlayerChange.Level(h, none))
+    check_op_feedback(mut server, slot, false)
+    server.access.op(id, 3)
+    server.permissions_changed(id)
+    server.player_change(0, PlayerChange.Level(h, some(0)))
+    check_op_feedback(mut server, slot, false)
+    server.player_change(0, PlayerChange.Level(h, none))
+    check_op_feedback(mut server, slot, true)
+}
+
+fn check_op_feedback(server: mut Network, slot: usize, expected: bool) {
+    let before = server.connections[slot]!.carried.captured.len()
+    let source = server.console_source()
+    server.success(source, Component.translatable("commands.banip.success", [Component.literal("192.0.2.1"), Component.literal("test")]), true)
+    server.success_i18n(source, AdminNotice.UpdateApply, true)
+    server.tell_ops(["en", "zh", "ja", "es", "pt"])
+    let recipient = server.connections[slot] else panic("missing recipient")
+    if not expected {
+        assert(recipient.carried.captured.len() == before)
+        return
+    }
+    assert(recipient.carried.captured.len() == before + 3)
+    let messages = [String("192.0.2.1"), cmd_update_applying(Locale.Es), String("es")]
+    for i in 0..messages.len() {
+        var reader = Reader.new(recipient.carried.captured[before + i].copy())
+        assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
+        let chat = ClientboundSystemChat.read(mut reader)!
+        assert(chat.content.to_json().contains(messages[i]))
+    }
+}
+
+@test
+fn plugin_session_game_rule_feedback() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let id = Uuid.new(1, 2)
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    c.carried.adopting = true
+    let h = plugin_player(c)
+    server.connections[slot] = some(c)
+    server.access.op(id, 3)
+    server.player_change(0, PlayerChange.Level(h, some(0)))
+    let before = server.connections[slot]!.carried.captured.len()
+
+    let (other, at) = ticking_server(net)
+    var second = other
+    var sender = second.connections[at].take()!
+    sender.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    sender.player.session_level = some((0, GAMEMASTERS))
+    sender.player.level = GAMEMASTERS
+    sender.carried.adopting = true
+    let rule = Identifier { namespace: "minecraft", path: "keep_inventory" }
+    server.set_game_rules(mut sender, ServerboundSetGameRule { entries: [RuleEntry { rule: rule, value: "true" }] })
+    assert(server.connections[slot]!.carried.captured.len() == before)
+    assert(sender.carried.captured.len() == 1)
+    var reader = Reader.new(sender.carried.captured[0].copy())
+    assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
+    assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("commands.gamerule.set"))
 }
 
 @test
