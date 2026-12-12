@@ -6,10 +6,12 @@
 /// from another threshold.
 module test.sending
 
-import protocol.codec.{Codec}
+import protocol.codec.{Codec, Encoder, preframe_plain, preframe_plain_into}
 import protocol.compression.{compress}
+import protocol.frame.{MAX_FRAME}
 import server.link.{Link}
-import server.sending.{INLINE_BYTES, Outbox, Sending}
+import server.proxy.{DATA, Records}
+import server.sending.{INLINE_BYTES, Outbox, SMALL_BATCH, Sending}
 import std.net.{Net, Event, Conn}
 
 fn check(got: String, want: String) {
@@ -171,5 +173,431 @@ pub fn main() {
         }
     }
     check("{problems.len()}", "2")
+    test_preframe_plain_differential()
+    test_preframed_fallback_order_and_raw(net, port, secret)
     println("ok")
+}
+
+fn accept_pair(net: Net, port: u16) -> (Conn, Conn) {
+    let client = net.connect("127.0.0.1", port)!
+    var events = List<Event>()
+    var accepted: Conn? = none
+    while accepted == none {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Accepted(c) => accepted = some(c),
+                _ => {},
+            }
+        }
+    }
+    return (accepted!, client)
+}
+
+fn test_preframe_plain_differential() {
+    let thresholds: List<i32> = [-5, -1, 0, 1, 16, 256]
+    let lengths: List<usize> = [0, 1, 15, 16, 17, 127, 128, 255, 256, 257]
+    for t in thresholds {
+        for n in lengths {
+            let p = packet(u8.wrap((n % 251) + 1), n)
+            let got = preframe_plain(p, t)
+            var into_buf = List<u8>()
+            let into_ok = preframe_plain_into(p, t, mut into_buf)
+            if t < 0 {
+                check("{into_ok}", "true")
+                var enc = Encoder.new()
+                enc.start_compression(t)
+                let want = enc.encode(p.copy())!
+                check("{got! == want}", "true")
+                check("{into_buf == want}", "true")
+            } else if t == 0 or n >= usize.wrap(t) {
+                // Must never synchronously zlib-compress on the tick thread.
+                check("{got == none}", "true")
+                check("{into_ok}", "false")
+                check("{into_buf.is_empty()}", "true")
+            } else {
+                check("{into_ok}", "true")
+                var enc = Encoder.new()
+                enc.start_compression(t)
+                let want = enc.encode(p.copy())!
+                check("{got! == want}", "true")
+                check("{into_buf == want}", "true")
+            }
+        }
+    }
+    // MAX_FRAME boundary checks.
+    let max_ok = packet(9, MAX_FRAME)
+    check("{preframe_plain(max_ok, -1) != none}", "true")
+    check("{preframe_plain(max_ok, i32.wrap(MAX_FRAME + 1)) == none}", "true")
+    let too_big = packet(9, MAX_FRAME + 1)
+    check("{preframe_plain(too_big, -1) == none}", "true")
+}
+
+fn test_preframed_fallback_order_and_raw(net: Net, port: u16, secret: List<u8>) {
+    let link = Link.live(net)
+    var events = List<Event>()
+
+    // 1. Pure raw_buf fast path, interleaved packet/shared_packet/raw/preframed,
+    // threshold mismatch, mid-stream compression, no sync zlib, and mid-stream encryption.
+    let (conn, client) = accept_pair(net, port)
+    var sending = Sending.new()
+    var out = Outbox.new()
+    var problems = List<String>()
+
+    let p1 = packet(1, 12)
+    let p2 = packet(2, 14)
+    let p3 = packet(3, 16)
+    let p4 = packet(4, 18)
+    let p5 = packet(5, 20)
+    let p6 = packet(6, 22)
+    let p7 = packet(7, 64)
+    let p8 = packet(8, 24)
+    let f1_neg1 = preframe_plain(p1, -1)!
+    let f1_64 = preframe_plain(p1, 64)!
+
+    // Threshold mismatch: outbox is -1, reject threshold 64.
+    check("{out.push_preframed(f1_64, p1.len(), 64)}", "false")
+    // Pure raw_buf dispatch: stays inline, zero worker threads spawned.
+    check("{out.push_preframed(f1_neg1, p1.len(), -1)}", "true")
+    check("{out.waiting()}", "true")
+    check("{out.settled()}", "false")
+    sending.dispatch(conn, mut out, mut problems, link)
+    check("{sending.threads()} {sending.away()}", "0 0")
+    check("{out.settled()}", "true")
+
+    // Interleaved ordering on plain_inline: packet -> preframed -> shared_packet -> raw -> preframed.
+    out.packet(p2.copy())
+    let f3_neg1 = preframe_plain(p3, -1)!
+    check("{out.push_preframed(f3_neg1, p3.len(), -1)}", "true")
+    out.shared_packet(Shared(p4.copy()))
+    let f5_neg1 = preframe_plain(p5, -1)!
+    out.raw(f5_neg1.copy())
+    let f6_neg1 = preframe_plain(p6, -1)!
+    check("{out.push_preframed(f6_neg1, p6.len(), -1)}", "true")
+    sending.dispatch(conn, mut out, mut problems, link)
+    check("{sending.threads()} {sending.away()}", "0 0")
+
+    // Mid-stream compression + threshold mismatch + no sync zlib + mid-stream encryption fallback.
+    check("{out.push_preframed(f1_neg1, p1.len(), -1)}", "true")
+    out.start_compression(64)
+    // Old threshold (-1) and threshold 0 must now be rejected before dispatch.
+    check("{out.push_preframed(f1_neg1, p1.len(), -1)}", "false")
+    check("{out.push_preframed(f1_64, p1.len(), 0)}", "false")
+    // Matching threshold 64 below threshold accepted; at threshold (64) rejected.
+    let f2_64 = preframe_plain(p2, 64)!
+    check("{out.push_preframed(f2_64, p2.len(), 64)}", "true")
+    check("{out.push_preframed(f2_64, p7.len(), 64)}", "false")
+    out.shared_packet(Shared(p7.copy()))
+    out.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    // Immediately after start_encryption (before dispatch), push_preframed must reject and fall back.
+    let f8_64 = preframe_plain(p8, 64)!
+    check("{out.push_preframed(f8_64, p8.len(), 64)}", "false")
+    out.shared_packet(Shared(p8.copy()))
+    out.end()
+    // After end(), push_preframed must reject.
+    check("{out.push_preframed(f8_64, p8.len(), 64)}", "false")
+    sending.dispatch(conn, mut out, mut problems, link)
+
+    var received = List<u8>()
+    var closed = false
+    while not closed {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = sending.take_done()
+                    while let b = back.pop() {
+                        sending.arrived(b, mut out, mut problems, link)
+                    }
+                },
+                Event.Received(c) => {
+                    if c == client {
+                        _ = net.read(c, mut received)
+                    }
+                },
+                Event.Closed(c) => closed = c == client,
+                _ => {},
+            }
+        }
+    }
+    check("{problems.len()}", "0")
+    var codec = Codec.new()
+    codec.push(received)
+    var got = List<String>()
+    for _ in 0..7 {
+        got.push(shown(codec.next()!!))
+    }
+    codec.start_compression(64)
+    for _ in 0..2 {
+        got.push(shown(codec.next()!!))
+    }
+    codec.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    got.push(shown(codec.next()!!))
+    check("{codec.next()!}", "none")
+    check("{got}", "[1x12, 2x14, 3x16, 4x18, 5x20, 6x22, 1x12, 2x14, 7x64, 8x24]")
+
+    // 2. Small-to-big batch boundary + queueing push_preframed while encoder is away on a codec thread.
+    let (conn2, client2) = accept_pair(net, port)
+    var sending2 = Sending.new()
+    var out2 = Outbox.new()
+    // First step is > INLINE_BYTES (2000 <= SMALL_BATCH), followed by > SMALL_BATCH of preframed bytes.
+    // On a fresh Sending (0 threads), can_hand_over must see the combined size and spawn a big worker.
+    out2.packet(packet(10, INLINE_BYTES + 500))
+    let chunk_p = packet(11, 200)
+    let chunk_f = preframe_plain(chunk_p, -1)!
+    let count = (SMALL_BATCH / chunk_f.len()) + 4
+    for _ in 0..count {
+        check("{out2.push_preframed(chunk_f, chunk_p.len(), -1)}", "true")
+    }
+    sending2.dispatch(conn2, mut out2, mut problems, link)
+    check("{sending2.away()}", "1")
+    // Queue preframed + packet + preframed while encoder is away.
+    let away1 = packet(12, 10)
+    let away2 = packet(13, 11)
+    let away3 = packet(14, 12)
+    check("{out2.push_preframed(preframe_plain(away1, -1)!, away1.len(), -1)}", "true")
+    out2.packet(away2.copy())
+    check("{out2.push_preframed(preframe_plain(away3, -1)!, away3.len(), -1)}", "true")
+    out2.end()
+    sending2.dispatch(conn2, mut out2, mut problems, link)
+
+    var received2 = List<u8>()
+    var closed2 = false
+    while not closed2 {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = sending2.take_done()
+                    while let b = back.pop() {
+                        sending2.arrived(b, mut out2, mut problems, link)
+                    }
+                },
+                Event.Received(c) => {
+                    if c == client2 {
+                        _ = net.read(c, mut received2)
+                    }
+                },
+                Event.Closed(c) => closed2 = c == client2,
+                _ => {},
+            }
+        }
+    }
+    check("{sending2.away()}", "0")
+    check("{problems.len()}", "0")
+    var codec2 = Codec.new()
+    codec2.push(received2)
+    check(shown(codec2.next()!!), "10x{INLINE_BYTES + 500}")
+    for _ in 0..count {
+        check(shown(codec2.next()!!), "11x200")
+    }
+    check(shown(codec2.next()!!), "12x10")
+    check(shown(codec2.next()!!), "13x11")
+    check(shown(codec2.next()!!), "14x12")
+    check("{codec2.next()!}", "none")
+
+    // 3. Handed outbox preserves effective encryption and threshold.
+    var enc_plain = Encoder.new()
+    enc_plain.start_compression(64)
+    var handed_plain = Outbox.from_handed(enc_plain.handed())!
+    check("{handed_plain.push_preframed(f1_neg1, p1.len(), -1)}", "false")
+    check("{handed_plain.push_preframed(f1_64, p1.len(), 64)}", "true")
+    var enc_crypt = Encoder.new()
+    enc_crypt.start_compression(64)
+    enc_crypt.start_encryption(secret.copy(), secret.copy())
+    var handed_crypt = Outbox.from_handed(enc_crypt.handed())!
+    check("{handed_crypt.push_preframed(f1_64, p1.len(), 64)}", "false")
+
+    // 4. Gated outbox rejects push_preframed and wraps pre-existing raw_buf into DATA records.
+    var gated_out = Outbox.through_gate()
+    check("{gated_out.push_preframed(f1_neg1, p1.len(), -1)}", "false")
+    let (conn3, client3) = accept_pair(net, port)
+    var out3 = Outbox.new()
+    check("{out3.push_preframed(f1_neg1, p1.len(), -1)}", "true")
+    out3.set_gated(true)
+    check("{out3.push_preframed(f1_neg1, p1.len(), -1)}", "false")
+    out3.end()
+    sending2.dispatch(conn3, mut out3, mut problems, link)
+    var received3 = List<u8>()
+    var closed3 = false
+    while not closed3 {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    if c == client3 {
+                        _ = net.read(c, mut received3)
+                    }
+                },
+                Event.Closed(c) => closed3 = c == client3,
+                _ => {},
+            }
+        }
+    }
+    var recs = Records.new()
+    recs.push(received3)
+    let (kind, body) = recs.next()!!
+    check("{kind == DATA}", "true")
+    check("{body == f1_neg1}", "true")
+
+    // 5. Mixed-viewer fanout (plain matching, encrypted fallback, threshold mismatch fallback)
+    // plus Link.record -> Link.replay parity.
+    test_fanout_replay(net, port, secret)
+}
+
+fn fanout_send(conn: Conn, out: mut Outbox, pkt: List<u8>, framed: List<u8>?, threshold: i32, shared: mut Shared<List<u8>>?, link: mut Link) -> bool {
+    var used_preframed = false
+    if let f = framed {
+        used_preframed = out.push_preframed(f, pkt.len(), threshold)
+    }
+    if not used_preframed {
+        if shared == none {
+            shared = some(Shared(pkt.copy()))
+        }
+        if let s = shared {
+            out.shared_packet(s.copy())
+        }
+    }
+    link.sent(conn, pkt)
+    return used_preframed
+}
+
+fn test_fanout_replay(net: Net, port: u16, secret: List<u8>) {
+    let (ca, client_a) = accept_pair(net, port)
+    let (cb, client_b) = accept_pair(net, port)
+    let (cc, client_c) = accept_pair(net, port)
+    var rec = Link.record(net)
+    var sending = Sending.new()
+    var oa = Outbox.new()
+    var ob = Outbox.new()
+    var oc = Outbox.new()
+    oa.start_compression(64)
+    ob.start_compression(64)
+    ob.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    // oc keeps threshold -1 (mismatch vs 64).
+    var probs = List<String>()
+    sending.dispatch(ca, mut oa, mut probs, rec)
+    sending.dispatch(cb, mut ob, mut probs, rec)
+    sending.dispatch(cc, mut oc, mut probs, rec)
+
+    let small = packet(21, 18)
+    let big = packet(22, 80)
+    let small_f = preframe_plain(small, 64)
+    let big_f = preframe_plain(big, 64)
+    check("{small_f != none}", "true")
+    check("{big_f == none}", "true")
+
+    var sh_small: Shared<List<u8>>? = none
+    check("{fanout_send(ca, mut oa, small, small_f, 64, mut sh_small, mut rec)}", "true")
+    check("{fanout_send(cb, mut ob, small, small_f, 64, mut sh_small, mut rec)}", "false")
+    check("{fanout_send(cc, mut oc, small, small_f, 64, mut sh_small, mut rec)}", "false")
+    var sh_big: Shared<List<u8>>? = none
+    check("{fanout_send(ca, mut oa, big, big_f, 64, mut sh_big, mut rec)}", "false")
+    check("{fanout_send(cb, mut ob, big, big_f, 64, mut sh_big, mut rec)}", "false")
+    check("{fanout_send(cc, mut oc, big, big_f, 64, mut sh_big, mut rec)}", "false")
+    oa.end()
+    ob.end()
+    oc.end()
+    sending.dispatch(ca, mut oa, mut probs, rec)
+    sending.dispatch(cb, mut ob, mut probs, rec)
+    sending.dispatch(cc, mut oc, mut probs, rec)
+
+    var events = List<Event>()
+    var ra = List<u8>()
+    var rb = List<u8>()
+    var rc = List<u8>()
+    var done_a = false
+    var done_b = false
+    var done_c = false
+    while not done_a or not done_b or not done_c {
+        net.poll(5000, mut events)
+        for e in events {
+            match e {
+                Event.Woken => {
+                    var back = sending.take_done()
+                    while let b = back.pop() {
+                        if b.conn == ca {
+                            sending.arrived(b, mut oa, mut probs, rec)
+                        } else if b.conn == cb {
+                            sending.arrived(b, mut ob, mut probs, rec)
+                        } else if b.conn == cc {
+                            sending.arrived(b, mut oc, mut probs, rec)
+                        }
+                    }
+                },
+                Event.Received(c) => {
+                    if c == client_a {
+                        _ = net.read(c, mut ra)
+                    } else if c == client_b {
+                        _ = net.read(c, mut rb)
+                    } else if c == client_c {
+                        _ = net.read(c, mut rc)
+                    }
+                },
+                Event.Closed(c) => {
+                    if c == client_a {
+                        done_a = true
+                    } else if c == client_b {
+                        done_b = true
+                    } else if c == client_c {
+                        done_c = true
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    check("{probs.len()}", "0")
+
+    var codec_a = Codec.new()
+    codec_a.start_compression(64)
+    codec_a.push(ra)
+    check(shown(codec_a.next()!!), "21x18")
+    check(shown(codec_a.next()!!), "22x80")
+    check("{codec_a.next()!}", "none")
+
+    var codec_b = Codec.new()
+    codec_b.start_compression(64)
+    codec_b.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    codec_b.push(rb)
+    check(shown(codec_b.next()!!), "21x18")
+    check(shown(codec_b.next()!!), "22x80")
+    check("{codec_b.next()!}", "none")
+
+    var codec_c = Codec.new()
+    codec_c.push(rc)
+    check(shown(codec_c.next()!!), "21x18")
+    check(shown(codec_c.next()!!), "22x80")
+    check("{codec_c.next()!}", "none")
+
+    // Replay the recorded log with the exact same fanout sequence.
+    let log = rec.take_log()
+    var rep = Link.replay(log)!
+    var rep_sending = Sending.new()
+    var roa = Outbox.new()
+    var rob = Outbox.new()
+    var roc = Outbox.new()
+    roa.start_compression(64)
+    rob.start_compression(64)
+    rob.start_encryption(secret.copy(), secret.copy(), secret.copy(), secret.copy())
+    rep_sending.dispatch(ca, mut roa, mut probs, rep)
+    rep_sending.dispatch(cb, mut rob, mut probs, rep)
+    rep_sending.dispatch(cc, mut roc, mut probs, rep)
+    var rsh_small: Shared<List<u8>>? = none
+    check("{fanout_send(ca, mut roa, small, small_f, 64, mut rsh_small, mut rep)}", "true")
+    check("{fanout_send(cb, mut rob, small, small_f, 64, mut rsh_small, mut rep)}", "false")
+    check("{fanout_send(cc, mut roc, small, small_f, 64, mut rsh_small, mut rep)}", "false")
+    var rsh_big: Shared<List<u8>>? = none
+    check("{fanout_send(ca, mut roa, big, big_f, 64, mut rsh_big, mut rep)}", "false")
+    check("{fanout_send(cb, mut rob, big, big_f, 64, mut rsh_big, mut rep)}", "false")
+    check("{fanout_send(cc, mut roc, big, big_f, 64, mut rsh_big, mut rep)}", "false")
+    roa.end()
+    rob.end()
+    roc.end()
+    rep_sending.dispatch(ca, mut roa, mut probs, rep)
+    rep_sending.dispatch(cb, mut rob, mut probs, rep)
+    rep_sending.dispatch(cc, mut roc, mut probs, rep)
+    check("{rep_sending.threads()} {rep_sending.away()}", "0 0")
+    let report = rep.report()
+    check("{report.compared} {report.differences}", "6 0")
 }

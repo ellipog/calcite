@@ -8,11 +8,12 @@
 /// for a client.
 module protocol.codec
 
-import protocol.compression.{compress, decompress}
-import protocol.frame.{FrameReader, frame}
+import protocol.compression.{MAX_UNCOMPRESSED, compress, decompress}
+import protocol.frame.{FrameReader, MAX_FRAME, frame}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.crypto.{Cfb8}
 import std.net.{Net, Conn}
+import std.zlib.{Format, compress_into}
 
 /// What a connection receives: whole frames, decrypted and decompressed.
 pub struct Decoder {
@@ -125,6 +126,43 @@ fn write_varint_into(out: mut List<u8>, v: i32) {
     }
 }
 
+pub fn frame_body_into(body: List<u8>, out: mut List<u8>) ! String {
+    if body.len() > MAX_FRAME {
+        fail "Packet too large: size {body.len()} is over 8"
+    }
+    write_varint_into(mut out, i32.wrap(body.len()))
+    out.extend(body)
+}
+
+pub fn frame_packet_for(packet: List<u8>, threshold: i32, out: mut List<u8>, scratch: mut List<u8>) ! String {
+    let plen = packet.len()
+    if threshold < 0 {
+        if plen > MAX_FRAME {
+            fail "Packet too large: size {plen} is over 8"
+        }
+        write_varint_into(mut out, i32.wrap(plen))
+        out.extend(packet)
+        return
+    }
+    if plen > MAX_UNCOMPRESSED {
+        fail "Packet too big (is {plen}, should be less than 8388608)"
+    }
+    if threshold > 0 and plen < usize.wrap(threshold) {
+        let flen = plen + 1
+        if flen > MAX_FRAME {
+            fail "Packet too large: size {flen} is over 8"
+        }
+        write_varint_into(mut out, i32.wrap(flen))
+        out.push(0u8)
+        out.extend(packet)
+        return
+    }
+    scratch.clear()
+    write_varint_into(mut scratch, i32.wrap(plen))
+    compress_into(packet, 0, plen, Format.Zlib, 6, mut scratch)
+    try frame_body_into(scratch, mut out)
+}
+
 fn handed_decoder(r: mut Reader) -> Decoder ! DecodeError {
     let encrypted = try r.bool()
     let state = try r.byte_array(32)
@@ -186,6 +224,16 @@ impl Encoder {
         out.push(0u8)
         out.extend(packet)
         return true
+    }
+
+    pub fn encode_plain_into(self, packet: List<u8>, out: mut List<u8>, scratch: mut List<u8>) ! String {
+        try frame_packet_for(packet, self.threshold, mut out, mut scratch)
+    }
+
+    pub fn encrypt_bytes(mut self, bytes: mut List<u8>) {
+        if self.encrypted and not bytes.is_empty() {
+            self.encrypter.encrypt(mut bytes)
+        }
     }
 
     /// The packet, its ID then its fields, as its frame's body: compressed, if this encoder
@@ -328,4 +376,37 @@ impl Codec {
     pub fn encrypting(self) -> bool {
         return self.encoder.encrypted
     }
+}
+
+/// Appends an unencrypted, below-threshold packet as wire frame bytes into `out`.
+/// Returns `false` if the packet would require zlib compression or exceeds `MAX_FRAME`.
+pub fn preframe_plain_into(packet: List<u8>, threshold: i32, out: mut List<u8>) -> bool {
+    let plen = packet.len()
+    if threshold < 0 {
+        if plen > MAX_FRAME {
+            return false
+        }
+        out.reserve(out.len() + plen + 3)
+        write_varint_into(mut out, i32.wrap(plen))
+        out.extend(packet)
+        return true
+    }
+    if plen >= usize.wrap(threshold) or plen + 1 > MAX_FRAME {
+        return false
+    }
+    out.reserve(out.len() + plen + 4)
+    write_varint_into(mut out, i32.wrap(plen + 1))
+    out.push(0u8)
+    out.extend(packet)
+    return true
+}
+
+/// Pre-frames an unencrypted, below-threshold packet into wire bytes once so multi-recipient
+/// broadcasts can append directly to plain outboxes without per-viewer framing or `Shared` copies.
+pub fn preframe_plain(packet: List<u8>, threshold: i32) -> List<u8>? {
+    var out = List<u8>()
+    if not preframe_plain_into(packet, threshold, mut out) {
+        return none
+    }
+    return some(out)
 }

@@ -1,0 +1,304 @@
+/// Regression for mass-disconnect, surviving player state, second leave (`players/kick`),
+/// advancement/stat saving, and durable rescue-journal recovery.
+module test.disconnect_journal_save
+
+import java.uuid.{Uuid}
+import json.tree.{parse as parse_json}
+import nbt.tag.{Accounter, Tag}
+import server.log.{Entry}
+import server.management.{Job}
+import server.rpc.{read_text}
+import std.crypto.{RsaKey}
+import std.fs.{copy, is_file, list, make_dir_all, read, write}
+import std.net.{Net}
+import storage.players.{PlayerFiles}
+import storage.progress.{Kind, ProgressFiles}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import storage.world.{read_compressed}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, use_on}
+import world.modes.{GameType}
+import world.pos.{BlockPos}
+
+fn offline_id(name: str) -> String {
+    return Uuid.name_based("OfflinePlayer:{name}".to_bytes()).to_string()
+}
+
+fn wait_saves(rig: mut Rig) {
+    var waits = 0
+    while rig.server.saves_away() > 0 and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "saves did not finish in time")
+}
+
+fn stop_server(rig: mut Rig) {
+    rig.server.halt()
+    var waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+        rig.wait_step()
+        rig.server.settle_journal()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "clean stop saves did not finish in time")
+}
+
+fn copy_journal(src: String, dst: String) {
+    make_dir_all(dst.copy())!
+    for name in list(src.copy())! {
+        copy("{src}/{name}", "{dst}/{name}")!
+    }
+}
+
+fn read_text_file(path: String) -> String {
+    assert(is_file(path.copy()), "missing file: {path}")
+    let bytes = read(path.copy())!
+    return String.from_utf8(bytes) ?? panic("non-utf8 file: {path}")
+}
+
+fn read_snbt(path: String) -> String {
+    assert(is_file(path.copy()), "missing nbt file: {path}")
+    var acc = Accounter.unlimited()
+    let tag = read_compressed(path, mut acc)!
+    return Tag.Compound(tag).to_snbt()
+}
+
+fn check_score(board_snbt: String, player: str, objective: str, want: i32) {
+    let needle = "Name:\"{player}\",Objective:\"{objective}\",Score:{want}"
+    assert(board_snbt.contains(needle), "scoreboard.dat missing {needle}: {board_snbt}")
+}
+
+fn rpc(rig: mut Rig, text: str) {
+    var lines = List<Entry>()
+    let m = read_text(String(text), true, mut lines)
+    rig.server.rpc_job(Job { conn: 1, client: 1, runs: m.runs() })
+}
+
+// Two players disconnect in the same tick while a third player survives: durable journal recovery
+// must preserve both leaving players' stats, advancements, and `leave_game` scoreboard scores
+// alongside the surviving player's state, without waiting for a periodic journal tick.
+fn mass_disconnect_journal_recovery(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/disconnect-journal-mass-{Uuid.random().to_string()}"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    make_dir_all(rescue.copy())!
+    make_dir_all(restored.copy())!
+    make_dir_all("{folder}/players/data")!
+    make_dir_all("{folder}/players/stats")!
+    make_dir_all("{folder}/players/advancements")!
+
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: "{folder}/players/advancements" }))
+    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: "{folder}/players/stats" }))
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    // Large cadence so no periodic journal tick runs during this test; all journal batches come
+    // strictly from disconnect handling.
+    server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("d1"), started_ms: 1, prefix: String("journal") }, 10000)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+
+    let alice = rig.join(String("Alice"))
+    let bob = rig.join(String("Bob"))
+    let carol = rig.join(String("Carol"))
+
+    rig.console(String("scoreboard objectives add leaves minecraft.custom:minecraft.leave_game"))
+    rig.console(String("advancement grant Alice only minecraft:story/root"))
+    rig.console(String("advancement grant Bob only minecraft:story/mine_stone"))
+    rig.console(String("advancement grant Carol only minecraft:story/root"))
+    rig.console(String("item replace entity Carol hotbar.0 with minecraft:emerald 1"))
+    rig.console(String("tp Carol 12.5 -60 4.5 0 0"))
+    rig.tick()
+    rig.accept_pending(carol)
+    rig.tick()
+    wait_saves(mut rig)
+
+    // Close both Alice and Bob before the next tick so both are processed in one `tick_connections`
+    // pass (Alice with `journal_fresh = false`, Bob with `journal_fresh = true` before scoring).
+    rig.net.close(rig.clients[alice].conn)
+    rig.clients[alice].closed = true
+    rig.net.close(rig.clients[bob].conn)
+    rig.clients[bob].closed = true
+    for _ in 0..10 {
+        rig.wait_step()
+    }
+    rig.tick()
+    wait_saves(mut rig)
+
+    // Surviving player Carol remains online with her inventory and advancement intact.
+    let carol_online = answer(mut rig, String("execute if entity @a[name=Carol]"))
+    assert(carol_online.contains("Test passed"), "Carol should still be online: {carol_online}")
+    let alice_online = answer(mut rig, String("execute if entity @a[name=Alice]"))
+    assert(not alice_online.contains("Test passed"), "Alice should be offline: {alice_online}")
+    let bob_online = answer(mut rig, String("execute if entity @a[name=Bob]"))
+    assert(not bob_online.contains("Test passed"), "Bob should be offline: {bob_online}")
+    let carol_item = answer(mut rig, String("execute if items entity Carol hotbar.0 minecraft:emerald"))
+    assert(carol_item.contains("Test passed"), "Carol lost her item: {carol_item}")
+    let carol_adv = answer(mut rig, String(#"execute if entity @a[name=Carol,advancements={minecraft:story/root=true}]"#))
+    assert(carol_adv.contains("Test passed"), "Carol lost her advancement: {carol_adv}")
+
+    // Snapshot the rescue journal as a crash right after the mass disconnect would leave it.
+    copy_journal(rescue.copy(), crashed.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut lines) {
+        Recovery.Done(a) => {
+            assert(a.players >= 3, "expected at least 3 recovered players, got {a.players}")
+        },
+        Recovery.Refused(why) => panic("mass-disconnect journal refused: {why}"),
+        _ => panic("mass-disconnect journal recovered nothing"),
+    }
+
+    // Both Alice and Bob must have `leave_game` = 1 in recovered `scoreboard.dat` and stats JSON.
+    let board = read_snbt("{restored}/data/minecraft/scoreboard.dat")
+    check_score(board.copy(), "Alice", "leaves", 1)
+    check_score(board, "Bob", "leaves", 1)
+
+    let alice_id = offline_id("Alice")
+    let bob_id = offline_id("Bob")
+    let carol_id = offline_id("Carol")
+
+    let alice_stats = read_text_file("{restored}/players/stats/{alice_id}.json")
+    _ = parse_json(alice_stats.copy())!
+    assert(alice_stats.contains("\"minecraft:leave_game\": 1"), "Alice stats missing leave_game=1: {alice_stats}")
+
+    let bob_stats = read_text_file("{restored}/players/stats/{bob_id}.json")
+    _ = parse_json(bob_stats.copy())!
+    assert(bob_stats.contains("\"minecraft:leave_game\": 1"), "Bob stats missing leave_game=1: {bob_stats}")
+
+    let alice_adv = read_text_file("{restored}/players/advancements/{alice_id}.json")
+    _ = parse_json(alice_adv.copy())!
+    assert(alice_adv.contains("\"minecraft:story/root\""), "Alice advancements missing story/root: {alice_adv}")
+
+    let bob_adv = read_text_file("{restored}/players/advancements/{bob_id}.json")
+    _ = parse_json(bob_adv.copy())!
+    assert(bob_adv.contains("\"minecraft:story/mine_stone\""), "Bob advancements missing story/mine_stone: {bob_adv}")
+
+    let carol_dat = read_snbt("{restored}/players/data/{carol_id}.dat")
+    assert(carol_dat.contains("minecraft:emerald"), "recovered Carol .dat missing emerald: {carol_dat}")
+    assert(carol_dat.contains("12.5d"), "recovered Carol .dat missing position 12.5d: {carol_dat}")
+
+    stop_server(mut rig)
+    println("ok mass_disconnect_journal_recovery")
+}
+
+// Second leave (`players/kick`: `rpc_remove` then `leave_again_with` in the same tick as another
+// player's disconnect) must durably record the second `leave_game` stat & scoreboard update in the
+// rescue journal, preserve advancements, and leave surviving player sleep state uncorrupted.
+fn second_leave_and_surviving_state(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/disconnect-journal-second-leave-{Uuid.random().to_string()}"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    make_dir_all(rescue.copy())!
+    make_dir_all(restored.copy())!
+    make_dir_all("{folder}/players/data")!
+    make_dir_all("{folder}/players/stats")!
+    make_dir_all("{folder}/players/advancements")!
+
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    server.set_management(none, none, 0, GameType.Survival)
+    server.set_progress(some(ProgressFiles { kind: Kind.Advancements, folder: "{folder}/players/advancements" }))
+    server.set_stats(some(ProgressFiles { kind: Kind.Stats, folder: "{folder}/players/stats" }))
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("d2"), started_ms: 2, prefix: String("journal") }, 10000)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+
+    // Join order: Carol (surviving), Eve (normal disconnect), Dave (RPC kick -> second leave).
+    let carol = rig.join(String("Carol"))
+    let eve = rig.join(String("Eve"))
+    let dave = rig.join(String("Dave"))
+    _ = dave
+
+    rig.console(String("scoreboard objectives add leaves minecraft.custom:minecraft.leave_game"))
+    rig.console(String("advancement grant Dave only minecraft:story/root"))
+    rig.console(String("advancement grant Eve only minecraft:story/mine_stone"))
+    rig.console(String("item replace entity Carol hotbar.0 with minecraft:diamond 1"))
+    rig.console(String("time set 18000"))
+    rig.console(String("setblock 0 -60 2 minecraft:red_bed[facing=north,part=head]"))
+    rig.console(String("setblock 0 -60 3 minecraft:red_bed[facing=north,part=foot]"))
+    rig.console(String("tp Carol 0.5 -60 2.5 0 0"))
+    rig.tick()
+    rig.accept_pending(carol)
+    rig.tick()
+    wait_saves(mut rig)
+
+    // Kick Dave via management RPC (`rpc_remove` runs first leave: leave_game=1, listed_out=true;
+    // `rpc_kick` marks closing=true). Keep Dave's client socket open so Dave stays in `connections`
+    // with `listed_out=true, gone=false` during Eve's `take_out_with` -> `sleepers(d)`.
+    rpc(mut rig, "\{\"id\":1,\"method\":\"players/kick\",\"params\":[[\{\"player\":\{\"name\":\"Dave\"\},\"message\":\{\"literal\":\"bye\"\}\}]]\}")
+    // Close Eve before the tick so `tick_connections` runs Eve's disconnect (`journal_fresh=true`)
+    // immediately before Dave's second leave (`leave_again_with`).
+    rig.net.close(rig.clients[eve].conn)
+    rig.clients[eve].closed = true
+    for _ in 0..10 {
+        rig.wait_step()
+    }
+    rig.tick()
+    wait_saves(mut rig)
+
+    // Copy the rescue journal immediately after the combined disconnect + second-leave tick.
+    copy_journal(rescue.copy(), crashed.copy())
+    write("{restored}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut lines) {
+        Recovery.Done(a) => {
+            assert(a.players >= 3, "expected at least 3 recovered players, got {a.players}")
+        },
+        Recovery.Refused(why) => panic("second-leave journal refused: {why}"),
+        _ => panic("second-leave journal recovered nothing"),
+    }
+
+    // Recovered scoreboard must have Eve=1 and Dave=2 (second leave), and Dave's stats/advancements
+    // must match.
+    let board = read_snbt("{restored}/data/minecraft/scoreboard.dat")
+    check_score(board.copy(), "Eve", "leaves", 1)
+    check_score(board, "Dave", "leaves", 2)
+
+    let dave_id = offline_id("Dave")
+    let eve_id = offline_id("Eve")
+    let carol_id = offline_id("Carol")
+
+    let dave_stats = read_text_file("{restored}/players/stats/{dave_id}.json")
+    _ = parse_json(dave_stats.copy())!
+    assert(dave_stats.contains("\"minecraft:leave_game\": 2"), "Dave stats missing leave_game=2 after second leave: {dave_stats}")
+
+    let eve_stats = read_text_file("{restored}/players/stats/{eve_id}.json")
+    _ = parse_json(eve_stats.copy())!
+    assert(eve_stats.contains("\"minecraft:leave_game\": 1"), "Eve stats missing leave_game=1: {eve_stats}")
+
+    let dave_adv = read_text_file("{restored}/players/advancements/{dave_id}.json")
+    _ = parse_json(dave_adv.copy())!
+    assert(dave_adv.contains("\"minecraft:story/root\""), "Dave advancements missing story/root after second leave: {dave_adv}")
+
+    let carol_dat = read_snbt("{restored}/players/data/{carol_id}.dat")
+    assert(carol_dat.contains("minecraft:diamond"), "recovered Carol .dat missing diamond: {carol_dat}")
+
+    // Surviving player Carol is the sole remaining player and can sleep through the night.
+    rig.send(carol, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.tick()
+    rig.accept_pending(carol)
+    let bed_occ = answer(mut rig, String("execute if block 0 -60 2 minecraft:red_bed[occupied=true]"))
+    assert(bed_occ.contains("Test passed"), "surviving player Carol could not sleep: {bed_occ}")
+    rig.tick_n(105)
+    let bed_done = answer(mut rig, String("execute if block 0 -60 2 minecraft:red_bed[occupied=false]"))
+    assert(bed_done.contains("Test passed"), "surviving player Carol did not wake after sleeping through night: {bed_done}")
+
+    stop_server(mut rig)
+    println("ok second_leave_and_surviving_state")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    mass_disconnect_journal_recovery(v, rsa)
+    second_leave_and_surviving_state(v, rsa)
+    println("ok")
+}

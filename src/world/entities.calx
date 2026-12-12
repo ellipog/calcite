@@ -569,6 +569,7 @@ pub struct Entities {
     creaking_ids: List<i32> = List<i32>()
     copper_golem_ids: List<i32> = List<i32>()
     llama_ids: List<i32> = List<i32>()
+    pearl_ids: List<i32> = List<i32>()
     /// Whether `refresh_entity_place` must refresh because a Cart or Cat was removed or initial state is pending.
     pub place_dirty: bool = true
     any_riders: bool = false
@@ -3876,6 +3877,13 @@ impl Entities {
         if is_llama and not self.llama_ids.contains(id) {
             self.llama_ids.push(id)
         }
+        let is_pearl = match e {
+            Entity.Thrown(p) => p.pearl,
+            _ => false,
+        }
+        if is_pearl and not self.pearl_ids.contains(id) {
+            self.pearl_ids.push(id)
+        }
         if not body_of(e).passengers.is_empty() {
             self.any_riders = true
         }
@@ -4081,7 +4089,7 @@ impl Entities {
         // among them (CAL-1206).
         if let kept = suspected {
             if not self.warden_ids.is_empty() {
-                self.wardens_lose(id, kept)
+                _ = self.wardens_lose(id, kept)
             }
         }
         if self.warden_ids.contains(id) {
@@ -4649,8 +4657,21 @@ impl Entities {
     /// to respawn (CAL-1383): each firework rocket stuck to them that hadn't let go keeps them as
     /// they were, `stuck`, as its `attachedToEntity` holds the old object, not the one their ID
     /// names after.
-    pub fn rockets_let_go(mut self, id: i32, stuck: Stuck) {
+    pub fn rockets_let_go(mut self, id: i32, stuck: Stuck) -> bool {
+        var changed = false
         for i in 0..self.all.len() {
+            if let bx = self.all[i] {
+                if let e = bx.value {
+                    match e {
+                        Entity.Thrown(_) => {},
+                        _ => continue,
+                    }
+                } else {
+                    continue
+                }
+            } else {
+                continue
+            }
             let taken_bx = self.all[i].take() else continue
             let taken = unbox_entity(taken_bx)
             match taken {
@@ -4658,12 +4679,14 @@ impl Entities {
                     var p = t
                     if p.rocket and p.attached == some(id) and p.stuck_gone == none {
                         p.stuck_gone = some(stuck)
+                        changed = true
                     }
                     self.all[i] = some(box_entity(Entity.Thrown(p)))
                 },
                 other => self.all[i] = some(box_entity(other)),
             }
         }
+        return changed
     }
 
     /// The player `id` respawned at `x`, `y`, `z`, turned to `yaw` and `x_rot` (CAL-1391):
@@ -4992,6 +5015,10 @@ impl Entities {
         }
     }
 
+    pub fn has_chunk(self, k: i64) -> bool {
+        return self.chunk_sections.contains(k)
+    }
+
     /// The entities in the chunk at `pos`, and the kept ones, in the order
     /// `getExistingSectionsInChunk` gives them: its sections by `SectionPos.asLong`, and in each
     /// in the order they came into it.
@@ -5000,10 +5027,8 @@ impl Entities {
         if not self.chunk_sections.contains(k) {
             return List<i32>()
         }
-        var keys = self.chunk_sections[k].copy()
-        keys.sort()
         var out = List<i32>()
-        for key in keys {
+        for key in self.chunk_sections[k] {
             for id in self.sections[key] {
                 if not self.players_in.contains(id) {
                     out.push(id)
@@ -5042,13 +5067,13 @@ impl Entities {
         if not self.players_in.contains(id) {
             return
         }
-        self.players_in.remove(id)
         _ = self.arrival.remove(id)
         if self.section_of.contains(id) {
             let key = self.section_of[id]
             self.out_of_section(id, key)
             _ = self.section_of.remove(id)
         }
+        self.players_in.remove(id)
     }
 
     /// Takes the kept entity `id` out of its section, as it's let go of.
@@ -6032,6 +6057,15 @@ impl Entities {
     /// Zero-copy read of `(x, y, z, removed)` for entity `id` if present and not lent.
     pub fn place_at_checked(self, id: i32) -> (f64, f64, f64, bool)? {
         return self.place_at(id)
+    }
+
+    /// Combined `(x, z, needs_settle)` lookup for `items_see` fast scan.
+    pub fn track_place(self, id: i32) -> (f64, f64, bool)? {
+        let idx = self.at.get(id) else return none
+        let e = self.all[idx] else return none
+        let (x, y, z, removed) = settled_place(e.value!) else return none
+        let needs = not removed and self.section_of.get(id) != some(section_key(x, y, z))
+        return some((x, z, needs))
     }
 
     /// Whether entity `id` at `(x, y, z)` belongs to a different section than currently recorded.
@@ -8896,7 +8930,11 @@ impl Entities {
     /// `CHANGED_DIMENSION`, as `remove` tells it; a player leaving, `UNLOADED_WITH_PLAYER`, or
     /// taken by the End's credits, `CHANGED_DIMENSION`, not dead, `KILLED`, as the server tells it
     /// (CAL-1206). A warden out of its place as it ticks isn't told.
-    pub fn wardens_lose(mut self, id: i32, kept: bool) {
+    pub fn wardens_lose(mut self, id: i32, kept: bool) -> bool {
+        if self.warden_ids.is_empty() {
+            return false
+        }
+        var touched = false
         for w in self.warden_ids.copy() {
             if w == id or not self.at.contains(w) {
                 continue
@@ -8908,11 +8946,13 @@ impl Entities {
                 Entity.Mob(m) => {
                     var t = m
                     t.warden_suspect_removed(id, kept)
+                    touched = true
                     Entity.Mob(t)
                 },
                 other => other,
             }))
         }
+        return touched
     }
 
     /// The entity `id` marked as gone to another dimension, `CHANGED_DIMENSION`, which doesn't
@@ -10623,6 +10663,15 @@ impl Entities {
             }
         }
         self.llama_ids.truncate(wll)
+        var wpe: usize = 0
+        for i in 0..self.pearl_ids.len() {
+            let cid = self.pearl_ids[i]
+            if self.at.contains(cid) {
+                self.pearl_ids[wpe] = cid
+                wpe += 1
+            }
+        }
+        self.pearl_ids.truncate(wpe)
     }
 
     /// The boxes of what's collided with by nothing in particular, `CAN_BE_COLLIDED_WITH`, which
@@ -13625,6 +13674,9 @@ impl Entities {
     /// rides, which a player's move collides with, as they may be collided with,
     /// `canBeCollidedWith` (CAL-315, CAL-377).
     pub fn boat_boxes(self, area: Aabb, player: i32) -> List<Aabb> {
+        if self.collider_ids.is_empty() {
+            return List<Aabb>()
+        }
         // Not what rides with them, their root vehicle its own, `isPassengerOfSameVehicle`, not only
         // what they ride (CAL-1113).
         let root = self.root_of(player)
@@ -19551,11 +19603,13 @@ impl Entities {
         if serial == 0 {
             return out
         }
-        for slot in self.all {
-            let e = slot else continue
-            if let Entity.Thrown(p) = e.value {
-                if p.pearl and not p.body.removed and p.registered == serial {
-                    out.push((p.body.id, p.saved()))
+        for id in self.pearl_ids {
+            let idx = self.at.get(id) else continue
+            if let e = self.all[idx] {
+                if let Entity.Thrown(p) = e.value {
+                    if p.pearl and not p.body.removed and p.registered == serial {
+                        out.push((p.body.id, p.saved()))
+                    }
                 }
             }
         }
@@ -21512,7 +21566,7 @@ impl Entities {
     }
 
     fn into_section(mut self, id: i32, key: i64) {
-        if self.journaling {
+        if self.journaling and not self.players_in.contains(id) {
             self.journal_moved.insert(section_chunk(key).pack())
         }
         if not self.sections.contains(key) {
@@ -21534,7 +21588,7 @@ impl Entities {
         if not self.sections.contains(key) {
             return
         }
-        if self.journaling {
+        if self.journaling and not self.players_in.contains(id) {
             self.journal_moved.insert(section_chunk(key).pack())
         }
         var kept = List<i32>()
