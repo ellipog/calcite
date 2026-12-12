@@ -19,20 +19,22 @@ import std.json.{Json, parse}
 import std.net.{Net}
 import std.pool.{set_workers, workers}
 import storage.regions.{RegionStorage}
+import test.cal_1448.{BrightPen, NoWear}
 import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, open_server, packet, stopped, with_enchantment_effect, with_registries}
 import world.advancements.{Advancements}
 import world.boat.{Boat}
-import world.body.{EntitySound}
+import world.body.{BodyFacts, EntitySound}
 import world.brain.{Told}
 import world.chunk.{BlockStates}
 import world.collision.{Aabb, CollisionBlocks}
 import world.display.{MARKER, Prop}
-import world.entities.{Entities, EntityMail, EntityTicking, Picking}
+import world.entities.{Entities, EntityMail, EntityTicking, Picking, Stabber}
 import world.entity_facts.{MONSTER, WATER_CREATURE}
+import world.experience_orb.{Follower}
 import world.leash.{Held}
-import world.living.{LivingFacts}
-import world.mob.{Mob, PIG}
-import world.movement.{MovementStates}
+import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, StabDue}
+import world.mob.{ENDER_DRAGON, Mob, PIG}
+import world.movement.{MovementStates, Mover}
 import world.path_finder.{Seeker, default_maluses, find_path}
 import world.paths.{PathStates, PathTypeCache}
 import world.pos.{ChunkPos}
@@ -219,6 +221,85 @@ fn border_waves(f: Facts) {
     }
 }
 
+fn boat_handoff(lf: LivingFacts, kinds: MobFacts, extra: i32) {
+    let pig = Mob.made(lf, kinds, PIG, 0, 1, 1, 0.5, 5.0, 0.5)
+    var list = Entities.new()
+    var homes = Map<i32, usize>()
+    list.add_mob(pig.copy())
+    homes.insert(1, 0)
+    for id in 2..3 + extra {
+        list.add_boat(Boat.placed(id, i64(id), 1024.0, 5.0, 0.5, 0.0f32, "minecraft:oak_boat"))
+        homes.insert(id, 1)
+    }
+    list.migrate(homes, 2)
+    var moved = list.lend_boat(2)!
+    moved.body.x = 0.5
+    list.give_back_boat(moved)
+    list.begin_tick()
+    list.begin_owner(0)
+    check(list.hard_boxes_about(pig).is_empty(), "{extra} unrelated boats: collision before handoff")
+    list.end_owner()
+    list.end_tick()
+    homes.insert(2, 0)
+    list.migrate(homes, 2)
+    list.begin_tick()
+    list.begin_owner(0)
+    check(list.hard_boxes_about(pig).len() == 1, "{extra} unrelated boats: missed local collision")
+    list.end_owner()
+    list.end_tick()
+}
+
+fn dragon_stabs(f: Facts, lf: LivingFacts, kinds: MobFacts) {
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let blocks = BrightPen { stone: 1 }
+    var list = Entities.new()
+    list.add_mob(Mob.made(lf, kinds, ENDER_DRAGON, 0, 10, 10, 0.5, 5.0, 3.5))
+    var homes = Map<i32, usize>()
+    homes.insert(10, 1)
+    list.migrate(homes, 2)
+    var sounds = List<EntitySound>()
+    let me = Stabber { id: 1, vehicle: none, mover: Mover { y: 5.0, fall: 0.0 }, factor: 1.0, whole: true }
+    let due = StabDue {
+        ticks: 0,
+        eye: (0.5, 6.0, 0.0),
+        look: (0.0, 0.0, 1.0),
+        head_look: (0.0, 0.0, 1.0),
+        speed: (0.0, 0.0, 0.0),
+        movement: (0.0, 0.0, 0.0),
+        reach: Reach { least: 0.0, most: 6.0, margin: 0.25 },
+        kinetic: Kinetic { damage: some(KineticCondition { max_ticks: 100 }) },
+        base_damage: 2.0,
+    }
+    // Populate the part index, then query the same cut on either side of
+    // the dragon's turn. Only its own owner sees the new bounds.
+    list.begin_tick()
+    list.begin_owner(1)
+    check(list.tick_next(u64.MAX, f, m, t, lf, NoWear {}, blocks, -64, false, List<Follower>(), mut sounds), "dragon warmup")
+    list.end_owner()
+    list.end_tick()
+    list.begin_tick()
+    for moved in [false, true] {
+        if moved {
+            list.begin_owner(1)
+            var dragon = list.lend_mob(10)!
+            dragon.living.body.x += 40.0
+            list.give_back_mob(dragon)
+            check(list.tick_next(u64.MAX, f, m, t, lf, NoWear {}, blocks, -64, false, List<Follower>(), mut sounds), "dragon turn")
+            list.end_owner()
+        }
+        for owner in 0usize..2 {
+            list.begin_owner(owner)
+            var kept: List<(i32, i64)>? = none
+            var unliving = List<i32>()
+            let hits = list.stabs_along(me, mut kept, mut unliving, due, f, m, blocks, List<Follower>())
+            check(hits.any(|s| s.target == 10) == (owner == 0 or not moved), "dragon stab owner {owner}, moved {moved}")
+            list.end_owner()
+        }
+    }
+    list.end_tick()
+}
+
 fn brain_mail(v: Vanilla) {
     let blocks = v.registries.value.find_builtin(String("block"))!
     let fluids = v.registries.value.find_builtin(String("fluid"))!
@@ -226,6 +307,14 @@ fn brain_mail(v: Vanilla) {
     border_waves(f)
     let lf = LivingFacts.new(f)
     let kinds = MobFacts.vanilla(4, [1], [2])
+    let original = unsafe { workers() }
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        boat_handoff(lf, kinds, 0)
+        boat_handoff(lf, kinds, 64)
+        dragon_stabs(f, lf, kinds)
+    }
+    set_workers(original)
     var list = Entities.new()
     var homes = Map<i32, usize>()
     for id in [1, 2] {
@@ -553,6 +642,11 @@ fn crossing_strikes(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     }
     rig.console("kill @e[tag=gone]")
     check(rig.server.living_turn(0, gone) == none, "stale stand still present")
+    if mode == "mixed" {
+        rig.console(#"item replace entity @e[tag=pole] weapon.mainhand with diamond_sword[enchantments={"minecraft:sharpness":5}]"#)
+        rig.console("tp @e[tag=pole] 1.5 -60 -7.5 180 0")
+        rig.console("attribute @e[tag=pole,limit=1] minecraft:attack_knockback base set 4")
+    }
     let before = answer(mut rig, "data get entity @e[tag=stand,limit=1] Motion[0]")
     rig.server.barrier()
     check(rig.server.living_turn(0, pig)!.1 == 5.0f32, "missed wing damage")
@@ -565,7 +659,14 @@ fn crossing_strikes(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     if mode != "stale" {
         check(hp == 17.0f32, "remote stab health: {hp}")
         check(rig.server.living_turn(0, tip)!.1 == 7.0f32, "missed pig stab")
-        check(not answer(mut rig, motion).ends_with("0.0d"), "missed stand stab")
+        let pushed = answer(mut rig, motion)
+        let colon = pushed.find(": ") ?? panic(pushed)
+        let dz = f64.parse(pushed[colon + 2..pushed.len() - 1])!
+        check(dz > 0.39 and dz < 0.41, "stand used later facing or knockback: {pushed}")
+        if mode == "mixed" {
+            check(tagged(rig, "pole").x == 1.5, "stab restored actor position")
+            check(answer(mut rig, "data get entity @e[tag=pole,limit=1] equipment.mainhand.id").contains("diamond_sword"), "stab restored actor equipment")
+        }
     } else {
         check(hp == 20.0f32, "unexpected player stab")
     }
