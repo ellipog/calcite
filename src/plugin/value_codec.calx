@@ -4,6 +4,10 @@ import nbt.tag.{Accounter, Tag}
 import protocol.wire.{DecodeError, Reader, Writer}
 import resources.identifier.{Identifier}
 
+// Unit and empty records consume no bytes. Bound their expansion across the
+// entire value, not per list: nested lists can share a very small wire payload.
+const MAX_EMPTY_VALUES: usize = 16384
+
 /// A value's shape on the wire and in NBT, which a custom data component type, particle,
 /// recipe serializer or argument type gives for its values (`DataComponentType`'s
 /// `StreamCodec` and `Codec`). In a definition it's a string, `"int"` and so on, or a compound,
@@ -74,6 +78,12 @@ impl Codec {
     /// Writes `tag`, a value of this shape as NBT holds it, as the wire carries it, or says why
     /// it isn't one.
     pub fn write(self, tag: Tag, w: mut Writer) ! String {
+        var remaining = MAX_EMPTY_VALUES
+        try self.write_value(tag, mut w, mut remaining)
+    }
+
+    fn write_value(self, tag: Tag, w: mut Writer, remaining: mut usize) ! String {
+        let start = w.len()
         match self {
             Codec.Unit => {},
             Codec.Bool => {
@@ -142,13 +152,13 @@ impl Codec {
                 let Tag.List(items) = tag else fail "not a list: {tag.to_snbt()}"
                 w.varint(i32.wrap(items.len()))
                 for item in items {
-                    try of.value.write(item, mut w)
+                    try of.value.write_value(item, mut w, mut remaining)
                 }
             },
             Codec.Optional(of) => {
                 // A value that's there; a field that isn't is written by its record.
                 w.bool(true)
-                try of.value.write(tag, mut w)
+                try of.value.write_value(tag, mut w, mut remaining)
             },
             Codec.Record(fields) => {
                 let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
@@ -162,15 +172,27 @@ impl Codec {
                             fail "no field {name} in {tag.to_snbt()}"
                         },
                     }
-                    try codec.write(m[name], mut w)
+                    try codec.write_value(m[name], mut w, mut remaining)
                 }
             },
+        }
+        if w.len() == start {
+            if remaining == 0 {
+                fail "too many zero-width values"
+            }
+            remaining -= 1
         }
     }
 
     /// Reads a value of this shape off the wire, as NBT holds it, or says why it doesn't read.
     pub fn read(self, r: mut Reader) -> Tag ! DecodeError {
-        return match self {
+        var remaining = MAX_EMPTY_VALUES
+        return try self.read_value(mut r, mut remaining)
+    }
+
+    fn read_value(self, r: mut Reader, remaining: mut usize) -> Tag ! DecodeError {
+        let start = r.position()
+        let value = match self {
             Codec.Unit => Tag.Compound(JavaHashMap<String, Tag>()),
             Codec.Bool => Tag.Byte(if (try r.bool()) { 1 } else { 0 }),
             Codec.Byte => Tag.Byte(try r.i8()),
@@ -203,12 +225,12 @@ impl Codec {
             },
             Codec.List(of) => {
                 let n = try r.varint()
-                if n < 0 or usize.wrap(n) > r.left() {
-                    fail DecodeError { message: "a list of {n} values is longer than what's left" }
+                if n < 0 or (usize.wrap(n) > r.left() and usize.wrap(n) > remaining) {
+                    fail DecodeError { message: "invalid list length {n}" }
                 }
                 var items = List<Tag>()
                 for _ in 0..n {
-                    items.push(try of.value.read(mut r))
+                    items.push(try of.value.read_value(mut r, mut remaining))
                 }
                 Tag.List(items)
             },
@@ -216,7 +238,7 @@ impl Codec {
                 if not (try r.bool()) {
                     fail DecodeError { message: "an optional value that isn't there has no value" }
                 }
-                try of.value.read(mut r)
+                try of.value.read_value(mut r, mut remaining)
             },
             Codec.Record(fields) => {
                 var m = JavaHashMap<String, Tag>()
@@ -224,15 +246,22 @@ impl Codec {
                     match codec {
                         Codec.Optional(of) => {
                             if try r.bool() {
-                                m.insert(name.copy(), try of.value.read(mut r))
+                                m.insert(name.copy(), try of.value.read_value(mut r, mut remaining))
                             }
                         },
-                        _ => m.insert(name.copy(), try codec.read(mut r)),
+                        _ => m.insert(name.copy(), try codec.read_value(mut r, mut remaining)),
                     }
                 }
                 Tag.Compound(m)
             },
         }
+        if r.position() == start {
+            if remaining == 0 {
+                fail DecodeError { message: "too many zero-width values" }
+            }
+            remaining -= 1
+        }
+        return value
     }
 
     /// Whether `tag` is a value of this shape as NBT holds it, or why not: what saving and

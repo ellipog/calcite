@@ -2,18 +2,19 @@
 /// chunk compression cache always hold server IDs.
 module server.client_ids
 
-import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.abi_v1.{REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{ConnHooks, NetHooks}
 import plugin.registries.{REGISTRY_COUNT, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
-import protocol.play.{ClientboundAddEntity, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect}
+import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundLevelChunkWithLight, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.components.{ItemCodecs}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
 
 pub fn mapped(c: ConnHooks, h: NetHooks) -> bool {
     return c.remap.count != 0 or h.server_remap.count != 0
@@ -85,15 +86,24 @@ fn registry_data(c: ConnHooks, h: NetHooks, r: own Reader, w: own Writer) -> Lis
     return out.into_bytes()
 }
 
+fn palette_id(c: ConnHooks, h: NetHooks, key: u32, id: u32) -> u32 ! DecodeError {
+    if key != REGISTRY_BLOCK {
+        return c.network_id(h, key, id)
+    }
+    let mapped_state = if c.remap.has(key) { c.remap.block_state_id(id) } else { h.server_remap.block_state_id(id) }
+    let client = mapped_state else fail DecodeError { message: "unknown block state layout for {id}" }
+    return client
+}
+
 // Single-valued and local palettes carry the IDs once. Global palettes store the IDs
 // themselves in non-straddling fields, low bits first, with padding in each long.
 fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! DecodeError {
     let blocks = key == REGISTRY_BLOCK
-    let size: usize = if blocks { 4096 } else { 64 }
+    let size: usize = if blocks { 4096 } else { BIOME_ENTRIES }
     let bits = try r.u8()
     w.u8(bits)
     if bits == 0 {
-        w.varint(translate(c, h, key, try r.varint()))
+        w.varint(i32.wrap(try palette_id(c, h, key, u32.wrap(try r.varint()))))
         return
     }
     if bits > 32 {
@@ -101,12 +111,12 @@ fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! 
     }
     let per = 64usize / usize(bits)
     let words = (size + per - 1) / per
-    let local = if blocks { bits <= 8 } else { bits <= 3 }
+    let local = if blocks { bits <= 8 } else { i32(bits) <= BIOME_MAX_BITS }
     if local {
         let n = try r.count(size)
         w.count(n)
         for _ in 0..n {
-            w.varint(translate(c, h, key, try r.varint()))
+            w.varint(i32.wrap(try palette_id(c, h, key, u32.wrap(try r.varint()))))
         }
     }
     if local or not has(c, h, key) {
@@ -122,7 +132,7 @@ fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! 
             }
             let shift = u32.wrap(j) * u32(bits)
             let id = u32.wrap((word >> shift) & mask)
-            let client = u64(c.network_id(h, key, id))
+            let client = u64(try palette_id(c, h, key, id))
             if client > mask {
                 fail DecodeError { message: "mapped ID {client} exceeds {bits} bits" }
             }
@@ -145,6 +155,39 @@ fn sections(c: ConnHooks, h: NetHooks, data: own List<u8>, blocks: bool) -> List
     return w.into_bytes()
 }
 
+// Both exact predicates and stack patches contain undelimited values. Use the
+// server type to find each boundary, keeping the original bytes on the wire.
+fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bool, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    let limit = r.left()
+    let added = try r.count(limit)
+    w.count(added)
+    var removed: usize = 0
+    if patch {
+        removed = try r.count(limit)
+        w.count(removed)
+    }
+    for _ in 0..added {
+        let type_id = try r.varint()
+        w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, type_id))
+        let codecs = items else fail DecodeError { message: "missing item codecs" }
+        let s = streams else fail DecodeError { message: "missing item streams" }
+        let start = r.position()
+        try codecs.skip_component(type_id, mut r, s)
+        let length = r.position() - start
+        r.rewind(start)
+        w.raw(try r.bytes(length))
+    }
+    for _ in 0..removed {
+        w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, try r.varint()))
+    }
+}
+
+fn cost(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+    w.varint(try r.varint())
+    try components(c, h, mut r, mut w, false, items, streams)
+}
+
 fn slot(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, more: bool, items: ItemCodecs?, streams: Streams?) ! DecodeError {
     let count = try r.varint()
     w.varint(count)
@@ -152,19 +195,8 @@ fn slot(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, more: bool, ite
         return
     }
     w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
-    if more {
-        let start = r.position()
-        let added = try r.varint()
-        let removed = try r.varint()
-        if added != 0 or removed != 0 {
-            r.rewind(start)
-            let codecs = items else fail DecodeError { message: "missing item codecs" }
-            let s = streams else fail DecodeError { message: "missing item streams" }
-            try codecs.skip_patch(mut r, s)
-        }
-        let length = r.position() - start
-        r.rewind(start)
-        w.raw(try r.bytes(length))
+    if more or has(c, h, REGISTRY_DATA_COMPONENT_TYPE) {
+        try components(c, h, mut r, mut w, true, items, streams)
     }
 }
 
@@ -193,16 +225,28 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         update.write(mut w)
     } else if state != State.Play {
         return r.into_bytes()
-    } else if id == ClientboundBlockUpdate.id(state) {
-        w.i64(try r.i64())
+    } else if id == ClientboundLogin.id(state) and has(c, h, REGISTRY_DIMENSION_TYPE) {
+        var login = try ClientboundLogin.read(mut r)
+        login.spawn.dimension_type = translate(c, h, REGISTRY_DIMENSION_TYPE, login.spawn.dimension_type)
+        login.write(mut w)
+    } else if id == ClientboundRespawn.id(state) {
+        w.varint(translate(c, h, REGISTRY_DIMENSION_TYPE, try r.varint()))
+    } else if id == ClientboundDamageEvent.id(state) {
+        w.varint(try r.varint())
+        w.varint(translate(c, h, REGISTRY_DAMAGE_TYPE, try r.varint()))
+    } else if id == ClientboundBlockEvent.id(state) {
+        w.raw(try r.bytes(10))
         w.varint(translate(c, h, REGISTRY_BLOCK, try r.varint()))
+    } else if id == ClientboundBlockUpdate.id(state) or id == ClientboundAddTransientBlock.id(state) {
+        w.i64(try r.i64())
+        w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(try r.varint()))))
     } else if id == ClientboundSectionBlocksUpdate.id(state) {
         w.i64(try r.i64())
         let n = try r.count(4096)
         w.count(n)
         for _ in 0..n {
             let packed = try r.varlong()
-            let mapped_id = c.network_id(h, REGISTRY_BLOCK, u32.wrap(packed >>> 12))
+            let mapped_id = try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(packed >>> 12))
             w.varlong((i64(mapped_id) << 12) | (packed & 4095))
         }
     } else if id == ClientboundLevelChunkWithLight.id(state) and mapped_chunks(c, h) {
@@ -246,8 +290,35 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
     } else if id == ClientboundUpdateMobEffect.id(state) or id == ClientboundRemoveMobEffect.id(state) {
         w.varint(try r.varint())
         w.varint(translate(c, h, REGISTRY_MOB_EFFECT, try r.varint()))
-    } else if not has(c, h, REGISTRY_ITEM) {
+    } else if id == ClientboundUpdateRecipes.id(state) and has(c, h, REGISTRY_ITEM) {
+        let limit = r.left()
+        let n = try r.count(limit)
+        w.count(n)
+        for _ in 0..n {
+            var set = try ItemSet.read(mut r)
+            for i in 0..set.items.len() {
+                set.items[i] = translate(c, h, REGISTRY_ITEM, set.items[i])
+            }
+            set.write(mut w)
+        }
+    } else if not has(c, h, REGISTRY_ITEM) and not has(c, h, REGISTRY_DATA_COMPONENT_TYPE) {
         return r.into_bytes()
+    } else if id == ClientboundMerchantOffers.id(state) {
+        w.varint(try r.varint())
+        let limit = r.left()
+        let n = try r.count(limit)
+        w.count(n)
+        for _ in 0..n {
+            try cost(c, h, mut r, mut w, items, streams)
+            try slot(c, h, mut r, mut w, true, items, streams)
+            let second = try r.bool()
+            w.bool(second)
+            if second {
+                try cost(c, h, mut r, mut w, items, streams)
+            }
+            // Stock flag, uses, max uses, XP, special price, multiplier and demand.
+            w.raw(try r.bytes(25))
+        }
     } else if id == ClientboundSetEquipment.id(state) {
         w.varint(try r.varint())
         loop {
