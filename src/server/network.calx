@@ -17840,6 +17840,17 @@ impl Network {
         if self.driver != none { self.clear_plugin_players() }
         self.set_net_hooks(host.bindings.net_hooks())
         self.driver = some(Driver { host: host })
+        // A handshake can run before the first gameplay tick, even on reload.
+        if self.net_hooks.active() {
+            var joined = List<usize>()
+            let slots = self.by_joining()
+            let online = self.player_directory(slots, false, mut joined)
+            let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
+            if let d = mut self.driver {
+                d.host.bindings.net_players = some(online)
+                d.host.bindings.profiles = some(profiles)
+            }
+        }
         if self.permission_paths != none { self.permission_restore = self.connections.len() }
         self.permission_paths = none
         for c in mut self.connections {
@@ -17948,31 +17959,25 @@ impl Network {
         self.send_bytes(mut con, packet)
     }
 
-    fn player_callbacks(mut self, tick_start: bool) {
-        let joins = if let driver = self.driver {
-            if driver.host.plugins.is_empty() { return }
-            driver.host.listens(EVENT_PLAYER_JOIN)
-        } else { return }
-        let slots = self.by_joining()
+    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>) -> Shared<List<OnlinePlayer>> {
         var online = List<OnlinePlayer>()
-        var joined = List<usize>()
+        var online_slots = List<usize>()
         for slot in slots {
             if let c = mut self.connections[slot] {
-                if c.closing or c.gone { continue }
-                let handle = plugin_player(c)
-                if c.profile == none { continue }
+                if c.closing or c.gone or c.profile == none { continue }
                 if joins and not c.player.join_sent {
                     joined.push(online.len())
                     c.player.join_sent = true
                 }
                 let p = c.profile else continue
                 let info = DirectoryInfo {
-                    player: handle, world: AbiHandle.make(HANDLE_WORLD, u32.wrap(c.player.dim), 1).raw,
+                    player: plugin_player(c), world: AbiHandle.make(HANDLE_WORLD, u32.wrap(c.player.dim), 1).raw,
                     uuid_most: u64.wrap(p.id.most), uuid_least: u64.wrap(p.id.least),
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
                 online.push(OnlinePlayer { info: info, name: p.name.copy(), yaw: c.player.y_rot, pitch: c.player.x_rot })
+                if joins { online_slots.push(slot) }
             }
         }
         // A join precedes the next barrier. Include the joining players without
@@ -17981,24 +17986,41 @@ impl Network {
             let placed = self.placed_players()
             var layout = Layout.new()
             _ = layout.update_with_tickets(placed, collect_ticket_anchors(self.levels))
-            let owners = Owners.of_layout(layout, placed)
-            for p in mut online {
-                let dim = usize((AbiHandle { raw: p.info.world }).index())
-                p.region = owners.of(dim, mth_floor(p.info.x) >> 4, mth_floor(p.info.z) >> 4)
+            // Use actor membership, not a nearest-chunk fallback for a moving player.
+            var owners = Map<usize, u32>()
+            for r in layout.regions {
+                for slot in r.slots { owners.insert(slot, r.id) }
+            }
+            for i in 0..online.len() {
+                online[i].region = owners.get(online_slots[i]) ?? 0
             }
         }
-        let profiles = self.users.profiles_snapshot()
-        let directory = Shared(online)
+        return Shared(online)
+    }
+
+    fn player_callbacks(mut self, tick_start: bool) {
+        let net = self.net_hooks.active()
+        let joins = if let driver = self.driver {
+            let listens = driver.host.listens(EVENT_PLAYER_JOIN)
+            if not net and not listens and not (tick_start and driver.host.listens(EVENT_TICK_START)) { return }
+            listens
+        } else { return }
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let directory = self.player_directory(slots, joins, mut joined)
+        let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver {
             d.host.bindings.profiles = some(profiles)
             d.host.bindings.online = some(directory.copy())
-            d.host.bindings.net_players = some(directory.copy())
+            if net { d.host.bindings.net_players = some(directory.copy()) }
             for i in joined {
                 d.host.bindings.region = directory.value[i].region
+                d.host.bindings.region_world = directory.value[i].info.world
                 _ = d.host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, player_event("player", i64.wrap(directory.value[i].info.player)))
+                d.host.bindings.region = 0
+                d.host.bindings.region_world = 0
             }
-            d.host.bindings.region = 0
             if tick_start and d.host.listens(EVENT_TICK_START) {
                 _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, player_event("tick", self.world.game_time))
             }

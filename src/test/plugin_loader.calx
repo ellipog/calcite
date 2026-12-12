@@ -28,7 +28,7 @@ import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import plugin.abi_v1.{HANDLE_WORLD, Location, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, collect_effects, route}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PermissionSubject, collect_effects, route}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
@@ -615,8 +615,18 @@ fn player_lookups() {
     h.end()
     var cache = UserCache.empty()
     cache.add(Named { id: ProfileId.new(8, 9), name: "Sam" }, 0)
-    bindings.profiles = some(cache.profiles_snapshot())
-    bindings.online = some(Shared([OnlinePlayer { info: info, name: "Steve", yaw: 90.0f32, pitch: -10.0f32 }, OnlinePlayer { info: PlayerInfo { player: alex }, name: "Alex", region: 2 }]))
+    cache.add(Named { id: ProfileId.new(7, 9), name: "Steve" }, 0)
+    bindings.profiles = some(cache.profiles_snapshot(0))
+    bindings.region = 1
+    bindings.region_world = nether
+    let other = AbiHandle.make(HANDLE_PLAYER, 4, 1)
+    let unowned = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    bindings.online = some(Shared([
+        OnlinePlayer { info: info, name: "Steve", region: 1, yaw: 90.0f32, pitch: -10.0f32 },
+        OnlinePlayer { info: PlayerInfo { player: alex, world: nether }, name: "Alex", region: 2 },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Pat", region: 1 },
+        OnlinePlayer { info: PlayerInfo { player: unowned.raw, world: nether }, name: "Lee" },
+    ]))
     _ = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
     host = h.wasm_host()
@@ -627,6 +637,7 @@ fn player_lookups() {
     check(host.player_online(ctx, AbiHandle { raw: alex }) == 1, "online")
     check(host.player_location(ctx, AbiHandle { raw: alex }, mut where) == STATUS_OUT_OF_REGION, "remote location")
     check(host.player_game_mode(ctx, AbiHandle { raw: alex }, mut mode) == STATUS_OUT_OF_REGION, "remote mode")
+    check(host.player_location(ctx, other, mut where) == STATUS_OUT_OF_REGION, "same region ID in another world")
     check(host.player_by_name(ctx, "SAM", mut found) == STATUS_OK and host.player_online(ctx, found) == 0, "cached profile")
     let offline = found
     var name = String()
@@ -635,17 +646,51 @@ fn player_lookups() {
     check(host.player_uuid(ctx, offline, mut id) == STATUS_OK and id == Uuid { most: 8, least: 9 }, "offline UUID")
     check(host.player_by_uuid(ctx, id, mut found) == STATUS_OK and found == offline, "same profile handle")
     check(host.player_location(ctx, offline, mut where) == STATUS_STALE_HANDLE, "no offline location")
+    check(host.player_set_team(ctx, offline, "blue") == STATUS_STALE_HANDLE, "no offline changes")
     check(host.player_online(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1)) == 0, "an earlier session is offline")
     check(host.player_location(ctx, AbiHandle { raw: steve }, mut where) == STATUS_OK, "location from the directory")
     check(where.world == nether and where.x == 1.5 and where.y == 64.0 and where.z == -2.5 and where.yaw == 90.0f32 and where.pitch == -10.0f32, "the whole location")
     check(host.player_game_mode(ctx, AbiHandle { raw: steve }, mut mode) == STATUS_OK and mode == 1, "game mode from the directory")
     check(host.player_location(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut where) == STATUS_STALE_HANDLE, "an earlier session's location")
     h.end()
+    bindings.region = 0
+    _ = h.attach(bindings)
+    let missing = h.begin(SCOPE_REGION, false, [])
+    check(host.player_game_mode(missing, unowned, mut mode) == STATUS_OUT_OF_REGION, "two missing owners are not local")
+    h.end()
+    bindings.subject = some(PermissionSubject { player: steve, mode: 3, uuid: id, location: where, dimension: "minecraft:the_nether" })
+    _ = h.attach(bindings)
+    let permission = h.begin(SCOPE_REGION, false, [])
+    check(host.player_game_mode(permission, AbiHandle { raw: steve }, mut mode) == STATUS_OK and mode == 3, "permission subject wins")
+    check(host.player_location(permission, other, mut where) == STATUS_STALE_HANDLE, "only the permission subject")
+    check(host.player_by_name(permission, "Sam", mut found) == STATUS_WRONG_PHASE, "no permission directory")
+    check(host.player_name(permission, offline, mut name) == STATUS_STALE_HANDLE, "no cached permission identity")
+    h.end()
+    bindings.subject = none
     bindings.net_players = bindings.online.take()
     _ = h.attach(bindings)
     let net = h.begin(SCOPE_NET, false, [])
     check(host.player_by_name(net, "Steve", mut found) == STATUS_OK and found.raw == steve, "net directory")
+    check(host.player_by_uuid(net, id, mut found) == STATUS_OK and found == offline, "offline net identity")
     h.end()
+    _ = h.attach(bindings)
+    let outside = h.begin(SCOPE_GLOBAL, false, [])
+    check(host.player_by_name(outside, "Steve", mut found) == STATUS_WRONG_PHASE, "net snapshot stays in net scope")
+    h.end()
+    cache.add(Named { id: ProfileId.new(8, 9), name: "Max" }, 1)
+    bindings.online = some(Shared(List<OnlinePlayer>()))
+    bindings.profiles = some(cache.profiles_snapshot(1))
+    _ = h.attach(bindings)
+    let renamed = h.begin(SCOPE_GLOBAL, false, [])
+    check(host.player_by_name(renamed, "Sam", mut found) == STATUS_NOT_FOUND, "old alias removed")
+    check(host.player_uuid(renamed, offline, mut id) == STATUS_STALE_HANDLE, "old profile handle retired")
+    check(host.player_by_uuid(renamed, id, mut found) == STATUS_OK and host.player_name(renamed, found, mut name) == STATUS_OK and name == "Max", "new identity")
+    h.end()
+    cache.add(Named { id: ProfileId.new(10, 11), name: "Max" }, 2)
+    let reassigned = cache.profiles_snapshot(2)
+    check(not reassigned.value.entries.contains(found.index()), "reassigned name does not alias old UUID")
+    check(cache.profiles_snapshot(4000000000).value.entries.is_empty(), "profiles expire without a vanilla lookup")
+    check(cache.of_id(ProfileId.new(10, 11)) != none, "snapshot expiry leaves vanilla cache alone")
 }
 
 fn effect_budget() {
