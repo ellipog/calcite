@@ -1,3 +1,4 @@
+import { buildPluginApi } from '@/lib/downloads';
 import { fetchReleaseCatalog } from '@/lib/releases';
 
 // Lightweight edge-cached release index for Calcite's self-updater (`update` and `upgrade`,
@@ -12,19 +13,22 @@ export async function GET() {
 		latest_version: lines[0]?.version ?? null,
 		lines: lines.map((line) => {
 			const newest = line.builds[0] ?? null;
+			const builds = line.builds.slice(0, 10).map((b) => ({
+				tag: b.tag,
+				plugin_api: buildPluginApi(b),
+				commit: b.nightly?.commit ?? '',
+				built: b.nightly?.built ?? b.publishedAt,
+				changes: b.nightly?.changes?.length ?? 0,
+			}));
 			return {
 				version: line.version,
 				kind: line.kind,
 				tag: line.tag,
+				plugin_api: builds.find((b) => b.tag === line.tag)?.plugin_api,
 				commit: newest?.nightly?.commit ?? '',
 				built: newest?.nightly?.built ?? newest?.publishedAt ?? '',
 				changes: newest?.nightly?.changes?.length ?? 0,
-				builds: line.builds.slice(0, 10).map((b) => ({
-					tag: b.tag,
-					commit: b.nightly?.commit ?? '',
-					built: b.nightly?.built ?? b.publishedAt,
-					changes: b.nightly?.changes?.length ?? 0,
-				})),
+				builds,
 			};
 		}),
 	};
