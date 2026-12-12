@@ -1,0 +1,109 @@
+/// Plugin file callbacks share the replay stream with ordinary server inputs.
+module test.plugin_replay
+
+import plugin.abi_v1.{FILE_OP_READ, FILE_OP_WRITE, STATUS_OK}
+import plugin.async_io.{AsyncIo, Completion, IoQueue, success}
+import server.link.{Input, Link}
+import std.fs.{read, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path
+import std.thread.{sleep}
+
+fn tick(link: mut Link, now: u64) {
+    if link.replaying() {
+        let Input.Tick(got) = link.next_input() else panic("missing tick {now}")
+        assert(got == now, "expected tick {now}, got {got}")
+    } else {
+        link.tick(now)
+    }
+}
+
+fn command(link: mut Link, line: String) {
+    if link.replaying() {
+        let Input.Command(got) = link.next_input() else panic("missing command {line}")
+        assert(got == line, "expected command {line}, got {got}")
+    } else {
+        link.command(line)
+    }
+}
+
+fn idle_log(dir: String, cuts: bool) -> List<u8> {
+    var link = Link.record(Net.new()!)
+    var io = AsyncIo.new(dir.copy(), false)
+    for now in 1u64..4 {
+        link.tick(now)
+        if cuts {
+            assert(io.cut(mut link).is_empty(), "callback without a plugin")
+        }
+        link.command("say {now}")
+    }
+    io.stop()
+    return link.take_log()
+}
+
+fn run(dir: String, link: mut Link) -> List<(u64, Completion)> {
+    var io = AsyncIo.new(dir.copy(), link.replaying())
+    var queue: IoQueue? = none
+    var seen = List<(u64, Completion)>()
+    var now = 1u64
+    tick(mut link, now)
+    assert(io.cut(mut link).is_empty(), "unexpected initial callback")
+    command(mut link, String("list"))
+
+    // Start the read only after the write callback, so even a fast worker
+    // puts the two completions on different ticks.
+    for (op, callback) in [(FILE_OP_WRITE, 31u32), (FILE_OP_READ, 47u32)] {
+        let data = if op == FILE_OP_WRITE { "saved".to_bytes() } else { List<u8>() }
+        let (status, handle) = io.file(mut queue, String("homes"), op, String("note"), data, callback)
+        assert(status == STATUS_OK, "file request {callback} refused: {status}")
+        for _ in 0..5000 {
+            now += 1
+            tick(mut link, now)
+            let batch = io.cut(mut link)
+            command(mut link, "say {now}")
+            if batch.is_empty() {
+                if not link.replaying() {
+                    unsafe { sleep(1000000) }
+                }
+                continue
+            }
+            let c = batch[0].copy()
+            assert(batch.len() == 1 and c.plugin == "homes" and c.callback == callback and c.op == handle, "wrong callback at tick {now}")
+            io.deliver(c)
+            var result = List<u8>()
+            let size = io.result(c.plugin, handle, mut result)
+            let expected = if op == FILE_OP_READ { success(some("saved".to_bytes())) } else { success(none) }
+            assert(size > 0 and result == c.result and result == expected, "wrong file result at tick {now}")
+            seen.push((now, c))
+            break
+        }
+        now += 1
+        tick(mut link, now)
+        assert(io.cut(mut link).is_empty() and io.in_flight() == 0, "file request {callback} did not finish cleanly")
+        command(mut link, "say done {callback}")
+    }
+    io.stop()
+    assert(seen.len() == 2, "missing file callbacks")
+    assert(link.report().ticks == now, "wrong tick count")
+    return seen
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    assert(idle_log(dir, true) == idle_log(dir, false), "idle cuts changed the input log")
+    var link = Link.record(Net.new()!)
+    let recorded = run(dir, mut link)
+    let file = path.join(dir.copy(), "homes/files/note")
+    assert(read(file)! == "saved".to_bytes(), "recording did not write the file")
+    write(file, "changed".to_bytes())!
+
+    var replay = Link.replay(link.take_log())!
+    let replayed = run(dir, mut replay)
+    assert(replayed == recorded, "callback ticks, identities or results changed on replay")
+    assert(replay.next_input() == none, "unexpected trailing input")
+    replay.finish()
+    assert(replay.report().same(), replay.report().to_string())
+    assert(read(file)! == "changed".to_bytes(), "replay repeated the write")
+    remove_dir_all(dir)!
+    println("ok")
+}
