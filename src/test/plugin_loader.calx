@@ -12,6 +12,7 @@
 module test.plugin_loader
 
 import java.uuid.{Uuid as ProfileId}
+import nbt.tag.{Tag, put_byte_array_entry, put_entry}
 import plugin.abi_v1.{STATUS_OUT_OF_REGION}
 import server.access.{Named}
 import server.users.{UserCache}
@@ -29,8 +30,10 @@ import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, c
 import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import plugin.abi_v1.{HANDLE_WORLD, Location, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PlayerChange, collect_effects, route}
 import world.modes.{GameType}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, route}
+import plugin.text.{component_bytes}
+import chat.component.{Component}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
@@ -158,6 +161,7 @@ fn capabilities() {
     player_effects()
     player_lookups()
     player_modes()
+    player_messages()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
     let p = Policy.parse(String(#"
@@ -618,8 +622,18 @@ fn player_lookups() {
     h.end()
     var cache = UserCache.empty()
     cache.add(Named { id: ProfileId.new(8, 9), name: "Sam" }, 0)
-    bindings.profiles = some(cache.profiles_snapshot())
-    bindings.online = some(Shared([OnlinePlayer { info: info, name: "Steve", yaw: 90.0f32, pitch: -10.0f32 }, OnlinePlayer { info: PlayerInfo { player: alex }, name: "Alex", region: 2 }]))
+    cache.add(Named { id: ProfileId.new(7, 9), name: "Steve" }, 0)
+    bindings.profiles = some(cache.profiles_snapshot(0))
+    bindings.region = 1
+    bindings.region_world = nether
+    let other = AbiHandle.make(HANDLE_PLAYER, 4, 1)
+    let unowned = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    bindings.online = some(Shared([
+        OnlinePlayer { info: info, name: "Steve", region: 1, yaw: 90.0f32, pitch: -10.0f32 },
+        OnlinePlayer { info: PlayerInfo { player: alex, world: nether }, name: "Alex", region: 2 },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Pat", region: 1 },
+        OnlinePlayer { info: PlayerInfo { player: unowned.raw, world: nether }, name: "Lee" },
+    ]))
     _ = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
     host = h.wasm_host()
@@ -630,6 +644,7 @@ fn player_lookups() {
     check(host.player_online(ctx, AbiHandle { raw: alex }) == 1, "online")
     check(host.player_location(ctx, AbiHandle { raw: alex }, mut where) == STATUS_OUT_OF_REGION, "remote location")
     check(host.player_game_mode(ctx, AbiHandle { raw: alex }, mut mode) == STATUS_OUT_OF_REGION, "remote mode")
+    check(host.player_location(ctx, other, mut where) == STATUS_OUT_OF_REGION, "same region ID in another world")
     check(host.player_by_name(ctx, "SAM", mut found) == STATUS_OK and host.player_online(ctx, found) == 0, "cached profile")
     let offline = found
     var name = String()
@@ -638,26 +653,135 @@ fn player_lookups() {
     check(host.player_uuid(ctx, offline, mut id) == STATUS_OK and id == Uuid { most: 8, least: 9 }, "offline UUID")
     check(host.player_by_uuid(ctx, id, mut found) == STATUS_OK and found == offline, "same profile handle")
     check(host.player_location(ctx, offline, mut where) == STATUS_STALE_HANDLE, "no offline location")
+    check(host.player_set_team(ctx, offline, "blue") == STATUS_STALE_HANDLE, "no offline changes")
     check(host.player_online(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1)) == 0, "an earlier session is offline")
     check(host.player_location(ctx, AbiHandle { raw: steve }, mut where) == STATUS_OK, "location from the directory")
     check(where.world == nether and where.x == 1.5 and where.y == 64.0 and where.z == -2.5 and where.yaw == 90.0f32 and where.pitch == -10.0f32, "the whole location")
     check(host.player_game_mode(ctx, AbiHandle { raw: steve }, mut mode) == STATUS_OK and mode == 1, "game mode from the directory")
     check(host.player_location(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut where) == STATUS_STALE_HANDLE, "an earlier session's location")
     h.end()
+    bindings.region = 0
+    _ = h.attach(bindings)
+    let missing = h.begin(SCOPE_REGION, false, [])
+    check(host.player_game_mode(missing, unowned, mut mode) == STATUS_OUT_OF_REGION, "two missing owners are not local")
+    h.end()
+    bindings.subject = some(PermissionSubject { player: steve, mode: 3, uuid: id, location: where, dimension: "minecraft:the_nether" })
+    _ = h.attach(bindings)
+    let permission = h.begin(SCOPE_REGION, false, [])
+    check(host.player_game_mode(permission, AbiHandle { raw: steve }, mut mode) == STATUS_OK and mode == 3, "permission subject wins")
+    check(host.player_location(permission, other, mut where) == STATUS_STALE_HANDLE, "only the permission subject")
+    check(host.player_by_name(permission, "Sam", mut found) == STATUS_WRONG_PHASE, "no permission directory")
+    check(host.player_name(permission, offline, mut name) == STATUS_STALE_HANDLE, "no cached permission identity")
+    h.end()
+    bindings.subject = none
     bindings.net_players = bindings.online.take()
     _ = h.attach(bindings)
     let net = h.begin(SCOPE_NET, false, [])
     check(host.player_by_name(net, "Steve", mut found) == STATUS_OK and found.raw == steve, "net directory")
+    check(host.player_by_uuid(net, id, mut found) == STATUS_OK and found == offline, "offline net identity")
+    h.end()
+    _ = h.attach(bindings)
+    let outside = h.begin(SCOPE_GLOBAL, false, [])
+    check(host.player_by_name(outside, "Steve", mut found) == STATUS_WRONG_PHASE, "net snapshot stays in net scope")
+    h.end()
+    cache.add(Named { id: ProfileId.new(8, 9), name: "Max" }, 1)
+    bindings.online = some(Shared(List<OnlinePlayer>()))
+    bindings.profiles = some(cache.profiles_snapshot(1))
+    _ = h.attach(bindings)
+    let renamed = h.begin(SCOPE_GLOBAL, false, [])
+    check(host.player_by_name(renamed, "Sam", mut found) == STATUS_NOT_FOUND, "old alias removed")
+    check(host.player_uuid(renamed, offline, mut id) == STATUS_STALE_HANDLE, "old profile handle retired")
+    check(host.player_by_uuid(renamed, id, mut found) == STATUS_OK and host.player_name(renamed, found, mut name) == STATUS_OK and name == "Max", "new identity")
+    h.end()
+    cache.add(Named { id: ProfileId.new(10, 11), name: "Max" }, 2)
+    let reassigned = cache.profiles_snapshot(2)
+    check(not reassigned.value.entries.contains(found.index()), "reassigned name does not alias old UUID")
+    check(cache.profiles_snapshot(4000000000).value.entries.is_empty(), "profiles expire without a vanilla lookup")
+    check(cache.of_id(ProfileId.new(10, 11)) != none, "snapshot expiry leaves vanilla cache alone")
+}
+
+// Pad an otherwise valid component so the length check alone distinguishes the two cases.
+fn padded_message(size: usize) -> List<u8> {
+    var data: List<u8> = [10]
+    put_entry(mut data, "text", Tag.Str("hello"))
+    var padding = List<i8>()
+    // Byte array header (type, name length, "pad", length), then compound end.
+    for _ in 0usize..(size - data.len() - 11) { padding.push(0) }
+    put_byte_array_entry(mut data, "pad", padding)
+    data.push(0)
+    return data
+}
+
+fn player_messages() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    var bindings = Bindings.empty(none)
+    var h = HostBox.new("chat", CAPS_GRANTED, FEATURES_ALL)
+    _ = h.attach(bindings)
+    let early = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    let hello = component_bytes(Component.literal("hello"))
+    check(host.player_send(early, AbiHandle { raw: player }, hello, false) == STATUS_STALE_HANDLE, "no directory, no player")
+    h.end()
+    let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    let remote = AbiHandle.make(HANDLE_PLAYER, 3, 1)
+    let other_world = AbiHandle.make(HANDLE_PLAYER, 4, 1)
+    let unowned = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    bindings.region = 3
+    bindings.region_world = world
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: world }, name: "Steve", region: 3 },
+        OnlinePlayer { info: PlayerInfo { player: remote.raw, world: world }, name: "Alex", region: 4 },
+        OnlinePlayer { info: PlayerInfo { player: other_world.raw, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Sam", region: 3 },
+        OnlinePlayer { info: PlayerInfo { player: unowned.raw, world: world }, name: "Lee", region: 0 },
+    ]))
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    host = h.wasm_host()
+    check(host.player_send(ctx, AbiHandle { raw: player }, hello, false) == STATUS_OK, "a chat line")
+    check(host.player_send(ctx, AbiHandle { raw: player }, hello, true) == STATUS_OK, "a hotbar line")
+    check(host.player_send(ctx, AbiHandle { raw: player }, [1, 2, 3], false) == STATUS_BAD_ARGUMENT, "not a text component")
+    var trailing = hello.copy()
+    trailing.push(0)
+    check(host.player_send(ctx, AbiHandle { raw: player }, trailing, false) == STATUS_BAD_ARGUMENT, "trailing NBT")
+    check(host.player_send(ctx, remote, hello, true) == STATUS_OUT_OF_REGION, "remote hotbar")
+    check(host.player_send(ctx, other_world, hello, false) == STATUS_OUT_OF_REGION, "same region number in another world")
+    check(host.player_send(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), hello, false) == STATUS_STALE_HANDLE, "an earlier session")
+    let queued = collect_effects(state, true).players
+    check(queued == [PlayerChange.Send(player, hello.copy(), false), PlayerChange.Send(player, hello.copy(), true)], "only the valid messages are queued")
+    h.end()
+    _ = h.attach(bindings)
+    let budget = h.begin(SCOPE_REGION, false, [])
+    let target_player = AbiHandle { raw: player }
+    check(host.player_send(budget, target_player, padded_message(MAX_PAYLOAD + 1), false) == STATUS_BAD_ARGUMENT, "oversized text")
+    let full = padded_message(MAX_PAYLOAD)
+    for _ in 1usize..(EFFECT_BYTES / MAX_PAYLOAD) {
+        check(host.player_send(budget, target_player, full, true) == STATUS_OK, "maximum payload")
+    }
+    check(host.player_send(budget, target_player, full, false) == STATUS_BUDGET_EXCEEDED, "chat and overlays share the effect budget")
+    check(host.player_send(budget, target_player, hello, false) == STATUS_OK, "a smaller message still fits")
+    _ = collect_effects(state, false)
+    h.end()
+    bindings.region = 0
+    _ = h.attach(bindings)
+    let missing = h.begin(SCOPE_REGION, false, [])
+    check(host.player_send(missing, unowned, hello, true) == STATUS_OUT_OF_REGION, "matching unowned regions cannot send")
+    check(collect_effects(state, true).players.is_empty(), "unowned send staged nothing")
     h.end()
 }
 
 fn player_modes() {
     let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
     let remote = AbiHandle.make(HANDLE_PLAYER, 2, 1).raw
+    let other_world = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
     let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
     var bindings = Bindings.empty(none)
     bindings.region = 7
-    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player, world: world }, name: "Steve", region: 7 }, OnlinePlayer { info: PlayerInfo { player: remote, world: world }, name: "Alex", region: 8 }]))
+    bindings.region_world = world
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: world }, name: "Steve", region: 7 },
+        OnlinePlayer { info: PlayerInfo { player: remote, world: world }, name: "Alex", region: 8 },
+        OnlinePlayer { info: PlayerInfo { player: other_world, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Sam", region: 7 },
+    ]))
     var denied = HostBox.new("homes", CAPS_GRANTED & ~(1u64 << u64(CAP_PLAYER_ADMIN)), FEATURES_ALL)
     let first = denied.attach(bindings)
     let early = denied.begin(SCOPE_REGION, false, [])
@@ -676,6 +800,7 @@ fn player_modes() {
     let state = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
     check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [remote, 1]) == STATUS_OUT_OF_REGION, "remote player")
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [other_world, 1]) == STATUS_OUT_OF_REGION, "same region number in another world")
     for mode in 0u64..=3u64 {
         check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [player, mode]) == STATUS_OK, "mode {mode}")
     }

@@ -1777,6 +1777,32 @@ pub fn plugin_game_mode(host: own PluginHost) -> PluginHost {
     return rig.server.driver.take()!.host
 }
 
+// Join messages can arrive on either side of the permission update.
+fn join_packets(rig: mut Rig, client: usize, hidden: bool) -> ClientboundCommands {
+    var granted: ClientboundCommands? = none
+    var overlay = false
+    var chat = false
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" { break }
+        assert(got.name != "closed", "connection closed on join")
+        if got.name == "commands" {
+            var reader = Reader.new(got.body)
+            granted = some(ClientboundCommands.read(mut reader)!)
+        } else if got.name == "system_chat" {
+            var reader = Reader.new(got.body)
+            let message = ClientboundSystemChat.read(mut reader)!
+            if message.content == Component.literal("welcome") { overlay = message.overlay }
+            if message.content == Component.literal("joined") {
+                assert(not message.overlay, "chat line sent over the hotbar")
+                chat = true
+            }
+        }
+    }
+    assert(overlay and chat != hidden, "plugin messages must respect chat visibility")
+    return granted!
+}
+
 pub fn session_revocation(host: own PluginHost) -> PluginHost {
     let cleared = revoke_session(host, some(GameType.Creative))
     // Net.socket and Net.pair are Unix-only.
@@ -1790,13 +1816,24 @@ fn revoke_session(host: own PluginHost, mode: GameType?) -> PluginHost {
     let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
     var rig = new_rig_with(ctx, mojang_keys(mojang))
     let (steve, alex) = two(mut rig)
+    let hidden = mode == some(GameType.Creative)
+    if hidden {
+        var options = information()
+        options.chat_visibility = ChatVisibility.Hidden
+        rig.send(steve, play(ServerboundClientInformation { information: options }))
+        rig.tick(50)
+    }
     let key = RsaKey.generate(2048)
     let session = session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS)
     rig.send(steve, play(ServerboundChatSessionUpdate { session: session.copy() }))
     assert(host.bindings.permissions == none)
     rig.server.install_plugins(host)
     rig.tick(50)
-    let granted = changed_tree(mut rig, steve)
+    let granted = join_packets(mut rig, steve, hidden)
+    if hidden {
+        rig.send(steve, play(ServerboundClientInformation { information: information() }))
+        rig.tick(50)
+    }
     assert(literal_child(granted, granted.root, "say") != none, "missing session grant")
     let pending = MessageBody { content: "revoked  message", time_stamp: CLOCK_MS, salt: 12, last_seen: [] }
     let first = sign_message("Steve", key, session, 0, pending)
