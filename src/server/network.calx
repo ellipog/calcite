@@ -27592,7 +27592,7 @@ impl Network {
                 if let book = self.world.advancements {
                     for a in book.value.all {
                         for c in a.criteria {
-                            if c.trigger == "minecraft:player_hurt_entity" or c.trigger == "minecraft:player_killed_entity" or c.trigger == "minecraft:entity_hurt_player" or c.trigger == "minecraft:entity_killed_player" or c.trigger == "minecraft:kill_mob_near_sculk_catalyst" or c.trigger == "minecraft:channeled_lightning" or c.trigger == "minecraft:killed_by_arrow" or c.trigger == "minecraft:target_hit" or c.trigger == "minecraft:effects_changed" {
+                            if c.trigger == "minecraft:player_hurt_entity" or c.trigger == "minecraft:player_killed_entity" or c.trigger == "minecraft:entity_hurt_player" or c.trigger == "minecraft:entity_killed_player" or c.trigger == "minecraft:kill_mob_near_sculk_catalyst" or c.trigger == "minecraft:channeled_lightning" or c.trigger == "minecraft:lightning_strike" or c.trigger == "minecraft:killed_by_arrow" or c.trigger == "minecraft:target_hit" or c.trigger == "minecraft:effects_changed" {
                                 criteria.push(c.conditions.copy())
                             }
                         }
@@ -27654,14 +27654,23 @@ impl Network {
     }
 
     fn snapshot_shooter(mut self, d: usize, es: LevelEntities, uuid: (i64, i64), id: i32) -> Shooter? {
-        var by = self.hit_owner(es, d, some(uuid), id) else return none
-        // The cut reader closes before show. A departed shooter no
-        // longer has a row there, even for an immediate hit.
+        // Only the coordinator can search other levels. During a turn,
+        // follow the UUID in the collision view, including departures.
+        var by = if es.list.sender() == none {
+            let found = self.hit_owner(es, d, some(uuid), id) else return none
+            found
+        } else {
+            let owner = es.list.id_with_uuid(uuid) else return none
+            if owner == id or es.list.uuid_of(owner) != some(uuid) {
+                return none
+            }
+            self.shooter_in(d, es.list, some(uuid)) ?? self.unliving_owner(es, d, owner, uuid)
+        }
         by.aim = self.collision_aim(d, es.list, by)
         by.remote = true
         if es.list.uuid_of(by.id) == some(uuid) {
             by.loot = some(self.shooter_subject(d, d, es.list, by))
-        } else {
+        } else if es.list.sender() == none {
             for other in 0..self.entities.len() {
                 if other != d and self.entities[other] != none and self.entities[other]!.list.uuid_of(by.id) == some(uuid) {
                     let there = self.take_entities(other)
@@ -27674,28 +27683,41 @@ impl Network {
         return some(by)
     }
 
-    // A command or deflection can introduce an owner not named at begin_tick.
-    // Do not cache the result by UUID: another hit can see a later summon.
-    fn impact_owner(mut self, d: usize, es: LevelEntities, uuid: (i64, i64), id: i32) -> usize? {
+    // Only a remote observation is reusable. A local summon or removal
+    // between two impacts must not change what the first one delivers.
+    fn impact_owner(mut self, d: usize, es: mut LevelEntities, uuid: (i64, i64), id: i32) {
         let key = (d, uuid)
-        if self.shooters.contains(key) {
-            return none
-        }
+        es.list.impact_owner = none
         if let player = self.shooter_ids.get(key) {
             if self.shooter_gear[(d, player)].by != none {
-                return none
+                return
             }
         }
+        if let seen = self.shooters.find(key) {
+            if let by = seen {
+                if not es.list.local_at_cut(by.id) {
+                    es.list.observe_cause(some(by.id))
+                    return
+                }
+            }
+        }
+        let previous = es.list.callback_view()
         let by = self.snapshot_shooter(d, es, uuid, id)
-        let at = self.impact_owners.len()
+        es.list.restore_view(previous)
+        es.list.observe_cause(if let o = by { some(o.id) } else { none })
+        es.list.impact_owner = some(self.impact_owners.len())
         self.impact_owners.push((uuid, by))
-        return some(at)
     }
 
     // A stand or non-living owner has a predicate subject even though it
     // has no mob gear or random stream to replay at delivery.
     fn shooter_subject(mut self, d: usize, home: usize, list: Entities, by: Shooter) -> LootEntity {
         if by.mob {
+            // Gear and random streams are shared, but this hit can see a
+            // local command's changes to the predicate subject.
+            if list.local_at_cut(by.id) and self.shooter_gear.contains((d, by.id)) {
+                return self.freeze_listed(home, list, by.id)
+            }
             self.observe_mob_gear(d, home, list, by.id)
             return self.shooter_gear[(d, by.id)].me.copy()
         }
@@ -27713,7 +27735,7 @@ impl Network {
     }
 
     fn missing_shooter(self, list: Entities, uuid: (i64, i64)) -> bool {
-        if list.delivering == none or list.combat_sender() == none {
+        if list.combat_sender() == none {
             return false
         }
         if let at = list.impact_owner {
@@ -27722,14 +27744,18 @@ impl Network {
             }
         }
         let key = (list.combat_level, uuid)
-        return self.shooters.contains(key) and self.shooters[key] == none
+        return list.delivering != none and self.shooters.contains(key) and self.shooters[key] == none
     }
 
     fn observed_shooter(self, list: Entities, uuid: (i64, i64)) -> Shooter? {
         let k = list.combat_sender() else return none
         if let at = list.impact_owner {
-            if list.delivering != none and self.impact_owners[at].0 == uuid {
-                return self.impact_owners[at].1.copy()
+            if self.impact_owners[at].0 == uuid {
+                let by = self.impact_owners[at].1 else return none
+                if list.delivering == none and list.owner_slot(by.id) == some(k) {
+                    return none
+                }
+                return some(by.copy())
             }
         }
         let seen = self.shooters.find((list.combat_level, uuid)) else return none
@@ -30242,15 +30268,7 @@ impl Network {
                 _ => none,
             }
             if let u = owner {
-                all.list.impact_owner = self.impact_owner(d, all, u, id)
-                let cause = if let seen = self.shooters.find((d, u)) {
-                    if let by = seen { some(by.id) } else { none }
-                } else {
-                    all.list.id_with_uuid(u)
-                }
-                if let by = cause {
-                    all.list.observe_cause(some(by))
-                }
+                self.impact_owner(d, mut all, u, id)
             }
         }
         var back = self.show_one(all, d, id, what)
@@ -43572,6 +43590,9 @@ impl Network {
         let u = uuid else return false
         if self.missing_shooter(list, u) {
             return false
+        }
+        if self.observed_shooter(list, u) != none {
+            return true
         }
         if list.id_with_uuid(u) != none {
             return true
@@ -58524,6 +58545,23 @@ impl Network {
         return all
     }
 
+    // IDs alone would re-read live rows when a listener asks for NBT.
+    fn freeze_lightning(mut self, d: usize, list: Entities, ids: List<i32>, frozen: mut Map<i32, LootEntity>) {
+        for e in ids {
+            if list.remote_player(e) != none {
+                frozen.insert(e, self.shooter_gear[(d, e)].me.copy())
+            } else if list.remote_entity(e) {
+                frozen.insert(e, self.freeze_listed(d, list, e))
+            } else if let (dragon, _) = list.part_of(e) {
+                if list.remote_entity(dragon) {
+                    if let part = list.part_looted(e) {
+                        frozen.insert(e, part)
+                    }
+                }
+            }
+        }
+    }
+
     // `CriteriaTriggers.LIGHTNING_STRIKE.trigger` as the lightning bolt `due` in the level `d` goes
     // (CAL-326): for each player in the level within 256 of it, each criterion listening whose
     // `lightning` holds of the bolt, with how many blocks it set on fire and what it struck, and
@@ -58531,11 +58569,19 @@ impl Network {
     // up, that it didn't strike, each as `EntityPredicate.createContext` has it, and whose
     // player's condition holds, awarded.
     fn lightning_strike_for(mut self, es: own LevelEntities, d: usize, due: BoltDue) -> LevelEntities {
-        let all = es
+        var all = es
         let b = Aabb { min_x: due.x - 15.0, min_y: due.y - 15.0, min_z: due.z - 15.0, max_x: due.x + 15.0, max_y: due.y + 21.0, max_z: due.z + 15.0 }
+        let previous = all.list.callback_view()
         var near = List<i32>()
-        for e in all.list.in_box_order(b) {
+        for e in all.list.in_box_order(b, true) {
             if e == due.id or due.struck.contains(e) {
+                continue
+            }
+            if all.list.remote_player(e) != none {
+                let p = all.list.area_players[e]
+                if not p.dead and p.reach.bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                    near.push(e)
+                }
                 continue
             }
             if let slot = self.slot_of_entity(e) {
@@ -58552,14 +58598,19 @@ impl Network {
         }
         // The ender dragons' parts meeting it that it didn't strike, after the rest (CAL-751).
         for p in all.list.parts_reached(b, due.id) {
-            if not due.struck.contains(p.id) {
+            let (dragon, _) = all.list.part_of(p.id) else continue
+            if not due.struck.contains(p.id) and all.list.alive(dragon) {
                 near.push(p.id)
             }
         }
         // `LightningBolt.getHitEntities` filters `hitEntities` by `Entity::isAlive` (CAL-1441).
         var live_struck = List<i32>()
         for e in due.struck {
-            if let slot = self.slot_of_entity(e) {
+            if all.list.remote_player(e) != none {
+                if not all.list.area_players[e].dead {
+                    live_struck.push(e)
+                }
+            } else if let slot = self.slot_of_entity(e) {
                 let c = self.connections[slot] else continue
                 if not c.player.removed and c.player.entity_data.float(HEALTH) > 0.0f32 {
                     live_struck.push(e)
@@ -58572,6 +58623,10 @@ impl Network {
                 }
             }
         }
+        var frozen = Map<i32, LootEntity>()
+        self.freeze_lightning(d, all.list, near, mut frozen)
+        self.freeze_lightning(d, all.list, live_struck, mut frozen)
+        all.list.restore_view(previous)
         self.put_entities(d, all)
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
@@ -58585,7 +58640,9 @@ impl Network {
             // (CAL-755).
             var struck = List<LootEntity>()
             for e in live_struck {
-                if let v = self.any_looted(d, e, con) {
+                if let v = frozen.find(e) {
+                    struck.push(v.copy())
+                } else if let v = self.any_looted(d, e, con) {
                     struck.push(v)
                 }
             }
@@ -58597,7 +58654,9 @@ impl Network {
             bolt.struck = struck
             var bystanders = List<LootEntity>()
             for e in near {
-                if let v = self.any_looted(d, e, con) {
+                if let v = frozen.find(e) {
+                    bystanders.push(v.copy())
+                } else if let v = self.any_looted(d, e, con) {
                     bystanders.push(v)
                 }
             }
