@@ -14,7 +14,7 @@ import registry.components.{ItemCodecs}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
-import std.fs.{make_dir_all, read}
+import std.fs.{is_file, make_dir_all, read}
 import std.net.{Net}
 import storage.chunk.{ChunkData, ChunkFormat, LoadCache}
 import storage.entities.{EntityChunk}
@@ -445,6 +445,9 @@ fn ordered_tables(v: Vanilla, refuse: bool) -> Vanilla {
     let seeded = #"{type:"minecraft:location_check",predicate:{block:{blocks:"minecraft:chest",nbt:{LootTableSeed:42L}}}}"#
     let hidden = #"{type:"minecraft:inverted",term:{type:"minecraft:any_of",terms:[#{pending},#{seeded}]}}"#
     var entries: List<(String, String)> = [("chests/desert_pyramid", #"{rolls:1,condition:#{hidden},entries:[#{copy}]}"#), ("till/rooted_dirt", #"{rolls:1,condition:#{level},entries:[#{coal}]}"#)]
+    let map_pool = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal",modifier:{type:"minecraft:exploration_map",destination:"minecraft:mineshaft",search_radius:0}}]}"#
+    let village = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:filled_map",modifier:{type:"minecraft:exploration_map",destination:"minecraft:village_plains",search_radius:1}}]}"#
+    entries.push(("carve/pumpkin", "{map_pool},{village}"))
     let original = #"{type:"minecraft:match_tool",predicate:{items:"minecraft:wooden_pickaxe",components:{"minecraft:damage":0}}}"#
     let mined = #"{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{foodExhaustionLevel:0.005f},"minecraft:type_specific/player":{level:1,stats:[{type:"minecraft:mined",stat:"minecraft:stone",value:1},{type:"minecraft:used",stat:"minecraft:wooden_pickaxe",value:1}]}}}"#
     entries.push(("blocks/stone", #"{rolls:1,entries:[#{copy}]},{rolls:1,condition:{type:"minecraft:all_of",terms:[#{original},#{mined}]},entries:[#{coal}]}"#))
@@ -459,11 +462,27 @@ fn ordered_tables(v: Vanilla, refuse: bool) -> Vanilla {
         parse(#"{pools:[#{pool}#{tail}]}"#)!.write_any(mut bytes)!
         regs.reloadable[place].contents[usize.wrap(id)] = bytes
     }
+    let later = if refuse { overflow[1..] } else { "" }
+    let direct = parse(#"{criteria:{used:{trigger:"minecraft:impossible"}},requirements:[["used"]],rewards:{loot:[{pools:[#{map_pool},#{village}]},{pools:[#{later}]}]}}"#)!
+    let at = regs.find_reloadable("advancement")!
+    var data = List<u8>()
+    direct.write_any(mut data)!
+    regs.reloadable[at].add(Identifier.parse("test:maps")!, none)
+    regs.reloadable[at].contents.push(data)
     var out = with_registries(v, regs)
     var all = v.advancements.value.all.copy()
-    let reward = #"{loot:[{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal",modifier:{type:"minecraft:exploration_map",destination:"minecraft:monument",search_radius:0}}]}]}]}"#
+    all.push(Advancement.of("test:maps", direct))
+    let reward = #"{loot:[{pools:[#{map_pool}]}]}"#
+    let air = #"{type:"minecraft:location_check",offsetX:2,offsetZ:2,predicate:{block:{blocks:"minecraft:air"}}}"#
+    let durability = #"item:{items:"minecraft:wooden_pickaxe"},player:#{air}"#
+    let mined_reward = #"{experience:7,loot:[{pools:[{rolls:1,condition:#{air},entries:[{type:"minecraft:item",name:"minecraft:diamond"}]}]}]}"#
     let xp = #"{experience:7}"#
-    for (trigger, conditions, rewards) in [("player_generates_container_loot", #"loot_tables:"minecraft:chests/desert_pyramid""#, reward), ("item_used_on_block", "", #"{recipes:["minecraft:iron_block"]}"#), ("recipe_unlocked", #"recipes:"minecraft:iron_block""#, xp), ("item_durability_changed", #"item:{items:"minecraft:wooden_pickaxe"}"#, xp)] {
+    for (trigger, conditions, rewards) in [
+        ("player_generates_container_loot", String(#"loot_tables:"minecraft:chests/desert_pyramid""#), reward),
+        ("item_used_on_block", String(), String(#"{recipes:["minecraft:iron_block"]}"#)),
+        ("recipe_unlocked", String(#"recipes:"minecraft:iron_block""#), String(xp)),
+        ("item_durability_changed", durability, mined_reward),
+    ] {
         let adv = parse(#"{criteria:{used:{trigger:"minecraft:#{trigger}",conditions:{#{conditions}}}},requirements:[["used"]],rewards:#{rewards}}"#)!
         all.push(Advancement.of("test:{trigger}", adv))
     }
@@ -496,6 +515,7 @@ fn mining_order(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, refuse: bool, damag
     var drops = List<Tag>()
     if not refuse {
         inv.items[0] = none
+        inv.items[1] = some(parse(#"{id:"minecraft:diamond",count:1}"#)!)
         if damage == 0 {
             let worn = set_stack_component(codecs, pick, "minecraft:damage", Tag.Int(1))
             inv.items[0] = some(worn.copy())
@@ -510,11 +530,18 @@ fn mining_order(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, refuse: bool, damag
 }
 
 // A map claims the start containing its origin even if it finds no destination.
-fn map_retry(v: Vanilla, retry: Vanilla, rsa: RsaKey) {
-    let folder = String("build/test_map_retry")
+fn map_retry(v: Vanilla, retry: Vanilla, rsa: RsaKey, kind: str) {
+    let folder = "build/test_map_retry_{kind}"
     var first = saving(v, rsa, folder, true)
     _ = first.join("Tester")
-    first.console(#"setblock 1 -60 2 chest{LootTable:"minecraft:chests/desert_pyramid",LootTableSeed:42L}"#)
+    if kind == "pumpkin" {
+        first.console("setblock 1 -60 2 pumpkin")
+        first.console("item replace entity Tester weapon.mainhand with minecraft:shears")
+    } else if kind == "chest" {
+        first.console(#"setblock 1 -60 2 chest{LootTable:"minecraft:chests/desert_pyramid",LootTableSeed:42L}"#)
+    } else {
+        first.console("setblock 1 -60 2 stone")
+    }
     stopped(mut first)
     let pos = ChunkPos { x: 0, z: 0 }
     var lines = List<Entry>()
@@ -522,25 +549,43 @@ fn map_retry(v: Vanilla, retry: Vanilla, rsa: RsaKey) {
     let stored = regions.read_stored(pos, mut lines)!!
     let Tag.Compound(root) = unpack_root(pos, stored, mut lines)!! else panic("missing chunk")
     var chunk = root.copy()
-    chunk.insert("structures", parse(#"{References:{"minecraft:monument":[L;0L]},starts:{"minecraft:monument":{id:"minecraft:monument",ChunkX:0,ChunkZ:0,references:0,Children:[{id:"OMB",BB:[I;0,-64,0,15,64,15],O:0,GD:0}]}}}"#)!)
+    chunk.insert("structures", parse(#"{References:{"minecraft:mineshaft":[L;0L]},starts:{"minecraft:mineshaft":{id:"minecraft:mineshaft",ChunkX:0,ChunkZ:0,references:0,Children:[{id:"minecraft:mscorridor",BB:[I;0,-64,0,15,64,15],O:0,GD:0}]}}}"#)!)
     regions.write([(pos, some(encode_tag(Tag.Compound(chunk), Compression.Deflate)))], 0, mut lines)!
     regions.close()!
     for attempt in 0..2 {
-        var rig = saving(if attempt == 0 { v.copy() } else { retry.copy() }, rsa, folder, false)
+        var setup = if attempt == 0 { v.copy() } else { retry.copy() }
+        if kind != "chest" {
+            setup.world.generate_flat(true)
+        }
+        var rig = saving(setup, rsa, folder, false)
         let c = rig.join("Tester")
-        rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
-        rig.tick()
-        awarded(mut rig, "player_generates_container_loot", attempt == 1)
-        rig.console("setblock 4 -60 4 stone")
+        if kind == "reward" {
+            rig.console("advancement grant Tester only test:maps")
+            awarded(mut rig, "maps", true)
+            rig.console("advancement revoke Tester only test:maps")
+        } else {
+            rig.send(c, use_on(BlockPos { x: 1, y: -60, z: 2 }, 1))
+            rig.tick()
+            if kind == "chest" {
+                awarded(mut rig, "player_generates_container_loot", attempt == 1)
+            } else {
+                let expected = if attempt == 0 { "pumpkin" } else { "carved_pumpkin" }
+                assert(answer(mut rig, "execute if block 1 -60 2 {expected}").contains("Test passed"), folder)
+            }
+        }
+        rig.console("setblock 4 -60 {4 + attempt} stone")
         stopped(mut rig)
+        if kind != "chest" {
+            assert(is_file("{folder}/data/minecraft/maps/0.dat") == (attempt == 1), "{kind}: map data after attempt {attempt}")
+        }
         var saved = RegionStorage.new("{folder}/dim0/region", false)
         let data = saved.read_stored(pos, mut lines)!!
         saved.close()!
         let Tag.Compound(tags) = unpack_root(pos, data, mut lines)!! else panic("missing saved chunk")
         let Tag.Compound(structures) = tags["structures"] else panic("missing structures")
         let Tag.Compound(starts) = structures["starts"] else panic("missing starts")
-        let Tag.Compound(start) = starts["minecraft:monument"] else panic("missing monument")
-        assert(start["references"] == Tag.Int(attempt), "map claim after attempt {attempt}")
+        let Tag.Compound(start) = starts["minecraft:mineshaft"] else panic("missing mineshaft")
+        assert(start["references"] == Tag.Int(attempt), "{kind} map claim after attempt {attempt}")
     }
 }
 
@@ -1754,7 +1799,11 @@ pub fn main() {
     codecs.bind_defaults()
     other_destinations(codecs)
     let rsa = RsaKey.generate(1024)
-    map_retry(ordered_tables(v, true), ordered_tables(v, false), rsa)
+    let rejected = ordered_tables(v, true)
+    let accepted = ordered_tables(v, false)
+    for kind in ["chest", "pumpkin", "reward"] {
+        map_retry(rejected, accepted, rsa, kind)
+    }
     for refuse in [false, true] {
         let ordered = ordered_tables(v, refuse)
         for damage in [0, 58] {

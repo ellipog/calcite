@@ -27,7 +27,7 @@ import java.long_set.{LongOpenHashSet}
 import java.uuid.{Uuid}
 import json.gson.{pretty_plain}
 import json.tree.{Json, Member, parse as parse_json}
-import nbt.snbt.{from_units, units_of}
+import nbt.snbt.{from_units, parse as parse_snbt, units_of}
 import java.character.{is_blank}
 import nbt.path.{NbtPath, PathFailure, compare_nbt, parse as parse_path, too_deep}
 import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
@@ -62,6 +62,7 @@ import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
 import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
 import plugin.text.{markup as rank_text}
+import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
@@ -73,7 +74,7 @@ import registry.codecs.{environment_attributes}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
 import registry.load.{reload_registries}
 import registry.loot_tables.{LootCodecs}
-import registry.registries.{Registries, builtin_registries}
+import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.tags.{TagFiles, build_tags, tag_entries}
 import registry.streams.{Streams, WirePart, filter_wire, for_wire, has_components}
@@ -3852,6 +3853,8 @@ pub struct Network {
     // Grants held until every player is back in `self.connections`, for function rewards or when
     // `holding_grants` is set (CAL-1240, CAL-1363).
     holding_grants: bool = false
+    // Durability criteria and their reward chain run after removal, before drops.
+    mining_replacement: (i32, i32, i32, u32)? = none
     // Announcements from cross-player grants made while `con` is out of `self.connections`,
     // delivered inline to `con` via `send_pending_grant_chat` (CAL-1446).
     catching_grant_chat: bool = false
@@ -18068,7 +18071,8 @@ impl Network {
                 if self.world.scoreboard.teams.contains(name) { return }
                 self.world.scoreboard.add_team(name.copy())
                 let params = team_params(self.world.scoreboard.teams[name])
-                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 0, params: some(params) } }))
+                let packet = encode_play_with(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 0, params: some(params) } }, self.world.registries)
+                self.broadcast(packet)
             },
             PlayerChange.Remove(name) => {
                 if not self.world.scoreboard.teams.contains(name) { return }
@@ -18084,7 +18088,8 @@ impl Network {
                 t.prefix = rank_text(prefix).to_nbt()
                 t.suffix = rank_text(suffix).to_nbt()
                 self.world.scoreboard.change_team(t.copy())
-                self.broadcast(encode_play(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 2, params: some(team_params(t)) } }))
+                let packet = encode_play_with(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 2, params: some(team_params(t)) } }, self.world.registries)
+                self.broadcast(packet)
                 self.remake_team_waypoints(t)
             },
             PlayerChange.Membership(raw, team) => {
@@ -21260,7 +21265,7 @@ impl Network {
         }
     }
 
-    fn finish_roll(mut self, d: usize, roll: own LootRoll, success: bool) {
+    fn finish_roll_maps(mut self, d: usize, success: bool) {
         if let original = self.levels[d].finish_map_claims(success) {
             if self.levels[d].map_loan != none {
                 self.levels[d].map_loan = some(original)
@@ -21269,6 +21274,10 @@ impl Network {
                 self.give_back_map_ids(original.ids)
             }
         }
+    }
+
+    fn finish_roll(mut self, d: usize, roll: own LootRoll, success: bool) {
+        self.finish_roll_maps(d, success)
         if not success {
             self.levels[d].give_back_level_random(roll.random)
             self.levels[d].sequences = roll.sequences
@@ -21581,6 +21590,17 @@ impl Network {
         if tables.is_empty() {
             return some(List<Tag?>())
         }
+        if not self.cancellable_loot() {
+            return self.reward_batch(con, tables)
+        }
+        let d = con.player.dim
+        self.levels[d].stage_map_claims()
+        let batch = self.reward_batch(con, tables)
+        self.finish_roll_maps(d, batch != none)
+        return batch
+    }
+
+    fn reward_batch(mut self, con: Connection, tables: List<Tag>) -> List<Tag?>? {
         self.sequences_to(con.player.dim)
         var batch = self.roll_reward(con, tables[0]) else return none
         if tables.len() > 1 {
@@ -21598,7 +21618,7 @@ impl Network {
 
     fn roll_reward(mut self, con: Connection, table: Tag) -> List<Tag?>? {
         let me = self.looted(con) else return none
-        let params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me) }
+        let params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(me), removed: self.mining_replacement }
         return match table {
             Tag.Str(name) => self.checked_loot_with(con, con.player.dim, name.copy(), params, 0, PLAYER_STACK_DEPTH),
             Tag.Compound(_) => self.roll_inline_loot_with(con, con.player.dim, table, params),
@@ -48551,6 +48571,7 @@ impl Network {
         let env = self.levels[d].shared_env() else return false
         let Env { facts: f, .. } = env.value
         var params = LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: some(entity.copy()) }
+        params.removed = self.mining_replacement
         self.give_context_with(con, d, shared.value, condition.copy(), mut params)
         var missing = List<String>()
         var random = self.levels[d].lend_level_random()
@@ -72065,7 +72086,9 @@ impl Network {
                 } else {
                     // THIS_ENTITY has already mined the block. TOOL is still the original stack.
                     var trial = con.copy()
+                    self.mining_replacement = some((x, y, z, f.legacy_block(as_broken)))
                     mining = some(self.preview_mining(mut trial, f, as_broken))
+                    self.mining_replacement = none
                     self.lend_breaking_player(trial, d, tables)
                 }
                 let drop_be = if let saved = be { some(be_after_pre_remove(saved)) } else { none }
@@ -78844,6 +78867,17 @@ impl Network {
     }
 
     fn checked_entity_loot(mut self, d: usize, table: String, given_params: LootParams, seed: i64, depth: i32) -> List<Tag?>? {
+        // Tables inside a staged action share its map loan and commit boundary.
+        if not self.cancellable_loot() or self.levels[d].staging_maps() {
+            return self.entity_loot_batch(d, table, given_params, seed, depth)
+        }
+        self.levels[d].stage_map_claims()
+        let batch = self.entity_loot_batch(d, table, given_params, seed, depth)
+        self.finish_roll_maps(d, batch != none)
+        return batch
+    }
+
+    fn entity_loot_batch(mut self, d: usize, table: String, given_params: LootParams, seed: i64, depth: i32) -> List<Tag?>? {
         var out: List<Tag?>? = some(List<Tag?>())
         let shared = self.levels[d].world_loot() else {
             self.levels[d].unimplemented(String("What a dying mob drops"))
@@ -123099,6 +123133,32 @@ fn plugin_rank_across_dimensions() {
     assert(ClientboundSetEntityData.read(mut metadata)!.entity_id == -2)
     server.sync_label(sender, mut rank)
     assert(server.connections[watching]!.carried.captured.len() == 2)
+}
+
+@test
+fn plugin_team_format_filters_hover() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var ext = ItemExtensions()
+    ext.components.insert("test:local", ComponentDef { codec: Codec.Int, synced: false })
+    server.world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries(), item_extensions: some(Shared(ext)) }))
+    var viewer = server.connections[slot].take()!
+    viewer.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    viewer.carried.adopting = true
+    server.connections[slot] = some(viewer)
+    server.world.scoreboard.add_team("blue")
+    var t = server.world.scoreboard.teams["blue"].copy()
+    let display = parse_snbt(#"{text:"Blue",hover_event:{action:"show_item",id:"minecraft:stone",components:{"test:local":7,"minecraft:damage":1}}}"#)!
+    t.display_name = display.copy()
+    server.world.scoreboard.change_team(t)
+    server.player_change(0, PlayerChange.Format("blue", 9, "[B] ", "!"))
+    var rd = Reader.new(server.connections[slot]!.carried.captured[0].copy())
+    assert(rd.varint()! == ClientboundSetPlayerTeam.id(State.Play))
+    let update = ClientboundSetPlayerTeam.read(mut rd)!
+    assert(update.body.method == 2 and update.name == "blue")
+    assert(update.body.params!.display_name.java_equals(parse_snbt(#"{text:"Blue",hover_event:{action:"show_item",id:"minecraft:stone",components:{"minecraft:damage":1}}}"#)!))
+    assert(server.world.scoreboard.teams["blue"].display_name == display)
 }
 
 @test
