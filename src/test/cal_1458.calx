@@ -116,6 +116,7 @@ struct PairingBundle {
 }
 
 struct TestClient {
+    name: String
     conn: Conn
     codec: Codec
     state: State
@@ -124,6 +125,7 @@ struct TestClient {
     pending_tp: bool = false
     got_respawn: bool = false
     teleport_id: i32 = 0
+    pong: i64 = 0
     at: (f64, f64, f64) = (0.5, -60.0, 0.5)
     seen_packets: List<String> = List<String>()
     added_entities: List<i32> = List<i32>()
@@ -191,6 +193,8 @@ impl TestClient {
                             let tz = r.f64()!
                             self.at = (tx, ty, tz)
                             self.pending_tp = true
+                        } else if name == "pong_response" {
+                            self.pong = r.i64()!
                         } else if name == "chunk_batch_finished" {
                             var cw = Writer.new()
                             cw.f32(64.0f32)
@@ -310,12 +314,14 @@ impl Harness {
         return Harness { net: net, port: port, server: server, folder: folder.copy() }
     }
 
-    fn settle(mut self) {
+    fn settle(mut self, wait_ms: i64 = 0) {
         var quiet = 0
+        var wait = wait_ms
         loop {
             let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
             var events = List<Event>()
-            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
+            self.net.poll(if busy { 2i64 } else { wait }, mut events)
+            wait = 0
             if events.is_empty() {
                 quiet += 1
                 if (not busy and quiet >= 1) or quiet >= 2000 {
@@ -353,42 +359,42 @@ impl Harness {
 
     fn send(mut self, idx: usize, payload: own List<u8>) {
         self.clients[idx].send(self.net, payload)
-        var first = List<Event>()
-        self.net.poll(0i64, mut first)
-        if first.is_empty() {
-            self.net.poll(1i64, mut first)
-        }
-        for e in first {
-            if self.server.handle(e, self.now) {
-                continue
-            }
-            match e {
-                Event.Received(conn) => {
-                    for i in 0..self.clients.len() {
-                        if self.clients[i].conn == conn {
-                            _ = self.clients[i].codec.read_from(self.net, conn)
-                        }
-                    }
-                },
-                _ => {},
+        self.settle(1)
+    }
+
+    // Ping is answered on receipt. A matching pong means the preceding
+    // packets are queued for the next tick, without ticking the world here.
+    fn fence(mut self, idx: usize) {
+        let token = self.clients[idx].pong + 1
+        var w = Writer.new()
+        w.i64(token)
+        self.clients[idx].send(self.net, named_packet(String("ping_request"), w))
+        for _ in 0..200 {
+            self.settle(5)
+            if self.clients[idx].pong == token {
+                return
             }
         }
-        self.settle()
+        panic("missing loopback pong {token}")
     }
 
     fn ack_tp(mut self, idx: usize) {
-        if self.clients[idx].pending_tp {
-            self.clients[idx].pending_tp = false
-            let (tx, ty, tz) = self.clients[idx].at
-            let tid = self.clients[idx].teleport_id
-            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
-            self.settle()
+        let tid = self.server.player_awaiting_teleport(self.clients[idx].name) else return
+        if not self.clients[idx].pending_tp or self.clients[idx].teleport_id != tid {
+            self.fence(idx)
         }
+        assert(self.clients[idx].pending_tp and self.clients[idx].teleport_id == tid, "missing teleport {tid}")
+        self.clients[idx].pending_tp = false
+        let (tx, ty, tz) = self.clients[idx].at
+        self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+        self.fence(idx)
     }
 
     fn move_to(mut self, idx: usize, x: f64, y: f64, z: f64) {
-        self.send(idx, make_packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 1u8 }, State.Play))
-        self.send(idx, named_packet(String("client_tick_end"), Writer.new()))
+        assert(self.server.player_awaiting_teleport(self.clients[idx].name) == none, "teleport pending before move to {x} {y} {z}")
+        self.clients[idx].send(self.net, make_packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: 1u8 }, State.Play))
+        self.clients[idx].send(self.net, named_packet(String("client_tick_end"), Writer.new()))
+        self.fence(idx)
     }
 
     fn respawn(mut self, idx: usize) {
@@ -413,7 +419,7 @@ impl Harness {
     fn join(mut self, name: String) -> usize {
         let idx = self.clients.len()
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.clients.push(TestClient { name: name.copy(), conn: conn, codec: Codec.new(), state: State.Login })
         self.settle()
         self.send(idx, make_packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
         self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
@@ -518,7 +524,10 @@ fn run_integration(v: Vanilla) {
     // 1a. Scheduled pressure plate recheck keeps plate powered while Alice is dying (deathTime < 20),
     //     and releases once Alice is removed (deathTime >= 20).
     _ = h.console(String("setblock 4 -60 4 minecraft:stone_pressure_plate"))
-    _ = h.console(String("tp Alice 4.5 -60.0 5.5 0 0"))
+    // Leave player_position unread, as when a nonblocking poll returns
+    // before the loopback packet arrives. ack_tp must still accept it.
+    h.server.rcon(String("tp Alice 4.5 -60.0 5.5 0 0"))
+    _ = h.server.rcon_reply()
     h.ack_tp(alice)
     h.tick()
     h.move_to(alice, 4.5, -60.0, 4.5)
