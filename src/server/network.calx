@@ -686,6 +686,7 @@ struct Rank {
     prefix: Component
     tab: Tag? = none
     viewers: List<i32> = []
+    synced_through: u64 = 0
     position: (f64, f64, f64)? = none
 }
 
@@ -18043,6 +18044,8 @@ impl Network {
         let id = -c.player.entity_id
         let pos = (c.player.x, c.player.y + 1.8 * f64(c.player.scale) + 0.6, c.player.z)
         var viewers = List<i32>()
+        var added = List<i32>()
+        var moved = List<i32>()
         let team = self.world.scoreboard.team_name(player_name(c))
         let rule = if let name = team { self.world.scoreboard.teams[name].name_tags } else { RULE_ALWAYS }
         if not c.player.removed and not c.player.shift and c.player.mode != GameType.Spectator and i32(c.player.entity_data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0 {
@@ -18056,18 +18059,16 @@ impl Network {
                 if dx * dx + dy * dy + dz * dz >= 4096.0 { continue }
                 if rule == RULE_ALWAYS or (rule == RULE_OTHER_TEAMS and same) or (rule == RULE_OWN_TEAM and not same) {
                     viewers.push(v)
+                    // A viewer can leave and re-enter between syncs with the same ID
+                    // but without the displays from their previous level.
+                    if other.player.entered > r.synced_through or not r.viewers.contains(v) { added.push(v) }
+                    else if r.position != some(pos) { moved.push(v) }
                 }
             }
         }
         var gone = List<i32>()
-        var added = List<i32>()
-        var moved = List<i32>()
         for v in r.viewers {
             if not viewers.contains(v) { gone.push(v) }
-        }
-        for v in viewers {
-            if not r.viewers.contains(v) { added.push(v) }
-            else if r.position != some(pos) { moved.push(v) }
         }
         if not gone.is_empty() {
             self.send_to_seen(gone, encode_play(ClientboundRemoveEntities { entity_ids: [id] }))
@@ -18086,6 +18087,7 @@ impl Network {
             self.send_to_seen(moved, encode_play(ClientboundEntityPositionSync { entity_id: id, kind: 0, x: pos.0, y: pos.1, z: pos.2, y_rot: 0.0f32, x_rot: 0.0f32, y_head_rot: 0.0f32, on_ground: false }))
         }
         r.viewers = viewers
+        r.synced_through = self.entries
         r.position = some(pos)
     }
 
@@ -121950,6 +121952,55 @@ fn plugin_session_game_rule_feedback() {
     var reader = Reader.new(sender.carried.captured[0].copy())
     assert(reader.varint()! == ClientboundSystemChat.id(State.Play))
     assert(ClientboundSystemChat.read(mut reader)!.content.to_json().contains("commands.gamerule.set"))
+}
+
+@test
+fn plugin_rank_across_dimensions() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let (other, watching) = ticking_server(net)
+    var second = other
+    var viewer = second.connections[watching].take()!
+    viewer.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    viewer.player.entity_id = 3
+    viewer.carried.adopting = true
+    var sender = server.connections[slot].take()!
+    sender.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    sender.carried.adopting = true
+    var rank = Rank { owner: 0, prefix: Component.literal("[Mod] ") }
+    let chunk = ChunkPos { x: 0, z: 0 }
+    for d in 0usize..2 {
+        _ = server.levels[d].set_forced(chunk, true)
+        _ = server.levels[d].take_full_changes()
+        server.levels[d].shown(chunk)
+        assert(server.levels[d].accessible(chunk) and not server.levels[d].ready_to_send(chunk))
+    }
+    while server.connections.len() <= watching { server.connections.push(none) }
+    server.enter_level(mut viewer)
+    server.connections[watching] = some(viewer)
+    server.enter_level(mut sender)
+    server.sync_label(sender, mut rank)
+    assert(rank.viewers == [3])
+
+    // Both re-pair before the next label sync, at the same coordinates and with the same IDs.
+    viewer = server.connections[watching].take()!
+    server.change_dimension(mut viewer, 1, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+    server.connections[watching] = some(viewer)
+    server.change_dimension(mut sender, 1, 8.0, 64.0, 8.0, 0.0f32, 0.0f32)
+    assert(server.seen_of(1, 2) == [3])
+    if let watching_now = mut server.connections[watching] { watching_now.carried.captured.clear() }
+    server.sync_label(sender, mut rank)
+    let packets = server.connections[watching]!.carried.captured.copy()
+    assert(packets.len() == 2)
+    var spawn = Reader.new(packets[0].copy())
+    assert(spawn.varint()! == ClientboundAddEntity.id(State.Play))
+    assert(ClientboundAddEntity.read(mut spawn)!.entity_id == -2)
+    var metadata = Reader.new(packets[1].copy())
+    assert(metadata.varint()! == ClientboundSetEntityData.id(State.Play))
+    assert(ClientboundSetEntityData.read(mut metadata)!.entity_id == -2)
+    server.sync_label(sender, mut rank)
+    assert(server.connections[watching]!.carried.captured.len() == 2)
 }
 
 @test
