@@ -31,13 +31,15 @@ import storage.world.{gzipped, read_gzipped}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
 import world.blocks.{STATE_COUNT, first_states}
 import world.body.{Body}
-import world.entity_data.{DISPLAY_BLOCK_STATE, DISPLAY_TRANSLATION, FRAME_ITEM, FRAME_ROTATION, HANGING_DIRECTION, Value, block_display_data, frame_data}
+import world.effects.{effect_facts}
+import world.entity_data.{CLOUD_PARTICLE, DISPLAY_BLOCK_STATE, DISPLAY_TRANSLATION, EFFECT_PARTICLES, FRAME_ITEM, FRAME_ROTATION, HANGING_DIRECTION, SLEEPING_POS, Value, block_display_data, cloud_data, enderman_data, frame_data}
 import world.falling_block.{FallingBlock}
 import world.inventory.{Inventory}
 import world.item_entity.{ItemEntity}
 import world.item_tracker.{Tracker}
 import world.loot.{Contents, Loot}
 import world.menu.{BEACON_MENU, Clicker, ENCHANTMENT_MENU, Effect, FURNACE_MENU, Menu, OUTSIDE, PICKUP, Slots, THROW, with_count}
+import world.mob.{MONSTER_OWN}
 import world.modes.{GameType, PreviousGameType}
 import world.pos.{ChunkPos}
 
@@ -282,10 +284,53 @@ fn display_packet(state: i32, dirty: bool) -> List<u8> {
     return play(ClientboundSetEntityData.id(State.Play), play(300, fields))
 }
 
+fn enderman_packet(state: i32, particles: List<(i32, i32?)>, dirty: bool) -> List<u8> {
+    var data = enderman_data()
+    data.set(EFFECT_PARTICLES, Value.Particles(particles.copy()))
+    if dirty {
+        data.set(SLEEPING_POS, Value.Pos(1, 64, 2))
+    }
+    data.set(MONSTER_OWN, Value.Number(state))
+    let fields = if dirty { data.pack_dirty()! } else { data.pack_non_default()! }
+    return play(ClientboundSetEntityData.id(State.Play), play(300, fields))
+}
+
+fn living_metadata(hooks: NetHooks) {
+    var effects = List<(i32, i32?)>()
+    var mapped = List<(i32, i32?)>()
+    let facts = effect_facts()
+    let colored = facts[0].particle
+    for effect in facts {
+        let (id, color) = effect.particle_of(false)
+        effects.push((id, color))
+        mapped.push((if id == colored { 200 } else { id }, color))
+    }
+    var recipient = ConnHooks()
+    check(recipient.remap.set(REGISTRY_PARTICLE_TYPE, swap(u32.wrap(colored), 200)) == 0, "living particle map")
+    for dirty in [false, true] {
+        let packet = enderman_packet(9, effects, dirty)
+        check(client_packet(ConnHooks(), hooks, State.Play, packet.copy(), none, none)! == enderman_packet(10, effects, dirty), "carried block after visible effects dirty={dirty}")
+        check(client_packet(recipient, hooks, State.Play, packet.copy(), none, none)! == enderman_packet(10, mapped, dirty), "particle colors and carried block dirty={dirty}")
+        check(client_packet(recipient, NetHooks(), State.Play, packet.copy(), none, none)! == enderman_packet(9, mapped, dirty), "particle-only map dirty={dirty}")
+        check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)! == packet, "unmapped enderman dirty={dirty}")
+    }
+    let unknown = enderman_packet(9, [(999, some(42))], false)
+    check(client_packet(ConnHooks(), hooks, State.Play, unknown.copy(), none, none)! == unknown, "unknown particle leaves the metadata tail opaque")
+    var cloud = cloud_data(colored)
+    cloud.set(CLOUD_PARTICLE, Value.Particle(colored, some(12345)))
+    let shared = play(ClientboundSetEntityData.id(State.Play), play(300, cloud.pack_non_default()!))
+    cloud.set(CLOUD_PARTICLE, Value.Particle(200, some(12345)))
+    let expected = play(ClientboundSetEntityData.id(State.Play), play(300, cloud.pack_non_default()!))
+    check(client_packet(recipient, NetHooks(), State.Play, shared.copy(), none, none)! == expected, "cloud particle keeps its option bytes")
+    let frame = frame_pairing(1, 0)
+    check(client_packet(recipient, NetHooks(), State.Play, frame.copy(), none, none)! == frame, "particle-only map needs no item codecs")
+}
+
 fn blocks() {
     let s = State.Play
     var h = NetHooks()
     check(h.server_remap.set(REGISTRY_BLOCK, swap(8, 9)) == 0, "block swap")
+    living_metadata(h)
     let event = ClientboundBlockEvent.id(s)
     check(client_packet(ConnHooks(), h, s, block_packet(event, 8), none, none)! == block_packet(event, 9), "event uses block ID")
     for kind in [2001, 2014, 3008] {

@@ -15,11 +15,12 @@ import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, Client
 import protocol.state.{State}
 import protocol.play.{ClientboundSetEntityData}
 import protocol.wire.{DecodeError, Reader, Writer}
+import registry.builtin.{builtin_entries}
 import registry.components.{ItemCodecs}
 import registry.streams.{Stream, Streams}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
-import world.entity_data.{BLOCK_STATE, BOOLEAN, BYTE, DIRECTION, FLOAT, INT, ITEM_STACK, OPTIONAL_BLOCK_STATE, OPTIONAL_COMPONENT, POSE, QUATERNION, VECTOR3}
+import world.entity_data.{BLOCK_STATE, BOOLEAN, BYTE, DIRECTION, FLOAT, INT, ITEM_STACK, OPTIONAL_BLOCK_POS, OPTIONAL_BLOCK_STATE, OPTIONAL_COMPONENT, PARTICLE, PARTICLES, POSE, QUATERNION, VECTOR3}
 import world.falling_block.{FallingBlock}
 import world.item_tracker.{Tracker}
 import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
@@ -442,6 +443,39 @@ fn slot(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCode
     try components(c, h, mut r, mut w, true, items, streams)
 }
 
+// EffectFacts.particle_of uses the server particle registry. Only entity_effect
+// has options among the particles living effects emit.
+fn effect_particles(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) -> bool ! DecodeError {
+    let limit = r.left()
+    let count = try r.count(limit)
+    w.count(count)
+    if count == 0 {
+        return true
+    }
+    let names = builtin_entries(10)
+    for _ in 0..count {
+        let at = r.position()
+        let id = try r.varint()
+        if id < 0 or usize.wrap(id) >= names.len() {
+            r.rewind(at)
+            return false
+        }
+        let colored = match names[usize.wrap(id)] {
+            "entity_effect" => true,
+            "trial_omen" | "raid_omen" | "small_gust" | "item_cobweb" | "item_slime" | "infested" | "freezing" => false,
+            _ => {
+                r.rewind(at)
+                return false
+            },
+        }
+        w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, id))
+        if colored {
+            w.i32(try r.i32())
+        }
+    }
+    return true
+}
+
 // Walk only known serializers. Leave an unknown value and the entire remaining
 // tail alone, never scan for a stack inside unframed metadata.
 fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
@@ -460,6 +494,24 @@ fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: I
                     _ = try r.nbt(Accounter.unlimited())
                 }
             },
+            OPTIONAL_BLOCK_POS => {
+                if try r.bool() {
+                    _ = try r.i64()
+                }
+            },
+            PARTICLES => {
+                try copy_read(mut r, mut w, start)
+                if not (try effect_particles(c, h, mut r, mut w)) {
+                    return
+                }
+                start = r.position()
+            },
+            PARTICLE => {
+                // A cloud's final field has opaque, unframed options.
+                try copy_read(mut r, mut w, start)
+                w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, try r.varint()))
+                return
+            },
             BLOCK_STATE | OPTIONAL_BLOCK_STATE => {
                 try copy_read(mut r, mut w, start)
                 let state = try r.varint()
@@ -471,6 +523,9 @@ fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: I
                 start = r.position()
             },
             ITEM_STACK => {
+                if not mapped_stacks(c, h) {
+                    break
+                }
                 try copy_read(mut r, mut w, start)
                 try slot(c, h, mut r, mut w, items, streams)
                 start = r.position()
@@ -642,7 +697,7 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             }
             set.write(mut w)
         }
-    } else if id == ClientboundSetEntityData.id(state) and mapped_stacks(c, h) {
+    } else if id == ClientboundSetEntityData.id(state) and (mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE)) {
         try entity_data(c, h, mut r, mut w, items, streams)
     } else if not mapped_stacks(c, h) {
         return r.into_bytes()
