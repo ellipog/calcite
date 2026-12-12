@@ -1955,6 +1955,7 @@ enum ReadEntity {
 // hand, where that has one of its own; and it to loot, as what it hits reads it.
 struct Shooter {
     id: i32
+    foreign_level: usize? = none
     player: (i64, i64)? = none
     // A tame wolf's owner, `resolvePlayerResponsibleForDamage` (CAL-1111).
     tamed_by: (i64, i64)? = none
@@ -3887,6 +3888,7 @@ pub struct Network {
     shooter_ids: Map<(usize, (i64, i64)), i32> = Map<(usize, (i64, i64)), i32>()
     combat_epoch: i64 = -1
     combat_asks: Asks = Asks()
+    lightning_teams: JavaHashMap<String, String> = JavaHashMap<String, String>()
     shooter_gear: Map<(usize, i32), ShooterGear> = Map<(usize, i32), ShooterGear>()
     // Unclaimed charged-creeper drops survive removal only until this barrier.
     blast_skulls: Map<(usize, i32), (i64, i64)> = Map<(usize, i32), (i64, i64)>()
@@ -27577,10 +27579,10 @@ impl Network {
     }
 
     // Capture a subject before the hit can remove it from the borrowed list.
-    fn freeze_listed(mut self, d: usize, list: Entities, id: i32) -> LootEntity {
+    fn freeze_listed(mut self, d: usize, list: Entities, id: i32, lightning: bool = false) -> LootEntity {
         let asks = self.combat_asks.copy()
         let players = if asks.related { self.players_looted(d, asks) } else { List<(i32, LootEntity)>() }
-        return self.with_teams(list.loot_entity_asked(id, asks, 2, players), true)
+        return self.with_teams(list.loot_entity_asked(id, asks, 2, players), true, lightning)
     }
 
     // A last damaging player, tame owner or igniter need not own a
@@ -27633,11 +27635,19 @@ impl Network {
 
     // The projectile may yield several times before its hit is resolved.
     // Keep the remote damage context, not just a handle into the live list.
-    fn observe_shooters(mut self, d: usize, es: LevelEntities) {
+    fn observe_shooters(mut self, d: usize, es: mut LevelEntities) {
         var has_effects = false
+        var bullets = false
+        var projectiles = false
+        var bolts = false
         for id in es.list.ids() {
             let (effect, owner) = es.list.effect_owner(id)
             has_effects = has_effects or effect
+            if es.regions != none {
+                bolts = bolts or es.list.is_bolt(id)
+                projectiles = projectiles or (effect and es.list.projectile_owner(id).0)
+                bullets = bullets or (effect and es.list.fireball_kind(id) == SHULKER_BULLET)
+            }
             let uuid = owner else continue
             let key = (d, uuid)
             if self.shooter_ids.contains(key) or self.shooters.contains(key) {
@@ -27653,7 +27663,10 @@ impl Network {
             }
             self.shooters.insert(key, some(by))
         }
-        // A command can assign a previously unreferenced owner after the
+        if bolts and not self.world.scoreboard.team_of.is_empty() {
+            self.lightning_teams = self.lent_teams()
+        }
+        // A command can assign a previously unreferenced owner or target after the
         // cut. Regional turns can search their own collision view, but only
         // the coordinator can resolve UUIDs in other dimensions.
         if has_effects and es.regions != none {
@@ -27663,6 +27676,9 @@ impl Network {
                 }
                 for id in self.entities[other]!.list.ids() {
                     let uuid = self.entities[other]!.list.uuid_of(id) else continue
+                    if projectiles {
+                        es.list.observe_foreign(self.entities[other]!.list, id, uuid, bullets)
+                    }
                     let key = (d, uuid)
                     if self.shooter_ids.contains(key) or self.shooters.contains(key) or es.list.id_with_uuid(uuid) != none {
                         continue
@@ -27694,6 +27710,7 @@ impl Network {
         } else if es.list.sender() == none {
             for other in 0..self.entities.len() {
                 if other != d and self.entities[other] != none and self.entities[other]!.list.uuid_of(by.id) == some(uuid) {
+                    by.foreign_level = some(other)
                     let there = self.take_entities(other)
                     by.loot = some(self.shooter_subject(d, other, there.list, by))
                     self.put_entities(other, there)
@@ -28387,9 +28404,16 @@ impl Network {
             es.list.illager_friends = some((illager_mobs, illager_players, illager_stands))
         }
         es.list.read_teams(if self.world.scoreboard.team_of.is_empty() { List<((i64, i64), i32)>() } else { self.world.scoreboard.uuid_teams() }, rules, here)
-        // Freeze the allegiance of owners and victims after this tick's team changes.
+        // Resolve foreign references once per split tick. Local lookups in
+        // owner_of and homing_of still run against each turn's current view.
         if observe {
-            self.observe_shooters(d, es)
+            if split {
+                es.list.far_homing.clear()
+                if let env = self.levels[d].shared_env() {
+                    es.list.away = self.away_for(d, self.living_facts!, env.value.facts, mut es.list)
+                }
+            }
+            self.observe_shooters(d, mut es)
         }
         es.list.begin_tick()
         es.list.elsewhere = self.hurters_elsewhere(d, es.list.hurters_missing())
@@ -28610,6 +28634,7 @@ impl Network {
 
     fn end_items(mut self, d: usize) {
         self.clear_tick_followers()
+        self.lightning_teams.clear()
         var es = self.take_entities(d)
         es.list.end_tick()
         let range = es.list.sensor_range
@@ -28758,7 +28783,6 @@ impl Network {
             if self.profiler.active {
                 turn.sample = es.list.type_and_chunk(id)
             }
-            es.list.away = self.away_for(d, lf, f, mut es.list, some(id))
             es.list.players_now = turn.players.copy()
             turn.at = es.list.lend_turn(k, mut turn.list.value, lf, f, self.levels[d], self.items!, turn.players)
             var stream = regions.value.lend_random(k, base)
@@ -28834,9 +28858,6 @@ impl Network {
         if self.entities[d]!.regions != none {
             players = self.owner_followers(d, f, owner)
             var es = self.take_entities(d)
-            if not single {
-                self.turn_dependencies(d, f, mut es.list, players, none)
-            }
             es.list.players_now = players.copy()
             es.list.frozen = not self.tick_rate.runs
             es.list.crash_test = self.crash_test_entity.copy()
@@ -29426,11 +29447,6 @@ impl Network {
         // stopped ticking, as its last player left, or that is frozen or riding, has none here.
         let ticking = coming.list.next_up(before)
         let active_id = ticking ?? riding_next ?? resuming
-        // Resolve after skipping idle heads and selecting a rider. Resumes
-        // without an ID keep the dependencies of the turn they paused.
-        if single and active_id != none {
-            self.turn_dependencies(d, f, mut coming.list, players, active_id)
-        }
         var need_pre_read = false
         if let rid = riding_next {
             if coming.list.has_equipment(rid) and (coming.list.is_mob(rid) or coming.list.is_stand(rid)) {
@@ -50717,7 +50733,7 @@ impl Network {
 
     fn sync_tick_followers_es(mut self, d: usize, f: Facts, players: List<Follower>) {
         var es = self.take_entities(d)
-        self.turn_dependencies(d, f, mut es.list, players, none)
+        self.turn_dependencies(d, f, mut es.list, players)
         es.list.players_now = players.copy()
         es.list.frozen = not self.tick_rate.runs
         es.list.crash_test = self.crash_test_entity.copy()
@@ -51024,20 +51040,20 @@ impl Network {
         return none
     }
 
-    fn turn_dependencies(mut self, d: usize, f: Facts, list: mut Entities, players: List<Follower>, only: i32?) {
+    fn turn_dependencies(mut self, d: usize, f: Facts, list: mut Entities, players: List<Follower>) {
         let lf = self.living_facts.take() else panic("missing mob facts")
-        let away = self.away_for(d, lf, f, mut list, only)
+        let away = self.away_for(d, lf, f, mut list)
         self.living_facts = some(lf)
         list.away = away
         list.far_homing.clear()
-        for u in list.homing_wanted(players, only) {
+        for u in list.homing_wanted(players) {
             for k in 0..self.entities.len() {
                 if k == d {
                     continue
                 }
                 let other = self.entities[k] else continue
                 if let h = other.list.homing_here(u, List<Follower>()) {
-                    list.far_homing.push((u, h))
+                    list.far_homing.insert(u, h)
                     break
                 }
             }
@@ -51052,7 +51068,7 @@ impl Network {
     // another level (CAL-757). Then the mobs and armor stands of other levels that a mob here
     // holds as its target, as a mob that may target them sees them there, marked as elsewhere,
     // as vanilla's `getTarget` keeps an entity of any level (CAL-820).
-    fn away_for(self, d: usize, lf: LivingFacts, f: Facts, list: mut Entities, only: i32?) -> List<Follower> {
+    fn away_for(self, d: usize, lf: LivingFacts, f: Facts, list: mut Entities) -> List<Follower> {
         var out = List<Follower>()
         for slot in 0..self.connections.len() {
             if not self.playing(slot) {
@@ -51066,7 +51082,7 @@ impl Network {
             p.elsewhere = true
             out.push(p)
         }
-        let wanted = list.targets_away(only)
+        let wanted = list.targets_away()
         for id in wanted {
             for k in 0..self.entities.len() {
                 if k == d {
@@ -51084,7 +51100,7 @@ impl Network {
         // The owners of its tame animals that are living entities of other levels, as `getOwner`
         // finds an owner in any level, `getEntityInAnyDimension` (CAL-1251); a player's there
         // already.
-        let owners = list.owners_away(only)
+        let owners = list.owners_away()
         for u in owners {
             if self.slot_of_uuid_anywhere(u) != none {
                 continue
@@ -58572,11 +58588,11 @@ impl Network {
             if list.remote_player(e) != none {
                 frozen.insert(e, self.shooter_gear[(d, e)].me.copy())
             } else if list.remote_entity(e) {
-                frozen.insert(e, self.freeze_listed(d, list, e))
+                frozen.insert(e, self.freeze_listed(d, list, e, true))
             } else if let (dragon, _) = list.part_of(e) {
                 if list.remote_entity(dragon) {
                     if let part = list.part_looted(e) {
-                        frozen.insert(e, self.with_teams(part, true))
+                        frozen.insert(e, self.with_teams(part, true, true))
                     }
                 }
             }
@@ -91884,7 +91900,7 @@ impl Network {
 
     // `e` and the entities about it each with their team, `getTeam`, by their names as score
     // holders, where they're known (CAL-494).
-    fn with_teams(self, base: own LootEntity, freeze: bool = false) -> LootEntity {
+    fn with_teams(self, base: own LootEntity, freeze: bool = false, lightning: bool = false) -> LootEntity {
         if base.frozen {
             return base
         }
@@ -91892,25 +91908,29 @@ impl Network {
         e.frozen = freeze
         if let h = e.holder.copy() {
             e.team_known = true
-            e.team = self.world.scoreboard.team_name(h)
+            e.team = if lightning {
+                if let team = self.lightning_teams.find(h) { some(team.copy()) } else { none }
+            } else {
+                self.world.scoreboard.team_name(h)
+            }
         }
         if let riders = e.passengers.take() {
-            e.passengers = some(riders.map(|r| self.with_teams(r.copy(), freeze)))
+            e.passengers = some(riders.map(|r| self.with_teams(r.copy(), freeze, lightning)))
         }
         if let target = e.target.take() {
-            e.target = some(target.map(|r| self.with_teams(r.copy(), freeze)))
+            e.target = some(target.map(|r| self.with_teams(r.copy(), freeze, lightning)))
         }
         if let vehicle = e.vehicle.take() {
-            e.vehicle = some(vehicle.map(|r| self.with_teams(r.copy(), freeze)))
+            e.vehicle = some(vehicle.map(|r| self.with_teams(r.copy(), freeze, lightning)))
         }
         if let looking = e.looking_at.take() {
-            e.looking_at = some(looking.map(|r| self.with_teams(r.copy(), freeze)))
+            e.looking_at = some(looking.map(|r| self.with_teams(r.copy(), freeze, lightning)))
         }
         if let riders = e.vehicle_passengers.take() {
-            e.vehicle_passengers = some(riders.map(|r| self.with_teams(r.copy(), freeze)))
+            e.vehicle_passengers = some(riders.map(|r| self.with_teams(r.copy(), freeze, lightning)))
         }
         if not e.struck.is_empty() {
-            e.struck = e.struck.map(|r| self.with_teams(r.copy(), freeze))
+            e.struck = e.struck.map(|r| self.with_teams(r.copy(), freeze, lightning))
         }
         return e
     }
@@ -109730,6 +109750,30 @@ impl Network {
         self.connections[at] = some(con)
     }
 
+    // A regional impact already picked its owner, including a local summon
+    // or an absent UUID. Never retarget a pearl to a later incarnation.
+    fn pearl_recipient(self, d: usize, owner: (i64, i64)) -> (usize, i32)? {
+        let here = self.entities[d] else return none
+        if here.list.sender() != none {
+            if let at = here.list.impact_owner {
+                let (uuid, by) = self.impact_owners[at]
+                let seen = by else return none
+                return if uuid == owner { some((d, seen.id)) } else { none }
+            }
+            let captured = self.shooters.find((d, owner)) else return none
+            let seen = captured else return none
+            return some((seen.foreign_level ?? d, seen.id))
+        }
+        for n in 0..self.entities.len() {
+            let k = if n == 0 { d } else if n <= d { n - 1 } else { n }
+            let es = self.entities[k] else continue
+            if let id = es.list.id_with_uuid(owner) {
+                return some((k, id))
+            }
+        }
+        return none
+    }
+
     // The owner of the UUID `owner`, not a player, of an ender pearl that landed in the level `d`
     // where it was the tick before, `at`, as `onHit` takes them there (D585): found in any level,
     // the pearl's first, `getEntityInAnyDimension`; in the pearl's, taken where they may go,
@@ -109738,18 +109782,7 @@ impl Network {
     // then the teleport's heard where they are, `playSound`. In another level, taken into the
     // pearl's, `pearl_crosses`.
     fn pearl_takes(mut self, d: usize, owner: (i64, i64), at: (f64, f64, f64)) {
-        var found: (usize, i32)? = none
-        for n in 0..self.entities.len() {
-            let k = if n == 0 { d } else if n <= d { n - 1 } else { n }
-            if found == none {
-                if let es = self.entities[k] {
-                    if let id = es.list.id_with_uuid(owner) {
-                        found = some((k, id))
-                    }
-                }
-            }
-        }
-        let (od, id) = found else return
+        let (od, id) = self.pearl_recipient(d, owner) else return
         if let es = mut self.entities[d] {
             if let sender = es.list.combat_sender() {
                 if od != d or es.list.owner_slot(id) != some(sender) {

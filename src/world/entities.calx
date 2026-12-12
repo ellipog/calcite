@@ -731,6 +731,13 @@ impl Index<i32> for Handles {
     }
 }
 
+// Only allocated if a dragon starts or stops tracking during a split tick.
+// A fastutil removal can reorder even the parts of unrelated dragons.
+struct PartCut {
+    original: OpenHashMap<i32, i32>
+    local: Map<usize, OpenHashMap<i32, i32>> = Map<usize, OpenHashMap<i32, i32>>()
+}
+
 pub struct Entities {
     // Whether the level had a boat as its tick began, so its mobs look for boats to collide with
     // only then (CAL-315); and the IDs of its boats, shulkers and happy ghasts then, which a
@@ -879,7 +886,8 @@ pub struct Entities {
     /// The entities in other levels, by their UUIDs, that the shulker bullets here home on and
     /// find nowhere here, as `getEntityInAnyDimension` finds them, players aside, which `away`
     /// has. Set by the server before each tick (CAL-1202).
-    pub far_homing: List<((i64, i64), Homing)> = List<((i64, i64), Homing)>()
+    pub far_homing: Map<(i64, i64), Homing> = Map<(i64, i64), Homing>()
+    foreign_owners: Map<(i64, i64), OwnerView> = Map<(i64, i64), OwnerView>()
     /// The players in this level, where they are, which a happy ghast boarded looks for above it,
     /// `scanPlayerAboveGhast` (CAL-950). Set by the server before each tick and before it boards
     /// anything.
@@ -1002,6 +1010,7 @@ pub struct Entities {
     /// put as a dragon's tracking starts, `onTrackingStart`, and taken out as it ends, in
     /// fastutil's order, which `getEntities` goes over them in (CAL-682).
     part_ids: OpenHashMap<i32, i32> = OpenHashMap<i32, i32>()
+    cut_parts: Box<PartCut>? = none
     // The ender dragons' parts riding something or ridden whose dragon has left the level, each
     // its entity as it was then, by its ID: vanilla never removes a part, so what it rides keeps it
     // among its passengers, never ticked, and saves it, and what rides it stays on it (CAL-914).
@@ -4703,14 +4712,19 @@ impl Entities {
         if not dragon {
             return
         }
-        for k in 0..PARTS {
-            let part = id + 1 + i32.wrap(k)
-            if tracked {
-                self.part_ids.insert(part, id)
-            } else {
-                _ = self.part_ids.remove(part)
+        if self.stores.len() > self.width {
+            if self.cut_parts == none {
+                self.cut_parts = some(Box(PartCut { original: self.part_ids.copy() }))
+            }
+            let home = self.home[i]
+            if let cut = mut self.cut_parts {
+                if not cut.value.local.contains(home) {
+                    cut.value.local.insert(home, cut.value.original.copy())
+                }
+                track_dragon(mut cut.value.local[home], id, tracked)
             }
         }
+        track_dragon(mut self.part_ids, id, tracked)
         // Its parts riding or ridden kept as their dragon goes (CAL-914).
         if not tracked {
             var kept = List<(i32, Body)>()
@@ -10595,12 +10609,26 @@ impl Entities {
     /// hurt through each in turn shows in its health: it takes what each is past the last, in
     /// floats.
     pub fn parts_reached(self, b: Aabb, except: i32) -> List<Reached> {
+        if not self.commanding {
+            if let k = self.running {
+                if let cut = self.cut_parts {
+                    if let local = cut.value.local.find(k) {
+                        return self.parts_in(local, b, except)
+                    }
+                    return self.parts_in(cut.value.original, b, except)
+                }
+            }
+        }
+        return self.parts_in(self.part_ids, b, except)
+    }
+
+    fn parts_in(self, directory: OpenHashMap<i32, i32>, b: Aabb, except: i32) -> List<Reached> {
         var out = List<Reached>()
-        for (id, owner) in self.part_ids {
-            if owner == except or not self.at.contains(owner) {
+        for (id, owner) in directory {
+            if owner == except {
                 continue
             }
-            let idx = self.at[owner]
+            let idx = self.at.get(owner) ?? self.remote_row(owner) else continue
             let store = if self.nonlocal(idx) { self.width + self.home[idx] } else { self.source(idx) }
             let slot = self.stores[store].rows[self.offset[idx]] else continue
             let Entity.Mob(m) = slot.value else continue
@@ -14948,6 +14976,44 @@ impl Entities {
         }
     }
 
+    // Reuse the coordinator's foreign UUID pass. A command may change a
+    // projectile's reference, but never what that reference saw abroad.
+    pub fn observe_foreign(mut self, other: Entities, id: i32, uuid: (i64, i64), bullets: bool) {
+        let i = other.at.get(id) else return
+        let row = other.stores[other.source(i)].rows[other.offset[i]] else return
+        let (_, _, _, removed) = settled_place(row.value!) else return
+        if removed {
+            return
+        }
+        if bullets and not self.far_homing.contains(uuid) {
+            if let h = other.homing_at(id) {
+                self.far_homing.insert(uuid, h)
+            }
+        }
+        if self.foreign_owners.contains(uuid) {
+            return
+        }
+        // A projectile needs neither a mob's effects nor its AI inputs.
+        let owner = match row.value! {
+            Entity.Mob(m) => foreign_owner(m.living.body, m.allegiance().team, m.living.alive()),
+            Entity.Stand(s) => foreign_owner(s.living.body, other.stand_side(uuid).team, not s.marker() and i32(s.living.data.byte(SHARED_FLAGS)) & INVISIBLE_FLAG == 0),
+            _ => return,
+        }
+        self.foreign_owners.insert(uuid, owner)
+    }
+
+    fn homing_at(self, id: i32) -> Homing? {
+        let i = self.at.get(id) else return none
+        let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let (x, y, z, height) = self.place_and_height(id) else return none
+        let alive = match e.value! {
+            Entity.Mob(o) => o.living.alive(),
+            Entity.Stand(o) => o.living.alive(),
+            _ => true,
+        }
+        return some(Homing { id: id, x: x, y: y, z: z, height: f32.nearest(height), alive: alive })
+    }
+
     // The entity of the UUID `uuid` a shulker's bullet homes on, as its level finds it,
     // `EntityReference.getEntity` (CAL-200): among `players`, alive where they're neither dead
     // nor spectating; else among its mobs and armor stands, alive where they are; else anything
@@ -14964,21 +15030,16 @@ impl Entities {
                 return some(Homing { id: p.id, x: p.x, y: p.y, z: p.z, height: p.height, alive: not p.dead and not p.spectator })
             }
         }
-        for (far, h) in self.far_homing {
-            if far == u {
-                return some(h)
-            }
-        }
-        return none
+        return self.far_homing.get(u)
     }
 
     /// The UUIDs that the shulker bullets here home on and that are neither among `players` nor
     /// any entity here nor a player in another level, `away`, for the server to look for in its
     /// other levels, `far_homing` (CAL-1202).
-    pub fn homing_wanted(mut self, players: List<Follower>, only: i32? = none) -> List<(i64, i64)> {
+    pub fn homing_wanted(mut self, players: List<Follower>) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
-        let (first, end) = self.away_range(only)
-        for row in first..end {
+        self.dependency_rows += self.home.len()
+        for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Fireball(b) = e.value else continue
             if b.kind != SHULKER_BULLET {
@@ -15011,15 +15072,7 @@ impl Entities {
         }
         if self.width > 1 {
             let id = self.id_with_uuid(u) else return none
-            let i = self.at[id]
-            let e = self.stores[self.source(i)].rows[self.offset[i]] else return none
-            let b = body_of(e.value!)
-            let alive = match e.value! {
-                Entity.Mob(o) => o.living.alive(),
-                Entity.Stand(o) => o.living.alive(),
-                _ => true,
-            }
-            return some(Homing { id: id, x: b.x, y: b.y, z: b.z, height: b.height, alive: alive })
+            return self.homing_at(id)
         }
         for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
@@ -16362,20 +16415,10 @@ impl Entities {
     /// The IDs its mobs hold as targets, `getTarget`, and an iron golem's found player, that
     /// aren't in this level, which its level looks for in the others, as a mob's target may be in
     /// another level (CAL-757, CAL-820).
-    fn away_range(mut self, only: i32?) -> (usize, usize) {
-        if let id = only {
-            let i = self.at.get(id) else return (0, 0)
-            self.dependency_rows += 1
-            return (i, i + 1)
-        }
-        self.dependency_rows += self.home.len()
-        return (0, self.home.len())
-    }
-
-    pub fn targets_away(mut self, only: i32? = none) -> List<i32> {
+    pub fn targets_away(mut self) -> List<i32> {
         var out = List<i32>()
-        let (first, end) = self.away_range(only)
-        for row in first..end {
+        self.dependency_rows += self.home.len()
+        for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
             let Entity.Mob(o) = e.value else continue
             for held in [o.target, o.targets.defended()] {
@@ -16391,11 +16434,15 @@ impl Entities {
     /// The UUIDs of the owners of its tame animals and arrows/tridents that aren't a mob or armor
     /// stand here, for the server to look for among the other levels' living entities, as
     /// `getOwner` finds an owner in any level, `getEntityInAnyDimension` (CAL-1251, CAL-1419).
-    pub fn owners_away(mut self, only: i32? = none) -> List<(i64, i64)> {
+    pub fn owners_away(mut self) -> List<(i64, i64)> {
         var out = List<(i64, i64)>()
-        let (first, end) = self.away_range(only)
-        for row in first..end {
+        self.dependency_rows += self.home.len()
+        for row in 0..self.home.len() {
             let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            // Split projectiles use the UUID directory built by observe_foreign.
+            if self.width > 1 {
+                let Entity.Mob(_) = e.value else continue
+            }
             match e.value! {
                 Entity.Mob(o) => {
                     if o.tamable() {
@@ -16559,15 +16606,11 @@ impl Entities {
         // so `checkLeftOwner` does not collide with an owner in another level.
         for p in self.away {
             if p.uuid == some(u) {
-                let width = match p.bounds {
-                    some(b) => f32.nearest(b.max_x - b.min_x),
-                    none => 0.6f32,
-                }
-                let returnable = if p.mob { not p.dead } else { not p.dead and not p.spectator }
-                return some(OwnerView { id: p.id, bounds: none, player: not p.mob, team: p.side.team, friendly_fire: p.friendly_fire, eye: (p.x, p.y + f64(p.eyes), p.z), width: width, returnable: returnable })
+                return some(away_owner(p))
             }
         }
-        return none
+        let owner = self.foreign_owners.find(u) else return none
+        return some(owner.copy())
     }
 
     // The boxes of what else is in the entity or player `id`'s vehicle stack that may be picked,
@@ -22505,6 +22548,9 @@ impl Entities {
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
         if self.width > 1 {
+            self.cut_parts = none
+            self.foreign_owners.clear()
+            self.far_homing.clear()
             self.at.departed_uuid.clear()
             self.at.departed.clear()
             self.cut_chunks.clear()
@@ -23389,6 +23435,30 @@ fn thawed(e: own Entity) -> Entity {
             t.data.set(TICKS_FROZEN, Value.Number(0))
             Entity.Prop(t)
         },
+    }
+}
+
+fn foreign_owner(b: Body, team: i32?, returnable: bool) -> OwnerView {
+    return OwnerView { id: b.id, bounds: none, player: false, team: team, eye: (b.x, b.y + f64(b.eyes), b.z), width: b.width, returnable: returnable }
+}
+
+fn away_owner(p: Follower) -> OwnerView {
+    let width = match p.bounds {
+        some(b) => f32.nearest(b.max_x - b.min_x),
+        none => 0.6f32,
+    }
+    let returnable = if p.mob { not p.dead } else { not p.dead and not p.spectator }
+    return OwnerView { id: p.id, bounds: none, player: not p.mob, team: p.side.team, friendly_fire: p.friendly_fire, eye: (p.x, p.y + f64(p.eyes), p.z), width: width, returnable: returnable }
+}
+
+fn track_dragon(directory: mut OpenHashMap<i32, i32>, id: i32, tracked: bool) {
+    for k in 0..PARTS {
+        let part = id + 1 + i32.wrap(k)
+        if tracked {
+            directory.insert(part, id)
+        } else {
+            _ = directory.remove(part)
+        }
     }
 }
 
