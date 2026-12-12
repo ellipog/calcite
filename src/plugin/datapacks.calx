@@ -1,14 +1,17 @@
-/// Plugins' data packs (CAL-1564): a plugin's `data/` folder, `plugins/<id>/data/`, or a bundle's
-/// `data/` once the loader unpacks it there, is a data pack, `plugin/<id>`, which loads after the
+/// Plugins' data packs (CAL-1564): a plugin's `plugins/<id>/data/` or, failing that, a trusted
+/// native bundle's cached `data/` is a data pack, `plugin/<id>`, which loads after the
 /// world's packs through `pack.repository` and is in the boot cache's fingerprint
 /// (`server.boot`), so recipes, loot tables, advancements, tags, functions and worldgen a plugin
 /// ships work as a world's packs do, and a warm boot stays fast until a plugin's data changes.
 module plugin.datapacks
 
 import pack.repository.{PluginPack}
-import plugin.loader.{PluginHost}
+import plugin.bundle.{Artifact, ExtractError, Kind as ArtifactKind, extract_tree}
+import plugin.loader.{PluginHost, Problem, Settings}
 import plugin.manifest.{id_problem}
+import plugin.notices.{why}
 import std.fs.{Kind, kind}
+import std.path.{join}
 import storage.symlinks.{listed, resolve}
 
 /// What `find_packs` found: each plugin's pack, in the order given, and why a plugin's `data/`
@@ -39,51 +42,74 @@ pub fn valid_namespace(name: String) -> bool {
 pub fn packs_of(plugins: String, ids: List<String>) -> Found {
     var out = Found { packs: [], problems: [] }
     for id in ids {
-        if let reason = id_problem(id) {
-            out.problems.push(reason)
-            continue
-        }
-        let root = resolve(plugins, id)
-        let data = resolve(root, String("data"))
-        match kind(data) {
-            ok(some(Kind.Dir)) => {},
-            ok(none) => continue,
-            ok(some(_)) => {
-                out.problems.push("{data} isn't a folder, so plugin {id} has no data pack")
-                continue
-            },
-            err(e) => {
-                out.problems.push("{data}: {e}")
-                continue
-            },
-        }
-        match listed(data) {
-            ok(names) => {
-                for n in names {
-                    if not valid_namespace(n) {
-                        out.problems.push("plugin {id}'s data pack has a folder `{n}` that isn't a namespace, which is passed over")
-                    }
-                }
-            },
-            err(e) => {
-                out.problems.push("{data}: {e}")
-                continue
-            },
-        }
-        out.packs.push(PluginPack { plugin: id.copy(), root: root })
+        _ = local_pack(mut out, plugins, id)
     }
     return out
 }
 
+// Only a missing data folder permits a fallback, never an invalid or unreadable local pack.
+fn local_pack(out: mut Found, plugins: String, id: String) -> bool {
+    if let reason = id_problem(id) {
+        out.problems.push(reason)
+        return true
+    }
+    let root = resolve(plugins, id)
+    let data = resolve(root, String("data"))
+    match kind(data) {
+        ok(some(Kind.Dir)) => add_pack(mut out, id, root, data),
+        ok(none) => return false,
+        ok(some(_)) => out.problems.push("{data} isn't a folder, so plugin {id} has no data pack"),
+        err(e) => out.problems.push("{data}: {e}"),
+    }
+    return true
+}
+
+fn add_pack(out: mut Found, id: String, root: String, data: String) {
+    match listed(data) {
+        ok(names) => {
+            for n in names {
+                if not valid_namespace(n) {
+                    out.problems.push("plugin {id}'s data pack has a folder `{n}` that isn't a namespace, which is passed over")
+                }
+            }
+        },
+        err(e) => {
+            out.problems.push("{data}: {e}")
+            return
+        },
+    }
+    out.packs.push(PluginPack { plugin: id.copy(), root: root.copy() })
+}
+
 /// Only successful loads enter load_order. A plugin can since have been disabled.
 pub fn find_packs(host: PluginHost) -> Found {
-    var ids = List<String>()
+    var out = Found { packs: [], problems: [] }
     for id in host.load_order {
-        if let i = host.find(id) {
-            if host.plugins[i].enabled {
-                ids.push(id.copy())
-            }
+        let i = host.find(id) else continue
+        if not host.plugins[i].enabled or local_pack(mut out, host.settings.dir, id) {
+            continue
+        }
+        if host.plugins[i].trusted and host.plugins[i].runtime == "native" {
+            bundle_pack(mut out, id, host.plugins[i].artifact, host.settings)
         }
     }
-    return packs_of(host.settings.dir, ids)
+    return out
+}
+
+fn bundle_pack(out: mut Found, id: String, a: Artifact, settings: Settings) {
+    if a.kind != ArtifactKind.Bundle or a.native_entry.is_empty() or a.data.is_empty() {
+        return
+    }
+    // PruneCache keeps the loaded library's hash directory.
+    let root = join(join(join(settings.cache, "bundles"), a.hash), "pack")
+    let data = join(root, "data")
+    if let err(e) = extract_tree(a, "data/", data) {
+        let problem = match e {
+            ExtractError.Changed => Problem.BundleChanged(a.path.copy()),
+            ExtractError.Failed(detail) => Problem.LoadFailed(detail),
+        }
+        out.problems.push(why(problem, settings.locale))
+        return
+    }
+    add_pack(mut out, id, root, data)
 }
