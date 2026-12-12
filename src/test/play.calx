@@ -1676,6 +1676,7 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     let alex = rig.join("Alex")
     let player = permission_tree(mut rig, alex)
     let gm = literal_child(player, player.root, "gamemode")!
+    assert(literal_child(player, player.root, "say") != none, "missing say grant")
     check("{literal_child(player, gm, "creative") != none}", "true")
     check("{literal_child(player, gm, "survival") == none}", "true")
     check("{literal_child(player, player.root, "gms") == none}", "true")
@@ -1757,6 +1758,8 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
     let key = RsaKey.generate(2048)
     let session = session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS)
     rig.send(sender, play(ServerboundChatSessionUpdate { session: session.copy() }))
+    let alex = session_of("Alex", mojang, key, CLOCK_MS + HOUR_MS)
+    if rank_file != none { rig.send(listener, play(ServerboundChatSessionUpdate { session: alex.copy() })) }
     rig.tick(50)
     rig.clients[sender].drain()
     rig.clients[listener].drain()
@@ -1787,6 +1790,8 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
     let pending = MessageBody { content: "revoked", time_stamp: CLOCK_MS + 1000, salt: 12, last_seen: [signature.copy()] }
     let second = sign_message("Steve", key, session, 1, pending)
     let in_flight = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: second }], last_seen: seen_last(1, 1) })
+    let delayed = sign_message("Alex", key, alex, 0, pending)
+    let delayed_command = play(ServerboundChatCommandSigned { command: "say revoked", time_stamp: pending.time_stamp, salt: pending.salt, argument_signatures: [ArgumentSignature { name: "message", signature: delayed }], last_seen: seen_last(1, 1) })
     if let path = rank_file { write(path.copy(), [1])! }
     rig.send(listener, play(ServerboundCustomPayload { channel: Identifier { namespace: "ranks", path: "refresh" }, payload: [] }))
     assert(rig.server.driver!.host.bindings.permission_version == version + 1, "net callback did not invalidate")
@@ -1811,6 +1816,28 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
         rig.send(sender, play(ServerboundChatCommandSigned { command: "say altered", time_stamp: after.time_stamp, salt: after.salt, argument_signatures: [ArgumentSignature { name: "message", signature: wrong }], last_seen: seen_last(1, 0) }))
         expect_bytes(mut rig, sender, "system_chat", refused("chat.disabled.invalid_signature"))
         check(rig.next(listener).name, "nothing")
+
+        // Alex signed before the same revocation, but a completion request
+        // reaches the server first, after the polling budget ran out.
+        if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = 0 }
+        rig.send(listener, play(ServerboundCommandSuggestion { request: 6, command: "/say " }))
+        let empty = changed_tree(mut rig, listener)
+        assert(empty.nodes[usize.wrap(empty.root)].children.is_empty(), "partial command tree")
+        check(rig.next(listener).name, "command_suggestions")
+        if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = budget }
+        // Polling visits at most two of the three players each tick.
+        rig.tick(50)
+        rig.tick(50)
+        let complete = changed_tree(mut rig, listener)
+        assert(literal_child(complete, complete.root, "help") != none and literal_child(complete, complete.root, "say") == none, "missing completed revocation")
+        rig.clients[sender].drain()
+        rig.send(listener, delayed_command)
+        let refused_chat = chat_sent(mut rig, listener)
+        assert(refused_chat.contains("command.unknown.command") and not refused_chat.contains("invalid_command_signature"), "delayed command: {refused_chat}")
+        check(rig.next(sender).name, "nothing")
+        let next = sign_message("Alex", key, alex, 1, after)
+        rig.send(listener, chat_packet(after, some(next.copy()), seen_last(1, 0)))
+        expect_bytes(mut rig, sender, "player_chat", signed_player_chat("Alex", after, 2, 1, next, [cached(1)]))
     }
 }
 
