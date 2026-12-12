@@ -16,12 +16,13 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import test.play.{plugin_service_session}
+import test.play.{plugin_save_replay, plugin_service_session}
 
 const PLUGIN: str = #"
-import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
-import calcite.attrs.{Owner, config, every, message, on, permission, plugin, save, session}
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{Owner, config, every, message, on, override, permission, plugin, save, session}
 import calcite.kit.{Delivery, Event, To}
+import std.bytes
 
 @plugin(id: "live")
 pub struct Live {
@@ -29,9 +30,11 @@ pub struct Live {
     use_perm: UseLive
     visits: Visits
     seen: Seen
+    vote: Vote
     joined: Joined
     beat: Beat
     ping: Ping
+    parcel: Parcel
 }
 
 @config
@@ -52,6 +55,14 @@ pub struct Seen {
     pub times: i32 = 0
 }
 
+@override("permissions", replace: true)
+pub fn vote(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    if op != 0 or input[8..] != String("minecraft.command.say").to_bytes() { return [2] }
+    let p = Player { raw: bytes.u64_le(input, 0) }
+    let ok(v) = Visits.of(ctx, p) else return [0]
+    return if v.count == 2 { [1u8] } else { [0u8] }
+}
+
 @on("player_join")
 pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
@@ -64,6 +75,21 @@ pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
     let cfg = try Config.get(ctx)
     try ctx.log(LOG_LEVEL_INFO, "{cfg.greeting} visits {v.count} session {s.times}")
     try Ping { hops: v.count }.send(ctx, To.Global, Delivery { offline_keep: false })
+    if v.count == 1 {
+        try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "received", [10, 0])
+        try Parcel { sequence: 1 }.send(ctx, To.Player(p), Delivery { offline_keep: true })
+        try Parcel { sequence: 2 }.send(ctx, To.Player(p), Delivery {})
+        try Parcel { sequence: 3 }.send(ctx, To.Player(p), Delivery { offline_keep: true })
+    }
+}
+
+@message(region: "packet")
+pub struct Parcel {
+    pub sequence: i32 = 0
+}
+
+fn packet(ctx: RegionCtx, m: Parcel) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "parcel {m.sequence}")
 }
 
 @every(ticks: 2)
@@ -78,6 +104,10 @@ pub struct Ping {
 
 fn ping_global(ctx: GlobalCtx, m: Ping) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "ping {m.hops}")
+    if m.hops == 1 {
+        let record = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "received")
+        try ctx.log(LOG_LEVEL_INFO, "settled {not record.is_empty()}")
+    }
 }
 "#
 
@@ -137,7 +167,8 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"]\n")!
+    let providers = if id == "live" { ", \"providers\"" } else { "" }
+    write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
 fn join_input(handle: u64) -> List<u8> {
@@ -166,6 +197,13 @@ fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode == "record" or mode == "replay" {
+            settings.universe = join(dir.copy(), "replay")
+            var saved = plugin_save_replay(settings, mode == "replay")
+            let seen = lines(mut saved)
+            assert(seen.contains("live: settled true"), "{mode} save before global: {seen}")
+            return
+        }
         let hot = mode.starts_with("hot")
         let reopen = mode.ends_with("again")
         let flush = mode == "flush"
@@ -182,11 +220,13 @@ fn exercise(dir: String) {
             assert(logs.contains("timers: reopened") == reopen, "hot restart: {logs}")
         } else if flush {
             assert(logs.contains("live: hello visits 1 session 1"), "save-all: {logs}")
+            assert(logs.contains("live: parcel 2"), "ordinary mail reaches a player who stays online: {logs}")
         } else if reopen {
             assert(logs.contains("live: hello visits 3 session 1"), "reopen: {logs}")
         } else {
             assert(logs.contains("live: hello visits 1 session 1") and logs.contains("live: hello visits 2 session 1"), "reconnect: {logs}")
             assert(logs.contains("live: ping 2"), "packet to global within the same tick: {logs}")
+            assert(logs.contains("live: settled false"), "no regional writes visible before the barrier without a save: {logs}")
         }
         return
     }
@@ -211,12 +251,12 @@ fn exercise(dir: String) {
     var got = lines(mut host)
     assert(got == [String("live: beat"), String("live: hello visits 1 session 1")], "tick 1: {got}")
 
-    // Tick 2: the message, routed at the barrier, is handled as the next tick starts.
+    // The player disconnects after routing but before packet delivery. Only global mail runs.
     host.new_tick()
-    host.begin_services(2, 1050, online.copy())
-    host.barrier_services(online.copy())
+    host.begin_services(2, 1050, nobody.copy())
+    host.barrier_services(nobody.copy())
     got = lines(mut host)
-    assert(got == [String("live: ping 1")], "tick 2: {got}")
+    assert(got == [String("live: ping 1"), "live: settled true"], "tick 2: {got}")
 
     // The player leaves and comes back: the saved record stays, the session record starts again,
     // and the timer keeps its period.
@@ -225,20 +265,26 @@ fn exercise(dir: String) {
     host.barrier_services(nobody.copy())
     got = lines(mut host)
     assert(got == [String("live: beat")], "tick 3: {got}")
+    let next = AbiHandle.make(HANDLE_PLAYER, 3, 2).raw
+    let back = Snapshot { players: [(next, alex, 0)] }
     host.new_tick()
-    host.begin_services(4, 1150, online.copy())
-    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(handle))
-    host.barrier_services(online.copy())
+    host.begin_services(4, 1150, back.copy())
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(next))
+    host.barrier_services(back.copy())
     got = lines(mut host)
     assert(got == [String("live: hello visits 2 session 1")], "tick 4: {got}")
     host.new_tick()
-    host.begin_services(5, 1200, online.copy())
+    host.begin_services(5, 1200, back.copy())
+    host.barrier_services(back.copy())
     got = lines(mut host)
-    assert(got == [String("live: ping 2"), String("live: beat")], "tick 5: {got}")
+    assert(got == [String("live: parcel 1"), "live: parcel 3", "live: ping 2", "live: beat"], "only kept mail, in order: {got}")
+    host.new_tick()
+    host.begin_services(6, 1250, back.copy())
+    assert(lines(mut host).is_empty(), "no duplicate delivery")
 
     host.shutdown()
     host.new_tick()
-    host.begin_services(6, 1250, online.copy())
+    host.begin_services(7, 1300, back.copy())
     got = lines(mut host)
     assert(got.is_empty(), "nothing runs once it's unloaded: {got}")
 }
@@ -268,7 +314,7 @@ pub fn main() {
     // The child releases the mapped library before the parent removes the fixture.
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    for mode in ["stop", "stop-again", "hot", "hot-again", "flush"] {
+    for mode in ["stop", "stop-again", "hot", "hot-again", "flush", "record", "replay"] {
         let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!
         assert(run.status.success(), "{mode}: {run.text()}{run.error_text()}")
     }
