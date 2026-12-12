@@ -234,7 +234,11 @@ Constantes tipadas para todo lo que contienen los registros de vanilla, generada
 
 ## E/S de plugins {#plugin-io}
 
-Para HTTP, archivos en la propia carpeta del plugin y bases de datos:
+`async_file` ahora resuelve las rutas desde `plugins/<id>/files/` en vez de `plugins/<id>/`. Sigue pasando `tiles/spawn.json`, no `files/tiles/spawn.json`. El plugin `maps` ahora lee `plugins/maps/files/tiles/spawn.json`.
+
+Indica las rutas relativas que usa tu plugin en las [instrucciones de actualización](../../docs/guide/configuration.md#migrating-plugin-files). Mueve solo los datos a los que accedes mediante la API de archivos. Deja en su sitio los manifiestos, los binarios, la configuración y las bases de datos SQLite. Si el archivo de destino ya existe, compara ambas copias en lugar de sobrescribirlo.
+
+Para las operaciones HTTP, de archivos y de bases de datos:
 
 - `http.get(url) then |response| { }` y similares inician la E/S fuera de los hilos de tick.
 - El resultado vuelve en un tick posterior como entrada, registrado en el log de entradas, de modo que una reproducción obtiene el mismo resultado sin repetir la E/S (D21).

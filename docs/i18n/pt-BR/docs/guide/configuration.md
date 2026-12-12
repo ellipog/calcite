@@ -128,3 +128,11 @@ Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Cal
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
 
 Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
+
+### Migração de arquivos de plugins {#migrating-plugin-files}
+
+Se você atualizar a partir de uma versão em que a API de arquivos dos plugins usava `plugins/<id>/` diretamente, o Calcite não moverá os arquivos existentes de forma automática.
+
+1. Pare o servidor e faça um backup de `plugins/`.
+2. Mova para `plugins/<id>/files/` apenas os arquivos de dados que o plugin acessa pela API de arquivos. Mantenha os manifestos (`plugin.toml`), os binários, a configuração (`config.toml`) e os bancos de dados SQLite (`plugin.sqlite`) nos locais de origem.
+3. Preserve cada caminho relativo. Por exemplo, crie `plugins/maps/files/tiles/` se necessário e mova `plugins/maps/tiles/spawn.json` para `plugins/maps/files/tiles/spawn.json`. Se o arquivo de destino já existir, não o sobrescreva. Compare as duas cópias e resolva as diferenças antes de reiniciar o servidor.

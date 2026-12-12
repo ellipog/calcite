@@ -234,7 +234,11 @@ Phase 7 の初回完全セットではさらに、参加・退出、ブロック
 
 ## プラグイン I/O {#plugin-io}
 
-HTTP、プラグイン専用フォルダ内のファイル、データベースへのアクセス向けです。
+`async_file` がパスを解決する基準は `plugins/<id>/` から `plugins/<id>/files/` に変わりました。`files/tiles/spawn.json` ではなく、引き続き `tiles/spawn.json` を渡してください。`maps` プラグインの場合、読み込むファイルは `plugins/maps/files/tiles/spawn.json` です。
+
+[アップグレード手順](../../docs/guide/configuration.md#migrating-plugin-files)には、プラグインが使う相対パスを明記してください。移行するのはファイル API 経由でアクセスするデータだけです。マニフェスト、バイナリ、設定、SQLite データベースは元の場所に残します。移行先に同名のファイルがある場合は上書きせず、両方を比較してください。
+
+HTTP、ファイル、データベースの操作には次のルールが適用されます。
 
 - `http.get(url) then |response| { }` などの呼び出しは、ティックスレッド外で I/O を開始します。
 - 結果は後のティックで入力として返され、入力ログに記録されるため、リプレイ時は I/O を再実行せずに同じ結果を再現します (D21)。
