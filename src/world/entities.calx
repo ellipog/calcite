@@ -51,7 +51,7 @@ import world.cloud.{Breather, Dose, EffectCloud}
 import world.crystal.{EndCrystal}
 import world.dragon.{BODY, HEAD, NECK, PARTS, part_index, part_size}
 import world.eye_of_ender.{EYE_GONE, EyeOfEnder}
-import world.fireball.{Fireball, FireballHit, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
+import world.fireball.{Fireball, Homing, SHULKER_BULLET, WIND_CHARGE, wind_kind, fireball_class}
 import world.falling_block.{FallingBlock}
 import world.boat.{Boat}
 import world.minecart.{CartMove, CartNear, CartTicked, Minecart, cart_seat}
@@ -602,7 +602,7 @@ pub enum EntityMail {
     Mount(i32, i32, bool)
     Pearl(usize, i32, (i64, i64), (f64, f64, f64))
     PlayerPearl(i32, Box<PearlHit>)
-    Impact((i64, i64), Box<FireballHit>)
+    Impact(i32, i32, (i64, i64), Box<Shown>)
     Arrow(i32, (i64, i64), List<(ArrowHit, (i64, i64)?)>)
     Boost(i32, (i64, i64), (f64, f64, f64))
     Skull(i32, (i64, i64), Box<LootParams>)
@@ -618,7 +618,6 @@ pub enum AreaEffect {
     Fangs(Fanged, Damage, LootEntity?, Blame)
     PlayerHurt(Damage, f32, Blame, LootEntity?)
     Callback(i32, Box<Shown>)
-    Thrown(PearlHit, str, f32)
     Beat(i32, Beat)
     Aura(i32?, ActiveEffect, bool?)
     Rocket(RocketBurst, (i32, f64, f64, f32), bool)
@@ -740,6 +739,9 @@ pub struct Entities {
     section_of: Map<i32, i64> = Map<i32, i64>()
     // Each chunk's sections that have something in them, by `ChunkPos.pack`.
     chunk_sections: Map<i64, List<i64>> = Map<i64, List<i64>>()
+    // A crossing projectile queries nonlocal rows at their sections at the cut.
+    cut_sections: Map<i64, List<i32>> = Map<i64, List<i32>>()
+    cut_chunks: Map<i64, List<i64>> = Map<i64, List<i64>>()
     /// With the rescue journal, the chunks an entity came into or went out of since it last took
     /// them, so the chunks an entity moves between are journaled together (CAL-1040).
     pub journaling: bool = false
@@ -1240,11 +1242,56 @@ impl Entities {
         return if p.home != k { some(p.uuid) } else { none }
     }
 
+    // Callbacks run after close_cut. Resolve the identity from the same
+    // frozen row that supplied the collision, even if its owner removed it.
+    pub fn remote_impact(self, id: i32) -> (i64, i64)? {
+        let sender = self.running else return none
+        if self.commanding {
+            return none
+        }
+        if let player = self.area_players.find(id) {
+            return if player.home != sender { some(player.uuid) } else { none }
+        }
+        let owner = self.part_ids.get(id) ?? id
+        let i = if let live = self.at.live.get(owner) {
+            live
+        } else {
+            let (_, gone) = self.at.departed.get(owner) else return none
+            gone
+        }
+        if self.home[i] == sender {
+            return none
+        }
+        let row = self.stores[self.width + self.home[i]].rows[self.offset[i]] else return none
+        return some(uuid_of_entity(row.value!))
+    }
+
+    pub fn impact_uuid(self, id: i32) -> (i64, i64)? {
+        return self.uuid_of(self.part_ids.get(id) ?? id)
+    }
+
     // A callback already selected its player from the owner's follower cut.
     // Never resolve that ID to a live connection during another owner's turn.
     pub fn defer_callback(mut self, source: i32, what: Shown) -> bool {
         if self.running == none or self.commanding {
             return false
+        }
+        let hit = match what {
+            Shown.Fireballed(h) => h.target,
+            Shown.Snowballed(h) => h.entity,
+            Shown.Pearled(h) => h.entity,
+            Shown.SpitHit(h) => h.entity,
+            Shown.Egged(h) => h.0.entity,
+            Shown.Bottled(h) => h.0.entity,
+            Shown.Splashed(h) => h.entity,
+            Shown.Burst(h) => h.target,
+            Shown.Redirected(h) => some(h.0),
+            _ => none,
+        }
+        if let target = hit {
+            let uuid = self.remote_impact(target) else return false
+            self.mail(EntityMail.Impact(source, target, uuid, Box(what.copy())))
+            return true
         }
         let id = match what {
             Shown.Attack(h) => h.0,
@@ -1256,12 +1303,6 @@ impl Entities {
             Shown.Breath(target) => target,
             Shown.Grace(target) => target,
             Shown.Blinded(target) => target,
-            Shown.Fireballed(h) => {
-                let target = h.target else return false
-                let uuid = self.remote_player(target) else return false
-                self.mail(EntityMail.Impact(uuid, Box(h.copy())))
-                return true
-            },
             _ => return false,
         }
         let uuid = self.remote_player(id) else return false
@@ -1276,7 +1317,7 @@ impl Entities {
         var pending = List<(ArrowHit, (i64, i64)?)>()
         for i in start..hits.len() {
             let h = hits[i]
-            var who = self.uuid_of(h.target)
+            var who = self.remote_impact(h.target) ?? self.impact_uuid(h.target)
             if h.player {
                 let player = self.area_players.find(h.target) else continue
                 who = some(player.uuid)
@@ -10934,8 +10975,20 @@ impl Entities {
     // has them (CAL-190); and with `LENT`, a mob lent out of the level as it ticks, in its place
     // among the rest, whose box the caller tests (CAL-201).
     fn found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
+        return self.found_in(b, except, kinds, self.chunk_sections, self.sections, false)
+    }
+
+    fn projectile_found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
+        var out = self.found(b, except, kinds)
+        if self.at.reader != none and not self.commanding {
+            out.extend(self.found_in(b, except, kinds, self.cut_chunks, self.cut_sections, true))
+        }
+        return out
+    }
+
+    fn found_in(self, b: Aabb, except: i32, kinds: i32, chunks: Map<i64, List<i64>>, sections: Map<i64, List<i32>>, remote: bool) -> List<i32> {
         var out = List<i32>()
-        if self.chunk_sections.is_empty() {
+        if chunks.is_empty() {
             return out
         }
         let x0 = section(b.min_x - 2.0)
@@ -10962,13 +11015,13 @@ impl Entities {
                     if not self.chunk_accessible(ck) {
                         continue
                     }
-                    let secs = self.chunk_sections.find(ck) else continue
+                    let secs = chunks.find(ck) else continue
                     for key in secs {
                         let sy = i32.wrap((key << 44) >> 44)
                         if sy < y0 or sy > y1 {
                             continue
                         }
-                        let sec = self.sections.find(key) else continue
+                        let sec = sections.find(key) else continue
                         for id in sec {
                             if id == except or (has_thrown and self.thrown_off.contains(id)) {
                                 continue
@@ -10983,7 +11036,7 @@ impl Entities {
                             // A teleport may already have changed sections, but
                             // only the next handoff admits it to local physics,
                             // breeding and other bounded queries (D53).
-                            if self.nonlocal(idx) {
+                            if self.nonlocal(idx) != remote {
                                 continue
                             }
                             let e = self.stores[self.source(idx)].rows[self.offset[idx]] else {
@@ -11272,6 +11325,8 @@ impl Entities {
         self.cursor = 0
         self.end = self.tick_list.len()
         if self.width > 1 {
+            self.cut_chunks = self.chunk_sections.copy()
+            self.cut_sections = self.sections.copy()
             var cut = List<EntityStore>()
             for _ in 0..self.width {
                 cut.push(EntityStore())
@@ -14839,11 +14894,6 @@ impl Entities {
                 k = 0
             }
             k += 1
-            if let idx = self.at.get(dragon) {
-                if self.nonlocal(idx) {
-                    continue
-                }
-            }
             if own_root != none and some(self.root_of(dragon)) == own_root {
                 continue
             }
@@ -14852,13 +14902,17 @@ impl Entities {
                 some(p) => not p.alive,
                 none => false,
             }
-            if self.at.contains(dragon) and not killed and part.intersects(reach.min_x, reach.min_y, reach.min_z, reach.max_x, reach.max_y, reach.max_z) {
+            if self.at.contains(dragon) and not killed {
                 // Where the part is, its `position()`, not its box's middle (CAL-1078).
                 let slot = self.stores[self.source(self.at[dragon])].rows[self.offset[self.at[dragon]]] else continue
                 let Entity.Mob(m) = slot.value else continue
                 let dr = m.dragon else continue
+                let bounds = if self.remote_entity(dragon) { dr.boxed(usize.wrap(k - 1)) } else { part }
+                if not bounds.intersects(reach.min_x, reach.min_y, reach.min_z, reach.max_x, reach.max_y, reach.max_z) {
+                    continue
+                }
                 let (px, py, pz) = dr.parts[usize.wrap(k - 1)]
-                out.push(Target { id: dragon + k, bounds: part, x: px, y: py, z: pz, player: false })
+                out.push(Target { id: dragon + k, bounds: bounds, x: px, y: py, z: pz, player: false })
             }
         }
         return out
@@ -15763,7 +15817,7 @@ impl Entities {
     fn hook_targets(self, p: ThrownItem, owner: OwnerView?, players: List<Follower>) -> List<Target> {
         let reach = p.reach()
         var out = self.projectile_targets(reach, p.body.id, p.left_owner, owner, players, true, true)
-        for found in self.found(reach, p.body.id, 1) {
+        for found in self.projectile_found(reach, p.body.id, 1) {
             let slot = self.stores[self.source(self.at[found])].rows[self.offset[self.at[found]]] else continue
             if let Entity.Item(e) = slot.value {
                 if not e.body.removed {
@@ -15793,7 +15847,7 @@ impl Entities {
             }
         }
         let kinds = (if redirectable { 700 } else { 140 }) | (if vehicles { BOATS | CARTS } else { 0 }) | UNLIVING_KINDS
-        for found in self.found(reach, id, kinds) {
+        for found in self.projectile_found(reach, id, kinds) {
             if own_root != none and some(self.root_of(found)) == own_root {
                 continue
             }
@@ -16360,7 +16414,7 @@ impl Entities {
                 own_root = some(self.root_of(o.id))
             }
         }
-        for id in self.found(reach, a.body.id, 700 | BOATS | CARTS | UNLIVING_KINDS) {
+        for id in self.projectile_found(reach, a.body.id, 700 | BOATS | CARTS | UNLIVING_KINDS) {
             if own_root != none and some(self.root_of(id)) == own_root {
                 continue
             }
@@ -22210,6 +22264,8 @@ impl Entities {
         if self.width > 1 {
             self.at.departed_uuid.clear()
             self.at.departed.clear()
+            self.cut_chunks.clear()
+            self.cut_sections.clear()
             self.stores.truncate(self.width)
             for store in mut self.stores {
                 store.turns.clear()

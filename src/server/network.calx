@@ -3843,6 +3843,8 @@ pub struct Network {
     combat_epoch: i64 = -1
     combat_asks: Asks = Asks()
     shooter_gear: Map<(usize, i32), ShooterGear> = Map<(usize, i32), ShooterGear>()
+    // Unclaimed charged-creeper drops survive removal only until this barrier.
+    blast_skulls: Map<(usize, i32), (i64, i64)> = Map<(usize, i32), (i64, i64)>()
     shooter_draws: Map<(usize, usize, i32), LegacyRandom> = Map<(usize, usize, i32), LegacyRandom>()
     // The chunks kept as the way of the nether portal of the entity about to step began to be
     // read, just before its step, `portal_ways_read`, for its travel in that step,
@@ -27209,8 +27211,7 @@ impl Network {
         if asks.related {
             me = self.player_related(c.player.dim, c.player.entity_id, c.player.vehicle, me, asks)
         }
-        me.frozen = true
-        return me
+        return self.with_teams(me, true)
     }
 
     fn freeze_subject(mut self, d: usize, subject: LootEntity?) -> LootEntity? {
@@ -27234,8 +27235,28 @@ impl Network {
                 seen = self.entity_with_asks(d, id, some(seen), asks)!
             }
         }
-        seen.frozen = true
-        return some(self.with_teams(seen))
+        return some(self.with_teams(seen, true))
+    }
+
+    fn freeze_hit(mut self, d: usize, hit: own Hit) -> Hit {
+        var seen = hit
+        seen.attacker = self.freeze_subject(d, seen.attacker)
+        seen.direct = self.freeze_subject(d, seen.direct)
+        return seen
+    }
+
+    fn freeze_blow(mut self, d: usize, blow: own Blow) -> Blow {
+        var seen = blow
+        seen.cause = self.freeze_subject(d, seen.cause)
+        seen.direct = self.freeze_subject(d, seen.direct)
+        return seen
+    }
+
+    // Capture a subject before the hit can remove it from the borrowed list.
+    fn freeze_listed(mut self, d: usize, list: Entities, id: i32) -> LootEntity {
+        let asks = self.combat_asks.copy()
+        let players = if asks.related { self.players_looted(d, asks) } else { List<(i32, LootEntity)>() }
+        return self.with_teams(list.loot_entity_asked(id, asks, 2, players), true)
     }
 
     // A last damaging player, tame owner or igniter need not own a
@@ -27247,7 +27268,7 @@ impl Network {
                 if let book = self.world.advancements {
                     for a in book.value.all {
                         for c in a.criteria {
-                            if c.trigger == "minecraft:player_hurt_entity" or c.trigger == "minecraft:player_killed_entity" or c.trigger == "minecraft:entity_hurt_player" or c.trigger == "minecraft:entity_killed_player" or c.trigger == "minecraft:kill_mob_near_sculk_catalyst" or c.trigger == "minecraft:channeled_lightning" {
+                            if c.trigger == "minecraft:player_hurt_entity" or c.trigger == "minecraft:player_killed_entity" or c.trigger == "minecraft:entity_hurt_player" or c.trigger == "minecraft:entity_killed_player" or c.trigger == "minecraft:kill_mob_near_sculk_catalyst" or c.trigger == "minecraft:channeled_lightning" or c.trigger == "minecraft:killed_by_arrow" or c.trigger == "minecraft:target_hit" {
                                 criteria.push(c.conditions.copy())
                             }
                         }
@@ -27320,10 +27341,7 @@ impl Network {
         if self.shooter_gear.contains((d, id)) or not list.is_mob(id) {
             return
         }
-        let asks = self.combat_asks.copy()
-        let players = if asks.related { self.players_looted(home, asks) } else { List<(i32, LootEntity)>() }
-        var me = self.with_teams(list.loot_entity_asked(id, asks, 2, players))
-        me.frozen = true
+        let me = self.freeze_listed(home, list, id)
         let body = list.mob(id).living.body
         self.shooter_ids.insert((d, body.uuid), id)
         self.shooter_gear.insert((d, id), ShooterGear { worn: list.mob_equipment(id), me: me, at: (body.x, body.y, body.z), random: body.random })
@@ -27550,13 +27568,11 @@ impl Network {
 
     // The projectile has already impacted. Losing the direct target cannot
     // cancel its land event, explosion or cloud.
-    fn deliver_impact(mut self, d: usize, uuid: (i64, i64), hit: FireballHit) {
-        var struck = hit.copy()
-        if not self.live_player(hit.target!, uuid, some(d)) {
-            struck.target = none
-        }
+    fn deliver_impact(mut self, d: usize, source: i32, target: i32, uuid: (i64, i64), hit: Shown) {
+        let valid = self.entities[d]!.list.impact_uuid(target) == some(uuid) or self.live_player(target, uuid, some(d))
+        let struck = (if valid { some(hit.copy()) } else { missed_impact(hit) }) else return
         let es = self.take_entities(d)
-        let back = self.show(es, d, hit.id, Shown.Fireballed(struck))
+        let back = self.show(es, d, source, struck)
         self.put_entities(d, back)
         self.send_level_events(d)
     }
@@ -27573,7 +27589,7 @@ impl Network {
                     skip.push(h.target)
                     continue
                 }
-            } else if who != none and self.entities[d]!.list.uuid_of(h.target) != who {
+            } else if who == none or self.entities[d]!.list.impact_uuid(h.target) != who {
                 continue
             }
             hits.push(h)
@@ -27628,11 +27644,6 @@ impl Network {
                     let back = self.show(es, d, source, what.value)
                     self.put_entities(d, back)
                 },
-                AreaEffect.Thrown(h, kind, amount) => {
-                    let es = self.take_entities(d)
-                    let back = self.thrown_hurts(es, d, h, id, kind, amount)
-                    self.put_entities(d, back)
-                },
                 AreaEffect.Beat(source, hit) => {
                     let es = self.take_entities(d)
                     let back = self.dragon_beat(es, d, source, hit)
@@ -27680,7 +27691,7 @@ impl Network {
         }
         let es = self.take_entities(d)
         let back = match effect {
-            AreaEffect.PlayerHurt(_, _, _, _) | AreaEffect.Callback(_, _) | AreaEffect.Thrown(_, _, _) | AreaEffect.Beat(_, _) | AreaEffect.Aura(_, _, _) => es,
+            AreaEffect.PlayerHurt(_, _, _, _) | AreaEffect.Callback(_, _) | AreaEffect.Beat(_, _) | AreaEffect.Aura(_, _, _) => es,
             AreaEffect.Potion(by, e, scale, lasting) => self.splash_mob(es, d, by, id, e, scale, lasting.copy()),
             AreaEffect.Water(s, hurts, puts_out) => self.splash_water(es, d, s, hurts, puts_out, some(id)),
             AreaEffect.Rehydrate => Network.rehydrate(es, id),
@@ -27734,7 +27745,7 @@ impl Network {
                 // A resumed hit can itself send draws or awards. Drain these
                 // before the next hit, without entering a simulation turn.
                 let resumes = match note {
-                    EntityMail.Area(_, _, _) | EntityMail.Impact(_, _) | EntityMail.Arrow(_, _, _) => true,
+                    EntityMail.Area(_, _, _) | EntityMail.Impact(_, _, _, _) | EntityMail.Arrow(_, _, _) => true,
                     _ => false,
                 }
                 if resumes {
@@ -27745,14 +27756,13 @@ impl Network {
                 match note {
                     EntityMail.Shooter(id, uuid, effect) => self.deliver_shooter(id, uuid, effect.value),
                     EntityMail.Area(id, uuid, effect) => self.deliver_area(d, id, uuid, effect.value),
-                    EntityMail.Impact(uuid, hit) => self.deliver_impact(d, uuid, hit.value),
+                    EntityMail.Impact(source, target, uuid, hit) => self.deliver_impact(d, source, target, uuid, hit.value),
                     EntityMail.Arrow(id, uuid, pending) => self.deliver_arrow(d, id, uuid, pending, shared.value.facts),
                     EntityMail.Skull(id, uuid, params) => {
-                        if let (home, none) = self.mail_recipient(id, uuid) {
-                            if self.drop_skull(home, d, id, params.value) {
-                                self.make_drops(d)
-                                self.send_level_events(d)
-                            }
+                        let home = if let (level, none) = self.mail_recipient(id, uuid) { some(level) } else { none }
+                        if self.drop_skull(home, d, id, uuid, params.value) {
+                            self.make_drops(d)
+                            self.send_level_events(d)
                         }
                     },
                     EntityMail.Boost(id, uuid, boost) => {
@@ -27805,6 +27815,7 @@ impl Network {
         self.shooter_ids.clear()
         self.shooter_draws.clear()
         self.shooter_gear.clear()
+        self.blast_skulls.clear()
     }
 
     // Starts the tick of the level `d`'s items (CAL-148).
@@ -35972,7 +35983,7 @@ impl Network {
         var all = es
         for i in 0..hits.len() {
             let h = hits[i]
-            if h.player and all.list.remote_player(h.target) != none {
+            if all.list.remote_impact(h.target) != none {
                 all.list.defer_arrow(id, hits, i)
                 return all
             }
@@ -36294,7 +36305,7 @@ impl Network {
             kindled = self.shot_kindled
         } else if all.list.is_stand(h.target) {
             living = true
-            stand_seen = some(all.list.stand(h.target).loot_entity())
+            stand_seen = if by != none and by!.remote { some(self.freeze_listed(d, all.list, h.target)) } else { some(all.list.stand(h.target).loot_entity()) }
             let mob_owner = match by {
                 some(o) => o.mob,
                 none => false,
@@ -36450,6 +36461,11 @@ impl Network {
                 some(_) => true,
                 none => false,
             }
+        }
+        if not alive and seen != none and by != none and by!.remote {
+            self.put_entities(d, all)
+            seen = self.freeze_subject(d, seen)
+            all = self.take_entities(d)
         }
         if pierces and not alive {
             if let victim = seen {
@@ -42572,7 +42588,14 @@ impl Network {
             if let by = self.shooter_of(d, out.list, s.owner) {
                 if let slot = by.slot {
                     if by.remote {
-                        out.list.mail(EntityMail.Shooter(by.id, by.player!, Box(ShooterEffect.Target(d, id, s.copy(), strength))))
+                        var struck = s.copy()
+                        let projectile = if out.list.place(id) != none {
+                            self.freeze_listed(d, out.list, id)
+                        } else {
+                            self.with_teams(s.loot.copy() ?? gone_looted(s.kind.copy(), some(s.at), s.name.copy()), true)
+                        }
+                        struck.loot = some(projectile)
+                        out.list.mail(EntityMail.Shooter(by.id, by.player!, Box(ShooterEffect.Target(d, id, struck, strength))))
                         return out
                     }
                     self.put_entities(d, out)
@@ -42747,8 +42770,10 @@ impl Network {
         if not listening.is_empty() {
             var arrow = s.loot.copy() ?? gone_looted(s.kind.copy(), some(s.at), s.name.copy())
             arrow.on_fire = s.burning
-            if let here = self.any_looted(d, id, con) {
-                arrow = here
+            if not arrow.frozen {
+                if let here = self.any_looted(d, id, con) {
+                    arrow = here
+                }
             }
             var matched = List<Listener>()
             for (key, conditions) in listening {
@@ -43543,7 +43568,11 @@ impl Network {
             if let who = source.player {
                 if let shooter = self.remote_player_shooter(all.list, who) {
                     let hit = Hit { attacker: some(self.shooter_gear[(d, shooter)].me.copy()), direct: projectile.copy(), tags: hit_tags, kind: hit_kind }
-                    all.list.mail(EntityMail.Shooter(shooter, who, Box(ShooterEffect.Shot(victim.copy(), h.dealt, h.taken, false, hit))))
+                    self.put_entities(d, all)
+                    let seen = self.freeze_subject(d, some(victim.copy()))!
+                    let effect = ShooterEffect.Shot(seen, h.dealt, h.taken, false, self.freeze_hit(d, hit))
+                    all = self.take_entities(d)
+                    all.list.mail(EntityMail.Shooter(shooter, who, Box(effect)))
                 } else {
                     self.put_entities(d, all)
                     self.shot_by_player(who, victim, projectile, h.dealt, h.taken, hit_tags, hit_kind)
@@ -46677,6 +46706,11 @@ impl Network {
         var gone: Removed? = none
         if let lent = es.list.lend_mob(id) {
             var creeper = lent
+            // Local victims have already rolled. Hand only the remaining
+            // claim to deferred victims, before the exploding mob disappears.
+            if es.list.sender() != none and creeper.drops_skulls() {
+                self.blast_skulls.insert((d, id), c.uuid)
+            }
             let effects = creeper.living.removal_effects(f, self.levels[d], self.world.mob_griefing)
             if not effects.is_empty() {
                 gone = some(Removed { at: (c.x, c.y, c.z), uuid: c.uuid, silent: c.silent, effects: effects, wet: c.wet })
@@ -47125,7 +47159,7 @@ impl Network {
                     self.put_entities(d, es)
                 }
                 if let shooter = self.remote_player_shooter(self.entities[d]!.list, who) {
-                    let effect = ShooterEffect.Killed(victim.copy(), name, shown, blow)
+                    let effect = ShooterEffect.Killed(self.freeze_subject(d, some(victim.copy()))!, name, shown, self.freeze_blow(d, blow))
                     if let es = mut self.entities[d] {
                         es.list.mail(EntityMail.Shooter(shooter, who, Box(effect)))
                     }
@@ -47270,7 +47304,9 @@ impl Network {
     }
 
     fn charged_skull(mut self, d: usize, by: i32, death: Death) {
-        if not self.entities[d]!.list.is_mob(by) or not self.entities[d]!.list.mob(by).drops_skulls() {
+        let uuid = death.murderer else return
+        let departed = self.entities[d]!.list.delivering != none and self.blast_skulls.get((d, by)) == some(uuid)
+        if not departed and (not self.entities[d]!.list.is_mob(by) or not self.entities[d]!.list.mob(by).drops_skulls()) {
             return
         }
         // `dropFromLootTable(level, source, false, CHARGED_CREEPER, ...)`: no player's luck, each
@@ -47286,18 +47322,21 @@ impl Network {
         let params = LootParams { origin: some((death.x, death.y, death.z)), this_entity: true, this: death.this.copy(), damage_source: true, attacker: death.attacker.copy(), direct_attacker: death.direct_attacker.copy(), direct: death.direct, damage_tags: damage_tags, damage_kind: death.damage }
         if let es = mut self.entities[d] {
             if es.list.remote_entity(by) {
-                let uuid = es.list.mob(by).living.body.uuid
                 es.list.mail(EntityMail.Skull(by, uuid, Box(params)))
                 return
             }
         }
-        _ = self.drop_skull(d, d, by, params)
+        _ = self.drop_skull(if departed { none } else { some(d) }, d, by, uuid, params)
     }
 
-    // Serialize the test, roll and claim on the live creeper. An empty
+    // Serialize the test, roll and claim on the same creeper. An empty
     // table leaves the next victim eligible, even in the same batch.
-    fn drop_skull(mut self, home: usize, d: usize, by: i32, params: LootParams) -> bool {
-        if not self.entities[home]!.list.is_mob(by) or not self.entities[home]!.list.mob(by).drops_skulls() {
+    fn drop_skull(mut self, live: usize?, d: usize, by: i32, uuid: (i64, i64), params: LootParams) -> bool {
+        if let home = live {
+            if not self.entities[home]!.list.is_mob(by) or not self.entities[home]!.list.mob(by).drops_skulls() {
+                return false
+            }
+        } else if self.blast_skulls.get((d, by)) != some(uuid) {
             return false
         }
         let (x, y, z) = params.origin!
@@ -47310,6 +47349,10 @@ impl Network {
         }
         if not dropped {
             return false
+        }
+        let home = live else {
+            _ = self.blast_skulls.remove((d, by))
+            return true
         }
         var es = self.take_entities(home)
         var creeper = es.list.lend_mob(by) else panic("missing skull owner")
@@ -90379,32 +90422,33 @@ impl Network {
 
     // `e` and the entities about it each with their team, `getTeam`, by their names as score
     // holders, where they're known (CAL-494).
-    fn with_teams(self, base: own LootEntity) -> LootEntity {
+    fn with_teams(self, base: own LootEntity, freeze: bool = false) -> LootEntity {
+        if base.frozen {
+            return base
+        }
         var e = base
+        e.frozen = freeze
         if let h = e.holder.copy() {
             e.team_known = true
             e.team = self.world.scoreboard.team_name(h)
         }
-        if let riders = e.passengers.copy() {
-            var out = List<LootEntity>()
-            for r in riders {
-                out.push(self.with_teams(r.copy()))
-            }
-            e.passengers = some(out)
+        if let riders = e.passengers.take() {
+            e.passengers = some(riders.map(|r| self.with_teams(r.copy(), freeze)))
         }
-        if let target = e.target.copy() {
-            var out = List<LootEntity>()
-            for r in target {
-                out.push(self.with_teams(r.copy()))
-            }
-            e.target = some(out)
+        if let target = e.target.take() {
+            e.target = some(target.map(|r| self.with_teams(r.copy(), freeze)))
         }
-        if let vehicle = e.vehicle.copy() {
-            var out = List<LootEntity>()
-            for r in vehicle {
-                out.push(self.with_teams(r.copy()))
-            }
-            e.vehicle = some(out)
+        if let vehicle = e.vehicle.take() {
+            e.vehicle = some(vehicle.map(|r| self.with_teams(r.copy(), freeze)))
+        }
+        if let looking = e.looking_at.take() {
+            e.looking_at = some(looking.map(|r| self.with_teams(r.copy(), freeze)))
+        }
+        if let riders = e.vehicle_passengers.take() {
+            e.vehicle_passengers = some(riders.map(|r| self.with_teams(r.copy(), freeze)))
+        }
+        if not e.struck.is_empty() {
+            e.struck = e.struck.map(|r| self.with_teams(r.copy(), freeze))
         }
         return e
     }
@@ -100393,9 +100437,7 @@ impl Network {
         let killed = victim else return
         if let (id, uuid) = self.remote_criterion(d, who, who_id) {
             let seen = self.freeze_subject(d, victim)!
-            var last = blow.copy()
-            last.cause = self.freeze_subject(d, blow.cause)
-            last.direct = self.freeze_subject(d, blow.direct)
+            let last = self.freeze_blow(d, blow.copy())
             if let es = mut self.entities[d] {
                 es.list.mail(EntityMail.Shooter(id, uuid, Box(ShooterEffect.Catalyst(seen, last))))
             }
@@ -104106,7 +104148,7 @@ impl Network {
         if d < self.entities.len() and self.entities[d] != none {
             if let shooter = self.remote_player_shooter(self.entities[d]!.list, who) {
                 let victim = self.freeze_player(con, me)
-                let effect = ShooterEffect.Shot(victim, dealt, taken, blocked, hit.copy())
+                let effect = ShooterEffect.Shot(victim, dealt, taken, blocked, self.freeze_hit(d, hit.copy()))
                 if let es = mut self.entities[d] {
                     es.list.mail(EntityMail.Shooter(shooter, who, Box(effect)))
                 }
@@ -108089,13 +108131,11 @@ impl Network {
             return
         }
         let id = self.connections[at]!.player.entity_id
+        let away = self.connections[at]!.player.dim != d
         if let es = mut self.entities[d] {
-            if let sender = es.list.sender() {
-                let home = if let regions = es.regions { regions.value.homes.get(id) } else { none }
-                if home != some(sender) {
-                    es.list.mail(EntityMail.PlayerPearl(id, Box(h.copy())))
-                    return
-                }
+            if es.list.combat_sender() != none and (away or es.list.remote_player(id) != none) {
+                es.list.mail(EntityMail.PlayerPearl(id, Box(h.copy())))
+                return
             }
         }
         self.land_player(d, at, h)
@@ -108157,7 +108197,7 @@ impl Network {
         }
         let (od, id) = found else return
         if let es = mut self.entities[d] {
-            if let sender = es.list.sender() {
+            if let sender = es.list.combat_sender() {
                 if od != d or es.list.owner_slot(id) != some(sender) {
                     es.list.mail(EntityMail.Pearl(od, id, owner, at))
                     return
@@ -108938,11 +108978,6 @@ impl Network {
     // `onHitEntity` of the thrown item `h` of the type `kind`, an ender pearl's or a snowball's
     // (CAL-201), its hit on the entity `target` hurting it by `amount`, as `pearl_hurts` says.
     fn thrown_hurts(mut self, es: own LevelEntities, d: usize, h: PearlHit, target: i32, kind_name: str, amount: f32) -> LevelEntities {
-        if let uuid = es.list.remote_player(target) {
-            var waiting = es
-            waiting.list.mail_area(target, uuid, AreaEffect.Thrown(h.copy(), kind_name, amount))
-            return waiting
-        }
         // A redirectable projectile it hit sent on first, `onRedirectProjectile` (CAL-257).
         var all = self.redirect(es, d, target, h.owner, none)
         var kind = -1
@@ -110343,7 +110378,7 @@ impl Network {
                                 let by = all.list.mob(target)
                                 let at = (by.living.body.x, by.living.body.y, by.living.body.z)
                                 let source = Damage { kind: hurt_kind, cause: target, direct: target, at: some(at), living_cause: true, mob: some(by.living.body.uuid), tamed_by: by.wolf_owner(), cause_species: by.species }
-                                let this = self.mob_brief_in(d, all.list, by)
+                                let this = if remote != none { self.freeze_listed(d, all.list, target) } else { self.mob_brief_in(d, all.list, by) }
                                 let held = by.living.equipment[0].copy()
                                 if let uuid = remote {
                                     all.list.mail(EntityMail.Shooter(id, uuid, Box(ShooterEffect.Retaliate(source, this, held, low, high))))
@@ -110741,7 +110776,7 @@ impl Network {
                                 let a = all.list.stand(stand)
                                 let body = a.living.body
                                 let source = Damage { kind: self.damage_types()!.id_named(name), cause: stand, direct: stand, at: some((body.x, body.y, body.z)), living_cause: true, stand_cause: true, mob: some(body.uuid) }
-                                ShooterEffect.Retaliate(source, self.listed_brief(d, all, stand), a.living.equipment[0].copy(), low, high)
+                                ShooterEffect.Retaliate(source, self.freeze_listed(d, all.list, stand), a.living.equipment[0].copy(), low, high)
                             },
                             other => ShooterEffect.Apply(p.lv, other, none),
                         }
@@ -112636,7 +112671,7 @@ impl Network {
         }
         if let cut = self.cut_player(d, by) {
             let victim = self.freeze_player(con, me)
-            let effect = ShooterEffect.Killed(victim, victim_name, victim_shown, blow.copy())
+            let effect = ShooterEffect.Killed(victim, victim_name, victim_shown, self.freeze_blow(d, blow.copy()))
             if let es = mut self.entities[d] {
                 es.list.mail(EntityMail.Shooter(by, cut.by!.value.player!, Box(effect)))
             }
@@ -115386,6 +115421,38 @@ fn profile_tag(p: GameProfile) -> Tag {
         m.insert(String("properties"), Tag.List(props))
     }
     return Tag.Compound(m)
+}
+
+// Keep the rest of onHit when the selected entity disappeared before delivery.
+fn missed_impact(hit: Shown) -> Shown? {
+    match hit {
+        Shown.Fireballed(h) => {
+            var other = h.copy()
+            other.target = none
+            return some(Shown.Fireballed(other))
+        },
+        Shown.Burst(h) => {
+            var other = h.copy()
+            other.target = none
+            return some(Shown.Burst(other))
+        },
+        Shown.Splashed(h) => {
+            var other = h.copy()
+            other.entity = none
+            return some(Shown.Splashed(other))
+        },
+        Shown.Snowballed(h) => return some(Shown.Snowballed(missed_throw(h))),
+        Shown.Pearled(h) => return some(Shown.Pearled(missed_throw(h))),
+        Shown.Egged(h) => return some(Shown.Egged((missed_throw(h.0), h.1, h.2, h.3.copy()))),
+        Shown.Bottled(h) => return some(Shown.Bottled((missed_throw(h.0), h.1, h.2, h.3))),
+        _ => return none,
+    }
+}
+
+fn missed_throw(hit: PearlHit) -> PearlHit {
+    var other = hit.copy()
+    other.entity = none
+    return other
 }
 
 // What `asks` asks of `e` that it hasn't, so what its caller read isn't read again (CAL-674).
