@@ -122,15 +122,24 @@ pub struct Firing {
     pub captures: List<u8>
 }
 
-// A scheduled task.
-struct Scheduled {
-    order: u64 = 0
-    plugin: String
-    follows: Follows
-    due: i64
-    period: u32
-    callback: u32
-    captures: List<u8>
+/// A committed task keeps its original order even when it repeats.
+pub struct Scheduled {
+    pub order: u64 = 0
+    pub plugin: String
+    pub follows: Follows
+    pub due: i64
+    pub period: u32
+    pub callback: u32
+    pub captures: List<u8>
+}
+
+/// Settled tasks by handle and allocator high water marks by region.
+pub struct SchedulerSnapshot {
+    pub limit: usize
+    pub next_id: u64
+    pub order: u64
+    pub serials: List<(u32, u64)>
+    pub tasks: List<(u64, Scheduled)>
 }
 
 struct RegionalTasks {
@@ -150,11 +159,94 @@ pub struct Scheduler {
 
 /// The most tasks one plugin may have scheduled at once.
 pub const MAX_TASKS: usize = 65536
+const LAST_GLOBAL: u64 = 0xffffffff
+const LAST_SERIAL: u64 = 0xfffffe
 
 impl Scheduler {
     /// None yet.
     pub fn new(limit: usize = MAX_TASKS) -> Scheduler {
         return Scheduler { limit: if limit < MAX_TASKS { limit } else { MAX_TASKS }, next_id: 1, tasks: SortedMap<u64, Scheduled>() }
+    }
+
+    /// Never run the barrier here: its caller must see any quota rejections.
+    pub fn snapshot(self) -> SchedulerSnapshot? {
+        var saved = SchedulerSnapshot { limit: self.limit, next_id: self.next_id, order: self.order, serials: [], tasks: [] }
+        for (r, q) in self.regions {
+            if not q.pending.is_empty() or not q.canceled.is_empty() {
+                return none
+            }
+            saved.serials.push((r, q.serial))
+        }
+        for (id, t) in self.tasks {
+            saved.tasks.push((id, t.copy()))
+        }
+        return some(saved)
+    }
+
+    /// Build a fresh scheduler only from consistent task and allocator state.
+    pub fn restore(saved: SchedulerSnapshot) -> Scheduler? {
+        if saved.limit > MAX_TASKS or saved.next_id == 0 or saved.next_id > LAST_GLOBAL + 1 {
+            return none
+        }
+        var s = Scheduler.new(saved.limit)
+        s.next_id = saved.next_id
+        s.order = saved.order
+        // Every global ID consumed an order. Regional IDs may have been rejected or dropped.
+        let globals = s.next_id - 1
+        var issued = globals
+        for (r, serial) in saved.serials {
+            if serial > LAST_SERIAL or s.regions.contains(r) {
+                return none
+            }
+            issued += serial
+            s.regions.insert(r, RegionalTasks { serial: serial })
+        }
+        if s.order < globals or s.order > issued or (s.limit == 0 and issued != 0) {
+            return none
+        }
+        var counts = Map<String, usize>()
+        var orders = List<(u64, u64)>()
+        for (id, t) in saved.tasks {
+            let n = counts.get(t.plugin) ?? 0
+            if n >= s.limit or s.tasks.contains(id) or t.order > s.order {
+                return none
+            }
+            counts.insert(t.plugin.copy(), n + 1)
+            s.tasks.insert(id, t.copy())
+            orders.push((t.order, id))
+        }
+        // Gaps in the order must accommodate every missing global ID.
+        orders.sort()
+        var last_order = 0u64
+        var global_id = 0u64
+        var gaps = 0u64
+        var previous = Map<u32, u64>()
+        for (order, id) in orders {
+            if order <= last_order {
+                return none
+            }
+            gaps += order - last_order - 1
+            last_order = order
+            let serial = id >> 32
+            if serial == 0 {
+                if id <= global_id or id >= s.next_id or id - global_id - 1 > gaps {
+                    return none
+                }
+                global_id = id
+                gaps = 0
+            } else {
+                let r = u32.wrap(id)
+                let q = s.regions.find(r) else return none
+                if serial > q.serial or serial <= (previous.get(r) ?? 0) {
+                    return none
+                }
+                previous.insert(r, serial)
+            }
+        }
+        if globals - global_id > gaps + (s.order - last_order) {
+            return none
+        }
+        return some(s)
     }
 
     /// Schedules `plugin`'s task to fire `delay` ticks after tick `now`, at least one, then every
@@ -177,7 +269,7 @@ impl Scheduler {
                     queued += 1
                 }
             }
-            if active + queued >= self.limit or self.regions[r].serial == 0xfffffe {
+            if active + queued >= self.limit or self.regions[r].serial == LAST_SERIAL {
                 return (STATUS_BAD_ARGUMENT, 0)
             }
             // The low word identifies the region, generation one is global.
@@ -186,7 +278,7 @@ impl Scheduler {
             self.regions[r].pending.push((id, task))
             return (STATUS_OK, id)
         }
-        if self.next_id > 0xffffffff {
+        if self.next_id > LAST_GLOBAL {
             return (STATUS_BAD_ARGUMENT, 0)
         }
         let id = self.next_id
