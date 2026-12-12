@@ -5,7 +5,8 @@ import chat.chat_type.{load_chat_types}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
-import plugin.abi_v1.{AbiHandle, EVENT_PLAYER_JOIN, HANDLE_PLAYER, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
+import plugin.abi_v1.{Abilities, AbiHandle, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
+import plugin.isolation.{Budget}
 import plugin.host.{OnlinePlayer, PlayerChange}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
@@ -32,7 +33,7 @@ import world.blocks.{STATE_COUNT}
 fn plugin_source() -> String {
     return String(#"
 import calcite.abi
-import calcite.{EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Player, RegionCtx, SCOPE_GLOBAL}
+import calcite.{Abilities, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Player, RegionCtx, SCOPE_GLOBAL, STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE}
 
 const CURRENT: u64 = 0x0900000000000000
 
@@ -88,6 +89,30 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         let online = region.server_players()!
         let player = Player { raw: online[0].player }
         let name = region.player_name(player)!
+        if name == "Probe" {
+            let original = region.player_abilities(player)!
+            if original.flags != 1 or original.walk_speed != 0.125f32 { return -20 }
+            var buf = List<u8>()
+            let stale = player.raw ^ (1u64 << 32)
+            if abi.player_abilities(ctx, stale, mut buf) != STATUS_STALE_HANDLE or abi.player_set_abilities(ctx, stale, original.encode()) != STATUS_STALE_HANDLE { return -21 }
+            for i in 1..online.len() {
+                let other = online[i].player
+                if abi.player_abilities(ctx, other, mut buf) != STATUS_OUT_OF_REGION or abi.player_set_abilities(ctx, other, original.encode()) != STATUS_OUT_OF_REGION { return -22 }
+            }
+            for speed in [f32.NAN, f32.INFINITY, -0.01f32, 1.01f32] {
+                if abi.player_set_abilities(ctx, player.raw, Abilities { fly_speed: speed }.encode()) != STATUS_BAD_ARGUMENT { return -23 }
+                if abi.player_set_abilities(ctx, player.raw, Abilities { walk_speed: speed }.encode()) != STATUS_BAD_ARGUMENT { return -24 }
+            }
+            for flags in [2u32, 16, 0x80000000] {
+                if abi.player_set_abilities(ctx, player.raw, Abilities { flags: flags }.encode()) != STATUS_BAD_ARGUMENT { return -25 }
+            }
+            if region.player_abilities(player)! != original { return -26 }
+            let a = Abilities { flags: 6, fly_speed: 1.0f32, walk_speed: 0.0f32 }
+            region.player_set_abilities(player, a)!
+            if region.player_abilities(player)! != a { return -27 }
+            if input_len == 1 { panic("discard abilities") }
+            return 0
+        }
         if name == String("\u{73a9}").repeat(6) {
             if online[0].name_len != 0 or online[0].name.len() != 16 { return -13 }
             for b in online[0].name {
@@ -106,6 +131,7 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         region.player_set_team(player, "blue")!
         region.player_set_prefix(player, "[Mod] ")!
         region.player_set_op_level(player, 0)!
+        region.player_set_abilities(player, Abilities { flags: 4, fly_speed: 0.25f32, walk_speed: 0.125f32 })!
         return 0
     }
     if kind == 0 and target == u64(EVENT_TICK_START) {
@@ -186,7 +212,7 @@ fn build(dir: String, calx: String, id: str, wasm: bool) {
     // Instrument the host, not the fixture builds. wasm32 has no return-address hook.
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     check(result.status.success(), "{result.text()}{result.error_text()}")
-    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\", \"modded_clients\", \"raw_packets\", \"events\", \"world_write\", \"virtual\", \"session_op\"]\n")!
+    write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\", \"modded_clients\", \"raw_packets\", \"events\", \"world_write\", \"virtual\", \"session_op\", \"player_admin\"]\n")!
 }
 
 fn exercise(dir: String, wasm: bool) {
@@ -196,7 +222,7 @@ fn exercise(dir: String, wasm: bool) {
     let regs = Shared(load_registries(resources, some(lang.copy()), mut logs)!)
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["broken", "testmod"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     settings.budgets.tick_ms = 500
-    settings.fault_limit = 2
+    settings.fault_limit = 3
     var host = PluginHost.before_packs(settings)
     host.bind_registries(regs)
     var trapped = false
@@ -211,10 +237,24 @@ fn exercise(dir: String, wasm: bool) {
     check(trapped and host.load_order == [String("testmod")], "only testmod loads")
     check(host.plugins[host.find("testmod")!].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
     let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
-    host.bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player }, name: "Steve" }]))
+    let world_id = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = PlayerInfo { player: player, world: world_id }
+    host.bindings.region = 7
+    host.bindings.online = some(Shared([
+        OnlinePlayer { info: info.copy(), region: 7, name: "Probe", abilities: Abilities { flags: 1, walk_speed: 0.125f32 } },
+        OnlinePlayer { info: PlayerInfo { player: AbiHandle.make(HANDLE_PLAYER, 5, 1).raw, world: world_id }, region: 8, name: "Remote" },
+    ]))
+    let owner = host.find("testmod")!
+    let success = host.call(owner, "abilities", SCOPE_REGION, Budget.Tick, 0, u64(EVENT_PLAYER_JOIN), [])
+    check(success.code() == 0 and host.player_changes == [(owner, PlayerChange.Abilities(player, Abilities { flags: 6, fly_speed: 1.0f32 }))], "ability checks: {success.code()}")
+    host.player_changes.clear()
+    let failed = host.call(owner, "abilities", SCOPE_REGION, Budget.Tick, 0, u64(EVENT_PLAYER_JOIN), [1])
+    check(failed.fault != none and host.player_changes.is_empty(), "discard a trapped ability update")
+    host.bindings.online = some(Shared([OnlinePlayer { info: info, region: 7, name: "Steve" }]))
     _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [])
     host.bindings.online = none
-    check(host.player_changes.len() == 5, "player controls from the loaded SDK")
+    host.bindings.region = 0
+    check(host.player_changes.len() == 6, "player controls from the loaded SDK")
     check(host.player_changes[2].1 == PlayerChange.Membership(player, "blue") and host.player_changes[3].1 == PlayerChange.Prefix(player, "[Mod] "), "separate team and cosmetic changes")
     check(host.player_changes[4].1 == PlayerChange.Level(player, some(0)), "suppress on join")
     host.player_changes.clear()

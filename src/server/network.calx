@@ -60,6 +60,7 @@ import plugin.capabilities.{Budgets}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
+import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
 import plugin.text.{markup as rank_text}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
@@ -17972,7 +17973,7 @@ impl Network {
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), yaw: c.player.y_rot, pitch: c.player.x_rot })
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), yaw: c.player.y_rot, pitch: c.player.x_rot, abilities: plugin_abilities(c.player.abilities) })
             }
         }
         // A join precedes the next barrier. Include the joining players without
@@ -18027,6 +18028,28 @@ impl Network {
 
     fn player_change(mut self, owner: usize, change: PlayerChange) {
         match change {
+            PlayerChange.Abilities(raw, a) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.connections[slot].take() else return
+                var abilities = c.player.abilities
+                abilities.invulnerable = a.flags & 1 != 0
+                abilities.flying = a.flags & 2 != 0
+                abilities.may_fly = a.flags & 4 != 0
+                abilities.instabuild = a.flags & 8 != 0
+                abilities.flying_speed = a.fly_speed
+                if abilities.walking_speed != a.walk_speed {
+                    abilities.walking_speed = a.walk_speed
+                    c.player.attributes.set_base(attribute_id(String("movement_speed"))!, f64(a.walk_speed))
+                }
+                if abilities.may_fly {
+                    c.player.floating = false
+                    c.player.floating_ticks = 0
+                }
+                if abilities.flying { c.player.fall = 0.0 }
+                c.player.abilities = abilities
+                self.send(mut c, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
+                self.connections[slot] = some(c)
+            },
             PlayerChange.Create(name) => {
                 if self.world.scoreboard.teams.contains(name) { return }
                 self.world.scoreboard.add_team(name.copy())
@@ -115050,6 +115073,10 @@ fn dig_effects(effects: PlayerEffects) -> (i32, i32) {
     return (boost, effects.amplifier(MINING_FATIGUE))
 }
 
+fn plugin_abilities(a: Abilities) -> PluginAbilities {
+    return PluginAbilities { flags: u32(a.flags()), fly_speed: a.flying_speed, walk_speed: a.walking_speed }
+}
+
 // `ClientboundUpdateAttributesPacket` of the player `id`'s attributes `changed` (D375).
 fn attributes_packet(id: i32, changed: List<Snapshot>) -> ClientboundUpdateAttributes {
     var sent = List<SentAttribute>()
@@ -122058,6 +122085,37 @@ fn ticking_server(net: Net) -> (Network, usize) {
     con.player = Player { entity_id: 2, entered: 2, x: 8.0, y: 64.0, z: 8.0, inventory: Inventory.empty(), entity_data: player_data(), worn: unworn() }
     server.connections[conn.slot()] = some(con)
     return (server, conn.slot())
+}
+
+@test
+fn plugin_player_abilities() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    c.carried.adopting = true
+    c.player.mode = GameType.Adventure
+    c.player.abilities.update(c.player.mode)
+    c.player.floating = true
+    c.player.floating_ticks = 79
+    c.player.fall = 42.0
+    let h = plugin_player(c)
+    server.connections[slot] = some(c)
+    let a = PluginAbilities { flags: 15, fly_speed: 0.25f32, walk_speed: 0.5f32 }
+    server.player_change(0, PlayerChange.Abilities(h ^ (1u64 << 32), a))
+    assert(server.connections[slot]!.carried.captured.is_empty())
+    server.player_change(0, PlayerChange.Abilities(h, a))
+    var changed = server.connections[slot].take()!
+    assert(changed.player.mode == GameType.Adventure and not changed.player.abilities.may_build)
+    assert(not changed.player.floating and changed.player.floating_ticks == 0 and changed.player.fall == 0.0)
+    assert(changed.player.attributes.base(attribute_id(String("movement_speed"))!) == 0.5)
+    assert(plugin_abilities(changed.player.abilities) == a)
+    assert(changed.carried.captured == [encode_play(ClientboundPlayerAbilities { abilities: changed.player.abilities })])
+    assert(server.mode_changed(mut changed, GameType.Survival))
+    let reset = PluginAbilities { flags: 0, fly_speed: a.fly_speed, walk_speed: a.walk_speed }
+    assert(plugin_abilities(changed.player.abilities) == reset and changed.player.abilities.may_build)
+    assert(changed.carried.captured[changed.carried.captured.len() - 1] == encode_play(ClientboundPlayerAbilities { abilities: changed.player.abilities }))
 }
 
 @test
