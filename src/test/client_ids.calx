@@ -1,17 +1,19 @@
 /// Per-recipient packets, including configuration caches shared by all connections.
 module test.client_ids
 
+import chat.component.{Component}
 import json.tree.{Json}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag as Nbt, read_unnamed}
 import pack.resources.{KnownPack}
-import plugin.abi_v1.{REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION}
+import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION}
 import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData}
+import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_BEE_HIVES, DEBUG_GAME_EVENT_LISTENERS, DebugGameEvent, DebugHive, DebugUpdate, DebugValue}
 import protocol.play.{ClientboundPlaceGhostRecipe, ClientboundRecipeBookAdd, ClientboundSetEntityData, ClientboundUpdateAdvancements}
 import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, CommandNode, CustomSuggestion, ItemSet, NodeKind, Particle, Point, SentAttribute, SentModifier, SoundHolder, SpawnInfo}
 import protocol.state.{State}
@@ -32,6 +34,7 @@ import storage.world.{gzipped, read_gzipped}
 import world.biome_palette.{BIOME_ENTRIES, BiomeContainer}
 import world.blocks.{STATE_COUNT, first_states}
 import world.body.{Body}
+import world.combat.{item_display_name}
 import world.effects.{effect_facts}
 import world.entity_data.{CLOUD_PARTICLE, DISPLAY_BLOCK_STATE, DISPLAY_TRANSLATION, EFFECT_PARTICLES, FRAME_ITEM, FRAME_ROTATION, HANGING_DIRECTION, SLEEPING_POS, Value, block_display_data, cloud_data, enderman_data, frame_data, villager_data, zombie_villager_data}
 import world.falling_block.{FallingBlock}
@@ -42,7 +45,7 @@ import world.loot.{Contents, Loot}
 import world.menu.{BEACON_MENU, Clicker, ENCHANTMENT_MENU, Effect, FURNACE_MENU, Menu, OUTSIDE, PICKUP, Slots, THROW, with_count}
 import world.mob.{MONSTER_OWN, OWN}
 import world.modes.{GameType, PreviousGameType}
-import world.pos.{ChunkPos}
+import world.pos.{BlockPos, ChunkPos}
 
 fn check(okay: bool, what: String) {
     if not okay {
@@ -94,6 +97,45 @@ fn packets() {
     let cursor = ClientboundSetCursorItem.id(s)
     check(client_packet(ConnHooks(), h, s, play(cursor, [1, 5, 0, 0]), none, none)! == play(cursor, [1, 7, 0, 0]), "server fallback")
     check(client_packet(client(9), h, s, play(cursor, [1, 6, 0, 0]), none, none)! == play(cursor, [1, 6, 0, 0]), "client replaces whole registry")
+}
+
+fn debug_event(value: own DebugValue) -> List<u8> {
+    var w = Writer.new()
+    write_packet(ClientboundDebugEvent { event: value }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn debug_block(subscription: i32, value: own DebugValue?) -> List<u8> {
+    var w = Writer.new()
+    let update = DebugUpdate { subscription: subscription, value: value }
+    write_packet(ClientboundDebugBlockValue { pos: BlockPos { x: 3, y: -5, z: 17 }, update: update }, State.Play, mut w)
+    return w.into_bytes()
+}
+
+fn debug_packets() {
+    let event = DebugGameEvent { event: 8, x: 0.5, y: -5.25, z: 17.0 }
+    let hive = DebugHive { block: 8, occupants: 2, honey: 3, sedated: true }
+    let shared_event = debug_event(DebugValue.GameEvent(event))
+    let shared_block = debug_block(DEBUG_BEE_HIVES, some(DebugValue.Hive(hive)))
+    let neighbor = debug_event(DebugValue.Neighbor(BlockPos { x: 8, y: 8, z: 8 }))
+    let listener = debug_block(DEBUG_GAME_EVENT_LISTENERS, some(DebugValue.Listener(8)))
+    let removed = debug_block(DEBUG_BEE_HIVES, none)
+    for (game_id, block_id) in [(200, 9), (9, 200), (8, 8)] {
+        var c = ConnHooks()
+        if game_id != 8 {
+            check(c.remap.set(REGISTRY_GAME_EVENT, swap(8, u32.wrap(game_id))) == 0, "debug event map")
+            check(c.remap.set(REGISTRY_BLOCK, swap(8, u32.wrap(block_id))) == 0, "debug hive map")
+        }
+        var game = event
+        game.event = game_id
+        var bees = hive
+        bees.block = block_id
+        check(client_packet(c, NetHooks(), State.Play, shared_event.copy(), none, none)! == debug_event(DebugValue.GameEvent(game)), "debug event {game_id}")
+        check(client_packet(c, NetHooks(), State.Play, shared_block.copy(), none, none)! == debug_block(DEBUG_BEE_HIVES, some(DebugValue.Hive(bees))), "debug block {block_id}")
+        for raw in [neighbor.copy(), listener.copy(), removed.copy()] {
+            check(client_packet(c, NetHooks(), State.Play, raw.copy(), none, none)! == raw, "unrelated or absent debug value")
+        }
+    }
 }
 
 fn command_packet(integer: i32, entity: i32) -> List<u8> {
@@ -1164,6 +1206,7 @@ fn items() {
     var extended = plugins.with_items(r)!.value.copy()
     // Append vanilla entries without changing the fixture's custom wire IDs.
     extended.builtin[0].add(Identifier.parse("bundle")!, none)
+    extended.builtin[1].add(Identifier.parse("custom_name")!, none)
     for name in ["use_remainder", "lock", "can_break", "can_place_on", "bundle_contents", "charged_projectiles", "container", "pot_decorations", "repairable", "tooltip_display", "attribute_modifiers", "potion_contents", "break_sound", "consumable", "damage_resistant", "entity_data", "block_entity_data"] {
         extended.builtin[1].add(Identifier.parse(String(name))!, none)
     }
@@ -1183,6 +1226,7 @@ fn items() {
     drop_depth(mut codecs, streams)
     bundle_depth(mut codecs, streams, Loot.new(bound.copy()))
     lock_predicates(codecs, streams, bound.value)
+    hover_items(codecs, streams, bound.value)
     let input = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8\}\}")!
     let saved = codecs.stack(input, false) else panic("custom NBT")
     check(codecs.max_stack_size(saved) == 12, "custom max stack")
@@ -1376,6 +1420,38 @@ fn bundle_depth(codecs: mut ItemCodecs, streams: Streams, loot: Loot) {
     }
 }
 
+fn hover_items(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    let opaque = #"{hover_event:{action:"show_item",id:"test:gear",components:{"test:local":42}}}"#
+    let nested = "\{text:\"inner\",hover_event:\{action:\"show_item\",id:\"test:gear\",components:\{\"!test:local\":\{\},\"test:speed\":7\}\}\}"
+    let child = "\{id:\"test:gear\",components:\{\"test:local\":8,\"minecraft:lore\":[{nested}]\}\}"
+    let patch = "\{\"test:local\":8,\"!test:speed\":\{\},\"test:raw\":{opaque},\"minecraft:custom_data\":{opaque},\"minecraft:bundle_contents\":[{child}]\}"
+    let tip = "\{text:\"gear\",hover_event:\{action:\"show_item\",id:\"test:gear\",count:2,components:{patch}\}\}"
+    let text = "\{translate:\"name\",with:[\{text:\"outer\",extra:[\{text:\"tip\",hover_event:\{action:\"show_text\",value:{tip}\}\}]\}]\}"
+    let visible = text.replace("\"test:local\":8,", "").replace("\"!test:local\":\{\},", "")
+    let input = parse("\{id:\"test:gear\",components:\{\"minecraft:custom_name\":{text}\}\}")!
+    let saved = codecs.stack(input, false) else panic("saved show_item name")
+    let expected = codecs.name_text(parse(visible)!) else panic("visible show_item name")
+    var w = Writer.new()
+    streams.write_stack(some(saved.copy()), Json.Null, regs, mut w)
+    check(w.problem() == none, "write hover item")
+    let packet = play(ClientboundSetCursorItem.id(State.Play), w.into_bytes())
+    var rd = Reader.new(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), none, none)!)
+    check(rd.varint()! == ClientboundSetCursorItem.id(State.Play) and rd.bytes(4)! == [1, 1, 1, 0], "hover stack")
+    check(rd.varint()! == codecs.builtin_id("data_component_type", "minecraft:custom_name")!, "custom name")
+    check(rd.nbt(Accounter.unlimited())!.java_equals(expected) and rd.left() == 0, "only synced hover data without remapping")
+    check(saved.to_snbt().contains("\"test:local\":8") and saved.to_snbt().contains("\"!test:local\"") and reload_stack(some(saved.copy()), codecs) == saved, "saved hover additions and removals")
+
+    let stack = parse("\{id:\"test:gear\",count:2,components:\{\"test:local\":8,\"test:speed\":9,\"minecraft:custom_name\":{text}\}\}")!
+    let shown = codecs.for_tooltip(stack.copy())
+    let name = Component.from_nbt(codecs.component(shown, "minecraft:custom_name")!)!
+    var out = Writer.new()
+    item_display_name(shown, name, none, false).write(mut out)
+    let want = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":9,\"minecraft:custom_name\":{visible}\}\}")!
+    var reader = Reader.new(out.into_bytes())
+    check(reader.nbt(Accounter.unlimited())!.java_equals(item_display_name(want, Component.from_nbt(expected)!, none, false).to_nbt()), "generated name and hover patch")
+    check(codecs.component(stack, "test:local") == some(Nbt.Int(8)), "display leaves the saved patch alone")
+}
+
 fn lock_predicates(codecs: ItemCodecs, streams: Streams, regs: Registries) {
     let opaque = "\{components:\{\"test:local\":42,\"unknown:data\":5\}\}"
     let visible = "\"minecraft:damage\":3,\"test:speed\":200,\"minecraft:custom_data\":{opaque},\"test:raw\":{opaque}"
@@ -1536,6 +1612,7 @@ fn trades(c: ConnHooks, codecs: ItemCodecs, streams: Streams, regs: Registries) 
 
 pub fn main() {
     packets()
+    debug_packets()
     command_ids()
     attributes_and_stats()
     explosions()

@@ -892,10 +892,10 @@ impl Streams {
             Stream.Unit => {},
             Stream.Nbt => w.nbt(value),
             Stream.Decoded(name, _) => {
-                if name == "component minecraft:lock" {
-                    write_predicate(value, PredicatePart.Matcher, r, mut w)
-                } else {
-                    w.nbt(value)
+                match name {
+                    "component minecraft:lock" => write_filtered(value, WirePart.Matcher, r, mut w),
+                    "text" => write_filtered(value, WirePart.Text, r, mut w),
+                    _ => w.nbt(value),
                 }
             },
             Stream.Compound => w.nbt(value),
@@ -1207,7 +1207,7 @@ impl Streams {
                         return
                     }
                     if k == "minecraft:container" or k == "minecraft:bundle_contents" {
-                        write_predicate(m[k], PredicatePart.Contents, r, mut w)
+                        write_filtered(m[k], WirePart.Contents, r, mut w)
                     } else {
                         w.nbt(m[k])
                     }
@@ -1864,9 +1864,23 @@ fn synced_predicate(r: Registries, key: String) -> bool {
     return synced_component(r, key) or network_id(r, "minecraft:data_component_predicate_type", key) != none
 }
 
-// Locks and partial tests send their predicates as NBT, bypassing write_exact and
-// write_patch. Follow only typed fields: custom data can itself have a "components" key.
-enum PredicatePart {
+// Predicates and hover items travel as NBT, bypassing write_exact and write_patch.
+// Only follow codec fields: an opaque payload can itself look like text or an item.
+enum WirePart {
+    Text
+    Hover
+    DialogAction
+    Dialog
+    DialogField
+    Book
+    Page
+    Sign
+    Modifier
+    Display
+    Trim
+    Described
+    Painting
+    Template
     Matcher
     Components
     Predicates
@@ -1877,67 +1891,123 @@ enum PredicatePart {
     Decorations
 }
 
-fn write_predicate(value: Tag, part: PredicatePart, r: Registries, w: mut Writer) {
-    if let ext = r.item_extensions {
-        if not ext.value.components.is_empty() {
-            var wire = value.copy()
-            filter_predicate(mut wire, part, r)
-            w.nbt(wire)
-            return
-        }
-    }
-    w.nbt(value)
+fn has_components(r: Registries) -> bool {
+    let ext = r.item_extensions else return false
+    return not ext.value.components.is_empty()
 }
 
-fn filter_predicate(value: mut Tag, part: PredicatePart, r: Registries) {
+fn write_filtered(value: Tag, part: WirePart, r: Registries, w: mut Writer) {
+    if not has_components(r) {
+        w.nbt(value)
+        return
+    }
+    var wire = value.copy()
+    filter_wire(mut wire, part, r)
+    w.nbt(wire)
+}
+
+/// Filter a server-generated hover template before its display name and patch are copied.
+pub fn tooltip_stack(stack: own Tag, r: Registries) -> Tag {
+    var wire = stack
+    if has_components(r) {
+        filter_wire(mut wire, WirePart.Template, r)
+    }
+    return wire
+}
+
+fn filter_wire(value: mut Tag, part: WirePart, r: Registries) {
     if let Tag.List(entries) = mut value {
         for entry in mut entries {
-            filter_predicate(mut entry, part, r)
+            filter_wire(mut entry, part, r)
         }
         return
     }
     let Tag.Compound(fields) = mut value else return
+    if part == WirePart.Hover and not fields.contains("action") {
+        return
+    }
     var keys = List<String>()
     for (key, _) in fields {
         keys.push(key.copy())
     }
     for key in keys {
-        if (part == PredicatePart.Components and not synced_component(r, key)) or (part == PredicatePart.Predicates and not synced_predicate(r, key)) {
+        if (part == WirePart.Components and not synced_component(r, key)) or (part == WirePart.Predicates and not synced_predicate(r, key)) {
             _ = fields.remove(key)
             continue
         }
         let child = match part {
-            PredicatePart.Matcher => match key {
-                "components" => PredicatePart.Components,
-                "predicates" => PredicatePart.Predicates,
+            WirePart.Text => match key {
+                "extra" | "with" | "separator" | "fallback" => WirePart.Text,
+                "hover_event" => WirePart.Hover,
+                "click_event" => WirePart.DialogAction,
                 _ => continue,
             },
-            PredicatePart.Components => match key {
-                "minecraft:lock" | "minecraft:can_break" | "minecraft:can_place_on" => PredicatePart.Matcher,
-                "minecraft:use_remainder" | "minecraft:sulfur_cube_content" => PredicatePart.Matcher,
-                "minecraft:bundle_contents" | "minecraft:charged_projectiles" => PredicatePart.Matcher,
-                "minecraft:container" => PredicatePart.Slot,
-                "minecraft:pot_decorations" => PredicatePart.Decorations,
+            WirePart.Hover => match text_of(fields["action"]) {
+                "show_item" => if key == "components" { WirePart.Components } else { continue },
+                "show_text" => if key == "value" { WirePart.Text } else { continue },
+                "show_entity" => if key == "name" { WirePart.Text } else { continue },
                 _ => continue,
             },
-            PredicatePart.Predicates => match key {
-                "minecraft:container" | "minecraft:bundle_contents" => PredicatePart.Contents,
+            WirePart.DialogAction => if key == "dialog" { WirePart.Dialog } else { continue },
+            WirePart.Dialog => match key {
+                "title" | "external_title" => WirePart.Text,
+                "dialogs" => WirePart.Dialog,
+                "body" | "inputs" | "action" | "actions" | "exit_action" | "yes" | "no" => WirePart.DialogField,
                 _ => continue,
             },
-            PredicatePart.Contents => if key == "items" { PredicatePart.Collection } else { continue },
-            PredicatePart.Collection => match key {
-                "contains" => PredicatePart.Matcher,
-                "count" => PredicatePart.Count,
+            WirePart.DialogField => match key {
+                "item" => WirePart.Template,
+                "contents" | "label" | "tooltip" | "display" => WirePart.Text,
+                "description" | "options" => WirePart.DialogField,
+                "action" => WirePart.DialogAction,
                 _ => continue,
             },
-            PredicatePart.Count => if key == "test" { PredicatePart.Matcher } else { continue },
-            PredicatePart.Slot => if key == "item" { PredicatePart.Matcher } else { continue },
-            PredicatePart.Decorations => match key {
-                "back" | "left" | "right" | "front" => PredicatePart.Matcher,
+            WirePart.Template => if key == "components" { WirePart.Components } else { continue },
+            WirePart.Matcher => match key {
+                "components" => WirePart.Components,
+                "predicates" => WirePart.Predicates,
+                _ => continue,
+            },
+            WirePart.Components => match key {
+                "minecraft:custom_name" | "minecraft:item_name" | "minecraft:lore" => WirePart.Text,
+                "minecraft:written_book_content" => WirePart.Book,
+                "minecraft:sign_text_front" | "minecraft:sign_text_back" => WirePart.Sign,
+                "minecraft:attribute_modifiers" => WirePart.Modifier,
+                "minecraft:trim" => WirePart.Trim,
+                "minecraft:instrument" | "minecraft:provides_trim_material" | "minecraft:jukebox_playable" => WirePart.Described,
+                "minecraft:painting/variant" => WirePart.Painting,
+                "minecraft:lock" | "minecraft:can_break" | "minecraft:can_place_on" => WirePart.Matcher,
+                "minecraft:use_remainder" | "minecraft:sulfur_cube_content" | "minecraft:bundle_contents" | "minecraft:charged_projectiles" => WirePart.Template,
+                "minecraft:container" => WirePart.Slot,
+                "minecraft:pot_decorations" => WirePart.Decorations,
+                _ => continue,
+            },
+            WirePart.Book => if key == "pages" { WirePart.Page } else { continue },
+            WirePart.Page => if key == "raw" or key == "filtered" { WirePart.Text } else { continue },
+            WirePart.Sign => if key == "messages" or key == "filtered_messages" { WirePart.Text } else { continue },
+            WirePart.Modifier => if key == "display" { WirePart.Display } else { continue },
+            WirePart.Display => if key == "value" { WirePart.Text } else { continue },
+            WirePart.Trim => if key == "material" or key == "pattern" { WirePart.Described } else { continue },
+            WirePart.Described => if key == "description" { WirePart.Text } else { continue },
+            WirePart.Painting => if key == "title" or key == "author" { WirePart.Text } else { continue },
+            WirePart.Predicates => match key {
+                "minecraft:container" | "minecraft:bundle_contents" => WirePart.Contents,
+                _ => continue,
+            },
+            WirePart.Contents => if key == "items" { WirePart.Collection } else { continue },
+            WirePart.Collection => match key {
+                "contains" => WirePart.Matcher,
+                "count" => WirePart.Count,
+                _ => continue,
+            },
+            WirePart.Count => if key == "test" { WirePart.Matcher } else { continue },
+            WirePart.Slot => if key == "item" { WirePart.Template } else { continue },
+            WirePart.Decorations => match key {
+                "back" | "left" | "right" | "front" => WirePart.Template,
                 _ => continue,
             },
         }
-        filter_predicate(mut fields[key], child, r)
+        filter_wire(mut fields[key], child, r)
     }
 }
 
