@@ -2,7 +2,7 @@ module test.cal_1580_effects
 
 import std.crypto.{RsaKey}
 import std.pool.{set_workers, workers}
-import test.cal_1580.{before_delivery, split_players, tagged, with_criteria}
+import test.cal_1580.{before_delivery, player_owner, split_players, tagged, with_criteria}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped}
 
 fn check(good: bool, what: String) {
@@ -362,6 +362,78 @@ fn wind(v: Vanilla, rsa: RsaKey, threads: usize, mixed: bool, tick: i32) -> List
     return results
 }
 
+// The squid is first in West's queue. Only an eligible East head puts it on
+// a worker. With no player credit, only a catalyst draws XP before the ink.
+fn squid_death(v: Vanilla, rsa: RsaKey, threads: usize, worker: bool) -> (i64, i64, f32, i32) {
+    let (made, _) = split_players(v, rsa, "cal1580-squid-{threads}-{worker}")
+    var rig = made
+    rig.server.seed_entities(123124)
+    rig.console("setblock 4 -60 2 sculk_catalyst")
+    rig.tick()
+    // Keep the cursor in air so the first spread cannot spend its charge.
+    rig.console(#"summon squid 4.5 -57 4.5 {NoAI:1b,NoGravity:1b,Health:1f,Air:-19s,last_hurt_by_mob:[I;81,2,3,4],Tags:["dry"]}"#)
+    rig.console(#"summon pig 8 -60 4 {NoAI:1b,UUID:[I;81,2,3,4]}"#)
+    if worker {
+        rig.console("summon pig 1032 -60 4 \{NoAI:1b\}")
+    }
+    let id = tagged(rig, "dry").id
+    let seed = rig.server.living_turn(0, id)!.0
+    rig.clients[0].listening = true
+    rig.tick()
+    let (after, hp, _, _) = rig.server.living_turn(0, id)!
+    let width = rig.server.mob_turn_width(0)
+    check(width == (if worker { 2 } else { 0 }) and hp == 0.0f32, "squid turn: width {width}, health {hp}")
+    let data = answer(mut rig, "data get block 4 -60 2 cursors[0].charge")
+    let charge = i32.parse(data[(data.find(": ") ?? panic(data)) + 2..]) ?? panic(data)
+    let sounds = v.registries.value.find_builtin("sound_event")!
+    let squirt = v.registries.value.builtin[sounds].id_named("entity.squid.squirt")! + 1
+    var pitch = 0.0f32
+    for s in rig.clients[0].sounds {
+        if s.sound.id == squirt {
+            pitch = s.pitch
+        }
+    }
+    check(pitch > 0.0f32 and charge >= 1 and charge <= 3, "squid ink {pitch}, charge {charge}")
+    stopped(mut rig)
+    return (seed, after, pitch, charge)
+}
+
+fn player_redirects(v: Vanilla, rsa: RsaKey, threads: usize) {
+    let (made, _) = split_players(v, rsa, "cal1580-player-redirects-{threads}")
+    var rig = made
+    // The cart turns both shooters on tick four, after the player cut but
+    // before either projectile hits a fireball still owned by East.
+    cart(mut rig, 8, "execute as @a run rotate @s 90 0")
+    let lanes = [("arrow", 3, "East"), ("splash_potion", 6, "East"), ("arrow", 9, "West"), ("splash_potion", 12, "West")]
+    for (kind, z, name) in lanes {
+        rig.console("summon fireball 1030 -57 {z} \{Tags:[\"ball{z}\"]\}")
+        rig.console("summon {kind} 4 -56.5 {z} \{NoGravity:1b,Owner:{player_owner(name)},Tags:[\"shot{z}\"]\}")
+    }
+    rig.tick_n(3)
+    for name in ["West", "East"] {
+        rig.console("rotate {name} 0 0")
+    }
+    for (_, z, _) in lanes {
+        rig.console("tp @e[tag=ball{z}] 6 -57 {z}")
+        rig.console("data merge entity @e[tag=shot{z},limit=1] \{Motion:[3d,0d,0d]\}")
+    }
+    before_delivery(mut rig)
+    for name in ["West", "East"] {
+        let yaw = answer(mut rig, "data get entity {name} Rotation[0]")
+        check(yaw.ends_with("90.0f"), "cart did not turn {name}: {yaw}")
+    }
+    for (_, z, _) in lanes {
+        check(answer(mut rig, "data get entity @e[tag=ball{z},limit=1] Motion").ends_with("[0.0d, 0.0d, 0.0d]"), "early redirect at {z}")
+    }
+    rig.server.barrier()
+    for (kind, z, name) in lanes {
+        let motion = answer(mut rig, "data get entity @e[tag=ball{z},limit=1] Motion")
+        let expected = if name == "East" { "[0.0d, 0.0d, 1.0d]" } else { "[-1.0d, 0.0d, 0.0d]" }
+        check(motion.ends_with(expected), "{threads} {kind} {name}: {motion}")
+    }
+    stopped(mut rig)
+}
+
 fn redirects(v: Vanilla, rsa: RsaKey, threads: usize) {
     let (made, _) = split_players(v, rsa, "cal1580-redirects-{threads}")
     var rig = made
@@ -435,6 +507,10 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     for threads in [1usize, 4usize] {
         set_workers(threads)
+        let control = squid_death(v, rsa, threads, false)
+        let worker = squid_death(v, rsa, threads, true)
+        check(worker == control, "{threads} squid RNG, pitch and charge: {worker} vs {control}")
+        player_redirects(v, rsa, threads)
         impact_clouds(v, rsa, threads)
         for splash in [false, true] {
             skull_order(v, rsa, threads, false, splash)
