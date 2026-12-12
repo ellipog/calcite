@@ -27923,6 +27923,11 @@ impl Network {
         }
         if let s = slot {
             match effect {
+                AreaEffect.Smash(px, pz) => {
+                    var c = self.connections[s].take() else return
+                    self.smash_player(mut c, px, pz)
+                    self.connections[s] = some(c)
+                },
                 AreaEffect.Beat(source, hit) => {
                     let es = self.take_entities(d)
                     let back = self.dragon_beat(es, d, source, hit)
@@ -27970,7 +27975,7 @@ impl Network {
         }
         let es = self.take_entities(d)
         let back = match effect {
-            AreaEffect.PlayerHurt(_, _, _, _) | AreaEffect.MobHit(_) | AreaEffect.Callback(_, _, _) | AreaEffect.Aura(_, _, _) => es,
+            AreaEffect.PlayerHurt(_, _, _, _) | AreaEffect.MobHit(_) | AreaEffect.Smash(_, _) | AreaEffect.Callback(_, _, _) | AreaEffect.Aura(_, _, _) => es,
             AreaEffect.Beat(source, hit) => self.dragon_beat(es, d, source, hit),
             AreaEffect.Potion(by, e, scale, lasting) => self.splash_mob(es, d, by, id, e, scale, lasting.copy()),
             AreaEffect.Water(s, hurts, puts_out) => self.splash_water(es, d, s, hurts, puts_out, some(id)),
@@ -28121,6 +28126,7 @@ impl Network {
         if let regions = mut es.regions {
             regions.value.reconcile(d, self.regions.entity_owners, mut es.list)
             let resistance = attribute_id(String("explosion_knockback_resistance")) ?? 0u32
+            let knockback = attribute_id(String("knockback_resistance")) ?? 0u32
             for slot in self.level_slots(d) {
                 let c = self.connections[slot] else continue
                 let profile = c.profile else continue
@@ -28130,7 +28136,7 @@ impl Network {
                 let id = c.player.entity_id
                 let home = regions.value.homes.get(id) ?? 0
                 let reach = self.player_reach(c, resistance)
-                es.list.area_players.insert(id, AreaPlayer { slot: slot, home: home, uuid: (profile.id.most, profile.id.least), side: self.player_side(c), dead: c.player.entity_data.float(HEALTH) <= 0.0f32, creative: c.player.mode == GameType.Creative, spectator: c.player.mode == GameType.Spectator, reach: reach, darkness: takes_aura(c, DARKNESS, 0, 199), fatigue: takes_aura(c, MINING_FATIGUE, 2, 1199) })
+                es.list.area_players.insert(id, AreaPlayer { slot: slot, home: home, uuid: (profile.id.most, profile.id.least), side: self.player_side(c), dead: c.player.entity_data.float(HEALTH) <= 0.0f32, creative: c.player.mode == GameType.Creative, spectator: c.player.mode == GameType.Spectator, reach: reach, knockback_resistance: c.player.attributes.value(knockback), darkness: takes_aura(c, DARKNESS, 0, 199), fatigue: takes_aura(c, MINING_FATIGUE, 2, 1199) })
             }
             regions.value.players = cut
             regions.value.mob_width = 0
@@ -30579,6 +30585,7 @@ impl Network {
     fn defer_mob_hit(mut self, d: usize, all: mut LevelEntities, id: i32, what: Shown) -> bool {
         let target = match what {
             Shown.Attack(h) => h.0,
+            Shown.Eaten(h) => h.0,
             Shown.Beamed(h) => h.0,
             Shown.Ram(h) => h.0,
             Shown.Charge(t) => t,
@@ -30589,6 +30596,7 @@ impl Network {
         let uuid = all.list.remote_impact(target) else return false
         let at = match what {
             Shown.Attack(h) => some((h.1, h.2, h.3)),
+            Shown.Eaten(h) => some((h.1, h.2, h.3)),
             Shown.Beamed(h) => some((h.2, h.3, h.4)),
             _ => none,
         }
@@ -30621,6 +30629,14 @@ impl Network {
                 self.deliver_strike(hit, d, target, captured)
             },
             Shown.Attack(_) => self.deliver_strike(es, d, target, captured),
+            // An earlier hit in the same batch may have killed the prey.
+            // Only the strike that kills it gets to remove it immediately.
+            Shown.Eaten(_) => if es.list.is_mob(target) and es.list.alive(target) {
+                let hit = self.deliver_strike(es, d, target, captured)
+                self.finish_meal(hit, d, target)
+            } else {
+                es
+            },
             _ => es,
         }
         let after = self.bursts_now(back, d)
@@ -30646,9 +30662,13 @@ impl Network {
         // `doHurtTarget`, then, where that killed it, gone, `remove(KILLED)`.
         self.send_level_events(d)
         let (target, ax, ay, az) = hit
-        var all = self.mob_attack(es, d, id, target, ax, ay, az)
+        let hit_back = self.mob_attack(es, d, id, target, ax, ay, az)
+        return self.finish_meal(hit_back, d, target)
+    }
+
+    fn finish_meal(mut self, all: own LevelEntities, d: usize, target: i32) -> LevelEntities {
         if all.list.is_mob(target) and not all.list.mob(target).living.alive() {
-            all = self.gone_now(all, d, target)
+            return self.gone_now(all, d, target)
         }
         return all
     }
@@ -36197,9 +36217,12 @@ impl Network {
         let them = con.player.entity_id
         let side = mob.allegiance()
         let hit = self.player_side(con)
-        self.smash_players(d, some(side), mob.living.body.id, them, (tx, ty, tz), around, fell)
-        let lf = self.living_facts.take() else return
         var es = self.take_entities(d)
+        self.smash_players(mut es.list, d, side, mob.living.body.id, them, (tx, ty, tz), around, fell)
+        let lf = self.living_facts.take() else {
+            self.put_entities(d, es)
+            return
+        }
         let ids = es.list.find_living(around, them)
         for id in ids {
             // None allied to the mob, `isAlliedTo`, nor a tame animal of the player it hit,
@@ -36273,7 +36296,7 @@ impl Network {
         self.levels[d].level_event(2013, ox, oy, oz, 750)
         self.send_level_events(d)
         let around = hit.bounding_box().inflate(3.5, 3.5, 3.5)
-        self.smash_players(d, some(side), id, target, (hit.x, hit.y, hit.z), around, fell)
+        self.smash_players(mut all.list, d, side, id, target, (hit.x, hit.y, hit.z), around, fell)
         let lf = self.living_facts.take() else return all
         for near in all.list.find_living(around, target) {
             if near == id {
@@ -75776,9 +75799,12 @@ impl Network {
         self.send_level_events_with(d, mut con)
         let around = target.bounding_box().inflate(3.5, 3.5, 3.5)
         let mine = self.player_side(con)
-        self.smash_players(d, some(mine), me, target.id, (target.x, target.y, target.z), around, fell)
-        let lf = self.living_facts.take() else return
         var es = self.take_entities(d)
+        self.smash_players(mut es.list, d, mine, me, target.id, (target.x, target.y, target.z), around, fell)
+        let lf = self.living_facts.take() else {
+            self.put_entities(d, es)
+            return
+        }
         let ids = es.list.find_living(around, target.id)
         for id in ids {
             // None allied to them, `isAlliedTo`, nor a tame animal of what it hit, `isOwnedBy`,
@@ -75821,6 +75847,13 @@ impl Network {
         self.living_facts = some(lf)
     }
 
+    fn smash_player(mut self, c: mut Connection, px: f64, pz: f64) {
+        player_push(mut c, px, f64(0.7f32), pz)
+        let me = c.player.entity_id
+        let (vx, vy, vz) = (c.player.vx, c.player.vy, c.player.vz)
+        self.send(mut c, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+    }
+
     // `MaceItem.knockback` of the players about what a smash hit, the ID `target`, at `at`, in the
     // level `d` (CAL-185): each in it, playing, whose box meets `around`, its box 3.5 larger each
     // way, and who's within 3.5 of it, but what struck it, `attacker` its ID, and it, a
@@ -75829,35 +75862,40 @@ impl Network {
     // their distance, times 0.7 and twice that where what struck fell more than 5 blocks, less
     // their knockback resistance's share, and up 0.7, where that's more than 0, and their motion
     // sent them, `ClientboundSetEntityMotionPacket`.
-    fn smash_players(mut self, d: usize, striker: Allegiance?, attacker: i32, target: i32, at: (f64, f64, f64), around: Aabb, fell: f64) {
-        let (tx, ty, tz) = at
+    fn smash_players(mut self, list: mut Entities, d: usize, striker: Allegiance, attacker: i32, target: i32, at: (f64, f64, f64), around: Aabb, fell: f64) {
+        // Keep slot order, but never consult the live connection for a
+        // remote player, even one outside the splash at the cut.
+        var remote = Map<usize, i32>()
+        if list.sender() != none {
+            for (id, p) in list.area_players {
+                if list.remote_player(id) != none {
+                    remote.insert(p.slot, id)
+                }
+            }
+        }
         for slot in 0..self.connections.len() {
+            if let id = remote.get(slot) {
+                let p = list.area_players[id]
+                if id == attacker or id == target or p.dead or p.spectator or p.reach.flying or striker.allied(p.side) {
+                    continue
+                }
+                let r = p.reach
+                let (px, pz) = smash_impulse(at, around, fell, r.bounds, (r.x, r.y, r.z), p.knockback_resistance) else continue
+                let uuid = p.uuid
+                list.mail_area(id, uuid, AreaEffect.Smash(px, pz))
+                continue
+            }
             if not self.playing(slot) {
                 continue
             }
             let (b, _, _) = self.player_box(slot) else continue
             var c = self.connections[slot].take() else continue
-            let (dx, dy, dz) = (c.player.x - tx, c.player.y - ty, c.player.z - tz)
-            let square = dx * dx + dy * dy + dz * dz
             var reaches = not c.player.removed and c.player.entity_id != attacker and c.player.entity_id != target and c.player.dim == d and c.player.mode != GameType.Spectator
-            reaches = reaches and not (c.player.mode == GameType.Creative and c.player.abilities.flying) and square <= 12.25
-            reaches = reaches and b.intersects(around.min_x, around.min_y, around.min_z, around.max_x, around.max_y, around.max_z)
-            if reaches {
-                if let s = striker {
-                    reaches = not s.allied(self.player_side(c))
-                }
-            }
-            if reaches {
-                let length = square.sqrt()
+            reaches = reaches and not (c.player.mode == GameType.Creative and c.player.abilities.flying)
+            if reaches and not striker.allied(self.player_side(c)) {
                 let resistance = c.player.attributes.value(attribute_id(String("knockback_resistance")) ?? 0)
-                let power = (3.5 - length) * f64(0.7f32) * (if fell > 5.0 { 2.0 } else { 1.0 }) * (1.0 - resistance)
-                if power > 0.0 {
-                    // `Vec3.normalize`, then `scale`.
-                    let (px, pz) = if length < f64(1.0e-5f32) { (0.0, 0.0) } else { (dx / length * power, dz / length * power) }
-                    player_push(mut c, px, f64(0.7f32), pz)
-                    let me = c.player.entity_id
-                    let (vx, vy, vz) = (c.player.vx, c.player.vy, c.player.vz)
-                    self.send(mut c, ClientboundSetEntityMotion { entity_id: me, motion: lp_vec3_bytes(vx, vy, vz) }, State.Play)
+                if let (px, pz) = smash_impulse(at, around, fell, b, (c.player.x, c.player.y, c.player.z), resistance) {
+                    self.smash_player(mut c, px, pz)
                 }
             }
             self.connections[slot] = some(c)
@@ -117490,6 +117528,21 @@ fn target_strength(face: i32, at: (f64, f64, f64)) -> i32 {
 // fall flying.
 fn can_smash(con: Connection) -> bool {
     return con.player.fall > 1.5 and not gliding(con)
+}
+
+// The horizontal push, computed identically for a live player and a frozen one.
+fn smash_impulse(at: (f64, f64, f64), around: Aabb, fell: f64, b: Aabb, pos: (f64, f64, f64), resistance: f64) -> (f64, f64)? {
+    let (dx, dy, dz) = (pos.0 - at.0, pos.1 - at.1, pos.2 - at.2)
+    let square = dx * dx + dy * dy + dz * dz
+    if not (square <= 12.25) or not b.intersects(around.min_x, around.min_y, around.min_z, around.max_x, around.max_y, around.max_z) {
+        return none
+    }
+    let length = square.sqrt()
+    let power = (3.5 - length) * f64(0.7f32) * (if fell > 5.0 { 2.0 } else { 1.0 }) * (1.0 - resistance)
+    if not (power > 0.0) {
+        return none
+    }
+    return if length < f64(1.0e-5f32) { some((0.0, 0.0)) } else { some((dx / length * power, dz / length * power)) }
 }
 
 // `Entity.push` of the living entity `living` by a mace's smash on what's at x, y, z, from `fell`
