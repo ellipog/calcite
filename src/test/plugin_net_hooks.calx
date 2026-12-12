@@ -17,7 +17,7 @@ import nbt.tag.{Tag}
 import pack.resources.{KnownPack}
 import plugin.isolation.{Budget}
 import plugin.loader.{PluginHost, Settings}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_EARLY, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BLOCK, REGISTRY_ITEM, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, Finish, MAX_CHANNEL_NAME, MAX_CLIENT_CHANNELS, NetActions, NetHooks, NetPlugins, Outgoing, PLUGIN_TASK_TIMEOUT_MS, TaskStep, body, connection_handle, split_channels, split_host}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.codec.{Codec}
@@ -32,14 +32,16 @@ import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import registry.registries.{Registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
-import server.access.{Access}
+import server.access.{Access, Named}
 import server.configuration.{Configuration}
 import server.link.{Link}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.play.{World}
 import server.status.{ServerStatus}
+import server.users.{UserCache}
 import std.fs.{remove_dir_all, temp_dir}
 import std.net.{Net, Conn, Event}
+import std.time.{Timestamp}
 import test.login.{forwarded}
 
 fn check(got: String, want: String, what: String) {
@@ -481,7 +483,7 @@ fn network(net: Net, secret: own String? = none) -> Network {
     return Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), World.defaults())
 }
 
-fn connect(with: NetHooks?, host: own PluginHost?, forwarded_name: String? = none) -> Rig {
+fn connect(with: NetHooks?, host: own PluginHost?, forwarded_name: String? = none, startup: bool = false) -> Rig {
     let net = Net.new()!
     var server = network(net, if forwarded_name != none { some(String("proxy")) } else { none })
     if let h = with {
@@ -490,12 +492,25 @@ fn connect(with: NetHooks?, host: own PluginHost?, forwarded_name: String? = non
     if let plugins = host {
         server.install_plugins(plugins)
     }
+    if startup {
+        // As in calcite.run, the cache and wall clock arrive after plugin installation.
+        var users = UserCache.empty()
+        users.add(Named { id: Uuid.new(1, 2), name: "Old" }, 0)
+        // Joining as Steve replaces the cached name for this UUID.
+        users.add(Named { id: GameProfile.offline("Steve").id, name: "Sam" }, 4000000000)
+        server.set_users(users)
+        server.prepare_levels()
+        server.set_clock(Timestamp { unix_ms: 4000000000 })
+    }
     let port = server.listen("127.0.0.1", 0)!
     let conn = net.connect("127.0.0.1", port)!
     var rig = Rig { net: net, server: server, client: Client { conn: conn, codec: Codec.new(), closed: false }, now: 0 }
     rig.settle()
-    let intention = ClientIntention { protocol_version: 778, host_name: "localhost\u{0}FML3\u{0}", port: 25565, intention: ClientIntent.Login }
+    // Only a successful startup lookup lets the plugin replace Status with Login.
+    let intent = if startup { ClientIntent.Status } else { ClientIntent.Login }
+    let intention = ClientIntention { protocol_version: 778, host_name: "localhost\u{0}FML3\u{0}", port: 25565, intention: intent }
     rig.send(packet(intention, State.Handshake))
+    if startup { rig.tick(50) }
     rig.send(packet(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login))
     if let name = forwarded_name {
         var r = Reader.new(rig.client.codec.next()!!)
@@ -556,10 +571,17 @@ fn carried_team(host: own PluginHost) -> PluginHost {
     return rig.server.driver.take()!.host
 }
 
+fn net_players(server: mut Network, expected: i32) {
+    let d = mut server.driver else panic("missing plugin driver")
+    let index = d.host.find("testmod")!
+    let out = d.host.call(index, "directory", SCOPE_NET, Budget.Tick, CALL_KIND_TASK, 0, [])
+    yes(out.code() == expected, "net directory: got {out.code()}, expected {expected}")
+}
+
 /// Exercise a loader-backed configuration task through the real socket and packet loop.
 pub fn loaded_tcp(host: own PluginHost) {
     let after_restart = carried_team(host)
-    var rig = connect(none, some(forwarded_directory(after_restart)))
+    var rig = connect(none, some(forwarded_directory(after_restart)), none, true)
     opening(mut rig, some(String("testmod:handshake")))
     check(rig.client.next(), payload("testmod:handshake", "hello"), "loaded task's question")
     check(rig.client.next(), "nothing", "waiting for the loaded task")
@@ -589,6 +611,7 @@ pub fn loaded_tcp(host: own PluginHost) {
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access)
     // Finish and the first command arrive together, before the next global tick.
+    net_players(mut rig.server, 0)
     let command = packet(ServerboundChatCommand { command: "gamemode creative" }, State.Play)
     var burst = rig.client.codec.encode(packet(ServerboundFinishConfiguration {}, State.Configuration))!
     burst.extend(rig.client.codec.encode(command.copy())!)
@@ -620,9 +643,12 @@ pub fn loaded_tcp(host: own PluginHost) {
         }
     }
     yes(team and tab and denied and levels == [4, 0], "live join: team {team}, tab {tab}, denied {denied}, levels {levels}")
+    // The join saw Steve, but net callbacks still see only the offline Sam.
+    net_players(mut rig.server, 0)
     // A global tick grants level 2 in survival. The same command now succeeds,
     // and the next tick sees creative in the live directory and clears the grant.
     rig.tick(50)
+    net_players(mut rig.server, 1)
     rig.send(command)
     rig.tick(50)
     var changed = false
