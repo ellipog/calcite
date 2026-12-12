@@ -446,3 +446,13 @@ The chunk stage a worldgen invocation works on. 40 bytes, aligned to 8.
 | `height` | `i32` | 28 | The world's height in blocks. |
 | `stage` | `u32` | 32 | The `WorldgenStage`. |
 | `reserved` | `u32` | 36 | Zero. |
+
+### Abilities
+
+A player's abilities, as vanilla keeps them and sends them in its player abilities packet. 12 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Bits: 1 invulnerable, 2 flying, 4 may fly, 8 builds instantly (creative). |
+| `fly_speed` | `f32` | 4 | Flying speed; vanilla's default is 0.05. |
+| `walk_speed` | `f32` | 8 | Walking speed; vanilla's default is 0.1. |
