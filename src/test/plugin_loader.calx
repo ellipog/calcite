@@ -12,8 +12,9 @@
 module test.plugin_loader
 
 import java.uuid.{Uuid as ProfileId}
+import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag, put_byte_array_entry, put_entry}
-import plugin.abi_v1.{STATUS_OUT_OF_REGION}
+import plugin.abi_v1.{STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
 import server.access.{Named}
 import server.users.{UserCache}
 import java.properties.{Properties}
@@ -675,6 +676,7 @@ fn player_lookups() {
     h.end()
     bindings.subject = none
     bindings.net_players = bindings.online.take()
+    bindings.net_profiles = bindings.profiles.take()
     _ = h.attach(bindings)
     let net = h.begin(SCOPE_NET, false, [])
     check(host.player_by_name(net, "Steve", mut found) == STATUS_OK and found.raw == steve, "net directory")
@@ -712,9 +714,16 @@ fn padded_message(size: usize) -> List<u8> {
     return data
 }
 
+fn message_nbt(snbt: String) -> List<u8> {
+    var bytes = List<u8>()
+    parse_compound(snbt)!.write_any(mut bytes)!
+    return bytes
+}
+
 fn player_messages() {
     let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
     var bindings = Bindings.empty(none)
+    bindings.prepare_text()
     var h = HostBox.new("chat", CAPS_GRANTED, FEATURES_ALL)
     _ = h.attach(bindings)
     let early = h.begin(SCOPE_REGION, false, [])
@@ -737,29 +746,43 @@ fn player_messages() {
     let state = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
     host = h.wasm_host()
-    check(host.player_send(ctx, AbiHandle { raw: player }, hello, false) == STATUS_OK, "a chat line")
-    check(host.player_send(ctx, AbiHandle { raw: player }, hello, true) == STATUS_OK, "a hotbar line")
-    check(host.player_send(ctx, AbiHandle { raw: player }, [1, 2, 3], false) == STATUS_BAD_ARGUMENT, "not a text component")
+    let target_player = AbiHandle { raw: player }
+    check(host.player_send(ctx, target_player, [255], false) == STATUS_BAD_LAYOUT, "unknown NBT tag")
+    check(host.player_send(ctx, target_player, [8, 0, 1], true) == STATUS_BAD_LAYOUT, "truncated NBT")
+    check(host.player_send(ctx, target_player, [1, 2, 3], false) == STATUS_BAD_LAYOUT, "trailing byte after byte tag")
+    check(host.player_send(ctx, target_player, [1, 2], false) == STATUS_BAD_ARGUMENT, "byte tag is not a component")
     var trailing = hello.copy()
     trailing.push(0)
-    check(host.player_send(ctx, AbiHandle { raw: player }, trailing, false) == STATUS_BAD_ARGUMENT, "trailing NBT")
+    check(host.player_send(ctx, target_player, trailing, false) == STATUS_BAD_LAYOUT, "trailing NBT")
+    let flags = message_nbt(#"{nbt:"a",storage:"rig:s",interpret:1b,plain:1b}"#)
+    let selector = message_nbt(#"{type:"selector",selector:"@q"}"#)
+    check(host.player_send(ctx, target_player, flags, false) == STATUS_BAD_ARGUMENT, "incompatible NBT text flags")
+    check(host.player_send(ctx, target_player, selector, true) == STATUS_BAD_ARGUMENT, "invalid selector")
     check(host.player_send(ctx, remote, hello, true) == STATUS_OUT_OF_REGION, "remote hotbar")
     check(host.player_send(ctx, other_world, hello, false) == STATUS_OUT_OF_REGION, "same region number in another world")
     check(host.player_send(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), hello, false) == STATUS_STALE_HANDLE, "an earlier session")
+    let styled = message_nbt(#"{text:"hello",color:"red",ignored:1b}"#)
+    check(host.player_send(ctx, target_player, hello, false) == STATUS_OK, "a chat line")
+    check(host.player_send(ctx, target_player, styled, true) == STATUS_OK, "a styled hotbar line")
     let queued = collect_effects(state, true).players
-    check(queued == [PlayerChange.Send(player, hello.copy(), false), PlayerChange.Send(player, hello.copy(), true)], "only the valid messages are queued")
+    let red = component_bytes(Component.literal("hello").colored("red"))
+    check(queued == [PlayerChange.Send(player, hello.copy(), false), PlayerChange.Send(player, red, true)], "queue only the checked messages")
     h.end()
     _ = h.attach(bindings)
     let budget = h.begin(SCOPE_REGION, false, [])
-    let target_player = AbiHandle { raw: player }
     check(host.player_send(budget, target_player, padded_message(MAX_PAYLOAD + 1), false) == STATUS_BAD_ARGUMENT, "oversized text")
+    var malformed = padded_message(MAX_PAYLOAD - 1)
+    malformed.push(0)
+    check(host.player_send(budget, target_player, malformed, false) == STATUS_BAD_LAYOUT, "rejected full payload costs no budget")
     let full = padded_message(MAX_PAYLOAD)
+    check(full.len() == MAX_PAYLOAD, "exact payload limit")
     for _ in 1usize..(EFFECT_BYTES / MAX_PAYLOAD) {
         check(host.player_send(budget, target_player, full, true) == STATUS_OK, "maximum payload")
     }
     check(host.player_send(budget, target_player, full, false) == STATUS_BUDGET_EXCEEDED, "chat and overlays share the effect budget")
     check(host.player_send(budget, target_player, hello, false) == STATUS_OK, "a smaller message still fits")
-    _ = collect_effects(state, false)
+    let sent = collect_effects(state, true).players
+    check(sent.len() == EFFECT_BYTES / MAX_PAYLOAD, "only successful sends consume the budget and stage effects")
     h.end()
     bindings.region = 0
     _ = h.attach(bindings)
