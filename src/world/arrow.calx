@@ -71,6 +71,8 @@ pub const DISALLOWED: i32 = 0
 pub const ALLOWED: i32 = 1
 pub const CREATIVE_ONLY: i32 = 2
 
+const REVERSE: f64 = -0.2 * 0.5
+
 /// How many ticks an arrow lies in the ground before it's gone, `tickDespawn`.
 pub const ARROW_LIFE: i32 = 1200
 
@@ -141,14 +143,15 @@ pub struct ArrowHit {
     pub player: bool
 }
 
-// One collision can queue several hits. Keep their inputs, not a second
-// writable arrow: piercing history, motion and random draws stay live.
+// Only earlier hits in this collision can change the queued attack. The live
+// arrow keeps its own motion, piercing history and random draws.
 pub struct ArrowAttack {
     pub owner: (i64, i64)?
     pub owner_id: i32? = none
     pub owner_aim: Aim? = none
     pub direct: LootEntity
     pub aim: Aim
+    pub rotation: (f32, f32)
     pub weapon: Tag?
     pub damage: f64
     pub crit: bool
@@ -157,6 +160,21 @@ pub struct ArrowAttack {
     pub duration: i32
     pub silent: bool
     pub sound: String
+}
+
+impl ArrowAttack {
+    fn bounce(mut self, turn: f32) -> (f64, f64, f64) {
+        let (x, y, z) = (self.direct.moved_x * REVERSE, self.direct.moved_y * REVERSE, self.direct.moved_z * REVERSE)
+        self.direct.moved_x = x
+        self.direct.moved_y = y
+        self.direct.moved_z = z
+        self.rotation.0 += turn
+        if let Tag.Compound(fields) = mut self.direct.data {
+            fields.insert(String("Motion"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+            fields.insert(String("Rotation"), Tag.List([Tag.Float(self.rotation.0), Tag.Float(self.rotation.1)]))
+        }
+        return (x, y, z)
+    }
 }
 
 /// The block a projectile struck, which its level deals, `onProjectileHit` (CAL-159, CAL-491):
@@ -975,7 +993,7 @@ impl Arrow {
 
     pub fn attack(self, aim: Aim) -> ArrowAttack {
         let direct = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), some(self.item.copy()))
-        return ArrowAttack { owner: self.owner, direct: direct, aim: aim, weapon: self.weapon.copy(), damage: self.base_damage, crit: self.crit(), pierce: self.pierce(), burns: self.body.fire > 0, duration: self.duration, silent: self.silent(), sound: self.sound.copy() }
+        return ArrowAttack { owner: self.owner, direct: direct, aim: aim, rotation: (self.body.y_rot, self.body.x_rot), weapon: self.weapon.copy(), damage: self.base_damage, crit: self.crit(), pierce: self.pierce(), burns: self.body.fire > 0, duration: self.duration, silent: self.silent(), sound: self.sound.copy() }
     }
 
     /// The damage its hit on the entity `id` deals, `onHitEntity` up to the hurt, `damage` its
@@ -1020,10 +1038,11 @@ impl Arrow {
     /// tenth as fast the other way, and nearly stopped, gone. Whether it then drops itself, where
     /// it may be picked up by anyone, `spawnAtLocation`.
     pub fn struck(mut self, hurt: bool, sounds: mut List<EntitySound>) -> bool {
-        return self.struck_with(hurt, mut sounds, none)
+        var captured: Box<ArrowAttack>? = none
+        return self.struck_with(hurt, mut sounds, mut captured)
     }
 
-    pub fn struck_with(mut self, hurt: bool, sounds: mut List<EntitySound>, captured: Box<ArrowAttack>?) -> bool {
+    pub fn struck_with(mut self, hurt: bool, sounds: mut List<EntitySound>, captured: mut Box<ArrowAttack>?) -> bool {
         if self.trident {
             // `ThrownTrident.onHitEntity`'s end (CAL-200): hurt or not, its hit heard at pitch 1,
             // and turned back, `deflect(REVERSE)` by 0.02, 0.2 and 0.02, half round and up to 20
@@ -1049,8 +1068,14 @@ impl Arrow {
             }
             return false
         }
-        self.turn_back()
-        let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
+        let turn = self.reverse()
+        // Apply the same reversal to the collision's motion, not a new
+        // snapshot of a projectile that commands could have edited.
+        let (vx, vy, vz) = if let shot = mut captured {
+            shot.value.bounce(turn)
+        } else {
+            (self.body.vx, self.body.vy, self.body.vz)
+        }
         if vx * vx + vy * vy + vz * vz < 1.0e-7 {
             self.body.removed = true
             return self.pickup == ALLOWED
@@ -1063,13 +1088,17 @@ impl Arrow {
     /// and up to 20 degrees more, drawn, a tenth as fast the other way, and sent again,
     /// `needsSync`. Its owner stays its owner.
     pub fn turn_back(mut self) {
+        _ = self.reverse()
+    }
+
+    fn reverse(mut self) -> f32 {
         let turn = 170.0f32 + self.body.random.next_float() * 20.0f32
-        let back = -0.2 * 0.5
-        self.body.vx = self.body.vx * back
-        self.body.vy = self.body.vy * back
-        self.body.vz = self.body.vz * back
+        self.body.vx = self.body.vx * REVERSE
+        self.body.vy = self.body.vy * REVERSE
+        self.body.vz = self.body.vz * REVERSE
         self.body.y_rot = self.body.y_rot + turn
         self.body.needs_sync = true
+        return turn
     }
 
     // `playSound` of its hit sound, at full volume, its pitch drawn whether it's heard or not.

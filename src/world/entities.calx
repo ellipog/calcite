@@ -655,7 +655,7 @@ pub enum AreaEffect {
     Smash(f64, f64)
     Callback(i32, (i64, i64), Box<Shown>)
     Beat(i32, Beat)
-    Aura(i32?, ActiveEffect, bool?)
+    Aura(LootEntity?, ActiveEffect, bool?)
     Rocket(RocketBurst, (i32, f64, f64, f32), bool)
     Falling(Damage, f32, LootEntity)
     Thunder(i32)
@@ -1371,7 +1371,7 @@ impl Entities {
     }
 
     // These two auras use distance to the player's feet, not box overlap.
-    pub fn remote_aura(mut self, at: (f64, f64, f64), radius: f64, side: Allegiance?, source: i32?, effect: ActiveEffect, silent: bool?) -> List<usize> {
+    pub fn remote_aura(mut self, at: (f64, f64, f64), radius: f64, side: Allegiance?, source: LootEntity?, effect: ActiveEffect, silent: bool?) -> List<usize> {
         var skip = List<usize>()
         var reached = List<(i32, (i64, i64))>()
         for (id, p) in self.area_players {
@@ -1387,7 +1387,7 @@ impl Entities {
             }
         }
         for (id, uuid) in reached {
-            self.mail_area(id, uuid, AreaEffect.Aura(source, effect.copy(), silent))
+            self.mail_area(id, uuid, AreaEffect.Aura(source.copy(), effect.copy(), silent))
         }
         return skip
     }
@@ -15101,26 +15101,72 @@ impl Entities {
         }
     }
 
+    // A cloud can expire on its first dose. Merge local and remote candidates
+    // in section order, retaining the cut's arrival order within each section.
+    fn cloud_order(self, b: Aabb, except: i32) -> List<i32> {
+        var local = self.found(b, except, 8 | PLAYERS)
+        if self.at.reader == none or self.commanding {
+            return local
+        }
+        let remote = self.found_in(b, except, 8 | PLAYERS, self.cut_chunks, self.cut_sections, true)
+        if local.is_empty() {
+            return remote
+        }
+        if remote.is_empty() {
+            return local
+        }
+        let split = local.len()
+        local.extend(remote)
+        var order = List<(i64, usize, i32)>()
+        var ranks = Map<i32, usize>()
+        var last: i64? = none
+        for (n, id) in local.enumerate() {
+            let key = if n < split {
+                self.section_of[id]
+            } else if let p = self.area_players.find(id) {
+                section_key(p.reach.x, p.reach.y, p.reach.z)
+            } else {
+                let (x, y, z, _) = self.place_at(id) else continue
+                section_key(x, y, z)
+            }
+            // New local arrivals follow the original occupants.
+            if last != some(key) {
+                last = some(key)
+                ranks.clear()
+                if let cut = self.cut_sections.find(key) {
+                    for (i, other) in cut.enumerate() {
+                        ranks.insert(other, i)
+                    }
+                }
+            }
+            let rank = ranks.get(id) ?? (ranks.len() + n)
+            order.push((key, rank, id))
+        }
+        order.sort()
+        var out = List<i32>()
+        for (_, _, id) in order {
+            out.push(id)
+        }
+        return out
+    }
+
     // The living things in the cloud `c`'s box, as `getEntitiesOfClass(LivingEntity)` finds them
-    // for its pass (D529): the mobs whose boxes meet it, as `found` finds them, then the players of
-    // `players` whose boxes do, but spectators, `NO_SPECTATORS`; each one the cloud may dose where
+    // for its pass (D529): mobs and players but spectators; each one the cloud may dose where
     // potions take it, not dying, `isAffectedByPotions`, and one of `effects` can affect it,
     // `canBeAffected`, as each can a player. Armor stands, which potions don't take, it never may.
     fn cloud_near(self, c: EffectCloud, effects: List<ActiveEffect>, lf: LivingFacts, players: List<Follower>) -> List<Breather> {
         let b = c.body.bounding_box()
         var out = List<Breather>()
-        // `getEntitiesOfClass(LivingEntity, box)`: the players among the mobs, in their sections'
-        // order (CAL-462), spectators left out.
-        var ids = self.found(b, c.body.id, 8 | PLAYERS)
-        for (_, r) in self.remote_area(b, c.body.id, AreaTargets.Living) {
-            if r.kind == 0 {
-                out.push(Breather { id: r.id, x: r.x, z: r.z, player: true, takes: true })
-            } else if r.kind == 8 and self.at.contains(r.id) {
-                ids.push(r.id)
-            }
-        }
-        for id in ids {
+        for id in self.cloud_order(b, c.body.id) {
             if self.players_in.contains(id) {
+                if self.remote_player(id) != none {
+                    let p = self.area_players[id]
+                    let r = p.reach
+                    if not p.spectator and not p.dead and r.bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                        out.push(Breather { id: id, x: r.x, z: r.z, player: true, takes: true })
+                    }
+                    continue
+                }
                 for pl in players {
                     if pl.id != id or pl.spectator {
                         continue

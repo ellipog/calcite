@@ -19560,12 +19560,17 @@ impl Network {
     // `effect_source_in` of the entity a projectile `id` doses with, `getEffectSource` (CAL-755):
     // its owner, `owner`, where it has one, else itself, as loot reads it where it's still among
     // `list`, else as it was as it hit, `gone`.
-    fn thrown_effect_source(mut self, d: usize, list: Entities, owner: i32?, id: i32, gone: own LootEntity, con: Connection) -> LootEntity? {
+    fn thrown_effect_source(mut self, d: usize, list: Entities, owner: Shooter?, id: i32, gone: own LootEntity, con: Connection) -> LootEntity? {
         if not wants_effect_source(con) {
             return none
         }
         if let o = owner {
-            return self.effect_source_in(d, list, o, con)
+            if let seen = o.loot {
+                if seen.frozen {
+                    return some(seen.copy())
+                }
+            }
+            return self.effect_source_in(d, list, o.id, con)
         }
         return some(level_looted(list, id) ?? gone)
     }
@@ -27996,8 +28001,7 @@ impl Network {
                 },
                 AreaEffect.Aura(source, e, silent) => {
                     var con = self.connections[s].take() else return
-                    let from = if let by = source { self.effect_source(d, by, con) } else { none }
-                    _ = self.effect_player(mut con, e, from)
+                    _ = self.effect_player(mut con, e, source)
                     if let quiet = silent {
                         self.send(mut con, ClientboundGameEvent { event: 10u8, param: if quiet { 0.0f32 } else { 1.0f32 } }, State.Play)
                     }
@@ -30799,7 +30803,7 @@ impl Network {
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
     fn shown_shot(mut self, es: own LevelEntities, d: usize, id: i32, hits: List<ArrowHit>, shot: Box<ArrowAttack>?) -> LevelEntities {
         self.send_level_events(d)
-        return self.arrow_hits(es, d, id, hits, shot)
+        return self.arrow_hits(es, d, id, hits, shot.copy())
     }
 
     // `show_one`'s `Shown.Stabbed`, in a function of its own, so its locals aren't in a debug
@@ -35601,6 +35605,19 @@ impl Network {
         return (self.mob_back(d, mob), affected)
     }
 
+    // The source may be gone or have different predicate data by the barrier.
+    // Darkness from a shrieker has no entity source.
+    fn queue_aura(mut self, d: usize, at: (f64, f64, f64), radius: f64, side: Allegiance?, id: i32?, effect: ActiveEffect, silent: bool?) -> List<usize> {
+        if self.entities[d] == none or self.entities[d]!.list.sender() == none {
+            return List<usize>()
+        }
+        var es = self.take_entities(d)
+        let source = if let by = id { some(self.freeze_listed(d, es.list, by)) } else { none }
+        let skip = es.list.remote_aura(at, radius, side, source, effect, silent)
+        self.put_entities(d, es)
+        return skip
+    }
+
     // An elder guardian's mining fatigue, `ElderGuardian.customServerAiStep` (CAL-200), as
     // `MobEffectUtil.addEffectToPlayersAround` gives it: the players of the level `d` in survival
     // or adventure mode, not allied to it, `side`, `isAlliedTo` (CAL-517), closer than 50 to
@@ -35609,7 +35626,7 @@ impl Network {
     // each sent the elder's game event, 10, at 1, or 0 where it's silent.
     fn elder_fatigue(mut self, d: usize, id: i32, at: (f64, f64, f64, bool), side: Allegiance?) {
         let (x, y, z, silent) = at
-        let skip = if let es = mut self.entities[d] { es.list.remote_aura((x, y, z), 50.0, side, some(id), ActiveEffect.new(MINING_FATIGUE, 6000, 2), some(silent)) } else { List<usize>() }
+        let skip = self.queue_aura(d, (x, y, z), 50.0, side, some(id), ActiveEffect.new(MINING_FATIGUE, 6000, 2), some(silent))
         var given = List<usize>()
         for slot in self.level_slots(d) {
             if skip.contains(slot) {
@@ -36547,8 +36564,9 @@ impl Network {
     // (CAL-159): each dealt in turn, `arrow_hit`, while the arrow `id` is still here, then its
     // `PROJECTILE_LAND` at the hit, made by it (CAL-275), after its removal where the hit discarded
     // it (CAL-1231).
-    fn arrow_hits(mut self, es: own LevelEntities, d: usize, id: i32, hits: List<ArrowHit>, captured: Box<ArrowAttack>?) -> LevelEntities {
+    fn arrow_hits(mut self, es: own LevelEntities, d: usize, id: i32, hits: List<ArrowHit>, pending: own Box<ArrowAttack>?) -> LevelEntities {
         var all = es
+        var captured = pending
         for i in 0..hits.len() {
             let h = hits[i]
             var a = all.list.lend_arrow(id) else return all
@@ -36584,7 +36602,7 @@ impl Network {
             let made = EventSource { id: id, uuid: some(a.body.uuid), owner: owner }
             let at = (h.x, h.y, h.z)
             let previous = all.list.observed_cause()
-            all = self.arrow_hit(all, d, a, h, captured)
+            all = self.arrow_hit(all, d, a, h, mut captured)
             all.list.observe_cause(previous)
             // Discarded by its hit, `onHitEntity`'s `discard`, its removal sent then, before
             // `onHit` posts its `PROJECTILE_LAND` (CAL-1231).
@@ -36671,7 +36689,7 @@ impl Network {
     // post-attack effects are done, `arrow_post_attack` (CAL-159), and a tipped arrow's effects
     // given them, `arrow_effects` (D513); then what it killed kept and its owner's
     // `KILLED_BY_ARROW`, `arrow_killed` (CAL-164).
-    fn arrow_hit(mut self, es: own LevelEntities, d: usize, arrow: own Arrow, h: ArrowHit, captured: Box<ArrowAttack>?) -> LevelEntities {
+    fn arrow_hit(mut self, es: own LevelEntities, d: usize, arrow: own Arrow, h: ArrowHit, captured: mut Box<ArrowAttack>?) -> LevelEntities {
         var a = arrow
         let shot = if let frozen = captured { frozen.value.copy() } else { a.attack(aim_of(a.body)) }
         // A redirectable projectile it hit sent on first, `onRedirectProjectile`, by what
@@ -36979,9 +36997,19 @@ impl Network {
         var b = all.list.lend_arrow(id) else return all
         if kindled {
             b.kindle()
+            if let next = mut captured {
+                next.value.burns = true
+                next.value.direct.on_fire = true
+            }
         }
         var sounds = List<EntitySound>()
-        let drops = b.struck_with(hurt, mut sounds, captured)
+        let drops = b.struck_with(hurt, mut sounds, mut captured)
+        if not hurt and not trident {
+            if let next = mut captured {
+                let (yaw, pitch) = next.value.rotation
+                next.value.aim.look = view_vector(pitch, yaw)
+            }
+        }
         let (x, y, z) = (b.body.x, b.body.y, b.body.z)
         let dropped = b.item.copy()
         all.list.give_back_arrow(b)
@@ -39314,7 +39342,7 @@ impl Network {
     // `d` in survival or adventure mode, not allied to the source, `isAlliedTo` (CAL-517), within
     // `radius` who hasn't darkness, or has it weaker or ending within 199 ticks.
     fn darken_around(mut self, d: usize, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?) {
-        let skip = if let es = mut self.entities[d] { es.list.remote_aura(at, radius, source, by, darkness_effect(), none) } else { List<usize>() }
+        let skip = self.queue_aura(d, at, radius, source, by, darkness_effect(), none)
         for slot in self.level_slots(d) {
             if skip.contains(slot) {
                 continue
@@ -45159,11 +45187,7 @@ impl Network {
                     if let slot = self.slot_of_entity(target) {
                         if let hit = self.connections[slot].take() {
                             var c = hit
-                            let owner = match by {
-                                some(o) => some(o.id),
-                                none => none,
-                            }
-                            let from = self.thrown_effect_source(d, all.list, owner, s.id, s.loot.copy() ?? gone_looted(String("minecraft:wither_skull"), some((s.x, s.y, s.z)), s.name.copy()), c)
+                            let from = self.thrown_effect_source(d, all.list, by, s.id, s.loot.copy() ?? gone_looted(String("minecraft:wither_skull"), some((s.x, s.y, s.z)), s.name.copy()), c)
                             _ = self.effect_player(mut c, ActiveEffect.new(WITHER, 20 * seconds, 1), from)
                             self.connections[slot] = some(c)
                         }
@@ -45285,10 +45309,6 @@ impl Network {
         var all = es
         let by = self.shooter_of(d, all.list, s.owner)
         if let target = s.target {
-            let owner = match by {
-                some(o) => some(o.id),
-                none => none,
-            }
             let (back, hurt) = self.fireball_hurts_by(all, d, s.copy(), target, by, 4.0f32, false, "minecraft:shulker_bullet", "mob_projectile", 1)
             all = back
             if not hurt {
@@ -45324,7 +45344,7 @@ impl Network {
                 if let held = self.connections[slot].take() {
                     var con = held
                     // From its owner, or itself where it has none (CAL-755).
-                    let from = self.thrown_effect_source(d, all.list, owner, s.id, s.loot.copy() ?? gone_looted(String("minecraft:shulker_bullet"), some((s.x, s.y, s.z)), s.name.copy()), con)
+                    let from = self.thrown_effect_source(d, all.list, by, s.id, s.loot.copy() ?? gone_looted(String("minecraft:shulker_bullet"), some((s.x, s.y, s.z)), s.name.copy()), con)
                     _ = self.effect_player(mut con, levitation, from)
                     self.connections[slot] = some(con)
                 }
@@ -45824,16 +45844,11 @@ impl Network {
                 if wants_effect_source(con) {
                     let es = self.take_entities(d)
                     // Its owner, them where they threw it, whose connection's out of its slot.
-                    var owner: i32? = none
+                    var owner: Shooter? = none
                     if s.kind != "minecraft:area_effect_cloud" {
-                        if let o = self.shooter_of(d, es.list, s.owner) {
-                            owner = some(o.id)
-                        } else if let (most, least) = s.owner {
-                            if let p = con.profile {
-                                if p.id.most == most and p.id.least == least {
-                                    owner = some(con.player.entity_id)
-                                }
-                            }
+                        owner = self.shooter_of(d, es.list, s.owner)
+                        if owner == none and mine_of(con, s.owner) {
+                            owner = some(Shooter { id: con.player.entity_id })
                         }
                     }
                     from = self.thrown_effect_source(d, es.list, owner, s.id, s.loot.copy() ?? gone_looted(s.kind.copy(), some((s.x, s.y, s.z)), s.name.copy()), con)

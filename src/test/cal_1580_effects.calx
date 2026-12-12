@@ -1,0 +1,146 @@
+module test.cal_1580_effects
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.cal_1580.{before_delivery, split_players, tagged, with_criteria}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The second hit sees the first hit's reversal, not the command's new motion.
+fn bounced(v: Vanilla, rsa: RsaKey, threads: usize) {
+    let (made, _) = split_players(v, rsa, "cal1580-bounce-{threads}")
+    var rig = made
+    for x in [4, 1028] {
+        rig.console("summon pig {x}.5 -60 0.5 \{NoAI:1b,Invulnerable:1b\}")
+        rig.console("summon pig {x}.5 -60 2.5 \{NoAI:1b,Tags:[\"tail{x}\"]\}")
+        rig.console("summon arrow 10 -54 5 \{Tags:[\"shot{x}\"],PierceLevel:2b,damage:1d\}")
+    }
+    rig.tick()
+    for x in [4, 1028] {
+        rig.console("tp @e[tag=shot{x}] {x}.5 -59.5 -1.0")
+        rig.console("data merge entity @e[tag=shot{x},limit=1] \{Motion:[0d,0d,4.5d]\}")
+    }
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, tagged(rig, "tail1028").id)!.1 == 10.0f32, "early bounce")
+    rig.console(#"data merge entity @e[tag=shot1028,limit=1] {Motion:[2d,0d,0d],damage:7d}"#)
+    rig.server.barrier()
+    for x in [4, 1028] {
+        let hp = rig.server.living_turn(0, tagged(rig, "tail{x}").id)!.1
+        let motion = answer(mut rig, "data get entity @e[tag=tail{x},limit=1] Motion[2]")
+        let dz = f64.parse(motion[(motion.find(": ") ?? panic(motion)) + 2..motion.len() - 1])!
+        check(hp == 9.0f32 and (dz + 0.4).abs() < 0.001, "{threads} bounce at {x}: hp {hp}, {motion}")
+    }
+    stopped(mut rig)
+}
+
+fn last_dose(v: Vanilla, rsa: RsaKey, threads: usize, mixed: bool) {
+    let (made, players) = split_players(v, rsa, "cal1580-dose-{threads}-{mixed}")
+    var rig = made
+    // West's pig is one section earlier. East was in the section before its pig.
+    for x in [0, 1024] {
+        let pig = if x == 0 { -0.5 } else { 1025.5 }
+        let start = if mixed { f64(1034 - x) } else { pig }
+        rig.console("summon pig {start} -60 0.5 \{NoAI:1b,Tags:[\"pig{x}\"]\}")
+        rig.console("summon area_effect_cloud {1034 - x} -54 5 \{Tags:[\"dose{x}\"],Age:3,WaitTime:0,Radius:2f,RadiusOnUse:-2f,potion_contents:\{potion:\"minecraft:harming\"\}\}")
+    }
+    rig.tick()
+    for x in [0, 1024] {
+        if mixed {
+            let pig = if x == 0 { -0.5 } else { 1025.5 }
+            rig.console("tp @e[tag=pig{x}] {pig} -60 0.5")
+        }
+        rig.console("tp @e[tag=dose{x}] {x}.5 -60 0.5")
+    }
+    before_delivery(mut rig)
+    for (x, player) in [(0, players[0]), (1024, players[1])] {
+        let pig = rig.server.living_turn(0, tagged(rig, "pig{x}").id)!.1
+        check(rig.server.living_turn(0, player)!.1 == 20.0f32 and (pig < 10.0f32) == (mixed and x == 0), "wrong dose before barrier at {x}, mixed={mixed}")
+    }
+    rig.server.barrier()
+    for (x, player) in [(0, players[0]), (1024, players[1])] {
+        let hp = rig.server.living_turn(0, player)!.1
+        let pig = rig.server.living_turn(0, tagged(rig, "pig{x}").id)!.1
+        check((hp < 20.0f32) == (x == 1024) and (pig < 10.0f32) == (x == 0), "{threads} dose at {x}, mixed={mixed}: player {hp}, pig {pig}")
+    }
+    stopped(mut rig)
+}
+
+fn awarded(rig: mut Rig, player: str) -> bool {
+    return answer(mut rig, "execute if entity @a[name={player},advancements=\{test:source=true\}]").contains("Test passed")
+}
+
+fn thrown(v: Vanilla, rsa: RsaKey, threads: usize, kind: str) {
+    let (made, _) = split_players(v, rsa, "cal1580-effect-{kind}-{threads}")
+    var rig = made
+    for x in [0, 1024] {
+        let item = if kind == "splash_potion" { #",Item:{id:"minecraft:splash_potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:swiftness"}}}"# } else { "" }
+        rig.console("summon armor_stand {x + 6} -60 5 \{UUID:[I;82,2,3,{x}],Tags:[\"caster\",\"owner{x}\"]\}")
+        rig.console("summon {kind} {x + 10} -54 5 \{Owner:[I;82,2,3,{x}],Tags:[\"shot{x}\"]{item}\}")
+    }
+    rig.tick()
+    for x in [0, 1024] {
+        rig.console("tp @e[tag=shot{x}] {1025 - x}.5 -59 0.5")
+        rig.console("data merge entity @e[tag=shot{x},limit=1] \{Motion:[-1.5d,0d,0d]\}")
+    }
+    before_delivery(mut rig)
+    rig.console("kill @e[tag=owner0]")
+    rig.console("tag @e[tag=owner1024] remove caster")
+    check(answer(mut rig, "execute unless entity @e[tag=caster]").contains("Test passed"), "unchanged {kind} casters")
+    check(not awarded(mut rig, "West") and not awarded(mut rig, "East"), "early {kind}")
+    rig.server.barrier()
+    for player in ["West", "East"] {
+        check(awarded(mut rig, player), "{threads} {kind} source missing for {player}")
+    }
+    stopped(mut rig)
+}
+
+fn aura(v: Vanilla, rsa: RsaKey, threads: usize, kind: str) {
+    // Start near the next (tickCount + id) multiple instead of ticking 1200 times.
+    let (made, _) = split_players(v, rsa, "cal1580-aura-{kind}-{threads}", some(1190))
+    var rig = made
+    rig.console("summon {kind} 8 -60 8 \{Tags:[\"caster\"],PersistenceRequired:1b,NoGravity:1b,Brain:\{memories:\{\"minecraft:dig_cooldown\":\{value:\{\},ttl:2000L\}\}\}\}")
+    let id = tagged(rig, "caster").id
+    let period = if kind == "warden" { 120 } else { 1200 }
+    let ticks = period - id % period
+    check(ticks > 1, "aura fired before migration")
+    rig.tick_n(ticks - 1)
+    rig.console("tp @e[tag=caster] 1032 -60 8")
+    before_delivery(mut rig)
+    check(not awarded(mut rig, "East"), "early {kind} aura")
+    if kind == "warden" {
+        rig.console("execute in minecraft:the_nether run tp @e[tag=caster] 0 65 0")
+        check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 0 if entity @e[tag=caster,distance=..2]").contains("Test passed"), "warden did not leave")
+    } else {
+        rig.console("tag @e[tag=caster] remove caster")
+        check(answer(mut rig, "execute unless entity @e[tag=caster]").contains("Test passed"), "unchanged elder source")
+    }
+    rig.server.barrier()
+    check(awarded(mut rig, "East"), "{threads} {kind} aura source missing: id {id}, ticks {ticks}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let altered = with_criteria(v, [("source", #"{criteria:{hit:{trigger:"minecraft:effects_changed",conditions:{source:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["caster"]}}}}}},requirements:[["hit"]]}"#)])
+    let rsa = RsaKey.generate(1024)
+    for threads in [1usize, 4usize] {
+        set_workers(threads)
+        bounced(v, rsa, threads)
+        last_dose(v, rsa, threads, false)
+        last_dose(v, rsa, threads, true)
+        for kind in ["splash_potion", "wither_skull", "shulker_bullet"] {
+            thrown(altered, rsa, threads, kind)
+        }
+        for kind in ["warden", "elder_guardian"] {
+            aura(altered, rsa, threads, kind)
+        }
+    }
+    set_workers(original)
+    println("ok")
+}
