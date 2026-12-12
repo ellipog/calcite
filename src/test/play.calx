@@ -1635,6 +1635,8 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     check("{literal_child(admin, admin.root, "give") == none}", "true")
     check("{literal_child(admin, admin.root, "tell") == none}", "true")
     check("{literal_child(admin, admin.root, "stop") != none}", "true")
+    let warning = chat_sent(mut rig, steve)
+    assert(warning.contains("ranks") and warning.contains("policy"), "operator missed provider conflict: {warning}")
     let alex = rig.join("Alex")
     let player = permission_tree(mut rig, alex)
     let gm = literal_child(player, player.root, "gamemode")!
@@ -1643,7 +1645,10 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     check("{literal_child(player, player.root, "gms") == none}", "true")
     check("{literal_child(player, player.root, "stop") == none}", "true")
     rig.clients[steve].drain()
-    rig.clients[alex].drain()
+    assert(not chat_sent(mut rig, alex).contains("policy"), "provider conflict sent to non-operator")
+    rig.send(steve, command("help"))
+    let admin_help = chat_sent(mut rig, steve)
+    assert(admin_help.contains("/stop") and not admin_help.contains("/give") and not admin_help.contains("/gamemode survival"), "operator help: {admin_help}")
     rig.send(alex, play(ServerboundCommandSuggestion { request: 3, command: "/gamemode " }))
     let got = rig.next(alex)
     check(got.name, "command_suggestions")
@@ -1672,11 +1677,44 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     rig.clients[sam].drain()
     permission_context(mut rig, sam)
     permission_message(mut rig, steve, alex, mojang, rank_file)
-    rig.clients[alex].drain()
+    permission_packets(mut rig, steve, alex)
+    let kai = rig.join("Kai")
+    for c in mut rig.clients { c.drain() }
     if let d = mut rig.server.driver { d.host.shutdown() }
-    rig.send(alex, command("gmc"))
-    expect_bytes(mut rig, alex, "commands", fields(tree(0, 0)))
-    check(rig.next(alex).name, "system_chat")
+    rig.send(sam, command("gmc"))
+    expect_bytes(mut rig, sam, "commands", fields(tree(0, 0)))
+    check(rig.next(sam).name, "system_chat")
+    // The active cursor was partway through the four players. Grow the
+    // connection table after the first two restoration visits.
+    rig.tick(50)
+    _ = rig.join("Jo")
+    for client in [steve, alex, kai] {
+        let restored = changed_tree(mut rig, client)
+        let op = client == steve
+        assert((literal_child(restored, restored.root, "give") != none) == op, "vanilla give")
+        assert((literal_child(restored, restored.root, "gmc") != none) == op, "vanilla gmc")
+        assert(literal_child(restored, restored.root, "tell") != none, "missing vanilla tell")
+    }
+}
+
+fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
+    // Creative is granted only from survival in the overworld. The packet
+    // must use the same vote as the command, not the player's operator level.
+    rig.server.command("gamemode adventure Steve")
+    rig.tick(50)
+    rig.clients[steve].drain()
+    _ = rig.logs()
+    rig.send(steve, play(ServerboundChangeGameMode { mode: 1 }))
+    rig.tick(50)
+    assert(rig.logs().contains("Player Steve tried to change game mode to selectWorld.gameMode.creative without required permissions"), "operator bypassed creative denial")
+    assert(not rig.clients[steve].names().contains(" player_abilities"), "operator changed mode")
+    rig.server.command("gamemode survival Alex")
+    rig.tick(50)
+    rig.tick(50)
+    rig.clients[alex].drain()
+    rig.send(alex, play(ServerboundChangeGameMode { mode: 1 }))
+    rig.tick(50)
+    expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
 }
 
 fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaKey, rank_file: String?) {
@@ -1691,8 +1729,9 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
     if let d = mut rig.server.driver { d.host.new_tick() }
     rig.send(sender, play(ServerboundCommandSuggestion { request: 5, command: "/say " }))
     check(rig.next(sender).name, "command_suggestions")
-    let budget = rig.server.driver!.host.plugins[0].guard.budgets.tick_ms
-    if let d = mut rig.server.driver { d.host.plugins[0].guard.budgets.tick_ms = 0 }
+    let owner = usize(rig.server.driver!.host.bindings.permissions!)
+    let budget = rig.server.driver!.host.plugins[owner].guard.budgets.tick_ms
+    if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = 0 }
     let body = MessageBody { content: "please run help", time_stamp: CLOCK_MS, salt: 11, last_seen: [] }
     let signature = sign_message("Steve", key, session, 0, body)
     let args: List<ArgumentSignature> = [ArgumentSignature { name: "message", signature: signature.copy() }]
@@ -1703,7 +1742,7 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
     let chat = ClientboundPlayerChat.read(mut reader)!
     assert(chat.signature == some(signature) and chat.body.content == body.content, "lost signed message")
     rig.clients[sender].drain()
-    if let d = mut rig.server.driver { d.host.plugins[0].guard.budgets.tick_ms = budget }
+    if let d = mut rig.server.driver { d.host.plugins[owner].guard.budgets.tick_ms = budget }
 
     // Only the trusted fixture reads a local rank file. Neither the payload
     // nor its sender selects a player, a permission or a vote.
@@ -1723,6 +1762,12 @@ fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaK
 }
 
 fn permission_context(rig: mut Rig, player: usize) {
+    rig.send(player, command("help"))
+    let help = chat_sent(mut rig, player)
+    assert(help.contains("/gamemode creative") and help.contains("/gmc") and not help.contains("/gms") and not help.contains("/stop"), "player help: {help}")
+    rig.send(player, command("help gamemode"))
+    let modes = chat_sent(mut rig, player)
+    assert(modes.contains("/gamemode creative") and not modes.contains("survival"), "mode help: {modes}")
     // No rank invalidation: the same provider changes its answer with the
     // player's mode. Idle ticks update the tree only when visibility changes.
     let version = rig.server.driver!.host.bindings.permission_version

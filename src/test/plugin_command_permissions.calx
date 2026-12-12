@@ -4,13 +4,17 @@ import command.dispatcher.{entity_types}
 import plugin.abi_v1.{AbiHandle, HANDLE_PLAYER, HANDLE_WORLD, Location, Uuid}
 import plugin.bundle.{native_ext}
 import plugin.host.{PermissionSubject}
-import plugin.loader.{PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{entries, ops_chat}
+import plugin.permissions.{Answer}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.play.{ServerboundClientTickEnd}
 import protocol.state.{State}
 import server.command_permissions.{Access, Decisions, command_paths, command_roots}
 import server.commands.{full_tree, parse_in, signable_in}
+import server.i18n.{Locale}
+import server.log.{Level}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, current_dir, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
@@ -20,6 +24,26 @@ import std.process.{Command, current_exe, which}
 import test.play.{permission_commands}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
 import world.pos.{BlockPos}
+
+fn sdk_provider() -> String {
+    return String(#"
+import calcite.{RegionCtx}
+import calcite.attrs.{override, plugin}
+import std.bytes
+
+@plugin(id: "policy")
+pub struct Policy {
+    check: Check
+}
+
+@override("permissions", target: "", replace: true, priority: 10)
+pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    _ = ctx
+    if op != 0 or bytes.u64_le(input, 0) == 0 { return [2] }
+    return if input[8..] == String("minecraft.command.give").to_bytes() { [1u8] } else { [0u8] }
+}
+"#)
+}
 
 fn provider(wasm: bool) -> String {
     let imports = if wasm { String() } else { String("import std.env\nimport std.fs\nimport std.path\n") }
@@ -82,9 +106,10 @@ fn moving_scan(host: mut PluginHost, subject: PermissionSubject) {
     // Only the first branch fits this tick. Its cached vote lets the scan
     // advance exactly one root without relying on callback wall time.
     access.current.resolve(mut host, moving, index, ["say"])
-    let calls = host.plugins[0].guard.calls
-    let budget = host.plugins[0].guard.budgets.tick_ms
-    host.plugins[0].guard.budgets.tick_ms = 0
+    let owner = usize(host.bindings.permissions!)
+    let calls = host.plugins[owner].guard.calls
+    let budget = host.plugins[owner].guard.budgets.tick_ms
+    host.plugins[owner].guard.budgets.tick_ms = 0
     assert(not access.scan(mut host, index, true)!.ready, "partial projection published")
     for _ in 0..3 {
         host.new_tick()
@@ -93,23 +118,28 @@ fn moving_scan(host: mut PluginHost, subject: PermissionSubject) {
         access.begin(host, moving)
         assert(access.scan(mut host, index, false) == none, "resent empty tree")
     }
-    host.plugins[0].guard.budgets.tick_ms = budget
+    host.plugins[owner].guard.budgets.tick_ms = budget
     let projected = access.scan(mut host, index, false)!
     assert(projected.game_mode("creative"), "scan lost the original pose")
-    assert(host.plugins[0].guard.calls == calls + 5, "scan restarted on movement")
+    assert(host.plugins[owner].guard.calls == calls + 5, "scan restarted on movement")
     access.current.resolve(mut host, moving, index, ["gamemode"])
     assert(access.current.ready and not access.current.game_mode("creative"), "old pose authorized a command")
     assert(not access.scan(mut host, index, false)!.game_mode("creative"), "next scan ignored movement")
 }
 
-fn parsing(host: mut PluginHost) {
-    let subject = PermissionSubject {
+fn player() -> PermissionSubject {
+    return PermissionSubject {
         player: AbiHandle.make(HANDLE_PLAYER, 7, 1).raw,
         uuid: Uuid { least: 7 },
         location: Location { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw },
         dimension: String("minecraft:overworld"),
         mode: 0,
     }
+}
+
+fn parsing(host: mut PluginHost) {
+    let subject = player()
+    let owner = usize(host.bindings.permissions!)
     let types = entity_types()
     var t = full_tree()
     let index = command_paths(t)
@@ -118,9 +148,9 @@ fn parsing(host: mut PluginHost) {
     access.begin(host, subject)
     access.current.resolve(mut host, subject, index, command_roots(t, types, "execute run gmc"))
     assert(access.current.game_mode("creative"), "initial grant")
-    let calls = host.plugins[0].guard.calls
+    let calls = host.plugins[owner].guard.calls
     access.current.resolve(mut host, subject, index, command_roots(t, types, "gamemode creative"))
-    assert(host.plugins[0].guard.calls == calls, "same-tick aliases share votes")
+    assert(host.plugins[owner].guard.calls == calls, "same-tick aliases share votes")
     let nested = String("execute as run run return run say please run help")
     let branches = command_roots(t, types, nested)
     assert(branches == ["execute", "return", "say"], "only root redirects: {branches}")
@@ -133,16 +163,16 @@ fn parsing(host: mut PluginHost) {
     if let err(_) = parse_in(t, denied, 4, types) { panic("invalid redirect fixture") }
     host.new_tick()
     access.begin(host, subject)
-    let budget = host.plugins[0].guard.budgets.tick_ms
-    host.plugins[0].guard.budgets.tick_ms = 0
+    let budget = host.plugins[owner].guard.budgets.tick_ms
+    host.plugins[owner].guard.budgets.tick_ms = 0
     access.current.resolve(mut host, subject, index, command_roots(t, types, "gmc"))
     assert(not access.current.game_mode("creative"), "no expired grant when out of budget")
     assert(not access.scan(mut host, index, true)!.ready, "no partial tree")
-    host.plugins[0].guard.budgets.tick_ms = budget
+    host.plugins[owner].guard.budgets.tick_ms = budget
     host.new_tick()
     access.begin(host, subject)
     assert(access.scan(mut host, index, false)!.ready, "unfinished tree retried")
-    assert(host.plugins[0].guard.calls > calls, "new tick rechecks unchanged subject")
+    assert(host.plugins[owner].guard.calls > calls, "new tick rechecks unchanged subject")
     var permissions = Decisions()
     permissions.resolve(mut host, subject, index)
     permissions.apply(mut t)
@@ -171,10 +201,10 @@ fn sign(host: own PluginHost, scratch: String) -> PluginHost {
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
-    let player = rig.join("Alex")
+    let alex = rig.join("Alex")
     rig.console(String(#"setblock 0 -60 2 minecraft:oak_sign[rotation=8]{front_text:{messages:[{text:"Gold",click_event:{action:"run_command",command:"/setblock 0 -60 4 minecraft:gold_block"}},"","",""]},allow_op_features:1b}"#))
-    rig.send(player, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
-    rig.send(player, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(alex, use_on(BlockPos { x: 0, y: -60, z: 2 }, 1))
+    rig.send(alex, packet(ServerboundClientTickEnd {}, State.Play))
     rig.tick()
     let result = answer(mut rig, String("execute if block 0 -60 4 minecraft:gold_block"))
     assert(result.contains("Test passed"), "sign uses its own gamemaster level: {result}")
@@ -183,14 +213,14 @@ fn sign(host: own PluginHost, scratch: String) -> PluginHost {
     return driver.host
 }
 
-fn build(scratch: String, dir: String, wasm: bool) {
+fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
     let ext = if wasm { String("wasm") } else { String(native_ext()) }
-    make_dir_all(dir.copy())!
+    make_dir_all(scratch.copy())!
     let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
-    write_text(join(scratch.copy(), "calx.toml"), "[package]\nname = \"ranks\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
-    write_text(join(scratch.copy(), "ranks.calx"), provider(wasm))!
-    write_text(join(dir.copy(), "ranks.toml"), String("id = \"ranks\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"modded_clients\"]\n"))!
-    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n"))!
+    write_text(join(scratch.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
+    write_text(join(scratch.copy(), "{id}.calx"), code.copy())!
+    let deps = if wasm and id == "policy" { "[dependencies]\nranks = \"*\"\n" } else { "" }
+    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"modded_clients\"]\n{deps}")!
     var args: List<String> = [String("build")]
     if wasm {
         args.push(String("--target"))
@@ -198,13 +228,13 @@ fn build(scratch: String, dir: String, wasm: bool) {
     } else {
         args.push(String("--plugin"))
     }
-    args.extend([String("ranks.calx"), String("-o"), join(dir.copy(), "ranks.{ext}")])
+    args.extend(["{id}.calx", String("-o"), join(dir.copy(), "{id}.{ext}")])
     let built = Command.new(variable("CALX") ?? which("calx")!).args(args).dir(scratch.copy()).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     if not built.status.success() { panic("{built.text()}{built.error_text()}") }
 }
 
-fn exercise(scratch: String, wasm: bool) {
-    var settings = Settings { dir: join(scratch.copy(), "plugins"), cache: join(scratch.copy(), "cache"), trusted: [String("ranks")] }
+fn exercise(scratch: String, wasm: bool, pinned: bool) {
+    var settings = Settings { dir: join(scratch.copy(), "plugins"), cache: join(scratch.copy(), "cache"), trusted: ["ranks", "policy"] }
     settings.budgets.tick_ms = 5000
     if wasm {
         var notes = List<String>()
@@ -220,6 +250,23 @@ fn exercise(scratch: String, wasm: bool) {
     }
     var host = PluginHost.start(settings, [])
     if host.bindings.permissions == none { panic("provider failed to load: {host.take_notices()}") }
+    let order: List<String> = if wasm { ["ranks", "policy"] } else { ["policy", "ranks"] }
+    assert(host.load_order == order, "claims must coexist: {host.take_notices()}")
+    let winner = if pinned { String("ranks") } else { String("policy") }
+    let other = if pinned { String("policy") } else { String("ranks") }
+    assert(host.plugins[usize(host.bindings.permissions!)].manifest.id == winner, "wrong provider: {winner}")
+    let conflict = Notice.PermissionConflict(winner.copy(), [other.copy()])
+    assert(host.take_notices().contains(conflict.copy()), "missing conflict notice")
+    for loc in Locale.all() {
+        let warnings = entries(conflict.copy(), loc, 5, 60)
+        let chat = ops_chat(conflict.copy(), loc, 60)!
+        assert(warnings[0].level == Level.Warn and chat.contains(winner) and chat.contains(other), "missing conflict warning")
+    }
+    if not pinned {
+        assert(host.command_answer(player(), "minecraft.command.give") == some(Answer.Granted), "SDK grant")
+        assert(host.command_answer(player(), "minecraft.command.say") == some(Answer.Denied), "SDK target lost after first vote")
+        return
+    }
     parsing(mut host)
     if wasm {
         permission_commands(host)
@@ -230,7 +277,7 @@ fn exercise(scratch: String, wasm: bool) {
 
 pub fn main() {
     if let dir = variable("CALCITE_PERMISSION_NATIVE_DIR") {
-        exercise(dir, false)
+        exercise(dir, false, variable("CALCITE_PERMISSION_PINNED") != none)
         return
     }
     let prebuilt = variable("CALCITE_PERMISSION_FIXTURES")
@@ -245,16 +292,26 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root.copy(), kind.copy()), plugins.copy())!
         } else {
-            build(scratch, plugins, wasm)
+            make_dir_all(plugins.copy())!
+            build(join(scratch.copy(), "ranks"), plugins, wasm, "ranks", provider(wasm))
+            build(join(scratch.copy(), "policy"), plugins, wasm, "policy", sdk_provider())
+            write_text(join(plugins.copy(), "capabilities.toml"), String("[plugins.ranks]\ngrant = [\"providers\", \"modded_clients\"]\n[plugins.policy]\ngrant = [\"providers\"]\n"))!
         }
         if let root = publish {
             copy_dir_all(plugins, join(root.copy(), kind.copy()))!
-        } else if wasm {
-            exercise(scratch, true)
         } else {
-            // Native libraries stay mapped until process exit on Windows.
-            let child = Command.new(current_exe()).arg("plugin_command_permissions").env("CALCITE_PERMISSION_NATIVE_DIR", scratch.copy()).output()!
-            assert(child.status.success(), "{child.text()}{child.error_text()}")
+            for pinned in [false, true] {
+                if pinned { write_text(join(plugins.copy(), "overrides.toml"), String("permissions = \"ranks\"\n"))! }
+                if wasm {
+                    exercise(scratch, true, pinned)
+                } else {
+                    // Native libraries stay mapped until process exit on Windows.
+                    var cmd = Command.new(current_exe()).arg("plugin_command_permissions").env("CALCITE_PERMISSION_NATIVE_DIR", scratch.copy())
+                    if pinned { cmd = cmd.env("CALCITE_PERMISSION_PINNED", "1") }
+                    let child = cmd.output()!
+                    assert(child.status.success(), "{child.text()}{child.error_text()}")
+                }
+            }
         }
         remove_dir_all(scratch)!
     }
