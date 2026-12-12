@@ -27634,8 +27634,10 @@ impl Network {
     // The projectile may yield several times before its hit is resolved.
     // Keep the remote damage context, not just a handle into the live list.
     fn observe_shooters(mut self, d: usize, es: LevelEntities) {
+        var has_effects = false
         for id in es.list.ids() {
-            let owner = es.list.effect_owner(id)
+            let (effect, owner) = es.list.effect_owner(id)
+            has_effects = has_effects or effect
             let uuid = owner else continue
             let key = (d, uuid)
             if self.shooter_ids.contains(key) or self.shooters.contains(key) {
@@ -27650,6 +27652,25 @@ impl Network {
                 continue
             }
             self.shooters.insert(key, some(by))
+        }
+        // A command can assign a previously unreferenced owner after the
+        // cut. Regional turns can search their own collision view, but only
+        // the coordinator can resolve UUIDs in other dimensions.
+        if has_effects and es.regions != none {
+            for other in 0..self.entities.len() {
+                if other == d or self.entities[other] == none {
+                    continue
+                }
+                for id in self.entities[other]!.list.ids() {
+                    let uuid = self.entities[other]!.list.uuid_of(id) else continue
+                    let key = (d, uuid)
+                    if self.shooter_ids.contains(key) or self.shooters.contains(key) or es.list.id_with_uuid(uuid) != none {
+                        continue
+                    }
+                    let by = self.snapshot_shooter(d, es, uuid, -1)
+                    self.shooters.insert(key, by)
+                }
+            }
         }
     }
 
@@ -58555,30 +58576,23 @@ impl Network {
             } else if let (dragon, _) = list.part_of(e) {
                 if list.remote_entity(dragon) {
                     if let part = list.part_looted(e) {
-                        frozen.insert(e, part)
+                        frozen.insert(e, self.with_teams(part, true))
                     }
                 }
             }
         }
     }
 
-    // `CriteriaTriggers.LIGHTNING_STRIKE.trigger` as the lightning bolt `due` in the level `d` goes
-    // (CAL-326): for each player in the level within 256 of it, each criterion listening whose
-    // `lightning` holds of the bolt, with how many blocks it set on fire and what it struck, and
-    // whose `bystander`, where there's one, holds of one of what's alive within 15 of it, 6 more
-    // up, that it didn't strike, each as `EntityPredicate.createContext` has it, and whose
-    // player's condition holds, awarded.
-    fn lightning_strike_for(mut self, es: own LevelEntities, d: usize, due: BoltDue) -> LevelEntities {
-        var all = es
-        let b = Aabb { min_x: due.x - 15.0, min_y: due.y - 15.0, min_z: due.z - 15.0, max_x: due.x + 15.0, max_y: due.y + 21.0, max_z: due.z + 15.0 }
-        let previous = all.list.callback_view()
+    // Both bolt queries use section order, followed by dragon parts in
+    // their own order. A part lives until removed, even as its dragon dies.
+    fn lightning_targets(self, list: Entities, b: Aabb, bolt: i32, skip: List<i32>) -> List<i32> {
         var near = List<i32>()
-        for e in all.list.in_box_order(b, true) {
-            if e == due.id or due.struck.contains(e) {
+        for e in list.in_box_order(b, true) {
+            if e == bolt or skip.contains(e) {
                 continue
             }
-            if all.list.remote_player(e) != none {
-                let p = all.list.area_players[e]
+            if list.remote_player(e) != none {
+                let p = list.area_players[e]
                 if not p.dead and p.reach.bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
                     near.push(e)
                 }
@@ -58592,17 +58606,30 @@ impl Network {
                 }
                 continue
             }
-            if all.list.alive(e) {
+            if list.alive(e) {
                 near.push(e)
             }
         }
-        // The ender dragons' parts meeting it that it didn't strike, after the rest (CAL-751).
-        for p in all.list.parts_reached(b, due.id) {
-            let (dragon, _) = all.list.part_of(p.id) else continue
-            if not due.struck.contains(p.id) and all.list.alive(dragon) {
+        for p in list.parts_reached(b, bolt) {
+            let part = list.part_picking(p.id) else continue
+            if not skip.contains(p.id) and part.alive {
                 near.push(p.id)
             }
         }
+        return near
+    }
+
+    // `CriteriaTriggers.LIGHTNING_STRIKE.trigger` as the lightning bolt `due` in the level `d` goes
+    // (CAL-326): for each player in the level within 256 of it, each criterion listening whose
+    // `lightning` holds of the bolt, with how many blocks it set on fire and what it struck, and
+    // whose `bystander`, where there's one, holds of one of what's alive within 15 of it, 6 more
+    // up, that it didn't strike, each as `EntityPredicate.createContext` has it, and whose
+    // player's condition holds, awarded.
+    fn lightning_strike_for(mut self, es: own LevelEntities, d: usize, due: BoltDue) -> LevelEntities {
+        var all = es
+        let b = Aabb { min_x: due.x - 15.0, min_y: due.y - 15.0, min_z: due.z - 15.0, max_x: due.x + 15.0, max_y: due.y + 21.0, max_z: due.z + 15.0 }
+        let previous = all.list.callback_view()
+        let near = self.lightning_targets(all.list, b, due.id, due.struck)
         // `LightningBolt.getHitEntities` filters `hitEntities` by `Entity::isAlive` (CAL-1441).
         var live_struck = List<i32>()
         for e in due.struck {
@@ -58617,8 +58644,8 @@ impl Network {
                 }
             } else if all.list.alive(e) {
                 live_struck.push(e)
-            } else if let (dragon, _) = all.list.part_of(e) {
-                if all.list.alive(dragon) {
+            } else if let part = all.list.part_picking(e) {
+                if part.alive {
                     live_struck.push(e)
                 }
             }
@@ -58745,45 +58772,37 @@ impl Network {
     fn bolt_hits(mut self, es: own LevelEntities, d: usize, due: BoltDue) -> LevelEntities {
         var all = es
         let b = Aabb { min_x: due.x - 3.0, min_y: due.y - 3.0, min_z: due.z - 3.0, max_x: due.x + 3.0, max_y: due.y + 9.0, max_z: due.z + 3.0 }
-        var hit = List<i32>()
-        var parts = List<i32>()
-        for p in all.list.parts_reached(b, due.id) {
-            parts.push(p.id)
-        }
-        for e in all.list.in_box_order(b) {
-            if e == due.id {
+        let previous = all.list.callback_view()
+        let hit = self.lightning_targets(all.list, b, due.id, [])
+        var local = List<i32>()
+        for e in hit {
+            if all.list.part_of(e) != none {
                 continue
             }
-            if let slot = self.slot_of_entity(e) {
-                let (pb, _, _) = self.player_box(slot) else continue
-                let c = self.connections[slot] else continue
-                if c.player.entity_data.float(HEALTH) > 0.0f32 and pb.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
-                    hit.push(e)
-                }
-                continue
+            if let uuid = all.list.remote_impact(e) {
+                all.list.mail_area(e, uuid, AreaEffect.Thunder(due.id))
+            } else {
+                local.push(e)
             }
-            if all.list.alive(e) {
-                hit.push(e)
-            }
-        }
-        let local = hit.len()
-        for (uuid, target) in all.list.remote_area(b, due.id, AreaTargets.Thunder) {
-            hit.push(target.id)
-            all.list.mail_area(target.id, uuid, AreaEffect.Thunder(due.id))
         }
         // Snapshot entities before `thunder_hit` so converted/removed entities (e.g. Villager ->
         // Witch, Pig -> Zombified Piglin, destroyed items/boats) still match `channeled_lightning`
         // (CAL-1439).
         var pre = OpenHashMap<i32, LootEntity>()
+        var frozen = Map<i32, LootEntity>()
         var check_cause = due.cause
         if let bolt = all.list.lend_bolt(due.id) {
             check_cause = bolt.cause
             all.list.give_back_bolt(bolt)
         }
+        if check_cause != none {
+            self.freeze_lightning(d, all.list, hit, mut frozen)
+        }
+        all.list.restore_view(previous)
         if let who = check_cause {
             if all.list.remote_player_anywhere(who) != none {
                 self.put_entities(d, all)
-                for e in hit {
+                for e in local {
                     if let v = self.struck_subject(d, e) {
                         pre.insert(e, v)
                     }
@@ -58794,7 +58813,7 @@ impl Network {
                 if let con = self.connections[slot].take() {
                     let listening = con.player.advancements.listening(String("minecraft:channeled_lightning"))
                     if not listening.is_empty() {
-                        for e in hit {
+                        for e in local {
                             if let v = self.any_looted(d, e, con) {
                                 pre.insert(e, v)
                             }
@@ -58805,11 +58824,8 @@ impl Network {
                 all = self.take_entities(d)
             }
         }
-        for i in 0..local {
-            all = self.thunder_hit(all, d, hit[i], due.id)
-        }
-        for p in parts {
-            hit.push(p)
+        for e in local {
+            all = self.thunder_hit(all, d, e, due.id)
         }
         // The player who brought it, its own where its level still has it, else as it was as its
         // tick began, for one gone below the world (CAL-732).
@@ -58827,7 +58843,7 @@ impl Network {
         if let who = cause {
             self.put_entities(d, all)
             self.flush_level_work(d)
-            self.channeled_for(d, who, hit, pre)
+            self.channeled_for(d, who, hit, pre, frozen)
             all = self.take_entities(d)
         }
         return all
@@ -58850,11 +58866,13 @@ impl Network {
     // struck `hit` in the level `d` this tick (CAL-326): each criterion listening whose `victims`
     // each hold of one of them, `EntityPredicate.createContext`, and whose player's condition holds,
     // awarded.
-    fn channeled_for(mut self, d: usize, who: i32, hit: List<i32>, pre: OpenHashMap<i32, LootEntity>) {
+    fn channeled_for(mut self, d: usize, who: i32, hit: List<i32>, pre: OpenHashMap<i32, LootEntity>, frozen: Map<i32, LootEntity>) {
         if let uuid = self.entities[d]!.list.remote_player_anywhere(who) {
             var struck = List<LootEntity>()
             for e in hit {
-                if let v = self.struck_subject(d, e) {
+                if let cut = frozen.find(e) {
+                    struck.push(cut.copy())
+                } else if let v = self.struck_subject(d, e) {
                     struck.push(v)
                 } else if let saved = pre.find(e) {
                     struck.push(saved.copy())
@@ -58874,7 +58892,9 @@ impl Network {
         }
         var seen = List<LootEntity>()
         for e in hit {
-            if let v = self.any_looted(d, e, con) {
+            if let cut = frozen.find(e) {
+                seen.push(cut.copy())
+            } else if let v = self.any_looted(d, e, con) {
                 seen.push(v)
             } else if let saved = pre.find(e) {
                 seen.push(saved.copy())

@@ -2,9 +2,9 @@ module test.cal_1580_impacts
 
 import std.crypto.{RsaKey}
 import std.pool.{set_workers, workers}
-import test.cal_1580.{before_delivery, split_players, tagged, with_criteria}
+import test.cal_1580.{before_delivery, player_owner, split_players, tagged, with_criteria}
 import test.cal_1580_effects.{cart, cube_projectile}
-import test.support.hostile.{Vanilla, answer, load_vanilla_data, stopped}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped, with_enchantment_effect}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -93,6 +93,144 @@ fn departed(v: Vanilla, rsa: RsaKey, threads: usize) {
     stopped(mut rig)
 }
 
+fn foreign(v: Vanilla, rsa: RsaKey, threads: usize, registered: bool, late: bool) {
+    let (made, _) = split_players(v, rsa, "cal1580-foreign-{threads}-{registered}-{late}")
+    var rig = made
+    cart(mut rig, 8, "execute as @e[tag=shot] run data merge entity @s \{Owner:[I;88,2,3,1]\}")
+    let summon = "execute in minecraft:the_nether run summon pig 0 65 0 \{NoAI:1b,NoGravity:1b,UUID:[I;88,2,3,1]\}"
+    if late {
+        // Even a summon before impact cannot change the foreign cut.
+        cart(mut rig, 10, summon)
+    } else {
+        rig.console(summon)
+    }
+    if registered {
+        rig.console("summon arrow 15 -58 0 \{NoGravity:1b,Owner:[I;88,2,3,1]\}")
+    }
+    for (x, z) in [(6, 5), (1030, 10)] {
+        rig.console("summon cow {x} -60 {z} \{NoAI:1b,Tags:[\"cow{z}\"]\}")
+        rig.console("summon small_fireball 4 -59.5 {z} \{NoGravity:1b,Tags:[\"shot\"]\}")
+    }
+    rig.tick_n(3)
+    rig.console("tp @e[tag=cow10] 6 -60 10")
+    rig.console("execute as @e[tag=shot] run data merge entity @s \{Motion:[3d,0d,0d]\}")
+    before_delivery(mut rig)
+    check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 0 if entity @e[type=pig,distance=..2]").contains("Test passed"), "missing Nether pig")
+    check(rig.server.living_turn(0, tagged(rig, "cow10").id)!.1 == 10.0f32, "early remote damage")
+    for z in [5, 10] {
+        if z == 10 {
+            rig.server.barrier()
+        }
+        let attacker = answer(mut rig, "data get entity @e[tag=cow{z},limit=1] last_hurt_by_mob")
+        check(rig.server.living_turn(0, tagged(rig, "cow{z}").id)!.1 < 10.0f32, "missing hit on cow{z}")
+        check(attacker.ends_with("[I; 88, 2, 3, 1]") == not late, "{threads} registered={registered} late={late} cow{z}: {attacker}")
+    }
+    stopped(mut rig)
+}
+
+fn awarded(rig: mut Rig, who: str, name: str) -> bool {
+    return answer(mut rig, "execute if entity @a[name={who},advancements=\{test:{name}=true\}]").contains("Test passed")
+}
+
+fn channel(v: Vanilla, rsa: RsaKey, threads: usize) {
+    let (made, _) = split_players(v, rsa, "cal1580-channel-{threads}")
+    var rig = made
+    cart(mut rig, 8, "tag @e[tag=before] remove before")
+    cart(mut rig, 10, "tag @e[tag=changed] add after")
+    cart(mut rig, 12, "execute in minecraft:the_nether run tp @e[tag=gone] 0 65 0")
+    for z in [10, 20] {
+        rig.console("summon cow 6 -60 {z} \{NoAI:1b\}")
+        rig.console("summon cow 1032 -60 {z} \{NoAI:1b,Tags:[\"changed\",\"before\",\"move{z}\"]\}")
+        rig.console("summon cow 1032 -60 {z + 2} \{NoAI:1b,Tags:[\"gone\",\"move{z}\"]\}")
+    }
+    rig.tick_n(2)
+    for (who, z) in [("West", 10), ("East", 20)] {
+        rig.console("summon trident 5 -59.5 {z} \{Owner:{player_owner(who)},Motion:[1.5d,0d,0d],item:\{id:\"minecraft:trident\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:channeling\":1\}\}\}\}")
+    }
+    rig.tick()
+    for z in [10, 20] {
+        rig.console("execute as @e[tag=move{z}] at @s run tp @s 7 -60 ~")
+    }
+    before_delivery(mut rig)
+    check(answer(mut rig, "execute if entity @e[tag=after]").contains("Test passed"), "unchanged cow")
+    check(answer(mut rig, "execute unless entity @e[tag=before]").contains("Test passed"), "original tag remains")
+    check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 0 if entity @e[tag=gone,distance=..2]").contains("Test passed"), "cow did not leave")
+    check(not awarded(mut rig, "East", "before"), "early channeling award")
+    for who in ["West", "East"] {
+        if who == "East" {
+            rig.server.barrier()
+        }
+        for name in ["before", "gone", "after"] {
+            check(awarded(mut rig, who, name) == (name != "after"), "{threads} {who} channeling {name}")
+        }
+    }
+    stopped(mut rig)
+}
+
+fn traveler(v: Vanilla, rsa: RsaKey, threads: usize) {
+    let (made, players) = split_players(v, rsa, "cal1580-traveler-{threads}")
+    var rig = made
+    rig.server.seed_entities(715)
+    cart(mut rig, 8, "execute in minecraft:the_nether run tp @a[tag=travel] 0 65 0")
+    rig.tick()
+    rig.console("summon lightning_bolt 20 -60 0")
+    // This bolt expires on its fifteenth tick, the cart's fourth activation.
+    rig.tick_n(14)
+    check(not awarded(mut rig, "West", "bolt"), "early expiration")
+    rig.console("tp East 11 -60 0")
+    rig.accept_pending(1)
+    rig.console("tag East add travel")
+    check(rig.server.entity_region(0, players[1]) != rig.server.entity_region(0, players[0]), "East not remote")
+    before_delivery(mut rig)
+    check(answer(mut rig, "execute in minecraft:the_nether positioned 0 65 0 if entity @a[name=East,distance=..2]").contains("Test passed"), "East did not leave")
+    check(awarded(mut rig, "West", "bolt"), "bolt did not expire")
+    check(awarded(mut rig, "West", "traveler"), "{threads} lost remote player bystander")
+    rig.server.barrier()
+    stopped(mut rig)
+}
+
+fn parts(v: Vanilla, rsa: RsaKey, threads: usize, split: bool, dying: bool) {
+    let folder = "cal1580-parts-{threads}-{split}-{dying}"
+    var rig = if split { split_players(v, rsa, folder).0 } else { one_player(v, rsa, folder, "West", true).0 }
+    rig.console("gamerule fire_spread_radius_around_player 0")
+    rig.console("gamerule mob_griefing false")
+    let x = if split { 1040 } else { 16 }
+    let who = if split { "East" } else { "West" }
+    rig.console("summon ender_dragon {x} -58 8 \{DragonPhase:10,Rotation:[0f,0f],Tags:[\"parent\"]\}")
+    rig.tick()
+    let selector = "type=ender_dragon,tag=!parent,x={x - 16},y=-64,z=-8,dx=32,dy=32,dz=32"
+    check(answer(mut rig, "tag @e[{selector}] add part").contains("8 entities"), "missing parts")
+    rig.console("summon lightning_bolt 16 -59 8 \{Tags:[\"bolt\"]\}")
+    rig.tick()
+    let bolt = tagged(rig, "bolt").id
+    let dragon = tagged(rig, "parent").id
+    check((rig.server.entity_region(0, bolt) != rig.server.entity_region(0, dragon)) == split, "wrong dragon owner")
+    // Strike first, then change liveness before the bolt expires.
+    rig.console("tp @e[tag=bolt] {x} -59 8")
+    before_delivery(mut rig)
+    rig.console("tp @e[tag=bolt] 16 -59 8")
+    rig.server.barrier()
+    if dying {
+        rig.console("data merge entity @e[tag=parent,limit=1] \{Health:0f\}")
+    } else {
+        check(answer(mut rig, "kill @e[{selector}]").contains("8 entities"), "parts not killed")
+    }
+    for _ in 0..40 {
+        rig.console("tp @e[tag=bolt] {x} -59 8")
+        before_delivery(mut rig)
+        rig.console("tp @e[tag=bolt] 16 -59 8")
+        rig.server.barrier()
+        if awarded(mut rig, who, "bolt") {
+            break
+        }
+    }
+    check(awarded(mut rig, who, "bolt"), "bolt did not expire by dragon")
+    for name in ["near_part", "hit_part"] {
+        check(awarded(mut rig, who, name) == dying, "{threads} split={split} dying={dying} {name}")
+    }
+    stopped(mut rig)
+}
+
 fn bystander(v: Vanilla, rsa: RsaKey, threads: usize, mixed: bool) {
     let (made, players) = split_players(v, rsa, "cal1580-lightning-{threads}-{mixed}")
     var rig = made
@@ -128,14 +266,30 @@ pub fn main() {
     let original = unsafe { workers() }
     let v = load_vanilla_data()
     let altered = with_criteria(v, [
+        ("near_part", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{bystander:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["part"]}}}}}},requirements:[["hit"]]}"#),
+        ("hit_part", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{lightning:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:type_specific/lightning":{entity_struck:{"minecraft:nbt":{Tags:["part"]}}}}}}}},requirements:[["hit"]]}"#),
+        ("traveler", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{bystander:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:entity_type":"minecraft:player"}}}}},requirements:[["hit"]]}"#),
+        ("before", #"{criteria:{hit:{trigger:"minecraft:channeled_lightning",conditions:{victims:[{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["before"]}}}]}}},requirements:[["hit"]]}"#),
+        ("after", #"{criteria:{hit:{trigger:"minecraft:channeled_lightning",conditions:{victims:[{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["after"]}}}]}}},requirements:[["hit"]]}"#),
+        ("gone", #"{criteria:{hit:{trigger:"minecraft:channeled_lightning",conditions:{victims:[{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["gone"]}}}]}}},requirements:[["hit"]]}"#),
         ("bolt", #"{criteria:{hit:{trigger:"minecraft:lightning_strike"}},requirements:[["hit"]]}"#),
         ("pig", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{bystander:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:entity_type":"minecraft:pig","minecraft:nbt":{Tags:["near"]}}}}}},requirements:[["hit"]]}"#),
         ("far", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{bystander:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:nbt":{Tags:["far"]}}}}}},requirements:[["hit"]]}"#),
         ("cow", #"{criteria:{hit:{trigger:"minecraft:lightning_strike",conditions:{bystander:{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:entity_type":"minecraft:cow"}}}}},requirements:[["hit"]]}"#),
     ])
+    let storm = with_enchantment_effect(altered, "minecraft:channeling", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"victim",effect:{type:"minecraft:summon_entity",entity:"minecraft:lightning_bolt"}}]"#)
     let rsa = RsaKey.generate(1024)
     for threads in [1usize, 4usize] {
         set_workers(threads)
+        traveler(altered, rsa, threads)
+        foreign(v, rsa, threads, false, false)
+        foreign(v, rsa, threads, true, false)
+        foreign(v, rsa, threads, false, true)
+        channel(storm, rsa, threads)
+        for split in [false, true] {
+            parts(altered, rsa, threads, split, false)
+            parts(altered, rsa, threads, split, true)
+        }
         summoned(v, rsa, threads)
         departed(v, rsa, threads)
         bystander(altered, rsa, threads, false)
