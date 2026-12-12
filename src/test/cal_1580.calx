@@ -590,6 +590,94 @@ fn crossing_sources(v: Vanilla, rsa: RsaKey) {
     stopped(mut rig)
 }
 
+fn species_hit(v: Vanilla, rsa: RsaKey, threads: usize, kind: str, blocked: bool, change: bool, replace: bool = true) -> (f32, String, String, i64) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-{kind}-{threads}-{blocked}-{change}")
+    var rig = made
+    rig.server.reseed_levels(0, 915)
+    let hog = kind == "hoglin" or kind == "zoglin"
+    let hand = #"diamond_sword[damage=7,enchantments={"minecraft:sharpness":1,"minecraft:fire_aspect":1}]"#
+    if hog {
+        rig.console("summon {kind} 0.5 -60 7.5 \{Tags:[\"hit\"],attributes:[\{id:\"minecraft:movement_speed\",base:0d\}]\}")
+        rig.console("damage @e[tag=hit,limit=1] 1 minecraft:player_attack by West")
+    }
+    if blocked {
+        rig.console("item replace entity West weapon.mainhand with shield")
+        rig.tick()
+        rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    }
+    rig.tick_n(30)
+    if hog {
+        // Let the brain see West, then give East ownership for just the attack tick.
+        before_delivery(mut rig)
+        rig.console("tp @e[tag=hit] 1030.5 -60 0.5")
+        rig.server.barrier()
+    } else {
+        rig.console("summon {kind} 1030.5 -60 0.5 \{Tags:[\"hit\"],NoAI:1b\}")
+        rig.tick()
+        if tagged(rig, "hit").id % 2 != 0 {
+            rig.tick()
+        }
+    }
+    let id = tagged(rig, "hit").id
+    check(rig.server.entity_region(0, id) == rig.server.entity_region(0, players[1]), "{kind} not east")
+    rig.console("tp @e[tag=hit] 0.5 -60 1.5 180 0")
+    if not hog {
+        let west = player_owner("West")
+        rig.console("data merge entity @e[tag=hit,limit=1] \{NoAI:0b,anger_end_time:1000L,angry_at:{west}\}")
+        rig.console("damage @e[tag=hit,limit=1] 1 minecraft:player_attack by West")
+    }
+    if kind == "iron_golem" {
+        rig.console("item replace entity @e[tag=hit] weapon.mainhand with {hand}")
+    }
+    rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_damage base set 4.99999999")
+    if hog {
+        rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_knockback base set 2.123456789")
+    }
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32, "{kind} early")
+    if change {
+        rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_damage base set 0")
+        rig.console("tp @e[tag=hit] 5.5 -60 0.5")
+        if hog {
+            rig.console("attribute @e[tag=hit,limit=1] minecraft:attack_knockback base set 0")
+            rig.console("data merge entity @e[tag=hit,limit=1] \{Age:-100,IsBaby:1b\}")
+        }
+        if kind == "iron_golem" {
+            rig.console("item replace entity @e[tag=hit] weapon.mainhand with dirt")
+            if replace {
+                rig.console("item replace entity @e[tag=hit] weapon.mainhand with {hand}")
+            }
+        }
+    }
+    let before = rig.server.living_turn(0, id)!.0
+    rig.server.tape_levels()
+    rig.server.barrier()
+    let draws = rig.server.take_tape(false)
+    let hp = rig.server.living_turn(0, players[0])!.1
+    let motion = answer(mut rig, "data get entity West Motion")
+    check(if blocked { hp == 20.0f32 and not motion.ends_with(", 0.0d]") } else { hp < 20.0f32 }, "{kind} blocked={blocked} change={change}: {hp} {motion}")
+    if kind == "bee" {
+        check(hp == 16.0f32, "sting: {hp}")
+    }
+    if kind == "iron_golem" {
+        let fire = answer(mut rig, "data get entity West Fire")
+        check(fire.ends_with(": 80s"), "golem fire aspect: {fire}")
+        if replace {
+            let wear = answer(mut rig, #"data get entity @e[tag=hit,limit=1] equipment.mainhand.components."minecraft:damage""#)
+            check(wear.ends_with(if change { ": 7" } else { ": 8" }), "golem wear: {wear}")
+        } else {
+            check(answer(mut rig, "data get entity @e[tag=hit,limit=1] equipment.mainhand.id").contains("dirt"), "golem restored old hand")
+        }
+    }
+    let seed = rig.server.living_turn(0, id)!.0
+    if hog {
+        check(seed == before and not draws.is_empty(), "{kind} must draw from the level")
+    }
+    stopped(mut rig)
+    return (hp, motion, draws, if hog { 0i64 } else { seed })
+}
+
 fn crossing_melee(v: Vanilla, rsa: RsaKey, threads: usize) {
     set_workers(threads)
     let (made, players) = split_players(v, rsa, "cal1580-melee-{threads}")
@@ -1989,12 +2077,27 @@ pub fn main() {
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
+    let wearing = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:1f}}]"#)
+    for threads in [1usize, 4usize] {
+        for kind in ["iron_golem", "bee", "hoglin", "zoglin"] {
+            for blocked in [false, true] {
+                if blocked and kind != "hoglin" and kind != "zoglin" {
+                    continue
+                }
+                let control = species_hit(wearing, rsa, threads, kind, blocked, false)
+                let changed = species_hit(wearing, rsa, threads, kind, blocked, true)
+                check(control == changed, "{kind} blocked={blocked}: {control} != {changed}")
+                if kind == "iron_golem" {
+                    check(control == species_hit(wearing, rsa, threads, kind, false, true, false), "golem lost attack hand")
+                }
+            }
+        }
+    }
     crossing_melee(v, rsa, 1)
     crossing_melee(v, rsa, 4)
     local_strikes(v, rsa)
     lethal_strike(v, rsa, 1)
     lethal_strike(v, rsa, 4)
-    let wearing = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:1f}}]"#)
     for mode in ["remote", "mixed", "stale"] {
         crossing_strikes(wearing, rsa, 1, mode)
         crossing_strikes(wearing, rsa, 4, mode)
