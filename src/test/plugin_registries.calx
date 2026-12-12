@@ -13,18 +13,30 @@ import nbt.tag.{Tag}
 import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
 import plugin.registries.{Codec, Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
 import protocol.wire.{Reader, Writer}
+import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import storage.chunk.{ChunkData, ChunkFormat}
 import storage.entities.{EntityChunk, write_entities}
-import world.block_flags.{BLOCK_ENTITY, LIGHT_EMISSION_SHIFT}
+import world.attributes.{Attributes}
+import world.block_flags.{BLOCK_ENTITY, LARGE_COLLISION, LIGHT_EMISSION_SHIFT}
 import world.blocks.{STATE_COUNT}
-import world.chunk.{BlockStates, MOTION_BLOCKING, OCEAN_FLOOR}
+import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, OCEAN_FLOOR}
+import world.collision.{CollisionStates}
+import world.digging.{destroy_progress}
+import world.drops.{loot_table_of}
+import world.explosion.{Calculator, resistance}
+import world.light.{LightStates, light_sources}
+import world.living.{LivingFacts}
+import world.maps.{Maps}
+import world.movement.{AXIS_Y, MovementStates, Mover}
+import world.placing.{PlaceFacts}
 import world.pos.{BlockPos, ChunkPos}
+import world.speleothem.{DripShapes}
 import world.states.{StateCodec}
-import worldgen.facts.{DOWN, Facts, UP}
+import worldgen.facts.{DOWN, EAST, Facts, UP, WEST}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -302,7 +314,100 @@ pub fn main() {
     anvil(regs, r, ext)
     entity_chunks(r)
     extra_block_checks(regs)
+    placed_states(regs)
     println("ok")
+}
+
+// Read the states back through a chunk palette, including a second block whose settings
+// all come from a non-stone template.
+fn placed_states(regs: Registries) {
+    var r = PluginRegistries.of(regs, STATE_COUNT)
+    _ = register(mut r, REGISTRY_BLOCK, "panel", "\{hardness: 2.5f, resistance: 21.0f, sound: \"minecraft:wood\", collision: [[0, 0, 0, 16, 8, 16]], properties: \{open: [\"false\", \"true\"]\}, states: [\{when: \{open: \"true\"\}, collision: [], outline: [[0, 0, 0, 2, 16, 16]], light: 11, opacity: 2\}]\}")
+    _ = register(mut r, REGISTRY_BLOCK, "frost", "\{template: \"minecraft:ice\"\}")
+    _ = register(mut r, REGISTRY_BLOCK, "lip", "\{collision: [[0.0, -16.0, 0.0, 16.0, 3.25, 16.0]], outline: []\}")
+    _ = register(mut r, REGISTRY_BLOCK, "sconce", "\{template: \"minecraft:wall_torch\", hardness: -1.0f, light: 0\}")
+    _ = register(mut r, REGISTRY_BLOCK, "post", "\{collision: [[7, 0, 7, 9, 16, 9]]\}")
+    _ = register(mut r, REGISTRY_BLOCK, "case", "\{template: \"minecraft:shulker_box\", properties: \{ghost: [0, 1]\}, states: [\{when: \{ghost: 1\}, collision: []\}]\}")
+    _ = register(mut r, REGISTRY_BLOCK, "upper", "\{collision: [[0, 8, 0, 16, 16, 16]]\}")
+    _ = register(mut r, REGISTRY_BLOCK, "gap", "\{collision: [[0.0, 8.25, 0.0, 16.0, 16.0, 16.0]]\}")
+    r.freeze()
+    let base = BlockStates.new([1], [1], 2)
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), base.copy())!
+    let codec = r.states_codec(vanilla.codec)
+    let table = r.states_table(base, codec)
+    let f = r.world_facts(vanilla, codec, table)
+    var chunk = Chunk.new(table, 0, 1, 0)
+    for x in 0..10 {
+        _ = chunk.set_block(table, x, 4, 5, STATE_COUNT + u32.wrap(x))
+    }
+    let closed = chunk.block(0, 4, 5)
+    let open = chunk.block(1, 4, 5)
+    let frost = chunk.block(2, 4, 5)
+    let lip = chunk.block(3, 4, 5)
+    let sconce = f.block(chunk.block(4, 4, 5))
+    let post = chunk.block(5, 4, 5)
+    let inherited = chunk.block(6, 4, 5)
+    let ghost = chunk.block(7, 4, 5)
+    let upper = chunk.block(8, 4, 5)
+    let gap = chunk.block(9, 4, 5)
+    let block = f.block(open)
+    let ice = f.block_named("minecraft:ice") else panic("no ice")
+    let frozen = f.default_state(ice)
+    let wood = f.block_named("minecraft:oak_planks") else panic("no planks")
+    let planks = f.default_state(wood)
+    let collision = CollisionStates.with_table(some(table.copy()))
+    let movement = MovementStates.new(f)
+    let drips = DripShapes.of(f.movement_shapes())
+    yes(f.passes_wall(EAST, 1, 4, 5, open, f.ids.water_state), "empty override clears the template's fluid faces")
+    yes(f.fluid_face(closed, DOWN) == 1 and f.fluid_face(closed, UP) == 0, "lower panel seals only the bottom")
+    yes(f.fluid_face(lip, DOWN) == 0 and f.wall_cover(lip) == 31, "overhang crosses the wall plane but does not end there")
+    yes(not f.passes_wall(EAST, 0, 4, 5, closed, 16003), "custom bottom and vanilla top oak slabs seal together")
+    yes(not f.passes_wall(EAST, 0, 4, 5, closed, upper) and f.passes_wall(WEST, 9, 4, 5, gap, closed), "complementary faces seal unless a fractional gap remains")
+    yes(f.wall_cover(post) == 1 and f.wall_cover(closed) == 31 and f.wall_cover(open) == 0, "wall post, full and empty masks")
+    yes(f.lidded(inherited) and not f.lidded(ghost), "only the inherited shulker state uses its lid")
+    yes(movement.state_boxes(f, ghost, 7, 4, 5, Mover.empty()).is_empty() and movement.shape_top(f, inherited, 6, 5) == some(1.0), "explicit collision wins over the shulker template")
+    yes(collision.state_boxes(closed)[0].max_y == 0.5 and not collision.top_full(closed), "closed panel's collision and flags")
+    yes(collision.state_boxes(open).is_empty() and not table.counts_in(MOTION_BLOCKING, open), "open panel clears stone collision")
+    yes(movement.shape_top(f, closed, 0, 5) == some(0.5) and movement.state_boxes(f, open, 1, 4, 5, Mover.empty()).is_empty(), "per-state movement")
+    yes(movement.outline_boxes(f, closed, 0, 5)[0].max_y == 1.0 and f.shape_full_block(closed), "outline inherits independently")
+    yes(movement.outline_boxes(f, open, 1, 5)[0].max_x == 0.125 and not f.shape_full_block(open), "open panel's narrow outline")
+    yes(drips.blocks(f, closed, 0, 5) and not drips.blocks(f, open, 1, 5), "drips see custom movement boxes")
+    yes(f.pieces_face_full([(closed, 0.0, 0.0, 0.0)], DOWN) and not f.pieces_face_full([(open, 0.0, 0.0, 0.0)], DOWN), "moving piston pieces")
+    yes(f.flags(lip) & LARGE_COLLISION != 0 and collision.state_boxes(lip)[0].min_y == -1.0, "negative collision extent")
+    yes(movement.state_grid(f, lip, 3, 4, 5, AXIS_Y) == [-1.0, 3.25 / 16.0] and movement.outline_boxes(f, lip, 3, 5).is_empty(), "unrounded edges and empty outline")
+    let light = LightStates.with_table(some(table.copy()))
+    yes(light.emission(open) == 11 and light.dampening(open) == 2 and light.differ(open, closed), "per-state light")
+    yes(light_sources(chunk, light, 0, 0).len() == 1, "one glowing palette entry")
+    let placement = PlaceFacts.build(none, some(f.copy()))
+    let living = LivingFacts.new(f)
+    yes(placement.place_sound(closed) == placement.place_sound(planks) and living.step_sound(open) == living.step_sound(planks) and living.fall_sound(open) == living.fall_sound(planks), "panel sound override")
+    yes(placement.placement_class(block) == placement.placement_class(f.ids.stone) and placement.replace_class(block) == placement.replace_class(f.ids.stone), "placement classes")
+    var maps = Maps()
+    let colors = maps.map_colors(f)
+    yes(colors[usize(frost)] == colors[usize(frozen)] and colors[usize(open)] == colors[1], "template map colors")
+    yes(loot_table_of(f, block) == some(String("minecraft:blocks/stone")), "ordinary template loot")
+    yes(loot_table_of(f, sconce) == some(String("minecraft:blocks/torch")) and f.unbreakable(sconce), "template loot alias and unbreakable override")
+    let items = ItemCodecs.new(Shared(regs.copy()))
+    var attributes = Attributes()
+    let progress = destroy_progress(none, i32.wrap(f.template(block)), items, mut attributes, false, true, -1, -1, some(f.hardness(block)))
+    yes(progress == 1.0f32 / 2.5f32 / 100.0f32, "custom hardness with stone's tool requirement")
+    yes(resistance(f, Calculator.Plain, 0, 4, 5, closed) == some(21.0f32), "panel blast resistance")
+    let cold = f.block(frost)
+    yes(f.hardness(cold) == f.hardness(ice) and f.blast_resistance(cold) == f.blast_resistance(ice) and movement.friction(cold) == movement.friction(ice), "ice physics")
+    yes(living.step_sound(frost) == living.step_sound(frozen) and collision.state_boxes(frost) == collision.state_boxes(frozen), "ice sounds and shape")
+    let old_light = LightStates.new()
+    let old_collision = CollisionStates.new()
+    let old_movement = MovementStates.new(vanilla)
+    let old_colors = maps.map_colors(vanilla)
+    for s in [0u32, 1, 86, 2030, 16005, STATE_COUNT - 1] {
+        yes(collision.state_boxes(s) == old_collision.state_boxes(s) and movement.state_boxes(f, s, 0, 4, 5, Mover.empty()) == old_movement.state_boxes(vanilla, s, 0, 4, 5, Mover.empty()), "vanilla collision and movement {s}")
+        yes(movement.outline_boxes(f, s, 0, 5) == old_movement.outline_boxes(vanilla, s, 0, 5), "vanilla outline {s}")
+    }
+    for s in 0..STATE_COUNT {
+        if light.emission(s) != old_light.emission(s) or light.dampening(s) != old_light.dampening(s) or f.sound_index(s) != vanilla.sound_index(s) or colors[usize(s)] != old_colors[usize(s)] {
+            panic("vanilla light, sound or color changed for {s}")
+        }
+    }
 }
 
 // Checks state overflow rejection, per-state heightmap motion, definition-based numbering without
