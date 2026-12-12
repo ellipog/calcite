@@ -54,7 +54,11 @@ import pack.data.{Data}
 import pack.resources.{folder_ids, templates_now}
 import plugin.abi_v1.{AbiHandle, HANDLE_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS, TaskStep, connection_handle}
-import plugin.loader.{Driver, PluginHost}
+import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Runtime, Settings as PluginSettings}
+import plugin.bundle.{Artifact}
+import plugin.capabilities.{Budgets}
+import plugin.manifest.{Manifest}
+import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
 import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
 import plugin.text.{markup as rank_text}
@@ -3259,6 +3263,7 @@ pub struct Network {
     permission_paths: Paths? = none
     permission_cursor: usize = 0
     permission_restore: usize = 0
+    permission_cleanup_pending: bool = false
     // The panics contained as packets were read, and commands parsed, in the last minute (CAL-1046).
     packet_panics: Budget = Budget { site: Site.PacketDecode }
     parse_panics: Budget = Budget { site: Site.CommandParse }
@@ -16326,7 +16331,7 @@ impl Network {
         var entries = List<PlayerEntry>()
         for slot in self.by_joining() {
             if let c = self.connections[slot] {
-                if let e = entry(c, c.player.mode, self.clock.unix_ms) {
+                if let e = base_tab_entry(c, c.player.mode, self.clock.unix_ms) {
                     entries.push(e)
                 }
             }
@@ -17882,6 +17887,7 @@ impl Network {
     }
 
     fn send_commands(mut self, con: mut Connection, force: bool = true, attempt: String? = none, suggesting: bool = false) {
+        if self.permission_cleanup_pending and attempt != none { self.expire_provider_changes(mut con) }
         let provider = if let d = self.driver { d.host.bindings.permissions != none } else { false }
         let level = con.player.level
         if not provider {
@@ -17929,9 +17935,7 @@ impl Network {
         // The provider can disable itself during a check while this connection
         // is out of its slot. Restore its grants before running the command.
         if self.driver!.host.bindings.permissions == none {
-            self.expire_player_change(mut con)
-            let slots = self.by_joining()
-            self.expire_player_changes(slots)
+            self.expire_provider_changes(mut con)
             if con.command_access != none { self.send_commands(mut con) }
             return
         }
@@ -18116,6 +18120,19 @@ impl Network {
         self.expire_player_changes(slots)
     }
 
+    fn expire_provider_changes(mut self, con: mut Connection) {
+        let slots = self.by_joining()
+        // A nested call (e.g. a spectator following a dimension change) can
+        // have another player out of their slot. Keep the rank viewers until
+        // the next command or end-of-tick sync, but revoke levels immediately.
+        self.permission_cleanup_pending = self.entity_slot.len() > slots.len() + 1
+        self.expire_player_change(mut con)
+        // Publish the caller as a viewer, not a second cleanup target.
+        let lent = self.lend_player(con)
+        self.expire_player_changes(slots)
+        self.take_lent(mut con, lent)
+    }
+
     fn expire_player_change(mut self, c: mut Connection) {
         if let (owner, _) = c.player.session_level {
             if not self.plugin_enabled(owner) {
@@ -18124,6 +18141,7 @@ impl Network {
                 self.send_permissions(mut c, id)
             }
         }
+        if self.permission_cleanup_pending { return }
         let clear = if let r = c.player.rank { not self.plugin_enabled(r.owner) } else { false }
         if clear {
             self.drop_rank(mut c)
@@ -18142,6 +18160,7 @@ impl Network {
     pub fn clear_plugin_players(mut self) {
         if self.driver == none { return }
         let driver = self.driver.take()
+        self.permission_cleanup_pending = false
         let slots = self.by_joining()
         self.expire_player_changes(slots)
         self.driver = driver
@@ -18164,7 +18183,7 @@ impl Network {
     }
 
     fn tab_entry(self, other: Connection) -> PlayerEntry? {
-        var listed = entry(other, other.player.mode, self.clock.unix_ms) else return none
+        var listed = base_tab_entry(other, other.player.mode, self.clock.unix_ms) else return none
         if other.player.rank != none {
             if let p = other.profile { listed.display_name = some(self.ranked_name(other, p)) }
         }
@@ -18180,6 +18199,11 @@ impl Network {
     // with no passengers, collision, scoreboard entry or change to the player's UUID.
     fn sync_ranks(mut self) {
         if self.driver == none { return }
+        if self.permission_cleanup_pending {
+            self.permission_cleanup_pending = false
+            let slots = self.by_joining()
+            self.expire_player_changes(slots)
+        }
         for slot in 0..self.connections.len() {
             let ranked = if let c = self.connections[slot] { in_world(c) and c.player.rank != none } else { false }
             if not ranked { continue }
@@ -18868,7 +18892,7 @@ impl Network {
             }
         }
         self.send(mut con, ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing(others) }, State.Play)
-        if let e = entry(con, con.player.mode, self.clock.unix_ms) {
+        if let e = base_tab_entry(con, con.player.mode, self.clock.unix_ms) {
             let packet = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing([e]) })
             self.broadcast(packet.copy())
             self.send_bytes(mut con, packet)
@@ -72358,7 +72382,7 @@ impl Network {
                 update_options(mut con.player.entity_data, c.information)
                 // Their hat shown or hidden, everyone told, `UPDATE_HAT` (CAL-506).
                 if (con.information.model_customisation & 64 != 0) != hat_was {
-                    if let e = entry(con, con.player.mode, self.clock.unix_ms) {
+                    if let e = base_tab_entry(con, con.player.mode, self.clock.unix_ms) {
                         let packet = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_HAT, entries: [e] } })
                         self.broadcast(packet.copy())
                         self.send_bytes(mut con, packet)
@@ -116834,7 +116858,7 @@ fn tab_of(book: RecipeBook, t: usize) -> BookTab {
 // The player's tab list entry, as `ClientboundPlayerInfoUpdatePacket.Entry` makes it from them
 // as of `now`: listed, with their chat session, their latency and game mode, no name of their
 // own, and their hat if their skin shows it.
-fn entry(con: Connection, mode: GameType, now: i64) -> PlayerEntry? {
+fn base_tab_entry(con: Connection, mode: GameType, now: i64) -> PlayerEntry? {
     if let p = con.profile {
         return some(PlayerEntry { id: p.id, name: p.name.copy(), properties: p.properties.copy(), chat_session: live_session(con, now), game_type: mode, listed: true, latency: con.latency, show_hat: con.information.model_customisation & 64 != 0 })
     }
@@ -122071,6 +122095,91 @@ fn plugin_session_authority() {
     server.connections[slot] = some(next)
     server.player_change(0, PlayerChange.Level(h, some(4)))
     assert(server.player_source(slot)!.level == 3)
+}
+
+@test
+fn plugin_permission_fault_clears_ranks() {
+    check_permission_fault(false, false)
+    check_permission_fault(true, false)
+    check_permission_fault(true, true)
+}
+
+fn check_permission_fault(nested: bool, next_command: bool) {
+    let dir = temp_dir()!
+    write_bytes("{dir}/ranks.wasm", [0, 97, 115, 109])!
+    write_bytes("{dir}/ranks.toml", String("id = \"ranks\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n").to_bytes())!
+    var host = PluginHost.start(PluginSettings { dir: dir.copy(), cache: "{dir}/cache", fault_limit: 1 }, [FaultingProvider {}])
+    assert(host.load_order == [String("ranks")])
+    host.bindings.permissions = some(0)
+    remove_dir_all(dir)!
+
+    let net = Net.new()!
+    let (network, steve) = ticking_server(net)
+    var server = network
+    server.install_plugins(host)
+    let (other, alex) = ticking_server(net)
+    var second = other
+    var viewer = second.connections[alex].take()!
+    viewer.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    viewer.player.entity_id = 3
+    while server.connections.len() <= alex { server.connections.push(none) }
+    server.connections[alex] = some(viewer)
+    let id = Uuid.new(1, 2)
+    var ranked = server.connections[steve].take()!
+    ranked.profile = some(GameProfile { id: id, name: "Steve", properties: [] })
+    ranked.player.rank = some(Rank { owner: 0, prefix: Component.literal("[Mod] "), viewers: [3] })
+    server.connections[steve] = some(ranked)
+    for slot in [steve, alex] {
+        if let c = mut server.connections[slot] {
+            server.entity_slot.insert(c.player.entity_id, slot)
+            c.carried.adopting = true
+            c.player.session_level = some((0, 4))
+            c.player.level = 4
+        }
+    }
+
+    // Alex is the viewer missing from the table, either as the caller or
+    // because Steve's command refresh is nested inside Alex's handler.
+    let outer = if nested { server.connections[alex].take() } else { none }
+    let caller = if nested { steve } else { alex }
+    server.refresh_commands(caller, some(String("gamemode creative")))
+    assert(not may_change_mode(server.connections[caller]!, GameType.Creative))
+    assert(not server.plugin_enabled(0) and server.driver!.host.bindings.permissions == none)
+    if nested {
+        server.connections[alex] = outer
+        if next_command {
+            server.refresh_commands(alex, some(String("gamemode creative")))
+            assert(not may_change_mode(server.connections[alex]!, GameType.Creative))
+        }
+    } else {
+        assert(not may_change_mode(server.connections[steve]!, GameType.Creative))
+    }
+    server.sync_ranks()
+    let clear = encode_play(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_DISPLAY_NAME, entries: [PlayerEntry { id: id, display_name: none }] } })
+    let remove = encode_play(ClientboundRemoveEntities { entity_ids: [-2] })
+    for slot in [steve, alex] {
+        let c = server.connections[slot] else panic("missing player")
+        assert(c.player.session_level == none and c.player.level == 0 and c.command_access == none)
+        assert(c.player.rank == none)
+        let packets = c.carried.captured.copy()
+        assert(packets.contains(remove) == (slot == alex), "only Alex saw Steve's overhead label")
+        assert(packets.contains(clear), "missing tab clear for slot {slot}")
+        assert(packets.contains(encode_play(ClientboundEntityEvent { entity_id: c.player.entity_id, event: 24 })))
+        assert(packets.contains(encode_play(tree(0, server.world_features()))))
+        assert(packets.len() == (if slot == alex { 4usize } else { 3usize }))
+    }
+}
+
+struct FaultingProvider {}
+
+impl Runtime for FaultingProvider {
+    fn name(self) -> String { return "faulting" }
+    fn accepts(self, a: Artifact) -> bool { return true }
+    fn load(mut self, a: Artifact, m: Manifest, granted: u64, budgets: Budgets) -> u64 ! String { return 1 }
+    fn call(mut self, handle: u64, entry: PluginEntry, scope: u32, kind: u32, subject: u64, input: List<u8>, budget_ms: i64) -> i32 ! Stop {
+        return if entry == PluginEntry.Call { -1 } else { 0 }
+    }
+    fn unload(mut self, handle: u64) {}
 }
 
 @test
