@@ -238,6 +238,7 @@ fn boat_handoff(lf: LivingFacts, kinds: MobFacts, extra: i32) {
     list.begin_tick()
     list.begin_owner(0)
     check(list.hard_boxes_about(pig).is_empty(), "{extra} unrelated boats: collision before handoff")
+    check(list.teleport_colliders(1).is_empty(), "{extra} unrelated boats: teleport collision before handoff")
     list.end_owner()
     list.end_tick()
     homes.insert(2, 0)
@@ -245,6 +246,7 @@ fn boat_handoff(lf: LivingFacts, kinds: MobFacts, extra: i32) {
     list.begin_tick()
     list.begin_owner(0)
     check(list.hard_boxes_about(pig).len() == 1, "{extra} unrelated boats: missed local collision")
+    check(list.teleport_colliders(1).len() == 1, "{extra} unrelated boats: missed local teleport collision")
     list.end_owner()
     list.end_tick()
 }
@@ -588,6 +590,103 @@ fn crossing_sources(v: Vanilla, rsa: RsaKey) {
     stopped(mut rig)
 }
 
+fn crossing_melee(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let (made, players) = split_players(v, rsa, "cal1580-melee-{threads}")
+    var rig = made
+    rig.tick_n(20)
+    rig.console(#"summon zombie 1030.5 -60 0.5 {Tags:["melee"],NoAI:1b,attributes:[{id:"minecraft:attack_damage",base:5d},{id:"minecraft:attack_knockback",base:2d}],equipment:{head:{id:"minecraft:iron_helmet",count:1},mainhand:{id:"minecraft:stick",count:1,components:{"minecraft:enchantments":{"minecraft:sharpness":1}}}}}"#)
+    rig.tick()
+    // The target and melee goals both start on a full selector tick.
+    if tagged(rig, "melee").id % 2 != 0 {
+        rig.tick()
+    }
+    rig.console("tp @e[tag=melee] 0.5 -60 -0.5 0 0")
+    rig.console("data merge entity @e[tag=melee,limit=1] \{NoAI:0b\}")
+    rig.console("damage @e[tag=melee,limit=1] 1 minecraft:player_attack by West")
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, players[0])!.1 == 20.0f32, "early melee")
+    rig.console("item replace entity @e[tag=melee] weapon.mainhand with dirt")
+    rig.console("tp @e[tag=melee] 0.5 -60 -0.5 180 0")
+    rig.console("attribute @e[tag=melee,limit=1] minecraft:attack_damage base set 10")
+    rig.console("attribute @e[tag=melee,limit=1] minecraft:attack_knockback base set 4")
+    rig.server.barrier()
+    let hp = rig.server.living_turn(0, players[0])!.1
+    check(hp == 14.0f32, "melee health: {hp}")
+    let motion = answer(mut rig, "data get entity West Motion[2]")
+    let colon = motion.find(": ") ?? panic(motion)
+    let dz = f64.parse(motion[colon + 2..motion.len() - 1])!
+    check(dz > 1.19 and dz < 1.21, "melee knockback: {motion}")
+    check(answer(mut rig, "data get entity @e[tag=melee,limit=1] equipment.mainhand.id").contains("dirt"), "melee restored old hand")
+    stopped(mut rig)
+}
+
+fn spearman(rig: mut Rig) {
+    // Keep the zombie facing West beyond its reach while it starts using the spear.
+    rig.console(#"summon zombie 0.5 -60 -7.5 {Tags:["pole"],attributes:[{id:"minecraft:movement_speed",base:0d}],equipment:{head:{id:"minecraft:iron_helmet",count:1},mainhand:{id:"minecraft:iron_spear",count:1,components:{"minecraft:enchantments":{"minecraft:sharpness":1},"minecraft:kinetic_weapon":{damage_conditions:{max_duration_ticks:200},knockback_conditions:{max_duration_ticks:200},damage_multiplier:0f},"minecraft:attack_range":{min_reach:0f,max_reach:5f,mob_factor:1f}}}}}"#)
+}
+
+fn local_strikes(v: Vanilla, rsa: RsaKey) {
+    let breaking = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:10000f}}]"#)
+    let (made, west) = one_player(breaking, rsa, "cal1580-local-strikes", "West")
+    var rig = made
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamemode survival West")
+    rig.console("tp West 0.5 -60 0.5")
+    rig.accept_pending(west)
+    rig.tick_n(3)
+    spearman(mut rig)
+    rig.tick_n(20)
+    rig.console(#"summon pig 0.5 -59 -6 {NoGravity:1b,NoAI:1b,Tags:["first"]}"#)
+    rig.console(#"summon pig 0.5 -59 -4 {NoGravity:1b,NoAI:1b,Tags:["second"]}"#)
+    rig.tick()
+    let first = rig.server.living_turn(0, tagged(rig, "first").id)!.1
+    let second = rig.server.living_turn(0, tagged(rig, "second").id)!.1
+    check(first == 6.0f32 and second == 7.0f32, "local hits after break: {first}, {second}")
+    check(not answer(mut rig, "data get entity @e[tag=pole,limit=1] equipment.mainhand").contains("iron_spear"), "first hit did not break spear")
+    stopped(mut rig)
+}
+
+fn lethal_strike(v: Vanilla, rsa: RsaKey, threads: usize) {
+    set_workers(threads)
+    let enchanted = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:equipment_drops", #"[{enchanted:"attacker",effect:{type:"minecraft:remove_binomial",chance:1f}}]"#)
+    var reg = enchanted.registries.value.copy()
+    let tables = reg.find_reloadable("loot_table")!
+    let pig = reg.reloadable[tables].id_named("minecraft:entities/pig")!
+    let table = snbt(String(#"
+    {pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:diamond",
+        condition:{type:"minecraft:entity_properties",entity:"attacker",predicate:{"minecraft:team":"before","minecraft:slots":{"weapon.mainhand":{items:"minecraft:iron_spear"}}}}
+    }]}]}
+    "#))!
+    var bytes = List<u8>()
+    table.write_any(mut bytes)!
+    reg.reloadable[tables].contents[usize.wrap(pig)] = bytes
+    let (made, _) = split_players(with_registries(enchanted, reg), rsa, "cal1580-lethal-{threads}")
+    var rig = made
+    rig.console(#"summon pig 1028 -60 12 {NoAI:1b,NoGravity:1b,Tags:["tip"],Health:1f,equipment:{head:{id:"minecraft:stone",count:1}},drop_chances:{mainhand:0f,offhand:0f,feet:0f,legs:0f,chest:0f,head:2f,body:0f,saddle:0f}}"#)
+    spearman(mut rig)
+    rig.console("team add before")
+    rig.console("team join before @e[tag=pole]")
+    rig.tick_n(20)
+    let pole = tagged(rig, "pole").id
+    rig.console("tp @e[tag=tip] 0.5 -59 -3.5")
+    before_delivery(mut rig)
+    check(rig.server.living_turn(0, tagged(rig, "tip").id)!.1 == 1.0f32, "early lethal stab")
+    rig.console("team leave @e[tag=pole]")
+    rig.console("item replace entity @e[tag=pole] weapon.mainhand with dirt")
+    rig.console("tp @e[tag=pole] 5.5 -60 -7.5")
+    // A preserved slot with base chance 2 consumes exactly two killer draws.
+    var expected = LegacyRandom.from_raw(rig.server.living_turn(0, pole)!.0)
+    _ = expected.next_float()
+    _ = expected.next_float()
+    rig.server.barrier()
+    check(rig.server.living_turn(0, pole)!.0 == expected.raw_seed(), "lethal stab killer draws")
+    let diamond = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:diamond"}}]"#)
+    let stone = answer(mut rig, #"execute if entity @e[type=item,nbt={Item:{id:"minecraft:stone"}}]"#)
+    check(diamond.contains("Test passed") and not stone.contains("Test passed"), "lethal stab loot: {diamond}, {stone}")
+    stopped(mut rig)
+}
+
 fn crossing_strikes(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     set_workers(threads)
     let (made, players) = split_players(v, rsa, "cal1580-strikes-{threads}-{mode}")
@@ -598,10 +697,9 @@ fn crossing_strikes(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     rig.console("summon armor_stand 1028 -60 10 \{Tags:[\"shaft\"]\}")
     rig.console("summon pig 1028 -60 12 \{NoAI:1b,NoGravity:1b,Tags:[\"tip\"]\}")
     rig.console("summon pig -8 -60 -12 \{NoAI:1b,NoGravity:1b,Tags:[\"local\"]\}")
-    // Keep the zombie facing West beyond its reach while it starts using the spear.
-    rig.console(#"summon zombie 0.5 -60 -7.5 {Tags:["pole"],attributes:[{id:"minecraft:movement_speed",base:0d}],equipment:{head:{id:"minecraft:iron_helmet",count:1},mainhand:{id:"minecraft:iron_spear",count:1,components:{"minecraft:kinetic_weapon":{damage_conditions:{max_duration_ticks:200},knockback_conditions:{max_duration_ticks:200},damage_multiplier:0f},"minecraft:attack_range":{min_reach:0f,max_reach:5f,mob_factor:1f}}}}}"#)
+    spearman(mut rig)
     rig.tick_n(19)
-    if mode == "remote" {
+    if mode != "stale" {
         rig.console("summon shulker_bullet 1028 -58 14 \{NoGravity:1b,Tags:[\"bullet\"]\}")
     }
     rig.tick()
@@ -616,10 +714,8 @@ fn crossing_strikes(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     // The first remote recipient disappears before delivery. In the stale
     // case it is the only recipient, so there must be no event at all.
     rig.console("tp @e[tag=gone] 0.5 -60 -6.7")
-    if mode == "remote" {
-        rig.console("tp @e[tag=bullet] 0.5 -58.4 -6.1")
-    }
     if mode != "stale" {
+        rig.console("tp @e[tag=bullet] 0.5 -58.4 -6.1")
         rig.console("tp @e[tag=shaft] 0.5 -60 -5.5")
         rig.console("tp @e[tag=tip] 0.5 -59 -3.5")
         rig.console("tp East 0.5 -60 -4.5")
@@ -634,16 +730,16 @@ fn crossing_strikes(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     check(rig.server.living_turn(0, players[1])!.1 == 20.0f32, "early stab")
     check(rig.server.living_turn(0, tip)!.1 == 10.0f32, "early pig stab")
     let local_hp = rig.server.living_turn(0, local)!.1
-    check(local_hp == (if mode == "mixed" { 7.0f32 } else { 10.0f32 }), "{mode} local stab health: {local_hp}")
+    check(local_hp == (if mode == "mixed" { 6.0f32 } else { 10.0f32 }), "{mode} local stab health: {local_hp}")
     let motion = "data get entity @e[tag=shaft,limit=1] Motion[2]"
     check(answer(mut rig, motion).ends_with("0.0d"), "early stand stab")
-    if mode == "remote" {
+    if mode != "stale" {
         check(tagged(rig, "bullet").x == 0.5, "early nonliving stab")
     }
     rig.console("kill @e[tag=gone]")
     check(rig.server.living_turn(0, gone) == none, "stale stand still present")
     if mode == "mixed" {
-        rig.console(#"item replace entity @e[tag=pole] weapon.mainhand with diamond_sword[enchantments={"minecraft:sharpness":5}]"#)
+        rig.console(#"item replace entity @e[tag=pole] weapon.mainhand with diamond_sword[damage=7,enchantments={"minecraft:sharpness":5}]"#)
         rig.console("tp @e[tag=pole] 1.5 -60 -7.5 180 0")
         rig.console("attribute @e[tag=pole,limit=1] minecraft:attack_knockback base set 4")
     }
@@ -657,15 +753,19 @@ fn crossing_strikes(v: Vanilla, rsa: RsaKey, threads: usize, mode: str) {
     }
     let hp = rig.server.living_turn(0, players[1])!.1
     if mode != "stale" {
-        check(hp == 17.0f32, "remote stab health: {hp}")
-        check(rig.server.living_turn(0, tip)!.1 == 7.0f32, "missed pig stab")
+        check(hp == 16.0f32, "remote stab health: {hp}")
+        check(rig.server.living_turn(0, tip)!.1 == 6.0f32, "missed pig stab")
         let pushed = answer(mut rig, motion)
         let colon = pushed.find(": ") ?? panic(pushed)
         let dz = f64.parse(pushed[colon + 2..pushed.len() - 1])!
         check(dz > 0.39 and dz < 0.41, "stand used later facing or knockback: {pushed}")
+        let wear = answer(mut rig, #"data get entity @e[tag=pole,limit=1] equipment.mainhand.components."minecraft:damage""#)
         if mode == "mixed" {
             check(tagged(rig, "pole").x == 1.5, "stab restored actor position")
             check(answer(mut rig, "data get entity @e[tag=pole,limit=1] equipment.mainhand.id").contains("diamond_sword"), "stab restored actor equipment")
+            check(wear.ends_with(": 7"), "replacement sword worn by deferred spear: {wear}")
+        } else {
+            check(wear.ends_with(": 4"), "missing repeated spear wear: {wear}")
         }
     } else {
         check(hp == 20.0f32, "unexpected player stab")
@@ -1889,12 +1989,18 @@ pub fn main() {
     let v = load_vanilla_data()
     brain_mail(v)
     let rsa = RsaKey.generate(1024)
-    discarded_sources(v, rsa)
+    crossing_melee(v, rsa, 1)
+    crossing_melee(v, rsa, 4)
+    local_strikes(v, rsa)
+    lethal_strike(v, rsa, 1)
+    lethal_strike(v, rsa, 4)
+    let wearing = with_enchantment_effect(v, "minecraft:sharpness", "minecraft:post_attack", #"[{enchanted:"attacker",affected:"attacker",effect:{type:"minecraft:change_item_damage",amount:1f}}]"#)
     for mode in ["remote", "mixed", "stale"] {
-        crossing_strikes(v, rsa, 1, mode)
-        crossing_strikes(v, rsa, 4, mode)
+        crossing_strikes(wearing, rsa, 1, mode)
+        crossing_strikes(wearing, rsa, 4, mode)
     }
     set_workers(original)
+    discarded_sources(v, rsa)
     throwable_impacts(v, rsa)
     crossing_mobs(v, rsa)
     detonations(v, rsa)

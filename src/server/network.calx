@@ -145,7 +145,7 @@ import world.chunk.{MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, WOR
 import world.brain.{MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, eyes_at, scaled_eye_height, scaled_pose_box, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, StabAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{AreaEffect, AreaPlayer, AreaTargets, Blasted, Blow, BOATS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, bool_or, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of}
 import world.uuids.{uuid_of, uuid_tag}
 import world.conduit.{conduit_ambient}
@@ -27679,6 +27679,7 @@ impl Network {
                 return
             }
             match effect {
+                AreaEffect.Melee(blow) => self.deliver_melee(d, id, blow.value),
                 AreaEffect.Callback(source, what) => {
                     let es = self.take_entities(d)
                     let back = self.show(es, d, source, what.value)
@@ -27731,7 +27732,7 @@ impl Network {
         }
         let es = self.take_entities(d)
         let back = match effect {
-            AreaEffect.PlayerHurt(_, _, _, _) | AreaEffect.Callback(_, _) | AreaEffect.Aura(_, _, _) => es,
+            AreaEffect.PlayerHurt(_, _, _, _) | AreaEffect.Melee(_) | AreaEffect.Callback(_, _) | AreaEffect.Aura(_, _, _) => es,
             AreaEffect.Beat(source, hit) => self.dragon_beat(es, d, source, hit),
             AreaEffect.Potion(by, e, scale, lasting) => self.splash_mob(es, d, by, id, e, scale, lasting.copy()),
             AreaEffect.Water(s, hurts, puts_out) => self.splash_water(es, d, s, hurts, puts_out, some(id)),
@@ -29766,7 +29767,7 @@ impl Network {
     // the egg, the orb, the baby and what a death drops join; `lf`, which the baby's made by.
     fn show(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         var all = es
-        if all.list.defer_callback(id, what) {
+        if all.list.defer_callback(id, what) or self.defer_melee(d, mut all, id, what) {
             return all
         }
         // The projectile itself may already be gone. Keep nested damage and
@@ -30274,6 +30275,30 @@ impl Network {
         self.send_level_events(d)
         let (target, ax, ay, az) = hit
         return self.mob_attack(es, d, id, target, ax, ay, az)
+    }
+
+    fn defer_melee(mut self, d: usize, all: mut LevelEntities, id: i32, what: Shown) -> bool {
+        let Shown.Attack((target, x, y, z)) = what else return false
+        let uuid = all.list.remote_player(target) else return false
+        if let blow = self.attack_inputs(d, mut all, id, true, some((x, y, z))) {
+            all.list.mail_area(target, uuid, AreaEffect.Melee(Box(blow)))
+        }
+        return true
+    }
+
+    fn deliver_melee(mut self, d: usize, target: i32, blow: MobAttack) {
+        let id = blow.source.cause
+        let es = self.take_entities(d)
+        if not es.list.is_species(id, blow.source.cause_species) or es.list.uuid_of(id) != blow.source.mob {
+            self.put_entities(d, es)
+            return
+        }
+        self.send_level_events(d)
+        let shown = self.mob_attack_shown(es, d, id, target)
+        let back = self.mob_attack_player(shown, d, target, blow)
+        let after = self.bursts_now(back, d)
+        let granted = self.grants_with(after, d)
+        self.put_entities(d, granted)
     }
 
     // `show_one`'s `Shown.Eaten`, in a function of its own, so its locals aren't in a debug
@@ -33370,11 +33395,12 @@ impl Network {
     // `mob_hurt_enemy` (CAL-159); its fall isn't forgotten and its weapon isn't worn, as only a
     // player's attack calls `postHurtEnemy`.
     fn mob_attack(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, ax: f64, ay: f64, az: f64) -> LevelEntities {
-        let all = self.mob_attack_shown(es, d, id, target)
+        var all = self.mob_attack_shown(es, d, id, target)
         if all.list.is_mob(target) {
             return self.mob_attack_mob(all, d, id, target, ax, ay, az)
         }
-        return self.mob_attack_player(all, d, id, target, ax, ay, az)
+        let blow = self.attack_inputs(d, mut all, id, false, some((ax, ay, az))) else return all
+        return self.mob_attack_player(all, d, target, blow)
     }
 
     // What `mob_attack` shows and does before the mob `id` in the level `d` hurts `target`, in a
@@ -33458,8 +33484,10 @@ impl Network {
 
     // `mob_attack` of a player, in a function of its own, so its locals aren't in a debug build's
     // frame of `mob_attack` while a mob's attack on a mob runs (CAL-1375).
-    fn mob_attack_player(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, ax: f64, ay: f64, az: f64) -> LevelEntities {
+    fn mob_attack_player(mut self, es: own LevelEntities, d: usize, target: i32, blow: MobAttack) -> LevelEntities {
         var all = es
+        let id = blow.source.cause
+        let (ax, ay, az) = blow.source.at!
         let slot = self.slot_of_entity(target) else return all
         if self.connections[slot] == none {
             return all
@@ -33489,44 +33517,30 @@ impl Network {
             self.connections[slot] = some(con)
             return self.mob_back(d, golem)
         }
-        let held = mob.living.equipment[0].copy()
+        let MobAttack { enchanted, smash, source, brief: this, shown, .. } = blow
+        let LootEntity { hand: held, .. } = this
+        let kind = source.kind
+        let frozen = if this.frozen { some(this.copy()) } else { none }
         var weapon: Component? = none
-        let smash = stack_item(held.copy()) == "minecraft:mace" and mob.living.body.fall > 1.5 and not mob.fall_flying()
-        var kind = if smash { lf.damage.id("mace_smash") } else { lf.damage.id("mob_attack") }
-        var enchanted = false
         if let items = self.items {
-            if let stack = held.copy() {
-                // `getDamageSource`: its weapon's own damage type, a spear's, caused and dealt by
-                // it.
-                if let Tag.Str(typed) = items.component(stack.copy(), String("minecraft:damage_type")) ?? Tag.End {
-                    let named = lf.damage.id_named(typed.copy())
-                    if named >= 0 {
-                        kind = named
-                    }
-                }
-                enchanted = not items.enchantments(stack.copy()).is_empty()
-            }
             weapon = named_weapon(held.copy(), items)
         }
-        var damage = f32.nearest(mob.living.attributes.value(attribute_id(String("attack_damage")) ?? 0))
+        var damage = blow.damage
         if enchanted {
             // `EnchantmentHelper.modifyDamage`: its weapon's enchantments' damage against them.
             if let stack = held.copy() {
-                damage = self.mob_enchanted(d, mut con, mob, stack, "minecraft:damage", damage, kind, none)
+                damage = self.mob_enchanted(d, mut con, mob, stack, "minecraft:damage", damage, kind, frozen.copy())
             }
         }
         if smash {
-            damage = damage + self.mob_smash_bonus(d, mut con, mob, held.copy(), enchanted, kind)
+            damage = damage + self.mob_smash_bonus(d, mut con, mob, blow, frozen.copy())
         }
-        let source = Damage { kind: kind, cause: id, direct: id, at: some((ax, ay, az)), living_cause: true, mob: some(mob.living.body.uuid), tamed_by: mob.wolf_owner() }
-        let this = self.mob_brief(d, mob)
-        let shown = self.mob_shown(d, living_display_name(mob.living, this.kind.copy()), mob)
-        let blame = Blame { cause: some(shown.copy()), direct: some(shown), weapon: weapon }
+        let blame = Blame { cause: some(shown.copy()), direct: some(shown.copy()), weapon: weapon }
         let waiting = con.player.waiting_for_respawn
         // Its weapon's armor effectiveness against their armor (CAL-675).
         if enchanted {
             if let stack = held.copy() {
-                self.armor_pending = some((stack, mob_damage_context(con, self.brief_of(con), self.mob_brief_by(con.player.dim, mob, con), some(lf.damage.copy()), source.kind)))
+                self.armor_pending = some((stack, mob_damage_context(con, self.brief_of(con), frozen.copy() ?? self.mob_brief_by(con.player.dim, mob, con), some(lf.damage.copy()), source.kind)))
             }
         }
         self.lent_mob = some((id, this.copy()))
@@ -33545,10 +33559,10 @@ impl Network {
         self.living_facts = some(lf)
         self.connections[slot] = some(con)
         if hurt {
-            mob = self.mob_hurt_player_after(d, slot, target, mob, held, enchanted, smash, source.kind)
+            mob = self.mob_hurt_player_after(d, slot, target, mob, blow, frozen)
         } else {
             // `postPiercingAttack`, as `Mob.doHurtTarget` ends hurt or not (CAL-493).
-            mob = self.lent_mob_piercing(d, mob)
+            mob = self.lent_mob_piercing(d, mob, blow)
         }
         return self.mob_back(d, mob)
     }
@@ -33556,36 +33570,39 @@ impl Network {
     // What `mob_attack_player` does once the mob `hitter` in the level `d`, holding `held`, has
     // hurt the player `target` in `slot`, in a function of its own, so its locals aren't in a debug
     // build's frame while the player's hurt (CAL-1375).
-    fn mob_hurt_player_after(mut self, d: usize, slot: usize, target: i32, hitter: own Mob, held: Tag?, enchanted: bool, smash: bool, kind: i32) -> Mob {
+    fn mob_hurt_player_after(mut self, d: usize, slot: usize, target: i32, hitter: own Mob, blow: MobAttack, frozen: LootEntity?) -> Mob {
         var mob = hitter
+        let MobAttack { enchanted, smash, .. } = blow
+        let LootEntity { hand: held, .. } = blow.brief
+        let kind = blow.source.kind
         if let back = self.connections[slot].take() {
             var c = back
             // `causeExtraKnockback`: half its attack knockback, as its weapon's enchantments
             // change it against them, `getKnockback`, along its facing, which slows its own
             // motion across to 0.6.
-            var knock = f32.nearest(mob.living.attributes.value(attribute_id(String("attack_knockback")) ?? 0))
+            var knock = if frozen != none { blow.knock } else { f32.nearest(mob.living.attributes.value(attribute_id(String("attack_knockback")) ?? 0)) }
             if enchanted {
                 if let stack = held.copy() {
-                    knock = self.mob_enchanted(d, mut c, mob, stack, "minecraft:knockback", knock, kind, none)
+                    knock = self.mob_enchanted(d, mut c, mob, stack, "minecraft:knockback", knock, kind, frozen.copy())
                 }
             }
             knock = knock / 2.0f32
             if knock > 0.0f32 {
-                let turn = mob.living.body.y_rot * 0.017453292f32
+                let turn = if frozen != none { blow.turn } else { mob.living.body.y_rot * 0.017453292f32 }
                 self.push_player(mut c, f64(knock), f64(table_sin(f64(turn))), f64(-table_cos(f64(turn))))
                 mob.living.body.vx = mob.living.body.vx * 0.6
                 mob.living.body.vz = mob.living.body.vz * 0.6
             }
             if smash {
-                self.mob_hurt_enemy(mut c, d, mut mob)
+                self.mob_hurt_enemy(mut c, d, mut mob, blow.brief.fall_distance)
             }
             // What they wear does to it, then what its weapon's enchantments do to them,
             // `doPostAttackEffects`, before it's hurt them last.
-            let context = mob_damage_context(c, self.brief_of(c), self.mob_brief(c.player.dim, mob), self.damage_types(), kind)
+            let context = mob_damage_context(c, self.brief_of(c), frozen.copy() ?? self.mob_brief(c.player.dim, mob), self.damage_types(), kind)
             mob = self.victim_post_attack(mut c, d, mob, context)
             if enchanted {
                 if let stack = held.copy() {
-                    self.weapon_post_attack(mut c, d, mut mob, stack, kind)
+                    self.weapon_post_attack_through(mut c, d, mut mob, stack, none, kind, frozen.copy(), some(blow.hand_epoch))
                 }
             }
             self.connections[slot] = some(c)
@@ -33594,8 +33611,10 @@ impl Network {
         self.rabbit_attack_sound(d, mut mob)
         // `postPiercingAttack`, the end of `Mob.doHurtTarget`, before what a zombie, a husk,
         // a wither skeleton or a cave spider does after it (CAL-493).
-        mob = self.lent_mob_piercing(d, mob)
-        if mob.zombie_class() and mob.living.equipment[0] == none and mob.living.on_fire() {
+        mob = self.lent_mob_piercing(d, mob, blow)
+        let empty = if frozen != none { held == none } else { mob.living.equipment[0] == none }
+        let on_fire = if frozen != none { blow.brief.on_fire } else { mob.living.on_fire() }
+        if mob.zombie_class() and empty and on_fire {
             // `Zombie.doHurtTarget`: by a draw under 0.3 of the local difficulty, the player
             // set on fire for twice its whole part in seconds, `igniteForSeconds`, their
             // freezing gone.
@@ -33614,7 +33633,7 @@ impl Network {
                 }
             }
         }
-        if mob.species == HUSK and mob.living.equipment[0] == none {
+        if mob.species == HUSK and empty {
             // `Husk.doHurtTarget`, after a zombie's: hunger on them for 140 ticks each whole
             // part of the local difficulty (CAL-175), from the husk (CAL-755).
             let (bx, by, bz) = (i32.saturate(mob.living.body.x.floor()), i32.saturate(mob.living.body.y.floor()), i32.saturate(mob.living.body.z.floor()))
@@ -34687,7 +34706,7 @@ impl Network {
         }
         if not hurt {
             // `postPiercingAttack`, as `Mob.doHurtTarget` ends hurt or not (CAL-493).
-            return self.mob_piercing_effects(all, d, id)
+            return self.mob_piercing_effects(all, d, id, none)
         }
         return self.mob_attack_mob_after(all, d, id, target, held, source, damage, raw_knock, turn, enchanted, smash, zombie)
     }
@@ -34759,7 +34778,7 @@ impl Network {
         // `postPiercingAttack`, the end of `Mob.doHurtTarget`, before what a zombie or the like
         // does after it (CAL-493).
         all.list.give_back_mob(mob)
-        all = self.mob_piercing_effects(all, d, id)
+        all = self.mob_piercing_effects(all, d, id, none)
         mob = all.list.lend_mob(id) ?? panic("a mob whose post-piercing effects ran went missing")
         var ignite: i32? = none
         if zombie and mob.living.equipment[0] == none and mob.living.on_fire() {
@@ -34833,11 +34852,12 @@ impl Network {
             return es
         }
         var all = es
-        let brief = self.listed_brief(d, all, id)
-        let aim = all.list.aim_of_entity(id)
-        let actor = all.list.lend_mob(id) else return all
-        let blow = self.stab_attack(d, actor, brief, aim)
-        all.list.give_back_mob(actor)
+        // Freeze only the continuation, before any local hit can break the
+        // weapon. Immediate hits each see the result of the preceding one.
+        var remote: MobAttack? = none
+        if stabs.any(|s| all.list.remote_impact(s.target) != none) {
+            remote = self.attack_inputs(d, mut all, id, true, none)
+        }
         var affected = false
         var pending = List<(Stab, (i64, i64))>()
         for s in stabs {
@@ -34845,7 +34865,8 @@ impl Network {
                 pending.push((s, uuid))
                 continue
             }
-            let (back, did) = self.mob_stab_target(all, d, blow, s)
+            let local = self.attack_inputs(d, mut all, id, false, none) else break
+            let (back, did) = self.mob_stab_target(all, d, local, s)
             all = back
             affected = affected or did
         }
@@ -34855,7 +34876,7 @@ impl Network {
         if sent {
             self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: 2i8 }))
         }
-        if not pending.is_empty() {
+        if let blow = remote {
             all.list.mail(EntityMail.Stabs(Box(blow), pending, sent))
         }
         // No `postPiercingAttack` here: `KineticWeapon.damageEntities` doesn't run it, only
@@ -34863,7 +34884,7 @@ impl Network {
         return all
     }
 
-    fn deliver_stabs(mut self, d: usize, blow: StabAttack, pending: List<(Stab, (i64, i64))>, sent: bool) {
+    fn deliver_stabs(mut self, d: usize, blow: MobAttack, pending: List<(Stab, (i64, i64))>, sent: bool) {
         let id = blow.source.cause
         var affected = false
         for (s, uuid) in pending {
@@ -34890,7 +34911,7 @@ impl Network {
         }
     }
 
-    fn mob_stab_target(mut self, es: own LevelEntities, d: usize, blow: StabAttack, s: Stab) -> (LevelEntities, bool) {
+    fn mob_stab_target(mut self, es: own LevelEntities, d: usize, blow: MobAttack, s: Stab) -> (LevelEntities, bool) {
         let id = blow.source.cause
         if not es.list.is_species(id, blow.source.cause_species) or es.list.uuid_of(id) != blow.source.mob {
             return (es, false)
@@ -34907,14 +34928,21 @@ impl Network {
         return self.mob_stab_unliving(es, d, blow, s)
     }
 
-    fn stab_attack(self, d: usize, actor: Mob, brief: own LootEntity, aim: Aim?) -> StabAttack {
-        let id = actor.living.body.id
+    fn attack_inputs(mut self, d: usize, all: mut LevelEntities, id: i32, deferred: bool, melee: (f64, f64, f64)?) -> MobAttack? {
+        if not all.list.is_mob(id) {
+            return none
+        }
+        let brief = if deferred { self.freeze_listed(d, all.list, id) } else { self.listed_brief(d, all, id) }
+        let aim = all.list.aim_of_entity(id)
+        let actor = all.list.lend_mob(id) else return none
         let shown = self.mob_shown(d, living_display_name(actor.living, brief.kind.copy()), actor)
         let held = actor.living.equipment[0].copy()
+        let fall = actor.living.body.fall
+        let smash = melee != none and stack_item(held.copy()) == "minecraft:mace" and fall > 1.5 and not actor.fall_flying()
         var kind = -1
         var enchanted = false
         if let lf = self.living_facts {
-            kind = lf.damage.id("mob_attack")
+            kind = if smash { lf.damage.id("mace_smash") } else { lf.damage.id("mob_attack") }
             if let items = self.items {
                 if let stack = held.copy() {
                     if let Tag.Str(typed) = items.component(stack.copy(), String("minecraft:damage_type")) ?? Tag.End {
@@ -34927,10 +34955,13 @@ impl Network {
                 }
             }
         }
-        let at = (actor.living.body.x, actor.living.body.y, actor.living.body.z)
-        let source = Damage { kind: kind, cause: id, direct: id, at: some(at), living_cause: true, mob: some(actor.living.body.uuid), aim: aim, cause_species: actor.species }
+        let at = melee ?? (actor.living.body.x, actor.living.body.y, actor.living.body.z)
+        let source = Damage { kind: kind, cause: id, direct: id, at: some(at), living_cause: true, mob: some(actor.living.body.uuid), aim: aim, cause_species: actor.species, tamed_by: if melee != none { actor.wolf_owner() } else { none } }
         let knock = f32.nearest(actor.living.attributes.value(attribute_id(String("attack_knockback")) ?? 0))
-        return StabAttack { source: source, held: held, enchanted: enchanted, brief: brief, shown: shown, turn: actor.living.body.y_rot * 0.017453292f32, knock: knock }
+        let damage = f32.nearest(actor.living.attributes.value(attribute_id(String("attack_damage")) ?? 0))
+        let blow = MobAttack { source: source, hand_epoch: actor.hand_epoch, enchanted: enchanted, brief: brief, shown: shown, turn: actor.living.body.y_rot * 0.017453292f32, knock: knock, damage: damage, smash: smash }
+        all.list.give_back_mob(actor)
+        return some(blow)
     }
 
     // `LivingEntity.stabAttack` of the mob `id`'s spear on what `s` names that isn't living
@@ -34947,9 +34978,10 @@ impl Network {
     // `#cannot_be_dismounted_by_item_usage`. Where it hurt it, the spear's doings after,
     // `doPostAttackEffects`, `mob_weapon_on_unliving` (CAL-895). Where it did any of those,
     // nothing is what it hurt last, `setLastHurtMob`. Whether it did anything.
-    fn mob_stab_unliving(mut self, es: own LevelEntities, d: usize, blow: StabAttack, s: Stab) -> (LevelEntities, bool) {
+    fn mob_stab_unliving(mut self, es: own LevelEntities, d: usize, blow: MobAttack, s: Stab) -> (LevelEntities, bool) {
         var all = es
-        let StabAttack { source, held, enchanted, brief: them, knock: raw_knock, .. } = blow
+        let MobAttack { source, enchanted, brief: them, knock: raw_knock, .. } = blow
+        let LootEntity { hand: held, .. } = them
         let id = source.cause
         let kind = source.kind
         let seen = all.list.stab_unliving_seen(s.target)
@@ -35010,7 +35042,7 @@ impl Network {
         }
         if hurt and enchanted and all.list.is_mob(id) {
             if let stack = held.copy() {
-                all = self.mob_weapon_on_unliving(all, d, id, s.target, stack, it, silent, params, bullet)
+                all = self.mob_weapon_on_unliving(all, d, id, s.target, stack, it, silent, params, bullet, some(blow.hand_epoch))
             }
         }
         let affected = s.knocks or hurt or dismounted
@@ -35035,8 +35067,10 @@ impl Network {
     // what they wear does to the mob, then what the spear's enchantments do to them,
     // `doPostAttackEffects`; where it did anything, it's hurt them last, `setLastHurtMob`. Whether
     // it did anything.
-    fn mob_stab(mut self, es: own LevelEntities, d: usize, blow: StabAttack, s: Stab) -> (LevelEntities, bool) {
-        let StabAttack { source, held, enchanted, brief: this, shown, turn, .. } = blow
+    fn mob_stab(mut self, es: own LevelEntities, d: usize, blow: MobAttack, s: Stab) -> (LevelEntities, bool) {
+        let MobAttack { source, enchanted, brief: this, shown, turn, .. } = blow
+        let LootEntity { hand: held, .. } = this
+        let frozen = if this.frozen { some(this.copy()) } else { none }
         let id = source.cause
         let kind = source.kind
         var all = es
@@ -35058,7 +35092,7 @@ impl Network {
         var damage = s.damage
         if enchanted {
             if let stack = held.copy() {
-                damage = self.mob_enchanted(d, mut con, mob, stack, "minecraft:damage", damage, kind, some(this.copy()))
+                damage = self.mob_enchanted(d, mut con, mob, stack, "minecraft:damage", damage, kind, frozen.copy())
             }
         }
         let blame = Blame { cause: some(shown.copy()), direct: some(shown.copy()), weapon: weapon }
@@ -35068,7 +35102,7 @@ impl Network {
             // Its spear's armor effectiveness against their armor (CAL-675).
             if enchanted {
                 if let stack = held.copy() {
-                    self.armor_pending = some((stack, mob_damage_context(con, self.brief_of(con), this.copy(), some(lf.damage.copy()), source.kind)))
+                    self.armor_pending = some((stack, mob_damage_context(con, self.brief_of(con), frozen.copy() ?? self.mob_brief_by(con.player.dim, mob, con), some(lf.damage.copy()), source.kind)))
                 }
             }
             self.lent_mob = some((id, this.copy()))
@@ -35091,7 +35125,7 @@ impl Network {
             var knock = blow.knock
             if enchanted {
                 if let stack = held.copy() {
-                    knock = self.mob_enchanted(d, mut con, mob, stack, "minecraft:knockback", knock, kind, some(this.copy()))
+                    knock = self.mob_enchanted(d, mut con, mob, stack, "minecraft:knockback", knock, kind, frozen.copy())
                 }
             }
             knock = knock / 2.0f32
@@ -35107,11 +35141,11 @@ impl Network {
             dismounted = true
         }
         if hurt {
-            let context = mob_damage_context(con, self.brief_of(con), this.copy(), self.damage_types(), source.kind)
+            let context = mob_damage_context(con, self.brief_of(con), frozen.copy() ?? self.mob_brief(con.player.dim, mob), self.damage_types(), source.kind)
             mob = self.victim_post_attack(mut con, d, mob, context)
             if enchanted {
                 if let stack = held.copy() {
-                    self.weapon_post_attack_through(mut con, d, mut mob, stack, none, kind, some(this.copy()))
+                    self.weapon_post_attack_through(mut con, d, mut mob, stack, none, kind, frozen.copy(), some(blow.hand_epoch))
                 }
             }
         }
@@ -35458,9 +35492,11 @@ impl Network {
     // villager may turn her into a zombie villager, `Zombie.killedEntity`, as `mob_attack_mob` has it
     // (CAL-331). Where it did anything, it's hurt it last, `setLastHurtMob`, and its prey's as it is now. Whether
     // it did anything.
-    fn mob_stab_mob(mut self, es: own LevelEntities, d: usize, blow: StabAttack, s: Stab) -> (LevelEntities, bool) {
+    fn mob_stab_mob(mut self, es: own LevelEntities, d: usize, blow: MobAttack, s: Stab) -> (LevelEntities, bool) {
         var all = es
-        let StabAttack { held, enchanted, brief: this, turn, knock: raw_knock, .. } = blow
+        let MobAttack { enchanted, brief: this, turn, knock: raw_knock, .. } = blow
+        let LootEntity { hand: held, .. } = this
+        let frozen = if this.frozen { some(this.copy()) } else { none }
         var source = blow.source
         let id = source.cause
         let kind = source.kind
@@ -35472,7 +35508,7 @@ impl Network {
         var damage = s.damage
         if enchanted {
             if let stack = held.copy() {
-                let (back, changed) = self.mob_enchanted_on_mob(all, d, id, s.target, stack, "minecraft:damage", damage, kind, some(this.copy()))
+                let (back, changed) = self.mob_enchanted_on_mob(all, d, id, s.target, stack, "minecraft:damage", damage, kind, frozen.copy())
                 all = back
                 damage = changed
             }
@@ -35503,7 +35539,8 @@ impl Network {
             }
             // An ender dragon through its body, `EnderDragon.hurtServer` (CAL-878).
             let body_part = if all.list.mob(s.target).species == ENDER_DRAGON { some(DRAGON_BODY) } else { none }
-            let (back, did, _) = self.shoot_mob(all, d, s.target, source, damage, some(this.copy()), none, false, false, body_part)
+            let gear = if this.frozen { this.worn.copy() } else { List<Tag?>() }
+            let (back, did, _) = self.shoot_mob(all, d, s.target, source, damage, some(this.copy()), none, false, false, body_part, gear)
             self.armor_weapon = none
             all = back
             hurt = did
@@ -35528,7 +35565,7 @@ impl Network {
                     power = raw_knock / 2.0f32
                     if enchanted and all.list.is_mob(s.target) {
                         if let stack = held.copy() {
-                            let (back, changed) = self.mob_enchanted_on_mob(all, d, id, s.target, stack, "minecraft:knockback", raw_knock, kind, some(this.copy()))
+                            let (back, changed) = self.mob_enchanted_on_mob(all, d, id, s.target, stack, "minecraft:knockback", raw_knock, kind, frozen.copy())
                             all = back
                             power = changed / 2.0f32
                         }
@@ -35565,11 +35602,11 @@ impl Network {
         // What the hit mob wears does after, then what the spear's enchantments do to it,
         // `doPostAttackEffects`.
         if hurt {
-            all = self.mob_worn_on_mob_context(all, d, id, s.target, none, none, kind, none, some(this.copy()))
+            all = self.mob_worn_on_mob_context(all, d, id, s.target, none, none, kind, none, frozen)
         }
         if hurt and enchanted and all.list.is_mob(s.target) {
             if let stack = held.copy() {
-                all = self.mob_weapon_on_mob_through(all, d, id, s.target, stack, none, kind, some(this.copy()))
+                all = self.mob_weapon_on_mob_through(all, d, id, s.target, stack, none, kind, frozen.copy(), some(blow.hand_epoch))
             }
         }
         let affected = s.knocks or hurt or dismounted
@@ -35747,13 +35784,13 @@ impl Network {
     // `d`, `held` its mace, `enchanted` or not (CAL-159), as `smash_bonus` has a player's: 4 for
     // each block of its fall to 3, 2 for each to 8, then 1, and what its enchantments make of
     // nothing for each block fallen, density's, times its fall, in doubles, then a float.
-    fn mob_smash_bonus(mut self, d: usize, con: mut Connection, mob: Mob, held: Tag?, enchanted: bool, kind: i32) -> f32 {
-        let fall = mob.living.body.fall
+    fn mob_smash_bonus(mut self, d: usize, con: mut Connection, mob: Mob, blow: MobAttack, frozen: LootEntity?) -> f32 {
+        let fall = blow.brief.fall_distance
         let damage = if fall <= 3.0 { 4.0 * fall } else if fall <= 8.0 { 12.0 + 2.0 * (fall - 3.0) } else { 22.0 + fall - 8.0 }
         var per = 0.0f32
-        if enchanted {
-            if let s = held {
-                per = self.mob_enchanted(d, mut con, mob, s, "minecraft:smash_damage_per_fallen_block", 0.0f32, kind, none)
+        if blow.enchanted {
+            if let s = blow.brief.hand {
+                per = self.mob_enchanted(d, mut con, mob, s, "minecraft:smash_damage_per_fallen_block", 0.0f32, blow.source.kind, frozen.copy())
             }
         }
         return f32.nearest(damage + f64(per) * fall)
@@ -35768,7 +35805,7 @@ impl Network {
     // and each living entity whose box meets theirs 3.5 larger each way, but the mob, them and a
     // marker armor stand, pushed away from them, `smash_push`, the other players in reach first,
     // `smash_players` (CAL-185).
-    fn mob_hurt_enemy(mut self, con: mut Connection, d: usize, mob: mut Mob) {
+    fn mob_hurt_enemy(mut self, con: mut Connection, d: usize, mob: mut Mob, fell: f64) {
         let (x, y, z) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
         mob.living.body.vy = f64(0.01f32)
         var impact = (x, y, z)
@@ -35780,7 +35817,6 @@ impl Network {
         }
         mob.living.impulse_grace = mob.living.impulse_grace.max(40)
         mob.living.impulse_at = some(impact)
-        let fell = mob.living.body.fall
         var sound = "item.mace.smash_air"
         if con.player.on_ground {
             sound = if fell > 5.0 { "item.mace.smash_ground_heavy" } else { "item.mace.smash_ground" }
@@ -43228,7 +43264,7 @@ impl Network {
     // it's given, `hurt_part` (D667), and where its hurt sets what dealt it alight, that's kept,
     // `shot_kindled` (CAL-167). The level's entities, whether it was hurt, and whether it was
     // dodged.
-    fn shoot_mob(mut self, es: own LevelEntities, d: usize, target: i32, given: Damage, amount: f32, attacker: LootEntity?, projectile: LootEntity?, burns: bool, stuck: bool, part: usize?) -> (LevelEntities, bool, bool) {
+    fn shoot_mob(mut self, es: own LevelEntities, d: usize, target: i32, given: Damage, amount: f32, attacker: LootEntity?, projectile: LootEntity?, burns: bool, stuck: bool, part: usize?, attack_gear: List<Tag?> = []) -> (LevelEntities, bool, bool) {
         var all = es
         // How what caused it aims, where its hurt may knock a sulfur cube back its own way,
         // `SulfurCube.knockback` (CAL-1138).
@@ -43421,7 +43457,7 @@ impl Network {
                 // wears, `Mob.dropCustomDeathLoot` (CAL-864).
                 var chances = List<f32>()
                 if mob.drops_loot() and not source.converts and mob.species != MANNEQUIN {
-                    let (back, worked) = self.killer_drop_chances(all, d, items, mob, source, attacker, projectile, lf.damage.tags_of(source.kind))
+                    let (back, worked) = self.killer_drop_chances(all, d, items, mob, source, attacker, projectile, lf.damage.tags_of(source.kind), attack_gear)
                     all = back
                     chances = worked
                 }
@@ -43638,7 +43674,7 @@ impl Network {
         }
         for death in deaths {
             self.put_entities(d, all)
-            self.died(d, target, death)
+            self.died(d, target, death, attack_gear)
             all = self.take_entities(d)
         }
         for w in infested {
@@ -46995,10 +47031,10 @@ impl Network {
 
     // `mob_piercing_effects` of the mob `mob`, lent out of the level `d`'s entities, its
     // connections back (CAL-493): given back for them, then lent again.
-    fn lent_mob_piercing(mut self, d: usize, mob: own Mob) -> Mob {
+    fn lent_mob_piercing(mut self, d: usize, mob: own Mob, blow: MobAttack) -> Mob {
         let id = mob.living.body.id
         var all = self.mob_back(d, mob)
-        all = self.mob_piercing_effects(all, d, id)
+        all = self.mob_piercing_effects(all, d, id, if blow.brief.frozen { some(blow.copy()) } else { none })
         let back = all.list.lend_mob(id) ?? panic("a mob whose post-piercing effects ran went missing")
         self.put_entities(d, all)
         return back
@@ -47201,7 +47237,7 @@ impl Network {
     // wears that it drops; each where it died, `spawnAtLocation`; its orbs, drawn for as they're
     // queued, `ExperienceOrb.award`; all made in order and seen; then its entity event 3 to those
     // who see it. A slime splits as it's taken out (D430).
-    fn died(mut self, d: usize, id: i32, given: Death) {
+    fn died(mut self, d: usize, id: i32, given: Death, attack_gear: List<Tag?> = []) {
         var death = given.copy()
         let (x, y, z) = (death.x, death.y, death.z)
         // A villager gives back its points of interest first, `Villager.die`'s `releaseAllPois`,
@@ -47281,10 +47317,10 @@ impl Network {
         // killer's enchantments make of it, `getExperienceReward` (CAL-547).
         let by = self.source_in(d, id)
         self.post_by_entity(d, "minecraft:entity_die", (x, y, z), by)
-        var reward = if death.reward_drawn { self.killer_experience(d, id, death.murderer, death.reward) } else { death.reward }
+        var reward = if death.reward_drawn { self.killer_experience(d, id, death.murderer, death.reward, attack_gear) } else { death.reward }
         if let (cat, at) = self.levels[d].take_catalyst_death(id) {
             let base = if death.reward_drawn { 0 } else { self.mob_experience(d, id) }
-            let would = if death.reward_drawn { reward } else { self.killer_experience(d, id, death.murderer, base) }
+            let would = if death.reward_drawn { reward } else { self.killer_experience(d, id, death.murderer, base, attack_gear) }
             if death.experience_drops and would > 0 {
                 // The blow that killed it, its last damage, `getLastDamageSource` (CAL-497).
                 var tags = 0u32
@@ -60854,7 +60890,7 @@ impl Network {
 
     // `weapon_post_attack`, the hit dealt through `through` where it's some, `dealt_through`, as a
     // llama's spit deals it (CAL-1306).
-    fn weapon_post_attack_through(mut self, con: mut Connection, d: usize, mob: mut Mob, held: Tag, through: LootEntity?, kind: i32, frozen: own LootEntity?) {
+    fn weapon_post_attack_through(mut self, con: mut Connection, d: usize, mob: mut Mob, held: Tag, through: LootEntity?, kind: i32, frozen: own LootEntity?, epoch: u64? = none) {
         let shared = self.levels[d].world_loot() else return
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
@@ -60871,7 +60907,9 @@ impl Network {
                     break
                 }
                 if let Attacked.ItemDamage(by) = p.what.copy() {
-                    self.wear_lent(d, mut mob.living, 0, truncated(by))
+                    if self.holds_weapon(mob, held, epoch) {
+                        self.wear_lent(d, mut mob.living, 0, truncated(by))
+                    }
                     continue
                 }
                 if p.affected != "victim" {
@@ -78433,10 +78471,22 @@ impl Network {
     // `this`, where they are, `attacker` as the attacker, and `projectile`, else the attacker, as
     // what dealt it. None where nothing they have is enchanted, where what caused it isn't living,
     // or where it's the mob itself.
-    fn killer_drop_chances(mut self, es: own LevelEntities, d: usize, items: ItemCodecs, mob: Mob, source: Damage, attacker: LootEntity?, projectile: LootEntity?, tags: u32) -> (LevelEntities, List<f32>) {
+    fn killer_drop_chances(mut self, es: own LevelEntities, d: usize, items: ItemCodecs, mob: Mob, source: Damage, attacker: LootEntity?, projectile: LootEntity?, tags: u32, attack_gear: List<Tag?> = []) -> (LevelEntities, List<f32>) {
         var all = es
         var out = List<f32>()
         if (source.player == none and not source.living_cause) or source.cause < 0 or source.cause == mob.living.body.id {
+            return (all, out)
+        }
+        // A delivered stab owns the killer's live random now. Use the gear
+        // and predicates from this attack, not a projectile's earlier cut.
+        if not attack_gear.is_empty() {
+            if enchanted_among(items, attack_gear.copy()) and all.list.uuid_of(source.cause) == source.mob {
+                if let lent = all.list.lend_mob(source.cause) {
+                    var killer = lent
+                    out = self.chances_by(d, mob, attack_gear, mut killer.living.body.random, attacker!, source.at!, attacker, projectile, tags, source.kind)
+                    all.list.give_back_mob(killer)
+                }
+            }
             return (all, out)
         }
         if let who = source.player ?? source.mob {
@@ -100729,11 +100779,13 @@ impl Network {
     // `processMobExperience`, the killer a player, by UUID, in any level, as the damage source's
     // entity is wherever they've gone, an arrow's owner as `getOwner` finds them (CAL-1396), or a
     // mob of the level. None of its gear enchanted, or no killer, leaves it as it is.
-    fn killer_experience(mut self, d: usize, id: i32, killer: (i64, i64)?, base: i32) -> i32 {
+    fn killer_experience(mut self, d: usize, id: i32, killer: (i64, i64)?, base: i32, attack_gear: List<Tag?> = []) -> i32 {
         let who = killer else return base
         var worn = List<Tag?>()
         let gear = if let es = self.entities[d] { self.remote_gear_id(es.list, who) } else { none }
-        if let cut = gear {
+        if not attack_gear.is_empty() {
+            worn = attack_gear.copy()
+        } else if let cut = gear {
             worn = self.shooter_gear[(d, cut)].worn.copy()
         } else if let slot = self.slot_of_uuid_anywhere(who) {
             if let con = self.connections[slot] {
@@ -100802,6 +100854,11 @@ impl Network {
     // What the entity `id` of the level `d` wears and holds, by slot (CAL-547): a player's there,
     // in their slot, or a mob's; nothing for anything else.
     fn worn_of(self, d: usize, id: i32) -> List<Tag?> {
+        if let (lent, seen) = self.lent_mob {
+            if lent == id and seen.frozen {
+                return seen.worn.copy()
+            }
+        }
         if d < self.entities.len() and self.entities[d] != none and self.uses_cut(self.entities[d]!.list, id) {
             return self.shooter_gear[(d, id)].worn.copy()
         }
@@ -101884,7 +101941,7 @@ impl Network {
                         mob.located.push(WornLocated { slot: BODY_SLOT, entry: conditional.copy() })
                         all.list.give_back_mob(mob)
                     }
-                    all = self.mob_located_do(all, d, f, shared.value, id, BODY_SLOT, conditional, true)
+                    all = self.mob_located_do(all, d, f, shared.value, id, BODY_SLOT, conditional, true, none)
                 }
             }
         }
@@ -101931,7 +101988,7 @@ impl Network {
                             all.list.give_back_mob(mob)
                         }
                     }
-                    all = self.mob_located_do(all, d, f, shared.value, id, BODY_SLOT, conditional, was == none)
+                    all = self.mob_located_do(all, d, f, shared.value, id, BODY_SLOT, conditional, was == none, none)
                 } else if let i = was {
                     if let lent = all.list.lend_mob(id) {
                         var mob = lent
@@ -102022,7 +102079,7 @@ impl Network {
                     self.levels[d].unimplemented(w)
                 }
                 if holds {
-                    all = self.mob_located_do(all, d, f, shared.value, id, slot, conditional, false)
+                    all = self.mob_located_do(all, d, f, shared.value, id, slot, conditional, false, none)
                 }
             }
         }
@@ -102034,12 +102091,13 @@ impl Network {
     // of what's in its main hand, `getWeaponItem`, each `post_piercing_attack` effect of each of
     // its enchantments for the main hand, in turn, tested in its entity context with the level's
     // random, does what it does where it holds, `mob_located_do`.
-    fn mob_piercing_effects(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+    fn mob_piercing_effects(mut self, es: own LevelEntities, d: usize, id: i32, frozen: MobAttack?) -> LevelEntities {
         var all = es
         if not all.list.is_mob(id) {
             return all
         }
-        let stack = all.list.mob(id).living.equipment[0].copy() else return all
+        let hand = if let blow = frozen { blow.brief.hand.copy() } else { all.list.mob(id).living.equipment[0].copy() }
+        let stack = hand else return all
         let shared = self.levels[d].world_loot() else return all
         let entries = piercing_entries(shared.value, stack)
         if entries.is_empty() {
@@ -102051,8 +102109,8 @@ impl Network {
             if not all.list.is_mob(id) {
                 return all
             }
-            let me = self.mob_located_this(all, d, f, id, 0)
-            let origin = (all.list.mob(id).living.body.x, all.list.mob(id).living.body.y, all.list.mob(id).living.body.z)
+            let me = if let blow = frozen { blow.brief.copy() } else { self.mob_located_this(all, d, f, id, 0) }
+            let origin = if let blow = frozen { blow.source.at! } else { (all.list.mob(id).living.body.x, all.list.mob(id).living.body.y, all.list.mob(id).living.body.z) }
             let params = LootParams { origin: some(origin), this_entity: true, this: some(me) }
             var missing = List<String>()
             var random = self.levels[d].lend_level_random()
@@ -102062,7 +102120,7 @@ impl Network {
                 self.levels[d].unimplemented(w)
             }
             if holds {
-                all = self.mob_located_do(all, d, f, shared.value, id, 0, conditional, false)
+                all = self.mob_located_do(all, d, f, shared.value, id, 0, conditional, false, frozen)
             }
         }
         return all
@@ -102126,7 +102184,7 @@ impl Network {
                         all.list.give_back_mob(mob)
                     }
                 }
-                all = self.mob_located_do(all, d, f, shared.value, id, slot, conditional, was == none)
+                all = self.mob_located_do(all, d, f, shared.value, id, slot, conditional, was == none, none)
             } else if let i = was {
                 if let lent = all.list.lend_mob(id) {
                     var mob = lent
@@ -102151,7 +102209,7 @@ impl Network {
     // way the level's entities and its players but spectators; the stack's wear, `wear_mob`,
     // where it can be worn; its particles and its sound, as a tick's effects do them too. What else
     // is said to be missing.
-    fn mob_located_do(mut self, es: own LevelEntities, d: usize, f: Facts, loot: Loot, id: i32, slot: usize, conditional: LocatedEntry, became: bool) -> LevelEntities {
+    fn mob_located_do(mut self, es: own LevelEntities, d: usize, f: Facts, loot: Loot, id: i32, slot: usize, conditional: LocatedEntry, became: bool, frozen: MobAttack?) -> LevelEntities {
         var all = es
         for what in conditional.what {
             if not all.list.is_mob(id) {
@@ -102194,6 +102252,11 @@ impl Network {
                     }
                 },
                 Located.ItemDamage(amount) => {
+                    if let blow = frozen {
+                        if not self.holds_weapon(all.list.mob(id), blow.brief.hand!, some(blow.hand_epoch)) {
+                            continue
+                        }
+                    }
                     let items = self.items.take() else continue
                     let stack = all.list.mob(id).living.equipment[slot].copy()
                     var damageable = false
@@ -110613,9 +110676,33 @@ impl Network {
         return self.mob_weapon_on_mob_through(es, d, id, target, held, none, kind, none)
     }
 
+    // Repeated hits may already have worn the original weapon. Check the
+    // equip epoch and all other components, not its previous damage value.
+    fn holds_weapon(self, mob: Mob, held: Tag, epoch: u64?) -> bool {
+        let original = epoch else return true
+        if mob.hand_epoch != original {
+            return false
+        }
+        let current = mob.living.equipment[0] else return false
+        let items = self.items else return false
+        return same_stack(some(with_damage(current, 0, items)), some(with_damage(held, 0, items)))
+    }
+
+    fn wear_weapon(mut self, all: mut LevelEntities, d: usize, id: i32, held: Tag, epoch: u64?, by: i32) {
+        var mob = all.list.lend_mob(id) else return
+        if self.holds_weapon(mob, held, epoch) {
+            if let items = self.items.take() {
+                let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
+                self.wear_living(seen, d, mut mob.living, 0, by, items)
+                self.items = some(items)
+            }
+        }
+        all.list.give_back_mob(mob)
+    }
+
     // `mob_weapon_on_mob`, the hit dealt through `through` where it's some, `dealt_through`, as a
     // llama's spit deals it (CAL-1306).
-    fn mob_weapon_on_mob_through(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, held: Tag, through: LootEntity?, kind: i32, frozen: own LootEntity?) -> LevelEntities {
+    fn mob_weapon_on_mob_through(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, held: Tag, through: LootEntity?, kind: i32, frozen: own LootEntity?, epoch: u64? = none) -> LevelEntities {
         var all = es
         let shared = self.levels[d].world_loot() else return all
         let env = self.levels[d].shared_env() else return all
@@ -110639,14 +110726,7 @@ impl Network {
                     break
                 }
                 if let Attacked.ItemDamage(by) = p.what.copy() {
-                    let items = self.items.take() else continue
-                    let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
-                    if let wielder = all.list.lend_mob(id) {
-                        var w = wielder
-                        self.wear_living(seen, d, mut w.living, 0, truncated(by), items)
-                        all.list.give_back_mob(w)
-                    }
-                    self.items = some(items)
+                    self.wear_weapon(mut all, d, id, held, epoch, truncated(by))
                     continue
                 }
                 let about = if p.affected == "victim" { target } else { id }
@@ -110724,9 +110804,10 @@ impl Network {
     // `mob_enchanted_on_stand`; and where it hurt the stand, `doPostAttackEffects`: what the stand
     // wears against the mob, `stand_worn_against`, then the spear's for the mob,
     // `mob_weapon_on_stand`. Whether it did anything.
-    fn mob_stab_stand(mut self, es: own LevelEntities, d: usize, blow: StabAttack, s: Stab) -> (LevelEntities, bool) {
+    fn mob_stab_stand(mut self, es: own LevelEntities, d: usize, blow: MobAttack, s: Stab) -> (LevelEntities, bool) {
         var all = es
-        let StabAttack { source, held, enchanted, brief: them, turn, knock: raw_knock, .. } = blow
+        let MobAttack { source, enchanted, brief: them, turn, knock: raw_knock, .. } = blow
+        let LootEntity { hand: held, .. } = them
         let id = source.cause
         let kind = source.kind
         if kind < 0 {
@@ -110791,7 +110872,7 @@ impl Network {
             all = self.stand_worn_against(all, d, s.target, some(id), some(id), params)
             if enchanted {
                 if let stack = held.copy() {
-                    all = self.mob_weapon_on_stand(all, d, id, s.target, stack, kind, them)
+                    all = self.mob_weapon_on_stand(all, d, id, s.target, stack, kind, them, blow.hand_epoch)
                 }
             }
         }
@@ -110920,7 +111001,7 @@ impl Network {
     // `held`'s `post_attack` effects for the attacker, in the hit's context, done in turn to the
     // stand, `effect_on_stand`, a `damage_entity` caused by the mob, `owner_damages`, or to the
     // mob as `mob_weapon_on_mob` does them; `change_item_damage` wearing its main hand.
-    fn mob_weapon_on_stand(mut self, es: own LevelEntities, d: usize, id: i32, stand: i32, held: Tag, kind: i32, them: LootEntity) -> LevelEntities {
+    fn mob_weapon_on_stand(mut self, es: own LevelEntities, d: usize, id: i32, stand: i32, held: Tag, kind: i32, them: LootEntity, epoch: u64) -> LevelEntities {
         var all = es
         let shared = self.levels[d].world_loot() else return all
         let env = self.levels[d].shared_env() else return all
@@ -110941,14 +111022,7 @@ impl Network {
                     break
                 }
                 if let Attacked.ItemDamage(by) = p.what.copy() {
-                    let items = self.items.take() else continue
-                    let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
-                    if let wielder = all.list.lend_mob(id) {
-                        var w = wielder
-                        self.wear_living(seen, d, mut w.living, 0, truncated(by), items)
-                        all.list.give_back_mob(w)
-                    }
-                    self.items = some(items)
+                    self.wear_weapon(mut all, d, id, held, some(epoch), truncated(by))
                     continue
                 }
                 if p.affected == "victim" {
@@ -111000,7 +111074,7 @@ impl Network {
     // what's done to its body as it was, `it`, `body_effect`, a bullet's hurt heard unless it's
     // silent, with 15 crits and its `ENTITY_DAMAGE` again, made by it, `bullet`. To the mob as
     // `mob_weapon_on_mob` does them; `change_item_damage` wearing its main hand.
-    fn mob_weapon_on_unliving(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, held: Tag, it: own Body, silent: bool, params: LootParams, bullet: EventSource?) -> LevelEntities {
+    fn mob_weapon_on_unliving(mut self, es: own LevelEntities, d: usize, id: i32, target: i32, held: Tag, it: own Body, silent: bool, params: LootParams, bullet: EventSource?, epoch: u64? = none) -> LevelEntities {
         var all = es
         var body = it
         let shared = self.levels[d].world_loot() else return all
@@ -111022,14 +111096,7 @@ impl Network {
                     break
                 }
                 if let Attacked.ItemDamage(by) = p.what.copy() {
-                    let items = self.items.take() else continue
-                    let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
-                    if let wielder = all.list.lend_mob(id) {
-                        var w = wielder
-                        self.wear_living(seen, d, mut w.living, 0, truncated(by), items)
-                        all.list.give_back_mob(w)
-                    }
-                    self.items = some(items)
+                    self.wear_weapon(mut all, d, id, held, epoch, truncated(by))
                     continue
                 }
                 if p.affected == "victim" {
