@@ -1,0 +1,273 @@
+module rig.item_ticks_bench
+
+// calx run --release src/rig/item_ticks_bench.calx
+// Add -- --parity to emit just the deterministic columns for a diff between builds.
+// Times the shared entity loop, not network callbacks or the rest of the server tick.
+// Each sample starts fresh so the warmup doesn't consume the first round of merges.
+
+import nbt.tag.{Tag}
+import random.taped.{TapedRandom}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import server.level.{Level}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.hash.{sha256}
+import std.time.{Instant}
+import test.support.fluids.{with_fluid_tags}
+import world.body.{BodyFacts, EntitySound}
+import world.chunk.{BlockStates}
+import world.entities.{Entities}
+import world.experience_orb.{Follower}
+import world.flat.{FlatChunk, FlatWorld}
+import world.item_entity.{ItemEntity}
+import world.living.{LivingFacts}
+import world.mob.{COW, Mob, PIG}
+import world.movement.{MovementStates}
+import world.pos.{ChunkPos}
+import world.variants.{MobFacts}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+const TICKS: i32 = 80
+const SEED: i64 = 1665
+const FLOOR: f64 = -60.0
+
+@cli(name: "item-ticks")
+struct Args {
+    /// Timed samples per case, after one discarded run.
+    runs: i32 = 7
+    /// Run each case once without printing timings.
+    parity: bool = false
+}
+
+struct Setup {
+    facts: Facts
+    movement: MovementStates
+    body: BodyFacts
+    living: LivingFacts
+    mobs: MobFacts
+    cow: u32
+    pig: u32
+    items: ItemCodecs
+    flat: FlatChunk
+}
+
+fn setup() -> Setup {
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let blocks = r.builtin[r.find_builtin(String("block"))!].copy()
+    let types = r.find_builtin(String("entity_type"))!
+    let cow = u32.wrap(r.builtin[types].id_named(String("cow"))!)
+    let pig = u32.wrap(r.builtin[types].id_named(String("pig"))!)
+    let fluids = with_fluid_tags(r.builtin[r.find_builtin(String("fluid"))!].copy())
+    let table = BlockStates.new([1], [1], 1)
+    let f = Facts.new(blocks, fluids, table.copy())!
+    let stone = f.default_state(f.block_named(String("minecraft:stone"))!)
+    var world = FlatWorld.layered([stone, stone, stone, stone], 0, table, -64, 24)
+    var items = ItemCodecs.new(Shared(r))
+    items.bind_defaults()
+    return Setup {
+        movement: MovementStates.new(f),
+        body: BodyFacts.new(f),
+        living: LivingFacts.new(f),
+        mobs: MobFacts.vanilla(1, [], []),
+        cow: cow,
+        pig: pig,
+        facts: f,
+        items: items,
+        flat: world.take_chunk()!,
+    }
+}
+
+fn stack(name: str, count: i32) -> Tag {
+    var tag = JavaHashMap<String, Tag>()
+    tag.insert(String("id"), Tag.Str("minecraft:{name}"))
+    tag.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(tag)
+}
+
+// Sparse drops stand two blocks apart. Dense piles share one section. Within each
+// pile four small stacks merge, leaving both incompatible and over-capacity pairs
+// to search again on tick 80. No forced merge_due, tick_count or on_ground flags.
+fn populate(s: Setup, scene: str, n: i32) -> Entities {
+    var es = Entities.new()
+    es.level_random = some(TapedRandom.new(SEED))
+    for i in 0..n {
+        let id = i + 1
+        let seed = SEED + i64(id)
+        let x = f64(i % 32 * 2 - 31) + 0.5
+        let z = f64(i / 32 * 2 - 15) + 0.5
+        if scene == "dense" {
+            let pile = i / 16
+            let px = f64(pile % 8 * 2) + 0.5
+            let pz = f64(pile / 8 * 2) + 0.5
+            let part = i % 16
+            let held = if part < 4 { stack("stone", part + 1) } else { stack("coal", 36) }
+            var e = ItemEntity.moving(id, seed, px, FLOOR, pz, held, 0.0, 0.0, 0.0)
+            e.pickup_delay = 100 - part
+            e.age = part
+            es.add(e)
+        } else if scene == "moving" {
+            es.add(ItemEntity.new(id, seed, x, 44.0, z, stack("stone", 1)))
+        } else {
+            es.add(ItemEntity.moving(id, seed, x, FLOOR, z, stack("stone", 1), 0.0, 0.0, 0.0))
+        }
+        if scene == "mixed" and i % 8 == 0 {
+            let mob_id = n + 1 + i / 8
+            let (species, kind) = if i % 16 == 0 { (COW, s.cow) } else { (PIG, s.pig) }
+            es.add_mob(Mob.made(s.living, s.mobs, species, kind, mob_id, SEED + i64(mob_id), x, FLOOR, z))
+        }
+    }
+    return es
+}
+
+struct Work {
+    item_ticks: i32 = 0
+    mob_ticks: i32 = 0
+    sounds: usize = 0
+    shown: usize = 0
+    trace: List<u8> = List<u8>()
+}
+
+// next_up omits resumptions and already removed entities. Count the turn even
+// when the item merges into its neighbour and doesn't reach tick_after.
+fn tick(s: Setup, level: mut Level, es: mut Entities, n: i32, work: mut Work) {
+    let players = List<Follower>()
+    var sounds = List<EntitySound>()
+    level.game_time += 1
+    es.game_time = level.game_time
+    es.begin_tick()
+    loop {
+        es.skip_idle(u64.MAX, level, players)
+        let next = es.next_up(u64.MAX)
+        if let id = next {
+            let (_, cx, cz) = es.type_and_chunk(id)!
+            level.cache_chunk_for_reads(ChunkPos { x: cx, z: cz }.pack())
+        }
+        sounds.clear()
+        if not es.tick_next(u64.MAX, s.facts, s.movement, s.body, s.living, s.items, level, -64, false, players, mut sounds) {
+            break
+        }
+        if let id = next {
+            if id <= n {
+                work.item_ticks += 1
+            } else {
+                work.mob_ticks += 1
+            }
+        }
+        work.sounds += sounds.len()
+    }
+    es.end_tick()
+}
+
+fn observe(es: Entities, work: mut Work, scene: str, n: i32) -> String {
+    var left = 0
+    var stacks = 0
+    for id in es.ids() {
+        Tag.Int(id).write_unnamed(mut work.trace)
+        let (_, section, index) = es.order_in_sections(id)
+        Tag.Long(section).write_unnamed(mut work.trace)
+        Tag.Int(i32.wrap(index)).write_unnamed(mut work.trace)
+        es.saved(id).write_unnamed(mut work.trace)
+        if es.is_item(id) {
+            let e = es.item(id)
+            if e.body.tick_count != TICKS {
+                panic("{scene}: item {id} only ticked {e.body.tick_count} times")
+            }
+            left += 1
+            stacks += e.count()
+            if scene == "moving" {
+                if e.body.on_ground or e.body.y >= 0.0 or e.body.vy >= 0.0 {
+                    panic("item {id} should still be falling below y=0")
+                }
+            } else if not e.body.on_ground or e.body.y != FLOOR {
+                panic("{scene}: item {id} left the floor")
+            }
+            if scene == "dense" and (id - 1) % 16 < 4 {
+                if id % 16 != 3 or e.count() != 10 or e.age != 80 or e.pickup_delay != 18 {
+                    panic("wrong merge survivor {id}: {e.count()} at age {e.age}, delay {e.pickup_delay}")
+                }
+            }
+            work.trace.push(if e.merge_due { 1u8 } else { 0u8 })
+            work.trace.push(if e.body.needs_sync { 1u8 } else { 0u8 })
+        }
+    }
+    let mobs = if scene == "mixed" { n / 8 } else { 0 }
+    let units = if scene == "dense" { n / 16 * (10 + 12 * 36) } else { n }
+    if stacks != units or work.mob_ticks != mobs * TICKS {
+        panic("{scene}: {stacks}/{units} units, {work.mob_ticks} mob turns")
+    }
+    return "{scene},{n},{mobs},{TICKS},{work.item_ticks},{work.mob_ticks},{left},{stacks},{work.sounds},{work.shown},{hex(sha256(work.trace))}"
+}
+
+fn sample(s: Setup, scene: str, n: i32) -> (String, f64, f64) {
+    var level = Level.new(6, 6)
+    level.ground(s.flat.copy())
+    level.set_env(Env { facts: s.facts.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    level.add_player(ChunkPos { x: 0, z: 0 }, 10000)
+    level.pump()
+    var es = populate(s, scene, n)
+    var work = Work {}
+    var ns = 0u64
+    for t in 1..=TICKS {
+        let start = unsafe { Instant.now() }
+        tick(s, mut level, mut es, n, mut work)
+        ns += unsafe { Instant.now() }.nanos_since(start)
+        Tag.Int(work.item_ticks).write_unnamed(mut work.trace)
+        for id in es.take_gone() {
+            if scene == "dense" and t != 40 {
+                panic("stationary merge on tick {t}")
+            }
+            Tag.Int(id).write_unnamed(mut work.trace)
+        }
+        work.shown += es.take_shown().len()
+        if scene == "dense" and t == 40 and es.live_count() != usize.wrap(n / 16 * 13) {
+            panic("dense piles did not merge on tick 40")
+        }
+    }
+    let us = f64.nearest(ns) / 1000.0
+    return (observe(es, mut work, scene, n), us / f64(work.item_ticks), us / f64(TICKS) / 1000.0)
+}
+
+fn stats(values: own List<f64>) -> String {
+    var sorted = values
+    sorted.sort_by(|a, b| a.total_cmp(b))
+    let mid = sorted.len() / 2
+    let median = (sorted[mid] + sorted[(sorted.len() - 1) / 2]) * 0.5
+    return "{median:.4},{sorted[0]:.4},{sorted[sorted.len() - 1]:.4}"
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.runs < 1 {
+        panic("--runs must be positive")
+    }
+    let s = setup()
+    let columns = "scene,items,mobs,ticks,item_ticks,mob_ticks,remaining,units,sounds,shown,sha256"
+    if args.parity {
+        println(columns)
+    } else {
+        println("{columns},runs,us_per_item,us_min,us_max,ms_per_tick,ms_min,ms_max")
+    }
+    for scene in ["sparse", "dense", "moving", "mixed"] {
+        for n in [128, 512] {
+            let (reference, _, _) = sample(s, scene, n)
+            if args.parity {
+                println(reference)
+                continue
+            }
+            var us = List<f64>()
+            var ms = List<f64>()
+            for _ in 0..args.runs {
+                let (result, per_item, per_tick) = sample(s, scene, n)
+                if reference != result {
+                    panic("non-deterministic entity tick: {reference} vs {result}")
+                }
+                us.push(per_item)
+                ms.push(per_tick)
+            }
+            println("{reference},{args.runs},{stats(us)},{stats(ms)}")
+        }
+    }
+}
