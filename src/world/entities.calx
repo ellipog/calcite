@@ -534,6 +534,10 @@ pub struct Entities {
     // the section each is in.
     sections: Map<i64, List<i32>> = Map<i64, List<i32>>()
     section_of: Map<i32, i64> = Map<i32, i64>()
+    // Built only for crowded sections doing item merges this tick. Keep section order:
+    // the first stack that fits can change which entity survives (CAL-1652).
+    merge_boxes: Map<i64, List<(i32, Aabb?)>> = Map<i64, List<(i32, Aabb?)>>()
+    merge_place: Map<i32, usize> = Map<i32, usize>()
     // Each chunk's sections that have something in them, by `ChunkPos.pack`.
     chunk_sections: Map<i64, List<i64>> = Map<i64, List<i64>>()
     /// With the rescue journal, the chunks an entity came into or went out of since it last took
@@ -594,14 +598,10 @@ pub struct Entities {
     // what rides one gets off it gone before its ride's tick, though its level lands it after
     // (CAL-530).
     landing: List<i32> = List<i32>()
-    // The items that went emptied, their stacks shrunk to nothing, by their IDs, with the game
-    // time each went, kept 40 ticks: what a brain that remembers one finds it holds then, which a
-    // piglin doesn't love (CAL-200).
-    emptied: List<(i32, i64)> = List<(i32, i64)>()
-    // The items that went, with the game time each went and where it was then, kept 40 ticks: where
-    // a brain's `EntityTracker` that holds one reads it from then on, as an item's `isVisibleBy`
-    // holds gone or not, so a mob looking at it looks there (CAL-1134).
-    items_went: List<(i64, Near)> = List<(i64, Near)>()
+    // Brain memories retain the last position and whether the stack was emptied for 40 ticks.
+    // Expire in removal order instead of copying every earlier removal on each merge (CAL-1652).
+    items_went: Map<i32, (i64, Near, bool)> = Map<i32, (i64, Near, bool)>()
+    item_expiry: Deque<(i64, i32)> = Deque<(i64, i32)>()
     // The mobs and armor stands that went, with the game time each went and where it was then,
     // kept 40 ticks: where a brain memory holding one as an object reads it until its sensor next
     // finds it gone, as a villager's `VillagerCalmDown` reads the `HURT_BY_ENTITY` that went
@@ -3876,7 +3876,8 @@ impl Entities {
         if is_pearl and not self.pearl_ids.contains(id) {
             self.pearl_ids.push(id)
         }
-        if not body_of(e).passengers.is_empty() {
+        let new_body = body_of(e)
+        if not new_body.passengers.is_empty() {
             self.any_riders = true
         }
         // Keep `collider_ids` and `any_boats` live immediately on insertion so mid-tick spawned or
@@ -3890,7 +3891,6 @@ impl Entities {
             self.any_boats = true
         }
         let place = self.all.len()
-        let new_body = body_of(e)
         if not new_body.removed {
             var replace = true
             if let prev_id = self.by_uuid.get(new_body.uuid) {
@@ -4165,25 +4165,15 @@ impl Entities {
                 }
             }
         }
-        let emptied = match self.all[i] {
-            some(eb) => match eb.value! {
-                Entity.Item(e) => e.is_empty(),
-                _ => false,
-            },
-            none => false,
-        }
-        if emptied {
-            self.went_empty(id)
-        }
         let last = match self.all[i] {
             some(eb) => match eb.value! {
-                Entity.Item(e) => some(item_near(id, e)),
+                Entity.Item(e) => some((item_near(id, e), e.is_empty())),
                 _ => none,
             },
             none => none,
         }
-        if let n = last {
-            self.item_went(n)
+        if let (n, emptied) = last {
+            self.item_went(n, emptied)
         }
         // A mob or armor stand stays where it went to a memory that holds it, the object kept
         // removed, its place unchanged, `setRemoved` (CAL-1352).
@@ -4220,39 +4210,32 @@ impl Entities {
         self.gone_shown.push(self.shown.len())
     }
 
-    // The item `id` gone emptied (CAL-200), kept 40 ticks, those kept longer forgotten.
-    fn went_empty(mut self, id: i32) {
-        var kept = List<(i32, i64)>()
-        for (o, at) in self.emptied {
-            if at + 40 >= self.game_time {
-                kept.push((o, at))
-            }
-        }
-        kept.push((id, self.game_time))
-        self.emptied = kept
+    fn item_went(mut self, n: own Near, emptied: bool) {
+        let id = n.id
+        self.item_expiry.push_last((self.game_time, id))
+        self.items_went.insert(id, (self.game_time, n, emptied))
     }
 
-    // The item `n` gone, where it was as it went, kept 40 ticks, those kept longer forgotten
-    // (CAL-1134).
-    fn item_went(mut self, n: own Near) {
-        var kept = List<(i64, Near)>()
-        for (at, o) in self.items_went {
-            if at + 40 >= self.game_time and o.id != n.id {
-                kept.push((at, o))
+    fn expire_items(mut self) {
+        while let front = self.item_expiry.first() {
+            let (at, id) = front
+            if at + 40 >= self.game_time {
+                break
+            }
+            _ = self.item_expiry.pop_first()
+            // A newer removal of the same ID supersedes this entry.
+            if let last = self.items_went.find(id) {
+                if last.0 == at {
+                    _ = self.items_went.remove(id)
+                }
             }
         }
-        kept.push((self.game_time, n))
-        self.items_went = kept
     }
 
     // Where the item `id` was as it went, as `item_went` keeps it (CAL-1134).
     fn item_went_from(self, id: i32) -> Near? {
-        for (_, o) in self.items_went {
-            if o.id == id {
-                return some(o)
-            }
-        }
-        return none
+        let last = self.items_went.find(id) else return none
+        return if last.0 + 40 >= self.game_time { some(last.1) } else { none }
     }
 
     /// Records a player who just disconnected or died (`CAL-1352`, `CAL-1528`) in `living_went`
@@ -4363,14 +4346,10 @@ impl Entities {
         return out
     }
 
-    // Whether the item `id` went emptied, as `went_empty` keeps it (CAL-200).
+    // Whether the item `id` went emptied, as `item_went` keeps it (CAL-200).
     fn was_emptied(self, id: i32) -> bool {
-        for (o, _) in self.emptied {
-            if o == id {
-                return true
-            }
-        }
-        return false
+        let last = self.items_went.find(id) else return false
+        return last.2 and last.0 + 40 >= self.game_time
     }
 
     // The item `id` not gone emptied after all, its stack `stack` as it went (CAL-200, CAL-1381):
@@ -4379,13 +4358,9 @@ impl Entities {
     // banner, `setItemSlot` of the stack itself, or a piglin's of gold nuggets; what a fishing
     // hook holding it reads, `items_gone`.
     fn not_emptied(mut self, id: i32, stack: Tag) {
-        var kept = List<(i32, i64)>()
-        for (o, at) in self.emptied {
-            if o != id {
-                kept.push((o, at))
-            }
+        if self.items_went.contains(id) {
+            self.items_went[id].2 = false
         }
-        self.emptied = kept
         if self.items_gone.contains(id) {
             self.items_gone.insert(id, some(stack.copy()))
         }
@@ -6069,6 +6044,10 @@ impl Entities {
             if let e = mut bx.value {
                 set_body_in_place(mut e, b)
             }
+        }
+        if self.merge_place.contains(id) {
+            let key = self.section_of[id]
+            self.refresh_merge_box(id, key)
         }
     }
 
@@ -10215,7 +10194,7 @@ impl Entities {
     // sections looked at, in their places among the rest, whose boxes the caller tests, as it
     // has them (CAL-190); and with `LENT`, a mob lent out of the level as it ticks, in its place
     // among the rest, whose box the caller tests (CAL-201).
-    fn found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
+    fn found(self, b: Aabb, except: i32, kinds: i32, merging: bool = false) -> List<i32> {
         var out = List<i32>()
         if self.chunk_sections.is_empty() {
             return out
@@ -10249,6 +10228,17 @@ impl Entities {
                         let sy = i32.wrap((key << 44) >> 44)
                         if sy < y0 or sy > y1 {
                             continue
+                        }
+                        if merging {
+                            if let boxes = self.merge_boxes.find(key) {
+                                for (id, bounds) in boxes {
+                                    let other = bounds else continue
+                                    if other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) and id != except and not (has_thrown and self.thrown_off.contains(id)) {
+                                        out.push(id)
+                                    }
+                                }
+                                continue
+                            }
                         }
                         let sec = self.sections.find(key) else continue
                         for id in sec {
@@ -10544,6 +10534,7 @@ impl Entities {
     pub fn begin_tick(mut self) {
         self.cursor = 0
         self.end = self.tick_list.len()
+        self.expire_items()
         // A hook's tick lets go of what's gone from it, so no gone item's held past it (CAL-1369).
         self.items_gone.clear()
         // What went more than 300 ticks ago no combat entry names any more, `CombatTracker`'s
@@ -21327,6 +21318,8 @@ impl Entities {
 
     /// Ends a tick: the empty places go once there are as many as entities.
     pub fn end_tick(mut self) {
+        self.merge_boxes.clear()
+        self.merge_place.clear()
         self.cursor = 0
         self.end = 0
         self.heard = 0
@@ -21362,12 +21355,48 @@ impl Entities {
         self.merge_near(i, codecs)
     }
 
+    fn merge_box(self, id: i32) -> Aabb? {
+        let index = self.at.get(id) else return none
+        let slot = self.all[index] else return none
+        let Entity.Item(item) = slot.value else return none
+        return some(item.body.bounding_box())
+    }
+
+    fn refresh_merge_box(mut self, id: i32, key: i64) {
+        let place = self.merge_place.get(id) else return
+        let bounds = self.merge_box(id)
+        self.merge_boxes[key][place] = (id, bounds)
+    }
+
+    // Thousands of lookups in the same section otherwise chase a map and a boxed
+    // entity for every pair. Scan contiguous bounds and visit only hits in detail.
+    fn prepare_merge_boxes(mut self, id: i32) {
+        if self.end == 0 {
+            return
+        }
+        let key = self.section_of.get(id) else return
+        if self.merge_boxes.contains(key) {
+            return
+        }
+        if self.sections[key].len() < 128 {
+            return
+        }
+        let ids = self.sections[key].copy()
+        var boxes = List<(i32, Aabb?)>()
+        for other in ids {
+            self.merge_place.insert(other, boxes.len())
+            boxes.push((other, self.merge_box(other)))
+        }
+        self.merge_boxes.insert(key, boxes)
+    }
+
     // `mergeWithNeighbours` for the item at `i`: each mergable item whose box meets its own, 0.5
     // bigger across, in the order they're found, until it's gone.
     fn merge_near<S: StackSizes>(mut self, i: usize, codecs: S) {
         let (id, near) = self.near_box(i) else return
+        self.prepare_merge_boxes(id)
         var found = List<i32>()
-        for other in self.find(near, id) {
+        for other in self.found(near, id, 1, true) {
             if self.mergable(other, codecs) {
                 found.push(other)
             }
@@ -21469,6 +21498,9 @@ impl Entities {
         if self.section_of.contains(id) {
             let old = self.section_of[id]
             if old == key {
+                if not self.merge_boxes.is_empty() {
+                    self.refresh_merge_box(id, key)
+                }
                 return
             }
             self.out_of_section(id, old)
@@ -21553,22 +21585,35 @@ impl Entities {
         }
         self.sections[key].push(id)
         self.section_of.insert(id, key)
+        if self.merge_boxes.contains(key) {
+            let bounds = self.merge_box(id)
+            self.merge_place.insert(id, self.merge_boxes[key].len())
+            self.merge_boxes[key].push((id, bounds))
+        }
     }
 
     fn out_of_section(mut self, id: i32, key: i64) {
+        if let place = self.merge_place.remove(id) {
+            self.merge_boxes[key][place] = (id, none)
+        }
         if not self.sections.contains(key) {
             return
         }
         if self.journaling and not self.players_in.contains(id) {
             self.journal_moved.insert(section_chunk(key).pack())
         }
-        var kept = List<i32>()
+        // Preserve arrival order without allocating another list for every merge.
+        var index = 0usize
         for other in self.sections[key] {
-            if other != id {
-                kept.push(other)
+            if other == id {
+                break
             }
+            index += 1
         }
-        if kept.is_empty() {
+        if index < self.sections[key].len() {
+            _ = self.sections[key].remove(index)
+        }
+        if self.sections[key].is_empty() {
             _ = self.sections.remove(key)
             let k = section_chunk(key).pack()
             if self.chunk_sections.contains(k) {
@@ -21584,8 +21629,6 @@ impl Entities {
                     self.chunk_sections.insert(k, left)
                 }
             }
-        } else {
-            self.sections.insert(key, kept)
         }
     }
 

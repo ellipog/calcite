@@ -1,0 +1,93 @@
+/// Chest contents and block loot are separate drops. The clock checks follow the
+/// dedicated server loop, including the ordinary tick before a frozen sprint.
+module test.cal_1652
+
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+
+fn clock(rig: mut Rig) -> i64 {
+    let text = answer(mut rig, String("time query gametime"))
+    let words = text.split_whitespace()
+    return i64.parse(words[words.len() - 2])!
+}
+
+// The Nether command borrows the Overworld tick's random sequences. The next
+// command only removes a support, so the torch must be able to roll its own loot.
+fn cross_dimension_drops(rig: mut Rig) {
+    rig.console(String("tick unfreeze"))
+    rig.console(String("execute in minecraft:the_nether run forceload add 0 0"))
+    rig.tick_n(2)
+    for (z, command, has_dirt) in [(4, "setblock", true), (8, "fill", true), (12, "fill", false)] {
+        let destroy = if command == "fill" { "fill 8 160 {z} 8 160 {z}" } else { "setblock 8 160 {z}" }
+        // The last fill fails because it only finds air. Its chain still runs.
+        if has_dirt {
+            rig.console("execute in minecraft:the_nether run setblock 8 160 {z} dirt")
+        }
+        rig.console("setblock 8 -60 {z} stone")
+        rig.console("setblock 8 -59 {z} torch")
+        rig.console("setblock 4 -60 {z} command_block[facing=east]\{Command:\"execute in minecraft:the_nether run {destroy} air destroy\"\}")
+        rig.console("setblock 5 -60 {z} chain_command_block[facing=east]\{auto:1b,Command:\"setblock 8 -60 {z} air\"\}")
+        rig.console("setblock 3 -60 {z} redstone_block")
+        rig.tick_n(2)
+        if has_dirt {
+            let dirt = answer(mut rig, "execute in minecraft:the_nether if entity @e[type=item,x=8,y=160,z={z},distance=..2,nbt=\{Item:\{id:\"minecraft:dirt\"\}\}]")
+            assert(dirt.contains("Count: 1"), "{destroy} Nether drop: {dirt}")
+        }
+        let torch = answer(mut rig, "execute if entity @e[type=item,x=8,y=-59,z={z},distance=..2,nbt=\{Item:\{id:\"minecraft:torch\"\}\}]")
+        assert(torch.contains("Count: 1"), "{destroy} Overworld drop: {torch}")
+    }
+}
+
+pub fn main() {
+    let (made, client) = one_player(load_vanilla_data(), RsaKey.generate(1024), String("cal1652"), String("Miner"))
+    var rig = made
+    rig.console(String("tick freeze"))
+    rig.tick()
+    let before = clock(mut rig)
+    // Vanilla 26.4 (CAL-1653): one tick resumes the frozen world before the
+    // timed tick. A step, unlike a sprint, advances exactly one game tick.
+    rig.console(String("tick sprint 1"))
+    assert(not rig.server.sprint_tick(rig.now))
+    rig.tick()
+    assert(rig.server.sprint_tick(rig.now))
+    rig.tick()
+    rig.server.end_tick_work(rig.now)
+    assert(not rig.server.sprint_tick(rig.now))
+    rig.tick()
+    assert(clock(mut rig) == before + 2)
+    rig.console(String("tick step 1"))
+    rig.tick_n(2)
+    assert(clock(mut rig) == before + 3)
+
+    for x in [4, 8] {
+        rig.console("setblock {x} -60 0 chest\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}")
+    }
+    rig.console(String("fill 4 -60 0 4 -60 0 air destroy"))
+    rig.tick()
+    rig.console(String("setblock 8 -60 0 air destroy"))
+    rig.tick()
+    for item in ["chest", "stone"] {
+        let reply = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\"\}\}]")
+        assert(reply.contains("Count: 2"), "{item}: {reply}")
+    }
+    // Three consecutive spills and the chest itself must all reach a nearby viewer.
+    rig.console(String(#"setblock 4 -60 0 chest{Items:[{Slot:0b,id:"minecraft:coal",count:1},{Slot:1b,id:"minecraft:iron_ingot",count:1},{Slot:2b,id:"minecraft:gold_ingot",count:1}]}"#))
+    rig.clients[client].heard.clear()
+    rig.clients[client].listening = true
+    rig.console(String("fill 4 -60 0 4 -60 0 air destroy"))
+    rig.tick()
+    var adds = 0
+    for packet in rig.clients[client].heard {
+        if packet == "add_entity" {
+            adds += 1
+        }
+    }
+    assert(adds == 4, "expected four tracked drops, got {adds}")
+    for item in ["coal", "iron_ingot", "gold_ingot"] {
+        let reply = answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\"\}\}]")
+        assert(reply.contains("Count: 1"), "{item}: {reply}")
+    }
+    cross_dimension_drops(mut rig)
+    stopped(mut rig)
+    println("ok")
+}

@@ -24528,6 +24528,19 @@ impl Network {
         self.sequences_at = some(d)
     }
 
+    // A destroy command can run in another dimension inside a level's tick. Return
+    // the updated sequences to that level, or to the region if no level held them.
+    fn restore_sequences(mut self, previous: usize?) {
+        if self.sequences_at == previous {
+            return
+        }
+        if let d = previous {
+            self.sequences_to(d)
+        } else if let s = self.take_sequences() {
+            self.sequences_home(s)
+        }
+    }
+
     // The random sequences, taken from the level that has them, or else lent out whole by the one
     // region, which holds them alone (D52); none where the world gave none.
     fn take_sequences(mut self) -> Sequences? {
@@ -24561,17 +24574,21 @@ impl Network {
         if self.levels[d].dropped.is_empty() {
             return
         }
-        let (drops, before) = self.levels[d].take_dropped_heard()
+        var drops = self.levels[d].drop_stack_heard()
         let heard = self.levels[d].take_heard()
         var sent = 0usize
-        for i in 0..drops.len() {
-            let dropped = drops[i].copy()
-            while sent < before[i] and sent < heard.len() {
+        while let (dropped, before) = drops.pop() {
+            while sent < before and sent < heard.len() {
                 self.send_heard(d, [heard[sent].copy()])
                 sent += 1
             }
-            _ = self.make_drop(d, dropped.copy(), none)
-            if heard_at_once(dropped) {
+            let immediate = heard_at_once(dropped)
+            let spill = is_spill(dropped)
+            _ = self.make_drop(d, dropped, none)
+            if spill and not drops.is_empty() {
+                self.continue_spill(d, mut drops, before)
+            }
+            if immediate {
                 // Its sound, `TntBlock.prime`'s, right after it's added, before what was heard
                 // after it was primed, a dispenser's click and smoke (CAL-378); and a sulfur
                 // cube's a dispenser fed, lit or sheared, `equipItem`'s, `primeTime`'s and
@@ -24585,6 +24602,38 @@ impl Network {
             sent += 1
         }
         self.levels[d].hear_first(rest)
+    }
+
+    // The first drop has already flushed pending level work. Keep the entity store
+    // out for the rest of this spill, but never across a sound or another drop kind.
+    fn continue_spill(mut self, d: usize, drops: mut List<(Dropped, usize)>, before: usize) {
+        var es = self.take_entities(d)
+        while not drops.is_empty() {
+            let i = drops.len() - 1
+            if drops[i].1 != before or not is_spill(drops[i].0) {
+                break
+            }
+            let (drop, _) = drops.pop()!
+            let Dropped.Spilled(x, y, z, stack, vx, vy, vz) = drop else panic("expected spill")
+            let item = self.spilled_item(x, y, z, stack, vx, vy, vz)
+            let uuid = item.body.uuid
+            if es.list.id_with_uuid(uuid) != none or self.player_uuid_loaded(d, uuid) {
+                self.warn_duplicate_uuid("ItemEntity", item.body)
+                continue
+            }
+            self.register_item(mut es, d, item, none)
+        }
+        self.put_entities(d, es)
+    }
+
+    fn spilled_item(mut self, x: f64, y: f64, z: f64, stack: own Tag, vx: f64, vy: f64, vz: f64) -> ItemEntity {
+        let id = self.take_entity_id()
+        let seed = self.entity_seed(id)
+        var e = ItemEntity.new(id, seed, x, y, z, stack)
+        e.body.vx = vx
+        e.body.vy = vy
+        e.body.vz = vz
+        return e
     }
 
     // The loot comparators' reads on the level `d`'s detector rails made of minecarts given them,
@@ -24765,12 +24814,8 @@ impl Network {
                 return some(id)
             },
             Dropped.Spilled(x, y, z, stack, vx, vy, vz) => {
-                let id = self.take_entity_id()
-                let seed = self.entity_seed(id)
-                var e = ItemEntity.new(id, seed, x, y, z, stack)
-                e.body.vx = vx
-                e.body.vy = vy
-                e.body.vz = vz
+                let e = self.spilled_item(x, y, z, stack, vx, vy, vz)
+                let id = e.body.id
                 self.add_item(d, e, except)
                 return some(id)
             },
@@ -25049,12 +25094,11 @@ impl Network {
             if self.levels[d].dropped.is_empty() {
                 continue
             }
-            let (drops, before) = self.levels[d].take_dropped_heard()
+            var drops = self.levels[d].drop_stack_heard()
             let heard = self.levels[d].take_heard()
             var sent = 0usize
-            for i in 0..drops.len() {
-                let dropped = drops[i].copy()
-                while sent < before[i] and sent < heard.len() {
+            while let (dropped, before) = drops.pop() {
+                while sent < before and sent < heard.len() {
                     self.send_heard_with(d, mut con, [heard[sent].copy()])
                     sent += 1
                 }
@@ -54664,6 +54708,12 @@ impl Network {
         if self.uuid_refused(d, "ItemEntity", e.body) {
             return
         }
+        var es = self.take_entities(d)
+        self.register_item(mut es, d, e, except)
+        self.put_entities(d, es)
+    }
+
+    fn register_item(mut self, es: mut LevelEntities, d: usize, e: own ItemEntity, except: i32?) {
         self.entries += 1
         var item = e
         item.body.entered = self.entries
@@ -54680,11 +54730,9 @@ impl Network {
             }
             self.connections[slot] = some(con)
         }
-        var es = self.take_entities(d)
         es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add(item)
-        self.put_entities(d, es)
     }
 
     // `addFreshEntity` of the orb `o` in the level `d`, as `add_item` adds an item (CAL-154).
@@ -81217,15 +81265,23 @@ impl Network {
                 }
             },
             Parsed.SetBlock(at, block, mode) => {
+                let previous = self.sequences_at
                 match self.setblock_command(source, at, block, mode) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
                 }
+                if mode == "destroy" {
+                    self.restore_sequences(previous)
+                }
             },
             Parsed.Fill(from, to, block, mode, filter) => {
+                let previous = self.sequences_at
                 match self.fill_command(source, from, to, block, mode, filter) {
                     ok(r) => result = r,
                     err(f) => done = some(f),
+                }
+                if mode == "destroy" {
+                    self.restore_sequences(previous)
                 }
             },
             Parsed.Give(targets, item, count) => {
@@ -95621,7 +95677,7 @@ impl Network {
         return 1
     }
 
-    fn setblock_command(mut self, source: Source, at: own Coordinates, input: own BlockInput, mode: own String) -> i32 ! Failure {
+    fn setblock_command(mut self, source: Source, at: own Coordinates, input: own BlockInput, mode: String) -> i32 ! Failure {
         let (x, y, z, d) = try self.held_pos(source, at)
         // The block's chunk read where it's still loading, as its first read waits (CAL-1250).
         try self.chunk_read_now(d, x, z)
@@ -95635,6 +95691,7 @@ impl Network {
         self.refresh_entity_place(d)
         let lent_maps = self.maps_acquire(d)
         if mode == "destroy" {
+            self.sequences_to(d)
             // A block there broken, `destroyBlock`, whose `setBlock` updates its neighbours,
             // their chunks loaded (CAL-750).
             if not f.is_air(here) {
@@ -96384,17 +96441,22 @@ impl Network {
         if not self.uuid_loaded(d, b.uuid) {
             return false
         }
-        self.logs.push(Entry.warn("UUID of added entity already exists: {kind}['{kind}'/{b.id}, l='ServerLevel[{self.level_name}]', x={format_fixed(b.x, 2)}, y={format_fixed(b.y, 2)}, z={format_fixed(b.z, 2)}]"))
+        self.warn_duplicate_uuid(kind, b)
         return true
+    }
+
+    fn warn_duplicate_uuid(mut self, kind: str, b: Body) {
+        self.logs.push(Entry.warn("UUID of added entity already exists: {kind}['{kind}'/{b.id}, l='ServerLevel[{self.level_name}]', x={format_fixed(b.x, 2)}, y={format_fixed(b.y, 2)}, z={format_fixed(b.z, 2)}]"))
     }
 
     fn uuid_loaded(mut self, d: usize, uuid: (i64, i64)) -> bool {
         let es = self.take_entities(d)
         let found = es.list.id_with_uuid(uuid) != none
         self.put_entities(d, es)
-        if found {
-            return true
-        }
+        return found or self.player_uuid_loaded(d, uuid)
+    }
+
+    fn player_uuid_loaded(self, d: usize, uuid: (i64, i64)) -> bool {
         for slot in self.level_slots(d) {
             let c = self.connections[slot] else continue
             if c.player.removed {
@@ -96418,7 +96480,7 @@ impl Network {
     // `commands.fill.failed` where none changed, else the source told how many, and the
     // operators. With a filter, `replace <filter>`, only the blocks it finds are looked at, before
     // anything else (CAL-326).
-    fn fill_command(mut self, source: Source, from: own Coordinates, to: own Coordinates, input: own BlockInput, mode: own String, filter: own BlockTest?) -> i32 ! Failure {
+    fn fill_command(mut self, source: Source, from: own Coordinates, to: own Coordinates, input: own BlockInput, mode: String, filter: own BlockTest?) -> i32 ! Failure {
         let (x0, y0, z0, d) = try self.held_pos(source, from)
         let (x1, y1, z1, _) = try self.held_pos(source, to)
         let min_x = min(x0, x1)
@@ -96440,6 +96502,9 @@ impl Network {
         var count = 0
         var updates = List<(i32, i32, i32, u32)>()
         let lent_maps = self.maps_acquire(d)
+        if mode == "destroy" {
+            self.sequences_to(d)
+        }
         for z in min_z..max_z + 1 {
             for y in min_y..max_y + 1 {
                 for x in min_x..max_x + 1 {
@@ -115281,6 +115346,13 @@ fn player_is(con: Connection, who: (i64, i64)?, id: i32) -> bool {
     let p = con.profile else return false
     let (most, least) = who else return false
     return p.id.most == most and p.id.least == least
+}
+
+fn is_spill(d: Dropped) -> bool {
+    return match d {
+        Dropped.Spilled(_, _, _, _, _, _, _) => true,
+        _ => false,
+    }
 }
 
 fn heard_at_once(d: Dropped) -> bool {
