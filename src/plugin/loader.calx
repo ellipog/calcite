@@ -40,6 +40,7 @@ import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.net_hooks.{NetActions, NetPlugins}
 import plugin.source_compiler.{Request, calx_version, compile}
+import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import protocol.ids.{PROTOCOL_VERSION}
@@ -457,6 +458,37 @@ fn permission_override(dir: String) -> String? ! String {
     let id = value.as_str() else fail "permissions"
     if let problem = id_problem(id.copy()) { fail problem }
     return some(id)
+}
+
+/// What an event's handlers made of it: whether it ends cancelled, and its fields as the last
+/// handler left them, where any handler changed one.
+pub struct EventOutcome {
+    pub cancelled: bool = false
+    pub fields: JavaHashMap<String, Tag>? = none
+    // The fields a handler set or left out, in the order first changed.
+    pub touched: List<String> = List<String>()
+}
+
+impl EventOutcome {
+    /// Whether a handler set the field `name` or left it out.
+    pub fn changed(self, name: str) -> bool {
+        return self.touched.contains(String(name))
+    }
+
+    /// The field `name` as the handlers left it, or none where they left it out or never set it.
+    pub fn field(self, name: str) -> Tag? {
+        let fields = self.fields else return none
+        let tag = fields.find(String(name)) else return none
+        return some(tag.copy())
+    }
+}
+
+// The fields `input` holds, as dispatch gets them: an NBT compound, or none.
+fn compound_of(input: List<u8>) -> JavaHashMap<String, Tag> {
+    var at: usize = 0
+    var accounter = Accounter.new(2097152, 512)
+    if let ok(Tag.Compound(m)) = read_any(input, mut at, mut accounter) { return m }
+    return JavaHashMap<String, Tag>()
 }
 
 /// The plugins, loaded or not, and everything else the host keeps about them.
@@ -916,23 +948,46 @@ impl PluginHost {
     /// Dispatch a built-in event and return its final cancellation state. Only a plugin
     /// subscribing at multiple priorities needs a tag in the high word of the target.
     pub fn dispatch_event(mut self, event: u32, scope: u32, input: List<u8>) -> bool {
-        if not self.events.contains(event) { return false }
-        let info = event_info(event) else return false
-        if info.scopes & scope_bit(scope) == 0 { return false }
-        var cancelled = false
+        return self.dispatch_fields(event, scope, input).cancelled
+    }
+
+    /// Dispatch a built-in event and return what its handlers made of it. Each handler gets the
+    /// fields as the ones before it left them; a fault drops what that handler set.
+    pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>) -> EventOutcome {
+        var outcome = EventOutcome()
+        if not self.events.contains(event) { return outcome }
+        let info = event_info(event) else return outcome
+        if info.scopes & scope_bit(scope) == 0 { return outcome }
+        var current = input.copy()
         for priority in 0..=PRIORITY_OBSERVE {
             let bit = 1u32 << priority
             for i in 0..self.events[event].len() {
                 let (plugin, mask) = self.events[event][i]
                 if mask & bit == 0 { continue }
                 let target = if mask == bit { u64(event) } else { u64(event) | ((u64(priority) + 1) << 32) }
-                self.bindings.event = some(EventCall { cancelled: cancelled, writable: info.cancellable and priority != PRIORITY_OBSERVE })
-                let out = self.call(plugin, String(info.name), scope, Budget.Tick, CALL_KIND_EVENT, target, input)
+                let observe = priority == PRIORITY_OBSERVE
+                self.bindings.event = some(EventCall { cancelled: outcome.cancelled, writable: info.cancellable and not observe, event: event, mutable: not observe })
+                let out = self.call(plugin, String(info.name), scope, Budget.Tick, CALL_KIND_EVENT, target, current)
                 self.bindings.event = none
-                cancelled = out.effects.cancelled ?? cancelled
+                outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
+                if out.effects.fields.is_empty() { continue }
+                var fields = outcome.fields.take() ?? compound_of(current)
+                for (name, value) in out.effects.fields {
+                    if not outcome.touched.contains(name) { outcome.touched.push(name.copy()) }
+                    if value.is_empty() {
+                        _ = fields.remove(name)
+                    } else {
+                        var at: usize = 0
+                        var accounter = Accounter.new(2097152, 512)
+                        if let ok(tag) = read_any(value, mut at, mut accounter) { fields.insert(name.copy(), tag) }
+                    }
+                }
+                current = List<u8>()
+                Tag.Compound(fields.copy()).write_any(mut current)!
+                outcome.fields = some(fields)
             }
         }
-        return cancelled
+        return outcome
     }
 
     /// The output plugin `i`'s last call set.

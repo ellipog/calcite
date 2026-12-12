@@ -1,0 +1,77 @@
+/// Native fixture plugins built with the local `calx`, loaded into a live server with real
+/// clients, for the tests of the events players set off.
+module test.support.plugin_fixture
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{current_dir, make_dir_all, remove_dir_all, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import test.support.hostile.{Rig, load_vanilla_data, open_server}
+
+/// Builds the plugin `id` from `code` against the SDK into `dir`'s `plugins` folder, with
+/// `capabilities`. False where there's no `calx` to build it with, as on the release workers.
+pub fn build_plugin(dir: String, id: str, code: str, capabilities: str) -> bool {
+    let calx = variable("CALX") ?? which("calx") else return false
+    let src = join(dir.copy(), String(id))
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(src.copy())!
+    make_dir_all(plugins.copy())!
+    let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
+    write_text(join(src.copy(), "{id}.calx"), String(code))!
+    write_text(join(plugins.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{capabilities}]\n")!
+    let args: List<String> = ["build", "--plugin", "{id}.calx", "-o", join(plugins, "{id}.{native_ext()}")]
+    // Instrument the host, not the fixture builds.
+    let built = Command.new(calx).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+    return true
+}
+
+/// Runs the test `name` again in a child process that sees `dir` in the variable `key`, as Windows keeps
+/// a native plugin's library mapped till the process that loaded it exits, then removes `dir`.
+pub fn run_child(name: str, key: str, dir: String) {
+    let child = Command.new(current_exe()).arg(name).env(key, dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+}
+
+/// A server on a flat world in `dir` with the plugins built there loaded, `trusted` among them,
+/// listening for clients.
+pub fn live_server(dir: String, trusted: own List<String>) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: trusted }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+/// The system chat messages the server sent everyone, as it logged them, oldest first.
+pub fn system_chats(logs: List<Entry>) -> List<String> {
+    var out = List<String>()
+    for e in logs {
+        if e.message.starts_with("System chat: ") { out.push(e.message["System chat: ".len()..].copy()) }
+    }
+    return out
+}
+
+/// The player `client` closes their connection, and the server ticks past it.
+pub fn closed(rig: mut Rig, client: usize) {
+    let conn = rig.clients[client].conn
+    rig.net.close(conn)
+    rig.clients[client].closed = true
+    rig.settle()
+    rig.tick()
+}

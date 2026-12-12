@@ -885,7 +885,9 @@ CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */
 CALCITE_V1_IMPORT("event_cancelled") int32_t calcite_v1_event_cancelled(uint64_t ctx);
-/* Changes one of the current event's mutable fields. (ID 77) */
+/* Changes one of the current event's mutable fields, which later handlers see. An `observe`
+ * handler can't. (ID 77)
+ */
 CALCITE_V1_IMPORT("event_set_field") int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
 /* Defines a plugin event other plugins can subscribe to. (ID 78) */
 CALCITE_V1_IMPORT("event_define") int32_t calcite_v1_event_define(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* schema_ptr, size_t schema_len, uint32_t* out);

@@ -8,10 +8,12 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_field, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
+import chat.component.{Component}
+import nbt.tag.{Accounter, Tag, read_any}
 import registry.registries.{Registries}
 import world.blocks.{STATE_COUNT}
 
@@ -109,6 +111,9 @@ impl NetCall {
 pub struct EventCall {
     pub cancelled: bool
     pub writable: bool
+    // The event's ID, for its fields, and whether the handler can change them: all but `observe`.
+    pub event: u32 = 0
+    pub mutable: bool = false
 }
 
 pub enum PlayerChange {
@@ -132,9 +137,53 @@ pub struct Effects {
     pub players: List<PlayerChange> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
+    // The event fields the handler set, in order: each one's name and its NBT tag, empty for none.
+    pub fields: List<(String, List<u8>)> = List<(String, List<u8>)>()
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
+}
+
+// Whether `value` can be event `call`'s field `name`: a mutable field, outside `observe`, given
+// the NBT tag its type uses, or nothing for an optional one.
+fn field_status(call: EventCall, name: String, value: List<u8>) -> i32 {
+    let info = event_field(call.event, name) else return STATUS_NOT_FOUND
+    if not info.mutable or not call.mutable { return STATUS_DENIED }
+    if value.is_empty() {
+        return if info.optional { STATUS_OK } else { STATUS_BAD_ARGUMENT }
+    }
+    var at: usize = 0
+    var accounter = Accounter.new(2097152, 512)
+    let tag = match read_any(value, mut at, mut accounter) {
+        ok(t) => t,
+        err(_) => return STATUS_BAD_LAYOUT,
+    }
+    if at != value.len() { return STATUS_BAD_LAYOUT }
+    return if field_fits(String(info.ty), tag) { STATUS_OK } else { STATUS_BAD_ARGUMENT }
+}
+
+// Whether `tag` is what a field of type `ty` holds, as the schema maps types to NBT.
+fn field_fits(ty: String, tag: Tag) -> bool {
+    if ty.starts_with("handle:") { return tag.id() == 4 }
+    if ty.starts_with("enum:") { return tag.id() == 3 }
+    if ty.starts_with("list:") { return tag.id() == 9 }
+    return match ty {
+        "bool" | "i8" | "u8" => tag.id() == 1,
+        "i16" | "u16" => tag.id() == 2,
+        "i32" | "u32" => tag.id() == 3,
+        "i64" | "u64" => tag.id() == 4,
+        "f32" => tag.id() == 5,
+        "f64" => tag.id() == 6,
+        "str" => tag.id() == 8,
+        "text" => match Component.from_nbt(tag) {
+            ok(_) => true,
+            err(_) => false,
+        },
+        "item" | "nbt" => tag.id() == 10,
+        "block_pos" => if let Tag.IntArray(v) = tag { v.len() == 3 } else { false },
+        "vec3" => if let Tag.List(v) = tag { v.len() == 3 and v.all(|d| d.id() == 6) } else { false },
+        _ => false,
+    }
 }
 
 pub struct OnlinePlayer {
@@ -714,6 +763,23 @@ impl HostV1 for CoreHost {
         let e = s.value.changes()
         let cancelled = e.value.cancelled ?? call.cancelled
         return leave(s, e, if cancelled { 1 } else { 0 })
+    }
+
+    fn event_set_field(mut self, ctx: CtxToken, field: String, value: List<u8>) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let call = s.value.bindings?.event else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let status = field_status(call, field, value)
+        if status != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if not s.value.reserve(field.len() + value.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.fields.push((field.copy(), value.copy()))
+        return leave(s, e, STATUS_OK)
     }
 
     fn packet_intercept(mut self, ctx: CtxToken, state: u32, direction: u32, packet: u32, priority: u32, out: mut AbiHandle) -> i32 {

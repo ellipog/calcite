@@ -62,7 +62,7 @@ Returns 1 for yes and 0 for no.
 
 ## event_set_field
 
-Changes one of the current event's mutable fields.
+Changes one of the current event's mutable fields, which later handlers see. An `observe` handler can't.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -75,7 +75,7 @@ int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `field` | `str` | The field's name. |
-| `value` | `bytes` | The new value, as the NBT tag its type uses. |
+| `value` | `bytes` | The new value, as the NBT tag its type uses. Empty leaves an optional field out. |
 
 Returns 0 on success.
 

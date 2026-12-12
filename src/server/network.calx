@@ -61,6 +61,8 @@ import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, EVENT_TICK_START, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, Uuid as PluginUuid}
 import plugin.host.{OnlinePlayer, PermissionSubject, PlayerChange}
+import plugin.abi_v1.{EVENT_PLAYER_QUIT}
+import plugin.loader.{EventOutcome}
 import plugin.text.{markup as rank_text}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
@@ -704,6 +706,35 @@ fn plugin_player(con: Connection) -> u64 {
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
 }
 
+// The online directory's record of `c`, who has a profile.
+fn directory_entry(c: Connection) -> OnlinePlayer? {
+    let p = c.profile else return none
+    let info = DirectoryInfo {
+        player: plugin_player(c), world: AbiHandle.make(HANDLE_WORLD, u32.wrap(c.player.dim), 1).raw,
+        uuid_most: u64.wrap(p.id.most), uuid_least: u64.wrap(p.id.least),
+        x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
+        ping_ms: u32.wrap(c.latency),
+    }
+    return some(OnlinePlayer { info: info, name: p.name.copy() })
+}
+
+fn compound_bytes(fields: own JavaHashMap<String, Tag>) -> List<u8> {
+    var out = List<u8>()
+    Tag.Compound(fields).write_any(mut out)!
+    return out
+}
+
+// The message an event's `message` field ends as: `given` where no handler changed it, none
+// where one left it out, and what one set where it reads as text, or `given` where it doesn't.
+fn event_message(outcome: EventOutcome, given: own Component?) -> Component? {
+    if not outcome.changed("message") { return given }
+    let tag = outcome.field("message") else return none
+    return match Component.from_nbt(tag) {
+        ok(c) => some(c),
+        err(_) => given,
+    }
+}
+
 fn player_event(key: own String, value: i64) -> List<u8> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(key, Tag.Long(value))
@@ -714,6 +745,8 @@ fn player_event(key: own String, value: i64) -> List<u8> {
 
 struct Player {
     join_sent: bool = false
+    // The message that they joined, held for the plugins' `player_join` to change or drop.
+    join_message: Component? = none
     rank: Rank? = none
     session_level: (usize, i32)? = none
     entity_id: i32 = 0
@@ -17950,31 +17983,33 @@ impl Network {
         if not active { return }
         let slots = self.by_joining()
         var online = List<OnlinePlayer>()
-        var joined = List<u64>()
+        var joined = List<(u64, Component?)>()
         for slot in slots {
             if let c = mut self.connections[slot] {
                 if c.closing or c.gone { continue }
                 let handle = plugin_player(c)
                 if not c.player.join_sent {
-                    joined.push(handle)
+                    joined.push((handle, c.player.join_message.take()))
                     c.player.join_sent = true
                 }
-                let p = c.profile else continue
-                let info = DirectoryInfo {
-                    player: handle, world: AbiHandle.make(HANDLE_WORLD, u32.wrap(c.player.dim), 1).raw,
-                    uuid_most: u64.wrap(p.id.most), uuid_least: u64.wrap(p.id.least),
-                    x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
-                    ping_ms: u32.wrap(c.latency),
-                }
-                online.push(OnlinePlayer { info: info, name: p.name.copy() })
+                if let entry = directory_entry(c) { online.push(entry) }
             }
         }
         var pending = List<(usize, PlayerChange)>()
+        var said = List<Component>()
         if let d = mut self.driver {
             d.host.bindings.online = some(Shared(online))
             if d.host.listens(EVENT_PLAYER_JOIN) {
-                for handle in joined {
-                    _ = d.host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, player_event("player", i64.wrap(handle)))
+                for (handle, message) in joined {
+                    var fields = JavaHashMap<String, Tag>()
+                    fields.insert(String("player"), Tag.Long(i64.wrap(handle)))
+                    if let m = message { fields.insert(String("message"), m.to_nbt()) }
+                    let outcome = d.host.dispatch_fields(EVENT_PLAYER_JOIN, SCOPE_REGION, compound_bytes(fields))
+                    if let m = event_message(outcome, message.copy()) { said.push(m) }
+                }
+            } else {
+                for (_, message) in joined {
+                    if let m = message { said.push(m.copy()) }
                 }
             }
             if tick_start and d.host.listens(EVENT_TICK_START) {
@@ -17984,10 +18019,64 @@ impl Network {
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
+        for m in said {
+            self.broadcast_system(m.copy(), Look.Quiet)
+        }
         for (owner, change) in pending {
             if self.plugin_enabled(owner) { self.player_change(owner, change) }
         }
         self.expire_player_changes(slots)
+    }
+
+    fn plugins_listen(self, event: u32) -> bool {
+        let d = self.driver else return false
+        return d.host.listens(event)
+    }
+
+    // Runs `event` on the plugins with `fields`, in `con`'s region, and makes what they changed
+    // of the players. `con` is lent back to its slot and in the directory, leaving or not, so
+    // the handlers can look them up.
+    fn plugin_event(mut self, con: mut Connection, event: u32, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+        if not self.plugins_listen(event) { return EventOutcome() }
+        let lent = self.lend_player(con)
+        let mine = con.conn.slot()
+        var online = List<OnlinePlayer>()
+        var listed = false
+        for slot in self.by_joining() {
+            let c = self.connections[slot] else continue
+            if slot == mine {
+                listed = true
+            } else if c.closing or c.gone { continue }
+            if let entry = directory_entry(c) { online.push(entry) }
+        }
+        if not listed {
+            if let entry = directory_entry(con) { online.push(entry) }
+        }
+        var outcome = EventOutcome()
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver {
+            d.host.bindings.online = some(Shared(online))
+            outcome = d.host.dispatch_fields(event, SCOPE_REGION, compound_bytes(fields))
+            d.host.bindings.online = none
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        for (owner, change) in pending {
+            if self.plugin_enabled(owner) { self.player_change(owner, change) }
+        }
+        self.take_lent(mut con, lent)
+        return outcome
+    }
+
+    // What the plugins' `player_quit` leaves of `message`, vanilla's that `con` left, or none to
+    // say nothing.
+    fn quit_message(mut self, con: mut Connection, message: own Component) -> Component? {
+        if not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        fields.insert(String("message"), message.to_nbt())
+        let outcome = self.plugin_event(mut con, EVENT_PLAYER_QUIT, fields)
+        return event_message(outcome, some(message))
     }
 
     fn plugin_enabled(self, owner: usize) -> bool {
@@ -18846,7 +18935,12 @@ impl Network {
         // One back from a restart by transfer, who was in the world, joins without a word; one who
         // was still being configured was never said to have joined, so they are now (CAL-910).
         if not con.rejoin.quiet() {
-            self.broadcast_system(joined, Look.Quiet)
+            // The plugins' `player_join` decides what's said, and runs once they're in the world.
+            if self.plugins_listen(EVENT_PLAYER_JOIN) {
+                con.player.join_message = some(joined)
+            } else {
+                self.broadcast_system(joined, Look.Quiet)
+            }
         } else {
             self.logs.push(Entry.info("{profile.name} is back after the restart").calcite(Look.Quiet))
         }
@@ -114364,7 +114458,7 @@ impl Network {
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
             let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-            self.broadcast_system(message, Look.Quiet)
+            if let said = self.quit_message(mut con, message) { self.broadcast_system(said, Look.Quiet) }
         }
         if woken {
             self.stop_sleep_in_bed(mut con, true, false)
@@ -114566,7 +114660,7 @@ impl Network {
         let p = con.profile.copy() else return fresh
         let board_before = self.world.scoreboard.stamp()
         let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-        self.broadcast_system(message, Look.Quiet)
+        if let said = self.quit_message(mut con, message) { self.broadcast_system(said, Look.Quiet) }
         con.player.stats.award_custom("leave_game", 1)
         let scored = con.player.stats.take_scored()
         for packet in self.scored_packets(p, scored) {
