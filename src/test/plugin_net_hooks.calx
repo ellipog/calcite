@@ -26,7 +26,7 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.play.{ClientboundEntityEvent, ClientboundPlayerInfoUpdate, ClientboundSetPlayerTeam, ClientboundSystemChat, UPDATE_DISPLAY_NAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{game_version, packet_names}
-import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.login.{ClientboundCustomQuery, ServerboundCustomQueryAnswer, ServerboundHello, ServerboundLoginAcknowledged}
 import protocol.state.{State, Bound}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import registry.registries.{Registries}
@@ -40,6 +40,7 @@ import server.play.{World}
 import server.status.{ServerStatus}
 import std.fs.{remove_dir_all, temp_dir}
 import std.net.{Net, Conn, Event}
+import test.login.{forwarded}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -466,11 +467,15 @@ fn joined(with: NetHooks?) -> Rig {
     return connect(with, none)
 }
 
-fn connect(with: NetHooks?, host: own PluginHost?) -> Rig {
-    let net = Net.new()!
-    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none }
+fn network(net: Net, secret: own String? = none) -> Network {
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: secret }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
-    var server = Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), World.defaults())
+    return Network.new(Link.record(net), status, settings, Language.empty(), Services.offline(), configuration(), World.defaults())
+}
+
+fn connect(with: NetHooks?, host: own PluginHost?, forwarded_name: String? = none) -> Rig {
+    let net = Net.new()!
+    var server = network(net, if forwarded_name != none { some(String("proxy")) } else { none })
     if let h = with {
         server.set_net_hooks(h.copy())
     }
@@ -484,15 +489,69 @@ fn connect(with: NetHooks?, host: own PluginHost?) -> Rig {
     let intention = ClientIntention { protocol_version: 778, host_name: "localhost\u{0}FML3\u{0}", port: 25565, intention: ClientIntent.Login }
     rig.send(packet(intention, State.Handshake))
     rig.send(packet(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login))
+    if let name = forwarded_name {
+        var r = Reader.new(rig.client.codec.next()!!)
+        yes(r.varint()! == ClientboundCustomQuery.id(State.Login), "Velocity query")
+        let query = ClientboundCustomQuery.read(mut r)!
+        rig.send(packet(ServerboundCustomQueryAnswer { transaction_id: query.transaction_id, payload: forwarded("proxy", 4, "203.0.113.7", name) }, State.Login))
+    }
     rig.tick(50)
     check(rig.client.next()[..2], "2:", "the login's finished")
     rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
     return rig
 }
 
+fn expect_team(rig: mut Rig, name: String) {
+    while let data = rig.client.codec.next()! {
+        var reader = Reader.new(data)
+        if reader.varint()! != ClientboundSetPlayerTeam.id(State.Play) { continue }
+        let update = ClientboundSetPlayerTeam.read(mut reader)!
+        if update.name == name and update.body.method == 0 { return }
+    }
+    panic("missing team creation: {name}")
+}
+
+fn forwarded_directory(host: own PluginHost) -> PluginHost {
+    var rig = connect(none, none, some(String("\u{73a9}").repeat(6)))
+    opening(mut rig, none)
+    check(rig.client.next(), "3:", "configuration ends")
+    rig.server.install_plugins(host)
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    rig.tick(50)
+    expect_team(mut rig, "forwarded")
+    return rig.server.driver.take()!.host
+}
+
+fn carried_team(host: own PluginHost) -> PluginHost {
+    var old = joined(none)
+    opening(mut old, none)
+    check(old.client.next(), "3:", "configuration ends")
+    old.send(packet(ServerboundFinishConfiguration {}, State.Configuration))
+    old.tick(50)
+    yes(old.server.players_online() == 1, "player to carry")
+    if old.net.socket(old.client.conn) == none { return host }
+    let handoff = old.server.handed(old.net, -1, 0, none, 0, old.now)
+    var players = handoff.players
+    let net = Net.new()!
+    let (client, socket) = net.pair()!
+    players[0].socket = socket
+    var server = network(net)
+    server.install_plugins(host)
+    server.prepare_levels()
+    server.tick(0)
+    yes(server.ready(), "preparation tick finished")
+    server.stage_handed(players, 0)
+    yes(server.staged_ready() and server.adopt_handed(net, players, [], 0) == 1, "adopted player")
+    var rig = Rig { net: net, server: server, client: Client { conn: client, codec: Codec.new(), closed: false }, now: 0 }
+    rig.tick(50)
+    expect_team(mut rig, "first_tick")
+    return rig.server.driver.take()!.host
+}
+
 /// Exercise a loader-backed configuration task through the real socket and packet loop.
 pub fn loaded_tcp(host: own PluginHost) {
-    var rig = connect(none, some(host))
+    let after_restart = carried_team(host)
+    var rig = connect(none, some(forwarded_directory(after_restart)))
     opening(mut rig, some(String("testmod:handshake")))
     check(rig.client.next(), payload("testmod:handshake", "hello"), "loaded task's question")
     check(rig.client.next(), "nothing", "waiting for the loaded task")
