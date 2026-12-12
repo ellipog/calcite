@@ -21286,7 +21286,7 @@ impl Network {
     }
 
     // The next table sees the awards, including changes made by earlier reward
-    // tables. Keep their rolls, but defer sends, functions, sounds and drops.
+    // tables and function inventory writes. Defer all command execution and sends.
     fn before_loot(mut self, con: mut Connection, matched: List<Listener>) -> LootAwards? {
         if not self.cancellable_loot() {
             self.award_all(mut con, matched)
@@ -21333,9 +21333,109 @@ impl Network {
                     }
                 }
             }
+            if let name = rewards.function {
+                self.preview_reward_function(mut con, name)
+            }
             staged.grants.push(grant)
         }
         return staged
+    }
+
+    // Project unconditional inventory writes onto the same temporary player as
+    // reward loot. Never run the command queue here: commands may change the
+    // world or send packets, neither of which a rejected roll can undo.
+    fn preview_reward_function(mut self, con: mut Connection, name: String) {
+        // in_context queues a nested grant behind the current command.
+        if self.queue_running { return }
+        let id = match Identifier.parse(name) {
+            ok(value) => value,
+            err(_) => return,
+        }
+        let root = self.library_function(id) else return
+        var left = self.world.game_rules.value_of("max_command_sequence_length") ?? 65536
+        var calls: List<(usize, usize)> = [(root, 0usize)]
+        while let (f, start) = calls.pop() {
+            if self.functions[f].is_macro() { continue }
+            if left <= 0 { return }
+            if start == 0 { left -= 1 }
+            for i in start..self.functions[f].lines.len() {
+                if left <= 0 { return }
+                match self.functions[f].lines[i].copy() {
+                    Parsed.Function(callee, false, FunctionArgs.None) => {
+                        let next = self.library_function(callee) else continue
+                        calls.push((f, i + 1))
+                        calls.push((next, 0usize))
+                        break
+                    },
+                    Parsed.Return(_) => break,
+                    // Dynamic control flow can change which lines execute.
+                    Parsed.Execute(_, _) => return,
+                    Parsed.Item(ItemAction.Set(how, ItemTarget.Entity(who), slots, from)) => {
+                        if reward_self(who) {
+                            self.preview_item_set(mut con, how, slots, from)
+                        }
+                    },
+                    Parsed.Give(who, input, count) => {
+                        if reward_self(who) {
+                            self.preview_give(mut con, input, count)
+                        }
+                    },
+                    _ => {},
+                }
+                left -= 1
+            }
+        }
+    }
+
+    fn preview_give(self, con: mut Connection, input: ItemInput, count: i32) {
+        let items = self.items else return
+        let stack = match made_stack(items, input) {
+            ok(some(st)) => st,
+            _ => return,
+        }
+        let most = items.max_stack_size(stack)
+        if count > most * 100 { return }
+        var left = count
+        let who = clicker(con)
+        while left > 0 {
+            let n = min(most, left)
+            _ = add_item(mut con.player.inventory, with_count(stack.copy(), n) ?? stack.copy(), items, who)
+            left -= n
+        }
+    }
+
+    fn preview_item_set(mut self, con: mut Connection, how: String, slots: SlotsGiven, from: ItemFrom) {
+        let ids = range_slots(slots.name.copy() ?? String()) else return
+        var stacks = List<Tag?>()
+        match from {
+            ItemFrom.With(input, count) => {
+                let items = self.items else return
+                match made_stack(items, input) {
+                    ok(some(stack)) => {
+                        if count > items.max_stack_size(stack) { return }
+                        stacks.push(some(with_count(stack.copy(), count) ?? stack))
+                    },
+                    ok(none) => if count == 1 { stacks.push(none) },
+                    err(_) => return,
+                }
+            },
+            ItemFrom.From(ItemTarget.Entity(who), source, none) => {
+                if not reward_self(who) { return }
+                let sources = range_slots(source.name.copy() ?? String()) else return
+                for id in sources {
+                    if player_has_slot(id) { stacks.push(slot_stack_of(con, id)) }
+                }
+            },
+            _ => return,
+        }
+        if stacks.is_empty() { return }
+        var provider = item_provider(how, stacks)
+        for id in ids {
+            if not provider.has_next() { break }
+            if player_has_slot(id) {
+                _ = self.write_player_slot(mut con, id, provider.next(), false)
+            }
+        }
     }
 
     fn after_loot(mut self, con: mut Connection, pending: own LootAwards?, success: bool) {
@@ -86230,7 +86330,7 @@ impl Network {
                     },
                 }
                 // `replaceItemProvider`, `fillItemProvider` and `overrideItemProvider`.
-                let provider = if how == "fill" { Provider.cycle(stacks) } else if how == "override" { Provider.or_empty(stacks) } else { Provider.of(stacks) }
+                let provider = item_provider(how, stacks)
                 return try self.set_items(s, owners, slots, provider, known)
             },
         }
@@ -87278,6 +87378,13 @@ impl Network {
         if p >= self.connections.len() {
             return false
         }
+        var con = self.connections[p].take() else return false
+        let took = self.write_player_slot(mut con, id, stack, true)
+        self.connections[p] = some(con)
+        return took
+    }
+
+    fn write_player_slot(mut self, con: mut Connection, id: i32, stack: own Tag?, notify: bool) -> bool {
         // Modifiers can wrap a valid component in another compound.
         if let given = stack {
             if let items = self.packet_items {
@@ -87286,7 +87393,6 @@ impl Network {
                 }
             }
         }
-        var con = self.connections[p].take() else return false
         var took = true
         // A stack set in the slot held is another stack (CAL-1308).
         if id == 98 or id == con.player.selected {
@@ -87309,12 +87415,13 @@ impl Network {
                 let selected = con.player.selected
                 let old = con.player.inventory.slot(id, selected)
                 con.player.inventory.set_slot(id, selected, stack.copy())
-                self.equip_sound(mut con, worn, old, stack)
+                if notify { self.equip_sound(mut con, worn, old, stack) }
             }
         } else if id >= 200 and id < 227 {
             con.player.ender.set(usize.wrap(id - 200), stack)
         } else if id == 499 {
             // The cursor of the menu they have open, `containerMenu.setCarried` (CAL-1109).
+            if not notify { return false }
             set_live_stack(mut con, SPIN_CURSOR, stack)
         } else if id >= 500 and id < 504 {
             var fx = List<Effect>()
@@ -87338,11 +87445,10 @@ impl Network {
             for e in again {
                 fx.push(e.copy())
             }
-            self.menu_effects(mut con, fx)
+            if notify { self.menu_effects(mut con, fx) }
         } else {
             took = false
         }
-        self.connections[p] = some(con)
         return took
     }
 
@@ -119786,6 +119892,14 @@ fn no_such_slot(which: str, name: String?) -> Component {
         return Component.translatable("commands.item.{which}.no_such_slot", [Component.literal(n.copy())])
     }
     return Component.translatable("commands.item.{which}.no_such_slot.unnamed", [])
+}
+
+fn reward_self(who: Selector) -> bool {
+    return who.current and who.tests.is_empty() and who.only == none and who.distance == none and who.area() == none
+}
+
+fn item_provider(how: String, stacks: own List<Tag?>) -> Provider {
+    return if how == "fill" { Provider.cycle(stacks) } else if how == "override" { Provider.or_empty(stacks) } else { Provider.of(stacks) }
 }
 
 // Whether a player has the slot `id`, `Player.getSlot` not `null` (D571): the inventory's own, 0 to
