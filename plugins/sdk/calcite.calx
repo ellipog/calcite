@@ -14,13 +14,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 1
+pub const ABI_MINOR: u32 = 0
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10001
+pub const ABI_VERSION: u32 = 0x10000
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 140
+pub const FN_COUNT: u32 = 147
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 47
 /// How many providers the ABI defines.
@@ -169,6 +169,9 @@ pub const CAP_AUTH: u32 = 16
 /// The `modded_clients` capability's bit. Register custom payload channels and configuration tasks,
 /// send custom payloads, and remap registry IDs per connection.
 pub const CAP_MODDED_CLIENTS: u32 = 17
+/// The `session_op` capability's bit. Override online players' operator levels until disconnect.
+/// Requires an explicit grant, even for trusted plugins.
+pub const CAP_SESSION_OP: u32 = 18
 /// The capabilities granted on request, without the operator, as a bit set.
 pub const CAPS_GRANTED: u64 = 0x1ff
 
@@ -1360,7 +1363,7 @@ pub struct PlayerInfo {
     pub ping_ms: u32 = 0
     /// How many bytes of `name` are used.
     pub name_len: u32 = 0
-    /// Their name, in ASCII.
+    /// Empty if the name does not fit in 16 ASCII bytes. Use `player_name` for the full name.
     pub name: List<u8> = []
     /// Zero.
     pub reserved: u32 = 0
@@ -2866,6 +2869,55 @@ fn do_permission_invalidate(token: u64) ! AbiError {
     }
 }
 
+fn do_team_create(token: u64, team: String) ! AbiError {
+    let status = abi.team_create(token, team)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_team_remove(token: u64, team: String) ! AbiError {
+    let status = abi.team_remove(token, team)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_team_format(token: u64, team: String, color: i32, prefix: String, suffix: String) ! AbiError {
+    let status = abi.team_format(token, team, color, prefix, suffix)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_player_set_team(token: u64, player: Player, team: String) ! AbiError {
+    let status = abi.player_set_team(token, player.raw, team)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_player_set_prefix(token: u64, player: Player, prefix: String) ! AbiError {
+    let status = abi.player_set_prefix(token, player.raw, prefix)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_player_set_op_level(token: u64, player: Player, level: i32) ! AbiError {
+    let status = abi.player_set_op_level(token, player.raw, level)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_player_clear_op_level(token: u64, player: Player) ! AbiError {
+    let status = abi.player_clear_op_level(token, player.raw)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 fn do_player_entity(token: u64, player: Player) -> Entity ! AbiError {
     var out: u64 = 0
     let status = abi.player_entity(token, player.raw, mut out)
@@ -3452,6 +3504,44 @@ impl RegionCtx {
         try do_permission_invalidate(self.token)
     }
 
+    /// Queue creation of a persistent scoreboard team if absent.
+    pub fn team_create(self, team: String) ! AbiError {
+        try do_team_create(self.token, team)
+    }
+
+    /// Queue removal of a real team and its memberships if present.
+    pub fn team_remove(self, team: String) ! AbiError {
+        try do_team_remove(self.token, team)
+    }
+
+    /// Queue a real team's formatting. Missing teams are ignored. Other team options stay
+    /// unchanged.
+    pub fn team_format(self, team: String, color: i32, prefix: String, suffix: String) ! AbiError {
+        try do_team_format(self.token, team, color, prefix, suffix)
+    }
+
+    /// Queue a real membership change, replacing any previous team. Missing teams are ignored.
+    pub fn player_set_team(self, player: Player, team: String) ! AbiError {
+        try do_player_set_team(self.token, player, team)
+    }
+
+    /// Queue a session prefix for the chat sender, tab list and a separate overhead label. Does not
+    /// touch teams or signed content.
+    pub fn player_set_prefix(self, player: Player, prefix: String) ! AbiError {
+        try do_player_set_prefix(self.token, player, prefix)
+    }
+
+    /// Queue a session-only operator level until cleared, disconnected or unloaded. Does not write
+    /// ops.json.
+    pub fn player_set_op_level(self, player: Player, level: i32) ! AbiError {
+        try do_player_set_op_level(self.token, player, level)
+    }
+
+    /// Queue removal of your override, restoring the current persistent operator level.
+    pub fn player_clear_op_level(self, player: Player) ! AbiError {
+        try do_player_clear_op_level(self.token, player)
+    }
+
     /// A player's entity, so the entity functions (healing, effects, damage, NBT, velocity) work on
     /// players too. The handle lasts while the player stays in the world: respawning or changing
     /// worlds makes a new one.
@@ -3465,8 +3555,9 @@ impl RegionCtx {
         return try do_player_abilities(self.token, player)
     }
 
-    /// Changes a player's abilities and sends them to their client, as `/fly` and `/speed` plugin
-    /// commands need. A later game mode change resets them as vanilla does.
+    /// Changes a player's abilities and sends them to their client on successful return. Reads in
+    /// this callback see the new values immediately. Game mode changes update the flags but keep
+    /// both speeds.
     pub fn player_set_abilities(self, player: Player, abilities: Abilities) ! AbiError {
         try do_player_set_abilities(self.token, player, abilities)
     }
@@ -3906,6 +3997,44 @@ impl GlobalCtx {
     /// this tick's, and online players receive fresh trees.
     pub fn permission_invalidate(self) ! AbiError {
         try do_permission_invalidate(self.token)
+    }
+
+    /// Queue creation of a persistent scoreboard team if absent.
+    pub fn team_create(self, team: String) ! AbiError {
+        try do_team_create(self.token, team)
+    }
+
+    /// Queue removal of a real team and its memberships if present.
+    pub fn team_remove(self, team: String) ! AbiError {
+        try do_team_remove(self.token, team)
+    }
+
+    /// Queue a real team's formatting. Missing teams are ignored. Other team options stay
+    /// unchanged.
+    pub fn team_format(self, team: String, color: i32, prefix: String, suffix: String) ! AbiError {
+        try do_team_format(self.token, team, color, prefix, suffix)
+    }
+
+    /// Queue a real membership change, replacing any previous team. Missing teams are ignored.
+    pub fn player_set_team(self, player: Player, team: String) ! AbiError {
+        try do_player_set_team(self.token, player, team)
+    }
+
+    /// Queue a session prefix for the chat sender, tab list and a separate overhead label. Does not
+    /// touch teams or signed content.
+    pub fn player_set_prefix(self, player: Player, prefix: String) ! AbiError {
+        try do_player_set_prefix(self.token, player, prefix)
+    }
+
+    /// Queue a session-only operator level until cleared, disconnected or unloaded. Does not write
+    /// ops.json.
+    pub fn player_set_op_level(self, player: Player, level: i32) ! AbiError {
+        try do_player_set_op_level(self.token, player, level)
+    }
+
+    /// Queue removal of your override, restoring the current persistent operator level.
+    pub fn player_clear_op_level(self, player: Player) ! AbiError {
+        try do_player_clear_op_level(self.token, player)
     }
 }
 

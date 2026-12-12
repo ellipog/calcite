@@ -418,7 +418,7 @@ A player in the directory, as of the start of the tick. 88 bytes, aligned to 8.
 | `game_mode` | `u32` | 56 | Their `GameMode`. |
 | `ping_ms` | `u32` | 60 | Their latency, in milliseconds. |
 | `name_len` | `u32` | 64 | How many bytes of `name` are used. |
-| `name` | `u8[16]` | 68 | Their name, in ASCII. |
+| `name` | `u8[16]` | 68 | Empty if the name does not fit in 16 ASCII bytes. Use `player_name` for the full name. |
 | `reserved` | `u32` | 84 | Zero. |
 
 ### ChunkSection

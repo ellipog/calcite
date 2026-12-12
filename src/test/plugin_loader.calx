@@ -22,7 +22,8 @@ import plugin.abi_v1.{
 }
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, collect_effects, route}
+import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, collect_effects, route}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
@@ -143,7 +144,11 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("modded_clients")) == some(CAP_MODDED_CLIENTS) and CAPABILITY_NAMES.len() == 18, "the last capability bit")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and CAPABILITY_NAMES.len() == 19, "the session capability bit")
+    let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\"]", ["trusted"], Budgets {})!
+    check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
+    check(policy.decide("staff", ["session_op"]).granted == 1u64 << u64(CAP_SESSION_OP), "explicit session authority")
+    player_effects()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
     let p = Policy.parse(String(#"
@@ -556,6 +561,33 @@ fn short_descriptor() {
             libc.close()
         }
     }
+}
+
+fn player_effects() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    var bindings = Bindings.empty(none)
+    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player }, name: "Steve" }]))
+    var denied = HostBox.new("admin", CAPS_GRANTED, FEATURES_ALL)
+    let first = denied.attach(bindings)
+    let ctx = denied.begin(SCOPE_REGION, false, [])
+    check(denied.dispatch(FN_PLAYER_SET_OP_LEVEL, ctx, [player, 4]) == STATUS_MISSING_CAPABILITY, "player_admin cannot elevate")
+    check(denied.dispatch(FN_PLAYER_CLEAR_OP_LEVEL, ctx, [player]) == STATUS_MISSING_CAPABILITY, "player_admin cannot clear")
+    check(collect_effects(first, true).players.is_empty(), "no denied effects")
+    denied.end()
+    var h = HostBox.new("staff", 1u64 << u64(CAP_SESSION_OP), FEATURES_ALL)
+    let state = h.attach(bindings)
+    let token = h.begin(SCOPE_GLOBAL, false, [])
+    check(h.dispatch(FN_TEAM_CREATE, token, [0, 0]) == STATUS_MISSING_CAPABILITY, "teams require world_write")
+    check(h.dispatch(FN_PLAYER_SET_PREFIX, token, [player, 0, 0]) == STATUS_MISSING_CAPABILITY, "prefixes require virtual")
+    check(h.dispatch(FN_PLAYER_SET_OP_LEVEL, token, [player, 5]) == STATUS_BAD_ARGUMENT, "level above four")
+    check(h.dispatch(FN_PLAYER_SET_OP_LEVEL, token, [player, 4294967295]) == STATUS_BAD_ARGUMENT, "negative level")
+    check(h.dispatch(FN_PLAYER_SET_OP_LEVEL, token, [AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, 4]) == STATUS_STALE_HANDLE, "old session")
+    for n in 0u64..=4u64 {
+        check(h.dispatch(FN_PLAYER_SET_OP_LEVEL, token, [player, n]) == STATUS_OK, "level {n}")
+    }
+    check(h.dispatch(FN_PLAYER_CLEAR_OP_LEVEL, token, [player]) == STATUS_OK, "clear level")
+    check(collect_effects(state, true).players.len() == 6, "only valid levels and clear queued")
+    h.end()
 }
 
 fn effect_budget() {

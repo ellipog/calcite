@@ -130,7 +130,7 @@ tick-budget-ms = 20
 heap-mb = 512
 ```
 
-打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。请使用清单中的 ID；单独提供且没有清单的库则使用拒绝加载消息中的 ID。受信任的插件会获得所请求的全部权限。
+打开预编译原生库时，代码可能在 Calcite 检查之前就已执行。无论原生库是单独提供还是包含在 `.calcite` 包中，都只应在信任该二进制文件时将插件 ID 加入 `trusted-plugins`。请使用清单中的 ID；单独提供且没有清单的库则使用拒绝加载消息中的 ID。受信任的插件会获得除 `session_op` 外的所有请求权限。你必须在 `plugins/capabilities.toml` 中显式授予 `session_op`。
 
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 

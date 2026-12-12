@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 1u
-#define CALCITE_V1_ABI_VERSION 0x10001u
-#define CALCITE_V1_FN_COUNT 140u
+#define CALCITE_V1_ABI_MINOR 0u
+#define CALCITE_V1_ABI_VERSION 0x10000u
+#define CALCITE_V1_FN_COUNT 147u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -130,6 +130,7 @@ extern "C" {
 #define CALCITE_V1_CAP_RAW_PACKETS 15u
 #define CALCITE_V1_CAP_AUTH 16u
 #define CALCITE_V1_CAP_MODDED_CLIENTS 17u
+#define CALCITE_V1_CAP_SESSION_OP 18u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -704,6 +705,13 @@ typedef struct CalciteHostV1 {
     int32_t (*auth_complete)(void* host, uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
     int32_t (*take_result)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*permission_invalidate)(void* host, uint64_t ctx);
+    int32_t (*team_create)(void* host, uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+    int32_t (*team_remove)(void* host, uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+    int32_t (*team_format)(void* host, uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
+    int32_t (*player_set_team)(void* host, uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
+    int32_t (*player_set_prefix)(void* host, uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+    int32_t (*player_set_op_level)(void* host, uint64_t ctx, uint64_t player, int32_t level);
+    int32_t (*player_clear_op_level)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*player_entity)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
     int32_t (*player_abilities)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_abilities)(void* host, uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
@@ -1057,17 +1065,38 @@ CALCITE_V1_IMPORT("take_result") int32_t calcite_v1_take_result(uint64_t ctx, ui
  * tick's, and online players receive fresh trees. (ID 136)
  */
 CALCITE_V1_IMPORT("permission_invalidate") int32_t calcite_v1_permission_invalidate(uint64_t ctx);
+/* Queue creation of a persistent scoreboard team if absent. (ID 137) */
+CALCITE_V1_IMPORT("team_create") int32_t calcite_v1_team_create(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+/* Queue removal of a real team and its memberships if present. (ID 138) */
+CALCITE_V1_IMPORT("team_remove") int32_t calcite_v1_team_remove(uint64_t ctx, const uint8_t* team_ptr, size_t team_len);
+/* Queue a real team's formatting. Missing teams are ignored. Other team options stay unchanged.
+ * (ID 139)
+ */
+CALCITE_V1_IMPORT("team_format") int32_t calcite_v1_team_format(uint64_t ctx, const uint8_t* team_ptr, size_t team_len, int32_t color, const uint8_t* prefix_ptr, size_t prefix_len, const uint8_t* suffix_ptr, size_t suffix_len);
+/* Queue a real membership change, replacing any previous team. Missing teams are ignored. (ID 140) */
+CALCITE_V1_IMPORT("player_set_team") int32_t calcite_v1_player_set_team(uint64_t ctx, uint64_t player, const uint8_t* team_ptr, size_t team_len);
+/* Queue a session prefix for the chat sender, tab list and a separate overhead label. Does not
+ * touch teams or signed content. (ID 141)
+ */
+CALCITE_V1_IMPORT("player_set_prefix") int32_t calcite_v1_player_set_prefix(uint64_t ctx, uint64_t player, const uint8_t* prefix_ptr, size_t prefix_len);
+/* Queue a session-only operator level until cleared, disconnected or unloaded. Does not write
+ * ops.json. (ID 142)
+ */
+CALCITE_V1_IMPORT("player_set_op_level") int32_t calcite_v1_player_set_op_level(uint64_t ctx, uint64_t player, int32_t level);
+/* Queue removal of your override, restoring the current persistent operator level. (ID 143) */
+CALCITE_V1_IMPORT("player_clear_op_level") int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 /* A player's entity, so the entity functions (healing, effects, damage, NBT, velocity) work on
  * players too. The handle lasts while the player stays in the world: respawning or changing worlds
- * makes a new one. (ID 137)
+ * makes a new one. (ID 144)
  */
 CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 /* A player's abilities: whether they may fly and are flying, whether they're invulnerable, and
- * their flying and walking speeds. (ID 138)
+ * their flying and walking speeds. (ID 145)
  */
 CALCITE_V1_IMPORT("player_abilities") int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-/* Changes a player's abilities and sends them to their client, as `/fly` and `/speed` plugin
- * commands need. A later game mode change resets them as vanilla does. (ID 139)
+/* Changes a player's abilities and sends them to their client on successful return. Reads in this
+ * callback see the new values immediately. Game mode changes update the flags but keep both
+ * speeds. (ID 146)
  */
 CALCITE_V1_IMPORT("player_set_abilities") int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
 
