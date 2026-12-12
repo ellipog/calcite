@@ -2,7 +2,8 @@
 module test.client_ids
 
 import chat.component.{Component}
-import json.tree.{Json}
+import java.uuid.{Uuid}
+import json.tree.{Json, parse as parse_json}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag as Nbt, read_unnamed}
 import pack.resources.{KnownPack}
@@ -10,7 +11,7 @@ import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PR
 import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{ConnHooks, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, registry_name}
-import protocol.common.{ClientboundUpdateTags}
+import protocol.common.{ClientboundResourcePackPush, ClientboundUpdateTags}
 import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData}
 import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_BEE_HIVES, DEBUG_GAME_EVENT_LISTENERS, DebugGameEvent, DebugHive, DebugUpdate, DebugValue}
@@ -1238,7 +1239,9 @@ fn items() {
     drop_depth(mut codecs, streams)
     bundle_depth(mut codecs, streams, Loot.new(bound.copy()))
     lock_predicates(codecs, streams, bound.value)
+    hidden_components(codecs, streams, bound.value)
     hover_items(codecs, streams, bound.value)
+    shorthand_prompt(bound)
     packet_text(bound)
     metadata_text(codecs, streams)
     default_names(codecs)
@@ -1614,6 +1617,7 @@ fn dialog_entries(regs: Registries) {
     let chat = "\{chat:\{style:{hover_text(true)}\}\}"
     for (key, source) in [
         ("dialog", dialog), ("instrument", described), ("painting_variant", painting), ("chat_type", chat),
+        ("enchantment", enchantment.replace("minecraft:", "")), ("worldgen/biome", biome.replace("minecraft:", "")),
         ("enchantment", enchantment), ("sulfur_cube_archetype", archetype), ("worldgen/biome", biome), ("timeline", timeline),
     ] {
         var registry = Registry.new(Identifier.parse(String(key))!, true)
@@ -1642,6 +1646,58 @@ fn dialog_entries(regs: Registries) {
         }
         check(r.synced[0].contents == [bytes.copy(), bytes.copy()], "saved {key} entries unchanged")
     }
+}
+
+fn hidden_components(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    let tooltip = codecs.builtin_id("data_component_type", "minecraft:tooltip_display")!
+    let name = codecs.builtin_id("data_component_type", "minecraft:custom_name")!
+    for with_synced in [true, false] {
+        let hidden = if with_synced { #"["test:speed","test:local","minecraft:custom_name"]"# } else { #"["test:local"]"# }
+        let input = parse("\{id:\"test:gear\",components:\{\"minecraft:tooltip_display\":\{hidden_components:{hidden}\}\}\}")!
+        let saved = codecs.stack(input, false) else panic("saved tooltip")
+        var w = Writer.new()
+        w.varint(ClientboundContainerSetContent.id(State.Play))
+        w.raw([1, 0, 1])
+        streams.write_stack(some(saved.copy()), Json.Null, regs, mut w)
+        w.raw([3, 1, 0, 0])
+        check(w.problem() == none, "write tooltip")
+        let packet = w.into_bytes()
+        for mapped in [false, true] {
+            var c = ConnHooks()
+            if mapped {
+                check(c.remap.set(REGISTRY_DATA_COMPONENT_TYPE, swap(0, 200)) == 0, "map hidden type")
+            }
+            var rd = Reader.new(client_packet(c, NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))!)
+            check(rd.varint()! == ClientboundContainerSetContent.id(State.Play) and rd.bytes(7)! == [1, 0, 1, 1, 1, 1, 0], "tooltip stack header")
+            check(rd.varint()! == tooltip and rd.bytes(2)! == [1, 0], "tooltip flags")
+            check(rd.varint()! == if with_synced { 2 } else { 0 }, "visible hidden type count")
+            if with_synced {
+                check(rd.varint()! == if mapped { 200 } else { 0 }, "synced plugin hidden type")
+                check(rd.varint()! == name, "vanilla hidden type")
+            }
+            check(rd.rest() == [3, 1, 0, 0], "carried stack after hidden types")
+        }
+        let original = codecs.component(saved, "minecraft:tooltip_display")!
+        check(original.java_equals(parse("\{hidden_components:{hidden}\}")!) and reload_stack(some(saved.copy()), codecs) == saved, "saved hidden types unchanged")
+    }
+}
+
+fn shorthand_prompt(regs: Shared<Registries>) {
+    let inner = #"{"text":"inner","hover_event":{"action":"show_item","id":"test:gear","components":{"!test:local":{},"test:speed":7}}}"#
+    let child = "\{\"id\":\"test:gear\",\"components\":\{\"test:local\":8,\"custom_name\":{inner}\}\}"
+    let tooltip = #"{"hidden_components":["test:speed","test:local","custom_name"]}"#
+    let opaque = #"{"components":{"test:local":42},"hidden_components":["test:local"]}"#
+    let lock = #"{"predicates":{"container":{"items":{"contains":[{"components":{"test:local":8,"test:speed":7}}]}}}}"#
+    let patch = "\{\"bundle_contents\":[{child}],\"tooltip_display\":{tooltip},\"custom_data\":{opaque},\"lock\":{lock}\}"
+    let json = "\{\"text\":\"pack\",\"hover_event\":\{\"action\":\"show_item\",\"id\":\"minecraft:bundle\",\"components\":{patch}\}\}"
+    let visible = json.replace("\"test:local\":8,", "").replace("\"!test:local\":\{\},", "").replace("\"test:local\",", "")
+    let prompt = Component.from_json(parse_json(json)!)!
+    var push = ClientboundResourcePackPush { pack: Uuid.new(1, 2), url: "https://example.org/pack.zip", hash: "", required: true, prompt: some(prompt) }
+    let raw = encode_play(push)
+    let filtered = encode_play_with(push, some(regs.copy()))
+    check(raw != filtered and encode_play(push) == raw, "original resource-pack prompt unchanged")
+    push.prompt = some(Component.from_json(parse_json(visible)!)!)
+    check(filtered == encode_play(push), "filter shorthand hover items without rewriting keys or custom data")
 }
 
 fn hover_items(codecs: ItemCodecs, streams: Streams, regs: Registries) {
