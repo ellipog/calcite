@@ -16,6 +16,7 @@
 module test.play
 
 import plugin.loader.{PluginHost}
+import protocol.play.{ClientboundEntityEvent}
 import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKind, ServerboundCommandSuggestion}
 
 import auth.profile.{GameProfile}
@@ -1819,6 +1820,42 @@ fn teleport_session(host: own PluginHost, name: String) -> PluginHost {
         assert(respawn and moves == [(3.5, 90.0, -4.5), (1600.0, 72.0, -16.0)], "missing plugin teleport")
     }
     return driver.host
+}
+
+// Two accepted join callbacks write in opposite orders. The third observes
+// both results and faults after staging replacements, disabling the owner.
+pub fn plugin_ability_fault(host: own PluginHost) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    let first = rig.join("ModeFirst")
+    let second = rig.join("SpeedFirst")
+    _ = rig.join("Observer")
+    rig.clients[first].drain()
+    rig.clients[second].drain()
+    rig.server.install_plugins(host)
+    rig.tick(50)
+    let loaded = rig.server.driver.take()!.host
+    assert(not loaded.plugins[loaded.find("testmod")!].enabled, "observer did not see both accepted callbacks")
+    let speed = Abilities { may_fly: true, flying_speed: 0.25f32, walking_speed: 0.5f32 }
+    let reset = Abilities { flying_speed: speed.flying_speed, walking_speed: speed.walking_speed }
+    for client in [first, second] {
+        var seen = List<Abilities>()
+        loop {
+            let got = rig.next(client)
+            if got.name == "nothing" { break }
+            assert(got.name != "closed")
+            if got.name == "player_abilities" {
+                var reader = Reader.new(got.body)
+                seen.push(ClientboundPlayerAbilities.read(mut reader)!.abilities)
+            } else if got.name == "entity_event" {
+                var reader = Reader.new(got.body)
+                assert(ClientboundEntityEvent.read(mut reader)!.event != 28, "disabled plugin granted operator access")
+            }
+        }
+        let expected: List<Abilities> = if client == first { [Abilities(), Abilities(), speed] } else { [speed, reset, reset] }
+        assert(seen == expected, "accepted changes lost or faulting changes applied: {seen}")
+    }
 }
 
 // Only the first join callback needs to change Alex's mode.
