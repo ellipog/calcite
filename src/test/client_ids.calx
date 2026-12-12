@@ -30,7 +30,8 @@ import world.body.{Body}
 import world.falling_block.{FallingBlock}
 import world.inventory.{Inventory}
 import world.item_tracker.{Tracker}
-import world.menu.{BEACON_MENU, ENCHANTMENT_MENU, FURNACE_MENU}
+import world.loot.{Contents, Loot}
+import world.menu.{BEACON_MENU, Clicker, ENCHANTMENT_MENU, Effect, FURNACE_MENU, Menu, PICKUP, Slots}
 import world.modes.{GameType, PreviousGameType}
 
 fn check(okay: bool, what: String) {
@@ -631,14 +632,23 @@ fn items() {
     }
     plugins.freeze()
     var extended = plugins.with_items(r)!.value.copy()
-    // Append the template type without changing the fixture's custom wire IDs.
-    extended.builtin[1].add(Identifier.parse("use_remainder")!, none)
+    // Append vanilla entries without changing the fixture's custom wire IDs.
+    extended.builtin[0].add(Identifier.parse("bundle")!, none)
+    for name in ["use_remainder", "lock", "can_break"] {
+        extended.builtin[1].add(Identifier.parse(String(name))!, none)
+    }
+    var predicates = Registry.new(Identifier.parse("data_component_predicate_type")!, false)
+    predicates.add(Identifier.parse("container")!, none)
+    predicates.add(Identifier.parse("bundle_contents")!, none)
+    extended.builtin.push(predicates)
     let bound = Shared(extended)
     var codecs = ItemCodecs.new(bound.copy())
     codecs.bind_defaults()
     let streams = Streams.new()
     persistent_strings(mut codecs, streams)
     persistent_depth(mut codecs, streams)
+    bundle_depth(mut codecs, streams, Loot.new(bound.copy()))
+    lock_predicates(codecs, streams, bound.value)
     let input = parse("\{id:\"test:gear\",count:2,components:\{\"test:speed\":200,\"test:local\":8\}\}")!
     let saved = codecs.stack(input, false) else panic("custom NBT")
     check(codecs.max_stack_size(saved) == 12, "custom max stack")
@@ -705,6 +715,109 @@ fn items() {
     check(disk_reader.left() == 0 and codecs.component(restored, "test:raw") == some(Nbt.Byte(7)) and codecs.component(restored, "test:speed") == some(Nbt.Int(42)), "NBT and following component survive persistence")
 }
 
+fn nested_value(key: String, depth: i32) -> Nbt {
+    var tag = Nbt.Int(42)
+    for _ in 0..depth {
+        var m = JavaHashMap<String, Nbt>()
+        m.insert(key.copy(), tag)
+        tag = Nbt.Compound(m)
+    }
+    return tag
+}
+
+fn reload_stack(stack: Nbt?, codecs: ItemCodecs) -> Nbt {
+    var inv = Inventory.empty()
+    inv.items[0] = stack.copy()
+    var player = JavaHashMap<String, Nbt>()
+    inv.write(mut player, 0)
+    var acc = Accounter.unlimited()
+    let data = read_gzipped(gzipped(Nbt.Compound(player)), mut acc)!
+    let restored = Inventory.read(data, codecs)
+    return restored.items[0].copy() ?? panic("missing stack after reload")
+}
+
+fn bundle_depth(codecs: mut ItemCodecs, streams: Streams, loot: Loot) {
+    let who = Clicker { infinite: false, creative: false, selected: 0 }
+    let bundle = some(parse("\{id:\"minecraft:bundle\",count:1,components:\{\"minecraft:bundle_contents\":[]\}\}")!)
+    for depth in [504, 505, 506] {
+        let raw = nested_value("x", depth)
+        var payload = Writer.new()
+        payload.nbt(raw)
+        var w = Writer.new()
+        w.raw([2, 1, 1, 0])
+        w.varint(codecs.builtin_id("data_component_type", "test:raw")!)
+        w.byte_array(payload.into_bytes())
+        var rd = Reader.new(w.into_bytes())
+        let gear = codecs.read_untrusted(mut rd, streams)!
+        check(gear != none and rd.left() == 0, "accepted standalone stack")
+        for name in ["bundle_contents", "charged_projectiles", "container"] {
+            let limit = if name == "container" { 504 } else { 505 }
+            var contents = Contents { component: "minecraft:{name}", items: [gear.copy()] }
+            match loot.with_mutable_contents(bundle, mut contents) {
+                ok(stack) => {
+                    check(depth <= limit, "accepted oversized {name}")
+                    check(reload_stack(stack, codecs) == stack!, "saved {name} after insertion")
+                },
+                err(_) => check(depth > limit, "rejected fitting {name}"),
+            }
+        }
+        if depth == 504 {
+            continue
+        }
+        for carrying_bundle in [true, false] {
+            var slots = Slots { inv: Inventory.empty() }
+            slots.inv.items[0] = if carrying_bundle { gear.copy() } else { bundle.copy() }
+            var menu = Menu { carried: if carrying_bundle { bundle.copy() } else { gear.copy() } }
+            var fx = List<Effect>()
+            check(menu.click(mut slots, codecs, who, 36, 0, PICKUP, mut fx), "bundle click handled")
+            let held = if carrying_bundle { menu.carried.copy() } else { slots.inv.items[0].copy() }
+            let source = if carrying_bundle { slots.inv.items[0].copy() } else { menu.carried.copy() }
+            if depth == 506 {
+                check(held == bundle and source == gear, "depth 513 leaves both stacks unchanged")
+                check(reload_stack(source, codecs) == gear!, "rejected source still saves")
+            } else {
+                check(source == none, "depth 512 moved the stack")
+                let saved = reload_stack(held, codecs)
+                let Nbt.List(list) = codecs.component(saved, "minecraft:bundle_contents")! else panic("missing bundle contents")
+                check(list.len() == 1 and list[0] == gear!, "depth 512 bundle survives player save")
+            }
+        }
+    }
+}
+
+fn lock_predicates(codecs: ItemCodecs, streams: Streams, regs: Registries) {
+    let opaque = "\{components:\{\"test:local\":42,\"unknown:data\":5\}\}"
+    let visible = "\"minecraft:damage\":3,\"test:speed\":200,\"minecraft:custom_data\":{opaque},\"test:raw\":{opaque}"
+    let exact = "\{components:\{{visible},\"test:local\":8\}\}"
+    let contents = "\{items:\{contains:[{exact}],count:[\{test:{exact},count:1\}]\}\}"
+    for name in ["lock", "can_break"] {
+        let outer = if name == "lock" {
+            "\{components:\{{visible},\"test:local\":8\},predicates:\{\"minecraft:bundle_contents\":{contents}\}\}"
+        } else { "\{predicates:\{\"minecraft:container\":{contents}\}\}" }
+        let input = "\{id:\"test:gear\",components:\{\"minecraft:{name}\":{outer}\}\}"
+        let saved = codecs.stack(parse(input)!, false) else panic("saved {name}")
+        let local = ",\"test:local\":8"
+        check(saved.to_snbt().contains("\"test:local\":8"), "persistent {name} includes local component")
+        var w = Writer.new()
+        streams.write_stack(some(saved.copy()), Json.Null, regs, mut w)
+        check(w.problem() == none, "write {name}")
+        let bytes = w.into_bytes()
+        var rd = Reader.new(bytes.copy())
+        check(rd.varint()! == 1 and rd.varint()! == 1 and rd.varint()! == 1 and rd.varint()! == 0, "stack header")
+        check(rd.varint()! == codecs.builtin_id("data_component_type", "minecraft:{name}")!, "predicate type")
+        if name == "can_break" {
+            check(rd.bytes(7)! == [1, 0, 0, 0, 0, 1, 1] and rd.varint()! == 0, "one container predicate")
+        }
+        let wire = rd.nbt(Accounter.unlimited())!
+        let want = parse((if name == "lock" { outer } else { contents.copy() }).replace(local, ""))!
+        check(rd.left() == 0 and wire.java_equals(want), "only typed synced values on the wire for {name}")
+        let packet = play(ClientboundSetCursorItem.id(State.Play), bytes)
+        check(client_packet(ConnHooks(), NetHooks(), State.Play, packet.copy(), some(codecs.copy()), some(streams.copy()))! == packet, "no-map {name}")
+        let restored = reload_stack(some(saved.copy()), codecs)
+        check(restored == saved, "persistent {name} keeps local component")
+    }
+}
+
 fn persistent_depth(codecs: mut ItemCodecs, streams: Streams) {
     // A record and its list cost two levels. A list element with only the empty key
     // needs another compound on disk so the reader won't unwrap the element itself.
@@ -712,12 +825,7 @@ fn persistent_depth(codecs: mut ItemCodecs, streams: Streams) {
         let id = codecs.builtin_id("data_component_type", name)!
         let remainder = name == "minecraft:use_remainder"
         for extra in [0, 1] {
-            var tag = Nbt.Int(42)
-            for _ in 0..(limit + extra) {
-                var m = JavaHashMap<String, Nbt>()
-                m.insert(String(key), tag)
-                tag = Nbt.Compound(m)
-            }
+            let tag = nested_value(String(key), limit + extra)
             var payload = Writer.new()
             if name == "test:nested" {
                 payload.count(1)
@@ -751,14 +859,7 @@ fn persistent_depth(codecs: mut ItemCodecs, streams: Streams) {
                 }
                 continue
             }
-            var inv = Inventory.empty()
-            inv.items[0] = codecs.read_untrusted(mut rd, streams)!
-            var player = JavaHashMap<String, Nbt>()
-            inv.write(mut player, 0)
-            var acc = Accounter.unlimited()
-            let data = read_gzipped(gzipped(Nbt.Compound(player)), mut acc)!
-            let restored = Inventory.read(data, codecs)
-            let stack = restored.items[0] else panic("missing {name} stack after reload")
+            let stack = reload_stack(codecs.read_untrusted(mut rd, streams)!, codecs)
             let component = codecs.component(stack, name) else panic("missing {name} after reload")
             let saved = if remainder { codecs.component(component, "test:raw")! } else { component }
             check(rd.left() == 0 and saved == value, "saved {name} at player depth 512")

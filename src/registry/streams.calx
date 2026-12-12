@@ -889,7 +889,13 @@ impl Streams {
             Stream.Id => w.string(text_of(value), 32767),
             Stream.Unit => {},
             Stream.Nbt => w.nbt(value),
-            Stream.Decoded(_, _) => w.nbt(value),
+            Stream.Decoded(name, _) => {
+                if name == "component minecraft:lock" {
+                    write_predicate(value, PredicatePart.Matcher, r, mut w)
+                } else {
+                    w.nbt(value)
+                }
+            },
             Stream.Compound => w.nbt(value),
             Stream.Snbt => {
                 match parse_snbt(text_of(value)) {
@@ -1195,7 +1201,11 @@ impl Streams {
                         w.refuse("no component test {k}")
                         return
                     }
-                    w.nbt(m[k.copy()])
+                    if k == "minecraft:container" or k == "minecraft:bundle_contents" {
+                        write_predicate(m[k], PredicatePart.Contents, r, mut w)
+                    } else {
+                        w.nbt(m[k])
+                    }
                 }
             },
         }
@@ -1833,6 +1843,83 @@ fn synced_component(r: Registries, key: String) -> bool {
     let name = if key.starts_with("!") { key[1..].copy() } else { key.copy() }
     let part = ext.value.components.find(name) else return true
     return part.synced
+}
+
+// Locks and partial tests send their predicates as NBT, bypassing write_exact and
+// write_patch. Follow only typed fields: custom data can itself have a "components" key.
+enum PredicatePart {
+    Matcher
+    Components
+    Predicates
+    Contents
+    Collection
+    Count
+    Slot
+    Decorations
+}
+
+fn write_predicate(value: Tag, part: PredicatePart, r: Registries, w: mut Writer) {
+    if let ext = r.item_extensions {
+        if not ext.value.components.is_empty() {
+            var wire = value.copy()
+            filter_predicate(mut wire, part, r)
+            w.nbt(wire)
+            return
+        }
+    }
+    w.nbt(value)
+}
+
+fn filter_predicate(value: mut Tag, part: PredicatePart, r: Registries) {
+    if let Tag.List(entries) = mut value {
+        for entry in mut entries {
+            filter_predicate(mut entry, part, r)
+        }
+        return
+    }
+    let Tag.Compound(fields) = mut value else return
+    var keys = List<String>()
+    for (key, _) in fields {
+        keys.push(key.copy())
+    }
+    for key in keys {
+        if part == PredicatePart.Components and not synced_component(r, key) {
+            _ = fields.remove(key)
+            continue
+        }
+        let child = match part {
+            PredicatePart.Matcher => match key {
+                "components" => PredicatePart.Components,
+                "predicates" => PredicatePart.Predicates,
+                _ => continue,
+            },
+            PredicatePart.Components => match key {
+                "minecraft:lock" | "minecraft:can_break" | "minecraft:can_place_on" => PredicatePart.Matcher,
+                "minecraft:use_remainder" | "minecraft:sulfur_cube_content" => PredicatePart.Matcher,
+                "minecraft:bundle_contents" | "minecraft:charged_projectiles" => PredicatePart.Matcher,
+                "minecraft:container" => PredicatePart.Slot,
+                "minecraft:pot_decorations" => PredicatePart.Decorations,
+                _ => continue,
+            },
+            PredicatePart.Predicates => match key {
+                "minecraft:container" | "minecraft:bundle_contents" => PredicatePart.Contents,
+                _ => continue,
+            },
+            PredicatePart.Contents => if key == "items" { PredicatePart.Collection } else { continue },
+            PredicatePart.Collection => match key {
+                "contains" => PredicatePart.Matcher,
+                "count" => PredicatePart.Count,
+                _ => continue,
+            },
+            PredicatePart.Count => if key == "test" { PredicatePart.Matcher } else { continue },
+            PredicatePart.Slot => if key == "item" { PredicatePart.Matcher } else { continue },
+            PredicatePart.Decorations => match key {
+                "back" | "left" | "right" | "front" => PredicatePart.Matcher,
+                _ => continue,
+            },
+        }
+        filter_predicate(mut fields[key], child, r)
+    }
 }
 
 // What `IdMap.byIdOrThrow` throws for an ID that isn't there.
