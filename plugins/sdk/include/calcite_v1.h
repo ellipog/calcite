@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 0u
-#define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 137u
+#define CALCITE_V1_ABI_MINOR 1u
+#define CALCITE_V1_ABI_VERSION 0x10001u
+#define CALCITE_V1_FN_COUNT 138u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -693,6 +693,7 @@ typedef struct CalciteHostV1 {
     int32_t (*auth_complete)(void* host, uint64_t ctx, uint64_t connection, uint32_t accept, const uint8_t* profile_ptr, size_t profile_len);
     int32_t (*take_result)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*permission_invalidate)(void* host, uint64_t ctx);
+    int32_t (*player_entity)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1043,6 +1044,11 @@ CALCITE_V1_IMPORT("take_result") int32_t calcite_v1_take_result(uint64_t ctx, ui
  * tick's, and online players receive fresh trees. (ID 136)
  */
 CALCITE_V1_IMPORT("permission_invalidate") int32_t calcite_v1_permission_invalidate(uint64_t ctx);
+/* A player's entity, so the entity functions (healing, effects, damage, NBT, velocity) work on
+ * players too. The handle lasts while the player stays in the world: respawning or changing worlds
+ * makes a new one. (ID 137)
+ */
+CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

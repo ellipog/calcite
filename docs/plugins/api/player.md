@@ -285,3 +285,21 @@ int32_t calcite_v1_player_transfer(uint64_t ctx, uint64_t player, const uint8_t*
 | `port` | `u32` | The server's port. |
 
 Returns 0 on success.
+
+## player_entity
+
+A player's entity, so the entity functions (healing, effects, damage, NBT, velocity) work on players too. The handle lasts while the player stays in the world: respawning or changing worlds makes a new one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 137 | 1.1 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`handle:entity`](README.md#handles). The player's entity.
