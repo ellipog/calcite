@@ -2,7 +2,7 @@
 /// chunk compression cache always hold server IDs.
 module server.client_ids
 
-import nbt.tag.{Accounter, DEFAULT_QUOTA}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH}
 import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
 import plugin.net_hooks.{ConnHooks, NetHooks}
 import plugin.registries.{REGISTRY_COUNT, registry_name}
@@ -11,11 +11,13 @@ import protocol.compression.{decompress}
 import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
 import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, NodeKind}
 import protocol.state.{State}
+import protocol.play.{ClientboundSetEntityData}
 import protocol.wire.{DecodeError, Reader, Writer}
 import registry.components.{ItemCodecs}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
 import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.entity_data.{BOOLEAN, BYTE, FLOAT, INT, ITEM_STACK, OPTIONAL_COMPONENT, POSE, QUATERNION, VECTOR3}
 import world.falling_block.{FallingBlock}
 import world.item_tracker.{Tracker}
 import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
@@ -234,7 +236,10 @@ fn block_entities(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) ! Dec
 
 // Both exact predicates and stack patches contain undelimited values. Use the
 // server type to find each boundary, keeping the original bytes on the wire.
-fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bool, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bool, items: ItemCodecs?, streams: Streams?, depth: i32 = 0) ! DecodeError {
+    if depth >= MAX_DEPTH {
+        fail DecodeError { message: "item template nesting exceeds {MAX_DEPTH}" }
+    }
     let limit = r.left()
     let added = try r.count(limit)
     w.count(added)
@@ -248,11 +253,30 @@ fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bo
         w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, type_id))
         let codecs = items else fail DecodeError { message: "missing item codecs" }
         let s = streams else fail DecodeError { message: "missing item streams" }
+        let name = codecs.builtin_name("data_component_type", type_id) else fail DecodeError { message: "unknown component type {type_id}" }
         let start = r.position()
-        try codecs.skip_component(type_id, mut r, s)
+        let group = try s.templates(name, mut r)
+        if group == none {
+            try codecs.skip_component(name, mut r, s)
+        }
         let length = r.position() - start
         r.rewind(start)
         w.raw(try r.bytes(length))
+        if let (n, optional) = group {
+            for _ in 0..n {
+                if optional {
+                    let present = try r.u8()
+                    w.u8(present)
+                    if present == 0 {
+                        continue
+                    }
+                }
+                // Template writes the item before the count, unlike a slot.
+                w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+                w.varint(try r.varint())
+                try components(c, h, mut r, mut w, true, items, streams, depth + 1)
+            }
+        }
     }
     for _ in 0..removed {
         w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, try r.varint()))
@@ -265,16 +289,45 @@ fn cost(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCode
     try components(c, h, mut r, mut w, false, items, streams)
 }
 
-fn slot(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, more: bool, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+fn slot(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
     let count = try r.varint()
     w.varint(count)
     if count <= 0 {
         return
     }
     w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
-    if more or has(c, h, REGISTRY_DATA_COMPONENT_TYPE) {
-        try components(c, h, mut r, mut w, true, items, streams)
+    try components(c, h, mut r, mut w, true, items, streams)
+}
+
+// Walk only known serializers. Leave an unknown value and the entire remaining
+// tail alone, never scan for a stack inside unframed metadata.
+fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    var start = r.position()
+    _ = try r.varint()
+    while try r.u8() != 255u8 {
+        let kind = try r.varint()
+        match kind {
+            BYTE | BOOLEAN => _ = try r.u8(),
+            INT | POSE => _ = try r.varint(),
+            FLOAT => _ = try r.i32(),
+            VECTOR3 => _ = try r.bytes(12),
+            QUATERNION => _ = try r.bytes(16),
+            OPTIONAL_COMPONENT => {
+                if try r.bool() {
+                    _ = try r.nbt(Accounter.unlimited())
+                }
+            },
+            ITEM_STACK => {
+                let length = r.position() - start
+                r.rewind(start)
+                w.raw(try r.bytes(length))
+                try slot(c, h, mut r, mut w, items, streams)
+                start = r.position()
+            },
+            _ => break,
+        }
     }
+    r.rewind(start)
 }
 
 pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u8>, items: ItemCodecs?, streams: Streams?) -> List<u8> ! DecodeError {
@@ -433,6 +486,8 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         }
     } else if not has(c, h, REGISTRY_ITEM) and not has(c, h, REGISTRY_DATA_COMPONENT_TYPE) {
         return r.into_bytes()
+    } else if id == ClientboundSetEntityData.id(state) {
+        try entity_data(c, h, mut r, mut w, items, streams)
     } else if id == ClientboundMerchantOffers.id(state) {
         w.varint(try r.varint())
         let limit = r.left()
@@ -440,7 +495,7 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         w.count(n)
         for _ in 0..n {
             try cost(c, h, mut r, mut w, items, streams)
-            try slot(c, h, mut r, mut w, true, items, streams)
+            try slot(c, h, mut r, mut w, items, streams)
             let second = try r.bool()
             w.bool(second)
             if second {
@@ -454,7 +509,7 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
         loop {
             let b = try r.u8()
             w.u8(b)
-            try slot(c, h, mut r, mut w, b >= 128, items, streams)
+            try slot(c, h, mut r, mut w, items, streams)
             if b < 128 {
                 break
             }
@@ -467,17 +522,17 @@ pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u
             let n = try r.count(max_slots)
             w.count(n)
             for _ in 0..n {
-                try slot(c, h, mut r, mut w, true, items, streams)
+                try slot(c, h, mut r, mut w, items, streams)
             }
         } else {
             w.i16(try r.i16())
         }
-        try slot(c, h, mut r, mut w, false, items, streams)
+        try slot(c, h, mut r, mut w, items, streams)
     } else if id == ClientboundSetPlayerInventory.id(state) or id == ClientboundSetCursorItem.id(state) {
         if id == ClientboundSetPlayerInventory.id(state) {
             w.varint(try r.varint())
         }
-        try slot(c, h, mut r, mut w, false, items, streams)
+        try slot(c, h, mut r, mut w, items, streams)
     } else {
         return r.into_bytes()
     }

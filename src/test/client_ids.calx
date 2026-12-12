@@ -11,6 +11,7 @@ import plugin.registries.{PluginRegistries, registry_name}
 import protocol.common.{ClientboundUpdateTags}
 import protocol.compression.{compress}
 import protocol.configuration.{ClientboundRegistryData}
+import protocol.play.{ClientboundSetEntityData}
 import protocol.play.{BlastParticle, ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, CommandNode, CustomSuggestion, ItemSet, NodeKind, Particle, Point, SentAttribute, SentModifier, SoundHolder, SpawnInfo}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer, write_packet}
@@ -594,6 +595,85 @@ fn configuration() {
     check(config.synced == config.full, "reoffer preserves plugin entries")
 }
 
+fn stack_packet(codecs: ItemCodecs, kind: i32, item: i32, speed: i32, preview: i32, remainder: i32) -> List<u8> {
+    var w = Writer.new()
+    if kind == 0 {
+        w.varint(ClientboundSetCursorItem.id(State.Play))
+    } else {
+        w.varint(ClientboundSetEntityData.id(State.Play))
+        w.varint(300)
+        if kind == 1 {
+            // Pairing: flags, air, custom name, visibility, silence, floating and frozen ticks.
+            w.raw([0, 0, 5, 1, 1, 172, 2, 2, 6, 1])
+            w.nbt(Nbt.Str("gear"))
+            w.raw([3, 8, 1, 4, 8, 1, 5, 8, 1, 7, 1, 8])
+        }
+        w.raw([8, 7])
+    }
+    w.varint(2)
+    w.varint(if kind == 0 { 2 } else { item })
+    w.raw([1, 0])
+    for name in ["bundle_contents", "charged_projectiles", "container", "pot_decorations", "use_remainder"] {
+        w.varint(if name == "use_remainder" { remainder } else { codecs.builtin_id("data_component_type", "minecraft:{name}")! })
+        if name == "container" {
+            w.raw([2, 0, 1])
+        } else if name == "pot_decorations" {
+            w.raw([0, 0, 0, 1])
+        } else if name != "use_remainder" {
+            w.u8(1)
+        }
+        w.varint(item)
+        w.varint(3)
+        if name == "use_remainder" {
+            w.raw([2, 1])
+            w.varint(speed)
+            w.varint(1)
+            w.varint(codecs.builtin_id("data_component_type", "test:raw")!)
+            w.nbt(Nbt.ByteArray([1, 3, 1, 0, 0, 1, 8, 7]))
+            w.varint(preview)
+        } else {
+            w.raw([1, 0])
+        }
+    }
+    if kind != 0 {
+        w.u8(255)
+    }
+    return w.into_bytes()
+}
+
+fn typed_stacks(codecs: ItemCodecs, streams: Streams) {
+    let remainder = codecs.builtin_id("data_component_type", "minecraft:use_remainder")!
+    var mapped = ConnHooks()
+    check(mapped.remap.set(REGISTRY_ITEM, swap(1, 200)) == 0, "template item")
+    for kind in 0..3 {
+        let shared = stack_packet(codecs, kind, 1, 0, 2, remainder)
+        let expected = stack_packet(codecs, kind, 200, 0, 2, remainder)
+        check(client_packet(mapped, NetHooks(), State.Play, shared.copy(), some(codecs.copy()), some(streams.copy()))! == expected, "item-only nested map {kind}")
+        var both = mapped.copy()
+        var types = swap(0, 201)
+        types.extend(swap(2, 202))
+        types.extend(swap(u32.wrap(remainder), 203))
+        check(both.remap.set(REGISTRY_DATA_COMPONENT_TYPE, types) == 0, "nested component map")
+        let translated = stack_packet(codecs, kind, 200, 201, 202, 203)
+        check(client_packet(both, NetHooks(), State.Play, shared.copy(), some(codecs.copy()), some(streams.copy()))! == translated, "nested added and removed types {kind}")
+        check(client_packet(ConnHooks(), NetHooks(), State.Play, shared.copy(), none, none)! == shared, "unmapped shared packet {kind}")
+    }
+    let opaque = play(ClientboundSetEntityData.id(State.Play), [7, 9, 41, 8, 7, 1, 1, 0, 0, 255])
+    check(client_packet(mapped, NetHooks(), State.Play, opaque.copy(), none, none)! == opaque, "unknown metadata is not a stack")
+    var deep = Writer.new()
+    deep.varint(ClientboundSetCursorItem.id(State.Play))
+    deep.raw([1, 1])
+    for _ in 0..512 {
+        deep.raw([1, 0])
+        deep.varint(remainder)
+        deep.raw([1, 1])
+    }
+    deep.raw([0, 0])
+    if let ok(_) = client_packet(mapped, NetHooks(), State.Play, deep.into_bytes(), some(codecs.copy()), some(streams.copy())) {
+        panic("accepted excessive template depth")
+    }
+}
+
 fn items() {
     for (key, name, snbt) in [(REGISTRY_ITEM, "stone", "\{\}"), (REGISTRY_DATA_COMPONENT_TYPE, "damage", "\{codec:varint\}")] {
         let (path, _) = registry_name(key)
@@ -638,7 +718,7 @@ fn items() {
     var extended = plugins.with_items(r)!.value.copy()
     // Append vanilla entries without changing the fixture's custom wire IDs.
     extended.builtin[0].add(Identifier.parse("bundle")!, none)
-    for name in ["use_remainder", "lock", "can_break"] {
+    for name in ["use_remainder", "lock", "can_break", "bundle_contents", "charged_projectiles", "container", "pot_decorations"] {
         extended.builtin[1].add(Identifier.parse(String(name))!, none)
     }
     var predicates = Registry.new(Identifier.parse("data_component_predicate_type")!, false)
@@ -649,6 +729,7 @@ fn items() {
     var codecs = ItemCodecs.new(bound.copy())
     codecs.bind_defaults()
     let streams = Streams.new()
+    typed_stacks(codecs, streams)
     persistent_strings(mut codecs, streams)
     persistent_depth(mut codecs, streams)
     drop_depth(mut codecs, streams)
