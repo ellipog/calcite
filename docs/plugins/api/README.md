@@ -144,7 +144,7 @@ A plugin requests capabilities in `plugin.toml`. Those granted on request need n
 | `events` | 0 | yes | Subscribe to events and change their outcome. |
 | `commands` | 1 | yes | Register commands and reply to their senders. |
 | `world_write` | 2 | yes | Change blocks, block entities, entities and inventories. |
-| `player_admin` | 3 | yes | Kick and transfer players and change their game mode. |
+| `player_admin` | 3 | yes | Kick and transfer players and change their game mode or abilities. |
 | `persistence` | 4 | yes | Store saved and session data beside the world (D36). |
 | `messaging` | 5 | yes | Send messages to other plugins, define plugin events, and export and call services. |
 | `virtual` | 6 | yes | Show packet-only objects and virtual containers to players. |

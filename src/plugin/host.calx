@@ -8,14 +8,26 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_field, event_info, fn_info, status_name}
-import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
+import chat.component.{Component}
+import java.uuid.{Uuid as ProfileId}
+import math.mth.{floor, wrap_degrees}
+import nbt.path.{too_deep}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import plugin.abi_v1.{event_field}
+import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
-import chat.component.{Component}
-import nbt.tag.{Accounter, Tag, read_any}
-import registry.registries.{Registries}
+import plugin.text.{component_tag}
+import protocol.wire.{Reader}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import protocol.play.{Abilities as PlayerAbilities}
+import server.regions.{Owners}
+import server.users.{Profiles}
 import world.blocks.{STATE_COUNT}
+import world.modes.{GameType}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
@@ -27,6 +39,9 @@ pub const LOG_LINES: usize = 128
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
 const EFFECT_OVERHEAD: usize = 256
+
+// The recursive text codec uses several stack frames per level of guest NBT.
+const MAX_MESSAGE_DEPTH: usize = 32
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -123,6 +138,14 @@ pub enum PlayerChange {
     Membership(u64, String)
     Prefix(u64, String)
     Level(u64, i32?)
+    Abilities(u64, Abilities)
+    // Where to, as `/tp` takes them, into another world too.
+    Teleport(u64, Location)
+    Handoff(u64, Location)
+    // A `GameMode`, as `/gamemode` sets it.
+    Mode(u64, GameType)
+    // A system message as NBT text, over the hotbar where the flag says so.
+    Send(u64, List<u8>, bool)
 }
 
 fn valid_team(name: String) -> bool {
@@ -187,8 +210,19 @@ fn field_fits(ty: String, tag: Tag) -> bool {
 }
 
 pub struct OnlinePlayer {
+    pub abilities: Abilities = Abilities()
+    pub snapshot: EntitySnapshot = EntitySnapshot {}
+    pub region: u32 = 0
     pub info: PlayerInfo
     pub name: String
+    // A removed player can still be connected while awaiting respawn.
+    pub removed: bool = false
+    pub gliding: bool = false
+    // The snapshot's invisible bit alone cannot distinguish an effect from spectator mode.
+    pub invisibility_effect: bool = false
+    // Which way they face, for `player_location`. The v1 record has no room for it.
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
 }
 
 impl OnlinePlayer {
@@ -215,11 +249,20 @@ pub struct PermissionSubject {
 
 pub struct Bindings {
     pub online: Shared<List<OnlinePlayer>>? = none
+    pub profiles: Shared<Profiles>? = none
+    pub worlds: usize = 0
+    pub owners: Shared<Owners>? = none
+    // Net callbacks keep the tick's view even while a join sees the newly placed player.
+    pub net_players: Shared<List<OnlinePlayer>>? = none
+    pub net_profiles: Shared<Profiles>? = none
+    pub region: u32 = 0
+    pub region_world: u64 = 0
     pub permissions: u32? = none
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
     pub before_packs: bool = false
     pub vanilla: Shared<Registries>?
+    text_codecs: Shared<ItemCodecs>? = none
     pub custom: Shared<PluginRegistries>
     pub hooks: Shared<Declarations>
     pub next_subscription: u32 = 0
@@ -229,6 +272,60 @@ pub struct Bindings {
 }
 
 impl Bindings {
+    // An invocation owns its bindings, not the shared directory. Publish the same
+    // change to subsequent callbacks only once the loader accepts its effects.
+    pub fn project_player(mut self, change: PlayerChange) {
+        let raw = match change {
+            PlayerChange.Teleport(id, _) => id,
+            PlayerChange.Mode(id, _) => id,
+            PlayerChange.Abilities(id, _) => id,
+            _ => return,
+        }
+        let directory = self.online.copy() else return
+        var players = directory.value.copy()
+        for p in mut players {
+            if p.info.player != raw { continue }
+            if let PlayerChange.Abilities(_, a) = change {
+                p.abilities = a
+                break
+            }
+            if let PlayerChange.Mode(_, mode) = change {
+                let id = u32.wrap(mode.id())
+                if p.info.game_mode == id { return }
+                p.info.game_mode = id
+                if mode == GameType.Spectator or p.invisibility_effect {
+                    p.snapshot.flags |= 16
+                } else {
+                    p.snapshot.flags &= ~16u32
+                }
+                // Vanilla keeps both speeds and carries flight into creative. The
+                // server checks for a landing against the live world at commit.
+                var a = PlayerAbilities { flying: p.abilities.flags & 2 != 0 }
+                a.update(mode)
+                p.abilities.flags = u32(a.flags())
+                break
+            }
+            let PlayerChange.Teleport(_, to) = change else return
+            p.info.x = to.x
+            p.info.y = to.y
+            p.info.z = to.z
+            p.yaw = wrap_degrees(to.yaw)
+            p.pitch = wrap_degrees(to.pitch).max(-90.0f32).min(90.0f32)
+            p.snapshot.x = p.info.x
+            p.snapshot.y = p.info.y
+            p.snapshot.z = p.info.z
+            p.snapshot.yaw = p.yaw
+            p.snapshot.pitch = p.pitch
+            // An absolute teleport clears motion but only settles non-gliding players.
+            p.snapshot.vx = 0.0
+            p.snapshot.vy = 0.0
+            p.snapshot.vz = 0.0
+            if not p.gliding { p.snapshot.flags |= 1 }
+            break
+        }
+        self.online = some(Shared(players))
+    }
+
     // A pack-backed entry registered before pack selection has no final numeric
     // ID yet. Keep its handle distinct from the nonnegative protocol IDs.
     fn handle(self, registry: u32, id: u32) -> AbiHandle {
@@ -259,6 +356,12 @@ impl Bindings {
     pub fn empty(vanilla: Shared<Registries>?) -> Bindings {
         let custom = if let v = vanilla { PluginRegistries.of(v.value, STATE_COUNT) } else { PluginRegistries.new([], STATE_COUNT) }
         return Bindings { vanilla: vanilla.copy(), custom: Shared(custom), hooks: Shared(Declarations()), plugin: 0 }
+    }
+
+    // Share one checking codec across callbacks once pack selection has fixed the registries.
+    pub fn prepare_text(mut self) {
+        let regs = self.vanilla.copy() ?? Shared(Registries { builtin: builtin_registries(), synced: [] })
+        self.text_codecs = some(Shared(ItemCodecs.new(regs)))
     }
 
     pub fn commit(mut self, registration: own Registration) {
@@ -467,15 +570,53 @@ pub struct CoreHost {
 impl CoreHost {
     fn directory(self) -> Shared<List<OnlinePlayer>>? {
         let s = unsafe { state_at(self.state) }
-        let online = if let b = s.value.bindings { b.online.copy() } else { none }
+        var online: Shared<List<OnlinePlayer>>? = none
+        if let b = s.value.bindings {
+            if b.subject == none {
+                online = if (CtxToken { raw: s.value.live }).scope() == SCOPE_NET { b.net_players.copy() } else { b.online.copy() }
+            }
+        }
         unsafe { _ = s.into_ptr() }
         return online
+    }
+
+    fn profiles(self) -> Shared<Profiles>? {
+        let s = unsafe { state_at(self.state) }
+        let profiles = if let b = s.value.bindings {
+            if (CtxToken { raw: s.value.live }).scope() == SCOPE_NET { b.net_profiles.copy() } else { b.profiles.copy() }
+        } else { none }
+        unsafe { _ = s.into_ptr() }
+        return profiles
+    }
+
+    fn local_player(self, player: AbiHandle, require_entity: bool = false) -> OnlinePlayer ! i32 {
+        let p = self.lookup(player) else fail STATUS_STALE_HANDLE
+        if require_entity and p.removed { fail STATUS_STALE_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let local = if let b = s.value.bindings {
+            (CtxToken { raw: s.value.live }).scope() == SCOPE_REGION and
+                b.region != 0 and b.region == p.region and
+                b.region_world != 0 and b.region_world == p.info.world
+        } else { false }
+        unsafe { _ = s.into_ptr() }
+        if not local { fail STATUS_OUT_OF_REGION }
+        return p
     }
 
     fn lookup(self, player: AbiHandle) -> OnlinePlayer? {
         let online = self.directory() else return none
         for p in online.value {
             if p.info.player == player.raw { return some(p.copy()) }
+        }
+        return none
+    }
+
+    // The online player named `name`, ignoring case, as vanilla's names are matched.
+    fn named(self, name: String) -> OnlinePlayer? {
+        let online = self.directory() else return none
+        let wanted = name.to_lower_root()
+        for p in online.value {
+            if p.name.to_lower_root() == wanted { return some(p.copy()) }
         }
         return none
     }
@@ -487,6 +628,7 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
         var e = s.value.changes()
+        if let current = mut s.value.bindings { current.project_player(change) }
         e.value.players.push(change)
         return leave(s, e, STATUS_OK)
     }
@@ -500,13 +642,69 @@ impl CoreHost {
 }
 
 impl HostV1 for CoreHost {
+    fn player_abilities(mut self, ctx: CtxToken, player: AbiHandle, out: mut Abilities) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        out = p.abilities
+        return STATUS_OK
+    }
+
+    fn player_set_abilities(mut self, ctx: CtxToken, player: AbiHandle, abilities: Abilities) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if abilities.flags > 15 or abilities.flags & 6 == 2 { return STATUS_BAD_ARGUMENT }
+        for speed in [abilities.fly_speed, abilities.walk_speed] {
+            if not (speed >= 0.0f32 and speed <= 1.0f32) { return STATUS_BAD_ARGUMENT }
+        }
+        return self.queue_player(PlayerChange.Abilities(p.info.player, abilities), 0)
+    }
+
     fn server_players(mut self, ctx: CtxToken, out: mut List<PlayerInfo>) -> i32 {
         let online = self.directory() else return STATUS_WRONG_PHASE
         for p in online.value { out.push(p.record()) }
         return STATUS_OK
     }
 
+    // Live sessions win. The upper half of the index space names cached profiles
+    // only; those handles never pass lookup or queue a change to a session.
+    fn player_by_name(mut self, ctx: CtxToken, name: String, out: mut AbiHandle) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        if let p = self.named(name) {
+            out = AbiHandle { raw: p.info.player }
+            return STATUS_OK
+        }
+        let profiles = self.profiles() else return STATUS_NOT_FOUND
+        let index = profiles.value.names.get(name.to_lower_root()) else return STATUS_NOT_FOUND
+        out = AbiHandle.make(HANDLE_PLAYER, index, 1)
+        return STATUS_OK
+    }
+
+    fn player_by_uuid(mut self, ctx: CtxToken, uuid: Uuid, out: mut AbiHandle) -> i32 {
+        let online = self.directory() else return STATUS_WRONG_PHASE
+        for p in online.value {
+            if p.info.uuid_most == uuid.most and p.info.uuid_least == uuid.least {
+                out = AbiHandle { raw: p.info.player }
+                return STATUS_OK
+            }
+        }
+        let profiles = self.profiles() else return STATUS_NOT_FOUND
+        let id = ProfileId { most: i64.wrap(uuid.most), least: i64.wrap(uuid.least) }
+        let index = profiles.value.ids.get(id.to_string()) else return STATUS_NOT_FOUND
+        out = AbiHandle.make(HANDLE_PLAYER, index, 1)
+        return STATUS_OK
+    }
+
+    // A handle from an earlier session, or for a player who left, is offline, not an error.
+    fn player_online(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
+        if self.directory() == none { return STATUS_WRONG_PHASE }
+        return if self.lookup(player) == none { 0 } else { 1 }
+    }
+
     fn player_name(mut self, ctx: CtxToken, player: AbiHandle, out: mut String) -> i32 {
+        if player.index() >= 0x80000000 and player.generation() == 1 and self.directory() != none {
+            let profiles = self.profiles() else return STATUS_STALE_HANDLE
+            let profile = profiles.value.entries.find(player.index()) else return STATUS_STALE_HANDLE
+            out = profile.name.copy()
+            return STATUS_OK
+        }
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         out = p.name.copy()
         return STATUS_OK
@@ -518,9 +716,85 @@ impl HostV1 for CoreHost {
             out = subject.uuid
             return STATUS_OK
         }
+        if player.index() >= 0x80000000 and player.generation() == 1 and self.directory() != none {
+            let profiles = self.profiles() else return STATUS_STALE_HANDLE
+            let profile = profiles.value.entries.find(player.index()) else return STATUS_STALE_HANDLE
+            out = Uuid { most: u64.wrap(profile.id.most), least: u64.wrap(profile.id.least) }
+            return STATUS_OK
+        }
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         out = Uuid { most: p.info.uuid_most, least: p.info.uuid_least }
         return STATUS_OK
+    }
+
+    fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
+        let world = AbiHandle { raw: to.world }
+        if not player.is(HANDLE_PLAYER) or not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
+        if not (to.x.is_finite() and to.y.is_finite() and to.z.is_finite() and to.yaw.is_finite() and to.pitch.is_finite()) {
+            return STATUS_BAD_ARGUMENT
+        }
+        if to.x < -30000000.0 or to.x >= 30000000.0 or to.z < -30000000.0 or to.z >= 30000000.0 or to.y < -20000000.0 or to.y >= 20000000.0 {
+            return STATUS_BAD_ARGUMENT
+        }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.removed { return STATUS_STALE_HANDLE }
+        let dim = usize(world.index())
+        var s = unsafe { state_at(self.state) }
+        let worlds = if let b = s.value.bindings { b.worlds } else { 0usize }
+        if world.generation() != 1 or dim >= worlds {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_STALE_HANDLE
+        }
+        let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
+        let local = if let owners = layout {
+            p.info.world == to.world and owners.value.of(dim, floor(to.x) >> 4, floor(to.z) >> 4) == p.region
+        } else { false }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        if local {
+            let change = PlayerChange.Teleport(player.raw, to)
+            if let current = mut s.value.bindings { current.project_player(change) }
+            e.value.players.push(change)
+        } else {
+            e.value.players.push(PlayerChange.Handoff(player.raw, to))
+        }
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn player_set_game_mode(mut self, ctx: CtxToken, player: AbiHandle, mode: u32) -> i32 {
+        if not valid_game_mode(u64(mode)) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        return self.queue_player(PlayerChange.Mode(player.raw, GameType.by_id(i32.wrap(mode))), 0)
+    }
+
+    fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
+        if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        let tag = match component_tag(text) {
+            ok(t) => t,
+            err(_) => return STATUS_BAD_LAYOUT,
+        }
+        // Check layout first. too_deep counts from the supplied depth up to MAX_DEPTH.
+        if too_deep(tag, usize.wrap(MAX_DEPTH) - 1 - MAX_MESSAGE_DEPTH) { return STATUS_BAD_ARGUMENT }
+        let s = unsafe { state_at(self.state) }
+        let codecs = if let b = s.value.bindings { b.text_codecs.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        let items = codecs else return STATUS_WRONG_PHASE
+        let message = match items.value.text_component(tag) {
+            ok(c) => c,
+            err(_) => return STATUS_BAD_ARGUMENT,
+        }
+        // Stage only what the codec accepted, but still charge for discarded fields.
+        var checked = List<u8>()
+        if let err(_) = message.to_nbt().write_any(mut checked) { return STATUS_BAD_ARGUMENT }
+        if checked.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        let bytes = if checked.len() > text.len() { checked.len() } else { text.len() }
+        // Normalizing SNBT in a hover item can exceed the wire depth limit. Use
+        // delivery's trusted decoder, not the guest byte quota, before charging.
+        var reader = Reader.new(checked)
+        if let err(_) = Component.read(mut reader) { return STATUS_BAD_ARGUMENT }
+        if reader.left() != 0 { return STATUS_BAD_ARGUMENT }
+        return self.queue_player(PlayerChange.Send(player.raw, reader.into_bytes(), overlay), bytes)
     }
 
     fn team_create(mut self, ctx: CtxToken, team: String) -> i32 {
@@ -602,18 +876,48 @@ impl HostV1 for CoreHost {
         return STATUS_DENIED
     }
 
+    // A permission check answers for its subject alone; other calls read the directory.
     fn player_location(mut self, ctx: CtxToken, player: AbiHandle, out: mut Location) -> i32 {
-        let p = self.permission_subject() else return STATUS_UNSUPPORTED
-        if p.player != player.raw { return STATUS_STALE_HANDLE }
-        out = p.location
+        if let subject = self.permission_subject() {
+            if subject.player != player.raw { return STATUS_STALE_HANDLE }
+            out = subject.location
+            return STATUS_OK
+        }
+        if self.directory() == none { return STATUS_UNSUPPORTED }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        out = Location { world: p.info.world, x: p.info.x, y: p.info.y, z: p.info.z, yaw: p.yaw, pitch: p.pitch }
         return STATUS_OK
     }
 
     fn player_game_mode(mut self, ctx: CtxToken, player: AbiHandle, out: mut u32) -> i32 {
-        let p = self.permission_subject() else return STATUS_UNSUPPORTED
-        if p.player != player.raw { return STATUS_STALE_HANDLE }
-        out = p.mode
+        if let subject = self.permission_subject() {
+            if subject.player != player.raw { return STATUS_STALE_HANDLE }
+            out = subject.mode
+            return STATUS_OK
+        }
+        if self.directory() == none { return STATUS_UNSUPPORTED }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        out = p.info.game_mode
         return STATUS_OK
+    }
+
+    fn player_entity(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
+        if self.directory() == none { return STATUS_UNSUPPORTED }
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.snapshot.entity == 0 { return STATUS_UNSUPPORTED }
+        out = AbiHandle { raw: p.snapshot.entity }
+        return STATUS_OK
+    }
+
+    fn entity_snapshot(mut self, ctx: CtxToken, entity: AbiHandle, out: mut EntitySnapshot) -> i32 {
+        let online = self.directory() else return STATUS_UNSUPPORTED
+        for p in online.value {
+            if p.snapshot.entity == 0 or p.snapshot.entity != entity.raw { continue }
+            let local = match self.local_player(AbiHandle { raw: p.info.player }, true) { ok(v) => v, err(e) => return e }
+            out = local.snapshot
+            return STATUS_OK
+        }
+        return STATUS_STALE_HANDLE
     }
 
     fn world_name(mut self, ctx: CtxToken, world: AbiHandle, out: mut String) -> i32 {
