@@ -27786,7 +27786,7 @@ impl Network {
                 // A resumed hit can itself send draws or awards. Drain these
                 // before the next hit, without entering a simulation turn.
                 let resumes = match note {
-                    EntityMail.Area(_, _, _) | EntityMail.Impact(_, _, _) | EntityMail.Arrow(_, _, _) => true,
+                    EntityMail.Area(_, _, _) | EntityMail.Impact(_, _, _) | EntityMail.Arrow(_, _, _) | EntityMail.Stabs(_, _, _) => true,
                     _ => false,
                 }
                 if resumes {
@@ -27799,6 +27799,7 @@ impl Network {
                     EntityMail.Area(id, uuid, effect) => self.deliver_area(d, id, uuid, effect.value),
                     EntityMail.Impact(target, uuid, hit) => self.deliver_impact(d, target, uuid, hit.value),
                     EntityMail.Arrow(id, uuid, pending) => self.deliver_arrow(d, id, uuid, pending, shared.value.facts),
+                    EntityMail.Stabs(id, pending, sent) => self.deliver_stabs(d, id, pending, sent),
                     EntityMail.Skull(id, uuid, params) => {
                         let home = if let (level, none) = self.mail_recipient(id, uuid) { some(level) } else { none }
                         if self.drop_skull(home, d, id, uuid, params.value) {
@@ -34830,35 +34831,67 @@ impl Network {
     fn mob_stabs(mut self, es: own LevelEntities, d: usize, id: i32, stabs: List<Stab>) -> LevelEntities {
         var all = es
         var affected = false
+        var pending = List<(Stab, (i64, i64))>()
         for s in stabs {
-            if s.player {
-                if let uuid = all.list.remote_player(s.target) {
-                    all.list.mail_area(s.target, uuid, AreaEffect.Callback(id, Box(Shown.Stabbed([s]))))
-                    continue
-                }
-                let (back, did) = self.mob_stab(all, d, id, s)
-                all = back
-                affected = affected or did
-            } else if all.list.is_mob(s.target) {
-                let (back, did) = self.mob_stab_mob(all, d, id, s)
-                all = back
-                affected = affected or did
-            } else if all.list.is_stand(s.target) {
-                let (back, did) = self.mob_stab_stand(all, d, id, s)
-                all = back
-                affected = affected or did
-            } else {
-                let (back, did) = self.mob_stab_unliving(all, d, id, s)
-                all = back
-                affected = affected or did
+            if let uuid = all.list.remote_impact(s.target) {
+                pending.push((s, uuid))
+                continue
             }
+            let (back, did) = self.mob_stab_target(all, d, id, s)
+            all = back
+            affected = affected or did
         }
-        if affected and all.trackers.contains(id) {
+        // One continuation per attack, not per attacker or recipient. A local
+        // success still broadcasts immediately, even if every remote row goes away.
+        let sent = affected and all.trackers.contains(id)
+        if sent {
             self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: 2i8 }))
+        }
+        if not pending.is_empty() {
+            all.list.mail(EntityMail.Stabs(id, pending, sent))
         }
         // No `postPiercingAttack` here: `KineticWeapon.damageEntities` doesn't run it, only
         // `PiercingWeapon.attack`'s jab and a melee blow do (CAL-493).
         return all
+    }
+
+    fn deliver_stabs(mut self, d: usize, id: i32, pending: List<(Stab, (i64, i64))>, sent: bool) {
+        var affected = false
+        for (s, uuid) in pending {
+            let (dim, slot) = self.mail_recipient(s.target, uuid) else continue
+            if dim != d or s.player != (slot != none) {
+                continue
+            }
+            if let p = slot {
+                if not self.playing(p) or self.player_health(p) <= 0.0f32 {
+                    continue
+                }
+            }
+            let all = self.take_entities(d)
+            let (back, did) = self.mob_stab_target(all, d, id, s)
+            self.put_entities(d, back)
+            affected = affected or did
+        }
+        if affected and not sent {
+            let all = self.take_entities(d)
+            if all.trackers.contains(id) {
+                self.send_to_seen(all.trackers[id].seen_by, encode_play(ClientboundEntityEvent { entity_id: id, event: 2i8 }))
+            }
+            self.put_entities(d, all)
+        }
+    }
+
+    fn mob_stab_target(mut self, es: own LevelEntities, d: usize, id: i32, s: Stab) -> (LevelEntities, bool) {
+        if s.player {
+            return self.mob_stab(es, d, id, s)
+        }
+        if es.list.is_mob(s.target) {
+            return self.mob_stab_mob(es, d, id, s)
+        }
+        if es.list.is_stand(s.target) {
+            return self.mob_stab_stand(es, d, id, s)
+        }
+        return self.mob_stab_unliving(es, d, id, s)
     }
 
     // `LivingEntity.stabAttack` of the mob `id`'s spear on what `s` names that isn't living
