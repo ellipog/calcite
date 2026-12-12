@@ -303,3 +303,40 @@ int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 | `player` | [`handle:player`](README.md#handles) | The player, in this region. |
 
 Result: [`handle:entity`](README.md#handles). The player's entity.
+
+## player_abilities
+
+A player's abilities: whether they may fly and are flying, whether they're invulnerable, and their flying and walking speeds.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 138 | 1.1 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`layout:Abilities`](types.md#abilities). The abilities.
+
+## player_set_abilities
+
+Changes a player's abilities and sends them to their client, as `/fly` and `/speed` plugin commands need. A later game mode change resets them as vanilla does.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 139 | 1.1 | region | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `abilities` | [`layout:Abilities`](types.md#abilities) | The new abilities. Speeds must be from 0 to 1. |
+
+Returns 0 on success.
