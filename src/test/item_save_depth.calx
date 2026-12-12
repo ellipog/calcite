@@ -7,7 +7,7 @@ import nbt.tag.{Accounter, Tag}
 import plugin.abi_v1.{REGISTRY_DATA_COMPONENT_TYPE}
 import plugin.registries.{PluginRegistries}
 import protocol.ids.{DATA_VERSION}
-import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerRot, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCarriedItem}
+import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerRot, ServerboundPickItemFromBlock, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItemOn}
 import protocol.state.{State}
 import protocol.wire.{Writer}
 import registry.components.{ItemCodecs}
@@ -314,7 +314,8 @@ fn loot_tables(v: Vanilla, empty: bool = false) -> Vanilla {
         let id = regs.reloadable[place].id_named("minecraft:{name}")!
         var bytes = List<u8>()
         let sibling = if name == "archaeology/desert_pyramid" { "" } else { #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"}]},"# }
-        let pools = if empty { String(#"{pools:[]}"#) } else { #"{pools:[#{sibling}{rolls:1,entries:[#{entry}]}]}"# }
+        let condition = if name == "brush/armadillo" { #"conditions:[{type:"minecraft:entity_properties",entity:"interacting_entity",predicate:{"minecraft:type_specific/player":{looking_at:{"minecraft:entity_type":"minecraft:armadillo"}}}}],"# } else { "" }
+        let pools = if empty { String(#"{pools:[]}"#) } else { #"{pools:[#{sibling}{rolls:1,#{condition}entries:[#{entry}]}]}"# }
         parse(pools)!.write_any(mut bytes)!
         regs.reloadable[place].contents[usize.wrap(id)] = bytes
     }
@@ -376,6 +377,9 @@ fn action_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: 
         rig.console("summon {target} 2.5 -60 2.5 \{NoAI:1b\}")
         rig.tick()
         let id = rig.clients[c].seen[rig.clients[c].seen.len() - 1]
+        if target == "armadillo" {
+            rig.send(c, packet(ServerboundMovePlayerRot { y_rot: -45.0f32, x_rot: 24.0f32, flags: 1u8 }, State.Play))
+        }
         rig.send(c, interact(id))
         rig.tick()
         awarded(mut rig, "player_interacted_with_entity", success)
@@ -390,7 +394,8 @@ fn action_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: 
     stopped(mut rig)
     let saved = Inventory.read(player(folder), codecs)
     if success {
-        assert(codecs.component(saved.items[0]!, "minecraft:damage") == some(Tag.Int(1)), "{folder} wear")
+        let wear = if target == "armadillo" { 16 } else { 1 }
+        assert(codecs.component(saved.items[0]!, "minecraft:damage") == some(Tag.Int(wear)), "{folder} wear")
     } else {
         assert(saved.items == inv.items, "{folder} changed tool")
     }
@@ -399,6 +404,43 @@ fn action_roll(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, target: str, extra: 
         drops.extend([stack("diamond", 507), parse(#"{id:"minecraft:coal",count:1}"#)!])
     }
     check_drops(folder, drops)
+}
+
+fn block_insertions(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs, extra: i32) {
+    let accepted = extra == 0
+    for (block, item, path, depth) in [
+        ("decorated_pot", "stone", "item", 507),
+        ("jukebox", "music_disc_cat", "RecordItem", 507),
+        ("lectern", "writable_book", "Book", 507),
+        ("chiseled_bookshelf[facing=north]", "book", "Items[0]", 506),
+        ("oak_shelf[facing=north,powered=false]", "stone", "Items[0]", 506),
+        ("oak_shelf[facing=north,powered=true]", "stone", "Items[0]", 506),
+    ] {
+        let folder = "build/test_insertion_{block}_{extra}"
+        var rig = saving(v, rsa, folder, true)
+        // Slot eight also participates in a powered shelf's hotbar swap.
+        var inv = Inventory.empty()
+        inv.items[8] = some(stack(item, depth + extra))
+        seed(folder, inv, EnderChest.empty())
+        let c = rig.join("Tester")
+        rig.console("gamemode survival Tester")
+        let observer = rig.join("Observer")
+        rig.console("gamemode spectator Observer")
+        rig.console("setblock 0 -60 2 {block}")
+        rig.clients[observer].listening = true
+        rig.send(c, packet(ServerboundSetCarriedItem { slot: 8i16 }, State.Play))
+        rig.send(c, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2, cursor_x: 0.5f32, cursor_y: 0.5f32, cursor_z: 0.0f32, inside: false, border: false, sequence: 1 }, State.Play))
+        rig.tick()
+        awarded(mut rig, "item_used_on_block", accepted)
+        awarded(mut rig, "any_block_use", accepted)
+        let inserted = answer(mut rig, "execute if data block 0 -60 2 {path}.components.\"test:raw\"")
+        assert(inserted.contains("Test passed") == accepted, "{folder}: {inserted}")
+        assert(answer(mut rig, "execute if block 0 -60 1 air").contains("Test passed"), "{folder} placed held block")
+        assert(rig.clients[observer].heard.contains("swing_animation") == accepted, "{folder} swing")
+        stopped(mut rig)
+        let saved = Inventory.read(player(folder), codecs)
+        assert(saved.items == if accepted { Inventory.empty().items } else { inv.items }, "{folder} inventory")
+    }
 }
 
 fn fishing(v: Vanilla, rsa: RsaKey, codecs: ItemCodecs) {
@@ -1006,12 +1048,12 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let loot = loot_tables(v)
     let empty = loot_tables(v, true)
-    for target in ["pumpkin", "beehive", "rooted_dirt", "sheep"] {
+    for target in ["pumpkin", "beehive", "rooted_dirt", "sheep", "armadillo"] {
         action_roll(loot, rsa, codecs, target, 1)
         action_roll(loot, rsa, codecs, target, 0)
         action_roll(empty, rsa, codecs, target, 1, true)
     }
-    for target in ["mooshroom", "bogged", "snow_golem", "armadillo"] {
+    for target in ["mooshroom", "bogged", "snow_golem"] {
         action_roll(loot, rsa, codecs, target, 1)
     }
     fishing(loot, rsa, codecs)
@@ -1022,6 +1064,7 @@ pub fn main() {
         container_roll(loot, rsa, codecs, String(kind), 504, 1, true)
     }
     for extra in 0..2 {
+        block_insertions(loot, rsa, codecs, extra)
         interactions(loot, rsa, codecs, extra)
         block_loot(loot, rsa, codecs, extra)
         container_roll(loot, rsa, codecs, "chest", 506, extra)
