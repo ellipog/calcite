@@ -12,7 +12,7 @@ import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, on
 import world.boat.{Boat}
 import world.display.{MARKER, Prop}
 import world.entities.{Entities, EntityTicking}
-import world.entity_facts.{MONSTER}
+import world.entity_facts.{MONSTER, WATER_CREATURE}
 import world.leash.{Held}
 import world.pos.{ChunkPos}
 
@@ -52,24 +52,38 @@ fn crossing() {
     list.add_prop(rider)
     list.add_boat(root)
     var regions = EntityRegions()
-    regions.barrier(0, layout, owners, list)
+    regions.barrier(0, layout, owners, mut list)
     var moving = list.lend_boat(10)!
     moving.body.x = 1024.0
     list.give_back_boat(moving)
     check(regions.homes[10] == regions.homes[1], "handoff before barrier")
-    regions.barrier(0, layout, owners, list)
+    regions.barrier(0, layout, owners, mut list)
     for id in [10, 11, 12] {
-        check(regions.homes[id] == regions.homes[2], "lost member {id} in handoff")
+        check(list.owner_slot(id) == some(regions.homes[2]), "lost member {id} in handoff")
     }
     let east = owners.of(0, 64, 0)
-    for _ in 0..70 {
-        regions.count(east, MONSTER)
+    for id in 100..170 {
+        regions.count(id, east, MONSTER)
     }
     regions.publish()
     regions.start_counts(0)
     _ = regions.categories(0, 289, true, true)
     check(not regions.allowed[regions.homes[1]].contains(MONSTER), "ignored remote cap")
     check(regions.allowed[regions.homes[2]].contains(MONSTER), "counted local mobs twice")
+    // One of the seventy teleports west after publication but before spawning.
+    // Both owners must still see exactly seventy, not 69 and 71.
+    regions.start_counts(0)
+    for id in 100..170 {
+        regions.count(id, if id == 100 { owners.of(0, 0, 0) } else { east }, MONSTER)
+    }
+    _ = regions.categories(0, 289, true, true)
+    check(not regions.allowed[regions.homes[2]].contains(MONSTER), "source lost a teleport before handoff")
+    regions.start_counts(0)
+    for id in 100..170 {
+        regions.count(id, if id == 100 { owners.of(0, 0, 0) } else { east }, MONSTER)
+    }
+    _ = regions.categories(0, 294, true, true)
+    check(regions.allowed[regions.homes[1]].contains(MONSTER), "destination double-counted a teleport")
 }
 
 fn markers() {
@@ -81,15 +95,20 @@ fn markers() {
         list.add_prop(p)
         homes.insert(i, usize.wrap(i % 8))
     }
+    list.migrate(homes, 8)
     list.begin_tick()
-    list.tick_regions(128, Active(), [], homes, 8, none)
-    check(list.next_up(128) == none, "completed marker still queued")
+    list.tick_props(128, Active())
+    for k in 0usize..8 {
+        list.begin_owner(k)
+        check(list.next_up(128) == none, "completed marker still queued")
+        list.end_owner()
+    }
     for i in 0..256 {
         let p = list.lend_prop(i)!
         check(p.body.tick_count == (if i < 128 { 1 } else { 0 }), "marker {i} crossed player cut")
         list.give_back_prop(p)
     }
-    list.tick_regions(u64.MAX, Active(), [], homes, 8, none)
+    list.tick_props(u64.MAX, Active())
     for i in 0..256 {
         let p = list.lend_prop(i)!
         check(p.body.tick_count == 1, "marker {i} ticked {p.body.tick_count} times")
@@ -102,16 +121,117 @@ fn age(rig: mut Rig, tag: str) -> String {
     return answer(mut rig, "data get entity @e[tag={tag},limit=1] Age").trim().copy()
 }
 
-fn saved(folder: String) -> List<u8> {
+fn saved(folder: String, x: i32, tag: str) -> List<u8> {
     var storage = RegionStorage.new("{WORLDS}/{folder}/dim0/entities", false)
     var lines = List<Entry>()
     var bytes = List<u8>()
-    let root = storage.read(ChunkPos { x: 0, z: 0 }, mut lines)! else panic("missing entity chunk")
+    let root = storage.read(ChunkPos { x: x, z: 0 }, mut lines)! else panic("missing entity chunk {x}")
     storage.close()!
     let text = root.to_snbt()
-    check(text.contains("first") and text.contains("second"), "missing pig in save: {text}")
+    check(text.contains(tag), "missing {tag} in save: {text}")
     root.write_unnamed(mut bytes)
     return bytes
+}
+
+fn step(rig: mut Rig, results: mut List<String>) {
+    rig.tick_step()
+    var line = "{rig.server.spawn_masks(0)}"
+    for (p, owner, ticks, mount, leash) in rig.server.entity_turns(0) {
+        line.push_str(" {p.id}:{p.kind}:{p.uuid}:{p.tags}:{owner}:{ticks}:{mount}:{leash}:{p.x},{p.y},{p.z}:{p.x_rot},{p.y_rot}:{p.alive}")
+    }
+    results.push(line)
+}
+
+fn convoy(rig: Rig, expected: u32?) {
+    var root: i32? = none
+    var rider: i32? = none
+    var holder: i32? = none
+    for (p, owner, _, mount, leash) in rig.server.entity_turns(0) {
+        if p.tags.contains("root") {
+            root = some(p.id)
+        } else if p.tags.contains("rider") {
+            rider = mount
+        } else if p.tags.contains("tied") {
+            holder = leash
+        } else {
+            continue
+        }
+        check(owner == expected, "wrong convoy owner: {p.tags}, {owner}, expected {expected}")
+    }
+    check(root != none and root == rider and root == holder, "broken group: {root}, {rider}, {holder}")
+}
+
+fn callbacks(rig: mut Rig, results: mut List<String>) {
+    for x in [8, 12, 15] {
+        rig.console("setblock {x} -61 0 redstone_block")
+        rig.console("setblock {x} -60 0 activator_rail[powered=true]")
+    }
+    rig.console(String(#"summon command_block_minecart 8.5 -59.5 0.5 {Command:"tp @e[tag=high] 2 -60 1"}"#))
+    rig.console(String(#"summon command_block_minecart 12.5 -59.5 0.5 {Command:"ride @e[tag=late,limit=1] mount @e[tag=seat,limit=1]"}"#))
+    rig.console(String(#"summon command_block_minecart 15.5 -59.5 0.5 {Command:"kill @e[tag=aim]"}"#))
+    // The carts first execute on tick four. Add both targets after tick three.
+    for _ in 0..3 {
+        step(mut rig, mut results)
+    }
+    rig.console(String(#"summon zombie 2 100 1 {Tags:["high"],NoAI:1b}"#))
+    rig.console(String(#"summon oak_boat 4 -60 4 {Tags:["seat"]}"#))
+    rig.console(String(#"summon marker 4 -60 4 {Tags:["late"]}"#))
+    rig.console(String(#"summon pig 3 -60 5 {UUID:[I;1,2,3,4],Tags:["aim"]}"#))
+    // The same UUID, observed after the west cart kills its target. Only the
+    // remote observer should still accelerate rather than start falling.
+    for x in [4, 1028] {
+        rig.console("summon shulker_bullet {x} -45 3 \{Tags:[\"observer\"],Target:[I;1,2,3,4],Steps:20,TXD:0.5d\}")
+    }
+    step(mut rig, mut results)
+    var moved = false
+    var seated = false
+    var local = false
+    var remote = false
+    for (p, _, ticks, mount, _) in rig.server.entity_turns(0) {
+        if p.tags.contains("high") {
+            moved = p.y < -59.0 and ticks == 1
+        }
+        if p.tags.contains("late") {
+            seated = mount != none and ticks == 1
+        }
+        if p.tags.contains("observer") {
+            if p.x < 100.0 {
+                local = p.y < -45.0
+            } else {
+                remote = p.x > 1028.0 and p.y == -45.0
+            }
+        }
+    }
+    check(moved and seated, "cart turn order: {results[results.len() - 1]}")
+    check(local and remote, "target cut: {results[results.len() - 1]}")
+}
+
+fn cap_crossing(rig: mut Rig, results: mut List<String>, west: u32, east: u32) {
+    // Two disjoint 17x17 player footprints give a water creature cap of ten.
+    for i in 0..9 {
+        rig.console("summon squid {1025 + i} -60 12 \{NoAI:1b,Tags:[\"s{i}\"]\}")
+    }
+    step(mut rig, mut results)
+    rig.console(String("tp @e[tag=s0] 5 -60 12"))
+    step(mut rig, mut results)
+    var allowed = false
+    for (actor, mask) in rig.server.spawn_masks(0) {
+        if actor == west {
+            allowed = mask.contains(WATER_CREATURE)
+        }
+    }
+    check(allowed, "destination counted nine squid as ten")
+    rig.console(String("summon squid 1035 -60 12 \{NoAI:1b\}"))
+    step(mut rig, mut results)
+    rig.console(String("tp @e[tag=s1] 6 -60 12"))
+    step(mut rig, mut results)
+    var blocked = false
+    for (actor, mask) in rig.server.spawn_masks(0) {
+        if actor == east {
+            blocked = not mask.contains(WATER_CREATURE)
+        }
+    }
+    check(blocked, "source counted ten squid as nine")
 }
 
 fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
@@ -121,47 +241,97 @@ fn live(v: Vanilla, rsa: RsaKey, threads: usize) -> (List<String>, List<u8>) {
     var rig = made
     let b = rig.join(String("East"))
     rig.server.seed_entities(123123)
+    rig.server.reseed_levels(0, 5779)
     rig.console(String("tp East 1024 -60 0"))
     rig.accept_pending(b)
     rig.tick_n(3)
     let west = rig.server.entity_region(0, rig.clients[a].id)
     let east = rig.server.entity_region(0, rig.clients[b].id)
     check(west != none and east != none and west != east, "no live split: {west}, {east}")
-    rig.clients[b].seen.clear()
+    var results = List<String>()
     rig.console(String("summon pig 1 -60 1 \{Age:-100,Tags:[\"first\"]\}"))
     rig.console(String("summon pig 1025 -60 1 \{Age:-200,Tags:[\"second\"]\}"))
-    rig.tick_n(4)
-    var results: List<String> = [age(mut rig, "first"), age(mut rig, "second")]
-    check(results[0].ends_with(": -96") and results[1].ends_with(": -196"), "ticks: {results}")
-    for _ in 0..100 {
-        if not rig.clients[b].seen.is_empty() {
-            break
-        }
-        rig.wait_step()
+    rig.console(String(#"summon oak_boat 1028 -60 4 {UUID:[I;10,20,30,40],Tags:["root"],Passengers:[{id:"minecraft:pig",NoAI:1b,Tags:["rider"]}]}"#))
+    rig.console(String(#"summon pig 1031 -60 4 {NoAI:1b,Tags:["tied"],leash:{UUID:[I;10,20,30,40]}}"#))
+    for _ in 0..4 {
+        step(mut rig, mut results)
     }
-    check(rig.clients[b].seen.len() == 1, "unexpected entities at East: {rig.clients[b].seen}")
-    let pig = rig.clients[b].seen[0]
-    check(rig.server.entity_region(0, pig) == east, "spawned in wrong region")
-    rig.console(String("tp @e[tag=second] 3 -60 1"))
-    check(rig.server.entity_region(0, pig) == east, "ownership changed mid-tick")
-    rig.tick_n(2)
-    check(rig.server.entity_region(0, pig) == west, "pig failed to cross")
-    check(rig.server.entity_region(0, rig.clients[b].id) == east, "layout merged before handoff")
-    rig.console(String("tp East 4 -60 0"))
-    rig.accept_pending(b)
-    rig.tick_n(2)
-    check(rig.server.entity_region(0, rig.clients[a].id) == none, "no live merge")
-    results.push(age(mut rig, "second"))
-    check(results[2].ends_with(": -192"), "crossing: {results}")
+    check(age(mut rig, "first").ends_with(": -96") and age(mut rig, "second").ends_with(": -196"), "pig turns")
+    check(rig.server.spawn_masks(0).len() == 3, "missing live category masks")
+    convoy(rig, east)
     stopped(mut rig)
-    let bytes = saved(folder)
+    var bytes = saved(folder, 0, "first")
+    bytes.extend(saved(folder, 64, "second"))
     let net = Net.new()!
     let server = open_server(v, net, rsa, "{WORLDS}/{folder}", false)
     let port = server.listen("127.0.0.1", 0)!
     var reopened = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
-    _ = reopened.join(String("West"))
+    reopened.server.seed_entities(991)
+    reopened.server.reseed_levels(0, 5780)
+    let w = reopened.join(String("West"))
+    let e = reopened.join(String("East"))
+    reopened.console(String("tp East 1024 -60 0"))
+    reopened.accept_pending(e)
+    for _ in 0..4 {
+        step(mut reopened, mut results)
+    }
+    let left = reopened.server.entity_region(0, reopened.clients[w].id)
+    let right = reopened.server.entity_region(0, reopened.clients[e].id)
+    check(left != right and right != none, "did not reload split")
+    convoy(reopened, right)
+    var pig = -1
+    for (p, owner, _, _, _) in reopened.server.entity_turns(0) {
+        if p.tags.contains("second") {
+            pig = p.id
+            check(owner == right, "reloaded in wrong region")
+        }
+    }
+    check(pig >= 0, "missing saved pig")
+    reopened.console(String("tp @e[tag=second] 3 -60 1"))
+    reopened.console(String("tp @e[tag=root] 6 -60 4"))
+    reopened.console(String("tp @e[tag=tied] 9 -60 4"))
+    check(reopened.server.entity_region(0, pig) == right, "ownership changed mid-tick")
+    convoy(reopened, right)
+    step(mut reopened, mut results)
+    check(reopened.server.entity_region(0, pig) == left, "pig failed to cross")
+    convoy(reopened, left)
+    check(reopened.server.entity_region(0, reopened.clients[e].id) == right, "layout merged before handoff")
+    callbacks(mut reopened, mut results)
+    reopened.console(String(#"summon cow 8.5 -60 6.5 {InLove:600,Tags:["parent"]}"#))
+    reopened.console(String(#"summon cow 8.8 -60 6.5 {InLove:600,Tags:["parent"]}"#))
+    for _ in 0..80 {
+        step(mut reopened, mut results)
+    }
+    var children = 0
+    for (p, owner, _, _, _) in reopened.server.entity_turns(0) {
+        if p.kind == "minecraft:cow" and not p.tags.contains("parent") {
+            check(owner == left, "calf in wrong region")
+            children += 1
+        }
+    }
+    check(children == 1, "synchronized parents produced {children} calves")
+    cap_crossing(mut reopened, mut results, left!, right!)
+    reopened.console(String("time set midnight"))
+    reopened.server.reseed_levels(0, 1234)
+    var spawned = false
+    let hostile: List<String> = ["minecraft:zombie", "minecraft:skeleton", "minecraft:creeper", "minecraft:spider", "minecraft:slime"]
+    for _ in 0..30 {
+        step(mut reopened, mut results)
+        for (p, owner, _, _, _) in reopened.server.entity_turns(0) {
+            if p.tags.is_empty() and hostile.contains(p.kind) {
+                check(owner != none, "unowned natural spawn")
+                spawned = true
+            }
+        }
+    }
+    check(spawned, "no natural spawns to compare")
+    reopened.console(String("tp East 4 -60 0"))
+    reopened.accept_pending(e)
+    step(mut reopened, mut results)
+    step(mut reopened, mut results)
+    check(reopened.server.entity_region(0, reopened.clients[w].id) == none, "no live merge")
+    convoy(reopened, none)
     results.push(age(mut reopened, "second"))
-    check(results[3].contains("Pig"), "missing saved pig: {results}")
     stopped(mut reopened)
     return (results, bytes)
 }
@@ -176,7 +346,10 @@ pub fn main() {
     let (many, saved_many) = live(v, rsa, 4)
     markers()
     set_workers(original)
-    check(one == many, "1 worker {one}, 4 workers {many}")
+    check(one.len() == many.len(), "different number of ticks")
+    for i in 0..one.len() {
+        check(one[i] == many[i], "tick {i}: 1 worker {one[i]}, 4 workers {many[i]}")
+    }
     check(saved_one == saved_many, "entity chunk NBT changed with the worker count")
     println("ok")
 }
