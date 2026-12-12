@@ -28,7 +28,9 @@ import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
 import plugin.abi_v1.{HANDLE_WORLD, Location, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, collect_effects, route}
+import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PlayerChange, collect_effects, route}
+import world.modes.{GameType}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
 import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
@@ -155,6 +157,7 @@ fn capabilities() {
     check(policy.decide("staff", ["session_op"]).granted == 1u64 << u64(CAP_SESSION_OP), "explicit session authority")
     player_effects()
     player_lookups()
+    player_modes()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
     let p = Policy.parse(String(#"
@@ -645,6 +648,41 @@ fn player_lookups() {
     _ = h.attach(bindings)
     let net = h.begin(SCOPE_NET, false, [])
     check(host.player_by_name(net, "Steve", mut found) == STATUS_OK and found.raw == steve, "net directory")
+    h.end()
+}
+
+fn player_modes() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    let remote = AbiHandle.make(HANDLE_PLAYER, 2, 1).raw
+    let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    var bindings = Bindings.empty(none)
+    bindings.region = 7
+    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player, world: world }, name: "Steve", region: 7 }, OnlinePlayer { info: PlayerInfo { player: remote, world: world }, name: "Alex", region: 8 }]))
+    var denied = HostBox.new("homes", CAPS_GRANTED & ~(1u64 << u64(CAP_PLAYER_ADMIN)), FEATURES_ALL)
+    let first = denied.attach(bindings)
+    let early = denied.begin(SCOPE_REGION, false, [])
+    check(denied.dispatch(FN_PLAYER_SET_GAME_MODE, early, [player, 1]) == STATUS_MISSING_CAPABILITY, "game modes need player_admin")
+    check(collect_effects(first, true).players.is_empty(), "no denied mode")
+    denied.end()
+    var h = HostBox.new("admin", 1u64 << u64(CAP_PLAYER_ADMIN), FEATURES_ALL)
+    let global = h.begin(SCOPE_GLOBAL, false, [])
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, global, [player, 1]) == STATUS_WRONG_SCOPE, "only region callbacks change modes")
+    h.end()
+    let discarded = h.attach(bindings)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, failed, [player, 1]) == STATUS_OK, "stage a mode")
+    check(collect_effects(discarded, false).players.is_empty(), "discard a failed callback's changes")
+    h.end()
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [remote, 1]) == STATUS_OUT_OF_REGION, "remote player")
+    for mode in 0u64..=3u64 {
+        check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [player, mode]) == STATUS_OK, "mode {mode}")
+    }
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [player, 4]) == STATUS_BAD_ARGUMENT, "no fifth mode")
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, 1]) == STATUS_STALE_HANDLE, "an earlier session")
+    let queued = collect_effects(state, true).players
+    check(queued == [PlayerChange.Mode(player, GameType.Survival), PlayerChange.Mode(player, GameType.Creative), PlayerChange.Mode(player, GameType.Adventure), PlayerChange.Mode(player, GameType.Spectator)], "the valid modes are queued in order")
     h.end()
 }
 
