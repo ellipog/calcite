@@ -22,7 +22,7 @@ import server.log.{Entry}
 import server.play.{World}
 import server.properties.{ServerProperties}
 import std.env.{variable}
-import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy, copy_dir_all, is_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
 import storage.chunk.{ChunkData}
@@ -34,7 +34,7 @@ import world.blocks.{STATE_COUNT}
 fn plugin_source() -> String {
     return String(#"
 import calcite.abi
-import calcite.{EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_NOT_FOUND}
+import calcite.{EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_NOT_FOUND}
 import calcite.kit.{to_bytes}
 import std.nbt.{Tag}
 
@@ -43,6 +43,12 @@ const CURRENT: u64 = 0x0900000000000000
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
     var subscription = 0u64
+    var id = List<u8>()
+    _ = abi.plugin_id(ctx, mut id)
+    if id == String("mover").to_bytes() {
+        if abi.event_subscribe(ctx, EVENT_PLAYER_JOIN, PRIORITY_EARLY, mut subscription) != 0 { return -9 }
+        return abi.event_subscribe(ctx, EVENT_PLAYER_JOIN, PRIORITY_LATE, mut subscription)
+    }
     if abi.event_subscribe(ctx, EVENT_PLAYER_JOIN, 1, mut subscription) != 0 { return -9 }
     if abi.event_subscribe(ctx, EVENT_TICK_START, 1, mut subscription) != 0 { return -9 }
     var block = 0u64
@@ -66,8 +72,6 @@ fn on_load(ctx: u64) -> i32 {
     if abi.packet_intercept(ctx, 0, 0, 0, 1, mut hook) != 0 {
         return -5
     }
-    var id = List<u8>()
-    _ = abi.plugin_id(ctx, mut id)
     if id == String("broken").to_bytes() {
         panic("discard the registrations")
     }
@@ -87,13 +91,25 @@ fn on_load(ctx: u64) -> i32 {
 
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
-    if kind == 0 and target == u64(EVENT_PLAYER_JOIN) {
+    if kind == 0 and u32.wrap(target) == EVENT_PLAYER_JOIN {
         let region = RegionCtx { token: ctx }
         let online = region.server_players()!
         let player = Player { raw: online[0].player }
         let name = region.player_name(player)!
-        if name == "Traveler" or name == "FailedMove" {
+        if name == "Traveler" or name == "FailedMove" or name == "KeptMove" {
             let local = Location { world: online[0].world, x: 3.5, y: 90.0, z: -4.5, yaw: 45.0f32 }
+            if name == "KeptMove" {
+                // testmod observes the early move before mover faults at late priority.
+                if target == u64(EVENT_PLAYER_JOIN) {
+                    if region.player_location(player)! != local or online[0].x != local.x { return -21 }
+                    region.team_create("observed")!
+                    return 0
+                }
+                if target >> 32 == u64(PRIORITY_LATE) + 1 {
+                    region.player_teleport(player, Location { world: local.world, x: 1.5 })!
+                    return -22
+                }
+            }
             region.player_teleport(player, local)!
             if region.player_location(player)! != local or region.server_players()![0].x != local.x { return -18 }
             let nether = Location { world: local.world + 1, x: 1600.0, y: 72.0, z: -16.0 }
@@ -142,7 +158,11 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         for info in global.server_players()! {
             let player = Player { raw: info.player }
             let name = global.player_name(player)!
-            if name == "Alex" or name == "Traveler" or name == "FailedMove" { continue }
+            if name == "Traveler" or name == "FailedMove" or name == "KeptMove" {
+                if info.x != 0.5 or info.y != -60.0 or info.z != 0.5 { return -23 }
+                continue
+            }
+            if name == "Alex" { continue }
             if name != "Steve" { return -12 }
             if info.game_mode == 0 {
                 global.player_set_op_level(player, 2)!
@@ -237,16 +257,16 @@ fn build(dir: String, calx: String, id: str, wasm: bool) {
 }
 
 // Fault tests need separate windows and native mappings. A library stays bound until exit.
-fn isolated_host(settings: own Settings, path: String) -> PluginHost {
+fn isolated_settings(settings: own Settings, path: String) -> Settings {
     copy_dir_all(settings.dir.copy(), path.copy())!
     settings.dir = path.copy()
-    return PluginHost.before_packs(settings)
+    return settings
 }
 
 // Keep this failed callback out of the two-fault window tested by loaded_tcp.
 fn rollback(settings: own Settings, regs: Shared<Registries>, info: PlayerInfo) {
     let dir = join(settings.cache.copy(), "rollback")
-    var host = isolated_host(settings, dir)
+    var host = PluginHost.before_packs(isolated_settings(settings, dir))
     host.bind_registries(regs)
     let testmod = host.find("testmod")!
     host.bindings.region = 3
@@ -324,10 +344,18 @@ fn exercise(dir: String, wasm: bool) {
     check(con.network_id(hooks, REGISTRY_BLOCK, 5) == 9, "per-connection remap")
     let loaded = driver.take()!
     loaded_tcp(session_revocation(plugin_game_mode(loaded.host)))
-    var transfers = isolated_host(settings, join(dir.copy(), "transfers"))
+    var transfers = PluginHost.before_packs(isolated_settings(settings.copy(), join(dir.copy(), "transfers")))
     transfers.bind_registries(regs)
     check(transfers.load_order == [String("testmod")], "load teleport fixture")
-    plugin_teleports(transfers)
+    var disabled = isolated_settings(settings, join(dir.copy(), "disabled"))
+    disabled.fault_limit = 1
+    disabled.trusted.push("mover")
+    let ext = if wasm { "wasm" } else { native_ext() }
+    copy(join(disabled.dir.copy(), "testmod.{ext}"), join(disabled.dir.copy(), "mover.{ext}"))!
+    write_text(join(disabled.dir.copy(), "mover.toml"), "id = \"mover\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"events\", \"world_write\", \"player_admin\"]\n")!
+    var priorities = PluginHost.before_packs(disabled)
+    priorities.bind_registries(regs)
+    plugin_teleports(transfers, priorities)
 }
 
 pub fn main() {
