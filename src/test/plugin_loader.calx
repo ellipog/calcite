@@ -14,6 +14,8 @@ module test.plugin_loader
 import java.uuid.{Uuid as ProfileId}
 import plugin.abi_v1.{STATUS_OUT_OF_REGION}
 import server.access.{Named}
+import server.layout.{Layout, Placed}
+import server.regions.{Owners}
 import server.users.{UserCache}
 import java.properties.{Properties}
 import plugin.abi_v1.{
@@ -653,8 +655,18 @@ fn player_lookups() {
 fn player_teleports() {
     let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
     let overworld = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let other = AbiHandle.make(HANDLE_PLAYER, 3, 1)
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 4 }, Placed { player: 3, dim: 0, x: 100, z: 0, simulation: 4 }]
+    var layout = Layout.new()
+    _ = layout.update(placed)
     var bindings = Bindings.empty(none)
-    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player }, name: "Steve" }]))
+    bindings.worlds = 2
+    bindings.region = 1
+    bindings.owners = some(Shared(Owners.of_layout(layout, placed)))
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: overworld }, name: "Steve", region: 1 },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: overworld, x: 1600.0 }, name: "Alex", region: 2 },
+    ]))
     let spawn = Location { world: overworld, x: 0.5, y: 80.0, z: -3.5, yaw: 90.0f32, pitch: 0.0f32 }
     let place: List<u8> = [0u8; 40]
     let at = bytes_at(place)
@@ -667,12 +679,38 @@ fn player_teleports() {
     let state = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
     var host = h.wasm_host()
+    let steve = AbiHandle { raw: player }
+    var at_now = Location {}
     check(host.player_teleport(ctx, AbiHandle { raw: player }, spawn) == STATUS_OK, "a teleport")
+    check(host.player_location(ctx, steve, mut at_now) == STATUS_OK and at_now == spawn, "local teleport visible inside the call")
+    var players = List<PlayerInfo>()
+    check(host.server_players(ctx, mut players) == STATUS_OK and players[0].x == spawn.x and players[0].z == spawn.z, "local change in directory")
+    check(host.player_teleport(ctx, other, spawn) == STATUS_OUT_OF_REGION, "target belongs to another region")
+    check(host.player_teleport(ctx, AbiHandle.make(HANDLE_PLAYER, 77, 1), spawn) == STATUS_STALE_HANDLE, "missing player")
+    check(host.player_teleport(ctx, steve, Location { world: AbiHandle.make(HANDLE_WORLD, 0, 2).raw }) == STATUS_STALE_HANDLE, "stale world")
+    check(host.player_teleport(ctx, steve, Location { world: AbiHandle.make(HANDLE_WORLD, 2, 1).raw }) == STATUS_STALE_HANDLE, "missing world")
+    for bad in [Location { world: overworld, x: 30000000.0 }, Location { world: overworld, y: 20000000.0 }, Location { world: overworld, z: -30000000.01 }, Location { world: overworld, y: -20000000.01 }, Location { world: overworld, pitch: 0.0f32 / 0.0f32 }] {
+        check(host.player_teleport(ctx, steve, bad) == STATUS_BAD_ARGUMENT, "outside teleport bounds")
+    }
     check(host.player_teleport(ctx, AbiHandle { raw: player }, Location { world: player, x: 0.5 }) == STATUS_BAD_HANDLE, "a player isn't a world")
     check(host.player_teleport(ctx, AbiHandle { raw: player }, Location { world: overworld, y: 0.0 / 0.0 }) == STATUS_BAD_ARGUMENT, "not a number")
     check(host.player_teleport(ctx, AbiHandle { raw: player }, Location { world: overworld, yaw: 1.0f32 / 0.0f32 }) == STATUS_BAD_ARGUMENT, "an endless turn")
     check(host.player_teleport(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), spawn) == STATUS_STALE_HANDLE, "an earlier session")
     check(collect_effects(state, true).players == [PlayerChange.Teleport(player, spawn)], "only the valid teleport is queued")
+    h.end()
+    _ = h.attach(bindings)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    let edge = Location { world: overworld, x: -30000000.0, y: -20000000.0, z: 29999999.9 }
+    check(host.player_teleport(failed, steve, spawn) == STATUS_OK and host.player_teleport(failed, steve, edge) == STATUS_OK, "inclusive lower bounds")
+    check(collect_effects(state, false).players.is_empty(), "a fault discards both moves")
+    h.end()
+    _ = h.attach(bindings)
+    let later = h.begin(SCOPE_REGION, false, [])
+    let far = Location { world: overworld, x: 1600.0 }
+    let nether = Location { world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw, y: 70.0 }
+    check(host.player_teleport(later, steve, far) == STATUS_OK and host.player_teleport(later, steve, nether) == STATUS_OK, "remote moves accepted")
+    check(host.player_location(later, steve, mut at_now) == STATUS_OK and at_now == Location { world: overworld }, "neither faults nor pending transfers move the player")
+    check(collect_effects(state, true).players == [PlayerChange.Handoff(player, far), PlayerChange.Handoff(player, nether)], "deferred transfers in order")
     h.end()
 }
 
