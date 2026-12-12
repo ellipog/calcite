@@ -5,8 +5,9 @@ import chat.chat_type.{load_chat_types}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
-import plugin.abi_v1.{AbiHandle, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
 import plugin.host.{OnlinePlayer, PlayerChange}
+import plugin.isolation.{Budget}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
 import plugin.net_hooks.{ConnHooks, connection_handle}
@@ -14,6 +15,7 @@ import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import registry.load.{load_registries}
+import registry.registries.{Registries}
 import rig.nbt.{load_language}
 import server.i18n.{Locale}
 import server.log.{Entry}
@@ -33,6 +35,8 @@ fn plugin_source() -> String {
     return String(#"
 import calcite.abi
 import calcite.{EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, NetCtx, Player, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_NOT_FOUND}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag}
 
 const CURRENT: u64 = 0x0900000000000000
 
@@ -96,6 +100,10 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             region.team_create("forwarded")!
             return 0
         }
+        if name == "Rollback" {
+            region.player_send(player, to_bytes(Tag.String(String("discard"))), false)!
+            return -30
+        }
         if name != "Steve" or online[0].name_len != 5 { return -10 }
         if region.player_by_name("sTEVE")!.raw != player.raw or not region.player_online(player)! { return -15 }
         if region.player_by_uuid(region.player_uuid(player)!)!.raw != player.raw { return -18 }
@@ -107,6 +115,8 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         region.player_set_team(player, "blue")!
         region.player_set_prefix(player, "[Mod] ")!
         region.player_set_op_level(player, 0)!
+        region.player_send(player, to_bytes(Tag.String(String("welcome"))), true)!
+        region.player_send(player, to_bytes(Tag.String(String("joined"))), false)!
         return 0
     }
     if kind == 0 and target == u64(EVENT_TICK_START) {
@@ -210,6 +220,22 @@ fn build(dir: String, calx: String, id: str, wasm: bool) {
     write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\nprotocol = [778]\ncapabilities = [\"registries\", \"modded_clients\", \"raw_packets\", \"events\", \"world_write\", \"virtual\", \"session_op\"]\n")!
 }
 
+// Keep this failed callback out of the two-fault window tested by loaded_tcp.
+fn rollback(settings: own Settings, regs: Shared<Registries>, info: PlayerInfo) {
+    // The native runtime can only bind a mapped library once per process.
+    let dir = join(settings.cache.copy(), "rollback")
+    copy_dir_all(settings.dir.copy(), dir.copy())!
+    settings.dir = dir
+    var host = PluginHost.before_packs(settings)
+    host.bind_registries(regs)
+    let testmod = host.find("testmod")!
+    host.bindings.region = 3
+    host.bindings.region_world = info.world
+    host.bindings.online = some(Shared([OnlinePlayer { info: info.copy(), name: "Rollback", region: 3 }]))
+    let refused = host.call(testmod, "join", SCOPE_REGION, Budget.Tick, CALL_KIND_EVENT, u64(EVENT_PLAYER_JOIN), [])
+    check(refused.status == some(-30) and host.player_changes.is_empty(), "discard messages from a failed join callback")
+}
+
 fn exercise(dir: String, wasm: bool) {
     var logs = List<Entry>()
     let resources = vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!)
@@ -218,6 +244,9 @@ fn exercise(dir: String, wasm: bool) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["broken", "testmod"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     settings.budgets.tick_ms = 500
     settings.fault_limit = 2
+    let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
+    let info = PlayerInfo { player: player, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }
+    rollback(settings.copy(), regs, info)
     var host = PluginHost.before_packs(settings)
     host.bind_registries(regs)
     var trapped = false
@@ -230,17 +259,21 @@ fn exercise(dir: String, wasm: bool) {
         }
     }
     check(trapped and host.load_order == [String("testmod")], "only testmod loads")
-    check(host.plugins[host.find("testmod")!].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
-    let player = AbiHandle.make(HANDLE_PLAYER, 4, 1).raw
-    let overworld = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
-    host.bindings.region = 1
-    host.bindings.region_world = overworld
-    host.bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player, world: overworld }, name: "Steve", region: 1 }]))
+    let testmod = host.find("testmod")!
+    check(host.plugins[testmod].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
+    host.bindings.region = 3
+    host.bindings.region_world = info.world
+    host.bindings.online = some(Shared([OnlinePlayer { info: info, name: "Steve", region: 3 }]))
     _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [])
     host.bindings.net_players = host.bindings.online.take()
     host.bindings.region = 0
     host.bindings.region_world = 0
-    check(host.player_changes.len() == 5, "player controls from the loaded SDK")
+    check(host.player_changes.len() == 7, "player controls from the loaded SDK")
+    let welcome = match host.player_changes[5].1 {
+        PlayerChange.Send(p, _, overlay) => p == player and overlay,
+        _ => false,
+    }
+    check(welcome, "a hotbar message through the SDK")
     check(host.player_changes[2].1 == PlayerChange.Membership(player, "blue") and host.player_changes[3].1 == PlayerChange.Prefix(player, "[Mod] "), "separate team and cosmetic changes")
     check(host.player_changes[4].1 == PlayerChange.Level(player, some(0)), "suppress on join")
     host.player_changes.clear()
