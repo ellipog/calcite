@@ -28,11 +28,12 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, LOG_LEVEL_WARN}
+import plugin.abi_v1.{CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{IoTape}
+import plugin.carry.{Carried, rebase}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
-import plugin.services.{Delivery, Firing, Follows, Place, Target}
-import plugin.storage.{Owner}
+import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
+import plugin.storage.{Owner, SessionRecord}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
@@ -97,6 +98,8 @@ pub struct Settings {
     pub universe: String = "."
     pub replays: bool = false
     pub game_time: i64 = 0
+    /// What a hot restart's old server carried of the services, which they start from.
+    pub carried: Carried? = none
 }
 
 /// Which export a `Runtime` calls.
@@ -579,6 +582,10 @@ pub struct PluginHost {
     dimensions: List<(u64, String)> = []
     due: List<Firing> = []
     unload_prepared: bool = false
+    // What a hot restart carried that isn't settled yet: the tasks a plugin's load may schedule
+    // again, and the players whose state waits to see whether they're adopted.
+    carried_tasks: Set<u64> = Set<u64>()
+    carried_players: List<Uuid>? = none
 }
 
 impl PluginHost {
@@ -704,6 +711,7 @@ impl PluginHost {
             }
             refused += 1
         }
+        host.drop_carried_unloaded()
         host.select_permissions()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
@@ -961,6 +969,7 @@ impl PluginHost {
             if total / 1000 > SLOW_LOAD_MS {
                 self.notices.push(Notice.Slow(id.copy(), total))
             }
+            self.fold_carried(id)
             self.load_order.push(id.copy())
         } else {
             p.guard.disable()
@@ -1306,10 +1315,158 @@ impl PluginHost {
         if not replay { put_u64_le(mut clock, u64.wrap(unsafe { Timestamp.now() }.unix_ms)) }
         let stamp = tape.tape_pass(clock)
         services.clock.begin(self.settings.game_time, if stamp.len() == 8 { i64.wrap(u64_le(stamp, 0)) } else { 0 })
+        // Before any plugin's load, which then reads its sessions as they were.
+        if let carried = self.settings.carried.take() {
+            self.restore_carried(mut services, carried)
+        }
         unsafe {
             let p = Box(services).into_ptr()
             self.services_at = u64(p.addr())
             self.services = some(p.to_box())
+        }
+    }
+
+    // --- Hot restarts (CAL-909, CAL-1570) ---------------------------------------------------------
+
+    /// What a hot restart carries of the services, once the freeze has run each plugin's
+    /// `on_unload`, or none where there's nothing: the session records, the tasks with what
+    /// regions staged since the barrier settled, and the mail. The services stay as they were,
+    /// for a restart that fails and runs on.
+    pub fn carry_services(mut self) -> Carried? {
+        if not self.has_services() { return none }
+        var routed = List<Delivery>()
+        for d in self.mail { routed.push(d.copy()) }
+        var carried: Carried? = none
+        if let s = mut self.services {
+            s.value.commit_writes()
+            s.value.settle_tasks()
+            let (retained, queued) = s.value.post.carry()
+            carried = some(Carried { elapsed: s.value.task_tick(), sessions: s.value.store.session_records(), tasks: s.value.scheduler.snapshot(), retained: retained, queued: queued, routed: routed })
+        }
+        self.drain_service_logs()
+        let c = carried else return none
+        return if c.is_empty() { none } else { some(c) }
+    }
+
+    // The services as the old server carried them, before any plugin loads. Each part that
+    // doesn't take is left out, and said so.
+    fn restore_carried(mut self, services: mut ServiceHost, carried: own Carried) {
+        var missed = List<String>()
+        if services.store.restore_session_records(carried.sessions) != STATUS_OK {
+            missed.push(String("session records"))
+        }
+        var players = List<Uuid>()
+        for r in carried.sessions {
+            if let Owner.Player(id) = r.owner {
+                if not players.contains(id) { players.push(id) }
+            }
+        }
+        if let saved = carried.tasks {
+            var moved = saved.copy()
+            moved.tasks = []
+            let now = services.task_tick()
+            for (id, t) in saved.tasks {
+                var task = t.copy()
+                task.due = rebase(t.due, carried.elapsed, now)
+                moved.tasks.push((id, task))
+            }
+            match Scheduler.restore(moved) {
+                some(s) => {
+                    services.scheduler = s
+                    for (id, t) in saved.tasks {
+                        self.carried_tasks.insert(id)
+                        if let Follows.Player(p) = t.follows {
+                            if not players.contains(p) { players.push(p) }
+                        }
+                    }
+                },
+                none => missed.push(String("tasks")),
+            }
+        }
+        if not services.post.restore(carried.retained) {
+            missed.push(String("kept messages"))
+        }
+        for (from, m) in carried.queued {
+            services.post.send(from, m.copy())
+        }
+        for d in carried.routed {
+            self.mail.push_last(d.copy())
+        }
+        self.carried_players = some(players)
+        if not missed.is_empty() {
+            self.notices.push(Notice.Log(String("calcite"), LOG_LEVEL_WARN, "The hot restart couldn't carry the plugins' {missed.join(", ")} over"))
+        }
+    }
+
+    // `id` loaded again in a hot restart's new process: a task its load scheduled again keeps the
+    // carried one's due tick instead of running beside it.
+    fn fold_carried(mut self, id: String) {
+        if self.carried_tasks.is_empty() { return }
+        var left = self.carried_tasks.copy()
+        if let s = mut self.services {
+            s.value.scheduler.fold_reloaded(id, mut left)
+        }
+        self.carried_tasks = left
+    }
+
+    // What was carried for a plugin that didn't load in this process goes, as its unload drops it.
+    fn drop_carried_unloaded(mut self) {
+        if self.carried_players == none { return }
+        self.carried_tasks.clear()
+        var gone = List<String>()
+        let loaded = self.load_order.copy()
+        if let s = mut self.services {
+            var kept = List<SessionRecord>()
+            let records = s.value.store.session_records()
+            for r in records {
+                if loaded.contains(r.plugin) {
+                    kept.push(r.copy())
+                } else if not gone.contains(r.plugin) {
+                    gone.push(r.plugin.copy())
+                }
+            }
+            if kept.len() != records.len() {
+                _ = s.value.store.restore_session_records(kept)
+            }
+            if let snapshot = s.value.scheduler.snapshot() {
+                for (_, t) in snapshot.tasks {
+                    if not loaded.contains(t.plugin) and not gone.contains(t.plugin) { gone.push(t.plugin.copy()) }
+                }
+            }
+            let (retained, queued) = s.value.post.carry()
+            for (_, m) in retained.kept {
+                for p in [m.plugin.copy(), m.from_plugin.copy()] {
+                    if not loaded.contains(p) and not gone.contains(p) { gone.push(p.copy()) }
+                }
+            }
+            for (_, m) in queued {
+                for p in [m.plugin.copy(), m.from_plugin.copy()] {
+                    if not loaded.contains(p) and not gone.contains(p) { gone.push(p.copy()) }
+                }
+            }
+            for p in gone {
+                s.value.scheduler.drop_plugin(p)
+                s.value.post.drop_plugin(p)
+            }
+        }
+        for _ in 0..self.mail.len() {
+            let d = self.mail.pop_first()!
+            if loaded.contains(d.message.plugin) and loaded.contains(d.message.from_plugin) { self.mail.push_last(d) }
+        }
+    }
+
+    /// Once a hot restart's new process has taken its players over: what was carried for a player
+    /// who isn't among `present`, such as one the restart couldn't keep connected, goes, as it
+    /// would have as they left.
+    pub fn settle_carried(mut self, present: List<Uuid>) {
+        let carried = self.carried_players.take() else return
+        self.carried_tasks.clear()
+        if let s = mut self.services {
+            for id in carried {
+                if not present.contains(id) {
+                    s.value.left(Owner.Player(id))
+                }
+            }
         }
     }
 

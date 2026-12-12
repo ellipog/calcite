@@ -51,7 +51,9 @@ import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
 import server.configuration.{Configuration}
 import server.gate.{ack_channel}
-import server.handoff.{HandedServer, Received, from_blob}
+import server.handoff.{HandedPlayer, HandedServer, Received, from_blob}
+import plugin.services.{Follows}
+import plugin.storage.{Owner}
 import server.link.{Link}
 import server.log.{Entry}
 import server.management.{Job}
@@ -1992,6 +1994,78 @@ pub fn plugin_service_session(host: own PluginHost, root: String, hot: bool, reo
     }
     rig.saved()
     return rig.server.driver.take()!.host
+}
+
+// A hot restart's old process with plugins (CAL-1570): Steve and Alex play a few ticks, then the
+// freeze runs each plugin's `on_unload` and the handoff takes what the services hold.
+pub fn plugin_carry_old(host: own PluginHost) -> (PluginHost, HandedServer) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(4000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.install_plugins(host)
+    _ = rig.join("Steve")
+    _ = rig.join("Alex")
+    for _ in 0..5 { rig.tick(50) }
+    rig.server.freeze_for_restart(rig.now)
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, CLOCK_MS, rig.now)
+    return (rig.server.driver.take()!.host, handed)
+}
+
+// The new process (CAL-1570): `host` loaded with what `restart` carried, as `calcite.calx` loads
+// it before taking over, and only Steve's connection taken over. Returns the host and, right
+// after the take-over settled, how many session records and tasks Steve and Alex still have.
+pub fn plugin_carry_new(host: own PluginHost, restart: own HandedServer) -> (PluginHost, String) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(5000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    var handed = restart
+    var steve_only = List<HandedPlayer>()
+    for p in handed.players {
+        if p.profile.name == "Steve" { steve_only.push(p.copy()) }
+    }
+    handed.players = steve_only
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, own_capture: none, slot: rig.ctx.slot, tx: rig.ctx.tx.copy() })
+    }
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.continue_counts(handed)
+    // The take-over runs no tick, so the plugins' services see none until it's done.
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick(50)
+    }
+    assert(rig.server.staged_ready(), "restart players not ready")
+    rig.server.install_plugins(host)
+    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 1, "Steve wasn't taken over")
+    rig.server.settle_carried_plugins()
+    let steve = GameProfile.offline("Steve").id
+    let alex = GameProfile.offline("Alex").id
+    var sessions = (0, 0)
+    var tasks = (0, 0)
+    if let d = mut rig.server.driver {
+        let c = d.host.carry_services() else panic("nothing carried over")
+        for r in c.sessions {
+            if r.owner == Owner.Player(steve) { sessions.0 += 1 }
+            if r.owner == Owner.Player(alex) { sessions.1 += 1 }
+        }
+        if let t = c.tasks {
+            for (_, s) in t.tasks {
+                if s.follows == Follows.Player(steve) { tasks.0 += 1 }
+                if s.follows == Follows.Player(alex) { tasks.1 += 1 }
+            }
+        }
+    }
+    rig.settle()
+    for _ in 0..60 { rig.tick(50) }
+    return (rig.server.driver.take()!.host, "sessions {sessions.0} {sessions.1} tasks {tasks.0} {tasks.1}")
 }
 
 // Join messages can arrive on either side of the permission update.
