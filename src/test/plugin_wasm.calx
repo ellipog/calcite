@@ -15,14 +15,16 @@ import plugin.abi_v1.{
     Invocation, SCOPE_GLOBAL, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_MISSING_CAPABILITY,
     STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED, status_name,
 }
-import plugin.wasm.{PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, event_call, wasmtime_version}
+import plugin.isolation.{native_heap}
+import plugin.wasm.{EXPORT_ON_LOAD, PluginRouter, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmPlugin, WasmRuntime, event_call, wasmtime_version}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, pin_for, pins}
 import server.i18n.{Locale}
 import server.log.{Level}
-import std.env.{script, variable}
+import std.env.{os, script, variable}
 import std.fs.{current_dir, is_file, read, read_text, remove_dir_all, temp_dir, write_text}
 import std.path
+import std.plugin.{Heap}
 import std.process.{Command, Output, which}
 import std.time.{Instant}
 
@@ -313,6 +315,7 @@ fn run(calx: String, args: List<String>, dir: String) -> Output {
 
 const PLUGIN: str = #"
 import std.random.{Random}
+import std.registration
 
 @import_module("calcite_v1", "log")
 extern "C" fn calcite_v1_log(ctx: u64, level: u32, message_ptr: *const u8, message_len: usize) -> i32
@@ -369,6 +372,10 @@ fn read_input(ctx: u64) -> List<u8> {
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
+    if not registration.set(255, -i64(VERSION)) or registration.set(255, 0) or registration.get(255) != some(-i64(VERSION)) {
+        return -55
+    }
+    if not registration.set(0, i64(tick(ctx))) { return -56 }
     let m = String("loaded")
     let logged = unsafe { calcite_v1_log(ctx, 2, m.as_ptr(), m.len()) }
     if logged != 2 {
@@ -386,6 +393,7 @@ fn on_load(ctx: u64) -> i32 {
 
 @export_c("calcite_v1_on_unload")
 fn on_unload(ctx: u64) -> i32 {
+    if registration.get(255) != some(-i64(VERSION)) or registration.set(1, 0) { return -57 }
     let s = "handoff-from-v{VERSION}"
     return unsafe { calcite_v1_invocation_output(ctx, s.as_ptr(), s.len()) }
 }
@@ -496,9 +504,10 @@ fn on_call(ctx: u64, _kind: u32, target: u64, input_len: u32) -> i32 {
         9 => tick(ctx),
         10 => out_of_bounds(),
         11 => log_past_memory(ctx),
-        12 => VERSION,
+        12 => -i32.wrap(registration.get(255) ?? 0),
         13 => print_hello(),
         14 => random_pair(),
+        15 => if registration.set(1, 42) { -1 } else { i32.wrap(registration.get(0) ?? -2) },
         _ => 0,
     }
 }
@@ -641,6 +650,7 @@ fn faults_and_budgets(rt: WasmRuntime, bytes: List<u8>) {
     var slot: (dyn HostV1)? = some(mock(tokens()))
 
     var fuel = load(rt, "fuel", bytes.copy(), CAPS_GRANTED, WasmLimits { fuel_per_ms: 1000 })
+    same(fuel.on_load(mut slot, load_ctx())!, 0, "load before replacing a poisoned worker")
     var f = worker(mut fuel, SCOPE_REGION, 0)
     check(fault_of(mut f, mut slot, 3, 0, "a runaway loop") == FaultKind.Fuel(10), "a runaway loop runs out of fuel within the 10 ms tick budget")
     check(f.poisoned and slot != none, "the fault poisons the instance and gives the host back")
@@ -711,10 +721,21 @@ struct Job {
     host: (dyn HostV1)?
     want: i32
     got: i32
+    handle: i32 = 0
 }
 
 fn worker_pools(rt: WasmRuntime, bytes: List<u8>) {
-    var p = load(rt, "pooled", bytes, CAPS_GRANTED, WasmLimits {})
+    var p = load(rt, "pooled", bytes.copy(), CAPS_GRANTED, WasmLimits {})
+    var other = load(rt, "other", bytes, CAPS_GRANTED, WasmLimits {})
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    var second = mock(tokens())
+    second.tick = 777
+    var slot2: (dyn HostV1)? = some(second)
+    check(p.on_load(mut slot, load_ctx())! == 0 and other.on_load(mut slot2, load_ctx())! == 0, "two loads of the same module")
+    same(other.on_call(mut slot2, region_call(15, 0))!, 777, "the other instance has independent slots")
+    var checked = worker(mut p, SCOPE_REGION, 0)
+    same(checked.call_export(mut slot2, EXPORT_ON_LOAD, [load_ctx().raw], 5000)!, STATUS_UNSUPPORTED, "workers cannot run load")
+    same(ok_call(mut checked, mut slot2, 15, 0, "worker after refused load"), 1234, "the worker kept the global snapshot")
     p.size_pool(SCOPE_REGION, 4)
     var jobs = List<Job>()
     var want = 100
@@ -729,21 +750,42 @@ fn worker_pools(rt: WasmRuntime, bytes: List<u8>) {
             ok(v) => v,
             err(_) => -1,
         }
+        job.handle = match job.inst.on_call(mut job.host, region_call(15, 0)) {
+            ok(v) => v,
+            err(_) => -1,
+        }
     }
     var w = jobs.len()
     while let job = jobs.pop() {
         w -= 1
         same(job.got, job.want, "worker {w}'s own store and host")
+        same(job.handle, 1234, "worker {w} reads frozen load slots, not its own tick")
         check(job.host != none, "worker {w}'s host is back")
         p.give_worker(SCOPE_REGION, w, job.inst)
     }
     check(p.pooled(SCOPE_REGION) == 4, "each worker's instance is back in its slot")
     let again = worker(mut p, SCOPE_REGION, 2)
-    check(again.calls == 1, "a worker gets its own instance back")
+    check(again.calls == 2, "a worker gets its own instance back")
     p.give_worker(SCOPE_REGION, 2, again)
     let wgen = worker(mut p, SCOPE_WORLDGEN, 0)
     check(wgen.calls == 0 and p.pooled(SCOPE_REGION) == 4, "worldgen's pool is apart from the regions'")
     p.give_worker(SCOPE_WORLDGEN, 0, wgen)
+}
+
+fn exhausted_rollback(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
+    // Only Linux reserves the heap slots without committing a MiB per heap.
+    if os() != "linux" { return }
+    let source = String(NO_ON_CALL).replace("return 0\n", "return -10\n")
+    let rejected = build(calx, dir, "rejected", "{source}\n@export_c(\"calcite_v1_on_call\")\nfn call(_ctx: u64, _kind: u32, _target: u64, _len: u32) -> i32 \{ return 0 \}\n")
+    var slot: (dyn HostV1)? = some(mock(tokens()))
+    var p = load(rt, "full", v1, CAPS_GRANTED, WasmLimits {})
+    same(p.on_load(mut slot, load_ctx())!, 0, "load before exhausting heaps")
+    var occupied = List<Heap>()
+    while let heap = native_heap(1048576) { occupied.push(heap) }
+    let result = rt.reload(p, rejected, mut slot, global_ctx(), load_ctx())
+    check(result.error == none and result.status == -10 and result.plugin.healthy(), "rollback reuses the previous heap slot")
+    var restored = result.plugin
+    same(restored.on_call(mut slot, region_call(15, 0))!, 1234, "rollback restored callable slots")
 }
 
 fn hot_reload(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
@@ -751,6 +793,9 @@ fn hot_reload(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
     let v3 = build(calx.copy(), dir.copy(), "v3", plugin_source(3, 0x10000))
     let v4 = build(calx, dir, "v4", plugin_source(4, 0x10000))
     var slot: (dyn HostV1)? = some(mock(tokens()))
+    var refused_load = load(rt, "refused", v3.copy(), CAPS_GRANTED, WasmLimits {})
+    same(refused_load.on_load(mut slot, load_ctx())!, -10, "load refuses after writing")
+    same(refused_load.on_call(mut slot, region_call(12, 0))!, 0, "a refused load publishes nothing")
     var p = load(rt, "reload", v1, CAPS_GRANTED, WasmLimits {})
     match p.on_load(mut slot, load_ctx()) {
         ok(n) => same(n, 0, "version 1 loads with no handoff"),
@@ -788,10 +833,15 @@ fn hot_reload(rt: WasmRuntime, calx: String, dir: String, v1: List<u8>) {
         err(f) => panic("version 1 after a panicking rollback: {f.alert(Locale.En)}"),
     }
 
+    let draining = worker(mut p, SCOPE_REGION, 0)
     let done = rt.reload(p, v2, mut slot, global_ctx(), load_ctx())
     check(done.error == none, "the reload to version 2")
     same(done.status, i32.wrap(u64("handoff-from-v1".len())), "version 2's on_load read version 1's handoff")
     p = done.plugin
+    p.give_worker(SCOPE_REGION, 0, draining)
+    check(p.pooled(SCOPE_REGION) == 0, "a late worker cannot rejoin the new generation")
+    var replaced = worker(mut p, SCOPE_REGION, 0)
+    same(ok_call(mut replaced, mut slot, 12, 0, "worker after reload"), 2, "workers see fresh slots")
     match p.on_call(mut slot, region_call(12, 0)) {
         ok(v) => same(v, 2, "version 2 answers after the reload"),
         err(f) => panic("version 2: {f.alert(Locale.En)}"),
@@ -874,6 +924,12 @@ fn load_errors(rt: WasmRuntime, calx: String, dir: String) {
         ok(_) => panic("a plugin without calcite_v1_on_call loaded"),
         err(e) => check(e.message(Locale.En).contains("calcite_v1_on_call"), "a missing export: {e.message(Locale.En)}"),
     }
+    let wrong = String(FOREIGN).replace("extern \"C\"", "@import_module(\"calx\", \"registration\")\nextern \"C\"")
+    let wrong_shape = build(calx.copy(), dir.copy(), "wrong_shape", wrong)
+    match rt.load("wrong_shape", wrong_shape, CAPS_GRANTED, WasmLimits {}) {
+        err(WasmError.ImportShape(_, _, name)) => check(name == "registration", "registration shape diagnostic"),
+        _ => panic("a registration import must take two i32s and an i64 and return i64"),
+    }
     let foreign = build(calx, dir, "foreign", String(FOREIGN))
     match rt.load(String("foreign"), foreign, CAPS_GRANTED, WasmLimits {}) {
         ok(_) => panic("a plugin importing from env loaded"),
@@ -927,6 +983,7 @@ fn with_wasmtime(calx: String, root: String) {
     imports_and_results(rt, basic.copy())
     faults_and_budgets(rt, basic.copy())
     worker_pools(rt, basic.copy())
+    exhausted_rollback(rt, calx.copy(), dir.copy(), basic.copy())
     hot_reload(rt, calx.copy(), dir.copy(), basic.copy())
     cross_runtime(rt, basic)
     load_errors(rt, calx, dir.copy())

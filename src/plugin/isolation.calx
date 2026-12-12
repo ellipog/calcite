@@ -27,7 +27,7 @@ import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
 import std.fs.{exists}
 import std.panic.{Panic, isolate, pop_context}
-import std.plugin.{Heap, Stop}
+import std.plugin.{Heap, Slots, Stop}
 import std.pool.{workers}
 import std.time.{Instant, Timestamp}
 
@@ -161,6 +161,7 @@ pub struct Guard {
     /// Where its fault reports go.
     pub reports: String = REPORTS_DIR
     heap: Heap? = none
+    slots: Slots? = none
     window: FaultWindow
     tick_spent_ns: u64 = 0
     epoch: Instant
@@ -173,6 +174,14 @@ pub fn native_heap(bytes: usize) -> Heap? {
         ok(h) => some(h),
         err(_) => none,
     }
+}
+
+fn record_load(at: u64, status: i32) -> bool {
+    unsafe {
+        let cell: [u64; 1] = [at]
+        cell.as_ptr().cast<*i32>().read().write(status)
+    }
+    return status >= 0
 }
 
 impl Guard {
@@ -220,7 +229,7 @@ impl Guard {
 
     /// Runs `f`, a call into the plugin named `handler`, in its heap on `budget`. With
     /// `status_faults`, a negative status it returns is a fault too, as `on_call`'s is.
-    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0) -> Outcome {
+    pub fn run<F: Fn() -> i32>(mut self, handler: String, budget: Budget, status_faults: bool, f: F, state: u64 = 0, loading: bool = false) -> Outcome {
         if self.disabled {
             return Outcome { status: none, fault: none, micros: 0 }
         }
@@ -232,24 +241,44 @@ impl Guard {
         let start = unsafe { Instant.now() }
         var returned: i32? = none
         var stop: Stop? = none
-        var effects = Effects()
+        var fresh: Slots? = none
+        let fuel = ms * FUEL_PER_MS
         match self.heap {
-            some(h) => match h.run(|| {
-                let status = f()
-                (status, collect_effects(state))
-            }, fuel: ms * FUEL_PER_MS) {
-                ok((s, changes)) => {
-                    returned = some(s)
-                    effects = changes
-                },
-                err(e) => stop = some(e),
+            some(h) => {
+                if loading {
+                    // Slots.start returns only acceptance. Preserve the exact ABI status in
+                    // caller storage, borrowed exclusively until the synchronous call returns.
+                    var status: [i32; 1] = [0]
+                    let at = unsafe { u64(status.as_mut_ptr().addr()) }
+                    match Slots.start(h, || record_load(at, f()), fuel) {
+                        ok(slots) => {
+                            fresh = slots
+                            returned = some(status[0])
+                        },
+                        err(e) => stop = some(e),
+                    }
+                } else if let slots = self.slots {
+                    match slots.run(h, f, fuel) {
+                        ok(s) => returned = some(s),
+                        err(e) => stop = some(e),
+                    }
+                } else {
+                    match h.run(f, fuel) {
+                        ok(s) => returned = some(s),
+                        err(e) => stop = some(e),
+                    }
+                }
             },
             none => stop = some(Stop.Stopped),
         }
+        let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         let ns = unsafe { Instant.now() }.nanos_since(start)
         pop_context()
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
-        if out.fault == none and out.code() >= 0 { out.effects = effects }
+        if out.fault == none and out.code() >= 0 {
+            out.effects = effects
+            if loading { self.slots = fresh }
+        }
         return out
     }
 
@@ -295,6 +324,7 @@ impl Guard {
     /// Disables it now, freeing its heap, as a hot unload or an operator would.
     pub fn disable(mut self) {
         self.disabled = true
+        self.slots = none
         self.heap = none
     }
 

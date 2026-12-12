@@ -26,6 +26,7 @@ import plugin.abi_v1.{
     SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_STALE_CONTEXT,
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
+import plugin.isolation.{native_heap}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
@@ -39,9 +40,11 @@ import server.i18n.{
     wasm_sidecar_no_pin, wasm_sidecar_open_failed, wasm_sidecar_save_failed,
 }
 import std.panic.{isolate_owned}
+import std.plugin.{Heap, Slots, registration}
 import std.text.utf8
 import std.thread.{Task, sleep, stopping}
 import std.time.{Instant}
+import std.uuid.{Uuid}
 
 /// The place of `calcite_v1_plugin_abi` in `wasm_exports`.
 pub const EXPORT_PLUGIN_ABI: u32 = 0
@@ -63,6 +66,7 @@ const HOOK_STUB: u32 = 1
 const HOOK_PANIC: u32 = 2
 const HOOK_WRITE: u32 = 3
 const HOOK_RANDOM: u32 = 4
+const HOOK_REGISTRATION: u32 = 5
 
 // The pools, one per scope (`SCOPE_` 1 to 4; slot 0 is unused).
 const POOLS: usize = 5
@@ -169,6 +173,7 @@ struct ImportEnv {
 
 // What a store keeps between calls, behind Wasmtime's per-store data pointer.
 struct StoreState {
+    registrations: Registrations
     host: (dyn HostV1)?
     granted: u64
     capture_output: bool
@@ -182,6 +187,64 @@ struct StoreState {
     output: String
     rng: u64
     host_calls: u64
+}
+
+// Wasmtime calls back into the host allocator. Never put its store or host imports in
+// a resettable Calx heap. Stage load writes locally, then freeze them in one Slots.start.
+// Each worker owns its scratch heap and keeps the generation alive until it drains.
+struct Registrations {
+    heap: Heap? = none
+    pending: List<i64?> = []
+    frozen: Shared<Slots>? = none
+}
+
+impl Registrations {
+    fn access(mut self, op: u32, index: u32, value: i64) -> i64 {
+        if index >= 256 { return 0 }
+        let i = usize(index)
+        if not self.pending.is_empty() {
+            if op == 0 and self.pending[i] == none {
+                self.pending[i] = some(value)
+                return 1
+            }
+            if op == 1 and self.pending[i] != none { return 1 }
+            return if op == 2 { self.pending[i] ?? 0 } else { 0 }
+        }
+        let slots = self.frozen else return 0
+        let heap = self.heap else return 0
+        return match slots.value.run(heap, || registration(op, index, value)) {
+            ok(v) => v,
+            err(_) => 0,
+        }
+    }
+
+    fn freeze(self) -> Slots? {
+        let heap = self.heap else return none
+        let writes = self.pending.copy()
+        if let ok(some(slots)) = Slots.start(heap, || {
+            var accepted = true
+            for (i, v) in writes.enumerate() {
+                if let handle = v {
+                    if registration(0, u32.wrap(i), handle) == 0 { accepted = false }
+                }
+            }
+            accepted
+        }) {
+            return some(slots)
+        }
+        return none
+    }
+
+    fn finish(mut self, success: bool) -> bool {
+        if self.heap == none { return true }
+        let slots = if success { self.freeze() } else { none }
+        self.pending.clear()
+        if let frozen = slots {
+            self.frozen = some(Shared(frozen))
+            return true
+        }
+        return not success
+    }
 }
 
 // A plugin's linear memory, as `dispatch` reaches it: the caller's exported `memory`, found again
@@ -369,6 +432,14 @@ fn import_callback(env: *u8, caller: *u8, raw: *u8, _count: usize) -> *u8 {
     let found = unsafe { api.caller_memory(at_caller, mut ext) }
     var mem = WasmMemory { api: api, ctx: ctx, ext: ext, found: found }
     var state = unsafe { api.get_data(ctx).p.cast<StoreState>().to_box() }
+    if e.hook == HOOK_REGISTRATION {
+        let result = state.value.registrations.access(u32.wrap(args[0]), u32.wrap(args[1]), i64.wrap(args[2]))
+        unsafe {
+            raw.cast<i64>().write(result)
+            api.set_data(ctx, Raw { p: state.into_ptr().cast<u8>() })
+            return null().p
+        }
+    }
     if e.hook != HOOK_ABI {
         run_hook(e.hook, mut state.value, mut mem, args)
         unsafe {
@@ -534,6 +605,7 @@ impl WasmRuntime {
             err(why) => fail WasmError.Invalid(id.copy(), why),
         }
         var plugin = WasmPlugin {
+            generation: Uuid.random(),
             api: api,
             engine: self.engine,
             compiled: compiled,
@@ -618,6 +690,9 @@ pub struct ReloadResult {
 /// One compiled WASM plugin: its module and linker, its global instance, and its worker pools.
 @handle
 pub struct WasmPlugin {
+    uses_slots: bool = false
+    slots: Shared<Slots>? = none
+    generation: Uuid
     api: Api
     engine: Raw
     compiled: Raw
@@ -705,6 +780,17 @@ impl WasmPlugin {
                 self.stubbed.push(it.name.copy())
                 continue
             }
+            if it.from == "calx" and it.name == "registration" {
+                if it.params != [WASM_I32, WASM_I32, WASM_I64] or it.results != [WASM_I64] {
+                    fail WasmError.ImportShape(self.id.copy(), it.from.copy(), it.name.copy())
+                }
+                if not self.uses_slots {
+                    let env = ImportEnv { api: api, hook: HOOK_REGISTRATION, id: FN_COUNT, params: 3, wide: 4 }
+                    try self.define(it.from.copy(), it.name.copy(), it.params.copy(), it.results.copy(), env)
+                    self.uses_slots = true
+                }
+                continue
+            }
             if it.from != "env" {
                 fail WasmError.ForeignImport(self.id.copy(), it.from.copy(), it.name.copy())
             }
@@ -760,7 +846,7 @@ impl WasmPlugin {
         if worker >= self.pools[s].len() {
             self.size_pool(scope, worker + 1)
         }
-        if not inst.poisoned {
+        if not inst.poisoned and inst.generation == self.generation {
             self.pools[s][worker] = some(inst)
         }
     }
@@ -784,11 +870,29 @@ impl WasmPlugin {
         }
     }
 
+    // Retire pooled stores now. Checked-out stores keep their immutable snapshot until
+    // their owner returns or drops them, and cannot enter the replacement pool.
+    fn publish(mut self, g: mut WasmInstance, unloading: bool = false) {
+        var state = g.take_state()
+        if unloading { state.value.registrations.frozen = none }
+        self.slots = state.value.registrations.frozen.copy()
+        g.put_state(state)
+        self.generation = Uuid.random()
+        g.generation = self.generation
+        for pool in mut self.pools {
+            for worker in mut pool { worker = none }
+        }
+    }
+
     fn global_call(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
-        let got = match g.call_export(mut host, export, args, budget_ms) {
+        let got = match g.invoke(mut host, export, args, budget_ms) {
             ok(v) => Outcome.Done(v),
             err(f) => Outcome.Faulted(f),
+        }
+        if let Outcome.Done(status) = got {
+            if export == EXPORT_ON_LOAD and status >= 0 { self.publish(mut g) }
+            if export == EXPORT_ON_UNLOAD { self.publish(mut g, unloading: true) }
         }
         self.global = some(g)
         return try got.result()
@@ -814,7 +918,7 @@ impl WasmPlugin {
         let budget = self.limits.budget_ms(ctx)
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
         g.set_capture(true)
-        let got = match g.call_export(mut host, EXPORT_ON_UNLOAD, [ctx.raw], budget) {
+        let got = match g.invoke(mut host, EXPORT_ON_UNLOAD, [ctx.raw], budget) {
             ok(v) => Outcome.Done(v),
             err(f) => Outcome.Faulted(f),
         }
@@ -832,12 +936,15 @@ impl WasmPlugin {
         let budget = self.limits.budget_ms(ctx)
         var g = self.global.take() else fail PluginFault { plugin: self.id.copy(), kind: FaultKind.Poisoned }
         g.set_handoff(some(state.copy()))
-        let got = match g.call_export(mut host, EXPORT_ON_LOAD, [ctx.raw], budget) {
+        let got = match g.invoke(mut host, EXPORT_ON_LOAD, [ctx.raw], budget) {
             ok(v) => Outcome.Done(v),
             err(f) => Outcome.Faulted(f),
         }
         if not g.poisoned {
             g.set_handoff(none)
+        }
+        if let Outcome.Done(status) = got {
+            if status >= 0 { self.publish(mut g) }
         }
         self.global = some(g)
         return try got.result()
@@ -846,6 +953,8 @@ impl WasmPlugin {
     /// Replaces the global instance with a fresh one, dropping its state, as after a fault or
     /// before a rollback.
     pub fn reset_global(mut self) {
+        // Release the old scratch heap first. Rollback may need its slot.
+        self.global = none
         self.global = match self.new_instance() {
             ok(i) => some(i),
             err(_) => none,
@@ -882,6 +991,7 @@ impl PluginEndpoint for WasmPlugin {
 /// One `Store` + `Instance` of a plugin: its global instance, or a worker's.
 @handle
 pub struct WasmInstance {
+    generation: Uuid
     api: Api
     store: Raw
     ctx: Raw
@@ -904,7 +1014,14 @@ impl WasmInstance {
         for b in plugin.id.to_bytes() {
             seed = (seed ^ u64(b)) * 0x100000001b3
         }
+        var registrations = Registrations {}
+        if plugin.uses_slots {
+            let heap = native_heap(1048576) else fail WasmError.Fault(PluginFault { plugin: plugin.id.copy(), kind: FaultKind.Memory(1048576) })
+            registrations.heap = some(heap)
+            registrations.frozen = plugin.slots.copy()
+        }
         let state = Box(StoreState {
+            registrations: registrations,
             host: none,
             granted: plugin.granted,
             capture_output: false,
@@ -922,6 +1039,7 @@ impl WasmInstance {
         let store = unsafe { api.new_store(plugin.engine, Raw { p: state.into_ptr().cast<u8>() }, no_finalizer, plugin.limits.memory_bytes) }
         unsafe { api.set_epoch_deadline_callback(store, epoch_callback, Raw { p: Box(api).into_ptr().cast<u8>() }, api_free) }
         var inst = WasmInstance {
+            generation: plugin.generation,
             api: api,
             store: store,
             ctx: unsafe { api.context_of(store) },
@@ -1054,6 +1172,12 @@ impl WasmInstance {
     /// Gives what the export returned, `STATUS_UNSUPPORTED` for an optional export the plugin
     /// doesn't have, or how the call faulted, which poisons the instance.
     pub fn call_export(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
+        // Only WasmPlugin can publish a lifecycle change to the whole generation.
+        if export == EXPORT_ON_LOAD or export == EXPORT_ON_UNLOAD { return STATUS_UNSUPPORTED }
+        return try self.invoke(mut host, export, args, budget_ms)
+    }
+
+    fn invoke(mut self, host: mut (dyn HostV1)?, export: u32, args: List<u64>, budget_ms: u32) -> i32 ! PluginFault {
         if self.poisoned {
             fail PluginFault { plugin: self.plugin.copy(), kind: FaultKind.Poisoned }
         }
@@ -1066,6 +1190,9 @@ impl WasmInstance {
             return STATUS_BAD_ARGUMENT
         }
         var s = self.take_state()
+        if export == EXPORT_ON_LOAD and s.value.registrations.heap != none {
+            s.value.registrations.pending = [none; 256]
+        }
         s.value.host = host.take()
         s.value.panicked = none
         s.value.host_panicked = none
@@ -1086,13 +1213,19 @@ impl WasmInstance {
         self.last_fuel = start_fuel - unsafe { self.api.fuel_left(self.ctx) }
         var back = self.take_state()
         host = back.value.host.take()
+        let status = i32.wrap(i64(u32.wrap(raw[0])))
+        let published = export != EXPORT_ON_LOAD or back.value.registrations.finish(trapped == none and status >= 0)
         self.put_state(back)
+        if not published {
+            self.poisoned = true
+            fail PluginFault { plugin: self.plugin.copy(), kind: FaultKind.Poisoned }
+        }
         if let t = trapped {
             self.poisoned = true
             let (plugin_side, host_side, timed_out) = self.take_state_faults()
             fail self.fault_from(t, budget_ms, plugin_side, host_side, timed_out)
         }
-        return i32.wrap(i64(u32.wrap(raw[0])))
+        return status
     }
 
     /// Runs `calcite_v1_on_call` within the budget `call.ctx`'s scope gets.
