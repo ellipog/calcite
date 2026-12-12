@@ -4,11 +4,8 @@
 /// which the generated trampolines in `plugin.native_v1` call with the `host` pointer of the
 /// plugin's `CalciteHostV1` table.
 ///
-/// A plugin's call runs in its own heap (`std.plugin`), and the host's code a trampoline runs is
-/// inside that call, so whatever it allocates is in the plugin's heap and is freed when the call
-/// ends (CLX-631). Logs and output grow buffers allocated by the host. Registrations and network
-/// actions live only in the invocation and leave it as the copied result of `Heap.run`. The
-/// loader commits that result only when the plugin returns successfully and within budget.
+/// Native trampolines enter the host heap. Logs and output survive a plugin reset. The loader
+/// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, fn_info, status_name}
@@ -19,9 +16,6 @@ import world.blocks.{STATE_COUNT}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
-/// How many bytes each of a plugin's call buffers holds before its first call, so a callback's
-/// first append grows a block of the host's rather than making one in the plugin's heap.
-pub const BUFFER_RESERVE: usize = 4096
 /// Per invocation, excluding the five-byte framing of each log message.
 pub const LOG_BYTES: usize = 65536
 pub const LOG_LINES: usize = 128
@@ -164,11 +158,10 @@ impl Bindings {
     }
 }
 
-/// What a plugin's calls change between and during its invocations: the live invocation and the
-/// buffers made before each call, which callbacks only append to (CLX-631).
+/// The live invocation and its host-owned buffers.
 pub struct CoreState {
     bindings: Bindings? = none
-    // Only valid inside Heap.run. A panic frees the box with the heap, without dropping it.
+    // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
     // The token of the invocation running now, or 0 between calls.
     live: u64 = 0
@@ -185,14 +178,8 @@ pub struct CoreState {
 }
 
 impl CoreState {
-    /// A state with its buffers made.
     pub fn new() -> CoreState {
-        var s = CoreState {}
-        s.input.reserve(BUFFER_RESERVE)
-        s.out.reserve(BUFFER_RESERVE)
-        s.kept.reserve(BUFFER_RESERVE)
-        s.error.reserve(BUFFER_RESERVE)
-        return s
+        return CoreState {}
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -210,8 +197,6 @@ impl CoreState {
         self.kept.clear()
         self.kept_set = false
         self.error.clear()
-        // Keep undrained lines, but reserve this call's entire allowance outside its heap.
-        self.logs.reserve(LOG_BYTES + 5 * LOG_LINES)
         self.log_bytes = 0
         self.log_lines = 0
         return token
@@ -313,7 +298,7 @@ unsafe fn state_at(addr: u64) -> Box<CoreState> {
     return unsafe { cell.as_ptr().cast<*CoreState>().read().to_box() }
 }
 
-// Called before Heap.run copies its result out and resets the heap, never after a trap.
+// Called after the guest returns or traps, before ending the invocation.
 pub fn collect_effects(addr: u64) -> Effects {
     if addr == 0 {
         return Effects()

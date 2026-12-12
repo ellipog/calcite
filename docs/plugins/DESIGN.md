@@ -55,6 +55,8 @@ Tracked on `aaen-studios/clx`. Quarry ([CLX-75](https://acta.aaenz.no/aaen-studi
 2. **Per-plugin isolated heap and zero-leak panic isolation ([CLX-74](https://acta.aaenz.no/aaen-studios/clx#CLX-74)):**
    - Region and worldgen worker dispatches use a scratch/arena heap reset after each dispatch (near-zero allocation overhead, nothing leaked on panic).
    - Global plugin instances use a dedicated plugin heap destroyed wholesale on panic, disable, or hot reload.
+   - `std.registration.set(index, handle)` assigns an integer handle once during `on_load` (indices 0 to 255). After a successful load, `std.registration.get(index)` reads the frozen value in callbacks and `on_unload`. Reload starts with empty slots. Wasmtime workers share the loaded instance's slots, not its linear memory.
+   - Native host callbacks allocate on the host heap and spend the plugin's live fuel. Rebuild older metered plugins if the runtime reports that they lack metered host callbacks.
    - Panics unwind via `setjmp`/`longjmp` to the host dispatch trampoline (extending `std.panic.isolate`), recording a full Calx stack trace + context frames, freeing 100% of the plugin's heap, and leaving the host and tick untouched.
 3. **Compiler-inserted tick budgets ([CLX-6](https://acta.aaenz.no/aaen-studios/clx#CLX-6)):**
    - In `--plugin` builds, the compiler emits a cheap fuel decrement check at loop back-edges and recursion entries (`if (--*cx_fuel <= 0) cx_budget_exceeded()`), trapping through the same isolation path as a panic (G7.3).
