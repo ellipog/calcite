@@ -3,34 +3,93 @@
 module plugin.directory_store
 
 import plugin.bundle.{BUNDLE_MAX, read_bundle}
-import plugin.directory_review.{Review, approved, submission}
+import plugin.directory_review.{Decision, Review, submission}
 import std.bytes.{from_hex, hex}
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, remove_file, rename_synced, try_lock}
+import std.sqlite.{Database, SqliteError, Value}
+
+pub enum StoreError {
+    Files(FsError)
+    Catalog(SqliteError)
+    InvalidRecord
+}
+
+impl From<FsError> for StoreError {
+    fn from(value: own FsError) -> StoreError {
+        return StoreError.Files(value)
+    }
+}
+
+impl From<SqliteError> for StoreError {
+    fn from(value: own SqliteError) -> StoreError {
+        return StoreError.Catalog(value)
+    }
+}
+
+fn open_catalog(root: String) -> Database ! SqliteError {
+    let db = try Database.open("{root}/catalog.sqlite")
+    if let err(e) = db.execute_script(#"
+        PRAGMA synchronous = FULL;
+        CREATE TABLE IF NOT EXISTS reviews (
+            sha256 TEXT PRIMARY KEY NOT NULL,
+            id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            decision TEXT NOT NULL DEFAULT 'pending' CHECK(decision IN ('pending','approved','rejected')),
+            publication_order INTEGER UNIQUE CHECK(publication_order IS NULL OR decision = 'approved'),
+            published INTEGER NOT NULL DEFAULT 0 CHECK(published = 0 OR (published = 1 AND publication_order IS NOT NULL))
+        );
+        "#) {
+        if let err(_) = db.close() {}
+        fail e
+    }
+    return db
+}
 
 pub struct DirectoryStore {
     root: String
     lock: FileLock
+    db: Database
 }
 
 impl DirectoryStore {
     /// One writer, including across processes. Readers need no lock.
-    pub fn open(root: String) -> DirectoryStore ! FsError {
+    pub fn open(root: String) -> DirectoryStore ! StoreError {
         try make_dir_all(root.copy())
         for name in ["staging", "blobs"] {
             let dir = "{root}/{name}"
             try make_dir_all(dir.copy())
-            if try kind(dir) != some(Kind.Dir) { fail FsError.BadPath }
+            if try kind(dir) != some(Kind.Dir) { fail StoreError.Files(FsError.BadPath) }
         }
-        let lock = try try_lock("{root}/writer.lock", []) else fail FsError.Exists
-        return DirectoryStore { root: root.copy(), lock: lock }
+        let lock = try try_lock("{root}/writer.lock", []) else fail StoreError.Files(FsError.Exists)
+        let db = match open_catalog(root) {
+            ok(connection) => connection,
+            err(e) => {
+                try lock.release()
+                fail StoreError.Catalog(e)
+            },
+        }
+        return DirectoryStore { root: root.copy(), lock: lock, db: db }
     }
 
-    pub fn close(own self) ! FsError {
+    pub fn close(own self) ! StoreError {
+        if let err(e) = self.db.close() {
+            try self.lock.release()
+            fail StoreError.Catalog(e)
+        }
         try self.lock.release()
     }
 
-    /// Invalid uploads never receive a review key. All submissions start pending.
-    pub fn stage(self, bytes: own List<u8>) -> Review? ! FsError {
+    /// Restaging identical bytes repairs staging without resetting a decision.
+    pub fn stage(self, bytes: own List<u8>) -> Review? ! StoreError {
+        let key = try self.stage_blob(bytes) else return none
+        _ = try self.db.execute("INSERT INTO reviews(sha256,id,version) VALUES(?,?,?) ON CONFLICT(sha256) DO NOTHING",
+            [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
+        let saved = try self.review(key.sha256) else fail StoreError.InvalidRecord
+        if not saved.matches(key) { fail StoreError.InvalidRecord }
+        return some(saved)
+    }
+
+    fn stage_blob(self, bytes: own List<u8>) -> Review? ! FsError {
         if u64(bytes.len()) > BUNDLE_MAX { return none }
         let temp = "{self.root}/staging/incoming"
         // A previous writer may have stopped partway through its upload.
@@ -57,12 +116,40 @@ impl DirectoryStore {
         return some(key)
     }
 
-    /// Reinspect at promotion, even on retry. Neither an upload's filename nor
-    /// an earlier review of another build at the same version is sufficient.
-    pub fn publish(self, digest: String, reviews: List<Review>) -> bool ! FsError {
-        if digest.len() != 64 { return false }
-        let hash = from_hex(digest) else return false
-        if hex(hash) != digest { return false }
+    pub fn review(self, digest: String) -> Review? ! StoreError {
+        if digest.len() != 64 { return none }
+        let hash = from_hex(digest) else return none
+        if hex(hash) != digest { return none }
+        let row = try self.db.query_one("SELECT id,version,decision FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return none
+        let id = row[0].as_text() else fail StoreError.InvalidRecord
+        let version = row[1].as_text() else fail StoreError.InvalidRecord
+        let state = row[2].as_text() else fail StoreError.InvalidRecord
+        let decision = match state {
+            "pending" => Decision.Pending,
+            "approved" => Decision.ManuallyApproved,
+            "rejected" => Decision.Rejected,
+            _ => fail StoreError.InvalidRecord,
+        }
+        return some(Review { id: id, version: version, sha256: digest.copy(), decision: decision })
+    }
+
+    /// Trusted manual input only. A duplicate or conflicting decision changes nothing.
+    pub fn decide(self, key: Review, decision: Decision) -> bool ! StoreError {
+        let state = match decision {
+            Decision.Pending => return false,
+            Decision.ManuallyApproved => String("approved"),
+            Decision.Rejected => String("rejected"),
+        }
+        let changed = try self.db.execute("UPDATE reviews SET decision=? WHERE sha256=? AND id=? AND version=? AND decision='pending'",
+            [Value.Text(state), Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
+        return changed == 1
+    }
+
+    /// Reserve order before moving the blob so a delayed retry cannot displace
+    /// a newer release. Only the commit after the synced move makes it visible.
+    pub fn publish(self, digest: String) -> bool ! StoreError {
+        let saved = try self.review(digest) else return false
+        if saved.decision != Decision.ManuallyApproved { return false }
         let dest = "{self.root}/blobs/{digest}.calcite"
         let staged = "{self.root}/staging/{digest}.calcite"
         let current = try kind(dest.copy())
@@ -74,9 +161,31 @@ impl DirectoryStore {
             inspect(staged)
         }
         let key = checked else return false
-        if key.sha256 != digest or not approved(key, reviews) { return false }
+        if not saved.matches(key) { return false }
+        _ = try self.db.execute(#"
+            UPDATE reviews SET publication_order=(SELECT coalesce(max(publication_order),0)+1 FROM reviews)
+            WHERE sha256=? AND publication_order IS NULL
+            "#, [Value.Text(digest.copy())])
         if current == none { try rename_synced(staged, dest) }
+        _ = try self.db.execute("UPDATE reviews SET published=1 WHERE sha256=? AND published=0", [Value.Text(digest.copy())])
         return true
+    }
+
+    /// Last publication for this ID, optionally at a literal manifest version.
+    pub fn lookup(self, id: String, version: String? = none) -> Review? ! StoreError {
+        let filter = if let v = version { Value.Text(v.copy()) } else { Value.Null }
+        let row = try self.db.query_one(#"
+            SELECT sha256 FROM reviews WHERE id=? AND (?2 IS NULL OR version=?2)
+            AND published=1 AND decision='approved' ORDER BY publication_order DESC LIMIT 1
+            "#,
+            [Value.Text(id.copy()), filter]) else return none
+        let digest = row[0].as_text() else fail StoreError.InvalidRecord
+        let saved = try self.review(digest) else return none
+        let path = "{self.root}/blobs/{digest}.calcite"
+        if try kind(path.copy()) != some(Kind.File) { return none }
+        let key = inspect(path) else return none
+        if not saved.matches(key) { return none }
+        return some(saved)
     }
 }
 
