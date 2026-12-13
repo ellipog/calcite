@@ -851,10 +851,24 @@ fn player_event(key: own String, value: i64) -> List<u8> {
 }
 
 struct MoveEffects {
-    support: bool
+    support: List<BlockPos>
     sounds: List<EntitySound>
     posted: List<(String, (f64, f64, f64), u32?, EventSource, bool)>
     reads: List<ChunkPos>
+}
+
+fn support_blocks(con: Connection) -> List<BlockPos> {
+    let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
+    let y = i32.saturate((b.min_y - f64(1.0e-5f32)).floor())
+    let corners: List<(f64, f64)> = [(b.min_x, b.min_z), (b.max_x, b.min_z), (b.min_x, b.max_z), (b.max_x, b.max_z)]
+    var support = List<BlockPos>()
+    for (cx, cz) in corners {
+        let block = BlockPos { x: i32.saturate(cx.floor()), y: y, z: i32.saturate(cz.floor()) }
+        if not support.contains(block) {
+            support.push(block)
+        }
+    }
+    return support
 }
 
 struct Player {
@@ -104080,11 +104094,28 @@ impl Network {
         body.body.predicting = true
         body.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, lava_fast, mut sounds)
         body.body.predicting = false
-        let move_reads = if con.player.mode == GameType.Spectator and con.player.based { List<ChunkPos>() } else { self.levels[d].unloaded_reads(reads_before) }
+        var move_reads = if con.player.mode == GameType.Spectator and con.player.based { List<ChunkPos>() } else { self.levels[d].unloaded_reads(reads_before) }
         body.body.others.clear()
         let posted = body.take_game_events()
         body_back(mut con, body)
-        let effects = MoveEffects { support: ground and not stands_on_something, sounds: sounds, posted: posted, reads: move_reads }
+        var support = List<BlockPos>()
+        if ground and not stands_on_something and con.player.tick_count >= con.player.support_sent + 200 {
+            support = support_blocks(con)
+            if stage {
+                // send_support normally loads the corners before the body's reads.
+                // A corner alone can reveal a collision across a chunk boundary.
+                var required = List<ChunkPos>()
+                for block in support {
+                    let pos = block.chunk()
+                    if not self.levels[d].full(pos) and not required.contains(pos) {
+                        required.push(pos)
+                    }
+                }
+                required.extend(move_reads)
+                move_reads = required
+            }
+        }
+        let effects = MoveEffects { support: support, sounds: sounds, posted: posted, reads: move_reads }
         if not stage { self.publish_move(mut con, f, was, effects) }
         self.living_facts = some(lf)
         self.movement = some(m)
@@ -104097,8 +104128,8 @@ impl Network {
 
     fn publish_move(mut self, con: mut Connection, f: Facts, was: (f64, f64, f64), effects: MoveEffects) {
         let d = con.player.dim
-        if effects.support {
-            self.send_support(mut con, f)
+        if not effects.support.is_empty() {
+            self.send_support(mut con, f, effects.support)
         }
         self.moved_from(mut con, was)
         self.play_steps(d, mut con, effects.sounds)
@@ -104789,38 +104820,19 @@ impl Network {
     // them, each one's chunk read where it isn't full (CAL-614), sent them again, each with its
     // block entity's update packet where it has one, `getUpdatePacket` (CAL-530). Omits vanilla's
     // noisy `standing on air` info log (MC-311474, CAL-1539, rig/differences/log-standing-on-air.md).
-    fn send_support(mut self, con: mut Connection, f: Facts) {
-        if con.player.tick_count < con.player.support_sent + 200 {
-            return
-        }
+    fn send_support(mut self, con: mut Connection, f: Facts, support: List<BlockPos>) {
         con.player.support_sent = con.player.tick_count
-        let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-        let y = i32.saturate((b.min_y - f64(1.0e-5f32)).floor())
-        let corners: List<(f64, f64)> = [(b.min_x, b.min_z), (b.max_x, b.min_z), (b.min_x, b.max_z), (b.max_x, b.max_z)]
-        var sent = List<(i32, i32)>()
-        for (cx, cz) in corners {
-            let (x, z) = (i32.saturate(cx.floor()), i32.saturate(cz.floor()))
-            var again = false
-            for (sx, sz) in sent {
-                if sx == x and sz == z {
-                    again = true
-                }
+        let d = con.player.dim
+        for block in support {
+            let pos = block.chunk()
+            if not self.levels[d].full(pos) {
+                _ = self.read_now(d, pos)
             }
-            if not again {
-                sent.push((x, z))
-                // Its chunk read there and then where it isn't full, as `getBlockState` reads it
-                // on the server's thread, `getChunk` for `FULL`, so a spectator holding no
-                // tickets out where nothing's loaded has it loaded for this (CAL-614).
-                let d = con.player.dim
-                let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-                if not self.levels[d].full(pos) {
-                    _ = self.read_now(d, pos)
-                }
-                self.send_block(mut con, f, x, y, z)
-                if let state = self.block_at(d, f, x, y, z) {
-                    if let packet = self.levels[d].block_entity_update(x, y, z, state) {
-                        self.send(mut con, packet, State.Play)
-                    }
+            let BlockPos { x, y, z } = block
+            self.send_block(mut con, f, x, y, z)
+            if let state = self.block_at(d, f, x, y, z) {
+                if let packet = self.levels[d].block_entity_update(x, y, z, state) {
+                    self.send(mut con, packet, State.Play)
                 }
             }
         }
