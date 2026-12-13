@@ -28,9 +28,6 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo}
-import plugin.worldgen.{Generation, stage_claim}
-import world.chunk.{BlockStates, Chunk}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.host.{PermissionSubject}
 import plugin.permissions.{Answer}
@@ -46,6 +43,8 @@ import plugin.net_hooks.{NetActions, NetPlugins}
 import plugin.source_compiler.{Request, calx_version, compile}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo}
+import plugin.worldgen.{Generation, stage_claim}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
@@ -56,6 +55,7 @@ import std.path.{join}
 import std.plugin.{Stop}
 import std.time.{Instant}
 import std.toml
+import world.chunk.{BlockStates, Chunk}
 
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
 /// slow.
@@ -886,6 +886,33 @@ impl PluginHost {
         return none
     }
 
+    pub fn worldgen_claim(self, i: usize) -> AbiHandle? {
+        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
+        return some(stage_claim(u32.wrap(i)))
+    }
+
+    /// Run an explicitly selected replacement. No selection means no chunk copy or changes.
+    pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
+        let claim = provider else return 0
+        if not claim.is(HANDLE_PROVIDER) { return STATUS_BAD_HANDLE }
+        let i = usize(claim.index())
+        let live = self.worldgen_claim(i) else return STATUS_STALE_HANDLE
+        if claim.raw != live.raw { return STATUS_STALE_HANDLE }
+        let gen = match Generation.bind(info, self.bindings.worlds, self.bindings.custom.value, table, chunk) {
+            ok(g) => Shared(g),
+            err(status) => return status,
+        }
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
+        self.bindings.generation = some(gen.copy())
+        let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input)
+        self.bindings.generation = none
+        if out.code() < 0 { return out.code() }
+        if out.fault != none { return STATUS_BUDGET_EXCEEDED }
+        gen.value.commit(out.effects.sections, mut chunk)
+        return out.code()
+    }
+
     /// Calls plugin `i`'s `on_call` with `kind`, `subject` (its target) and `input`, in `scope` on `budget`, as
     /// `handler` in its context frame and reports: the outcome. A disabled plugin isn't called.
     /// A fault, and any line it logs, is a notice; too many faults disable it.
@@ -915,33 +942,6 @@ impl PluginHost {
         }
         self.plugins.insert(i, p)
         return out
-    }
-
-    pub fn worldgen_claim(self, i: usize) -> AbiHandle? {
-        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
-        return some(stage_claim(u32.wrap(i)))
-    }
-
-    /// Run an explicitly selected replacement. No selection means no chunk copy or changes.
-    pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
-        let claim = provider else return 0
-        if not claim.is(HANDLE_PROVIDER) { return STATUS_BAD_HANDLE }
-        let i = usize(claim.index())
-        let live = self.worldgen_claim(i) else return STATUS_STALE_HANDLE
-        if claim.raw != live.raw { return STATUS_STALE_HANDLE }
-        let gen = match Generation.bind(info, self.bindings.worlds, self.bindings.custom.value, table, chunk) {
-            ok(g) => Shared(g),
-            err(status) => return status,
-        }
-        var input = List<u8>()
-        put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
-        self.bindings.generation = some(gen.copy())
-        let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input)
-        self.bindings.generation = none
-        if out.code() < 0 { return out.code() }
-        if out.fault != none { return STATUS_BUDGET_EXCEEDED }
-        gen.value.commit(out.effects.sections, mut chunk)
-        return out.code()
     }
 
     pub fn listens(self, event: u32) -> bool {
