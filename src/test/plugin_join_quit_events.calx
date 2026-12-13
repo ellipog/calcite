@@ -2,14 +2,19 @@
 /// `player_quit`, on a live server with real clients.
 module test.plugin_join_quit_events
 
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import plugin.loader.{Notice}
 import std.env.{variable}
-import std.fs.{write_text}
+import std.fs.{make_dir_all, write_text}
+import storage.players.{PlayerFiles}
+import storage.world.{read_compressed}
 import test.restart_transfer.{quiet_plugin_join}
 import test.support.hostile.{leave_heard, stopped}
 import test.support.plugin_fixture.{closed, fixture_dir, live_server, published, run_child, system_chats}
 
 const GREETER: str = #"
-import calcite.{AbiError, RegionCtx}
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
@@ -34,6 +39,7 @@ pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
 fn say(ctx: RegionCtx, e: Event, what: str) ! AbiError {
     let player = e.player("player") else return
     let name = try ctx.player_name(player)
+    if what == "arrived" { try ctx.log(LOG_LEVEL_INFO, name.copy()) }
     var changed = e.copy()
     if name.starts_with("A") {
         try changed.unset(ctx, "message")
@@ -57,6 +63,11 @@ pub struct Ranks {
 pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
     let leaving = e.player("player") else fail AbiError { code: -1 }
     _ = try ctx.player_entity(leaving)
+    let own_bag = try ctx.player_inventory(leaving)
+    let held = try ctx.inventory_get(own_bag, 0)
+    if held.is_empty() { fail AbiError { code: -1 } }
+    try ctx.inventory_set(own_bag, 0, [])
+    try ctx.inventory_set(own_bag, 1, held)
     let steve = try ctx.player_by_name("Steve")
     if try ctx.player_name(leaving) == "Alex" {
         let inventory = try ctx.player_inventory(steve)
@@ -71,20 +82,49 @@ pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
 
 fn quit_fault(dir: String) {
     var rig = live_server(dir, ["ranks"], fault_limit: 1)
+    let folder = "{dir}/world/players/data"
+    make_dir_all(folder.copy())!
+    rig.server.open_saving(PlayerFiles { folder: folder.copy() }, "{dir}/world")
     let steve = rig.join("Steve")
     let alex = rig.join("Alex")
     let ann = rig.join("Ann")
+    rig.console("item replace entity Alex hotbar.0 with minecraft:stone")
+    rig.console("item replace entity Ann hotbar.0 with minecraft:stone")
     let granted = leave_heard(mut rig, steve, alex)
     assert(granted.contains(String("commands")), "quit handler granted session authority: {granted}")
     let revoked = leave_heard(mut rig, steve, ann)
     assert(revoked.contains(String("commands")), "quit fault revoked session authority: {revoked}")
     assert(revoked.contains(String("player_info_update")), "quit fault removed the prefix: {revoked}")
     stopped(mut rig)
+    // Alex's move was accepted. Ann's handler faulted after queuing the same move.
+    for (name, slot) in [(String("Alex"), 1i8), (String("Ann"), 0i8)] {
+        let id = Uuid.name_based("OfflinePlayer:{name}".to_bytes()).to_string()
+        var acc = Accounter.unlimited()
+        let saved = read_compressed("{folder}/{id}.dat", mut acc)!
+        let Tag.List(items) = saved["Inventory"] else panic("missing inventory for {name}")
+        assert(items.len() == 1)
+        let Tag.Compound(stack) = items[0] else panic("missing stack for {name}")
+        assert(stack["id"] == Tag.Str("minecraft:stone") and stack["Slot"] == Tag.Byte(slot), "saved inventory for {name}: {items}")
+    }
 }
 
 fn exercise(dir: String) {
     var rig = live_server(dir.copy(), ["greeter"])
+    let late = rig.server.driver.take()!.host
     _ = rig.server.take_logs()
+    _ = rig.join("Ben")
+    _ = rig.join("Pat")
+    assert(system_chats(rig.server.take_logs()).len() == 2)
+    rig.server.install_plugins(late)
+    rig.tick()
+    var callbacks = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, name) = n { callbacks.push(name.copy()) }
+        }
+    }
+    assert(callbacks == [String("Ben"), String("Pat")], "late join callbacks: {callbacks}")
+    assert(system_chats(rig.server.take_logs()).is_empty(), "late listener repeated a join")
     let steve = rig.join("Steve")
     let alex = rig.join("Alex")
     let ann = rig.join("Ann")
@@ -121,7 +161,7 @@ pub fn main() {
     if not published(dir.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "greeter") {
         run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_NATIVE_DIR", dir)
     }
-    let ranks = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "ranks", QUIT_ONLY, "\"events\", \"session_op\", \"virtual\"")
+    let ranks = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "ranks", QUIT_ONLY, "\"events\", \"session_op\", \"virtual\", \"world_write\"")
     if published(ranks.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "ranks") { return }
     write_text("{ranks}/plugins/capabilities.toml", "[plugins.ranks]\ngrant = [\"session_op\"]\n")!
     run_child("plugin_join_quit_events", "CALCITE_QUIT_FAULT_DIR", ranks)
