@@ -1,0 +1,474 @@
+/// Checks `rig.section_delta`: assembling full uncompressed NBT with `whole`, single-base
+/// section-delta encoding/restoring across multiple saves, section insert/removal/reorder, and
+/// strict frame/CRC/base-ID/length/count/overflow validation without panicking.
+module test.section_delta
+
+import nbt.tag.{Accounter, Tag, read_unnamed}
+import rig.section_delta.{Parts, delta, restore, whole}
+import std.bytes.{put_u32_le}
+import std.zlib.{crc32}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic("section_delta test failed: {what}")
+    }
+}
+
+fn rest_bytes(x: i32, z: i32, last_update: i64) -> List<u8> {
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("xPos"), Tag.Int(x))
+    root.insert(String("zPos"), Tag.Int(z))
+    root.insert(String("LastUpdate"), Tag.Long(last_update))
+    root.insert(String("Status"), Tag.Str(String("minecraft:full")))
+    var out = List<u8>()
+    Tag.Compound(root).write_unnamed(mut out)
+    return out
+}
+
+fn section_payload(y: i8, seed: u8, payload_len: usize) -> List<u8> {
+    var sec = JavaHashMap<String, Tag>()
+    sec.insert(String("Y"), Tag.Byte(y))
+    var light = List<i8>()
+    light.reserve(payload_len)
+    for i in 0..payload_len {
+        light.push(i8.wrap(u8.wrap(i) ^ seed))
+    }
+    sec.insert(String("SkyLight"), Tag.ByteArray(light))
+    var out = List<u8>()
+    Tag.Compound(sec).write_payload(mut out)
+    return out
+}
+
+fn full_tag_for(x: i32, z: i32, last_update: i64, ys: List<i8>, seeds: List<u8>, payload_len: usize) -> Tag {
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("xPos"), Tag.Int(x))
+    root.insert(String("zPos"), Tag.Int(z))
+    root.insert(String("LastUpdate"), Tag.Long(last_update))
+    root.insert(String("Status"), Tag.Str(String("minecraft:full")))
+    var secs = List<Tag>()
+    for i in 0..ys.len() {
+        var sec = JavaHashMap<String, Tag>()
+        sec.insert(String("Y"), Tag.Byte(ys[i]))
+        var light = List<i8>()
+        light.reserve(payload_len)
+        for j in 0..payload_len {
+            light.push(i8.wrap(u8.wrap(j) ^ seeds[i]))
+        }
+        sec.insert(String("SkyLight"), Tag.ByteArray(light))
+        secs.push(Tag.Compound(sec))
+    }
+    root.insert(String("sections"), Tag.List(secs))
+    return Tag.Compound(root)
+}
+
+fn parts_equal(a: Parts, b: Parts) -> bool {
+    if a.rest != b.rest or a.sections.len() != b.sections.len() {
+        return false
+    }
+    for i in 0..a.sections.len() {
+        if a.sections[i] != b.sections[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn check_roundtrip(base: Parts, current: Parts, base_crc: u32, label: str) -> List<u8> {
+    let patch = delta(base, current, base_crc)
+    let got = restore(base, patch, base_crc) else panic("{label}: restore returned none")
+    check(parts_equal(got, current), "{label}: restored Parts mismatch")
+    check(whole(got) == whole(current), "{label}: restored whole NBT mismatch")
+    return patch
+}
+
+// Builds a validly-framed, validly-CRC'd patch with arbitrary body bytes to test Pass 1 checks.
+fn seal_frame(magic: List<u8>, version: u8, base_crc: u32, body: List<u8>) -> List<u8> {
+    var out = List<u8>()
+    out.extend(magic)
+    out.push(version)
+    put_u32_le(mut out, base_crc)
+    out.extend(body)
+    let sum = crc32(out)
+    put_u32_le(mut out, sum)
+    return out
+}
+
+fn seal_v1(base_crc: u32, body: List<u8>) -> List<u8> {
+    return seal_frame([0x43, 0x53, 0x44, 0x4C], 1, base_crc, body)
+}
+
+fn test_whole_nbt() {
+    let parts = Parts {
+        rest: rest_bytes(3, -5, 12345),
+        sections: [section_payload(-4, 0x11, 32), section_payload(-3, 0x22, 32), section_payload(0, 0x33, 32)],
+    }
+    let assembled = whole(parts)
+    var at: usize = 0
+    var acc = Accounter.unlimited()
+    let parsed = match read_unnamed(assembled, mut at, mut acc) {
+        ok(tag) => tag,
+        err(e) => panic("whole(parts) did not parse as NBT: {e.exception}: {e.message}"),
+    }
+    check(at == assembled.len(), "whole(parts) must have no trailing bytes")
+    let expected = full_tag_for(3, -5, 12345, [-4, -3, 0], [0x11, 0x22, 0x33], 32)
+    check(parsed.java_equals(expected), "whole(parts) must equal directly serialized chunk NBT")
+
+    // Empty sections list must serialize as valid NBT TAG_List(End, 0).
+    let empty_secs = Parts { rest: rest_bytes(0, 0, 1), sections: [] }
+    let empty_bytes = whole(empty_secs)
+    var at2: usize = 0
+    var acc2 = Accounter.unlimited()
+    let parsed_empty = match read_unnamed(empty_bytes, mut at2, mut acc2) {
+        ok(tag) => tag,
+        err(e) => panic("whole(empty_secs) did not parse as NBT: {e.exception}: {e.message}"),
+    }
+    check(at2 == empty_bytes.len(), "whole(empty_secs) must have no trailing bytes")
+    let expected_empty = full_tag_for(0, 0, 1, [], [], 0)
+    check(parsed_empty.java_equals(expected_empty), "whole(empty_secs) must match empty sections Tag")
+
+    // Empty `rest` still assembles into valid NBT file form.
+    let no_rest = Parts { rest: [], sections: [section_payload(0, 0x55, 8)] }
+    let no_rest_bytes = whole(no_rest)
+    var at3: usize = 0
+    var acc3 = Accounter.unlimited()
+    let parsed_no_rest = match read_unnamed(no_rest_bytes, mut at3, mut acc3) {
+        ok(tag) => tag,
+        err(e) => panic("whole(no_rest) did not parse as NBT: {e.exception}: {e.message}"),
+    }
+    check(at3 == no_rest_bytes.len(), "whole(no_rest) must have no trailing bytes")
+    match parsed_no_rest {
+        Tag.Compound(fields) => check(fields.contains("sections"), "whole(no_rest) must have sections field"),
+        _ => panic("whole(no_rest) must be a root compound"),
+    }
+}
+
+fn test_roundtrips_and_multi_save() {
+    var base_secs = List<List<u8>>()
+    for i in 0..8 {
+        base_secs.push(section_payload(i8.wrap(i - 4), u8.wrap(0x10 + i), 256))
+    }
+    let base = Parts { rest: rest_bytes(10, -20, 100), sections: base_secs }
+    let base_whole = whole(base)
+    let base_crc = crc32(base_whole)
+
+    // Unchanged save: no literal section payloads, much smaller than whole.
+    let same_patch = check_roundtrip(base, base, base_crc, "unchanged")
+    check(same_patch.len() < base.rest.len() + 64, "unchanged patch should have tiny overhead")
+
+    // Save 1: bump LastUpdate and edit section 3.
+    var s1_secs = List<List<u8>>()
+    for s in base.sections {
+        s1_secs.push(s.copy())
+    }
+    s1_secs[3] = section_payload(-1, 0xAA, 256)
+    let save1 = Parts { rest: rest_bytes(10, -20, 200), sections: s1_secs }
+    let p1 = check_roundtrip(base, save1, base_crc, "save1 single changed section")
+    check(p1.len() < whole(save1).len() / 2, "single-section delta should be much smaller than whole")
+
+    // Save 2: edit sections 3 and 7, leave rest changed.
+    var s2_secs = List<List<u8>>()
+    for s in save1.sections {
+        s2_secs.push(s.copy())
+    }
+    s2_secs[7] = section_payload(3, 0xBB, 256)
+    let save2 = Parts { rest: rest_bytes(10, -20, 300), sections: s2_secs }
+    let p2 = check_roundtrip(base, save2, base_crc, "save2 two changed sections")
+
+    // Save 3: revert section 3 back to base, keep section 7 changed (proves no chaining).
+    var s3_secs = List<List<u8>>()
+    for s in base.sections {
+        s3_secs.push(s.copy())
+    }
+    s3_secs[7] = section_payload(3, 0xBB, 256)
+    let save3 = Parts { rest: rest_bytes(10, -20, 400), sections: s3_secs }
+    let p3 = check_roundtrip(base, save3, base_crc, "save3 reverted section 3")
+    check(p3.len() < p2.len(), "reverting section 3 to base should shrink patch")
+
+    // Save 4: all sections changed with different lengths.
+    var s4_secs = List<List<u8>>()
+    for i in 0usize..8 {
+        s4_secs.push(section_payload(i8.wrap(i) - 4, u8.wrap(0x80 + i), 32 + i * 7))
+    }
+    let save4 = Parts { rest: rest_bytes(10, -20, 500), sections: s4_secs }
+    let p4 = check_roundtrip(base, save4, base_crc, "save4 all changed")
+
+    // Out-of-order independent restores against the same immutable `base` (non-consuming).
+    check(parts_equal(restore(base, p4, base_crc)!, save4), "out-of-order restore save4")
+    check(parts_equal(restore(base, p1, base_crc)!, save1), "out-of-order restore save1")
+    check(parts_equal(restore(base, p3, base_crc)!, save3), "out-of-order restore save3")
+    check(parts_equal(restore(base, p2, base_crc)!, save2), "out-of-order restore save2")
+}
+
+fn test_insert_remove_reorder_and_empty() {
+    let a = section_payload(-2, 0x01, 128)
+    let b = section_payload(-1, 0x02, 128)
+    let c = section_payload(0, 0x03, 128)
+    let d = section_payload(1, 0x04, 128)
+    let x = section_payload(9, 0x99, 128)
+
+    let base = Parts {
+        rest: rest_bytes(1, 2, 10),
+        sections: [a.copy(), b.copy(), c.copy(), d.copy()],
+    }
+    let base_crc = crc32(whole(base))
+
+    // Insert at front, middle, end.
+    let inserted = Parts {
+        rest: rest_bytes(1, 2, 11),
+        sections: [x.copy(), a.copy(), b.copy(), x.copy(), c.copy(), d.copy()],
+    }
+    let ins_patch = check_roundtrip(base, inserted, base_crc, "insert sections")
+    // Four reused sections should not be emitted as 128-byte literals.
+    check(ins_patch.len() < inserted.rest.len() + x.len() * 2 + 80, "inserted patch must reuse shifted base sections")
+
+    // Remove from front and middle.
+    let removed = Parts {
+        rest: rest_bytes(1, 2, 12),
+        sections: [b.copy(), d.copy()],
+    }
+    let rem_patch = check_roundtrip(base, removed, base_crc, "remove sections")
+    check(rem_patch.len() < removed.rest.len() + 48, "removal patch must reuse remaining base sections")
+
+    // Reorder / reverse + duplicate base section.
+    let reordered = Parts {
+        rest: rest_bytes(1, 2, 13),
+        sections: [d.copy(), c.copy(), b.copy(), a.copy(), d.copy()],
+    }
+    let reo_patch = check_roundtrip(base, reordered, base_crc, "reorder and duplicate")
+    check(reo_patch.len() < reordered.rest.len() + 64, "reorder patch must reuse base sections without literals")
+
+    // Non-empty base -> empty current.
+    let to_empty = Parts { rest: rest_bytes(1, 2, 14), sections: [] }
+    _ = check_roundtrip(base, to_empty, base_crc, "non-empty to empty")
+
+    // Empty base -> non-empty current and empty -> empty.
+    let empty_base = Parts { rest: rest_bytes(1, 2, 0), sections: [] }
+    let empty_crc = crc32(whole(empty_base))
+    _ = check_roundtrip(empty_base, empty_base, empty_crc, "empty to empty")
+    _ = check_roundtrip(empty_base, base, empty_crc, "empty to non-empty")
+}
+
+fn test_validation_and_malformed() {
+    let base = Parts {
+        rest: rest_bytes(5, 6, 42),
+        sections: [section_payload(0, 0x11, 24), section_payload(1, 0x22, 24)],
+    }
+    let base_crc = crc32(whole(base))
+    let current = Parts {
+        rest: rest_bytes(5, 6, 43),
+        sections: [section_payload(0, 0x11, 24), section_payload(1, 0x77, 24)],
+    }
+    let valid_patch = delta(base, current, base_crc)
+
+    // Mismatched base hash.
+    check(restore(base, valid_patch, base_crc ^ 1u32) == none, "mismatched base_crc must fail")
+    let other_base = Parts {
+        rest: rest_bytes(5, 6, 999),
+        sections: [section_payload(0, 0x11, 24), section_payload(1, 0x22, 24)],
+    }
+    check(restore(other_base, valid_patch, crc32(whole(other_base))) == none, "different base must fail")
+
+    // Empty and every possible truncation length of a valid patch.
+    for n in 0..valid_patch.len() {
+        var cut = List<u8>()
+        for i in 0..n {
+            cut.push(valid_patch[i])
+        }
+        check(restore(base, cut, base_crc) == none, "truncation at {n} must fail")
+    }
+
+    // Trailing byte appended to a valid patch.
+    var extended = valid_patch.copy()
+    extended.push(0)
+    check(restore(base, extended, base_crc) == none, "trailing byte must fail")
+
+    // Single-bit flip at every byte offset of a valid patch.
+    for i in 0..valid_patch.len() {
+        var flipped = valid_patch.copy()
+        flipped[i] = flipped[i] ^ 0x01
+        check(restore(base, flipped, base_crc) == none, "bit flip at byte {i} must fail")
+    }
+
+    // Wrong magic and unsupported versions (even with valid CRC).
+    var empty_body = List<u8>()
+    put_u32_le(mut empty_body, 0)
+    put_u32_le(mut empty_body, 0)
+    check(restore(base, seal_frame([0x43, 0x53, 0x44, 0x58], 1, base_crc, empty_body), base_crc) == none, "bad magic must fail")
+    check(restore(base, seal_frame([0x43, 0x53, 0x44, 0x4C], 0, base_crc, empty_body), base_crc) == none, "version 0 must fail")
+    check(restore(base, seal_frame([0x43, 0x53, 0x44, 0x4C], 2, base_crc, empty_body), base_crc) == none, "version 2 must fail")
+    check(restore(base, seal_frame([0x43, 0x53, 0x44, 0x4C], 255, base_crc, empty_body), base_crc) == none, "version 255 must fail")
+
+    // Crafted valid-CRC frames testing Pass 1 bounds, overflow safety, and exact end checks:
+
+    // 1. Huge rest_len (0xFFFFFFFF): must reject without overflow or allocation.
+    var bad_rest_huge = List<u8>()
+    put_u32_le(mut bad_rest_huge, 0xFFFFFFFFu32)
+    put_u32_le(mut bad_rest_huge, 0)
+    check(restore(base, seal_v1(base_crc, bad_rest_huge), base_crc) == none, "u32::MAX rest_len must fail")
+
+    // 2. rest_len off by 1 past body_end (eats section_count).
+    var bad_rest_short = List<u8>()
+    put_u32_le(mut bad_rest_short, 5)
+    bad_rest_short.extend([10, 0, 0, 0])
+    check(restore(base, seal_v1(base_crc, bad_rest_short), base_crc) == none, "truncated rest must fail")
+
+    // 3. rest_len consumes entire body leaving no section_count.
+    var missing_sec_count = List<u8>()
+    put_u32_le(mut missing_sec_count, 4)
+    missing_sec_count.extend([10, 0, 0, 0])
+    check(restore(base, seal_v1(base_crc, missing_sec_count), base_crc) == none, "missing section_count must fail")
+
+    // 4. Huge section_count (0xFFFFFFFF): must reject in O(1) before looping/allocating.
+    var huge_count = List<u8>()
+    put_u32_le(mut huge_count, 0)
+    put_u32_le(mut huge_count, 0xFFFFFFFFu32)
+    check(restore(base, seal_v1(base_crc, huge_count), base_crc) == none, "u32::MAX section_count must fail")
+
+    // 5. section_count larger than remaining op bytes.
+    var too_many_secs = List<u8>()
+    put_u32_le(mut too_many_secs, 0)
+    put_u32_le(mut too_many_secs, 2)
+    too_many_secs.push(0)
+    check(restore(base, seal_v1(base_crc, too_many_secs), base_crc) == none, "truncated ops must fail")
+
+    // 6. OP_SAME past base.sections.len().
+    var same_oob = List<u8>()
+    put_u32_le(mut same_oob, 0)
+    put_u32_le(mut same_oob, 3)
+    same_oob.extend([0, 0, 0])
+    check(restore(base, seal_v1(base_crc, same_oob), base_crc) == none, "OP_SAME out of range must fail")
+
+    // 7. OP_BASE truncated index (only 2 bytes).
+    var base_trunc = List<u8>()
+    put_u32_le(mut base_trunc, 0)
+    put_u32_le(mut base_trunc, 1)
+    base_trunc.extend([1, 0, 0])
+    check(restore(base, seal_v1(base_crc, base_trunc), base_crc) == none, "truncated OP_BASE must fail")
+
+    // 8. OP_BASE index == base.sections.len() and 0xFFFFFFFF.
+    var base_oob = List<u8>()
+    put_u32_le(mut base_oob, 0)
+    put_u32_le(mut base_oob, 1)
+    base_oob.push(1)
+    put_u32_le(mut base_oob, 2)
+    check(restore(base, seal_v1(base_crc, base_oob), base_crc) == none, "OP_BASE == len must fail")
+
+    var base_max = List<u8>()
+    put_u32_le(mut base_max, 0)
+    put_u32_le(mut base_max, 1)
+    base_max.push(1)
+    put_u32_le(mut base_max, 0xFFFFFFFFu32)
+    check(restore(base, seal_v1(base_crc, base_max), base_crc) == none, "OP_BASE u32::MAX must fail")
+
+    // 9. OP_LITERAL truncated length, huge length (0xFFFFFFFF), and off-by-1 payload truncation.
+    var lit_trunc_len = List<u8>()
+    put_u32_le(mut lit_trunc_len, 0)
+    put_u32_le(mut lit_trunc_len, 1)
+    lit_trunc_len.extend([2, 1, 0])
+    check(restore(base, seal_v1(base_crc, lit_trunc_len), base_crc) == none, "truncated OP_LITERAL len must fail")
+
+    var lit_huge = List<u8>()
+    put_u32_le(mut lit_huge, 0)
+    put_u32_le(mut lit_huge, 1)
+    lit_huge.push(2)
+    put_u32_le(mut lit_huge, 0xFFFFFFFFu32)
+    check(restore(base, seal_v1(base_crc, lit_huge), base_crc) == none, "OP_LITERAL u32::MAX must fail")
+
+    var lit_short = List<u8>()
+    put_u32_le(mut lit_short, 0)
+    put_u32_le(mut lit_short, 1)
+    lit_short.push(2)
+    put_u32_le(mut lit_short, 4)
+    lit_short.extend([1, 2, 3])
+    check(restore(base, seal_v1(base_crc, lit_short), base_crc) == none, "truncated OP_LITERAL data must fail")
+
+    // 10. Unknown opcodes.
+    for bad_op in [3u8, 42u8, 255u8] {
+        var unk = List<u8>()
+        put_u32_le(mut unk, 0)
+        put_u32_le(mut unk, 1)
+        unk.push(bad_op)
+        check(restore(base, seal_v1(base_crc, unk), base_crc) == none, "unknown op {bad_op} must fail")
+    }
+
+    // 11. Trailing garbage bytes inside a valid-CRC frame.
+    var trailing = List<u8>()
+    put_u32_le(mut trailing, 4)
+    trailing.extend([10, 0, 0, 0])
+    put_u32_le(mut trailing, 1)
+    trailing.push(0)
+    trailing.push(0)
+    check(restore(base, seal_v1(base_crc, trailing), base_crc) == none, "trailing byte inside body must fail")
+
+    var trailing_empty = List<u8>()
+    put_u32_le(mut trailing_empty, 0)
+    put_u32_le(mut trailing_empty, 0)
+    trailing_empty.push(0x99)
+    check(restore(base, seal_v1(base_crc, trailing_empty), base_crc) == none, "trailing byte after 0 sections must fail")
+
+    // 12. OP_SAME against empty base must fail.
+    let empty_base = Parts { rest: rest_bytes(0, 0, 0), sections: [] }
+    let empty_crc = crc32(whole(empty_base))
+    var same_on_empty = List<u8>()
+    put_u32_le(mut same_on_empty, 0)
+    put_u32_le(mut same_on_empty, 1)
+    same_on_empty.push(0)
+    check(restore(empty_base, seal_v1(empty_crc, same_on_empty), empty_crc) == none, "OP_SAME on empty base must fail")
+
+    // 13. Zero-length rest and zero-length literal section roundtrip cleanly without panicking.
+    let zero_parts = Parts { rest: [], sections: [[]] }
+    let zero_patch = delta(empty_base, zero_parts, empty_crc)
+    let zero_got = restore(empty_base, zero_patch, empty_crc) else panic("zero-length roundtrip failed")
+    check(parts_equal(zero_got, zero_parts), "zero-length Parts must roundtrip")
+}
+
+fn test_expansion_limits() {
+    let large: List<u8> = [0; 65537]
+    let base = Parts { rest: [], sections: [large] }
+    let sum = crc32(whole(base))
+    var body = List<u8>()
+    put_u32_le(mut body, 0)
+    put_u32_le(mut body, 1024)
+    for _ in 0..1024 {
+        body.push(1)
+        put_u32_le(mut body, 0)
+    }
+    check(restore(base, seal_v1(sum, body), sum) == none, "oversized expanded data")
+    var many = List<u8>()
+    put_u32_le(mut many, 0)
+    put_u32_le(mut many, 1025)
+    for _ in 0..1025 {
+        many.push(2)
+        put_u32_le(mut many, 0)
+    }
+    check(restore(base, seal_v1(sum, many), sum) == none, "too many empty sections")
+}
+
+fn test_overworld_24_sections() {
+    var base_secs = List<List<u8>>()
+    for i in 0usize..24 {
+        base_secs.push(section_payload(i8.wrap(i) - 4, u8.wrap(i * 7 + 3), 2048))
+    }
+    let base = Parts { rest: rest_bytes(-12, 34, 1000), sections: base_secs }
+    let base_crc = crc32(whole(base))
+
+    var cur_secs = List<List<u8>>()
+    for s in base.sections {
+        cur_secs.push(s.copy())
+    }
+    cur_secs[12] = section_payload(8, 0xFE, 2048)
+    let cur = Parts { rest: rest_bytes(-12, 34, 1020), sections: cur_secs }
+    let patch = check_roundtrip(base, cur, base_crc, "24-section overworld 1-section edit")
+    // 23 unchanged 2 KiB sections must collapse to 1-byte OP_SAME entries.
+    check(patch.len() < cur.rest.len() + cur.sections[12].len() + 64, "24-section 1-edit patch must be compact")
+}
+
+pub fn main() {
+    test_whole_nbt()
+    test_roundtrips_and_multi_save()
+    test_insert_remove_reorder_and_empty()
+    test_validation_and_malformed()
+    test_expansion_limits()
+    test_overworld_24_sections()
+    println("ok")
+}

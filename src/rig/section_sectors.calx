@@ -1,0 +1,94 @@
+/// Scratch storage for one measurement, not a server world format. Two
+/// checksummed index slots cover 1,024 bases and their latest deltas. Append
+/// records in 256-byte units. No reclamation or crash recovery: each trial
+/// writes one base and one update per position, then reopens and verifies.
+module rig.section_sectors
+
+import server.log.{Entry}
+import std.bytes.{set_u32_le, u32_le}
+import std.fs.{File, create_new, open_read}
+import std.zlib.{crc32, crc32_range}
+import storage.region.{External, Stored, index_of, unpack}
+import world.pos.{ChunkPos}
+
+const UNIT: usize = 256
+const INDEX: usize = 1024 * 2 * 12 + UNIT
+const START: usize = 2 * INDEX
+const MAGIC: u32 = 0x31425343
+
+// Each 12-byte entry gives the byte offset, length and CRC of a framed record.
+fn entry(pos: ChunkPos, patch: bool) -> usize {
+    return 8 + (index_of(pos) * 2 + (if patch { 1usize } else { 0usize })) * 12
+}
+
+pub struct Sectors {
+    file: File
+    table: List<u8>
+    next: usize
+    pub generation: u32
+}
+
+impl Sectors {
+    pub fn create(path: String) -> Sectors {
+        var table: List<u8> = [0; INDEX]
+        set_u32_le(mut table, 0, MAGIC)
+        return Sectors { file: create_new(path, 0o600)!, table: table, next: START, generation: 0 }
+    }
+
+    pub fn write(mut self, batch: List<(ChunkPos, List<u8>)>, patch: bool) {
+        if batch.is_empty() { return }
+        var parts = List<(u64, List<u8>)>()
+        for (pos, data) in batch {
+            let slot = entry(pos, patch)
+            if u32_le(self.table, slot) != 0 { panic("duplicate benchmark record") }
+            if patch and u32_le(self.table, slot - 12) == 0 { panic("delta without a base") }
+            let padded = (data.len() + UNIT - 1) / UNIT * UNIT
+            if data.len() < 5 or self.next + padded > 0xFFFFFFFFusize { panic("invalid record size") }
+            set_u32_le(mut self.table, slot, u32.wrap(self.next))
+            set_u32_le(mut self.table, slot + 4, u32.wrap(data.len()))
+            set_u32_le(mut self.table, slot + 8, crc32(data))
+            var bytes = List<u8>()
+            bytes.reserve(padded)
+            bytes.extend(data)
+            while bytes.len() < padded { bytes.push(0) }
+            parts.push((u64(self.next), bytes))
+            self.next += padded
+        }
+        // Same two barriers per batch as RegionFile.write(sync=true).
+        self.file.write_parts(parts, true)!
+        self.generation += 1
+        set_u32_le(mut self.table, 4, self.generation)
+        let sum = crc32_range(self.table, 0, INDEX - 4)
+        set_u32_le(mut self.table, INDEX - 4, sum)
+        self.file.write_parts([(u64(self.generation % 2) * u64(INDEX), self.table.copy())], true)!
+    }
+
+    pub fn reopen(path: String, expected: u32) -> Sectors {
+        let file = open_read(path)!
+        let table = file.read_part(u64(expected % 2) * u64(INDEX), INDEX)!
+        if table.len() != INDEX or u32_le(table, 0) != MAGIC or u32_le(table, 4) != expected or crc32_range(table, 0, INDEX - 4) != u32_le(table, INDEX - 4) {
+            panic("wrong or damaged benchmark index")
+        }
+        let length = file.size()!
+        if length > 0xFFFFFFFFu64 { panic("oversized benchmark file") }
+        return Sectors { file: file, table: table, next: usize.wrap(length), generation: expected }
+    }
+
+    pub fn read(self, pos: ChunkPos, patch: bool, lines: mut List<Entry>) -> List<u8> {
+        let slot = entry(pos, patch)
+        let at = usize(u32_le(self.table, slot))
+        let n = usize(u32_le(self.table, slot + 4))
+        if at < START or at % UNIT != 0 or at > self.next or n < 5 or n > self.next - at {
+            panic("invalid benchmark extent")
+        }
+        let bytes = self.file.read_part(u64(at), n)!
+        if bytes.len() != n or crc32(bytes) != u32_le(self.table, slot + 8) { panic("damaged record") }
+        let stored = Stored { sectors: bytes, length: i64.wrap(n), external: External.None }
+        let raw = unpack(pos, stored, mut lines)! else panic("missing benchmark payload")
+        return raw
+    }
+
+    pub fn close(own self) {
+        self.file.close()!
+    }
+}

@@ -1,0 +1,256 @@
+/// Experimental chunk section-delta codec for scratch save benchmarks.
+///
+/// Splits a chunk's uncompressed NBT file form into `rest` (the root compound minus its
+/// `sections` list, including its closing TAG_End) and `sections` (each a section compound's
+/// payload, including its closing TAG_End). `delta` encodes `current` against one immutable
+/// `base` using exact byte comparisons with no chaining; `restore` validates the versioned
+/// frame, base ID, CRC-32, and all lengths/counts/bounds before allocating.
+module rig.section_delta
+
+import nbt.tag.{put_end, put_key, put_list_head}
+import std.bytes.{put_u32_le, u32_le}
+import std.zlib.{crc32, crc32_range}
+
+/// A chunk's uncompressed NBT split into its root compound without `sections` and each section's
+/// compound payload in order.
+pub struct Parts {
+    pub rest: List<u8>
+    pub sections: List<List<u8>>
+}
+
+// Versioned binary frame layout (all multi-byte integers little-endian):
+//   magic[4] = "CSDL" | version[1] = 1 | base_crc[4] |
+//   rest_len[4] | rest[rest_len] | section_count[4] | ops[...] |
+//   frame_crc32[4] (over bytes 0..len-4)
+//
+// Each op for output section `i` is:
+//   0 (OP_SAME):                    reuse `base.sections[i]`
+//   1 (OP_BASE):    base_idx[4]     reuse `base.sections[base_idx]`
+//   2 (OP_LITERAL): len[4] data[len] literal section compound payload
+const MAGIC_0: u8 = 0x43
+const MAGIC_1: u8 = 0x53
+const MAGIC_2: u8 = 0x44
+const MAGIC_3: u8 = 0x4C
+const VERSION: u8 = 1
+
+const OP_SAME: u8 = 0
+const OP_BASE: u8 = 1
+const OP_LITERAL: u8 = 2
+
+const HEADER_LEN: usize = 9
+const TRAILER_LEN: usize = 4
+// Header (9) + rest_len (4) + section_count (4) + frame_crc32 (4).
+const MIN_FRAME_LEN: usize = 21
+
+// Maximum counts representable without silent truncation.
+const MAX_U32: u64 = 4294967295
+const MAX_NBT_LIST_LEN: u64 = 2147483647
+// Scratch workload limits. Repeating references to one large base section
+// must not allow a small frame to expand into an unbounded allocation.
+const MAX_SECTIONS: usize = 1024
+const MAX_DECODED: usize = 64 * 1024 * 1024
+
+/// Assembles `parts` into valid full uncompressed NBT file form by appending a `TAG_List` named
+/// `"sections"` with compound items immediately before the root compound's closing `TAG_End`.
+pub fn whole(parts: Parts) -> List<u8> {
+    if u64(parts.sections.len()) > MAX_NBT_LIST_LEN {
+        panic("section_delta.whole: section count {parts.sections.len()} exceeds NBT i32 limit")
+    }
+    let has_rest = not parts.rest.is_empty()
+    // Reserve `parts.rest.len()` (before popping its trailing 0) so `extend` never reallocates.
+    // 11 bytes for put_key(9, "sections") + 5 bytes for put_list_head + 1 byte for root TAG_End.
+    var total: u64 = (if has_rest { u64(parts.rest.len()) } else { 3u64 }) + 17u64
+    for sec in parts.sections {
+        if u64(sec.len()) > 0x7FFF_FFFF_FFFF_FFFFu64 - total {
+            panic("section_delta.whole: total NBT size overflows")
+        }
+        total += u64(sec.len())
+    }
+    var out = List<u8>()
+    out.reserve(usize.wrap(total))
+    if not has_rest {
+        out.push(10)
+        out.push(0)
+        out.push(0)
+    } else {
+        out.extend(parts.rest)
+        if parts.rest[parts.rest.len() - 1] == 0 {
+            _ = out.pop()
+        }
+    }
+    put_key(mut out, 9, "sections")
+    put_list_head(mut out, if parts.sections.is_empty() { 0 } else { 10 }, parts.sections.len())
+    for sec in parts.sections {
+        out.extend(sec)
+    }
+    put_end(mut out)
+    return out
+}
+
+/// Encodes `current` against one immutable `base` (identified by `base_crc`, the CRC-32 of
+/// `whole(base)`) as a self-contained versioned delta frame. Always includes all of `current.rest`
+/// and only sections that do not exactly match a section in `base`.
+pub fn delta(base: Parts, current: Parts, base_crc: u32) -> List<u8> {
+    if current.sections.len() > MAX_SECTIONS or current.rest.len() > MAX_DECODED {
+        panic("chunk exceeds benchmark limits")
+    }
+    var remaining = MAX_DECODED - current.rest.len()
+    let rest_len = checked_u32(current.rest.len(), "rest")
+    let section_count = checked_u32(current.sections.len(), "section count")
+    var out = List<u8>()
+    // Reserve header + rest + section count + at least 1 op byte per section + trailer CRC.
+    out.reserve(usize.wrap(u64(MIN_FRAME_LEN) + u64(rest_len) + u64(section_count)))
+    out.push(MAGIC_0)
+    out.push(MAGIC_1)
+    out.push(MAGIC_2)
+    out.push(MAGIC_3)
+    out.push(VERSION)
+    put_u32_le(mut out, base_crc)
+    put_u32_le(mut out, rest_len)
+    out.extend(current.rest)
+    put_u32_le(mut out, section_count)
+    let base_len = base.sections.len()
+    for i in 0..current.sections.len() {
+        if current.sections[i].len() > remaining { panic("chunk exceeds benchmark limits") }
+        remaining -= current.sections[i].len()
+        if i < base_len and current.sections[i] == base.sections[i] {
+            out.push(OP_SAME)
+            continue
+        }
+        var matched: usize? = none
+        for j in 0..base_len {
+            if j != i and current.sections[i] == base.sections[j] {
+                matched = some(j)
+                break
+            }
+        }
+        if let idx = matched {
+            out.push(OP_BASE)
+            put_u32_le(mut out, checked_u32(idx, "base section index"))
+        } else {
+            out.push(OP_LITERAL)
+            put_u32_le(mut out, checked_u32(current.sections[i].len(), "section payload"))
+            out.extend(current.sections[i])
+        }
+    }
+    let sum = crc32(out)
+    put_u32_le(mut out, sum)
+    return out
+}
+
+/// Validates and applies `patch` to `base` (expecting `base_crc`), returning the reconstructed
+/// `Parts` or `none` if the frame fails magic, version, base ID, CRC-32, or structural checks.
+/// Validates all lengths, counts, ops, base indices, and exact frame end before allocating.
+pub fn restore(base: Parts, patch: List<u8>, base_crc: u32) -> Parts? {
+    if patch.len() < MIN_FRAME_LEN {
+        return none
+    }
+    if patch[0] != MAGIC_0 or patch[1] != MAGIC_1 or patch[2] != MAGIC_2 or patch[3] != MAGIC_3 {
+        return none
+    }
+    if patch[4] != VERSION {
+        return none
+    }
+    if u32_le(patch, 5) != base_crc {
+        return none
+    }
+    let body_end = patch.len() - TRAILER_LEN
+    if crc32_range(patch, 0, body_end) != u32_le(patch, body_end) {
+        return none
+    }
+
+    // Pass 1: validate the entire body without allocating.
+    var at = HEADER_LEN
+    if body_end - at < 4 {
+        return none
+    }
+    let rest_len = usize(u32_le(patch, at))
+    at += 4
+    if body_end - at < rest_len {
+        return none
+    }
+    let rest_start = at
+    at += rest_len
+
+    if body_end - at < 4 {
+        return none
+    }
+    let section_count = usize(u32_le(patch, at))
+    at += 4
+    // Every section op occupies at least 1 byte, so reject impossible counts in O(1).
+    if section_count > body_end - at or section_count > MAX_SECTIONS or rest_len > MAX_DECODED {
+        return none
+    }
+    var remaining = MAX_DECODED - rest_len
+    let ops_start = at
+    let base_len = base.sections.len()
+    for i in 0..section_count {
+        if body_end - at < 1 {
+            return none
+        }
+        let op = patch[at]
+        at += 1
+        if op == OP_SAME {
+            if i >= base_len or base.sections[i].len() > remaining {
+                return none
+            }
+            remaining -= base.sections[i].len()
+        } else if op == OP_BASE {
+            if body_end - at < 4 {
+                return none
+            }
+            let idx = usize(u32_le(patch, at))
+            at += 4
+            if idx >= base_len or base.sections[idx].len() > remaining {
+                return none
+            }
+            remaining -= base.sections[idx].len()
+        } else if op == OP_LITERAL {
+            if body_end - at < 4 {
+                return none
+            }
+            let sec_len = usize(u32_le(patch, at))
+            at += 4
+            if body_end - at < sec_len or sec_len > remaining {
+                return none
+            }
+            remaining -= sec_len
+            at += sec_len
+        } else {
+            return none
+        }
+    }
+    if at != body_end {
+        return none
+    }
+
+    // Pass 2: materialize `Parts` now that every slice and index is verified.
+    let rest = patch[rest_start..rest_start + rest_len].copy()
+    var sections = List<List<u8>>()
+    sections.reserve(section_count)
+    var pos = ops_start
+    for i in 0..section_count {
+        let op = patch[pos]
+        pos += 1
+        if op == OP_SAME {
+            sections.push(base.sections[i].copy())
+        } else if op == OP_BASE {
+            let idx = usize(u32_le(patch, pos))
+            pos += 4
+            sections.push(base.sections[idx].copy())
+        } else {
+            let sec_len = usize(u32_le(patch, pos))
+            pos += 4
+            sections.push(patch[pos..pos + sec_len].copy())
+            pos += sec_len
+        }
+    }
+    return some(Parts { rest: rest, sections: sections })
+}
+
+fn checked_u32(n: usize, what: str) -> u32 {
+    if u64(n) > MAX_U32 {
+        panic("section_delta: {what} ({n}) exceeds u32")
+    }
+    return u32.wrap(n)
+}

@@ -1,0 +1,253 @@
+/// Offline comparison of three ways to store a small edit after NBT encoding.
+/// The input is a read-only region image. All writes go to private temporary
+/// files. Nothing in the server opens the experimental overlay.
+///
+/// calx run --release src/rig/section_saves.calx REGION.mca 1024 6
+///
+/// Supply a trusted region with inline chunks. Up to 1024 eligible chunks
+/// are sampled in slot order. After one warmup, rotate the three writers
+/// each round. The clock covers delta construction, compression and synced
+/// writes, not loading, NBT serialization, base setup or readback. CSV sizes
+/// count the framed updates and the final logical size including the base.
+module rig.section_saves
+
+import nbt.tag.{Tag}
+import rig.section_delta.{Parts, delta, restore, whole}
+import rig.section_sectors.{Sectors}
+import server.log.{Entry}
+import std.env.{args}
+import std.fs.{make_dir, metadata, read, remove_dir_all, temp_dir}
+import std.time.{Instant}
+import std.zlib.{crc32}
+import storage.region.{Compression, RegionFile, encode_cached, file_name, index_of, stored_in, unpack}
+import storage.regions.{read_root}
+import world.pos.{ChunkPos}
+
+struct Sample {
+    pos: ChunkPos
+    base: Parts
+    edited: Parts
+    base_crc: u32
+    edited_bytes: List<u8>
+}
+
+// Change one block to the next existing palette entry. This is a storage
+// workload, not a game tick: no lighting or heightmap updates are simulated.
+fn edit(section: Tag) -> Tag? {
+    let Tag.Compound(fields) = section.copy() else return none
+    if not fields.contains("block_states") { return none }
+    let Tag.Compound(states) = fields["block_states"].copy() else return none
+    if not states.contains("palette") or not states.contains("data") { return none }
+    let Tag.List(palette) = states["palette"].copy() else return none
+    let Tag.LongArray(words) = states["data"].copy() else return none
+    if palette.len() < 2 or palette.len() > 4096 or words.is_empty() { return none }
+    var bits = 4usize
+    while (1usize << bits) < palette.len() { bits += 1 }
+    let mask = (1u64 << u64(bits)) - 1
+    let word = u64.wrap(words[0])
+    let old = usize.wrap(word & mask)
+    if old >= palette.len() { return none }
+    var changed = words
+    changed[0] = i64.wrap((word & ~mask) | u64((old + 1) % palette.len()))
+    var blocks = states
+    blocks.insert("data", Tag.LongArray(changed))
+    var result = fields
+    result.insert("block_states", Tag.Compound(blocks))
+    return some(Tag.Compound(result))
+}
+
+fn payload(t: Tag) -> List<u8> {
+    var bytes = List<u8>()
+    t.write_payload(mut bytes)
+    return bytes
+}
+
+fn rest(fields: JavaHashMap<String, Tag>) -> List<u8> {
+    var bytes = List<u8>()
+    Tag.Compound(fields.copy()).write_unnamed(mut bytes)
+    return bytes
+}
+
+fn sample(raw: List<u8>, slot: usize) -> Sample? {
+    let Tag.Compound(root) = read_root(raw)! else return none
+    if not root.contains("xPos") or not root.contains("zPos") or not root.contains("LastUpdate") { return none }
+    let x = root["xPos"].int_value() else return none
+    let z = root["zPos"].int_value() else return none
+    let tick = root["LastUpdate"].long_value() else return none
+    let pos = ChunkPos { x: x, z: z }
+    if index_of(pos) != slot { panic("chunk in the wrong slot: {slot}") }
+    var fields = root
+    let Tag.List(sections) = fields.remove("sections") else return none
+    var before = List<List<u8>>()
+    var after = List<List<u8>>()
+    var changed = false
+    for section in sections {
+        let Tag.Compound(_) = section else return none
+        let bytes = payload(section)
+        if not changed {
+            if let replacement = edit(section) {
+                before.push(bytes)
+                after.push(payload(replacement))
+                changed = true
+                continue
+            }
+        }
+        before.push(bytes.copy())
+        after.push(bytes)
+    }
+    if not changed { return none }
+    let base = Parts { rest: rest(fields), sections: before }
+    let original = whole(base)
+    if not read_root(original)!.java_equals(read_root(raw)!) {
+        panic("splitting the chunk changed its NBT at slot {slot}")
+    }
+    let base_crc = crc32(original)
+    fields.insert("LastUpdate", Tag.Long(tick + 1))
+    let edited = Parts { rest: rest(fields), sections: after }
+    let edited_bytes = whole(edited)
+    return some(Sample { pos: pos, base: base, edited: edited, base_crc: base_crc, edited_bytes: edited_bytes })
+}
+
+fn load(path: String, limit: usize) -> List<Sample> {
+    let image = read(path)!
+    if image.len() < 8192 { panic("missing Anvil header") }
+    var lines = List<Entry>()
+    var out = List<Sample>()
+    for slot in 0..1024usize {
+        let stored = stored_in(image, slot) else continue
+        let pos = ChunkPos { x: i32.wrap(slot % 32), z: i32.wrap(slot / 32) }
+        let raw = unpack(pos, stored, mut lines)! else panic("invalid slot {slot}")
+        if let item = sample(raw, slot) {
+            if not out.is_empty() and file_name(item.pos) != file_name(out[0].pos) {
+                panic("mixed regions")
+            }
+            out.push(item)
+            if out.len() == limit { break }
+        }
+    }
+    if out.is_empty() or not lines.is_empty() { panic("no usable chunks or input warnings") }
+    return out
+}
+
+struct ResultRow {
+    micros: u64
+    payload: usize
+    disk: u64
+}
+
+// All paths use the same compression, batch size and sync count.
+// Mode 0 seeds the base. Mode 1 replaces it. Mode 2 writes a separate overlay.
+fn write_batches(samples: List<Sample>, codec: Compression, mode: i32, flush: FnMut(List<(ChunkPos, List<u8>)>)) -> usize {
+    var scratch = List<u8>()
+    var batch = List<(ChunkPos, List<u8>)>()
+    var total = 0usize
+    for item in samples {
+        let bytes = if mode == 0 {
+            encode_cached(whole(item.base), codec, mut scratch)
+        } else if mode == 1 {
+            encode_cached(item.edited_bytes, codec, mut scratch)
+        } else {
+            encode_cached(delta(item.base, item.edited, item.base_crc), codec, mut scratch)
+        }
+        // External records live outside the region and would break disk accounting.
+        if bytes.len() > 255 * 4096 { panic("external record is not supported") }
+        total += bytes.len()
+        batch.push((item.pos, bytes))
+        if batch.len() == 128 {
+            flush(batch)
+            batch.clear()
+        }
+    }
+    if not batch.is_empty() { flush(batch) }
+    return total
+}
+
+fn verify(item: Sample, raw: List<u8>, patch: List<u8>) {
+    if raw != whole(item.base) { panic("base was modified") }
+    let rebuilt = restore(item.base, patch, crc32(raw)) else panic("rejected delta")
+    if whole(rebuilt) != item.edited_bytes { panic("delta mismatch") }
+}
+
+fn compact(samples: List<Sample>, codec: Compression) -> ResultRow {
+    let dir = temp_dir()!
+    let path = "{dir}/sectors"
+    var file = Sectors.create(path)
+    _ = write_batches(samples, codec, 0, |batch| { file.write(batch, false) })
+    let start = unsafe { Instant.now() }
+    let encoded = write_batches(samples, codec, 2, |batch| { file.write(batch, true) })
+    let elapsed = unsafe { Instant.now() }.nanos_since(start)
+    let generation = file.generation
+    file.close()
+    let disk = metadata(path)!.size
+    let saved = Sectors.reopen(path, generation)
+    var lines = List<Entry>()
+    for item in samples {
+        let raw = saved.read(item.pos, false, mut lines)
+        let patch = saved.read(item.pos, true, mut lines)
+        verify(item, raw, patch)
+    }
+    saved.close()
+    if not lines.is_empty() { panic("unexpected compact record warnings") }
+    remove_dir_all(dir)!
+    return ResultRow { micros: elapsed / 1000, payload: encoded, disk: disk }
+}
+
+fn measure(samples: List<Sample>, codec: Compression, overlay: bool) -> ResultRow {
+    let dir = temp_dir()!
+    let name = file_name(samples[0].pos)
+    let path = "{dir}/{name}"
+    let side = "{dir}/changes"
+    make_dir(side)!
+    var lines = List<Entry>()
+    var base = RegionFile.open(path, dir, mut lines)!
+    _ = write_batches(samples, codec, 0, |batch| { base.write(batch, 0, true, mut lines)! })
+    base.close()!
+    let folder = if overlay { side.copy() } else { dir.copy() }
+    let target = "{folder}/{name}"
+    var output = RegionFile.open(target, folder, mut lines)!
+    let start = unsafe { Instant.now() }
+    let encoded = write_batches(samples, codec, if overlay { 2 } else { 1 }, |batch| { output.write(batch, 1, true, mut lines)! })
+    let elapsed = unsafe { Instant.now() }.nanos_since(start)
+    output.close()!
+    let disk = metadata(path)!.size + (if overlay { metadata(target)!.size } else { 0 })
+    var saved = RegionFile.open(path, dir, mut lines)!
+    var patches = if overlay { some(RegionFile.open(target, folder, mut lines)!) } else { none }
+    for item in samples {
+        let raw = saved.read(item.pos, mut lines)! else panic("missing record")
+        if let file = patches {
+            let patch = file.read(item.pos, mut lines)! else panic("missing delta")
+            verify(item, raw, patch)
+        } else if raw != item.edited_bytes { panic("Anvil mismatch") }
+    }
+    saved.close()!
+    if let file = patches.take() {
+        var closed = file
+        closed.close()!
+    }
+    if not lines.is_empty() { panic("unexpected region file warnings") }
+    remove_dir_all(dir)!
+    return ResultRow { micros: elapsed / 1000, payload: encoded, disk: disk }
+}
+
+pub fn main() {
+    let argv = args()
+    if argv.len() != 3 { panic("usage: section_saves REGION.mca CHUNKS ROUNDS") }
+    let limit = usize.parse(argv[1]) else panic("expected chunk count")
+    let runs = usize.parse(argv[2]) else panic("expected round count")
+    if limit < 1 or limit > 1024 or runs < 1 { panic("invalid counts") }
+    let samples = load(argv[0], limit)
+    println("codec,round,mode,chunks,micros,encoded_bytes,region_bytes")
+    for codec in [Compression.Deflate, Compression.Lz4] {
+        let label = if codec == Compression.Deflate { "deflate" } else { "lz4" }
+        for round in 0..runs + 1 {
+            for order in 0..3usize {
+                let arm = (round + order) % 3
+                let row = if arm == 2 { compact(samples, codec) } else { measure(samples, codec, arm == 1) }
+                if round > 0 {
+                    let mode = if arm == 0 { "anvil" } else if arm == 1 { "overlay" } else { "sector" }
+                    println("{label},{round},{mode},{samples.len()},{row.micros},{row.payload},{row.disk}")
+                }
+            }
+        }
+    }
+}
