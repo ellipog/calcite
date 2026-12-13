@@ -23,6 +23,7 @@ import world.collision.{Aabb, CollisionBlocks}
 import world.crystal.{EndCrystal}
 import world.damage.{Aim, Damage}
 import world.drops.{SimpleDropOutcome, explosion_drops}
+import world.environment.{Kind as EnvKind, Reading as EnvReading, Value as EnvValue}
 import world.entities.{Entities, HANGING, Reached}
 import world.experience_orb.{ExperienceOrb}
 import world.explosion.{Calculator, Explosion, Interaction, Rays, blow_block_state, blow_blocks, collect_into, collect_simple_into, direction, knockback_multiplier, knockback_power, none_blown, pop_blown, reach_part, seen_percent, set_fires, trace_rays}
@@ -30,7 +31,7 @@ import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.item_entity.{ItemEntity}
 import world.level_writer.{UPDATE_ALL}
 import world.living.{ArmorStand, LivingFacts}
-import world.loot.{Loot}
+import world.loot.{LentAttribute, Loot, LootLoan}
 import world.menu.{count_of, same_components, with_count}
 import world.minecart.{Minecart}
 import world.movement.{MovementStates, Mover}
@@ -1360,6 +1361,121 @@ fn test_m1_replace_loot_invalidation(f: Facts, r: Registries) {
     println("PASS: M1 replace_loot(none) invalidates simple_drop_cache and fresh Loot reinstall rebuilds cleanly")
 }
 
+// Review 5 High 1 regression: when `loot_loan` carries a positional environment attribute
+// (e.g. `minecraft:gameplay/snow_golem_melts`, `by_biomes: true`), `give_lent_loot` issues a
+// `READ_BIOMES` request through `attribute_biome_at`, which can evict a 4-slot `ChunkReads`
+// entry and change subsequent `UNKNOWN` ticket queuing even when the broken block itself has a
+// simple drop table (dirt) or an empty drop table (glass).
+fn test_simple_drop_positional_biome_reads(f: Facts, r: Registries) {
+    let pos_loan = LootLoan {
+        attributes: [
+            LentAttribute {
+                dimension: EnvReading {
+                    name: String("minecraft:gameplay/snow_golem_melts"),
+                    kind: EnvKind.Boolean,
+                    value: EnvValue { flag: false },
+                    data: Tag.End,
+                },
+                positional: true,
+                biomes: [],
+                by_biomes: true,
+            },
+        ],
+    }
+    let nonpos_loan = LootLoan {
+        attributes: [
+            LentAttribute {
+                dimension: EnvReading {
+                    name: String("minecraft:gameplay/snow_golem_melts"),
+                    kind: EnvKind.Boolean,
+                    value: EnvValue { flag: false },
+                    data: Tag.End,
+                },
+                positional: false,
+                biomes: [],
+                by_biomes: false,
+            },
+        ],
+    }
+    let e = Explosion { x: 2.5, y: -56.5, z: 2.5, radius: 4.0f32, interaction: Interaction.DestroyWithDecay, calculator: Calculator.Plain }
+    for bname in ["dirt", "glass"] {
+        let state = named(f, bname)
+        var l_ref = make_level(f, r, 7301)
+        var l_opt = make_level(f, r, 7301)
+        _ = l_ref.set_block(2, -56, 2, state, UPDATE_ALL)
+        _ = l_opt.set_block(2, -56, 2, state, UPDATE_ALL)
+        l_ref.loot_loan = some(pos_loan.copy())
+        l_opt.loot_loan = some(pos_loan.copy())
+
+        // Preload ChunkReads so (1,0) sits in the oldest slot behind three other chunks, with
+        // (0,0) cached at READ_FULL (not READ_BIOMES).
+        for (cx, cz) in [(1, 0), (1, 1), (0, 1), (0, 0)] {
+            l_ref.preload_asked_chunk(cx, cz)
+            l_opt.preload_asked_chunk(cx, cz)
+        }
+        l_ref.clear_pending_chunk_tickets()
+        l_opt.clear_pending_chunk_tickets()
+        check(l_ref.asked_chunks_snapshot() == l_opt.asked_chunks_snapshot(), "High 1 ({bname}): pre-drop ChunkReads mismatch")
+
+        // Reference path: full explosion_drops (which calls give_lent_loot -> attribute_biome_at -> READ_BIOMES).
+        let ref_drops = explosion_drops(f, mut l_ref, state, 2, -56, 2, none, none, some(e.radius))
+        var ref_stacks = none_blown()
+        for s in ref_drops {
+            collect_into(l_ref, mut ref_stacks, s.copy(), BlockPos { x: 2, y: -56, z: 2 })
+        }
+        _ = l_ref.set_block_limited(2, -56, 2, f.ids.air_state, 3, 512)
+
+        // Optimized path: production blow_block_state (routes through simple_explosion_drop).
+        var opt_stacks = none_blown()
+        _ = blow_block_state(f, mut l_opt, e, BlockPos { x: 2, y: -56, z: 2 }, state, mut opt_stacks)
+
+        let ref_mid = l_ref.asked_chunks_snapshot()
+        let opt_mid = l_opt.asked_chunks_snapshot()
+        check(ref_mid == opt_mid, "High 1 ({bname}): post-drop ChunkReads slots/tickets diverged:\n  ref={ref_mid}\n  opt={opt_mid}")
+        check(not ref_mid.contains(",1:0:") and not ref_mid.contains("[1:0:"), "High 1 ({bname}): expected READ_BIOMES to evict (1,0) from 4-slot cache, got {ref_mid}")
+        check(ref_mid.contains("0:0:1"), "High 1 ({bname}): expected READ_BIOMES entry 0:0:1 in cache, got {ref_mid}")
+
+        // Reading (1,0) next must miss and queue an UNKNOWN ticket 1:0@33 in BOTH reference and optimized.
+        _ = l_ref.state(f, 16, -56, 0)!
+        _ = l_opt.state(f, 16, -56, 0)!
+        let ref_after = l_ref.asked_chunks_snapshot()
+        let opt_after = l_opt.asked_chunks_snapshot()
+        check(ref_after == opt_after, "High 1 ({bname}): post-read ChunkReads/UNKNOWN tickets diverged:\n  ref={ref_after}\n  opt={opt_after}")
+        check(ref_after.contains("1:0@33"), "High 1 ({bname}): expected pending UNKNOWN ticket 1:0@33 after eviction, got {ref_after}")
+
+        // Verify dropped items, heard events, and RNG state also match bit-for-bit.
+        pop_blown(mut l_ref, ref_stacks)
+        pop_blown(mut l_opt, opt_stacks)
+        let dr = l_ref.drop_stack_heard()
+        let do_ = l_opt.drop_stack_heard()
+        check(dr.len() == do_.len(), "High 1 ({bname}): dropped len opt={do_.len()} != ref={dr.len()}")
+        for i in 0..dr.len() {
+            let (d_ref, off_ref) = dr[i]
+            let (d_opt, off_opt) = do_[i]
+            check(drop_heard_entry_sig(d_ref.copy(), off_ref) == drop_heard_entry_sig(d_opt.copy(), off_opt), "High 1 ({bname}): dropped[{i}] diverged")
+        }
+        let hr = l_ref.take_heard()
+        let ho = l_opt.take_heard()
+        check(hr.len() == ho.len(), "High 1 ({bname}): heard len opt={ho.len()} != ref={hr.len()}")
+        for i in 0..hr.len() {
+            check(heard_summary(hr[i]) == heard_summary(ho[i]), "High 1 ({bname}): heard[{i}] diverged")
+        }
+        check(l_ref.next_int() == l_opt.next_int(), "High 1 ({bname}): level RNG diverged")
+    }
+
+    // Negative control: non-positional LootLoan (stock worlds) keeps the fast simple-drop path active.
+    var l_fast = make_level(f, r, 7302)
+    l_fast.loot_loan = some(nonpos_loan)
+    let dirt_block = f.block(named(f, "dirt"))
+    let fast_out = l_fast.roll_simple_explosion_drop(f, dirt_block, none)
+    let kept_fast = match fast_out {
+        SimpleDropOutcome.Item(id, max_s) => id == "minecraft:dirt" and max_s == 64,
+        _ => false,
+    }
+    check(kept_fast, "High 1 negative control: non-positional LootLoan unexpectedly disabled simple drop fast path")
+    println("PASS: High 1 positional biome-read fallback preserves 4-slot ChunkReads eviction and UNKNOWN ticket queuing (dirt & glass + non-positional fast path)")
+}
+
 // R1 regression: exact 4-slot ChunkReads eviction and pending UNKNOWN ticket parity.
 // Preload (0,0) as the oldest slot behind three unrelated chunks, then detonate at (0.5,40.5,8.5):
 // the first westward ray enters (-1,0) and evicts (0,0), so the next ray must miss on (0,0) and
@@ -2053,6 +2169,7 @@ pub fn main() {
     test_simple_drop_compiler_parity(f, r)
     test_h1_stack_merge_semantics_parity(f, r)
     test_m1_replace_loot_invalidation(f, r)
+    test_simple_drop_positional_biome_reads(f, r)
     test_b3_all_air_weaving_unit_parity(f, r)
     test_overlapping_chain_and_blocks_parity(f, r)
     test_entity_blast_candidates_and_order_parity(f)

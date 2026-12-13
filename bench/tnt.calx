@@ -22,7 +22,7 @@ module bench.tnt
 
 import std.cli.{cli}
 import std.env.{os, variable}
-import std.fs.{append_text, copy, current_dir, exists, is_file, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{append_text, copy, current_dir, exists, is_dir, is_file, list, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
 import std.io.{flush}
 import std.nbt.{Tag}
 import std.nbt.region.{RegionFile}
@@ -790,104 +790,141 @@ fn verify_arena_checked(dir: String, cx: i32, cz: i32, p: Preset, expected_live_
     var saved_item_count: i64 = 0
     var saved_tnt_entities: i64 = 0
     var entity_hash: u64 = 14695981039346656037u64
-    let ent_path = path.join(dir, "world/dimensions/minecraft/overworld/entities/r.0.0.mca")
-    if not is_file(ent_path.copy()) {
-        fail("tnt: missing saved entity region file: {ent_path}")
+    let ent_dir = path.join(dir, "world/dimensions/minecraft/overworld/entities")
+    if not is_dir(ent_dir.copy()) {
+        fail("tnt: missing saved entity region directory: {ent_dir}")
     }
-    let ereg = match RegionFile.open_read(ent_path.copy()) {
-        ok(r) => r,
-        err(e) => fail("tnt: opening entity region {ent_path}: {e}"),
+    let ent_names = match list(ent_dir.copy()) {
+        ok(names) => names,
+        err(e) => fail("tnt: listing entity region directory {ent_dir}: {e}"),
+    }
+    var ent_regions: List<(i32, i32, String)> = []
+    for name in ent_names {
+        let full_path = path.join(ent_dir.copy(), name.copy())
+        if not is_file(full_path.copy()) {
+            fail("tnt: unexpected non-file entry `{name}` in entity directory {ent_dir}")
+        }
+        let coords = parse_region_filename(name.copy()) else fail("tnt: unexpected filename `{name}` in entity directory {ent_dir}")
+        let (rx, rz) = coords
+        var ins = ent_regions.len()
+        while ins > 0 {
+            let (prx, prz, _) = ent_regions[ins - 1]
+            if prx < rx or (prx == rx and prz <= rz) {
+                break
+            }
+            ins -= 1
+        }
+        ent_regions.insert(ins, (rx, rz, name.copy()))
     }
     let erx = (cx >> 4) >> 5
     let erz = (cz >> 4) >> 5
-    let ec0x = erx * 32
-    let ec1x = ec0x + 31
-    let ec0z = erz * 32
-    let ec1z = ec0z + 31
-    // Walk all entity chunks in the arena's region in canonical (gx, gz) order (including
-    // border-ring chunks outside the forceload core where high-velocity items may land).
-    for gx in ec0x..(ec1x + 1) {
-        for gz in ec0z..(ec1z + 1) {
-            let chunk_opt = match ereg.read(gx, gz) {
-                ok(c) => c,
-                err(e) => fail("tnt: reading entity chunk ({gx}, {gz}): {e}"),
-            }
-            let chunk = chunk_opt else continue
-            let ent_tag = chunk.get("Entities") else fail("tnt: entity chunk ({gx}, {gz}) missing Entities tag")
-            let Tag.List(entities) = ent_tag else {
-                fail("tnt: entity chunk ({gx}, {gz}) Entities is not a Tag.List")
-            }
-            for e in entities {
-                let Tag.Compound(_) = e else {
-                    fail("tnt: entity in ({gx}, {gz}) is not a Tag.Compound")
+    var saw_timed_region = false
+    for (rx, rz, rname) in ent_regions {
+        let is_timed_region = rx == erx and rz == erz
+        if is_timed_region {
+            saw_timed_region = true
+        }
+        let rpath = path.join(ent_dir.copy(), rname.copy())
+        let ereg = match RegionFile.open_read(rpath.copy()) {
+            ok(r) => r,
+            err(e) => fail("tnt: opening entity region {rpath}: {e}"),
+        }
+        let ec0x = rx * 32
+        let ec1x = ec0x + 31
+        let ec0z = rz * 32
+        let ec1z = ec0z + 31
+        // Walk all entity chunks in every saved overworld entity region in canonical (gx, gz) order.
+        // Entities in the timed arena's region are validated and hashed; any entity saved outside
+        // the timed entity region fails closed.
+        for gx in ec0x..(ec1x + 1) {
+            for gz in ec0z..(ec1z + 1) {
+                let chunk_opt = match ereg.read(gx, gz) {
+                    ok(c) => c,
+                    err(e) => fail("tnt: reading entity chunk ({gx}, {gz}) in {rname}: {e}"),
                 }
-                let id_tag = e.get("id") else fail("tnt: entity in ({gx}, {gz}) missing id")
-                let Tag.String(kind) = id_tag else {
-                    fail("tnt: entity in ({gx}, {gz}) non-string id")
+                let chunk = chunk_opt else continue
+                let ent_tag = chunk.get("Entities") else fail("tnt: entity chunk ({gx}, {gz}) in {rname} missing Entities tag")
+                let Tag.List(entities) = ent_tag else {
+                    fail("tnt: entity chunk ({gx}, {gz}) in {rname} Entities is not a Tag.List")
                 }
-                let pos_tag = e.get("Pos") else fail("tnt: entity `{kind}` in ({gx}, {gz}) missing Pos")
-                let Tag.List(pos_items) = pos_tag else {
-                    fail("tnt: entity `{kind}` in ({gx}, {gz}) Pos is not a Tag.List")
-                }
-                if pos_items.len() != 3 {
-                    fail("tnt: entity `{kind}` in ({gx}, {gz}) Pos length {pos_items.len()} != 3")
-                }
-                var px = 0.0
-                var py = 0.0
-                var pz = 0.0
-                for axis in 0usize..3usize {
-                    let Tag.Double(v) = pos_items[axis] else {
-                        fail("tnt: entity `{kind}` in ({gx}, {gz}) Pos[{axis}] is not a Tag.Double")
+                for e in entities {
+                    let Tag.Compound(_) = e else {
+                        fail("tnt: entity in ({gx}, {gz}) in {rname} is not a Tag.Compound")
                     }
-                    if v.is_nan() or v.is_infinite() {
-                        fail("tnt: entity `{kind}` in ({gx}, {gz}) Pos[{axis}] is non-finite")
+                    let id_tag = e.get("id") else fail("tnt: entity in ({gx}, {gz}) in {rname} missing id")
+                    let Tag.String(kind) = id_tag else {
+                        fail("tnt: entity in ({gx}, {gz}) in {rname} non-string id")
                     }
-                    if axis == 0 {
-                        px = v
-                    } else if axis == 1 {
-                        py = v
+                    let pos_tag = e.get("Pos") else fail("tnt: entity `{kind}` in ({gx}, {gz}) in {rname} missing Pos")
+                    let Tag.List(pos_items) = pos_tag else {
+                        fail("tnt: entity `{kind}` in ({gx}, {gz}) in {rname} Pos is not a Tag.List")
+                    }
+                    if pos_items.len() != 3 {
+                        fail("tnt: entity `{kind}` in ({gx}, {gz}) in {rname} Pos length {pos_items.len()} != 3")
+                    }
+                    var px = 0.0
+                    var py = 0.0
+                    var pz = 0.0
+                    for axis in 0usize..3usize {
+                        let Tag.Double(v) = pos_items[axis] else {
+                            fail("tnt: entity `{kind}` in ({gx}, {gz}) in {rname} Pos[{axis}] is not a Tag.Double")
+                        }
+                        if v.is_nan() or v.is_infinite() {
+                            fail("tnt: entity `{kind}` in ({gx}, {gz}) in {rname} Pos[{axis}] is non-finite")
+                        }
+                        if axis == 0 {
+                            px = v
+                        } else if axis == 1 {
+                            py = v
+                        } else {
+                            pz = v
+                        }
+                    }
+                    let ecx = i32.saturate(px.floor()) >> 4
+                    let ecz = i32.saturate(pz.floor()) >> 4
+                    if ecx != gx or ecz != gz {
+                        fail("tnt: entity `{kind}` in chunk ({gx}, {gz}) in {rname} has out-of-chunk Pos=({px}, {py}, {pz})")
+                    }
+                    if not is_timed_region {
+                        fail("tnt: unexpected saved entity `{kind}` outside timed entity region r.{erx}.{erz}.mca in {rname} chunk ({gx}, {gz}) at Pos=({px}, {py}, {pz})")
+                    }
+                    if kind == "minecraft:tnt" {
+                        saved_tnt_entities += 1
+                    } else if kind == "minecraft:item" {
+                        saved_items += 1
+                        let item = e.get("Item") else fail("tnt: item entity in ({gx}, {gz}) missing Item compound")
+                        let Tag.Compound(_) = item else {
+                            fail("tnt: item entity in ({gx}, {gz}) Item is not a Tag.Compound")
+                        }
+                        let cnt_tag = item.get("count") else fail("tnt: item entity in ({gx}, {gz}) missing count")
+                        let cnt = cnt_tag.as_int() else fail("tnt: item entity in ({gx}, {gz}) non-int count")
+                        let iid_tag = item.get("id") else fail("tnt: item entity in ({gx}, {gz}) missing Item.id")
+                        let Tag.String(iid) = iid_tag else {
+                            fail("tnt: item entity in ({gx}, {gz}) non-string Item.id")
+                        }
+                        if cnt <= 0 or iid.is_empty() or not iid.contains(":") {
+                            fail("tnt: item entity in ({gx}, {gz}) malformed Item (id=`{iid}`, count={cnt})")
+                        }
+                        saved_item_count += cnt
+                        entity_hash = fnv_mix_str(entity_hash, iid)
+                        entity_hash = fnv_mix_u64(entity_hash, u64.wrap(cnt))
+                        entity_hash = fnv_mix_u64(entity_hash, px.to_bits())
+                        entity_hash = fnv_mix_u64(entity_hash, py.to_bits())
+                        entity_hash = fnv_mix_u64(entity_hash, pz.to_bits())
                     } else {
-                        pz = v
+                        fail("tnt: unexpected entity id `{kind}` in saved arena chunk ({gx}, {gz})")
                     }
-                }
-                let ecx = i32.saturate(px.floor()) >> 4
-                let ecz = i32.saturate(pz.floor()) >> 4
-                if ecx != gx or ecz != gz {
-                    fail("tnt: entity `{kind}` in chunk ({gx}, {gz}) has out-of-chunk Pos=({px}, {py}, {pz})")
-                }
-                if kind == "minecraft:tnt" {
-                    saved_tnt_entities += 1
-                } else if kind == "minecraft:item" {
-                    saved_items += 1
-                    let item = e.get("Item") else fail("tnt: item entity in ({gx}, {gz}) missing Item compound")
-                    let Tag.Compound(_) = item else {
-                        fail("tnt: item entity in ({gx}, {gz}) Item is not a Tag.Compound")
-                    }
-                    let cnt_tag = item.get("count") else fail("tnt: item entity in ({gx}, {gz}) missing count")
-                    let cnt = cnt_tag.as_int() else fail("tnt: item entity in ({gx}, {gz}) non-int count")
-                    let iid_tag = item.get("id") else fail("tnt: item entity in ({gx}, {gz}) missing Item.id")
-                    let Tag.String(iid) = iid_tag else {
-                        fail("tnt: item entity in ({gx}, {gz}) non-string Item.id")
-                    }
-                    if cnt <= 0 or iid.is_empty() or not iid.contains(":") {
-                        fail("tnt: item entity in ({gx}, {gz}) malformed Item (id=`{iid}`, count={cnt})")
-                    }
-                    saved_item_count += cnt
-                    entity_hash = fnv_mix_str(entity_hash, iid)
-                    entity_hash = fnv_mix_u64(entity_hash, u64.wrap(cnt))
-                    entity_hash = fnv_mix_u64(entity_hash, px.to_bits())
-                    entity_hash = fnv_mix_u64(entity_hash, py.to_bits())
-                    entity_hash = fnv_mix_u64(entity_hash, pz.to_bits())
-                } else {
-                    fail("tnt: unexpected entity id `{kind}` in saved arena chunk ({gx}, {gz})")
                 }
             }
         }
     }
+    if not saw_timed_region {
+        fail("tnt: missing timed entity region file r.{erx}.{erz}.mca in {ent_dir}")
+    }
 
     if let exp = expected_live_items {
         if saved_items != exp {
-            fail("tnt: saved item stack count ({saved_items}) != live arena item census ({exp}) in {ent_path}")
+            fail("tnt: saved item stack count ({saved_items}) != live arena item census ({exp}) in {ent_dir}")
         }
     }
 
@@ -910,6 +947,26 @@ fn verify_arena_checked(dir: String, cx: i32, cz: i32, p: Preset, expected_live_
         saved_tnt_entities: saved_tnt_entities,
         entity_hash: entity_hash,
     }
+}
+
+fn parse_region_filename(name: String) -> (i32, i32)? {
+    if not name.starts_with("r.") or not name.ends_with(".mca") {
+        return none
+    }
+    let body = name[2..(name.len() - 4)].copy()
+    var parts: List<String> = []
+    for part in body.split(".") {
+        parts.push(part.copy())
+    }
+    if parts.len() != 2 {
+        return none
+    }
+    let rx = i32.parse(parts[0].copy()) else return none
+    let rz = i32.parse(parts[1].copy()) else return none
+    if "r.{rx}.{rz}.mca" != name {
+        return none
+    }
+    return some((rx, rz))
 }
 
 fn verify_arena(dir: String, cx: i32, cz: i32, p: Preset, expected_live_items: i64?) -> ArenaOutcome {
@@ -938,61 +995,90 @@ struct TrialResult {
     outcome: ArenaOutcome
 }
 
-// Parse `--tick-times` samples and isolate the FINAL timed sprint's exact `window_ticks` ticks.
-// A `tick sprint W` command from frozen state executes:
-//   - row `run_start - 1`: pre-sprint command tick (unfreezes + runs T0, then sleeps to 50 ms period -> gap >= 5 ms)
-//   - rows `run_start .. run_start + W - 1`: the W timed back-to-back sprint ticks (gap < 5 ms; typically < 0.05 ms)
-//   - row `run_start + W`: sprint completion tick (`Sprinting.Done`, re-freezes and sleeps ~50 ms)
-// Only trailing single-tick frozen command runs (`run_len == 1`) after the sprint are skipped;
-// the very first multi-tick run encountered from the end MUST have exact length `W + 1` (never
-// searching past a fragmented final sprint to an earlier warmup or settling run), and its
-// window sum must agree with the server's reported `sprint_total_ms` within the 2-decimal MSPT
-// rounding bound (`0.005 * W + 0.5 ms`).
-fn parse_tick_times_samples(samples: List<(i64, i64)>, window_ticks: usize, sprint_total_ms: f64, label: String) -> (f64, f64, f64, f64, f64, usize) ! String {
-    if samples.len() < window_ticks + 2 {
-        fail("tnt: parsed {samples.len()} tick rows (< {window_ticks + 2}) from {label}")
-    }
-    let sleep_gap_ns: i64 = 5000000
-    var run_start: usize = 0
-    var found = false
-    var trailing_singles: usize = 0
-    var end = samples.len()
-    while end > 0 {
-        var start = end - 1
-        while start > 0 {
-            let (prev_at, prev_busy) = samples[start - 1]
-            let (cur_at, _) = samples[start]
-            if cur_at - prev_at - prev_busy >= sleep_gap_ns {
-                break
-            }
-            start -= 1
-        }
-        let run_len = end - start
-        if run_len == 1 {
-            trailing_singles += 1
-            if trailing_singles >= window_ticks {
-                fail("tnt: {trailing_singles} trailing single-tick runs in {label}; final sprint appears completely fragmented")
-            }
-            end = start
+// Parse `--tick-times` text and isolate the FINAL timed sprint's exact `window_ticks` ticks using
+// the explicit `#sprint-begin` / `#sprint-end` markers written by `src/calcite.calx` around ticks
+// where `network.sprint_tick(now)` returns true.
+//
+// Fails closed if:
+//   - markers are absent (refuses heuristic gap/sum inference on unmarked 2-column logs),
+//   - markers are nested, stray, or unclosed at EOF (never falls back to warmup/settling sprints),
+//   - any data row inside a sprint is malformed, has negative duration, or non-monotonic timestamps,
+//   - the final marked sprint does not have exact length `window_ticks`, or
+//   - the sum of the final marked sprint disagrees with `sprint_total_ms` beyond the 2-decimal
+//     MSPT rounding bound (`0.005 * window_ticks + 0.5 ms`).
+fn parse_tick_times_text(text: String, window_ticks: usize, sprint_total_ms: f64, label: String) -> (f64, f64, f64, f64, f64, usize) ! String {
+    var in_sprint = false
+    var cur_sprint: List<(i64, i64)> = []
+    var last_closed: List<(i64, i64)>? = none
+    var line_no: usize = 0
+    for line in text.lines() {
+        line_no += 1
+        let trimmed = line.trim()
+        if trimmed.is_empty() or trimmed.starts_with("tick") {
             continue
         }
-        if run_len != window_ticks + 1 {
-            fail("tnt: final multi-tick sprint run in {label} has {run_len} contiguous rows, expected {window_ticks + 1} (fragmented or wrong-length final sprint; refusing to substitute an earlier warmup/settling run)")
+        if trimmed == "#sprint-begin" {
+            if in_sprint {
+                fail("tnt: nested #sprint-begin at line {line_no} in {label}")
+            }
+            in_sprint = true
+            cur_sprint = []
+            continue
         }
-        if start == 0 {
-            fail("tnt: final sprint run in {label} has no preceding pre-sprint command tick")
+        if trimmed == "#sprint-end" {
+            if not in_sprint {
+                fail("tnt: stray #sprint-end without #sprint-begin at line {line_no} in {label}")
+            }
+            in_sprint = false
+            last_closed = some(cur_sprint)
+            cur_sprint = []
+            continue
         }
-        run_start = start
-        found = true
-        break
+        if trimmed.starts_with("#") {
+            continue
+        }
+        var cols: List<String> = []
+        if trimmed.contains(",") {
+            for part in trimmed.split(",") {
+                let t = part.trim()
+                if not t.is_empty() {
+                    cols.push(t)
+                }
+            }
+        } else {
+            for part in trimmed.split(" ") {
+                let t = part.trim()
+                if not t.is_empty() {
+                    cols.push(t)
+                }
+            }
+        }
+        if cols.len() != 2 {
+            fail("tnt: malformed --tick-times row at line {line_no} in {label}: `{trimmed}`")
+        }
+        let at = i64.parse(cols[0].copy()) else fail("tnt: non-integer timestamp at line {line_no} in {label}: `{trimmed}`")
+        let busy_ns = i64.parse(cols[1].copy()) else fail("tnt: non-integer busy_ns at line {line_no} in {label}: `{trimmed}`")
+        if busy_ns < 0 {
+            fail("tnt: negative busy_ns ({busy_ns}) at line {line_no} in {label}")
+        }
+        if in_sprint {
+            if not cur_sprint.is_empty() and at < cur_sprint[cur_sprint.len() - 1].0 {
+                fail("tnt: non-monotonic sprint timestamp at line {line_no} in {label}")
+            }
+            cur_sprint.push((at, busy_ns))
+        }
     }
-    if not found {
-        fail("tnt: could not locate final {window_ticks + 1}-row sprint run in {label} (total rows={samples.len()})")
+    if in_sprint {
+        fail("tnt: unclosed final #sprint-begin ({cur_sprint.len()} ticks before EOF) in {label}; refusing to substitute an earlier sprint")
+    }
+    let final_sprint = last_closed else fail("tnt: missing #sprint-begin / #sprint-end markers in {label}; refusing heuristic boundary inference")
+    if final_sprint.len() != window_ticks {
+        fail("tnt: final marked sprint in {label} has {final_sprint.len()} ticks, expected {window_ticks} (refusing to substitute an earlier warmup/settling sprint)")
     }
     var slice: List<f64> = []
     var sum_ms = 0.0
-    for idx in run_start..(run_start + window_ticks) {
-        let ms = f64.nearest(samples[idx].1) / 1.0e6
+    for (_, busy_ns) in final_sprint {
+        let ms = f64.nearest(busy_ns) / 1.0e6
         sum_ms += ms
         slice.push(ms)
     }
@@ -1017,37 +1103,7 @@ fn parse_tick_times_window(file_path: String, window_ticks: usize, sprint_total_
         ok(t) => t ?? die("tnt: empty --tick-times file: {file_path}"),
         err(e) => die("tnt: reading --tick-times file {file_path}: {e}"),
     }
-    var samples: List<(i64, i64)> = []
-    for line in text.lines() {
-        let trimmed = line.trim()
-        if trimmed.is_empty() or trimmed.starts_with("#") or trimmed.starts_with("tick") {
-            continue
-        }
-        var cols: List<String> = []
-        if trimmed.contains(",") {
-            for part in trimmed.split(",") {
-                let t = part.trim()
-                if not t.is_empty() {
-                    cols.push(t)
-                }
-            }
-        } else {
-            for part in trimmed.split(" ") {
-                let t = part.trim()
-                if not t.is_empty() {
-                    cols.push(t)
-                }
-            }
-        }
-        if cols.len() >= 2 {
-            if let at = i64.parse(cols[0].copy()) {
-                if let busy_ns = i64.parse(cols[1].copy()) {
-                    samples.push((at, busy_ns))
-                }
-            }
-        }
-    }
-    return match parse_tick_times_samples(samples, window_ticks, sprint_total_ms, file_path) {
+    return match parse_tick_times_text(text, window_ticks, sprint_total_ms, file_path) {
         ok(res) => res,
         err(msg) => die(msg),
     }
@@ -1152,9 +1208,9 @@ fn write_synthetic_arena(dir: String, p: Preset, sec_mode: i32, ent_mode: i32) {
     }
     reg.close()!
 
-    var ereg = RegionFile.open(path.join(ent_dir, "r.0.0.mca"))!
+    var ereg = RegionFile.open(path.join(ent_dir.copy(), "r.0.0.mca"))!
     var ents: List<Tag> = []
-    if ent_mode == 0 {
+    if ent_mode == 0 or ent_mode == 9 or ent_mode == 10 or ent_mode == 11 or ent_mode == 12 {
         ents.push(make_item_entity(String("minecraft:item"), 256.5, -38.0, 256.5, none))
         ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
     } else if ent_mode == 1 {
@@ -1185,24 +1241,50 @@ fn write_synthetic_arena(dir: String, p: Preset, sec_mode: i32, ent_mode: i32) {
         ereg.write(16, 16, Tag.Compound(echunk))!
     }
     ereg.close()!
+    if ent_mode == 9 {
+        // Escaped 3rd saved item outside r.0.0.mca in r.1.0.mca at (512.5, -38.0, 256.5) -> chunk (32, 16).
+        var extra_reg = RegionFile.open(path.join(ent_dir.copy(), "r.1.0.mca"))!
+        let extra_ents: List<Tag> = [make_item_entity(String("minecraft:item"), 512.5, -38.0, 256.5, none)]
+        var extra_chunk = LinkedMap<String, Tag>()
+        extra_chunk.insert(String("Entities"), Tag.List(extra_ents))
+        extra_reg.write(32, 16, Tag.Compound(extra_chunk))!
+        extra_reg.close()!
+    } else if ent_mode == 10 {
+        // Leftover TNT entity outside r.0.0.mca in r.1.0.mca at (512.5, -38.0, 256.5) -> chunk (32, 16).
+        var extra_reg = RegionFile.open(path.join(ent_dir.copy(), "r.1.0.mca"))!
+        let extra_ents: List<Tag> = [make_item_entity(String("minecraft:tnt"), 512.5, -38.0, 256.5, none)]
+        var extra_chunk = LinkedMap<String, Tag>()
+        extra_chunk.insert(String("Entities"), Tag.List(extra_ents))
+        extra_reg.write(32, 16, Tag.Compound(extra_chunk))!
+        extra_reg.close()!
+    } else if ent_mode == 11 {
+        // Cleared warmup entity region r.-1.0.mca containing only an empty Entities list (must be accepted).
+        var warm_reg = RegionFile.open(path.join(ent_dir.copy(), "r.-1.0.mca"))!
+        var warm_chunk = LinkedMap<String, Tag>()
+        warm_chunk.insert(String("Entities"), Tag.List([]))
+        warm_reg.write(-16, 16, Tag.Compound(warm_chunk))!
+        warm_reg.close()!
+    } else if ent_mode == 12 {
+        // Unexpected non-region filename in entities/ directory (must fail closed).
+        write_text(path.join(ent_dir, "bogus.mca"), String("bad"))!
+    }
 }
 
-fn push_synthetic_sprint(samples: mut List<(i64, i64)>, t_ref: mut i64, n_ticks: usize, busy_ns: i64, split_at: usize?) {
+fn push_marked_sprint(out: mut String, t_ref: mut i64, n_ticks: usize, busy_ns: i64, close_marker: bool) {
     // Pre-sprint command tick followed by 50 ms sleep.
-    samples.push((t_ref, 200000))
+    out.push_str("{t_ref} 200000\n")
     t_ref += 50200000
-    for i in 0usize..(n_ticks + 1) {
-        if let sp = split_at {
-            if i == sp {
-                // Inject a 20 ms scheduling gap mid-sprint.
-                t_ref += 20000000
-            }
-        }
-        samples.push((t_ref, busy_ns))
+    out.push_str("#sprint-begin\n")
+    for _ in 0usize..n_ticks {
+        out.push_str("{t_ref} {busy_ns}\n")
         t_ref += busy_ns + 50000
     }
-    // Post-sprint sleep before next command tick.
-    t_ref += 50000000
+    if close_marker {
+        out.push_str("#sprint-end\n")
+        // Sprint completion tick (non-sprint).
+        out.push_str("{t_ref} 200000\n")
+        t_ref += 50200000
+    }
 }
 
 fn make_selftest_root(dir_arg: String) -> String {
@@ -1236,20 +1318,20 @@ fn make_selftest_root(dir_arg: String) -> String {
 }
 
 fn run_self_tests(dir_arg: String) {
-    // 1. High #2 exact-window parser regressions (warmup + settling + timed sprints).
+    // 1. Explicit-marker exact-window parser regressions (warmup + settling + timed sprints).
     let w: usize = 100
 
-    // 1a. Valid stream: 100t warmup (80ms) + 100t settling (10ms) + 100t timed (118ms) + 4 trailing frozen ticks.
-    var valid_samples: List<(i64, i64)> = []
+    // 1a. Valid marked stream: 100t warmup (80ms) + 100t settling (10ms) + 100t timed (118ms) + 4 trailing frozen ticks.
+    var valid_text = String()
     var t: i64 = 1000000000
-    push_synthetic_sprint(mut valid_samples, mut t, w, 800000, none)
-    push_synthetic_sprint(mut valid_samples, mut t, w, 100000, none)
-    push_synthetic_sprint(mut valid_samples, mut t, w, 1180000, none)
+    push_marked_sprint(mut valid_text, mut t, w, 800000, true)
+    push_marked_sprint(mut valid_text, mut t, w, 100000, true)
+    push_marked_sprint(mut valid_text, mut t, w, 1180000, true)
     for _ in 0..4 {
-        valid_samples.push((t, 150000))
+        valid_text.push_str("{t} 150000\n")
         t += 50150000
     }
-    match parse_tick_times_samples(valid_samples.copy(), w, 118.0, String("valid")) {
+    match parse_tick_times_text(valid_text.copy(), w, 118.0, String("valid")) {
         ok((_, _, _, _, sm, n)) => {
             st_check(n == w, "valid stream count {n} != {w}")
             st_check((sm - 118.0).abs() < 0.01, "valid stream sum {sm} != 118.0")
@@ -1257,83 +1339,96 @@ fn run_self_tests(dir_arg: String) {
         err(e) => die("tnt --self-test FAIL: valid stream rejected: {e}"),
     }
 
-    // 1b. Interrupted final sprint (20 ms gap halfway through timed 100t sprint after valid warmup & settling):
-    // MUST FAIL instead of silently substituting the 10 ms settling sprint!
-    var split_samples: List<(i64, i64)> = []
-    var ts: i64 = 1000000000
-    push_synthetic_sprint(mut split_samples, mut ts, w, 800000, none)
-    push_synthetic_sprint(mut split_samples, mut ts, w, 100000, none)
-    push_synthetic_sprint(mut split_samples, mut ts, w, 1180000, some(50usize))
-    for _ in 0..4 {
-        split_samples.push((ts, 150000))
-        ts += 50150000
+    // 1b. Review 5 Medium #3 counterexample WITH explicit markers:
+    // 46.8 ms pre-sprint command tick + 3.2 ms gap + #sprint-begin + 99x10.0 ms + 46.0 ms + #sprint-end + 20 ms gap + completion.
+    // MUST isolate exact [10.0 x 99, 46.0] -> sum=1036.0 ms, max=46.0 ms (NEVER 1036.8 / 46.8 ms).
+    var marked_ce = String()
+    var tce: i64 = 1000000000
+    marked_ce.push_str("{tce} 200000\n")
+    tce += 50200000
+    // 46.8 ms pre-sprint command tick followed by 3.2 ms gap
+    marked_ce.push_str("{tce} 46800000\n")
+    tce += 50000000
+    marked_ce.push_str("#sprint-begin\n")
+    for _ in 0usize..(w - 1) {
+        marked_ce.push_str("{tce} 10000000\n")
+        tce += 10000000
     }
-    match parse_tick_times_samples(split_samples, w, 118.0, String("split-final")) {
-        ok((_, _, _, _, sm, _)) => die("tnt --self-test FAIL: interrupted final sprint was silently accepted with sum={sm}"),
+    marked_ce.push_str("{tce} 46000000\n")
+    tce += 66000000
+    marked_ce.push_str("#sprint-end\n")
+    marked_ce.push_str("{tce} 200000\n")
+    match parse_tick_times_text(marked_ce, w, 1036.0, String("marked-counterexample")) {
+        ok((_, _, _, mx, sm, n)) => {
+            st_check(n == w, "marked counterexample count {n} != {w}")
+            st_check((sm - 1036.0).abs() < 0.001, "marked counterexample shifted sum: got {sm}, expected 1036.0")
+            st_check((mx - 46.0).abs() < 0.001, "marked counterexample shifted max: got {mx}, expected 46.0")
+        },
+        err(e) => die("tnt --self-test FAIL: marked counterexample rejected: {e}"),
+    }
+
+    // 1c. Review 5 Medium #3 counterexample WITHOUT markers (unmarked 2-column file) MUST FAIL CLOSED.
+    var unmarked_ce = String()
+    var tun: i64 = 1000000000
+    unmarked_ce.push_str("{tun} 200000\n")
+    tun += 50200000
+    unmarked_ce.push_str("{tun} 46800000\n")
+    tun += 50000000
+    for _ in 0usize..(w - 1) {
+        unmarked_ce.push_str("{tun} 10000000\n")
+        tun += 10000000
+    }
+    unmarked_ce.push_str("{tun} 46000000\n")
+    tun += 66000000
+    unmarked_ce.push_str("{tun} 200000\n")
+    match parse_tick_times_text(unmarked_ce, w, 1036.0, String("unmarked-counterexample")) {
+        ok((_, _, _, mx, sm, _)) => die("tnt --self-test FAIL: unmarked shifted counterexample was accepted (sum={sm}, max={mx})"),
         err(_) => {},
     }
 
-    // 1c. Sum mismatch against sprint_total_ms MUST FAIL.
-    match parse_tick_times_samples(valid_samples, w, 250.0, String("sum-mismatch")) {
-        ok(_) => die("tnt --self-test FAIL: sum mismatch against sprint report was accepted"),
+    // 1d. Unclosed final #sprint-begin after valid warmup & settling sprints MUST FAIL CLOSED (never fall back).
+    var unclosed_text = String()
+    var tu: i64 = 1000000000
+    push_marked_sprint(mut unclosed_text, mut tu, w, 800000, true)
+    push_marked_sprint(mut unclosed_text, mut tu, w, 100000, true)
+    push_marked_sprint(mut unclosed_text, mut tu, 50, 1180000, false)
+    match parse_tick_times_text(unclosed_text, w, 118.0, String("unclosed-final")) {
+        ok((_, _, _, _, sm, _)) => die("tnt --self-test FAIL: unclosed final sprint fell back to earlier sprint with sum={sm}"),
         err(_) => {},
     }
 
-    // 1d. Completely fragmented final sprint (101 single ticks separated by 20 ms after valid 100t settling sprint) MUST FAIL.
-    var frag_samples: List<(i64, i64)> = []
-    var tf: i64 = 1000000000
-    push_synthetic_sprint(mut frag_samples, mut tf, w, 100000, none)
-    for _ in 0usize..(w + 5) {
-        frag_samples.push((tf, 1180000))
-        tf += 22000000
-    }
-    match parse_tick_times_samples(frag_samples, w, 118.0, String("all-single-final")) {
-        ok(_) => die("tnt --self-test FAIL: completely fragmented final sprint fell back to settling sprint"),
-        err(_) => {},
-    }
-
-    // 1e. Shifted window (Medium #2): 40 ms pre-sprint command tick + 10 ms gap + 100 timed ticks (10 ms each)
-    // + 20 ms gap before completion tick MUST FAIL (5 ms gap splits the pre-sprint tick AND tight tol rejects 1030 vs 1000 ms).
-    var shifted_samples: List<(i64, i64)> = []
+    // 1e. Wrong-length final marked sprint (W-1 rows) after valid warmup & settling MUST FAIL CLOSED.
+    var short_text = String()
     var tsh: i64 = 1000000000
-    shifted_samples.push((tsh, 200000))
-    tsh += 50200000
-    // 40 ms pre-sprint tick + 10 ms gap (frozen 20 TPS period = 50 ms)
-    shifted_samples.push((tsh, 40000000))
-    tsh += 50000000
-    // 100 timed ticks of 10 ms each
-    for _ in 0usize..w {
-        shifted_samples.push((tsh, 10000000))
-        tsh += 10050000
-    }
-    // 20 ms scheduling gap before completion tick
-    tsh += 20000000
-    shifted_samples.push((tsh, 200000))
-    match parse_tick_times_samples(shifted_samples, w, 1000.0, String("shifted-10ms-gap")) {
-        ok((_, _, _, _, sm, _)) => die("tnt --self-test FAIL: shifted 10ms-gap window accepted with sum={sm}"),
+    push_marked_sprint(mut short_text, mut tsh, w, 800000, true)
+    push_marked_sprint(mut short_text, mut tsh, w, 100000, true)
+    push_marked_sprint(mut short_text, mut tsh, w - 1, 1180000, true)
+    match parse_tick_times_text(short_text, w, 118.0, String("short-final")) {
+        ok((_, _, _, _, sm, _)) => die("tnt --self-test FAIL: short final sprint accepted with sum={sm}"),
         err(_) => {},
     }
 
-    // 1f. Tight sum cross-check (Medium #2): even with a <5 ms gap after a 40 ms pre-sprint tick,
-    // sum=1030 ms vs sprint_total=1000 ms (diff=30 ms > tol=1.0 ms) MUST FAIL.
-    var tight_samples: List<(i64, i64)> = []
-    var tti: i64 = 1000000000
-    tight_samples.push((tti, 200000))
-    tti += 50200000
-    tight_samples.push((tti, 40000000))
-    tti += 42000000
-    for _ in 0usize..w {
-        tight_samples.push((tti, 10000000))
-        tti += 10050000
-    }
-    tti += 20000000
-    tight_samples.push((tti, 200000))
-    match parse_tick_times_samples(tight_samples, w, 1000.0, String("shifted-tight-tol")) {
-        ok((_, _, _, _, sm, _)) => die("tnt --self-test FAIL: shifted window with 30 ms sum error accepted (sum={sm})"),
+    // 1f. Nested #sprint-begin MUST FAIL CLOSED.
+    let nested_text = String("1000 100\n#sprint-begin\n2000 100\n#sprint-begin\n3000 100\n#sprint-end\n")
+    match parse_tick_times_text(nested_text, 1, 0.0, String("nested-begin")) {
+        ok(_) => die("tnt --self-test FAIL: nested #sprint-begin accepted"),
         err(_) => {},
     }
 
-    // 2. Medium #5 & #4 saved-world Anvil verifier regressions (real synthetic .mca files).
+    // 1g. Stray #sprint-end MUST FAIL CLOSED.
+    let stray_text = String("1000 100\n#sprint-end\n2000 100\n")
+    match parse_tick_times_text(stray_text, 1, 0.0, String("stray-end")) {
+        ok(_) => die("tnt --self-test FAIL: stray #sprint-end accepted"),
+        err(_) => {},
+    }
+
+    // 1h. Sum mismatch against sprint_total_ms beyond 0.005*W + 0.5 ms MUST FAIL CLOSED.
+    match parse_tick_times_text(valid_text, w, 120.0, String("sum-mismatch")) {
+        ok(_) => die("tnt --self-test FAIL: sum mismatch against sprint report (2.0 ms > 1.0 ms tol) was accepted"),
+        err(_) => {},
+    }
+
+    // 2. Saved-world Anvil verifier regressions (real synthetic .mca files across all entity regions).
     let root = make_selftest_root(dir_arg)
     let p_small = preset_of(String("small"))
     let p_heavy = preset_of(String("heavy"))
@@ -1358,6 +1453,16 @@ fn run_self_tests(dir_arg: String) {
         },
     }
 
+    let d_empty_warm_ok = path.join(root.copy(), "empty-warmup-region-ok")
+    write_synthetic_arena(d_empty_warm_ok.copy(), p_small, 0, 11)
+    match verify_arena_checked(d_empty_warm_ok, TIMED_CX, TIMED_CZ, p_small, some(2i64)) {
+        ok(out) => st_check(out.saved_items == 2, "valid empty warmup region saved_items != 2"),
+        err(e) => {
+            match remove_dir_all(root) { ok => {}, err(_) => {} }
+            die("tnt --self-test FAIL: valid empty warmup entity region rejected: {e}")
+        },
+    }
+
     let neg_cases = [
         ("oob-unclipped-cell", false, 1, 0, some(2i64)),
         ("missing-pad-section", false, 2, 0, some(2i64)),
@@ -1372,6 +1477,9 @@ fn run_self_tests(dir_arg: String) {
         ("pos-inf", false, 0, 8, some(1i64)),
         ("pos-out-of-chunk", false, 0, 6, some(1i64)),
         ("missing-entity-chunk", false, 0, 7, some(2i64)),
+        ("escaped-item-outside-region", false, 0, 9, some(2i64)),
+        ("escaped-tnt-outside-region", false, 0, 10, some(2i64)),
+        ("bogus-entity-region-file", false, 0, 12, some(2i64)),
     ]
     for (name, use_heavy, smode, emode, exp_items) in neg_cases {
         let p_case = if use_heavy { p_heavy.copy() } else { p_small.copy() }
@@ -1386,7 +1494,7 @@ fn run_self_tests(dir_arg: String) {
         }
     }
     match remove_dir_all(root) { ok => {}, err(_) => {} }
-    println("PASS: bench/tnt --self-test (6 exact-window parser cases + 15 Anvil saved-world verifier cases)")
+    println("PASS: bench/tnt --self-test (8 explicit-marker parser cases + 19 Anvil saved-world verifier cases)")
 }
 
 @cli(name: "tnt")
