@@ -72,7 +72,7 @@ import std.http.server.{Response as Answer, Server}
 import std.crypto.{RsaKey}
 import std.hash.{Algorithm}
 import std.env.{os}
-import std.fs.{is_file, make_dir_all, read, remove_dir_all, rename, write}
+import std.fs.{is_file, make_dir_all, read, remove_dir_all, write}
 import std.net.{Net, Conn, Event}
 import std.process.{processors}
 import std.thread.{Task, sleep}
@@ -1773,7 +1773,12 @@ fn await_fetch(rig: mut Rig, clients: List<usize>, lines: mut List<String>, note
         if done >= 0 {
             assert(lines.len() == before, "more after the fetch: {lines}")
             done += 1
-            if done == 3 { return }
+            if done == 3 {
+                assert(lines.len() == 5, "fetch: {lines}")
+                let started = line_from(lines, String("started "))
+                check(line_from(lines, String("completed ")), started.replace("started ", "completed "))
+                return
+            }
         } else {
             for line in lines {
                 if line.starts_with("fetched ") { done = 0 }
@@ -1793,12 +1798,11 @@ fn line_from(lines: List<String>, start: String) -> String {
     return found[0].copy()
 }
 
-// A regional plugin command that starts a file read, run by the second player to join (CAL-1682),
-// who may run it as an operator or by the permission provider's vote. The read's callback runs
+// A regional plugin command run by the second player to join (CAL-1682), who may run it as
+// an operator or by the permission provider's vote. The fetch's callback runs
 // in the sender's region: it sees where they are and reaches only them, not a player in another
-// region. A sender who leaves and joins again before the read's result is in gets nothing in
+// region. A sender who leaves and joins again before the result is in gets nothing in
 // either session, and the callback reaches no one. Then the new session fetches as the first did.
-// The callback reads again until the note is there, so the test decides when the result comes.
 pub fn regional_command_io(host: own PluginHost, provider: bool, files: String) {
     let rx = Receiver<CapturePacket>()
     var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
@@ -1832,7 +1836,6 @@ pub fn regional_command_io(host: own PluginHost, provider: bool, files: String) 
 
     rig.send(alex, command("fetch"))
     await_fetch(mut rig, [steve, alex], mut lines, mut notes)
-    assert(lines.len() == 3, "fetch: {lines}")
     let sent = line_from(lines, String("fetch "))
     let old = sent.split(" ")[1].copy()
     check(sent, "fetch {old} at {spot}")
@@ -1841,15 +1844,17 @@ pub fn regional_command_io(host: own PluginHost, provider: bool, files: String) 
     assert(far.ends_with(denied), far)
     assert(notes == ["{alex} fetched note"], "fetched notes: {notes}")
 
-    // Hide the note until Alex rejoins. Rename it back atomically so a retry can't read a partial file.
-    let hidden = "{files}/note.hidden"
-    rename(note.copy(), hidden.copy())!
+    // Hold the original request across the disconnect and all three join ticks.
+    var service = Server.listen(0)!
+    service.log = false
     lines.clear()
     notes.clear()
-    rig.send(alex, command("fetch"))
+    rig.send(alex, command("fetch {service.port}"))
     rig.tick(50)
     plugin_lines(mut rig.server, "routes", mut lines)
-    assert(lines == ["fetch {old} at {spot}"], "fetch before leaving: {lines}")
+    assert(lines.len() == 2 and lines[0] == "fetch {old} at {spot}" and lines[1].starts_with("started "), "fetch before leaving: {lines}")
+    let held = service.next(5000) else panic("no request for the note: {lines}")
+    check(held.path, "/note")
     let conn = rig.clients[alex].conn
     rig.net.close(conn)
     rig.settle()
@@ -1857,9 +1862,11 @@ pub fn regional_command_io(host: own PluginHost, provider: bool, files: String) 
     let back = rig.join("Alex")
     _ = system_text(mut rig, steve)
     _ = system_text(mut rig, back)
-    rename(hidden, note)!
+    plugin_lines(mut rig.server, "routes", mut lines)
+    assert(lines.len() == 2, "callback before the response: {lines}")
+    service.respond(held, Answer.new(200, String("text/plain"), read(note)!))
     await_fetch(mut rig, [steve, back], mut lines, mut notes)
-    assert(lines.len() == 3, "after the return: {lines}")
+    service.shutdown(1000)
     check(line_from(lines, String("fetched note Steve ")), far)
     let returned = line_from(lines, String("fetched note Alex "))
     let fresh = returned.split(" ")[3].copy()
@@ -1879,7 +1886,6 @@ pub fn regional_command_io(host: own PluginHost, provider: bool, files: String) 
     notes.clear()
     rig.send(back, command("fetch"))
     await_fetch(mut rig, [steve, back], mut lines, mut notes)
-    assert(lines.len() == 3, "fetch again: {lines}")
     check(line_from(lines, String("fetch ")), "fetch {fresh} at {there}")
     check(line_from(lines, String("fetched note Alex ")), "fetched note Alex {fresh} at {there}")
     check(line_from(lines, String("fetched note Steve ")), far)
