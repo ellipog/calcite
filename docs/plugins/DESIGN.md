@@ -271,13 +271,45 @@ See [Packaging a native plugin](packaging.md) for commands to create and inspect
 ## 7. Official free plugin directory (`CAL-1574`)
 
 - **Free and open policy:** no paid plugins or paywalls on the official directory (`calcitemc.com` / `plugins.calcitemc.com`).
-- **No server-side plugin builds:** the directory service only serves the index, validates static uploads, and caches immutable blobs. Authors compile plugins themselves or use the official **Bring-Your-Own-CI (BYO-CI)** reusable GitHub Actions workflow.
-- **Serving architecture:** an index/API server with a local LRU blob cache backed by immutable content-addressed blob storage (`blobs/<sha256>.calcite`) behind a CDN (`Cache-Control: public, max-age=31536000, immutable`), with upload size limits, per-account rate limits, and storage caps enforced by the API. Content-addressed URLs (`plugins.calcitemc.com/blobs/<sha256>.calcite`) decouple clients from the underlying storage backend so storage can be migrated without breaking links or signatures.
+- **No server-side plugin builds:** authors compile plugins themselves or use the official **Bring-Your-Own-CI (BYO-CI)** reusable GitHub Actions workflow. The directory inspects uploads without executing them.
+- **Serving architecture:** only approved releases reach the public index/API, local LRU blob cache and CDN. Immutable content-addressed URLs (`plugins.calcitemc.com/blobs/<sha256>.calcite`, `Cache-Control: public, max-age=31536000, immutable`) let storage move without breaking links or signatures. The API enforces upload size limits, per-account rate limits and storage caps.
 - **Trust, static inspection, and BYO-CI provenance:**
-  - Every uploaded archive is statically parsed (never executed), SHA-256 hashed, and Ed25519 signed by the directory (verified via `std.crypto` in `updater.calx`).
+  - The directory parses each uploaded archive without executing it and computes its SHA-256. The review key is the plugin ID, the literal `version` string from `plugin.toml` and that SHA-256, all read from the inspected bundle rather than the uploader's claims. Each upload is staged as **pending**.
+  - Approval comes before signing. Only after an admin approves the exact key does the directory sign the release's entry with Ed25519 (over the RFC 8785 canonical entry, whose `approval` block carries the ID, version and SHA-256) and publish it. `updater.calx` will verify that signature via `std.crypto` and hash the downloaded `blobs/<sha256>.calcite` against the signed digest.
   - Upload inspection badges every release as `WASM Sandboxed`, `Safe Native Calx` (`--plugin --safe-only`), or `Trusted Native` (`unsafe`/`extern`).
-  - Official reusable GitHub Actions workflow compiles all 5 native platform targets (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-arm64`) + `plugin.wasm` on the author's own CI runners and publishes via **GitHub OIDC Trusted Publishing** (no static API keys) with cryptographic commit/workflow provenance (`Verified CI Build` badge). Manual CLI/web uploads are also supported.
+  - The reusable GitHub Actions workflow compiles all 5 native platform targets (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-arm64`) + `plugin.wasm` on the author's own CI runners and submits via **GitHub OIDC Trusted Publishing** (no static API keys) with cryptographic commit/workflow provenance (`Verified CI Build` badge). CI and manual CLI/web uploads enter the same review queue. Neither the submission route, a badge nor CI provenance counts as approval.
 - **Custom indexes:** `updater.calx` defaults to the official directory while supporting custom self-hosted indexes and direct GitHub Releases URLs (still SHA-256 verified) for private servers and plugin development.
+
+### Mod Ports
+
+The **Mod Ports** tab lists community-submitted server-side Calcite plugins maintained outside Calcite core. Each release lists the combinations of versions it supports (one `compatibility` row each in [`entry-v1.schema.json`](../../plugins/directory/entry-v1.schema.json)), not separate lists that imply every combination works:
+
+| Who installs it | What each row specifies |
+| --- | --- |
+| Server owner | Minecraft version and protocol, Calcite version, and required server plugins and their versions. |
+| Player | The original client mod and its version, the loader and its version (Fabric, Forge, NeoForge, etc.), and required client dependencies and their versions, or `no_client_install`. |
+
+Link to the original project's Modrinth, CurseForge or official page, never to a client download. Do not rehost client JARs or assets. Credit the original authors and port maintainers separately. Show the license or permission basis, with supporting evidence for admin review kept out of the public entry. Label ports **unofficial** unless the original project confirms official status. Store approval and build provenance do not imply upstream endorsement.
+
+### Admin review and release checks (G7.8)
+
+One admin panel covers **all plugins**, including Mod Ports. Admins inspect the submitted version, artifact hash, compatibility, capabilities, provenance and rights information, then **approve** or **reject** that submission. Every initial release, update and replacement upload starts **pending**. Approval applies only to the reviewed plugin ID, literal version and SHA-256, and each digest gets one decision. Changing the version or the bytes needs a new decision, even for a previously approved author.
+
+Approved is not yet public. Publication is a separate step that checks the staged bytes still match the approved key. Installs and auto-updates pick only published, approved releases. A pending or rejected update leaves the last approved release in place for new installs and update checks, and an auto-update only moves forward from a known publication, never back.
+
+G7.8 exercises these cases for a regular plugin and a port, from both manual and CI submissions:
+
+1. Leave a first release pending, then reject it. Neither state exposes it in public listings, the signed index, direct store downloads, installs (including pinned versions or dependencies) or auto-update.
+2. Approve a release and submit an update. While the update is pending and after rejection, it stays private and the last approved release remains available to new installs and update checks.
+3. Resubmit changed bytes under the same version. The old decision cannot authorize the new digest. Only explicit approval of the exact new release can make it eligible. A trust badge, CI attestation or `--force` cannot bypass review.
+
+### On main today
+
+The local building blocks are in place. The directory service, admin panel, signing, CDN, BYO-CI workflow and `/update --plugins` are not built yet, and G7.8 is open.
+
+- `src/plugin/directory_review.calx` derives the review key from an inspected bundle and counts a release as approved only when exactly one trusted manual decision matches its ID, literal version and SHA-256.
+- `src/plugin/directory_store.calx` is a local store with private `staging/`, public `blobs/` and a SQLite catalog. Uploads stage as pending, a digest is decided once from pending, and only an approved digest whose bytes still match is published. Install and update candidates and downloads come only from published approved rows, with the bytes checked again. A failed check keeps the installed release instead of falling back to older bytes.
+- `src/plugin/directory_entry.calx` checks a public entry against its bundle and the manual decision. [`plugins/directory/entry-v1.schema.json`](../../plugins/directory/entry-v1.schema.json) fixes the entry shape, including `approval.decision = "manually_approved"`, the Mod Ports fields and the signature format. Its examples carry placeholder hashes and signatures.
 
 ## 8. Integration with all existing Calcite features (`CAL-1570`)
 
@@ -327,7 +359,7 @@ When plugins are present, the child waits for the handoff before loading them. T
   - `calcite`: [CAL-1569](https://acta.aaenz.no/aaen-studios/calcite#CAL-1569) (Network/Virtual/Auth providers, custom archetypes/GUIs/dialogs, inter-plugin services/events)
   - `calcite`: [CAL-1570](https://acta.aaenz.no/aaen-studios/calcite#CAL-1570) (Hot reload, hot restarts, `/update` & `/upgrade`, profiler/viewer, RPC/Query/dashboard/i18n)
   - `calcite`: [CAL-1571](https://acta.aaenz.no/aaen-studios/calcite#CAL-1571) (Wasmtime sidecar runtime + worker `Store` pools + Native-WASM interop)
-  - `infra`: [CAL-1574](https://acta.aaenz.no/aaen-studios/calcite#CAL-1574) (Free official Calcite plugin directory, content-addressed blob storage/CDN, signing, and BYO-CI OIDC publishing)
+  - `infra`: [CAL-1574](https://acta.aaenz.no/aaen-studios/calcite#CAL-1574) (Free official Calcite plugin directory, content-addressed blob storage/CDN, admin review of exact releases before signing, Mod Ports, and BYO-CI OIDC submission)
 - **World storage track (`P7.13f`, design in [CAL-1715](https://acta.aaenz.no/aaen-studios/calcite#CAL-1715), split from CAL-1567):**
   - `calcite`: [CAL-1716](https://acta.aaenz.no/aaen-studios/calcite#CAL-1716) (P0 pinned providers and crash recovery), then [CAL-1717](https://acta.aaenz.no/aaen-studios/calcite#CAL-1717) (P1 lossless section deltas and bounded I/O); both feed G7.9
   - `calcite`: [CAL-1718](https://acta.aaenz.no/aaen-studios/calcite#CAL-1718) (P2 conversion, maintenance and profiling, before a production recommendation) and [CAL-1719](https://acta.aaenz.no/aaen-studios/calcite#CAL-1719) (P3 optional snapshots and clones); not gates
