@@ -154,15 +154,16 @@ impl Loot {
                 })
             }
         }
+        var loot = Loot { registries: registries, items: items, enchanting: enchanting, cooking: cooking, brewing: brewing, places: places, names: names, decoded_tables: decoded_tables, decoded_predicates: decoded_predicates, simple_drops: List<SimpleBlockDrop?>() }
         var simple_drops = List<SimpleBlockDrop?>()
-        simple_drops.reserve(decoded_tables.len())
-        for dt in decoded_tables {
+        simple_drops.reserve(loot.decoded_tables.len())
+        for dt in loot.decoded_tables {
             simple_drops.push(match dt {
-                some(t) => compile_simple_drop(items, t),
+                some(t) => compile_simple_drop(loot, t),
                 none => none,
             })
         }
-        var loot = Loot { registries: registries, items: items, enchanting: enchanting, cooking: cooking, brewing: brewing, places: places, names: names, decoded_tables: decoded_tables, decoded_predicates: decoded_predicates, simple_drops: simple_drops }
+        loot.simple_drops = simple_drops
         var asks = Asks()
         var seen = List<String>()
         for r in loot.enchanting.requirements {
@@ -9286,46 +9287,55 @@ fn is_explosion_decay_mod(t: Tag) -> bool {
     }
 }
 
-fn is_false_without_tool(items: ItemCodecs, t: Tag) -> bool {
-    let Tag.Compound(m) = t else return false
-    let kind = text_of(m, "type")
-    if kind == "minecraft:all_of" and m.contains("terms") {
-        if let Tag.List(terms) = m["terms"] {
-            if not terms.is_empty() {
-                return is_false_without_tool(items, terms[0])
-            }
-        }
-        return false
-    }
-    if kind != "minecraft:match_tool" or not m.contains("predicate") {
-        return false
-    }
-    let Tag.Compound(pred) = m["predicate"] else return false
-    if pred.contains("items") {
-        let air_id = items.builtin_id("item", String("minecraft:air")) ?? -1
-        if not items.holder_set_has("item", pred["items"], air_id) {
-            return true
-        }
-    }
-    if pred.contains("components") {
-        if let Tag.Compound(exact) = pred["components"] {
-            if not exact.is_empty() {
+fn is_false_without_tool(loot: Loot, t: Tag, visited: mut List<String>) -> bool {
+    match t {
+        Tag.Str(id) => {
+            if visited.contains(id) {
                 return true
             }
-        }
-    }
-    if pred.contains("predicates") {
-        if let Tag.Compound(partial) = pred["predicates"] {
-            if partial.len() == 1 and partial.contains("minecraft:enchantments") {
-                if let Tag.List(each) = partial["minecraft:enchantments"] {
-                    if not each.is_empty() {
-                        return true
+            let named = loot.entry(PREDICATES, id.copy()) else return true
+            visited.push(id.copy())
+            let res = is_false_without_tool(loot, named, mut visited)
+            _ = visited.pop()
+            return res
+        },
+        Tag.Compound(m) => {
+            let kind = text_of(m, "type")
+            if kind == "minecraft:all_of" {
+                if not m.contains("terms") {
+                    return false
+                }
+                let terms = loot.holders_in(PREDICATES, m["terms"].copy())
+                if not terms.is_empty() {
+                    return is_false_without_tool(loot, terms[0], mut visited)
+                }
+                return false
+            }
+            if kind == "minecraft:any_of" {
+                if not m.contains("terms") {
+                    return true
+                }
+                let terms = loot.holders_in(PREDICATES, m["terms"].copy())
+                for term in terms {
+                    if not is_false_without_tool(loot, term, mut visited) {
+                        return false
                     }
                 }
+                return true
             }
-        }
+            if kind != "minecraft:match_tool" or not m.contains("predicate") {
+                return false
+            }
+            var roll = Roll { missing: List<String>(), visited: List<String>() }
+            let matched = item_matches(loot, mut roll, m["predicate"], none)
+            let ok_throw = match roll.thrown {
+                none => true,
+                some(_) => false,
+            }
+            return not matched and roll.missing.is_empty() and ok_throw
+        },
+        _ => return false,
     }
-    return false
 }
 
 fn parse_simple_item_entry(items: ItemCodecs, em: JavaHashMap<String, Tag>, pool_survives: bool, requires_no_tool: bool, seq: String?) -> SimpleBlockDrop? {
@@ -9361,7 +9371,7 @@ fn parse_simple_item_entry(items: ItemCodecs, em: JavaHashMap<String, Tag>, pool
     return some(SimpleBlockDrop { empty: false, item_id: item_id, max_stack: max_stack, survives: survives, requires_no_tool: requires_no_tool, seq: seq.copy() })
 }
 
-fn compile_simple_drop(items: ItemCodecs, table: Tag) -> SimpleBlockDrop? {
+fn compile_simple_drop(loot: Loot, table: Tag) -> SimpleBlockDrop? {
     let Tag.Compound(m) = table else return none
     if m.contains("modifier") {
         return none
@@ -9411,7 +9421,7 @@ fn compile_simple_drop(items: ItemCodecs, table: Tag) -> SimpleBlockDrop? {
     let Tag.Compound(em) = entries[0] else return none
     let ekind = text_of(em, "type")
     if ekind == "minecraft:item" {
-        return parse_simple_item_entry(items, em, pool_survives, false, seq)
+        return parse_simple_item_entry(loot.items, em, pool_survives, false, seq)
     }
     if ekind == "minecraft:alternatives" {
         if em.contains("condition") or em.contains("modifier") or not em.contains("children") {
@@ -9422,11 +9432,12 @@ fn compile_simple_drop(items: ItemCodecs, table: Tag) -> SimpleBlockDrop? {
             return none
         }
         let Tag.Compound(c0) = children[0] else return none
-        if not c0.contains("condition") or not is_false_without_tool(items, c0["condition"]) {
+        var visited = List<String>()
+        if not c0.contains("condition") or not is_false_without_tool(loot, c0["condition"], mut visited) {
             return none
         }
         let Tag.Compound(c1) = children[1] else return none
-        return parse_simple_item_entry(items, c1, pool_survives, true, seq)
+        return parse_simple_item_entry(loot.items, c1, pool_survives, true, seq)
     }
     return none
 }
