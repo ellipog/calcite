@@ -1626,6 +1626,289 @@ fn changed_tree(rig: mut Rig, client: usize) -> ClientboundCommands {
     }
 }
 
+fn vanilla_suggestions(rig: mut Rig, client: usize) {
+    rig.send(client, play(ServerboundCommandSuggestion { request: 16, command: "/t" }))
+    let got = rig.next(client)
+    check(got.name, "command_suggestions")
+    var reader = Reader.new(got.body)
+    let options = ClientboundCommandSuggestions.read(mut reader)!
+    assert(options.request == 16 and options.start == 1 and options.length == 1)
+    check(options.suggestions.map(|s| s.text.copy()).join(" "), "tag team teammsg teleport tell tellraw test tick time title tm tp transfer trigger")
+}
+
+pub fn registered_resources(host: own PluginHost, world: own World) {
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    let net = Net.new()!
+    var server = new_server_in(Link.live(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    server.set_access(access)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
+    let steve = rig.join("Steve")
+    rig.clients[steve].drain()
+    for root in ["lookup", "routes:lookup"] {
+        if root == "routes:lookup" {
+            rig.server.rcon("reload")
+            rig.tick(50)
+            let sent = rig.clients[steve].names()
+            assert(sent.contains("update_tags"), "reload did not publish new registries: {sent}")
+        }
+        rig.send(steve, play(ServerboundCommandSuggestion { request: 20, command: "/{root} rig:g" }))
+        let got = rig.next(steve)
+        check(got.name, "command_suggestions")
+        var reader = Reader.new(got.body)
+        let matches = ClientboundCommandSuggestions.read(mut reader)!
+        rig.send(steve, command("{root} rig:glow"))
+        let reply = chat_sent(mut rig, steve)
+        assert(matches.suggestions.any(|s| s.text == "rig:glow") and reply == Component.literal("found rig:glow").to_json(), "{root}: {matches.suggestions}, {reply}")
+        rig.send(steve, command("enchant @s rig:glow"))
+        let vanilla = chat_sent(mut rig, steve)
+        assert(vanilla.contains("argument.resource.not_found"), vanilla)
+    }
+}
+
+pub fn registered_commands(host: own PluginHost, provider: bool) {
+    var rig = inventory_rig(some(String("routes:ticket")))
+    let alex = rig.join("Alex")
+    _ = rig.clients[alex].after(["login", "change_difficulty", "player_abilities", "set_held_slot", "update_recipes"])
+    expect_bytes(mut rig, alex, "commands", fields(tree(0, 0)))
+    rig.clients[alex].drain()
+    if not provider { vanilla_suggestions(mut rig, alex) }
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+    rig.server.install_plugins(host)
+    // The hover item exists only in this world. No regional command has run yet.
+    rig.server.rcon("replyglobal")
+    check(rig.server.rcon_reply(), "replyglobal rejected 2")
+    let steve = rig.join("Steve")
+    let admin = permission_tree(mut rig, steve)
+    let route = literal_child(admin, admin.root, "route")!
+    let arg = admin.nodes[usize.wrap(route)].children[0]
+    let NodeKind.Argument { name, suggestions, .. } = admin.nodes[usize.wrap(arg)].kind else panic("missing route argument")
+    assert(name == "destination" and admin.nodes[usize.wrap(arg)].executable and suggestions != none)
+    assert(literal_child(admin, admin.root, "routes:route") != none)
+    assert(literal_child(admin, admin.root, "routes:list") != none)
+    assert(literal_child(admin, admin.root, "lookup") != none)
+    let initial = changed_tree(mut rig, alex)
+    assert((literal_child(initial, initial.root, "route") != none) == provider)
+    assert((literal_child(initial, initial.root, "lookup") != none) == provider)
+    for c in mut rig.clients { c.drain() }
+    if not provider { vanilla_suggestions(mut rig, alex) }
+    rig.send(steve, play(ServerboundCommandSuggestion { request: 17, command: "/route ba" }))
+    let got = rig.next(steve)
+    check(got.name, "command_suggestions")
+    var reader = Reader.new(got.body)
+    let options = ClientboundCommandSuggestions.read(mut reader)!
+    assert(options.request == 17 and options.start == 7 and options.length == 2)
+    assert(options.suggestions.len() == 2 and options.suggestions[0].text == "base" and options.suggestions[1].text == "bay")
+    rig.send(steve, command("routes:route base"))
+    check(chat_sent(mut rig, steve), Component.literal("route base").to_json())
+    rig.tick(50)
+    rig.clients[steve].drain()
+    rig.send(steve, play(ServerboundCommandSuggestion { request: 19, command: "/lookup minecraft:sto" }))
+    let matches = rig.next(steve)
+    check(matches.name, "command_suggestions")
+    var lookup_reader = Reader.new(matches.body)
+    let entries = ClientboundCommandSuggestions.read(mut lookup_reader)!
+    assert(entries.request == 19 and entries.start == 8 and entries.suggestions.any(|s| s.text == "minecraft:stone"))
+    rig.send(steve, command("lookup minecraft:stone"))
+    check(chat_sent(mut rig, steve), Component.literal("found minecraft:stone").to_json())
+    rig.send(steve, command("routes:lookup routes:ticket"))
+    check(chat_sent(mut rig, steve), Component.literal("found routes:ticket").to_json())
+    rig.send(steve, command("routes:lookup unknown_item"))
+    let unknown = chat_sent(mut rig, steve)
+    assert(unknown.contains("argument.resource.not_found") and not unknown.contains("found unknown_item"), unknown)
+    rig.send(steve, command("replylocal"))
+    let styled = Component.from_nbt(parse_snbt(#"{text:"replylocal rejected 2",color:"green",hover_event:{action:"show_item",id:"routes:ticket"}}"#)!)!
+    check(chat_sent(mut rig, steve), [Component.literal("first").to_json(), styled.to_json()].join(", "))
+    rig.server.command("replyglobal")
+    rig.tick(50)
+    let delivered = rig.logs()
+    assert(delivered.contains("replyglobal rejected 2"), delivered)
+    for (line, yaw) in [
+        ("turn 45", 45.0f32),
+        ("turn 180", -180.0f32),
+        ("execute rotated 170 30 run turn ~20.5", -169.5f32),
+        ("execute rotated -90 15 run routes:turn ~", -90.0f32),
+    ] {
+        rig.send(steve, command(String(line)))
+        check(chat_sent(mut rig, steve), Component.literal("yaw {yaw}").to_json())
+    }
+    for (angle, key) in [(String("~bad"), "parsing.float.expected"), ("9".repeat(40), "argument.angle.invalid")] {
+        rig.send(steve, command("turn {angle}"))
+        let invalid = chat_sent(mut rig, steve)
+        assert(invalid.contains(key) and not invalid.contains("yaw "), invalid)
+    }
+    for line in ["visit @p", "visit @a[limit=1]", "visit aLeX", "execute as Alex run visit @s"] {
+        rig.send(steve, command(String(line)))
+        check(chat_sent(mut rig, steve), Component.literal("Steve visits Alex").to_json())
+    }
+    rig.send(steve, command("visit Missing"))
+    let missing = chat_sent(mut rig, steve)
+    assert(missing.contains("argument.entity.notfound.player"), missing)
+    rig.send(steve, command("execute run route bad"))
+    let bad = chat_sent(mut rig, steve)
+    assert(bad.contains("route bad") and bad.contains("red"), bad)
+    rig.server.rcon("routes:list")
+    check(rig.server.rcon_reply(), "global rcon")
+    rig.server.rcon("help probe")
+    check(rig.server.rcon_reply(), "/probe <word>")
+    rig.server.rcon("probe private")
+    let sibling = rig.server.rcon_reply()
+    rig.server.command("probe private")
+    rig.tick(50)
+    let console = rig.logs()
+    assert(sibling == "rcon private" and console.contains("console private"), "rcon: {sibling}, console: {console}")
+    rig.send(steve, command("probe private"))
+    check(chat_sent(mut rig, steve), Component.literal("private player").to_json())
+    rig.server.rcon("execute positioned 10 64 20 run mark ~ ~ ~")
+    check(rig.server.rcon_reply(), "rcon 10 64 20")
+    for (anchor, pos, y) in [("feet", "^ ^ ^", 64), ("eyes", "^ ^ ^", 65), ("eyes", "~ ~ ~", 64)] {
+        rig.send(steve, command("execute positioned 10 64 20 anchored {anchor} run mark {pos}"))
+        check(chat_sent(mut rig, steve), Component.literal("player 10 {y} 20").to_json())
+    }
+    rig.server.rcon("route base")
+    assert(rig.server.rcon_reply().contains("command.unknown.command"))
+    rig.server.rcon("help")
+    let help = rig.server.rcon_reply()
+    assert(help.contains("/routes:list") and not help.contains("/routes:route"), help)
+    rig.send(steve, command("list"))
+    assert(not chat_sent(mut rig, steve).contains("global player"))
+    rig.send(steve, command("routes:list"))
+    check(chat_sent(mut rig, steve), Component.literal("global player").to_json())
+    rig.server.command("routes:list")
+    rig.server.command("execute positioned 10 64 20 rotated 90 0 run mark ^ ^ ^3")
+    rig.tick(50)
+    let logs = rig.logs()
+    assert(logs.contains("global console") and logs.contains("console 7 64 20"), logs)
+    assert(not rig.clients[steve].names().contains(" commands"), "unchanged tree resent")
+    if provider {
+        rig.clients[alex].drain()
+        rig.send(alex, command("route base"))
+        check(chat_sent(mut rig, alex), Component.literal("route base").to_json())
+    }
+    if provider {
+        rig.server.command("gamemode creative Alex")
+    } else {
+        rig.server.command("op Alex")
+    }
+    rig.tick(50)
+    rig.tick(50)
+    let changed = changed_tree(mut rig, alex)
+    assert((literal_child(changed, changed.root, "route") != none) == not provider)
+    assert((literal_child(changed, changed.root, "lookup") != none) == not provider)
+    if not provider {
+        rig.server.command("deop Alex")
+        rig.tick(50)
+        let revoked = changed_tree(mut rig, alex)
+        assert(literal_child(revoked, revoked.root, "routes:route") == none)
+    }
+    for c in mut rig.clients { c.drain() }
+    rig.send(alex, command("route base"))
+    let rejected = chat_sent(mut rig, alex)
+    assert(rejected.contains("command.unknown.command"), rejected)
+    rig.send(alex, play(ServerboundCommandSuggestion { request: 18, command: "/route ba" }))
+    let denied = rig.next(alex)
+    check(denied.name, "command_suggestions")
+    var empty = Reader.new(denied.body)
+    assert(ClientboundCommandSuggestions.read(mut empty)!.suggestions.is_empty())
+    if provider {
+        if let d = mut rig.server.driver { d.host.shutdown() }
+        rig.tick(50)
+        let restored = changed_tree(mut rig, alex)
+        assert(literal_child(restored, restored.root, "routes:list") == none)
+    } else {
+        // Both commands run before the closing connection leaves the player list.
+        rig.send_two(steve, command("kick Alex"), command("visit Alex"))
+        let kicked = chat_sent(mut rig, steve)
+        assert(kicked.contains("commands.kick.success") and kicked.contains("argument.entity.notfound.player") and not kicked.contains("visits") and not kicked.contains("command.failed"), kicked)
+        assert(rig.server.driver!.host.plugins[0].guard.faults == 0)
+        rig.send(steve, command("visit @s"))
+        check(chat_sent(mut rig, steve), Component.literal("Steve visits Steve").to_json())
+        rig.send(steve, command("route fault"))
+        let failure = chat_sent(mut rig, steve)
+        assert(failure.contains("command.failed") and not failure.contains("route fault"), failure)
+        assert(not rig.server.driver!.host.plugins[0].enabled)
+    }
+    rig.send(steve, command("routes:list"))
+    expect_bytes(mut rig, steve, "commands", fields(tree(4, 0)))
+    assert(not chat_sent(mut rig, steve).contains("global player"))
+}
+
+fn help_reply(rig: mut Rig, client: usize, joined: usize, input: String, gated: bool = false) -> List<String> {
+    rig.send(client, command(input))
+    var chat = List<String>()
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" { break }
+        assert(got.name != "closed", input)
+        var r = Reader.new(got.body)
+        if got.name == "system_chat" {
+            let line = ClientboundSystemChat.read(mut r)!.content.to_json()
+            if not line.contains("global player") { chat.push(line) }
+        } else if got.name == "commands" {
+            let nodes = ClientboundCommands.read(mut r)!.nodes.len()
+            assert(nodes == joined, "{input}: tree {nodes} of {joined}")
+        }
+    }
+    var callbacks = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let PluginNotice.Log(id, _, text) = n { callbacks.push("{id}: {text}") }
+            if let PluginNotice.Faulted(f) = n { panic("{f.plugin} faulted: {f.message}") }
+        }
+    }
+    var expected = List<String>()
+    if gated { expected.push("routes: list player") }
+    assert(callbacks == expected, "{input}: {callbacks}")
+    return chat
+}
+
+// The gate's plugin lookup must not narrow the operator's help to the plugin root.
+pub fn plugin_gate_help(host: own PluginHost) {
+    assert(host.bindings.permissions != none)
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    var world = World.defaults()
+    world.functions.files.push((Identifier.parse("test:gate")!, "routes:list\nreturn 1"))
+    let net = Net.new()!
+    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+    rig.server.install_plugins(host)
+    rig.server.rcon("scoreboard objectives add gate dummy")
+    let steve = rig.join("Steve")
+    let joined = permission_tree(mut rig, steve).nodes.len()
+    rig.clients[steve].drain()
+    for (topic, count) in [("say", 1usize), ("gamemode", 3usize)] {
+        let direct = help_reply(mut rig, steve, joined, "help {topic}")
+        assert(direct.len() == count, "help {topic}: {direct}")
+        if topic == "say" {
+            check(direct[0], Component.literal("/say <message>").to_json())
+        } else {
+            // The provider denies creative even to operators.
+            let shown = direct.join(" ")
+            assert(shown.contains("survival") and not shown.contains("creative"), shown)
+        }
+        for _ in 0..2 {
+            let gated = help_reply(mut rig, steve, joined, "execute if function test:gate run help {topic}", true)
+            assert(gated == direct, "gated help {gated}, direct {direct}")
+        }
+        let plain = help_reply(mut rig, steve, joined, "execute store result score #plain gate run help {topic}")
+        let stored = help_reply(mut rig, steve, joined, "execute store result score #gated gate if function test:gate run help {topic}", true)
+        assert(plain == direct and stored == direct, "stored help: {plain}, {stored}")
+        rig.server.rcon("execute if score #plain gate matches {count} if score #gated gate = #plain gate")
+        check(rig.server.rcon_reply(), "commands.execute.conditional.pass")
+    }
+}
+
 pub fn permission_adoption(host: own PluginHost, warning: String) {
     if os() == "windows" { return } // Net.socket and Net.pair are Unix-only.
     let rx = Receiver<CapturePacket>()
@@ -1772,12 +2055,17 @@ fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
     expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
 }
 
-fn inventory_rig() -> Rig {
+fn inventory_rig(extra_item: String? = none) -> Rig {
     let rx = Receiver<CapturePacket>()
     let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
     // The built-in registries, so the server reads items.
     var world = World.defaults()
-    world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    var registries = Registries { synced: [], builtin: builtin_registries() }
+    if let item = extra_item {
+        let at = registries.find_builtin("item")!
+        registries.builtin[at].add(Identifier.parse(item)!, none)
+    }
+    world.registries = some(Shared(registries))
     let net = Net.new()!
     let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
     let port = server.listen("127.0.0.1", 0)!
@@ -2130,6 +2418,93 @@ pub fn plugin_carry_old(host: own PluginHost) -> (PluginHost, HandedServer) {
     rig.server.freeze_for_restart(rig.now)
     let handed = rig.server.handed(rig.net, -1, rig.port, none, CLOCK_MS, rig.now)
     return (rig.server.driver.take()!.host, handed)
+}
+
+// What an operator's command brings back over the next few ticks, every reply joined.
+fn replies_to(rig: mut Rig, client: usize, line: str) -> String {
+    rig.send(client, command(String(line)))
+    var replies = List<String>()
+    for _ in 0..5 {
+        let said = chat_sent(mut rig, client)
+        if not said.is_empty() { replies.push(said) }
+        rig.tick(50)
+    }
+    return replies.join(" | ")
+}
+
+fn op_steve(rig: mut Rig) {
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+}
+
+// The old process of a hot restart serving plugin commands: `alpha:marker` and the routes are in
+// the tree Steve joined with, and `routes:list` runs once before the freeze.
+pub fn plugin_command_carry_old(host: own PluginHost) -> (PluginHost, HandedServer) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(4000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    op_steve(mut rig)
+    rig.server.install_plugins(host)
+    let steve = rig.join("Steve")
+    let joined = permission_tree(mut rig, steve)
+    for name in ["marker", "alpha:marker", "route", "routes:list"] {
+        assert(literal_child(joined, joined.root, name) != none, "old process tree lacks {name}")
+    }
+    for c in mut rig.clients { c.drain() }
+    check(replies_to(mut rig, steve, "routes:list"), Component.literal("global player").to_json())
+    rig.server.freeze_for_restart(rig.now)
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, CLOCK_MS, rig.now)
+    return (rig.server.driver.take()!.host, handed)
+}
+
+// The new process takes Steve's connection over with only `routes` loaded (CAL-1677). The
+// carried client gets this process's tree, without the gone plugin's `marker`, and an allowed
+// region and global command each reply once after the take-over.
+pub fn plugin_command_carry_new(host: own PluginHost, restart: own HandedServer) -> PluginHost {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(5000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    op_steve(mut rig)
+    var handed = restart
+    assert(handed.players.len() == 1 and handed.players[0].profile.name == "Steve", "handed {handed.players.len()}")
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, own_capture: none, slot: rig.ctx.slot, tx: rig.ctx.tx.copy() })
+    }
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick(50)
+    }
+    assert(rig.server.staged_ready(), "restart players not ready")
+    rig.server.install_plugins(host)
+    assert(rig.server.adopt_handed(rig.net, handed.players, List<String>(), rig.now) == 1, "Steve wasn't taken over")
+    rig.server.settle_carried_plugins()
+    rig.settle()
+    let carried = changed_tree(mut rig, 0)
+    for name in ["route", "routes:route", "routes:list", "probe", "visit"] {
+        assert(literal_child(carried, carried.root, name) != none, "carried tree lacks {name}")
+    }
+    for name in ["marker", "alpha:marker"] {
+        assert(literal_child(carried, carried.root, name) == none, "carried tree still has {name}")
+    }
+    // Commands wait, unread, until the carried chunks are full (CAL-1037).
+    for _ in 0..60 { rig.tick(50) }
+    for c in mut rig.clients { c.drain() }
+    check(replies_to(mut rig, 0, "route base"), Component.literal("route base").to_json())
+    check(replies_to(mut rig, 0, "routes:list"), Component.literal("global player").to_json())
+    let stale = replies_to(mut rig, 0, "alpha:marker")
+    assert(stale.contains("command.unknown.command") and not stale.contains("|"), stale)
+    return rig.server.driver.take()!.host
 }
 
 // Record with two real staged players, optionally one unreadable stream and a split,

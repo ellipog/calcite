@@ -17,12 +17,16 @@
 /// `arg` and its `partial` text, and the plugin answers with an NBT list of strings.
 module plugin.commands
 
-import command.dispatcher.{Context, Kind, Node, Tree, Value}
-import math.mth.{floor}
+import command.coordinates.{Origin}
+import command.dispatcher.{ArgType, Context, Kind, Node, PluginRun, ResourceNames, Tree, Value}
+import math.mth.{floor, wrap_degrees}
 import nbt.snbt.{from_units, units_of}
 import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_OK}
 import plugin.registries.{Def, PluginRegistries}
 import protocol.play.{ClientboundCommands, CustomSuggestion}
+import protocol.wire.{MAX_STRING, Writer}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
 import server.commands.{packet}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.text.mutf8
@@ -170,18 +174,11 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
         out.push(1)
     } else if parser == "resource" {
         let registry = str_of(props, "registry") else fail String("a `resource` needs its `registry`")
-        let bytes = registry.to_bytes()
-        var n = bytes.len()
-        loop {
-            let low = u8.wrap(n & 127)
-            n = n >> 7
-            if n == 0 {
-                out.push(low)
-                break
-            }
-            out.push(low | 128)
-        }
-        out.extend(bytes)
+        _ = try Identifier.parse(registry)
+        var writer = Writer.new()
+        writer.string(registry, MAX_STRING)
+        if let problem = writer.problem() { fail problem }
+        return writer.into_bytes()
     }
     return out
 }
@@ -264,6 +261,10 @@ impl CommandSpec {
                 }
                 let requested = str_of(am, "parser") else fail "argument `{name}` has no parser"
                 let parser = definitions.parser(requested)
+                // The client signs a message under this name (ArgumentSignature in protocol.chat).
+                if parser == "message" and name.len() > 16 {
+                    fail "message argument `{name}` has a name longer than 16 characters"
+                }
                 var known = false
                 for p in parsers() {
                     if parser == p {
@@ -298,6 +299,19 @@ impl CommandSpec {
         }
         return CommandSpec { path: path, args: args, optional_from: optional_from, permission: str_of(m, "permission") ?? String(), global: scope == "global" }
     }
+
+    // Brigadier keys children by name, regardless of kind. Only the first argument can
+    // share a parent with a literal, since all path words precede the arguments.
+    fn argument_matches_literal(self, other: CommandSpec) -> bool {
+        let n = self.path.len()
+        if self.args.is_empty() or other.path.len() <= n or self.args[0].name != other.path[n] {
+            return false
+        }
+        for i in 0..n {
+            if self.path[i] != other.path[i] { return false }
+        }
+        return true
+    }
 }
 
 // A command a plugin registered: the plugin, its handle and its spec.
@@ -326,7 +340,7 @@ impl CommandRegistry {
 
     /// `command_register` for `plugin`: the spec read, checked and kept under `handle`, which the
     /// host made: `STATUS_OK`, `bad_layout` for a spec that doesn't read, with why, or `conflict` for
-    /// a path the plugin registered already.
+    /// a duplicate path or a literal and argument sharing a child name.
     pub fn register(mut self, plugin: String, handle: u64, spec: List<u8>) -> (i32, String?) {
         return self.register_with(plugin, handle, spec, VanillaParsers {})
     }
@@ -337,8 +351,12 @@ impl CommandRegistry {
             err(e) => return (STATUS_BAD_LAYOUT, some(e)),
         }
         for c in self.commands {
-            if c.plugin == plugin and c.spec.path == s.path {
+            if c.plugin != plugin { continue }
+            if c.spec.path == s.path {
                 return (STATUS_CONFLICT, some("{plugin} has /{s.path.join(" ")} already"))
+            }
+            if s.argument_matches_literal(c.spec) or c.spec.argument_matches_literal(s) {
+                return (STATUS_CONFLICT, some("/{s.path.join(" ")} and /{c.spec.path.join(" ")} use the same name for a literal and an argument"))
             }
         }
         if not crate_ok(plugin) {
@@ -389,6 +407,7 @@ impl CommandRegistry {
         var runs = Map<usize, usize>()
         let first_plugin = t.nodes.len()
         var bare_owners = Map<String, String>()
+        var requirements = Map<String, List<String>>()
         let ask = ask_server()
         for at in order {
             let c = self.commands[at].copy()
@@ -404,6 +423,13 @@ impl CommandRegistry {
             }
             names.push("{c.plugin}:{bare}")
             for name in names {
+                if not c.spec.permission.is_empty() {
+                    if let nodes = mut requirements.find(name) {
+                        if not nodes.contains(c.spec.permission) { nodes.push(c.spec.permission.copy()) }
+                    } else {
+                        requirements.insert(name.copy(), [c.spec.permission.copy()])
+                    }
+                }
                 let root = match literal_child(t, 0, name) {
                     some(existing) => existing,
                     none => t.add(0, literal(name, c.spec.optional_from == 0 and c.spec.path.len() == 1)),
@@ -434,7 +460,10 @@ impl CommandRegistry {
                 }
             }
         }
-        return Merged { tree: t, runs: runs, first_plugin: first_plugin, commands: self.commands.copy() }
+        for (node, at) in runs {
+            t.plugin_runs.insert(node, PluginRun { version: self.version(), plugin: self.commands[at].plugin.copy(), handle: self.commands[at].handle })
+        }
+        return Merged { tree: t, runs: runs, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements }
     }
 }
 
@@ -481,25 +510,23 @@ pub struct Call {
     pub plugin: String
     pub handle: u64
     pub global: bool
+    /// The session encoded in the input, absent for console and RCON.
+    pub sender_player: u64?
     pub input: List<u8>
 }
 
-/// Resolves an `entity` or `game_profile` argument as written to a player's handle, as the host
-/// finds players, and a player sender's position and rotation for relative or local coordinates.
+/// Resolves player arguments and the execution origin for this command.
 pub interface PlayerFinder {
-    /// The handle of the one player `written` names, or `none`.
-    fn find(self, written: String) -> u64?
+    /// The player selected for this argument, or `none`. Equal selectors can roll independently.
+    fn find(self, name: String, written: String) -> u64?
 
-    /// The position `(x, y, z)` and rotation `(pitch, yaw)` of the sender `handle` for resolving
-    /// relative (`~`) and local (`^`) coordinates. Defaults to the origin `(0, 0, 0, 0, 0)`.
-    fn origin(self, handle: u64) -> (f64, f64, f64, f32, f32) {
-        _ = handle
-        return (0.0, 0.0, 0.0, 0.0f32, 0.0f32)
-    }
+    fn origin(self) -> Origin
 }
 
 /// A tree with plugins' commands in it, and which of its nodes runs which.
 pub struct Merged {
+    /// Permissions to resolve on demand for each bare and namespaced root.
+    pub requirements: Map<String, List<String>>
     /// The whole tree, vanilla's and plugins' commands.
     pub tree: Tree
     // Each node a plugin's command runs at, to the command's place in `commands`.
@@ -509,14 +536,56 @@ pub struct Merged {
 }
 
 impl Merged {
+    // Only the execution tree needs these names. Keep vanilla's filtered lists
+    // (notably recipes), and share one binding across aliases and commands.
+    pub fn bind_resources(self, r: Registries, t: mut Tree) {
+        var synced = Map<String, Shared<List<Identifier>>>()
+        for i in self.first_plugin..self.tree.nodes.len() {
+            let Kind.Argument(ArgType.Resource(key, _)) = self.tree.nodes[i].kind else continue
+            if let at = r.find(key) {
+                // Vanilla may already have a pack-only list for this registry.
+                if not synced.contains(key) {
+                    var entries = r.synced[at].entries.copy()
+                    while let name = r.synced[at].network_name(entries.len()) {
+                        let ok(id) = Identifier.parse(name) else break
+                        entries.push(id)
+                    }
+                    synced.insert(key.copy(), Shared(entries))
+                }
+                t.nodes[i].kind = Kind.Argument(ArgType.Resource(key.copy(), some(synced[key].copy())))
+                continue
+            }
+            if t.resources.any(|n| n.registry == key) { continue }
+            let names = if let at = r.find_builtin(key) {
+                r.builtin[at].entries.copy()
+            } else if let at = r.find_world(key) {
+                r.world[at].entries.copy()
+            } else if let at = r.find_reloadable(key) {
+                r.reloadable[at].entries.copy()
+            } else { continue }
+            t.resources.push(ResourceNames { registry: key.copy(), names: names })
+        }
+    }
+
     /// The commands a player whose operator level is `level` may use, as `ClientboundCommands`
     /// sends them: vanilla's as `server.commands.packet` copies them, and each plugin's whose
     /// permission `allowed` grants. `allowed` is the nodes the player has.
     pub fn packet_for(self, level: i32, allowed: Set<String>) -> ClientboundCommands {
         var t = self.tree.copy()
+        self.project(mut t, allowed)
+        return packet(t, level)
+    }
+
+    /// Sources without a plugin sender cannot use even global or permissionless commands.
+    pub fn hide(self, t: mut Tree) {
+        t.nodes[0].children.retain(|child| child < self.first_plugin)
+    }
+
+    /// Prune the same branches for parsing, help and suggestions as for the client.
+    pub fn project(self, t: mut Tree, allowed: Set<String>, console: bool = false) {
         var denied = Set<usize>()
         // Plugins append children after their parents. Visit them bottom up, then the root.
-        var i = t.nodes.len()
+        var i = self.tree.nodes.len()
         while i > 0 {
             i -= 1
             if i < self.first_plugin {
@@ -531,13 +600,12 @@ impl Merged {
             t.nodes[i].children = kept
             if let at = self.runs.find(i) {
                 let perm = self.commands[at].spec.permission.copy()
-                t.nodes[i].executable = perm.is_empty() or allowed.contains(perm)
+                t.nodes[i].executable = if console { self.commands[at].spec.global } else { perm.is_empty() or allowed.contains(perm) }
             }
             if not t.nodes[i].executable and t.nodes[i].children.is_empty() {
                 denied.insert(i)
             }
         }
-        return packet(t, level)
     }
 
     /// The permission nodes plugins' commands need, so the host can find which a player has.
@@ -552,6 +620,12 @@ impl Merged {
         return out
     }
 
+    /// Whether a cached executable survives projection for this sender.
+    pub fn can_run(self, node: usize, sender: Source) -> bool {
+        let at = self.runs.find(node) else return false
+        return permitted(sender, self.commands[at].spec, false)
+    }
+
     /// The call `ctx`, a command `input` parsed to the end, makes to a plugin, or `none` where it's
     /// vanilla's: its arguments as values and as written, an `entity` argument as the player
     /// `finder` finds. A command for the console that only runs in a region is `none` too.
@@ -562,10 +636,7 @@ impl Merged {
         if not permitted(sender, c.spec, false) {
             return none
         }
-        let (ox, oy, oz, pitch, yaw) = match sender {
-            Source.Player(h, _) => finder.origin(h),
-            _ => (0.0, 0.0, 0.0, 0.0f32, 0.0f32),
-        }
+        let origin = finder.origin()
         let units = units_of(input)
         var args = LinkedMap<String, Tag>()
         var raw = LinkedMap<String, Tag>()
@@ -580,13 +651,14 @@ impl Merged {
                 Value.Int(n) => Tag.Int(n),
                 Value.Long(n) => Tag.Long(n),
                 Value.Float(f) => Tag.Float(f),
+                Value.Angle(degrees, relative) => Tag.Float(wrap_degrees(if relative { degrees + origin.yaw } else { degrees })),
                 Value.Double(d) => Tag.Double(d),
                 Value.Text(s) => Tag.String(s.copy()),
                 Value.Message(m) => Tag.String(m.text.copy()),
                 Value.Id128(u) => Tag.IntArray(u.ints()),
                 Value.Place(coords) => {
                     let parser = arg_parser(c.spec, a.name)
-                    let (px, py, pz) = coords.position(ox, oy, oz, pitch, yaw)
+                    let (px, py, pz) = origin.point(coords)
                     if parser == "block_pos" {
                         Tag.IntArray([floor(px), floor(py), floor(pz)])
                     } else if parser == "column_pos" {
@@ -594,13 +666,13 @@ impl Merged {
                     } else if parser == "vec2" {
                         Tag.List([Tag.Double(px), Tag.Double(pz)])
                     } else if parser == "rotation" {
-                        let (rx, ry) = coords.turn(pitch, yaw)
+                        let (rx, ry) = coords.turn(origin.pitch, origin.yaw)
                         Tag.List([Tag.Float(rx), Tag.Float(ry)])
                     } else {
                         Tag.List([Tag.Double(px), Tag.Double(py), Tag.Double(pz)])
                     }
                 },
-                Value.Entities(_) | Value.Holder(_) => match finder.find(written) {
+                Value.Entities(_) | Value.Holder(_) => match finder.find(a.name, written) {
                     some(h) => Tag.Long(i64.wrap(h)),
                     none => Tag.String(written.copy()),
                 },
@@ -615,16 +687,16 @@ impl Merged {
         }
         var m = LinkedMap<String, Tag>()
         m.insert(String("command"), Tag.String(c.spec.path[0].copy()))
-        put_sender(mut m, sender)
+        let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(args))
         m.insert(String("raw"), Tag.Compound(raw))
-        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, input: bytes_of(Tag.Compound(m)) })
+        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, sender_player: player, input: bytes_of(Tag.Compound(m)) })
     }
 
     /// The suggestion request for the plugin argument at `node` that a client typed `partial` of,
     /// or `none` where the node isn't a plugin's argument it completes.
     pub fn suggest_call(self, node: usize, partial: String, sender: Source) -> Call? {
-        if node >= self.tree.nodes.len() {
+        if node < self.first_plugin or node >= self.tree.nodes.len() {
             return none
         }
         let arg = self.tree.nodes[node].name.copy()
@@ -658,10 +730,10 @@ impl Merged {
         s.insert(String("partial"), Tag.String(partial.copy()))
         var m = LinkedMap<String, Tag>()
         m.insert(String("command"), Tag.String(c.spec.path[0].copy()))
-        put_sender(mut m, sender)
+        let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(LinkedMap<String, Tag>()))
         m.insert(String("suggest"), Tag.Compound(s))
-        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, input: bytes_of(Tag.Compound(m)) })
+        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, sender_player: player, input: bytes_of(Tag.Compound(m)) })
     }
 }
 
@@ -674,15 +746,17 @@ fn arg_parser(spec: CommandSpec, name: String) -> String {
     return String()
 }
 
-fn put_sender(m: mut LinkedMap<String, Tag>, sender: Source) {
+fn put_sender(m: mut LinkedMap<String, Tag>, sender: Source) -> u64? {
     match sender {
         Source.Player(h, _) => {
             m.insert(String("sender"), Tag.String(String("player")))
             m.insert(String("player"), Tag.Long(i64.wrap(h)))
+            return some(h)
         },
         Source.Console => m.insert(String("sender"), Tag.String(String("console"))),
         Source.Rcon => m.insert(String("sender"), Tag.String(String("rcon"))),
     }
+    return none
 }
 
 fn bytes_of(t: Tag) -> List<u8> {

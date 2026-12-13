@@ -9,9 +9,17 @@
 module plugin.text
 
 import chat.component.{Argument, Component, Contents, Style, TextColor}
+import nbt.path.{too_deep}
 import nbt.snbt.{from_units, units_of}
-import nbt.tag.{Accounter, Tag, read_any}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_WRONG_PHASE}
+import plugin.net_hooks.{MAX_PAYLOAD}
 import protocol.chat.{FilterMask}
+import protocol.wire.{Reader}
+import registry.components.{ItemCodecs}
+
+// The recursive text codec uses several stack frames per level of guest NBT.
+const MAX_MESSAGE_DEPTH: usize = 32
 
 // A style tag as it opened: its name, and the style before it.
 struct Open {
@@ -190,6 +198,35 @@ pub fn component_tag(bytes: List<u8>) -> Tag ! String {
 /// The text component `bytes` hold, as a plugin passes one.
 pub fn read_component(bytes: List<u8>) -> Component ! String {
     return try Component.from_nbt(try component_tag(bytes))
+}
+
+// Player sends, command replies and event replacements use the same registry-aware codec.
+pub fn checked_message(tag: Tag, codecs: Shared<ItemCodecs>?) -> Tag ! i32 {
+    if too_deep(tag, usize.wrap(MAX_DEPTH) - 1 - MAX_MESSAGE_DEPTH) { fail STATUS_BAD_ARGUMENT }
+    let items = codecs else fail STATUS_WRONG_PHASE
+    return match items.value.text_component(tag) {
+        ok(c) => c.to_nbt(),
+        err(_) => fail STATUS_BAD_ARGUMENT,
+    }
+}
+
+/// Normalized wire bytes and their effect charge, including any discarded guest fields.
+pub fn checked_wire(text: List<u8>, codecs: Shared<ItemCodecs>?, failure: bool = false) -> (List<u8>, usize) ! i32 {
+    if text.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    let ok(tag) = component_tag(text) else fail STATUS_BAD_LAYOUT
+    let message = try checked_message(tag, codecs)
+    // Network.failure nests the normalized message under a red compound's extra list.
+    if failure and not message.fits_depth(MAX_DEPTH - 2) { fail STATUS_BAD_ARGUMENT }
+    var checked = List<u8>()
+    if let err(_) = message.write_any(mut checked) { fail STATUS_BAD_ARGUMENT }
+    if checked.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    let bytes = if checked.len() > text.len() { checked.len() } else { text.len() }
+    // Normalizing SNBT in a hover item can exceed the wire depth limit. Use
+    // delivery's trusted decoder, not the guest byte quota, before charging.
+    var reader = Reader.new(checked)
+    if let err(_) = Component.read(mut reader) { fail STATUS_BAD_ARGUMENT }
+    if reader.left() != 0 { fail STATUS_BAD_ARGUMENT }
+    return (reader.into_bytes(), bytes)
 }
 
 /// The text a component shows, without its styles: its own text, then its siblings', a
