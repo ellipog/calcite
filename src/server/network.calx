@@ -70,12 +70,15 @@ import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{entry_handle}
 import world.effects.{INVISIBILITY}
 import world.entity_data.{GLOWING_FLAG}
-import plugin.text.{markup as rank_text}
+import plugin.text.{markup as rank_text, read_component}
+import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source as CommandSender, read_suggestions}
+import plugin.abi_v1.{CALL_KIND_COMMAND}
+import plugin.isolation.{Budget as PluginBudget}
 import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
-import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots}
+import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots, plugin_paths}
 import server.commands.{packet as command_packet}
 import command.dispatcher.{Node as DispatchNode, signed_spans}
 import registry.builtin.{builtin_entries, builtin_names}
@@ -529,6 +532,8 @@ struct Mining {
 
 struct Connection {
     command_access: CommandAccess? = none
+    command_sync: Resync? = none
+    command_grants: Set<String> = Set<String>()
     conn: Conn
     codec: Decoder
     // What it's to send, and whether it's on the list of connections to flush.
@@ -2960,6 +2965,24 @@ enum Queued {
     Book(Conn, ServerboundEditBook, List<FilteredText>)
 }
 
+struct CommandPlayers {
+    names: Map<String, u64> = Map<String, u64>()
+    position: (f64, f64, f64, f32, f32)
+}
+
+impl PlayerFinder for CommandPlayers {
+    fn find(self, written: String) -> u64? { return self.names.get(written) }
+    fn origin(self, handle: u64) -> (f64, f64, f64, f32, f32) {
+        _ = handle
+        return self.position
+    }
+}
+
+struct CommandResult {
+    replies: List<(List<u8>, bool)>
+    output: List<u8>
+}
+
 // Every command, and the entity types a selector may name (CAL-165).
 struct CommandSet {
     original: List<DispatchNode>? = none
@@ -2973,9 +2996,12 @@ fn may_change_mode(con: Connection, mode: GameType) -> bool {
 }
 
 impl CommandSet {
-    fn project(mut self, con: Connection) {
-        if let access = con.command_access {
+    fn project(mut self, con: Connection, merged: Merged?) {
+        if merged != none or con.command_access != none {
             self.original = some(self.tree.nodes.copy())
+        }
+        if let plugins = merged { plugins.project(mut self.tree, con.command_grants) }
+        if let access = con.command_access {
             access.current.apply(mut self.tree)
         }
     }
@@ -3465,6 +3491,8 @@ pub struct Network {
     net_tick_started: bool = false
     pub driver: Driver? = none
     permission_paths: Paths? = none
+    plugin_commands: Merged? = none
+    command_version: u64 = 0
     permission_cursor: usize = 0
     permission_restore: usize = 0
     permission_cleanup_pending: bool = false
@@ -18277,6 +18305,12 @@ impl Network {
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
+        if self.plugin_commands != none {
+            self.permission_restore = self.connections.len()
+            self.plugin_commands = none
+            self.command_version = 0
+            self.commands = none
+        }
         if self.driver != none { self.clear_plugin_players() }
         self.set_net_hooks(host.bindings.net_hooks())
         self.driver = some(Driver { host: host })
@@ -18296,6 +18330,8 @@ impl Network {
         for c in mut self.connections {
             if let con = mut c {
                 if let access = mut con.command_access { access.version = 0 }
+                let player = plugin_player(con)
+                if let sync = mut con.command_sync { sync.forget(player) }
             }
         }
         let seed = self.world.seed
@@ -18312,8 +18348,24 @@ impl Network {
         self.connections[slot] = some(con)
     }
 
+    fn sync_command_registry(mut self) {
+        let version = if let d = self.driver { d.host.command_versions().0 } else { 0 }
+        if version == self.command_version { return }
+        self.command_version = version
+        self.commands = none
+        self.permission_paths = none
+        self.permission_restore = self.connections.len()
+        self.plugin_commands = none
+        if version != 0 {
+            let registry = self.driver!.host.registered_commands()!
+            self.plugin_commands = some(registry.merge(full_tree_for(self.world_features())))
+        }
+    }
+
     fn refresh_command_trees(mut self) {
-        let active = if let d = self.driver { d.host.bindings.permissions != none } else { false }
+        self.sync_command_registry()
+        let provider = if let d = self.driver { d.host.bindings.permissions != none } else { false }
+        let active = provider or self.plugin_commands != none
         if not active and self.permission_paths != none {
             self.permission_restore = self.connections.len()
             self.permission_paths = none
@@ -18332,7 +18384,7 @@ impl Network {
                 self.permission_restore
             } else {
                 if let d = self.driver {
-                    if not d.host.permission_budget(true) { break }
+                    if provider and not d.host.permission_budget(true) { break }
                 }
                 let next = self.permission_cursor % count
                 self.permission_cursor = next + 1
@@ -18347,10 +18399,24 @@ impl Network {
 
     fn send_commands(mut self, con: mut Connection, force: bool = true, attempt: String? = none, suggesting: bool = false) {
         if self.permission_cleanup_pending and attempt != none { self.expire_provider_changes(mut con) }
+        self.sync_command_registry()
         let provider = if let d = self.driver { d.host.bindings.permissions != none } else { false }
         let level = con.player.level
         if not provider {
-            if force or con.command_access != none {
+            if self.plugin_commands != none {
+                let player = plugin_player(con)
+                if con.command_sync == none { con.command_sync = some(Resync.new()) }
+                let (commands, permissions) = self.driver!.host.command_versions()
+                if let sync = mut con.command_sync {
+                    if not sync.due(player, commands, permissions, level) and not force and con.command_access == none { return }
+                }
+                con.command_access = none
+                con.command_grants = Decisions { ready: true, level: level }.grants(self.driver!.host, self.plugin_commands!.permissions())
+                let packet = self.plugin_commands!.packet_for(level, con.command_grants)
+                self.send(mut con, packet, State.Play)
+            } else if force or con.command_access != none or con.command_sync != none {
+                con.command_sync = none
+                con.command_grants.clear()
                 con.command_access = none
                 let commands = tree(level, self.world_features())
                 self.send(mut con, commands, State.Play)
@@ -18358,7 +18424,11 @@ impl Network {
             return
         }
         let features = self.world_features()
-        if self.permission_paths == none { self.permission_paths = some(command_paths(full_tree_for(features))) }
+        if self.permission_paths == none {
+            self.permission_paths = some(if let merged = self.plugin_commands {
+                plugin_paths(merged.tree, merged.requirements)
+            } else { command_paths(full_tree_for(features)) })
+        }
         if attempt != none { self.ready_commands() }
         let dim = con.player.dim
         let player = plugin_player(con)
@@ -18370,16 +18440,19 @@ impl Network {
         var projection: Decisions? = none
         if let d = mut self.driver {
             let version = d.host.bindings.permission_version
-            let stale = if let a = con.command_access { a.version != version or a.level != level or a.subject.location.world != world.raw } else { true }
+            let stale = if let a = con.command_access { a.commands != self.command_version or a.version != version or a.level != level or a.subject.location.world != world.raw } else { true }
             if stale {
                 let packet = if let old = con.command_access.take() { old.packet } else { List<u8>() }
-                con.command_access = some(CommandAccess { version: version, level: level, current: Decisions { level: level }, subject: subject.copy(), packet: packet })
+                con.command_access = some(CommandAccess { commands: self.command_version, version: version, level: level, current: Decisions { level: level }, subject: subject.copy(), packet: packet })
             }
             if let access = mut con.command_access {
                 access.begin(d.host, subject)
                 if let input = attempt {
                     let branches = command_roots(self.commands!.tree, self.commands!.types, input, suggesting)
                     access.current.resolve(mut d.host, subject, self.permission_paths!, branches)
+                    if let merged = self.plugin_commands {
+                        con.command_grants = access.current.grants(d.host, merged.permissions())
+                    }
                 }
                 if stale or force or attempt == none {
                     projection = access.scan(mut d.host, self.permission_paths!, force)
@@ -18394,7 +18467,10 @@ impl Network {
             return
         }
         let access = projection else return
-        var t = full_tree_for(features)
+        var t = if let merged = self.plugin_commands { merged.tree.copy() } else { full_tree_for(features) }
+        if let merged = self.plugin_commands {
+            merged.project(mut t, access.grants(self.driver!.host, merged.permissions()))
+        }
         access.apply(mut t)
         let packet = encode_play(command_packet(t, level))
         if let a = mut con.command_access {
@@ -18512,6 +18588,89 @@ impl Network {
             self.broadcast_system(m.copy(), Look.Quiet, some(joined_at))
         }
         self.apply_player_changes(pending, slots)
+    }
+
+    fn invoke_command(mut self, call: PluginCall, slot: usize?, suggesting: bool) -> CommandResult? {
+        let owner = self.driver!.host.find(call.plugin) else return none
+        if not self.plugin_enabled(owner) { return none }
+        let view = self.plugin_snapshot()
+        self.publish_plugin_services(view)
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, snapshot) = self.player_directory(slots, false, mut joined, not call.global)
+        var region: u32 = 0
+        var world: u64 = 0
+        if not call.global {
+            let sender = slot else return none
+            let raw = plugin_player(self.connections[sender]!)
+            for player in directory.value {
+                if player.info.player == raw {
+                    region = player.region
+                    world = player.info.world
+                    break
+                }
+            }
+            if world == 0 { return none }
+            self.bind_player_inventories(directory.value)
+        }
+        var result: CommandResult? = none
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver {
+            d.host.bindings.worlds = self.world.dims.len()
+            d.host.bindings.owners = snapshot
+            d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            d.host.bindings.online = some(directory)
+            d.host.bindings.region = region
+            d.host.bindings.region_world = world
+            let scope = if call.global { SCOPE_GLOBAL } else { SCOPE_REGION }
+            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, PluginBudget.Tick, CALL_KIND_COMMAND, call.handle, call.input)
+            if out.fault == none and out.status != none and out.code() >= 0 {
+                result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] } })
+            }
+            d.host.bindings.region = 0
+            d.host.bindings.region_world = 0
+            d.host.bindings.inventories = none
+            d.host.bindings.online = none
+            d.host.bindings.profiles = none
+            d.host.bindings.owners = none
+            d.host.bindings.worlds = 0
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        self.apply_player_changes(pending, slots)
+        return result
+    }
+
+    fn plugin_command(mut self, source: Source, ctx: ParseContext, input: String, version: u64) -> i32? {
+        if self.driver == none or self.driver!.host.command_versions().0 != version { return none }
+        var players = CommandPlayers { position: (source.x, source.y, source.z, source.x_rot, source.y_rot) }
+        for slot in self.by_joining() {
+            let c = self.connections[slot] else continue
+            if c.closing or c.gone or c.profile == none { continue }
+            players.names.insert(c.profile!.name.copy(), plugin_player(c))
+            players.names.insert(c.profile!.id.to_string(), plugin_player(c))
+        }
+        let sender = match source.output {
+            Output.Console => CommandSender.Console,
+            Output.Rcon => CommandSender.Rcon,
+            Output.Player(slot) => {
+                let c = self.connections[slot] else return none
+                players.names.insert(String("@s"), plugin_player(c))
+                CommandSender.Player(plugin_player(c), c.command_grants.copy())
+            },
+            _ => return none,
+        }
+        let call = self.plugin_commands!.call(ctx, input, sender, players) else return none
+        let result = self.invoke_command(call, source.permission_player, false) else return none
+        var count = 1
+        for (bytes, failure) in result.replies {
+            let message = match read_component(bytes) { ok(m) => m, err(_) => continue }
+            if failure {
+                count = 0
+                self.source_failure(source, message)
+            } else { self.success(source, message, false) }
+        }
+        return some(count)
     }
 
     fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>) {
@@ -84113,7 +84272,7 @@ impl Network {
         }
         self.ready_commands()
         var set = self.commands.take() else return Suggestions { start: 0, end: 0, list: [] }
-        set.project(self.connections[slot]!)
+        set.project(self.connections[slot]!, self.plugin_commands)
         let units = units_of(command)
         let at: usize = if not units.is_empty() and units[0] == '/' { 1 } else { 0 }
         // A panic as it's parsed is contained, and suggests nothing (CAL-1046).
@@ -84143,6 +84302,7 @@ impl Network {
         // `Suggestions.merge`, each through a `HashSet`, whose order those that tie without
         // regard to case keep (CAL-1281).
         var parts = List<Suggestions>()
+        var asks = List<PluginCall>()
         for child in set.tree.nodes[parent].children {
             if set.original != none and set.tree.nodes[child].level > level { continue }
             var b = Builder.new(command.copy(), start)
@@ -84150,6 +84310,14 @@ impl Network {
                 some(s) => if s.kind == 4 {
                     b.suggest_matching(s.literals.copy())
                 } else {
+                    if let merged = self.plugin_commands {
+                        let c = self.connections[slot] else continue
+                        let sender = CommandSender.Player(plugin_player(c), c.command_grants.copy())
+                        if let call = merged.suggest_call(child, b.remaining(), sender) {
+                            asks.push(call)
+                            continue
+                        }
+                    }
                     self.custom_suggestions(slot, set.tree.path_to(child), p.last(), known.copy(), mut b)
                 },
                 none => suggest_node(set.tree, child, mut b, known),
@@ -84157,6 +84325,15 @@ impl Network {
             parts.push(create(command.copy(), b.list.copy()))
         }
         self.commands = some(set.restore())
+        // A callback can change permissions or unload its commands. Restore the shared tree first.
+        for ask in asks {
+            let reply = self.invoke_command(ask, some(slot), true) else continue
+            var b = Builder.new(command.copy(), start)
+            for text in read_suggestions(reply.output) {
+                if text.len() <= 32767 { b.suggest(text.copy(), none) }
+            }
+            parts.push(create(command.copy(), b.list.copy()))
+        }
         return merge(command, parts)
     }
 
@@ -84669,7 +84846,7 @@ impl Network {
         self.ready_commands()
         var set = self.commands.take() else return
         if let slot = source.permission_player {
-            if let con = self.connections[slot] { set.project(con) }
+            if let con = self.connections[slot] { set.project(con, self.plugin_commands) }
         }
         let level = source.level
         let test = self.world.settings.contain_test.parse
@@ -85360,6 +85537,11 @@ impl Network {
                     err(f) => done = some(f),
                 }
             },
+            Parsed.Plugin(ctx, input, version) => {
+                if let count = self.plugin_command(source, ctx, input, version) {
+                    result = count
+                } else { done = some(Failure.alone(Component.translatable("command.failed", []))) }
+            },
             Parsed.Unrun(_) => done = some(Failure.alone(Component.literal(cmd_unrun(self.source_locale(source))))),
         }
         // And after, as it may have changed them (CAL-802).
@@ -85373,12 +85555,13 @@ impl Network {
     // Every command and the entity types a selector may name, made the first time a command's
     // read (CAL-165).
     fn ready_commands(mut self) {
+        self.sync_command_registry()
         let missing = match self.commands {
             some(_) => false,
             none => true,
         }
         if missing {
-            var t = full_tree_for(self.world_features())
+            var t = if let merged = self.plugin_commands { merged.tree.copy() } else { full_tree_for(self.world_features()) }
             t.resources = self.resource_names()
             // Codecs of its own, for `item_stack` arguments to read with as the tree's shared.
             if let r = self.world.registries {
@@ -86370,7 +86553,7 @@ impl Network {
     fn signable_of(mut self, con: Connection, command: String, signed: bool = false) -> List<(String, String)> {
         self.ready_commands()
         var set = self.commands.take() else return List<(String, String)>()
-        set.project(con)
+        set.project(con, self.plugin_commands)
         let out = signable_in(set.tree, command, con.player.level, set.types)
         self.commands = some(set.restore())
         // A signed packet can outlive any number of permission changes or a restart.
@@ -86409,7 +86592,7 @@ impl Network {
         self.ready_commands()
         var set = self.commands.take() else return 0
         if let slot = source.permission_player {
-            if let con = self.connections[slot] { set.project(con) }
+            if let con = self.connections[slot] { set.project(con, self.plugin_commands) }
         }
         let level = source.level
         var lines = List<String>()

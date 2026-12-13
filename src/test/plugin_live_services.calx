@@ -20,7 +20,60 @@ import std.env.{os, variable}
 import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import test.play.{plugin_carry_new, plugin_carry_old, plugin_save_replay, plugin_service_session}
+import test.play.{plugin_carry_new, plugin_carry_old, plugin_save_replay, plugin_service_session, registered_commands}
+
+fn command_source() -> str {
+    return #"
+import calcite.{CALL_KIND_COMMAND, CALL_KIND_PROVIDER, GlobalCtx, Player, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, RegionCtx}
+import calcite.kit.{CommandInput, Source, arg_spec, arg_text, command_spec, suggest, to_bytes}
+import std.bytes
+import std.env.{variable}
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    if variable("CALCITE_LIVE_SESSION") == some(String("provider")) {
+        _ = ctx.provider_claim(PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0)!
+    }
+    ctx.permission_register("routes.use", 2)!
+    let arg = arg_spec("destination", "word", LinkedMap<String, Tag>(), true)
+    _ = ctx.command_register(command_spec(["route"], [arg], -1, "routes.use", "region"))!
+    _ = ctx.command_register(command_spec(["list"], [], -1, "", "global"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    let ctx = RegionCtx { token: token }
+    let data = ctx.invocation_input()!
+    if target == 0 or data.len() != usize(len) { return -1 }
+    if kind == CALL_KIND_PROVIDER {
+        if data[12..] != String("routes.use").to_bytes() { ctx.invocation_output([2])!; return 0 }
+        let p = Player { raw: bytes.u64_le(data, 4) }
+        ctx.invocation_output(if ctx.player_game_mode(p)! == 0 { [1u8] } else { [0u8] })!
+        return 0
+    }
+    if kind != CALL_KIND_COMMAND { return -2 }
+    let cmd = CommandInput.read(data)!
+    if cmd.command == "list" {
+        let who = match cmd.sender { Source.Console => "console", Source.Rcon => "rcon", Source.Player(_) => "player" }
+        GlobalCtx { token: token }.command_reply(to_bytes(Tag.String("global {who}")), false)!
+        return 0
+    }
+    let player = cmd.sender.player() else return -3
+    _ = ctx.player_location(player)!
+    if let (name, partial) = cmd.suggest {
+        if name != "destination" { return -4 }
+        suggest(ctx, ["{partial}y", "{partial}se"])!
+        return 0
+    }
+    let word = arg_text(cmd, "destination")! else return -6
+    ctx.command_reply(to_bytes(Tag.String("route {word}")), word == "bad")!
+    return if word == "fault" { -5 } else { 0 }
+}
+"#
+}
 
 const PLUGIN: str = #"
 import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, Player, RegionCtx}
@@ -277,7 +330,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" { ", \"providers\"" } else { "" }
+    let providers = if id == "live" or id == "routes" { ", \"providers\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -374,6 +427,15 @@ fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode == "commands" or mode == "provider" {
+            settings.dir = join(settings.dir.copy(), "commands-only")
+            settings.trusted = ["routes"]
+            settings.fault_limit = 1
+            var routes = PluginHost.start(settings, [])
+            assert(routes.load_order == [String("routes")], "routes: {routes.take_notices()}")
+            registered_commands(routes, mode == "provider")
+            return
+        }
         if mode == "record" or mode == "replay" {
             settings.universe = join(dir.copy(), "replay")
             var saved = plugin_save_replay(settings, mode == "replay")
@@ -485,6 +547,7 @@ pub fn main() {
         make_dir_all(plugins.copy())!
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
         build(dir, calx, "live", PLUGIN, plugins)
+        build(dir, calx, "routes", command_source(), join(plugins.copy(), "commands-only"))
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
         if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
@@ -496,7 +559,7 @@ pub fn main() {
     // The child releases the mapped library before the parent removes the fixture.
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    var modes: List<str> = ["stop", "stop-again", "hot", "hot-again", "flush", "record", "replay"]
+    var modes: List<str> = ["commands", "provider", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay"]
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
         modes.push("carry-old")
