@@ -36,14 +36,15 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location}
 import plugin.host.{Bindings, EventCall, HostBox, LogLine, NetCall, PlayerChange, collect_effects}
-import plugin.isolation.{Budget, Fault, Guard, Outcome}
+import plugin.isolation.{Budget, Fault, Guard, Outcome, WorkerScope, set_table}
+import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.net_hooks.{NetActions, NetPlugins}
 import plugin.source_compiler.{Request, calx_version, compile}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
-import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.worldgen.{Generation, stage_claim}
 import plugin.worldgen_selection.{Claimant, Selection, dimension_name}
 import std.toml.{Toml}
@@ -229,9 +230,142 @@ pub struct Plugin {
     pub guard: Guard
     permission_priority: i32? = none
     worldgen: bool = false
+    terrain_stops: List<TerrainLease> = []
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
+}
+
+const MAX_TERRAIN_WORKERS: usize = 16
+
+struct TerrainLease {
+    stop: Sender<bool>
+    released: Receiver<bool>
+}
+
+@handle
+struct TerrainOwner {
+    stop: Receiver<bool>
+    released: Sender<bool>
+}
+
+impl TerrainOwner {
+    fn drop(mut self) {
+        self.released.send(true)
+    }
+}
+
+impl Plugin {
+    fn reserve_terrain(mut self, settings: Settings, b: own Bindings, info: StageInfo, seed: i64) -> TerrainSlot? {
+        if self.trusted { return none }
+        var i = self.terrain_stops.len()
+        while i > 0 {
+            i -= 1
+            if self.terrain_stops[i].released.next() != none { _ = self.terrain_stops.swap_remove(i) }
+        }
+        if self.terrain_stops.len() >= MAX_TERRAIN_WORKERS { return none }
+        let (setter, entry, features, targets) = match self.backend {
+            Backend.Native(lib) => (lib.worker_setter(), lib.call_entry(), lib.features, lib.load_targets()),
+            _ => return none,
+        }
+        if setter == 0 { return none }
+        let slots = self.guard.registrations() else return none
+        let stop = Receiver<bool>()
+        let released = Receiver<bool>()
+        let owner = TerrainOwner { stop: stop, released: released.sender() }
+        self.terrain_stops.push(TerrainLease { stop: owner.stop.sender(), released: released })
+        return some(TerrainSlot {
+            owner: owner, id: self.manifest.id.copy(), scope: WorkerScope { slots: slots, setter: setter },
+            entry: entry, features: features, granted: self.granted, budgets: self.guard.budgets,
+            limit: settings.fault_limit, seconds: settings.fault_window_seconds, reports: self.guard.reports.copy(),
+            bindings: b, info: info, seed: seed, targets: targets,
+        })
+    }
+
+    fn stop_terrain(mut self) {
+        for lease in mut self.terrain_stops { lease.stop.send(true) }
+        self.terrain_stops.clear()
+    }
+}
+
+/// One pool slot. Move this to its owner before allocating the heap and host boxes.
+pub struct TerrainSlot {
+    owner: TerrainOwner
+    targets: List<u8>
+    id: String
+    scope: WorkerScope
+    entry: u64
+    features: u64
+    granted: u64
+    budgets: Budgets
+    limit: i32
+    seconds: i32
+    reports: String
+    bindings: Bindings
+    info: StageInfo
+    seed: i64
+}
+
+pub struct TerrainWorker {
+    owner: TerrainOwner
+    info: StageInfo
+    seed: i64
+    bindings: Bindings
+    entry: u64
+    setter: u64
+    guard: Guard
+    host: HostBox
+    table: List<u64>
+}
+
+impl TerrainSlot {
+    pub fn start(own self) -> TerrainWorker? {
+        var guard = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds) else return none
+        guard.reports = self.reports.copy()
+        let setter = self.scope.setter
+        guard.use_worker(self.scope)
+        var host = HostBox.new(self.id, self.granted, self.features)
+        host.restore_targets(self.targets)
+        let words = native_table(host.addr(), self.features)
+        return some(TerrainWorker { owner: self.owner, info: self.info, seed: self.seed, bindings: self.bindings, entry: self.entry, setter: setter, guard: guard, host: host, table: words })
+    }
+}
+
+impl TerrainWorker {
+    fn stopped(mut self) -> bool {
+        if self.owner.stop.next() != none { self.guard.disable() }
+        return self.guard.disabled
+    }
+
+    pub fn stage(mut self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> (Outcome, List<LogLine>) ! i32 {
+        if self.stopped() { fail STATUS_STALE_HANDLE }
+        var info = self.info
+        info.chunk_x = x
+        info.chunk_z = z
+        var bindings = self.bindings.copy()
+        var generation = try Generation.bind(info, bindings.worlds, bindings.custom.value, states, chunk)
+        generation.seed_stage(self.seed, self.guard.id)
+        let gen = Shared(generation)
+        bindings.generation = some(gen.copy())
+        let target = stage_claim(bindings.plugin).raw
+        let state = self.host.attach(bindings)
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
+        let token = self.host.begin(SCOPE_WORLDGEN, false, input).raw
+        let entry = self.entry
+        let setter = self.setter
+        let at = unsafe { u64(self.table.as_ptr().addr()) }
+        let out = self.guard.run("worldgen.stage", Budget.Worldgen, true, || {
+            if set_table(setter, at) == 0 { STATUS_STALE_HANDLE } else { run_call(entry, token, CALL_KIND_PROVIDER, target, 4) }
+        }, state)
+        self.host.end()
+        let logs = self.host.take_logs()
+        if out.fault == none and out.code() >= 0 {
+            if self.stopped() { fail STATUS_STALE_HANDLE }
+            gen.value.commit(out.effects.sections, mut chunk)
+        }
+        return (out, logs)
+    }
 }
 
 // A plugin on its way through the checks, before it's loaded.
@@ -936,6 +1070,20 @@ impl PluginHost {
         return self.worldgen_claim(i)
     }
 
+    /// Reserve once per worker, not per job. Only locally checked, metered SDK
+    /// builds can opt in. An older shim must never fall through to the live table.
+    pub fn terrain_slot(mut self, info: StageInfo, worlds: usize, seed: i64) -> TerrainSlot? {
+        if info.stage != WORLDGEN_STAGE_TERRAIN { return none }
+        let claim = self.worldgen_provider(info) else return none
+        let i = usize(claim.index())
+        var b = Bindings.empty(none)
+        b.vanilla = self.bindings.vanilla.copy()
+        b.custom = self.bindings.custom.copy()
+        b.plugin = claim.index()
+        b.worlds = worlds
+        return self.plugins[i].reserve_terrain(self.settings, b, info, seed)
+    }
+
     /// Recheck the selected handle at dispatch, including its dimension.
     pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
         let claim = provider else return 0
@@ -980,6 +1128,7 @@ impl PluginHost {
                 if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
                 p.enabled = false
                 if p.worldgen {
+                    p.stop_terrain()
                     self.generation_policy.remove(i)
                     self.resolve_worldgen(true)
                 }
@@ -1167,6 +1316,7 @@ impl PluginHost {
         while at > 0 {
             at -= 1
             let i = self.find(self.load_order[at].copy()) else continue
+            self.plugins[i].stop_terrain()
             if self.plugins[i].enabled {
                 self.bindings.plugin = u32.wrap(i)
                 let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
