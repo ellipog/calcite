@@ -52,7 +52,7 @@ pub const HELD_LOADING: i64 = 2
 pub const NOT_HELD: i64 = -1
 
 // The buffer's layout: 4 chunks' packed positions, their statuses, what each holds,
-// then how many tickets wait, whether a path's search has the cache aside, the index's round,
+// then how many tickets wait, whether a path's search has the cache aside, the index's round, slot writes,
 // and the waiting tickets, each a position and a level; then the index of those, a slot each
 // by hash, open addressing, holding its round above and one more than the ticket's place below,
 // so a slot of an earlier round is free.
@@ -62,6 +62,7 @@ const THERE_AT: usize = 8
 const COUNT_AT: usize = 12
 const ASIDE_AT: usize = 13
 const ROUND_AT: usize = 14
+const WRITES_AT: usize = 15
 const PENDING_AT: usize = 16
 /// The tickets that can wait at once, each a chunk and level of its own: more chunks than any
 /// level reads in a tick. One past them is lost, which none's been (CAL-1058).
@@ -151,7 +152,7 @@ pub struct ChunkReads {
 }
 
 /// A speculative read can displace all four slots, but only append tickets.
-/// Valid until the next drain.
+/// Advance the checkpoint across a drain before restoring it.
 pub struct ReadCheckpoint {
     slots: [i64; COUNT_AT]
     pub pending: usize
@@ -188,9 +189,30 @@ impl ChunkReads {
         }
     }
 
+    /// A drain leaves the slots alone. A clear replaces all four at once.
+    pub fn slot_writes(self) -> i64 {
+        return unsafe { self.p.add(WRITES_AT).read() }
+    }
+
+    /// Keep the main-thread pass's new slots ahead of the original ones, not
+    /// the walk's. After a clear or four misses the pass owns all four.
+    pub fn advance(self, before: mut ReadCheckpoint, start: i64) {
+        before.pending = self.pending()
+        let n = usize.wrap(self.slot_writes() - start).min(SLOTS)
+        if n == 0 { return }
+        for base in [0usize, STATUS_AT, THERE_AT] {
+            var i = SLOTS
+            while i > 0 {
+                i -= 1
+                before.slots[base + i] = if i < n { unsafe { self.p.add(base + i).read() } } else { before.slots[base + i - n] }
+            }
+        }
+    }
+
     /// `clearCache`: every slot forgotten. The tickets waiting still wait.
     pub fn clear(self) {
         unsafe {
+            self.p.add(WRITES_AT).write(self.slot_writes() + i64.wrap(SLOTS))
             for i in 0..SLOTS {
                 self.p.add(i).write(NO_CHUNK)
                 self.p.add(STATUS_AT + i).write(EMPTY)
@@ -300,6 +322,7 @@ impl ChunkReads {
     // `storeInCache`: the others moved down a slot, the last forgotten, and `k` first.
     fn store(self, k: i64, status: i64, held: i64) {
         unsafe {
+            self.p.add(WRITES_AT).write(self.slot_writes() + 1)
             var i = SLOTS - 1
             while i > 0 {
                 self.p.add(i).write(self.p.add(i - 1).read())

@@ -2649,11 +2649,12 @@ fn unknown_reads() {
     println("ok unknown_reads")
 }
 
-fn speculative_reads() {
+fn speculative_reads(independent: bool) {
     var level = spawned(LightStates.new())
     level.take_reads()
     level.clear_reads()
     _ = level.spawn_state(-1, -60, 5)
+    _ = level.spawn_state(-20, -60, 5)
     level.tick_tickets()
     level.clear_reads()
     _ = level.spawn_state(5, -60, 5)
@@ -2670,13 +2671,21 @@ fn speculative_reads() {
 
     let edge = at(SPAWN_RADIUS + 1, 0)
     _ = level.spawn_state(-1, -60, 5)
+    _ = level.spawn_state(-20, -60, 5)
+    level.read_references(40, 5)
     _ = level.spawn_state(16 * edge.x, -60, 5)
     level.before_move_load(mut before, edge)
     level.load_now(edge)
     check(unknown_at(level, 0, 0) == "33 " and unknown_at(level, edge.x, 0) == "33 ", "lost earlier or required read")
-    check(unknown_at(level, 2, 0) == "33 ", "a full chunk lost its ticket during validation")
-    // A read by the main-thread pass is not part of the walk.
+    check(unknown_at(level, 2, 0) == "33 36 ", "a full chunk lost its tickets during validation")
+    // The pass can drain its own refresh before returning, or leave its
+    // read pending until the next load. Neither owns the level 36 ticket.
     _ = level.spawn_state(5, -60, 20)
+    if independent {
+        _ = level.spawn_state(-20, -60, 5)
+        level.take_reads()
+        _ = level.spawn_state(40, -60, 5)
+    }
     level.after_move_load(mut before)
     _ = level.spawn_state(5, -60, 40)
     let other = at(0, SPAWN_RADIUS + 1)
@@ -2687,11 +2696,43 @@ fn speculative_reads() {
     level.restore_reads(before)
     level.take_reads()
     check(unknown_at(level, 0, 0) == "33 " and unknown_at(level, 0, 1) == "33 ", "rollback lost an unrelated read")
-    check(unknown_at(level, 2, 0) == "" and unknown_at(level, 0, 2) == "" and unknown_at(level, 0, -1) == "", "cancelled ticket survived a drain")
+    let expected = if independent { "33 " } else { "" }
+    check(unknown_at(level, 2, 0) == expected, "rollback lost an independent read or kept a cancelled ticket")
+    check(unknown_at(level, 0, 2) == "" and unknown_at(level, 0, -1) == "", "cancelled ticket survived a drain")
     check(unknown_at(level, edge.x, 0) == "" and unknown_at(level, 0, other.z) == "", "cancelled load kept its ticket")
     check(unknown_at(level, -1, 0) == "33 ", "rollback removed an existing ticket")
+    _ = level.spawn_state(20, -60, 5)
+    check(level.reads_waiting() == 1, "rollback revived a collision peek after a holder change")
     level.tick_tickets()
     check(unknown_at(level, -1, 0) == "", "rollback extended an existing ticket")
+    check(unknown_at(level, -2, 0) == expected, "rollback changed the lifetime of a refreshed ticket")
+}
+
+fn speculative_loading_read() {
+    var level = spawned(LightStates.new())
+    let edge = at(SPAWN_RADIUS + 1, 0)
+    level.load_now(edge)
+    check(not level.full(edge) and level.dm.chunk_level(edge.pack(), false) == 33, "expected a full holder waiting for IO")
+    level.clear_reads()
+    _ = level.swept_state(20, -60, 5)
+    var before = level.read_checkpoint()
+    _ = level.spawn_state(40, -60, 5)
+    level.before_move_load(mut before, edge)
+    level.load_now(edge)
+    check(hand_back(mut level, edge, 1) > 0 and level.full(edge), "edge load did not finish")
+    _ = level.spawn_state(5, -60, 20)
+    level.after_move_load(mut before)
+    _ = level.spawn_state(5, -60, -1)
+    level.restore_reads(before)
+    level.take_reads()
+    check(unknown_at(level, 0, 1) == "33 " and unknown_at(level, 0, -1) == "", "wrong pending reads after rollback")
+    _ = level.spawn_state(5, -60, 20)
+    _ = level.spawn_state(20, -60, 5)
+    check(level.reads_waiting() == 0, "a drain forgot an independent read or pre-walk collision peek")
+    _ = level.spawn_state(40, -60, 5)
+    check(level.reads_waiting() == 1, "a drain kept a speculative cache slot")
+    level.take_reads()
+    check(unknown_at(level, 2, 0) == "33 ", "the next read did not ticket its chunk")
 }
 
 // A chunk read on the server's thread for `FULL` that isn't full has `UNKNOWN`'s ticket whatever
@@ -3021,7 +3062,9 @@ pub fn main() {
     lit()
     kept()
     unknown_reads()
-    speculative_reads()
+    speculative_loading_read()
+    speculative_reads(false)
+    speculative_reads(true)
     read_short_of_full()
     game_event_reads()
     hurt_event_reads()

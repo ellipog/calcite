@@ -1375,11 +1375,30 @@ impl ChunkBitset {
     }
 }
 
-/// The cache since the last synchronous load and the UNKNOWN tickets a
-/// cancellable move added or refreshed across those loads.
+/// The cache without the walk's reads and the UNKNOWN tickets a cancellable
+/// move added or refreshed across synchronous loads.
 pub struct MoveReads {
     cache: ReadCheckpoint
     drained: List<(i64, i32, i64?)> = []
+}
+
+// load_now drains the walk first. Later drains during the wait, and any
+// reads still waiting at its end, belong to the main-thread pass.
+struct MovePass {
+    start: i64? = none
+    independent: List<(i64, i32)> = []
+}
+
+impl MovePass {
+    fn observe(mut self, reads: ChunkReads) {
+        if self.start == none {
+            self.start = some(reads.slot_writes())
+            return
+        }
+        for i in 0..reads.pending() {
+            self.independent.push(reads.pending_at(i))
+        }
+    }
 }
 
 pub struct Level {
@@ -1388,6 +1407,7 @@ pub struct Level {
     /// The chunks the server's thread last asked for, `lastChunkPos`, and the `UNKNOWN` tickets
     /// its block reads added that wait for the distance manager (CAL-525).
     asked_chunks: ChunkReads
+    move_pass: MovePass? = none
     terrain: Shared<MobTerrain>? = none
     terrain_revision: u64 = 0
     pub terrain_builds: usize = 0
@@ -9780,6 +9800,7 @@ impl Level {
     /// manager next runs, purges, or has its tickets traced, which is all that could tell.
     pub fn take_reads(mut self) {
         self.drain_fetched_starts()
+        if let pass = mut self.move_pass { pass.observe(self.asked_chunks) }
         let n = self.asked_chunks.pending()
         if n == 0 {
             return
@@ -9814,7 +9835,8 @@ impl Level {
 
     // load_now also tickets the requested chunk on a cache hit. A request
     // already pending before the walk belongs to the earlier reader.
-    pub fn before_move_load(self, before: mut MoveReads, pos: ChunkPos) {
+    pub fn before_move_load(mut self, before: mut MoveReads, pos: ChunkPos) {
+        self.move_pass = some(MovePass {})
         let requested = pos.pack()
         var pending = false
         for i in 0..self.reads_waiting() {
@@ -9840,9 +9862,11 @@ impl Level {
         before.drained.push((k, level, none))
     }
 
-    // A main-thread pass can clear the cache and queue reads of its own.
-    pub fn after_move_load(self, before: mut MoveReads) {
-        before.cache = self.asked_chunks.checkpoint()
+    pub fn after_move_load(mut self, before: mut MoveReads) {
+        var pass = self.move_pass.take()!
+        pass.observe(self.asked_chunks)
+        before.drained.retain(|t| not pass.independent.contains((t.0, t.1)))
+        self.asked_chunks.advance(mut before.cache, pass.start!)
     }
 
     /// The chunks the server's thread's block reads asked for `FULL` among the `UNKNOWN` tickets
