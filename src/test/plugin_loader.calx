@@ -2401,7 +2401,37 @@ fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, inf
     check(host.worldgen_provider(info) == none and host.take_notices().is_empty(), "shutdown skips the disabled plugin")
 }
 
-fn resume_multiple_worldgen(settings: Settings, scratch: String, info: StageInfo) {
+fn competing_worldgen_host(settings: own Settings, info: StageInfo) -> PluginHost {
+    var host = PluginHost.boot(settings, [], some(terrain_registries()))
+    var tape = LiveInputs {}
+    let player = AbiHandle.make(HANDLE_PLAYER, 0, 1).raw
+    host.publish_services(Snapshot {
+        players: [(player, ProfileId.new(0, 7), 0)],
+        worlds: [(info.world, "minecraft:overworld")],
+    }, mut tape)
+    let initial = Notice.WorldgenConflict("minecraft:overworld", "first", ["second", "third"])
+    check(host.take_notices().contains(initial) and host.bindings.permissions == some(0), "first owns both providers")
+    return host
+}
+
+fn nested_worldgen_faults(settings: Settings, scratch: String, info: StageInfo) {
+    var nested = settings.copy()
+    nested.cache = join(scratch.copy(), "nested_cache")
+    nested.budgets.tick_ms = 5000
+    var host = competing_worldgen_host(nested, info)
+    let out = host.call(1, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, AbiHandle.make(HANDLE_PLAYER, 0, 1).raw, [])
+    check(out.fault!.disabled and host.bindings.permissions == none, "caller and permission provider trip together")
+    check(not host.plugins[0].enabled and not host.plugins[1].enabled and host.worldgen_provider(info)!.index() == 2, "only the third provider survives the call")
+    let notices = host.take_notices()
+    check(host.worldgen_conflicts.is_empty() and notices.len() == 2, "only the two faults, no interim conflict: {notices}")
+    let Notice.Faulted(provider) = notices[0] else panic("missing permission fault")
+    let Notice.Faulted(caller) = notices[1] else panic("missing caller fault")
+    check(provider.plugin == "first" and provider.handler == "permissions.check" and provider.disabled, "nested permission fault")
+    check(caller.plugin == "second" and caller.handler == "check" and caller.disabled, "outer task fault")
+    host.shutdown()
+}
+
+fn multiple_worldgen_faults(settings: Settings, scratch: String, info: StageInfo) {
     var restart = settings.copy()
     restart.dir = join(scratch.copy(), "multiple_generation")
     restart.cache = join(scratch.copy(), "multiple_cache")
@@ -2413,26 +2443,26 @@ fn resume_multiple_worldgen(settings: Settings, scratch: String, info: StageInfo
         append_text(join(restart.dir.copy(), "capabilities.toml"), "[plugins.{id}]\ngrant = [\"providers\"]\n")!
         let code = #"
 import calcite.abi
+import calcite.{CALL_KIND_TASK, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PROVIDER_WORLDGEN}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
-    return abi.provider_claim(ctx, 0, "minecraft:overworld", 1, 0, mut claim)
+    if abi.provider_claim(ctx, PROVIDER_WORLDGEN, "minecraft:overworld", PROVIDER_MODE_REPLACE, 0, mut claim) != 0 { return -1 }
+    return abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
-fn call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
-    return 0
+fn call(ctx: u64, kind: u32, target: u64, _input_len: u32) -> i32 {
+    if kind == CALL_KIND_TASK { _ = abi.permission_check(ctx, target, "minecraft.command.give") }
+    return -1
 }
 "#
         let unload = if id == "third" { "" } else { FAIL_UNLOAD }
         source_plugin(join(restart.dir.copy(), String(id)), id, "1.0.0", "", "{code}{unload}", providers: true)
     }
-    var host = PluginHost.boot(restart, [], some(terrain_registries()))
-    var tape = LiveInputs {}
-    host.publish_services(Snapshot { worlds: [(info.world, "minecraft:overworld")] }, mut tape)
-    let initial = Notice.WorldgenConflict("minecraft:overworld", "first", ["second", "third"])
-    check(host.take_notices().contains(initial), "all three providers compete before restart")
+    nested_worldgen_faults(restart, scratch, info)
+    var host = competing_worldgen_host(restart, info)
     host.prepare_unload()
     check(host.take_notices().len() == 2, "two unload faults")
     host.resume_services()
@@ -2576,7 +2606,7 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     pinned.shutdown()
     check(pinned.worldgen_provider(info) == none and pinned.worldgen_conflicts.is_empty(), "shutdown clears providers and operator warnings")
     resume_worldgen(settings, scratch, states, info)
-    resume_multiple_worldgen(settings, scratch, info)
+    multiple_worldgen_faults(settings, scratch, info)
     wasm_terrain(calx, dir, scratch, states, info)
 }
 
