@@ -2,25 +2,32 @@ module test.plugin_block_break
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, STATUS_OUT_OF_REGION}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_DATA_COMPONENT_TYPE, STATUS_OUT_OF_REGION}
 import plugin.loader.{Notice}
+import plugin.registries.{PluginRegistries}
+import protocol.ids.{DATA_VERSION}
 import protocol.play.{ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.wire.{Writer}
+import resources.identifier.{Identifier}
 import server.link.{Link}
+import server.log.{Entry}
 import server.play.{World, WorldState}
 import server.properties.{ServerProperties}
 import std.env.{variable}
-import std.fs.{read, write, write_text}
+import std.fs.{make_dir_all, read, write, write_text}
 import std.http.server.{Request, Response, Server}
+import std.net.{Net}
 import std.path.{join}
 import storage.level.{LevelData, REDSTONE_EXPERIMENTS}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag, unpack_root}
 import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, named, open_linked, packet, stopped, with_registries}
 import test.support.plugin_fixture.{closed, fixture_dir, live_server, plugin_host, published, recorded_server, run_child}
 import world.clocks.{Clocks}
 import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
-import world.pos.{BlockPos}
+import world.pos.{BlockPos, ChunkPos}
 import world.weather.{Weather}
 
 const MINER: str = #"
@@ -94,6 +101,7 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
         return
     }
     try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} {pos[0]} {pos[1]} {pos[2]} {state} {drops.len()} {xp}")
+    if pos[0] == 0 and pos[2] == 2 and (try ctx.player_location(player)).x < 0.0 { return }
     if pos[0] == 0 or pos[2] == 3 {
         try Event.cancel(ctx, true)
     } else if pos[0] == 1 {
@@ -641,6 +649,66 @@ fn parity(rig: mut Rig, listening: bool) -> String {
     return "{xp}\n{spilled}\n{worn}\n{cargo}\n{tape}"
 }
 
+fn context_tables() -> Vanilla {
+    let base = load_vanilla_data()
+    var regs = base.registries.value.copy()
+    let tables = regs.find_reloadable("loot_table")!
+    let timed = #"{rolls:1,condition:{type:"minecraft:time_check",clock:"test:shift",value:6001},entries:[{type:"minecraft:item",name:"minecraft:apple"}]}"#
+    let random = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"},{type:"minecraft:item",name:"minecraft:diamond"},{type:"minecraft:item",name:"minecraft:stick"},{type:"minecraft:item",name:"minecraft:emerald"}]}"#
+    for (name, pool) in [("blocks/netherrack", timed), ("chests/simple_dungeon", timed), ("blocks/observer", random)] {
+        let id = regs.reloadable[tables].id_named("minecraft:{name}")!
+        var bytes = List<u8>()
+        parse(#"{pools:[#{pool}]}"#)!.write_any(mut bytes)!
+        regs.reloadable[tables].contents[usize.wrap(id)] = bytes
+    }
+    return with_registries(base, regs)
+}
+
+fn break_context(rig: mut Rig, client: usize, listening: bool) -> String {
+    var clocks = Clocks.new([Identifier.parse("test:shift")!])
+    clocks.clocks[0].total_ticks = 6001
+    rig.server.set_world_state(WorldState { weather: Weather(), clocks: clocks, advance_time: false, borders: [], seeds: [1685, 2, 3] })
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments=\{\"minecraft:unbreaking\":2\}]")
+    var result = String()
+    var errors = List<String>()
+    for block in ["netherrack", #"chest{LootTable:"minecraft:chests/simple_dungeon",LootTableSeed:42L}"#] {
+        if block != "netherrack" { rig.console("gamemode creative Steve") }
+        rig.console("setblock -1 -60 -2 {block}")
+        dig(mut rig, client, -1, START_DESTROY_BLOCK, 7, -2)
+        let drops = lying(mut rig)
+        let lines = notices(mut rig)
+        assert(drops.contains("minecraft:apple"), "live clock {block}: {drops}")
+        if listening and lines != ["loot 0 minecraft:apple", "false 1 0"] { errors.push("clock {block}: {lines}") }
+        result.push_str(drops)
+        remove_rewards(mut rig)
+    }
+    rig.console("gamemode survival Steve")
+    rig.console("setblock -2 -60 -2 redstone_lamp")
+    for seed in [1685, 1686, 1687] {
+        rig.console("setblock -1 -60 -2 observer[facing=east]")
+        rig.console("setblock 0 -60 -2 stone")
+        rig.tick_n(2)
+        assert(answer(mut rig, "execute if block -1 -60 -2 observer[powered=true] if block -2 -60 -2 redstone_lamp[lit=true]").contains("Test passed"), "observer pulse")
+        rig.server.reseed_levels(0, i64(seed))
+        dig(mut rig, client, -1, START_DESTROY_BLOCK, seed, -2)
+        let drops = lying(mut rig)
+        let lines = notices(mut rig)
+        let worn = answer(mut rig, "data get entity Steve SelectedItem")
+        assert(drops.contains("minecraft:"), "observer {seed}: {drops}")
+        if listening and (lines.len() != 2 or lines[1] != "false 1 0" or not drops.contains(lines[0]["loot 0 ".len()..])) {
+            errors.push("observer {seed}: {lines} vs {drops}")
+        }
+        rig.tick_n(4)
+        assert(answer(mut rig, "execute if block -2 -60 -2 redstone_lamp[lit=false]").contains("Test passed"), "lamp stayed lit")
+        result.push_str("{drops} {worn}")
+        rig.console("setblock 0 -60 -2 air")
+        remove_rewards(mut rig)
+    }
+    assert(errors.is_empty(), "{errors}")
+    return "{result} {rig.server.take_tape(false)}"
+}
+
 fn update_rules(rig: mut Rig, listening: bool) -> String {
     var data = LevelData.parse(JavaHashMap<String, Tag>())
     data.features |= REDSTONE_EXPERIMENTS
@@ -684,7 +752,7 @@ fn update_rules(rig: mut Rig, listening: bool) -> String {
         remove_rewards(mut rig)
         rig.console("setblock -1 -59 -2 minecraft:air")
     }
-    return result
+    return "{result} {break_context(mut rig, client, listening)}"
 }
 
 fn creative_pairs(rig: mut Rig) {
@@ -749,7 +817,7 @@ fn exercise(dir: String) {
     rig.console("gamemode survival Steve")
     var ground = Writer.new()
     ground.u8(1u8)
-    rig.send(client, named("move_player_status_only", ground))
+    rig.send(client, named("move_player_status_only", ground.copy()))
     rig.console("item replace entity Steve hotbar.0 with minecraft:wooden_pickaxe[minecraft:damage=58]")
     rig.tick()
     rig.clients[client].block_updates.clear()
@@ -780,6 +848,26 @@ fn exercise(dir: String) {
     assert(torch.len() == 2 and torch[1] == "true 1 0", "{torch}")
     rig.tick_n(28)
     assert(notices(mut rig) == delayed, "another target's cancellation disarmed the delayed dig")
+    // The handler would allow another attempt from this side. A stale STOP
+    // is not an attempt, even after the delayed dig finished ticking.
+    rig.console("tp Steve -0.5 -60 0.5")
+    rig.accept_pending(client)
+    rig.send(client, named("move_player_status_only", ground.copy()))
+    rig.clients[client].block_updates.clear()
+    dig(mut rig, client, 0, STOP_DESTROY_BLOCK, 14)
+    let repeated = notices(mut rig)
+    assert(repeated.is_empty() and rig.clients[client].block_updates.is_empty(), "stale STOP: {repeated}")
+    assert(answer(mut rig, "execute if block 0 -60 2 stone unless entity @e[type=item] if items entity Steve weapon.mainhand wooden_pickaxe[damage=58]").contains("Test passed"))
+    dig(mut rig, client, 0, START_DESTROY_BLOCK, 15)
+    dig(mut rig, client, 0, STOP_DESTROY_BLOCK, 16)
+    rig.tick_n(28)
+    assert(notices(mut rig) == ["Steve 0 -60 2 {state} 1 0", "false 1 0"], "fresh delayed dig")
+    assert(answer(mut rig, "execute if block 0 -60 2 air if entity @e[type=item] unless items entity Steve weapon.mainhand wooden_pickaxe").contains("Test passed"))
+    remove_rewards(mut rig)
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(client)
+    rig.send(client, named("move_player_status_only", ground))
+    rig.console("item replace entity Steve hotbar.0 with minecraft:wooden_pickaxe[minecraft:damage=58]")
     dig(mut rig, client, 1, START_DESTROY_BLOCK, 8)
     rig.tick_n(21)
     dig(mut rig, client, 1, STOP_DESTROY_BLOCK, 9)
@@ -836,6 +924,88 @@ fn generated() -> Vanilla {
 // The items lying about, as the console reads them.
 fn lying(rig: mut Rig) -> String {
     return answer(mut rig, "execute as @e[type=minecraft:item] run data get entity @s Item")
+}
+
+fn checked_tables() -> Vanilla {
+    let base = generated()
+    var plugins = PluginRegistries.of(base.registries.value, 0)
+    var codec = List<u8>()
+    parse(#"{codec:nbt}"#)!.write_any(mut codec)!
+    let (status, _) = plugins.register(1, "test", REGISTRY_DATA_COMPONENT_TYPE, "raw", codec)
+    assert(status == 0, plugins.last_error)
+    plugins.freeze()
+    var regs = plugins.with_items(base.registries)!.value.copy()
+    let tables = regs.find_reloadable("loot_table")!
+    let origin = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:filled_map",modifier:{type:"minecraft:exploration_map",destination:"minecraft:mineshaft",search_radius:0}}]}"#
+    let map = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:filled_map",modifier:{type:"minecraft:exploration_map",destination:"minecraft:buried_treasure"}}]}"#
+    let overflow = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:chest",modifier:{type:"minecraft:set_contents",component:"minecraft:container",entries:[{type:"minecraft:item",name:"minecraft:stone",modifier:{type:"minecraft:set_count",count:16448}}]}}]}"#
+    for (name, pools) in [("blocks/chest", String(map)), ("chests/simple_dungeon", "{origin},{map},{overflow}")] {
+        let id = regs.reloadable[tables].id_named("minecraft:{name}")!
+        var bytes = List<u8>()
+        parse(#"{pools:[#{pools}]}"#)!.write_any(mut bytes)!
+        regs.reloadable[tables].contents[usize.wrap(id)] = bytes
+    }
+    return with_registries(base, regs)
+}
+
+// A rejected spill must not take the origin's reference or a map ID. In
+// survival the same break also has a successful, independent block roll.
+fn checked_maps(dir: String, v: Vanilla, listening: bool) -> String {
+    let folder = "{dir}/checked-{listening}"
+    let pos = ChunkPos { x: 0, z: 0 }
+    let region = "{folder}/dim0/region"
+    make_dir_all(region.copy())!
+    let structures = #"{References:{"minecraft:mineshaft":[L;0L]},starts:{"minecraft:mineshaft":{id:"minecraft:mineshaft",ChunkX:0,ChunkZ:0,references:0,Children:[{id:"minecraft:mscorridor",BB:[I;0,-64,0,15,64,15],O:0,GD:0}]}}}"#
+    let root = parse(#"{DataVersion:#{DATA_VERSION},status:"minecraft:full",xPos:0,zPos:0,sections:[],structures:#{structures}}"#)!
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(region, false)
+    storage.write([(pos, some(encode_tag(root, Compression.Deflate)))], 0, mut lines)!
+    storage.close()!
+    let net = Net.new()!
+    var server = open_linked(v, Link.record(net), folder, false)
+    if listening { server.install_plugins(plugin_host(dir, ["miner"])) }
+    server.reseed_levels(0, 1685)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let client = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(client)
+    rig.console("gamerule spawn_mobs false")
+    rig.console("fill 0 -61 0 5 -61 5 stone")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
+    var result = String()
+    for i in 0..3 {
+        rig.console(if i == 1 { "gamemode survival Steve" } else { "gamemode creative Steve" })
+        let table = if i == 2 { "shipwreck_map" } else { "simple_dungeon" }
+        rig.console("setblock 2 -60 2 chest\{LootTable:\"minecraft:chests/{table}\",LootTableSeed:42L\}")
+        rig.tick()
+        _ = notices(mut rig)
+        dig(mut rig, client, 2, START_DESTROY_BLOCK, i)
+        let drops = lying(mut rig)
+        let report = notices(mut rig)
+        assert(answer(mut rig, "execute if block 2 -60 2 air").contains("Test passed"), "checked break {i}: {report}")
+        if listening {
+            assert(report.len() == 2 and report[1].starts_with("false "), "checked {i}: {report}")
+            if i < 2 { assert(report[1] == "false {i} 0", "{report}") }
+        }
+        if i == 0 { assert(not drops.contains("minecraft:"), "rejected spill: {drops}") }
+        result.push_str("{drops}\n")
+        remove_rewards(mut rig)
+    }
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write("{dir}/checked-{listening}.log", rig.server.take_log())!
+    var saved = RegionStorage.new(region, false)
+    let stored = saved.read_stored(pos, mut lines)!!
+    saved.close()!
+    let Tag.Compound(chunk) = unpack_root(pos, stored, mut lines)!! else panic("missing chunk")
+    let Tag.Compound(index) = chunk["structures"] else panic("missing structures")
+    let Tag.Compound(starts) = index["starts"] else panic("missing starts")
+    let Tag.Compound(mine) = starts["minecraft:mineshaft"] else panic("missing mineshaft")
+    let refs = mine["references"].copy()
+    assert(refs == Tag.Int(0) and result.contains("\"minecraft:map_id\": 0") and result.contains("\"minecraft:map_id\": 1"), "checked {listening}: {refs} {result}")
+    return result
 }
 
 // Steve breaks the unopened shipwreck_map chests of a generated overworld, whose loot searches
@@ -957,11 +1127,30 @@ fn replayed(dir: String) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_CHECKED_DIR") {
+        let v = checked_tables()
+        let plain = checked_maps(dir, v, false)
+        let observed = checked_maps(dir, v, true)
+        assert(plain == observed, "checked maps: {plain} vs {observed}")
+        return
+    }
+    if let dir = variable("CALCITE_CHECKED_REPLAY_DIR") {
+        let v = checked_tables()
+        for listening in [false, true] {
+            var replay = open_linked(v, Link.replay(read("{dir}/checked-{listening}.log")!)!, "{dir}/checked-replay", true)
+            if listening { replay.install_plugins(plugin_host(dir, ["miner"], 5, true)) }
+            replay.reseed_levels(0, 1685)
+            let report = replay.replay_all()
+            assert(report.same(), "checked replay {listening}: {report.to_string()}")
+        }
+        return
+    }
     if let dir = variable("CALCITE_UPDATES_DIR") {
-        var plain = live_server("{dir}/plain-updates", [])
+        let v = context_tables()
+        var plain = recorded_server("{dir}/plain-updates", [], v, "{dir}/plain-updates/world")
         let baseline = update_rules(mut plain, false)
         stopped(mut plain)
-        var listening = live_server(dir, ["miner"])
+        var listening = recorded_server(dir, ["miner"], v, "{dir}/updates")
         let observed = update_rules(mut listening, true)
         stopped(mut listening)
         assert(observed == baseline, "update rules: {observed} vs {baseline}")
@@ -983,6 +1172,8 @@ pub fn main() {
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
     run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_UPDATES_DIR", dir.copy(), true)
+    run_child("plugin_block_break", "CALCITE_CHECKED_DIR", dir.copy(), true)
+    run_child("plugin_block_break", "CALCITE_CHECKED_REPLAY_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_EXPLORE_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_EXPLORE_REPLAY_DIR", dir)
     println("ok")

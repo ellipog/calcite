@@ -74295,6 +74295,7 @@ impl Network {
                 self.send_block(mut con, f, ox, oy, oz)
             }
             con.player.digging.destroying = true
+            con.player.digging.stop_cancelled = false
             con.player.digging.x = x
             con.player.digging.y = y
             con.player.digging.z = z
@@ -74305,7 +74306,7 @@ impl Network {
         } else if action == CHANGE_DESTROY_DIRECTION {
             con.player.digging.direction = direction
         } else if action == STOP_DESTROY_BLOCK {
-            if x != con.player.digging.x or y != con.player.digging.y or z != con.player.digging.z {
+            if con.player.digging.stop_cancelled or x != con.player.digging.x or y != con.player.digging.y or z != con.player.digging.z {
                 return
             }
             let spent = con.player.digging.ticks - con.player.digging.start
@@ -74776,18 +74777,29 @@ impl Network {
         let previous = self.sequences_at
         self.sequences_to(d)
         var out = Projected()
+        var in_roll = false
         loop {
             let live = self.levels.remove(d)
             self.levels.insert(d, live.mining_level(keys, out.searches.copy()))
             var trial = con.copy()
             let complete = self.break_body(mut trial, target, shared, true, none)
-            let view = self.levels.remove(d)
+            var view = self.levels.remove(d)
             self.levels.insert(d, live)
-            if self.levels[d].mining_reads(view, mut keys) { continue }
-            if let ask = view.mined_pending() {
+            if self.levels[d].mining_reads(mut view, mut keys) { continue }
+            if in_roll {
+                if let success = view.mined_roll_result {
+                    self.finish_roll_maps(d, success)
+                    in_roll = false
+                }
+            }
+            if let (ask, checked) = view.mined_pending() {
                 if not out.staged {
                     self.levels[d].begin_mined_searches()
                     out.staged = true
+                }
+                if checked and not in_roll {
+                    self.levels[d].stage_map_claims()
+                    in_roll = true
                 }
                 let lent = self.maps_acquire(d)
                 let searched = self.levels[d].mined_search(f, ask)
@@ -74799,9 +74811,10 @@ impl Network {
                 if unsupported { break }
                 continue
             }
-            if complete { out.rewards = break_rewards(view) }
+            if complete and not in_roll { out.rewards = break_rewards(view) }
             break
         }
+        if in_roll { self.finish_roll_maps(d, false) }
         self.restore_sequences(previous)
         return out
     }
@@ -74809,9 +74822,8 @@ impl Network {
     // Ends a mining transaction's searches: kept where its break goes ahead, their claims
     // made; undone where it doesn't, the maps and map IDs as they were (CAL-1687).
     fn end_mined(mut self, d: usize, staged: bool, kept: bool) {
-        if not staged { return }
         self.levels[d].end_mined_searches(kept)
-        self.finish_roll_maps(d, kept)
+        if staged { self.finish_roll_maps(d, kept) }
     }
 
     // `ServerPlayerGameMode.destroyBlock` (D376): whether the player broke the block at `x`, `y`,
@@ -74866,8 +74878,13 @@ impl Network {
                 let result = self.break_event(mut con, x, y, z, state, rewards)
                 if result.cancelled {
                     self.end_mined(d, staged, false)
-                    // A second STOP can finish a dig its first STOP left ticking.
+                    // STOP can finish a delayed dig even after destroying went
+                    // false. Retire only the cancelled target until a new START.
                     let dig = con.player.digging
+                    if dig.x == x and dig.y == y and dig.z == z {
+                        con.player.digging.destroying = false
+                        con.player.digging.stop_cancelled = true
+                    }
                     if dig.delayed and dig.delayed_x == x and dig.delayed_y == y and dig.delayed_z == z {
                         con.player.digging.delayed = false
                     }
