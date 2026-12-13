@@ -232,7 +232,7 @@ Result: `str`. The locale, such as `en_us`.
 
 ## player_inventory
 
-A player's own inventory.
+A player's own inventory, 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39 the feet, legs, chest and head, and 40 the off hand. Changes are applied when the call returns.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
