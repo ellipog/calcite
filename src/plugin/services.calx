@@ -47,6 +47,25 @@ impl Randoms {
         return Randoms { seed: u64.wrap(seed), streams: Map<String, Random>() }
     }
 
+    pub fn snapshot(self) -> List<(String, [u64; 4])> {
+        var keys = List<String>()
+        for (key, _) in self.streams { keys.push(key.copy()) }
+        keys.sort()
+        var saved = List<(String, [u64; 4])>()
+        for key in keys { saved.push((key.copy(), self.streams[key].state())) }
+        return saved
+    }
+
+    // Load runs before the world seed is known. As on a cold start, its draws
+    // don't advance gameplay streams.
+    pub fn resume(mut self, saved: List<(String, [u64; 4])>, loaded: List<String>) {
+        for (key, words) in saved {
+            if loaded.contains(key.split("\u{0}")[0]) {
+                if let stream = Random.from_state(words) { self.streams.insert(key.copy(), stream) }
+            }
+        }
+    }
+
     /// The next value of `plugin`'s stream at `place`: `global`, `region <id>`, or a chunk stage's
     /// key.
     pub fn next(mut self, plugin: String, place: String) -> u64 {
@@ -110,6 +129,13 @@ pub enum Follows {
     Entity(Uuid)
     /// A chunk: its world and place.
     Chunk(String, i32, i32)
+}
+
+impl Follows {
+    pub fn configuring(self, awaiting_play: Map<Uuid, u64>) -> bool {
+        if let Follows.Player(id) = self { return awaiting_play.contains(id) }
+        return false
+    }
 }
 
 /// A task that's due: its plugin, its ID, what it follows, the callback the plugin's `on_call`
@@ -441,6 +467,25 @@ impl Scheduler {
         return out
     }
 
+    /// `ready`, leaving out the tasks of players still in Configuration after a hot restart.
+    pub fn ready_for_play(mut self, tick: i64, awaiting_play: Map<Uuid, u64>) -> List<(u64, bool)> {
+        var out = List<(u64, bool)>()
+        for (id, global) in self.ready(tick) {
+            if not self.skip_configuring(tick, id, awaiting_play) { out.push((id, global)) }
+        }
+        return out
+    }
+
+    // Keep one-shots scheduled, but skip repeat periods spent in
+    // Configuration without extracting another copy of the captures.
+    fn skip_configuring(mut self, tick: i64, id: u64, awaiting_play: Map<Uuid, u64>) -> bool {
+        if awaiting_play.is_empty() or not self.tasks.contains(id) or self.tasks[id].due > tick { return false }
+        if not self.tasks[id].follows.configuring(awaiting_play) { return false }
+        let period = self.tasks[id].period
+        if period > 0 { self.tasks[id].due = tick + i64(period) }
+        return true
+    }
+
     /// Only the dispatcher consults all accepted cancellations. Leave regional state,
     /// including the cancelled task's quota slot, alone until the barrier.
     pub fn take_due(mut self, tick: i64, id: u64) -> Firing? {
@@ -458,10 +503,21 @@ impl Scheduler {
         return some(firing)
     }
 
+    /// `take_due` for the world phase: a player back in Configuration since the global phase
+    /// keeps the task scheduled, as `ready_for_play` would have.
+    pub fn take_for_play(mut self, tick: i64, id: u64, awaiting_play: Map<Uuid, u64>) -> Firing? {
+        if self.skip_configuring(tick, id, awaiting_play) { return none }
+        return self.take_due(tick, id)
+    }
+
     /// Deliver the entire batch immediately when there's no phase boundary.
     pub fn due(mut self, tick: i64) -> List<Firing> {
+        return self.due_for_play(tick, Map<Uuid, u64>())
+    }
+
+    pub fn due_for_play(mut self, tick: i64, awaiting_play: Map<Uuid, u64>) -> List<Firing> {
         var out = List<Firing>()
-        for (id, _) in self.ready(tick) {
+        for (id, _) in self.ready_for_play(tick, awaiting_play) {
             if let f = self.take_due(tick, id) { out.push(f) }
         }
         return out
