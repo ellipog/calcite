@@ -26,13 +26,14 @@ module world.hopper
 
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
+import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, SHULKER_STACK_DEPTH}
 import world.block_entity_ticks.{play_song, stop_song}
 import world.block_level.{BlockLevel, update_output_signal}
 import world.block_use.{COMPOSTER_FILL, compost_layers_at, item_stack, set_book}
 import world.brewing.{is_reagent}
 import world.container_loot.{items_of, vehicle_loot}
 import world.containers.{chest_parts, items_at}
-import world.drops.{DropLevel}
+import world.drops.{DropLevel, loot_too_deep}
 import world.furnace.{input_set}
 import world.game_events.{post_at_block}
 import world.level_writer.{UPDATE_LIMIT}
@@ -104,6 +105,7 @@ struct Store {
     off: List<bool> = List<bool>()
     // A container entity's place among what the hopper reaches.
     entity: usize = 0
+    passenger_depth: i32 = 0
 }
 
 /// What hoppers keep unsaved (CAL-277): the game time each last ticked, `tickedGameTime`, by its
@@ -173,8 +175,16 @@ pub fn hopper_tick_suck<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
             some(shared) => hopper_full(me, shared.value),
             none => false,
         }
-        if not full and try suck(f, mut level, mut me, hoppers) {
-            changed = true
+        if not full {
+            // Refusing the pull does not undo an ejection already committed this tick.
+            match suck(f, mut level, mut me, hoppers) {
+                ok(pulled) => changed = changed or pulled,
+                err(thrown) => {
+                    if thrown != loot_too_deep() {
+                        fail thrown
+                    }
+                },
+            }
         }
     }
     if changed {
@@ -270,15 +280,15 @@ fn eject<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level
         // Its predicates its own first, which the one split off shares (CAL-764).
         let had = count_of(me.slots[slot])
         let stack = level.adventure_marked(me.slots[slot].take()) else continue
-        // `removeItem(slot, 1)`, which a hopper's own doesn't `setChanged`.
+        // Stage `removeItem(slot, 1)` locally. A pending destination can still reject its
+        // loot in getItem, isEmpty or setItem, before either inventory should change.
         me.slots[slot] = with_count(stack, had - 1)
-        try save(f, mut level, me)
-        if try add_item(f, mut level, true, me.parts[0], mut target, stack, side, shared.value, hoppers) {
+        if try add_item(f, mut level, true, me.parts[0], mut target, stack, side, shared.value, hoppers, me.slots) {
             try touch_store(f, mut level, mut target)
             return true
         }
         // Put back, `setCount`, and where it was the last, `setItem`, neither `setChanged`.
-        me.slots[slot] = some(stack.copy())
+        me.slots[slot] = some(stack)
         try save(f, mut level, me)
     }
     return false
@@ -312,8 +322,9 @@ pub fn cart_pulls<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fac
     var source = found else return (false, false)
     let w = level.take_hopper_world() else return (true, false)
     let slots = w.boxes[k].slots.copy()
+    let depth = w.boxes[k].passenger_depth
     level.put_hopper_world(w)
-    var me = Store { kind: ENTITY, slots: slots, entity: k }
+    var me = Store { kind: ENTITY, slots: slots, entity: k, passenger_depth: depth }
     return (true, try pull_from(f, mut level, mut me, mut source, hoppers))
 }
 
@@ -329,11 +340,11 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         // `into.hasAnyMatching(...)`, reading `into.getItem(i)` and unpacking a hopper minecart's
         // `LootTable` before deciding whether extraction can proceed (CAL-1448).
         if me.kind == ENTITY and (source.kind == JUKEBOX or source.kind == BOOKSHELF) {
-            if let opened = unpack_box(f, mut level, me.entity) {
-                me.slots = opened
-            }
+            let opened = unpack_box(f, mut level, me.entity) else return false
+            me.slots = opened
         }
-        if not can_take(source, slot, found, me, shared.value) {
+        // Removing and restoring the same record would restart the jukebox.
+        if not can_take(source, slot, found, me, shared.value) or not fits_store(me, found, shared.value) {
             continue
         }
         // Its predicates its own first, as its block entity decoded them, which the one split
@@ -356,12 +367,15 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         let from = if source.parts.is_empty() { Part { x: source.x, y: source.y, z: source.z, slots: 1 } } else { source.parts[part_of(source, slot)] }
         // A hopper minecart's own loot made as its slots are first read, `tryMoveInItem`'s
         // `getItem` (CAL-388).
+        var ready = true
         if me.kind == ENTITY {
             if let opened = unpack_box(f, mut level, me.entity) {
                 me.slots = opened
+            } else {
+                ready = false
             }
         }
-        if try add_item(f, mut level, source.kind == HOPPER, from, mut me, stack, NO_SIDE, shared.value, hoppers) {
+        if ready and try add_item(f, mut level, source.kind == HOPPER, from, mut me, stack, NO_SIDE, shared.value, hoppers) {
             try touch_store(f, mut level, mut source)
             return true
         }
@@ -370,6 +384,9 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         try save(f, mut level, source)
         if had == 1 {
             try set_item_changed(f, mut level, mut source, slot, none, some(stack.copy()))
+        }
+        if not ready {
+            return false
         }
     }
     return false
@@ -460,9 +477,12 @@ fn entity_store_in<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
         return none
     }
     let k = found[usize.wrap(level.next_int_below(i32.wrap(found.len())))]
+    let depth = w.boxes[k].passenger_depth
     level.put_hopper_world(w)
-    let slots = unpack_box(f, mut level, k) else return none
-    return some(Store { kind: ENTITY, slots: slots, entity: k })
+    // A selected vehicle that refused its fill is still a container, with no
+    // accessible slots. Only absence allows loose-item suction or dropper ejection.
+    let slots = unpack_box(f, mut level, k) ?? List<Tag?>()
+    return some(Store { kind: ENTITY, slots: slots, entity: k, passenger_depth: depth })
 }
 
 // The slots of the container entity at `k` of what the hopper reaches, its loot made first where
@@ -472,16 +492,10 @@ fn unpack_box<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
     let w = level.take_hopper_world() else return none
     let reached = w.boxes[k].copy()
     level.put_hopper_world(w)
-    var slots = reached.slots.copy()
-    let table = reached.loot_table else return some(slots)
-    for i in 0..slots.len() {
-        slots[i] = none
-    }
+    let table = reached.loot_table else return some(reached.slots.copy())
     var given = LootParams {}
     level.give_lent_loot(mut given, none)
-    for (slot, stack) in vehicle_loot(f, mut level, table.copy(), reached.loot_seed, reached.at, slots.len(), given) {
-        slots[slot] = some(stack.copy())
-    }
+    let slots = vehicle_loot(f, mut level, table.copy(), reached.loot_seed, reached.at, reached.slots.len(), given, CONTAINER_STACK_DEPTH + reached.passenger_depth) else return none
     var after = level.take_hopper_world() else return none
     after.boxes[k].slots = slots.copy()
     after.boxes[k].loot = false
@@ -493,9 +507,9 @@ fn unpack_box<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
 }
 
 // `addItem(from, into, stack, side)` of one of `stack`, `add_stack`'s. Whether it went in.
-fn add_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: Tag, side: i32, loot: Loot, hoppers: Hoppers) -> bool ! Thrown {
+fn add_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: Tag, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = []) -> bool ! Thrown {
     let one = with_count(stack, 1) ?? stack.copy()
-    return try add_stack(f, mut level, from_hopper, from, mut into, one, side, loot, hoppers) == none
+    return try add_stack(f, mut level, from_hopper, from, mut into, one, side, loot, hoppers, ejecting) == none
 }
 
 // `addItem(from, into, stack, side)`: `stack` put into the slots of `into` it takes from `side`
@@ -505,8 +519,20 @@ fn add_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, le
 // time some goes in a hopper that was empty and isn't waiting longer than 8 ticks, that hopper
 // waits 8, or 7 where `from` is a hopper, `from_hopper`, that ticked no later; then `into`'s
 // `setChanged`. What's left of `stack`, none where it all went in.
-fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: own Tag, side: i32, loot: Loot, hoppers: Hoppers) -> Tag? ! Thrown {
+fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: own Tag, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = []) -> Tag? ! Thrown {
     var left: Tag? = some(stack)
+    try move_stack(f, mut level, from_hopper, from, mut into, mut left, side, loot, hoppers, ejecting)
+    return left
+}
+
+// Keep the remainder with the caller. A later slot (or a comparator notified
+// after a save) can still reject pending loot after part of the stack went in.
+fn move_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, left: mut Tag?, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = []) ! Thrown {
+    if let stack = left {
+        if not fits_store(into, stack, loot) {
+            return
+        }
+    }
     let slots = if side == NO_SIDE or not worldly(into) { all_slots(into) } else { slots_for(into, side) }
     for slot in slots {
         if let given = left {
@@ -519,45 +545,46 @@ fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
             break
         }
         let was_empty = try empty_opening(f, mut level, mut into)
-        var moved = false
-        if into.slots[slot] != none {
-            let n = merge_amount(into.slots[slot], left, loot)
-            if n > 0 {
-                let count = count_of(into.slots[slot]) + n
-                set_count(mut into.slots[slot], count)
-                let remaining = count_of(left) - n
-                set_count(mut left, remaining)
-                try save(f, mut level, into)
-                moved = true
-            }
-        } else {
+        let placing = into.slots[slot] == none
+        if placing {
             // `setItem`, which makes a crafter's loot to come before it sets the slot.
             try set_opening(f, mut level, mut into, slot)
             into.slots[slot] = left.copy()
-            try save(f, mut level, into)
-            try set_item_changed(f, mut level, mut into, slot, none, left)
-            left = none
-            moved = true
-        }
-        if moved {
-            if was_empty and into.kind == HOPPER {
-                let p = into.parts[0]
-                if (level.block_entity_int(p.x, p.y, p.z, "TransferCooldown") ?? 0) <= 8 {
-                    var skip = 0
-                    if from_hopper {
-                        let mine = hoppers.ticked.get(BlockPos { x: p.x, y: p.y, z: p.z }.pack()) ?? 0
-                        let theirs = hoppers.ticked.get(BlockPos { x: from.x, y: from.y, z: from.z }.pack()) ?? 0
-                        if mine >= theirs {
-                            skip = 1
-                        }
-                    }
-                    level.keep_block_entity_value(p.x, p.y, p.z, "TransferCooldown", Tag.Int(8 - skip))
-                }
+        } else {
+            let n = merge_amount(into.slots[slot], left, loot)
+            if n <= 0 {
+                continue
             }
-            try touch_store(f, mut level, mut into)
+            let count = count_of(into.slots[slot]) + n
+            set_count(mut into.slots[slot], count)
+            let remaining = count_of(left) - n
+            set_count(mut left, remaining)
         }
+        // Only a single-item ejection supplies the hopper's staged slots. Commit them
+        // before the destination's notifications, which can read the hopper again.
+        if not ejecting.is_empty() {
+            level.keep_block_entity_value(from.x, from.y, from.z, "Items", items_of(ejecting))
+        }
+        try save(f, mut level, into)
+        if placing {
+            try set_item_changed(f, mut level, mut into, slot, none, left.take())
+        }
+        if was_empty and into.kind == HOPPER {
+            let p = into.parts[0]
+            if (level.block_entity_int(p.x, p.y, p.z, "TransferCooldown") ?? 0) <= 8 {
+                var skip = 0
+                if from_hopper {
+                    let mine = hoppers.ticked.get(BlockPos { x: p.x, y: p.y, z: p.z }.pack()) ?? 0
+                    let theirs = hoppers.ticked.get(BlockPos { x: from.x, y: from.y, z: from.z }.pack()) ?? 0
+                    if mine >= theirs {
+                        skip = 1
+                    }
+                }
+                level.keep_block_entity_value(p.x, p.y, p.z, "TransferCooldown", Tag.Int(8 - skip))
+            }
+        }
+        try touch_store(f, mut level, mut into)
     }
-    return left
 }
 
 // Like with_count, but these stacks already belong to the transfer.
@@ -886,6 +913,20 @@ fn is_empty(s: Store) -> bool {
         }
     }
     return true
+}
+
+// A pot or jukebox writes a named stack instead of a slotted list. Composters
+// consume the item without saving it.
+fn fits_store(s: Store, stack: Tag, loot: Loot) -> bool {
+    if s.kind == COMPOSTER_IN or s.kind == COMPOSTER_OUT or s.kind == COMPOSTER_FULL {
+        return true
+    }
+    let depth = match s.kind {
+        POT | JUKEBOX => BLOCK_ITEM_DEPTH,
+        SHULKER => SHULKER_STACK_DEPTH,
+        _ => CONTAINER_STACK_DEPTH,
+    }
+    return loot.items.fits_in_save(stack, depth + s.passenger_depth)
 }
 
 // `canPlaceItem`: a furnace's result nothing, its fuel slot fuel or a bucket where it holds no
@@ -1263,23 +1304,29 @@ pub fn crafter_puts<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     let none_ticked = Hoppers()
     var left: Tag? = some(stack.copy())
     let most = min(most_of(into), shared.value.items.max_stack_size(stack))
-    if into.kind == CRAFTER or count_of(some(stack.copy())) > most {
-        loop {
-            let rest = left.copy() else break
-            let one = with_count(rest, 1) ?? rest.copy()
-            if try add_stack(f, mut level, false, from, mut into, one, side, shared.value, none_ticked) != none {
-                break
+    let singly = into.kind == CRAFTER or count_of(left) > most
+    while left != none {
+        let had = count_of(left)
+        var offered = if singly { some(with_count(stack, 1) ?? stack.copy()) } else { left.take() }
+        var refused = false
+        if let err(thrown) = move_stack(f, mut level, false, from, mut into, mut offered, side, shared.value, none_ticked) {
+            if thrown != loot_too_deep() {
+                fail thrown
             }
-            left = with_count(rest, count_of(left.copy()) - 1)
+            // Finish this craft, including any later recipe remainders. A dropper
+            // sees a present destination and keeps its item if it did not go in.
+            refused = true
         }
-    } else {
-        loop {
-            let rest = left.copy() else break
-            let had = count_of(left.copy())
-            left = try add_stack(f, mut level, false, from, mut into, rest, side, shared.value, none_ticked)
-            if count_of(left.copy()) == had {
+        if singly {
+            if offered != none {
                 break
             }
+            set_count(mut left, had - 1)
+        } else {
+            left = offered
+        }
+        if refused or count_of(left) == had {
+            break
         }
     }
     return (true, left)
@@ -1323,7 +1370,14 @@ pub fn set_container_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource
     if slot >= s.slots.len() {
         return false
     }
-    try open_slot(f, mut level, mut s, slot)
+    if let given = stack {
+        if not fits_store(s, given, loot) {
+            return false
+        }
+    }
+    // Decide from the pre-fill grid, but don't enable or notify until the fill succeeds.
+    let enable = s.kind == CRAFTER and slot < s.off.len() and s.off[slot] and s.slots[slot] == none
+    try set_opening(f, mut level, mut s, slot)
     if s.kind == BOOKSHELF {
         let took = match stack.copy() {
             some(st) => shelf_book(loot, st),
@@ -1336,7 +1390,7 @@ pub fn set_container_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource
         }
         return true
     }
-    if s.kind == CRAFTER and slot < s.off.len() and s.off[slot] and s.slots[slot] == none {
+    if enable {
         s.off[slot] = false
         var disabled = List<i32>()
         for i in 0..s.off.len() {
@@ -1354,8 +1408,6 @@ pub fn set_container_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource
             put = with_count(st, most)
         }
     }
-    // A crafter's loot to come made by `super.setItem`, after its slot's turned on.
-    try set_opening(f, mut level, mut s, slot)
     let old = s.slots[slot].copy()
     s.slots[slot] = put.copy()
     try save(f, mut level, s)
@@ -1371,6 +1423,9 @@ pub fn set_container_slot<L: BlockAccess + BlockLevel + DropLevel + RandomSource
 /// `setChanged`, where any slot took it. Whether one did.
 pub fn distribute_to_container<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, stack: Tag, loot: Loot) -> bool ! Thrown {
     var s = try own_store(f, mut level, x, y, z) else return false
+    if not fits_store(s, stack, loot) {
+        return false
+    }
     let most = loot.items.max_stack_size(stack.copy())
     var left = count_of(some(stack.copy()))
     var changed = false

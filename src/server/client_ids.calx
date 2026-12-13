@@ -1,0 +1,1009 @@
+/// Translate a recipient's packet after fan-out, before framing. Shared packets and the
+/// chunk compression cache always hold server IDs.
+module server.client_ids
+
+import json.tree.{Json}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH}
+import plugin.abi_v1.{REGISTRY_GAME_EVENT, REGISTRY_POTION, REGISTRY_VILLAGER_PROFESSION}
+import plugin.abi_v1.{REGISTRY_ATTRIBUTE, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT}
+import plugin.net_hooks.{ConnHooks, NetHooks}
+import plugin.registries.{REGISTRY_COUNT, registry_name}
+import protocol.common.{ClientboundUpdateTags}
+import protocol.compression.{decompress}
+import protocol.configuration.{ClientboundRegistryData, RegistryEntry}
+import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugEvent, DEBUG_BEE_HIVES, DEBUG_GAME_EVENTS}
+import protocol.play.{ClientboundAddEntity, ClientboundAddTransientBlock, ClientboundAwardStats, ClientboundBlockEntityData, ClientboundBlockEvent, ClientboundBlockUpdate, ClientboundChunksBiomes, ClientboundCommands, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundDamageEvent, ClientboundExplode, ClientboundLevelChunkWithLight, ClientboundLevelEvent, ClientboundLevelParticles, ClientboundLogin, ClientboundMerchantOffers, ClientboundOpenScreen, ClientboundRemoveMobEffect, ClientboundRespawn, ClientboundSectionBlocksUpdate, ClientboundSetCursorItem, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSound, ClientboundSoundEntity, ClientboundUpdateAttributes, ClientboundUpdateMobEffect, ClientboundUpdateRecipes, ItemSet, NodeKind}
+import protocol.state.{State}
+import protocol.play.{ClientboundPlaceGhostRecipe, ClientboundRecipeBookAdd, ClientboundSetEntityData, ClientboundUpdateAdvancements, Particle}
+import protocol.wire.{DecodeError, Reader, Writer}
+import registry.builtin.{builtin_entries}
+import registry.components.{ItemCodecs}
+import registry.streams.{Stream, Streams, WirePart}
+import resources.identifier.{Identifier}
+import world.biome_palette.{BIOME_ENTRIES, BIOME_MAX_BITS}
+import world.entity_data.{BLOCK_STATE, BOOLEAN, BYTE, COMPONENT, DIRECTION, FLOAT, HUMANOID_ARM, INT, ITEM_STACK, OPTIONAL_BLOCK_POS, OPTIONAL_BLOCK_STATE, OPTIONAL_COMPONENT, PARTICLE, PARTICLES, POSE, QUATERNION, RESOLVABLE_PROFILE, STRING, VECTOR3, VILLAGER_DATA}
+import world.falling_block.{FallingBlock}
+import world.item_tracker.{Tracker}
+import world.menu.{BEACON_MENU, ENCHANTMENT_MENU}
+import world.stats.{stat_types}
+
+pub fn mapped(c: ConnHooks, h: NetHooks) -> bool {
+    return c.remap.count != 0 or h.server_remap.count != 0 or h.server_remap.biome_bits != 0
+}
+
+fn has(c: ConnHooks, h: NetHooks, key: u32) -> bool {
+    return c.remap.has(key) or h.server_remap.has(key)
+}
+
+fn mapped_sections(c: ConnHooks, h: NetHooks) -> bool {
+    return has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_BIOME) or h.server_remap.biome_bits != 0
+}
+
+pub fn mapped_chunks(c: ConnHooks, h: NetHooks) -> bool {
+    return mapped_sections(c, h) or has(c, h, REGISTRY_BLOCK_ENTITY_TYPE)
+}
+
+pub fn plain_chunk(body: own List<u8>, threshold: i32, packet: own List<u8>?) -> List<u8> ! DecodeError {
+    if let p = packet {
+        return p
+    }
+    if threshold < 0 {
+        return body
+    }
+    return try decompress(body, threshold)
+}
+
+fn translate(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
+    return i32.wrap(c.network_id(h, key, u32.wrap(id)))
+}
+
+fn holder(c: ConnHooks, h: NetHooks, key: u32, id: i32) -> i32 {
+    if id == 0 {
+        return 0
+    }
+    return i32.wrap(i64(translate(c, h, key, id - 1)) + 1)
+}
+
+// The server type determines the unframed option layout, even when the client
+// assigns that ID to a different particle. Other options stay in the raw tail.
+fn particle_options(c: ConnHooks, h: NetHooks, id: i32, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    if id < 0 or not mapped_stacks(c, h) {
+        return
+    }
+    let name = if let codecs = items { codecs.builtin_name("particle_type", id) } else { none }
+    let kind = if let registered = name {
+        registered.copy()
+    } else {
+        let names = builtin_entries(10)
+        if usize.wrap(id) >= names.len() {
+            return
+        }
+        "minecraft:{names[usize.wrap(id)]}"
+    }
+    match kind {
+        "minecraft:block" | "minecraft:block_marker" | "minecraft:falling_dust" | "minecraft:dust_pillar" | "minecraft:block_crumble" => {
+            if has(c, h, REGISTRY_BLOCK) {
+                w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(try r.varint()))))
+            }
+        },
+        "minecraft:item" => {
+            let item = try r.varint()
+            let count = try r.varint()
+            w.varint(translate(c, h, REGISTRY_ITEM, item))
+            w.varint(count)
+            if count > 0 {
+                try components(c, h, mut r, mut w, true, items, streams)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn particle(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    let id = try r.varint()
+    w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, id))
+    try particle_options(c, h, id, mut r, mut w, items, streams)
+}
+
+fn blast_particle(c: ConnHooks, h: NetHooks, p: mut Particle, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    if not p.option.is_empty() and mapped_stacks(c, h) {
+        var r = Reader.new(p.option.copy())
+        var w = Writer.new()
+        try particle_options(c, h, p.id, mut r, mut w, items, streams)
+        if r.position() != 0 {
+            w.raw(r.rest())
+            p.option = w.into_bytes()
+        }
+    }
+    p.id = translate(c, h, REGISTRY_PARTICLE_TYPE, p.id)
+}
+
+// Translate while the individual particle boundaries are still known.
+pub fn client_explosion(c: ConnHooks, h: NetHooks, packet: own ClientboundExplode, items: ItemCodecs?, streams: Streams?) -> ClientboundExplode ! DecodeError {
+    var out = packet
+    if has(c, h, REGISTRY_PARTICLE_TYPE) or mapped_stacks(c, h) {
+        if let p = mut out.particle {
+            try blast_particle(c, h, mut p, items, streams)
+        }
+        for i in 0..out.block_particles.len() {
+            try blast_particle(c, h, mut out.block_particles[i].particle, items, streams)
+        }
+    }
+    if let sound = mut out.sound {
+        sound.id = holder(c, h, REGISTRY_SOUND_EVENT, sound.id)
+    }
+    return out
+}
+
+// Compare server values before translating. The menu kind isn't in the packet.
+pub fn client_menu_slot(c: ConnHooks, h: NetHooks, kind: i32, index: usize, value: i32, previous: List<i32>, all: bool) -> i16? {
+    if not all and index < previous.len() and previous[index] == value {
+        return none
+    }
+    var sent = value
+    if kind == ENCHANTMENT_MENU and index >= 4 and index <= 6 and value >= 0 {
+        sent = translate(c, h, REGISTRY_ENCHANTMENT, value)
+    } else if kind == BEACON_MENU and (index == 1 or index == 2) and value > 0 {
+        sent = holder(c, h, REGISTRY_MOB_EFFECT, value)
+    }
+    return some(i16.wrap(sent))
+}
+
+fn registry_key(c: ConnHooks, h: NetHooks, name: Identifier, synced: bool) -> u32? {
+    for key in 0..REGISTRY_COUNT {
+        if has(c, h, key) {
+            let (path, group) = registry_name(key)
+            if (group == 1 or (not synced and group == 0)) and name.is_named(path) {
+                return some(key)
+            }
+        }
+    }
+    return none
+}
+
+// A registry_data entry's ID is its position. Move whole encoded entries so pack
+// omission flags and the original NBT (including key order) stay with their names.
+fn registry_data(c: ConnHooks, h: NetHooks, r: own Reader, w: own Writer) -> List<u8> ! DecodeError {
+    var rd = r
+    var out = w
+    let name = try Identifier.read(mut rd)
+    let key = registry_key(c, h, name, true) else return rd.into_bytes()
+    let limit = rd.left()
+    let n = try rd.count(limit)
+    var entries = List<List<u8>>()
+    for _ in 0..n {
+        entries.push([])
+    }
+    for i in 0..n {
+        let at = usize(c.network_id(h, key, u32.wrap(i)))
+        if at >= n or not entries[at].is_empty() {
+            fail DecodeError { message: "invalid registry position {at} for {name.to_string()}" }
+        }
+        let start = rd.position()
+        _ = try RegistryEntry.read(mut rd)
+        let len = rd.position() - start
+        rd.rewind(start)
+        entries[at] = try rd.bytes(len)
+    }
+    name.write(mut out)
+    out.count(n)
+    for entry in entries {
+        out.raw(entry)
+    }
+    return out.into_bytes()
+}
+
+fn palette_id(c: ConnHooks, h: NetHooks, key: u32, id: u32) -> u32 ! DecodeError {
+    if key != REGISTRY_BLOCK {
+        return c.network_id(h, key, id)
+    }
+    let mapped_state = if c.remap.has(key) { c.remap.block_state_id(id) } else { h.server_remap.block_state_id(id) }
+    let client = mapped_state else fail DecodeError { message: "unknown block state layout for {id}" }
+    return client
+}
+
+// Only a falling block's add_entity data is a state, not e.g. a projectile's owner.
+pub fn client_falling_body(c: ConnHooks, h: NetHooks, tr: Tracker, p: FallingBlock, kind: i32) -> List<u8> ! DecodeError {
+    let state = try palette_id(c, h, REGISTRY_BLOCK, p.state)
+    return tr.add_entity_with(p.body, kind, i32.wrap(state))
+}
+
+// Single-valued and local palettes carry the IDs once. Global palettes store the IDs
+// themselves in non-straddling fields, low bits first, with padding in each long.
+fn palette(c: ConnHooks, h: NetHooks, key: u32, r: mut Reader, w: mut Writer) ! DecodeError {
+    let blocks = key == REGISTRY_BLOCK
+    let size: usize = if blocks { 4096 } else { BIOME_ENTRIES }
+    let bits = try r.u8()
+    if bits == 0 {
+        w.u8(bits)
+        w.varint(i32.wrap(try palette_id(c, h, key, u32.wrap(try r.varint()))))
+        return
+    }
+    if bits > 32 {
+        fail DecodeError { message: "invalid palette width {bits}" }
+    }
+    let per = 64usize / usize(bits)
+    let words = (size + per - 1) / per
+    let local = if blocks { bits <= 8 } else { i32(bits) <= BIOME_MAX_BITS }
+    let width = if not blocks and not local and h.server_remap.biome_bits > bits { h.server_remap.biome_bits } else { bits }
+    w.u8(width)
+    if local {
+        let n = try r.count(size)
+        w.count(n)
+        for _ in 0..n {
+            w.varint(i32.wrap(try palette_id(c, h, key, u32.wrap(try r.varint()))))
+        }
+    }
+    if local or (width == bits and not has(c, h, key)) {
+        w.raw(try r.bytes(words * 8))
+        return
+    }
+    let mask = (1u64 << u32(bits)) - 1
+    // The stored and synchronized registries can fit different numbers of IDs per long.
+    let out_per = 64usize / usize(width)
+    var word = 0u64
+    var out = 0u64
+    for i in 0..size {
+        if i % per == 0 {
+            word = u64.wrap(try r.i64())
+        }
+        let id = u32.wrap((word >> (u32.wrap(i % per) * u32(bits))) & mask)
+        let client = u64(try palette_id(c, h, key, id))
+        if client >= (1u64 << u32(width)) {
+            fail DecodeError { message: "mapped ID {client} exceeds {width} bits" }
+        }
+        out |= client << (u32.wrap(i % out_per) * u32(width))
+        if (i + 1) % out_per == 0 or i + 1 == size {
+            w.i64(i64.wrap(out))
+            out = 0
+        }
+    }
+}
+
+fn sections(c: ConnHooks, h: NetHooks, data: own List<u8>, blocks: bool) -> List<u8> ! DecodeError {
+    var w = Writer.with_capacity(data.len())
+    var r = Reader.new(data)
+    while r.left() != 0 {
+        if blocks {
+            w.i32(try r.i32())
+            try palette(c, h, REGISTRY_BLOCK, mut r, mut w)
+        }
+        try palette(c, h, REGISTRY_BIOME, mut r, mut w)
+    }
+    return w.into_bytes()
+}
+
+fn block_entities(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) ! DecodeError {
+    let limit = r.left()
+    let n = try r.count(limit)
+    w.count(n)
+    for i in 0..n {
+        w.raw(try r.bytes(3))
+        w.varint(translate(c, h, REGISTRY_BLOCK_ENTITY_TYPE, try r.varint()))
+        // Only find the next entry. Keep the original NBT, including key order,
+        // and leave the last tag and light data in the packet tail.
+        if i + 1 < n {
+            let start = r.position()
+            _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
+            let len = r.position() - start
+            r.rewind(start)
+            w.raw(try r.bytes(len))
+        }
+    }
+}
+
+fn copy_read(r: mut Reader, w: mut Writer, start: usize) ! DecodeError {
+    let length = r.position() - start
+    r.rewind(start)
+    w.raw(try r.bytes(length))
+}
+
+// Partial predicates use either a predicate ID or a component ID followed by
+// opaque NBT. Only the latter IDs share the component registry.
+fn partial_predicates(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) ! DecodeError {
+    let n = try r.count(64)
+    w.count(n)
+    for _ in 0..n {
+        let predicate = try r.bool()
+        w.bool(predicate)
+        let id = try r.varint()
+        w.varint(if predicate { id } else { translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, id) })
+        let start = r.position()
+        _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
+        try copy_read(mut r, mut w, start)
+    }
+}
+
+fn stream_list(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?, depth: i32, nesting: i32, of: usize, max: usize = 2147483647, slots: bool = false) ! DecodeError {
+    let n = try r.count(max)
+    w.count(n)
+    for _ in 0..n {
+        if slots {
+            let present = try r.u8()
+            w.u8(present)
+            if present == 0 {
+                continue
+            }
+        }
+        try stream_value(c, h, mut r, mut w, items, streams, depth, of, nesting + 1)
+    }
+}
+
+// Walk the server layout, copying scalar values rather than round-tripping them
+// through JSON. In particular, named sets and direct holders aren't numeric IDs.
+fn stream_value(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?, depth: i32, at: usize, nesting: i32 = 0) ! DecodeError {
+    if nesting >= MAX_DEPTH {
+        fail DecodeError { message: "stream nesting exceeds {MAX_DEPTH}" }
+    }
+    let s = streams else fail DecodeError { message: "missing item streams" }
+    let codecs = items else fail DecodeError { message: "missing item codecs" }
+    let start = r.position()
+    match s.all[at] {
+        Stream.Registry(name) => {
+            let id = try r.varint()
+            if let key = registry_key(c, h, Identifier.parse(name.copy())!, false) {
+                w.varint(translate(c, h, key, id))
+            } else {
+                try copy_read(mut r, mut w, start)
+            }
+        },
+        Stream.Holder(name, direct) => {
+            let id = try r.varint()
+            if id == 0 {
+                w.varint(0)
+                try stream_value(c, h, mut r, mut w, items, streams, depth, direct, nesting + 1)
+            } else if let key = registry_key(c, h, Identifier.parse(name.copy())!, false) {
+                w.varint(holder(c, h, key, id))
+            } else {
+                try copy_read(mut r, mut w, start)
+            }
+        },
+        Stream.HolderSet(name) => {
+            let key = registry_key(c, h, Identifier.parse(name.copy())!, false)
+            try holder_set(c, h, mut r, mut w, key)
+        },
+        Stream.Record(fields) => {
+            for field in fields {
+                try stream_value(c, h, mut r, mut w, items, streams, depth, field.of, nesting + 1)
+            }
+        },
+        Stream.Inline(parts) => {
+            for part in parts {
+                try stream_value(c, h, mut r, mut w, items, streams, depth, part, nesting + 1)
+            }
+        },
+        Stream.Optional(of) => {
+            let present = try r.u8()
+            w.u8(present)
+            if present != 0 {
+                try stream_value(c, h, mut r, mut w, items, streams, depth, of, nesting + 1)
+            }
+        },
+        Stream.Fixed(of, n) => {
+            for _ in 0..n {
+                try stream_value(c, h, mut r, mut w, items, streams, depth, of, nesting + 1)
+            }
+        },
+        Stream.ListOf(of, max) => try stream_list(c, h, mut r, mut w, items, streams, depth, nesting, of, max),
+        Stream.Set(of) => try stream_list(c, h, mut r, mut w, items, streams, depth, nesting, of),
+        Stream.Compact(of) => try stream_list(c, h, mut r, mut w, items, streams, depth, nesting, of),
+        Stream.Slots(of) => try stream_list(c, h, mut r, mut w, items, streams, depth, nesting, of, 256, true),
+        Stream.Properties(of) => try stream_list(c, h, mut r, mut w, items, streams, depth, nesting, of, 16),
+        Stream.Map(key, of, _) => {
+            let limit = r.left()
+            let n = try r.count(limit)
+            w.count(n)
+            for _ in 0..n {
+                try stream_value(c, h, mut r, mut w, items, streams, depth, key, nesting + 1)
+                try stream_value(c, h, mut r, mut w, items, streams, depth, of, nesting + 1)
+            }
+        },
+        Stream.Either(left, right, _) => {
+            let side = try r.u8()
+            w.u8(side)
+            try stream_value(c, h, mut r, mut w, items, streams, depth, if side != 0 { left } else { right }, nesting + 1)
+        },
+        Stream.Dispatch(key, _, kinds) => {
+            let Json.Str(kind) = try codecs.read_stream(key, mut r, s) else fail DecodeError { message: "invalid stream discriminator" }
+            r.rewind(start)
+            try stream_value(c, h, mut r, mut w, items, streams, depth, key, nesting + 1)
+            for (name, of) in kinds {
+                if name == kind {
+                    try stream_value(c, h, mut r, mut w, items, streams, depth, of, nesting + 1)
+                    return
+                }
+            }
+            fail DecodeError { message: "unknown stream discriminator {kind}" }
+        },
+        Stream.Typed(kind) => {
+            try stream_value(c, h, mut r, mut w, items, streams, depth, kind, nesting + 1)
+            let data = r.position()
+            _ = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
+            try copy_read(mut r, mut w, data)
+        },
+        Stream.Template => try template(c, h, mut r, mut w, items, streams, depth + 1),
+        Stream.Patch => try components(c, h, mut r, mut w, true, items, streams, depth + 1),
+        Stream.Exact => try components(c, h, mut r, mut w, false, items, streams, depth + 1),
+        Stream.Partial => try partial_predicates(c, h, mut r, mut w),
+        _ => {
+            _ = try codecs.read_stream(at, mut r, s)
+            try copy_read(mut r, mut w, start)
+        },
+    }
+}
+
+// Both exact predicates and stack patches contain undelimited values. Use the
+// server type to find each boundary, keeping the original bytes on the wire.
+fn components(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, patch: bool, items: ItemCodecs?, streams: Streams?, depth: i32 = 0) ! DecodeError {
+    if depth >= MAX_DEPTH {
+        fail DecodeError { message: "item component nesting exceeds {MAX_DEPTH}" }
+    }
+    let limit = r.left()
+    let added = try r.count(limit)
+    w.count(added)
+    var removed: usize = 0
+    if patch {
+        removed = try r.count(limit)
+        w.count(removed)
+    }
+    for _ in 0..added {
+        let type_id = try r.varint()
+        w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, type_id))
+        let codecs = items else fail DecodeError { message: "missing item codecs" }
+        let s = streams else fail DecodeError { message: "missing item streams" }
+        let name = codecs.builtin_name("data_component_type", type_id) else fail DecodeError { message: "unknown component type {type_id}" }
+        if let at = s.layout(name) {
+            try stream_value(c, h, mut r, mut w, items, streams, depth, at)
+        } else {
+            let start = r.position()
+            try codecs.skip_component(name, mut r, s)
+            try copy_read(mut r, mut w, start)
+        }
+    }
+    for _ in 0..removed {
+        w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, try r.varint()))
+    }
+}
+
+// Unlike a slot, a template puts the item before the count, even for an empty patch.
+fn template(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?, depth: i32 = 0) ! DecodeError {
+    w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+    w.varint(try r.varint())
+    try components(c, h, mut r, mut w, true, items, streams, depth)
+}
+
+fn list_size(r: mut Reader, w: mut Writer) -> usize ! DecodeError {
+    let limit = r.left()
+    let n = try r.count(limit)
+    w.count(n)
+    return n
+}
+
+fn holder_set(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, key: u32?) ! DecodeError {
+    let start = r.position()
+    let n = try r.varint()
+    if n == 0 {
+        _ = try Identifier.read(mut r)
+        try copy_read(mut r, mut w, start)
+        return
+    }
+    if n < 0 or usize.wrap(n - 1) > r.left() {
+        fail DecodeError { message: "invalid holder set size {n}" }
+    }
+    w.varint(n)
+    for _ in 1..n {
+        let id = try r.varint()
+        w.varint(if let k = key { translate(c, h, k, id) } else { id })
+    }
+}
+
+// The discriminants are the server's slot_display IDs, never client item IDs.
+fn slot_display(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?, depth: i32 = 0) ! DecodeError {
+    if depth >= MAX_DEPTH {
+        fail DecodeError { message: "slot display nesting exceeds {MAX_DEPTH}" }
+    }
+    let kind = try r.varint()
+    w.varint(kind)
+    let children = match kind {
+        0 => 0usize, // empty
+        1 => 0usize, // any_fuel
+        2 => 1usize, // with_any_potion
+        3 => 1usize, // only_with_component
+        4 => {
+            w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+            return
+        },
+        5 => {
+            try template(c, h, mut r, mut w, items, streams)
+            return
+        },
+        6 => {
+            try holder_set(c, h, mut r, mut w, some(REGISTRY_ITEM))
+            return
+        },
+        7 => 2usize, // dyed
+        8 => 2usize, // smithing_trim
+        9 => 2usize, // with_remainder
+        10 => try list_size(mut r, mut w),
+        _ => fail DecodeError { message: "unknown slot display {kind}" },
+    }
+    for _ in 0..children {
+        try slot_display(c, h, mut r, mut w, items, streams, depth + 1)
+    }
+    if kind == 3 {
+        w.varint(translate(c, h, REGISTRY_DATA_COMPONENT_TYPE, try r.varint()))
+    } else if kind == 8 {
+        let s = streams else fail DecodeError { message: "missing trim pattern stream" }
+        try stream_value(c, h, mut r, mut w, items, streams, 0, s.trim_pattern_layout())
+    }
+}
+
+fn recipe_display(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    let kind = try r.varint()
+    w.varint(kind)
+    if kind == 1 {
+        w.varint(try r.varint())
+        w.varint(try r.varint())
+    }
+    let inputs = match kind {
+        0 => try list_size(mut r, mut w),
+        1 => try list_size(mut r, mut w),
+        2 => 2usize, // furnace input and fuel
+        3 => 1usize, // stonecutter
+        4 => 3usize, // smithing
+        _ => fail DecodeError { message: "unknown recipe display {kind}" },
+    }
+    // Result and station follow the inputs.
+    for _ in 0..inputs + 2 {
+        try slot_display(c, h, mut r, mut w, items, streams)
+    }
+    if kind == 2 {
+        w.varint(try r.varint())
+        w.raw(try r.bytes(4))
+    }
+}
+
+fn advancements(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    w.bool(try r.bool())
+    let added = try list_size(mut r, mut w)
+    for _ in 0..added {
+        var start = r.position()
+        _ = try r.string(32767)
+        if try r.bool() {
+            _ = try r.string(32767)
+        }
+        if try r.bool() {
+            _ = try r.nbt(Accounter.unlimited())
+            _ = try r.nbt(Accounter.unlimited())
+            try copy_read(mut r, mut w, start)
+            try template(c, h, mut r, mut w, items, streams)
+            start = r.position()
+            _ = try r.varint()
+            let flags = try r.i32()
+            if (flags & 1) != 0 {
+                _ = try r.string(32767)
+            }
+        }
+        let groups = try r.count(2147483647)
+        for _ in 0..groups {
+            let names = try r.count(2147483647)
+            for _ in 0..names {
+                _ = try r.string(32767)
+            }
+        }
+        _ = try r.bytes(9) // telemetry and position
+        try copy_read(mut r, mut w, start)
+    }
+}
+
+fn cost(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+    w.varint(try r.varint())
+    try components(c, h, mut r, mut w, false, items, streams)
+}
+
+fn slot(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    let count = try r.varint()
+    w.varint(count)
+    if count <= 0 {
+        return
+    }
+    w.varint(translate(c, h, REGISTRY_ITEM, try r.varint()))
+    try components(c, h, mut r, mut w, true, items, streams)
+}
+
+// EffectFacts.particle_of uses the server particle registry. Only entity_effect
+// has options among the particles living effects emit.
+fn effect_particles(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer) -> bool ! DecodeError {
+    let limit = r.left()
+    let count = try r.count(limit)
+    w.count(count)
+    if count == 0 {
+        return true
+    }
+    let names = builtin_entries(10)
+    for _ in 0..count {
+        let at = r.position()
+        let id = try r.varint()
+        if id < 0 or usize.wrap(id) >= names.len() {
+            r.rewind(at)
+            return false
+        }
+        let colored = match names[usize.wrap(id)] {
+            "entity_effect" => true,
+            "trial_omen" | "raid_omen" | "small_gust" | "item_cobweb" | "item_slime" | "infested" | "freezing" => false,
+            _ => {
+                r.rewind(at)
+                return false
+            },
+        }
+        w.varint(translate(c, h, REGISTRY_PARTICLE_TYPE, id))
+        if colored {
+            w.i32(try r.i32())
+        }
+    }
+    return true
+}
+
+// Pairing and dirty packets share packed server values, including saved hover items.
+pub fn filter_metadata(items: ItemCodecs?, state: State, id: i32) -> bool {
+    if state != State.Play or id != ClientboundSetEntityData.id(state) {
+        return false
+    }
+    let codecs = items else return false
+    return codecs.has_wire_filters()
+}
+
+// Walk only known serializers. Leave an unknown value and the entire remaining
+// tail alone, never scan for a stack inside unframed metadata.
+fn entity_data(c: ConnHooks, h: NetHooks, r: mut Reader, w: mut Writer, items: ItemCodecs?, streams: Streams?) ! DecodeError {
+    var start = r.position()
+    _ = try r.varint()
+    while try r.u8() != 255u8 {
+        let kind = try r.varint()
+        match kind {
+            BYTE | BOOLEAN => _ = try r.u8(),
+            INT | DIRECTION | POSE | HUMANOID_ARM => _ = try r.varint(),
+            STRING => _ = try r.string(32767),
+            FLOAT => _ = try r.i32(),
+            VECTOR3 => _ = try r.bytes(12),
+            QUATERNION => _ = try r.bytes(16),
+            COMPONENT | OPTIONAL_COMPONENT => {
+                if kind == OPTIONAL_COMPONENT and not try r.bool() {
+                    continue
+                }
+                let at = r.position()
+                var text = try r.nbt(Accounter.unlimited())
+                if let codecs = items {
+                    if codecs.has_wire_filters() and codecs.filter_update(mut text, WirePart.Text) {
+                        let end = r.position()
+                        r.rewind(at)
+                        try copy_read(mut r, mut w, start)
+                        w.nbt(text)
+                        r.rewind(end)
+                        start = end
+                    }
+                }
+            },
+            RESOLVABLE_PROFILE => {
+                // A mannequin's profile can precede its optional description.
+                let codecs = items else break
+                let s = streams else break
+                try codecs.skip_component("minecraft:profile", mut r, s)
+            },
+            OPTIONAL_BLOCK_POS => {
+                if try r.bool() {
+                    _ = try r.i64()
+                }
+            },
+            PARTICLES => {
+                try copy_read(mut r, mut w, start)
+                if not (try effect_particles(c, h, mut r, mut w)) {
+                    return
+                }
+                start = r.position()
+            },
+            PARTICLE => {
+                // The cloud particle is its final metadata field.
+                try copy_read(mut r, mut w, start)
+                try particle(c, h, mut r, mut w, items, streams)
+                return
+            },
+            VILLAGER_DATA => {
+                _ = try r.varint() // Villager type.
+                try copy_read(mut r, mut w, start)
+                w.varint(translate(c, h, REGISTRY_VILLAGER_PROFESSION, try r.varint()))
+                start = r.position()
+                _ = try r.varint() // Level.
+            },
+            BLOCK_STATE | OPTIONAL_BLOCK_STATE => {
+                try copy_read(mut r, mut w, start)
+                let state = try r.varint()
+                if kind == OPTIONAL_BLOCK_STATE and state == 0 {
+                    w.varint(0)
+                } else {
+                    w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(state))))
+                }
+                start = r.position()
+            },
+            ITEM_STACK => {
+                if not mapped_stacks(c, h) {
+                    break
+                }
+                try copy_read(mut r, mut w, start)
+                try slot(c, h, mut r, mut w, items, streams)
+                start = r.position()
+            },
+            _ => break,
+        }
+    }
+    r.rewind(start)
+}
+
+fn mapped_stacks(c: ConnHooks, h: NetHooks) -> bool {
+    return has(c, h, REGISTRY_ITEM) or has(c, h, REGISTRY_DATA_COMPONENT_TYPE) or has(c, h, REGISTRY_ENCHANTMENT) or
+        has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_ATTRIBUTE) or has(c, h, REGISTRY_POTION) or
+        has(c, h, REGISTRY_SOUND_EVENT) or has(c, h, REGISTRY_MOB_EFFECT) or has(c, h, REGISTRY_DAMAGE_TYPE) or
+        has(c, h, REGISTRY_ENTITY_TYPE) or has(c, h, REGISTRY_BLOCK_ENTITY_TYPE)
+}
+
+pub fn client_packet(c: ConnHooks, h: NetHooks, state: State, packet: own List<u8>, items: ItemCodecs?, streams: Streams?) -> List<u8> ! DecodeError {
+    let remap = mapped(c, h)
+    if state != State.Play and state != State.Configuration {
+        return packet
+    }
+    if not remap {
+        let codecs = items else return packet
+        if not codecs.has_wire_filters() {
+            return packet
+        }
+    }
+    var r = Reader.new(packet)
+    let id = try r.varint()
+    let filter = filter_metadata(items, state, id)
+    if not remap and not filter {
+        return r.into_bytes()
+    }
+    var w = Writer.new()
+    w.varint(id)
+    if state == State.Configuration and id == ClientboundRegistryData.id(state) {
+        return try registry_data(c, h, r, w)
+    } else if id == ClientboundUpdateTags.id(state) {
+        var update = try ClientboundUpdateTags.read(mut r)
+        for i in 0..update.registries.len() {
+            if let key = registry_key(c, h, update.registries[i].registry, false) {
+                for j in 0..update.registries[i].tags.len() {
+                    for k in 0..update.registries[i].tags[j].ids.len() {
+                        let old = update.registries[i].tags[j].ids[k]
+                        update.registries[i].tags[j].ids[k] = translate(c, h, key, old)
+                    }
+                }
+            }
+        }
+        update.write(mut w)
+    } else if state != State.Play {
+        return r.into_bytes()
+    } else if id == ClientboundLogin.id(state) and has(c, h, REGISTRY_DIMENSION_TYPE) {
+        var login = try ClientboundLogin.read(mut r)
+        login.spawn.dimension_type = translate(c, h, REGISTRY_DIMENSION_TYPE, login.spawn.dimension_type)
+        login.write(mut w)
+    } else if id == ClientboundRespawn.id(state) {
+        w.varint(translate(c, h, REGISTRY_DIMENSION_TYPE, try r.varint()))
+    } else if id == ClientboundDamageEvent.id(state) {
+        w.varint(try r.varint())
+        w.varint(translate(c, h, REGISTRY_DAMAGE_TYPE, try r.varint()))
+    } else if id == ClientboundBlockEvent.id(state) {
+        w.raw(try r.bytes(10))
+        w.varint(translate(c, h, REGISTRY_BLOCK, try r.varint()))
+    } else if id == ClientboundBlockEntityData.id(state) and has(c, h, REGISTRY_BLOCK_ENTITY_TYPE) {
+        w.i64(try r.i64())
+        w.varint(translate(c, h, REGISTRY_BLOCK_ENTITY_TYPE, try r.varint()))
+    } else if id == ClientboundLevelEvent.id(state) and has(c, h, REGISTRY_BLOCK) {
+        let kind = try r.i32()
+        if kind != 2001 and kind != 2014 and kind != 3008 {
+            return r.into_bytes()
+        }
+        w.i32(kind)
+        w.i64(try r.i64())
+        w.i32(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(try r.i32()))))
+    } else if id == ClientboundBlockUpdate.id(state) or id == ClientboundAddTransientBlock.id(state) {
+        w.i64(try r.i64())
+        w.varint(i32.wrap(try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(try r.varint()))))
+    } else if id == ClientboundSectionBlocksUpdate.id(state) {
+        w.i64(try r.i64())
+        let n = try r.count(4096)
+        w.count(n)
+        for _ in 0..n {
+            let packed = try r.varlong()
+            let mapped_id = try palette_id(c, h, REGISTRY_BLOCK, u32.wrap(packed >>> 12))
+            w.varlong((i64(mapped_id) << 12) | (packed & 4095))
+        }
+    } else if id == ClientboundLevelChunkWithLight.id(state) and mapped_chunks(c, h) {
+        w.i64(try r.i64())
+        let n = try r.count(256)
+        w.count(n)
+        for _ in 0..n {
+            w.varint(try r.varint())
+            let longs = try r.count(4096)
+            w.count(longs)
+            w.raw(try r.bytes(longs * 8))
+        }
+        let data = try r.byte_array(2097152)
+        if mapped_sections(c, h) {
+            let translated = try sections(c, h, data, true)
+            if translated.len() > 2097152 {
+                fail DecodeError { message: "mapped chunk exceeds section limit" }
+            }
+            w.byte_array(translated)
+        } else {
+            w.byte_array(data)
+        }
+        if has(c, h, REGISTRY_BLOCK_ENTITY_TYPE) {
+            try block_entities(c, h, mut r, mut w)
+        }
+    } else if id == ClientboundChunksBiomes.id(state) and (has(c, h, REGISTRY_BIOME) or h.server_remap.biome_bits != 0) {
+        let max_chunks = r.left()
+        let n = try r.count(max_chunks)
+        w.count(n)
+        for _ in 0..n {
+            w.i64(try r.i64())
+            w.byte_array(try sections(c, h, try r.byte_array_in_left(), false))
+        }
+    } else if id == ClientboundAddEntity.id(state) {
+        w.varint(try r.varint())
+        w.uuid(try r.uuid())
+        w.varint(translate(c, h, REGISTRY_ENTITY_TYPE, try r.varint()))
+    } else if id == ClientboundOpenScreen.id(state) {
+        w.varint(try r.varint())
+        w.varint(translate(c, h, REGISTRY_MENU, try r.varint()))
+    } else if id == ClientboundLevelParticles.id(state) {
+        try particle(c, h, mut r, mut w, items, streams)
+    } else if id == ClientboundSound.id(state) or id == ClientboundSoundEntity.id(state) {
+        let sound = try r.varint()
+        if sound == 0 {
+            return r.into_bytes()
+        }
+        w.varint(holder(c, h, REGISTRY_SOUND_EVENT, sound))
+    } else if id == ClientboundUpdateMobEffect.id(state) or id == ClientboundRemoveMobEffect.id(state) {
+        w.varint(try r.varint())
+        w.varint(translate(c, h, REGISTRY_MOB_EFFECT, try r.varint()))
+    } else if id == ClientboundUpdateAttributes.id(state) and has(c, h, REGISTRY_ATTRIBUTE) {
+        var update = try ClientboundUpdateAttributes.read(mut r)
+        for i in 0..update.attributes.len() {
+            update.attributes[i].attribute = translate(c, h, REGISTRY_ATTRIBUTE, update.attributes[i].attribute)
+        }
+        update.write(mut w)
+    } else if id == ClientboundAwardStats.id(state) and (has(c, h, REGISTRY_BLOCK) or has(c, h, REGISTRY_ITEM) or has(c, h, REGISTRY_ENTITY_TYPE)) {
+        var award = try ClientboundAwardStats.read(mut r)
+        let types = stat_types()
+        for i in 0..award.stats.len() {
+            let kind = usize.wrap(award.stats[i].kind)
+            if kind >= types.len() {
+                continue
+            }
+            let (_, registry) = types[kind]
+            let key = match registry {
+                "block" => REGISTRY_BLOCK,
+                "item" => REGISTRY_ITEM,
+                "entity_type" => REGISTRY_ENTITY_TYPE,
+                _ => continue,
+            }
+            award.stats[i].value = translate(c, h, key, award.stats[i].value)
+        }
+        award.write(mut w)
+    } else if id == ClientboundDebugEvent.id(state) and has(c, h, REGISTRY_GAME_EVENT) {
+        if try r.varint() != DEBUG_GAME_EVENTS {
+            return r.into_bytes()
+        }
+        w.varint(DEBUG_GAME_EVENTS)
+        w.varint(translate(c, h, REGISTRY_GAME_EVENT, try r.varint()))
+    } else if id == ClientboundDebugBlockValue.id(state) and has(c, h, REGISTRY_BLOCK) {
+        let pos = try r.i64()
+        if try r.varint() != DEBUG_BEE_HIVES or not try r.bool() {
+            return r.into_bytes()
+        }
+        w.i64(pos)
+        w.varint(DEBUG_BEE_HIVES)
+        w.bool(true)
+        w.varint(translate(c, h, REGISTRY_BLOCK, try r.varint()))
+    } else if id == ClientboundCommands.id(state) and has(c, h, REGISTRY_COMMAND_ARGUMENT_TYPE) {
+        // Only the server parser IDs describe the unprefixed properties in this packet.
+        var commands = try ClientboundCommands.read(mut r)
+        for node in mut commands.nodes {
+            match mut node.kind {
+                NodeKind.Argument { parser, .. } => parser = translate(c, h, REGISTRY_COMMAND_ARGUMENT_TYPE, parser),
+                _ => {},
+            }
+        }
+        commands.write(mut w)
+    } else if id == ClientboundSetEntityData.id(state) and (filter or mapped_stacks(c, h) or has(c, h, REGISTRY_PARTICLE_TYPE) or has(c, h, REGISTRY_VILLAGER_PROFESSION)) {
+        try entity_data(c, h, mut r, mut w, items, streams)
+    } else if not mapped_stacks(c, h) {
+        return r.into_bytes()
+    } else if id == ClientboundUpdateAdvancements.id(state) {
+        try advancements(c, h, mut r, mut w, items, streams)
+    } else if id == ClientboundPlaceGhostRecipe.id(state) {
+        w.varint(try r.varint())
+        try recipe_display(c, h, mut r, mut w, items, streams)
+    } else if id == ClientboundRecipeBookAdd.id(state) {
+        let entries = try list_size(mut r, mut w)
+        for _ in 0..entries {
+            w.varint(try r.varint())
+            try recipe_display(c, h, mut r, mut w, items, streams)
+            w.varint(try r.varint())
+            w.varint(try r.varint())
+            let placed = try r.bool()
+            w.bool(placed)
+            if placed {
+                let count = try list_size(mut r, mut w)
+                for _ in 0..count {
+                    try holder_set(c, h, mut r, mut w, some(REGISTRY_ITEM))
+                }
+            }
+            w.u8(try r.u8())
+        }
+    } else if id == ClientboundUpdateRecipes.id(state) {
+        let n = try list_size(mut r, mut w)
+        for _ in 0..n {
+            var set = try ItemSet.read(mut r)
+            for i in 0..set.items.len() {
+                set.items[i] = translate(c, h, REGISTRY_ITEM, set.items[i])
+            }
+            set.write(mut w)
+        }
+        let cuts = try list_size(mut r, mut w)
+        for _ in 0..cuts {
+            try holder_set(c, h, mut r, mut w, some(REGISTRY_ITEM))
+            try slot_display(c, h, mut r, mut w, items, streams)
+        }
+    } else if id == ClientboundMerchantOffers.id(state) {
+        w.varint(try r.varint())
+        let limit = r.left()
+        let n = try r.count(limit)
+        w.count(n)
+        for _ in 0..n {
+            try cost(c, h, mut r, mut w, items, streams)
+            try slot(c, h, mut r, mut w, items, streams)
+            let second = try r.bool()
+            w.bool(second)
+            if second {
+                try cost(c, h, mut r, mut w, items, streams)
+            }
+            // Stock flag, uses, max uses, XP, special price, multiplier and demand.
+            w.raw(try r.bytes(25))
+        }
+    } else if id == ClientboundSetEquipment.id(state) {
+        w.varint(try r.varint())
+        loop {
+            let b = try r.u8()
+            w.u8(b)
+            try slot(c, h, mut r, mut w, items, streams)
+            if b < 128 {
+                break
+            }
+        }
+    } else if id == ClientboundContainerSetContent.id(state) or id == ClientboundContainerSetSlot.id(state) {
+        w.varint(try r.varint())
+        w.varint(try r.varint())
+        if id == ClientboundContainerSetContent.id(state) {
+            let max_slots = r.left()
+            let n = try r.count(max_slots)
+            w.count(n)
+            for _ in 0..n {
+                try slot(c, h, mut r, mut w, items, streams)
+            }
+        } else {
+            w.i16(try r.i16())
+        }
+        try slot(c, h, mut r, mut w, items, streams)
+    } else if id == ClientboundSetPlayerInventory.id(state) or id == ClientboundSetCursorItem.id(state) {
+        if id == ClientboundSetPlayerInventory.id(state) {
+            w.varint(try r.varint())
+        }
+        try slot(c, h, mut r, mut w, items, streams)
+    } else {
+        return r.into_bytes()
+    }
+    w.raw(r.rest())
+    return w.into_bytes()
+}

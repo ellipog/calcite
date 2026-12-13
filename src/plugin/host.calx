@@ -10,19 +10,29 @@ module plugin.host
 
 import chat.component.{Component}
 import java.uuid.{Uuid as ProfileId}
+import math.mth.{floor, wrap_degrees}
 import nbt.path.{too_deep}
 import nbt.tag.{MAX_DEPTH}
-import plugin.abi_v1.{HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
+import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
-import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
+import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
+import plugin.permissions.{PermissionProvider}
+import plugin.service_host.{ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{component_tag}
 import protocol.wire.{Reader}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
+import protocol.play.{Abilities as PlayerAbilities}
+import server.regions.{Owners}
 import server.users.{Profiles}
+import std.bytes.{u64_le}
+import std.crypto.{random_bytes}
 import world.blocks.{STATE_COUNT}
+import world.modes.{GameType}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
 
@@ -130,6 +140,12 @@ pub enum PlayerChange {
     Membership(u64, String)
     Prefix(u64, String)
     Level(u64, i32?)
+    Abilities(u64, Abilities)
+    // Where to, as `/tp` takes them, into another world too.
+    Teleport(u64, Location)
+    Handoff(u64, Location)
+    // A `GameMode`, as `/gamemode` sets it.
+    Mode(u64, GameType)
     // A system message as NBT text, over the hotbar where the flag says so.
     Send(u64, List<u8>, bool)
 }
@@ -142,19 +158,84 @@ fn valid_team(name: String) -> bool {
     return true
 }
 
+/// The slots of a player's own inventory as plugins number them: 0 to 8 the hotbar, 9 to 35 the
+/// rest, 36 to 39 the feet, legs, chest and head, and 40 the off hand.
+pub const PLAYER_SLOTS: u32 = 41
+
+/// The slot `slot` of a player's own inventory, as plugins number it, as `Player.getSlot`
+/// numbers it, which `world.inventory`'s `slot` and `set_slot` take.
+pub fn player_slot_id(slot: u32) -> i32 {
+    if slot < 36 { return i32.wrap(slot) }
+    if slot == 40 { return 99 }
+    return 100 + i32.wrap(slot - 36)
+}
+
+/// A player's own inventory as plugin calls see it, `PLAYER_SLOTS` stacks.
+pub struct PlayerItems {
+    pub player: u64
+    pub slots: List<Tag?>
+}
+
+/// A stack a plugin put in an inventory slot, applied after its call returns.
+pub struct InventoryChange {
+    pub player: u64
+    pub slot: u32
+    pub stack: Tag?
+}
+
+// The stack `item` holds, as a plugin passes one: none for no bytes, else a compound in network
+// form that reads as an item stack, with the codecs where the host has them.
+fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
+    if item.is_empty() { return (STATUS_OK, none) }
+    var at: usize = 0
+    var accounter = Accounter.new(2097152, MAX_DEPTH)
+    let tag = match read_any(item, mut at, mut accounter) {
+        ok(t) => t,
+        err(_) => return (STATUS_BAD_LAYOUT, none),
+    }
+    if at != item.len() { return (STATUS_BAD_LAYOUT, none) }
+    let Tag.Compound(m) = tag else return (STATUS_BAD_ARGUMENT, none)
+    let stack = if let c = codecs {
+        let normalized = c.value.stack(tag, false) else return (STATUS_BAD_ARGUMENT, none)
+        normalized
+    } else {
+        if not m.contains("id") { return (STATUS_BAD_ARGUMENT, none) }
+        let Tag.Str(_) = m["id"] else return (STATUS_BAD_ARGUMENT, none)
+        tag.copy()
+    }
+    // Normalization can expand SNBT. The save adds the player compound and either
+    // the Inventory list or the equipment compound around this stack.
+    var saved = List<u8>()
+    if let err(_) = stack.write_any(mut saved) { return (STATUS_BAD_ARGUMENT, none) }
+    var limit = Accounter.new(9223372036854775807, MAX_DEPTH - 2)
+    at = 0
+    if let err(_) = read_any(saved, mut at, mut limit) { return (STATUS_BAD_ARGUMENT, none) }
+    return (STATUS_OK, some(stack))
+}
+
 pub struct Effects {
     pub players: List<PlayerChange> = []
+    pub inventory: List<InventoryChange> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
+    /// The command replies the call gave, each with whether it's a failure.
+    pub replies: List<(List<u8>, bool)> = List<(List<u8>, bool)>()
 }
 
 pub struct OnlinePlayer {
+    pub abilities: Abilities = Abilities()
+    pub snapshot: EntitySnapshot = EntitySnapshot {}
     pub region: u32 = 0
     pub info: PlayerInfo
     pub name: String
+    // A removed player can still be connected while awaiting respawn.
+    pub removed: bool = false
+    pub gliding: bool = false
+    // The snapshot's invisible bit alone cannot distinguish an effect from spectator mode.
+    pub invisibility_effect: bool = false
     // Which way they face, for `player_location`. The v1 record has no room for it.
     pub yaw: f32 = 0.0f32
     pub pitch: f32 = 0.0f32
@@ -185,12 +266,15 @@ pub struct PermissionSubject {
 pub struct Bindings {
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
+    pub worlds: usize = 0
+    pub owners: Shared<Owners>? = none
     // Net callbacks keep the tick's view even while a join sees the newly placed player.
     pub net_players: Shared<List<OnlinePlayer>>? = none
     pub net_profiles: Shared<Profiles>? = none
     pub region: u32 = 0
     pub region_world: u64 = 0
     pub permissions: u32? = none
+    pub voter: dyn PermissionProvider? = none
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
     pub before_packs: bool = false
@@ -202,9 +286,71 @@ pub struct Bindings {
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
+    /// The online players' own inventories, in a call that may read and change them.
+    pub inventories: Shared<List<PlayerItems>>? = none
+    /// The item codecs, once the world has its registries.
+    pub items: Shared<ItemCodecs>? = none
+    /// The address of the loader's `ServiceHost`, which serves data, config, permissions,
+    /// commands, tasks and messages, or 0 for none, and the token the call has there.
+    pub services: u64 = 0
+    pub service_ctx: u64 = 0
 }
 
 impl Bindings {
+    // An invocation owns its bindings, not the shared directory. Publish the same
+    // change to subsequent callbacks only once the loader accepts its effects.
+    pub fn project_player(mut self, change: PlayerChange) {
+        let raw = match change {
+            PlayerChange.Teleport(id, _) => id,
+            PlayerChange.Mode(id, _) => id,
+            PlayerChange.Abilities(id, _) => id,
+            _ => return,
+        }
+        let directory = self.online.copy() else return
+        var players = directory.value.copy()
+        for p in mut players {
+            if p.info.player != raw { continue }
+            if let PlayerChange.Abilities(_, a) = change {
+                p.abilities = a
+                break
+            }
+            if let PlayerChange.Mode(_, mode) = change {
+                let id = u32.wrap(mode.id())
+                if p.info.game_mode == id { return }
+                p.info.game_mode = id
+                if mode == GameType.Spectator or p.invisibility_effect {
+                    p.snapshot.flags |= 16
+                } else {
+                    p.snapshot.flags &= ~16u32
+                }
+                // Vanilla keeps both speeds and carries flight into creative. The
+                // server checks for a landing against the live world at commit.
+                var a = PlayerAbilities { flying: p.abilities.flags & 2 != 0 }
+                a.update(mode)
+                p.abilities.flags = u32(a.flags())
+                break
+            }
+            let PlayerChange.Teleport(_, to) = change else return
+            p.info.x = to.x
+            p.info.y = to.y
+            p.info.z = to.z
+            p.yaw = wrap_degrees(to.yaw)
+            p.pitch = wrap_degrees(to.pitch).max(-90.0f32).min(90.0f32)
+            p.snapshot.x = p.info.x
+            p.snapshot.y = p.info.y
+            p.snapshot.z = p.info.z
+            p.snapshot.yaw = p.yaw
+            p.snapshot.pitch = p.pitch
+            // An absolute teleport clears motion but only settles non-gliding players.
+            p.snapshot.vx = 0.0
+            p.snapshot.vy = 0.0
+            p.snapshot.vz = 0.0
+            if not p.gliding { p.snapshot.flags |= 1 }
+            break
+        }
+        self.online = some(Shared(players))
+    }
+
     // A pack-backed entry registered before pack selection has no final numeric
     // ID yet. Keep its handle distinct from the nonnegative protocol IDs.
     fn handle(self, registry: u32, id: u32) -> AbiHandle {
@@ -263,6 +409,10 @@ pub struct CoreState {
     // The token of the invocation running now, or 0 between calls.
     live: u64 = 0
     serial: u32 = 0
+    // Each plugin starts in its own 56-bit handle space, independent of context
+    // serials (which start at one in every host). Only current grants resolve.
+    next_inventory: u64 = 0
+    inventory_grants: List<(AbiHandle, u64)> = []
     input: List<u8> = List<u8>()
     out: List<u8> = List<u8>()
     targets: List<u8> = List<u8>()
@@ -277,7 +427,7 @@ pub struct CoreState {
 
 impl CoreState {
     pub fn new() -> CoreState {
-        return CoreState {}
+        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & 0xffffffffffffff }
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -289,6 +439,7 @@ impl CoreState {
         }
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
+        self.inventory_grants.clear()
         self.effect_left = EFFECT_BYTES
         self.input.clear()
         self.input.extend(input)
@@ -306,6 +457,7 @@ impl CoreState {
         self.effects = 0
         self.bindings = none
         self.live = 0
+        self.inventory_grants.clear()
         self.kept.clear()
         self.kept_set = false
     }
@@ -372,6 +524,57 @@ impl CoreState {
         }
     }
 
+    fn grant_inventory(mut self, player: u64) -> AbiHandle ! i32 {
+        let inventories = if let b = self.bindings { b.inventories.copy() } else { none }
+        let all = inventories else fail STATUS_WRONG_PHASE
+        for (handle, owner) in self.inventory_grants {
+            if owner == player { return handle }
+        }
+        for p in all.value {
+            if p.player != player { continue }
+            self.next_inventory = (self.next_inventory + 1) & 0xffffffffffffff
+            let handle = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32))
+            self.inventory_grants.push((handle, player))
+            return handle
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
+    fn inventory_owner(self, inventory: AbiHandle) -> u64? {
+        for (handle, player) in self.inventory_grants {
+            if handle == inventory { return some(player) }
+        }
+        return none
+    }
+
+    // Prefer a change this call queued, including a clear.
+    fn stack_in(mut self, player: u64, slot: u32) -> (i32, Tag?) {
+        var queued = false
+        var held: Tag? = none
+        if self.effects != 0 {
+            let e = self.changes()
+            var i = e.value.inventory.len()
+            while i > 0 {
+                i -= 1
+                if e.value.inventory[i].player == player and e.value.inventory[i].slot == slot {
+                    queued = true
+                    held = e.value.inventory[i].stack.copy()
+                    break
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        let b = self.bindings else return (STATUS_WRONG_PHASE, none)
+        let all = b.inventories else return (STATUS_WRONG_PHASE, none)
+        for p in all.value {
+            if p.player != player { continue }
+            if slot >= PLAYER_SLOTS { return (STATUS_BAD_ARGUMENT, none) }
+            if queued { return (STATUS_OK, held) }
+            return (STATUS_OK, p.slots[usize(slot)].copy())
+        }
+        return (STATUS_STALE_HANDLE, none)
+    }
+
     /// What the last call set as its output with `invocation_output`.
     pub fn output(self) -> List<u8> {
         return self.out.copy()
@@ -403,6 +606,13 @@ impl CoreState {
 unsafe fn state_at(addr: u64) -> Box<CoreState> {
     let cell: [u64; 1] = [addr]
     return unsafe { cell.as_ptr().cast<*CoreState>().read().to_box() }
+}
+
+// The services at `addr`, borrowed from the loader's box, which the caller hands back with
+// `into_ptr`.
+pub unsafe fn services_at(addr: u64) -> Box<ServiceHost> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*ServiceHost>().read().to_box() }
 }
 
 // Called after the guest returns or traps, before ending the invocation.
@@ -468,8 +678,9 @@ impl CoreHost {
         return profiles
     }
 
-    fn local_player(self, player: AbiHandle) -> OnlinePlayer ! i32 {
+    fn local_player(self, player: AbiHandle, require_entity: bool = false) -> OnlinePlayer ! i32 {
         let p = self.lookup(player) else fail STATUS_STALE_HANDLE
+        if require_entity and p.removed { fail STATUS_STALE_HANDLE }
         let s = unsafe { state_at(self.state) }
         let local = if let b = s.value.bindings {
             (CtxToken { raw: s.value.live }).scope() == SCOPE_REGION and
@@ -506,8 +717,29 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
         var e = s.value.changes()
+        if let current = mut s.value.bindings { current.project_player(change) }
         e.value.players.push(change)
         return leave(s, e, STATUS_OK)
+    }
+
+    fn inventory_player(self, inventory: AbiHandle) -> u64 ! i32 {
+        let s = unsafe { state_at(self.state) }
+        let owner = s.value.inventory_owner(inventory)
+        unsafe { _ = s.into_ptr() }
+        let player = owner else fail STATUS_STALE_HANDLE
+        _ = try self.local_player(AbiHandle { raw: player }, true)
+        return player
+    }
+
+    // The services and the call's token there, while the loader has them for this call.
+    fn services(self) -> (u64, CtxToken)? {
+        let s = unsafe { state_at(self.state) }
+        var got: (u64, CtxToken)? = none
+        if let b = s.value.bindings {
+            if b.services != 0 { got = some((b.services, CtxToken { raw: b.service_ctx })) }
+        }
+        unsafe { _ = s.into_ptr() }
+        return got
     }
 
     fn permission_subject(self) -> PermissionSubject? {
@@ -519,6 +751,21 @@ impl CoreHost {
 }
 
 impl HostV1 for CoreHost {
+    fn player_abilities(mut self, ctx: CtxToken, player: AbiHandle, out: mut Abilities) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        out = p.abilities
+        return STATUS_OK
+    }
+
+    fn player_set_abilities(mut self, ctx: CtxToken, player: AbiHandle, abilities: Abilities) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if abilities.flags > 15 or abilities.flags & 6 == 2 { return STATUS_BAD_ARGUMENT }
+        for speed in [abilities.fly_speed, abilities.walk_speed] {
+            if not (speed >= 0.0f32 and speed <= 1.0f32) { return STATUS_BAD_ARGUMENT }
+        }
+        return self.queue_player(PlayerChange.Abilities(p.info.player, abilities), 0)
+    }
+
     fn server_players(mut self, ctx: CtxToken, out: mut List<PlayerInfo>) -> i32 {
         let online = self.directory() else return STATUS_WRONG_PHASE
         for p in online.value { out.push(p.record()) }
@@ -587,6 +834,97 @@ impl HostV1 for CoreHost {
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         out = Uuid { most: p.info.uuid_most, least: p.info.uuid_least }
         return STATUS_OK
+    }
+
+    fn player_inventory(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
+        if let err(e) = self.local_player(player, true) { return e }
+        var s = unsafe { state_at(self.state) }
+        let status = match s.value.grant_inventory(player.raw) {
+            ok(h) => {
+                out = h
+                STATUS_OK
+            },
+            err(e) => e,
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
+        if let err(e) = self.inventory_player(inventory) { return e }
+        return i32.wrap(PLAYER_SLOTS)
+    }
+
+    fn inventory_get(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
+        let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
+        var s = unsafe { state_at(self.state) }
+        let (status, stack) = s.value.stack_in(player, slot)
+        unsafe { _ = s.into_ptr() }
+        if status != STATUS_OK { return status }
+        out.clear()
+        if let t = stack {
+            match t.write_any(mut out) {
+                ok => {},
+                err(_) => return STATUS_INTERNAL,
+            }
+        }
+        return STATUS_OK
+    }
+
+    fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
+        let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
+        if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let codecs = if let b = s.value.bindings { b.items.copy() } else { none }
+        let (read, stack) = read_stack(item, codecs)
+        if read != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return read
+        }
+        if not s.value.reserve(item.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
+        let world = AbiHandle { raw: to.world }
+        if not player.is(HANDLE_PLAYER) or not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
+        if not (to.x.is_finite() and to.y.is_finite() and to.z.is_finite() and to.yaw.is_finite() and to.pitch.is_finite()) {
+            return STATUS_BAD_ARGUMENT
+        }
+        if to.x < -30000000.0 or to.x >= 30000000.0 or to.z < -30000000.0 or to.z >= 30000000.0 or to.y < -20000000.0 or to.y >= 20000000.0 {
+            return STATUS_BAD_ARGUMENT
+        }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.removed { return STATUS_STALE_HANDLE }
+        let dim = usize(world.index())
+        var s = unsafe { state_at(self.state) }
+        let worlds = if let b = s.value.bindings { b.worlds } else { 0usize }
+        if world.generation() != 1 or dim >= worlds {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_STALE_HANDLE
+        }
+        let layout = if let b = s.value.bindings { b.owners.copy() } else { none }
+        let local = if let owners = layout {
+            p.info.world == to.world and owners.value.of(dim, floor(to.x) >> 4, floor(to.z) >> 4) == p.region
+        } else { false }
+        if not s.value.reserve(0) { return exhausted(s) }
+        var e = s.value.changes()
+        if local {
+            let change = PlayerChange.Teleport(player.raw, to)
+            if let current = mut s.value.bindings { current.project_player(change) }
+            e.value.players.push(change)
+        } else {
+            e.value.players.push(PlayerChange.Handoff(player.raw, to))
+        }
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn player_set_game_mode(mut self, ctx: CtxToken, player: AbiHandle, mode: u32) -> i32 {
+        if not valid_game_mode(u64(mode)) { return STATUS_BAD_ARGUMENT }
+        if let err(e) = self.local_player(player) { return e }
+        return self.queue_player(PlayerChange.Mode(player.raw, GameType.by_id(i32.wrap(mode))), 0)
     }
 
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
@@ -721,6 +1059,25 @@ impl HostV1 for CoreHost {
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         out = p.info.game_mode
         return STATUS_OK
+    }
+
+    fn player_entity(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
+        if self.directory() == none { return STATUS_UNSUPPORTED }
+        let p = match self.local_player(player, true) { ok(v) => v, err(e) => return e }
+        if p.snapshot.entity == 0 { return STATUS_UNSUPPORTED }
+        out = AbiHandle { raw: p.snapshot.entity }
+        return STATUS_OK
+    }
+
+    fn entity_snapshot(mut self, ctx: CtxToken, entity: AbiHandle, out: mut EntitySnapshot) -> i32 {
+        let online = self.directory() else return STATUS_UNSUPPORTED
+        for p in online.value {
+            if p.snapshot.entity == 0 or p.snapshot.entity != entity.raw { continue }
+            let local = match self.local_player(AbiHandle { raw: p.info.player }, true) { ok(v) => v, err(e) => return e }
+            out = local.snapshot
+            return STATUS_OK
+        }
+        return STATUS_STALE_HANDLE
     }
 
     fn world_name(mut self, ctx: CtxToken, world: AbiHandle, out: mut String) -> i32 {
@@ -945,7 +1302,7 @@ impl HostV1 for CoreHost {
         let net = s.value.bindings!.net
         var status = net.check(connection)
         if status == STATUS_OK {
-            status = if net.kind == CALL_KIND_PACKET { STATUS_WRONG_PHASE } else { e.value.actions.remap(registry, mapping) }
+            status = if net.kind == CALL_KIND_PACKET { STATUS_WRONG_PHASE } else { e.value.actions.remap_with(s.value.bindings!.custom.value.server_remap, registry, mapping) }
         }
         return leave(s, e, status)
     }
@@ -960,6 +1317,190 @@ impl HostV1 for CoreHost {
         let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
         return leave(s, e, status)
     }
+
+    // Data, config, permission nodes, commands, text, randoms, the clock, tasks and messages are
+    // the services' (D50), for the call's token there.
+    fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.server_tick(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn server_now_millis(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.server_now_millis(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn random_u64(mut self, ctx: CtxToken, out: mut u64) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.random_u64(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn random_bytes(mut self, ctx: CtxToken, len: u32, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.random_bytes(token, len, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn text_parse(mut self, ctx: CtxToken, markup: String, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.text_parse(token, markup, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn text_plain(mut self, ctx: CtxToken, text: List<u8>, out: mut String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.text_plain(token, text, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn command_register(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        // A load's staged registry already includes its committed dependencies.
+        // Borrow it only for this spec, never publish it to the shared services.
+        var s = unsafe { state_at(self.state) }
+        let e = s.value.changes()
+        let status = if let reg = e.value.load {
+            h.value.register_command(token, spec, mut out, reg.custom)
+        } else {
+            h.value.register_command(token, spec, mut out, s.value.bindings!.custom.value)
+        }
+        unsafe { _ = h.into_ptr() }
+        return leave(s, e, status)
+    }
+
+    fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.command_reply(token, text, failure)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn permission_register(mut self, ctx: CtxToken, node: String, granted_to: u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.permission_register(token, node, granted_to)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
+        if self.permission_subject() != none { return STATUS_DENIED }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let state = unsafe { state_at(self.state) }
+        var voter = state.value.bindings!.voter.copy()
+        let selected = state.value.bindings!.permissions != none
+        unsafe { _ = state.into_ptr() }
+        if selected and voter == none { return STATUS_DENIED }
+        var h = unsafe { services_at(at) }
+        if let provider = mut voter {
+            let id = match h.value.permission_query(token, player, node) {
+                ok(uuid) => uuid,
+                err(status) => {
+                    unsafe { _ = h.into_ptr() }
+                    return status
+                },
+            }
+            unsafe { _ = h.into_ptr() }
+            let answer = provider.answer(player.raw, id, node)
+            var resumed = unsafe { services_at(at) }
+            let status = resumed.value.permission_vote(token, player, node, answer)
+            unsafe { _ = resumed.into_ptr() }
+            return status
+        }
+        let status = h.value.permission_check(token, player, node)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn data_read(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.data_read(token, owner, key, lifetime, name, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn data_write(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.data_write(token, owner, key, lifetime, name, nbt)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.data_remove(token, owner, key, lifetime, name)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn config_read(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.config_read(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn config_write_default(mut self, ctx: CtxToken, toml: String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.config_write_default(token, toml)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn task_schedule(mut self, ctx: CtxToken, owner: u32, key: u64, delay: u32, period: u32, callback: u32, captures: List<u8>, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.task_schedule(token, owner, key, delay, period, callback, captures, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn task_cancel(mut self, ctx: CtxToken, task: AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.task_cancel(token, task)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn message_send(mut self, ctx: CtxToken, target: u32, key: u64, channel: u32, payload: List<u8>, flags: u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.message_send(token, target, key, channel, payload, flags)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn message_send_plugin(mut self, ctx: CtxToken, plugin: String, channel: u32, payload: List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.message_send_plugin(token, plugin, channel, payload)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
     fn invocation(self, ctx: CtxToken) -> Invocation? {
         let s = unsafe { state_at(self.state) }
         let live = s.value.live

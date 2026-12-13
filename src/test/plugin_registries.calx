@@ -13,7 +13,8 @@ import nbt.tag.{Tag}
 import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, STATUS_BUDGET_EXCEEDED}
 import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
-import plugin.registries.{Codec, Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
+import plugin.registries.{Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
+import plugin.value_codec.{Codec}
 import protocol.wire.{Reader, Writer}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
@@ -124,6 +125,26 @@ fn codecs() {
     yes(unknown, "an unknown codec")
     check(wire_round_trip(Codec.Nbt, "\{a: 1b, b: [1, 2]\}"), "\{a:1b,b:[1,2]\}", "NBT")
     check(wire_round_trip(Codec.Float, "1.5f"), "1.5f", "a float")
+    for pos in ["[I;-33554432,2047,33554431]", "[I;33554431,-2048,-33554432]"] {
+        check(wire_round_trip(Codec.BlockPos, pos), String(pos), "packed block position limits")
+    }
+    for shape in ["unit", "\{type:record,fields:[]\}"] {
+        let list = Codec.parse(parse("\{type:list,of:{shape}\}")!)!
+        check(wire_round_trip(list, "[\{\},\{\},\{\}]"), "[\{\},\{\},\{\}]", "zero-width list of {shape}")
+        var huge = Reader.new([255, 255, 255, 255, 7])
+        if let ok(_) = list.read(mut huge) {
+            panic("unbounded list of {shape}")
+        }
+        let nested = Codec.List(Box(list))
+        var lengths = Writer.new()
+        lengths.count(2)
+        lengths.count(10000)
+        lengths.count(10000)
+        var rd = Reader.new(lengths.into_bytes())
+        if let ok(_) = nested.read(mut rd) {
+            panic("nested lists must share a zero-width budget")
+        }
+    }
 }
 
 fn definition_budget() {
@@ -380,7 +401,7 @@ pub fn main() {
     check("{unchanged.block_count}", "{facts.block_count}", "facts with no custom blocks")
 
     // Remapping: the server's IDs to a client's, per registry.
-    var remap = RemapTable()
+    var remap = r.server_remap.copy()
     var mapping = List<u8>()
     for v in [cog_id, 5000u32, cog_id + 1, 5001] {
         mapping.push(u8.wrap(v))
@@ -388,8 +409,10 @@ pub fn main() {
         mapping.push(u8.wrap(v >> 16))
         mapping.push(u8.wrap(v >> 24))
     }
-    check("{remap.set(REGISTRY_BLOCK, mapping)}", "{STATUS_OK}", "a mapping")
-    check("{remap.apply(REGISTRY_BLOCK, cog_id)} {remap.apply(REGISTRY_BLOCK, cog_id + 1)} {remap.apply(REGISTRY_BLOCK, 3)} {remap.apply(REGISTRY_ITEM, cog_id)}", "5000 5001 3 {cog_id}", "remapped IDs")
+    check("{remap.set(REGISTRY_BLOCK, mapping)}", "{STATUS_BAD_ARGUMENT}", "client blocks outside the frozen layout")
+    yes(remap.count == 0 and remap.block_state_id(STATE_COUNT) == some(STATE_COUNT), "rejected map leaves states alone")
+    check("{remap.set(REGISTRY_BLOCK, [5, 0, 0, 0, 9, 0, 0, 0])}", "{STATUS_OK}", "same-width alias")
+    check("{remap.apply(REGISTRY_BLOCK, 5)} {remap.apply(REGISTRY_ITEM, 5)}", "9 5", "remapped IDs")
     check("{remap.set(REGISTRY_BLOCK, [1u8, 2, 3])}", "{STATUS_BAD_ARGUMENT}", "a mapping that isn't whole pairs")
     check("{remap.set(REGISTRY_BLOCK, [1u8, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0])}", "{STATUS_BAD_ARGUMENT}", "two IDs to one")
     check("{remap.set(REGISTRY_BLOCK, List<u8>())} {remap.count}", "{STATUS_OK} 0", "a mapping taken away")

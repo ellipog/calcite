@@ -5,8 +5,9 @@ module world.container_loot
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import random.source.{RandomSource, shuffle}
+import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, SHULKER_STACK_DEPTH}
 import world.block_level.{BlockLevel, update_output_signal}
-import world.drops.{DropLevel, roll_exploring}
+import world.drops.{DropLevel, checked_roll, loot_too_deep}
 import world.loot.{Explored, Loot, LootParams, random_sequence, trade_asking}
 import world.menu.{count_of, with_count}
 import worldgen.access.{BlockAccess}
@@ -99,11 +100,9 @@ fn next_int<R: RandomSource>(random: mut R, min: i32, max: i32) -> i32 {
 /// the container in turn, each `setItem`'s `setChanged` telling the comparators by it; a
 /// decorated pot's one stack its `item`, `setTheItem`, which tells none (CAL-335). The table it had,
 /// for `GENERATE_LOOT`; `none` where it had none.
-pub fn unpack_loot<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, given: LootParams) -> String? ! Thrown {
+pub fn unpack_loot<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, given: own LootParams) -> String? ! Thrown {
     let saved = level.block_entity_tag(x, y, z) else return none
     let table = loot_table_of(some(saved.copy())) else return none
-    level.remove_block_entity_value(x, y, z, "LootTable")
-    level.remove_block_entity_value(x, y, z, "LootTableSeed")
     let size = slots_for(saved.copy())
     var slots = List<Tag?>()
     for _ in 0..size {
@@ -111,8 +110,15 @@ pub fn unpack_loot<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut
     }
     let pot = is_pot(saved.copy())
     let shulker = is_shulker_box(saved.copy())
+    let depth = if pot { BLOCK_ITEM_DEPTH } else if shulker { SHULKER_STACK_DEPTH } else { CONTAINER_STACK_DEPTH }
+    var params = given
+    params.unpacking = some((x, y, z))
+    let placed = made(f, mut level, saved, x, y, z, params, depth) else fail loot_too_deep()
+    // Commit before the first comparator notification: it may read this container again.
+    level.remove_block_entity_value(x, y, z, "LootTable")
+    level.remove_block_entity_value(x, y, z, "LootTableSeed")
     var made_any = false
-    for (slot, stack) in made(f, mut level, saved, x, y, z, given) {
+    for (slot, stack) in placed {
         made_any = true
         slots[slot] = some(stack.copy())
         if pot {
@@ -151,7 +157,11 @@ pub fn removed_loot<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mu
     let pot = is_pot(saved.copy())
     var given = LootParams {}
     level.give_lent_loot(mut given, none)
-    for (slot, stack) in made(f, mut level, saved, x, y, z, given) {
+    let placed = made(f, mut level, saved, x, y, z, given, ENTITY_ITEM_DEPTH) else {
+        level.warn(loot_too_deep().message)
+        return none
+    }
+    for (slot, stack) in placed {
         slots[slot] = some(stack.copy())
         if not pot {
             try update_output_signal(f, mut level, f.block(state), x, y, z)
@@ -165,27 +175,42 @@ pub fn removed_loot<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mu
 // drawing from a random of its seed where that isn't 0, `withOptionalRandomSeed`, else from the
 // table's random sequence, else the level's random. Its items aren't read while it has a table,
 // `tryLoadLootTable`, so every slot's empty.
-fn made<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, saved: Tag, x: i32, y: i32, z: i32, given: LootParams) -> List<(usize, Tag)> {
-    let table = loot_table_of(some(saved.copy())) else return List<(usize, Tag)>()
-    let Tag.Compound(tags) = saved else return List<(usize, Tag)>()
+fn made<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, saved: Tag, x: i32, y: i32, z: i32, given: LootParams, depth: i32) -> List<(usize, Tag)>? {
+    let table = loot_table_of(some(saved.copy())) else return none
+    let Tag.Compound(tags) = saved else return none
     let seed = if tags.contains("LootTableSeed") { tags["LootTableSeed"].number_long() ?? 0 } else { 0i64 }
-    return loot_made(f, mut level, table, seed, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), slots_for(Tag.Compound(tags.copy())), given)
+    return loot_made(f, mut level, table, seed, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), slots_for(Tag.Compound(tags.copy())), given, depth)
 }
 
 /// `ContainerEntity.unpackChestVehicleLootTable`'s fill of a chest vehicle's `size` slots from the
 /// loot table `table` and its seed `seed`, rolled with `given` and its place `origin` for its
-/// origin (CAL-388, CAL-674): the stacks by slot, as `made` makes a block's.
-pub fn vehicle_loot<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, table: String, seed: i64, origin: (f64, f64, f64), size: usize, given: LootParams) -> List<(usize, Tag)> {
-    return loot_made(f, mut level, table, seed, origin, size, given)
+/// origin (CAL-388, CAL-674). `none` rejects the roll, distinct from a successful empty fill.
+pub fn vehicle_loot<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, table: String, seed: i64, origin: (f64, f64, f64), size: usize, given: LootParams, depth: i32) -> List<Tag?>? {
+    let placed = loot_made(f, mut level, table, seed, origin, size, given, depth) else return none
+    var slots = List<Tag?>()
+    for _ in 0..size {
+        slots.push(none)
+    }
+    for (slot, stack) in placed {
+        slots[slot] = some(stack.copy())
+    }
+    return some(slots)
+}
+
+// Splitting only changes counts. Check before shuffling so even an overfull
+// roll is accepted or rejected as a whole, independent of slot order.
+fn checked_fill<R: RandomSource>(batch: List<Tag?>?, filled: List<bool>, random: mut R) -> (List<(usize, Tag)>, bool)? {
+    let items = batch else return none
+    return some(fill_slots(items, filled, mut random))
 }
 
 // The loot `table` makes into `size` slots, rolled with `given`, `THIS_ENTITY` where it has
 // `this`, and `origin`, from a random of its
 // seed where that isn't 0, else from the table's random sequence, else the level's random.
-fn loot_made<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, table: String, seed: i64, origin: (f64, f64, f64), size: usize, given: LootParams) -> List<(usize, Tag)> {
+fn loot_made<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, table: String, seed: i64, origin: (f64, f64, f64), size: usize, given: LootParams, depth: i32) -> List<(usize, Tag)>? {
     let shared = level.world_loot() else {
         level.unimplemented(String("The loot a container makes as it's first opened"))
-        return List<(usize, Tag)>()
+        return some(List<(usize, Tag)>())
     }
     var params = given.copy()
     params.origin = some(origin)
@@ -195,34 +220,34 @@ fn loot_made<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, ta
     for _ in 0..size {
         filled.push(false)
     }
-    var got = (List<(usize, Tag)>(), false)
+    var got: (List<(usize, Tag)>, bool)? = none
     let rolled_table = shared.value.table(table.copy()) ?? Tag.End
     if seed != 0 {
         var random = LegacyRandom.new(seed)
-        let items = roll_exploring(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing)
-        got = fill_slots(items, filled, mut random)
+        let items = checked_roll(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing, depth)
+        got = checked_fill(items, filled, mut random)
     } else if let name = random_sequence(shared.value, table.copy()) {
         var random = level.lend_sequence(name.copy()) else {
             level.unimplemented(String("Random sequences where a level hasn't them"))
-            return List<(usize, Tag)>()
+            return some(List<(usize, Tag)>())
         }
-        let items = roll_exploring(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing)
-        got = fill_slots(items, filled, mut random)
+        let items = checked_roll(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing, depth)
+        got = checked_fill(items, filled, mut random)
         level.give_back_sequence(name, random)
     } else {
         var random = level.lend_level_random()
-        let items = roll_exploring(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing)
-        got = fill_slots(items, filled, mut random)
+        let items = checked_roll(shared.value, f, mut level, mut random, params, rolled_table, some(table.copy()), mut missing, depth)
+        got = checked_fill(items, filled, mut random)
         level.give_back_level_random(random)
     }
-    let (placed, over) = got
+    let (placed, over) = got else return none
     if over {
         level.warn(String("Tried to over-fill a container"))
     }
     for m in missing {
         level.unimplemented(m.copy())
     }
-    return placed
+    return some(placed)
 }
 /// `trade_offers` of the trade set `name`, its exploration maps answered by the level and the
 /// set drawn again from the random as it was, as `roll_exploring` rolls (CAL-167). What the last

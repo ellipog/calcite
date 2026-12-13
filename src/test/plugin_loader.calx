@@ -13,9 +13,11 @@ module test.plugin_loader
 
 import java.uuid.{Uuid as ProfileId}
 import nbt.snbt.{parse_compound}
-import nbt.tag.{Tag, put_byte_array_entry, put_entry}
-import plugin.abi_v1.{STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
+import nbt.tag.{Accounter, Tag, put_byte_array_entry, put_entry, read_unnamed}
+import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
 import server.access.{Named}
+import server.layout.{Layout, Placed}
+import server.regions.{Owners}
 import server.users.{UserCache}
 import java.properties.{Properties}
 import plugin.abi_v1.{
@@ -29,8 +31,16 @@ import plugin.abi_v1.{
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import std.bytes.{u64_le}
+import world.inventory.{Inventory}
+import plugin.abi_v1.{FN_INVENTORY_GET, FN_INVENTORY_SET, FN_INVENTORY_SIZE, FN_PLAYER_INVENTORY, HANDLE_INVENTORY}
 import plugin.abi_v1.{HANDLE_WORLD, Location, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid}
-import plugin.host.{Bindings, EFFECT_BYTES, HostBox, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, route}
+import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_TELEPORT}
+import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
+import world.modes.{GameType}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, NetCall, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
@@ -158,7 +168,10 @@ fn capabilities() {
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
     check(policy.decide("staff", ["session_op"]).granted == 1u64 << u64(CAP_SESSION_OP), "explicit session authority")
     player_effects()
+    inventory_effects()
     player_lookups()
+    player_teleports()
+    player_modes()
     player_messages()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
@@ -601,6 +614,158 @@ fn player_effects() {
     h.end()
 }
 
+fn stack_of(id: str, count: i32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(id)))
+    m.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+fn nbt_of(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    t.write_any(mut out)!
+    return out
+}
+
+// Reads slot `slot` through the native memory: the stack's bytes, or the status.
+fn stack_at(h: mut HostBox, ctx: CtxToken, inventory: u64, slot: u64) -> (i32, List<u8>) {
+    var out: List<u8> = []
+    out.reserve(256)
+    let n = h.dispatch(FN_INVENTORY_GET, ctx, [inventory, slot, bytes_at(out), 256])
+    if n > 0 {
+        unsafe { out.set_len(usize.wrap(n)) }
+    }
+    return (n, out)
+}
+
+fn denied_inventory(h: mut HostBox, ctx: CtxToken, inv: u64, status: i32) {
+    check(h.dispatch(FN_INVENTORY_SIZE, ctx, [inv]) == status, "denied size")
+    let (result, _) = stack_at(mut h, ctx, inv, 40)
+    check(result == status, "denied read")
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 40, 0, 0]) == status, "denied clear")
+}
+
+fn nested_stack(depth: usize) -> List<u8> {
+    let data = "{"\{a:".repeat(depth)}0{"\}".repeat(depth)}"
+    let item = String(#"{id:"minecraft:stone",components:{"minecraft:custom_data":"DATA"}}"#)
+    return message_nbt(item.replace("DATA", data))
+}
+
+fn inventory_effects() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 3, 7).raw
+    var slots = List<Tag?>()
+    for _ in 0..41 { slots.push(none) }
+    slots[40] = some(stack_of("minecraft:shield", 1))
+    var bindings = Bindings.empty(none)
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    bindings.region = 3
+    bindings.region_world = world
+    let info = PlayerInfo { player: player, world: world }
+    bindings.online = some(Shared([OnlinePlayer { info: info.copy(), name: "Steve", region: 3 }]))
+    var h = HostBox.new("kits", 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    // Outside a call that has the inventories, there's nothing to read.
+    _ = h.attach(bindings)
+    let early = h.begin(SCOPE_REGION, false, [])
+    let handle: List<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    check(h.dispatch(FN_PLAYER_INVENTORY, early, [player, bytes_at(handle)]) == STATUS_WRONG_PHASE, "no inventories outside a region call")
+    h.end()
+    bindings.inventories = some(Shared([PlayerItems { player: player, slots: slots }]))
+    let state = h.attach(bindings)
+    let global = h.begin(SCOPE_GLOBAL, false, [])
+    check(h.dispatch(FN_PLAYER_INVENTORY, global, [player, bytes_at(handle)]) == STATUS_WRONG_SCOPE, "region only")
+    h.end()
+    _ = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_INVENTORY, ctx, [player, bytes_at(handle)]) == STATUS_OK, "player_inventory")
+    let inv = u64_le(handle, 0)
+    check(AbiHandle { raw: inv }.kind() == HANDLE_INVENTORY, "the inventory's handle: {inv}")
+    check(h.dispatch(FN_PLAYER_INVENTORY, ctx, [AbiHandle.make(HANDLE_PLAYER, 3, 6).raw, bytes_at(handle)]) == STATUS_STALE_HANDLE, "an old session")
+    check(h.dispatch(FN_INVENTORY_SIZE, ctx, [inv]) == 41, "41 slots")
+    denied_inventory(mut h, ctx, inv ^ 1, STATUS_STALE_HANDLE)
+    // Keep the inventory snapshot and grant but change the directory under it.
+    for (region, dimension, removed) in [(4u32, world, false), (0u32, world, false), (3u32, AbiHandle.make(HANDLE_WORLD, 1, 1).raw, false), (3u32, world, true)] {
+        var changed = bindings.copy()
+        changed.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: player, world: dimension }, name: "Steve", region: region, removed: removed }]))
+        _ = h.attach(changed)
+        let status = if removed { STATUS_STALE_HANDLE } else { STATUS_OUT_OF_REGION }
+        check(h.dispatch(FN_PLAYER_INVENTORY, ctx, [player, bytes_at(handle)]) == status, "no inventory for remote or removed players")
+        denied_inventory(mut h, ctx, inv, status)
+    }
+    _ = h.attach(bindings)
+    let (empty, nothing) = stack_at(mut h, ctx, inv, 0)
+    check(empty == 0 and nothing.is_empty(), "an empty slot")
+    let (n, shield) = stack_at(mut h, ctx, inv, 40)
+    check(n > 0 and shield == nbt_of(stack_of("minecraft:shield", 1)), "the off hand")
+    let (past, _) = stack_at(mut h, ctx, inv, 41)
+    check(past == STATUS_BAD_ARGUMENT, "past the last slot")
+    let diamonds = nbt_of(stack_of("minecraft:diamond", 3))
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 0, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_OK, "set the first hotbar slot")
+    let (_, got) = stack_at(mut h, ctx, inv, 0)
+    check(got == diamonds, "a call reads what it set")
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 40, 0, 0]) == STATUS_OK, "clear the off hand")
+    let (cleared, _) = stack_at(mut h, ctx, inv, 40)
+    check(cleared == 0, "a cleared slot reads empty")
+    let junk: List<u8> = [10, 8]
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 1, bytes_at(junk), 2]) == STATUS_BAD_LAYOUT, "bytes that aren't NBT")
+    let name = nbt_of(Tag.Str(String("minecraft:stone")))
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 1, bytes_at(name), u64(name.len())]) == STATUS_BAD_ARGUMENT, "not a compound")
+    let unnamed = nbt_of(Tag.Compound(JavaHashMap<String, Tag>()))
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 1, bytes_at(unnamed), u64(unnamed.len())]) == STATUS_BAD_ARGUMENT, "no item")
+    check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 41, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_BAD_ARGUMENT, "set past the last slot")
+    let changes = collect_effects(state, true).inventory
+    check(changes == [InventoryChange { player: player, slot: 0, stack: some(stack_of("minecraft:diamond", 3)) }, InventoryChange { player: player, slot: 40, stack: none }], "queued stacks: {changes.len()}")
+    h.end()
+    bindings.items = some(Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    _ = h.attach(bindings)
+    let next = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_INVENTORY, next, [player, bytes_at(handle)]) == STATUS_OK, "fresh grant")
+    let fresh = u64_le(handle, 0)
+    denied_inventory(mut h, next, inv, STATUS_STALE_HANDLE)
+    let deep = nested_stack(509)
+    let limit = nested_stack(508)
+    for slot in [0u64, 40u64] {
+        check(h.dispatch(FN_INVENTORY_SET, next, [fresh, slot, bytes_at(deep), u64(deep.len())]) == STATUS_BAD_ARGUMENT, "normalized stack too deep to save")
+        check(h.dispatch(FN_INVENTORY_SET, next, [fresh, slot, bytes_at(limit), u64(limit.len())]) == STATUS_OK, "exact saved depth")
+    }
+    let accepted = collect_effects(state, true).inventory
+    check(accepted.len() == 2, "only saveable stacks queued")
+    var saved = Inventory.empty()
+    saved.set_slot(0, 0, accepted[0].stack.copy())
+    saved.set_slot(99, 0, accepted[1].stack.copy())
+    var data = JavaHashMap<String, Tag>()
+    saved.write(mut data, 0)
+    var bytes = List<u8>()
+    Tag.Compound(data).write_unnamed(mut bytes)
+    var pos = 0usize
+    var acc = Accounter.unlimited()
+    let Tag.Compound(restored) = read_unnamed(bytes, mut pos, mut acc)! else panic("saved player")
+    check(Inventory.read(restored, bindings.items!.value) == saved, "both exact-limit stacks survive a player save")
+    h.end()
+    var other = HostBox.new("other", CAPS_GRANTED, FEATURES_ALL)
+    // The first host ran two calls before its first grant. Match its context
+    // exactly so a handle derived solely from the context cannot pass.
+    for _ in 0..2 {
+        _ = other.begin(SCOPE_GLOBAL, false, [])
+        other.end()
+    }
+    _ = other.attach(bindings)
+    let first = other.begin(SCOPE_REGION, false, [])
+    check(first == ctx, "same context serial in different plugins")
+    check(other.dispatch(FN_PLAYER_INVENTORY, first, [player, bytes_at(handle)]) == STATUS_OK, "other plugin's grant")
+    denied_inventory(mut other, first, inv, STATUS_STALE_HANDLE)
+    denied_inventory(mut other, first, fresh, STATUS_STALE_HANDLE)
+    other.end()
+    var reader = HostBox.new("viewer", 0, FEATURES_ALL)
+    _ = reader.attach(bindings)
+    let look = reader.begin(SCOPE_REGION, false, [])
+    check(reader.dispatch(FN_PLAYER_INVENTORY, look, [player, bytes_at(handle)]) == STATUS_OK, "read-only grant")
+    let view = u64_le(handle, 0)
+    let (shown, _) = stack_at(mut reader, look, view, 40)
+    check(shown > 0, "reading needs no capability")
+    check(reader.dispatch(FN_INVENTORY_SET, look, [view, 0, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_MISSING_CAPABILITY, "writing needs world_write")
+    reader.end()
+}
+
 fn player_lookups() {
     let steve = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
     let alex = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
@@ -620,17 +785,24 @@ fn player_lookups() {
     h.end()
     var cache = UserCache.empty()
     cache.add(Named { id: ProfileId.new(8, 9), name: "Sam" }, 0)
+    let entity = AbiHandle.make(HANDLE_ENTITY, 1, 2)
+    let remote = AbiHandle.make(HANDLE_ENTITY, 2, 2)
+    let foreign = AbiHandle.make(HANDLE_ENTITY, 3, 2)
+    let snapshot = EntitySnapshot { entity: entity.raw, health: 17.0f32, vx: -0.25 }
     cache.add(Named { id: ProfileId.new(7, 9), name: "Steve" }, 0)
     bindings.profiles = some(cache.profiles_snapshot(0))
     bindings.region = 1
     bindings.region_world = nether
     let other = AbiHandle.make(HANDLE_PLAYER, 4, 1)
     let unowned = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    let removed = AbiHandle.make(HANDLE_PLAYER, 6, 1)
+    let retired = AbiHandle.make(HANDLE_ENTITY, 6, 2)
     bindings.online = some(Shared([
-        OnlinePlayer { info: info, name: "Steve", region: 1, yaw: 90.0f32, pitch: -10.0f32 },
-        OnlinePlayer { info: PlayerInfo { player: alex, world: nether }, name: "Alex", region: 2 },
-        OnlinePlayer { info: PlayerInfo { player: other.raw, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Pat", region: 1 },
+        OnlinePlayer { info: info, name: "Steve", region: 1, yaw: 90.0f32, pitch: -10.0f32, snapshot: snapshot },
+        OnlinePlayer { info: PlayerInfo { player: alex, world: nether }, name: "Alex", region: 2, snapshot: EntitySnapshot { entity: remote.raw } },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Pat", region: 1, snapshot: EntitySnapshot { entity: foreign.raw } },
         OnlinePlayer { info: PlayerInfo { player: unowned.raw, world: nether }, name: "Lee" },
+        OnlinePlayer { info: PlayerInfo { player: removed.raw, world: nether }, name: "Chris", region: 1, removed: true, snapshot: EntitySnapshot { entity: retired.raw } },
     ]))
     _ = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
@@ -642,7 +814,20 @@ fn player_lookups() {
     check(host.player_online(ctx, AbiHandle { raw: alex }) == 1, "online")
     check(host.player_location(ctx, AbiHandle { raw: alex }, mut where) == STATUS_OUT_OF_REGION, "remote location")
     check(host.player_game_mode(ctx, AbiHandle { raw: alex }, mut mode) == STATUS_OUT_OF_REGION, "remote mode")
+    var handle = AbiHandle { raw: 0 }
+    var observed = EntitySnapshot {}
+    check(host.player_entity(ctx, AbiHandle { raw: steve }, mut handle) == STATUS_OK and handle == entity, "local entity")
+    check(host.entity_snapshot(ctx, handle, mut observed) == STATUS_OK and observed == snapshot, "local snapshot")
+    check(host.player_by_name(ctx, "Chris", mut found) == STATUS_OK and found == removed and host.player_online(ctx, removed) == 1, "still online before respawn")
+    check(host.player_entity(ctx, removed, mut handle) == STATUS_STALE_HANDLE, "no entity before respawn")
+    check(host.entity_snapshot(ctx, retired, mut observed) == STATUS_STALE_HANDLE, "removal invalidates even a retained snapshot")
+    check(host.player_entity(ctx, AbiHandle { raw: alex }, mut handle) == STATUS_OUT_OF_REGION, "remote entity")
+    check(host.entity_snapshot(ctx, remote, mut observed) == STATUS_OUT_OF_REGION, "remote snapshot")
+    check(host.entity_snapshot(ctx, AbiHandle.make(HANDLE_ENTITY, 1, 1), mut observed) == STATUS_STALE_HANDLE, "previous entity lifetime")
+    check(host.player_entity(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut handle) == STATUS_STALE_HANDLE, "previous session")
     check(host.player_location(ctx, other, mut where) == STATUS_OUT_OF_REGION, "same region ID in another world")
+    check(host.player_entity(ctx, other, mut handle) == STATUS_OUT_OF_REGION, "entity in another world")
+    check(host.entity_snapshot(ctx, foreign, mut observed) == STATUS_OUT_OF_REGION, "snapshot in another world")
     check(host.player_by_name(ctx, "SAM", mut found) == STATUS_OK and host.player_online(ctx, found) == 0, "cached profile")
     let offline = found
     var name = String()
@@ -651,6 +836,7 @@ fn player_lookups() {
     check(host.player_uuid(ctx, offline, mut id) == STATUS_OK and id == Uuid { most: 8, least: 9 }, "offline UUID")
     check(host.player_by_uuid(ctx, id, mut found) == STATUS_OK and found == offline, "same profile handle")
     check(host.player_location(ctx, offline, mut where) == STATUS_STALE_HANDLE, "no offline location")
+    check(host.player_entity(ctx, offline, mut handle) == STATUS_STALE_HANDLE, "no offline entity")
     check(host.player_set_team(ctx, offline, "blue") == STATUS_STALE_HANDLE, "no offline changes")
     check(host.player_online(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1)) == 0, "an earlier session is offline")
     check(host.player_location(ctx, AbiHandle { raw: steve }, mut where) == STATUS_OK, "location from the directory")
@@ -658,9 +844,16 @@ fn player_lookups() {
     check(host.player_game_mode(ctx, AbiHandle { raw: steve }, mut mode) == STATUS_OK and mode == 1, "game mode from the directory")
     check(host.player_location(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut where) == STATUS_STALE_HANDLE, "an earlier session's location")
     h.end()
+    bindings.region_world = 0
+    _ = h.attach(bindings)
+    let no_world = h.begin(SCOPE_REGION, false, [])
+    check(host.entity_snapshot(no_world, entity, mut observed) == STATUS_OUT_OF_REGION, "missing world binding")
+    h.end()
+    bindings.region_world = nether
     bindings.region = 0
     _ = h.attach(bindings)
     let missing = h.begin(SCOPE_REGION, false, [])
+    check(host.player_entity(missing, unowned, mut handle) == STATUS_OUT_OF_REGION, "no entity without ownership")
     check(host.player_game_mode(missing, unowned, mut mode) == STATUS_OUT_OF_REGION, "two missing owners are not local")
     h.end()
     bindings.subject = some(PermissionSubject { player: steve, mode: 3, uuid: id, location: where, dimension: "minecraft:the_nether" })
@@ -673,6 +866,7 @@ fn player_lookups() {
     h.end()
     bindings.subject = none
     bindings.net_players = bindings.online.take()
+    bindings.region_world = 0
     bindings.net_profiles = bindings.profiles.take()
     _ = h.attach(bindings)
     let net = h.begin(SCOPE_NET, false, [])
@@ -697,6 +891,77 @@ fn player_lookups() {
     check(not reassigned.value.entries.contains(found.index()), "reassigned name does not alias old UUID")
     check(cache.profiles_snapshot(4000000000).value.entries.is_empty(), "profiles expire without a vanilla lookup")
     check(cache.of_id(ProfileId.new(10, 11)) != none, "snapshot expiry leaves vanilla cache alone")
+}
+
+fn player_teleports() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    let overworld = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let other = AbiHandle.make(HANDLE_PLAYER, 3, 1)
+    let foreign = AbiHandle.make(HANDLE_PLAYER, 4, 1)
+    let removed = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    let placed: List<Placed> = [Placed { player: 1, dim: 0, x: 0, z: 0, simulation: 4 }, Placed { player: 3, dim: 0, x: 100, z: 0, simulation: 4 }]
+    var layout = Layout.new()
+    _ = layout.update(placed)
+    var bindings = Bindings.empty(none)
+    bindings.worlds = 2
+    bindings.region = 1
+    bindings.region_world = overworld
+    bindings.owners = some(Shared(Owners.of_layout(layout, placed)))
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: overworld }, name: "Steve", region: 1 },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: overworld, x: 1600.0 }, name: "Alex", region: 2 },
+        OnlinePlayer { info: PlayerInfo { player: foreign.raw, world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw }, name: "Sam", region: 1 },
+        OnlinePlayer { info: PlayerInfo { player: removed.raw, world: overworld }, name: "Pat", region: 1, removed: true },
+    ]))
+    let spawn = Location { world: overworld, x: 0.5, y: 80.0, z: -3.5, yaw: 90.0f32, pitch: 0.0f32 }
+    let place: List<u8> = [0u8; 40]
+    let at = bytes_at(place)
+    var denied = HostBox.new("homes", CAPS_GRANTED & ~(1u64 << u64(CAP_WORLD_WRITE)), FEATURES_ALL)
+    _ = denied.attach(bindings)
+    let early = denied.begin(SCOPE_REGION, false, [])
+    check(denied.dispatch(FN_PLAYER_TELEPORT, early, [player, at, 40]) == STATUS_MISSING_CAPABILITY, "teleports need world_write")
+    denied.end()
+    var h = HostBox.new("homes", 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    let steve = AbiHandle { raw: player }
+    var at_now = Location {}
+    check(host.player_teleport(ctx, AbiHandle { raw: player }, spawn) == STATUS_OK, "a teleport")
+    check(host.player_location(ctx, steve, mut at_now) == STATUS_OK and at_now == spawn, "local teleport visible inside the call")
+    var players = List<PlayerInfo>()
+    check(host.server_players(ctx, mut players) == STATUS_OK and players[0].x == spawn.x and players[0].z == spawn.z, "local change in directory")
+    check(host.player_teleport(ctx, other, spawn) == STATUS_OUT_OF_REGION, "target belongs to another region")
+    check(host.player_teleport(ctx, removed, spawn) == STATUS_STALE_HANDLE, "removed player cannot move locally")
+    check(host.player_teleport(ctx, removed, Location { world: overworld, x: 1600.0 }) == STATUS_STALE_HANDLE, "removed player cannot transfer")
+    check(host.player_location(ctx, removed, mut at_now) == STATUS_OK and at_now == Location { world: overworld }, "removed player remains online at the original location")
+    check(host.player_teleport(ctx, foreign, spawn) == STATUS_OUT_OF_REGION, "same region number in a different source world")
+    check(host.player_teleport(ctx, AbiHandle.make(HANDLE_PLAYER, 77, 1), spawn) == STATUS_STALE_HANDLE, "missing player")
+    check(host.player_teleport(ctx, steve, Location { world: AbiHandle.make(HANDLE_WORLD, 0, 2).raw }) == STATUS_STALE_HANDLE, "stale world")
+    check(host.player_teleport(ctx, steve, Location { world: AbiHandle.make(HANDLE_WORLD, 2, 1).raw }) == STATUS_STALE_HANDLE, "missing world")
+    for bad in [Location { world: overworld, x: 30000000.0 }, Location { world: overworld, y: 20000000.0 }, Location { world: overworld, z: -30000000.01 }, Location { world: overworld, y: -20000000.01 }, Location { world: overworld, pitch: 0.0f32 / 0.0f32 }] {
+        check(host.player_teleport(ctx, steve, bad) == STATUS_BAD_ARGUMENT, "outside teleport bounds")
+    }
+    check(host.player_teleport(ctx, AbiHandle { raw: player }, Location { world: player, x: 0.5 }) == STATUS_BAD_HANDLE, "a player isn't a world")
+    check(host.player_teleport(ctx, AbiHandle { raw: player }, Location { world: overworld, y: 0.0 / 0.0 }) == STATUS_BAD_ARGUMENT, "not a number")
+    check(host.player_teleport(ctx, AbiHandle { raw: player }, Location { world: overworld, yaw: 1.0f32 / 0.0f32 }) == STATUS_BAD_ARGUMENT, "an endless turn")
+    check(host.player_teleport(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), spawn) == STATUS_STALE_HANDLE, "an earlier session")
+    check(collect_effects(state, true).players == [PlayerChange.Teleport(player, spawn)], "only the valid teleport is queued")
+    h.end()
+    _ = h.attach(bindings)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    let edge = Location { world: overworld, x: -30000000.0, y: -20000000.0, z: 29999999.9 }
+    check(host.player_teleport(failed, steve, spawn) == STATUS_OK and host.player_teleport(failed, steve, edge) == STATUS_OK, "inclusive lower bounds")
+    check(collect_effects(state, false).players.is_empty(), "a fault discards both moves")
+    h.end()
+    _ = h.attach(bindings)
+    let later = h.begin(SCOPE_REGION, false, [])
+    let far = Location { world: overworld, x: 1600.0 }
+    let nether = Location { world: AbiHandle.make(HANDLE_WORLD, 1, 1).raw, y: 70.0 }
+    check(host.player_teleport(later, steve, far) == STATUS_OK and host.player_teleport(later, steve, nether) == STATUS_OK, "remote moves accepted")
+    check(host.player_location(later, steve, mut at_now) == STATUS_OK and at_now == Location { world: overworld }, "neither faults nor pending transfers move the player")
+    check(collect_effects(state, true).players == [PlayerChange.Handoff(player, far), PlayerChange.Handoff(player, nether)], "deferred transfers in order")
+    h.end()
 }
 
 // Pad an otherwise valid component so the length check alone distinguishes the two cases.
@@ -811,6 +1076,48 @@ fn player_messages() {
     let missing = h.begin(SCOPE_REGION, false, [])
     check(host.player_send(missing, unowned, hello, true) == STATUS_OUT_OF_REGION, "matching unowned regions cannot send")
     check(collect_effects(state, true).players.is_empty(), "unowned send staged nothing")
+    h.end()
+}
+
+fn player_modes() {
+    let player = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    let remote = AbiHandle.make(HANDLE_PLAYER, 2, 1).raw
+    let other_world = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
+    let world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    var bindings = Bindings.empty(none)
+    bindings.region = 7
+    bindings.region_world = world
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: player, world: world }, name: "Steve", region: 7 },
+        OnlinePlayer { info: PlayerInfo { player: remote, world: world }, name: "Alex", region: 8 },
+        OnlinePlayer { info: PlayerInfo { player: other_world, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Sam", region: 7 },
+    ]))
+    var denied = HostBox.new("homes", CAPS_GRANTED & ~(1u64 << u64(CAP_PLAYER_ADMIN)), FEATURES_ALL)
+    let first = denied.attach(bindings)
+    let early = denied.begin(SCOPE_REGION, false, [])
+    check(denied.dispatch(FN_PLAYER_SET_GAME_MODE, early, [player, 1]) == STATUS_MISSING_CAPABILITY, "game modes need player_admin")
+    check(collect_effects(first, true).players.is_empty(), "no denied mode")
+    denied.end()
+    var h = HostBox.new("admin", 1u64 << u64(CAP_PLAYER_ADMIN), FEATURES_ALL)
+    let global = h.begin(SCOPE_GLOBAL, false, [])
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, global, [player, 1]) == STATUS_WRONG_SCOPE, "only region callbacks change modes")
+    h.end()
+    let discarded = h.attach(bindings)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, failed, [player, 1]) == STATUS_OK, "stage a mode")
+    check(collect_effects(discarded, false).players.is_empty(), "discard a failed callback's changes")
+    h.end()
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [remote, 1]) == STATUS_OUT_OF_REGION, "remote player")
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [other_world, 1]) == STATUS_OUT_OF_REGION, "same region number in another world")
+    for mode in 0u64..=3u64 {
+        check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [player, mode]) == STATUS_OK, "mode {mode}")
+    }
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [player, 4]) == STATUS_BAD_ARGUMENT, "no fifth mode")
+    check(h.dispatch(FN_PLAYER_SET_GAME_MODE, ctx, [AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, 1]) == STATUS_STALE_HANDLE, "an earlier session")
+    let queued = collect_effects(state, true).players
+    check(queued == [PlayerChange.Mode(player, GameType.Survival), PlayerChange.Mode(player, GameType.Creative), PlayerChange.Mode(player, GameType.Adventure), PlayerChange.Mode(player, GameType.Spectator)], "the valid modes are queued in order")
     h.end()
 }
 

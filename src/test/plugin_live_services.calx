@@ -1,0 +1,511 @@
+/// A plugin built with the SDK, loaded by the live loader, reaches the services (D50): its config
+/// default written as it loads, its saved and session records kept per player across a leave and
+/// a return, its `@every` timer fired as ticks start, its messages routed at the barrier and
+/// handled the next tick, and its tasks and data dropped as it unloads. A hot restart between two
+/// processes carries the session records, tasks and mail to the new one, before the plugin loads
+/// there, and drops what a player who wasn't taken over had (CAL-1570).
+module test.plugin_live_services
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, SCOPE_REGION}
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.service_host.{Snapshot}
+import server.i18n.{Locale}
+import server.handoff.{Received, from_blob}
+import server.restart.{plugins_carried}
+import std.env.{os, variable}
+import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import test.play.{plugin_carry_new, plugin_carry_old, plugin_save_replay, plugin_service_session}
+
+const PLUGIN: str = #"
+import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{Owner, config, every, message, on, override, permission, plugin, save, session}
+import calcite.kit.{Delivery, Event, To}
+import std.bytes
+
+@plugin(id: "live")
+pub struct Live {
+    config: Config
+    use_perm: UseLive
+    visits: Visits
+    seen: Seen
+    vote: Vote
+    joined: Joined
+    beat: Beat
+    ping: Ping
+    parcel: Parcel
+}
+
+@config
+pub struct Config {
+    pub greeting: String = "hello"
+}
+
+@permission("live.use")
+pub struct UseLive {}
+
+@save(per: Owner.Player)
+pub struct Visits {
+    pub count: i32 = 0
+}
+
+@session(per: Owner.Player)
+pub struct Seen {
+    pub times: i32 = 0
+}
+
+@override("permissions", replace: true)
+pub fn vote(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    if op != 0 or input[8..] != String("minecraft.command.say").to_bytes() { return [2] }
+    let p = Player { raw: bytes.u64_le(input, 0) }
+    let ok(v) = Visits.of(ctx, p) else return [0]
+    return if v.count == 2 { [1u8] } else { [0u8] }
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    var v = try Visits.of(ctx, p)
+    v.count += 1
+    try v.put(ctx, p)
+    var s = try Seen.of(ctx, p)
+    s.times += 1
+    try s.put(ctx, p)
+    let cfg = try Config.get(ctx)
+    try ctx.log(LOG_LEVEL_INFO, "{cfg.greeting} visits {v.count} session {s.times}")
+    try Ping { hops: v.count }.send(ctx, To.Global, Delivery { offline_keep: false })
+    if v.count == 1 {
+        try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "received", [10, 0])
+        try Parcel { sequence: 1 }.send(ctx, To.Player(p), Delivery { offline_keep: true })
+        try Parcel { sequence: 2 }.send(ctx, To.Player(p), Delivery {})
+        try Parcel { sequence: 3 }.send(ctx, To.Player(p), Delivery { offline_keep: true })
+    }
+}
+
+@message(region: "packet")
+pub struct Parcel {
+    pub sequence: i32 = 0
+}
+
+fn packet(ctx: RegionCtx, m: Parcel) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "parcel {m.sequence}")
+}
+
+@every(ticks: 2)
+pub fn beat(ctx: GlobalCtx) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "beat")
+}
+
+@message(global: "ping_global")
+pub struct Ping {
+    pub hops: i32 = 0
+}
+
+fn ping_global(ctx: GlobalCtx, m: Ping) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "ping {m.hops}")
+    if m.hops == 1 {
+        let record = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "received")
+        try ctx.log(LOG_LEVEL_INFO, "settled {not record.is_empty()}")
+    }
+}
+"#
+
+// No event subscriptions. Both the directory and delivery of effects must be independent of them.
+const TIMERS: str = #"
+import calcite.{CALL_KIND_MESSAGE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, Player, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+import calcite.kit.{to_bytes}
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    if ctx.server_tick()! != 4000 or ctx.server_now_millis()! <= 0 { return -1 }
+    if not ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "closed")!.is_empty() {
+        ctx.log(LOG_LEVEL_INFO, "reopened")!
+    }
+    _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 0, 1, 1, [])!
+    return 0
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "closed", [10, 0])!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    if target == 1 {
+        let ctx = GlobalCtx { token: token }
+        if ctx.server_now_millis()! != 1761696000000 { return -2 }
+        for p in ctx.server_players()! {
+            if ctx.server_tick()! == 4002 {
+                ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, 2, [], 0)!
+                _ = ctx.task_schedule(TASK_OWNER_PLAYER, p.player, 1, 0, 3, [])!
+            }
+        }
+        return 0
+    }
+    let ctx = RegionCtx { token: token }
+    let player = Player { raw: ctx.server_players()![0].player }
+    _ = ctx.player_abilities(player)!
+    let text = if kind == CALL_KIND_MESSAGE { "message" } else { "timer" }
+    ctx.player_send(player, to_bytes(Tag.String("{text} {ctx.server_tick()!}")), false)!
+    return 0
+}
+"#
+
+// What a hot restart carries (CAL-1570). A global beat each tick counts in a session record and
+// mails each player the count, which their region relays to each player. A player's first mail
+// starts their session record and a task 40 ticks on, and `on_unload` mails the global phase.
+const CARRY: str = #"
+import calcite.{AbiError, CALL_KIND_MESSAGE, CALL_KIND_TASK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+
+// A call that fails says which step failed rather than faulting.
+fn report(token: u64, what: String, step: i32, e: AbiError) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    ctx.log(LOG_LEVEL_INFO, "{what} failed at {step}: {e.name()}")!
+    return 0
+}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    var step = 0
+    if let err(e) = loaded(token, mut step) { return report(token, String("load"), step, e) }
+    return 0
+}
+
+fn loaded(token: u64, step: mut i32) ! AbiError {
+    let ctx = GlobalCtx { token: token }
+    step = 1
+    let count = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "count")
+    step = 2
+    try ctx.log(LOG_LEVEL_INFO, if count.is_empty() { "load fresh" } else { "load kept" })
+    step = 3
+    _ = try ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 1, 1, [])
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    if let err(e) = ctx.message_send(MESSAGE_TARGET_GLOBAL, 0, 4, [], 0) { return report(token, String("unload"), 1, e) }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    var step = 0
+    if let err(e) = called(token, kind, target, mut step) { return report(token, "call {kind} {target}", step, e) }
+    return 0
+}
+
+fn called(token: u64, kind: u32, target: u64, step: mut i32) ! AbiError {
+    if kind == CALL_KIND_TASK and target == 1 {
+        let ctx = GlobalCtx { token: token }
+        step = 1
+        let was = try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "count")
+        // The compound {n: count}: its int's four bytes, big-endian, are 5 to 8.
+        var count: u32 = 0
+        if was.len() == 10 {
+            for b in was[5..9] { count = count * 256 + u32(b) }
+        }
+        count += 1
+        step = 2
+        let record: List<u8> = [10, 3, 0, 1, 110, u8.wrap(count >> 24), u8.wrap(count >> 16), u8.wrap(count >> 8), u8.wrap(count), 0]
+        try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "count", record)
+        step = 3
+        let tick = try ctx.server_tick()
+        try ctx.log(LOG_LEVEL_INFO, "beat {count} at {tick}")
+        step = 4
+        for p in try ctx.server_players() {
+            step = 5
+            try ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, 100 + count, [], 0)
+        }
+        return
+    }
+    if kind == CALL_KIND_MESSAGE and target == 4 {
+        step = 6
+        try GlobalCtx { token: token }.log(LOG_LEVEL_INFO, "unload mail")
+        return
+    }
+    let ctx = RegionCtx { token: token }
+    var kept = 0
+    var fresh = 0
+    step = 7
+    for p in try ctx.server_players() {
+        step = 8
+        if not (try ctx.data_read(DATA_OWNER_PLAYER, p.player, LIFETIME_SESSION, "seen")).is_empty() {
+            kept += 1
+        } else if kind == CALL_KIND_MESSAGE and target < 1000 {
+            step = 9
+            try ctx.data_write(DATA_OWNER_PLAYER, p.player, LIFETIME_SESSION, "seen", [10, 0])
+            step = 10
+            _ = try ctx.task_schedule(TASK_OWNER_PLAYER, p.player, 40, 0, 3, [])
+            fresh += 1
+        }
+    }
+    step = 11
+    if kind == CALL_KIND_MESSAGE and target >= 1000 {
+        try ctx.log(LOG_LEVEL_INFO, "relay {target - 1000} kept {kept}")
+    } else if kind == CALL_KIND_MESSAGE {
+        try ctx.log(LOG_LEVEL_INFO, "mail {target - 100} kept {kept} fresh {fresh}")
+        // Sent from a region, routed at the barrier and handled as the next tick starts.
+        step = 12
+        for p in try ctx.server_players() {
+            try ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, u32.wrap(target) + 900, [], 0)
+        }
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "task kept {kept}")
+    }
+}
+"#
+
+fn build(dir: String, calx: String, id: str, source: str, dest: String) {
+    let src = join(dir.copy(), String(id))
+    make_dir_all(src.copy())!
+    make_dir_all(dest.copy())!
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text(join(src.copy(), "{id}.calx"), String(source))!
+    let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
+    let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    assert(result.status.success(), "{result.text()}{result.error_text()}")
+    let providers = if id == "live" { ", \"providers\"" } else { "" }
+    write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
+}
+
+fn join_input(handle: u64) -> List<u8> {
+    // The fields as the server sends `player_join`.
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("player"), Tag.Long(i64.wrap(handle)))
+    var out = List<u8>()
+    Tag.Compound(fields).write_any(mut out)!
+    return out
+}
+
+fn lines(host: mut PluginHost) -> List<String> {
+    var out = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            out.push("{id}: {text}")
+        }
+        if let Notice.Faulted(f) = n {
+            panic("{f.plugin} faulted: {f.message}")
+        }
+    }
+    return out
+}
+
+// A hot restart between two processes (CAL-1570): the old one writes its handoff, and the new one
+// loads the plugin with what that carried and takes Steve over, but not Alex.
+fn carry(base: own Settings, dir: String, new: bool) {
+    var settings = base
+    settings.dir = join(settings.dir.copy(), "carry-only")
+    settings.trusted = ["carry"]
+    settings.universe = join(dir.copy(), "carry")
+    let blob = join(dir.copy(), "carry.blob")
+    if not new {
+        let (host, handed) = plugin_carry_old(PluginHost.start(settings, []))
+        var old = host
+        let logs = lines(mut old)
+        for line in logs {
+            assert(not line.contains(" failed at "), "old process: {logs}")
+        }
+        assert(logs.contains("carry: load fresh"), "old process: {logs}")
+        assert(not handed.plugins.is_empty(), "the handoff carried nothing of the plugin")
+        write(blob, handed.to_blob())!
+        return
+    }
+    let bytes = read(blob)!
+    let Received.Handed(handed) = from_blob(bytes) else panic("the handoff didn't read")
+    settings.carried = plugins_carried(handed)!
+    assert(settings.carried != none, "nothing carried")
+    let (host, owners) = plugin_carry_new(PluginHost.start(settings, []), handed)
+    var new_host = host
+    let logs = lines(mut new_host)
+    // Alex wasn't taken over, so what the plugin kept for him went; Steve's stayed.
+    assert(owners == "sessions 1 0 tasks 1 0", "after the take-over: {owners} {logs}")
+    // The session records were there before the plugin loaded again.
+    assert(logs.contains("carry: load kept"), "load: {logs}")
+    // Mail sent and not yet routed, from `on_unload`.
+    assert(logs.contains("carry: unload mail"), "queued mail: {logs}")
+    var beats = List<String>()
+    var first_beat: usize? = none
+    var at: usize = 0
+    for line in logs {
+        if line.starts_with("carry: beat ") {
+            let parts = line.split(" ")
+            if first_beat == none { first_beat = some(at) }
+            // One beat a tick: the load's timer took the carried one's place rather than running beside it.
+            assert(not beats.contains(parts[4]), "two beats in one tick: {logs}")
+            beats.push(parts[4].copy())
+        }
+        // Neither a session record started again nor a task scheduled again.
+        assert(not line.contains("fresh 1") and not line.contains("fresh 2"), "started over: {logs}")
+        assert(not line.contains(" failed at "), "new process: {logs}")
+        at += 1
+    }
+    let b = first_beat else panic("no beat: {logs}")
+    let count = i64.parse(logs[b].split(" ")[2]) ?? 0
+    assert(count > 1, "the count started again: {logs}")
+    // Mail routed at the old process's last barrier, delivered before the first beat here.
+    let routed = "carry: relay {count - 1} kept 1"
+    var before = false
+    for i in 0..b {
+        if logs[i] == routed { before = true }
+    }
+    assert(before, "routed mail: {logs}")
+    // Steve's task, from the old process, once and on the session it had there.
+    var tasks = 0
+    for line in logs {
+        if line == "carry: task kept 1" { tasks += 1 }
+    }
+    assert(tasks == 1, "Steve's task: {logs}")
+}
+
+fn exercise(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
+    settings.budgets.tick_ms = 500
+    if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode == "record" or mode == "replay" {
+            settings.universe = join(dir.copy(), "replay")
+            var saved = plugin_save_replay(settings, mode == "replay")
+            let seen = lines(mut saved)
+            assert(seen.contains("live: settled true"), "{mode} save before global: {seen}")
+            return
+        }
+        if mode.starts_with("carry") {
+            carry(settings, dir, mode == "carry-new")
+            return
+        }
+        let hot = mode.starts_with("hot")
+        let reopen = mode.ends_with("again")
+        let flush = mode == "flush"
+        if flush { settings.universe = join(dir.copy(), "flush") }
+        if hot {
+            settings.dir = join(settings.dir.copy(), "timers-only")
+            settings.trusted = ["timers"]
+        }
+        settings.game_time = 4000
+        let root = settings.universe.copy()
+        var session = plugin_service_session(PluginHost.start(settings, []), root, hot, reopen, flush)
+        let logs = lines(mut session)
+        if hot {
+            assert(logs.contains("timers: reopened") == reopen, "hot restart: {logs}")
+        } else if flush {
+            assert(logs.contains("live: hello visits 1 session 1"), "save-all: {logs}")
+            assert(logs.contains("live: parcel 2"), "ordinary mail reaches a player who stays online: {logs}")
+        } else if reopen {
+            assert(logs.contains("live: hello visits 3 session 1"), "reopen: {logs}")
+        } else {
+            assert(logs.contains("live: hello visits 1 session 1") and logs.contains("live: hello visits 2 session 1"), "reconnect: {logs}")
+            assert(logs.contains("live: ping 2"), "packet to global within the same tick: {logs}")
+            assert(logs.contains("live: settled false"), "no regional writes visible before the barrier without a save: {logs}")
+        }
+        return
+    }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == [String("live")], "loaded: {host.load_order}")
+    let config = read_text(join(dir.copy(), "plugins/live/config.toml"))!
+    assert(config != none and config!.contains("greeting"), "the default config is written as it loads: {config}")
+    let alex = Uuid { most: 1, least: 2 }
+    let handle = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
+    let online = Snapshot { players: [(handle, alex, 0)] }
+    let nobody = Snapshot {}
+
+    // Tick 1: the timer scheduled as the plugin loaded fires, and the player is online: the join
+    // saves a visit and a session record, and sends a message.
+    host.new_tick()
+    host.begin_services(1, 1000, online.copy())
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(handle))
+    host.barrier_services(online.copy())
+    var got = lines(mut host)
+    assert(got == [String("live: beat"), String("live: hello visits 1 session 1")], "tick 1: {got}")
+
+    // The player disconnects after routing but before packet delivery. Only global mail runs.
+    host.new_tick()
+    host.begin_services(2, 1050, nobody.copy())
+    host.barrier_services(nobody.copy())
+    got = lines(mut host)
+    assert(got == [String("live: ping 1"), "live: settled true"], "tick 2: {got}")
+
+    // The player leaves and comes back: the saved record stays, the session record starts again,
+    // and the timer keeps its period.
+    host.new_tick()
+    host.begin_services(3, 1100, nobody.copy())
+    host.barrier_services(nobody.copy())
+    got = lines(mut host)
+    assert(got == [String("live: beat")], "tick 3: {got}")
+    let next = AbiHandle.make(HANDLE_PLAYER, 3, 2).raw
+    let back = Snapshot { players: [(next, alex, 0)] }
+    host.new_tick()
+    host.begin_services(4, 1150, back.copy())
+    _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(next))
+    host.barrier_services(back.copy())
+    got = lines(mut host)
+    assert(got == [String("live: hello visits 2 session 1")], "tick 4: {got}")
+    host.new_tick()
+    host.begin_services(5, 1200, back.copy())
+    host.barrier_services(back.copy())
+    got = lines(mut host)
+    assert(got == [String("live: parcel 1"), "live: parcel 3", "live: ping 2", "live: beat"], "only kept mail, in order: {got}")
+    host.new_tick()
+    host.begin_services(6, 1250, back.copy())
+    assert(lines(mut host).is_empty(), "no duplicate delivery")
+
+    host.shutdown()
+    host.new_tick()
+    host.begin_services(7, 1300, back.copy())
+    got = lines(mut host)
+    assert(got.is_empty(), "nothing runs once it's unloaded: {got}")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LIVE_SERVICES_DIR") {
+        exercise(dir)
+        return
+    }
+    // Release workers receive the suite and its fixtures, not the compiler.
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    if let root = variable("CALCITE_LIVE_FIXTURES") {
+        copy_dir_all(root, plugins.copy())!
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("the live services fixture needs calx")
+        make_dir_all(plugins.copy())!
+        copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
+        build(dir, calx, "live", PLUGIN, plugins)
+        build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
+        build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
+        if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
+            copy_dir_all(plugins, root)!
+            remove_dir_all(dir)!
+            return
+        }
+    }
+    // The child releases the mapped library before the parent removes the fixture.
+    let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    var modes: List<str> = ["stop", "stop-again", "hot", "hot-again", "flush", "record", "replay"]
+    // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
+    if os() != "windows" {
+        modes.push("carry-old")
+        modes.push("carry-new")
+    }
+    for mode in modes {
+        let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!
+        assert(run.status.success(), "{mode}: {run.text()}{run.error_text()}")
+    }
+    remove_dir_all(dir)!
+    println("ok")
+}
