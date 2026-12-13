@@ -1,8 +1,12 @@
 # The panel runtime image (ghcr.io/ellipog/calcite-runtime) and the Pterodactyl and Pelican eggs
-# (CAL-1753). On a pull request: check both eggs, build the image for x86-64 and ARM64 on native
-# runners, run the egg's install script in its installer container against real releases, and run
-# the installed server in the image as a panel does, to its done line and through `stop`. On main
-# the image is published as `bookworm` and `sha-<commit>`. Nothing is pushed from pull requests.
+# (CAL-1753). Check both eggs; build the image for x86-64 and ARM64 on native runners; run the
+# entrypoint with hostile panel variables; run the eggs' install script in its installer container
+# against made-up releases (bad layouts, a bad release list) and against real ones; and run the
+# installed server in the image as a panel does, to its done line and through `stop`.
+#
+# The build and test jobs only read: they never hold a token that can push. After both
+# architectures pass on main, the publish job rebuilds the image from the layers the test jobs
+# cached and pushes it as `bookworm` and `sha-<commit>`. Nothing is pushed from pull requests.
 name: panel
 
 on:
@@ -38,22 +42,24 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check the eggs
         run: |
           set -euo pipefail
-          image="$IMAGE:bookworm"
+          runtime_image="$IMAGE:bookworm"
           done_line=')! For help, type '
           # Both: the runtime image, the done line, stop, the variable, the install script
           # (docker/eggs/install.sh, byte for byte) and its installer pinned by digest.
           for egg in "$PTERODACTYL_EGG" "$PELICAN_EGG"; do
             echo "== $egg"
-            jq -e --arg image "$image" --arg done "$done_line" '
+            jq -e --arg runtime_image "$runtime_image" --arg done_line "$done_line" '
               (.name == "Calcite")
               and (.author | test("^[^@ ]+@[^@ ]+\\.[a-z]+$"))
               and (.description | length > 0)
-              and ([.docker_images[]] == [$image])
-              and ((.config.startup | fromjson | .done) == $done)
+              and ([.docker_images[]] == [$runtime_image])
+              and ((.config.startup | fromjson | .done) == $done_line)
               and (.config.stop == "stop")
               and ((.config.files | fromjson | .["server.properties"].parser) == "properties")
               and ((.config.files | fromjson | .["server.properties"].find["server-ip"]) == "0.0.0.0")
@@ -94,7 +100,8 @@ jobs:
           done
           bash -n docker/eggs/install.sh
           bash -n docker/runtime/entrypoint.sh
-          shellcheck --severity=warning docker/eggs/install.sh docker/runtime/entrypoint.sh
+          shellcheck --version
+          shellcheck docker/eggs/install.sh docker/eggs/test/fake-curl.sh docker/runtime/entrypoint.sh
           echo "Both eggs are well formed."
 
   test:
@@ -112,14 +119,140 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
+      - uses: docker/setup-buildx-action@v3
+
+      # The publish job builds from this cache, so it pushes the layers tested here.
       - name: Build the runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/runtime
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: calcite-runtime:test
+          cache-from: type=gha,scope=panel-runtime-${{ matrix.arch }}
+          cache-to: type=gha,scope=panel-runtime-${{ matrix.arch }},mode=max
+
+      - name: Check the image
         run: |
           set -euo pipefail
-          docker build --pull --tag calcite-runtime:test docker/runtime
           docker image ls calcite-runtime:test
+          # Only the server's folder is the server's.
+          docker run --rm --entrypoint bash calcite-runtime:test -c '
+            set -euo pipefail
+            [ "$(id -u):$(id -g)" = 999:999 ]
+            [ "$(stat -c %u:%g:%a /entrypoint.sh)" = 0:0:755 ]
+            [ "$(stat -c %u:%g /home/container)" = 999:999 ]
+            writable=$(find / -xdev -writable -not -path "/proc/*" -not -path "/dev/*" \
+              -not -path "/home/container*" -not -path "/tmp*" -not -path "/var/tmp*" \
+              -not -path "/run/lock*" -not -path /var/lock 2> /dev/null || true)
+            if [ -n "$writable" ]; then echo "Writable by the server: $writable"; exit 1; fi'
+          # A panel variable stays one argument, whatever it holds, and never runs.
+          # shellcheck disable=SC2016 # the $(...) and backticks are the point: they must not run
+          hostile='$(touch /home/container/ran); `touch /home/container/ran`
+          ; touch /home/container/ran {{SPACED}}'
+          out=$(docker run --rm \
+            -e STARTUP='printf <%s>\n {{HOSTILE}} a{{SPACED}}b {{UNSET}} {{1X}} {{_ep_template}} {{ ./ran' \
+            -e HOSTILE="$hostile" -e SPACED='x y' calcite-runtime:test)
+          echo "$out"
+          expected=$(printf ':/home/container$ %s\n' 'printf <%s>\n {{HOSTILE}} a{{SPACED}}b {{UNSET}} {{1X}} {{_ep_template}} {{ ./ran'
+            printf '<%s>\n' "$hostile" 'ax yb' '' '{{1X}}' '{{_ep_template}}' '{{' './ran')
+          [ "$out" = "$expected" ] || { echo "::error::The entrypoint expanded STARTUP wrongly"; exit 1; }
 
-      - name: Install and run Calcite as a panel does
+      - name: Install made-up releases
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/made-up"
+          mkdir -p "$work"
+          installer=$(jq -r .scripts.installation.container "$PTERODACTYL_EGG")
+          jq -j .scripts.installation.script "$PTERODACTYL_EGG" > "$work/install.sh"
+          docker pull --quiet "$installer"
+          case "$(uname -m)" in
+            x86_64) asset=calcite-linux-x64.tar.gz ;;
+            aarch64) asset=calcite-linux-arm64.tar.gz ;;
+          esac
+          site="$work/fake/github.com/ellipog/calcite"
+          # A release whose calcite/ holds the given files, with an extra directory if asked.
+          release() {
+            local tag="$1" extra="$2" files=("${@:3}") dir="$work/build-$1"
+            mkdir -p "$dir/calcite" "$site/releases/download/$tag"
+            for f in "${files[@]}"; do echo "$tag $f" > "$dir/calcite/$f"; done
+            if [ "$extra" = extra ]; then mkdir "$dir/calcite/extra"; echo x > "$dir/calcite/extra/x"; fi
+            tar -czf "$site/releases/download/$tag/$asset" -C "$dir" calcite
+            (cd "$site/releases/download/$tag" && sha256sum "$asset" > SHA256SUMS)
+          }
+          all=(calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt)
+          release nightly-2000-01-01 none "${all[@]}"
+          release nightly-2000-01-02 extra "${all[@]}"
+          release nightly-2000-01-03 none calcite LICENSE NOTICE README.txt THIRD_PARTY.txt
+          release nightly-2000-01-04 none "${all[@]}"
+          # The release list names a number, not a tag; the feed names 2000-01-04.
+          mkdir -p "$work/fake/calcitemc.com/api"
+          echo '{"lines":[{"tag":123}]}' > "$work/fake/calcitemc.com/api/releases.json"
+          printf '<link rel="alternate" type="text/html" href="https://github.com/ellipog/calcite/releases/tag/nightly-2000-01-04"/>\n' > "$site/releases.atom"
+
+          install() {
+            docker run --rm -e CALCITE_BUILD="$2" -e FAKE_ROOT=/fake \
+              -v "$work/install.sh:/mnt/install/install.sh:ro" \
+              -v "$PWD/docker/eggs/test/fake-curl.sh:/usr/local/bin/curl:ro" \
+              -v "$work/fake:/fake:ro" -v "$1:/mnt/server" \
+              --entrypoint bash "$installer" /mnt/install/install.sh
+          }
+          # Every name, type, size, mode and file sum under a folder.
+          fingerprint() {
+            sudo find "$1" -printf '%P %y %s %m\n' | sort
+            sudo find "$1" -type f -exec sha256sum {} + | sort
+          }
+          # Must fail, say so, and leave the folder as it was.
+          refused() {
+            local before after
+            before=$(fingerprint "$1")
+            if install "$1" "$2" > "$work/out.log" 2>&1; then
+              cat "$work/out.log"
+              echo "::error::The install script accepted $2"
+              exit 1
+            fi
+            cat "$work/out.log"
+            grep -q 'Calcite install failed' "$work/out.log"
+            after=$(fingerprint "$1")
+            [ "$before" = "$after" ] || { echo "::error::A refused install ($2) changed the server's files"; exit 1; }
+          }
+
+          # A fresh install beside an operator's files named like the install's own.
+          server="$work/server"
+          mkdir "$server"
+          echo operator | tee "$server/.calcite.new" "$server/.libwasmtime.so.new" "$server/.calcite-install" > /dev/null
+          install "$server" nightly-2000-01-01
+          [ "$(cat "$server/calcite")" = "nightly-2000-01-01 calcite" ]
+          [ "$(cat "$server/libwasmtime.so")" = "nightly-2000-01-01 libwasmtime.so" ]
+          [ -x "$server/calcite" ]
+          [ "$(cat "$server/.calcite.new" "$server/.libwasmtime.so.new" "$server/.calcite-install")" = "$(printf 'operator\noperator\noperator')" ]
+          [ -z "$(sudo find "$server" -name '.calcite-install.*')" ]
+
+          # An archive with a directory it shouldn't have, and one without the library: refused,
+          # on a fresh install and over the one above.
+          refused "$server" nightly-2000-01-02
+          refused "$server" nightly-2000-01-03
+          mkdir "$work/fresh"
+          refused "$work/fresh" nightly-2000-01-02
+          refused "$work/fresh" nightly-2000-01-03
+          [ -z "$(sudo ls -A "$work/fresh")" ]
+          # A tag that was never released, and one that is not a tag.
+          refused "$server" nightly-1999-01-01
+          refused "$server" '../../x'
+
+          # latest, when the release list doesn't name a nightly, comes from the feed.
+          echo 'heartbeat=true' | sudo tee -a "$server/calcite.properties" > /dev/null
+          install "$server" latest | tee "$work/out.log"
+          grep -q 'reading the release feed' "$work/out.log"
+          [ "$(cat "$server/.calcite-build")" = nightly-2000-01-04 ]
+          [ "$(cat "$server/calcite")" = "nightly-2000-01-04 calcite" ]
+          grep -qx 'heartbeat=true' "$server/calcite.properties"
+          [ "$(cat "$server/.calcite.new")" = operator ]
+
+      - name: Install and run real releases as a panel does
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/panel"
@@ -201,22 +334,9 @@ jobs:
           sudo chmod -x "$work/pinned/calcite"
           install "$work/pinned" latest
           [ "$(cat "$work/pinned/.calcite-build")" = "$latest" ]
-          [ "$(cat "$work/pinned/plugins/marker" "$work/pinned/world/marker")" = "$(printf 'kept\nkept')" ]
+          [ "$(sudo cat "$work/pinned/plugins/marker" "$work/pinned/world/marker")" = "$(printf 'kept\nkept')" ]
           grep -qx 'heartbeat=true' "$work/pinned/calcite.properties"
           [ -x "$work/pinned/calcite" ]
-
-          # A tag that was never released, and one that is not a tag, fail and say why.
-          mkdir "$work/bad"
-          for tag in nightly-1999-01-01 '../../x'; do
-            if install "$work/bad" "$tag" > "$work/bad.log" 2>&1; then
-              cat "$work/bad.log"
-              echo "::error::The install script accepted CALCITE_BUILD=$tag"
-              exit 1
-            fi
-            cat "$work/bad.log"
-            grep -q 'Calcite install failed' "$work/bad.log"
-          done
-          [ -z "$(sudo ls -A "$work/bad")" ]
 
   publish:
     name: Publish (${{ matrix.arch }})
@@ -236,24 +356,38 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Push the image by digest
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+
+      # From the layers the test job for this architecture cached on this commit.
+      - name: Push the image by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/runtime
+          platforms: linux/${{ matrix.arch }}
+          cache-from: type=gha,scope=panel-runtime-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=bookworm
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Save the digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
-          docker buildx create --use --name panel --driver docker-container
-          docker buildx build docker/runtime --pull \
-            --platform "linux/${{ matrix.arch }}" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=bookworm" \
-            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
-            --metadata-file "$RUNNER_TEMP/metadata.json"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest"; exit 1; }
           mkdir -p "$RUNNER_TEMP/digests"
-          jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json" > "$RUNNER_TEMP/digests/${{ matrix.arch }}"
-          cat "$RUNNER_TEMP/digests/${{ matrix.arch }}"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/${{ matrix.arch }}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -264,6 +398,7 @@ jobs:
   manifest:
     name: Tag the image
     needs: publish
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -275,6 +410,8 @@ jobs:
           pattern: panel-digest-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
 
       - name: Tag bookworm and sha-<commit>
         env:

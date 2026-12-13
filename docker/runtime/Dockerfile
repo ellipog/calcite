@@ -12,7 +12,8 @@ RUN apt-get update \
     && groupadd --gid 999 container \
     && useradd --uid 999 --gid 999 --home-dir /home/container --create-home --shell /bin/bash container
 
-COPY --chmod=0755 entrypoint.sh /entrypoint.sh
+# Root's, so the server's user can't change it. Only /home/container is the server's.
+COPY --chown=0:0 --chmod=0755 entrypoint.sh /entrypoint.sh
 
 USER container
 ENV USER=container HOME=/home/container
