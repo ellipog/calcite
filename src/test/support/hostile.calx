@@ -34,9 +34,12 @@ import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
 import std.crypto.{RsaKey}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
-import std.net.{Conn, Event, Net}
+import std.net.{Conn, Net}
+import std.time.{Instant}
 import storage.level.{Spawn, VANILLA_FEATURES, feature_ids}
 import storage.world_gen.{WorldGenSettings}
+import test.support.loopback
+import test.support.loopback.{Peer}
 import world.advancements.{Advancements}
 import world.pos.{BlockPos}
 import world.random_sequences.{RandomSequences}
@@ -288,12 +291,15 @@ pub struct Client {
     pub events: List<String> = List<String>()
     // Whether it's been teleported and hasn't yet said so, and where to.
     pub pending: bool = false
+    pub accepted_teleport: i32? = none
     pub at: (f64, f64, f64) = (0.5, -60.0, 0.5)
     // Every play packet it's sent while `listening`, by name (CAL-1354).
     pub listening: bool = false
     pub heard: List<String> = List<String>()
     pub sound_ids: List<i32> = List<i32>()
     pub level_event_ids: List<i32> = List<i32>()
+    pub server_conn: Conn? = none
+    pub sent_bytes: u64 = 0
     // Entity events and removals in wire order, keyed by network ID.
     pub entity_events: List<(i32, i8?)> = []
     pub self_motions: usize = 0
@@ -319,23 +325,53 @@ pub const DEEP: [str; 12] = [
 ]
 
 impl Client {
+    pub fn send_raw(mut self, net: Net, wire: own List<u8>) {
+        if self.closed {
+            return
+        }
+        self.sent_bytes += u64(wire.len())
+        net.write(self.conn, wire)
+    }
+
     pub fn send(mut self, net: Net, p: own List<u8>) {
         if self.closed {
             return
         }
-        net.write(self.conn, self.codec.encode(p)!)
+        let wire = self.codec.encode(p)!
+        self.send_raw(net, wire)
+    }
+}
+
+impl Peer for Client {
+    fn ends(self) -> (Conn, Conn?) {
+        return (self.conn, self.server_conn)
+    }
+
+    fn bytes_sent(self) -> u64 {
+        return self.sent_bytes
+    }
+
+    fn is_closed(self) -> bool {
+        return self.closed
+    }
+
+    fn disconnected(mut self) {
+        self.closed = true
+    }
+
+    fn server_closed(mut self) {
+        self.server_conn = none
     }
 
     // Reads all that's come, noting what the fuzz draws on.
-    pub fn read_all(mut self) {
+    fn receive(mut self, net: Net) -> bool {
+        _ = self.codec.read_from(net, self.conn)
+        var fenced = false
         loop {
-            let body = match self.codec.next() {
-                ok(some(b)) => b,
-                ok(none) => return,
-                err(_) => {
-                    self.closed = true
-                    return
-                },
+            let body = self.codec.next()! else return fenced
+            if loopback.fence(body) {
+                fenced = true
+                continue
             }
             self.got += 1
             var r = Reader.new(body)
@@ -442,131 +478,65 @@ pub struct Rig {
 }
 
 impl Rig {
-    fn handle_events(mut self, events: List<Event>) -> bool {
-        var server_io = false
-        for e in events {
-            if self.server.handle(e, self.now) {
-                match e {
-                    Event.Received(_) => server_io = true,
-                    Event.Closed(_) => server_io = true,
-                    _ => {},
-                }
-                continue
-            }
-            for i in 0..self.clients.len() {
-                match e {
-                    Event.Received(c) => {
-                        if c == self.clients[i].conn {
-                            _ = self.clients[i].codec.read_from(self.net, c)
-                        }
-                    },
-                    Event.Closed(c) => {
-                        if c == self.clients[i].conn {
-                            self.clients[i].closed = true
-                        }
-                    },
-                    _ => {},
-                }
-            }
-        }
-        return server_io
-    }
-
-    fn read_clients(mut self) {
+    fn read_clients(mut self) -> bool {
+        var sent_any = false
         for i in 0..self.clients.len() {
-            self.clients[i].read_all()
             if let ka = self.clients[i].keep_alive.take() {
                 if not self.clients[i].closed {
                     var w = Writer.new()
                     w.i64(ka)
                     self.clients[i].send(self.net, named(String("keep_alive"), w))
+                    sent_any = true
                 }
             }
             while let e = self.clients[i].events.pop() {
                 self.events.push(e)
             }
         }
+        return sent_any
     }
 
     /// Drains ready network events without sleeping.
     pub fn drain(mut self) {
-        loop {
-            var events = List<Event>()
-            self.net.poll(0i64, mut events)
-            if events.is_empty() {
-                break
-            }
-            _ = self.handle_events(events)
+        let start = unsafe { Instant.now() }
+        while loopback.step(self.net, mut self.server, self.now, mut self.clients, 0) {
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "loopback drain timed out")
         }
-        self.read_clients()
+        _ = self.read_clients()
     }
 
-    /// Polls till nothing more comes and the server's threads have handed back all they were
-    /// asked for. Drains with non-blocking polls whenever no async chunk/send workers are in
-    /// flight so Windows' 15.6ms timer granularity does not stall every tick/command.
+    /// Waits for worker results and the frames they put on every live connection.
     pub fn settle(mut self) {
-        var quiet = 0
         loop {
-            let busy = self.server.work_away() or self.server.sends_away() > 0
-            var events = List<Event>()
-            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
-            if events.is_empty() {
-                quiet += 1
-                if (not busy and quiet >= 1) or quiet >= 2000 {
-                    break
-                }
-            } else {
-                quiet = 0
+            loopback.settle(self.net, mut self.server, self.now, mut self.clients)
+            if not self.read_clients() {
+                break
             }
-            _ = self.handle_events(events)
         }
-        self.read_clients()
     }
 
     pub fn wait_step(mut self) {
-        var events = List<Event>()
-        self.net.poll(2i64, mut events)
-        _ = self.handle_events(events)
-        self.read_clients()
+        _ = loopback.step(self.net, mut self.server, self.now, mut self.clients, 2)
+        _ = self.read_clients()
+    }
+
+    pub fn write_raw(mut self, client: usize, wire: own List<u8>) {
+        let net = self.net
+        self.clients[client].send_raw(net, wire)
     }
 
     pub fn send(mut self, client: usize, p: own List<u8>) {
         self.send_fast(client, p)
     }
 
-    /// Sends a packet and pumps ready loopback events without a multi-millisecond quiet wait
-    /// unless async chunk or send workers are in flight. Waits for the server to handle a
-    /// received/closed event (not merely a delayed client-side event) so Windows loopback
-    /// delivery cannot lag behind subsequent commands or ticks (CAL-1532).
+    /// Waits for the intended server connection to receive all submitted bytes or close.
     pub fn send_fast(mut self, client: usize, p: own List<u8>) {
         if self.clients[client].closed {
             return
         }
         let net = self.net
         self.clients[client].send(net, p)
-        var server_received = false
-        var waits = 0
-        loop {
-            var events = List<Event>()
-            self.net.poll(0i64, mut events)
-            if events.is_empty() {
-                if not server_received and not self.clients[client].closed and waits < 4 {
-                    self.net.poll(50i64, mut events)
-                    waits += 1
-                }
-                if events.is_empty() {
-                    break
-                }
-            }
-            if self.handle_events(events) {
-                server_received = true
-            }
-        }
-        if self.server.chunks_away() > 0 or self.server.sends_away() > 0 {
-            self.settle()
-        } else {
-            self.read_clients()
-        }
+        self.settle()
     }
 
     pub fn tick(mut self) {
@@ -580,7 +550,7 @@ impl Rig {
     pub fn tick_step(mut self) {
         self.now += 50000000
         self.server.tick(self.now)
-        if self.server.chunks_away() > 0 or self.server.sends_away() > 0 {
+        if loopback.busy(self.server) {
             self.settle()
         } else {
             self.drain()
@@ -595,15 +565,12 @@ impl Rig {
         self.settle()
     }
 
-    /// Ticks till the client's told its login or configuration's done, as a client waits, at most
-    /// 200 ticks.
+    /// Ticks till the client's told its login or configuration's done, or is refused.
     pub fn until_finished(mut self, at: usize) {
-        self.clients[at].finished = false
-        for _ in 0..200 {
+        let start = unsafe { Instant.now() }
+        while not self.clients[at].finished and not self.clients[at].closed {
+            assert(unsafe { Instant.now() }.secs_since(start) < 30.0, "login/configuration timed out for {self.clients[at].name}")
             self.tick()
-            if self.clients[at].finished or self.clients[at].closed {
-                return
-            }
         }
     }
 
@@ -632,7 +599,8 @@ impl Rig {
         let conn = self.net.connect("127.0.0.1", self.port)!
         self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, name: name.copy() })
         let at = self.clients.len() - 1
-        self.settle()
+        let peer = loopback.accept(self.net, mut self.server, self.now, mut self.clients)
+        self.clients[at].server_conn = some(peer)
         let intention = ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
         let net = self.net
         self.clients[at].send(net, packet(intention, State.Handshake))
@@ -640,6 +608,7 @@ impl Rig {
         self.until_finished(at)
         self.send(at, packet(ServerboundLoginAcknowledged {}, State.Login))
         self.clients[at].state = State.Configuration
+        self.clients[at].finished = false
         self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
         self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
         self.until_finished(at)
@@ -656,34 +625,19 @@ impl Rig {
         self.tick()
     }
 
-    // Waits for an in-flight server teleport (`ClientboundPlayerPosition`) to arrive at client
-    // `at` when the server is already awaiting its acknowledgement, so `accept_pending` cannot
-    // skip a teleport after `settle()`'s non-blocking poll on Windows loopback (CAL-1532).
+    // A fast tick or console command may not have drained a pending player_position yet.
     fn await_teleport_packet(mut self, at: usize) {
         if self.clients[at].closed {
             return
         }
         let want = self.server.player_awaiting_teleport(self.clients[at].name) else return
-        var tries = 0
-        while (not self.clients[at].pending or self.clients[at].teleport != want) and not self.clients[at].closed and tries < 200 {
-            var events = List<Event>()
-            self.net.poll(if tries == 0 { 0i64 } else { 10i64 }, mut events)
-            _ = self.handle_events(events)
-            self.read_clients()
-            tries += 1
+        if self.clients[at].accepted_teleport == some(want) {
+            return
         }
-    }
-
-    // Ensures the server has processed `ServerboundAcceptTeleportation` for `id`, even if another
-    // client's loopback event arrived during `send_fast` (CAL-1532).
-    fn await_teleport_cleared(mut self, at: usize, id: i32) {
-        var tries = 0
-        while self.server.player_awaiting_teleport(self.clients[at].name) == some(id) and not self.clients[at].closed and tries < 50 {
-            var events = List<Event>()
-            self.net.poll(if tries == 0 { 0i64 } else { 10i64 }, mut events)
-            _ = self.handle_events(events)
-            self.read_clients()
-            tries += 1
+        let start = unsafe { Instant.now() }
+        while (not self.clients[at].pending or self.clients[at].teleport != want) and not self.clients[at].closed {
+            assert(unsafe { Instant.now() }.secs_since(start) < 10.0, "missing teleport {want} for {self.clients[at].name}")
+            self.wait_step()
         }
     }
 
@@ -696,8 +650,8 @@ impl Rig {
         self.clients[at].pending = false
         let id = self.clients[at].teleport
         let place = self.clients[at].at
+        self.clients[at].accepted_teleport = some(id)
         self.send(at, accept_teleport(id, place))
-        self.await_teleport_cleared(at, id)
     }
 
     /// The client's last teleport accepted via `send_fast`.
@@ -709,8 +663,8 @@ impl Rig {
         self.clients[at].pending = false
         let id = self.clients[at].teleport
         let place = self.clients[at].at
+        self.clients[at].accepted_teleport = some(id)
         self.send_fast(at, accept_teleport(id, place))
-        self.await_teleport_cleared(at, id)
     }
 
     /// The console's `command`, its reply printed where the run's loud.
@@ -812,10 +766,10 @@ pub fn one_player(v: Vanilla, rsa: RsaKey, folder: String, name: String, disable
 /// The server stopped as the console stops it, once its saves are written.
 pub fn stopped(rig: mut Rig) {
     rig.server.halt()
-    var waits = 0
-    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+    let start = unsafe { Instant.now() }
+    while rig.server.saves_away() > 0 or rig.server.closing() > 0 {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "shutdown timed out: {rig.server.saves_away()} saves, {rig.server.closing()} closing")
         rig.wait_step()
-        waits += 1
     }
     rig.settle()
 }
