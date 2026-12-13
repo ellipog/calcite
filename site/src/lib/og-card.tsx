@@ -17,10 +17,29 @@ export const CARD = { width: 1200, height: 630 };
 
 const url = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
 
-export async function card({ kicker = '', title, line, cam = 'social' }: { kicker?: string; title: string; line: string; cam?: keyof typeof CAMS }) {
-	const fonts = join(process.cwd(), 'src/app/fonts');
-	const [display, mono] = await Promise.all([readFile(join(fonts, 'BricolageGrotesque-ExtraBold.ttf')), readFile(join(fonts, 'DMMono-Regular.ttf'))]);
+/** The cards' two faces: Bricolage for the name and the titles, DM Mono for the rest. */
+export async function cardFonts() {
+	const dir = join(process.cwd(), 'src/app/fonts');
+	const [display, mono] = await Promise.all([readFile(join(dir, 'BricolageGrotesque-ExtraBold.ttf')), readFile(join(dir, 'DMMono-Regular.ttf'))]);
+	return [
+		{ name: 'Bricolage', data: display, weight: 800 as const, style: 'normal' as const },
+		{ name: 'DM Mono', data: mono, weight: 400 as const, style: 'normal' as const },
+	];
+}
 
+export async function card({
+	kicker = '',
+	title,
+	line,
+	cam = 'social',
+	headers,
+}: {
+	kicker?: string;
+	title: string;
+	line: string;
+	cam?: keyof typeof CAMS;
+	headers?: HeadersInit;
+}) {
 	const cols = 600, rows = 90, tone = new Float32Array(cols * rows);
 	view(tone, cols, rows, CAMS[cam], { horizon: 0.3 });
 	fade(tone, cols, rows, { t: 0.6 });
@@ -47,12 +66,6 @@ export async function card({ kicker = '', title, line, cam = 'social' }: { kicke
 				<div style={{ display: 'flex', padding: '28px 76px 0', fontFamily: 'DM Mono', fontSize: 26, lineHeight: 1.4, maxWidth: 1080 }}>{snippet(line, 160)}</div>
 			</div>
 		),
-		{
-			...CARD,
-			fonts: [
-				{ name: 'Bricolage', data: display, weight: 800, style: 'normal' },
-				{ name: 'DM Mono', data: mono, weight: 400, style: 'normal' },
-			],
-		},
+		{ ...CARD, fonts: await cardFonts(), headers },
 	);
 }

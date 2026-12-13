@@ -18,4 +18,22 @@ export const PAGES = {
 		title: 'Download',
 		description: 'Nightly builds for Windows, Linux, and macOS.',
 	},
+	profile: {
+		path: '/profile',
+		title: 'Profiler',
+		description: 'Inspect Calcite tick timelines, flamegraphs, entity and block entity hotspots, chunk heatmaps, and lag spikes.',
+	},
+} as const;
+
+/** What a link to one profile says when it shows none of its numbers: a private profile's are for
+ *  whoever opens it first, and a gone one has none left. */
+export const UNSHARED_PROFILE = {
+	private: {
+		title: 'Private profile',
+		description: 'A Calcite server profile, private to the browser that opens it first and deleted when that tab closes. Its maker can share it for 24 hours.',
+	},
+	gone: {
+		title: 'Profile gone',
+		description: 'This Calcite server profile expired or was deleted. Shared profiles last 24 hours, and private ones go when their tab closes.',
+	},
 } as const;

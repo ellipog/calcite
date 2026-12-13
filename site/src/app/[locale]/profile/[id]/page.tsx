@@ -2,15 +2,24 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { ProfileViewer } from '@/components/profile/profile-viewer';
 import { isLocale } from '@/lib/i18n/config';
+import { meta } from '@/lib/meta';
+import { UNSHARED_PROFILE } from '@/lib/pages';
+import { profilePreview } from '@/lib/profile-preview';
+import { isValidProfileId, peekProfile } from '@/lib/profile-store';
 
 export const dynamic = 'force-dynamic';
 
-export async function generateMetadata(): Promise<Metadata> {
-	return {
-		title: 'Profile · calcite',
-		description: 'Interactive Calcite server profile report.',
-		robots: { index: false, follow: false },
-	};
+// A link to a shared profile previews its numbers; a private one's stay with whoever opens it,
+// since chat apps keep what they unfurl long after its tab has closed. Read with `peekProfile`, so
+// unfurling a private link doesn't claim it.
+export async function generateMetadata({ params }: { params: Promise<{ locale: string; id: string }> }): Promise<Metadata> {
+	const { locale, id } = await params;
+	if (!isLocale(locale)) return {};
+	const res = isValidProfileId(id) ? await peekProfile(id) : ({ status: 'missing' } as const);
+	const text =
+		res.status !== 'ok' ? UNSHARED_PROFILE.gone : res.meta.mode === 'shared' ? profilePreview(res.profile) : UNSHARED_PROFILE.private;
+	const m = meta({ title: text.title, description: text.description, path: `/profile/${id}`, locale });
+	return { ...m, alternates: { canonical: m.alternates?.canonical }, robots: { index: false, follow: false } };
 }
 
 export default async function HostedProfilePage({

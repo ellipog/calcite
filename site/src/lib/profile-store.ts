@@ -212,6 +212,19 @@ export async function createProfile(
 	return { id, mode, createdAt: now, expiresAt, editToken };
 }
 
+async function readProfileData(id: string): Promise<CalciteProfile | null> {
+	try {
+		const rawGz = await fs.readFile(/* turbopackIgnore: true */ dataPath(id));
+		return JSON.parse(gunzipSync(rawGz, { maxOutputLength: MAX_RAW_BYTES }).toString('utf8')) as CalciteProfile;
+	} catch {
+		return null;
+	}
+}
+
+function expiryReason(m: ProfileMeta, now: number): 'closed' | 'expired' {
+	return m.mode === 'ephemeral' && m.deleteAt !== null && now >= m.deleteAt ? 'closed' : 'expired';
+}
+
 export async function getProfile(
 	id: string,
 	providedToken?: string | null,
@@ -224,23 +237,12 @@ export async function getProfile(
 	if (!meta) return { status: 'missing' };
 	const now = Date.now();
 	if (isExpired(meta, now)) {
-		const reason = meta.mode === 'ephemeral' && meta.deleteAt !== null && now >= meta.deleteAt ? 'closed' : 'expired';
 		await removeProfileFiles(id);
-		return { status: 'expired', reason };
+		return { status: 'expired', reason: expiryReason(meta, now) };
 	}
 
-	let rawGz: Buffer;
-	try {
-		rawGz = await fs.readFile(/* turbopackIgnore: true */ dataPath(id));
-	} catch {
-		await removeProfileFiles(id);
-		return { status: 'missing' };
-	}
-
-	let profile: CalciteProfile;
-	try {
-		profile = JSON.parse(gunzipSync(rawGz, { maxOutputLength: MAX_RAW_BYTES }).toString('utf8')) as CalciteProfile;
-	} catch {
+	const profile = await readProfileData(id);
+	if (!profile) {
 		await removeProfileFiles(id);
 		return { status: 'missing' };
 	}
@@ -271,6 +273,21 @@ export async function getProfile(
 		grantedEditToken = providedToken;
 	}
 	return { status: 'ok', meta, profile, grantedEditToken };
+}
+
+/** Reads a profile without changing anything: no claim, no lease renewed, no edit token granted,
+ *  nothing deleted. Link previews use it, since a chat app unfurling a private link must not take
+ *  its first open, and with it the edit token, from the person it was made for. */
+export async function peekProfile(
+	id: string,
+): Promise<{ status: 'ok'; meta: ProfileMeta; profile: CalciteProfile } | { status: 'missing' } | { status: 'expired'; reason: 'closed' | 'expired' }> {
+	const meta = await readMeta(id);
+	if (!meta) return { status: 'missing' };
+	const now = Date.now();
+	if (isExpired(meta, now)) return { status: 'expired', reason: expiryReason(meta, now) };
+	const profile = await readProfileData(id);
+	if (!profile) return { status: 'missing' };
+	return { status: 'ok', meta, profile };
 }
 
 /** Promotes an ephemeral profile to a 24-hour shareable link. */
