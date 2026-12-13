@@ -64,6 +64,8 @@ greeting = "Welcome back"
 | `chunk` | 区块句柄 | 区块所在的世界和位置。区域拆分和合并时，记录随区块移动。 |
 | `world` | 世界句柄 | 世界的名称。 |
 
+数据调用目前还不认识实体和区块，因此 `entity` 或 `chunk` 键会以 `stale_handle` 失败。目前只有 `global`、`player` 和 `world` 记录可用。上表说明的是实体和区块记录将来的保存依据。
+
 生命周期是一个 `Lifetime`：
 
 | 生命周期 | 持续时间 |
@@ -75,11 +77,11 @@ greeting = "Welcome back"
 
 ## 写入何时可见 {#when-writes-are-seen}
 
-一次调用中的读取会立即看到本次调用的写入。在区域中，该区域之后的调用在本游戏刻剩余时间内都能看到这些写入（玩家切换区域时，其记录跟随玩家）。游戏刻结束时的同步屏障按区域编号升序应用各区域的写入，之后所有区域和全局实例都能看到它们。来自全局实例的写入在其调用返回时应用。失败的调用会丢弃其写入。
+一次调用中的读取会立即看到本次调用的写入。在区域中，该区域之后的调用在本游戏刻剩余时间内都能看到这些写入。只有两种情况下，其他区域会在同步屏障之前看到它们：在针对某个玩家的调用中写入的该玩家的会话记录跟随玩家的句柄，而玩家的已保存记录会从该玩家的一条命令跟随到下一条命令。游戏刻结束时的同步屏障按区域编号升序应用各区域的写入，之后所有区域和全局实例都能看到它们。服务器目前将整个世界作为一个区域运行。来自全局实例的写入在其调用返回时应用。失败的调用会丢弃其写入。
 
 ## 用 @save 和 @session 定义记录 {#records-with-save-and-session}
 
-`@save(per: Owner.Player)` 用于结构体，使其成为已保存的记录，每个所有者一条。`@session` 使其成为会话记录。`per` 为 `Owner.Global`、`Owner.Player`、`Owner.Entity`、`Owner.Chunk` 或 `Owner.World`。每个字段都需要默认值，因为尚不存在的记录会被读作一条空白记录。
+`@save(per: Owner.Player)` 用于结构体，使其成为已保存的记录，每个所有者一条。`@session` 使其成为会话记录。`per` 为 `Owner.Global`、`Owner.Player`、`Owner.Entity`、`Owner.Chunk` 或 `Owner.World`，不过实体和区块记录目前还不可用。每个字段都需要默认值，因为尚不存在的记录会被读作一条空白记录。
 
 该结构体会获得三个方法。对于 `Owner.Global`，省略所有者参数：
 
@@ -99,7 +101,7 @@ greeting = "Welcome back"
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | 以 NBT 复合标签表示的记录；没有记录时为空字节。 | 所有者未知，或 `global` 的键不为 0 时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。服务器不认识该玩家、实体、区块或世界时返回 `stale_handle`。 |
+| `data_read(owner, key, lifetime, name)` | 以 NBT 复合标签表示的记录；没有记录时为空字节。 | 所有者未知，或 `global` 的键不为 0 时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。服务器不认识该玩家或世界时，以及对于所有实体和区块，返回 `stale_handle`。 |
 | `data_write(owner, key, lifetime, name, nbt)` | 保存该记录。 | 同 `data_read`；此外，名称为空或超过 256 字节、记录超过 1 MiB 或生命周期未知时返回 `bad_argument`。`nbt` 不是单个 NBT 复合标签，或已保存的记录嵌套过深无法保存时返回 `bad_layout`。所有者的保存文件存在但无法读取时返回 `io_error`。 |
 | `data_remove(owner, key, lifetime, name)` | 移除该记录。 | 同 `data_read`；此外，生命周期未知时返回 `bad_argument`。`io_error` 同 `data_write`。在全局实例中，没有记录时返回 `not_found`。在区域中，移除不存在的记录会成功。 |
 

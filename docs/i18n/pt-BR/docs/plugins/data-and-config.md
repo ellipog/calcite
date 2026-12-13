@@ -64,6 +64,8 @@ Um registro é encontrado pelo seu dono, seu tempo de vida e seu nome. O dono é
 | `chunk` | Um handle de chunk | O mundo e a posição do chunk. Ele acompanha o chunk quando as regiões se dividem e se juntam. |
 | `world` | Um handle de mundo | O nome do mundo. |
 
+Entidades e chunks ainda não são nomeados para as chamadas de dados, então uma chave `entity` ou `chunk` falha com `stale_handle`. Hoje só os registros `global`, `player` e `world` funcionam. A tabela diz como os registros de entidade e de chunk serão guardados.
+
 O tempo de vida é um `Lifetime`:
 
 | Tempo de vida | Dura |
@@ -75,11 +77,11 @@ Os registros salvos ficam em `plugins-data/<id>/` ao lado da pasta do mundo, nun
 
 ## Quando as gravações são vistas {#when-writes-are-seen}
 
-As leituras de uma chamada veem as gravações dela na hora. Em uma região, as chamadas seguintes nessa região as veem pelo resto do tick (os registros de um jogador o acompanham se ele mudar de região), e a barreira no fim do tick aplica as gravações de cada região em ordem crescente de região, depois do que todas as regiões e a instância global as veem. As gravações da instância global são aplicadas quando a chamada dela retorna. Uma chamada que falha descarta suas gravações.
+As leituras de uma chamada veem as gravações dela na hora. Em uma região, as chamadas seguintes nessa região as veem pelo resto do tick. Outra região as vê antes da barreira em apenas dois casos: o registro de sessão de um jogador, gravado em uma chamada para esse jogador, acompanha o handle do jogador, e os registros salvos de um jogador o acompanham de um comando dele para o seguinte. A barreira no fim do tick aplica as gravações de cada região em ordem crescente de região, depois do que todas as regiões e a instância global as veem. Hoje o servidor executa o mundo como uma única região. As gravações da instância global são aplicadas quando a chamada dela retorna. Uma chamada que falha descarta suas gravações.
 
 ## Registros com @save e @session {#records-with-save-and-session}
 
-`@save(per: Owner.Player)` vai em uma struct e a torna um registro salvo, um por dono. `@session` cria um registro de sessão. `per` é `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` ou `Owner.World`. Todo campo precisa de um valor padrão, já que um registro que ainda não existe é lido como um registro em branco.
+`@save(per: Owner.Player)` vai em uma struct e a torna um registro salvo, um por dono. `@session` cria um registro de sessão. `per` é `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` ou `Owner.World`, embora os registros de entidade e de chunk ainda não funcionem. Todo campo precisa de um valor padrão, já que um registro que ainda não existe é lido como um registro em branco.
 
 A struct ganha três métodos. O parâmetro do dono é omitido para `Owner.Global`:
 
@@ -99,7 +101,7 @@ Estas funcionam em uma região e na instância global, e exigem `persistence`.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | O registro como um compound NBT, ou bytes vazios se não houver nenhum. | `bad_argument` para um dono desconhecido, ou uma chave `global` diferente de 0. `bad_handle` para uma chave que não é o tipo de handle do dono. `stale_handle` para um jogador, entidade, chunk ou mundo que o servidor não conhece. |
+| `data_read(owner, key, lifetime, name)` | O registro como um compound NBT, ou bytes vazios se não houver nenhum. | `bad_argument` para um dono desconhecido, ou uma chave `global` diferente de 0. `bad_handle` para uma chave que não é o tipo de handle do dono. `stale_handle` para um jogador ou mundo que o servidor não conhece, e para toda entidade e todo chunk. |
 | `data_write(owner, key, lifetime, name, nbt)` | Guarda o registro. | Como `data_read`, e `bad_argument` para um nome vazio ou com mais de 256 bytes, um registro com mais de 1 MiB ou um tempo de vida desconhecido. `bad_layout` se `nbt` não for um único compound NBT, ou se um registro salvo tiver aninhamento profundo demais para ser salvo. `io_error` se o arquivo salvo do dono existir mas não puder ser lido. |
 | `data_remove(owner, key, lifetime, name)` | Remove o registro. | Como `data_read`, e `bad_argument` para um tempo de vida desconhecido. `io_error` como em `data_write`. Na instância global, `not_found` se não houver registro. Em uma região, remover um registro inexistente dá certo. |
 

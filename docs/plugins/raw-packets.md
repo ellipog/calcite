@@ -29,7 +29,7 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once, as configuration starts.
+    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         if kind != CALL_KIND_CONFIG_TASK {
             return none
@@ -87,7 +87,7 @@ A packet ID is the packet's number in its protocol state's packet list, and the 
 protocol = [778]
 ```
 
-The host doesn't compare that list with its own protocol at load yet. The plugin directory checks each listing's compatibility rows against it. Channels, configuration tasks and registry remapping name things by namespaced ID, so they need no `protocol` list and keep working across versions.
+The host checks that list at load: a plugin whose list doesn't include 778 is refused and not loaded. A plugin with no list loads, but without the `raw_packets` feature. Channels, configuration tasks and registry remapping name things by namespaced ID, so they need no `protocol` list and keep working across versions.
 
 ## Intercepting packets
 
@@ -122,7 +122,7 @@ From a region or the global instance, success means the payload is queued. The n
 
 ## Configuration tasks
 
-`config_task_register(name)` registers a task at load. Every connection runs the plugin tasks in the order they were registered, as it enters configuration, and doesn't finish configuration until each is finished.
+`config_task_register(name)` registers a task at load. Every connection queues the plugin tasks as it enters configuration, runs them in the order they were registered once the server's registries are synced with the client, and doesn't finish configuration until each is finished.
 
 A task starts as a `CALL_KIND_CONFIG_TASK` call in the net scope, whose target is the task's handle and whose input is the channels the client has announced so far, joined by NUL bytes. The task can finish in that call, or wait for the client: while it waits, each payload the client sends on one of the plugin's channels comes to the task as another call, whose input is the channel name as a protocol string (its length as a VarInt, then UTF-8), then the payload.
 
@@ -131,7 +131,7 @@ A task that isn't finished within 30 seconds, or whose plugin is disabled while 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `config_task_register(name)` | Registers a task, at load, and returns its handle. A name without a namespace gets the plugin's ID as one. | `bad_argument` for a name in another namespace or one that isn't an ID. `conflict` for a name that's taken. `wrong_phase` after load. |
-| `config_task_finish(connection, task, accept, reason)` | Finishes the task for the connection. `accept` lets configuration go on to the next task. Otherwise the client is disconnected with `reason`, an NBT text component, or vanilla's incompatible-client message when `reason` is empty. | `wrong_phase` outside this task's own call, or for a second finish in the same call. `bad_handle` for a handle that isn't a registered task. `stale_handle` for another connection. `budget_exceeded` once the call's queued changes pass 8 MiB. |
+| `config_task_finish(connection, task, accept, reason)` | Finishes the task for the connection. `accept` lets configuration go on to the next task. Otherwise the client is disconnected with `reason`, an NBT text component, or vanilla's incompatible-client message when `reason` is empty. | `bad_handle` for a `connection` or `task` that isn't a handle of that kind. `wrong_phase` outside this task's own call, for any task but the one the call is for, or for a second finish in the same call. `stale_handle` for another connection. `budget_exceeded` once the call's queued changes pass 8 MiB. |
 
 ## Registry remapping
 
@@ -139,7 +139,7 @@ A client whose mods add registry entries may number them differently from the se
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `registry_remap(connection, registry, mapping)` | Remaps a registry's network IDs for one connection. Works in any net call but a packet call. | `bad_argument` for an unknown registry, a length that isn't a multiple of 8, a server ID listed twice, two server IDs mapped to one client ID, a client ID out of range, or a data-driven registry whose pairs don't swap IDs among themselves. `wrong_phase` in a packet call. `stale_handle` for another connection. |
+| `registry_remap(connection, registry, mapping)` | Remaps a registry's network IDs for one connection. Works in any net call but a packet call. | `bad_argument` for an unknown registry, a length that isn't a multiple of 8, a server ID listed twice, two server IDs mapped to one client ID, a client ID out of range, or a data-driven registry whose pairs don't swap IDs among themselves. For blocks, also `bad_argument` for an ID that isn't a block, a block other than air mapped to air (0), or a block mapped onto one with a different number of states, unless the blocks swap IDs in a cycle. `wrong_phase` in a packet call. `stale_handle` for another connection. |
 
 Not in the host yet: `packet_cancel`, `packet_send`, `player_connection`. They return `unsupported`.
 

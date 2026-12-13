@@ -58,11 +58,16 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 | --- | --- | --- |
 | `async_http(request, callback)` | HTTP または HTTPS のリクエストを送ります：`method`（省略時は `GET`）、`url`、`headers`（それぞれ `name` と `value` のコンパウンド）、`body` からなる NBT コンパウンドです。`kit.http` が `Request` からこれを組み立てます。リクエストの制限時間は 30 秒で、16 MiB を超えるレスポンス本体は失敗します。`net_http` が必要です。 | `http://` や `https://` でない URL、空白を含む URL、`CONNECT`、`GET` や `HEAD` の本体、またはホストが設定する `Host`、`Content-Length`、`Transfer-Encoding`、`Connection` のヘッダーは `bad_argument`。 |
 | `async_file(op, path, data, callback)` | `plugins/<id>/files/` の下のパスに対して、読み込み、書き込み、追記、削除、一覧（`FileOp`）を行います。書き込みはファイル全体を置き換えます。書き込みと追記は必要なフォルダーを作ります。一覧は名前を並べ替えて 1 行に 1 つずつ返します。`kit.file` がこれをラップしています。`files` が必要です。 | 不明な操作、または 16 MiB を超えるデータは `bad_argument`。空のパス、絶対パス、512 バイトを超えるパス、または `.` や `..` の部分、`\`、`:` を含むパスは `denied`。シンボリックリンクを通るパスは結果の中で失敗します。 |
-| `async_sql(sql, params, callback)` | プラグイン専用のデータベース `plugins/<id>/plugin.sqlite` で、`?` パラメーター付きの文を 1 つ実行します。`params` はコンパウンドの NBT リストで、各コンパウンドは `int`、`real`、`text`、`blob` のいずれか 1 つを持つか、null なら何も持ちません。`rows` は同じ形のコンパウンドを持ち、`last_insert_id` は最後に挿入された行の ID を持ちます。`kit.sql` は `SqlValue` を受け取ります。`sqlite` が必要です。 | 空の文、1 MiB を超える文、または 1,024 個を超えるパラメーターは `bad_argument`。`params` が NBT リストでなければ `bad_layout`。 |
-| `async_socket(kind, address, callback)` | `host:port`、または `ws://` や `wss://` の URL に対して、TCP、UDP、WebSocket の接続（`kit.Socket`）を開きます。受信したメッセージごとに、最大 16 MiB の断片で操作が再び完了します。TCP ソケットは接続時にも、データなしで 1 回完了します。閉じたか失敗したとき、最後の結果の `ok` は false です。`kit.socket` がこれをラップしています。`sockets` が必要です。 | 解析できないアドレス、または IP アドレスでも `localhost` でもない UDP のホストは `bad_argument`。 |
+| `async_sql(sql, params, callback)` | プラグイン専用のデータベース `plugins/<id>/plugin.sqlite` で、`?` パラメーター付きの文を 1 つ実行します。`params` はコンパウンドの NBT リストで、各コンパウンドは `int`、`real`、`text`、`blob` のいずれか 1 つを持つか、null なら何も持ちません。空のバイト列または NBT の終了タグは、パラメーターなしを意味します。`rows` は同じ形のコンパウンドを持ち、`last_insert_id` は最後に挿入された行の ID を持ちます。`kit.sql` は `SqlValue` を受け取ります。`sqlite` が必要です。 | 空の文、1 MiB を超える文、16 MiB を超える `params`、または 1,024 個を超えるパラメーターは `bad_argument`。`params` が空でも NBT リストでも終了タグでもなければ `bad_layout`。 |
+| `async_socket(kind, address, callback)` | `host:port`、または `ws://` や `wss://` の URL に対して、TCP、UDP、WebSocket の接続（`kit.Socket`）を開きます。受信したメッセージごとに操作が再び完了します：TCP のデータは最大 16 MiB の断片で、UDP は開いた先のアドレスからのデータグラムごとに、WebSocket はメッセージごとにまとめて届きます。16 MiB を超える WebSocket のメッセージは、ソケットを失敗で終了させます。TCP ソケットは接続時にも、データなしで 1 回完了します。閉じたか失敗したとき、最後の結果の `ok` は false です。`kit.socket` がこれをラップしています。`sockets` が必要です。 | 解析できないアドレス、または IP アドレスでも `localhost` でもない UDP のホストは `bad_argument`。 |
 | `async_send(op, data)` | 開いているソケットでバイト列を送ります。`kit.send_bytes` がこれをラップしています。 | 開いているソケットでない操作は `bad_handle`。なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
 | `async_result(op)` | 入力ログが記録した結果。`@io` が代わりに読み取ります。1 回限りの操作の結果は次の回収まで、ソケットの結果は次のメッセージまで保持されます。`kit.result` がこれをラップしています。 | 完了前は `pending`。なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
 | `async_cancel(op)` | 操作をキャンセルするか、ソケットを閉じます。その後に届いた結果は破棄されます。`kit.cancel_io` がこれをラップしています。 | なくなった後は `stale_handle`。ほかのプラグインの操作は `not_found`。 |
+
+グローバルインスタンスからは、`async_send`、`async_result`、`async_cancel` はこれらのエラーをすぐに返します。リージョンでは、そのティックに開始された操作をホストはバリアまで知らないため、確認は後で行われます：
+
+- `async_send` と `async_cancel` がすぐに失敗するのは、操作でないハンドルの `bad_handle` と、ほかのプラグインの操作の `not_found` だけで、それ以外は成功します。バリアでホストは、操作がそのプラグインのものであり、送信の場合は開いているソケットであれば、バイト列を送るかキャンセルします。そうでなければ、結果を返さずに要求を破棄します。
+- `async_result` は、そのティックにそのリージョンで開始された操作について、バリアまでは `pending` ではなく `stale_handle` を返します。
 
 ## 記録とリプレイ {#recording-and-replay}
 

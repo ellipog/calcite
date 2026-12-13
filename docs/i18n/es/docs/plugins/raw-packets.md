@@ -29,7 +29,7 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once, as configuration starts.
+    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         if kind != CALL_KIND_CONFIG_TASK {
             return none
@@ -87,7 +87,7 @@ Un ID de paquete es el número del paquete en la lista de paquetes de su estado 
 protocol = [778]
 ```
 
-El host aún no compara esa lista con su propio protocolo al cargar. El directorio de plugins comprueba con ella las filas de compatibilidad de cada publicación. Los canales, las tareas de configuración y la reasignación de registros nombran las cosas por su ID con espacio de nombres, así que no necesitan una lista `protocol` y siguen funcionando entre versiones.
+El host comprueba esa lista al cargar: un plugin cuya lista no incluye 778 se rechaza y no se carga. Un plugin sin lista se carga, pero sin la característica `raw_packets`. Los canales, las tareas de configuración y la reasignación de registros nombran las cosas por su ID con espacio de nombres, así que no necesitan una lista `protocol` y siguen funcionando entre versiones.
 
 ## Interceptar paquetes {#intercepting-packets}
 
@@ -122,7 +122,7 @@ Desde una región o la instancia global, el éxito significa que el payload est�
 
 ## Tareas de configuración {#configuration-tasks}
 
-`config_task_register(name)` registra una tarea al cargar. Cada conexión ejecuta las tareas de los plugins en el orden en que se registraron, al entrar en configuración, y no termina la configuración hasta que todas han terminado.
+`config_task_register(name)` registra una tarea al cargar. Cada conexión pone en cola las tareas de los plugins al entrar en configuración, las ejecuta en el orden en que se registraron una vez que los registros del servidor están sincronizados con el cliente, y no termina la configuración hasta que todas han terminado.
 
 Una tarea empieza como una llamada `CALL_KIND_CONFIG_TASK` en el ámbito net, cuyo objetivo es el handle de la tarea y cuya entrada son los canales que el cliente ha anunciado hasta entonces, unidos por bytes NUL. La tarea puede terminar en esa llamada o esperar al cliente: mientras espera, cada payload que el cliente envía por uno de los canales del plugin llega a la tarea como otra llamada, cuya entrada es el nombre del canal como cadena del protocolo (su longitud como VarInt y después UTF-8) y después el payload.
 
@@ -131,7 +131,7 @@ Una tarea que no termina en 30 segundos, o cuyo plugin se desactiva mientras esp
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `config_task_register(name)` | Registra una tarea, al cargar, y devuelve su handle. Un nombre sin espacio de nombres recibe como tal el ID del plugin. | `bad_argument` para un nombre en otro espacio de nombres o que no es un ID. `conflict` para un nombre que ya está ocupado. `wrong_phase` después de la carga. |
-| `config_task_finish(connection, task, accept, reason)` | Termina la tarea para la conexión. `accept` deja que la configuración pase a la siguiente tarea. Si no, se desconecta al cliente con `reason`, un componente de texto NBT, o con el mensaje de cliente incompatible de vanilla cuando `reason` está vacío. | `wrong_phase` fuera de la propia llamada de esta tarea, o para un segundo final en la misma llamada. `bad_handle` para un handle que no es una tarea registrada. `stale_handle` para otra conexión. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
+| `config_task_finish(connection, task, accept, reason)` | Termina la tarea para la conexión. `accept` deja que la configuración pase a la siguiente tarea. Si no, se desconecta al cliente con `reason`, un componente de texto NBT, o con el mensaje de cliente incompatible de vanilla cuando `reason` está vacío. | `bad_handle` para un `connection` o un `task` que no es un handle de ese tipo. `wrong_phase` fuera de la propia llamada de esta tarea, para cualquier tarea que no sea la de la llamada, o para un segundo final en la misma llamada. `stale_handle` para otra conexión. `budget_exceeded` cuando los cambios en cola de la llamada pasan de 8 MiB. |
 
 ## Reasignación de registros {#registry-remapping}
 
@@ -139,7 +139,7 @@ Un cliente cuyos mods añaden entradas de registro puede numerarlas de forma dis
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `registry_remap(connection, registry, mapping)` | Reasigna los IDs de red de un registro para una conexión. Funciona en cualquier llamada net salvo en una llamada de paquete. | `bad_argument` para un registro desconocido, una longitud que no es múltiplo de 8, un ID del servidor que aparece dos veces, dos IDs del servidor asignados a un mismo ID del cliente, un ID del cliente fuera de rango, o un registro basado en datos cuyos pares no intercambian IDs entre sí. `wrong_phase` en una llamada de paquete. `stale_handle` para otra conexión. |
+| `registry_remap(connection, registry, mapping)` | Reasigna los IDs de red de un registro para una conexión. Funciona en cualquier llamada net salvo en una llamada de paquete. | `bad_argument` para un registro desconocido, una longitud que no es múltiplo de 8, un ID del servidor que aparece dos veces, dos IDs del servidor asignados a un mismo ID del cliente, un ID del cliente fuera de rango, o un registro basado en datos cuyos pares no intercambian IDs entre sí. Para bloques, también `bad_argument` para un ID que no es un bloque, un bloque distinto del aire asignado al aire (0), o un bloque asignado a uno con un número distinto de estados, salvo que los bloques intercambien IDs en un ciclo. `wrong_phase` en una llamada de paquete. `stale_handle` para otra conexión. |
 
 Aún no están en el host: `packet_cancel`, `packet_send`, `player_connection`. Devuelven `unsupported`.
 

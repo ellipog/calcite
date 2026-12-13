@@ -64,6 +64,8 @@ A record is found by its owner, its lifetime and its name. The owner is a `DataO
 | `chunk` | A chunk handle | The chunk's world and position. It moves with the chunk when regions split and merge. |
 | `world` | A world handle | The world's name. |
 
+Entities and chunks aren't named to the data calls yet, so an `entity` or `chunk` key fails with `stale_handle`. Only `global`, `player` and `world` records work today. The table says how entity and chunk records will be kept.
+
 The lifetime is a `Lifetime`:
 
 | Lifetime | Lasts |
@@ -75,11 +77,11 @@ Saved records are in `plugins-data/<id>/` beside the world's folder, never insid
 
 ## When writes are seen
 
-A call's own reads see its writes at once. In a region, later calls in that region see them for the rest of the tick (a player's records follow them if they change regions), and the barrier at the end of the tick applies each region's writes in ascending region order, after which every region and the global instance see them. Writes from the global instance apply when its call returns. A call that fails drops its writes.
+A call's own reads see its writes at once. In a region, later calls in that region see them for the rest of the tick. Another region sees them before the barrier in two cases only: a player's session record, written in a call for that player, follows the player's handle, and a player's saved records follow them from one of their commands to the next. The barrier at the end of the tick applies each region's writes in ascending region order, after which every region and the global instance see them. The server runs the world as one region today. Writes from the global instance apply when its call returns. A call that fails drops its writes.
 
 ## Records with @save and @session
 
-`@save(per: Owner.Player)` goes on a struct and makes it a saved record, one per owner. `@session` makes a session record. `per` is `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` or `Owner.World`. Every field needs a default, since a record that isn't there yet is read as a blank one.
+`@save(per: Owner.Player)` goes on a struct and makes it a saved record, one per owner. `@session` makes a session record. `per` is `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` or `Owner.World`, though entity and chunk records don't work yet. Every field needs a default, since a record that isn't there yet is read as a blank one.
 
 The struct gets three methods. The owner parameter is left out for `Owner.Global`:
 
@@ -99,7 +101,7 @@ These work in a region and the global instance, and need `persistence`.
 
 | Call | Does | Fails with |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | The record as an NBT compound, or empty bytes if there's none. | `bad_argument` for an unknown owner, or a `global` key other than 0. `bad_handle` for a key that isn't the owner's kind of handle. `stale_handle` for a player, entity, chunk or world the server doesn't know. |
+| `data_read(owner, key, lifetime, name)` | The record as an NBT compound, or empty bytes if there's none. | `bad_argument` for an unknown owner, or a `global` key other than 0. `bad_handle` for a key that isn't the owner's kind of handle. `stale_handle` for a player or world the server doesn't know, and for every entity and chunk. |
 | `data_write(owner, key, lifetime, name, nbt)` | Stores the record. | As `data_read`, and `bad_argument` for a name that's empty or over 256 bytes, a record over 1 MiB or an unknown lifetime. `bad_layout` if `nbt` isn't one NBT compound, or a saved one nests too deep to save. `io_error` if the owner's saved file is there but can't be read. |
 | `data_remove(owner, key, lifetime, name)` | Removes the record. | As `data_read`, and `bad_argument` for an unknown lifetime. `io_error` as for `data_write`. From the global instance, `not_found` if there's no record. In a region, removing a missing record succeeds. |
 

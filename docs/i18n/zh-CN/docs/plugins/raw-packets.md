@@ -29,7 +29,7 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once, as configuration starts.
+    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         if kind != CALL_KIND_CONFIG_TASK {
             return none
@@ -87,7 +87,7 @@ fn announced(data: List<u8>, channel: str) -> bool {
 protocol = [778]
 ```
 
-宿主目前还不会在加载时将该列表与自己的协议比较。插件目录会对照它检查每个条目的兼容性行。通道、配置任务和注册表重映射按命名空间 ID 指定内容，因此不需要 `protocol` 列表，并能跨版本继续工作。
+宿主在加载时检查该列表：列表中不含 778 的插件会被拒绝，不会加载。没有该列表的插件可以加载，但不会获得 `raw_packets` 功能。通道、配置任务和注册表重映射按命名空间 ID 指定内容，因此不需要 `protocol` 列表，并能跨版本继续工作。
 
 ## 拦截数据包 {#intercepting-packets}
 
@@ -122,7 +122,7 @@ protocol = [778]
 
 ## 配置任务 {#configuration-tasks}
 
-`config_task_register(name)` 在加载时注册一个任务。每个连接在进入配置阶段时按注册顺序运行插件的任务，在每个任务完成之前不会结束配置。
+`config_task_register(name)` 在加载时注册一个任务。每个连接在进入配置阶段时将插件的任务排入队列，在服务器的注册表与客户端同步之后按注册顺序运行它们，在每个任务完成之前不会结束配置。
 
 任务以 net 作用域中的 `CALL_KIND_CONFIG_TASK` 调用开始，调用的目标是任务的句柄，输入是客户端目前已公布的通道，以 NUL 字节连接。任务可以在该调用中完成，也可以等待客户端：等待期间，客户端在插件某个通道上发送的每个负载都会作为另一次调用交给该任务，其输入是以协议字符串表示的通道名称（先是 VarInt 形式的长度，然后是 UTF-8），后面是负载。
 
@@ -131,7 +131,7 @@ protocol = [778]
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `config_task_register(name)` | 在加载时注册一个任务，并返回其句柄。没有命名空间的名称以插件 ID 作为命名空间。 | 名称位于其他命名空间或不是 ID 时返回 `bad_argument`。名称已被占用时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
-| `config_task_finish(connection, task, accept, reason)` | 为该连接完成任务。`accept` 让配置继续进行下一个任务。否则客户端会断开连接，原因为 `reason`（一个 NBT 文本组件），`reason` 为空时使用原版的客户端不兼容消息。 | 在该任务自己的调用之外，或在同一调用中第二次完成时返回 `wrong_phase`。句柄不是已注册的任务时返回 `bad_handle`。其他连接返回 `stale_handle`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
+| `config_task_finish(connection, task, accept, reason)` | 为该连接完成任务。`accept` 让配置继续进行下一个任务。否则客户端会断开连接，原因为 `reason`（一个 NBT 文本组件），`reason` 为空时使用原版的客户端不兼容消息。 | `connection` 或 `task` 不是相应类型的句柄时返回 `bad_handle`。在该任务自己的调用之外、针对本次调用所属任务以外的任何任务，或在同一调用中第二次完成时返回 `wrong_phase`。其他连接返回 `stale_handle`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
 
 ## 注册表重映射 {#registry-remapping}
 
@@ -139,7 +139,7 @@ protocol = [778]
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
+| `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。对于方块，ID 不是方块、空气以外的方块映射到空气（0），或方块映射到状态数量不同的方块时，也返回 `bad_argument`，除非这些方块在一个循环中交换 ID。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
 
 宿主尚未实现：`packet_cancel`、`packet_send`、`player_connection`。它们返回 `unsupported`。
 

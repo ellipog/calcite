@@ -29,7 +29,7 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once, as configuration starts.
+    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
         if kind != CALL_KIND_CONFIG_TASK {
             return none
@@ -87,7 +87,7 @@ net の呼び出しでは、ハンドル `Connection { raw: 0x0900000000000000 }
 protocol = [778]
 ```
 
-ホストはまだ、読み込み時にこの一覧を自身のプロトコルと比較しません。プラグインディレクトリは、各掲載の互換性の行をこの一覧と照合します。チャンネル、コンフィグレーションタスク、レジストリのリマップは名前空間付き ID で指定するため、`protocol` の一覧は不要で、バージョンをまたいで動作し続けます。
+ホストは読み込み時にこの一覧を確認します：一覧に 778 が含まれていないプラグインは拒否され、読み込まれません。一覧のないプラグインは読み込まれますが、`raw_packets` 機能は提供されません。チャンネル、コンフィグレーションタスク、レジストリのリマップは名前空間付き ID で指定するため、`protocol` の一覧は不要で、バージョンをまたいで動作し続けます。
 
 ## パケットの傍受 {#intercepting-packets}
 
@@ -122,7 +122,7 @@ protocol = [778]
 
 ## コンフィグレーションタスク {#configuration-tasks}
 
-`config_task_register(name)` は読み込み時にタスクを登録します。各接続は、コンフィグレーションに入るときに、プラグインのタスクを登録順に実行し、すべてが完了するまでコンフィグレーションを終えません。
+`config_task_register(name)` は読み込み時にタスクを登録します。各接続は、コンフィグレーションに入るときにプラグインのタスクをキューに入れ、サーバーのレジストリがクライアントと同期された後に登録順に実行し、すべてが完了するまでコンフィグレーションを終えません。
 
 タスクは net スコープの `CALL_KIND_CONFIG_TASK` 呼び出しとして始まります。そのターゲットはタスクのハンドルで、入力はクライアントがそれまでに通知したチャンネルを NUL バイトでつないだものです。タスクはその呼び出しの中で完了することも、クライアントを待つこともできます：待っている間、クライアントがプラグインのチャンネルのいずれかで送った各ペイロードは、別の呼び出しとしてタスクに届きます。その入力は、プロトコル文字列としてのチャンネル名（VarInt の長さに続く UTF-8）と、それに続くペイロードです。
 
@@ -131,7 +131,7 @@ protocol = [778]
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `config_task_register(name)` | 読み込み時にタスクを登録し、そのハンドルを返します。名前空間のない名前には、プラグインの ID が名前空間として付きます。 | 別の名前空間にある名前、または ID でない名前は `bad_argument`。使用済みの名前は `conflict`。読み込み後は `wrong_phase`。 |
-| `config_task_finish(connection, task, accept, reason)` | 接続についてタスクを完了します。`accept` の場合、コンフィグレーションは次のタスクに進みます。そうでなければ、NBT のテキストコンポーネントである `reason`、または `reason` が空ならバニラの非対応クライアントのメッセージでクライアントを切断します。 | このタスク自身の呼び出しの外、または同じ呼び出しでの 2 回目の完了は `wrong_phase`。登録されたタスクでないハンドルは `bad_handle`。ほかの接続は `stale_handle`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
+| `config_task_finish(connection, task, accept, reason)` | 接続についてタスクを完了します。`accept` の場合、コンフィグレーションは次のタスクに進みます。そうでなければ、NBT のテキストコンポーネントである `reason`、または `reason` が空ならバニラの非対応クライアントのメッセージでクライアントを切断します。 | その種類のハンドルでない `connection` や `task` は `bad_handle`。このタスク自身の呼び出しの外、呼び出しの対象以外のタスク、または同じ呼び出しでの 2 回目の完了は `wrong_phase`。ほかの接続は `stale_handle`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
 
 ## レジストリのリマップ {#registry-remapping}
 
@@ -139,7 +139,7 @@ Mod がレジストリエントリを追加するクライアントは、サー�
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `registry_remap(connection, registry, mapping)` | 1 つの接続について、レジストリのネットワーク ID をリマップします。パケットの呼び出し以外のどの net の呼び出しでも使えます。 | 不明なレジストリ、8 の倍数でない長さ、2 回含まれたサーバー ID、1 つのクライアント ID に対応付けられた 2 つのサーバー ID、範囲外のクライアント ID、または組が自分たちの間で ID を入れ替えるだけになっていないデータ駆動のレジストリは `bad_argument`。パケットの呼び出しでは `wrong_phase`。ほかの接続は `stale_handle`。 |
+| `registry_remap(connection, registry, mapping)` | 1 つの接続について、レジストリのネットワーク ID をリマップします。パケットの呼び出し以外のどの net の呼び出しでも使えます。 | 不明なレジストリ、8 の倍数でない長さ、2 回含まれたサーバー ID、1 つのクライアント ID に対応付けられた 2 つのサーバー ID、範囲外のクライアント ID、または組が自分たちの間で ID を入れ替えるだけになっていないデータ駆動のレジストリは `bad_argument`。ブロックでは、ブロックでない ID、空気以外のブロックを空気（0）に対応付けた場合、または状態の数が異なるブロックに対応付けた場合も、ブロックが循環して ID を入れ替える場合を除き `bad_argument`。パケットの呼び出しでは `wrong_phase`。ほかの接続は `stale_handle`。 |
 
 まだホストにないもの：`packet_cancel`、`packet_send`、`player_connection`。これらは `unsupported` を返します。
 

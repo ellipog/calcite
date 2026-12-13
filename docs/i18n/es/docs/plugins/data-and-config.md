@@ -64,6 +64,8 @@ Un registro se encuentra por su dueño, su duración y su nombre. El dueño es u
 | `chunk` | Un handle de chunk | El mundo y la posición del chunk. Se mueve con el chunk cuando las regiones se dividen y se unen. |
 | `world` | Un handle de mundo | El nombre del mundo. |
 
+Las entidades y los chunks aún no se nombran a las llamadas de datos, así que una clave `entity` o `chunk` falla con `stale_handle`. Por ahora solo funcionan los registros `global`, `player` y `world`. La tabla indica cómo se guardarán los registros de entidades y de chunks.
+
 La duración es un `Lifetime`:
 
 | Duración | Dura |
@@ -75,11 +77,11 @@ Los registros guardados están en `plugins-data/<id>/` junto a la carpeta del mu
 
 ## Cuándo se ven las escrituras {#when-writes-are-seen}
 
-Las lecturas de una llamada ven sus propias escrituras al momento. En una región, las llamadas posteriores en esa región las ven durante el resto del tick (los registros de un jugador lo siguen si cambia de región), y la barrera del final del tick aplica las escrituras de cada región en orden ascendente de región, tras lo cual las ven todas las regiones y la instancia global. Las escrituras de la instancia global se aplican cuando su llamada termina. Una llamada que falla descarta sus escrituras.
+Las lecturas de una llamada ven sus propias escrituras al momento. En una región, las llamadas posteriores en esa región las ven durante el resto del tick. Otra región las ve antes de la barrera solo en dos casos: el registro de sesión de un jugador, escrito en una llamada para ese jugador, sigue al handle del jugador, y los registros guardados de un jugador lo siguen de uno de sus comandos al siguiente. La barrera del final del tick aplica las escrituras de cada región en orden ascendente de región, tras lo cual las ven todas las regiones y la instancia global. Por ahora el servidor ejecuta el mundo como una sola región. Las escrituras de la instancia global se aplican cuando su llamada termina. Una llamada que falla descarta sus escrituras.
 
 ## Registros con @save y @session {#records-with-save-and-session}
 
-`@save(per: Owner.Player)` se pone en una struct y la convierte en un registro guardado, uno por dueño. `@session` crea un registro de sesión. `per` es `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` u `Owner.World`. Cada campo necesita un valor predeterminado, ya que un registro que aún no existe se lee como uno en blanco.
+`@save(per: Owner.Player)` se pone en una struct y la convierte en un registro guardado, uno por dueño. `@session` crea un registro de sesión. `per` es `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` u `Owner.World`, aunque los registros de entidades y de chunks aún no funcionan. Cada campo necesita un valor predeterminado, ya que un registro que aún no existe se lee como uno en blanco.
 
 La struct obtiene tres métodos. El parámetro del dueño se omite para `Owner.Global`:
 
@@ -99,7 +101,7 @@ Funcionan en una región y en la instancia global, y requieren `persistence`.
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `data_read(owner, key, lifetime, name)` | El registro como un compuesto NBT, o bytes vacíos si no hay ninguno. | `bad_argument` para un dueño desconocido, o una clave `global` distinta de 0. `bad_handle` para una clave que no es un handle del tipo del dueño. `stale_handle` para un jugador, una entidad, un chunk o un mundo que el servidor no conoce. |
+| `data_read(owner, key, lifetime, name)` | El registro como un compuesto NBT, o bytes vacíos si no hay ninguno. | `bad_argument` para un dueño desconocido, o una clave `global` distinta de 0. `bad_handle` para una clave que no es un handle del tipo del dueño. `stale_handle` para un jugador o un mundo que el servidor no conoce, y para toda entidad y todo chunk. |
 | `data_write(owner, key, lifetime, name, nbt)` | Guarda el registro. | Como `data_read`, y `bad_argument` para un nombre vacío o de más de 256 bytes, un registro de más de 1 MiB o una duración desconocida. `bad_layout` si `nbt` no es un único compuesto NBT, o si uno guardado está anidado demasiado para guardarlo. `io_error` si el archivo guardado del dueño existe pero no se puede leer. |
 | `data_remove(owner, key, lifetime, name)` | Elimina el registro. | Como `data_read`, y `bad_argument` para una duración desconocida. `io_error` como en `data_write`. Desde la instancia global, `not_found` si no hay registro. En una región, eliminar un registro que no existe tiene éxito. |
 
