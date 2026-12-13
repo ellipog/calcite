@@ -17,8 +17,10 @@ module server.link
 
 import json.tree.{Json, parse, write as write_json}
 import nbt.tag.{Accounter, Tag, read_unnamed}
+import protocol.codec.{Decoder}
 import protocol.ids.{game_version}
 import protocol.wire.{DecodeError, Reader, Writer}
+import server.handoff.{HandedPlayer, MOST_MESSAGE}
 import server.light_service.{RESET_STEP}
 import server.log.{Entry, Level}
 import std.crypto.{RsaKey, random_bytes}
@@ -49,6 +51,7 @@ pub enum Mode {
 /// the entities' IO thread read of an entity chunk, or what the generator found saved of a chunk
 /// the first time it looked.
 pub enum Input {
+    Adoption(AdoptionStep)
     Event(Event, u64)
     Tick(u64)
     Sweep(u64)
@@ -277,6 +280,65 @@ const FETCHED_STARTS: u8 = 51
 // What plugins' async I/O completed between two ticks, which a replay hands them again without
 // asking the network, the disk or a database (D21, CAL-1564).
 const PLUGIN_IO: u8 = 52
+const ADOPTION: u8 = 53
+const ADOPTED: u8 = 54
+
+// Staging and joining ask for files and can be separated by ordinary
+// worker inputs. Keep the calls in the stream, not in a startup snapshot.
+pub enum AdoptionStep {
+    Counts(i32, u64, u64)
+    Stage(u64, List<HandedPlayer>)
+    Check
+    Go(u64, List<String>, i32, String, bool)
+    Back(String, i64)
+    Settle
+}
+
+pub enum StreamOutcome {
+    Rejected(String)
+    Accepted(u32, i32, List<u8>)
+}
+
+fn read_adoption(r: mut Reader) -> AdoptionStep ! DecodeError {
+    if r.left() > MOST_MESSAGE { fail DecodeError { message: "oversized adoption record" } }
+    let step = match try r.u8() {
+        0 => AdoptionStep.Counts(try r.i32(), u64.wrap(try r.i64()), u64.wrap(try r.i64())),
+        1 => {
+            let now = u64.wrap(try r.i64())
+            var players = List<HandedPlayer>()
+            let n = try r.count(100000)
+            for _ in 0..n { players.push(try HandedPlayer.read_play(mut r, 8)) }
+            AdoptionStep.Stage(now, players)
+        },
+        2 => AdoptionStep.Check,
+        3 => {
+            let now = u64.wrap(try r.i64())
+            var changes = List<String>()
+            let n = try r.count(256)
+            for _ in 0..n { changes.push(try r.string(256)) }
+            let behind = try r.i32()
+            if behind < 0 or behind > 40 { fail DecodeError { message: "invalid restart tick adjustment" } }
+            AdoptionStep.Go(now, changes, behind, try r.string(32), try r.bool())
+        },
+        4 => AdoptionStep.Back(try r.string(32767), try r.i64()),
+        5 => AdoptionStep.Settle,
+        _ => fail DecodeError { message: "unknown adoption step" },
+    }
+    if r.left() != 0 { fail DecodeError { message: "trailing adoption data" } }
+    return step
+}
+
+fn read_outcome(r: mut Reader) -> StreamOutcome ! DecodeError {
+    let outcome = if try r.bool() {
+        let id = u32.wrap(try r.i32())
+        if Conn.from_id(id).slot() >= 100000 { fail DecodeError { message: "invalid adopted connection slot" } }
+        StreamOutcome.Accepted(id, try r.i32(), try r.byte_array(16777216))
+    } else {
+        StreamOutcome.Rejected(try r.string(32767))
+    }
+    if r.left() != 0 { fail DecodeError { message: "trailing adopted stream data" } }
+    return outcome
+}
 
 // What a record of each kind is, as a replay that went another way says.
 fn kind_name(tag: u8) -> String {
@@ -330,6 +392,8 @@ fn kind_name(tag: u8) -> String {
         ANSWERS => String("waited for the players' answers to a tick's end"),
         FETCHED_STARTS => String("read a chunk's structure starts on the server's thread"),
         PLUGIN_IO => String("took what plugins' async I/O completed"),
+        ADOPTION => String("took over a server"),
+        ADOPTED => String("took over a connection"),
         _ => "did something this build doesn't know ({tag})",
     }
 }
@@ -358,6 +422,9 @@ pub struct Link {
     // and logged, still to compare. Lines are recorded as they're taken, which the caller picks,
     // so they're compared apart from the packets.
     inputs: Deque<Record>
+    // The last preparation tick may still have its sweep ahead of the takeover.
+    pub has_adoption: bool = false
+    pub has_counts: bool = false
     packets: Deque<Record>
     lines: Deque<Record>
     // The ticks so far, which say where something happened.
@@ -432,6 +499,10 @@ impl Link {
             } else if tag == LOGGED {
                 link.lines.push_last(Record { tag: tag, body: body })
             } else {
+                if tag == ADOPTION {
+                    link.has_adoption = true
+                    if not body.is_empty() and body[0] == 0 { link.has_counts = true }
+                }
                 link.inputs.push_last(Record { tag: tag, body: body })
             }
         }
@@ -478,6 +549,70 @@ impl Link {
     }
 
     // --- What the server's loop hands it ---
+
+    pub fn adoption(mut self, step: own AdoptionStep) {
+        if not self.recording() { return }
+        var w = Writer.new()
+        match step {
+            AdoptionStep.Counts(ids, joins, accepts) => {
+                w.u8(0)
+                w.i32(ids)
+                w.i64(i64.wrap(joins))
+                w.i64(i64.wrap(accepts))
+            },
+            AdoptionStep.Stage(now, players) => {
+                w.u8(1)
+                w.i64(i64.wrap(now))
+                w.count(players.len())
+                for p in players { p.write_play(mut w) }
+            },
+            AdoptionStep.Check => w.u8(2),
+            AdoptionStep.Go(now, changes, behind, locale, auto) => {
+                w.u8(3)
+                w.i64(i64.wrap(now))
+                w.count(changes.len())
+                for change in changes { w.string(change, 256) }
+                w.i32(behind)
+                w.string(locale, 32)
+                w.bool(auto)
+            },
+            AdoptionStep.Back(message, took) => {
+                w.u8(4)
+                w.string(message, 32767)
+                w.i64(took)
+            },
+            AdoptionStep.Settle => w.u8(5),
+        }
+        self.put(ADOPTION, w)
+    }
+
+    pub fn adopted(mut self, outcome: own StreamOutcome) {
+        var w = Writer.new()
+        match outcome {
+            StreamOutcome.Rejected(message) => {
+                w.bool(false)
+                w.string(message, 32767)
+            },
+            StreamOutcome.Accepted(id, threshold, waiting) => {
+                w.bool(true)
+                w.i32(i32.wrap(id))
+                w.i32(threshold)
+                w.byte_array(waiting)
+            },
+        }
+        self.put(ADOPTED, w)
+    }
+
+    pub fn replay_adopted(mut self) -> StreamOutcome? {
+        var r = self.answer(ADOPTED) else return none
+        return match read_outcome(mut r) {
+            ok(outcome) => some(outcome),
+            err(e) => {
+                self.damaged(e)
+                none
+            },
+        }
+    }
 
     /// Records that the server was handed a new connection, at `now` on its loop's clock.
     pub fn accepted(mut self, c: Conn, now: u64) {
@@ -1273,6 +1408,18 @@ impl Link {
         return bytes
     }
 
+    // Inherited ciphers never enter the recording. The replay's decoder
+    // receives these same plaintext frames via the ordinary READ record.
+    pub fn record_adopted_read(mut self, c: Conn, decoder: mut Decoder) {
+        let net = self.net else return
+        var bytes = List<u8>()
+        _ = net.read(c, mut bytes)
+        decoder.push_recorded(mut bytes)
+        var w = Writer.new()
+        w.raw(bytes)
+        self.put(READ, w)
+    }
+
     /// Takes what arrived on the connection and drops it, as a server does with what comes on a
     /// connection it's closing. Since it changes nothing, it isn't recorded.
     pub fn discard(self, c: Conn) {
@@ -1658,6 +1805,7 @@ impl Link {
 // server asks for instead.
 fn read_input(tag: u8, r: mut Reader) -> Input? ! DecodeError {
     match tag {
+        ADOPTION => return some(Input.Adoption(try read_adoption(mut r))),
         ACCEPTED => {
             let c = Conn.from_id(u32.wrap(try r.varlong()))
             return some(Input.Event(Event.Accepted(c), u64.wrap(try r.varlong())))
@@ -2017,7 +2165,7 @@ fn read_fetched_starts(r: mut Reader) -> (usize, ChunkPos, Tag?) ! DecodeError {
 // Whether a record of the kind `tag` is something the server asked for as it handled what it
 // was handed, rather than what its loop hands it.
 fn asked(tag: u8) -> bool {
-    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS
+    return tag == READ or tag == PEER or tag == RANDOM or tag == KEY or tag == DONE or tag == RESPONSE or tag == WORLD or tag == FILE or tag == ENTITY_FOLDERS or tag == JSON_FILE or tag == STARTS or tag == SAVED_POIS or tag == LIGHT_WAITED or tag == ANSWERS or tag == FETCHED_STARTS or tag == ADOPTED or tag == PLUGIN_IO
 }
 
 // A JSON file's read, as `json_file` records it, its lines added to `lines`: its path and its
