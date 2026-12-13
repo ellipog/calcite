@@ -1066,14 +1066,14 @@ impl IoQueue {
     }
 
     // Global operations are visible to their caller before the driver sees them.
-    pub fn staged_status(self, handle: u64, otherwise: i32, sending: bool = false) -> i32 {
-        if not self.global { return otherwise }
+    pub fn staged_status(self, handle: u64, otherwise: i32, sending: String? = none) -> i32 {
+        if not self.global and sending == none { return otherwise }
         var status = otherwise
         for ask in self.asks {
-            let other = if sending { STATUS_BAD_HANDLE } else { STATUS_PENDING }
+            let other = if sending != none { STATUS_BAD_HANDLE } else { STATUS_PENDING }
             let (h, code) = match ask {
                 Ask.Cancel(_, h) => (h, STATUS_STALE_HANDLE),
-                Ask.Socket(h, _, _, _, _) => (h, STATUS_PENDING),
+                Ask.Socket(h, owner, _, _, _) => (h, if sending != none and sending! != owner { STATUS_NOT_FOUND } else { STATUS_PENDING }),
                 Ask.Http(h, _, _, _) => (h, other),
                 Ask.File(h, _, _, _, _, _) => (h, other),
                 Ask.Sql(h, _, _, _, _) => (h, other),
@@ -1151,7 +1151,9 @@ pub struct AsyncIo {
     // One-offs that completed at the last cut, dropped at the next.
     finished: List<u64>
     holding: bool = false
-    held: Deque<(u64, Submission)> = Deque<(u64, Submission)>()
+    held: List<(u64, Submission)> = []
+    // One budget per plugin, shared by guarded calls, regions and the held list.
+    deferred: Map<String, (usize, usize)> = Map<String, (usize, usize)>()
 }
 
 impl AsyncIo {
@@ -1178,17 +1180,23 @@ impl AsyncIo {
 
     pub fn release(mut self) {
         self.holding = false
-        while let (h, submission) = self.held.pop_first() {
-            if self.ops.contains(h) { self.submit(h, submission) }
+        self.deferred.clear()
+        self.held.reverse()
+        while let (h, submission) = self.held.pop() {
+            self.submit(h, submission)
         }
     }
 
+    pub fn held_count(self) -> usize {
+        return self.held.len()
+    }
+
     fn submit(mut self, h: u64, submission: own Submission) {
-        if self.replays { return }
         if self.holding {
-            self.held.push_last((h, submission))
+            self.held.push((h, submission))
             return
         }
+        if self.replays { return }
         match submission {
             Submission.Http(ask) => self.tell(Command.Http(h, ask)),
             Submission.Socket(kind_of, address) => self.tell(Command.Socket(h, kind_of, address)),
@@ -1388,19 +1396,42 @@ impl AsyncIo {
         return if op.plugin == plugin { STATUS_OK } else { STATUS_NOT_FOUND }
     }
 
+    // Reserve before copying the payload. Adopting an accepted write transfers
+    // its reservation, rather than competing again with later submissions.
+    fn reserve_send(mut self, plugin: String, bytes: usize) -> bool {
+        if not self.holding { return true }
+        let (n, total) = self.deferred.get(plugin) ?? (0usize, 0usize)
+        if n >= MAX_IN_FLIGHT or bytes > MAX_BYTES - total { return false }
+        self.deferred.insert(plugin.copy(), (n + 1, total + bytes))
+        return true
+    }
+
+    fn forget_send(mut self, plugin: String, bytes: usize) {
+        let (n, total) = self.deferred.remove(plugin.copy()) else return
+        if n > 1 { self.deferred.insert(plugin.copy(), (n - 1, total - bytes)) }
+    }
+
+    pub fn discard(mut self, queue: IoQueue) {
+        if not self.holding { return }
+        for a in queue.asks {
+            if let Ask.Send(plugin, _, data) = a { self.forget_send(plugin, data.len()) }
+        }
+    }
+
     /// `async_send`: bytes on `plugin`'s open socket.
-    pub fn send(mut self, queue: mut IoQueue?, plugin: String, handle: u64, data: List<u8>) -> i32 {
+    pub fn send(mut self, queue: mut IoQueue?, plugin: String, handle: u64, data: List<u8>, prior: i32? = none) -> i32 {
         let status = self.owned(plugin, handle)
         if let q = mut queue {
             // One a region started this tick isn't in the table till the barrier.
-            if q.global {
-                let current = q.staged_status(handle, status, true)
+            if q.global or self.holding {
+                let current = q.staged_status(handle, prior ?? status, some(plugin.copy()))
                 if current == STATUS_OK {
-                    if not self.ops[handle].socket or self.ops[handle].ended { return STATUS_BAD_HANDLE }
+                    if status != STATUS_OK or not self.ops[handle].socket or self.ops[handle].ended { return STATUS_BAD_HANDLE }
                 } else if current != STATUS_PENDING { return current }
             } else if status != STATUS_OK and status != STATUS_STALE_HANDLE {
                 return status
             }
+            if not self.reserve_send(plugin, data.len()) { return STATUS_DENIED }
             q.asks.push(Ask.Send(plugin.copy(), handle, data.copy()))
             return STATUS_OK
         }
@@ -1410,6 +1441,7 @@ impl AsyncIo {
         if not self.ops[handle].socket or self.ops[handle].ended {
             return STATUS_BAD_HANDLE
         }
+        if not self.reserve_send(plugin, data.len()) { return STATUS_DENIED }
         self.submit(handle, Submission.Send(data.copy()))
         return STATUS_OK
     }
@@ -1451,6 +1483,19 @@ impl AsyncIo {
     // Lets go of an operation, and of what it waits on.
     fn end(mut self, handle: u64) {
         if let op = self.ops.remove(handle) {
+            if self.holding {
+                for i in 0..self.held.len() {
+                    if self.held[i].0 == handle {
+                        let bytes = match self.held[i].1 {
+                            Submission.Send(data) => data.len(),
+                            _ => continue,
+                        }
+                        self.forget_send(op.plugin, bytes)
+                    }
+                }
+                self.held.retain(|entry| entry.0 != handle)
+                return
+            }
             if not op.ended {
                 if let cancel = op.cancel {
                     var signal = cancel.copy()
@@ -1490,6 +1535,7 @@ impl AsyncIo {
     pub fn stop(mut self) {
         self.cancel_all(none)
         self.held.clear()
+        self.deferred.clear()
         if let t = mut self.to {
             var stopped = Receiver<bool>()
             t.send(Command.Stop(stopped.sender()))
@@ -1501,6 +1547,7 @@ impl AsyncIo {
     /// Drops every operation `plugin` has, as it unloads.
     pub fn drop_plugin(mut self, plugin: String) {
         self.cancel_all(some(plugin.copy()))
+        _ = self.deferred.remove(plugin.copy())
         if id_problem(plugin) != none {
             return
         }
@@ -1559,7 +1606,13 @@ impl AsyncIo {
                         self.start_socket(h, plugin, cb, k, address)
                     }
                 },
-                Ask.Send(plugin, h, data) => _ = self.send(mut direct, plugin, h, data),
+                Ask.Send(plugin, h, data) => {
+                    if self.owned(plugin, h) == STATUS_OK and self.ops[h].socket and not self.ops[h].ended {
+                        self.submit(h, Submission.Send(data.copy()))
+                    } else if self.holding {
+                        self.forget_send(plugin, data.len())
+                    }
+                },
                 Ask.Cancel(plugin, h) => _ = self.cancel(mut direct, plugin, h),
             }
         }

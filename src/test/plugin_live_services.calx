@@ -6,6 +6,7 @@
 /// there, and drops what a player who wasn't taken over had (CAL-1570).
 module test.plugin_live_services
 
+import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, SCOPE_REGION}
@@ -14,6 +15,7 @@ import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
+import plugin.services.{Firing, Follows}
 import server.i18n.{Locale}
 import server.handoff.{HandedServer, Received, from_blob}
 import server.link.{Link}
@@ -24,7 +26,7 @@ import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
-import test.play.{plugin_carry_new, plugin_carry_old, plugin_io_replay, plugin_save_replay, plugin_service_session}
+import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_io_replay, plugin_save_replay, plugin_service_session}
 
 const NOTES: str = #"
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
@@ -321,6 +323,8 @@ fn called(token: u64, kind: u32, target: u64, step: mut i32) ! AbiError {
         for p in try ctx.server_players() {
             try ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, u32.wrap(target) + 900, [], 0)
         }
+    } else if target == 7 or target == 8 {
+        try ctx.log(LOG_LEVEL_INFO, "deferred {target} kept {kept}")
     } else {
         try ctx.log(LOG_LEVEL_INFO, "task kept {kept}")
     }
@@ -407,13 +411,13 @@ fn lines(host: mut PluginHost) -> List<String> {
 
 // A hot restart between two processes (CAL-1570): the old one writes its handoff, and the new one
 // loads the plugin with what that carried and takes Steve over, but not Alex.
-fn carry(base: own Settings, dir: String, new: bool) {
+fn carry(base: own Settings, dir: String, mode: String) {
     var settings = base
     settings.dir = join(settings.dir.copy(), "carry-only")
     settings.trusted = ["carry"]
     settings.universe = join(dir.copy(), "carry")
     let blob = join(dir.copy(), "carry.blob")
-    if not new {
+    if mode == "carry-old" {
         let (host, handed) = plugin_carry_old(PluginHost.start(settings, []))
         var old = host
         let logs = lines(mut old)
@@ -429,6 +433,27 @@ fn carry(base: own Settings, dir: String, new: bool) {
     let Received.Handed(handed) = from_blob(bytes) else panic("the handoff didn't read")
     settings.carried = plugins_carried(handed)!
     assert(settings.carried != none, "nothing carried")
+    if mode == "carry-config" or mode == "carry-disconnect" {
+        settings.probation = true
+        if let c = mut settings.carried {
+            for callback in [7u32, 8u32] {
+                c.due.push(Firing { plugin: "carry", id: u64(callback), follows: Follows.Player(handed.players[0].profile.id), callback: callback, captures: [] })
+            }
+        }
+        let disconnect = mode == "carry-disconnect"
+        let (taken, _) = plugin_carry_new(PluginHost.start(settings, []), handed, true, disconnect)
+        var configured = taken
+        var fired = List<String>()
+        for line in lines(mut configured) {
+            if line.starts_with("carry: deferred") { fired.push(line.copy()) }
+        }
+        if disconnect {
+            assert(fired.is_empty(), "{fired}")
+        } else {
+            assert(fired == [String("carry: deferred 7 kept 1"), "carry: deferred 8 kept 1"], "{fired}")
+        }
+        return
+    }
     let (host, owners) = plugin_carry_new(PluginHost.start(settings, []), handed)
     var new_host = host
     let logs = lines(mut new_host)
@@ -482,7 +507,7 @@ fn pending(base: own Settings, dir: String, mode: String) {
     let blob = join(dir.copy(), "pending.blob")
     let reference = join(dir.copy(), "pending.draws")
     let log = join(dir.copy(), "pending.inputs")
-    let id = Uuid.new(10, 20)
+    let id = GameProfile.offline("Steve").id
     let world = Snapshot { players: [(AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, id, 0)] }
     if mode == "pending-old" or mode == "pending-resume" {
         make_dir_all(join(settings.dir.copy(), "pending/files"))!
@@ -581,10 +606,63 @@ fn pending(base: own Settings, dir: String, mode: String) {
     }
 }
 
+fn adoption(base: own Settings, dir: String, mode: String) {
+    var settings = base
+    let replay = mode.ends_with("replay")
+    let io = mode.starts_with("adopt-io")
+    let plugin = if io { String("pending") } else { String("carry") }
+    settings.dir = join(settings.dir.copy(), "{plugin}-only")
+    settings.trusted = [plugin.copy()]
+    settings.game_time = 5000
+    let file = join(settings.dir.copy(), "pending/files/log")
+    var restart: HandedServer? = none
+    if not replay {
+        let Received.Handed(original) = from_blob(read(join(dir.copy(), "carry.blob"))!) else panic("handoff")
+        var handed = original
+        if io {
+            let Received.Handed(work) = from_blob(read(join(dir.copy(), "pending.blob"))!) else panic("pending handoff")
+            handed.plugins = work.plugins
+            write_text(file.copy(), "")!
+        }
+        settings.carried = plugins_carried(handed)!
+        settings.probation = true
+        restart = some(handed)
+    }
+    let log = join(dir.copy(), "{plugin}.adoption")
+    var child = plugin_adoption(settings, restart, log)
+    let seen = lines(mut child)
+    let state = child.carry_services()!
+    if io {
+        var done = 0
+        var due = 0
+        for line in seen {
+            if line == "pending: done 6" { done += 1 }
+            if line.starts_with("pending: due ") { due += 1 }
+        }
+        assert(done == 1 and due == 1 and read(file)! == [66u8], "{seen}")
+    } else {
+        assert(seen.contains("carry: load kept") and seen.contains("carry: unload mail"), "{seen}")
+        assert(state.sessions.len() == 2, "Alex's session survived rejection")
+    }
+    let trace = "{log}.trace"
+    if replay {
+        assert(read(trace)! == "{seen}".to_bytes(), "different callbacks: {seen}")
+        assert(read("{log}.state")! == state.encode(), "different carried state")
+    } else {
+        write_text(trace, "{seen}")!
+        write("{log}.state", state.encode())!
+    }
+    child.shutdown()
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode.starts_with("adopt-") {
+            adoption(settings, dir, mode)
+            return
+        }
         if mode.starts_with("pending-") {
             pending(settings, dir, mode)
             return
@@ -635,7 +713,7 @@ fn exercise(dir: String) {
             return
         }
         if mode.starts_with("carry") {
-            carry(settings, dir, mode == "carry-new")
+            carry(settings, dir, mode)
             return
         }
         let hot = mode.starts_with("hot")
@@ -756,6 +834,12 @@ pub fn main() {
     if os() != "windows" {
         modes.push("carry-old")
         modes.push("carry-new")
+        modes.push("carry-config")
+        modes.push("carry-disconnect")
+        modes.push("adopt-record")
+        modes.push("adopt-replay")
+        modes.push("adopt-io-record")
+        modes.push("adopt-io-replay")
     }
     for mode in modes {
         let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!
