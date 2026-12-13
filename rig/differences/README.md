@@ -59,6 +59,7 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`properties-on-windows.md`](properties-on-windows.md) | platform | server.properties ends its lines with `\n` on Windows, and its date names the zone by its offset there |
 | [`properties-range-percentage.md`](properties-range-percentage.md) | bug | A server.properties `entity-broadcast-range-percentage` that isn't a number is the default, instead of stopping the server |
 | [`properties-whitelist-default.md`](properties-whitelist-default.md) | feature | `white-list` in server.properties defaults to `false`, so fresh servers let players join without editing `whitelist.json` first |
+| [`query-local-host.md`](query-local-host.md) | platform | Query `hostip` reads an IPv4-mapped name service answer as IPv4 when `server-ip` is empty |
 | [`save-pending-light.md`](save-pending-light.md) | bug | Chunk saves include pending light changes from earlier block edits |
 | [`snbt-depth.md`](snbt-depth.md) | bug | Deeply nested SNBT is rejected at depth 512, instead of overflowing the stack |
 | [`text-filtering-player-safety.md`](text-filtering-player-safety.md) | platform | Microsoft Player Safety text filter (`text-filtering-version=1`) is not ported, and HTTPS handshake shares the connect timeout |
