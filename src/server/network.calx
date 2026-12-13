@@ -18676,18 +18676,6 @@ impl Network {
         return said
     }
 
-    fn break_items(self, result: EventOutcome) -> List<Tag?>? {
-        var stacks = List<Tag?>()
-        let Tag.List(tags) = result.field("drops") ?? Tag.End else return some(stacks)
-        let codecs = self.items else return none
-        for tag in tags {
-            let stack = codecs.stack(tag, false) else return none
-            if not self.can_drop(stack) { return none }
-            stacks.push(some(stack))
-        }
-        return some(stacks)
-    }
-
     fn break_event(mut self, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards) -> EventOutcome {
         let lent = self.lend_player(con)
         if not lent { return EventOutcome() }
@@ -74878,6 +74866,11 @@ impl Network {
                 let result = self.break_event(mut con, x, y, z, state, rewards)
                 if result.cancelled {
                     self.end_mined(d, staged, false)
+                    // A second STOP can finish a dig its first STOP left ticking.
+                    let dig = con.player.digging
+                    if dig.delayed and dig.delayed_x == x and dig.delayed_y == y and dig.delayed_z == z {
+                        con.player.digging.delayed = false
+                    }
                     if delayed {
                         self.destruction(d, con.player.entity_id, x, y, z, -1)
                         self.send_block(mut con, f, x, y, z)
@@ -74889,7 +74882,13 @@ impl Network {
                     let xp = if let Tag.Int(amount) = result.field("xp") ?? Tag.End { amount.max(0) } else { 0 }
                     if xp != rewards.xp { changes.xp = some(xp) }
                 }
-                if result.changed("drops") { changes.items = self.break_items(result) }
+                if result.changed("drops") {
+                    if let Tag.List(tags) = result.field("drops") ?? Tag.End {
+                        var stacks = List<Tag?>()
+                        for tag in tags { stacks.push(some(tag.copy())) }
+                        changes.items = some(stacks)
+                    }
+                }
                 if changes.items != none or changes.xp != none { edits = some(changes) }
                 self.end_mined(d, staged, true)
                 self.levels[d].commit_mined(searches)
@@ -74929,6 +74928,10 @@ impl Network {
         let block = f.block(state)
         let instabuild = con.player.abilities.instabuild
         let first = if edits != none { self.levels[d].dropped.len() } else { 0usize }
+        // Container unpacking and removal have a map loan. Direct survival
+        // drops after release have only a pre-existing outer loan, if any.
+        let outer_maps = self.levels[d].mining_maps
+        if preview { self.levels[d].mining_maps = true }
         // `ShulkerBoxBlock.playerWillDestroy`: one that isn't dropped whole, as one that holds
         // something broken by a player who builds instantly is, has its loot made for the player
         // first, `unpackLootTable(player)` (CAL-465), so it drops it. Whether it holds something
@@ -75095,7 +75098,13 @@ impl Network {
         }
         self.take_back_entity(d)
         self.maps_release(d, lent_maps)
-        if preview and not changed { return false }
+        if preview { self.levels[d].mining_maps = outer_maps }
+        if preview and not changed {
+            // Removing the partner in playerWillDestroy can already have
+            // replaced the target with its fluid through a shape update.
+            let left = self.levels[d].state_here(x, y, z) else return false
+            if left == as_broken or left != f.legacy_block(as_broken) { return false }
+        }
         if let edit = edits {
             self.levels[d].omit_mining_rewards(first, edit.items != none, edit.xp != none)
             if instabuild or not correct { self.emit_break_edits(d, x, y, z, edit) }
