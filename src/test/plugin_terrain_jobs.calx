@@ -1,24 +1,40 @@
 /// Native terrain through region IO, the scheduler, GenWorker, decoration and finish.
 module test.plugin_terrain_jobs
 
+import auth.services.{Services}
+import chat.chat_type.{load_chat_types}
+import chat.component.{Component}
 import pack.data.{Data}
-import pack.vanilla.{vanilla_jar}
+import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.loader.{Notice, PluginHost, Settings}
 import registry.registries.{Registries}
+import rig.nbt.{load_language}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, prepare, proto_of}
+import server.chunks.{Next}
+import server.configuration.{Configuration}
+import server.level.{Level}
+import server.link.{Link}
 import server.log.{Entry}
-import server.play.{block_states}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.play.{World, block_states}
+import server.properties.{ServerProperties}
+import server.status.{ServerStatus}
 import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Event, Net}
 import std.process.{Command, current_exe, which}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
+import storage.world_gen.{WorldGenSettings}
 import world.chunk.{BlockStates, Chunk}
+import world.light.{LightStates}
+import world.modes.{GameType}
 import world.pos.{ChunkPos}
+import worldgen.flat_gen.{FlatGen}
 import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider}
 
 const PROVIDER: str = #"
@@ -87,6 +103,7 @@ struct Ordered {
     reverse: bool
     ready: Shared<Receiver<bool>>
     committed: Shared<Receiver<bool>>
+    owner_gate: bool = false
 }
 
 impl TerrainProvider for Ordered {
@@ -100,7 +117,7 @@ impl TerrainProvider for Ordered {
             let keep = rx.sender()
             var signal = self.ready.value.sender()
             signal.send(true)
-            assert(unsafe { rx.wait_for(30000000000u64) } == some(true), "X=8 did not finish first")
+            assert(unsafe { rx.wait_for(30000000000u64) } == some(true), "missing release")
             _ = keep
         }
         let ok_call = self.inner.value.replace(x, z, states, mut chunk)
@@ -108,12 +125,96 @@ impl TerrainProvider for Ordered {
             var signal = self.ready.value.sender()
             signal.send(true)
         }
-        if z == 0 and x == 8 and self.reverse {
+        if z == 0 and x == 8 and self.reverse and not self.owner_gate {
             var signal = self.committed.value.sender()
             signal.send(ok_call)
         }
         return ok_call
     }
+}
+
+// In the serial case the owner polls after the fault, in the parallel case
+// before it. X=8 and X=16 belong to the next dispatch in both cases.
+fn level_batches(dir: String, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32, spawn: bool) {
+    var both = settings.copy()
+    let path = "{dir}/level-{workers}-{spawn}"
+    make_dir_all(path.copy())!
+    both.cache = "{path}/cache"
+    both.trusted_source.push("valley")
+    both.fault_limit = 1
+    var host = PluginHost.before_packs(both)
+    host.bind_registries(regs)
+    let chain = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
+    let net = Net.new()!
+    var flat = setup.copy()
+    flat.flat = some(FlatGen { layers: [1] })
+    var jobs = ChunkJobs.new(path, ctx.copy(), some(flat.copy()), net.waker()!, workers, false)
+    var ready = Receiver<bool>()
+    let keep = ready.sender()
+    let release = Receiver<bool>()
+    var go = release.sender()
+    jobs.bind_terrain(TerrainHook.new(Ordered { inner: chain, reverse: workers > 1, ready: Shared(ready.share()), committed: Shared(release.share()), owner_gate: true }))
+    var level = Level.new(4, 4)
+    level.open(some(jobs), ctx.copy(), some(flat))
+    level.serve(7)
+    let center = ChunkPos { x: 0, z: 0 }
+    assert(level.next(center, false) == Next.Stop, "first region lookup")
+    level.dispatch()
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    while level.chunks_away() != 0 {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "region read stalled")
+        net.poll(100, mut events)
+        var pending = level.take_done()
+        while let done = pending.pop_first() {
+            if let Done.Region(pos, io, bits) = done { _ = level.read_region(pos, io, bits) }
+        }
+    }
+    if spawn {
+        level.ask_spawn()
+    } else {
+        assert(level.next(center, false) == Next.Skip, "first read")
+        level.dispatch()
+    }
+    assert(unsafe { ready.wait_for(30000000000u64) } == some(true), "missing fault gate")
+    _ = keep
+    host.new_tick()
+    _ = host.take_notices()
+    for x in [8, 16] { assert(level.next(ChunkPos { x: x, z: 0 }, false) == Next.Skip, "next read") }
+    level.dispatch()
+    assert(level.waiting_terrain() and host.plugins[0].enabled, "dispatch joined previous wave")
+    go.send(true)
+    var received = 0
+    while received != 3 {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 90000000000, "level stalled")
+        net.poll(100, mut events)
+        var pending = level.take_done()
+        host.collect_terrain()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Spawn(_, _) => {
+                    assert(spawn and received == 0, "spawn crossed batch")
+                    received += 1
+                },
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    let Loaded.Saved(s) = loaded else panic("missing level chunk")
+                    let marker = if pos.x == 0 { 0u32 } else { 3u32 }
+                    assert(s.chunk.value.block(0, 304, 0) == marker, "wrong provider at {pos}")
+                    received += 1
+                },
+                _ => {},
+            }
+        }
+        level.dispatch()
+    }
+    assert(not host.plugins[0].enabled and host.plugins[0].guard.faults == 1 and host.plugins[1].guard.calls == 51, "wrong successor boundary")
+    level.close_chunks(true)
+    while level.chunks_closing() != 0 {
+        net.poll(100, mut events)
+        var pending = level.take_done()
+        while let done = pending.pop_first() { if let Done.Drained = done { level.drained() } }
+    }
+    host.shutdown()
 }
 
 fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool) -> Map<i32, Chunk> {
@@ -224,6 +325,173 @@ fn provider(dir: String, id: str, source: String) {
     write_text("{folder}/{id}.calx", source.copy())!
 }
 
+struct Blocked {
+    inner: Shared<TerrainHook>
+    hold: Shared<Receiver<bool>>
+    ready: Shared<Receiver<ChunkPos>>
+    release: Shared<Receiver<bool>>
+}
+
+impl TerrainProvider for Blocked {
+    fn batch(self, opening: bool) { self.inner.value.batch(opening) }
+    fn draining(self) -> bool { return self.inner.value.draining() }
+    fn active(self) -> bool { return true }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool {
+        var hold = self.hold.value.share()
+        if hold.next() != none {
+            var signal = self.ready.value.sender()
+            signal.send(ChunkPos { x: x, z: z })
+            var release = self.release.value.share()
+            assert(unsafe { release.wait_for(30000000000u64) } == some(true), "callback stranded")
+        }
+        return self.inner.value.replace(x, z, states, mut chunk)
+    }
+}
+
+fn shutdown_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: own Shared<TerrainHook>) {
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, 2, false)
+    let hold = Receiver<bool>()
+    var tokens = hold.sender()
+    tokens.send(true)
+    tokens.send(true)
+    var ready = Receiver<ChunkPos>()
+    let keep = ready.sender()
+    let release = Receiver<bool>()
+    var go = release.sender()
+    jobs.bind_terrain(TerrainHook.new(Blocked { inner: hook, hold: Shared(hold.share()), ready: Shared(ready.share()), release: Shared(release.share()) }))
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    var held = List<ChunkPos>()
+    for _ in 0..2 { held.push(unsafe { ready.wait_for(30000000000u64) }!) }
+    _ = keep
+    var fence = jobs.pause_terrain(true)!
+    go.send(true)
+    assert(unsafe { fence.wait_for(20000000u64) } == none, "shutdown passed queued waiter")
+    go.send(true)
+    assert(unsafe { fence.wait_for(30000000000u64) } == some(true), "shutdown deadlock")
+    host.shutdown()
+    jobs.close()
+    _ = finish(net, mut jobs, 0, false)
+    var region = RegionStorage.new(dir, false)
+    var lines = List<Entry>()
+    let light = LightStates.with_table(some(ctx.table.copy()))
+    for pos in held {
+        let read = region.read_chunk(pos, mut lines)
+        let proto = proto_of(pos, read, ctx, light, mut lines)
+        assert(proto.chunk != none and proto.chunk!.value.block(0, 304, 0) == 2, "shutdown parked vanilla at {pos}")
+    }
+    region.close()!
+}
+
+fn withdraw_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: own Shared<TerrainHook>, shared: bool) {
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, 3, false)
+    var ready = Receiver<bool>()
+    let keep = ready.sender()
+    let release = Receiver<bool>()
+    var go = release.sender()
+    jobs.bind_terrain(TerrainHook.new(Ordered { inner: hook, reverse: true, ready: Shared(ready.share()), committed: Shared(release.share()), owner_gate: true }))
+    let pos = ChunkPos { x: 0, z: 0 }
+    let before = host.plugins[0].guard.faults
+    jobs.ask_chunk(pos)
+    if shared { jobs.ask_chunk(ChunkPos { x: 1, z: 0 }) }
+    assert(unsafe { ready.wait_for(30000000000u64) } == some(true), "missing running job")
+    _ = keep
+    jobs.drop_chunk(pos)
+    // A FIFO marker from the generator proves Drop was processed.
+    jobs.refs_saved(ChunkPos { x: 100, z: 0 })
+    let start = unsafe { Instant.now() }
+    var events = List<Event>()
+    var marker = false
+    while not marker {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "withdrawal stalled")
+        net.poll(100, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() { if let Done.RefsSaved(_, _) = done { marker = true } }
+    }
+    host.new_tick()
+    assert(jobs.terrain_pending() and jobs.draining_terrain(), "withdrawn before worker fence")
+    if shared {
+        // Pause while a neighbour still needs the withdrawn chunk. A failed
+        // handoff must resume its unfinished work with the original provider.
+        var fence = jobs.pause_terrain(true)!
+        go.send(true)
+        assert(unsafe { fence.wait_for(30000000000u64) } == some(true), "handoff fence stalled")
+        host.prepare_unload()
+        host.resume_services()
+        _ = jobs.pause_terrain(false)
+        let chunks = finish(net, mut jobs, 1, false)
+        assert(chunks[1].block(0, 304, 0) == 2, "lost shared dependency or provider on resume")
+        host.collect_terrain()
+        assert(host.plugins[0].guard.faults == before + 1, "retried shared fault")
+        return
+    }
+    go.send(true)
+    while jobs.terrain_pending() {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "worker fence stalled")
+        net.poll(100, mut events)
+        _ = jobs.take_done()
+    }
+    host.collect_terrain()
+    assert(not jobs.draining_terrain() and host.plugins[0].guard.faults == before + 1, "lost withdrawn fault")
+    jobs.close()
+    _ = finish(net, mut jobs, 0, false)
+}
+
+fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own PluginHost, live: bool) {
+    let lang = load_language()!
+    let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!), regs.value)!
+    let props = ServerProperties.defaults()
+    let gen = WorldGenSettings.new_world(setup.seed, false, "minecraft:flat")
+    var world = World.load(props, setup.seed, regs, types, gen.dimensions, setup.data, Shared(lang.copy()))!
+    world.set_data(setup.data!)
+    world.settings.chunk_workers = 3
+    let context = world.dims[0].context.copy()!
+    assert(world.dims[0].gen == none and world.dims[0].place_gen != none, "not uniform flat")
+    let net = Net.new()!
+    let login = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
+    let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
+    let config = Configuration.new("calcite", [], [], regs.value, [none])
+    var server = Network.new(Link.live(net), status, login, lang, Services.offline(), config, world)
+    server.install_plugins(host)
+    let data = LevelData.new_world("world", GameType.Survival, props.difficulty, false, DataPacks { enabled: ["vanilla"], disabled: [] }, VANILLA_FEATURES)
+    server.set_level(some(data), "world", "calcite")
+    server.set_world_gen(gen.write(), false)
+    make_dir_all(dir.copy())!
+    server.open_world(["{dir}/region"])
+    server.open_entities(["{dir}/entities", "{dir}/nether", "{dir}/end"])
+    assert(server.spawn_chosen() != live, "flat spawn skipped provider or lost fast path")
+    if live {
+        // No tick or outer event loop between the faulting spawn search and
+        // this synchronous command. The managed pass must settle it itself.
+        server.rcon("forceload add 512 0")
+        server.rcon("execute positioned 512 100 0 positioned over world_surface run seed")
+        let reply = server.rcon_reply()
+        assert(reply.contains("{setup.seed}") and not server.driver!.host.plugins[0].enabled, "managed read failed: {reply}")
+        assert(server.driver!.host.plugins[0].guard.faults == 25, "unexpected flat spawn batch")
+    }
+    server.halt()
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    while server.saves_away() != 0 or server.closing() != 0 {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "flat shutdown stalled")
+        net.poll(100, mut events)
+        for e in events { _ = server.handle(e, 0) }
+    }
+    if live {
+        var region = RegionStorage.new("{dir}/region", false)
+        let pos = ChunkPos { x: 32, z: 0 }
+        var lines = List<Entry>()
+        let read = region.read_chunk(pos, mut lines)
+        let Loaded.Saved(saved) = prepare(pos, read, context, LightStates.with_table(some(context.table.copy())), mut lines) else panic("missing full flat chunk")
+        assert(saved.chunk.value.block(0, 304, 0) == 3, "uniform ground replaced the provider's chunk")
+        region.close()!
+    }
+}
+
 fn exercise(dir: String, calx: String) {
     let loaded = load_vanilla()!
     let regs = Shared(loaded.registries)
@@ -309,9 +577,32 @@ fn exercise(dir: String, calx: String) {
     let stale = generate("{dir}/stale", setup, ctx, some(hook), 3)
     same(stale, vanilla)
 
+    var stop = settings.copy()
+    stop.cache = "{dir}/stop-cache"
+    var stopping = PluginHost.before_packs(stop)
+    stopping.bind_registries(regs)
+    let failing = stopping.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
+    withdraw_batch("{dir}/withdraw", setup, ctx, mut stopping, failing.copy(), false)
+    withdraw_batch("{dir}/shared", setup, ctx, mut stopping, failing, true)
+    let active = stopping.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    shutdown_batch("{dir}/shutdown", setup, ctx, mut stopping, active)
+
+    provider(dir, "valley", source.replace("world == 2", "world != 2").replace("data[0] = 2", "data[0] = 3"))
+    flat_server("{dir}/uniform", setup, regs, PluginHost.empty(), false)
+    var flat = settings.copy()
+    flat.cache = "{dir}/flat-cache"
+    flat.fault_limit = 1
+    flat.trusted_source.push("valley")
+    var live = PluginHost.before_packs(flat)
+    live.bind_registries(regs)
+    flat_server("{dir}/flat", setup, regs, live, true)
+
     // A fault must not retry the failed call on the runner-up. Subsequent
     // chunks use the promoted provider without rebuilding the generator.
-    provider(dir, "valley", source.replace("world == 2", "world == 1").replace("data[0] = 2", "data[0] = 3"))
+    for workers in [1, 3] {
+        level_batches(dir, setup, ctx, settings, regs, type_id, workers, false)
+        level_batches(dir, setup, ctx, settings, regs, type_id, workers, true)
+    }
     let concurrent = mixed(dir, setup, ctx, settings.copy(), regs, type_id, 3)
     let serial = mixed(dir, setup, ctx, settings, regs, type_id, 1)
     for i in 0..6usize { same(serial[i], concurrent[i]) }
