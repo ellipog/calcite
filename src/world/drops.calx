@@ -11,17 +11,23 @@ import nbt.tag.{MAX_DEPTH, Tag}
 import random.source.{RandomSource}
 import random.taped.{TapedRandom}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
-import world.block_facts.{loot_table_blocks, loot_table_names, xp_range_blocks, xp_range_least, xp_range_most, xp_range_uniform}
+import world.block_facts.{xp_range_blocks, xp_range_least, xp_range_most, xp_range_uniform}
 import world.block_level.{BlockLevel}
 import world.digging.{java_int}
 import world.experience_orb.{orb_values}
-import world.loot.{Explored, ExploreAsk, Loot, LootParams, has_enchantment_of, item_filtered_value, modify_asking, random_sequence, roll_asking, ROLL_THROWN}
+import world.loot.{Explored, ExploreAsk, Loot, LootParams, SimpleBlockDrop, has_enchantment_of, item_filtered_value, modify_asking, random_sequence, roll_asking, ROLL_THROWN}
 import world.be_components.{collect_components, container_size, decorations_of, kind_of, randomizable, slots_of}
 import world.menu.{count_of, with_count}
 import world.random_sequences.{SequenceRandom}
 import worldgen.access.{BlockAccess}
-import worldgen.facts.{Facts}
+import worldgen.facts.{EXP_INFESTED, EXP_LIQUID, EXP_MOVING_PISTON, EXP_XP_RANGE, EXP_XP_SPECIAL, Facts}
 import worldgen.interval.{Thrown}
+
+pub enum SimpleDropOutcome {
+    Fallback,
+    Empty,
+    Item(String, i32),
+}
 
 /// What dropping asks of a level beyond its blocks.
 pub interface DropLevel {
@@ -63,6 +69,11 @@ pub interface DropLevel {
     /// environment attributes, and the entity `this` as `THIS_ENTITY` where there's one, as the
     /// network lent them it; nothing where it lent none.
     fn give_lent_loot(self, params: mut LootParams, this: i32?)
+    fn simple_block_drop(mut self, f: Facts, block: u32) -> SimpleBlockDrop?
+    fn roll_simple_explosion_drop(mut self, f: Facts, block: u32, radius: f32?) -> SimpleDropOutcome
+    fn draw_sequence_float(mut self, name: String) -> f32?
+    fn ensure_sequence(mut self, name: String) -> bool
+    fn draw_level_float(mut self) -> f32
 }
 
 /// `Block.dropResources(state, level, pos, blockEntity, breaker, tool)`: the stacks the block
@@ -128,6 +139,18 @@ pub fn checked_drops<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: m
 }
 
 // `get_drops`, with `EXPLOSION_RADIUS` where there's `radius`.
+pub fn simple_explosion_drop<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, radius: f32?) -> SimpleDropOutcome {
+    let block = f.block(state)
+    let ef = f.exp_flags(block)
+    if ef & (EXP_MOVING_PISTON | EXP_LIQUID) != 0 {
+        if ef & EXP_LIQUID != 0 {
+            return SimpleDropOutcome.Empty
+        }
+        return SimpleDropOutcome.Fallback
+    }
+    return level.roll_simple_explosion_drop(f, block, radius)
+}
+
 fn drops_of<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, block_entity: Tag?, this: i32?, tool: Tag?, radius: f32?) -> List<Tag?> {
     let actual = drop_state(f, level, state, x, y, z) else return List<Tag?>()
     return rolled_at(f, mut level, actual, (f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5), block_entity, this, tool, radius)
@@ -379,7 +402,11 @@ fn next_double<R: RandomSource>(random: mut R, min: f64, max: f64) -> f64 {
 /// the block's bottom, `spawnInfestation` (CAL-172).
 pub fn spawn_after_break<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, tool: Tag?, experience: bool) {
     let block = f.block(state)
-    if f.is_a(block, "InfestedBlock") {
+    let ef = f.exp_flags(block)
+    if ef & (EXP_INFESTED | EXP_XP_RANGE | EXP_XP_SPECIAL) == 0 {
+        return
+    }
+    if ef & EXP_INFESTED != 0 {
         if not level.drops_on() {
             return
         }
@@ -394,30 +421,34 @@ pub fn spawn_after_break<L: BlockAccess + BlockLevel + DropLevel + RandomSource>
     if not experience {
         return
     }
-    let ranges = xp_range_blocks()
-    for i in 0..ranges.len() {
-        if ranges[i] == f.template(block) {
-            let least = i32.wrap(xp_range_least()[i])
-            let most = i32.wrap(xp_range_most()[i])
-            // `UniformInt.sample`, `Mth.randomBetweenInclusive`; a `ConstantInt` draws nothing.
-            let sampled = if xp_range_uniform()[i] == 1u32 { level.next_int_below(most - least + 1) + least } else { least }
+    if ef & EXP_XP_RANGE != 0 {
+        let ranges = xp_range_blocks()
+        for i in 0..ranges.len() {
+            if ranges[i] == f.template(block) {
+                let least = i32.wrap(xp_range_least()[i])
+                let most = i32.wrap(xp_range_most()[i])
+                // `UniformInt.sample`, `Mth.randomBetweenInclusive`; a `ConstantInt` draws nothing.
+                let sampled = if xp_range_uniform()[i] == 1u32 { level.next_int_below(most - least + 1) + least } else { least }
+                try_drop_experience(f, mut level, x, y, z, tool, sampled)
+                return
+            }
+        }
+    }
+    if ef & EXP_XP_SPECIAL != 0 {
+        if f.is_a(block, "RedStoneOreBlock") {
+            let sampled = level.next_int_below(5) + 1
             try_drop_experience(f, mut level, x, y, z, tool, sampled)
             return
         }
-    }
-    if f.is_a(block, "RedStoneOreBlock") {
-        let sampled = level.next_int_below(5) + 1
-        try_drop_experience(f, mut level, x, y, z, tool, sampled)
-        return
-    }
-    if f.is_a(block, "SculkSensorBlock") or f.is_a(block, "SculkShriekerBlock") {
-        try_drop_experience(f, mut level, x, y, z, tool, 5)
-        return
-    }
-    if f.is_a(block, "SpawnerBlock") {
-        let first = level.next_int_below(15)
-        let second = level.next_int_below(15)
-        pop_experience(mut level, x, y, z, 15 + first + second)
+        if f.is_a(block, "SculkSensorBlock") or f.is_a(block, "SculkShriekerBlock") {
+            try_drop_experience(f, mut level, x, y, z, tool, 5)
+            return
+        }
+        if f.is_a(block, "SpawnerBlock") {
+            let first = level.next_int_below(15)
+            let second = level.next_int_below(15)
+            pop_experience(mut level, x, y, z, 15 + first + second)
+        }
     }
 }
 
@@ -496,20 +527,7 @@ pub fn pop_experience<L: DropLevel + RandomSource>(level: mut L, x: i32, y: i32,
 /// `getLootTable`: the block's loot table, `blocks/` and its name, or the one `loot_table_names`
 /// gives it, or none for one with none.
 pub fn loot_table_of(f: Facts, block: u32) -> String? {
-    let template = f.template(block)
-    let blocks = loot_table_blocks()
-    for i in 0..blocks.len() {
-        if blocks[i] == template {
-            let name = loot_table_names()[i]
-            if name == "" {
-                return none
-            }
-            return some(String(name))
-        }
-    }
-    let full = f.codec.blocks.name(template)
-    let colon = full.find(":") ?? 0
-    return some("{full[..colon]}:blocks/{full[colon + 1..]}")
+    return f.block_loot_table(block)
 }
 
 /// A block's clone with what its block entity, saved as `be`, holds (CAL-465): a banner's,

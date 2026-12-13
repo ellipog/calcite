@@ -8,7 +8,9 @@ module test.plugin_live_services
 
 import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
+import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import pack.repository.{Setup}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, SCOPE_REGION}
 import plugin.async_io.{Completion, MemoryTape}
 import plugin.bundle.{native_ext}
@@ -16,17 +18,254 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
 import plugin.services.{Firing, Follows, Scheduler}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundClientTickEnd, ServerboundCommandSuggestion}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import server.access.{Access}
 import server.i18n.{Locale}
+import server.log.{Entry}
 import server.handoff.{HandedServer, Received, from_blob}
 import server.link.{Link}
 import server.restart.{plugins_carried}
+import std.crypto.{RsaKey}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, glob, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
-import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_io_replay, plugin_save_replay, plugin_service_session}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
+import world.advancements.{Advancement, Advancements}
+import world.pos.{BlockPos}
+
+const ALPHA: str = #"
+import calcite.{GlobalCtx}
+import calcite.kit.{command_spec}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = GlobalCtx { token: token }.command_register(command_spec(["marker"], [], -1, "", "global"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = (token, kind, target, len)
+    return -1
+}
+"#
+
+fn command_source() -> str {
+    return #"
+import calcite.{AsyncOp, BlockPos, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO, Player, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.kit
+import calcite.kit.{CommandInput, FileOp, Request, Source, arg_player, arg_spec, arg_text, arg_value, command_spec, parser_of, suggest, to_bytes}
+import std.bytes
+import std.env.{variable}
+import std.nbt.{Tag}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    let mode = variable("CALCITE_LIVE_SESSION") ?? String()
+    if mode.starts_with("provider") or mode == "plans" or mode == "help" {
+        _ = ctx.provider_claim(PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0)!
+    }
+    if mode == "plans" {
+        ctx.permission_register("routes.open", 0)!
+        ctx.permission_register("routes.closed", 5)!
+        _ = ctx.command_register(command_spec(["openroute"], [], -1, "routes.open", "region"))!
+        _ = ctx.command_register(command_spec(["closedroute"], [], -1, "routes.closed", "region"))!
+        _ = ctx.command_register(command_spec(["marker"], [], -1, "", "global"))!
+        let any = arg_spec("target", "entity", LinkedMap<String, Tag>(), false)
+        let (kind, flags) = parser_of("Player")
+        _ = ctx.command_register(command_spec(["identify"], [any, arg_spec("viewer", kind, flags, false)], -1, "", "region"))!
+    }
+    ctx.permission_register("routes.use", 2)!
+    if mode == "resources" {
+        var enchantment = LinkedMap<String, Tag>()
+        enchantment.insert("registry", Tag.String("minecraft:enchantment"))
+        _ = ctx.command_register(command_spec(["lookup"], [arg_spec("entry", "resource", enchantment, false)], -1, "routes.use", "region"))!
+    }
+    if mode == "commands" or mode == "provider" {
+        var item = LinkedMap<String, Tag>()
+        item.insert("registry", Tag.String(if mode == "provider" { "item" } else { "minecraft:item" }))
+        _ = ctx.command_register(command_spec(["lookup"], [arg_spec("entry", "resource", item, false)], -1, "routes.use", "region"))!
+        _ = ctx.command_register(command_spec(["replylocal"], [], -1, "", "region"))!
+        _ = ctx.command_register(command_spec(["replyglobal"], [], -1, "", "global"))!
+    }
+    let arg = arg_spec("destination", "word", LinkedMap<String, Tag>(), true)
+    _ = ctx.command_register(command_spec(["route"], [arg.copy()], -1, "routes.use", "region"))!
+    _ = ctx.command_register(command_spec(["list"], [arg], 0, "", "global"))!
+    _ = ctx.command_register(command_spec(["probe", "private"], [], -1, "", "region"))!
+    _ = ctx.command_register(command_spec(["probe"], [arg_spec("word", "word", LinkedMap<String, Tag>(), false)], -1, "", "global"))!
+    _ = ctx.command_register(command_spec(["mark"], [arg_spec("pos", "block_pos", LinkedMap<String, Tag>(), false)], -1, "", "global"))!
+    _ = ctx.command_register(command_spec(["turn"], [arg_spec("yaw", "angle", LinkedMap<String, Tag>(), false)], -1, "routes.use", "region"))!
+    let (parser, props) = parser_of("Player")
+    _ = ctx.command_register(command_spec(["visit"], [arg_spec("who", parser, props, false)], -1, "", "region"))!
+    let port = arg_spec("port", "integer", LinkedMap<String, Tag>(), false)
+    _ = ctx.command_register(command_spec(["fetch"], [port], 0, "routes.use", "region"))!
+    return 0
+}
+
+// Send the note to each player the callback can reach and log why it can't reach the others.
+fn fetched(ctx: RegionCtx, data: List<u8>) -> i32 {
+    let op = AsyncOp { raw: bytes.u64_le(data, 0) }
+    let r = kit.result(ctx, op)!
+    ctx.log(LOG_LEVEL_INFO, "completed {op.raw}")!
+    let text = if r.ok and r.data == String("note").to_bytes() { "note" } else { "wrong" }
+    for p in ctx.server_players()! {
+        let who = Player { raw: p.player }
+        let name = ctx.player_name(who)!
+        match ctx.player_location(who) {
+            ok(at) => {
+                ctx.player_send(who, to_bytes(Tag.String("fetched {text}")), false)!
+                ctx.log(LOG_LEVEL_INFO, "fetched {text} {name} {p.player} at {at.x} {at.y} {at.z}")!
+            },
+            err(e) => ctx.log(LOG_LEVEL_INFO, "fetched {text} {name} {p.player} denied {e.code}")!,
+        }
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    let ctx = RegionCtx { token: token }
+    let data = ctx.invocation_input()!
+    if target == 0 or data.len() != usize(len) { return -1 }
+    if kind == CALL_KIND_ASYNC { return fetched(ctx, data) }
+    if kind == CALL_KIND_PROVIDER {
+        if data[12..] == String("minecraft.command.gamemode.creative").to_bytes() and variable("CALCITE_LIVE_SESSION") == some(String("help")) {
+            ctx.invocation_output([0])!
+            return 0
+        }
+        let open = data[12..] == String("routes.open").to_bytes()
+        if not open and data[12..] != String("routes.closed").to_bytes() and data[12..] != String("routes.use").to_bytes() {
+            ctx.invocation_output([2])!
+            return 0
+        }
+        let p = Player { raw: bytes.u64_le(data, 4) }
+        let survival = ctx.player_game_mode(p)! == 0
+        ctx.invocation_output(if survival != open { [1u8] } else { [0u8] })!
+        return 0
+    }
+    if kind != CALL_KIND_COMMAND { return -2 }
+    let cmd = CommandInput.read(data)!
+    if cmd.command == "lookup" {
+        let entry = arg_text(cmd, "entry")! else return -13
+        ctx.command_reply(to_bytes(Tag.String("found {entry}")), false)!
+        return 0
+    }
+    if cmd.command == "replylocal" or cmd.command == "replyglobal" {
+        if cmd.command == "replylocal" { ctx.command_reply(to_bytes(Tag.String("first")), false)! }
+        var selector = LinkedMap<String, Tag>()
+        selector.insert("type", Tag.String("selector"))
+        selector.insert("selector", Tag.String("@q"))
+        var flags = LinkedMap<String, Tag>()
+        flags.insert("nbt", Tag.String("a"))
+        flags.insert("storage", Tag.String("rig:s"))
+        flags.insert("interpret", Tag.Byte(1))
+        flags.insert("plain", Tag.Byte(1))
+        var rejected = 0
+        for bad in [selector, flags] {
+            if let err(e) = ctx.command_reply(to_bytes(Tag.Compound(bad.copy())), true) {
+                if e.code == STATUS_BAD_ARGUMENT { rejected += 1 }
+            }
+        }
+        var hover = LinkedMap<String, Tag>()
+        hover.insert("action", Tag.String("show_item"))
+        hover.insert("id", Tag.String("routes:ticket"))
+        var styled = LinkedMap<String, Tag>()
+        styled.insert("text", Tag.String("{cmd.command} rejected {rejected}"))
+        styled.insert("color", Tag.String("green"))
+        styled.insert("hover_event", Tag.Compound(hover))
+        styled.insert("ignored", Tag.Byte(1))
+        let reply = to_bytes(Tag.Compound(styled))
+        if cmd.command == "replyglobal" {
+            GlobalCtx { token: token }.command_reply(reply, false)!
+        } else {
+            ctx.command_reply(reply, false)!
+        }
+        return 0
+    }
+    if cmd.command == "turn" {
+        let yaw = cmd.arg<f32>("yaw")! else return -12
+        ctx.command_reply(to_bytes(Tag.String("yaw {yaw}")), false)!
+        return 0
+    }
+    if cmd.command == "marker" {
+        GlobalCtx { token: token }.log(LOG_LEVEL_INFO, "scheduled marker")!
+        return 0
+    }
+    if cmd.command == "probe" and cmd.args.is_empty() {
+        ctx.command_reply(to_bytes(Tag.String("private player")), false)!
+        return 0
+    }
+    if cmd.command == "list" or cmd.command == "mark" or cmd.command == "probe" {
+        let who = match cmd.sender { Source.Console => "console", Source.Rcon => "rcon", Source.Player(_) => "player" }
+        let global = GlobalCtx { token: token }
+        if cmd.command == "probe" {
+            let word = arg_text(cmd, "word")! else return -11
+            global.command_reply(to_bytes(Tag.String("{who} {word}")), false)!
+        } else if cmd.command == "mark" {
+            let pos = cmd.arg<BlockPos>("pos")! else return -10
+            global.command_reply(to_bytes(Tag.String("{who} {pos.x} {pos.y} {pos.z}")), false)!
+        } else if cmd.suggest != none {
+            global.log(LOG_LEVEL_INFO, "suggest {who}")!
+            suggest(global, ["base"])!
+        } else {
+            global.log(LOG_LEVEL_INFO, "list {who}")!
+            global.command_reply(to_bytes(Tag.String("global {who}")), false)!
+        }
+        return 0
+    }
+    let player = cmd.sender.player() else return -3
+    let at = ctx.player_location(player)!
+    if cmd.command == "identify" {
+        let viewer = arg_player(cmd, "viewer")! else return -8
+        let found = match cmd.args[String("target")] {
+            Tag.Long(raw) => ctx.player_name(Player { raw: u64.wrap(raw) })!,
+            Tag.String(written) => written.copy(),
+            _ => return -9,
+        }
+        ctx.log(LOG_LEVEL_INFO, "{ctx.player_name(viewer)!} sees {found}")!
+        return 0
+    }
+    if cmd.command == "visit" {
+        let who = arg_player(cmd, "who")! else return -7
+        ctx.command_reply(to_bytes(Tag.String("{ctx.player_name(player)!} visits {ctx.player_name(who)!}")), false)!
+        return 0
+    }
+    if cmd.command == "openroute" or cmd.command == "closedroute" {
+        ctx.log(LOG_LEVEL_INFO, cmd.command.copy())!
+        ctx.command_reply(to_bytes(Tag.String("ran {cmd.command}")), false)!
+        return 0
+    }
+    if let (name, partial) = cmd.suggest {
+        if name != "destination" { return -4 }
+        suggest(ctx, ["{partial}y", "{partial}se"])!
+        return 0
+    }
+    if cmd.command == "fetch" {
+        let op = if let port = arg_value<i32>(cmd, "port")! {
+            kit.http(ctx, Request.get("http://127.0.0.1:{port}/note"), 1)!
+        } else {
+            kit.file(ctx, FileOp.Read, String("note"), [], 1)!
+        }
+        ctx.log(LOG_LEVEL_INFO, "fetch {player.raw} at {at.x} {at.y} {at.z}")!
+        ctx.log(LOG_LEVEL_INFO, "started {op.raw}")!
+        return 0
+    }
+    let word = arg_text(cmd, "destination")! else return -6
+    ctx.command_reply(to_bytes(Tag.String("route {word}")), word == "bad")!
+    return if word == "fault" { -5 } else { 0 }
+}
+"#
+}
 
 const NOTES: str = #"
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
@@ -389,7 +628,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
+    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "routes" { ", \"providers\", \"files\", \"net_http\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -527,6 +766,41 @@ fn carry(base: own Settings, dir: String, mode: String) {
         if line == "carry: task kept 1" { tasks += 1 }
     }
     assert(tasks == 1, "Steve's task: {logs}")
+}
+
+fn listed(host: mut PluginHost) -> (usize, List<String>) {
+    let logs = lines(mut host)
+    var count: usize = 0
+    for line in logs {
+        if line == "routes: list player" { count += 1 }
+    }
+    return (count, logs)
+}
+
+// A hot restart that drops `alpha` (CAL-1677): the old process loads alpha and routes, the new one
+// routes alone and takes Steve's connection over.
+fn command_carry(base: own Settings, dir: String, mode: String) {
+    var settings = base
+    settings.trusted = ["alpha", "routes"]
+    settings.universe = join(dir.copy(), "command-carry")
+    let blob = join(dir.copy(), "command-carry.blob")
+    if mode == "command-carry-old" {
+        settings.dir = join(settings.dir.copy(), "plans-only")
+        let (host, handed) = plugin_command_carry_old(PluginHost.start(settings, []))
+        var old = host
+        let (count, logs) = listed(mut old)
+        assert(count == 1, "old process: {logs}")
+        write(blob, handed.to_blob())!
+        return
+    }
+    settings.dir = join(settings.dir.copy(), "commands-only")
+    let Received.Handed(handed) = from_blob(read(blob)!) else panic("the handoff didn't read")
+    settings.carried = plugins_carried(handed)!
+    let host = PluginHost.start(settings, [])
+    assert(host.load_order == [String("routes")], "new process: {host.load_order}")
+    var taken = plugin_command_carry_new(host, handed)
+    let (count, logs) = listed(mut taken)
+    assert(count == 1, "new process: {logs}")
 }
 
 // No inherited sockets: take the actual format-8 bytes through the loader, player
@@ -714,10 +988,398 @@ fn adoption(base: own Settings, dir: String, mode: String) {
     child.shutdown()
 }
 
+fn command_functions(host: own PluginHost, dir: String) {
+    var v = load_vanilla_data()
+    v.world.functions.files.push((Identifier.parse("test:access")!, "openroute\nclosedroute\nfunction test:inner"))
+    v.world.functions.files.push((Identifier.parse("test:inner")!, "execute as Steve run routes:list\nexecute as Steve run probe private"))
+    v.world.functions.files.push((Identifier.parse("test:scheduled")!, "marker\nexecute run routes:marker"))
+    var logs = List<Entry>()
+    let reward = Advancement.of("test:reward", parse(#"{criteria:{done:{trigger:"minecraft:impossible"}},requirements:[["done"]],rewards:{function:"test:access"}}"#)!)
+    v.world.advancements = some(Shared(Advancements.made([reward], mut logs)))
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir.copy(), "command-world"), false)
+    server.set_access(Access.load(dir.copy(), false, mut logs))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    _ = answer(mut rig, "op Steve")
+    // A regional command rejected at parse time cannot run an execute modifier.
+    let rejected = String("execute summon minecraft:pig run route base")
+    rig.server.command(rejected.copy())
+    rig.tick()
+    let reply_rcon = answer(mut rig, rejected)
+    let pigs = answer(mut rig, "execute unless entity @e[type=pig]")
+    assert(pigs.contains("Test passed"), "rejected redirect: {reply_rcon}, pigs: {pigs}")
+    // At the pig, only the player argument should resolve to Steve. A mixed
+    // result also stays as written, even when it includes exactly one player.
+    _ = answer(mut rig, "execute at Steve run summon pig ~4 ~ ~ \{NoAI:1b\}")
+    for line in ["execute at @e[type=pig,limit=1] run identify @n @p", "identify @e[sort=nearest,limit=2] @p", "identify @n @p"] {
+        rig.send(steve, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    }
+    if let d = mut rig.server.driver {
+        let picked = lines(mut d.host)
+        assert(picked == [String("routes: Steve sees @n"), String("routes: Steve sees @e[sort=nearest,limit=2]"), String("routes: Steve sees Steve")], "entity arguments: {picked}")
+    }
+    // No votes from the login tree should authorize either inner command.
+    if let d = mut rig.server.driver { d.host.new_tick() }
+    for who in ["player", "rcon", "console"] {
+        for debug in [false, true] {
+            let command = if debug { String("debug function test:access") } else { String("function test:access") }
+            if who == "player" {
+                rig.send(steve, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+            } else if who == "rcon" {
+                let reply = answer(mut rig, command.copy())
+                assert(not reply.contains("global rcon"), reply)
+            } else {
+                rig.server.command(command.copy())
+                rig.tick()
+            }
+            if let d = mut rig.server.driver {
+                let ran = lines(mut d.host)
+                var expected = List<String>()
+                if who == "player" { expected.push("routes: closedroute") }
+                expected.push("routes: list {who}")
+                assert(ran == expected, "{who} {command}: {ran}")
+            }
+            if debug {
+                let paths = glob("{dir}/debug/debug-trace-*.txt")!
+                assert(paths.len() == 1)
+                let trace = read_text(paths[0].copy())!!
+                assert(trace.contains("[M] global {who}"), trace)
+                let probe = if who == "player" { String("private player") } else { "{who} private" }
+                assert(trace.contains("[M] {probe}"), trace)
+                assert(trace.contains("[M] ran closedroute") == (who == "player") and not trace.contains("[M] ran openroute"), trace)
+            }
+        }
+    }
+    // A reward has no player command to refresh the previous survival votes.
+    _ = answer(mut rig, "gamemode creative Steve")
+    let reply = answer(mut rig, "advancement grant Steve everything")
+    if let d = mut rig.server.driver {
+        let granted = lines(mut d.host)
+        assert(granted == [String("routes: openroute"), "routes: list player"], "reward grants: {granted} {reply}")
+    }
+    _ = answer(mut rig, "schedule function test:scheduled 2t")
+    _ = answer(mut rig, "alpha:marker")
+    assert(not rig.server.driver!.host.plugins[0].enabled)
+    if let d = mut rig.server.driver { _ = d.host.take_notices() }
+    rig.tick_n(2)
+    // The namespaced callback survives the index shift. The old bare marker belonged to alpha.
+    if let d = mut rig.server.driver {
+        let scheduled = lines(mut d.host)
+        assert(scheduled == [String("routes: scheduled marker")], "scheduled: {scheduled}")
+    }
+    // A sign needs the current vote, not the player's last command or join tree.
+    command_sign(mut rig, 0, "execute summon minecraft:cow run closedroute")
+    rig.console("gamemode survival Steve")
+    click_sign(mut rig, steve, 0, 1)
+    let granted = answer(mut rig, "execute if entity @e[type=cow]")
+    assert(granted == "Test passed. Count: 1", "granted sign: {granted}")
+    rig.console("gamemode creative Steve")
+    click_sign(mut rig, steve, 0, 2)
+    let revoked = answer(mut rig, "execute if entity @e[type=cow]")
+    assert(revoked == granted, "revoked sign: {revoked}")
+    if let d = mut rig.server.driver {
+        let seen = lines(mut d.host)
+        assert(seen == [String("routes: closedroute")], "sign callbacks: {seen}")
+    }
+    rig.console("kill @e[type=cow]")
+    let list = packet(ServerboundChatCommand { command: "routes:list" }, State.Play)
+    let ask = packet(ServerboundCommandSuggestion { request: 1, command: "/routes:list ba" }, State.Play)
+    rig.send(steve, list.copy())
+    rig.send(steve, ask.copy())
+    if let d = mut rig.server.driver {
+        let live = lines(mut d.host)
+        assert(live == [String("routes: list player"), String("routes: suggest player")], "live sender: {live}")
+    }
+    rig.tick() // Replenish the suggestion budget.
+    // Already queued commands run before Steve leaves the player list (D445).
+    // Both modifiers run once, but the closing session gets no plugin callbacks.
+    let pigs_before = answer(mut rig, "execute if entity @e[type=pig]")
+    let cows_before = answer(mut rig, "execute if entity @e[type=cow]")
+    assert(pigs_before == "Test passed. Count: 1" and cows_before == "Test failed", "before kick: {pigs_before}, {cows_before}")
+    let summoned = packet(ServerboundChatCommand { command: "execute summon minecraft:pig run routes:list" }, State.Play)
+    let control = packet(ServerboundChatCommand { command: "execute summon minecraft:cow run say queued" }, State.Play)
+    var burst = rig.clients[steve].codec.encode(packet(ServerboundChatCommand { command: "kick Steve" }, State.Play))!
+    burst.extend(rig.clients[steve].codec.encode(summoned)!)
+    burst.extend(rig.clients[steve].codec.encode(control)!)
+    burst.extend(rig.clients[steve].codec.encode(list)!)
+    burst.extend(rig.clients[steve].codec.encode(ask)!)
+    rig.net.write(rig.clients[steve].conn, burst)
+    for _ in 0..100 {
+        rig.wait_step()
+        if rig.clients[steve].closed { break }
+    }
+    assert(rig.clients[steve].closed, "Steve was not kicked")
+    if let d = mut rig.server.driver {
+        let stale = lines(mut d.host)
+        assert(stale.is_empty(), "callbacks after kick: {stale}")
+        assert(d.host.plugins[d.host.find("routes")!].guard.faults == 0)
+    }
+    let pigs_after = answer(mut rig, "execute if entity @e[type=pig]")
+    let cows_after = answer(mut rig, "execute if entity @e[type=cow]")
+    assert(pigs_after == "Test passed. Count: 2" and cows_after == "Test passed. Count: 1", "queued modifiers: {pigs_after}, {cows_after}")
+    stopped(mut rig)
+}
+
+fn command_sign(rig: mut Rig, x: i32, line: String) {
+    rig.console("setblock {x} -60 2 minecraft:oak_sign[rotation=8]\{front_text:\{messages:[\{text:\"Go\",click_event:\{action:\"run_command\",command:\"/{line}\"\}\},\"\",\"\",\"\"]\},allow_op_features:1b\}")
+}
+
+fn click_sign(rig: mut Rig, player: usize, x: i32, sequence: i32) {
+    rig.send(player, use_on(BlockPos { x: x, y: -60, z: 2 }, sequence))
+    rig.send(player, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+// Blocks and carts have no plugin sender. A sign uses its clicker's plugin grants.
+fn block_senders(host: own PluginHost, dir: String) {
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "senders-world"), false)
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Alex").id, 4)
+    server.set_access(access)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    let routes = rig.server.driver!.host.find("routes")!
+    var wrong = List<String>()
+    let regional = "execute summon minecraft:pig run route base"
+    let global = "execute summon minecraft:pig run routes:list"
+    // Control: an operator, who has `routes.use`, summons the pig and calls the plugin.
+    var calls = rig.server.driver!.host.plugins[routes].guard.calls
+    rig.send(alex, packet(ServerboundChatCommand { command: String(regional) }, State.Play))
+    rig.tick()
+    let op_pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    if op_pigs != "Test passed. Count: 1" or rig.server.driver!.host.plugins[routes].guard.calls != calls + 1 {
+        wrong.push("operator control: {op_pigs}, calls {calls} -> {rig.server.driver!.host.plugins[routes].guard.calls}")
+    }
+    _ = answer(mut rig, "kill @e[type=pig]")
+    // A command block, beside a vanilla-only control block.
+    calls = rig.server.driver!.host.plugins[routes].guard.calls
+    for (z, line) in [(4, regional), (6, global), (8, "execute summon minecraft:cow run say block")] {
+        rig.console("setblock 4 -60 {z} command_block\{Command:\"{line}\"\}")
+        rig.console("setblock 3 -60 {z} redstone_block")
+    }
+    rig.tick_n(4)
+    let block_pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    let block_cows = answer(mut rig, "execute if entity @e[type=cow]")
+    let block_calls = rig.server.driver!.host.plugins[routes].guard.calls
+    if not block_cows.contains("passed") {
+        wrong.push("command block control ran nothing: {block_cows}")
+    }
+    if block_pigs != "Test failed" {
+        wrong.push("command block summoned: {block_pigs}")
+    }
+    if block_calls != calls {
+        wrong.push("command block called back: {calls} -> {block_calls}")
+    }
+    _ = answer(mut rig, "kill @e[type=pig]")
+    _ = answer(mut rig, "kill @e[type=cow]")
+    // A command block minecart on a powered activator rail, beside a vanilla-only control cart.
+    calls = rig.server.driver!.host.plugins[routes].guard.calls
+    for (x, command) in [(10, regional), (12, global), (14, "execute summon minecraft:cow run say cart")] {
+        rig.console("setblock {x} -61 0 redstone_block")
+        rig.console("setblock {x} -60 0 activator_rail[powered=true]")
+        rig.console("summon command_block_minecart {x}.5 -59.5 0.5 \{Command:\"{command}\"\}")
+    }
+    rig.tick_n(8)
+    _ = answer(mut rig, "kill @e[type=command_block_minecart]")
+    let cart_pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    let cart_cows = answer(mut rig, "execute if entity @e[type=cow]")
+    let cart_calls = rig.server.driver!.host.plugins[routes].guard.calls
+    if not cart_cows.contains("passed") {
+        wrong.push("minecart control ran nothing: {cart_cows}")
+    }
+    if cart_pigs != "Test failed" {
+        wrong.push("minecart summoned: {cart_pigs}")
+    }
+    if cart_calls != calls {
+        wrong.push("minecart called back: {calls} -> {cart_calls}")
+    }
+    _ = answer(mut rig, "kill @e[type=pig]")
+    _ = answer(mut rig, "kill @e[type=cow]")
+    // Signs Steve clicks. He isn't an operator, so he hasn't `routes.use`; the control sign's
+    // vanilla command runs with the sign's own authority.
+    calls = rig.server.driver!.host.plugins[routes].guard.calls
+    command_sign(mut rig, 0, String(regional))
+    command_sign(mut rig, 1, "setblock 0 -60 5 minecraft:gold_block")
+    click_sign(mut rig, steve, 1, 1)
+    let gold = answer(mut rig, "execute if block 0 -60 5 minecraft:gold_block")
+    if not gold.contains("passed") {
+        wrong.push("sign control: {gold}")
+    }
+    click_sign(mut rig, steve, 0, 2)
+    let sign_pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    let sign_calls = rig.server.driver!.host.plugins[routes].guard.calls
+    if sign_pigs != "Test failed" {
+        wrong.push("sign summoned: {sign_pigs}")
+    }
+    if sign_calls != calls {
+        wrong.push("sign called back: {calls} -> {sign_calls}")
+    }
+    // The same sign accepts a click from a player with the grant.
+    click_sign(mut rig, alex, 0, 1)
+    let allowed = answer(mut rig, "execute if entity @e[type=pig]")
+    if allowed != "Test passed. Count: 1" or rig.server.driver!.host.plugins[routes].guard.calls != sign_calls + 1 {
+        wrong.push("operator sign: {allowed}, calls {sign_calls} -> {rig.server.driver!.host.plugins[routes].guard.calls}")
+    }
+    if let d = mut rig.server.driver {
+        let seen = callbacks(mut d.host)
+        if not seen.is_empty() { wrong.push("notices: {seen}") }
+    }
+    assert(wrong.is_empty(), "{wrong}")
+    stopped(mut rig)
+}
+
+// The plugin's logs and faults, without failing on a fault.
+fn callbacks(host: mut PluginHost) -> List<String> {
+    var out = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            out.push("{id}: {text}")
+        }
+        if let Notice.Faulted(f) = n {
+            out.push("{f.plugin} faulted: {f.message}")
+        }
+    }
+    return out
+}
+
+// Plugin commands in function lines and across a registry change mid-command. Every case is
+// recorded before the one assertion, so a single run shows all of them.
+fn gate_functions(host: own PluginHost, dir: String) {
+    var v = load_vanilla_data()
+    v.world.functions.files.push((Identifier.parse("test:regional")!, "scoreboard players add #lines gate 1\nexecute summon minecraft:pig run route base"))
+    v.world.functions.files.push((Identifier.parse("test:gate")!, "scoreboard players add #gate gate 1\nalpha:marker\nreturn 1"))
+    v.world.functions.files.push((Identifier.parse("test:open")!, "return 1"))
+    var logs = List<Entry>()
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir.copy(), "gate-world"), false)
+    server.set_access(Access.load(dir.copy(), false, mut logs))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+    _ = answer(mut rig, "scoreboard objectives add gate dummy")
+    var wrong = List<String>()
+    // Control: with no registry change, RCON's projection picks the global `probe <word>`.
+    let open = answer(mut rig, "execute if function test:open run probe private")
+    if open.split("rcon private").len() != 2 or open.contains("private player") {
+        wrong.push("control reply: {open}")
+    }
+    // A cached function line checks that its sender can run the plugin command before any execute
+    // modifier runs. Console and RCON can't run the regional `route`.
+    for who in ["rcon", "console"] {
+        for debug in [false, true] {
+            let command = if debug { String("debug function test:regional") } else { String("function test:regional") }
+            var reply = String()
+            if who == "rcon" {
+                reply = answer(mut rig, command.copy())
+            } else {
+                rig.server.command(command.copy())
+                rig.tick()
+            }
+            let pigs = answer(mut rig, "execute unless entity @e[type=pig]")
+            if not pigs.contains("Test passed") {
+                wrong.push("{who} {command} summoned a pig: {reply}")
+            }
+            _ = answer(mut rig, "kill @e[type=pig]")
+            if let d = mut rig.server.driver {
+                let ran = callbacks(mut d.host)
+                if not ran.is_empty() {
+                    wrong.push("{who} {command} called back: {ran}")
+                }
+            }
+        }
+    }
+    // Each call ran the function, so the cases above weren't skipped as unknown.
+    let lines_run = answer(mut rig, "scoreboard players get #lines gate")
+    if not lines_run.contains("has 4 ") {
+        wrong.push("test:regional runs: {lines_run}")
+    }
+    // Alpha faults inside the gate and unloads, which changes the registry before `probe private`
+    // runs. The reparse keeps RCON's projection, so the regional `probe private` literal can't
+    // take over from the global `probe <word>`, and `if function` doesn't run a second time.
+    let gated = answer(mut rig, "execute if function test:gate run probe private")
+    let runs = answer(mut rig, "scoreboard players get #gate gate")
+    if let d = mut rig.server.driver {
+        if d.host.plugins[d.host.find("alpha")!].enabled {
+            wrong.push("alpha still enabled")
+        }
+        let seen = callbacks(mut d.host)
+        for line in seen {
+            if line.starts_with("routes") {
+                wrong.push("gate called back: {seen}")
+                break
+            }
+        }
+    }
+    if gated.split("rcon private").len() != 2 or gated.contains("private player") {
+        wrong.push("gate reply: {gated}")
+    }
+    if not runs.contains("has 1 ") {
+        wrong.push("gate modifiers ran again: {runs}")
+    }
+    assert(wrong.is_empty(), "{wrong}")
+    stopped(mut rig)
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode == "plans" or mode == "gate" or mode == "help" {
+            settings.dir = join(settings.dir.copy(), "plans-only")
+            settings.trusted = ["alpha", "routes"]
+            settings.fault_limit = 1
+            var host = PluginHost.start(settings, [])
+            assert(host.load_order == [String("alpha"), String("routes")], "{mode}: {host.take_notices()}")
+            if mode == "gate" {
+                gate_functions(host, dir)
+            } else if mode == "help" {
+                plugin_gate_help(host)
+            } else {
+                command_functions(host, dir)
+            }
+            return
+        }
+        if mode == "commands" or mode == "provider" or mode == "senders" or mode == "resources" or mode.ends_with("-io") {
+            settings.dir = join(settings.dir.copy(), "commands-only")
+            settings.trusted = ["routes"]
+            settings.fault_limit = 1
+            let files = join(settings.dir.copy(), "routes/files")
+            var routes = PluginHost.start(settings, [])
+            assert(routes.load_order == [String("routes")], "routes: {routes.take_notices()}")
+            if mode == "senders" {
+                block_senders(routes, dir)
+            } else if mode.ends_with("-io") {
+                regional_command_io(routes, mode.starts_with("provider"), files)
+            } else if mode == "resources" {
+                let v = load_vanilla_data()
+                var world = v.world.copy()
+                var regs = v.registries.value.copy()
+                let at = regs.find("enchantment")!
+                regs.synced[at].bind_network_tail(["rig:glow"])!
+                world.registries = some(Shared(regs))
+                world.packs_setup = some(Setup {
+                    datapacks: join(dir.copy(), "datapacks"), make: false, safe: false, init: true, features: VANILLA_FEATURES,
+                    config: DataPacks { enabled: ["vanilla"], disabled: [] },
+                })
+                world.allow = some(AllowList.nothing())
+                registered_resources(routes, world)
+            } else {
+                registered_commands(routes, mode == "provider")
+            }
+            return
+        }
+        if mode.starts_with("command-carry-") {
+            command_carry(settings, dir, mode)
+            return
+        }
         if mode.starts_with("adopt-") {
             adoption(settings, dir, mode)
             return
@@ -875,6 +1537,10 @@ pub fn main() {
         make_dir_all(plugins.copy())!
         copy_dir_all("plugins/sdk", join(dir.copy(), "sdk"))!
         build(dir, calx, "live", PLUGIN, plugins)
+        build(dir, calx, "routes", command_source(), join(plugins.copy(), "commands-only"))
+        let plans = join(plugins.copy(), "plans-only")
+        copy_dir_all(join(plugins.copy(), "commands-only"), plans.copy())!
+        build(dir, calx, "alpha", ALPHA, plans)
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
         build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
@@ -888,7 +1554,7 @@ pub fn main() {
     // The child releases the mapped library before the parent removes the fixture.
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    var modes: List<str> = ["pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
+    var modes: List<str> = ["commands", "provider", "plans", "commands-io", "provider-io", "pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
         modes.push("carry-old")
@@ -896,6 +1562,8 @@ pub fn main() {
         modes.push("carry-config")
         modes.push("carry-disconnect")
         modes.push("carry-quit")
+        modes.push("command-carry-old")
+        modes.push("command-carry-new")
         modes.push("adopt-record")
         modes.push("adopt-replay")
         modes.push("adopt-both-record")
@@ -905,10 +1573,28 @@ pub fn main() {
         modes.push("adopt-io-record")
         modes.push("adopt-io-replay")
     }
+    modes.push("resources")
+    modes.push("senders")
+    modes.push("help")
+    // Last, after `plans` has counted its debug traces in the shared directory.
+    modes.push("gate")
+    // CALCITE_LIVE_ONLY runs the named modes alone, for a focused rerun.
+    if let only = variable("CALCITE_LIVE_ONLY") {
+        var picked = List<str>()
+        for mode in modes {
+            if only.split(",").contains(String(mode)) { picked.push(mode) }
+        }
+        modes = picked
+    }
+    // Every mode runs, so one run reports each failing one.
+    var failed = List<String>()
     for mode in modes {
         let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!
-        assert(run.status.success(), "{mode}: {run.text()}{run.error_text()}")
+        if not run.status.success() {
+            failed.push("{mode}: {run.text()}{run.error_text()}")
+        }
     }
     remove_dir_all(dir)!
+    assert(failed.is_empty(), failed.join("\n"))
     println("ok")
 }

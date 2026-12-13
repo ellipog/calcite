@@ -126,7 +126,7 @@ import resources.identifier.{Identifier}
 import world.dispenser.{dispense_from, worn_by}
 import world.transformers.{Transformers, transform_at}
 import world.uuids.{uuid_of}
-import world.drops.{DropLevel, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, loot_too_deep, pop_resource, spill_stack}
+import world.drops.{DropLevel, SimpleDropOutcome, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, loot_too_deep, pop_resource, spill_stack}
 import world.vault.{reloaded_vault}
 import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, made_by, remaining_by}
 import world.menu.{CHEST_MENU, count_of, empty_stack, map_post_processed, with_count}
@@ -135,10 +135,12 @@ import world.recipes.{Recipes}
 import world.end_portal.{PortalMatch, exit_portal_match}
 import world.combat.{LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WEEPING_VINES_FALL}
 import world.living.{Wake, Warding, random_teleport_spot}
-import world.movement.{MovementStates}
+import math.mth.{floor as mth_floor}
+import world.explosion.{Calculator, Explosion, Rays, seen_percent, trace_rays}
+import world.movement.{MovementStates, Mover}
 import world.damage.{Damage, DamageTypes, resists}
 import world.maps.{MapData, MapLoan, map_of}
-import world.loot.{Explored, ExploreAsk, Loot, LootLoan, LootParams, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int, weapon_effects, item_filtered_value}
+import world.loot.{Explored, ExploreAsk, Loot, LootLoan, LootParams, SimpleBlockDrop, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int, weapon_effects, item_filtered_value}
 import world.lent_world.{LentWorld}
 import world.random_sequences.{SequenceRandom}
 import world.containers.{Opening, Part, chest_connected_pos, chest_parts, items_at, shulker_event, slots_of, start_open, stop_open}
@@ -172,8 +174,9 @@ import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
-import worldgen.facts.{BlockSet, Facts, LAVA_FLUID, SIGNAL_COMPARATOR, horizontal, opposite, step_x, step_y, step_z}
-import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, setup_data}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, SIGNAL_COMPARATOR, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, TerrainHook, setup_data}
+import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
 import worldgen.interval.{Thrown}
@@ -913,6 +916,7 @@ enum Region {
 // wants any more (D243).
 enum Ask {
     Region(ChunkPos)
+    Spawn
     Chunk(ChunkPos)
     Drop(ChunkPos)
     // A chunk read for a status before `FULL`, its starts made where it's to have them (CAL-526).
@@ -941,6 +945,7 @@ enum Ask {
 // neighbour, `increaseGenerationRefCount`, which Calcite's generator doesn't (D243).
 struct Reading {
     chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+    failed: OpenHashSet<i64> = OpenHashSet<i64>()
     unlit: OpenHashSet<i64> = OpenHashSet<i64>()
     promoting: OpenHashSet<i64> = OpenHashSet<i64>()
     unfinished: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -948,7 +953,8 @@ struct Reading {
 
 impl Holders for Reading {
     fn ready_for_saving(self, chunk: i64) -> bool {
-        return not self.chunks.contains(chunk) and not self.unlit.contains(chunk) and not self.promoting.contains(chunk) and not self.unfinished.contains(chunk)
+        // A failed request has no outstanding work to pin an expiring ticket.
+        return self.failed.contains(chunk) or (not self.chunks.contains(chunk) and not self.unlit.contains(chunk) and not self.promoting.contains(chunk) and not self.unfinished.contains(chunk))
     }
 }
 
@@ -1460,6 +1466,10 @@ pub struct Level {
     dropping: OpenHashSet<i64> = OpenHashSet<i64>()
     // What's to go to the IO thread at the next `dispatch`.
     asks: List<Ask> = List<Ask>()
+    terrain_batches: List<List<Ask>> = []
+    terrain_backlog: Deque<Done>? = none
+    spawn_failed: bool = false
+    terrain_retried: Instant? = none
     // Whether chunks are read, and the threads that read them, which a replay hasn't, and what
     // chunks are made with.
     opened: bool = false
@@ -1477,6 +1487,10 @@ pub struct Level {
     // (CAL-1099).
     makes_terrain: bool = false
     generator: Generator? = none
+    // Replaying, the terrain its log handed it that its generator hasn't made yet, and the IDs of
+    // the providers the replay selected for the dimension (CAL-1689).
+    terrain_tape: TerrainTape? = none
+    terrain_ids: List<String> = List<String>()
     // A flat level's setup for placing alone, and the generator made from it the first time
     // something places (CAL-372).
     place_gen: GenSetup? = none
@@ -1768,6 +1782,13 @@ pub struct Level {
     // The level's dimension, its whole ID, `dimension()`, which a location predicate asks
     // (CAL-164).
     key: String = String()
+    exp_cache: ExplosionCache = ExplosionCache()
+    exp_epoch_counter: u64 = 0
+    exp_all_air_replays_count: u64 = 0
+    block_edits: u64 = 0
+    simple_drop_epoch: i64 = -1
+    simple_drop_cache: List<SimpleBlockDrop?> = List<SimpleBlockDrop?>()
+    simple_drop_ok: List<u8> = List<u8>()
     // The world's hashed seed, which zooms the biomes in; the chunks whose light is kept for
     // natural spawning, as `keep_light` was last given them; and the light of a flat chunk among
     // flat ones (D317).
@@ -2983,7 +3004,8 @@ impl Level {
         if let j = self.poi_jobs {
             n += j.reads_away()
         }
-        return n
+        if self.terrain_backlog != none { n += 1 }
+        return n + self.terrain_batches.len()
     }
 
     /// Whether the level's chunk work is out: chunks and regions its workers were asked for and
@@ -3010,6 +3032,53 @@ impl Level {
         var jobs = self.jobs.take() else return
         jobs.ask_spawn()
         self.jobs = some(jobs)
+    }
+
+    pub fn spawn_unavailable(mut self) {
+        self.spawn_failed = true
+    }
+
+    pub fn pause_terrain(mut self, pause: bool) -> Receiver<bool>? {
+        if let jobs = mut self.jobs { return jobs.pause_terrain(pause) }
+        return none
+    }
+
+    pub fn waiting_terrain(self) -> bool {
+        return not self.terrain_batches.is_empty()
+    }
+
+    pub fn terrain_pending(self) -> bool {
+        return self.jobs != none and self.jobs!.terrain_pending()
+    }
+
+    // A full read can also be waiting on the light border's features.
+    pub fn terrain_blocked(self, pos: ChunkPos?) -> bool {
+        if self.reading.failed.is_empty() { return false }
+        let center = pos else return true
+        for z in center.z - 1..center.z + 2 {
+            for x in center.x - 1..center.x + 2 {
+                if self.reading.failed.contains(ChunkPos { x: x, z: z }.pack()) { return true }
+            }
+        }
+        return false
+    }
+
+    // A managed wait polls only its own level. A provider shared with a
+    // different level still needs its worker fence, but that level's game
+    // events must wait for the usual main-thread pass.
+    pub fn poll_terrain(mut self) -> bool {
+        if let jobs = mut self.jobs {
+            if not jobs.terrain_pending() { return false }
+            var done = jobs.take_done()
+            if not done.is_empty() {
+                var back = self.terrain_backlog.take() ?? Deque<Done>()
+                while let event = done.pop_first() { back.push_last(event) }
+                self.terrain_backlog = some(back)
+                jobs.poll_waker().wake()
+            }
+            return not jobs.terrain_pending()
+        }
+        return false
     }
 
     /// What's been logged since this was last asked, oldest first.
@@ -8515,6 +8584,9 @@ impl Level {
     pub fn replace_loot(mut self, fresh: own Shared<Loot>?) {
         self.columns.flush_hoppers()
         self.cooking_examples.clear()
+        self.simple_drop_cache.clear()
+        self.simple_drop_ok.clear()
+        self.simple_drop_epoch = -1
         self.loot = fresh
     }
 
@@ -9855,6 +9927,33 @@ impl Level {
         self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: 0, o: o })
     }
 
+    fn update_neighbours_at_fast(mut self, f: Facts, x: i32, y: i32, z: i32, source: u32, li: usize, k: i64) {
+        if self.update_count == 0 and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 {
+            let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            var i = 0
+            while i < 6 {
+                let d = update_order(i)
+                let nx = x + step_x(d)
+                let ny = y + step_y(d)
+                let nz = z + step_z(d)
+                let s_opt: u32? = if same_chunk {
+                    some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                } else {
+                    self.state_or_report(f, nx, ny, nz)
+                }
+                if let s = s_opt {
+                    if not f.is_plain_neighbour(f.block(s)) {
+                        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: i, o: none })
+                        return
+                    }
+                }
+                i += 1
+            }
+            return
+        }
+        self.update_neighbours_at(x, y, z, source)
+    }
+
     // `BlockState.updateNeighbourShapes`: each of the six around the block at x, y, z, in
     // `UPDATE_SHAPE_ORDER`, told its shape is `state`'s, `neighborShapeChanged`.
     fn update_neighbour_shapes(mut self, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32) {
@@ -9867,6 +9966,96 @@ impl Level {
             self.add_and_run(nx, ny, nz, Update.Shape { d: opposite(d), neighbour: state, x: nx, y: ny, z: nz, flags: flags, limit: limit })
             i += 1
         }
+    }
+
+    fn update_neighbour_shapes_fast(mut self, f: Facts, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32, li: usize, k: i64) {
+        if self.update_count == 0 and not self.debug_views.neighbors and self.max_chained != 0 {
+            var same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            let skip_wire = flags & UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE != 0
+            let wire = f.ids.redstone_wire
+            var i = 0
+            while i < 6 {
+                let d = shape_order(i)
+                let nx = x + step_x(d)
+                let ny = y + step_y(d)
+                let nz = z + step_z(d)
+                let ns_opt: u32? = if same_chunk {
+                    some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                } else {
+                    self.state_or_report(f, nx, ny, nz)
+                }
+                if let ns = ns_opt {
+                    let b = f.block(ns)
+                    if not f.is_plain_shape(b) and not (skip_wire and b == wire) {
+                        same_chunk = false
+                        self.add_and_run(nx, ny, nz, Update.Shape { d: opposite(d), neighbour: state, x: nx, y: ny, z: nz, flags: flags, limit: limit })
+                    }
+                }
+                i += 1
+            }
+            return
+        }
+        self.update_neighbour_shapes(state, x, y, z, flags, limit)
+    }
+
+    fn update_neighbours_and_shapes_fast(mut self, f: Facts, state: u32, x: i32, y: i32, z: i32, source: u32, shape_flags: i32, shape_limit: i32, li: usize, k: i64) {
+        if self.update_count == 0 and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 {
+            let lx = x & 15
+            let lz = z & 15
+            let same_chunk = lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            if same_chunk {
+                let ly = y & 15
+                let (sw, se, sd, su, sn, ss) = if ly >= 1 and ly <= 14 {
+                    self.columns.live_chunks[li].neighbours_6_inner(lx, y, lz)
+                } else {
+                    (
+                        self.columns.live_chunks[li].block(lx - 1, y, lz),
+                        self.columns.live_chunks[li].block(lx + 1, y, lz),
+                        self.columns.live_chunks[li].block(lx, y - 1, lz),
+                        self.columns.live_chunks[li].block(lx, y + 1, lz),
+                        self.columns.live_chunks[li].block(lx, y, lz - 1),
+                        self.columns.live_chunks[li].block(lx, y, lz + 1),
+                    )
+                }
+                let bw = f.block(sw)
+                let be = f.block(se)
+                let bd = f.block(sd)
+                let bu = f.block(su)
+                let bn = f.block(sn)
+                let bs = f.block(ss)
+                if f.is_plain_neighbour(bw) and f.is_plain_neighbour(be) and f.is_plain_neighbour(bd) and f.is_plain_neighbour(bu) and f.is_plain_neighbour(bn) and f.is_plain_neighbour(bs) {
+                    if f.is_plain_shape(bw) and f.is_plain_shape(be) and f.is_plain_shape(bn) and f.is_plain_shape(bs) and f.is_plain_shape(bd) and f.is_plain_shape(bu) {
+                        return
+                    }
+                    let skip_wire = shape_flags & UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE != 0
+                    let wire = f.ids.redstone_wire
+                    var changed = false
+                    var i = 0
+                    while i < 6 {
+                        let d = shape_order(i)
+                        let nx = x + step_x(d)
+                        let ny = y + step_y(d)
+                        let nz = z + step_z(d)
+                        let ns_opt: u32? = if not changed {
+                            some(if i == 0 { sw } else if i == 1 { se } else if i == 2 { sn } else if i == 3 { ss } else if i == 4 { sd } else { su })
+                        } else {
+                            self.state_or_report(f, nx, ny, nz)
+                        }
+                        if let ns = ns_opt {
+                            let nb = f.block(ns)
+                            if not f.is_plain_shape(nb) and not (skip_wire and nb == wire) {
+                                changed = true
+                                self.add_and_run(nx, ny, nz, Update.Shape { d: opposite(d), neighbour: state, x: nx, y: ny, z: nz, flags: shape_flags, limit: shape_limit })
+                            }
+                        }
+                        i += 1
+                    }
+                    return
+                }
+            }
+        }
+        self.update_neighbours_at_fast(f, x, y, z, source, li, k)
+        self.update_neighbour_shapes_fast(f, state, x, y, z, shape_flags, shape_limit, li, k)
     }
 
     // `BlockState.updateIndirectNeighbourShapes`, which only redstone wire's does something,
@@ -12040,6 +12229,7 @@ impl Level {
 
     pub fn dispatch(mut self) {
         self.flush_light()
+        if self.spawn_failed or not self.reading.failed.is_empty() { self.retry_failed_terrain() }
         if not self.poi_asks.is_empty() {
             if let held = self.poi_jobs.take() {
                 var j = held
@@ -12050,15 +12240,103 @@ impl Level {
             }
             self.poi_asks.clear()
         }
-        if self.asks.is_empty() {
+        if self.asks.is_empty() and self.terrain_batches.is_empty() {
             return
         }
         let asks = self.asks.copy()
         self.asks.clear()
+        self.send_asks(asks)
+    }
+
+    // Leave the holder loading, never writable. Don't keep a batch open or
+    // resubmit on every poll if heap allocation still fails below the cap.
+    fn retry_failed_terrain(mut self) {
+        if self.jobs == none or not self.jobs!.terrain_capacity() { return }
+        let now = unsafe { Instant.now() }
+        if let last = self.terrain_retried {
+            if now.nanos_since(last) < 250000000 { return }
+        }
+        self.terrain_retried = some(now)
+        if self.spawn_failed {
+            self.spawn_failed = false
+            self.asks.push(Ask.Spawn)
+        }
+        var keys = List<i64>()
+        for k in self.reading.failed { keys.push(k) }
+        self.reading.failed.clear()
+        keys.sort()
+        for k in keys {
+            if self.finish_asked.contains(k) and self.init_bodies.contains(k) {
+                self.read_again(k)
+            } else if self.reading.chunks.contains(k) or self.far.contains(k) {
+                if self.init_asked.contains(k) and not self.finish_asked.contains(k) {
+                    self.asks.push(Ask.Init(unpacked(k), INIT_WANT))
+                }
+                self.ask(k)
+            }
+        }
+    }
+
+    // A managed read may advance another level's already submitted batches,
+    // but must not flush that level's current tick or consume its game events.
+    pub fn retry_terrain(mut self) {
+        if not self.terrain_batches.is_empty() { self.send_asks([]) }
+    }
+
+    fn send_asks(mut self, given: own List<Ask>) {
+        var asks = given
         var jobs = self.jobs.take() else return
+        // Each dispatch is a fixed batch, even if multiple dispatches arrive
+        // before the generator finishes. Never coalesce across that boundary.
+        // Controls for a queued read travel with it; others pass straight through.
+        let blocked = jobs.draining_terrain()
+        if blocked or not self.terrain_batches.is_empty() {
+            var batch = List<Ask>()
+            var control = List<Ask>()
+            for a in asks {
+                match a {
+                    Ask.Chunk(_) | Ask.Spawn => batch.push(a),
+                    Ask.Init(p, what) => {
+                        // FINISH can expand a pending decoration into a full
+                        // pyramid. Let the original read deliver its snapshot
+                        // before admitting the promotion, just like read_again.
+                        if what == INIT_WANT or what == INIT_FINISH or queued_for(batch, p) {
+                            batch.push(a)
+                        } else if not self.queue_control(p, a) {
+                            control.push(a)
+                        }
+                    },
+                    Ask.Drop(p) => {
+                        if queued_for(batch, p) {
+                            batch.push(a)
+                        } else if not self.queue_control(p, a) {
+                            control.push(a)
+                        }
+                    },
+                    _ => control.push(a),
+                }
+            }
+            if not batch.is_empty() { self.terrain_batches.push(batch) }
+            while not blocked and not self.terrain_batches.is_empty() {
+                let next = self.terrain_batches.remove(0)
+                var reads = false
+                for a in next {
+                    match a {
+                        Ask.Chunk(_) | Ask.Spawn => reads = true,
+                        _ => {},
+                    }
+                }
+                control.extend(next)
+                // INIT_WANT can precede a read waiting for a save. It
+                // starts no wave and won't wake the owner on its own.
+                if reads { break }
+            }
+            asks = control
+        }
         for a in asks {
             match a {
                 Ask.Region(r) => jobs.ask_region(r),
+                Ask.Spawn => jobs.ask_spawn(),
                 Ask.Chunk(p) => jobs.ask_chunk(p),
                 Ask.Drop(p) => jobs.drop_chunk(p),
                 Ask.Proto(p, starts) => jobs.ask_proto(p, starts),
@@ -12066,7 +12344,20 @@ impl Level {
                 Ask.RefsSaved(p) => jobs.refs_saved(p),
             }
         }
+        jobs.queue_terrain(not self.terrain_batches.is_empty())
         self.jobs = some(jobs)
+    }
+
+    fn queue_control(mut self, p: ChunkPos, a: Ask) -> bool {
+        var i = self.terrain_batches.len()
+        while i > 0 {
+            i -= 1
+            if queued_for(self.terrain_batches[i], p) {
+                self.terrain_batches[i].push(a)
+                return true
+            }
+        }
+        return false
     }
 
     /// Has the IO thread write the chunks it's been handed and close the region files, as the
@@ -12079,6 +12370,9 @@ impl Level {
     /// `drains`, `drains()` as the recording's level had it, since a replay's generator, here,
     /// never drains (CAL-1321).
     pub fn close_chunks(mut self, drains: bool) {
+        self.terrain_batches.clear()
+        self.spawn_failed = false
+        self.reading.failed.clear()
         var keys = List<i64>()
         for k in self.unsaved {
             if not drains or not self.init_bodies.contains(k) {
@@ -13441,6 +13735,7 @@ impl Level {
         let li = self.columns.live_idx[k]
         _ = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
+        self.block_edits += 1
         self.columns.refresh_rtick_live(k, li)
         _ = self.packets.remove(k)
     }
@@ -13526,8 +13821,13 @@ impl Level {
     /// What the IO thread and workers have done since this was last asked, in the order it came.
     pub fn take_done(mut self) -> Deque<Done> {
         var jobs = self.jobs.take() else return Deque<Done>()
-        let done = jobs.take_done()
+        var done = jobs.take_done()
         self.jobs = some(jobs)
+        if let held = self.terrain_backlog.take() {
+            var back = held
+            while let event = done.pop_first() { back.push_last(event) }
+            return back
+        }
         return done
     }
 
@@ -13749,6 +14049,7 @@ impl Level {
             self.asked.insert(k, n - 1)
         }
         self.dropping.remove(k)
+        self.reading.failed.remove(k)
         for e in io {
             self.lines.push(e.copy())
         }
@@ -13984,7 +14285,7 @@ impl Level {
 
     /// Has the generator, made the first time, decorate the chunk at `pos` in its turn, as the
     /// recording's decorated it next, for a replay (CAL-903).
-    pub fn decorated_in_recording(mut self, pos: ChunkPos) {
+    pub fn decorated_in_recording(mut self, pos: ChunkPos, kept_refs: bool?) -> String? {
         var lines = List<Entry>()
         self.make_generator(mut lines)
         for e in lines {
@@ -13992,9 +14293,61 @@ impl Level {
         }
         if let held = self.generator.take() {
             var g = held
-            g.script(pos.x, pos.z)
+            if self.terrain_tape != none {
+                if let err(t) = g.replay_decoration(pos.x, pos.z, kept_refs) {
+                    self.generator = some(g)
+                    return some(t.message)
+                }
+            } else {
+                g.script(pos.x, pos.z)
+            }
             self.generator = some(g)
+        } else if self.terrain_tape != none {
+            return some(String("the replay couldn't make its terrain generator"))
         }
+        return self.terrain_problem()
+    }
+
+    pub fn terrain_problem(self) -> String? {
+        let tape = self.terrain_tape else return none
+        return tape.problem()
+    }
+
+    pub fn pending_terrain(self) -> usize {
+        let tape = self.terrain_tape else return 0
+        return tape.len()
+    }
+
+    /// Replaying, has its generator make each chunk's terrain as the recording's generator did
+    /// with the providers selected for the dimension, `ids`, from what the log hands
+    /// `take_terrain`, as a replay runs no provider (CAL-1689). Nothing, where the level makes no
+    /// terrain or its generator's made already.
+    pub fn replay_terrain(mut self, ids: own List<String>) {
+        if self.generator != none { return }
+        let tape = TerrainTape.new()
+        if let setup = mut self.gen {
+            setup.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy())))
+        } else {
+            return
+        }
+        self.terrain_tape = some(tape)
+        self.terrain_ids = ids
+    }
+
+    /// Replaying, holds what a terrain call of the recording's generator came to for the chunk at
+    /// `pos`, as `worldgen.terrain_tape` wrote it, for its generator to make the chunk so
+    /// (CAL-1689). Why it can't, which stops the replay: the record's damaged, names a provider
+    /// the replay didn't select for the dimension, or more chunks' are held than a replay holds.
+    pub fn take_terrain(self, pos: ChunkPos, bytes: List<u8>) -> String? {
+        let tape = self.terrain_tape.copy() else return some("the recording's generator made chunk {pos.x}, {pos.z} with a terrain provider, where the replay selected none for the dimension")
+        var table: BlockStates? = none
+        var sections: usize = 0
+        if let setup = self.gen {
+            table = some(setup.table.copy())
+            sections = usize.wrap(setup.height / 16)
+        }
+        let states = table else return some("the recording's generator made chunk {pos.x}, {pos.z}, where the replay's level makes no terrain")
+        return tape.take_in(pos.x, pos.z, bytes, states, sections, self.terrain_ids)
     }
 
     /// Has the generator read the references of the chunk at `pos` back from the save its holder
@@ -14013,6 +14366,13 @@ impl Level {
             g.refs_saved_at(pos.x, pos.z, stage)
             self.generator = some(g)
         }
+    }
+
+    /// Only a taped decoration can have retained references to release.
+    pub fn refs_dropped_in_recording(mut self, pos: ChunkPos) -> bool {
+        if self.terrain_tape == none { return false }
+        if let g = mut self.generator { return g.refs_dropped(pos.x, pos.z) }
+        return false
     }
 
     /// Has the generator, made the first time, find what the recording's found saved of the chunk
@@ -14052,7 +14412,7 @@ impl Level {
             self.lines.push(e.copy())
         }
         var g = self.generator.take() else return
-        for e in g.give_with(pos.x, pos.z, saved, starts, old, refs) {
+        for e in g.give_with(pos.x, pos.z, saved, starts, old, refs, self.terrain_tape != none) {
             self.lines.push(e.copy().on(gen_thread()))
         }
         if let w = whole {
@@ -14074,6 +14434,14 @@ impl Level {
     /// again, it's asked for again, and if not, it goes. `false` if no read of it was asked for,
     /// which only a replay that's gone another way hands over.
     pub fn withdrawn(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>) -> bool {
+        return self.unmade(pos, io, made, false)
+    }
+
+    pub fn unavailable(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>) -> bool {
+        return self.unmade(pos, io, made, true)
+    }
+
+    fn unmade(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>, failed: bool) -> bool {
         let k = pos.pack()
         let n = self.asked.get(k) ?? 0
         if n == 0 {
@@ -14091,15 +14459,23 @@ impl Level {
         for e in made {
             self.lines.push(e.copy())
         }
+        if failed {
+            if n > 1 { return true }
+            if self.finish_asked.contains(k) and self.init_bodies.contains(k) {
+                self.reading.failed.insert(k)
+                return true
+            }
+        }
         if self.reading.chunks.contains(k) {
             if self.held(k) {
-                self.ask(k)
+                if failed { self.reading.failed.insert(k) } else { self.ask(k) }
+                return true
             } else {
                 self.reading.chunks.remove(k)
                 _ = self.columns.take(k)
                 self.stale(k)
             }
-            return true
+            if not failed { return true }
         }
         if self.far.contains(k) {
             let loading = match self.far[k].body {
@@ -14107,7 +14483,7 @@ impl Level {
                 _ => false,
             }
             if loading {
-                self.ask(k)
+                if failed { self.reading.failed.insert(k) } else { self.ask(k) }
             }
         }
         return true
@@ -14547,6 +14923,10 @@ impl Level {
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
         self.terrain_revision += 1
+        if self.reading.failed.contains(k) {
+            if not self.far.contains(k) { self.reading.failed.remove(k) }
+            self.reading.chunks.remove(k)
+        }
         // Discard any retained block or light broadcast changes for an unloaded holder (CAL-1421).
         if not self.light_bits.is_empty() {
             _ = self.light_bits.remove(k)
@@ -15080,7 +15460,9 @@ impl Level {
             return
         }
         self.unsaved.insert(k)
-        self.preflushed.remove(k)
+        if not self.preflushed.is_empty() {
+            self.preflushed.remove(k)
+        }
         self.save_soon(k)
         if self.journaling and not self.journal_dirty.contains(k) {
             self.journal_dirty.insert(k)
@@ -16901,6 +17283,7 @@ impl Level {
     // Lets the far chunk at `k` go, and its read if it's still being read.
     fn free_far(mut self, k: i64) {
         let f = self.far.remove(k) else return
+        if not self.reading.chunks.contains(k) { self.reading.failed.remove(k) }
         let Far { owner: owner, body: gone } = f
         match gone {
             Body.Loading => self.far_loads.insert(owner, (self.far_loads.get(owner) ?? 1) - 1),
@@ -18275,6 +18658,42 @@ impl PushUps for Level {
     }
 }
 
+fn roll_cached_simple_drop(cache: List<SimpleBlockDrop?>, bi: usize, sequences: mut Sequences?, world_seed: i64, radius: f32?) -> i32 {
+    let sd = cache[bi] else return -2
+    if sd.empty {
+        if let seq = sd.seq {
+            if let seqs = mut sequences {
+                seqs.ensure(seq, world_seed, none)
+            } else {
+                return -2
+            }
+        }
+        return -1
+    }
+    if sd.survives {
+        if let r = radius {
+            if let seq = sd.seq {
+                if let seqs = mut sequences {
+                    if seqs.draw_float(seq, world_seed, none) > 1.0f32 / r {
+                        return -1
+                    }
+                    return 0
+                }
+                return -2
+            }
+            return 1
+        }
+    }
+    if let seq = sd.seq {
+        if let seqs = mut sequences {
+            seqs.ensure(seq, world_seed, none)
+        } else {
+            return -2
+        }
+    }
+    return 0
+}
+
 impl DropLevel for Level {
     fn begin_drop_maps(mut self) -> bool {
         if self.staging_maps() or (self.map_loan == none and not self.mining_maps) {
@@ -18457,6 +18876,67 @@ impl DropLevel for Level {
     fn drops_on(self) -> bool {
         return self.block_drops
     }
+
+    fn simple_block_drop(mut self, f: Facts, block: u32) -> SimpleBlockDrop? {
+        self.ensure_simple_drop_cache(f)
+        if usize(block) < self.simple_drop_cache.len() {
+            return self.simple_drop_cache[usize(block)].copy()
+        }
+        return none
+    }
+
+    fn roll_simple_explosion_drop(mut self, f: Facts, block: u32, radius: f32?) -> SimpleDropOutcome {
+        if self.loot == none {
+            return SimpleDropOutcome.Fallback
+        }
+        if let loan = self.loot_loan {
+            if loan.positional() {
+                return SimpleDropOutcome.Fallback
+            }
+        }
+        self.ensure_simple_drop_cache(f)
+        let bi = usize(block)
+        if bi >= self.simple_drop_cache.len() {
+            return SimpleDropOutcome.Fallback
+        }
+        let outcome = roll_cached_simple_drop(self.simple_drop_cache, bi, mut self.sequences, self.world_seed, radius)
+        if outcome == -2 {
+            return SimpleDropOutcome.Fallback
+        }
+        if outcome == -1 {
+            return SimpleDropOutcome.Empty
+        }
+        if outcome == 1 {
+            if let r = radius {
+                if self.next_float() > 1.0f32 / r {
+                    return SimpleDropOutcome.Empty
+                }
+            }
+        }
+        if let sd = self.simple_drop_cache[bi] {
+            return SimpleDropOutcome.Item(sd.item_id.copy(), sd.max_stack)
+        }
+        return SimpleDropOutcome.Fallback
+    }
+
+    fn draw_sequence_float(mut self, name: String) -> f32? {
+        if let seqs = mut self.sequences {
+            return some(seqs.draw_float(name, self.world_seed, none))
+        }
+        return none
+    }
+
+    fn ensure_sequence(mut self, name: String) -> bool {
+        if let seqs = mut self.sequences {
+            seqs.ensure(name, self.world_seed, none)
+            return true
+        }
+        return false
+    }
+
+    fn draw_level_float(mut self) -> f32 {
+        return self.next_float()
+    }
 }
 
 // Only an ordered, already materialized inventory can be edited without
@@ -18596,7 +19076,9 @@ impl BlockLevel for Level {
     // `updateNeighbourForOutputSignal` (CAL-123). Redstone wire's indirect shapes and points of
     // interest come with them.
     fn set_block_limited(mut self, x: i32, y: i32, z: i32, state: u32, flags: i32, limit: i32) -> bool {
-        self.idle_tickers.remove(BlockPos { x: x, y: y, z: z }.pack())
+        if not self.idle_tickers.is_empty() {
+            self.idle_tickers.remove(BlockPos { x: x, y: y, z: z }.pack())
+        }
         if y < self.min_section * 16 or y >= (self.min_section + self.sections) * 16 {
             return false
         }
@@ -18604,24 +19086,83 @@ impl BlockLevel for Level {
             return false
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-        // `getChunkAt` on the server's thread: where the chunk isn't one of the 4 it last asked
-        // for, `UNKNOWN`'s ticket at it, full or not (CAL-783).
-        self.ask_chunk(pos)
-        if not self.full(pos) or self.table == none {
-            return false
-        }
         let k = pos.pack()
-        if not self.made_live(k) {
-            return false
+        var li: usize = 0
+        var exp_ci: usize = 99
+        var fast_live = false
+        if self.exp_cache.valid {
+            let ecx = pos.x - self.exp_cache.cx0
+            let ecz = pos.z - self.exp_cache.cz0
+            if ecx >= 0 and ecx < 3 and ecz >= 0 and ecz < 3 {
+                exp_ci = usize.wrap(ecz) * 3 + usize.wrap(ecx)
+                if self.exp_cache.chunk_kind[exp_ci] == EXP_CHUNK_LIVE and self.exp_cache.chunk_key[exp_ci] == k and self.table != none and self.asked_chunks.hit(k, READ_FULL, true) {
+                    li = self.exp_cache.chunk_live[exp_ci]
+                    fast_live = true
+                }
+            }
+        }
+        if not fast_live {
+            // `getChunkAt` on the server's thread: where the chunk isn't one of the 4 it last asked
+            // for, `UNKNOWN`'s ticket at it, full or not (CAL-783).
+            self.ask_chunk(pos)
+            if not self.full(pos) or self.table == none {
+                return false
+            }
+            if not self.made_live(k) {
+                return false
+            }
+            li = self.columns.live_idx[k]
+            if exp_ci < 9 and self.exp_cache.chunk_key[exp_ci] == k {
+                self.exp_cache.chunk_kind[exp_ci] = EXP_CHUNK_LIVE
+                self.exp_cache.chunk_live[exp_ci] = li
+                self.exp_cache.chunk_saved[exp_ci] = none
+            }
         }
         let t = self.table.take() else return false
-        let li = self.columns.live_idx[k]
         let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         let old = set else return false
+        self.block_edits += 1
+        if self.exp_cache.valid {
+            let ex = x - self.exp_cache.min_x
+            let ey = y - self.exp_cache.min_y
+            let ez = z - self.exp_cache.min_z
+            if ex >= 0 and ex < EXP_SIDE and ey >= 0 and ey < EXP_SIDE and ez >= 0 and ez < EXP_SIDE {
+                let row = usize.wrap(ey) * EXP_SIDE_U + usize.wrap(ez)
+                self.exp_cache.mask_stamp[row] = 0u32
+                self.exp_cache.cell_stamp[row * EXP_SIDE_U + usize.wrap(ex)] = 0u32
+            }
+            if self.exp_cache.l1_valid {
+                let llx = x - self.exp_cache.l1_min_x
+                let lly = y - self.exp_cache.l1_min_y
+                let llz = z - self.exp_cache.l1_min_z
+                if llx >= 0 and llx < EXP_L1_SIDE and lly >= 0 and lly < EXP_L1_SIDE and llz >= 0 and llz < EXP_L1_SIDE {
+                    let lidx = (usize.wrap(lly) << 8) | (usize.wrap(llz) << 4) | usize.wrap(llx)
+                    if self.exp_cache.l1_stamp[lidx] >= self.exp_cache.l1_cur_stamp {
+                        self.exp_cache.l1_state[lidx] = state
+                    }
+                    self.exp_cache.l1_mask_stamp[(usize.wrap(lly) << 4) | usize.wrap(llz)] = 0u32
+                    if state != AIR_STATE {
+                        self.exp_cache.placed_non_air = true
+                        self.exp_cache.l1_all_air_cube = false
+                        self.exp_cache.l1_non_empty_y = self.exp_cache.l1_non_empty_y | u16.wrap(1u32 << u32.wrap(lly))
+                    }
+                }
+            }
+        }
         self.columns.refresh_rtick_live(k, li)
-        self.touched(k)
-        _ = self.packets.remove(k)
+        if exp_ci < 9 {
+            let tbit = 1u32 << u32.wrap(exp_ci)
+            if (self.exp_cache.touched_mask & tbit) == 0u32 {
+                self.exp_cache.touched_mask = self.exp_cache.touched_mask | tbit
+                self.touched(k)
+            }
+        } else {
+            self.touched(k)
+        }
+        if not self.packets.is_empty() {
+            _ = self.packets.remove(k)
+        }
         if self.lighting {
             self.send_light(LightAsk.Block { k: k, x: x, y: y, z: z, state: state })
         }
@@ -18631,51 +19172,74 @@ impl BlockLevel for Level {
             return true
         }
         let Env { facts: f, .. } = shared.value
+        if self.exp_cache.valid and not f.is_air(state) {
+            self.exp_cache.placed_non_air = true
+        }
         let block = f.block(state)
+        let old_block = f.block(old)
         let moved = flags & UPDATE_MOVE_BY_PISTON != 0
+        var hooks_ran = false
         // The block entity of the block replaced goes, unless the block set keeps it, what it holds
         // dropping first unless `UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` (CAL-115).
-        if f.block(old) != block and f.has_block_entity(old) and not keeps_block_entity(f, old, state) {
+        if old_block != block and f.has_block_entity(old) and not keeps_block_entity(f, old, state) {
             self.remove_block_entity(k, BlockPos { x: x, y: y, z: z }, flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS == 0, old)
+            hooks_ran = true
         }
-        if (f.block(old) != block or f.is_a(block, "BaseRailBlock")) and (flags & UPDATE_NEIGHBORS != 0 or moved) {
+        if (old_block != block or f.is_a(block, "BaseRailBlock")) and (flags & UPDATE_NEIGHBORS != 0 or moved) and not f.is_plain_removal(old_block) {
+            hooks_ran = true
             match after_removal(shared.value, mut self, old, x, y, z, moved) {
                 ok => {},
                 err(thrown) => self.report(thrown.message),
             }
         }
-        let here = self.block_state(x, y, z) ?? state
-        if f.block(here) != block {
-            return false
+        if hooks_ran {
+            let here = self.block_state(x, y, z) ?? state
+            if f.block(here) != block {
+                return false
+            }
+        } else if state != AIR_STATE {
+            let here = self.columns.live_chunks[li].block(x & 15, y, z & 15)
+            if f.block(here) != block {
+                return false
+            }
         }
-        if flags & UPDATE_SKIP_ON_PLACE == 0 {
+        if flags & UPDATE_SKIP_ON_PLACE == 0 and not f.is_plain_place(block) {
+            hooks_ran = true
             match on_place(shared.value, mut self, state, x, y, z, old, moved) {
                 ok => {},
                 err(thrown) => self.report(thrown.message),
             }
         }
-        if f.has_block_entity(state) and f.block(self.block_state(x, y, z) ?? state) == block {
+        if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else if state == AIR_STATE { AIR_STATE } else { self.columns.live_chunks[li].block(x & 15, y, z & 15) }) == block {
             self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
+            hooks_ran = true
         }
-        let now = self.block_state(x, y, z) ?? state
+        let now = if hooks_ran { self.block_state(x, y, z) ?? state } else if state == AIR_STATE { AIR_STATE } else { self.columns.live_chunks[li].block(x & 15, y, z & 15) }
         if now != state {
             return true
         }
         self.sent_block(pos, x, y, z, old, state, flags)
-        if flags & UPDATE_NEIGHBORS != 0 {
-            self.update_neighbours_at(x, y, z, f.block(old))
-            if f.has_analog_output(block) {
-                match update_output_signal(f, mut self, block, x, y, z) {
-                    ok => {},
-                    err(thrown) => self.report(thrown.message),
+        let do_neighbours = flags & UPDATE_NEIGHBORS != 0
+        let do_shapes = flags & UPDATE_KNOWN_SHAPE == 0 and limit > 0
+        if do_neighbours and do_shapes and not f.has_analog_output(block) and old_block != f.ids.redstone_wire and block != f.ids.redstone_wire {
+            let shape_flags = flags & -34
+            self.update_neighbours_and_shapes_fast(f, state, x, y, z, old_block, shape_flags, limit - 1, li, k)
+        } else {
+            if do_neighbours {
+                self.update_neighbours_at_fast(f, x, y, z, old_block, li, k)
+                if f.has_analog_output(block) {
+                    match update_output_signal(f, mut self, block, x, y, z) {
+                        ok => {},
+                        err(thrown) => self.report(thrown.message),
+                    }
                 }
             }
-        }
-        if flags & UPDATE_KNOWN_SHAPE == 0 and limit > 0 {
-            let shape_flags = flags & -34
-            self.update_indirect_shapes(f, old, x, y, z, shape_flags, limit - 1)
-            self.update_neighbour_shapes(state, x, y, z, shape_flags, limit - 1)
-            self.update_indirect_shapes(f, state, x, y, z, shape_flags, limit - 1)
+            if do_shapes {
+                let shape_flags = flags & -34
+                self.update_indirect_shapes(f, old, x, y, z, shape_flags, limit - 1)
+                self.update_neighbour_shapes_fast(f, state, x, y, z, shape_flags, limit - 1, li, k)
+                self.update_indirect_shapes(f, state, x, y, z, shape_flags, limit - 1)
+            }
         }
         // `updatePOIOnBlockStateChange`: a point of interest of the old state's type taken out,
         // and one of the new state's added, where they differ (CAL-160), each through
@@ -20584,16 +21148,39 @@ impl Level {
     // `sendBlockUpdated`, with `UPDATE_CLIENTS`, in a chunk that ticks: the block kept for the
     // broadcast after the chunks tick, through `ChunkHolder.blockChanged` (D321).
     fn sent_block(mut self, pos: ChunkPos, x: i32, y: i32, z: i32, old: u32, now: u32, flags: i32) {
-        if flags & UPDATE_CLIENTS != 0 and self.sendable(pos) {
-            self.sent.push(SentBlock { x: x, y: y, z: z, old: old, now: now })
-            let k = pos.pack()
-            let key = section_key(pos.x, y >> 4, pos.z)
-            if not self.changed_blocks.contains(key) {
-                self.changed_blocks.insert(key, OpenHashSet<i16>())
+        if flags & UPDATE_CLIENTS == 0 {
+            return
+        }
+        var exp_ci: usize = 99
+        var already_sent = false
+        if self.exp_cache.valid {
+            let ecx = pos.x - self.exp_cache.cx0
+            let ecz = pos.z - self.exp_cache.cz0
+            if ecx >= 0 and ecx < 3 and ecz >= 0 and ecz < 3 {
+                exp_ci = usize.wrap(ecz) * 3 + usize.wrap(ecx)
+                already_sent = (self.exp_cache.sent_mask & (1u32 << u32.wrap(exp_ci))) != 0u32
             }
-            self.changed_blocks[key].insert(i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15)))
+        }
+        if not already_sent and not self.sendable(pos) {
+            return
+        }
+        self.sent.push(SentBlock { x: x, y: y, z: z, old: old, now: now })
+        let key = section_key(pos.x, y >> 4, pos.z)
+        let packed = i16.wrap(((x & 15) << 8) | ((z & 15) << 4) | (y & 15))
+        if let set = mut self.changed_blocks.find(key) {
+            set.insert(packed)
+        } else {
+            var set = OpenHashSet<i16>()
+            set.insert(packed)
+            self.changed_blocks.insert(key, set)
+        }
+        if not already_sent {
+            let k = pos.pack()
             self.to_broadcast.insert(k)
             self.broadcast_order.insert(k)
+            if exp_ci < 9 {
+                self.exp_cache.sent_mask = self.exp_cache.sent_mask | (1u32 << u32.wrap(exp_ci))
+            }
         }
     }
 
@@ -21457,6 +22044,14 @@ fn body(loaded: own Loaded) -> Body {
     }
 }
 
+fn queued_for(batch: List<Ask>, pos: ChunkPos) -> bool {
+    for ask in batch {
+        if let Ask.Chunk(p) = ask { if p == pos { return true } }
+        if let Ask.Init(p, what) = ask { if p == pos and what == INIT_WANT { return true } }
+    }
+    return false
+}
+
 // A chunk's packet's ID and fields.
 /// A section's position packed, as `SectionPos.asLong` packs it: 22 bits of `x` from bit 42, 22
 /// of `z` from bit 20, and 20 of `y` (D321).
@@ -22009,5 +22604,2265 @@ fn is_default_delayed_gateway(j: Json) -> bool {
     return match read_end_gateway(m) {
         ok(gw) => gw.exit.is_empty() and not gw.exact,
         err(_) => false,
+    }
+}
+
+const EXP_SIDE: i32 = 24
+const EXP_SIDE_U: usize = 24
+const EXP_HALF: i32 = 11
+const EXP_CELLS: usize = 13824
+const EXP_ROWS: usize = 576
+const EXP_L1_SIDE: i32 = 16
+const EXP_L1_CELLS: usize = 4096
+const EXP_CHUNK_NONE: u8 = 0
+const EXP_CHUNK_LIVE: u8 = 1
+const EXP_CHUNK_SAVED: u8 = 2
+const EXP_CHUNK_FLAT: u8 = 3
+
+pub struct ExpPending {
+    pub epoch: u64 = 0
+    pub edits_before: u64 = 0
+    pub all_air: bool = false
+    pub compact: bool = false
+    pub place_count: usize = 0
+    pub needs_this_entity: bool = false
+    pub min_x: i32 = 0
+    pub min_y: i32 = 0
+    pub min_z: i32 = 0
+    pub air_replay_seed: i64? = none
+    pub chunk_count: usize = 0
+    pub chunk_key0: i64 = 0
+    pub chunk_key1: i64 = 0
+    pub chunk_key2: i64 = 0
+    pub chunk_key3: i64 = 0
+    pub cells: List<u16> = List<u16>()
+    pub places: List<BlockPos> = List<BlockPos>()
+}
+
+impl ExpPending {
+    pub fn positions(self) -> List<BlockPos> {
+        if not self.compact {
+            return self.places.copy()
+        }
+        var out = List<BlockPos>()
+        out.reserve(self.cells.len())
+        for c in self.cells {
+            let cell = usize(c)
+            out.push(BlockPos {
+                x: self.min_x + i32.wrap(cell & 15),
+                y: self.min_y + i32.wrap(cell >> 8),
+                z: self.min_z + i32.wrap((cell >> 4) & 15),
+            })
+        }
+        return out
+    }
+}
+
+struct ExplosionCache {
+    ready: bool = false
+    valid: bool = false
+    l1_valid: bool = false
+    l1_all_air_cube: bool = false
+    l1_non_empty_y: u16 = 0xFFFFu16
+    l1_single_chunk: bool = false
+    l1_single_ci: usize = 0
+    l1_cells_ready: bool = false
+    pub all_air_fast: bool = false
+    pub unique_count: usize = 0
+    blown_len: usize = 0
+    ordered_len: usize = 0
+    air_replay_seed: i64? = none
+    pub has_complex_block: bool = false
+    pub placed_non_air: bool = false
+    touched_mask: u32 = 0u32
+    sent_mask: u32 = 0u32
+    ray_dx: List<f64> = List<f64>()
+    ray_dy: List<f64> = List<f64>()
+    ray_dz: List<f64> = List<f64>()
+    ray_sx: List<f64> = List<f64>()
+    ray_sy: List<f64> = List<f64>()
+    ray_sz: List<f64> = List<f64>()
+    min_x: i32 = 0
+    min_y: i32 = 0
+    min_z: i32 = 0
+    cx0: i32 = 0
+    cz0: i32 = 0
+    cur_stamp: u32 = 0u32
+    cell_stamp: List<u32> = List<u32>()
+    cell_state: List<u32> = List<u32>()
+    cell_wear: List<f32> = List<f32>()
+    mask_stamp: List<u32> = List<u32>()
+    known_mask: List<u32> = List<u32>()
+    solid_mask: List<u32> = List<u32>()
+    chunk_kind: List<u8> = List<u8>()
+    chunk_live: List<usize> = List<usize>()
+    chunk_saved: List<Shared<Chunk>?> = List<Shared<Chunk>?>()
+    chunk_key: List<i64> = List<i64>()
+    l1_min_x: i32 = 0
+    l1_min_y: i32 = 0
+    l1_min_z: i32 = 0
+    l1_cx0: i32 = 0
+    l1_cz0: i32 = 0
+    l1_sy0: i32 = 0
+    l1_sec_air: u32 = 0u32
+    l1_full_cmask: u32 = 0u32
+    l1_cur_stamp: u32 = 0u32
+    l1_stamp: List<u32> = List<u32>()
+    l1_wear: List<f32> = List<f32>()
+    l1_state: List<u32> = List<u32>()
+    l1_mask_stamp: List<u32> = List<u32>()
+    l1_known_mask: List<u16> = List<u16>()
+    l1_solid_mask: List<u16> = List<u16>()
+    l1_chunk_ci: List<usize> = List<usize>()
+    l1_chunk_key: List<i64> = List<i64>()
+    air_bits: List<u64> = List<u64>()
+    blown_cells: List<u16> = List<u16>()
+    ordered_cells: List<u16> = List<u16>()
+    unique: List<BlockPos> = List<BlockPos>()
+}
+
+impl ExplosionCache {
+    fn ensure_init(mut self) {
+        if self.ready {
+            return
+        }
+        let step_len = f64(0.3f32)
+        self.ray_dx.reserve(1352)
+        self.ray_dy.reserve(1352)
+        self.ray_dz.reserve(1352)
+        self.ray_sx.reserve(1352)
+        self.ray_sy.reserve(1352)
+        self.ray_sz.reserve(1352)
+        for xx in 0..16 {
+            for yy in 0..16 {
+                for zz in 0..16 {
+                    if xx != 0 and xx != 15 and yy != 0 and yy != 15 and zz != 0 and zz != 15 {
+                        continue
+                    }
+                    let xd = f64(f32.nearest(xx) / 15.0f32 * 2.0f32 - 1.0f32)
+                    let yd = f64(f32.nearest(yy) / 15.0f32 * 2.0f32 - 1.0f32)
+                    let zd = f64(f32.nearest(zz) / 15.0f32 * 2.0f32 - 1.0f32)
+                    let d = (xd * xd + yd * yd + zd * zd).sqrt()
+                    let rxd = xd / d
+                    let ryd = yd / d
+                    let rzd = zd / d
+                    self.ray_dx.push(rxd)
+                    self.ray_dy.push(ryd)
+                    self.ray_dz.push(rzd)
+                    self.ray_sx.push(rxd * step_len)
+                    self.ray_sy.push(ryd * step_len)
+                    self.ray_sz.push(rzd * step_len)
+                }
+            }
+        }
+        self.cell_stamp.reserve(EXP_CELLS)
+        self.cell_state.reserve(EXP_CELLS)
+        self.cell_wear.reserve(EXP_CELLS)
+        for _ in 0..EXP_CELLS {
+            self.cell_stamp.push(0u32)
+            self.cell_state.push(0u32)
+            self.cell_wear.push(0.0f32)
+        }
+        self.mask_stamp.reserve(EXP_ROWS)
+        self.known_mask.reserve(EXP_ROWS)
+        self.solid_mask.reserve(EXP_ROWS)
+        for _ in 0..EXP_ROWS {
+            self.mask_stamp.push(0u32)
+            self.known_mask.push(0u32)
+            self.solid_mask.push(0u32)
+        }
+        for _ in 0..9 {
+            self.chunk_kind.push(EXP_CHUNK_NONE)
+            self.chunk_live.push(0)
+            self.chunk_saved.push(none)
+            self.chunk_key.push(0)
+        }
+        self.l1_stamp.reserve(EXP_L1_CELLS)
+        self.l1_wear.reserve(EXP_L1_CELLS)
+        self.l1_state.reserve(EXP_L1_CELLS)
+        self.blown_cells.reserve(EXP_L1_CELLS)
+        self.ordered_cells.reserve(EXP_L1_CELLS)
+        for _ in 0..EXP_L1_CELLS {
+            self.l1_stamp.push(0u32)
+            self.l1_wear.push(0.0f32)
+            self.l1_state.push(0u32)
+            self.blown_cells.push(0u16)
+            self.ordered_cells.push(0u16)
+        }
+        for _ in 0..4 {
+            self.l1_chunk_ci.push(0)
+            self.l1_chunk_key.push(0)
+        }
+        self.air_bits.reserve(64)
+        for _ in 0..64 {
+            self.air_bits.push(0u64)
+        }
+        self.l1_mask_stamp.reserve(256)
+        self.l1_known_mask.reserve(256)
+        self.l1_solid_mask.reserve(256)
+        for _ in 0..256 {
+            self.l1_mask_stamp.push(0u32)
+            self.l1_known_mask.push(0u16)
+            self.l1_solid_mask.push(0u16)
+        }
+        self.unique.reserve(1024)
+        self.ready = true
+    }
+
+    fn next_stamp(mut self) -> u32 {
+        if self.cur_stamp >= 0xFFFF_FFFCu32 {
+            for i in 0..EXP_CELLS {
+                self.cell_stamp[i] = 0u32
+            }
+            for i in 0..EXP_ROWS {
+                self.mask_stamp[i] = 0u32
+            }
+            self.cur_stamp = 0u32
+        }
+        self.cur_stamp += 2u32
+        return self.cur_stamp
+    }
+
+    fn next_l1_stamp(mut self) -> u32 {
+        if self.l1_cur_stamp >= 0xFFFF_FFFCu32 {
+            for i in 0..EXP_L1_CELLS {
+                self.l1_stamp[i] = 0u32
+            }
+            for i in 0usize..256 {
+                self.l1_mask_stamp[i] = 0u32
+            }
+            self.l1_cur_stamp = 0u32
+        }
+        self.l1_cur_stamp += 2u32
+        return self.l1_cur_stamp
+    }
+}
+
+fn plain_wear(f: Facts, air: u32, state: u32) -> f32 {
+    if state == air {
+        return 0.0f32
+    }
+    let fluid = f.fluid(state)
+    if f.is_air(state) and fluid == EMPTY_FLUID {
+        return 0.0f32
+    }
+    let block = f.blast_resistance(f.block(state))
+    let liquid = if fluid == EMPTY_FLUID { 0.0f32 } else { 100.0f32 }
+    let r = if block >= liquid { block } else { liquid }
+    return (r + 0.3f32) * 0.3f32
+}
+
+fn air_steps_r4(u: i32) -> i32 {
+    if u < 8738131 {
+        if u < 4019540 {
+            if u < 2446676 {
+                return if u < 873813 { 12 } else { 13 }
+            }
+            return 14
+        }
+        if u < 7165266 {
+            return if u < 5592403 { 15 } else { 16 }
+        }
+        return 17
+    }
+    if u < 13456720 {
+        if u < 11883857 {
+            return if u < 10310993 { 18 } else { 19 }
+        }
+        return 20
+    }
+    if u < 16602446 {
+        return if u < 15029584 { 21 } else { 22 }
+    }
+    return 23
+}
+
+fn want_y_mask(sec_y: i32, y_lo: i32, y_hi: i32) -> u16 {
+    let base = sec_y << 4
+    let lo = if y_lo > base { y_lo - base } else { 0 }
+    let hi = if y_hi < base + 15 { y_hi - base } else { 15 }
+    if lo > hi {
+        return 0u16
+    }
+    let w = u32.wrap(hi - lo + 1)
+    return u16.wrap(((1u32 << w) - 1u32) << u32.wrap(lo))
+}
+
+fn exp_lerp(delta: f64, a: f64, b: f64) -> f64 {
+    return a + delta * (b - a)
+}
+
+fn exp_sign(v: f64) -> i32 {
+    if v == 0.0 {
+        return 0
+    }
+    return if v > 0.0 { 1 } else { -1 }
+}
+
+fn exp_frac(v: f64) -> f64 {
+    return v - v.floor()
+}
+
+impl Level {
+    fn ensure_simple_drop_cache(mut self, f: Facts) {
+        let some_loot = self.loot.copy()
+        let shared = some_loot else {
+            if not self.simple_drop_cache.is_empty() or not self.simple_drop_ok.is_empty() {
+                self.simple_drop_cache.clear()
+                self.simple_drop_ok.clear()
+                self.simple_drop_epoch = -1
+            }
+            return
+        }
+        let epoch = shared.value.epoch
+        let count = usize(f.block_count)
+        if self.simple_drop_epoch == epoch and self.simple_drop_cache.len() == count {
+            return
+        }
+        self.simple_drop_cache.clear()
+        self.simple_drop_ok.clear()
+        self.simple_drop_cache.reserve(count)
+        self.simple_drop_ok.reserve(count)
+        let mp = f.ids.moving_piston
+        for bi in 0usize..count {
+            let block = u32.wrap(bi)
+            let sd: SimpleBlockDrop? = match f.block_loot_table(block) {
+                none => some(SimpleBlockDrop { empty: true }),
+                some(tname) => {
+                    let s = shared.value.simple_drop(tname.copy())
+                    if s != none {
+                        s
+                    } else if shared.value.table(tname) == none {
+                        some(SimpleBlockDrop { empty: true })
+                    } else {
+                        none
+                    }
+                },
+            }
+            let is_ok: u8 = if sd != none and block != mp and f.exp_flags(block) & (EXP_MOVING_PISTON | EXP_BEEHIVE | EXP_LIQUID) == 0 { 1u8 } else { 0u8 }
+            self.simple_drop_cache.push(sd)
+            self.simple_drop_ok.push(is_ok)
+        }
+        self.simple_drop_epoch = epoch
+    }
+
+    pub fn exp_all_air(self) -> bool {
+        return self.exp_cache.all_air_fast
+    }
+
+    pub fn exp_unique_count(self) -> usize {
+        return self.exp_cache.unique_count
+    }
+
+    pub fn exp_cells_ready(self) -> bool {
+        return self.exp_cache.l1_cells_ready
+    }
+
+    pub fn exp_epoch(self) -> u64 {
+        return self.exp_epoch_counter
+    }
+
+    pub fn exp_all_air_replays(self) -> u64 {
+        return self.exp_all_air_replays_count
+    }
+
+    pub fn note_exp_all_air_replay(mut self) {
+        self.exp_all_air_replays_count += 1
+    }
+
+    pub fn preload_asked_chunk(self, cx: i32, cz: i32) {
+        self.touch_full_chunk(ChunkPos { x: cx, z: cz }.pack())
+    }
+
+    pub fn clear_pending_chunk_tickets(self) {
+        self.asked_chunks.taken()
+    }
+
+    pub fn asked_chunks_snapshot(self) -> String {
+        var out = String("slots=[")
+        for i in 0usize..4 {
+            if i > 0 {
+                out.push_str(",")
+            }
+            match self.asked_chunks.slot(i) {
+                some((k, st)) => out.push_str("{i32.wrap(k)}:{i32.wrap(k >> 32)}:{st}"),
+                none => out.push_str("none"),
+            }
+        }
+        out.push_str("] pending=[")
+        let n = self.asked_chunks.pending()
+        for i in 0..n {
+            if i > 0 {
+                out.push_str(",")
+            }
+            let (k, lv) = self.asked_chunks.pending_at(i)
+            out.push_str("{i32.wrap(k)}:{i32.wrap(k >> 32)}@{lv}")
+        }
+        out.push_str("]")
+        return out
+    }
+
+    pub fn block_edit_count(self) -> u64 {
+        return self.block_edits
+    }
+
+    pub fn exp_needs_this_entity(self) -> bool {
+        return not self.exp_cache.l1_valid or self.exp_cache.has_complex_block
+    }
+
+    pub fn clear_exp_cache(mut self) {
+        self.exp_epoch_counter += 1
+        self.exp_cache.valid = false
+        self.exp_cache.l1_valid = false
+        self.exp_cache.l1_all_air_cube = false
+        self.exp_cache.l1_single_chunk = false
+        self.exp_cache.l1_cells_ready = false
+        self.exp_cache.all_air_fast = false
+        self.exp_cache.unique_count = 0
+        self.exp_cache.blown_len = 0
+        self.exp_cache.ordered_len = 0
+        self.exp_cache.air_replay_seed = none
+        self.exp_cache.has_complex_block = false
+        self.exp_cache.placed_non_air = false
+        self.exp_cache.touched_mask = 0u32
+        self.exp_cache.sent_mask = 0u32
+        self.exp_cache.l1_full_cmask = 0u32
+        for i in 0..self.exp_cache.chunk_saved.len() {
+            self.exp_cache.chunk_saved[i] = none
+        }
+    }
+
+    fn touch_full_chunk(self, k: i64) {
+        if self.sections == 0 or self.region != none or self.peeking {
+            return
+        }
+        if not self.asked_chunks.hit(k, READ_FULL, true) {
+            self.asked_chunks.miss(k, READ_FULL, true, true)
+        }
+    }
+
+    fn exp_l1_resident_mask(self, full_cmask: u32) -> u32 {
+        if self.sections == 0 or self.region != none or self.peeking or self.asked_chunks.aside() {
+            return full_cmask
+        }
+        var mask: u32 = 0u32
+        for lci in 0usize..4 {
+            let bit = 1u32 << u32.wrap(lci)
+            if (full_cmask & bit) != 0u32 and self.asked_chunks.hit(self.exp_cache.l1_chunk_key[lci], READ_FULL, true) {
+                mask = mask | bit
+            }
+        }
+        return mask
+    }
+
+    fn exp_l1_touch(self, lci: usize, full_cmask: u32, resident_mask: mut u32) {
+        let bit = 1u32 << u32.wrap(lci)
+        if (resident_mask & bit) != 0u32 {
+            return
+        }
+        self.asked_chunks.miss(self.exp_cache.l1_chunk_key[lci], READ_FULL, true, true)
+        resident_mask = self.exp_l1_resident_mask(full_cmask)
+    }
+
+    fn exp_slot_block(self, ci: usize, x: i32, y: i32, z: i32) -> u32 {
+        let kind = self.exp_cache.chunk_kind[ci]
+        if kind == EXP_CHUNK_LIVE {
+            return self.columns.live_chunks[self.exp_cache.chunk_live[ci]].block(x & 15, y, z & 15)
+        }
+        if kind == EXP_CHUNK_SAVED {
+            if let s = self.exp_cache.chunk_saved[ci] {
+                return s.value.block(x & 15, y, z & 15)
+            }
+        }
+        if kind == EXP_CHUNK_FLAT {
+            if let flat = self.columns.flat {
+                return flat.chunk.block(x & 15, y, z & 15)
+            }
+        }
+        return AIR_STATE
+    }
+
+    fn exp_slot_section_y_mask(mut self, ci: usize, sec_y: i32) -> u16 {
+        let si = sec_y - self.min_section
+        if si < 0 or si >= self.sections {
+            return 0xFFFFu16
+        }
+        let idx = usize.wrap(si)
+        let kind = self.exp_cache.chunk_kind[ci]
+        if kind == EXP_CHUNK_LIVE {
+            let li = self.exp_cache.chunk_live[ci]
+            let m = self.columns.live_chunks[li].section_y_mask(idx)
+            if m != 0xFFFFu16 {
+                return m
+            }
+            if let t = self.table.take() {
+                let exact = self.columns.live_chunks[li].ensure_section_y_mask(t, idx)
+                self.table = some(t)
+                return exact
+            }
+            return 0xFFFFu16
+        }
+        if kind == EXP_CHUNK_SAVED {
+            if let s = self.exp_cache.chunk_saved[ci] {
+                return s.value.section_y_mask(idx)
+            }
+        }
+        if kind == EXP_CHUNK_FLAT {
+            if let flat = mut self.columns.flat {
+                let m = flat.chunk.section_y_mask(idx)
+                if m != 0xFFFFu16 {
+                    return m
+                }
+                if let t = self.table.take() {
+                    let exact = flat.chunk.ensure_section_y_mask(t, idx)
+                    self.table = some(t)
+                    return exact
+                }
+            }
+        }
+        return 0xFFFFu16
+    }
+
+    fn prepare_exp_cache(mut self, bx0: i32, by0: i32, bz0: i32) -> bool {
+        self.exp_epoch_counter += 1
+        self.exp_cache.l1_valid = false
+        self.exp_cache.l1_all_air_cube = false
+        self.exp_cache.l1_non_empty_y = 0xFFFFu16
+        self.exp_cache.l1_single_chunk = false
+        self.exp_cache.l1_cells_ready = false
+        self.exp_cache.all_air_fast = false
+        self.exp_cache.unique_count = 0
+        self.exp_cache.blown_len = 0
+        self.exp_cache.ordered_len = 0
+        self.exp_cache.air_replay_seed = none
+        self.exp_cache.has_complex_block = false
+        self.exp_cache.placed_non_air = false
+        self.exp_cache.touched_mask = 0u32
+        self.exp_cache.sent_mask = 0u32
+        self.exp_cache.l1_full_cmask = 0u32
+        if self.sections == 0 or self.region != none or self.peeking or self.post_center != none {
+            self.exp_cache.valid = false
+            return false
+        }
+        let min_x = bx0 - EXP_HALF
+        let min_y = by0 - EXP_HALF
+        let min_z = bz0 - EXP_HALF
+        if min_x < -30000000 or min_x + EXP_SIDE > 30000000 or min_z < -30000000 or min_z + EXP_SIDE > 30000000 {
+            self.exp_cache.valid = false
+            return false
+        }
+        self.exp_cache.ensure_init()
+        let cx0 = min_x >> 4
+        let cz0 = min_z >> 4
+        let cx1 = (min_x + EXP_SIDE - 1) >> 4
+        let cz1 = (min_z + EXP_SIDE - 1) >> 4
+        for i in 0usize..9 {
+            self.exp_cache.chunk_kind[i] = EXP_CHUNK_NONE
+            self.exp_cache.chunk_saved[i] = none
+        }
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                let pos = ChunkPos { x: cx, z: cz }
+                if not self.full(pos) {
+                    self.exp_cache.valid = false
+                    return false
+                }
+                let k = pos.pack()
+                let ci = usize.wrap(cz - cz0) * 3 + usize.wrap(cx - cx0)
+                self.exp_cache.chunk_key[ci] = k
+                if not self.columns.live_chunks.is_empty() {
+                    if let li = self.columns.live_idx.get(k) {
+                        self.exp_cache.chunk_kind[ci] = EXP_CHUNK_LIVE
+                        self.exp_cache.chunk_live[ci] = li
+                        continue
+                    }
+                }
+                var found_kind: u8 = EXP_CHUNK_NONE
+                var found_saved: Shared<Chunk>? = none
+                if let slot_body = self.columns.slots.find(k) {
+                    match slot_body {
+                        Body.Saved(s) => {
+                            found_kind = EXP_CHUNK_SAVED
+                            found_saved = some(s.chunk.copy())
+                        },
+                        Body.Flat => {
+                            if self.columns.flat != none {
+                                found_kind = EXP_CHUNK_FLAT
+                            }
+                        },
+                        Body.Loading => {},
+                    }
+                }
+                if found_kind == EXP_CHUNK_NONE {
+                    self.exp_cache.valid = false
+                    return false
+                }
+                self.exp_cache.chunk_kind[ci] = found_kind
+                self.exp_cache.chunk_saved[ci] = found_saved
+            }
+        }
+        self.exp_cache.min_x = min_x
+        self.exp_cache.min_y = min_y
+        self.exp_cache.min_z = min_z
+        self.exp_cache.cx0 = cx0
+        self.exp_cache.cz0 = cz0
+        self.exp_cache.valid = true
+        return true
+    }
+
+    pub fn trace_rays_fast(mut self, f: Facts, e: Explosion, rays: mut Rays, as_air: bool) -> ChunkPos? {
+        return self.trace_rays_fast_impl(f, e, mut rays, as_air, false)
+    }
+
+    pub fn trace_rays_fast_compact(mut self, f: Facts, e: Explosion, rays: mut Rays, as_air: bool) -> ChunkPos? {
+        return self.trace_rays_fast_impl(f, e, mut rays, as_air, not e.fire)
+    }
+
+    fn trace_rays_fast_impl(mut self, f: Facts, e: Explosion, rays: mut Rays, as_air: bool, compact: bool) -> ChunkPos? {
+        let plain = match e.calculator {
+            Calculator.Plain => true,
+            _ => false,
+        }
+        if not plain or not rays.is_fresh() or e.radius < 1.0e-5f32 or e.radius > 6.2f32 {
+            self.clear_exp_cache()
+            return trace_rays(f, mut self, e, mut rays, as_air)
+        }
+        let bx0 = mth_floor(e.x)
+        let by0 = mth_floor(e.y)
+        let bz0 = mth_floor(e.z)
+        if not self.prepare_exp_cache(bx0, by0, bz0) {
+            return trace_rays(f, mut self, e, mut rays, as_air)
+        }
+        let air = f.ids.air_state
+        let world_min_y = self.min_section * 16
+        let world_max_y = (self.min_section + self.sections) * 16
+        let cur_stamp = self.exp_cache.next_stamp()
+        if by0 < world_min_y or by0 >= world_max_y {
+            for _ in 0..1352 {
+                _ = self.next_float()
+            }
+            self.exp_cache.all_air_fast = not e.fire
+            self.exp_cache.unique_count = 0
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+        if e.radius <= 4.0f32 and bx0 > -100000000 and bx0 < 100000000 and by0 > -100000000 and by0 < 100000000 and bz0 > -100000000 and bz0 < 100000000 {
+            return self.trace_rays_l1(f, e, mut rays, bx0, by0, bz0, air, world_min_y, world_max_y, compact)
+        }
+        self.exp_cache.has_complex_block = true
+        let min_x = self.exp_cache.min_x
+        let min_y = self.exp_cache.min_y
+        let min_z = self.exp_cache.min_z
+        let cx0 = self.exp_cache.cx0
+        let cz0 = self.exp_cache.cz0
+        let c_ci = usize.wrap((bz0 >> 4) - cz0) * 3 + usize.wrap((bx0 >> 4) - cx0)
+        let c_idx = (usize.wrap(by0 - min_y) * EXP_SIDE_U + usize.wrap(bz0 - min_z)) * EXP_SIDE_U + usize.wrap(bx0 - min_x)
+        let c_state = self.exp_slot_block(c_ci, bx0, by0, bz0)
+        let c_wear = plain_wear(f, air, c_state)
+        self.exp_cache.cell_state[c_idx] = c_state
+        self.exp_cache.cell_wear[c_idx] = c_wear
+        self.exp_cache.cell_stamp[c_idx] = cur_stamp
+        if c_wear >= e.radius * 1.3f32 {
+            self.touch_full_chunk(self.exp_cache.chunk_key[c_ci])
+            for _ in 0..1352 {
+                _ = self.next_float()
+            }
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+        self.exp_cache.unique.clear()
+        var last_ci: usize = 99
+        for ri in 0usize..1352 {
+            let rsx = self.exp_cache.ray_sx[ri]
+            let rsy = self.exp_cache.ray_sy[ri]
+            let rsz = self.exp_cache.ray_sz[ri]
+            var power = e.radius * (0.7f32 + self.next_float() * 0.6f32)
+            var xp = e.x
+            var yp = e.y
+            var zp = e.z
+            if c_ci != last_ci {
+                self.touch_full_chunk(self.exp_cache.chunk_key[c_ci])
+                last_ci = c_ci
+            }
+            power -= c_wear
+            if power > 0.0f32 and self.exp_cache.cell_stamp[c_idx] == cur_stamp {
+                self.exp_cache.cell_stamp[c_idx] = cur_stamp + 1u32
+                self.exp_cache.unique.push(BlockPos { x: bx0, y: by0, z: bz0 })
+            }
+            xp += rsx
+            yp += rsy
+            zp += rsz
+            power -= 0.22500001f32
+            var px = bx0
+            var py = by0
+            var pz = bz0
+            var pwear = c_wear
+            while power > 0.0f32 {
+                let x = mth_floor(xp)
+                let y = mth_floor(yp)
+                let z = mth_floor(zp)
+                if x == px and y == py and z == pz {
+                    power -= pwear
+                    xp += rsx
+                    yp += rsy
+                    zp += rsz
+                    power -= 0.22500001f32
+                    continue
+                }
+                if y < world_min_y or y >= world_max_y {
+                    break
+                }
+                let ci = usize.wrap((z >> 4) - cz0) * 3 + usize.wrap((x >> 4) - cx0)
+                if ci != last_ci {
+                    self.touch_full_chunk(self.exp_cache.chunk_key[ci])
+                    last_ci = ci
+                }
+                let idx = (usize.wrap(y - min_y) * EXP_SIDE_U + usize.wrap(z - min_z)) * EXP_SIDE_U + usize.wrap(x - min_x)
+                var st = self.exp_cache.cell_stamp[idx]
+                var wear: f32 = 0.0f32
+                if st < cur_stamp {
+                    let bstate = self.exp_slot_block(ci, x, y, z)
+                    wear = plain_wear(f, air, bstate)
+                    self.exp_cache.cell_state[idx] = bstate
+                    self.exp_cache.cell_wear[idx] = wear
+                    self.exp_cache.cell_stamp[idx] = cur_stamp
+                    st = cur_stamp
+                } else {
+                    wear = self.exp_cache.cell_wear[idx]
+                }
+                power -= wear
+                if power > 0.0f32 and st == cur_stamp {
+                    self.exp_cache.cell_stamp[idx] = cur_stamp + 1u32
+                    self.exp_cache.unique.push(BlockPos { x: x, y: y, z: z })
+                }
+                px = x
+                py = y
+                pz = z
+                pwear = wear
+                xp += rsx
+                yp += rsy
+                zp += rsz
+                power -= 0.22500001f32
+            }
+        }
+        rays.finish_unique(self.exp_cache.unique)
+        return none
+    }
+
+    fn trace_rays_l1(mut self, f: Facts, e: Explosion, rays: mut Rays, bx0: i32, by0: i32, bz0: i32, air: u32, world_min_y: i32, world_max_y: i32, compact: bool) -> ChunkPos? {
+        let min_x = bx0 - 7
+        let min_y = by0 - 7
+        let min_z = bz0 - 7
+        let l1_cx0 = min_x >> 4
+        let l1_cz0 = min_z >> 4
+        let l1_cx1 = (bx0 + 7) >> 4
+        let l1_cz1 = (bz0 + 7) >> 4
+        let l1_sy0 = min_y >> 4
+        let l1_sy1 = (by0 + 7) >> 4
+        let cx0 = self.exp_cache.cx0
+        let cz0 = self.exp_cache.cz0
+        var sec_air: u32 = 0u32
+        var full_cmask: u32 = 0u32
+        var l1_non_empty_y: u16 = 0u16
+        var all_air_cube = min_y >= world_min_y and min_y + 16 <= world_max_y
+        for dz in 0..=1 {
+            let cz = l1_cz0 + dz
+            if cz > l1_cz1 {
+                continue
+            }
+            for dx in 0..=1 {
+                let cx = l1_cx0 + dx
+                if cx > l1_cx1 {
+                    continue
+                }
+                let lci = usize.wrap((dz << 1) | dx)
+                full_cmask = full_cmask | (1u32 << u32.wrap(lci))
+                let big_ci = usize.wrap(cz - cz0) * 3 + usize.wrap(cx - cx0)
+                self.exp_cache.l1_chunk_ci[lci] = big_ci
+                self.exp_cache.l1_chunk_key[lci] = self.exp_cache.chunk_key[big_ci]
+                for dsy in 0..=1 {
+                    let sy = l1_sy0 + dsy
+                    if sy > l1_sy1 {
+                        continue
+                    }
+                    let ymask = self.exp_slot_section_y_mask(big_ci, sy)
+                    let want = want_y_mask(sy, min_y, min_y + 14)
+                    let overlap = ymask & want
+                    if overlap == 0u16 {
+                        sec_air = sec_air | (1u32 << u32.wrap((lci << 1) | usize.wrap(dsy)))
+                    } else {
+                        all_air_cube = false
+                        let shift = (sy << 4) - min_y
+                        if shift >= 0 {
+                            l1_non_empty_y = l1_non_empty_y | u16.wrap(u32(overlap) << u32.wrap(shift))
+                        } else {
+                            l1_non_empty_y = l1_non_empty_y | u16.wrap(u32(overlap) >> u32.wrap(-shift))
+                        }
+                    }
+                }
+            }
+        }
+        let l1_air_y = ~l1_non_empty_y
+        self.exp_cache.l1_min_x = min_x
+        self.exp_cache.l1_min_y = min_y
+        self.exp_cache.l1_min_z = min_z
+        self.exp_cache.l1_cx0 = l1_cx0
+        self.exp_cache.l1_cz0 = l1_cz0
+        self.exp_cache.l1_sy0 = l1_sy0
+        self.exp_cache.l1_sec_air = sec_air
+        self.exp_cache.l1_full_cmask = full_cmask
+        self.exp_cache.l1_non_empty_y = l1_non_empty_y
+        self.exp_cache.l1_all_air_cube = all_air_cube
+        self.exp_cache.l1_valid = true
+        let l1_stamp = self.exp_cache.next_l1_stamp()
+        let c_lci = usize.wrap(((bz0 >> 4) - l1_cz0) << 1) | usize.wrap((bx0 >> 4) - l1_cx0)
+        let c_idx = (usize.wrap(by0 - min_y) << 8) | (usize.wrap(bz0 - min_z) << 4) | usize.wrap(bx0 - min_x)
+        let untaped_seed: i64? = if self.random_slot.is_empty() { none } else { self.random_slot[0].raw_seed_if_untaped() }
+        let fast_rng = untaped_seed != none
+        var rng_seed: i64 = untaped_seed ?? 0
+
+        let off_x = 6755399441055744.0 - f64(min_x)
+        let off_y = 6755399441055744.0 - f64(min_y)
+        let off_z = 6755399441055744.0 - f64(min_z)
+
+        if all_air_cube and compact and fast_rng and not e.fire {
+            let start_seed = rng_seed
+            let c_cbit = 1u32 << u32.wrap(c_lci)
+            var resident_mask: u32 = self.exp_l1_resident_mask(full_cmask)
+            var unique_count: usize = 0
+            unsafe {
+                let sx_p = self.exp_cache.ray_sx.as_ptr()
+                let sy_p = self.exp_cache.ray_sy.as_ptr()
+                let sz_p = self.exp_cache.ray_sz.as_ptr()
+                let ab_p = self.exp_cache.air_bits.as_mut_ptr()
+                for wi in 0usize..64 {
+                    ab_p.add(wi).write(0u64)
+                }
+                ab_p.add(c_idx >> 6).write(1u64 << u64(c_idx & 63))
+                var ri: usize = 0
+                while ri < 1352 and resident_mask != full_cmask {
+                    let rsx = sx_p.add(ri).read()
+                    let rsy = sy_p.add(ri).read()
+                    let rsz = sz_p.add(ri).read()
+                    let rf = if fast_rng {
+                        rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                        f32.nearest(i32.wrap(rng_seed >> 24)) * 5.9604645e-8f32
+                    } else {
+                        self.next_float()
+                    }
+                    if (resident_mask & c_cbit) == 0u32 {
+                        self.exp_l1_touch(c_lci, full_cmask, mut resident_mask)
+                    }
+                    var power = e.radius * (0.7f32 + rf * 0.6f32) - 0.22500001f32
+                    var xp = e.x + rsx
+                    var yp = e.y + rsy
+                    var zp = e.z + rsz
+                    while power > 0.0f32 {
+                        let lx = usize.wrap((xp.floor() + off_x).to_bits() & 15u64)
+                        let ly = usize.wrap((yp.floor() + off_y).to_bits() & 15u64)
+                        let lz = usize.wrap((zp.floor() + off_z).to_bits() & 15u64)
+                        if resident_mask != full_cmask {
+                            let x = min_x + i32.wrap(lx)
+                            let z = min_z + i32.wrap(lz)
+                            let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                            if (resident_mask & (1u32 << u32.wrap(lci))) == 0u32 {
+                                self.exp_l1_touch(lci, full_cmask, mut resident_mask)
+                            }
+                        }
+                        let idx = (ly << 8) | (lz << 4) | lx
+                        ab_p.add(idx >> 6).write(ab_p.add(idx >> 6).read() | (1u64 << u64(idx & 63)))
+                        xp += rsx
+                        yp += rsy
+                        zp += rsz
+                        power -= 0.22500001f32
+                    }
+                    ri += 1
+                }
+                let is_r4 = fast_rng and e.radius == 4.0f32
+                if is_r4 and ri + 4 <= 1352 {
+                    for cy in 5usize..=9 {
+                        let w1 = (cy << 2) + 1
+                        let w2 = (cy << 2) + 2
+                        ab_p.add(w1).write(ab_p.add(w1).read() | 0x03E003E003E00000u64)
+                        ab_p.add(w2).write(ab_p.add(w2).read() | 0x0000000003E003E0u64)
+                    }
+                }
+                while ri + 4 <= 1352 {
+                    var n0 = 0
+                    var n1 = 0
+                    var n2 = 0
+                    var n3 = 0
+                    if is_r4 {
+                        rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                        n0 = air_steps_r4(i32.wrap(rng_seed >> 24))
+                        rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                        n1 = air_steps_r4(i32.wrap(rng_seed >> 24))
+                        rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                        n2 = air_steps_r4(i32.wrap(rng_seed >> 24))
+                        rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                        n3 = air_steps_r4(i32.wrap(rng_seed >> 24))
+                    } else {
+                        let rf0 = if fast_rng {
+                            rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            f32.nearest(i32.wrap(rng_seed >> 24)) * 5.9604645e-8f32
+                        } else {
+                            self.next_float()
+                        }
+                        let rf1 = if fast_rng {
+                            rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            f32.nearest(i32.wrap(rng_seed >> 24)) * 5.9604645e-8f32
+                        } else {
+                            self.next_float()
+                        }
+                        let rf2 = if fast_rng {
+                            rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            f32.nearest(i32.wrap(rng_seed >> 24)) * 5.9604645e-8f32
+                        } else {
+                            self.next_float()
+                        }
+                        let rf3 = if fast_rng {
+                            rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            f32.nearest(i32.wrap(rng_seed >> 24)) * 5.9604645e-8f32
+                        } else {
+                            self.next_float()
+                        }
+                        var p0 = e.radius * (0.7f32 + rf0 * 0.6f32) - 0.22500001f32
+                        while p0 > 0.0f32 { p0 -= 0.22500001f32; n0 += 1 }
+                        var p1 = e.radius * (0.7f32 + rf1 * 0.6f32) - 0.22500001f32
+                        while p1 > 0.0f32 { p1 -= 0.22500001f32; n1 += 1 }
+                        var p2 = e.radius * (0.7f32 + rf2 * 0.6f32) - 0.22500001f32
+                        while p2 > 0.0f32 { p2 -= 0.22500001f32; n2 += 1 }
+                        var p3 = e.radius * (0.7f32 + rf3 * 0.6f32) - 0.22500001f32
+                        while p3 > 0.0f32 { p3 -= 0.22500001f32; n3 += 1 }
+                    }
+                    var nmin = if n0 < n1 { n0 } else { n1 }
+                    if n2 < nmin { nmin = n2 }
+                    if n3 < nmin { nmin = n3 }
+                    let sx0 = sx_p.add(ri).read(); let sx1 = sx_p.add(ri + 1).read(); let sx2 = sx_p.add(ri + 2).read(); let sx3 = sx_p.add(ri + 3).read()
+                    let sy0 = sy_p.add(ri).read(); let sy1 = sy_p.add(ri + 1).read(); let sy2 = sy_p.add(ri + 2).read(); let sy3 = sy_p.add(ri + 3).read()
+                    let sz0 = sz_p.add(ri).read(); let sz1 = sz_p.add(ri + 1).read(); let sz2 = sz_p.add(ri + 2).read(); let sz3 = sz_p.add(ri + 3).read()
+                    var px0 = e.x; var px1 = e.x; var px2 = e.x; var px3 = e.x
+                    var py0 = e.y; var py1 = e.y; var py2 = e.y; var py3 = e.y
+                    var pz0 = e.z; var pz1 = e.z; var pz2 = e.z; var pz3 = e.z
+                    var k = 0
+                    if is_r4 {
+                        px0 += sx0; px1 += sx1; px2 += sx2; px3 += sx3
+                        py0 += sy0; py1 += sy1; py2 += sy2; py3 += sy3
+                        pz0 += sz0; pz1 += sz1; pz2 += sz2; pz3 += sz3
+                        px0 += sx0; px1 += sx1; px2 += sx2; px3 += sx3
+                        py0 += sy0; py1 += sy1; py2 += sy2; py3 += sy3
+                        pz0 += sz0; pz1 += sz1; pz2 += sz2; pz3 += sz3
+                        px0 += sx0; px1 += sx1; px2 += sx2; px3 += sx3
+                        py0 += sy0; py1 += sy1; py2 += sy2; py3 += sy3
+                        pz0 += sz0; pz1 += sz1; pz2 += sz2; pz3 += sz3
+                        px0 += sx0; px1 += sx1; px2 += sx2; px3 += sx3
+                        py0 += sy0; py1 += sy1; py2 += sy2; py3 += sy3
+                        pz0 += sz0; pz1 += sz1; pz2 += sz2; pz3 += sz3
+                        px0 += sx0; px1 += sx1; px2 += sx2; px3 += sx3
+                        py0 += sy0; py1 += sy1; py2 += sy2; py3 += sy3
+                        pz0 += sz0; pz1 += sz1; pz2 += sz2; pz3 += sz3
+                        px0 += sx0; px1 += sx1; px2 += sx2; px3 += sx3
+                        py0 += sy0; py1 += sy1; py2 += sy2; py3 += sy3
+                        pz0 += sz0; pz1 += sz1; pz2 += sz2; pz3 += sz3
+                        k = 6
+                    }
+                    while k < nmin {
+                        px0 += sx0; px1 += sx1; px2 += sx2; px3 += sx3
+                        py0 += sy0; py1 += sy1; py2 += sy2; py3 += sy3
+                        pz0 += sz0; pz1 += sz1; pz2 += sz2; pz3 += sz3
+                        let lx0 = usize.wrap((px0.floor() + off_x).to_bits() & 15u64)
+                        let lx1 = usize.wrap((px1.floor() + off_x).to_bits() & 15u64)
+                        let lx2 = usize.wrap((px2.floor() + off_x).to_bits() & 15u64)
+                        let lx3 = usize.wrap((px3.floor() + off_x).to_bits() & 15u64)
+                        let ly0 = usize.wrap((py0.floor() + off_y).to_bits() & 15u64)
+                        let ly1 = usize.wrap((py1.floor() + off_y).to_bits() & 15u64)
+                        let ly2 = usize.wrap((py2.floor() + off_y).to_bits() & 15u64)
+                        let ly3 = usize.wrap((py3.floor() + off_y).to_bits() & 15u64)
+                        let lz0 = usize.wrap((pz0.floor() + off_z).to_bits() & 15u64)
+                        let lz1 = usize.wrap((pz1.floor() + off_z).to_bits() & 15u64)
+                        let lz2 = usize.wrap((pz2.floor() + off_z).to_bits() & 15u64)
+                        let lz3 = usize.wrap((pz3.floor() + off_z).to_bits() & 15u64)
+                        let i0 = (ly0 << 8) | (lz0 << 4) | lx0
+                        let i1 = (ly1 << 8) | (lz1 << 4) | lx1
+                        let i2 = (ly2 << 8) | (lz2 << 4) | lx2
+                        let i3 = (ly3 << 8) | (lz3 << 4) | lx3
+                        ab_p.add(i0 >> 6).write(ab_p.add(i0 >> 6).read() | (1u64 << u64(i0 & 63)))
+                        ab_p.add(i1 >> 6).write(ab_p.add(i1 >> 6).read() | (1u64 << u64(i1 & 63)))
+                        ab_p.add(i2 >> 6).write(ab_p.add(i2 >> 6).read() | (1u64 << u64(i2 & 63)))
+                        ab_p.add(i3 >> 6).write(ab_p.add(i3 >> 6).read() | (1u64 << u64(i3 & 63)))
+                        k += 1
+                    }
+                    var t = nmin
+                    while t < n0 {
+                        px0 += sx0; py0 += sy0; pz0 += sz0
+                        let i0 = (usize.wrap((py0.floor() + off_y).to_bits() & 15u64) << 8) | (usize.wrap((pz0.floor() + off_z).to_bits() & 15u64) << 4) | usize.wrap((px0.floor() + off_x).to_bits() & 15u64)
+                        ab_p.add(i0 >> 6).write(ab_p.add(i0 >> 6).read() | (1u64 << u64(i0 & 63)))
+                        t += 1
+                    }
+                    t = nmin
+                    while t < n1 {
+                        px1 += sx1; py1 += sy1; pz1 += sz1
+                        let i1 = (usize.wrap((py1.floor() + off_y).to_bits() & 15u64) << 8) | (usize.wrap((pz1.floor() + off_z).to_bits() & 15u64) << 4) | usize.wrap((px1.floor() + off_x).to_bits() & 15u64)
+                        ab_p.add(i1 >> 6).write(ab_p.add(i1 >> 6).read() | (1u64 << u64(i1 & 63)))
+                        t += 1
+                    }
+                    t = nmin
+                    while t < n2 {
+                        px2 += sx2; py2 += sy2; pz2 += sz2
+                        let i2 = (usize.wrap((py2.floor() + off_y).to_bits() & 15u64) << 8) | (usize.wrap((pz2.floor() + off_z).to_bits() & 15u64) << 4) | usize.wrap((px2.floor() + off_x).to_bits() & 15u64)
+                        ab_p.add(i2 >> 6).write(ab_p.add(i2 >> 6).read() | (1u64 << u64(i2 & 63)))
+                        t += 1
+                    }
+                    t = nmin
+                    while t < n3 {
+                        px3 += sx3; py3 += sy3; pz3 += sz3
+                        let i3 = (usize.wrap((py3.floor() + off_y).to_bits() & 15u64) << 8) | (usize.wrap((pz3.floor() + off_z).to_bits() & 15u64) << 4) | usize.wrap((px3.floor() + off_x).to_bits() & 15u64)
+                        ab_p.add(i3 >> 6).write(ab_p.add(i3 >> 6).read() | (1u64 << u64(i3 & 63)))
+                        t += 1
+                    }
+                    ri += 4
+                }
+                while ri < 1352 {
+                    let rsx = sx_p.add(ri).read()
+                    let rsy = sy_p.add(ri).read()
+                    let rsz = sz_p.add(ri).read()
+                    let rf = if fast_rng {
+                        rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                        f32.nearest(i32.wrap(rng_seed >> 24)) * 5.9604645e-8f32
+                    } else {
+                        self.next_float()
+                    }
+                    var power = e.radius * (0.7f32 + rf * 0.6f32) - 0.22500001f32
+                    var xp = e.x + rsx
+                    var yp = e.y + rsy
+                    var zp = e.z + rsz
+                    while power > 0.0f32 {
+                        let idx = (usize.wrap((yp.floor() + off_y).to_bits() & 15u64) << 8) | (usize.wrap((zp.floor() + off_z).to_bits() & 15u64) << 4) | usize.wrap((xp.floor() + off_x).to_bits() & 15u64)
+                        ab_p.add(idx >> 6).write(ab_p.add(idx >> 6).read() | (1u64 << u64(idx & 63)))
+                        xp += rsx
+                        yp += rsy
+                        zp += rsz
+                        power -= 0.22500001f32
+                    }
+                    ri += 1
+                }
+                for wi in 0usize..64 {
+                    unique_count += usize.wrap(ab_p.add(wi).read().count_ones())
+                }
+            }
+            if fast_rng {
+                self.random_slot[0].set_raw_seed_untaped(rng_seed)
+            }
+            self.exp_cache.all_air_fast = true
+            self.exp_cache.unique_count = unique_count
+            self.exp_cache.blown_len = 0
+            self.exp_cache.air_replay_seed = some(start_seed)
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+
+        self.ensure_simple_drop_cache(f)
+        let has_sd_ok = not self.simple_drop_ok.is_empty()
+        let sd_ok_len = self.simple_drop_ok.len()
+        let in_world_y = min_y >= world_min_y and min_y + 16 <= world_max_y
+        let c_sbit = 1u32 << u32.wrap((c_lci << 1) | usize.wrap((by0 >> 4) - l1_sy0))
+        let c_state = if (sec_air & c_sbit) != 0u32 { air } else { self.exp_slot_block(self.exp_cache.l1_chunk_ci[c_lci], bx0, by0, bz0) }
+        let c_wear = plain_wear(f, air, c_state)
+        self.exp_cache.l1_state[c_idx] = c_state
+        self.exp_cache.l1_wear[c_idx] = c_wear
+        self.exp_cache.l1_stamp[c_idx] = l1_stamp
+        if c_wear >= e.radius * 1.3f32 {
+            self.touch_full_chunk(self.exp_cache.l1_chunk_key[c_lci])
+            if fast_rng {
+                for _ in 0..1352 {
+                    rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                }
+                self.random_slot[0].set_raw_seed_untaped(rng_seed)
+            } else {
+                for _ in 0..1352 {
+                    _ = self.next_float()
+                }
+            }
+            self.exp_cache.all_air_fast = not e.fire
+            self.exp_cache.unique_count = 0
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+        var non_air_count: usize = 0
+        var has_complex = not has_sd_ok
+        if c_state != air and not f.is_air(c_state) {
+            if f.has_block_entity(c_state) {
+                has_complex = true
+            } else if has_sd_ok {
+                let b = usize(f.block(c_state))
+                if b >= sd_ok_len or self.simple_drop_ok[b] == 0u8 {
+                    has_complex = true
+                }
+            }
+        }
+        var blown_len: usize = 0
+        let c_cbit = 1u32 << u32.wrap(c_lci)
+        var resident_mask: u32 = self.exp_l1_resident_mask(full_cmask)
+        let l1_blown_stamp = l1_stamp + 1u32
+        unsafe {
+            let sd_ok_p = self.simple_drop_ok.as_ptr()
+            let sx_p = self.exp_cache.ray_sx.as_ptr()
+            let sy_p = self.exp_cache.ray_sy.as_ptr()
+            let sz_p = self.exp_cache.ray_sz.as_ptr()
+            let st_p = self.exp_cache.l1_stamp.as_mut_ptr()
+            let wr_p = self.exp_cache.l1_wear.as_mut_ptr()
+            let bs_p = self.exp_cache.l1_state.as_mut_ptr()
+            let bc_p = self.exp_cache.blown_cells.as_mut_ptr()
+            let ci_p = self.exp_cache.l1_chunk_ci.as_ptr()
+            for ri in 0usize..1352 {
+                let rsx = sx_p.add(ri).read()
+                let rsy = sy_p.add(ri).read()
+                let rsz = sz_p.add(ri).read()
+                let rf = if fast_rng {
+                    rng_seed = (rng_seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                    f32.nearest(i32.wrap(rng_seed >> 24)) * 5.9604645e-8f32
+                } else {
+                    self.next_float()
+                }
+                if resident_mask != full_cmask and (resident_mask & c_cbit) == 0u32 {
+                    self.exp_l1_touch(c_lci, full_cmask, mut resident_mask)
+                }
+                var power = e.radius * (0.7f32 + rf * 0.6f32)
+                power -= c_wear
+                if power > 0.0f32 and st_p.add(c_idx).read() == l1_stamp {
+                    st_p.add(c_idx).write(l1_blown_stamp)
+                    bc_p.add(blown_len).write(u16.wrap(c_idx))
+                    blown_len += 1
+                    if c_state != air and not f.is_air(c_state) {
+                        non_air_count += 1
+                    }
+                }
+                var xp = e.x + rsx
+                var yp = e.y + rsy
+                var zp = e.z + rsz
+                power -= 0.22500001f32
+                while power > 0.0f32 {
+                    let lx = usize.wrap((xp.floor() + off_x).to_bits() & 15u64)
+                    let ly = usize.wrap((yp.floor() + off_y).to_bits() & 15u64)
+                    let lz = usize.wrap((zp.floor() + off_z).to_bits() & 15u64)
+                    if not in_world_y {
+                        let y = min_y + i32.wrap(ly)
+                        if y < world_min_y or y >= world_max_y {
+                            break
+                        }
+                    }
+                    if resident_mask != full_cmask {
+                        let x = min_x + i32.wrap(lx)
+                        let z = min_z + i32.wrap(lz)
+                        let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                        if (resident_mask & (1u32 << u32.wrap(lci))) == 0u32 {
+                            self.exp_l1_touch(lci, full_cmask, mut resident_mask)
+                        }
+                    }
+                    let idx = (ly << 8) | (lz << 4) | lx
+                    let st = st_p.add(idx).read()
+                    if ((u32(l1_air_y) >> u32.wrap(ly)) & 1u32) != 0u32 {
+                        if st != l1_blown_stamp {
+                            bs_p.add(idx).write(air)
+                            wr_p.add(idx).write(0.0f32)
+                            st_p.add(idx).write(l1_blown_stamp)
+                            bc_p.add(blown_len).write(u16.wrap(idx))
+                            blown_len += 1
+                        }
+                    } else if st == l1_blown_stamp {
+                        power -= wr_p.add(idx).read()
+                    } else if st == l1_stamp {
+                        power -= wr_p.add(idx).read()
+                        if power > 0.0f32 {
+                            st_p.add(idx).write(l1_blown_stamp)
+                            bc_p.add(blown_len).write(u16.wrap(idx))
+                            blown_len += 1
+                            let bstate = bs_p.add(idx).read()
+                            if bstate != air and not f.is_air(bstate) {
+                                non_air_count += 1
+                            }
+                        }
+                    } else {
+                        let x = min_x + i32.wrap(lx)
+                        let y = min_y + i32.wrap(ly)
+                        let z = min_z + i32.wrap(lz)
+                        let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                        let bstate = if (u32(l1_air_y) & (1u32 << u32.wrap(ly))) != 0u32 {
+                            air
+                        } else {
+                            let sbit = 1u32 << u32.wrap((lci << 1) | usize.wrap((y >> 4) - l1_sy0))
+                            if (sec_air & sbit) != 0u32 { air } else { self.exp_slot_block(ci_p.add(lci).read(), x, y, z) }
+                        }
+                        let wear = plain_wear(f, air, bstate)
+                        bs_p.add(idx).write(bstate)
+                        wr_p.add(idx).write(wear)
+                        if not has_complex and bstate != air and not f.is_air(bstate) {
+                            if f.has_block_entity(bstate) {
+                                has_complex = true
+                            } else {
+                                let b = usize(f.block(bstate))
+                                if b >= sd_ok_len or sd_ok_p.add(b).read() == 0u8 {
+                                    has_complex = true
+                                }
+                            }
+                        }
+                        power -= wear
+                        if power > 0.0f32 {
+                            st_p.add(idx).write(l1_blown_stamp)
+                            bc_p.add(blown_len).write(u16.wrap(idx))
+                            blown_len += 1
+                            if bstate != air and not f.is_air(bstate) {
+                                non_air_count += 1
+                            }
+                        } else {
+                            st_p.add(idx).write(l1_stamp)
+                        }
+                    }
+                    xp += rsx
+                    yp += rsy
+                    zp += rsz
+                    power -= 0.22500001f32
+                }
+            }
+        }
+        if fast_rng {
+            self.random_slot[0].set_raw_seed_untaped(rng_seed)
+        }
+        self.exp_cache.has_complex_block = has_complex
+        if non_air_count == 0 and compact and not e.fire {
+            self.exp_cache.all_air_fast = true
+            self.exp_cache.unique_count = blown_len
+            self.exp_cache.blown_len = blown_len
+            self.exp_cache.air_replay_seed = none
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+        var seen = JavaHashSet<BlockPos>()
+        unsafe {
+            let bc_p = self.exp_cache.blown_cells.as_ptr()
+            for i in 0usize..blown_len {
+                let cell = usize(bc_p.add(i).read())
+                seen.insert(BlockPos {
+                    x: min_x + i32.wrap(cell & 15),
+                    y: min_y + i32.wrap(cell >> 8),
+                    z: min_z + i32.wrap((cell >> 4) & 15),
+                })
+            }
+        }
+        if compact {
+            unsafe {
+                let oc_p = self.exp_cache.ordered_cells.as_mut_ptr()
+                var out_i: usize = 0
+                for p in seen {
+                    let cell = (usize.wrap(p.y - min_y) << 8) | (usize.wrap(p.z - min_z) << 4) | usize.wrap(p.x - min_x)
+                    oc_p.add(out_i).write(u16.wrap(cell))
+                    out_i += 1
+                }
+                self.exp_cache.ordered_len = out_i
+                self.exp_cache.unique_count = out_i
+            }
+            self.exp_cache.l1_cells_ready = true
+            self.exp_cache.l1_single_chunk = full_cmask == c_cbit
+            self.exp_cache.l1_single_ci = self.exp_cache.l1_chunk_ci[c_lci]
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+        var ordered = List<BlockPos>()
+        ordered.reserve(seen.len())
+        for p in seen {
+            ordered.push(p)
+        }
+        rays.finish_ordered(ordered)
+        return none
+    }
+
+    pub fn exp_take_pending(self, rays: mut Rays) -> ExpPending {
+        let all_air = self.exp_cache.all_air_fast
+        let compact = not all_air and self.exp_cache.l1_cells_ready
+        var pending = ExpPending {
+            epoch: self.exp_epoch_counter,
+            edits_before: self.block_edits,
+            all_air: all_air,
+            compact: compact,
+            needs_this_entity: self.exp_needs_this_entity(),
+            min_x: self.exp_cache.l1_min_x,
+            min_y: self.exp_cache.l1_min_y,
+            min_z: self.exp_cache.l1_min_z,
+            air_replay_seed: self.exp_cache.air_replay_seed,
+        }
+        if all_air {
+            pending.place_count = self.exp_cache.unique_count
+            if pending.place_count > 0 {
+                let cmask = self.exp_cache.l1_full_cmask
+                var ck_n: usize = 0
+                for lci in 0usize..4 {
+                    if (cmask & (1u32 << u32.wrap(lci))) != 0u32 {
+                        let k = self.exp_cache.l1_chunk_key[lci]
+                        if ck_n == 0 {
+                            pending.chunk_key0 = k
+                        } else if ck_n == 1 {
+                            pending.chunk_key1 = k
+                        } else if ck_n == 2 {
+                            pending.chunk_key2 = k
+                        } else {
+                            pending.chunk_key3 = k
+                        }
+                        ck_n += 1
+                    }
+                }
+                pending.chunk_count = ck_n
+            }
+            if pending.air_replay_seed == none and self.exp_cache.blown_len > 0 {
+                let n = self.exp_cache.blown_len
+                pending.cells.reserve(n)
+                unsafe {
+                    let bc_p = self.exp_cache.blown_cells.as_ptr()
+                    for i in 0usize..n {
+                        pending.cells.push(bc_p.add(i).read())
+                    }
+                }
+            }
+        } else if compact {
+            let n = self.exp_cache.ordered_len
+            pending.place_count = n
+            pending.cells.reserve(n)
+            unsafe {
+                let oc_p = self.exp_cache.ordered_cells.as_ptr()
+                for i in 0usize..n {
+                    pending.cells.push(oc_p.add(i).read())
+                }
+            }
+        } else {
+            pending.places = rays.take_places()
+            pending.place_count = pending.places.len()
+        }
+        return pending
+    }
+
+    pub fn exp_pending_chunks_resident(self, pending: ExpPending) -> bool {
+        if pending.place_count == 0 or self.sections == 0 or self.region != none or self.peeking or self.asked_chunks.aside() {
+            return true
+        }
+        if pending.chunk_count == 0 {
+            return false
+        }
+        if pending.chunk_count >= 1 and not self.asked_chunks.hit(pending.chunk_key0, READ_FULL, true) {
+            return false
+        }
+        if pending.chunk_count >= 2 and not self.asked_chunks.hit(pending.chunk_key1, READ_FULL, true) {
+            return false
+        }
+        if pending.chunk_count >= 3 and not self.asked_chunks.hit(pending.chunk_key2, READ_FULL, true) {
+            return false
+        }
+        if pending.chunk_count >= 4 and not self.asked_chunks.hit(pending.chunk_key3, READ_FULL, true) {
+            return false
+        }
+        return true
+    }
+
+    pub fn exp_materialize_air(mut self, e: Explosion, pending: ExpPending) -> List<BlockPos> {
+        if pending.place_count == 0 {
+            return List<BlockPos>()
+        }
+        var seen = JavaHashSet<BlockPos>()
+        if let seed0 = pending.air_replay_seed {
+            self.exp_cache.ensure_init()
+            var seed = seed0
+            unsafe {
+                let sx_p = self.exp_cache.ray_sx.as_ptr()
+                let sy_p = self.exp_cache.ray_sy.as_ptr()
+                let sz_p = self.exp_cache.ray_sz.as_ptr()
+                for ri in 0usize..1352 {
+                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                    let rf = f32.nearest(i32.wrap(seed >> 24)) * 5.9604645e-8f32
+                    var power = e.radius * (0.7f32 + rf * 0.6f32)
+                    var xp = e.x
+                    var yp = e.y
+                    var zp = e.z
+                    let rsx = sx_p.add(ri).read()
+                    let rsy = sy_p.add(ri).read()
+                    let rsz = sz_p.add(ri).read()
+                    while power > 0.0f32 {
+                        seen.insert(BlockPos {
+                            x: mth_floor(xp),
+                            y: mth_floor(yp),
+                            z: mth_floor(zp),
+                        })
+                        xp += rsx
+                        yp += rsy
+                        zp += rsz
+                        power -= 0.22500001f32
+                    }
+                }
+            }
+        } else {
+            for c in pending.cells {
+                let cell = usize(c)
+                seen.insert(BlockPos {
+                    x: pending.min_x + i32.wrap(cell & 15),
+                    y: pending.min_y + i32.wrap(cell >> 8),
+                    z: pending.min_z + i32.wrap((cell >> 4) & 15),
+                })
+            }
+        }
+        var out = List<BlockPos>()
+        out.reserve(seen.len())
+        for p in seen {
+            out.push(p)
+        }
+        return out
+    }
+
+    pub fn shuffle_u16_fast(mut self, cells: mut List<u16>) {
+        let n = cells.len()
+        if n <= 1 {
+            return
+        }
+        if not self.random_slot.is_empty() {
+            if let raw = self.random_slot[0].raw_seed_if_untaped() {
+                var seed = raw
+                unsafe {
+                    let oc_p = cells.as_mut_ptr()
+                    var i = n
+                    while i > 1 {
+                        let bound = i32.wrap(i)
+                        let j_i32 = if (bound & -bound) == bound {
+                            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            i32.wrap((i64(bound) * (seed >> 17)) >> 31)
+                        } else {
+                            var got = 0
+                            loop {
+                                seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                let sample = i32.wrap(seed >> 17)
+                                let rem = sample % bound
+                                if sample - rem + (bound - 1) >= 0 {
+                                    got = rem
+                                    break
+                                }
+                            }
+                            got
+                        }
+                        i -= 1
+                        let j = usize.wrap(j_i32)
+                        let tmp = oc_p.add(i).read()
+                        oc_p.add(i).write(oc_p.add(j).read())
+                        oc_p.add(j).write(tmp)
+                    }
+                }
+                self.random_slot[0].set_raw_seed_untaped(seed)
+                return
+            }
+        }
+        var i = n
+        while i > 1 {
+            let j = usize.wrap(self.next_int_below(i32.wrap(i)))
+            i -= 1
+            let tmp = cells[i]
+            cells[i] = cells[j]
+            cells[j] = tmp
+        }
+    }
+
+    pub fn exp_next_pending_cell(mut self, f: Facts, pending: ExpPending, cursor: mut usize, last_ci: mut usize) -> (BlockPos, u32)? {
+        let n = pending.cells.len()
+        let air = f.ids.air_state
+        if self.exp_epoch_counter != pending.epoch or not self.exp_cache.l1_valid {
+            while cursor < n {
+                let cell = usize(pending.cells[cursor])
+                cursor += 1
+                let x = pending.min_x + i32.wrap(cell & 15)
+                let z = pending.min_z + i32.wrap((cell >> 4) & 15)
+                let y = pending.min_y + i32.wrap(cell >> 8)
+                let state = match self.state(f, x, y, z) {
+                    ok(s) => s,
+                    err(thrown) => {
+                        self.unimplemented(thrown.message)
+                        air
+                    },
+                }
+                if state == air or f.is_air(state) {
+                    continue
+                }
+                return some((BlockPos { x: x, y: y, z: z }, state))
+            }
+            return none
+        }
+        let min_x = pending.min_x
+        let min_y = pending.min_y
+        let min_z = pending.min_z
+        let l1_cx0 = self.exp_cache.l1_cx0
+        let l1_cz0 = self.exp_cache.l1_cz0
+        let single = self.exp_cache.l1_single_chunk
+        let placed = self.exp_cache.placed_non_air
+        last_ci = 99
+        if single and cursor < n {
+            let sci = self.exp_cache.l1_single_ci
+            self.touch_full_chunk(self.exp_cache.chunk_key[sci])
+            last_ci = sci
+        }
+        unsafe {
+            let oc_p = pending.cells.as_ptr()
+            let st_p = self.exp_cache.l1_state.as_ptr()
+            let lci_p = self.exp_cache.l1_chunk_ci.as_ptr()
+            let ck_p = self.exp_cache.chunk_key.as_ptr()
+            while cursor < n {
+                let cell = usize(oc_p.add(cursor).read())
+                cursor += 1
+                if not placed and st_p.add(cell).read() == air {
+                    if not single {
+                        let x = min_x + i32.wrap(cell & 15)
+                        let z = min_z + i32.wrap((cell >> 4) & 15)
+                        let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                        let ci = lci_p.add(lci).read()
+                        if ci != last_ci {
+                            self.touch_full_chunk(ck_p.add(ci).read())
+                            last_ci = ci
+                        }
+                    }
+                    continue
+                }
+                let x = min_x + i32.wrap(cell & 15)
+                let z = min_z + i32.wrap((cell >> 4) & 15)
+                let y = min_y + i32.wrap(cell >> 8)
+                let ci = if single {
+                    self.exp_cache.l1_single_ci
+                } else {
+                    let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                    let c = lci_p.add(lci).read()
+                    if c != last_ci {
+                        self.touch_full_chunk(ck_p.add(c).read())
+                        last_ci = c
+                    }
+                    c
+                }
+                let state = if self.exp_cache.chunk_kind[ci] == EXP_CHUNK_LIVE {
+                    self.columns.live_chunks[self.exp_cache.chunk_live[ci]].block(x & 15, y, z & 15)
+                } else if let li = self.columns.live_idx.get(ck_p.add(ci).read()) {
+                    self.exp_cache.chunk_kind[ci] = EXP_CHUNK_LIVE
+                    self.exp_cache.chunk_live[ci] = li
+                    self.exp_cache.chunk_saved[ci] = none
+                    self.columns.live_chunks[li].block(x & 15, y, z & 15)
+                } else {
+                    self.exp_slot_block(ci, x, y, z)
+                }
+                if state == air or f.is_air(state) {
+                    continue
+                }
+                return some((BlockPos { x: x, y: y, z: z }, state))
+            }
+        }
+        return none
+    }
+
+    pub fn shuffle_ordered_cells_fast(mut self) {
+        let n = self.exp_cache.ordered_len
+        if n <= 1 {
+            return
+        }
+        if not self.random_slot.is_empty() {
+            if let raw = self.random_slot[0].raw_seed_if_untaped() {
+                var seed = raw
+                unsafe {
+                    let oc_p = self.exp_cache.ordered_cells.as_mut_ptr()
+                    var i = n
+                    while i > 1 {
+                        let bound = i32.wrap(i)
+                        let j_i32 = if (bound & -bound) == bound {
+                            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            i32.wrap((i64(bound) * (seed >> 17)) >> 31)
+                        } else {
+                            var got = 0
+                            loop {
+                                seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                let sample = i32.wrap(seed >> 17)
+                                let rem = sample % bound
+                                if sample - rem + (bound - 1) >= 0 {
+                                    got = rem
+                                    break
+                                }
+                            }
+                            got
+                        }
+                        i -= 1
+                        let j = usize.wrap(j_i32)
+                        let tmp = oc_p.add(i).read()
+                        oc_p.add(i).write(oc_p.add(j).read())
+                        oc_p.add(j).write(tmp)
+                    }
+                }
+                self.random_slot[0].set_raw_seed_untaped(seed)
+                return
+            }
+        }
+        var i = n
+        while i > 1 {
+            let j = usize.wrap(self.next_int_below(i32.wrap(i)))
+            i -= 1
+            let tmp = self.exp_cache.ordered_cells[i]
+            self.exp_cache.ordered_cells[i] = self.exp_cache.ordered_cells[j]
+            self.exp_cache.ordered_cells[j] = tmp
+        }
+    }
+
+    pub fn exp_ordered_positions(self) -> List<BlockPos> {
+        let n = self.exp_cache.ordered_len
+        let min_x = self.exp_cache.l1_min_x
+        let min_y = self.exp_cache.l1_min_y
+        let min_z = self.exp_cache.l1_min_z
+        var out = List<BlockPos>()
+        out.reserve(n)
+        unsafe {
+            let oc_p = self.exp_cache.ordered_cells.as_ptr()
+            for i in 0usize..n {
+                let cell = usize(oc_p.add(i).read())
+                out.push(BlockPos {
+                    x: min_x + i32.wrap(cell & 15),
+                    y: min_y + i32.wrap(cell >> 8),
+                    z: min_z + i32.wrap((cell >> 4) & 15),
+                })
+            }
+        }
+        return out
+    }
+
+    pub fn exp_next_blown(mut self, f: Facts, cursor: mut usize, last_ci: mut usize) -> (BlockPos, u32)? {
+        let n = self.exp_cache.ordered_len
+        let min_x = self.exp_cache.l1_min_x
+        let min_y = self.exp_cache.l1_min_y
+        let min_z = self.exp_cache.l1_min_z
+        let l1_cx0 = self.exp_cache.l1_cx0
+        let l1_cz0 = self.exp_cache.l1_cz0
+        let single = self.exp_cache.l1_single_chunk
+        let placed = self.exp_cache.placed_non_air
+        let air = f.ids.air_state
+        if single and last_ci == 99 and cursor < n {
+            let sci = self.exp_cache.l1_single_ci
+            self.touch_full_chunk(self.exp_cache.chunk_key[sci])
+            last_ci = sci
+        }
+        unsafe {
+            let oc_p = self.exp_cache.ordered_cells.as_ptr()
+            let st_p = self.exp_cache.l1_state.as_ptr()
+            let lci_p = self.exp_cache.l1_chunk_ci.as_ptr()
+            let ck_p = self.exp_cache.chunk_key.as_ptr()
+            while cursor < n {
+                let cell = usize(oc_p.add(cursor).read())
+                cursor += 1
+                if not placed and st_p.add(cell).read() == air {
+                    if not single {
+                        let x = min_x + i32.wrap(cell & 15)
+                        let z = min_z + i32.wrap((cell >> 4) & 15)
+                        let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                        let ci = lci_p.add(lci).read()
+                        if ci != last_ci {
+                            self.touch_full_chunk(ck_p.add(ci).read())
+                            last_ci = ci
+                        }
+                    }
+                    continue
+                }
+                let x = min_x + i32.wrap(cell & 15)
+                let z = min_z + i32.wrap((cell >> 4) & 15)
+                let y = min_y + i32.wrap(cell >> 8)
+                let ci = if single {
+                    self.exp_cache.l1_single_ci
+                } else {
+                    let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                    let c = lci_p.add(lci).read()
+                    if c != last_ci {
+                        self.touch_full_chunk(ck_p.add(c).read())
+                        last_ci = c
+                    }
+                    c
+                }
+                let state = if self.exp_cache.chunk_kind[ci] == EXP_CHUNK_LIVE {
+                    self.columns.live_chunks[self.exp_cache.chunk_live[ci]].block(x & 15, y, z & 15)
+                } else if let li = self.columns.live_idx.get(ck_p.add(ci).read()) {
+                    self.exp_cache.chunk_kind[ci] = EXP_CHUNK_LIVE
+                    self.exp_cache.chunk_live[ci] = li
+                    self.exp_cache.chunk_saved[ci] = none
+                    self.columns.live_chunks[li].block(x & 15, y, z & 15)
+                } else {
+                    self.exp_slot_block(ci, x, y, z)
+                }
+                if state == air or f.is_air(state) {
+                    continue
+                }
+                return some((BlockPos { x: x, y: y, z: z }, state))
+            }
+        }
+        return none
+    }
+
+    pub fn shuffle_places_fast(mut self, xs: mut List<BlockPos>) {
+        if xs.len() <= 1 {
+            return
+        }
+        if not self.random_slot.is_empty() {
+            if let raw = self.random_slot[0].raw_seed_if_untaped() {
+                var seed = raw
+                var i = xs.len()
+                while i > 1 {
+                    let bound = i32.wrap(i)
+                    let j_i32 = if (bound & -bound) == bound {
+                        seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                        i32.wrap((i64(bound) * (seed >> 17)) >> 31)
+                    } else {
+                        var got = 0
+                        loop {
+                            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            let sample = i32.wrap(seed >> 17)
+                            let n = sample % bound
+                            if sample - n + (bound - 1) >= 0 {
+                                got = n
+                                break
+                            }
+                        }
+                        got
+                    }
+                    xs.swap(i - 1, usize.wrap(j_i32))
+                    i -= 1
+                }
+                self.random_slot[0].set_raw_seed_untaped(seed)
+                return
+            }
+        }
+        var i = xs.len()
+        while i > 1 {
+            let j = usize.wrap(self.next_int_below(i32.wrap(i)))
+            xs.swap(i - 1, j)
+            i -= 1
+        }
+    }
+
+    pub fn advance_shuffle_rng_fast(mut self, count: usize) {
+        if count <= 1 {
+            return
+        }
+        if not self.random_slot.is_empty() {
+            if let raw = self.random_slot[0].raw_seed_if_untaped() {
+                var seed = raw
+                var i = count
+                while i > 1 {
+                    let bound = i32.wrap(i)
+                    if (bound & -bound) == bound {
+                        seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                    } else {
+                        loop {
+                            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            let sample = i32.wrap(seed >> 17)
+                            let n = sample % bound
+                            if sample - n + (bound - 1) >= 0 {
+                                break
+                            }
+                        }
+                    }
+                    i -= 1
+                }
+                self.random_slot[0].set_raw_seed_untaped(seed)
+                return
+            }
+        }
+        var i = count
+        while i > 1 {
+            _ = self.next_int_below(i32.wrap(i))
+            i -= 1
+        }
+    }
+
+    pub fn explosion_cached_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if self.exp_cache.l1_valid {
+            let lx = x - self.exp_cache.l1_min_x
+            let ly = y - self.exp_cache.l1_min_y
+            let lz = z - self.exp_cache.l1_min_z
+            if lx >= 0 and lx < EXP_L1_SIDE and ly >= 0 and ly < EXP_L1_SIDE and lz >= 0 and lz < EXP_L1_SIDE {
+                let idx = (usize.wrap(ly) << 8) | (usize.wrap(lz) << 4) | usize.wrap(lx)
+                if self.exp_cache.l1_stamp[idx] >= self.exp_cache.l1_cur_stamp {
+                    return some(self.exp_cache.l1_state[idx])
+                }
+            }
+        }
+        if not self.exp_cache.valid {
+            return self.state_here(x, y, z)
+        }
+        let lx = x - self.exp_cache.min_x
+        let ly = y - self.exp_cache.min_y
+        let lz = z - self.exp_cache.min_z
+        if lx >= 0 and lx < EXP_SIDE and ly >= 0 and ly < EXP_SIDE and lz >= 0 and lz < EXP_SIDE {
+            let idx = (usize.wrap(ly) * EXP_SIDE_U + usize.wrap(lz)) * EXP_SIDE_U + usize.wrap(lx)
+            if self.exp_cache.cell_stamp[idx] >= self.exp_cache.cur_stamp {
+                return some(self.exp_cache.cell_state[idx])
+            }
+        }
+        return self.state_here(x, y, z)
+    }
+
+    pub fn explosion_live_state(mut self, x: i32, y: i32, z: i32, last_ci: mut usize) -> u32 {
+        if not self.exp_cache.valid {
+            return match self.state(self.env!.value.facts, x, y, z) {
+                ok(s) => s,
+                err(thrown) => {
+                    self.unimplemented(thrown.message)
+                    AIR_STATE
+                },
+            }
+        }
+        let lx = x - self.exp_cache.min_x
+        let ly = y - self.exp_cache.min_y
+        let lz = z - self.exp_cache.min_z
+        let world_min_y = self.min_section * 16
+        let world_max_y = (self.min_section + self.sections) * 16
+        if lx < 0 or lx >= EXP_SIDE or ly < 0 or ly >= EXP_SIDE or lz < 0 or lz >= EXP_SIDE or y < world_min_y or y >= world_max_y {
+            return match self.state(self.env!.value.facts, x, y, z) {
+                ok(s) => s,
+                err(thrown) => {
+                    self.unimplemented(thrown.message)
+                    AIR_STATE
+                },
+            }
+        }
+        let ci = usize.wrap((z >> 4) - self.exp_cache.cz0) * 3 + usize.wrap((x >> 4) - self.exp_cache.cx0)
+        let k = self.exp_cache.chunk_key[ci]
+        if ci != last_ci or not self.asked_chunks.hit(k, READ_FULL, true) {
+            self.touch_full_chunk(k)
+            last_ci = ci
+        }
+        if self.exp_cache.l1_valid and not self.exp_cache.placed_non_air {
+            let llx = x - self.exp_cache.l1_min_x
+            let lly = y - self.exp_cache.l1_min_y
+            let llz = z - self.exp_cache.l1_min_z
+            if llx >= 0 and llx < EXP_L1_SIDE and lly >= 0 and lly < EXP_L1_SIDE and llz >= 0 and llz < EXP_L1_SIDE {
+                let idx = (usize.wrap(lly) << 8) | (usize.wrap(llz) << 4) | usize.wrap(llx)
+                if self.exp_cache.l1_stamp[idx] >= self.exp_cache.l1_cur_stamp and self.exp_cache.l1_state[idx] == AIR_STATE {
+                    return AIR_STATE
+                }
+            }
+        }
+        let kind = self.exp_cache.chunk_kind[ci]
+        if kind == EXP_CHUNK_LIVE {
+            return self.columns.live_chunks[self.exp_cache.chunk_live[ci]].block(x & 15, y, z & 15)
+        }
+        if not self.columns.live_chunks.is_empty() {
+            if let li = self.columns.live_idx.get(k) {
+                self.exp_cache.chunk_kind[ci] = EXP_CHUNK_LIVE
+                self.exp_cache.chunk_live[ci] = li
+                self.exp_cache.chunk_saved[ci] = none
+                return self.columns.live_chunks[li].block(x & 15, y, z & 15)
+            }
+        }
+        return self.exp_slot_block(ci, x, y, z)
+    }
+
+    pub fn seen_percent_fast(mut self, f: Facts, m: MovementStates, mover: Mover, center: (f64, f64, f64), bb: Aabb) -> f32 {
+        let xs = 1.0 / ((bb.max_x - bb.min_x) * 2.0 + 1.0)
+        let ys = 1.0 / ((bb.max_y - bb.min_y) * 2.0 + 1.0)
+        let zs = 1.0 / ((bb.max_z - bb.min_z) * 2.0 + 1.0)
+        let x_offset = (1.0 - (1.0 / xs).floor() * xs) / 2.0
+        let z_offset = (1.0 - (1.0 / zs).floor() * zs) / 2.0
+        if not (xs >= 0.0 and ys >= 0.0 and zs >= 0.0) {
+            return 0.0f32
+        }
+        if not self.exp_cache.valid or mover.stands_on_lava or self.sections == 0 or self.region != none or self.peeking or self.post_center != none {
+            return seen_percent(f, m, self, mover, center, bb)
+        }
+        let (cx, cy, cz) = center
+        let bx_lo = if bb.min_x + x_offset < cx { bb.min_x + x_offset } else { cx }
+        let bx_hi = if bb.max_x + x_offset > cx { bb.max_x + x_offset } else { cx }
+        let by_lo = if bb.min_y < cy { bb.min_y } else { cy }
+        let by_hi = if bb.max_y > cy { bb.max_y } else { cy }
+        let bz_lo = if bb.min_z + z_offset < cz { bb.min_z + z_offset } else { cz }
+        let bz_hi = if bb.max_z + z_offset > cz { bb.max_z + z_offset } else { cz }
+        let rx0 = mth_floor(bx_lo - 1.0e-4)
+        let rx1 = mth_floor(bx_hi + 1.0e-4)
+        let ry0 = mth_floor(by_lo - 1.0e-4)
+        let ry1 = mth_floor(by_hi + 1.0e-4)
+        let rz0 = mth_floor(bz_lo - 1.0e-4)
+        let rz1 = mth_floor(bz_hi + 1.0e-4)
+        let min_x = self.exp_cache.min_x
+        let min_y = self.exp_cache.min_y
+        let min_z = self.exp_cache.min_z
+        let world_min_y = self.min_section * 16
+        let world_max_y = (self.min_section + self.sections) * 16
+        if rx0 < min_x or rx1 >= min_x + EXP_SIDE or ry0 < min_y or ry1 >= min_y + EXP_SIDE or rz0 < min_z or rz1 >= min_z + EXP_SIDE or ry0 < world_min_y or ry1 >= world_max_y {
+            return seen_percent(f, m, self, mover, center, bb)
+        }
+        let cx0 = self.exp_cache.cx0
+        let cz0 = self.exp_cache.cz0
+        let rcx0 = rx0 >> 4
+        let rcx1 = rx1 >> 4
+        let rcz0 = rz0 >> 4
+        let rcz1 = rz1 >> 4
+        var all_asked = true
+        if rcx0 == rcx1 and rcz0 == rcz1 {
+            let ci = usize.wrap(rcz0 - cz0) * 3 + usize.wrap(rcx0 - cx0)
+            let ck = self.exp_cache.chunk_key[ci]
+            if not self.asked_chunks.hit(ck, READ_FULL, true) {
+                self.touch_full_chunk(ck)
+            }
+        } else {
+            for rcz in rcz0..=rcz1 {
+                for rcx in rcx0..=rcx1 {
+                    let ci = usize.wrap(rcz - cz0) * 3 + usize.wrap(rcx - cx0)
+                    if not self.asked_chunks.hit(self.exp_cache.chunk_key[ci], READ_FULL, true) {
+                        all_asked = false
+                        break
+                    }
+                }
+                if not all_asked {
+                    break
+                }
+            }
+        }
+        let in_l1 = all_asked and self.exp_cache.l1_valid and rx0 >= self.exp_cache.l1_min_x and rx1 < self.exp_cache.l1_min_x + 15 and ry0 >= self.exp_cache.l1_min_y and ry1 < self.exp_cache.l1_min_y + 15 and rz0 >= self.exp_cache.l1_min_z and rz1 < self.exp_cache.l1_min_z + 15
+        if in_l1 {
+            if self.exp_cache.l1_all_air_cube {
+                return 1.0f32
+            }
+            let l1_min_x = self.exp_cache.l1_min_x
+            let l1_min_y = self.exp_cache.l1_min_y
+            let l1_min_z = self.exp_cache.l1_min_z
+            let ne_y = u32(self.exp_cache.l1_non_empty_y)
+            let ly0 = usize.wrap(ry0 - l1_min_y)
+            let ly1 = usize.wrap(ry1 - l1_min_y)
+            let want_l1_y = ((1u32 << u32.wrap(ly1 - ly0 + 1)) - 1u32) << u32.wrap(ly0)
+            if (ne_y & want_l1_y) == 0u32 {
+                return 1.0f32
+            }
+            let lx0 = usize.wrap(rx0 - l1_min_x)
+            let lx1 = usize.wrap(rx1 - l1_min_x)
+            let lz0 = usize.wrap(rz0 - l1_min_z)
+            let lz1 = usize.wrap(rz1 - l1_min_z)
+            let x_mask = u16.wrap(((1u32 << u32.wrap(lx1 - lx0 + 1)) - 1u32) << u32.wrap(lx0))
+            let cur = self.exp_cache.l1_cur_stamp
+            var any_solid = false
+            unsafe {
+                let ms_p = self.exp_cache.l1_mask_stamp.as_mut_ptr()
+                let km_p = self.exp_cache.l1_known_mask.as_mut_ptr()
+                let sm_p = self.exp_cache.l1_solid_mask.as_mut_ptr()
+                let st_p = self.exp_cache.l1_stamp.as_mut_ptr()
+                let bs_p = self.exp_cache.l1_state.as_mut_ptr()
+                for ly in ly0..=ly1 {
+                    if ((ne_y >> u32.wrap(ly)) & 1u32) == 0u32 {
+                        continue
+                    }
+                    let row_hi = ly << 4
+                    for lz in lz0..=lz1 {
+                        let row = row_hi | lz
+                        if ms_p.add(row).read() == cur and (sm_p.add(row).read() & x_mask) != 0u16 {
+                            any_solid = true
+                            break
+                        }
+                    }
+                    if any_solid {
+                        break
+                    }
+                }
+                if not any_solid {
+                    let l1_cx0 = self.exp_cache.l1_cx0
+                    let l1_cz0 = self.exp_cache.l1_cz0
+                    for ly in ly0..=ly1 {
+                        if ((ne_y >> u32.wrap(ly)) & 1u32) == 0u32 {
+                            continue
+                        }
+                        let wy = l1_min_y + i32.wrap(ly)
+                        let row_hi = ly << 4
+                        for lz in lz0..=lz1 {
+                            let row = row_hi | lz
+                            var known: u16 = 0u16
+                            var solid: u16 = 0u16
+                            if ms_p.add(row).read() == cur {
+                                known = km_p.add(row).read()
+                                solid = sm_p.add(row).read()
+                            } else {
+                                ms_p.add(row).write(cur)
+                                km_p.add(row).write(0u16)
+                                sm_p.add(row).write(0u16)
+                            }
+                            if (known & x_mask) != x_mask {
+                                let wz = l1_min_z + i32.wrap(lz)
+                                let lcz_bit = usize.wrap((wz >> 4) - l1_cz0) << 1
+                                let cell_hi = row << 4
+                                var miss = u32(x_mask & ~known)
+                                while miss != 0u32 {
+                                    let lx = usize.wrap(miss.trailing_zeros())
+                                    let bit = u16.wrap(1u32 << u32.wrap(lx))
+                                    miss = miss & (miss - 1u32)
+                                    let lidx = cell_hi | lx
+                                    var bstate: u32 = AIR_STATE
+                                    if st_p.add(lidx).read() >= cur {
+                                        bstate = bs_p.add(lidx).read()
+                                    } else {
+                                        let wx = l1_min_x + i32.wrap(lx)
+                                        let lci = lcz_bit | usize.wrap((wx >> 4) - l1_cx0)
+                                        bstate = self.exp_slot_block(self.exp_cache.l1_chunk_ci[lci], wx, wy, wz)
+                                        bs_p.add(lidx).write(bstate)
+                                        st_p.add(lidx).write(cur)
+                                    }
+                                    known = known | bit
+                                    if bstate != AIR_STATE and not m.is_plain_empty(f, bstate) {
+                                        solid = solid | bit
+                                        any_solid = true
+                                        break
+                                    }
+                                }
+                                km_p.add(row).write(known)
+                                sm_p.add(row).write(solid)
+                            }
+                            if any_solid {
+                                break
+                            }
+                        }
+                        if any_solid {
+                            break
+                        }
+                    }
+                }
+            }
+            if not any_solid {
+                return 1.0f32
+            }
+        } else if all_asked {
+            let rsy0 = ry0 >> 4
+            let rsy1 = ry1 >> 4
+            var secs_all_air = true
+            for rcz in rcz0..=rcz1 {
+                for rcx in rcx0..=rcx1 {
+                    let ci = usize.wrap(rcz - cz0) * 3 + usize.wrap(rcx - cx0)
+                    for rsy in rsy0..=rsy1 {
+                        if (self.exp_slot_section_y_mask(ci, rsy) & want_y_mask(rsy, ry0, ry1)) != 0u16 {
+                            secs_all_air = false
+                            break
+                        }
+                    }
+                    if not secs_all_air {
+                        break
+                    }
+                }
+                if not secs_all_air {
+                    break
+                }
+            }
+            if secs_all_air {
+                return 1.0f32
+            }
+        }
+        var hits = 0
+        var count = 0
+        var last_ci: usize = 99
+        var xx = 0.0
+        while xx <= 1.0 {
+            var yy = 0.0
+            while yy <= 1.0 {
+                var zz = 0.0
+                while zz <= 1.0 {
+                    let from = (bb.min_x + xx * (bb.max_x - bb.min_x) + x_offset, bb.min_y + yy * (bb.max_y - bb.min_y), bb.min_z + zz * (bb.max_z - bb.min_z) + z_offset)
+                    if in_l1 {
+                        if self.exp_ray_misses_l1(f, m, mover, from, center) {
+                            hits += 1
+                        }
+                    } else if self.exp_ray_misses(f, m, mover, from, center, mut last_ci) {
+                        hits += 1
+                    }
+                    count += 1
+                    zz += zs
+                }
+                yy += ys
+            }
+            xx += xs
+        }
+        return f32.nearest(hits) / f32.nearest(count)
+    }
+
+    fn exp_ray_misses_l1(mut self, f: Facts, m: MovementStates, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64)) -> bool {
+        let (ax, ay, az) = from
+        let (bx, by, bz) = to
+        if from == to {
+            return true
+        }
+        let to_x = exp_lerp(-1.0e-7, bx, ax)
+        let to_y = exp_lerp(-1.0e-7, by, ay)
+        let to_z = exp_lerp(-1.0e-7, bz, az)
+        let from_x = exp_lerp(-1.0e-7, ax, bx)
+        let from_y = exp_lerp(-1.0e-7, ay, by)
+        let from_z = exp_lerp(-1.0e-7, az, bz)
+        var x = i32.saturate(from_x.floor())
+        var y = i32.saturate(from_y.floor())
+        var z = i32.saturate(from_z.floor())
+        let l1_min_x = self.exp_cache.l1_min_x
+        let l1_min_y = self.exp_cache.l1_min_y
+        let l1_min_z = self.exp_cache.l1_min_z
+        let cur = self.exp_cache.l1_cur_stamp
+        let ne_y = u32(self.exp_cache.l1_non_empty_y)
+        unsafe {
+            let st_p = self.exp_cache.l1_stamp.as_mut_ptr()
+            let bs_p = self.exp_cache.l1_state.as_mut_ptr()
+            let ux0 = u32.wrap(x - l1_min_x)
+            let uy0 = u32.wrap(y - l1_min_y)
+            let uz0 = u32.wrap(z - l1_min_z)
+            if ux0 >= 15u32 or uy0 >= 15u32 or uz0 >= 15u32 {
+                var last_ci: usize = 99
+                return self.exp_ray_misses(f, m, mover, from, to, mut last_ci)
+            }
+            let ly0 = usize(uy0)
+            if ((ne_y >> uy0) & 1u32) != 0u32 {
+                let lidx0 = (ly0 << 8) | (usize(uz0) << 4) | usize(ux0)
+                var b0: u32 = AIR_STATE
+                if st_p.add(lidx0).read() >= cur {
+                    b0 = bs_p.add(lidx0).read()
+                } else {
+                    let lci = usize.wrap(((z >> 4) - self.exp_cache.l1_cz0) << 1) | usize.wrap((x >> 4) - self.exp_cache.l1_cx0)
+                    b0 = self.exp_slot_block(self.exp_cache.l1_chunk_ci[lci], x, y, z)
+                    bs_p.add(lidx0).write(b0)
+                    st_p.add(lidx0).write(cur)
+                }
+                if b0 != AIR_STATE and m.clip_collider_state_hits(f, self, b0, x, y, z, mover, from, to) {
+                    return false
+                }
+            }
+            let dx = to_x - from_x
+            let dy = to_y - from_y
+            let dz = to_z - from_z
+            let sx = exp_sign(dx)
+            let sy = exp_sign(dy)
+            let sz = exp_sign(dz)
+            let sx_step = if sx == 0 { f64.MAX } else { f64(sx) / dx }
+            let sy_step = if sy == 0 { f64.MAX } else { f64(sy) / dy }
+            let sz_step = if sz == 0 { f64.MAX } else { f64(sz) / dz }
+            var tx = sx_step * (if sx > 0 { 1.0 - exp_frac(from_x) } else { exp_frac(from_x) })
+            var ty = sy_step * (if sy > 0 { 1.0 - exp_frac(from_y) } else { exp_frac(from_y) })
+            var tz = sz_step * (if sz > 0 { 1.0 - exp_frac(from_z) } else { exp_frac(from_z) })
+            while tx <= 1.0 or ty <= 1.0 or tz <= 1.0 {
+                if tx < ty {
+                    if tx < tz {
+                        x += sx
+                        tx = tx + sx_step
+                    } else {
+                        z += sz
+                        tz = tz + sz_step
+                    }
+                } else if ty < tz {
+                    y += sy
+                    ty = ty + sy_step
+                } else {
+                    z += sz
+                    tz = tz + sz_step
+                }
+                let ux = u32.wrap(x - l1_min_x)
+                let uy = u32.wrap(y - l1_min_y)
+                let uz = u32.wrap(z - l1_min_z)
+                if ux >= 15u32 or uy >= 15u32 or uz >= 15u32 {
+                    var last_ci: usize = 99
+                    return self.exp_ray_misses(f, m, mover, from, to, mut last_ci)
+                }
+                let ly = usize(uy)
+                if ((ne_y >> uy) & 1u32) == 0u32 {
+                    continue
+                }
+                let lidx = (ly << 8) | (usize(uz) << 4) | usize(ux)
+                var bstate: u32 = AIR_STATE
+                if st_p.add(lidx).read() >= cur {
+                    bstate = bs_p.add(lidx).read()
+                } else {
+                    let lci = usize.wrap(((z >> 4) - self.exp_cache.l1_cz0) << 1) | usize.wrap((x >> 4) - self.exp_cache.l1_cx0)
+                    bstate = self.exp_slot_block(self.exp_cache.l1_chunk_ci[lci], x, y, z)
+                    bs_p.add(lidx).write(bstate)
+                    st_p.add(lidx).write(cur)
+                }
+                if bstate != AIR_STATE and m.clip_collider_state_hits(f, self, bstate, x, y, z, mover, from, to) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fn exp_ray_misses(mut self, f: Facts, m: MovementStates, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), last_ci: mut usize) -> bool {
+        let (ax, ay, az) = from
+        let (bx, by, bz) = to
+        if from == to {
+            return true
+        }
+        let to_x = exp_lerp(-1.0e-7, bx, ax)
+        let to_y = exp_lerp(-1.0e-7, by, ay)
+        let to_z = exp_lerp(-1.0e-7, bz, az)
+        let from_x = exp_lerp(-1.0e-7, ax, bx)
+        let from_y = exp_lerp(-1.0e-7, ay, by)
+        let from_z = exp_lerp(-1.0e-7, az, bz)
+        var x = i32.saturate(from_x.floor())
+        var y = i32.saturate(from_y.floor())
+        var z = i32.saturate(from_z.floor())
+        if self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci) {
+            return false
+        }
+        let dx = to_x - from_x
+        let dy = to_y - from_y
+        let dz = to_z - from_z
+        let sx = exp_sign(dx)
+        let sy = exp_sign(dy)
+        let sz = exp_sign(dz)
+        let sx_step = if sx == 0 { f64.MAX } else { f64(sx) / dx }
+        let sy_step = if sy == 0 { f64.MAX } else { f64(sy) / dy }
+        let sz_step = if sz == 0 { f64.MAX } else { f64(sz) / dz }
+        var tx = sx_step * (if sx > 0 { 1.0 - exp_frac(from_x) } else { exp_frac(from_x) })
+        var ty = sy_step * (if sy > 0 { 1.0 - exp_frac(from_y) } else { exp_frac(from_y) })
+        var tz = sz_step * (if sz > 0 { 1.0 - exp_frac(from_z) } else { exp_frac(from_z) })
+        while tx <= 1.0 or ty <= 1.0 or tz <= 1.0 {
+            if tx < ty {
+                if tx < tz {
+                    x += sx
+                    tx = tx + sx_step
+                } else {
+                    z += sz
+                    tz = tz + sz_step
+                }
+            } else if ty < tz {
+                y += sy
+                ty = ty + sy_step
+            } else {
+                z += sz
+                tz = tz + sz_step
+            }
+            if self.exp_cell_hits(f, m, mover, x, y, z, from, to, mut last_ci) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn exp_cell_hits(mut self, f: Facts, m: MovementStates, mover: Mover, x: i32, y: i32, z: i32, from: (f64, f64, f64), to: (f64, f64, f64), last_ci: mut usize) -> bool {
+        let ci = usize.wrap((z >> 4) - self.exp_cache.cz0) * 3 + usize.wrap((x >> 4) - self.exp_cache.cx0)
+        if ci != last_ci {
+            self.touch_full_chunk(self.exp_cache.chunk_key[ci])
+            last_ci = ci
+        }
+        let idx = (usize.wrap(y - self.exp_cache.min_y) * EXP_SIDE_U + usize.wrap(z - self.exp_cache.min_z)) * EXP_SIDE_U + usize.wrap(x - self.exp_cache.min_x)
+        var bstate: u32 = AIR_STATE
+        if self.exp_cache.cell_stamp[idx] >= self.exp_cache.cur_stamp {
+            bstate = self.exp_cache.cell_state[idx]
+        } else {
+            var from_l1 = false
+            if self.exp_cache.l1_valid {
+                let llx = x - self.exp_cache.l1_min_x
+                let lly = y - self.exp_cache.l1_min_y
+                let llz = z - self.exp_cache.l1_min_z
+                if llx >= 0 and llx < EXP_L1_SIDE and lly >= 0 and lly < EXP_L1_SIDE and llz >= 0 and llz < EXP_L1_SIDE {
+                    let lidx = (usize.wrap(lly) << 8) | (usize.wrap(llz) << 4) | usize.wrap(llx)
+                    if self.exp_cache.l1_stamp[lidx] >= self.exp_cache.l1_cur_stamp {
+                        bstate = self.exp_cache.l1_state[lidx]
+                        from_l1 = true
+                    }
+                }
+            }
+            if not from_l1 {
+                bstate = self.exp_slot_block(ci, x, y, z)
+            }
+            self.exp_cache.cell_state[idx] = bstate
+            self.exp_cache.cell_stamp[idx] = self.exp_cache.cur_stamp
+        }
+        if bstate == AIR_STATE {
+            return false
+        }
+        return m.clip_collider_state_hits(f, self, bstate, x, y, z, mover, from, to)
     }
 }

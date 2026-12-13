@@ -8,10 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
-import chat.component.{Component}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
-import nbt.path.{too_deep}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
@@ -20,13 +18,12 @@ import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.permissions.{PermissionProvider}
-import plugin.service_host.{ServiceHost}
+import plugin.service_host.{MAX_RANDOM_BYTES, ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
-import plugin.text.{component_tag}
+import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.worldgen_selection.{Claim, valid_target}
-import protocol.wire.{Reader}
 import registry.components.{ENTITY_ITEM_DEPTH, ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
@@ -34,6 +31,7 @@ import server.regions.{Owners}
 import server.users.{Profiles}
 import std.bytes.{u64_le}
 import std.crypto.{random_bytes}
+import std.random.{Random}
 import world.attributes.{broken}
 import world.blocks.{STATE_COUNT}
 import world.modes.{GameType}
@@ -48,9 +46,6 @@ pub const LOG_LINES: usize = 128
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
 const EFFECT_OVERHEAD: usize = 256
-
-// The recursive text codec uses several stack frames per level of guest NBT.
-const MAX_MESSAGE_DEPTH: usize = 32
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -97,7 +92,20 @@ impl Memory for NativeMemory {
     }
 }
 
-/// One line a plugin logged during a call.
+/// The logger terminates each message, even an empty one or one ending in a newline.
+pub fn log_lines(message: String) -> usize {
+    var lines = 1usize
+    var cr = false
+    for b in message.to_bytes() {
+        if b == b'\r' or (b == b'\n' and not cr) {
+            lines += 1
+        }
+        cr = b == b'\r'
+    }
+    return lines
+}
+
+/// One message a plugin logged during a call.
 pub struct LogLine {
     /// Its `LOG_LEVEL_` value.
     pub level: u32
@@ -238,16 +246,6 @@ pub struct Effects {
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
     /// The command replies the call gave, each with whether it's a failure.
     pub replies: List<(List<u8>, bool)> = List<(List<u8>, bool)>()
-}
-
-// Player sends and event replacements use the same registry-aware text codec.
-fn checked_message(tag: Tag, codecs: Shared<ItemCodecs>?) -> Tag ! i32 {
-    if too_deep(tag, usize.wrap(MAX_DEPTH) - 1 - MAX_MESSAGE_DEPTH) { fail STATUS_BAD_ARGUMENT }
-    let items = codecs else fail STATUS_WRONG_PHASE
-    return match items.value.text_component(tag) {
-        ok(c) => c.to_nbt(),
-        err(_) => fail STATUS_BAD_ARGUMENT,
-    }
 }
 
 fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
@@ -538,6 +536,7 @@ impl Bindings {
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
     bindings: Bindings? = none
+    stage_random: Random? = none
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
     effect_left: usize = 0
@@ -591,6 +590,7 @@ impl CoreState {
     pub fn end(mut self) {
         self.effects = 0
         self.bindings = none
+        self.stage_random = none
         self.live = 0
         self.inventory_grants.clear()
         self.kept.clear()
@@ -797,6 +797,15 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    fn message_codecs(self) -> Shared<ItemCodecs>? {
+        let s = unsafe { state_at(self.state) }
+        let codecs = if let b = s.value.bindings {
+            if b.items != none { b.items.copy() } else { b.text_codecs.copy() }
+        } else { none }
+        unsafe { _ = s.into_ptr() }
+        return codecs
+    }
+
     fn generation(self) -> Shared<Generation>? {
         let s = unsafe { state_at(self.state) }
         let gen = if let b = s.value.bindings { b.generation.copy() } else { none }
@@ -1085,28 +1094,11 @@ impl HostV1 for CoreHost {
         if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         if p.departing { return STATUS_STALE_HANDLE }
-        let tag = match component_tag(text) {
-            ok(t) => t,
-            err(_) => return STATUS_BAD_LAYOUT,
-        }
-        let s = unsafe { state_at(self.state) }
-        let codecs = if let b = s.value.bindings { b.text_codecs.copy() } else { none }
-        unsafe { _ = s.into_ptr() }
-        let message = match checked_message(tag, codecs) {
+        let (checked, bytes) = match checked_wire(text, self.message_codecs()) {
             ok(c) => c,
             err(status) => return status,
         }
-        // Stage only what the codec accepted, but still charge for discarded fields.
-        var checked = List<u8>()
-        if let err(_) = message.write_any(mut checked) { return STATUS_BAD_ARGUMENT }
-        if checked.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
-        let bytes = if checked.len() > text.len() { checked.len() } else { text.len() }
-        // Normalizing SNBT in a hover item can exceed the wire depth limit. Use
-        // delivery's trusted decoder, not the guest byte quota, before charging.
-        var reader = Reader.new(checked)
-        if let err(_) = Component.read(mut reader) { return STATUS_BAD_ARGUMENT }
-        if reader.left() != 0 { return STATUS_BAD_ARGUMENT }
-        return self.queue_player(PlayerChange.Send(player.raw, reader.into_bytes(), overlay), bytes)
+        return self.queue_player(PlayerChange.Send(player.raw, checked, overlay), bytes)
     }
 
     fn team_create(mut self, ctx: CtxToken, team: String) -> i32 {
@@ -1162,6 +1154,13 @@ impl HostV1 for CoreHost {
     fn worldgen_stage(mut self, ctx: CtxToken, out: mut StageInfo) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         out = gen.value.info
+        return STATUS_OK
+    }
+
+    fn worldgen_seed(mut self, ctx: CtxToken, out: mut u64) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        let seed = gen.value.seed else return STATUS_UNSUPPORTED
+        out = seed
         return STATUS_OK
     }
 
@@ -1548,7 +1547,16 @@ impl HostV1 for CoreHost {
     }
 
     fn random_u64(mut self, ctx: CtxToken, out: mut u64) -> i32 {
-        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (at, token) = self.services() else {
+            var s = unsafe { state_at(self.state) }
+            var status = STATUS_UNSUPPORTED
+            if let rng = mut s.value.stage_random {
+                out = rng.next_u64()
+                status = STATUS_OK
+            }
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
         var h = unsafe { services_at(at) }
         let status = h.value.random_u64(token, mut out)
         unsafe { _ = h.into_ptr() }
@@ -1556,7 +1564,20 @@ impl HostV1 for CoreHost {
     }
 
     fn random_bytes(mut self, ctx: CtxToken, len: u32, out: mut List<u8>) -> i32 {
-        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (at, token) = self.services() else {
+            var s = unsafe { state_at(self.state) }
+            var status = STATUS_UNSUPPORTED
+            if let rng = mut s.value.stage_random {
+                if len > MAX_RANDOM_BYTES {
+                    status = STATUS_BAD_ARGUMENT
+                } else {
+                    out = rng.bytes(usize(len))
+                    status = STATUS_OK
+                }
+            }
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
         var h = unsafe { services_at(at) }
         let status = h.value.random_bytes(token, len, mut out)
         unsafe { _ = h.into_ptr() }
@@ -1597,8 +1618,13 @@ impl HostV1 for CoreHost {
 
     fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        // API 1.0 reports malformed reply NBT as bad_argument, unlike player_send.
+        let ok((checked, bytes)) = checked_wire(text, self.message_codecs(), failure) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        unsafe { _ = s.into_ptr() }
         var h = unsafe { services_at(at) }
-        let status = h.value.command_reply(token, text, failure)
+        let status = h.value.stage_reply(token, checked, failure)
         unsafe { _ = h.into_ptr() }
         return status
     }
@@ -1837,15 +1863,7 @@ impl HostV1 for CoreHost {
         // Finish any plugin-heap allocation before writing even the line header.
         let bytes = message.to_bytes()
         let n = bytes.len()
-        // The logger terminates each message, even an empty one or one ending in a newline.
-        var lines = 1usize
-        var cr = false
-        for b in bytes {
-            if b == b'\r' or (b == b'\n' and not cr) {
-                lines += 1
-            }
-            cr = b == b'\r'
-        }
+        let lines = log_lines(message)
         var s = unsafe { state_at(self.state) }
         if lines > LOG_LINES - s.value.log_lines or n > LOG_BYTES - s.value.log_bytes {
             unsafe {
@@ -1987,9 +2005,35 @@ impl HostBox {
         return self.at
     }
 
+    pub fn load_targets(self) -> List<u8> {
+        return self.state.value.targets.copy()
+    }
+
+    pub fn restore_targets(mut self, targets: own List<u8>) {
+        self.state.value.targets = targets
+    }
+
     /// Starts an invocation, as `CoreState.begin` does.
     pub fn begin(mut self, scope: u32, load: bool, input: List<u8>) -> CtxToken {
         return self.state.value.begin(scope, load, input)
+    }
+
+    /// Slot zero belongs to the persistent host. Scratch hosts share one
+    /// invocation sequence across workers and dimensions of this plugin.
+    pub fn begin_worker(mut self, scope: u32, input: List<u8>, id: u64) -> CtxToken {
+        _ = self.begin(scope, false, input)
+        // Workers have no ServiceHost. The seed stays readable while both
+        // random functions advance this invocation's private stream.
+        var stream: Random? = none
+        if let b = self.state.value.bindings {
+            if let gen = b.generation {
+                if let seed = gen.value.seed { stream = some(Random.new(seed)) }
+            }
+        }
+        self.state.value.stage_random = stream
+        let token = CtxToken.make(scope, false, u32.wrap(id % 0xffffff) + 1, u32.wrap(id / 0xffffff) + 1)
+        self.state.value.live = token.raw
+        return token
     }
 
     /// The token for the plugin's load, in the global scope.

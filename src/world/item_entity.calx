@@ -29,11 +29,11 @@ import world.attributes.{Wearing}
 import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import world.collision.{CollisionBlocks}
-import world.clip.{border_shape}
+import world.clip.{border_collides}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes, IS_FIRE, resists}
 import world.entity_data.{EntityData, floating_data}
 import world.menu.{is_bundle_item}
-import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, touch_block}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Inside, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_told_for, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
 import world.movement.{MovementStates}
@@ -263,9 +263,11 @@ impl ItemEntity {
         }
         _ = self.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
         // Its splash's `SPLASH`, made by it (CAL-275).
-        for (event, at) in self.body.take_posted() {
-            let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), dampens: self.body.dampens }
-            self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+        if not self.body.posted.is_empty() {
+            for (event, at) in self.body.take_posted() {
+                let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), dampens: self.body.dampens }
+                self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+            }
         }
         if self.body.fire > 0 {
             let immune = self.fire_immune(types, items)
@@ -306,14 +308,17 @@ impl ItemEntity {
         for o in self.body.others {
             if o.intersects(stuck.min_x, stuck.min_y, stuck.min_z, stuck.max_x, stuck.max_y, stuck.max_z) {
                 in_boat = true
+                break
             }
         }
-        for o in border_shape(blocks.collision_border(), self.body.x, self.body.z, stuck) {
-            if o.intersects(stuck.min_x, stuck.min_y, stuck.min_z, stuck.max_x, stuck.max_y, stuck.max_z) {
-                in_boat = true
+        if not in_boat {
+            if let border = blocks.collision_border() {
+                if border_collides(border, self.body.x, self.body.z, stuck) {
+                    in_boat = true
+                }
             }
         }
-        self.body.no_physics = in_boat or not m.colliders(f, blocks, stuck, self.body.mover()).is_empty()
+        self.body.no_physics = in_boat or m.has_collider(f, blocks, stuck, self.body.mover())
         if self.body.no_physics {
             let (x, z) = (self.body.x, self.body.z)
             self.body.closest_space(f, blocks, x, (b.min_y + b.max_y) / 2.0, z)
@@ -321,17 +326,18 @@ impl ItemEntity {
         if self.body.on_ground and not (self.body.vx * self.body.vx + self.body.vz * self.body.vz > f64(1.0e-5f32)) and (self.body.tick_count + self.body.id) % 4 != 0 {
             // At rest, what blocks do to it along the moves they last acted on it along,
             // `applyEffectsFromBlocksForLastMovements` (D435).
-            let last = self.body.last_moves.copy()
-            self.blocks_act(f, t, types, items, blocks, last, mut sounds)
+            self.blocks_act_last(f, t, types, items, blocks, mut sounds)
         } else {
             let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
             self.body.move_by_no_fall(f, m, t, blocks, vx, vy, vz)
-            for (a, heard) in self.body.moved_acts(f, t, blocks, false, mut sounds) {
-                self.act(a.copy(), heard)
+            if self.body.has_moved_acts() {
+                for (a, heard) in self.body.moved_acts(f, t, blocks, false, mut sounds) {
+                    self.act(a.copy(), heard)
+                }
             }
             // What blocks do to it along its moves, `applyEffectsFromBlocks` (D435).
-            let moves = self.body.final_moves()
-            self.blocks_act(f, t, types, items, blocks, moves, mut sounds)
+            self.body.finish_moves()
+            self.blocks_act_last(f, t, types, items, blocks, mut sounds)
             let air = 0.98f32
             var ground = air
             if self.body.on_ground {
@@ -360,9 +366,11 @@ impl ItemEntity {
         }
         let any = self.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
         // Its splash's `SPLASH`, made by it (CAL-275).
-        for (event, at) in self.body.take_posted() {
-            let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), dampens: self.body.dampens }
-            self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+        if not self.body.posted.is_empty() {
+            for (event, at) in self.body.take_posted() {
+                let made_by = EventSource { id: self.body.id, uuid: some(self.body.uuid), dampens: self.body.dampens }
+                self.act(Acted.GameEventBy((event.copy(), at, none, made_by)), sounds.len())
+            }
         }
         self.body.needs_sync = self.body.needs_sync or any
         let dx = self.body.vx - self.old_vx
@@ -515,6 +523,27 @@ impl ItemEntity {
         self.body.forget_move()
     }
 
+    fn blocks_act_last<B: CollisionBlocks + Rain + Gateways, W: Wearing>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, items: W, blocks: B, sounds: mut List<EntitySound>) {
+        if self.body.removed or self.body.no_physics {
+            return
+        }
+        if let a = self.body.step_on_block(f, t, blocks, self.thrower) {
+            self.act(a, sounds.len())
+        }
+        let lit = self.body.fire > 0
+        let immune = lit and self.fire_immune(types, items)
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        let was = (self.body.burning(immune), froze, self.body.fire)
+        let (inside, said) = inside_told_for(f, t.inside, blocks, self.body.last_moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
+        var move_dy = 0.0
+        if self.body.owned {
+            for mv in self.body.last_moves {
+                move_dy = move_dy + (mv.to.1 - mv.from.1)
+            }
+        }
+        self.apply_inside(f, t, types, items, blocks, inside, said, lit, immune, was, move_dy, mut sounds)
+    }
+
     fn blocks_act<B: CollisionBlocks + Rain + Gateways, W: Wearing>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, items: W, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
         if self.body.removed or self.body.no_physics {
             return
@@ -523,123 +552,134 @@ impl ItemEntity {
             self.act(a, sounds.len())
         }
         let lit = self.body.fire > 0
-        var immune = lit and self.fire_immune(types, items)
-        let froze = self.body.extras.contains("TicksFrozen")
+        let immune = lit and self.fire_immune(types, items)
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         let was = (self.body.burning(immune), froze, self.body.fire)
-        var c = Collector()
-        let (inside, said) = inside_told(f, blocks, moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
-        var told = said
-        for i in inside {
-            self.tell_met(told.done(), sounds.len())
-            if self.body.removed {
-                break
+        let (inside, said) = inside_told_for(f, t.inside, blocks, moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
+        var move_dy = 0.0
+        if self.body.owned {
+            for mv in moves {
+                move_dy = move_dy + (mv.to.1 - mv.from.1)
             }
-            self.tell_met(told.before(i), sounds.len())
-            if i.block {
-                c.advance(i.step)
-                match touch_block(f, i, mut c, false, true, self.body.on_ground, self.body.y) {
-                    Touched.Cactus => {
-                        _ = self.hurt(types, items, types.id("cactus"), 1.0f32, false, EventSource {}, sounds.len())
-                    },
-                    Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
-                    Touched.Plate(at) => {
-                        let by = self.body.event_source(none)
-                        self.act(Acted.Plate((at, by)), sounds.len())
-                    },
-                    Touched.Button(at) => self.act(Acted.Pressed(at), sounds.len()),
-                    Touched.Tripwire(at) => self.act(Acted.Tripwire(at), sounds.len()),
-                    Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
-                    Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
-                    Touched.Hopper(at) => self.act(Acted.Hopper(at), sounds.len()),
-                    Touched.Portal((px, py, pz)) => {
-                        if not self.body.removed and self.body.vehicle == none {
-                            self.body.inside_portal(px, py, pz, PORTAL_DELAY, false)
-                        }
-                    },
-                    Touched.EndPortal((px, py, pz)) => {
-                        if not self.body.removed and self.body.vehicle == none {
-                            self.body.inside_portal(px, py, pz, PORTAL_DELAY, true)
-                        }
-                    },
-                    Touched.Gateway(g) => {
-                        // Gone into where it may go through it, `canUsePortal`, and the
-                        // gateway's open, its cooldown then begun by its level (D594).
-                        let (at, cursor) = g
-                        let (gx, gy, gz) = at
-                        if not self.body.removed and self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
-                            self.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
-                            self.act(Acted.Gateway((at, cursor)), sounds.len())
-                        }
-                    },
-                    Touched.Web => self.body.web(),
-                    Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
-                    Touched.Bubble((drag, (bx, by, bz))) => {
-                        let above = bubble_open_above(f, blocks, bx, by, bz)
-                        self.body.bubble_column(drag, above)
-                        if above {
-                            self.act(Acted.Bubbles((bx, by, bz)), sounds.len())
-                        }
-                    },
-                    Touched.PowderSnow((_, sy, _)) => {
-                        if self.body.powder_snow() {
-                            let at = (self.body.x, f64(sy + 1), self.body.z)
-                            self.act(Acted.Snow(at), sounds.len())
-                        }
-                    },
-                    _ => {},
+        }
+        self.apply_inside(f, t, types, items, blocks, inside, said, lit, immune, was, move_dy, mut sounds)
+    }
+
+    fn apply_inside<B: CollisionBlocks + Rain + Gateways, W: Wearing>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, items: W, blocks: B, inside: List<Inside>, said: own Told, lit: bool, init_immune: bool, was: (bool, bool, i32), move_dy: f64, sounds: mut List<EntitySound>) {
+        var immune = init_immune
+        var told = said
+        if not inside.is_empty() {
+            var c = Collector()
+            for i in inside {
+                self.tell_met(told.done(), sounds.len())
+                if self.body.removed {
+                    break
+                }
+                self.tell_met(told.before(i), sounds.len())
+                if i.block {
+                    c.advance(i.step)
+                    match touch_block_with(f, t.inside, i, mut c, false, true, self.body.on_ground, self.body.y) {
+                        Touched.Cactus => {
+                            _ = self.hurt(types, items, types.id("cactus"), 1.0f32, false, EventSource {}, sounds.len())
+                        },
+                        Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
+                        Touched.Plate(at) => {
+                            let by = self.body.event_source(none)
+                            self.act(Acted.Plate((at, by)), sounds.len())
+                        },
+                        Touched.Button(at) => self.act(Acted.Pressed(at), sounds.len()),
+                        Touched.Tripwire(at) => self.act(Acted.Tripwire(at), sounds.len()),
+                        Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
+                        Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
+                        Touched.Hopper(at) => self.act(Acted.Hopper(at), sounds.len()),
+                        Touched.Portal((px, py, pz)) => {
+                            if not self.body.removed and self.body.vehicle == none {
+                                self.body.inside_portal(px, py, pz, PORTAL_DELAY, false)
+                            }
+                        },
+                        Touched.EndPortal((px, py, pz)) => {
+                            if not self.body.removed and self.body.vehicle == none {
+                                self.body.inside_portal(px, py, pz, PORTAL_DELAY, true)
+                            }
+                        },
+                        Touched.Gateway(g) => {
+                            // Gone into where it may go through it, `canUsePortal`, and the
+                            // gateway's open, its cooldown then begun by its level (D594).
+                            let (at, cursor) = g
+                            let (gx, gy, gz) = at
+                            if not self.body.removed and self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
+                                self.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
+                                self.act(Acted.Gateway((at, cursor)), sounds.len())
+                            }
+                        },
+                        Touched.Web => self.body.web(),
+                        Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
+                        Touched.Bubble((drag, (bx, by, bz))) => {
+                            let above = bubble_open_above(f, blocks, bx, by, bz)
+                            self.body.bubble_column(drag, above)
+                            if above {
+                                self.act(Acted.Bubbles((bx, by, bz)), sounds.len())
+                            }
+                        },
+                        Touched.PowderSnow((_, sy, _)) => {
+                            if self.body.powder_snow() {
+                                let at = (self.body.x, f64(sy + 1), self.body.z)
+                                self.act(Acted.Snow(at), sounds.len())
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if i.fluid {
+                    c.advance(i.step)
+                    fluid_effects(f, i, mut c)
                 }
             }
-            if i.fluid {
-                c.advance(i.step)
-                fluid_effects(f, i, mut c)
+            self.tell_met(told.done(), sounds.len())
+            if not self.body.removed {
+                self.tell_met(told.rest(), sounds.len())
             }
-        }
-        self.tell_met(told.done(), sounds.len())
-        if not self.body.removed {
-            self.tell_met(told.rest(), sounds.len())
-        }
-        let effects = c.finish()
-        if not lit and not effects.is_empty() {
-            immune = self.fire_immune(types, items)
-        }
-        for e in effects {
-            if self.body.removed {
-                break
+            let effects = c.finish()
+            if not lit and not effects.is_empty() {
+                immune = self.fire_immune(types, items)
             }
-            match e {
-                BlockEffect.Apply(kind) => {
-                    if kind == FREEZE {
-                        if self.body.freeze(t.can_freeze("minecraft:item")) {
-                            self.frozen_changed = true
+            for e in effects {
+                if self.body.removed {
+                    break
+                }
+                match e {
+                    BlockEffect.Apply(kind) => {
+                        if kind == FREEZE {
+                            if self.body.freeze(t.can_freeze("minecraft:item")) {
+                                self.frozen_changed = true
+                            }
+                        } else {
+                            self.apply_effect(kind, immune)
                         }
-                    } else {
-                        self.apply_effect(kind, immune)
-                    }
-                },
-                BlockEffect.InFire(amount) => {
-                    _ = self.hurt(types, items, types.id("in_fire"), amount, false, EventSource {}, sounds.len())
-                },
-                BlockEffect.LavaHurt => self.lava_hurt(types, items, immune, mut sounds),
-                BlockEffect.Doused(at) => {
-                    if self.body.burning(immune) {
-                        self.act(Acted.Doused(at), sounds.len())
-                    }
-                },
-                BlockEffect.Melted(at) => {
-                    if self.body.burning(immune) {
-                        self.act(Acted.Melted(at), sounds.len())
-                    }
-                },
+                    },
+                    BlockEffect.InFire(amount) => {
+                        _ = self.hurt(types, items, types.id("in_fire"), amount, false, EventSource {}, sounds.len())
+                    },
+                    BlockEffect.LavaHurt => self.lava_hurt(types, items, immune, mut sounds),
+                    BlockEffect.Doused(at) => {
+                        if self.body.burning(immune) {
+                            self.act(Acted.Doused(at), sounds.len())
+                        }
+                    },
+                    BlockEffect.Melted(at) => {
+                        if self.body.burning(immune) {
+                            self.act(Acted.Melted(at), sounds.len())
+                        }
+                    },
+                }
             }
+        } else if not self.body.removed {
+            self.tell_met(told.rest(), sounds.len())
         }
         // `Entity.applyEffectsFromBlocks` (`Entity.java:975-983`, `ItemEntity.java:150`, 26.4):
         // accumulate fallDistance and run `checkFallDamage` (including `HoneyBlock.fallOn` and
         // `HIT_GROUND`) along `moves` (including `applyEffectsFromBlocksForLastMovements`).
         if self.body.owned {
-            var move_dy = 0.0
-            for mv in moves {
-                move_dy = move_dy + (mv.to.1 - mv.from.1)
-            }
             self.body.check_fall_now(f, t, blocks, move_dy)
             if let (a, heard) = self.body.honey_fall_act(mut sounds) {
                 self.act(a, heard)
@@ -651,7 +691,7 @@ impl ItemEntity {
             }
         }
         let rained = self.body.in_rain(blocks)
-        let freezing = self.body.extras.contains("TicksFrozen")
+        let freezing = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         self.body.after_inside(immune, was, freezing, rained, mut sounds)
     }
 
