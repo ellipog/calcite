@@ -1,0 +1,109 @@
+/// Entity chunk field decoding and ordered adoption through real region IO.
+module test.cal_1678
+
+import nbt.snbt.{parse}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.pool.{set_workers, workers}
+import storage.entities.{write_entities}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, stopped}
+import world.pos.{ChunkPos}
+
+fn seed(folder: String) {
+    let pos = ChunkPos { x: 0, z: 0 }
+    let far = ChunkPos { x: 100, z: 0 }
+    let boat = parse(#"{id:"oak_boat",Tags:["boat"],Pos:[4.0d,-60.0d,4.0d],Passengers:[{id:"test:bad_rider"},{id:"pig",NoAI:1b,Tags:["rider"],Passengers:[{id:"pig",NoAI:1b,Tags:["child"]}]}]}"#)!
+    let skipped = parse(#"{id:"test:bad_root",Passengers:[{id:"pig",Tags:["lost"]}]}"#)!
+    let stand = parse(#"{id:"minecraft:armor_stand",Health:"bad",Tags:["stand"],Pos:[8.0d,-60.0d,4.0d]}"#)!
+    let last = parse(#"{id:"armor_stand",Tags:["last"],Pos:[10.0d,-60.0d,4.0d]}"#)!
+    let untouched = parse(#"{id:"test:unloaded",Pos:[1600.0d,-60.0d,4.0d]}"#)!
+    let here = encode_tag(write_entities(pos, some([boat, skipped, stand, last]))!, Compression.Deflate)
+    let away = encode_tag(write_entities(far, some([untouched]))!, Compression.Deflate)
+    make_dir_all("{folder}/dim0/entities")!
+    var storage = RegionStorage.new("{folder}/dim0/entities", false)
+    var lines = List<Entry>()
+    storage.write([(pos, some(here)), (far, some(away))], 0, mut lines)!
+    storage.close()!
+}
+
+fn load(v: Vanilla, rsa: RsaKey, folder: String, first: bool) -> List<String> {
+    let net = Net.new()!
+    let server = open_server(v, net, rsa, folder, false)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.seed_entities(1678)
+    rig.console("gamerule spawn_mobs false")
+    _ = rig.join("Reader")
+    rig.tick_n(4)
+    var results = List<String>()
+    var ids = List<i32>()
+    var mounts = List<i32?>()
+    var order = List<String>()
+    for (p, _, _, mount, _) in rig.server.entity_turns(0) {
+        if p.tags.is_empty() {
+            continue
+        }
+        ids.push(p.id)
+        mounts.push(mount)
+        order.push(p.tags[0].copy())
+        results.push("{p.tags}:{p.id}:{p.uuid}:{mount}")
+        if p.tags.contains("stand") {
+            results.push("seed:{rig.server.living_turn(0, p.id)!.0}")
+        }
+    }
+    if order != ["boat", "rider", "child", "stand", "last"] {
+        panic("wrong loaded order: {results}")
+    }
+    if mounts != [none, some(ids[0]), some(ids[1]), none, none] or ids[4] != ids[0] + 4 {
+        panic("lost passenger or skipped entity took an ID: {results}")
+    }
+    var reports = String()
+    for line in rig.server.take_logs() {
+        if line.message.contains("test:") or line.message.contains("chunk@[0, 0]") {
+            reports.push_str(line.message)
+        }
+    }
+    if reports.contains("test:unloaded") or first != reports.contains("test:bad_root") {
+        panic("unexpected chunk reads: {reports}")
+    }
+    if first and (not reports.contains(".Passengers[0]") or not reports.contains(".Entities[2]") or not reports.contains("Health")) {
+        panic("missing field reports: {reports}")
+    }
+    results.push(reports)
+    stopped(mut rig)
+    return results
+}
+
+fn run(v: Vanilla, rsa: RsaKey, count: usize) -> List<String> {
+    set_workers(count)
+    let folder = temp_dir()!
+    seed(folder)
+    var results = load(v, rsa, folder, true)
+    results.extend(load(v, rsa, folder, false))
+    var storage = RegionStorage.new("{folder}/dim0/entities", false)
+    var lines = List<Entry>()
+    let far = storage.read(ChunkPos { x: 100, z: 0 }, mut lines)! else panic("unloaded chunk lost")
+    storage.close()!
+    if not far.to_snbt().contains("test:unloaded") {
+        panic("unloaded chunk rewritten")
+    }
+    remove_dir_all(folder)!
+    return results
+}
+
+pub fn main() {
+    let prior = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let one = run(v, rsa, 1)
+    let many = run(v, rsa, 4)
+    set_workers(prior)
+    if one != many {
+        panic("entity adoption differs: {one} vs {many}")
+    }
+    println("ok")
+}
