@@ -3,8 +3,10 @@ module test.plugin_walk
 
 import nbt.tag.{Tag}
 import plugin.loader.{Notice, PluginHost, Settings}
-import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerRot}
-import protocol.state.{State}
+import protocol.ids.{packet_names}
+import protocol.play.{REQUEST_STATS, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
 import registry.registries.{Registries, builtin_registries}
 import server.link.{Link}
 import server.log.{Entry}
@@ -164,6 +166,33 @@ fn cold_corner(rig: mut Rig, watched: bool) {
     rig.accept_pending(0)
     rig.console("forceload add 256 8")
     rig.tick_n(10)
+    if watched {
+        // A cancel rejects the walk as the server rejects one: the support it sent stays, and
+        // so does the cooldown it took.
+        rig.tick_n(205)
+        walk(mut rig, 8.5, -59.875, 0, 8.5)
+        rig.clients[0].heard.clear()
+        rig.clients[0].listening = true
+        walk(mut rig, 1.5, -59.875, 1, 8.5)
+        expect(mut rig, "Steve 8,-60,8 1,-60,8; observe true")
+        rig.accept_pending(0)
+        assert(rig.clients[0].heard.contains("block_update"))
+        rig.clients[0].heard.clear()
+        // Across a synchronous load too, which stays with its ticket, as for any rejected move.
+        walk(mut rig, 8.5, -59.875, 0, 8.5)
+        _ = rig.server.take_trace()
+        walk(mut rig, 1.5, -59.875, 1, 256.5)
+        expect(mut rig, "Steve 8,-60,8 1,-60,256; observe true")
+        rig.accept_pending(0)
+        assert(rig.clients[0].at == (8.5, -59.875, 8.5))
+        assert(not rig.clients[0].heard.contains("block_update"))
+        let trace = rig.server.take_trace()
+        assert(trace.contains("minecraft:overworld 0,16 minecraft:unknown 33"), trace)
+        rig.clients[0].listening = false
+        // Back on the ground, as the unwatched run starts what follows.
+        rig.console("tp Steve 8.5 -60 8.5")
+        rig.accept_pending(0)
+    }
     // The center is clear in the last full chunk. Only the right corners
     // overlap grass in the next chunk, beyond the body's own block reads.
     rig.console("setblock 303 -61 8 air")
@@ -175,22 +204,6 @@ fn cold_corner(rig: mut Rig, watched: bool) {
     walk(mut rig, 8.5, -59.875, 0, 8.5)
     rig.clients[0].heard.clear()
     rig.clients[0].listening = true
-    if watched {
-        // A cancelled walk must neither send support nor consume the cooldown.
-        walk(mut rig, 1.5, -59.875, 1, 8.5)
-        expect(mut rig, "Steve 8,-60,8 1,-60,8; observe true")
-        rig.accept_pending(0)
-        // Across a synchronous load the cancel still rejects the move alone.
-        // The load and its ticket stay, as any other block read's would.
-        _ = rig.server.take_trace()
-        walk(mut rig, 1.5, -59.875, 1, 256.5)
-        expect(mut rig, "Steve 8,-60,8 1,-60,256; observe true")
-        rig.accept_pending(0)
-        assert(rig.clients[0].at == (8.5, -59.875, 8.5))
-        assert(not rig.clients[0].heard.contains("block_update"))
-        let trace = rig.server.take_trace()
-        assert(trace.contains("minecraft:overworld 0,16 minecraft:unknown 33"), trace)
-    }
     let previous = rig.clients[0].teleport
     walk(mut rig, 303.875, -61.0, 1, 8.5)
     if watched { expect(mut rig, "") }
@@ -312,22 +325,19 @@ fn pending_support(rig: mut Rig, c: usize) {
     assert(not before.contains("mob_spawner"), before)
     rig.clients[c].heard.clear()
     rig.clients[c].listening = true
+    // The cancel rejects the walk after the support it sent, as the server's own rejection does,
+    // the packed spawner unpacked for its update.
     walk(mut rig, 1.125, -60.0, 1, 288.5)
     expect(mut rig, "Steve 8,-60,8 1,-60,288; observe true")
+    assert(rig.server.player_awaiting_teleport("Steve") != none)
     rig.accept_pending(c)
-    let after = answer(mut rig, "profile entities")
-    assert(not after.contains("mob_spawner"), after)
-    assert(not rig.clients[c].heard.contains("block_update") and not rig.clients[c].heard.contains("block_entity_data"))
-    // Both corners still cover the same spawners, but x floors to zero.
-    walk(mut rig, 0.875, -60.0, 1, 288.5)
-    expect(mut rig, "Steve 8,-60,8 0,-60,288; observe false")
     var support = List<String>()
     for name in rig.clients[c].heard {
         if name == "block_update" or name == "block_entity_data" { support.push(name.copy()) }
     }
     assert(support == ["block_update", "block_entity_data", "block_update", "block_entity_data"], "{support}")
-    let accepted = answer(mut rig, "profile entities")
-    assert(accepted.contains("2x mob_spawner"), accepted)
+    let after = answer(mut rig, "profile entities")
+    assert(after.contains("2x mob_spawner"), after)
     rig.clients[c].listening = false
     rig.console("forceload remove 1 256")
     rig.console("gamerule player_movement_check true")
@@ -513,6 +523,135 @@ fn replayed(dir: String, log: own List<u8>, threads: usize) {
     set_workers(prior)
 }
 
+// A server recording on the plugin in `dir`, and a rig on it.
+fn recording(dir: String) -> Rig {
+    let net = Net.new()!
+    var tape = Link.record(net)
+    let host = walk_host(dir.copy(), mut tape)
+    var server = open_server_on(load_vanilla_data(), tape, join(dir.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// Steve, knocked back by Alex, walks east turning: the plugin cancels the walk, or stone his box
+// would just reach has the server reject it, the server's own move short of it by less than
+// makes it wrong. His state as the correction leaves it, where his client's put, and the
+// records of the walk's tick.
+fn knocked(dir: String, cancel: bool) -> String {
+    var rig = recording(dir)
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    quiet(mut rig)
+    rig.console("tp Steve 0.25 -60 -0.25")
+    rig.accept_pending(steve)
+    rig.console("tp Alex 3.5 -60 -0.25")
+    rig.accept_pending(alex)
+    if not cancel { rig.console("setblock 2 -60 -1 minecraft:stone") }
+    rig.tick_n(3)
+    assert(walked(mut rig) == "")
+    rig.console("damage Steve 1 minecraft:player_attack by Alex")
+    let motion = answer(mut rig, "data get entity Steve Motion")
+    assert(not motion.contains("[0.0d, 0.0d, 0.0d]"), motion)
+    let previous = rig.clients[steve].teleport
+    _ = rig.server.take_log()
+    rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(steve, packet(ServerboundMovePlayerPosRot { x: 1.75, y: -60.0, z: -0.25, y_rot: 135.0f32, x_rot: 20.0f32, flags: 1 }, State.Play))
+    rig.send(steve, packet(ServerboundClientCommand { action: REQUEST_STATS }, State.Play))
+    rig.tick()
+    let window = records(rig.server.take_log())
+    let seen = walked(mut rig)
+    assert(seen == (if cancel { "Steve 0,-60,-1 1,-60,-1; observe true" } else { "" }), seen)
+    assert(rig.server.player_awaiting_teleport("Steve") == some(previous + 1))
+    let state = answer(mut rig, "data get entity Steve")
+    rig.accept_pending(steve)
+    let (x, y, z) = rig.clients[steve].at
+    if let d = mut rig.server.driver { d.host.shutdown() }
+    return "{motion}\n{state}\n{x} {y} {z}\n{window}"
+}
+
+// The records of `log`, a piece of a recording, up to the first `award_stats` sent, a line each:
+// each packet sent, by name, size and hash, each line logged, each tick, and each main-thread
+// pass's end. Its steps, and what the workers and the client's socket hand in, come as their
+// threads time them, which no two runs share.
+fn records(log: own List<u8>) -> String {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var r = Reader.new(log)
+    var out = String()
+    while r.left() > 0 {
+        let tag = r.u8()!
+        var body = Reader.new(r.byte_array_in_left()!)
+        if tag == 4 {
+            out.push_str("tick\n")
+        } else if tag == 32 {
+            _ = body.varlong()!
+            let id = usize.wrap(body.varint()!)
+            let size = body.varint()!
+            let hash = body.i32()!
+            let name = if id < names.len() { names[id].copy() } else { "{id}" }
+            out.push_str("sent {name} {size} {hash}\n")
+            if name == "award_stats" { break }
+        } else if tag == 33 {
+            _ = body.u8()!
+            if body.bool()! { _ = body.byte_array(256)! }
+            out.push_str("logged {String.from_utf8(body.byte_array(1048576)!) ?? String()}\n")
+        } else if tag == 35 {
+            out.push_str("pass\n")
+        }
+    }
+    return out
+}
+
+// Steve walks onto a chunk's edge, the corner under him in it full and the other not loaded, the
+// chunk he stands in read by his move too, then on into a chunk that isn't loaded. The records
+// of each walk to the statistics asked after it, watched by a plugin that lets both through, or
+// by none.
+fn ordered(dir: String, watched: bool) -> String {
+    let net = Net.new()!
+    var tape = Link.record(net)
+    var host: PluginHost? = none
+    if watched { host = some(walk_host(dir.copy(), mut tape)) }
+    var server = open_server_on(load_vanilla_data(), tape, join(dir.copy(), "world"), true)
+    if let h = host { server.install_plugins(h) }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    quiet(mut rig)
+    rig.console("tp Steve 8.5 -60 8.5")
+    rig.accept_pending(steve)
+    // Within the warmup, which this ends.
+    walk(mut rig, 9.5, -60.0, 1, 8.5)
+    if watched {
+        let warm = walked(mut rig)
+        assert(warm == "Steve 8,-60,8 9,-60,8; cancelled timer; observe false", warm)
+    }
+    rig.console("forceload add 256 8")
+    rig.tick_n(205)
+    assert(answer(mut rig, "execute if block 303 -61 8 grass_block").contains("Test passed"))
+    for x in [304, 600] {
+        let cold = answer(mut rig, "execute if block {x} -61 8 grass_block")
+        assert(cold.contains("not loaded"), cold)
+    }
+    rig.tick_n(3)
+    walk(mut rig, 8.5, -59.875, 0, 8.5)
+    var out = String()
+    for x in [304.125, 600.5] {
+        _ = rig.server.take_log()
+        rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.send(steve, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: 8.5, flags: 1 }, State.Play))
+        rig.send(steve, packet(ServerboundClientCommand { action: REQUEST_STATS }, State.Play))
+        rig.tick()
+        assert(rig.server.player_awaiting_teleport("Steve") == none, "{x}")
+        out.push_str("walk to {x}\n{records(rig.server.take_log())}")
+    }
+    if watched {
+        let seen = walked(mut rig)
+        assert(seen == "Steve 9,-60,8 8,-60,8; observe false; Steve 8,-60,8 304,-60,8; observe false; Steve 304,-60,8 600,-60,8; observe false", seen)
+    }
+    if let d = mut rig.server.driver { d.host.shutdown() }
+    return out
+}
+
 // Runs the part `name` in a process of its own on a copy of the plugin, as a native plugin's
 // library binds once a process: what it printed.
 fn part(dir: String, name: str, arg: String = String()) -> String {
@@ -532,6 +671,10 @@ fn run_part(dir: String, name: String, arg: String) {
         "record" => write(join(dir.copy(), "walk.bin"), recorded(dir))!,
         "replay-1" => replayed(dir, read(arg)!, 1),
         "replay-4" => replayed(dir, read(arg)!, 4),
+        "knock-reject" => print(knocked(dir, false)),
+        "knock-cancel" => print(knocked(dir, true)),
+        "order-unwatched" => print(ordered(dir, false)),
+        "order-watched" => print(ordered(dir, true)),
         _ => panic("no part {name}"),
     }
 }
@@ -561,6 +704,12 @@ fn exercise(dir: String) {
     let log = join(dir.copy(), "part-record/walk.bin")
     _ = part(dir.copy(), "replay-1", log.copy())
     _ = part(dir.copy(), "replay-4", log)
+    let rejected = part(dir.copy(), "knock-reject")
+    let corrected = part(dir.copy(), "knock-cancel")
+    assert(corrected == rejected, "against the server's own rejection:\n{differ(rejected, corrected)}")
+    let unwatched = part(dir.copy(), "order-unwatched")
+    let watched = part(dir.copy(), "order-watched")
+    assert(watched == unwatched, "against the unwatched walks:\n--- unwatched\n{unwatched}--- watched\n{watched}")
 
     let (plain, _) = one_player(load_vanilla_data(), RsaKey.generate(1024), "walk-unwatched", "Steve")
     var baseline = plain
@@ -597,12 +746,13 @@ fn exercise(dir: String) {
     expect(mut rig, "")
 
     rig.console("scoreboard objectives add jumps minecraft.custom:minecraft.jump")
-    let jumps = answer(mut rig, "scoreboard players get Steve jumps")
     let previous = rig.clients[c].teleport
     walk(mut rig, 1.5, -58.25, 0)
     expect(mut rig, "Steve 0,-60,-1 1,-59,-1; observe true")
     assert(rig.server.player_awaiting_teleport("Steve") == some(previous + 1))
-    assert(answer(mut rig, "scoreboard players get Steve jumps") == jumps)
+    // The jump came with the server's move, before the rejection, and counts as for any rejected move.
+    let jumps = answer(mut rig, "scoreboard players get Steve jumps")
+    assert(jumps.contains("has 1 "), jumps)
     let position = answer(mut rig, "data get entity Steve Pos")
     assert(position.contains("0.25d, -60.0d, -0.25d"), position)
     walk(mut rig, 3.5)
@@ -635,8 +785,8 @@ fn exercise(dir: String) {
     rig.accept_pending(c)
     assert(rig.clients[c].at == (3.5, -60.0, -0.25))
     let fire = answer(mut rig, "data get entity Steve Fire")
-    // One contact advances the ignition delay by one tick.
-    assert(fire.ends_with(": -19s"), fire)
+    // The rejection forgets the tick's moves, the one through the fire too, `clearMovementThisTick`.
+    assert(fire.ends_with(": -20s"), fire)
 
     cold_corner(mut rig, true)
     pending_support(mut rig, c)

@@ -99,7 +99,7 @@ A player is being kicked. Cancelling keeps them.
 
 ## player_move_block
 
-A player moved into another block. Cancelling rejects the move and puts them back where they were. Chunks the server loaded or generated to check the move stay loaded, as after any other block read, and unload when their tickets expire.
+A player moved into another block. Listeners are asked only about moves the server accepts. Cancelling makes the server reject the move the way it rejects one itself: the player is corrected back, velocity is zeroed, and what the move already caused before the rejection (support resend, step sounds, game events, jump, fall reset, chunks loaded to check it) stays, as for any rejected move.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
