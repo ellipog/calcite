@@ -13,7 +13,7 @@ module server.query
 
 import server.i18n.{console_query_running}
 import server.log.{Level, Log, Look}
-import std.net.{Ip, Net, Udp, host_name, resolve}
+import std.net.{Ip, Net, Udp, host_name, interfaces, resolve}
 import std.random.{Random}
 import std.text.utf8.{decode_lossy}
 
@@ -174,24 +174,64 @@ pub fn int_be(b: List<u8>, offset: usize, length: usize) -> i32 {
 }
 
 /// The machine's address, as `InetAddress.getLocalHost().getHostAddress()` gives it where the
-/// server has no `server-ip`: the name service's answer for the machine's name, `host_name` and
-/// `resolve`, its first IPv4 address, as `java.net.preferIPv6Addresses` is false, else its first;
-/// `0.0.0.0` where the name doesn't resolve, with vanilla's warning.
+/// server has no `server-ip`: `local_host_of` the name `host_name` gives, which `resolve` looks
+/// up.
 pub fn local_host(out: mut Log) -> String {
-    match resolve(host_name()) {
-        ok(list) => {
-            if let ip = host_from(list) {
-                return host_address(ip)
-            }
-        },
-        err(_) => {},
+    return local_host_of(host_name(), looked_up, interface_addresses, mut out)
+}
+
+/// What vanilla's query says it's at, with no `server-ip`, on a machine `gethostname` calls
+/// `name`, or `""` where it won't say, which Java takes as `localhost`. `localhost` is the
+/// loopback address without a lookup: `127.0.0.1` where `bound` has it, as
+/// `java.net.preferIPv6Addresses` is false, else `::1` where it has that, else `127.0.0.1`. Any
+/// other name is `host_from` of what `lookup` answers for it; where that's nothing, Java throws,
+/// and vanilla warns and says `0.0.0.0`.
+pub fn local_host_of(name: String, lookup: Fn(String) -> List<Ip>, bound: Fn() -> List<Ip>, out: mut Log) -> String {
+    if name.is_empty() or name == "localhost" {
+        return host_address(loopback(bound()))
+    }
+    if let ip = host_from(lookup(name)) {
+        return host_address(ip)
     }
     out.write("Server thread", Level.Warn, "Unable to determine local host IP, please set server-ip in server.properties", Look.Plain)
     return String("0.0.0.0")
 }
 
+// What the name service answers for `name`, nothing where it doesn't know it.
+fn looked_up(name: String) -> List<Ip> {
+    return match resolve(name) {
+        ok(list) => list,
+        err(_) => List<Ip>(),
+    }
+}
+
+// The addresses of the machine's interfaces, for `NetworkInterface.isBoundInetAddress`.
+fn interface_addresses() -> List<Ip> {
+    var out = List<Ip>()
+    if let ok(list) = interfaces() {
+        for i in list {
+            for a in i.addresses {
+                out.push(a)
+            }
+        }
+    }
+    return out
+}
+
+/// `Inet6AddressImpl.loopbackAddress` while `java.net.preferIPv6Addresses` is false: `127.0.0.1`
+/// where an interface has it, of the addresses `bound`, else `::1` where one has that, else
+/// `127.0.0.1`.
+pub fn loopback(bound: List<Ip>) -> Ip {
+    let v4 = Ip.V4([127, 0, 0, 1])
+    let v6 = Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0)
+    if bound.contains(v4) or not bound.contains(v6) {
+        return v4
+    }
+    return v6
+}
+
 /// The address Java takes of the name service answer `addrs`, as `InetAddress.getLocalHost`
-/// does: the first IPv4 address, which `getAddressesFromNameService` puts first while
+/// does: the first IPv4 address, which `lookupAllHostAddr` puts first while
 /// `java.net.preferIPv6Addresses` is false, else the first; none where there is none.
 pub fn host_from(addrs: List<Ip>) -> Ip? {
     if addrs.is_empty() {
@@ -205,20 +245,13 @@ pub fn host_from(addrs: List<Ip>) -> Ip? {
     return some(addrs[0])
 }
 
-/// `InetAddress.getHostAddress` of `ip`: an IPv4 address as four numbers; an IPv6 one as its
-/// eight groups of hex, each without leading zeros, and its scope after `%` where it has one;
-/// an IPv4 address mapped into IPv6, `::ffff:a.b.c.d`, as Java reads it, the IPv4 one.
+/// `InetAddress.getHostAddress` of `ip`: an IPv4 address as four numbers; an IPv6 one, an
+/// IPv4-mapped one too, as `Inet6Address` keeps it, as its eight groups of hex, each without
+/// leading zeros, and its scope after `%` where it has one.
 pub fn host_address(ip: Ip) -> String {
     match ip {
         Ip.V4(b) => return "{b[0]}.{b[1]}.{b[2]}.{b[3]}",
         Ip.V6(b, scope) => {
-            var mapped = b[10] == 0xFF and b[11] == 0xFF
-            for i in 0usize..10 {
-                mapped = mapped and b[i] == 0
-            }
-            if mapped {
-                return "{b[12]}.{b[13]}.{b[14]}.{b[15]}"
-            }
             var out = String()
             for i in 0usize..8 {
                 if i > 0 {

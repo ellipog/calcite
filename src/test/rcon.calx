@@ -2,14 +2,17 @@
 /// them, its framing's edges, its replies cut at 4096 UTF-16 units, and the query's challenge,
 /// basic and full status bytes as `QueryThreadGs4` writes them; then both over sockets on
 /// 127.0.0.1, RCON's listener on its own thread handing its commands to this one, as the server
-/// thread runs them.
+/// thread runs them. Last, the address the query says it's at with no `server-ip`, from the
+/// machine's name, as `InetAddress.getLocalHost` reads it.
 module test.rcon
 
 import server.log.{Log}
-import server.query.{Answers, Query, QueryInfo, host_address, host_from}
+import server.query.{Answers, Query, QueryInfo, host_address, host_from, local_host_of, loopback}
 import server.rcon.{Rcon, Session, Step, int_le, packet, reply_packets, text_at}
+import std.fs.{read, remove_dir_all, temp_dir}
 import std.net.{Address, Event, Ip, Net}
 import std.random.{Random}
+import std.time.{Timestamp}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -445,16 +448,79 @@ fn query_socket() {
 }
 
 /// Checks what `InetAddress.getHostAddress` and `getLocalHost` make of addresses: Java writes
-/// IPv6 as its eight groups, not shortened, with a scope after `%`, an IPv4-mapped one as IPv4,
-/// and takes the first IPv4 address of the name service answer, as `preferIPv6Addresses` is off.
+/// IPv6 as its eight groups, not shortened, with a scope after `%`, an IPv4-mapped one too, as
+/// `Inet6Address` keeps it, and takes the first IPv4 address of the name service answer, as
+/// `preferIPv6Addresses` is off.
 fn hosts() {
     check(host_address(Ip.V4([192, 168, 1, 2])), "192.168.1.2", "an IPv4 address")
     check(host_address(Ip.V6([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0)), "2001:db8:0:0:0:0:0:1", "an IPv6 address")
     check(host_address(Ip.V6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x04, 0x00, 0xAC, 0xFF, 0xFE, 0x10, 0x00, 0x02], 3)), "fe80:0:0:0:400:acff:fe10:2%3", "a scoped IPv6 address")
-    check(host_address(Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 2, 1], 0)), "192.0.2.1", "an IPv4-mapped address")
+    check(host_address(Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 2, 1], 0)), "0:0:0:0:0:ffff:c000:201", "an IPv4-mapped address")
     let answer: List<Ip> = [Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0), Ip.V4([10, 0, 0, 1])]
     check(host_address(host_from(answer) ?? Ip.V4([0, 0, 0, 0])), "10.0.0.1", "the first IPv4 address of an answer")
     check("{host_from([]) == none}", "true", "no address of an empty answer")
+    check("{loopback([]) == Ip.V4([127, 0, 0, 1])}", "true", "the loopback with no interfaces")
+}
+
+// A name service that knows four names, in the order a system's might answer, and no other.
+fn name_service(name: String) -> List<Ip> {
+    let link = Ip.V6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x04, 0x00, 0xAC, 0xFF, 0xFE, 0x10, 0x00, 0x02], 3)
+    let global = Ip.V6([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7], 0)
+    let mapped = Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 2, 1], 0)
+    if name == "two-v4" {
+        return [Ip.V4([172, 16, 0, 2]), Ip.V4([172, 17, 0, 1])]
+    }
+    if name == "v6-only" {
+        return [link, global]
+    }
+    if name == "v6-first" {
+        return [link, Ip.V4([172, 16, 0, 2]), global]
+    }
+    if name == "mapped" {
+        return [global, mapped]
+    }
+    return List<Ip>()
+}
+
+// The interfaces of a machine with both loopback addresses, and one more.
+fn both_loopbacks() -> List<Ip> {
+    return [Ip.V4([127, 0, 0, 1]), Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0), Ip.V4([172, 16, 0, 2])]
+}
+
+// The interfaces of a machine whose loopback has only `::1`.
+fn v6_loopback() -> List<Ip> {
+    return [Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0), Ip.V4([172, 16, 0, 2])]
+}
+
+// A name service that mustn't be asked: Java answers `localhost` without one.
+fn unasked(name: String) -> List<Ip> {
+    panic("looked up {name}")
+}
+
+/// Checks the address vanilla's query says it's at with no `server-ip`, from the machine's name
+/// as `InetAddress.getLocalHost` reads it, with a name service and interfaces made up: a name
+/// `gethostname` won't give, and `localhost`, are the loopback without a lookup; any other name
+/// is the first IPv4 address the name service answers, else its first, else `0.0.0.0` with
+/// vanilla's warning in the log.
+fn local_hosts() {
+    var out = Log.console()
+    check(local_host_of(String(""), unasked, both_loopbacks, mut out), "127.0.0.1", "no name")
+    check(local_host_of(String("localhost"), unasked, both_loopbacks, mut out), "127.0.0.1", "localhost")
+    check(local_host_of(String("localhost"), unasked, v6_loopback, mut out), "0:0:0:0:0:0:0:1", "localhost with only ::1")
+    check(local_host_of(String("two-v4"), name_service, both_loopbacks, mut out), "172.16.0.2", "two IPv4 addresses")
+    check(local_host_of(String("v6-only"), name_service, both_loopbacks, mut out), "fe80:0:0:0:400:acff:fe10:2%3", "only IPv6")
+    check(local_host_of(String("v6-first"), name_service, both_loopbacks, mut out), "172.16.0.2", "IPv6 before IPv4")
+    check(local_host_of(String("mapped"), name_service, both_loopbacks, mut out), "2001:db8:0:0:0:0:0:7", "an IPv4-mapped address isn't IPv4")
+    let dir = temp_dir()!
+    var file = unsafe { Log.open(dir.copy(), Timestamp.now()) }
+    check(local_host_of(String("nowhere"), name_service, both_loopbacks, mut file), "0.0.0.0", "a name that doesn't resolve")
+    file.close()
+    let text = String.from_utf8(read("{dir}/latest.log")!)!
+    if not text.ends_with("] [Server thread/WARN]: Unable to determine local host IP, please set server-ip in server.properties\n") {
+        panic("latest.log holds {text}")
+    }
+    remove_dir_all(dir)!
+    println("ok local hosts")
 }
 
 pub fn main() {
@@ -464,5 +530,6 @@ pub fn main() {
     rcon_socket()
     query_socket()
     hosts()
+    local_hosts()
     println("ok")
 }
