@@ -208,7 +208,7 @@ import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
-import world.drops.{award_experience, checked_drops, checked_roll, clone_with_block_entity, emit_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_experience, pop_resource, spill_stack}
+import world.drops.{award_experience, checked_drops, checked_roll, clone_with_block_entity, emit_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
 import world.strict_stack.{strict_error}
@@ -777,7 +777,7 @@ struct BreakRewards {
 }
 
 struct BreakEdits {
-    items: List<Tag?>? = none
+    items: List<Tag>? = none
     xp: i32? = none
 }
 
@@ -789,14 +789,22 @@ struct Projected {
     staged: bool = false
 }
 
+// Only Dropped.Item filters broken stacks, not spills or other item variants.
+fn spawns_item(stack: Tag, items: ItemCodecs?) -> bool {
+    let codecs = items else return true
+    return not broken(stack, codecs)
+}
+
 // Read the actual queue, including container splits, dependent blocks and
 // spawnAfterBreak's already enchanted and split experience.
-fn break_rewards(level: Level) -> BreakRewards? {
+fn break_rewards(level: Level, items: ItemCodecs?) -> BreakRewards? {
     if level.mining_search { return none }
     var rewards = BreakRewards()
     for drop in level.dropped {
         match drop {
-            Dropped.Item(_, _, _, t) => rewards.items.push(t.copy()),
+            Dropped.Item(_, _, _, t) => {
+                if spawns_item(t, items) { rewards.items.push(t.copy()) }
+            },
             Dropped.Fresh(_, _, _, t) => rewards.items.push(t.copy()),
             Dropped.Lasting(_, _, _, t) => rewards.items.push(t.copy()),
             Dropped.Spilled(_, _, _, t, _, _, _) => rewards.items.push(t.copy()),
@@ -22594,7 +22602,8 @@ impl Network {
             return self.reward_batch(con, tables)
         }
         let d = con.player.dim
-        self.levels[d].stage_map_claims()
+        // One independent savepoint for all tables, even inside a checked break.
+        self.levels[d].stage_map_claims(true)
         let batch = self.reward_batch(con, tables)
         self.finish_roll_maps(d, batch != none)
         return batch
@@ -26579,11 +26588,7 @@ impl Network {
                 return none
             },
             Dropped.Item(x, y, z, stack) => {
-                if let items = self.items {
-                    if broken(stack.copy(), items) {
-                        return none
-                    }
-                }
+                if not spawns_item(stack, self.items) { return none }
                 let id = self.take_entity_id()
                 let seed = self.entity_seed(id)
                 var e = ItemEntity.new(id, seed, x, y, z, stack)
@@ -74811,7 +74816,7 @@ impl Network {
                 if unsupported { break }
                 continue
             }
-            if complete and not in_roll { out.rewards = break_rewards(view) }
+            if complete and not in_roll { out.rewards = break_rewards(view, self.items) }
             break
         }
         if in_roll { self.finish_roll_maps(d, false) }
@@ -74895,15 +74900,19 @@ impl Network {
                     return false
                 }
                 var changes = BreakEdits()
-                if result.changed("xp") {
+                // Spills and cooking XP can already be queued with block_drops
+                // off. Allow replacing those, but not adding suppressed rewards.
+                let enabled = self.levels[d].drops_on()
+                if result.changed("xp") and (enabled or rewards.xp > 0) {
                     let xp = if let Tag.Int(amount) = result.field("xp") ?? Tag.End { amount.max(0) } else { 0 }
                     if xp != rewards.xp { changes.xp = some(xp) }
                 }
-                if result.changed("drops") {
-                    if let Tag.List(tags) = result.field("drops") ?? Tag.End {
-                        var stacks = List<Tag?>()
-                        for tag in tags { stacks.push(some(tag.copy())) }
-                        changes.items = some(stacks)
+                if result.changed("drops") and (enabled or not rewards.items.is_empty()) {
+                    let drops = result.field("drops") ?? Tag.End
+                    // A write-back must keep the original entities and their
+                    // event offsets, velocities and random draws.
+                    if not drops.java_equals(Tag.List(rewards.items)) {
+                        if let Tag.List(tags) = drops { changes.items = some(tags) }
                     }
                 }
                 if changes.items != none or changes.xp != none { edits = some(changes) }
@@ -75231,10 +75240,10 @@ impl Network {
 
     fn emit_break_edits(mut self, d: usize, x: i32, y: i32, z: i32, edit: BreakEdits) {
         if let items = edit.items {
-            for stack in items { pop_resource(mut self.levels[d], x, y, z, stack.copy()) }
+            for stack in items { pop_resource(mut self.levels[d], x, y, z, some(stack.copy()), true) }
         }
         if let xp = edit.xp {
-            if xp > 0 { pop_experience(mut self.levels[d], x, y, z, xp) }
+            if xp > 0 { award_experience(mut self.levels[d], f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, xp) }
         }
     }
 

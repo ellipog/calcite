@@ -15,16 +15,18 @@ import server.log.{Entry}
 import server.play.{World, WorldState}
 import server.properties.{ServerProperties}
 import std.env.{variable}
-import std.fs.{make_dir_all, read, write, write_text}
+import std.fs.{is_file, make_dir_all, read, write, write_text}
 import std.http.server.{Request, Response, Server}
 import std.net.{Net}
 import std.path.{join}
 import storage.level.{LevelData, REDSTONE_EXPERIMENTS}
+import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag, unpack_root}
 import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, named, open_linked, packet, stopped, with_registries}
 import test.support.plugin_fixture.{closed, fixture_dir, live_server, plugin_host, published, recorded_server, run_child}
+import world.advancements.{Advancement, Advancements}
 import world.clocks.{Clocks}
 import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
 import world.pos.{BlockPos, ChunkPos}
@@ -87,6 +89,22 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
         try ctx.log(LOG_LEVEL_INFO, "loot {xp}{ids}")
         if pos[0] == 0 {
             try Event.cancel(ctx, true)
+        } else if pos[0] == 2 {
+            try ctx.event_set_field("drops", to_bytes(e.fields["drops"]))
+            try ctx.event_set_field("xp", to_bytes(e.fields["xp"]))
+        } else if pos[0] == 3 {
+            var parts = LinkedMap<String, Tag>()
+            parts.insert("minecraft:damage", Tag.Int(59))
+            var pick = LinkedMap<String, Tag>()
+            pick.insert("id", Tag.String("minecraft:wooden_pickaxe"))
+            pick.insert("count", Tag.Int(1))
+            pick.insert("components", Tag.Compound(parts))
+            if let err(reason) = ctx.event_set_field("drops", to_bytes(Tag.List([Tag.Compound(pick)]))) {
+                if reason.code == STATUS_BAD_ARGUMENT { try ctx.log(LOG_LEVEL_INFO, "rejected broken pick") }
+            }
+        } else if pos[0] == -3 and xp > 0 {
+            try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+            try ctx.event_set_field("xp", to_bytes(Tag.Int(0)))
         } else if pos[0] == 1 or pos[0] == -2 {
             var item = LinkedMap<String, Tag>()
             item.insert("id", Tag.String("emerald"))
@@ -655,7 +673,8 @@ fn context_tables() -> Vanilla {
     let tables = regs.find_reloadable("loot_table")!
     let timed = #"{rolls:1,condition:{type:"minecraft:time_check",clock:"test:shift",value:6001},entries:[{type:"minecraft:item",name:"minecraft:apple"}]}"#
     let random = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:coal"},{type:"minecraft:item",name:"minecraft:diamond"},{type:"minecraft:item",name:"minecraft:stick"},{type:"minecraft:item",name:"minecraft:emerald"}]}"#
-    for (name, pool) in [("blocks/netherrack", timed), ("chests/simple_dungeon", timed), ("blocks/observer", random)] {
+    let broken = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:wooden_pickaxe",modifier:{type:"minecraft:set_damage",damage:0.0f}}]},{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:apple"}]}"#
+    for (name, pool) in [("blocks/netherrack", timed), ("chests/simple_dungeon", timed), ("blocks/observer", random), ("blocks/cobblestone", broken)] {
         let id = regs.reloadable[tables].id_named("minecraft:{name}")!
         var bytes = List<u8>()
         parse(#"{pools:[#{pool}]}"#)!.write_any(mut bytes)!
@@ -752,7 +771,65 @@ fn update_rules(rig: mut Rig, listening: bool) -> String {
         remove_rewards(mut rig)
         rig.console("setblock -1 -59 -2 minecraft:air")
     }
-    return "{result} {break_context(mut rig, client, listening)}"
+    let context = break_context(mut rig, client, listening)
+    return "{result} {context} {reward_edits(mut rig, client, listening)}"
+}
+
+fn reward_edits(rig: mut Rig, client: usize, listening: bool) -> String {
+    var errors = List<String>()
+    rig.console("setblock 3 -60 -2 cobblestone")
+    dig(mut rig, client, 3, START_DESTROY_BLOCK, 1700, -2)
+    let broken = notices(mut rig)
+    let actual = lying(mut rig)
+    if not actual.contains("minecraft:apple") or actual.contains("wooden_pickaxe") or (listening and broken != ["loot 0 minecraft:apple", "rejected broken pick", "false 1 0"]) {
+        errors.push("broken pick: {broken}, spawned {actual}")
+    }
+    remove_rewards(mut rig)
+    rig.console("gamerule block_drops false")
+    let chest = #"chest{Items:[{Slot:0b,id:"minecraft:apple",count:2},{Slot:1b,id:"minecraft:coal",count:3},{Slot:2b,id:"minecraft:wooden_pickaxe",count:1,components:{"minecraft:damage":59}}]}"#
+    let furnace = #"furnace{RecipesUsed:{"minecraft:gold_ingot_from_smelting_raw_gold":3},Items:[{Slot:2b,id:"minecraft:gold_ingot",count:3}]}"#
+    var result = String()
+    var sequence = 1701
+    for block in [chest, furnace] {
+        rig.console("setblock 2 -60 -2 {block}")
+        dig(mut rig, client, 2, START_DESTROY_BLOCK, sequence, -2)
+        sequence += 1
+        let lines = notices(mut rig)
+        let items = lying(mut rig)
+        let positions = answer(mut rig, "execute as @e[type=minecraft:item] run data get entity @s Pos")
+        let motion = answer(mut rig, "execute as @e[type=minecraft:item] run data get entity @s Motion")
+        let xp = ore_xp(mut rig)
+        let expected: List<String> = if block == chest { ["loot 0 minecraft:apple minecraft:coal minecraft:wooden_pickaxe", "false 3 0"] } else { ["loot 3 minecraft:gold_ingot", "false 1 3"] }
+        let spilled = if block == chest { items.contains("minecraft:apple") and items.contains("minecraft:coal") and items.contains("minecraft:wooden_pickaxe") and xp == 0 } else { items.contains("minecraft:gold_ingot") and xp == 3 }
+        if not spilled or (listening and lines != expected) {
+            errors.push("write-back: {lines}, spawned {items}, XP {xp}")
+        }
+        result.push_str("{items} {positions} {motion} {xp} {rig.server.take_tape(false)}")
+        remove_rewards(mut rig)
+    }
+    if listening {
+        for (x, block) in [(1, chest), (1, furnace), (-3, furnace), (1, "diamond_ore"), (0, furnace)] {
+            rig.console("setblock {x} -60 -2 {block}")
+            dig(mut rig, client, x, START_DESTROY_BLOCK, sequence, -2)
+            sequence += 1
+            let report = notices(mut rig)
+            let items = lying(mut rig)
+            let xp = ore_xp(mut rig)
+            let replaced = x == 1 and block != "diamond_ore"
+            let expected = if replaced and block == furnace { 7 } else { 0 }
+            let count = answer(mut rig, "execute if entity @e[type=minecraft:item]")
+            let correct = if replaced { count.ends_with(": 1") and answer(mut rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:emerald\",count:2\}\}]").contains("Test passed") } else { not count.contains("Test passed") }
+            if x == 0 {
+                assert(report == ["loot 3 minecraft:gold_ingot", "true 1 3"] and answer(mut rig, "execute if items block 0 -60 -2 container.2 gold_ingot").contains("Test passed"), "cancel: {report}")
+            }
+            if report.len() != 2 or not correct or xp != expected {
+                errors.push("edit {x} {block}: {report}, spawned {items}, XP {xp}")
+            }
+            remove_rewards(mut rig)
+        }
+    }
+    assert(errors.is_empty(), "{errors}")
+    return result
 }
 
 fn creative_pairs(rig: mut Rig) {
@@ -945,7 +1022,16 @@ fn checked_tables() -> Vanilla {
         parse(#"{pools:[#{pools}]}"#)!.write_any(mut bytes)!
         regs.reloadable[tables].contents[usize.wrap(id)] = bytes
     }
-    return with_registries(base, regs)
+    // The first reward table claims a start and allocates a map. The second
+    // rejects the entire batch, not the advancement or the block's own roll.
+    let adv = parse(#"{criteria:{used:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_axe"}}}},requirements:[["used"]],rewards:{loot:[{pools:[#{origin},#{map}]},{pools:[#{overflow}]}]}}"#)!
+    var all = base.advancements.value.all.copy()
+    all.push(Advancement.of("test:wear", adv))
+    var lines = List<Entry>()
+    var v = with_registries(base, regs)
+    v.advancements = Shared(Advancements.made(all, mut lines))
+    v.world.advancements = some(v.advancements.copy())
+    return v
 }
 
 // A rejected spill must not take the origin's reference or a map ID. In
@@ -963,6 +1049,7 @@ fn checked_maps(dir: String, v: Vanilla, listening: bool) -> String {
     storage.close()!
     let net = Net.new()!
     var server = open_linked(v, Link.record(net), folder, false)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
     if listening { server.install_plugins(plugin_host(dir, ["miner"])) }
     server.reseed_levels(0, 1685)
     let port = server.listen("127.0.0.1", 0)!
@@ -977,11 +1064,19 @@ fn checked_maps(dir: String, v: Vanilla, listening: bool) -> String {
     var result = String()
     for i in 0..3 {
         rig.console(if i == 1 { "gamemode survival Steve" } else { "gamemode creative Steve" })
+        if i == 1 and listening {
+            rig.console("setblock 0 -60 2 chest")
+            _ = notices(mut rig)
+            dig(mut rig, client, 0, START_DESTROY_BLOCK, 1)
+            let cancelled = notices(mut rig)
+            assert(cancelled.len() == 2 and cancelled[1] == "true 1 0", "checked cancel: {cancelled}")
+            assert(answer(mut rig, "execute if block 0 -60 2 chest unless entity @a[name=Steve,advancements=\{test:wear=true\}]").contains("Test passed"))
+        }
         let table = if i == 2 { "shipwreck_map" } else { "simple_dungeon" }
         rig.console("setblock 2 -60 2 chest\{LootTable:\"minecraft:chests/{table}\",LootTableSeed:42L\}")
         rig.tick()
         _ = notices(mut rig)
-        dig(mut rig, client, 2, START_DESTROY_BLOCK, i)
+        dig(mut rig, client, 2, START_DESTROY_BLOCK, i * 2)
         let drops = lying(mut rig)
         let report = notices(mut rig)
         assert(answer(mut rig, "execute if block 2 -60 2 air").contains("Test passed"), "checked break {i}: {report}")
@@ -990,6 +1085,10 @@ fn checked_maps(dir: String, v: Vanilla, listening: bool) -> String {
             if i < 2 { assert(report[1] == "false {i} 0", "{report}") }
         }
         if i == 0 { assert(not drops.contains("minecraft:"), "rejected spill: {drops}") }
+        if i == 1 {
+            assert(answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:wear=true\}]").contains("Test passed"), "wear advancement")
+            assert(not answer(mut rig, "data get entity Steve Inventory").contains("filled_map"), "rejected reward delivered")
+        }
         result.push_str("{drops}\n")
         remove_rewards(mut rig)
     }
@@ -1005,6 +1104,9 @@ fn checked_maps(dir: String, v: Vanilla, listening: bool) -> String {
     let Tag.Compound(mine) = starts["minecraft:mineshaft"] else panic("missing mineshaft")
     let refs = mine["references"].copy()
     assert(refs == Tag.Int(0) and result.contains("\"minecraft:map_id\": 0") and result.contains("\"minecraft:map_id\": 1"), "checked {listening}: {refs} {result}")
+    for id in 0..3 {
+        assert(is_file("{folder}/data/minecraft/maps/{id}.dat") == (id < 2), "checked {listening}: saved map {id}")
+    }
     return result
 }
 
