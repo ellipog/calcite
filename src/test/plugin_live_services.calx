@@ -37,7 +37,7 @@ import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
 import storage.level.{DataPacks, VANILLA_FEATURES}
 import storage.symlinks.{AllowList}
-import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources}
+import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_command_carry_new, plugin_command_carry_old, plugin_gate_help, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands, registered_resources, regional_command_io}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
 import world.advancements.{Advancement, Advancements}
 import world.pos.{BlockPos}
@@ -61,8 +61,9 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 
 fn command_source() -> str {
     return #"
-import calcite.{BlockPos, CALL_KIND_COMMAND, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO, Player, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, RegionCtx, STATUS_BAD_ARGUMENT}
-import calcite.kit.{CommandInput, Source, arg_player, arg_spec, arg_text, command_spec, parser_of, suggest, to_bytes}
+import calcite.{AsyncOp, BlockPos, CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_PROVIDER, GlobalCtx, LOG_LEVEL_INFO, Player, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.kit
+import calcite.kit.{CommandInput, FileOp, Request, Source, arg_player, arg_spec, arg_text, arg_value, command_spec, parser_of, suggest, to_bytes}
 import std.bytes
 import std.env.{variable}
 import std.nbt.{Tag}
@@ -71,7 +72,7 @@ import std.nbt.{Tag}
 fn load(token: u64) -> i32 {
     let ctx = GlobalCtx { token: token }
     let mode = variable("CALCITE_LIVE_SESSION") ?? String()
-    if mode == "provider" or mode == "plans" or mode == "help" {
+    if mode.starts_with("provider") or mode == "plans" or mode == "help" {
         _ = ctx.provider_claim(PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0)!
     }
     if mode == "plans" {
@@ -106,6 +107,28 @@ fn load(token: u64) -> i32 {
     _ = ctx.command_register(command_spec(["turn"], [arg_spec("yaw", "angle", LinkedMap<String, Tag>(), false)], -1, "routes.use", "region"))!
     let (parser, props) = parser_of("Player")
     _ = ctx.command_register(command_spec(["visit"], [arg_spec("who", parser, props, false)], -1, "", "region"))!
+    let port = arg_spec("port", "integer", LinkedMap<String, Tag>(), false)
+    _ = ctx.command_register(command_spec(["fetch"], [port], 0, "routes.use", "region"))!
+    return 0
+}
+
+// Send the note to each player the callback can reach and log why it can't reach the others.
+fn fetched(ctx: RegionCtx, data: List<u8>) -> i32 {
+    let op = AsyncOp { raw: bytes.u64_le(data, 0) }
+    let r = kit.result(ctx, op)!
+    ctx.log(LOG_LEVEL_INFO, "completed {op.raw}")!
+    let text = if r.ok and r.data == String("note").to_bytes() { "note" } else { "wrong" }
+    for p in ctx.server_players()! {
+        let who = Player { raw: p.player }
+        let name = ctx.player_name(who)!
+        match ctx.player_location(who) {
+            ok(at) => {
+                ctx.player_send(who, to_bytes(Tag.String("fetched {text}")), false)!
+                ctx.log(LOG_LEVEL_INFO, "fetched {text} {name} {p.player} at {at.x} {at.y} {at.z}")!
+            },
+            err(e) => ctx.log(LOG_LEVEL_INFO, "fetched {text} {name} {p.player} denied {e.code}")!,
+        }
+    }
     return 0
 }
 
@@ -114,6 +137,7 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     let ctx = RegionCtx { token: token }
     let data = ctx.invocation_input()!
     if target == 0 or data.len() != usize(len) { return -1 }
+    if kind == CALL_KIND_ASYNC { return fetched(ctx, data) }
     if kind == CALL_KIND_PROVIDER {
         if data[12..] == String("minecraft.command.gamemode.creative").to_bytes() and variable("CALCITE_LIVE_SESSION") == some(String("help")) {
             ctx.invocation_output([0])!
@@ -200,7 +224,7 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         return 0
     }
     let player = cmd.sender.player() else return -3
-    _ = ctx.player_location(player)!
+    let at = ctx.player_location(player)!
     if cmd.command == "identify" {
         let viewer = arg_player(cmd, "viewer")! else return -8
         let found = match cmd.args[String("target")] {
@@ -224,6 +248,16 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     if let (name, partial) = cmd.suggest {
         if name != "destination" { return -4 }
         suggest(ctx, ["{partial}y", "{partial}se"])!
+        return 0
+    }
+    if cmd.command == "fetch" {
+        let op = if let port = arg_value<i32>(cmd, "port")! {
+            kit.http(ctx, Request.get("http://127.0.0.1:{port}/note"), 1)!
+        } else {
+            kit.file(ctx, FileOp.Read, String("note"), [], 1)!
+        }
+        ctx.log(LOG_LEVEL_INFO, "fetch {player.raw} at {at.x} {at.y} {at.z}")!
+        ctx.log(LOG_LEVEL_INFO, "started {op.raw}")!
         return 0
     }
     let word = arg_text(cmd, "destination")! else return -6
@@ -594,7 +628,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" or id == "routes" or id == "carry" { ", \"providers\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
+    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "routes" { ", \"providers\", \"files\", \"net_http\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -1313,14 +1347,17 @@ fn exercise(dir: String) {
             }
             return
         }
-        if mode == "commands" or mode == "provider" or mode == "senders" or mode == "resources" {
+        if mode == "commands" or mode == "provider" or mode == "senders" or mode == "resources" or mode.ends_with("-io") {
             settings.dir = join(settings.dir.copy(), "commands-only")
             settings.trusted = ["routes"]
             settings.fault_limit = 1
+            let files = join(settings.dir.copy(), "routes/files")
             var routes = PluginHost.start(settings, [])
             assert(routes.load_order == [String("routes")], "routes: {routes.take_notices()}")
             if mode == "senders" {
                 block_senders(routes, dir)
+            } else if mode.ends_with("-io") {
+                regional_command_io(routes, mode.starts_with("provider"), files)
             } else if mode == "resources" {
                 let v = load_vanilla_data()
                 var world = v.world.copy()
@@ -1517,7 +1554,7 @@ pub fn main() {
     // The child releases the mapped library before the parent removes the fixture.
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    var modes: List<str> = ["commands", "provider", "plans", "pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
+    var modes: List<str> = ["commands", "provider", "plans", "commands-io", "provider-io", "pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
         modes.push("carry-old")
