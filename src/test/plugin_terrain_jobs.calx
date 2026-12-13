@@ -4,15 +4,16 @@ module test.plugin_terrain_jobs
 import auth.services.{Services}
 import chat.chat_type.{load_chat_types}
 import chat.component.{Component}
-import json.tree.{Json, parse}
+import json.tree.{Json, parse, write_object}
 import nbt.tag.{Tag}
-import pack.data.{Data}
+import pack.data.{Data, Place}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.services.{Randoms, mix}
 import plugin.source_compiler.{Request, calx_version, compile}
+import random.any.{AnyRandom}
 import registry.registries.{Registries}
 import rig.nbt.{load_language}
 import rig.registries.{load_vanilla}
@@ -42,15 +43,18 @@ import storage.rescue.{Journal, JournalSetup, Recovery, recover, spatial_key}
 import storage.world.{gzipped}
 import storage.world_gen.{WorldGenSettings}
 import world.blocks.{STATE_COUNT, default_offsets, first_states}
-import world.chunk.{BlockStates, Chunk}
+import world.chunk.{BlockStates, Chunk, WORLD_SURFACE}
 import world.flat.{FlatWorld}
 import world.light.{LightStates}
 import world.modes.{GameType}
 import world.pos.{BlockPos, ChunkPos}
+import worldgen.biome_manager.{Zoom}
 import worldgen.density.{data_json}
 import worldgen.flat_gen.{FlatGen}
 import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult, Worker}
+import worldgen.region.{Region}
 import worldgen.scheduler.{Saved, scheduler_for}
+import worldgen.terrain.{air_filled}
 
 // The dimension type it's given goes in the second block, as two more than its ID, so the source
 // doesn't depend on the registries and release builds can make it without the server jar. From
@@ -1775,13 +1779,15 @@ fn saved_back(path: String, pos: ChunkPos, chunk: Chunk, ctx: ChunkContext) -> C
     return reopened(path, pos, ctx)
 }
 
+const WIDE_STATE: str = #"{"id":"ridge:wide","properties":{"a":"166","b":"140"}}"#
+
 // B19: the same registered block straddles the compact terrain limit.
 fn custom_noise(setup: GenSetup) {
     var noise = setup.copy()
     noise.flat = none
     let data = noise.data.copy()!
     let Json.Object(base) = data_json(data.value, noise.settings, "noise_settings")! else panic("missing noise settings")
-    let wide = String(#"{"id":"ridge:wide","properties":{"a":"166","b":"140"}}"#)
+    let wide = String(WIDE_STATE)
     let last = wide.replace("140", "139")
     for key in ["", "result_state", "default_fluid"] {
         var members = base.copy()
@@ -1800,6 +1806,61 @@ fn custom_noise(setup: GenSetup) {
             err(e) => assert(key != "" and e.contains(key) and e.contains("65536"), "unexpected noise error: {e}"),
         }
     }
+}
+
+// B20: decorate the provider's floor with a placed feature from the fixed biome.
+fn custom_features(dir: String, setup: GenSetup, ctx: ChunkContext, hook: Shared<TerrainHook>) {
+    var gen = setup.copy()
+    gen.flat = some(FlatGen { layers: [1], features: true })
+    gen.source = some(parse(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#)!)
+    let jar = vanilla_jar("oracle/jars/server-26.4.jar")!
+    var files = List<(String, Place)>()
+    for i in 0..jar.len() { files.push((jar.name(i), Place.Archive(0, i))) }
+    let Json.Object(base) = data_json(setup.data!.value, "minecraft:plains", "biome")! else panic("missing plains")
+    var biome = base.copy()
+    for i in 0..biome.len() {
+        if biome[i].key == "features" { biome[i].value = parse(#"[["ridge:test"]]"#)! }
+    }
+    var bytes = List<u8>()
+    write_object(mut bytes, biome)
+    files.push(("data/minecraft/worldgen/biome/plains.json", Place.Bytes(bytes)))
+    let fill = String(#"{"type":"minecraft:fill_layer","height":10,"state":STATE}"#)
+    let ore = String(#"{"type":"minecraft:ore","targets":[{"target":{"predicate_type":"minecraft:always_true"},"state":STATE}],"size":8,"discard_chance_on_air_exposure":0}"#)
+    let simple = String(#"{"type":"minecraft:simple_block","to_place":STATE}"#)
+    let derived = simple.replace("STATE", #"{"type":"minecraft:randomized_int","source":STATE,"property":"b","values":140}"#)
+    for (feature, fits) in [(fill.copy(), true), (derived.copy(), true), (fill, false), (ore, false), (simple, false)] {
+        let state = if fits { String(WIDE_STATE).replace("140", "139") } else { String(WIDE_STATE) }
+        let placed = String(#"{"feature":FEATURE,"placement":[]}"#).replace("FEATURE", feature.replace("STATE", state))
+        var pack = files.copy()
+        pack.push(("data/ridge/worldgen/placed_feature/test.json", Place.Bytes(placed.to_bytes())))
+        gen.data = some(Shared(Data.new([jar.copy()], pack)))
+        match Worker.new(gen.data!.value.copy(), gen) {
+            ok(_) => {
+                assert(fits, "accepted wide feature: {placed}")
+                let computed = feature == derived
+                let (chunks, lines) = custom_run("{dir}/b20-{computed}", gen, ctx, some(hook.copy()))
+                assert(chunks[0].block(0, -64, 0) == 1 and chunks[0].block(0, -62, 0) == STATE_COUNT, "lost provider floor or marker: {lines}")
+                if computed {
+                    assert(lines.join(" ").contains("65536"), "missing computed state error: {lines}")
+                } else {
+                    assert(lines.is_empty() and chunks[0].block(0, -54, 0) == 65535, "placed fill lost: {lines}")
+                }
+            },
+            err(e) => assert(not fits and e.contains("65536"), "unexpected feature error: {e}"),
+        }
+    }
+
+    // A derived state can cross the boundary after decoding.
+    let facts = setup.block_facts()!
+    let zoom = Zoom { chunk_x: 0, chunk_z: 0, min_y: -64, height: 16, seed: 0, chunks: [] }
+    var r = Region.new(facts, 0, 0, [air_filled(-64, 16)], zoom, 0, 63, AnyRandom.of(true, 0))
+    r.chunk_reach = 0
+    r.journal = some([])
+    let height = r.get_height(facts, WORLD_SURFACE, 0, 0)!
+    assert(not r.set_block(facts, 0, -54, 0, 65536, 2))
+    r.set_section(facts, 0, -54, 0, 65537)
+    assert(r.logged.len() == 2 and r.journal!.is_empty() and r.dirty_chunks == 0)
+    assert(r.chunks[0].non_air[0] == 0 and r.chunks[0].filled.states.is_empty() and r.get_height(facts, WORLD_SURFACE, 0, 0)! == height)
 }
 
 pub fn custom_plugins(dir: String) {
@@ -1836,6 +1897,7 @@ fn custom_states(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Regi
     let (given, ctx) = custom_world(host, setup, regs)
     var flat = given
     custom_noise(flat)
+    custom_features(dir, flat, ctx, host.terrain_hook(0, 3, type_id, flat.seed, -64, 384)!)
     let snow_id = usize.wrap(setup.blocks.id_named("minecraft:snow")!)
     let snow = first_states()[snow_id] + default_offsets()[snow_id]
     let origin = ChunkPos { x: 0, z: 0 }
