@@ -78,7 +78,7 @@ export function DocPage({ doc, locale = DEFAULT_LOCALE }: { doc: Doc; locale?: L
 				)}
 				<Markdown
 					source={doc.body}
-					path={doc.path}
+					path={doc.sourcePath}
 					routes={routes(locale)}
 					skipTitle
 					sectionLinkAria={dp.sectionLinkAria}

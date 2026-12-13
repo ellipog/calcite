@@ -1,0 +1,97 @@
+---
+title: 提供者
+description: 插件如何针对某个目标接管一个游戏系统，如权限检查或地形。
+---
+
+# 提供者
+
+提供者是插件可以接管的游戏系统：权限检查、地形生成、生物 AI 等。插件通过 `@override` 函数声明接管某个提供者。之后，服务器对该系统执行的每项操作都会调用这个函数，传入操作 ID 和以字节表示的输入，并使用函数返回的字节。
+
+```calx
+import calcite.{RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "ranks")
+pub struct Ranks {
+    check: Check
+}
+
+// Builders may use builders.* nodes and nobody may use /gamemode. Every other
+// node keeps its default.
+@override("permissions", replace: true)
+pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    if op != 0 or input.len() < 8 { return [2] }
+    let node = String.from_utf8(input[8..]) else return [2]
+    if node.starts_with("builders.") { return [1] }
+    if node == "minecraft.command.gamemode" { return [0] }
+    return [2]
+}
+```
+
+`@override("name", target:, replace:, priority:)` 用于 `fn(ctx, op: u32, input: List<u8>) -> List<u8>`，该函数也可以以 `AbiError` 失败。`op` 是下表中的操作 ID，`input` 是其余的输入。`target` 是声明覆盖的范围，如 `minecraft:overworld`，默认为 `*`，即全部。`replace: true` 表示替换该系统。宿主目前只接受替换：不带 `replace: true` 的声明是包装，会以 `bad_argument` 失败，插件因此无法加载。
+
+声明提供者需要 `providers` 能力，该能力只能由管理员授予：
+
+```toml
+# plugins/capabilities.toml
+[plugins.ranks]
+grant = ["providers"]
+```
+
+## 谁胜出 {#who-wins}
+
+多个插件对同一系统和目标声明时，`priority` 最高者胜出，其次是先加载的插件。管理员可以在 `plugins/overrides.toml` 中指定胜出者：
+
+```toml
+permissions = "ranks"
+
+[worldgen]
+"*" = "terrain"
+"minecraft:overworld" = "alpine"
+```
+
+针对某个维度的指定优先于 `*` 的指定。如果指定的插件没有相应声明，会记录日志并忽略该指定。
+
+## 调用 {#calls}
+
+| 调用 | 返回 | 失败情况 |
+| --- | --- | --- |
+| `provider_claim(provider, target, mode, priority)` | 声明。`@override` 会在插件加载时替你完成。 | 没有 `providers` 时返回 `missing_capability`。宿主不路由的提供者，或没有 `worldgen` 功能时的 `"worldgen"`，返回 `unsupported`。包装、目标不是全部的 `"permissions"`，或目标既不是 `*` 也不是命名空间 ID 的 `"worldgen"`，返回 `bad_argument`。对同一目标的第二个声明返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `provider_call_next(provider, input)` | 下一个提供者对当前操作的输出。 | `unsupported`。 |
+| `provider_call_vanilla(provider, input)` | 原版对当前操作的输出。 | `unsupported`。 |
+| `permission_invalidate()` | 无。所有缓存的权限答复失效，在线玩家会收到新的命令树。在玩家的等级变化后调用。 | 除非本插件是正在使用的权限提供者，否则返回 `denied`；在权限检查期间调用也返回 `denied`。 |
+
+宿主尚未实现：`provider_call_next`、`provider_call_vanilla`、`auth_complete`。它们返回 `unsupported`。
+
+## 权限检查 {#permission-checks}
+
+`"permissions"` 提供者负责答复每一次 `permission_check`，无论来自插件还是原版命令。操作 0（`check`）先收到以小端序 `u64` 表示的玩家句柄，然后是 UTF-8 编码的节点。它返回一个字节：1 表示授予，0 表示拒绝，2 表示无意见，此时使用该节点的默认值。
+
+检查期间，提供者只能读取被检查的玩家：`player_location` 和 `player_game_mode` 只对该玩家作答，其他玩家的句柄为 `stale_handle`。检查结果会在该区域中缓存到本游戏刻结束。
+
+## 提供者 {#providers}
+
+每个提供者都注明了所需的功能。插件可以在依赖某项功能之前用 `has_feature` 检查。
+
+| 提供者 | 功能 | 操作 | 覆盖范围 |
+| --- | --- | --- | --- |
+| `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | 某个维度的区块生成，可整体接管或按阶段接管。见[世界生成](worldgen.md)。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
+| `"mob_ai"` | `providers` | 0 `sense`、1 `act` | 某种生物的 AI，分为只读阶段和修改阶段。 |
+| `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
+| `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength` | 伤害、护甲、击退和攻击强度。 |
+| `"physics"` | `providers` | 0 `move` | 实体移动、重力、阻力和弹射物飞行。 |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | 方块行为，适用于自定义方块和原版方块。 |
+| `"loot"` | `providers` | 0 `roll` | 战利品表抽取。 |
+| `"recipes"` | `providers` | 0 `match` | 配方匹配和结果。 |
+| `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
+| `"auth"` | `providers` | 0 `login` | 代替 Mojang 会话服务器做出登录决定。提供者通过 `auth_complete` 做出决定。 |
+| `"permissions"` | `providers` | 0 `check` | 权限检查。 |
+| `"view"` | `providers` | 0 `chunk`、1 `entity` | 发送给每名玩家的内容，用于按玩家区分的方块和伪装。 |
+
+[提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
+
+当前已路由：`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。
+
+参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Markdown, resolve } from '@/components/markdown';
 import { docHref, routes } from '@/lib/docs';
-import { LOCALES } from '@/lib/i18n/config';
+import { DOCS_DIR, LOCALES } from '@/lib/i18n/config';
 import { docs, ROOT } from '@/lib/repo';
 
 // Use the generated files, not the index table that drives discovery.
@@ -57,5 +57,20 @@ for (const locale of LOCALES) {
 		const href = resolve('player.md#player_by_uuid', `${dir}/README.md`, links);
 		assert.equal(href, `${base}-player#player_by_uuid`);
 		assert.ok(rendered.get(`${base}-player`)?.includes('id="player_by_uuid"'));
+	});
+}
+
+for (const locale of LOCALES) {
+	if (locale === 'en') continue;
+	const links = routes(locale);
+
+	test(`${locale}: a translation reaches English files by GitHub's path or the English one`, () => {
+		const from = `docs/i18n/${DOCS_DIR[locale]}/docs/plugins/events.md`;
+		const reference = links['docs/plugins/api/events.md'];
+		assert.ok(reference);
+		assert.equal(resolve('../../../../../docs/plugins/api/events.md', from, links), reference);
+		assert.equal(resolve('api/events.md', from, links), reference);
+		assert.equal(resolve('providers.md#who-wins', from, links), `${links['docs/plugins/providers.md']}#who-wins`);
+		assert.equal(resolve('../../../../../docs/plugins/STORAGE.md', from, links), resolve('STORAGE.md', 'docs/plugins/events.md', links));
 	});
 }
