@@ -50,6 +50,8 @@ fn announce(ctx: RegionCtx, e: Event, what: str) ! AbiError {
 
 `@on` は優先度を受け取ります：`Priority.Early`、`Priority.Normal`（既定値）、`Priority.Late`、`Priority.Observe`。ハンドラーはこの順に実行されます。同じ優先度の中では、プラグインは依存関係の順、次に ID の順で実行されます。キャンセルされたイベントも後続のハンドラーに渡され、後続のハンドラーはキャンセルを取り消せます。`Observe` のハンドラーは結果を参照できますが、変更はできません。
 
+ハンドラーが行ったこと（テレポートやインベントリの変更など）は、後続のハンドラーがイベントをキャンセルしても、そのハンドラーが戻った時点で確定します。実際に起きたことに対してだけ動くべきプラグインは、結果を参照できる `Observe` ハンドラーでそれを行います。
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
@@ -79,9 +81,9 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
 | `event_subscribe` | 読み込み時に、ある優先度でイベントを購読します。`@on` がこれを呼び出します。 | 同じ優先度での 2 回目の購読は `conflict`、読み込み後は `wrong_phase`。 |
-| `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内では `denied`、イベントハンドラーの外では `wrong_phase`。 |
+| `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内やイベントをキャンセルできない場合は `denied`、イベントハンドラーの外では `wrong_phase`。 |
 | `event_cancelled` | 現在のイベントがこの時点でキャンセルされているかどうか。 | イベントハンドラーの外では `wrong_phase`。 |
-| `event_set_field` | 現在のイベントの変更可能なフィールドを 1 つ、NBT で変更します。空のバイト列を渡すと、省略可能なフィールドを省きます。 | イベントにないフィールドは `not_found`、変更可能でないフィールドや `Observe` ハンドラー内では `denied`、型の違う値は `bad_argument`。 |
+| `event_set_field` | 現在のイベントの変更可能なフィールドを 1 つ、NBT で変更します。空のバイト列を渡すと、省略可能なフィールドを省きます。 | イベントにないフィールドは `not_found`、変更可能でないフィールドやもう変更できないフィールド、`Observe` ハンドラー内では `denied`、型の違う値は `bad_argument`。 |
 | `event_define` | 読み込み時に、`@event` 構造体からプラグイン独自のイベントを定義します。 | |
 | `event_fire` | プラグインのイベントを発火し、このスコープでその購読者を実行します。 | |
 
@@ -132,6 +134,8 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 | `"container_open"` | はい | `player`, `pos`, `inventory` |
 | `"container_close"` | いいえ | `player`, `inventory` |
 | `"craft_item"` | はい | `player`, `recipe`, `result`* |
+
+`"block_break"` は、それが引き起こした進捗の報酬が、プラグインのコマンドや別のプレイヤーへの変更など、サーバーが取り消せないことを実行した場合はキャンセルできません。その時点でブロックはすでになく、報酬も実行済みなので、`Event.cancel` は `denied` を返します。`drops` と `xp` はまだ変更できますが、チェストの中身やかまどの経験値のように、その種類のものがすでに一部出現している場合は変更できません。
 
 ### エンティティ {#entities}
 

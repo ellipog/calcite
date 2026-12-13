@@ -50,6 +50,8 @@ O plugin solicita a capacidade `events` em `plugin.toml`, que é concedida media
 
 `@on` recebe uma prioridade: `Priority.Early`, `Priority.Normal` (o padrão), `Priority.Late` ou `Priority.Observe`. Os handlers rodam nessa ordem. Dentro de uma prioridade, os plugins rodam na ordem das dependências e depois pelo ID. Um evento cancelado continua para os handlers seguintes, que podem desfazer o cancelamento. Handlers `Observe` veem o resultado e não podem alterá-lo.
 
+O que um handler faz, como um teleporte ou uma mudança de inventário, fica confirmado quando ele retorna, mesmo que um handler seguinte cancele o evento. Um plugin que só deve agir sobre o que de fato aconteceu faz isso em um handler `Observe`, que vê o resultado.
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
@@ -79,9 +81,9 @@ Os atributos fazem estas chamadas. Um plugin sem o SDK as faz por conta própria
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
 | `event_subscribe` | Inscreve-se em um evento com uma prioridade, no carregamento. `@on` a chama. | `conflict` para uma segunda inscrição com a mesma prioridade, `wrong_phase` depois do carregamento. |
-| `event_cancel` | Cancela o evento atual ou desfaz o cancelamento. | `denied` em um handler `Observe`, `wrong_phase` fora de um handler de evento. |
+| `event_cancel` | Cancela o evento atual ou desfaz o cancelamento. | `denied` em um handler `Observe` ou onde o evento não pode ser cancelado, `wrong_phase` fora de um handler de evento. |
 | `event_cancelled` | Se o evento atual está cancelado até o momento. | `wrong_phase` fora de um handler de evento. |
-| `event_set_field` | Altera um dos campos mutáveis do evento atual, em NBT. Bytes vazios omitem um campo opcional. | `not_found` para um campo que o evento não tem, `denied` para um que não é mutável ou em um handler `Observe`, `bad_argument` para um valor do tipo errado. |
+| `event_set_field` | Altera um dos campos mutáveis do evento atual, em NBT. Bytes vazios omitem um campo opcional. | `not_found` para um campo que o evento não tem, `denied` para um que não é mutável ou que já não pode ser alterado, ou em um handler `Observe`, `bad_argument` para um valor do tipo errado. |
 | `event_define` | Define um evento do próprio plugin, no carregamento, a partir de uma struct `@event`. | |
 | `event_fire` | Dispara um dos eventos do plugin, executando seus inscritos neste escopo. | |
 
@@ -132,6 +134,8 @@ Uma mensagem de chat pode ser cancelada ou mascarada, nunca alterada, para que s
 | `"container_open"` | sim | `player`, `pos`, `inventory` |
 | `"container_close"` | não | `player`, `inventory` |
 | `"craft_item"` | sim | `player`, `recipe`, `result`* |
+
+Um `"block_break"` não pode ser cancelado quando as recompensas de conquistas que ele dispara executam algo que o servidor não pode desfazer, como um comando de plugin ou uma mudança em outro jogador: nesse ponto o bloco já se foi e a recompensa já rodou, então `Event.cancel` retorna `denied`. Seus `drops` e `xp` ainda podem ser alterados, exceto um tipo do qual algo já apareceu, como o conteúdo de um baú ou a XP de uma fornalha.
 
 ### Entidades {#entities}
 

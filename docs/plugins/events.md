@@ -50,6 +50,8 @@ The plugin requests the `events` capability in `plugin.toml`, which is granted o
 
 `@on` takes a priority: `Priority.Early`, `Priority.Normal` (the default), `Priority.Late` or `Priority.Observe`. Handlers run in that order; within a priority, plugins run in dependency order, then by ID. A cancelled event goes on to the later handlers, which can uncancel it. `Observe` handlers see the outcome and can't change it.
 
+What a handler does, such as a teleport or an inventory change, is committed when it returns, even if a later handler cancels the event. A plugin that must act only on what really happened does it in an `Observe` handler, which sees the outcome.
+
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
@@ -79,9 +81,9 @@ The attributes make these calls; a plugin without the SDK makes them itself.
 | Call | Returns | Fails with |
 | --- | --- | --- |
 | `event_subscribe` | Subscribes to an event at a priority, at load. `@on` calls it. | `conflict` for a second subscription at the same priority, `wrong_phase` after the load. |
-| `event_cancel` | Cancels or uncancels the current event. | `denied` in an `Observe` handler, `wrong_phase` outside an event handler. |
+| `event_cancel` | Cancels or uncancels the current event. | `denied` in an `Observe` handler or where the event can't be cancelled, `wrong_phase` outside an event handler. |
 | `event_cancelled` | Whether the current event is cancelled so far. | `wrong_phase` outside an event handler. |
-| `event_set_field` | Changes one of the current event's mutable fields, as NBT. Empty bytes leave an optional field out. | `not_found` for a field the event doesn't have, `denied` for one that isn't mutable or in an `Observe` handler, `bad_argument` for a value of the wrong type. |
+| `event_set_field` | Changes one of the current event's mutable fields, as NBT. Empty bytes leave an optional field out. | `not_found` for a field the event doesn't have, `denied` for one that isn't mutable or can't be changed any more, or in an `Observe` handler, `bad_argument` for a value of the wrong type. |
 | `event_define` | Defines an event of the plugin's own, at load, from an `@event` struct. | |
 | `event_fire` | Fires one of the plugin's events, running its subscribers in this scope. | |
 
@@ -132,6 +134,8 @@ A chat message can be cancelled or masked, never changed, so its signature still
 | `"container_open"` | yes | `player`, `pos`, `inventory` |
 | `"container_close"` | no | `player`, `inventory` |
 | `"craft_item"` | yes | `player`, `recipe`, `result`* |
+
+A `"block_break"` can't be cancelled once the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward has run, so `Event.cancel` returns `denied`. Its `drops` and `xp` can still be changed, except a kind of which some has already spawned, such as a chest's contents or a furnace's XP.
 
 ### Entities
 
