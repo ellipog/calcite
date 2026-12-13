@@ -24,10 +24,10 @@ import std.java.math.{pow as java_pow}
 import world.block_facts.{place_sound_pitches, place_sound_volumes, step_sound_names}
 import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
-import world.clip.{ResetFacts, border_shape, resets_fall}
+import world.clip.{ResetFacts, border_shape, close_to_border, resets_fall}
 import world.collision.{Aabb, CollisionBlocks, full_block_at}
 import world.currents.{FlowFacts, InFluids, apply_impulses, current_impulse, fluids_seen_in}
-import world.inside.{Acted, GatewayExit, GatewayMove, Gateways, Movement, PortalProcess, Rain, Travel}
+import world.inside.{Acted, GatewayExit, GatewayMove, Gateways, InsideFacts, Movement, PortalProcess, Rain, Travel}
 import world.movement.{Mover, MovementStates, collide_with, moved, swept}
 import worldgen.facts.{BlockSet, EAST, Facts, NORTH, SOUTH, UP, WEST, step_x, step_y, step_z}
 
@@ -101,6 +101,15 @@ pub struct Moved {
     pub effect_state: u32
 }
 
+const BF_SLIME: u16 = 1
+const BF_REDSTONE_ORE: u16 = 2
+const BF_SCULK_SENSOR: u16 = 4
+const BF_SCULK_SHRIEKER: u16 = 8
+const BF_FARMLAND: u16 = 16
+const BF_HONEY: u16 = 32
+const BF_FENCE_GATE: u16 = 64
+const BF_SHELF_MUSHROOM: u16 = 128
+
 /// What an entity's move reads of blocks besides their shapes: the water and bubble column
 /// blocks, the fences, walls and fence gates it stands on top of, the blocks that don't bounce,
 /// what fluids flow by, what resets a fall it passes through (D422), and what's climbable as it
@@ -118,6 +127,8 @@ pub struct BodyFacts {
     /// `#rails`, in which a minecart's speed isn't cut, `AbstractMinecart.getBlockSpeedFactor`
     /// (CAL-1137).
     pub rails: BlockSet
+    pub inside: InsideFacts
+    body_flags: Shared<List<u16>>
     /// The types that never freeze, `#freeze_immune_entity_types` as the world's tags have it, by
     /// name, `Entity.canFreeze`: none from the level's facts alone, those the server's living
     /// facts read for what isn't alive (CAL-1354).
@@ -129,6 +140,35 @@ impl BodyFacts {
     pub fn new(f: Facts) -> BodyFacts {
         let water = f.block_named(String("minecraft:water")) else panic("no water block")
         let column = f.block_named(String("minecraft:bubble_column")) else panic("no bubble column block")
+        var flags: List<u16> = [0u16; usize(f.block_count)]
+        for b in 0..f.block_count {
+            var bits = 0u16
+            if f.is_a(b, String("SlimeBlock")) {
+                bits = bits | BF_SLIME
+            }
+            if f.is_a(b, String("RedStoneOreBlock")) {
+                bits = bits | BF_REDSTONE_ORE
+            }
+            if f.is_a(b, String("SculkSensorBlock")) {
+                bits = bits | BF_SCULK_SENSOR
+            }
+            if f.is_a(b, String("SculkShriekerBlock")) {
+                bits = bits | BF_SCULK_SHRIEKER
+            }
+            if f.is_a(b, String("FarmlandBlock")) {
+                bits = bits | BF_FARMLAND
+            }
+            if f.is_a(b, String("HoneyBlock")) {
+                bits = bits | BF_HONEY
+            }
+            if f.is_a(b, String("FenceGateBlock")) {
+                bits = bits | BF_FENCE_GATE
+            }
+            if f.is_a(b, String("ShelfMushroomBlock")) {
+                bits = bits | BF_SHELF_MUSHROOM
+            }
+            flags[usize(b)] = bits
+        }
         return BodyFacts {
             water: water,
             bubble_column: column,
@@ -140,7 +180,14 @@ impl BodyFacts {
             climbable: f.tag_or_empty(String("minecraft:climbable")),
             powder_snow: f.block_named(String("minecraft:powder_snow")) ?? u32.MAX,
             rails: f.tag_or_empty(String("minecraft:rails")),
+            inside: InsideFacts.new(f),
+            body_flags: Shared(flags),
         }
+    }
+
+    fn has_flag(self, block: u32, bit: u16) -> bool {
+        let id = usize(block)
+        return id < self.body_flags.value.len() and (self.body_flags.value[id] & bit) != 0u16
     }
 
     /// Whether `state` is climbable to what moves, `Entity.isStateClimbable`.
@@ -915,10 +962,11 @@ impl Body {
                 landed_on = blocks.collision_state(bx, by, bz) ?? 0
             }
             self.hit_ground = some(landed_on)
-            if f.is_a(f.block(went.effect_state), String("FarmlandBlock")) {
+            let eff_block = f.block(went.effect_state)
+            if t.has_flag(eff_block, BF_FARMLAND) {
                 let (ex, ey, ez) = went.effect
                 self.farmland_fall = some((fell, ex, ey, ez))
-            } else if f.is_a(f.block(went.effect_state), String("HoneyBlock")) {
+            } else if t.has_flag(eff_block, BF_HONEY) {
                 self.honey_fell = true
             }
         }
@@ -960,9 +1008,10 @@ impl Body {
                 landed_on = blocks.collision_state(bx, by, bz) ?? 0
             }
             self.hit_ground = some(landed_on)
-            if f.is_a(f.block(effect_state), String("FarmlandBlock")) {
+            let eff_block = f.block(effect_state)
+            if t.has_flag(eff_block, BF_FARMLAND) {
                 self.farmland_fall = some((fell, ex, ey, ez))
-            } else if f.is_a(f.block(effect_state), String("HoneyBlock")) {
+            } else if t.has_flag(eff_block, BF_HONEY) {
                 self.honey_fell = true
             }
         }
@@ -1124,21 +1173,27 @@ impl Body {
     /// last ended to where it is, where they're further apart than a float's 1.0E-10 or so squared;
     /// or, where it made none, from where its tick began, `oldPosition`, to where it is. They're
     /// kept as its last, `last_moves` (D435).
-    pub fn final_moves(mut self) -> List<Movement> {
-        var moves = self.moves.copy()
+    pub fn finish_moves(mut self) {
+        self.last_moves.clear()
+        for mv in self.moves {
+            self.last_moves.push(mv)
+        }
         self.moves.clear()
         let here = (self.x, self.y, self.z)
-        if moves.is_empty() {
-            moves.push(Movement { from: (self.xo, self.yo, self.zo), to: here })
+        if self.last_moves.is_empty() {
+            self.last_moves.push(Movement { from: (self.xo, self.yo, self.zo), to: here })
         } else {
-            let (lx, ly, lz) = moves[moves.len() - 1].to
+            let (lx, ly, lz) = self.last_moves[self.last_moves.len() - 1].to
             let (dx, dy, dz) = (self.x - lx, self.y - ly, self.z - lz)
             if dx * dx + dy * dy + dz * dz > f64(9.9999994e-11f32) {
-                moves.push(Movement { from: (lx, ly, lz), to: here })
+                self.last_moves.push(Movement { from: (lx, ly, lz), to: here })
             }
         }
-        self.last_moves = moves.copy()
-        return moves
+    }
+
+    pub fn final_moves(mut self) -> List<Movement> {
+        self.finish_moves()
+        return self.last_moves.copy()
     }
 
     /// Whether blocks act on it, `isAffectedByBlocks`: not removed, and with physics, but where
@@ -1167,7 +1222,7 @@ impl Body {
     /// it has `invulnerable_time` left, which it keeps as it's saved while it lasts (CAL-862). A
     /// living thing keeps its time apart, `Living.invulnerable_time`.
     pub fn is_invulnerable(self) -> bool {
-        return self.invulnerable or self.extras.contains("invulnerable_time")
+        return self.invulnerable or (not self.extras.is_empty() and self.extras.contains("invulnerable_time"))
     }
 
     /// Whether it refuses a player's hurt that bypasses nothing, `isInvulnerableToBase`: it's gone,
@@ -1179,6 +1234,9 @@ impl Body {
     /// `commonTick`'s count down of its time unhurt, `invulnerableTime`, a tick less where it has
     /// any, kept to save while it lasts, `saveWithoutId` (CAL-490, CAL-862).
     pub fn count_down_unhurt(mut self) {
+        if self.extras.is_empty() {
+            return
+        }
         var unhurt = 0
         if let held = self.extras.find("invulnerable_time") {
             unhurt = held.number_int() ?? 0
@@ -1200,7 +1258,7 @@ impl Body {
     /// Whether it shows it's on fire, `setSharedFlagOnFire`'s: fire ticks left, or the fire it
     /// was loaded showing, `HasVisualFire`.
     pub fn fire_shown(self) -> bool {
-        return self.fire > 0 or self.extras.contains("HasVisualFire")
+        return self.fire > 0 or (not self.extras.is_empty() and self.extras.contains("HasVisualFire"))
     }
 
     /// `baseTick`'s fire (D434): where it burns, its fire put out where it's `immune`; else a tick
@@ -1336,7 +1394,12 @@ impl Body {
         let (x, y, z) = self.on_pos(f, t, blocks, 0.2f32)
         let state = blocks.collision_state(x, y, z) ?? 0
         let block = f.block(state)
-        if f.is_a(block, String("SlimeBlock")) {
+        let id = usize(block)
+        let flags = if id < t.body_flags.value.len() { t.body_flags.value[id] } else { 0u16 }
+        if flags & (BF_SLIME | BF_REDSTONE_ORE | BF_SCULK_SENSOR | BF_SCULK_SHRIEKER) == 0u16 {
+            return none
+        }
+        if flags & BF_SLIME != 0u16 {
             let up = self.vy.abs()
             if up < 0.1 {
                 let scale = 0.4 + up * 0.2
@@ -1345,13 +1408,13 @@ impl Body {
             }
             return none
         }
-        if f.is_a(block, String("RedStoneOreBlock")) {
+        if flags & BF_REDSTONE_ORE != 0u16 {
             return some(Acted.Lit((x, y, z)))
         }
-        if f.is_a(block, String("SculkSensorBlock")) and (f.get_name(state, String("sculk_sensor_phase")) ?? String()) == "inactive" {
+        if flags & BF_SCULK_SENSOR != 0u16 and (f.get_name(state, String("sculk_sensor_phase")) ?? String()) == "inactive" {
             return some(Acted.SensorStep(((x, y, z), (self.x, self.y, self.z), EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens })))
         }
-        if f.is_a(block, String("SculkShriekerBlock")) {
+        if flags & BF_SCULK_SHRIEKER != 0u16 {
             if let owner = thrown {
                 return some(Acted.Shrieked(((x, y, z), owner)))
             }
@@ -1380,32 +1443,57 @@ impl Body {
         var mx = dx
         var my = dy
         var mz = dz
+        var fused_support_known = false
+        var fused_support: (i32, i32, i32)? = none
         let asked = dx * dx + dy * dy + dz * dz
         if asked != 0.0 {
             let b = self.bounding_box()
             let area = swept(b, dx, dy, dz)
             // The entities met along the move and as high above it as it steps, which its step up
             // collides with too, `expandTowards(0, maxUpStep, 0)` (CAL-1106).
-            let reach = swept(area, 0.0, f64(self.step), 0.0)
             var near = List<Aabb>()
-            for o in self.others {
-                if o.intersects(reach.min_x - 1.0e-7, reach.min_y - 1.0e-7, reach.min_z - 1.0e-7, reach.max_x + 1.0e-7, reach.max_y + 1.0e-7, reach.max_z + 1.0e-7) {
-                    near.push(o)
+            if not self.others.is_empty() {
+                let reach = swept(area, 0.0, f64(self.step), 0.0)
+                for o in self.others {
+                    if o.intersects(reach.min_x - 1.0e-7, reach.min_y - 1.0e-7, reach.min_z - 1.0e-7, reach.max_x + 1.0e-7, reach.max_y + 1.0e-7, reach.max_z + 1.0e-7) {
+                        near.push(o)
+                    }
                 }
             }
-            let border = border_shape(blocks.collision_border(), self.x, self.z, area)
-            let c = m.colliders(f, blocks, area, self.mover()).after_entities_and_border(near.copy(), border)
-            let (cx, cy, cz) = collide_with(c, b, dx, dy, dz)
-            let (sx, sy, sz) = self.step_up(f, m, blocks, b, dx, dy, dz, cx, cy, cz, near)
-            mx = sx
-            my = sy
-            mz = sz
+            let raw_border = blocks.collision_border()
+            let has_border = match raw_border {
+                some(edges) => close_to_border(edges, self.x, self.z, area),
+                none => false,
+            }
+            let try_support = self.step == 0.0f32 and not self.snaps_to_block and self.own_box == none and self.sunk == 0.0 and self.width >= 0.0f32 and self.height >= 0.0f32
+            let (cx, cy, cz) = if near.is_empty() and not has_border {
+                let dm = m.collide_move_direct_support(f, blocks, b, area, dx, dy, dz, self.mover(), self.x, self.y, self.z, f64(self.width / 2.0f32), self.no_blocks, try_support)
+                fused_support_known = dm.support_known
+                fused_support = dm.support
+                (dm.mx, dm.my, dm.mz)
+            } else {
+                let border = border_shape(raw_border, self.x, self.z, area)
+                let c = m.colliders(f, blocks, area, self.mover()).after_entities_and_border(near.copy(), border)
+                collide_with(c, b, dx, dy, dz)
+            }
+            if self.step > 0.0f32 {
+                let (sx, sy, sz) = self.step_up(f, m, blocks, b, dx, dy, dz, cx, cy, cz, near)
+                mx = sx
+                my = sy
+                mz = sz
+            } else {
+                mx = cx
+                my = cy
+                mz = cz
+            }
         }
         let length = mx * mx + my * my + mz * mz
         var pos_dy = 0.0
+        var did_reset = false
         if length > 1.0e-7 or asked - length < 1.0e-7 {
             if self.fall != 0.0 and length >= 1.0 {
                 self.reset_on_way(f, t, blocks, mx, my, mz)
+                did_reset = true
             }
             let to_y = self.y + my
             pos_dy = to_y - self.y
@@ -1429,7 +1517,13 @@ impl Body {
             self.vertical_collision = dy != my
             self.vertical_below = self.vertical_collision and dy < 0.0
             let below = self.vertical_below
-            self.set_on_ground(f, m, blocks, below, mx, mz)
+            if below and fused_support_known and not did_reset {
+                self.on_ground = true
+                self.support = fused_support
+                self.no_blocks = fused_support == none
+            } else {
+                self.set_on_ground(f, m, blocks, below, mx, mz)
+            }
         }
         let (ex, ey, ez) = self.on_pos(f, t, blocks, 0.2f32)
         let effect = blocks.collision_state(ex, ey, ez) ?? 0
@@ -1831,7 +1925,7 @@ impl Body {
     /// movement, `getBlockPosBelowThatAffectsMyMovement`, but for an item or primed TNT, `plays`.
     pub fn bounce_on<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, plays: bool, sounds: mut List<EntitySound>) -> bool {
         let state = self.bounced_on.take() else return false
-        if plays and f.is_a(f.block(state), String("ShelfMushroomBlock")) {
+        if plays and t.has_flag(f.block(state), BF_SHELF_MUSHROOM) {
             let (x, y, z) = self.on_pos(f, t, blocks, self.below)
             sounds.push(EntitySound { sound: String("block.shelf_mushroom.bounce"), x: f64(x) + 0.5, y: f64(y) + 0.5, z: f64(z) + 0.5, volume: 1.0f32, pitch: 1.0f32, source: BLOCKS_SOURCE, for_all: true })
         }
@@ -1846,10 +1940,14 @@ impl Body {
         }
         self.honey_fell = false
         // `playSound`, unheard where it's silent.
-        if not self.extras.contains("Silent") {
+        if self.extras.is_empty() or not self.extras.contains("Silent") {
             sounds.push(EntitySound { sound: String("block.honey_block.slide"), x: self.x, y: self.y, z: self.z, volume: 1.0f32, pitch: 1.0f32, source: self.sound_source })
         }
         return some((Acted.Event(54i8), sounds.len()))
+    }
+
+    pub fn has_moved_acts(self) -> bool {
+        return self.honey_fell or self.hit_ground != none or self.bounced_on != none or not self.stepped.is_empty()
     }
 
     /// The game events of what isn't alive after `move_by`, made by it where it is, each with how
@@ -2070,27 +2168,7 @@ pub fn support_of<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, b:
 // `findSupportingBlock`: of the blocks whose shapes meet `test`, the one whose middle is nearest
 // the feet at x, y, z, the greatest by y, z and x of those as near.
 fn supporting_at<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, test: Aabb, x: f64, y: f64, z: f64, mover: Mover) -> (i32, i32, i32)? {
-    let c = m.colliders(f, blocks, test, mover)
-    var best: (i32, i32, i32)? = none
-    var nearest = f64.MAX
-    for (bx, by, bz) in c.at {
-        let dx = f64(bx) + 0.5 - x
-        let dy = f64(by) + 0.5 - y
-        let dz = f64(bz) + 0.5 - z
-        let d = dx * dx + dy * dy + dz * dz
-        var take = d < nearest
-        if not take and d == nearest {
-            take = match best {
-                some(o) => before(o, (bx, by, bz)),
-                none => true,
-            }
-        }
-        if take {
-            best = some((bx, by, bz))
-            nearest = d
-        }
-    }
-    return best
+    return m.supporting_at(f, blocks, test, x, y, z, mover)
 }
 
 /// `getOnPos()` for feet at x, y, z standing on `support`, `on_pos_of` at `1.0E-5F`, which reads no
@@ -2115,7 +2193,7 @@ pub fn on_pos_of<B: CollisionBlocks>(f: Facts, t: BodyFacts, blocks: B, support:
         let state = blocks.collision_state(sx, sy, sz) ?? 0
         let fence = f.in_set(state, t.fences)
         let wall = f.in_set(state, t.walls)
-        let gate = f.is_a(f.block(state), String("FenceGateBlock"))
+        let gate = t.has_flag(f.block(state), BF_FENCE_GATE)
         if (not (f64(offset) <= 0.5) or not fence) and not wall and not gate {
             return (sx, below, sz)
         }
@@ -2179,18 +2257,6 @@ pub fn splash_draws_by(random: mut LegacyRandom, width: f32, vx: f64, vy: f64, v
         _ = random.next_double()
     }
     return (volume, pitch)
-}
-
-fn before(a: (i32, i32, i32), b: (i32, i32, i32)) -> bool {
-    let (ax, ay, az) = a
-    let (bx, by, bz) = b
-    if ay != by {
-        return ay < by
-    }
-    if az != bz {
-        return az < bz
-    }
-    return ax < bx
 }
 
 // A height `h` to step up to, kept among `heights` once, least first, as
