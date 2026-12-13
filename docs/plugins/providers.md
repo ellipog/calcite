@@ -88,7 +88,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"trades"` | `providers` | 0 `offers` | Villager and wandering trader offers. |
 | `"auth"` | `providers` | 0 `login` | Login decisions in place of Mojang's session servers. The provider decides with `auth_complete`. |
 | `"permissions"` | `providers` | 0 `check` | Permission checks. |
-| `"view"` | `providers` | 0 `chunk` | What each player is sent, for per-player blocks and disguises. |
+| `"view"` | `providers` | 0 `chunk`, 1 `entity` | What each player is sent, for per-player blocks and disguises. |
 
 The [provider reference](api/providers.md) gives each op's input and output bytes.
 

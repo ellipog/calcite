@@ -55,20 +55,22 @@ import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event}
 
-@plugin(id: "nobreak", name: "No breaking", version: "0.1.0")
-pub struct NoBreak {
+@plugin(id: "floor", name: "Floor", version: "0.1.0")
+pub struct Floor {
     guard: Guard
 }
 
-// Nobody breaks blocks below y 0.
-@on("block_break", priority: Priority.Early)
+// Nobody walks down below y 0.
+@on("player_move_block", priority: Priority.Early)
 pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
-    let pos = e.get<BlockPos>("pos") else return
-    if pos.y < 0 {
+    let to = e.get<BlockPos>("to") else return
+    if to.y < 0 {
         try Event.cancel(ctx, true)
     }
 }
 ```
+
+Cancelar `"player_move_block"` rejeita o movimento do mesmo jeito que o servidor rejeita um por conta própria: o jogador volta para onde estava e sua velocidade é zerada. O que o movimento já causou antes disso, como sons de passos ou o reinício da queda, permanece.
 
 ## Chamadas {#calls}
 
@@ -87,7 +89,7 @@ Ainda não estão no host: `event_define`, `event_fire`. Um plugin com uma parte
 
 ## Eventos {#events}
 
-Cada campo é uma tag NBT: um handle como `player` é um long, uma posição é um array de 3 ints. Os campos marcados com asterisco podem ser alterados. Todos os campos estão na [referência de eventos](api/events.md) (em inglês).
+Cada campo é uma tag NBT: um handle como `player` é um long, uma posição é um array de 3 ints. Os campos marcados com asterisco podem ser alterados. Todos os campos estão na [referência de eventos](../../../../../docs/plugins/api/events.md) (em inglês).
 
 ### Conexões {#connections}
 

@@ -38,10 +38,11 @@ A reivindicação funciona como em [Provedores](providers.md): exige a capacidad
 
 Um plugin recebe o recurso `worldgen`, e sua reivindicação funciona, quando todas estas condições valem:
 
-- É um plugin nativo que o Calcite compila a partir do código-fonte. Bibliotecas pré-compiladas em `trusted-plugins` e plugins WASM não o recebem.
+- É um plugin nativo que o Calcite compila a partir do código-fonte com o SDK, que exporta a tabela de workers pela qual o host o chama.
+- Está em `trusted-source-plugins` e não em `trusted-plugins`. Um plugin em `trusted-plugins` não o recebe, mesmo compilado a partir do código-fonte, e bibliotecas pré-compiladas e plugins WASM também não.
 - O servidor não está gravando entradas nem reproduzindo uma gravação.
 
-Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. Verifique antes com `has_feature(FEATURE_WORLDGEN)` se o plugin deve carregar sem ele.
+Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. `@override` faz sua reivindicação enquanto o plugin carrega, com ou sem o recurso, então um provedor que deve ser opcional precisa de um registro próprio que chame `provider_claim` só quando `has_feature(FEATURE_WORLDGEN)` for verdadeiro. Os atributos do SDK ainda não fazem isso; o mais simples é colocar o provedor em um plugin à parte.
 
 O provedor substitui o estágio `terrain` do vanilla, que preenche os estados de bloco. O vanilla ainda executa os outros estágios: os biomas antes dele e, depois dele, as regras de superfície, os carvers, as features e os mobs. O host ainda não chama o provedor nesses estágios.
 
@@ -49,7 +50,7 @@ As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o proved
 
 ## Chamadas {#calls}
 
-Estas só funcionam dentro de uma chamada de worldgen e falham com `wrong_phase` em qualquer outro lugar.
+Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham com `wrong_scope`. Em uma chamada de worldgen que não é um estágio de chunk, como a operação `spawn_position` ou uma operação de armazenamento de chunks quando o host passar a fazer essas chamadas, `worldgen_stage`, `worldgen_seed` e as duas chamadas de seção falham com `wrong_phase`.
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
@@ -66,4 +67,4 @@ Ainda não estão no host: `worldgen_heightmap_write`, `worldgen_add_entity`, `w
 
 `world_name` também funciona em uma chamada de worldgen, para o mundo em `StageInfo`.
 
-Referência (em inglês): [worldgen](api/worldgen.md), [o provedor `"worldgen"`](api/providers.md).
+Referência (em inglês): [worldgen](../../../../../docs/plugins/api/worldgen.md), [o provedor `"worldgen"`](../../../../../docs/plugins/api/providers.md).

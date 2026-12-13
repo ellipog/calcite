@@ -5,11 +5,11 @@ description: Como um plugin chama o Calcite pela calcite_v1, o SDK que a envolve
 
 # API de host para plugins
 
-Um plugin do Calcite é uma biblioteca nativa em Calx ou um módulo WebAssembly. Os dois chamam o servidor por uma única ABI plana, a `calcite_v1`, definida em [`plugins/api/v1/calcite_v1.toml`](v1/calcite_v1.toml). A [referência](../../docs/plugins/api/README.md) (em inglês) é gerada a partir desse arquivo e lista cada função, evento, provedor, status e layout. Estas páginas explicam como usá-los.
+Um plugin do Calcite é uma biblioteca nativa em Calx ou um módulo WebAssembly. Os dois chamam o servidor por uma única ABI plana, a `calcite_v1`, definida em [`plugins/api/v1/calcite_v1.toml`](../../../../../plugins/api/v1/calcite_v1.toml). A [referência](../../../../../docs/plugins/api/README.md) (em inglês) é gerada a partir desse arquivo e lista cada função, evento, provedor, status e layout. Estas páginas explicam como usá-los.
 
 ## O SDK {#the-sdk}
 
-Plugins escritos em Calx usam o SDK em [`plugins/sdk/`](../sdk/), que tem três módulos:
+Plugins escritos em Calx usam o SDK em [`plugins/sdk/`](../../../../../plugins/sdk/), que tem três módulos:
 
 | Módulo | O que é |
 | --- | --- |
@@ -62,7 +62,7 @@ Uma chamada que falha gera um `AbiError`. Seu `code` é um status negativo e `na
 | `stale_context` | O contexto foi mantido além do seu handler. |
 | `budget_exceeded` | O plugin passou do seu orçamento de tick ou registrou log demais em uma chamada. |
 
-Cada página do guia lista os status que suas próprias chamadas geram. Todos os status estão na [referência](../../docs/plugins/api/README.md#statuses).
+Cada página do guia lista os status que suas próprias chamadas geram. Todos os status estão na [referência](../../../../../docs/plugins/api/README.md#statuses).
 
 ## Recursos e capacidades {#features-and-capabilities}
 
@@ -72,17 +72,17 @@ Um recurso é algo que o host oferece, e `has_feature` consulta um, como `FEATUR
 id = "notes"
 version = "0.1.0"
 api_version = "1.0"
-capabilities = ["files"]
+capabilities = ["files", "net_http"]
 ```
 
-A maioria das capacidades é concedida mediante solicitação. As demais, como `providers`, `console` ou `net_http`, precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
+Das 19 capacidades, 9 são concedidas mediante solicitação, como `files`. As outras 10, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-A [referência](../../docs/plugins/api/README.md#capabilities) indica quais são quais.
+A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais são quais.
 
 ## Versões {#versions}
 
@@ -90,7 +90,7 @@ Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão 
 
 ## Status {#status}
 
-O esquema está completo para a 1.0. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
+As páginas descrevem o esquema 1.0 atual, que ainda pode receber adições antes do lançamento da 1.0. O host ainda não implementa todas as funções nem dispara todos os eventos. Uma função que ele não implementa retorna `unsupported`, e cada página diz em uma linha quais de suas chamadas, eventos e provedores ainda não funcionam.
 
 ## Páginas {#pages}
 

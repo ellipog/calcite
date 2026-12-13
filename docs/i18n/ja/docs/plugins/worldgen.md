@@ -38,10 +38,11 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 次の条件をすべて満たすと、プラグインは `worldgen` 機能を得て、取得が有効になります。
 
-- Calcite がソースからコンパイルするネイティブプラグインであること。`trusted-plugins` のビルド済みライブラリと WASM プラグインには付与されません。
+- Calcite が SDK を使ってソースからコンパイルするネイティブプラグインであること。SDK は、ホストがプラグインを呼び出すためのワーカーテーブルをエクスポートします。
+- `trusted-source-plugins` に記載され、`trusted-plugins` には記載されていないこと。`trusted-plugins` のプラグインには、ソースからコンパイルしたものでも付与されません。ビルド済みライブラリと WASM プラグインにも付与されません。
 - サーバーが入力を記録しておらず、記録をリプレイしてもいないこと。
 
-この機能がないと `provider_claim` は `unsupported` で失敗し、プラグインは読み込まれません。機能がなくてもプラグインを読み込ませたい場合は、先に `has_feature(FEATURE_WORLDGEN)` で確認してください。
+この機能がないと `provider_claim` は `unsupported` で失敗し、プラグインは読み込まれません。`@override` は機能の有無にかかわらずプラグインの読み込み中に取得を行うため、省略可能にしたいプロバイダーには、`has_feature(FEATURE_WORLDGEN)` が真のときだけ `provider_claim` を呼ぶ独自の登録が必要です。SDK の属性はまだこれに対応していないため、最も簡単なのはプロバイダーを別のプラグインに分けることです。
 
 プロバイダーは、ブロックステートを埋めるバニラの `terrain` ステージを置き換えます。ほかのステージは引き続きバニラが実行します：前にバイオーム、後にサーフェスルール、カーバー、地物、モブ。ホストはまだこれらのステージでプロバイダーを呼び出しません。
 
@@ -49,7 +50,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 呼び出し {#calls}
 
-これらはワールド生成の呼び出し内でのみ使え、それ以外の場所では `wrong_phase` で失敗します。
+これらを持つのは `WorldgenCtx` だけです。ほかのスコープから ABI 経由で呼び出すと `wrong_scope` で失敗します。チャンクステージではないワールド生成の呼び出し（ホストが今後行う `spawn_position` 操作やチャンク保存の操作など）では、`worldgen_stage`、`worldgen_seed` と 2 つのセクション呼び出しが `wrong_phase` で失敗します。
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
@@ -66,4 +67,4 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `world_name` もワールド生成の呼び出し内で使え、`StageInfo` のワールドについて返します。
 
-リファレンス（英語）：[ワールド生成](api/worldgen.md)、[`"worldgen"` プロバイダー](api/providers.md)。
+リファレンス（英語）：[ワールド生成](../../../../../docs/plugins/api/worldgen.md)、[`"worldgen"` プロバイダー](../../../../../docs/plugins/api/providers.md)。

@@ -5,7 +5,7 @@ description: The calls every plugin uses: logging, the call's input and output, 
 
 # Calling the host
 
-These calls work in every scope unless the table says otherwise. Each is a method on the context, named as the function is: `ctx.server_tick()`, `ctx.id_resolve(...)`.
+Each context has only the calls its scope accepts. The tables say which scopes a call leaves out, and where it fails in a scope it's in. Each is a method on the context, named as the function is: `ctx.server_tick()`, `ctx.id_resolve(...)`.
 
 ## Example
 
@@ -51,7 +51,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_id` | The plugin's ID from `plugin.toml`. | |
 | `invocation_input` | The bytes the host passed to this call. The attributes read it for you. | |
 | `invocation_output` | Sets this call's result, such as a provider operation's answer. The attributes set it for you. | |
-| `scratch_read` | Part of a large result the host keeps in a scratch buffer. | `bad_handle` for another call's buffer. |
+| `scratch_read` | Part of the plugin's one scratch buffer, the target table the SDK publishes at load. It's read-only and kept until the plugin unloads. The SDK reads it. | `bad_handle` for any other buffer. |
 | `scratch_free` | Frees a scratch buffer before the handler ends. | |
 | `take_result` | A result that was longer than the buffer the call was given. The SDK calls it and grows the buffer. | `not_found` when nothing is kept. |
 
@@ -59,14 +59,14 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
-| `server_tick` | Ticks since the world was created, vanilla's game time. | |
+| `server_tick` | Ticks since the world was created, vanilla's game time. | `unsupported` on worldgen workers. |
 | `server_now_millis` | Milliseconds since the Unix epoch, read once at the start of the tick and recorded, so every caller in the tick sees the same time. Not in worldgen. | |
 | `server_players` | A `PlayerInfo` for each online player as of the start of the tick, in a fixed order. Not in worldgen. | `wrong_phase` where the host has no player directory, such as during the load. |
 | `server_broadcast` | Sends a system message to every online player, or to every one with a permission. | |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4`. | |
-| `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. | |
-| `random_bytes` | `len` bytes from the same stream. | `bad_argument` above 65,536 bytes. |
+| `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
+| `random_bytes` | `len` bytes from the same stream. Not in the net scope. | `bad_argument` above 65,536 bytes. |
 
 ## IDs and text
 
@@ -80,7 +80,7 @@ Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays
 | `block_state_resolve` | The runtime ID of a block state written as commands write one, such as `minecraft:oak_stairs[facing=east]`. | |
 | `block_state_name` | A block state written out with every property. | |
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
-| `text_plain` | A component's plain text. | `unsupported` on worldgen workers. |
+| `text_plain` | A component's plain text. | `bad_argument` if the bytes aren't a text component. `unsupported` on worldgen workers. |
 
 Not in the host yet: `scratch_free`, `server_broadcast`, `server_protocol`, `server_game_version`, `id_in_tag`, `block_state_resolve`, `block_state_name`. They return `unsupported`.
 

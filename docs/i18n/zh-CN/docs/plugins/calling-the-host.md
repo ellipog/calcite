@@ -5,7 +5,7 @@ description: 每个插件都会用到的调用：日志、调用的输入和输�
 
 # 调用宿主
 
-除非表中另有说明，这些调用在所有作用域中都可用。每个调用都是上下文上的方法，名称与函数相同：`ctx.server_tick()`、`ctx.id_resolve(...)`。
+每个上下文只有其作用域接受的调用。表中注明了哪些作用域没有某个调用，以及它在所属作用域中何时失败。每个调用都是上下文上的方法，名称与函数相同：`ctx.server_tick()`、`ctx.id_resolve(...)`。
 
 ## 示例 {#example}
 
@@ -51,7 +51,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_id` | `plugin.toml` 中的插件 ID。 | |
 | `invocation_input` | 宿主传给本次调用的字节。属性会替你读取。 | |
 | `invocation_output` | 设置本次调用的结果，如提供者操作的答复。属性会替你设置。 | |
-| `scratch_read` | 宿主保存在临时缓冲区中的大结果的一部分。 | 读取其他调用的缓冲区时返回 `bad_handle`。 |
+| `scratch_read` | 插件唯一的临时缓冲区的一部分，即 SDK 在加载时发布的目标表。它是只读的，保留到插件卸载。SDK 会读取它。 | 读取其他任何缓冲区时返回 `bad_handle`。 |
 | `scratch_free` | 在处理函数结束前释放临时缓冲区。 | |
 | `take_result` | 超出调用所给缓冲区长度的结果。SDK 会调用它并扩大缓冲区。 | 没有保存任何结果时返回 `not_found`。 |
 
@@ -59,14 +59,14 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
-| `server_tick` | 自世界创建以来的游戏刻数，即原版的游戏时间。 | |
+| `server_tick` | 自世界创建以来的游戏刻数，即原版的游戏时间。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `server_now_millis` | 自 Unix 纪元以来的毫秒数，在游戏刻开始时读取一次并录制，因此同一游戏刻内的所有调用方看到相同的时间。世界生成中不可用。 | |
 | `server_players` | 游戏刻开始时每名在线玩家的 `PlayerInfo`，顺序固定。世界生成中不可用。 | 在宿主没有玩家目录的地方（如加载期间）返回 `wrong_phase`。 |
 | `server_broadcast` | 向所有在线玩家或拥有某权限的所有玩家发送系统消息。 | |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4`。 | |
-| `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。 | |
-| `random_bytes` | 从同一随机数流中取出 `len` 个字节。 | 超过 65,536 字节时返回 `bad_argument`。 |
+| `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。net 作用域中不可用。 | |
+| `random_bytes` | 从同一随机数流中取出 `len` 个字节。net 作用域中不可用。 | 超过 65,536 字节时返回 `bad_argument`。 |
 
 ## ID 与文本 {#ids-and-text}
 
@@ -80,8 +80,8 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `block_state_resolve` | 以命令写法表示的方块状态（如 `minecraft:oak_stairs[facing=east]`）的运行时 ID。 | |
 | `block_state_name` | 写出所有属性的方块状态。 | |
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
-| `text_plain` | 组件的纯文本。 | 在世界生成工作线程上返回 `unsupported`。 |
+| `text_plain` | 组件的纯文本。 | 字节不是文本组件时返回 `bad_argument`。在世界生成工作线程上返回 `unsupported`。 |
 
 宿主尚未实现：`scratch_free`、`server_broadcast`、`server_protocol`、`server_game_version`、`id_in_tag`、`block_state_resolve`、`block_state_name`。它们返回 `unsupported`。
 
-签名、作用域和数据布局见参考文档（英文）：[核心](api/core.md)、[服务器、时间与随机数](api/server.md)、[命名空间 ID](api/id.md) 和[文本](api/text.md)。
+签名、作用域和数据布局见参考文档（英文）：[核心](../../../../../docs/plugins/api/core.md)、[服务器、时间与随机数](../../../../../docs/plugins/api/server.md)、[命名空间 ID](../../../../../docs/plugins/api/id.md) 和[文本](../../../../../docs/plugins/api/text.md)。

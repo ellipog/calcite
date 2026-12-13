@@ -55,20 +55,22 @@ import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event}
 
-@plugin(id: "nobreak", name: "No breaking", version: "0.1.0")
-pub struct NoBreak {
+@plugin(id: "floor", name: "Floor", version: "0.1.0")
+pub struct Floor {
     guard: Guard
 }
 
-// Nobody breaks blocks below y 0.
-@on("block_break", priority: Priority.Early)
+// Nobody walks down below y 0.
+@on("player_move_block", priority: Priority.Early)
 pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
-    let pos = e.get<BlockPos>("pos") else return
-    if pos.y < 0 {
+    let to = e.get<BlockPos>("to") else return
+    if to.y < 0 {
         try Event.cancel(ctx, true)
     }
 }
 ```
+
+取消 `"player_move_block"` 会像服务器自己拒绝移动那样拒绝这次移动：玩家被放回原处，速度归零。移动在此之前已造成的效果（如脚步声或摔落距离重置）会保留。
 
 ## 调用 {#calls}
 
@@ -87,7 +89,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 事件 {#events}
 
-每个字段都是一个 NBT 标签：句柄（如 `player`）是长整型，位置是包含 3 个元素的整型数组。带星号的字段可以修改。所有字段见[事件参考](api/events.md)（英文）。
+每个字段都是一个 NBT 标签：句柄（如 `player`）是长整型，位置是包含 3 个元素的整型数组。带星号的字段可以修改。所有字段见[事件参考](../../../../../docs/plugins/api/events.md)（英文）。
 
 ### 连接 {#connections}
 

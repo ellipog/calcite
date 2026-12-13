@@ -76,7 +76,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | Proveedor | Característica | Ops | Qué cubre |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | La generación de chunks de una dimensión, entera o por etapas. Consulta [Generación de mundos](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Dónde se guardan los chunks de un mundo. Consulta [almacenamiento de chunks](STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Dónde se guardan los chunks de un mundo. Consulta [almacenamiento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act` | La IA de un tipo de mob, en una fase de solo lectura y otra que modifica. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Búsquedas de rutas y costes de nodos para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Los spawners naturales y especiales. |
@@ -88,10 +88,10 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"trades"` | `providers` | 0 `offers` | Ofertas de los aldeanos y del comerciante errante. |
 | `"auth"` | `providers` | 0 `login` | Decisiones de inicio de sesión en lugar de los servidores de sesión de Mojang. El proveedor decide con `auth_complete`. |
 | `"permissions"` | `providers` | 0 `check` | Comprobaciones de permisos. |
-| `"view"` | `providers` | 0 `chunk` | Lo que se envía a cada jugador, para bloques por jugador y disfraces. |
+| `"view"` | `providers` | 0 `chunk`, 1 `entity` | Lo que se envía a cada jugador, para bloques por jugador y disfraces. |
 
-La [referencia de proveedores](api/providers.md) indica los bytes de entrada y salida de cada op.
+La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) indica los bytes de entrada y salida de cada op.
 
 Se enrutan hoy: `"permissions"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. De las ops de `"worldgen"` solo se llama a `stage`, y solo para la etapa `terrain`.
 
-Referencia (en inglés): [proveedor](api/provider.md), [proveedores](api/providers.md).
+Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

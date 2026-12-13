@@ -25,11 +25,19 @@ export interface MarkdownProps {
 	className?: string;
 }
 
-/** Where a link in the file at `from` goes: a page of the site, or the file on GitHub. */
+// A translation's own path under docs/i18n/, which stands for the English file at the rest of it.
+const TRANSLATION = /^docs\/i18n\/[^/]+\//;
+
+/**
+ * Where a link in the file at `from` goes: a page of the site, or the file on GitHub. In a
+ * translation under docs/i18n/<locale>/, a link reaches the same file whether it's written from
+ * the translation's own place, as GitHub reads it, or from the English file's.
+ */
 export function resolve(href: string, from: string, routes: Record<string, string> = {}) {
 	if (/^[a-z]+:/i.test(href) || href.startsWith('#') || href.startsWith('/')) return href;
 	const [p, hash] = href.split('#');
-	const target = posix.normalize(posix.join(posix.dirname(from), p)).replace(/\/$/, '');
+	const joined = posix.normalize(posix.join(posix.dirname(from), p)).replace(/\/$/, '');
+	const target = TRANSLATION.test(from) ? joined.replace(TRANSLATION, '') : joined;
 	const site = routes[target];
 	if (site !== undefined) return site + (hash ? `#${hash}` : '');
 	const dir = !posix.extname(target);

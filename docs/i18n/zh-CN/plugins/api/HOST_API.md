@@ -5,11 +5,11 @@ description: 插件如何通过 calcite_v1 调用 Calcite，基于它的 SDK，�
 
 # 插件宿主 API
 
-Calcite 插件可以是原生 Calx 库，也可以是 WebAssembly 模块。两者都通过同一个扁平 ABI `calcite_v1` 调用服务器，该 ABI 定义在 [`plugins/api/v1/calcite_v1.toml`](v1/calcite_v1.toml) 中。[参考文档](../../docs/plugins/api/README.md)（英文）由该文件生成，列出了所有函数、事件、提供者、状态码和数据布局。本组页面说明如何使用它们。
+Calcite 插件可以是原生 Calx 库，也可以是 WebAssembly 模块。两者都通过同一个扁平 ABI `calcite_v1` 调用服务器，该 ABI 定义在 [`plugins/api/v1/calcite_v1.toml`](../../../../../plugins/api/v1/calcite_v1.toml) 中。[参考文档](../../../../../docs/plugins/api/README.md)（英文）由该文件生成，列出了所有函数、事件、提供者、状态码和数据布局。本组页面说明如何使用它们。
 
 ## SDK {#the-sdk}
 
-用 Calx 编写的插件使用 [`plugins/sdk/`](../sdk/) 中的 SDK，它包含三个模块：
+用 Calx 编写的插件使用 [`plugins/sdk/`](../../../../../plugins/sdk/) 中的 SDK，它包含三个模块：
 
 | 模块 | 内容 |
 | --- | --- |
@@ -62,7 +62,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `stale_context` | 上下文在其处理函数结束后仍被保留。 |
 | `budget_exceeded` | 插件超出了其游戏刻预算，或在一次调用中写入了过多日志。 |
 
-每个指南页面列出其中调用会返回的状态。所有状态见[参考文档](../../docs/plugins/api/README.md#statuses)。
+每个指南页面列出其中调用会返回的状态。所有状态见[参考文档](../../../../../docs/plugins/api/README.md#statuses)。
 
 ## 功能与能力 {#features-and-capabilities}
 
@@ -72,17 +72,17 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 id = "notes"
 version = "0.1.0"
 api_version = "1.0"
-capabilities = ["files"]
+capabilities = ["files", "net_http"]
 ```
 
-大多数能力在申请后即授予。其余能力（如 `providers`、`console` 或 `net_http`）需要管理员在 `plugins/capabilities.toml` 中授予：
+19 种能力中有 9 种在申请后即授予，例如 `files`。另外 10 种（如 `providers`、`console` 或 `net_http`）还需要管理员在 `plugins/capabilities.toml` 中授予：
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-[参考文档](../../docs/plugins/api/README.md#capabilities)列出了各能力属于哪一类。
+[参考文档](../../../../../docs/plugins/api/README.md#capabilities)列出了各能力属于哪一类。
 
 ## 版本 {#versions}
 
@@ -90,7 +90,7 @@ grant = ["net_http"]
 
 ## 状态 {#status}
 
-1.0 的架构已经完整。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
+这些页面描述的是当前的 1.0 架构，在 1.0 发布前仍可能增加内容。宿主尚未实现所有函数，也尚未触发所有事件。未实现的函数返回 `unsupported`，每个页面都会用一行说明其中哪些调用、事件和提供者尚不可用。
 
 ## 页面 {#pages}
 

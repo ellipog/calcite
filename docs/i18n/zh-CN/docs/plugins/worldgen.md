@@ -38,10 +38,11 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 满足以下所有条件时，插件获得 `worldgen` 功能，其声明才有效：
 
-- 它是由 Calcite 从源码编译的原生插件。`trusted-plugins` 中的预编译库和 WASM 插件不会获得该功能。
+- 它是 Calcite 依据 SDK 从源码编译的原生插件，SDK 导出宿主调用它所用的工作线程表。
+- 它列在 `trusted-source-plugins` 中，且不在 `trusted-plugins` 中。`trusted-plugins` 中的插件即使从源码编译也不会获得该功能，预编译库和 WASM 插件同样不会。
 - 服务器没有在录制输入，也没有在回放录制。
 
-没有该功能时，`provider_claim` 以 `unsupported` 失败，插件无法加载。如果插件在没有该功能时也应能加载，请先用 `has_feature(FEATURE_WORLDGEN)` 检查。
+没有该功能时，`provider_claim` 以 `unsupported` 失败，插件无法加载。无论有没有该功能，`@override` 都会在插件加载时声明，因此可选的提供者需要自己注册，只在 `has_feature(FEATURE_WORLDGEN)` 为真时调用 `provider_claim`。SDK 的属性目前还做不到这一点，最简单的做法是把提供者放进单独的插件。
 
 提供者替换原版的 `terrain` 阶段，该阶段负责填充方块状态。原版仍会运行其他阶段：之前的生物群系，以及之后的地表规则、雕刻器、地物和生物。宿主目前不会在这些阶段调用提供者。
 
@@ -49,7 +50,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 ## 调用 {#calls}
 
-这些调用只在世界生成调用内有效，在其他任何地方都以 `wrong_phase` 失败。
+只有 `WorldgenCtx` 有这些调用。从其他作用域通过 ABI 调用时，它们以 `wrong_scope` 失败。在不是区块阶段的世界生成调用中，例如宿主日后调用的 `spawn_position` 操作或区块存储操作，`worldgen_stage`、`worldgen_seed` 和两个区块段调用以 `wrong_phase` 失败。
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
@@ -66,4 +67,4 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `world_name` 在世界生成调用中同样可用，针对的是 `StageInfo` 中的世界。
 
-参考文档（英文）：[worldgen](api/worldgen.md)、[`"worldgen"` 提供者](api/providers.md)。
+参考文档（英文）：[worldgen](../../../../../docs/plugins/api/worldgen.md)、[`"worldgen"` 提供者](../../../../../docs/plugins/api/providers.md)。

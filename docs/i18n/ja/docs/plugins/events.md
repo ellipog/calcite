@@ -55,20 +55,22 @@ import calcite.{AbiError, BlockPos, RegionCtx}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event}
 
-@plugin(id: "nobreak", name: "No breaking", version: "0.1.0")
-pub struct NoBreak {
+@plugin(id: "floor", name: "Floor", version: "0.1.0")
+pub struct Floor {
     guard: Guard
 }
 
-// Nobody breaks blocks below y 0.
-@on("block_break", priority: Priority.Early)
+// Nobody walks down below y 0.
+@on("player_move_block", priority: Priority.Early)
 pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
-    let pos = e.get<BlockPos>("pos") else return
-    if pos.y < 0 {
+    let to = e.get<BlockPos>("to") else return
+    if to.y < 0 {
         try Event.cancel(ctx, true)
     }
 }
 ```
+
+`"player_move_block"` をキャンセルすると、サーバー自身が移動を拒否するときと同じように移動が拒否されます。プレイヤーは元の位置に戻され、速度は 0 になります。それまでに移動が引き起こしたこと（足音や落下距離のリセットなど）はそのまま残ります。
 
 ## 呼び出し {#calls}
 
@@ -87,7 +89,7 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## イベント {#events}
 
-各フィールドは NBT タグです。`player` などのハンドルは long、位置は要素数 3 の int 配列です。星印の付いたフィールドは変更できます。すべてのフィールドは[イベントリファレンス](api/events.md)（英語）にあります。
+各フィールドは NBT タグです。`player` などのハンドルは long、位置は要素数 3 の int 配列です。星印の付いたフィールドは変更できます。すべてのフィールドは[イベントリファレンス](../../../../../docs/plugins/api/events.md)（英語）にあります。
 
 ### 接続 {#connections}
 

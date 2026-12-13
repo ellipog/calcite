@@ -38,10 +38,11 @@ The claim works as on [Providers](providers.md): it needs the `providers` capabi
 
 A plugin gets the `worldgen` feature, and its claim works, when all of these hold:
 
-- It's a native plugin Calcite compiles from source. Prebuilt libraries in `trusted-plugins` and WASM plugins don't get it.
+- It's a native plugin Calcite compiles from source against the SDK, which exports the worker table the host calls it through.
+- It's listed in `trusted-source-plugins` and not in `trusted-plugins`. A plugin in `trusted-plugins` doesn't get it, even one compiled from source, and neither do prebuilt libraries or WASM plugins.
 - The server isn't recording inputs or replaying a recording.
 
-Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. Check with `has_feature(FEATURE_WORLDGEN)` first if the plugin should load without it.
+Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration that calls `provider_claim` only when `has_feature(FEATURE_WORLDGEN)` is true. The SDK's attributes don't do that yet; the simplest way is to put the provider in a plugin of its own.
 
 The provider replaces vanilla's `terrain` stage, which fills the block states. Vanilla still runs the other stages: biomes before it, and surface rules, carvers, features and mobs after it. The host doesn't call the provider for those stages yet.
 
@@ -49,7 +50,7 @@ Calls run on several worker threads at once, so the provider must not keep state
 
 ## Calls
 
-These work only inside a worldgen call, and fail with `wrong_phase` anywhere else.
+Only a `WorldgenCtx` has these. Called through the ABI from another scope, they fail with `wrong_scope`. In a worldgen call that isn't a chunk stage, such as the `spawn_position` op or a chunk storage op once the host makes those calls, `worldgen_stage`, `worldgen_seed` and the two section calls fail with `wrong_phase`.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |

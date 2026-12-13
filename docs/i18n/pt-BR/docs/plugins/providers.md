@@ -76,7 +76,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | Provedor | Recurso | Ops | O que cobre |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | A geração de chunks de uma dimensão, inteira ou por estágio. Veja [Geração de mundo](worldgen.md). |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Onde os chunks de um mundo são guardados. Veja [armazenamento de chunks](STORAGE.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Onde os chunks de um mundo são guardados. Veja [armazenamento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
 | `"spawning"` | `providers` | 0 `natural`, 1 `special` | Spawners naturais e especiais. |
@@ -88,10 +88,10 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 | `"trades"` | `providers` | 0 `offers` | Ofertas de aldeões e do vendedor ambulante. |
 | `"auth"` | `providers` | 0 `login` | Decisões de login no lugar dos servidores de sessão da Mojang. O provedor decide com `auth_complete`. |
 | `"permissions"` | `providers` | 0 `check` | Verificações de permissão. |
-| `"view"` | `providers` | 0 `chunk` | O que é enviado a cada jogador, para blocos e disfarces por jogador. |
+| `"view"` | `providers` | 0 `chunk`, 1 `entity` | O que é enviado a cada jogador, para blocos e disfarces por jogador. |
 
-A [referência de provedores](api/providers.md) mostra os bytes de entrada e saída de cada op.
+A [referência de provedores](../../../../../docs/plugins/api/providers.md) mostra os bytes de entrada e saída de cada op.
 
 Roteados hoje: `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`.
 
-Referência (em inglês): [provider](api/provider.md), [providers](api/providers.md).
+Referência (em inglês): [provider](../../../../../docs/plugins/api/provider.md), [providers](../../../../../docs/plugins/api/providers.md).

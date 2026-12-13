@@ -72,10 +72,10 @@ A feature is something the host offers, and `has_feature` asks for one, such as 
 id = "notes"
 version = "0.1.0"
 api_version = "1.0"
-capabilities = ["files"]
+capabilities = ["files", "net_http"]
 ```
 
-Most capabilities are granted on request. The rest, such as `providers`, `console` or `net_http`, need the operator to grant them in `plugins/capabilities.toml`:
+Of the 19 capabilities, 9 are granted on request, such as `files`. The other 10, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -90,7 +90,7 @@ A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1. M
 
 ## Status
 
-The schema is complete for 1.0. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
+The pages describe the current 1.0 schema, which can still take additions before 1.0 is released. The host doesn't implement every function or fire every event yet. A function it doesn't implement returns `unsupported`, and each page says in one line which of its calls, events and providers don't work yet.
 
 ## Pages
 

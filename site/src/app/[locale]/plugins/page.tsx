@@ -15,7 +15,7 @@ import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, trail } from '@/lib/ld';
 import { inline, plain } from '@/lib/markdown';
 import { meta } from '@/lib/meta';
-import { phases, pluginGuides, readLocalized, samples, section } from '@/lib/repo';
+import { localizedPath, phases, pluginGuides, readLocalized, samples, section } from '@/lib/repo';
 import { SITE } from '@/lib/site';
 
 const API = 'plugins/api/HOST_API.md', SAMPLES = 'plugins/samples/README.md';
@@ -100,7 +100,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 				<div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] lg:gap-16">
 					<SectionHead className="mb-0" title={pl.whereTitle} lead={<p>{pl.whereLead}</p>} />
 					<div className="min-w-0">
-						<Markdown source={section(host, '#contexts-and-scopes')} path={API} routes={r} sectionLinkAria={sd.docPage.sectionLinkAria} />
+						<Markdown source={section(host, '#contexts-and-scopes')} path={localizedPath(API, locale)} routes={r} sectionLinkAria={sd.docPage.sectionLinkAria} />
 					</div>
 				</div>
 			</Band>

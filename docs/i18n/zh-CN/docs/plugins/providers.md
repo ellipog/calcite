@@ -76,7 +76,7 @@ permissions = "ranks"
 | 提供者 | 功能 | 操作 | 覆盖范围 |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | 某个维度的区块生成，可整体接管或按阶段接管。见[世界生成](worldgen.md)。 |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。见[区块存储](STORAGE.md)。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | 世界区块的存放位置。见[区块存储](../../../../../docs/plugins/STORAGE.md)。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act` | 某种生物的 AI，分为只读阶段和修改阶段。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | 生物的路径搜索和节点代价。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然生成器和特殊生成器。 |
@@ -88,10 +88,10 @@ permissions = "ranks"
 | `"trades"` | `providers` | 0 `offers` | 村民和流浪商人的交易。 |
 | `"auth"` | `providers` | 0 `login` | 代替 Mojang 会话服务器做出登录决定。提供者通过 `auth_complete` 做出决定。 |
 | `"permissions"` | `providers` | 0 `check` | 权限检查。 |
-| `"view"` | `providers` | 0 `chunk` | 发送给每名玩家的内容，用于按玩家区分的方块和伪装。 |
+| `"view"` | `providers` | 0 `chunk`、1 `entity` | 发送给每名玩家的内容，用于按玩家区分的方块和伪装。 |
 
-[提供者参考](api/providers.md)给出了每个操作的输入和输出字节。
+[提供者参考](../../../../../docs/plugins/api/providers.md)给出了每个操作的输入和输出字节。
 
 当前已路由：`"permissions"`、`"worldgen"`。声明其他任何提供者都会以 `unsupported` 失败，因此带有对应 `@override` 的插件无法加载。`"worldgen"` 的操作中只有 `stage` 会被调用，并且只针对 `terrain` 阶段。
 
-参考文档（英文）：[provider](api/provider.md)、[providers](api/providers.md)。
+参考文档（英文）：[provider](../../../../../docs/plugins/api/provider.md)、[providers](../../../../../docs/plugins/api/providers.md)。

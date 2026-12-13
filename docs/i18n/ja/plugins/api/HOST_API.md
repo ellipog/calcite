@@ -5,11 +5,11 @@ description: プラグインが calcite_v1 を通じて Calcite を呼び出す�
 
 # プラグインのホスト API
 
-Calcite のプラグインは、ネイティブの Calx ライブラリか WebAssembly モジュールです。どちらも、[`plugins/api/v1/calcite_v1.toml`](v1/calcite_v1.toml) で定義された単一のフラットな ABI `calcite_v1` を通じてサーバーを呼び出します。[リファレンス](../../docs/plugins/api/README.md)（英語）はこのファイルから生成され、すべての関数、イベント、プロバイダー、ステータス、レイアウトを掲載しています。以下のページでは、それらの使い方を説明します。
+Calcite のプラグインは、ネイティブの Calx ライブラリか WebAssembly モジュールです。どちらも、[`plugins/api/v1/calcite_v1.toml`](../../../../../plugins/api/v1/calcite_v1.toml) で定義された単一のフラットな ABI `calcite_v1` を通じてサーバーを呼び出します。[リファレンス](../../../../../docs/plugins/api/README.md)（英語）はこのファイルから生成され、すべての関数、イベント、プロバイダー、ステータス、レイアウトを掲載しています。以下のページでは、それらの使い方を説明します。
 
 ## SDK {#the-sdk}
 
-Calx で書くプラグインは [`plugins/sdk/`](../sdk/) の SDK を使います。SDK には 3 つのモジュールがあります。
+Calx で書くプラグインは [`plugins/sdk/`](../../../../../plugins/sdk/) の SDK を使います。SDK には 3 つのモジュールがあります。
 
 | モジュール | 内容 |
 | --- | --- |
@@ -62,7 +62,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `stale_context` | コンテキストがハンドラーの終了後も保持されていた。 |
 | `budget_exceeded` | プラグインがティックの実行予算を超えた、または 1 回の呼び出しで大量のログを出力した。 |
 
-各ガイドページには、そのページの呼び出しが返すステータスを載せています。すべてのステータスは[リファレンス](../../docs/plugins/api/README.md#statuses)にあります。
+各ガイドページには、そのページの呼び出しが返すステータスを載せています。すべてのステータスは[リファレンス](../../../../../docs/plugins/api/README.md#statuses)にあります。
 
 ## 機能と権限 {#features-and-capabilities}
 
@@ -72,17 +72,17 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 id = "notes"
 version = "0.1.0"
 api_version = "1.0"
-capabilities = ["files"]
+capabilities = ["files", "net_http"]
 ```
 
-ほとんどの権限は要求すれば付与されます。`providers`、`console`、`net_http` などの残りの権限は、サーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+19 個の権限のうち 9 個は、`files` のように要求すれば付与されます。`providers`、`console`、`net_http` などの残り 10 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
 grant = ["net_http"]
 ```
 
-どの権限がどちらに当たるかは[リファレンス](../../docs/plugins/api/README.md#capabilities)に載っています。
+どの権限がどちらに当たるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。
 
 ## バージョン {#versions}
 
@@ -90,7 +90,7 @@ grant = ["net_http"]
 
 ## 実装状況 {#status}
 
-スキーマは 1.0 として完成しています。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
+各ページは現在の 1.0 スキーマを説明しています。1.0 のリリースまでは、まだ追加されることがあります。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
 
 ## ページ {#pages}
 

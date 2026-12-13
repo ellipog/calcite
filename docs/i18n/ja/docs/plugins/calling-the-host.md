@@ -5,7 +5,7 @@ description: すべてのプラグインが使う呼び出し：ログ出力、�
 
 # ホストの呼び出し
 
-表に別途記載がない限り、これらの呼び出しはすべてのスコープで使えます。それぞれ関数と同じ名前のコンテキストのメソッドです（`ctx.server_tick()`、`ctx.id_resolve(...)`）。
+各コンテキストには、そのスコープが受け付ける呼び出しだけがあります。表には、呼び出しがないスコープと、あるスコープの中で失敗する場合を記載しています。それぞれ関数と同じ名前のコンテキストのメソッドです（`ctx.server_tick()`、`ctx.id_resolve(...)`）。
 
 ## 例 {#example}
 
@@ -51,7 +51,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `plugin_id` | `plugin.toml` に書かれたプラグインの ID。 | |
 | `invocation_input` | ホストがこの呼び出しに渡したバイト列。属性が代わりに読み取ります。 | |
 | `invocation_output` | プロバイダー操作の応答など、この呼び出しの結果を設定します。属性が代わりに設定します。 | |
-| `scratch_read` | ホストがスクラッチバッファに保持している大きな結果の一部。 | 別の呼び出しのバッファに対しては `bad_handle`。 |
+| `scratch_read` | プラグインの唯一のスクラッチバッファ（SDK が読み込み時に公開するターゲット表）の一部。読み取り専用で、プラグインがアンロードされるまで保持されます。SDK が読み取ります。 | ほかのバッファに対しては `bad_handle`。 |
 | `scratch_free` | ハンドラーの終了前にスクラッチバッファを解放します。 | |
 | `take_result` | 呼び出しに渡されたバッファより長かった結果。SDK がこれを呼び出してバッファを拡張します。 | 保持されているものがなければ `not_found`。 |
 
@@ -59,14 +59,14 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 
 | 呼び出し | 戻り値 | 失敗するステータス |
 | --- | --- | --- |
-| `server_tick` | ワールド作成からのティック数（バニラのゲーム内時間）。 | |
+| `server_tick` | ワールド作成からのティック数（バニラのゲーム内時間）。 | ワールド生成ワーカーでは `unsupported`。 |
 | `server_now_millis` | Unix エポックからのミリ秒。ティックの開始時に 1 回読み取って記録するため、そのティック内のすべての呼び出し元が同じ時刻を得ます。ワールド生成では使えません。 | |
 | `server_players` | ティック開始時点でオンラインの各プレイヤーの `PlayerInfo`。順序は固定です。ワールド生成では使えません。 | 読み込み中など、ホストにプレイヤーディレクトリがない場合は `wrong_phase`。 |
 | `server_broadcast` | オンラインの全プレイヤー、またはあるパーミッションを持つ全プレイヤーにシステムメッセージを送信します。 | |
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4` などの Minecraft バージョン。 | |
-| `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。 | |
-| `random_bytes` | 同じストリームからの `len` バイト。 | 65,536 バイトを超えると `bad_argument`。 |
+| `random_u64` | このリージョン、グローバルインスタンス、またはこのチャンクステージにおける、プラグイン専用ストリームからの 64 ビット。net スコープでは使えません。 | |
+| `random_bytes` | 同じストリームからの `len` バイト。net スコープでは使えません。 | 65,536 バイトを超えると `bad_argument`。 |
 
 ## ID とテキスト {#ids-and-text}
 
@@ -80,8 +80,8 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `block_state_resolve` | コマンドと同じ書式で書いたブロックステート（`minecraft:oak_stairs[facing=east]` など）のランタイム ID。 | |
 | `block_state_name` | すべてのプロパティを書き出したブロックステート。 | |
 | `text_parse` | `<green>Hi <bold>{name}` などのマークアップから作った、NBT 形式のテキストコンポーネント。`kit.Text.parse` がこれをラップしています。 | ワールド生成ワーカーでは `unsupported`。 |
-| `text_plain` | コンポーネントのプレーンテキスト。 | ワールド生成ワーカーでは `unsupported`。 |
+| `text_plain` | コンポーネントのプレーンテキスト。 | バイト列がテキストコンポーネントでなければ `bad_argument`。ワールド生成ワーカーでは `unsupported`。 |
 
 まだホストにないもの：`scratch_free`、`server_broadcast`、`server_protocol`、`server_game_version`、`id_in_tag`、`block_state_resolve`、`block_state_name`。これらは `unsupported` を返します。
 
-シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](api/core.md)、[サーバー、時間、乱数](api/server.md)、[名前空間付き ID](api/id.md)、[テキスト](api/text.md)。
+シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

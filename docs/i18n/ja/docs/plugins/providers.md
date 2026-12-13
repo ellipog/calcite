@@ -76,7 +76,7 @@ permissions = "ranks"
 | プロバイダー | 機能 | 操作 | 対象範囲 |
 | --- | --- | --- | --- |
 | `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | ディメンションのチャンク生成（全体またはステージ単位）。[ワールド生成](worldgen.md)を参照してください。 |
-| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | ワールドのチャンクの保存先。[チャンクストレージ](STORAGE.md)を参照してください。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | ワールドのチャンクの保存先。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
 | `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然スポーンと特殊スポーン。 |
@@ -88,10 +88,10 @@ permissions = "ranks"
 | `"trades"` | `providers` | 0 `offers` | 村人と行商人の取引内容。 |
 | `"auth"` | `providers` | 0 `login` | Mojang のセッションサーバーの代わりに行うログインの判定。プロバイダーは `auth_complete` で判定します。 |
 | `"permissions"` | `providers` | 0 `check` | パーミッションチェック。 |
-| `"view"` | `providers` | 0 `chunk` | 各プレイヤーに送る内容。プレイヤーごとのブロックや変装に使います。 |
+| `"view"` | `providers` | 0 `chunk`、1 `entity` | 各プレイヤーに送る内容。プレイヤーごとのブロックや変装に使います。 |
 
-各操作の入力と出力のバイト列は[プロバイダーリファレンス](api/providers.md)にあります。
+各操作の入力と出力のバイト列は[プロバイダーリファレンス](../../../../../docs/plugins/api/providers.md)にあります。
 
 現在ルーティングされるもの：`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。
 
-リファレンス（英語）：[プロバイダー](api/provider.md)、[プロバイダー一覧](api/providers.md)。
+リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。
