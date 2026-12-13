@@ -101,7 +101,7 @@ pub struct Settings {
     pub features: u64 = 1
     pub live_terrain: bool = false
     /// Whether the server records or replays an input log: terrain providers' calls then settle
-    /// once a tick, where the log keeps what they came to, `settle_terrain` (CAL-1689).
+    /// at ticks and managed waits, where the log keeps the result (CAL-1689).
     pub terrain_inputs: bool = false
     pub wasm: WasmConfig? = none
     pub locale: Locale = Locale.En
@@ -413,7 +413,7 @@ impl TerrainProvider for TerrainChain {
 }
 
 // What `settle_terrain` writes first, its format.
-const SETTLED_FORMAT: u8 = 2
+const SETTLED_FORMAT: u8 = 3
 // What a log's settled terrain calls are read within: plugins, the reports a stage account keeps,
 // lines a call logs, and the bytes of an ID, a line or a fault's words.
 const MAX_SETTLED_PLUGINS: usize = 4096
@@ -445,6 +445,7 @@ fn write_settled(w: mut Writer, e: SettledTerrain) {
     w.varlong(i64.wrap(e.stage.micros))
     w.varlong(i64.wrap(e.stage.nanos))
     w.bool(e.stage.heap_unavailable)
+    w.bool(e.stage.owner_trip)
     w.count(e.stage.records)
     w.count(e.stage.reports.len())
     for report in e.stage.reports {
@@ -508,7 +509,7 @@ fn read_flag(r: mut Reader) -> bool ! DecodeError {
 
 fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! DecodeError {
     let format = try r.u8()
-    if format != 1 and format != SETTLED_FORMAT {
+    if format < 1 or format > SETTLED_FORMAT {
         fail settled_damaged("their format is {format}, not {SETTLED_FORMAT}")
     }
     let n = try r.count(MAX_SETTLED_PLUGINS)
@@ -533,11 +534,12 @@ fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! 
         let minimum = stage.micros * 1000
         stage.nanos = if format == 1 { minimum } else { try read_unsigned(mut r) }
         if format != 1 { stage.heap_unavailable = try read_flag(mut r) }
+        if format >= 3 { stage.owner_trip = try read_flag(mut r) }
         if stage.nanos < minimum or (stage.calls <= u64.MAX / 999 and stage.nanos - minimum > stage.calls * 999) {
             fail settled_damaged("plugin {id}'s timings don't add up")
         }
         stage.records = try read_number(mut r, limit)
-        if (stage.calls == 0 and (not stage.heap_unavailable or stage.nanos != 0)) or u64(stage.records) > stage.faults or stage.hits > stage.faults or stage.faults > stage.calls {
+        if (stage.calls == 0 and (not (stage.heap_unavailable or stage.owner_trip) or stage.nanos != 0)) or u64(stage.records) > stage.faults or stage.hits > stage.faults or stage.faults > stage.calls {
             fail settled_damaged("plugin {id}'s counts don't add up")
         }
         let reports = try r.count(MAX_STAGE_REPORTS)
@@ -1679,7 +1681,7 @@ impl PluginHost {
     }
 
     /// Settles what the terrain providers' calls came to, live. Recording or replaying, they
-    /// settle only once a tick, where the input log keeps them, `settle_terrain` (CAL-1689).
+    /// settle only at logged boundaries, `settle_terrain` (CAL-1689).
     pub fn collect_terrain(mut self) {
         if self.settings.terrain_inputs { return }
         self.drain_terrain(false)
@@ -1711,7 +1713,7 @@ impl PluginHost {
         }
     }
 
-    /// Whether terrain providers' calls settle once a tick where the input log keeps them: the
+    /// Whether terrain providers' calls settle where the input log keeps them: the
     /// server records or replays one, and a provider was selected for a dimension (CAL-1689).
     pub fn records_terrain(self) -> bool {
         if not self.settings.terrain_inputs { return false }
@@ -1733,16 +1735,17 @@ impl PluginHost {
     /// Settles the terrain providers' calls since the last settling, as the input log keeps it:
     /// for each plugin with calls settled, what its guard counted and the reports it kept, their
     /// faults counted in its window. `apply_terrain` acts on it (CAL-1689).
-    pub fn settle_terrain(mut self) -> List<u8> {
-        var w = Writer.new()
-        w.u8(SETTLED_FORMAT)
+    pub fn settle_terrain(mut self, skip_empty: bool = false) -> List<u8> {
         var entries = List<SettledTerrain>()
         for i in 0..self.plugins.len() {
             if self.plugins[i].pool == none { continue }
             let stage = self.plugins[i].guard.stage_settle(false)
-            if stage.calls == 0 and not stage.heap_unavailable { continue }
+            if stage.calls == 0 and not stage.heap_unavailable and not stage.owner_trip { continue }
             entries.push(SettledTerrain { plugin: i, id: self.plugins[i].manifest.id.copy(), stage: stage })
         }
+        if skip_empty and entries.is_empty() { return [] }
+        var w = Writer.new()
+        w.u8(SETTLED_FORMAT)
         w.count(entries.len())
         for e in entries { write_settled(mut w, e) }
         return w.into_bytes()
@@ -1768,6 +1771,9 @@ impl PluginHost {
         for e in entries {
             if replaying { self.plugins[e.plugin].guard.replay_stage(e.stage.copy()) }
             self.settle_reports(e.plugin, e.stage.reports.copy(), e.stage.heap_unavailable)
+            if e.stage.owner_trip {
+                if let f = self.plugins[e.plugin].guard.take_deferred_notice() { self.notices.push(Notice.Faulted(f)) }
+            }
         }
         self.resolve_after_disables(claims)
         return none

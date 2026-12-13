@@ -187,6 +187,7 @@ impl StageReport {
 /// faults its window took in, and the reports kept, their faults counted (CAL-1689).
 pub struct StageSettled {
     pub heap_unavailable: bool = false
+    pub owner_trip: bool = false
     pub calls: u64 = 0
     pub faults: u64 = 0
     pub hits: u64 = 0
@@ -282,6 +283,12 @@ impl StageAccount {
         let defer_notice = trip and not worker and state.batches != 0
         self.put(state)
         return (count, trip, defer_notice)
+    }
+
+    fn latch_trip(self) {
+        var state = self.take()
+        state.tripped = true
+        self.put(state)
     }
 
     pub fn batch(self, opening: bool) {
@@ -447,23 +454,24 @@ impl Guard {
 
     pub fn stage_reports(mut self, final_drain: bool) -> (List<StageReport>, Fault?, bool) {
         let (totals, disable) = self.take_stage(final_drain) else return ([], none, false)
-        let notice = self.deferred_notice.take()
-        if disable {
-            self.disable()
-            if let held = notice {
-                var f = held
-                f.disabled = true
-                f.deferred = false
-                return (totals.reports, some(f), totals.heap_unavailable)
-            }
-        }
+        if disable { self.disable() }
+        let notice = self.take_deferred_notice()
         return (totals.reports, notice, totals.heap_unavailable)
+    }
+
+    pub fn take_deferred_notice(mut self) -> Fault? {
+        let held = self.deferred_notice.take() else return none
+        var f = held
+        f.disabled = self.disabled
+        f.deferred = false
+        return some(f)
     }
 
     /// Taped calls use the tick clock and settle in report order. Untaped calls
     /// keep their original shared window and crossing in `stage_reports`.
     pub fn stage_settle(mut self, final_drain: bool) -> StageSettled {
-        let (batch, _) = self.take_stage(final_drain) else return StageSettled {}
+        let (batch, owner_trip) = self.take_stage(final_drain) else return StageSettled {}
+        if owner_trip { self.disable() }
         var totals = batch
         var records: usize = 0
         if totals.faults != 0 {
@@ -492,7 +500,7 @@ impl Guard {
                 }
             }
         }
-        return StageSettled { heap_unavailable: totals.heap_unavailable, calls: totals.calls, faults: totals.faults, hits: totals.hits, micros: totals.micros, nanos: totals.nanos, records: records, reports: totals.reports }
+        return StageSettled { heap_unavailable: totals.heap_unavailable, owner_trip: owner_trip, calls: totals.calls, faults: totals.faults, hits: totals.hits, micros: totals.micros, nanos: totals.nanos, records: records, reports: totals.reports }
     }
 
     /// Checks the counters and the exact decision `stage_settle` would make without touching
@@ -501,12 +509,14 @@ impl Guard {
         if stage.calls > u64.MAX - self.calls or stage.faults > u64.MAX - self.faults or stage.hits > u64.MAX - self.budget_hits or stage.micros > u64.MAX - self.busy_micros or stage.nanos > u64.MAX - self.busy_ns {
             return false
         }
+        if stage.owner_trip != (self.deferred_notice != none) { return false }
+        let closed = self.disabled or stage.owner_trip
         var window = self.window.copy()
-        if not self.disabled and stage.faults != 0 {
+        if not closed and stage.faults != 0 {
             window.expire(self.input_ns ?? 0)
         }
         let before = window.times.len()
-        let allowed = if self.disabled { 0usize } else { window.limit - before }
+        let allowed = if closed { 0usize } else { window.limit - before }
         if u64(stage.records) != stage.faults.min(u64(allowed)) { return false }
         var left = stage.faults.min(u64(MAX_STAGE_REPORTS))
         var counted = 0usize
@@ -525,6 +535,10 @@ impl Guard {
 
     /// Applies a validated settlement on the same tick clock as ordinary callbacks.
     pub fn replay_stage(mut self, settled: StageSettled) {
+        if settled.owner_trip {
+            self.disable()
+            if let account = self.stages { account.close() }
+        }
         self.calls += settled.calls
         self.faults += settled.faults
         self.budget_hits += settled.hits
@@ -739,9 +753,16 @@ impl Guard {
             (0usize, false, false)
         } else if self.input_ns == none and self.stages != none {
             self.stages!.fault(self.worker_setter != 0)
+        } else if self.deferred_notice != none {
+            (self.window.times.len(), false, false)
         } else {
             let n = self.window.record(self.fault_time())
-            (n, self.window.trips(n), false)
+            let crossed = self.window.trips(n)
+            // Replay has no worker batches. Both sides wait for the first recorded
+            // settlement of this provider, which cannot precede its last open batch.
+            let hold = crossed and self.stages != none
+            if hold { self.stages!.latch_trip() }
+            (n, crossed, hold)
         }
         let disabled = trip and not deferred
         if disabled and (self.stages == none or self.worker_setter == 0) {

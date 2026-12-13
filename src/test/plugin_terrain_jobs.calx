@@ -1342,7 +1342,9 @@ fn withdraw_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plu
     _ = finish(net, mut jobs, 0, false)
 }
 
-fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own PluginHost, live: bool) {
+// The uniform flat world's server on `link` with `host`'s plugins, its spawn searched as the world
+// opens, and the Overworld's chunk context. A replay opens no folders, as a replay has none.
+fn flat_open(dir: String, setup: GenSetup, regs: Shared<Registries>, link: own Link, host: own PluginHost) -> (Network, ChunkContext) {
     let lang = load_language()!
     let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!), regs.value)!
     let props = ServerProperties.defaults()
@@ -1352,18 +1354,42 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
     world.settings.chunk_workers = 3
     let context = world.dims[0].context.copy()!
     assert(world.dims[0].gen == none and world.dims[0].place_gen != none, "not uniform flat")
-    let net = Net.new()!
     let login = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
     let config = Configuration.new("calcite", [], [], regs.value, [none])
-    var server = Network.new(Link.live(net), status, login, lang, Services.offline(), config, world)
+    let replaying = link.replaying()
+    var server = Network.new(link, status, login, lang, Services.offline(), config, world)
     server.install_plugins(host)
     let data = LevelData.new_world("world", GameType.Survival, props.difficulty, false, DataPacks { enabled: ["vanilla"], disabled: [] }, VANILLA_FEATURES)
     server.set_level(some(data), "world", "calcite")
     server.set_world_gen(gen.write(), false)
-    make_dir_all(dir.copy())!
-    server.open_world(["{dir}/region"])
-    server.open_entities(["{dir}/entities", "{dir}/nether", "{dir}/end"])
+    if replaying {
+        server.open_world([])
+        server.open_entities([])
+    } else {
+        make_dir_all(dir.copy())!
+        server.open_world(["{dir}/region"])
+        server.open_entities(["{dir}/entities", "{dir}/nether", "{dir}/end"])
+    }
+    return (server, context)
+}
+
+// Halts the server, then polls until its saves and closing chunk sources are done.
+fn flat_halt(server: mut Network, net: Net) {
+    server.halt()
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    while server.saves_away() != 0 or server.closing() != 0 {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "flat shutdown stalled")
+        net.poll(100, mut events)
+        for e in events { _ = server.handle(e, 0) }
+    }
+}
+
+fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own PluginHost, live: bool) {
+    let net = Net.new()!
+    let (opened, context) = flat_open(dir.copy(), setup, regs, Link.live(net), host)
+    var server = opened
     assert(server.spawn_chosen() != live, "flat spawn skipped provider or lost fast path")
     if live {
         // No tick or outer event loop between the faulting spawn search and
@@ -1372,6 +1398,9 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
         server.rcon("execute positioned 512 100 0 positioned over world_surface run seed")
         let reply = server.rcon_reply()
         assert(reply.contains("{setup.seed}") and not server.driver!.host.plugins[0].enabled, "managed read failed: {reply}")
+        for e in server.take_logs() {
+            assert(not e.message.contains("Gave up waiting on the server thread"), "live managed read gave up")
+        }
         assert(server.driver!.host.plugins[0].guard.faults == 25, "unexpected flat spawn batch")
         if os() == "linux" {
             var occupied = List<Heap>()
@@ -1387,14 +1416,7 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
             assert(server.rcon_reply().contains("{setup.seed}"), "managed read did not recover")
         }
     }
-    server.halt()
-    var events = List<Event>()
-    let start = unsafe { Instant.now() }
-    while server.saves_away() != 0 or server.closing() != 0 {
-        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "flat shutdown stalled")
-        net.poll(100, mut events)
-        for e in events { _ = server.handle(e, 0) }
-    }
+    flat_halt(mut server, net)
     if live {
         var region = RegionStorage.new("{dir}/region", false)
         let pos = ChunkPos { x: 32, z: 0 }
@@ -1403,6 +1425,89 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
         let Loaded.Saved(saved) = prepare(pos, read, context, LightStates.with_table(some(context.table.copy())), mut lines) else panic("missing full flat chunk")
         assert(saved.chunk.value.block(0, 304, 0) == 3, "uniform ground replaced the provider's chunk")
         region.close()!
+    }
+}
+
+// Each plugin's state, which a replay must come to as the recording did: enabled, then its
+// guard's calls and faults.
+fn disposition(server: Network) -> String {
+    let d = server.driver else return String("no plugin driver")
+    var out = String()
+    for i in 0..d.host.plugins.len() {
+        out.push_str("{i}: {d.host.plugins[i].enabled} {d.host.plugins[i].guard.calls} {d.host.plugins[i].guard.faults}; ")
+    }
+    return out
+}
+
+// The faulting flat spawn, then a command's synchronous read before any tick, recorded with
+// terrain inputs, then replayed. The live control is `flat_server`'s. The spawn search's faults
+// are settled where the input log keeps them, by the first tick at the latest, so the read must
+// get past them without one. Whether it got there is the reply and the pass not giving up, not
+// the time it took.
+fn flat_recorded(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Registries>, settings: Settings) {
+    let net = Net.new()!
+    var link = Link.record(net)
+    var recording = settings.copy()
+    recording.cache = builds.cache_at("{dir}/record-cache")
+    recording.terrain_inputs = true
+    var host = PluginHost.before_packs_with_inputs(recording, mut link)
+    host.bind_registries(regs)
+    let (opened, _) = flat_open("{dir}/record", setup, regs, link, host)
+    var server = opened
+    assert(not server.spawn_chosen(), "recorded flat spawn skipped provider")
+    assert(server.driver!.host.records_terrain(), "flat recording keeps no terrain inputs")
+    server.rcon("forceload add 512 0")
+    let began = unsafe { Instant.now() }
+    server.rcon("execute positioned 512 100 0 positioned over world_surface run seed")
+    let waited = unsafe { Instant.now() }.nanos_since(began)
+    let reply = server.rcon_reply()
+    var gave_up = false
+    for e in server.take_logs() {
+        if e.message.contains("Gave up waiting on the server thread") { gave_up = true }
+    }
+    assert(not gave_up and reply.contains("{setup.seed}"), "recorded managed read failed, pass gave up {gave_up}, {waited} ns: {reply}")
+    assert(not server.driver!.host.plugins[0].enabled and server.driver!.host.plugins[0].guard.faults == 25, "spawn batch not settled before the first tick")
+    let before_tick = disposition(server)
+    server.tick(50000000)
+    assert(not server.driver!.host.plugins[0].enabled, "the faulting provider is still enabled after the first tick")
+    flat_halt(mut server, net)
+    _ = server.take_logs()
+    let recorded = disposition(server)
+    let log = server.take_log()
+    var replaying = settings.copy()
+    replaying.cache = builds.cache_at("{dir}/replay-cache")
+    replaying.terrain_inputs = true
+    replaying.replays = true
+    var tape = Link.replay(log)!
+    var back = PluginHost.before_packs_with_inputs(replaying, mut tape)
+    back.bind_registries(regs)
+    let (replayed, _) = flat_open("{dir}/replay", setup, regs, tape, back)
+    var replay = replayed
+    assert(replay.replay_step() and replay.replay_step(), "missing recorded commands")
+    _ = replay.take_logs()
+    assert(replay.rcon_reply() == reply and disposition(replay) == before_tick, "managed read or provider disposition diverged before the first tick")
+    let report = replay.replay_all()
+    assert(report.same(), "the recorded flat read replays differently: {report.to_string()}")
+    let replayed_as = disposition(replay)
+    assert(replayed_as == recorded, "the replay's providers came to {replayed_as}, the recording's to {recorded}")
+}
+
+// One case alone, CALCITE_TERRAIN_CASE, so an earlier failure in `exercise` can't hide it.
+fn terrain_case(chosen: String, dir: String, builds: Builds, setup: GenSetup, regs: Shared<Registries>, sources: List<(str, String)>) {
+    let settings = fixture(dir, builds, sources[0].1)
+    provider(dir, "valley", sources[1].1)
+    var flat = settings.copy()
+    flat.cache = builds.cache_at("{dir}/flat-cache")
+    flat.fault_limit = 1
+    flat.trusted_source.push("valley")
+    if chosen == "flat_live" {
+        var live = PluginHost.before_packs(flat)
+        live.bind_registries(regs)
+        flat_server("{dir}/flat", setup, regs, live, true)
+    } else if chosen == "flat_recorded" {
+        flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
+    } else {
+        panic("no terrain case {chosen}: flat_live or flat_recorded")
     }
 }
 
@@ -1801,6 +1906,10 @@ fn exercise(dir: String, builds: Builds) {
     }
     let ctx = ChunkContext { format: ChunkFormat.new(regs.value)!, table: table, min_section: -4, sections: 24, sky_light: true }
     let sources = provider_sources()
+    if let chosen = variable("CALCITE_TERRAIN_CASE") {
+        terrain_case(chosen, dir, builds, setup, regs, sources)
+        return
+    }
     withdraw_full(setup)
     for overflow in [false, true] {
         fault_identity("{dir}/fault-identity-{overflow}", builds, sources[4].1, setup, ctx, regs, type_id, overflow)
@@ -1900,9 +2009,10 @@ fn exercise(dir: String, builds: Builds) {
     flat.cache = builds.cache_at("{dir}/flat-cache")
     flat.fault_limit = 1
     flat.trusted_source.push("valley")
-    var live = PluginHost.before_packs(flat)
+    var live = PluginHost.before_packs(flat.copy())
     live.bind_registries(regs)
     flat_server("{dir}/flat", setup, regs, live, true)
+    flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
 
     // A fault must not retry the failed call on the runner-up. Subsequent
     // chunks use the promoted provider without rebuilding the generator.
