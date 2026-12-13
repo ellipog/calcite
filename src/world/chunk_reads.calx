@@ -13,7 +13,7 @@
 /// which vanilla's would before they could change anything. Each waits once, where it was first
 /// added, as `addTicket` gives one already there back its ticks and changes nothing else, so a
 /// tick that reads the same chunks over and over can't fill the buffer (CAL-1058). Nothing
-/// allocates after `new`.
+/// allocates after `new` for ordinary reads.
 module world.chunk_reads
 
 /// `getChunk` for `FULL`, as a block's read for.
@@ -52,7 +52,7 @@ pub const HELD_LOADING: i64 = 2
 pub const NOT_HELD: i64 = -1
 
 // The buffer's layout: 4 chunks' packed positions, their statuses, what each holds,
-// then how many tickets wait, whether a path's search has the cache aside, the index's round, slot writes,
+// then how many tickets wait, whether a path's search has the cache aside, the index's round,
 // and the waiting tickets, each a position and a level; then the index of those, a slot each
 // by hash, open addressing, holding its round above and one more than the ticket's place below,
 // so a slot of an earlier round is free.
@@ -62,7 +62,6 @@ const THERE_AT: usize = 8
 const COUNT_AT: usize = 12
 const ASIDE_AT: usize = 13
 const ROUND_AT: usize = 14
-const WRITES_AT: usize = 15
 const PENDING_AT: usize = 16
 /// The tickets that can wait at once, each a chunk and level of its own: more chunks than any
 /// level reads in a tick. One past them is lost, which none's been (CAL-1058).
@@ -102,7 +101,7 @@ impl FullReads {
         for (i, k) in self.keys.enumerate() {
             if cache.get(k, READ_FULL, true, true) {
                 misses += 1
-                if misses == SLOTS and self.keys.len() - i > 64 {
+                if misses == SLOTS and self.keys.len() - i > 64 and not cache.in_pass {
                     let offset = i + 1
                     var same = self.offset == offset
                     for j in 0..SLOTS {
@@ -149,6 +148,8 @@ impl FullReads {
 pub struct ChunkReads {
     buf: List<i64>
     p: *i64
+    in_pass: bool = false
+    pass: Box<ChunkReads>? = none
 }
 
 /// A speculative read can displace all four slots, but only append tickets.
@@ -189,30 +190,50 @@ impl ChunkReads {
         }
     }
 
-    /// A drain leaves the slots alone. A clear replaces all four at once.
-    pub fn slot_writes(self) -> i64 {
-        return unsafe { self.p.add(WRITES_AT).read() }
+    /// Called just after the walk's own reads have drained. Keep a second
+    /// lookup history for the wait, starting with the slots before the walk.
+    /// Only levels that enter a watched cold load need the extra buffer.
+    pub fn begin_pass(mut self, before: ReadCheckpoint) {
+        if self.pass == none { self.pass = some(Box(ChunkReads.new())) }
+        self.pass!.value.restore(before)
+        self.set_pass(true)
     }
 
-    /// Keep the main-thread pass's new slots ahead of the original ones, not
-    /// the walk's. After a clear or four misses the pass owns all four.
-    pub fn advance(self, before: mut ReadCheckpoint, start: i64) {
-        before.pending = self.pending()
-        let n = usize.wrap(self.slot_writes() - start).min(SLOTS)
-        if n == 0 { return }
-        for base in [0usize, STATUS_AT, THERE_AT] {
-            var i = SLOTS
-            while i > 0 {
-                i -= 1
-                before.slots[base + i] = if i < n { unsafe { self.p.add(base + i).read() } } else { before.slots[base + i - n] }
+    // A negative held value defers loading hits to resolve, after the caller's
+    // bounds checks. Peeks still see the same value and ordinary block hits
+    // don't need to check for a pass.
+    fn set_pass(mut self, active: bool) {
+        self.in_pass = active
+        unsafe {
+            for i in 0..SLOTS {
+                let slot = self.p.add(THERE_AT + i)
+                slot.write(-slot.read())
             }
         }
     }
 
+    pub fn drain_pass(self, tickets: mut List<(i64, i32)>) {
+        let pass = self.pass else panic("no read pass")
+        for i in 0..pass.value.pending() {
+            tickets.push(pass.value.pending_at(i))
+        }
+        pass.value.taken()
+    }
+
+    pub fn end_pass(mut self, pending: mut List<(i64, i32)>) -> ReadCheckpoint {
+        self.drain_pass(mut pending)
+        self.set_pass(false)
+        return self.pass!.value.checkpoint()
+    }
+
+    pub fn queue(self, k: i64, level: i32) {
+        _ = self.wait(k, level)
+    }
+
     /// `clearCache`: every slot forgotten. The tickets waiting still wait.
     pub fn clear(self) {
+        if self.in_pass { self.pass!.value.clear() }
         unsafe {
-            self.p.add(WRITES_AT).write(self.slot_writes() + i64.wrap(SLOTS))
             for i in 0..SLOTS {
                 self.p.add(i).write(NO_CHUNK)
                 self.p.add(STATUS_AT + i).write(EMPTY)
@@ -229,19 +250,19 @@ impl ChunkReads {
         if self.hit(k, status, load) {
             return false
         }
-        self.miss(k, status, there, load)
-        return true
+        return self.resolve(k, status, there, load)
     }
 
     /// Whether `getChunk(x, z, status, load)` for the chunk packed in `k` finds it among the 4,
     /// with that status, and holding a chunk, `HELD_CHUNK` or `HELD_LOADING`, or not wanted
-    /// loaded; or the cache is `aside`, so nothing's asked of it.
+    /// loaded; or the cache is `aside`, so nothing's asked of it. While
+    /// tracking a pass, loading hits need `resolve` too.
     pub fn hit(self, k: i64, status: i64, load: bool) -> bool {
         unsafe {
             // The newest slot is the one most reads are in, so it's looked at before the rest:
             // where it's the chunk, with the status, and holding one or not wanted loaded, the
             // loop's first round would return the same.
-            if self.p.read() == k and self.p.add(STATUS_AT).read() == status and (self.p.add(THERE_AT).read() != 0 or not load) {
+            if self.p.read() == k and self.p.add(STATUS_AT).read() == status and (self.p.add(THERE_AT).read() > 0 or not load) {
                 return true
             }
             if self.p.add(ASIDE_AT).read() != 0 {
@@ -249,7 +270,7 @@ impl ChunkReads {
             }
             for i in 1..SLOTS {
                 if self.p.add(i).read() == k and self.p.add(STATUS_AT + i).read() == status {
-                    if self.p.add(THERE_AT + i).read() != 0 or not load {
+                    if self.p.add(THERE_AT + i).read() > 0 or not load {
                         return true
                     }
                 }
@@ -262,11 +283,24 @@ impl ChunkReads {
     /// chunk waits; then it's remembered first: the chunk where it's `there`, else, where `load`,
     /// the chunk vanilla's read waits for, `HELD_LOADING`, and none where it doesn't load.
     pub fn miss(self, k: i64, status: i64, there: bool, load: bool) {
+        _ = self.resolve(k, status, there, load)
+    }
+
+    // A live hit can be a miss without the walk. Defer both lookups until
+    // the caller has checked the block bounds and supplied the current state.
+    fn resolve(self, k: i64, status: i64, there: bool, load: bool) -> bool {
+        if self.in_pass {
+            _ = self.pass!.value.get(k, status, there, load)
+            if load and self.held(k, status) > HELD_NONE {
+                return false
+            }
+        }
         if load {
             _ = self.wait(k, read_level(status))
         }
         let held = if there { HELD_CHUNK } else if load { HELD_LOADING } else { HELD_NONE }
         self.store(k, status, held)
+        return true
     }
 
     /// What `getChunk(x, z, status, false)`, and `getChunkNow` for `FULL`, hand back from the 4
@@ -280,7 +314,7 @@ impl ChunkReads {
             }
             for i in 0..SLOTS {
                 if self.p.add(i).read() == k and self.p.add(STATUS_AT + i).read() == status {
-                    return self.p.add(THERE_AT + i).read()
+                    return self.p.add(THERE_AT + i).read().abs()
                 }
             }
         }
@@ -315,6 +349,7 @@ impl ChunkReads {
             }
         }
         if full {
+            if self.in_pass { self.pass!.value.now(k, full) }
             self.store(k, READ_FULL, HELD_CHUNK)
         }
     }
@@ -322,7 +357,6 @@ impl ChunkReads {
     // `storeInCache`: the others moved down a slot, the last forgotten, and `k` first.
     fn store(self, k: i64, status: i64, held: i64) {
         unsafe {
-            self.p.add(WRITES_AT).write(self.slot_writes() + 1)
             var i = SLOTS - 1
             while i > 0 {
                 self.p.add(i).write(self.p.add(i - 1).read())
@@ -332,7 +366,7 @@ impl ChunkReads {
             }
             self.p.write(k)
             self.p.add(STATUS_AT).write(status)
-            self.p.add(THERE_AT).write(held)
+            self.p.add(THERE_AT).write(if self.in_pass { -held } else { held })
         }
     }
 

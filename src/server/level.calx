@@ -1380,25 +1380,17 @@ impl ChunkBitset {
 pub struct MoveReads {
     cache: ReadCheckpoint
     drained: List<(i64, i32, i64?)> = []
-}
-
-// load_now drains the walk first. Later drains during the wait, and any
-// reads still waiting at its end, belong to the main-thread pass.
-struct MovePass {
-    start: i64? = none
+    // Misses without the walk, up to the last drain and then still pending.
     independent: List<(i64, i32)> = []
+    taken: usize = 0
 }
 
-impl MovePass {
-    fn observe(mut self, reads: ChunkReads) {
-        if self.start == none {
-            self.start = some(reads.slot_writes())
-            return
-        }
-        for i in 0..reads.pending() {
-            self.independent.push(reads.pending_at(i))
-        }
-    }
+// load_now drains the walk first. Later drains during the wait can
+// differ between the live cache and the one without the walk.
+struct MovePass {
+    start: ReadCheckpoint?
+    drained: List<(i64, i32, i64?)> = []
+    independent: List<(i64, i32)> = []
 }
 
 pub struct Level {
@@ -3323,6 +3315,10 @@ impl Level {
         let full = self.full(chunk)
         _ = self.asked_chunks.get(k, READ_FULL, full, true)
         if not full {
+            // A second synchronous request in the pass tickets even a hit.
+            if let pass = mut self.move_pass {
+                if pass.start == none { pass.independent.push((k, FULL)) }
+            }
             self.take_reads()
             _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, FULL))
         }
@@ -9800,7 +9796,7 @@ impl Level {
     /// manager next runs, purges, or has its tickets traced, which is all that could tell.
     pub fn take_reads(mut self) {
         self.drain_fetched_starts()
-        if let pass = mut self.move_pass { pass.observe(self.asked_chunks) }
+        if self.move_pass != none { self.observe_move_reads() }
         let n = self.asked_chunks.pending()
         if n == 0 {
             return
@@ -9824,49 +9820,75 @@ impl Level {
 
     pub fn restore_reads(mut self, before: MoveReads) {
         self.asked_chunks.restore(before.cache)
+        // Keep shared tickets in place. Only the live cache may have missed
+        // a displaced slot, or only the independent cache a speculative one.
+        let taken = before.independent[..before.taken]
         for (k, level, prior) in before.drained {
+            if taken.contains((k, level)) { continue }
             if let ticks = prior {
                 self.dm.tickets.restore_unknown_ticks(k, level, ticks)
             } else {
                 _ = self.dm.remove_ticket(k, Ticket.new(TicketType.Unknown, level))
             }
         }
+        for (k, level) in taken {
+            _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, level))
+        }
+        for i in before.taken..before.independent.len() {
+            let (k, level) = before.independent[i]
+            self.asked_chunks.queue(k, level)
+        }
     }
 
     // load_now also tickets the requested chunk on a cache hit. A request
     // already pending before the walk belongs to the earlier reader.
     pub fn before_move_load(mut self, before: mut MoveReads, pos: ChunkPos) {
-        self.move_pass = some(MovePass {})
+        self.move_pass = some(MovePass { start: some(before.cache) })
         let requested = pos.pack()
         var pending = false
         for i in 0..self.reads_waiting() {
             let (k, level) = self.asked_chunks.pending_at(i)
             if k == requested and level == FULL { pending = true }
             if i >= before.cache.pending {
-                self.note_move_ticket(mut before, k, level)
+                self.note_move_ticket(mut before.drained, k, level)
             }
         }
-        if not pending { self.note_move_ticket(mut before, requested, FULL) }
+        if not pending { self.note_move_ticket(mut before.drained, requested, FULL) }
     }
 
-    fn note_move_ticket(self, before: mut MoveReads, k: i64, level: i32) {
+    fn note_move_ticket(self, drained: mut List<(i64, i32, i64?)>, k: i64, level: i32) {
         for t in self.dm.tickets.tickets_at(k) {
             if t.kind == TicketType.Unknown and t.level == level {
                 // A second drain in this tick cannot refresh it again.
                 if t.ticks_left != t.kind.timeout() {
-                    before.drained.push((k, level, some(t.ticks_left)))
+                    drained.push((k, level, some(t.ticks_left)))
                 }
                 return
             }
         }
-        before.drained.push((k, level, none))
+        drained.push((k, level, none))
+    }
+
+    fn observe_move_reads(mut self) {
+        var pass = self.move_pass.take()!
+        if let start = pass.start.take() {
+            self.asked_chunks.begin_pass(start)
+        } else {
+            for i in 0..self.reads_waiting() {
+                let (k, level) = self.asked_chunks.pending_at(i)
+                self.note_move_ticket(mut pass.drained, k, level)
+            }
+            self.asked_chunks.drain_pass(mut pass.independent)
+        }
+        self.move_pass = some(pass)
     }
 
     pub fn after_move_load(mut self, before: mut MoveReads) {
-        var pass = self.move_pass.take()!
-        pass.observe(self.asked_chunks)
-        before.drained.retain(|t| not pass.independent.contains((t.0, t.1)))
-        self.asked_chunks.advance(mut before.cache, pass.start!)
+        let pass = self.move_pass.take()!
+        before.drained.extend(pass.drained)
+        before.independent.extend(pass.independent)
+        before.taken = before.independent.len()
+        before.cache = self.asked_chunks.end_pass(mut before.independent)
     }
 
     /// The chunks the server's thread's block reads asked for `FULL` among the `UNKNOWN` tickets
