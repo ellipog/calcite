@@ -227,8 +227,6 @@ fn tail_text(text: String, max_lines: usize) -> String {
 struct Server {
     proc: Child
     log: String
-    boot: Instant
-    clock_offset_ns: i64 = 0
     seq: i32 = 0
 }
 
@@ -237,27 +235,6 @@ impl Server {
         self.proc.kill()
         _ = self.proc.wait()
         die("{message}\nSee log: {self.log}")
-    }
-
-    fn elapsed_ns(self) -> i64 {
-        return i64.wrap(unsafe { Instant.now() }.nanos_since(self.boot))
-    }
-
-    fn server_ns(self) -> i64 {
-        return self.elapsed_ns() - self.clock_offset_ns
-    }
-
-    fn calibrate_clock(mut self, done_reply: String, done_rx: mut Regex) {
-        let now_ns = self.elapsed_ns()
-        for line in done_reply.lines() {
-            if let m = done_rx.captures(line.copy()) {
-                if let secs = f64.parse(m.get(1) ?? String("")) {
-                    let srv_ns = i64.saturate(secs * 1.0e9)
-                    self.clock_offset_ns = now_ns - srv_ns
-                    return
-                }
-            }
-        }
     }
 
     fn wait_for(mut self, key: String, timeout_ms: i64) -> String {
@@ -293,15 +270,13 @@ impl Server {
         return self.wait_for(key, CMD_TIMEOUT_MS)
     }
 
-    fn sprint_timed(mut self, ticks: i32) -> (String, f64, i64, i64) {
+    fn sprint_timed(mut self, ticks: i32) -> (String, f64) {
         self.send("tick sprint {ticks}")
         _ = self.wait_for(String("The game is sprinting"), CMD_TIMEOUT_MS)
         let t0 = unsafe { Instant.now() }
-        let start_srv_ns = self.server_ns()
         let reply = self.wait_for(String("Sprint completed"), CMD_TIMEOUT_MS)
-        let end_srv_ns = self.server_ns()
         let wall_ms = unsafe { Instant.now() }.secs_since(t0) * 1000.0
-        return (reply, wall_ms, start_srv_ns, end_srv_ns)
+        return (reply, wall_ms)
     }
 
     fn sprint(mut self, ticks: i32) -> String {
@@ -353,12 +328,11 @@ fn setup_server(server_path: String, is_jar: bool, java_bin: String, dir: String
         }
         Command.new(server_path.copy()).args(cargs)
     }
-    let boot = unsafe { Instant.now() }
     let proc = match cmd.dir(dir.copy()).timeout(PROC_TIMEOUT_MS).ends_with_this().stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
         ok(c) => c,
         err(e) => die("tnt: launching server {server_path}: {e}"),
     }
-    return Server { proc: proc, log: path.join(dir, "session.log"), boot: boot }
+    return Server { proc: proc, log: path.join(dir, "session.log") }
 }
 
 fn fill_expect(s: mut Server, command: String, expected_blocks: i32, strict: bool) {
@@ -785,12 +759,12 @@ struct TrialResult {
     outcome: ArenaOutcome
 }
 
-fn parse_tick_times_window(file_path: String, start_ns: i64, end_ns: i64, window_ticks: usize) -> (f64, f64, f64, f64, usize) {
+fn parse_tick_times_window(file_path: String, window_ticks: usize) -> (f64, f64, f64, f64, usize) {
     let text = match read_text(file_path.copy()) {
         ok(t) => t ?? die("tnt: empty --tick-times file: {file_path}"),
         err(e) => die("tnt: reading --tick-times file {file_path}: {e}"),
     }
-    var samples: List<(i64, f64)> = []
+    var samples: List<(i64, i64)> = []
     for line in text.lines() {
         let trimmed = line.trim()
         if trimmed.is_empty() or trimmed.starts_with("#") or trimmed.starts_with("tick") {
@@ -814,48 +788,57 @@ fn parse_tick_times_window(file_path: String, start_ns: i64, end_ns: i64, window
         }
         if cols.len() >= 2 {
             if let at = i64.parse(cols[0].copy()) {
-                if let ns = f64.parse(cols[1].copy()) {
-                    samples.push((at, ns / 1.0e6))
+                if let busy_ns = i64.parse(cols[1].copy()) {
+                    samples.push((at, busy_ns))
                 }
             }
         }
     }
-    if samples.is_empty() {
-        die("tnt: parsed 0 tick rows from --tick-times file: {file_path}")
+    if samples.len() < window_ticks {
+        die("tnt: parsed {samples.len()} tick rows (< {window_ticks}) from --tick-times file: {file_path}")
     }
-    // Select ticks whose server timestamp falls inside the timed sprint window (small clock-skew pad).
-    let pad_ns: i64 = 15000000
+    // Locate the final contiguous sprint run: frozen ticks sleep ~50 ms between ticks
+    // (`at[i] - at[i - 1] - busy[i - 1] >= 20 ms`), whereas `tick sprint` executes back-to-back.
+    let sleep_gap_ns: i64 = 20000000
+    var run_end: usize = 0
+    var found = false
+    var i = samples.len()
+    while i >= window_ticks {
+        // Check if `[i - window_ticks .. i)` is a back-to-back sprint run (zero sleep gaps inside),
+        // followed by either EOF or a frozen sleep gap at `i`.
+        let ends_at_gap = if i == samples.len() {
+            true
+        } else {
+            let (prev_at, prev_busy) = samples[i - 1]
+            let (next_at, _) = samples[i]
+            next_at - prev_at - prev_busy >= sleep_gap_ns
+        }
+        if ends_at_gap {
+            var contiguous = true
+            var j = i - window_ticks + 1
+            while j < i {
+                let (prev_at, prev_busy) = samples[j - 1]
+                let (cur_at, _) = samples[j]
+                if cur_at - prev_at - prev_busy >= sleep_gap_ns {
+                    contiguous = false
+                    break
+                }
+                j += 1
+            }
+            if contiguous {
+                run_end = i
+                found = true
+                break
+            }
+        }
+        i -= 1
+    }
+    if not found {
+        die("tnt: could not locate a contiguous {window_ticks}-tick sprint window in {file_path} (total rows={samples.len()})")
+    }
     var slice: List<f64> = []
-    for (at, busy_ms) in samples {
-        if at >= start_ns - pad_ns and at <= end_ns + pad_ns {
-            slice.push(busy_ms)
-        }
-    }
-    // If edge tolerance caught 1-2 surrounding frozen ticks, trim to the exact `window_ticks` with highest total window work.
-    if slice.len() > window_ticks {
-        var best_start: usize = 0
-        var best_sum = -1.0
-        var cur_sum = 0.0
-        var k: usize = 0
-        while k < slice.len() {
-            cur_sum += slice[k]
-            if k >= window_ticks {
-                cur_sum -= slice[k - window_ticks]
-            }
-            if k + 1 >= window_ticks and cur_sum > best_sum {
-                best_sum = cur_sum
-                best_start = k + 1 - window_ticks
-            }
-            k += 1
-        }
-        var trimmed_slice: List<f64> = []
-        for idx in best_start..(best_start + window_ticks) {
-            trimmed_slice.push(slice[idx])
-        }
-        slice = trimmed_slice
-    }
-    if slice.is_empty() {
-        die("tnt: no --tick-times rows matched timed sprint [{start_ns}..{end_ns}] in {file_path} (total rows={samples.len()})")
+    for idx in (run_end - window_ticks)..run_end {
+        slice.push(f64.nearest(samples[idx].1) / 1.0e6)
     }
     let s = sorted_f64(slice)
     let n = s.len()
@@ -912,7 +895,6 @@ pub fn main() {
     let java_bin = if is_jar { find_java(args.java.copy()) } else { String("") }
     let root_dir = prepare_dir(args.dir.copy())
 
-    var done_rx = make_regex(#"Done \(([0-9]+(?:\.[0-9]+)?)s\)!"#)
     var sprint_rx = make_regex(#"Sprint completed with (\d+) ticks per second, or ([0-9]+(?:\.[0-9]+)?) ms per tick"#)
     var pct_rx = make_regex(#"Percentiles: P50: ([0-9]+(?:\.[0-9]+)?)ms P95: ([0-9]+(?:\.[0-9]+)?)ms P99: ([0-9]+(?:\.[0-9]+)?)ms"#)
     var census_rx = make_regex(#"Test passed\. Count: (\d+)"#)
@@ -935,8 +917,7 @@ pub fn main() {
         let prof_enabled = args.profile and not is_jar and trial == 1
 
         var s = setup_server(args.server.copy(), is_jar, java_bin.copy(), tdir.copy(), args.port, tt_path.copy())
-        let done_out = s.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
-        s.calibrate_clock(done_out, mut done_rx)
+        _ = s.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
         let freeze_out = s.ask(String("tick freeze"))
         if not freeze_out.contains("frozen") {
             s.abort("tnt: tick freeze failed:\n{tail_text(freeze_out, 10)}")
@@ -974,7 +955,7 @@ pub fn main() {
             _ = s.ask(String("profile start --local"))
         }
 
-        let (reply, wall_ms, sprint_start_ns, sprint_end_ns) = s.sprint_timed(p.window_ticks)
+        let (reply, wall_ms) = s.sprint_timed(p.window_ticks)
         let (sprint_tps, sprint_mspt) = parse_sprint(mut s, reply, mut sprint_rx)
         let sprint_total_ms = sprint_mspt * f64(p.window_ticks)
 
@@ -1011,7 +992,7 @@ pub fn main() {
         var tt_max = 0.0
         var tt_n: usize = 0
         if not tt_path.is_empty() {
-            let (a, b, c, d, n) = parse_tick_times_window(tt_path, sprint_start_ns, sprint_end_ns, usize.wrap(p.window_ticks))
+            let (a, b, c, d, n) = parse_tick_times_window(tt_path, usize.wrap(p.window_ticks))
             tt_p50 = a
             tt_p95 = b
             tt_p99 = c
