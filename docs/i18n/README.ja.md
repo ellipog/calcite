@@ -38,6 +38,7 @@ Acta ボード：aaen-studios/calcite（[開く](https://acta.aaenz.no/aaen-stud
 ## ドキュメント
 
 - [Calcite の運用](../guide/README.md)：サーバーのビルドと起動、設定、プロキシ、コンソール、録画、ワールドの移行
+- [Docker とホスティングパネル](ja/docs/guide/docker.md)：Docker イメージ、Docker Compose、Pterodactyl と Pelican の egg
 - [開発計画](../PLAN.md)：フェーズ、タスク、ゲート
 - [設計判断ログ](../decisions.md)：確定したすべての決定事項とその理由
 - [チャンクの事前生成](../pregen.md)：Chunky 相当の組み込み `/pregen` コマンド
