@@ -28,7 +28,7 @@ import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag, unpack_root}
 import storage.world_gen.{WorldGenSettings}
 import test.support.hostile.{Client, Rig, Vanilla, answer, load_vanilla_data, named, open_linked, open_server, packet, stopped, with_registries}
-import test.support.plugin_fixture.{closed, fixture_dir, live_server, plugin_host, published, recorded_server, run_child}
+import test.support.plugin_fixture.{closed, fixture_dir, live_server, plugin_host, published, recorded_server, run_child, system_chats}
 import world.advancements.{Advancement, Advancements}
 import world.clocks.{Clocks}
 import world.digging.{Digging, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
@@ -831,10 +831,17 @@ fn rerolled_tables(base: Vanilla, checked: bool, kind: str) -> Vanilla {
     let later = #"{type:"minecraft:all_of",terms:[{type:"minecraft:random_chance",chance:1.0f},#{level}]}"#
     // A vanilla recipe unlock can match the same emerald even when both test criteria fail.
     var all = if kind == "vanilla" { base.advancements.value.all.copy() } else { List<Advancement>() }
-    let reward = if kind == "function" { String(#"function:"test:give""#) } else { "loot:{emerald}" }
+    let reward = if kind == "vanilla" or kind == "isolated" { "loot:{emerald}" } else { String(#"function:"test:give""#) }
     all.push(Advancement.of("test:wear", parse(#"{criteria:{wear:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_pickaxe"}}}},requirements:[["wear"]],rewards:{#{reward}}}"#)!))
     all.push(Advancement.of("test:never", parse(#"{criteria:{never:{trigger:"minecraft:inventory_changed",conditions:{player:#{never},items:[{items:"minecraft:emerald"}]}}},requirements:[["never"]]}"#)!))
-    all.push(Advancement.of("test:later", parse(#"{criteria:{later:{trigger:"minecraft:inventory_changed",conditions:{player:#{later},items:[{items:"minecraft:emerald"}]}}},requirements:[["later"]]}"#)!))
+    let slots = if kind == "queued" { #"slots:{occupied:3},"# } else { "" }
+    all.push(Advancement.of("test:later", parse(#"{criteria:{later:{trigger:"minecraft:inventory_changed",conditions:{#{slots}player:#{later},items:[{items:"minecraft:emerald"}]}}},requirements:[["later"]]}"#)!))
+    // The first emerald arrives with just the pickaxe. A reward function it queues
+    // cannot grant XP until the whole give (including the second stack) is done.
+    if kind == "clear" or kind == "queued" {
+        let first = if kind == "clear" { "experience:7" } else { #"function:"test:xp""# }
+        all.push(Advancement.of("test:first", parse(#"{criteria:{got:{trigger:"minecraft:inventory_changed",conditions:{slots:{occupied:2},items:[{items:"minecraft:emerald"}]}}},requirements:[["got"]],rewards:{#{first}}}"#)!))
+    }
     // With checked loot the function runs live after validation. Both inventory grants and
     // the sequence draw must precede the ore roll, but delivery must not draw or award twice.
     if kind == "function" {
@@ -853,6 +860,13 @@ fn rerolled_tables(base: Vanilla, checked: bool, kind: str) -> Vanilla {
     if kind == "function" {
         v.world.functions.files.push((Identifier.parse("test:give")!, "give @s minecraft:emerald 65\nfunction test:more\nrandom roll 0..1"))
         v.world.functions.files.push((Identifier.parse("test:more")!, "item replace entity @s hotbar.3 with minecraft:gold_ingot\nrandom value 0..1 minecraft:blocks/diamond_ore"))
+    } else if kind == "reset" {
+        v.world.functions.files.push((Identifier.parse("test:give")!, "random reset test:dice 0 false true\nrandom roll 0..1 test:dice"))
+    } else if kind == "clear" {
+        v.world.functions.files.push((Identifier.parse("test:give")!, "clear @s minecraft:stone\ngive @s minecraft:emerald"))
+    } else if kind == "queued" {
+        v.world.functions.files.push((Identifier.parse("test:give")!, "give @s minecraft:emerald 65"))
+        v.world.functions.files.push((Identifier.parse("test:xp")!, "experience add @s 7 points"))
     }
     v.advancements = Shared(Advancements.made(all, mut lines))
     v.world.advancements = some(v.advancements.copy())
@@ -873,6 +887,7 @@ fn rerolled(rig: mut Rig, listening: bool, kind: str) -> (String, String, List<S
     rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe")
     rig.console("setblock 0 -60 -2 minecraft:diamond_ore")
     if kind == "function" { rig.console("random reset minecraft:blocks/diamond_ore 0 false true") }
+    if kind == "clear" { rig.console("item replace entity Steve hotbar.2 with minecraft:stone") }
     rig.tick()
     let tool = answer(mut rig, "data get entity Steve SelectedItem")
     _ = notices(mut rig)
@@ -892,8 +907,10 @@ fn rerolled(rig: mut Rig, listening: bool, kind: str) -> (String, String, List<S
     rig.console("tp Steve -0.5 -60 0.5")
     rig.accept_pending(client)
     rig.clients[client].heard.clear()
+    _ = rig.server.take_logs()
     dig(mut rig, client, 0, START_DESTROY_BLOCK, 2, -2)
-    if kind == "function" { assert(chats(rig, client) == 1, "random roll must be announced once") }
+    if kind == "function" or kind == "reset" { assert(chats(rig, client) == 1, "random roll must be announced once") }
+    let announced = system_chats(rig.server.take_logs())
     let report = notices(mut rig)
     let drops = lying(mut rig)
     let xp = ore_xp(mut rig)
@@ -911,6 +928,19 @@ fn rerolled(rig: mut Rig, listening: bool, kind: str) -> (String, String, List<S
         assert(answer(mut rig, "execute if entity @a[name=Steve,nbt=\{XpTotal:7\}]").contains("Test passed"), "function XP")
         if not drops.contains("minecraft:diamond") { errors.push("function dropped {drops}") }
         sequence = answer(mut rig, "random value 0..1000000 minecraft:blocks/diamond_ore")
+    } else if kind == "reset" {
+        assert(announced.len() == 1, "roll: {announced}")
+        sequence = "{announced} {answer(mut rig, "random value 0..1000000 test:dice")}"
+    } else if kind == "queued" or kind == "clear" {
+        assert(not inventory.contains("minecraft:stone"), inventory)
+        if kind == "queued" {
+            assert(inventory.contains("count: 64, Slot: 1b, id: \"minecraft:emerald\""), inventory)
+            assert(inventory.contains("count: 1, Slot: 2b, id: \"minecraft:emerald\""), inventory)
+        } else {
+            assert(inventory.contains("count: 1, Slot: 1b, id: \"minecraft:emerald\""), inventory)
+        }
+        let first = answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:first=true\},nbt=\{XpTotal:7\}]")
+        assert(first.contains("Test passed"), "{kind}: first stack grant: {first}")
     } else {
         assert(inventory.contains("count: 1, Slot: 1b, id: \"minecraft:emerald\""), inventory)
     }

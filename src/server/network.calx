@@ -497,6 +497,7 @@ struct StagedGrant {
     changed: List<(usize, LootGrants)> = List<(usize, LootGrants)>()
     unlocked: List<(usize, List<StagedGrant>)> = List<(usize, List<StagedGrant>)>()
     commands: List<RewardCommand> = List<RewardCommand>()
+    queued: bool = false
 }
 
 // A checked roll commits progress and random streams before the reward function runs.
@@ -504,7 +505,7 @@ struct StagedGrant {
 struct RewardCommand {
     function: usize
     line: usize
-    sample: i32? = none
+    random_result: i32? = none
     menus: Deque<MenuGrants> = Deque<MenuGrants>()
 }
 
@@ -3778,6 +3779,8 @@ pub struct Network {
     // place, all let go once it's done.
     queue_running: bool = false
     reward_commands: List<List<RewardCommand>> = List<List<RewardCommand>>()
+    // Functions scheduled by the projected command, like queue_new in the live queue.
+    preview_new: List<(usize, usize)>? = none
     queue_overflow: bool = false
     queue: List<QueueEntry> = List<QueueEntry>()
     queue_new: List<QueueEntry> = List<QueueEntry>()
@@ -22520,7 +22523,7 @@ impl Network {
                 }
             }
             if let name = rewards.function {
-                self.preview_reward_function(mut con, name, mut grant.commands)
+                self.preview_reward_function(mut con, name, mut grant)
             }
             staged.grants.push(grant)
         }
@@ -22530,15 +22533,19 @@ impl Network {
     // Project unconditional self rewards onto the same temporary player as
     // reward loot. Never run the command queue here: commands may change the
     // world or send packets, neither of which a rejected roll can undo.
-    fn preview_reward_function(mut self, con: mut Connection, name: String, commands: mut List<RewardCommand>) {
-        // in_context queues a nested grant behind the current command.
+    fn preview_reward_function(mut self, con: mut Connection, name: String, grant: mut StagedGrant) {
         if self.queue_running { return }
         let id = match Identifier.parse(name) {
             ok(value) => value,
             err(_) => return,
         }
         let root = self.library_function(id) else return
-        var left = self.world.game_rules.value_of("max_command_sequence_length") ?? 65536
+        if let pending = mut self.preview_new {
+            pending.push((root, 0usize))
+            grant.queued = true
+            return
+        }
+        var left = max(1, self.world.game_rules.value_of("max_command_sequence_length") ?? 65536)
         var calls: List<(usize, usize)> = [(root, 0usize)]
         while let (f, start) = calls.pop() {
             if self.functions[f].is_macro() { continue }
@@ -22557,9 +22564,12 @@ impl Network {
                     Parsed.Return(_) => break,
                     // Dynamic control flow can change which lines execute.
                     Parsed.Execute(_, _) => return,
+                    Parsed.RandomReset(sequence, salted) => {
+                        command.random_result = self.reset_sequences(con.player.dim, sequence, salted)
+                    },
                     Parsed.Random(range, _, sequence) => {
                         if let ok(value) = self.random_sample(con.player.dim, range, sequence, true) {
-                            command.sample = some(value)
+                            command.random_result = some(value)
                         }
                     },
                     Parsed.Experience(action, who, amount, levels) => {
@@ -22569,20 +22579,44 @@ impl Network {
                     },
                     Parsed.Item(ItemAction.Set(how, ItemTarget.Entity(who), slots, from)) => {
                         if reward_self(who) {
+                            self.preview_new = some([])
                             self.preview_item_set(mut con, how, slots, from, mut command)
+                        }
+                    },
+                    Parsed.Clear(targets, test, most) => {
+                        let mine = if let who = targets { reward_self(who) } else { true }
+                        if mine and most != 0 {
+                            if let shared = self.levels[con.player.dim].world_loot() {
+                                self.preview_new = some([])
+                                var missing = List<String>()
+                                var menu = MenuGrants { preview: true }
+                                _ = self.clear_inventory(mut con, shared.value, test, most, mut missing, mut menu)
+                                command.menus.push_last(MenuGrants { slots: menu.slots })
+                            }
                         }
                     },
                     Parsed.Give(who, input, count) => {
                         if reward_self(who) {
+                            self.preview_new = some([])
                             self.preview_give(mut con, input, count, mut command)
                         }
                     },
                     _ => {},
                 }
-                if command.sample != none or not command.menus.is_empty() {
-                    commands.push(command)
+                if command.random_result != none or not command.menus.is_empty() {
+                    grant.commands.push(command)
                 }
                 left -= 1
+                // in_context queues nested rewards after the entire command, not
+                // between its menu broadcasts. They precede the next function line.
+                if let added = self.preview_new.take() {
+                    if not added.is_empty() {
+                        calls.push((f, i + 1))
+                        var pending = added
+                        push_new_commands(mut calls, mut pending)
+                        break
+                    }
+                }
             }
         }
     }
@@ -87025,7 +87059,10 @@ impl Network {
         sender.level = GAMEMASTERS
         sender.silent = true
         if let grant = rolled {
-            if not grant.commands.is_empty() {
+            if grant.queued and not self.reward_commands.is_empty() {
+                // Nested calls share their outer function's ordered command results.
+                sender.reward_line = some((self.reward_commands.len() - 1, f, 0usize))
+            } else if not grant.commands.is_empty() {
                 sender.reward_line = some((self.reward_commands.len(), f, 0usize))
                 var commands = grant.commands.copy()
                 commands.reverse()
@@ -88725,9 +88762,7 @@ impl Network {
 
     // `pushNewCommands`: what the entry running queued, in front of the rest, in its order.
     fn push_new(mut self) {
-        while let e = self.queue_new.pop() {
-            self.queue.push(e)
-        }
+        push_new_commands(mut self.queue, mut self.queue_new)
     }
 
     // `ExecutionContext.runCommandQueue` (D567): each entry from the front, what it queues put in
@@ -91901,7 +91936,7 @@ impl Network {
     // `MinecraftServer.getRandomSequence`, made from the world's seed where it isn't yet
     // (CAL-498).
     fn random_command(mut self, source: Source, range: Ints, roll: bool, sequence: Identifier?) -> i32 ! Failure {
-        let ready = if let command = self.reward_command(source) { command.sample } else { none }
+        let ready = if let command = self.reward_command(source) { command.random_result } else { none }
         let value = if let n = ready { n } else { try self.random_sample(source.dim, range, sequence, false) }
         if roll {
             let least = range.min ?? i32.MIN
@@ -91961,17 +91996,26 @@ impl Network {
     // given, giving 1; or, `none`, every sequence forgotten, after the defaults are set to those
     // given, giving how many there were.
     fn random_reset_command(mut self, source: Source, name: Identifier?, salted: (i32, bool, bool)?) -> i32 {
-        let d = source.dim
-        self.sequences_to(d)
-        let world_seed = self.levels[d].world_seed
-        var lent = self.levels[d].sequences.take() else {
-            self.levels[d].unimplemented(String("Random sequences where a level hasn't them"))
+        let ready = if let command = self.reward_command(source) { command.random_result } else { none }
+        let result = ready ?? self.reset_sequences(source.dim, name, salted) else {
+            self.levels[source.dim].unimplemented(String("Random sequences where a level hasn't them"))
             return 0
         }
+        let message = match name {
+            some(n) => Component.translatable_args(String("commands.random.reset.success"), [Argument.Text(Component.literal(n.to_string()))]),
+            none => Component.translatable_args(String("commands.random.reset.all.success"), [Argument.Number(Tag.Int(result))]),
+        }
+        self.success(source, message, false)
+        return result
+    }
+
+    fn reset_sequences(mut self, d: usize, name: Identifier?, salted: (i32, bool, bool)?) -> i32? {
+        self.sequences_to(d)
+        let world_seed = self.levels[d].world_seed
+        var lent = self.levels[d].sequences.take() else return none
         var s = lent.kept.take() else {
             self.levels[d].sequences = some(lent)
-            self.levels[d].unimplemented(String("Random sequences where a level hasn't them"))
-            return 0
+            return none
         }
         var result = 1
         match name {
@@ -91990,12 +92034,7 @@ impl Network {
         }
         lent.kept = some(s)
         self.levels[d].sequences = some(lent)
-        let message = match name {
-            some(n) => Component.translatable_args(String("commands.random.reset.success"), [Argument.Text(Component.literal(n.to_string()))]),
-            none => Component.translatable_args(String("commands.random.reset.all.success"), [Argument.Number(Tag.Int(result))]),
-        }
-        self.success(source, message, false)
-        return result
+        return some(result)
     }
 
     // `gamemode`, as `GameModeCommand.setMode`: each player named, or the one running it, put in
@@ -99162,6 +99201,7 @@ impl Network {
         }
         let shared = self.levels[source.dim].world_loot() else fail Failure.alone(Component.literal(cmd_cant_test_items(self.active_cmd_locale)))
         let counting = most == 0
+        var menus = if let command = self.reward_command(source) { command.menus } else { Deque<MenuGrants>() }
         var found: List<(Component, i32)> = []
         var missing = List<String>()
         for slot in who {
@@ -99169,72 +99209,8 @@ impl Network {
                 continue
             }
             var con = self.connections[slot].take() else continue
-            let selected = con.player.selected
-            var count: i32 = 0
-            let ids: List<i32> = [100, 101, 102, 103, 99, 105, 106]
-            var order = List<i32>()
-            for i in 0..36 {
-                order.push(i)
-            }
-            for id in ids {
-                order.push(id)
-            }
-            for id in order {
-                let stack = con.player.inventory.slot(id, selected)
-                let (taken, left) = clear_or_count(shared.value, test, stack.copy(), most - count, counting, mut missing)
-                if taken > 0 and not counting {
-                    con.player.inventory.set_slot(id, selected, left)
-                }
-                count += taken
-            }
-            for i in 0..con.player.inventory.crafting.len() {
-                let stack = con.player.inventory.crafting[i].copy()
-                let (taken, left) = clear_or_count(shared.value, test, stack, most - count, counting, mut missing)
-                if taken > 0 and not counting {
-                    // A slot left empty is set so, `setItem`, which tells the menu at once,
-                    // `slotsChanged`, its result sent before the rest.
-                    let now_empty = left == none
-                    con.player.inventory.forget_pick(i + 1)
-                    con.player.inventory.crafting[i] = left
-                    if now_empty {
-                        var fx = List<Effect>()
-                        if let items = self.items.take() {
-                            let recipes = self.world.recipes.copy()
-                            let book = self.crafting_book(con)
-                            inventory_slots_changed(mut con.player.inventory, recipes, book, items, mut fx)
-                            self.items = some(items)
-                        }
-                        self.menu_effects(mut con, fx)
-                    }
-                }
-                count += taken
-            }
-            var carried = con.player.menu.carried.copy()
-            if let open = con.player.container {
-                carried = open.menu.carried.copy()
-            }
-            let (taken, left) = clear_or_count(shared.value, test, carried, most - count, counting, mut missing)
-            if taken > 0 and not counting {
-                if let lent = con.player.container.take() {
-                    var open = lent
-                    open.menu.set_carried_marked(left)
-                    con.player.container = some(open)
-                } else {
-                    con.player.menu.set_carried_marked(left)
-                }
-            }
-            count += taken
-            if not counting {
-                self.broadcast_menu(mut con)
-                var fx = List<Effect>()
-                if let items = self.items.take() {
-                    let recipes = self.world.recipes.copy()
-                    let book = self.crafting_book(con)
-                    inventory_slots_changed(mut con.player.inventory, recipes, book, items, mut fx)
-                    self.items = some(items)
-                }
-                self.menu_effects(mut con, fx)
-            }
+            var menu = menus.pop_first() ?? MenuGrants()
+            let count = self.clear_inventory(mut con, shared.value, test, most, mut missing, mut menu)
             self.connections[slot] = some(con)
             found.push((self.name_of(slot), count))
         }
@@ -99258,6 +99234,71 @@ impl Network {
         }
         self.success(source, message, true)
         return total
+    }
+
+    fn clear_inventory(mut self, con: mut Connection, loot: Loot, test: ItemTest, most: i32, missing: mut List<String>, menu: mut MenuGrants) -> i32 {
+        let counting = most == 0
+        let selected = con.player.selected
+        var count: i32 = 0
+        let ids: List<i32> = [100, 101, 102, 103, 99, 105, 106]
+        var order = List<i32>()
+        for i in 0..36 {
+            order.push(i)
+        }
+        for id in ids {
+            order.push(id)
+        }
+        for id in order {
+            let stack = con.player.inventory.slot(id, selected)
+            let (taken, left) = clear_or_count(loot, test, stack, most - count, counting, mut missing)
+            if taken > 0 and not counting {
+                con.player.inventory.set_slot(id, selected, left)
+            }
+            count += taken
+        }
+        for i in 0..con.player.inventory.crafting.len() {
+            let stack = con.player.inventory.crafting[i].copy()
+            let (taken, left) = clear_or_count(loot, test, stack, most - count, counting, mut missing)
+            if taken > 0 and not counting {
+                // Emptying a crafting slot updates the result before the other slots.
+                let now_empty = left == none
+                con.player.inventory.forget_pick(i + 1)
+                con.player.inventory.crafting[i] = left
+                if now_empty { self.clear_grid_changed(mut con, menu.preview) }
+            }
+            count += taken
+        }
+        var carried = con.player.menu.carried.copy()
+        if let open = con.player.container {
+            carried = open.menu.carried.copy()
+        }
+        let (taken, left) = clear_or_count(loot, test, carried, most - count, counting, mut missing)
+        if taken > 0 and not counting {
+            if let lent = con.player.container.take() {
+                var open = lent
+                open.menu.set_carried_marked(left)
+                con.player.container = some(open)
+            } else {
+                con.player.menu.set_carried_marked(left)
+            }
+        }
+        count += taken
+        if not counting {
+            self.menu_changes(mut con, mut menu)
+            self.clear_grid_changed(mut con, menu.preview)
+        }
+        return count
+    }
+
+    fn clear_grid_changed(mut self, con: mut Connection, preview: bool) {
+        var fx = List<Effect>()
+        if let items = self.items.take() {
+            let recipes = self.world.recipes.copy()
+            let book = self.crafting_book(con)
+            inventory_slots_changed(mut con.player.inventory, recipes, book, items, mut fx)
+            self.items = some(items)
+        }
+        if not preview { self.menu_effects(mut con, fx) }
     }
 
     // `locate structure` (D600), searching better than `LocateCommand.locateStructure`: for the
@@ -123553,6 +123594,10 @@ fn no_such_slot(which: str, name: String?) -> Component {
         return Component.translatable("commands.item.{which}.no_such_slot", [Component.literal(n.copy())])
     }
     return Component.translatable("commands.item.{which}.no_such_slot.unnamed", [])
+}
+
+fn push_new_commands<T>(queue: mut List<T>, pending: mut List<T>) {
+    while let entry = pending.pop() { queue.push(entry) }
 }
 
 fn reward_self(who: Selector) -> bool {
