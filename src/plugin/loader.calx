@@ -28,8 +28,8 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, LOG_LEVEL_WARN, STATUS_OK}
-import plugin.async_io.{IoTape}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
 import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
@@ -295,7 +295,7 @@ impl ProviderFrame {
         b.plugin = b.permissions!
         let input = permission_input(player, node)
         var services = unsafe { services_at(b.services) }
-        let token = services.value.begin(p.manifest.id, SCOPE_REGION, some(b.region), false, input)
+        let token = services.value.begin(p.manifest.id, SCOPE_REGION, some(b.region), false, input, some(b.region_player))
         unsafe { _ = services.into_ptr() }
         b.service_ctx = token.raw
         let claim = AbiHandle.make(HANDLE_PROVIDER, b.plugin, 1)
@@ -646,7 +646,7 @@ impl PluginHost {
     fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
-        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS)
+        host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS) | (1u64 << FEATURE_ASYNC_IO)
         let (found, unreadable) = discover(host.settings.dir.copy())
         if before_packs and not found.is_empty() {
             host.bindings = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
@@ -1477,7 +1477,7 @@ impl PluginHost {
         let region: u32? = if scope == SCOPE_REGION { some(self.bindings.region) } else { none }
         var token: CtxToken? = none
         if let s = mut self.services {
-            token = some(s.value.begin(id, scope, region, load, input))
+            token = some(s.value.begin(id, scope, region, load, input, some(self.bindings.region_player)))
         }
         let t = token else return none
         self.bindings.services = self.services_at
@@ -1598,15 +1598,50 @@ impl PluginHost {
 
     fn bind_target(mut self, id: Uuid) -> bool {
         let raw = self.present.get(id) else return false
+        return self.bind_session(raw)
+    }
+
+    fn bind_session(mut self, raw: u64) -> bool {
         let directory = self.bindings.online.copy() else return true
         for p in directory.value {
             if p.info.player == raw {
+                self.bindings.region_player = raw
                 self.bindings.region = p.region
                 self.bindings.region_world = p.info.world
                 return true
             }
         }
         return false
+    }
+
+    pub fn cut_io<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
+        if let s = mut self.services { return s.value.cut(mut tape) }
+        return []
+    }
+
+    pub fn complete_io(mut self, c: Completion) {
+        let i = self.find(c.plugin) else return
+        if not self.plugins[i].enabled { return }
+        // A previous callback in this same batch can cancel the operation.
+        if let s = mut self.services {
+            if s.value.io.owned(c.plugin, c.op) != STATUS_OK { return }
+            s.value.deliver(c)
+        } else { return }
+        if let player = c.player {
+            // A departed session still gets its result, but no local player access.
+            _ = self.bind_session(player)
+        }
+        let scope = if c.player == none { SCOPE_GLOBAL } else { SCOPE_REGION }
+        var input = List<u8>()
+        put_u64_le(mut input, c.op)
+        _ = self.call(i, "async", scope, Budget.Tick, CALL_KIND_ASYNC, u64(c.callback), input)
+        self.clear_region()
+    }
+
+    pub fn clear_region(mut self) {
+        self.bindings.region_player = 0
+        self.bindings.region = 0
+        self.bindings.region_world = 0
     }
 
     fn deliver(mut self, d: own Delivery) {
@@ -1624,8 +1659,7 @@ impl PluginHost {
             _ => return,
         }
         _ = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
-        self.bindings.region = 0
-        self.bindings.region_world = 0
+        self.clear_region()
     }
 
     fn fire(mut self, f: Firing) {
@@ -1639,8 +1673,7 @@ impl PluginHost {
             _ => return,
         }
         _ = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
-        self.bindings.region = 0
-        self.bindings.region_world = 0
+        self.clear_region()
     }
 
     fn route_mail(mut self, world: Snapshot) {
@@ -1688,6 +1721,7 @@ impl PluginHost {
         var tape = LiveInputs {}
         self.start_service_tick(tick, tick, now_ms)
         self.publish_services(world, mut tape)
+        for c in self.cut_io(mut tape) { self.complete_io(c) }
         self.packet_services()
         self.global_services(tick, tick, now_ms, world)
         self.world_services(world)
