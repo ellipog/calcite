@@ -1961,6 +1961,25 @@ fn run_self_tests(dir_arg: String, server_arg: String, eula_arg: String, port_ar
     println("PASS: bench/tnt --self-test (19 parser/sprint/filename cases + 34 Anvil saved-world verifier cases [3 accept + 31 reject]{live_msg})")
 }
 
+// `execute if function` runs the fill and continues to `tick sprint` in one console command.
+// Keep `tick` on the console source: the functions only have permission level 2.
+fn write_replacement_pack(dir: String) {
+    let pack = path.join(dir, "world/datapacks/live")
+    let functions = path.join(pack.copy(), "data/live/function")
+    make_dir_all(functions.copy())!
+    write_file(path.join(pack, "pack.mcmeta"), String(#"{"pack":{"description":"Sprint replacement","min_format":129,"max_format":129}}"#))
+    write_file(path.join(functions.copy(), "fill.mcfunction"), String(#"
+        scoreboard players set #blocks live 0
+        execute store result score #fill live run time query gametime
+        execute store result score #blocks live run fill 0 10 0 15 41 15 minecraft:stone
+        return 1
+        "#))
+    write_file(path.join(functions, "clock.mcfunction"), String(#"
+        execute store result score #now live run time query gametime
+        return 1
+        "#))
+}
+
 // Review 6 Medium 3, Review 7 Medium 3 & Review 8 Medium 3 live server regressions:
 // 1. Mid-sprint `stop` closes `#sprint-end:1` before writing `--tick-times`.
 // 2. Mid-sprint replacement under verified 8,192-block same-tick `fill` load cleanly splits distinct
@@ -1993,6 +2012,7 @@ fn run_live_marker_self_tests(root: String, server_path: String, eula_path: Stri
     let d_repl = path.join(root.copy(), "live-replace")
     make_dir(d_repl.copy())!
     copy(eula_path, path.join(d_repl.copy(), "eula.txt"))!
+    write_replacement_pack(d_repl.copy())
     let tt_repl = path.join(d_repl.copy(), "tick_times.txt")
     var s2 = setup_server(server_path, false, String(""), d_repl, port, tt_repl.copy(), String(""))
     _ = s2.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
@@ -2001,21 +2021,37 @@ fn run_live_marker_self_tests(root: String, server_path: String, eula_path: Stri
     _ = s2.sprint(30)
     let loaded_out = s2.ask(String("execute if loaded 0 0 0"))
     st_check(loaded_out.contains("Test passed"), "live-replace chunk (0,0) not loaded after forceload:\n{tail_text(loaded_out, 5)}")
-    // Start a long sprint (sprint #2), confirm it is ticking, then replace it in the same tick as a heavy fill.
+    _ = s2.ask(String("scoreboard objectives add live dummy"))
     s2.send(String("tick sprint 1000000"))
     _ = s2.wait_for(String("The game is sprinting"), CMD_TIMEOUT_MS)
-    _ = s2.ask(String("say live_replace_phase1"))
-    s2.send(String("fill 0 10 0 15 41 15 minecraft:stone"))
-    s2.send(String("tick sprint 5"))
-    let repl_out = s2.wait_for(String("Sprint completed with"), CMD_TIMEOUT_MS)
-    let after_out = s2.ask(String("say live_replace_after_loaded"))
-    let combined_repl = "{repl_out}\n{after_out}"
-    st_check(combined_repl.contains("Successfully filled 8192 block"), "live-replace expected `Successfully filled 8192 block` during replacement tick, got:\n{tail_text(combined_repl, 10)}")
-    st_check(combined_repl.contains("The game is sprinting"), "live-replace missing replacement sprint start ack:\n{tail_text(combined_repl, 10)}")
+
+    // Negative control: waiting for the fill's reply forces the replacement into a later tick.
+    // Verify the load and time advance so a missing function or failed fill cannot pass.
+    let replace = "if function live:clock if score #blocks live matches 8192 if score #fill live = #now live run tick sprint 5"
+    _ = s2.ask(String("function live:fill"))
+    let delayed = s2.ask("execute {replace}")
+    let later = s2.ask(String("execute if score #blocks live matches 8192 if score #fill live < #now live"))
+    if delayed.contains("The game is sprinting") or not later.contains("Test passed") {
+        s2.abort("tnt --self-test FAIL: expected a delayed replacement to be rejected after filling 8192 blocks:\n{delayed}\n{later}")
+    }
+    fill_expect(mut s2, String("fill 0 10 0 15 41 15 minecraft:air"), 8192, true)
+
+    // The same gate now requires the complete fill in the replacement command's own game tick.
+    let repl_out = s2.ask("execute if function live:fill {replace}")
+    if not repl_out.contains("The game is sprinting") {
+        s2.abort("tnt --self-test FAIL: no same-tick 8192-block replacement sprint:\n{tail_text(repl_out, 10)}")
+    }
+    if not repl_out.contains("Sprint completed with") {
+        _ = s2.wait_for(String("Sprint completed with"), CMD_TIMEOUT_MS)
+    }
     // Follow with a normal non-replacement sprint (sprint #4) with a real 1-TNT blast so reported
     // sprint_total_ms is strictly positive on every machine, and verify full strict sum reconciliation.
+    let frozen = s2.ask(String("tick freeze"))
+    st_check(frozen.contains("The game is frozen"), "live-replace freeze failed:\n{tail_text(frozen, 5)}")
     let sum_out = s2.ask(String(#"summon minecraft:tnt 8.5 42.5 8.5 {fuse:2s}"#))
     st_check(sum_out.contains("Summoned new"), "live-replace TNT summon failed:\n{tail_text(sum_out, 5)}")
+    let pre_items = query_count(mut s2, mut census_rx, "@e[type=minecraft:item]")
+    st_check(pre_items == 0, "live-replace expected 0 items before sprint #4, got {pre_items}")
     let pre_tnt = query_count(mut s2, mut census_rx, "@e[type=minecraft:tnt]")
     st_check(pre_tnt == 1, "live-replace expected 1 primed TNT before sprint #4, got {pre_tnt}")
     let (norm_out, _) = s2.sprint_timed(10)
@@ -2033,7 +2069,7 @@ fn run_live_marker_self_tests(root: String, server_path: String, eula_path: Stri
     }
     st_check(repl_sprints.len() == 4usize, "live-replace expected 4 separate closed sprints, got {repl_sprints.len()}")
     st_check(repl_sprints[0].len() == 30usize, "live-replace settle sprint #1 expected 30 ticks, got {repl_sprints[0].len()}")
-    st_check(repl_sprints[1].len() >= 1usize, "live-replace interrupted sprint #2 expected >=1 ticks, got {repl_sprints[1].len()}")
+    st_check(repl_sprints[1].len() >= 1usize and repl_sprints[1].len() < 1000000usize, "live-replace expected sprint #2 to be interrupted, got {repl_sprints[1].len()} ticks")
     st_check(repl_sprints[2].len() == 5usize, "live-replace loaded replacement sprint #3 expected exact 5 ticks, got {repl_sprints[2].len()}")
     st_check(repl_sprints[3].len() == 10usize, "live-replace normal sprint #4 expected exact 10 ticks, got {repl_sprints[3].len()}")
     match parse_tick_times_text(repl_text, 10usize, norm_total_ms, 4usize, String("live-replace-final-normal")) {
