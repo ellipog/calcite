@@ -1,0 +1,454 @@
+module plugin.value_codec
+
+import json.gson.{exact_long}
+import json.tree.{Json}
+import nbt.tag.{Accounter, DEFAULT_QUOTA, Tag}
+import protocol.wire.{DecodeError, Reader, Writer}
+import resources.identifier.{Identifier}
+
+// Unit and empty records consume no bytes. Bound their expansion across the
+// entire value, not per list: nested lists can share a very small wire payload.
+const MAX_EMPTY_VALUES: usize = 16384
+
+fn integer(input: Json, low: i64, high: i64) -> i64 ! String {
+    let Json.Number(text) = input else fail "expected an integer"
+    let n = exact_long(text) else fail "not a signed integer: {text}"
+    if n < low or n > high {
+        fail "{text} outside {low}..{high}"
+    }
+    return n
+}
+
+fn int_array(input: Json, size: usize) -> Tag ! String {
+    let Json.Array(values) = input else fail "expected an integer array"
+    if values.len() != size {
+        fail "expected {size} integers"
+    }
+    var out = List<i32>()
+    for value in values {
+        out.push(i32.wrap(try integer(value, i64(i32.MIN), i64(i32.MAX))))
+    }
+    return Tag.IntArray(out)
+}
+
+// End terminates a compound and can only describe an empty list, never an element.
+// Check the whole saved tag, including fields a record skips on the wire.
+fn check_nbt(tag: Tag) ! String {
+    match tag {
+        Tag.End => fail "an NBT end tag isn't a value",
+        Tag.Compound(fields) => {
+            for (_, child) in fields {
+                try check_nbt(child)
+            }
+        },
+        Tag.List(items) => {
+            for item in items {
+                try check_nbt(item)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// A value's shape on the wire and in NBT, which a custom data component type, particle,
+/// recipe serializer or argument type gives for its values (`DataComponentType`'s
+/// `StreamCodec` and `Codec`). In a definition it's a string, `"int"` and so on, or a compound,
+/// `{type: "list", of: ...}`, `{type: "optional", of: ...}` or `{type: "record", fields: [{name,
+/// type}, ...]}`. An optional is only a record's field, which NBT leaves out when it's empty.
+pub enum Codec {
+    Unit
+    Bool
+    Byte
+    Short
+    Int
+    Long
+    Float
+    Double
+    VarInt
+    VarLong
+    Str
+    Id
+    Nbt
+    Uuid
+    BlockPos
+    List(Box<Codec>)
+    Optional(Box<Codec>)
+    Record(List<(String, Codec)>)
+}
+
+impl Codec {
+    /// The shape `tag` gives, or why it isn't one.
+    pub fn parse(tag: Tag) -> Codec ! String {
+        match tag {
+            Tag.Str(name) => return try simple_codec(name),
+            Tag.Compound(m) => {
+                let kind = try str_key(m, "type")
+                if kind == "list" or kind == "optional" {
+                    if not m.contains("of") {
+                        fail "a {kind} codec has no `of`"
+                    }
+                    let inner = try Codec.parse(m["of"])
+                    return if kind == "list" { Codec.List(Box(inner)) } else { Codec.Optional(Box(inner)) }
+                }
+                if kind == "record" {
+                    if not m.contains("fields") {
+                        fail "a record codec has no `fields`"
+                    }
+                    let Tag.List(fields) = m["fields"] else fail "a record codec's `fields` isn't a list"
+                    var out = List<(String, Codec)>()
+                    for f in fields {
+                        let Tag.Compound(fm) = f else fail "a record's field isn't a compound"
+                        let name = try str_key(fm, "name")
+                        if not fm.contains("type") {
+                            fail "the record field {name} has no `type`"
+                        }
+                        for (seen, _) in out {
+                            if seen == name {
+                                fail "the record has two fields named {name}"
+                            }
+                        }
+                        out.push((name, try Codec.parse(fm["type"])))
+                    }
+                    return Codec.Record(out)
+                }
+                return try simple_codec(kind)
+            },
+            _ => fail "a codec is a string or a compound, not {tag.type_name()}",
+        }
+    }
+
+    /// Plain JSON has no numeric widths. Assign them before the usual save and wire checks.
+    pub fn from_json(self, input: Json) -> Tag ! String {
+        match self {
+            Codec.Byte => return Tag.Byte(i8.wrap(try integer(input, -128, 127))),
+            Codec.Short => return Tag.Short(i16.wrap(try integer(input, -32768, 32767))),
+            Codec.Int | Codec.VarInt => return Tag.Int(i32.wrap(try integer(input, i64(i32.MIN), i64(i32.MAX)))),
+            Codec.Long | Codec.VarLong => return Tag.Long(try integer(input, i64.MIN, i64.MAX)),
+            Codec.Float => {
+                let Json.Number(text) = input else fail "expected a float"
+                let n = f32.parse(text) else fail "invalid float: {text}"
+                if not n.is_finite() {
+                    fail "float out of range: {text}"
+                }
+                return Tag.Float(n)
+            },
+            Codec.Double => {
+                let Json.Number(text) = input else fail "expected a double"
+                let n = f64.parse(text) else fail "invalid double: {text}"
+                if not n.is_finite() {
+                    fail "double out of range: {text}"
+                }
+                return Tag.Double(n)
+            },
+            Codec.Bool => {
+                let Json.Bool(b) = input else fail "expected a boolean"
+                return Tag.Byte(if b { 1 } else { 0 })
+            },
+            Codec.Uuid => return try int_array(input, 4),
+            Codec.BlockPos => return try int_array(input, 3),
+            Codec.Optional(of) => return try of.value.from_json(input),
+            Codec.List(of) => {
+                let Json.Array(values) = input else fail "expected a list"
+                var out = List<Tag>()
+                for value in values {
+                    out.push(try of.value.from_json(value))
+                }
+                return Tag.List(out)
+            },
+            Codec.Record(fields) => {
+                let Json.Object(members) = input else fail "expected a record"
+                var out = JavaHashMap<String, Tag>()
+                for member in members {
+                    var known = false
+                    for (name, shape) in fields {
+                        if member.key == name {
+                            out.insert(name.copy(), try shape.from_json(member.value))
+                            known = true
+                            break
+                        }
+                    }
+                    if not known {
+                        out.insert(member.key.copy(), Tag.from_json(member.value))
+                    }
+                }
+                return Tag.Compound(out)
+            },
+            _ => return Tag.from_json(input),
+        }
+    }
+
+    /// Writes `tag`, a value of this shape as NBT holds it, as the wire carries it, or says why
+    /// it isn't one.
+    pub fn write(self, tag: Tag, w: mut Writer) ! String {
+        var remaining = MAX_EMPTY_VALUES
+        try self.write_value(tag, mut w, mut remaining)
+    }
+
+    fn write_value(self, tag: Tag, w: mut Writer, remaining: mut usize) ! String {
+        let start = w.len()
+        match self {
+            Codec.Unit => {},
+            Codec.Bool => {
+                let v = tag.number_bool() else fail "not a bool: {tag.to_snbt()}"
+                w.bool(v)
+            },
+            Codec.Byte => {
+                let Tag.Byte(v) = tag else fail "not a byte: {tag.to_snbt()}"
+                w.i8(v)
+            },
+            Codec.Short => {
+                let Tag.Short(v) = tag else fail "not a short: {tag.to_snbt()}"
+                w.i16(v)
+            },
+            Codec.Int => {
+                let Tag.Int(v) = tag else fail "not an int: {tag.to_snbt()}"
+                w.i32(v)
+            },
+            Codec.VarInt => {
+                let Tag.Int(v) = tag else fail "not an int: {tag.to_snbt()}"
+                w.varint(v)
+            },
+            Codec.Long => {
+                let Tag.Long(v) = tag else fail "not a long: {tag.to_snbt()}"
+                w.i64(v)
+            },
+            Codec.VarLong => {
+                let Tag.Long(v) = tag else fail "not a long: {tag.to_snbt()}"
+                w.varlong(v)
+            },
+            Codec.Float => {
+                let Tag.Float(v) = tag else fail "not a float: {tag.to_snbt()}"
+                w.f32(v)
+            },
+            Codec.Double => {
+                let Tag.Double(v) = tag else fail "not a double: {tag.to_snbt()}"
+                w.f64(v)
+            },
+            Codec.Str => {
+                let Tag.Str(v) = tag else fail "not a string: {tag.to_snbt()}"
+                w.string(v, 32767)
+            },
+            Codec.Id => {
+                let Tag.Str(v) = tag else fail "not an ID: {tag.to_snbt()}"
+                let id = try Identifier.parse(v)
+                w.string(id.to_string(), 32767)
+            },
+            Codec.Nbt => {
+                if let Tag.End = tag {
+                    fail "an NBT end tag isn't a value"
+                }
+                w.nbt(tag)
+            },
+            Codec.Uuid => {
+                let Tag.IntArray(v) = tag else fail "not a UUID: {tag.to_snbt()}"
+                if v.len() != 4 {
+                    fail "a UUID has 4 ints, not {v.len()}"
+                }
+                for x in v {
+                    w.i32(x)
+                }
+            },
+            Codec.BlockPos => {
+                let Tag.IntArray(v) = tag else fail "not a block position: {tag.to_snbt()}"
+                if v.len() != 3 {
+                    fail "a block position has 3 ints, not {v.len()}"
+                }
+                w.i64(try pack_pos(v[0], v[1], v[2]))
+            },
+            Codec.List(of) => {
+                let Tag.List(items) = tag else fail "not a list: {tag.to_snbt()}"
+                w.count_at_most(items.len(), usize.wrap(i32.MAX))
+                for item in items {
+                    try of.value.write_value(item, mut w, mut remaining)
+                }
+            },
+            Codec.Optional(of) => {
+                // A value that's there; a field that isn't is written by its record.
+                w.bool(true)
+                try of.value.write_value(tag, mut w, mut remaining)
+            },
+            Codec.Record(fields) => {
+                let Tag.Compound(m) = tag else fail "not a compound: {tag.to_snbt()}"
+                for (name, codec) in fields {
+                    match codec {
+                        Codec.Optional(_) => if not m.contains(name) {
+                            w.bool(false)
+                            continue
+                        },
+                        _ => if not m.contains(name) {
+                            fail "no field {name} in {tag.to_snbt()}"
+                        },
+                    }
+                    try codec.write_value(m[name], mut w, mut remaining)
+                }
+            },
+        }
+        if w.len() == start {
+            if remaining == 0 {
+                fail "too many zero-width values"
+            }
+            remaining -= 1
+        }
+    }
+
+    /// Reads a value of this shape off the wire, as NBT holds it, or says why it doesn't read.
+    pub fn read(self, r: mut Reader) -> Tag ! DecodeError {
+        var remaining = MAX_EMPTY_VALUES
+        return try self.read_value(mut r, mut remaining)
+    }
+
+    fn read_value(self, r: mut Reader, remaining: mut usize) -> Tag ! DecodeError {
+        let start = r.position()
+        let value = match self {
+            Codec.Unit => Tag.Compound(JavaHashMap<String, Tag>()),
+            Codec.Bool => Tag.Byte(if (try r.bool()) { 1 } else { 0 }),
+            Codec.Byte => Tag.Byte(try r.i8()),
+            Codec.Short => Tag.Short(try r.i16()),
+            Codec.Int => Tag.Int(try r.i32()),
+            Codec.VarInt => Tag.Int(try r.varint()),
+            Codec.Long => Tag.Long(try r.i64()),
+            Codec.VarLong => Tag.Long(try r.varlong()),
+            Codec.Float => Tag.Float(try r.f32()),
+            Codec.Double => Tag.Double(try r.f64()),
+            Codec.Str => Tag.Str(try r.string(32767)),
+            Codec.Id => {
+                let text = try r.string(32767)
+                match Identifier.parse(text) {
+                    ok(id) => Tag.Str(id.to_string()),
+                    err(e) => fail DecodeError { message: e },
+                }
+            },
+            Codec.Nbt => {
+                let tag = try r.nbt(Accounter.with_quota(DEFAULT_QUOTA))
+                if let Tag.End = tag {
+                    fail DecodeError { message: "an NBT end tag isn't a value" }
+                }
+                tag
+            },
+            Codec.Uuid => {
+                var v = List<i32>()
+                for _ in 0..4 {
+                    v.push(try r.i32())
+                }
+                Tag.IntArray(v)
+            },
+            Codec.BlockPos => {
+                let packed = try r.i64()
+                Tag.IntArray([i32.wrap(packed >> 38), i32.wrap((packed << 52) >> 52), i32.wrap((packed << 26) >> 38)])
+            },
+            Codec.List(of) => {
+                let n = try r.varint()
+                if n < 0 or (usize.wrap(n) > r.left() and usize.wrap(n) > remaining) {
+                    fail DecodeError { message: "invalid list length {n}" }
+                }
+                var items = List<Tag>()
+                for _ in 0..n {
+                    items.push(try of.value.read_value(mut r, mut remaining))
+                }
+                Tag.List(items)
+            },
+            Codec.Optional(of) => {
+                if not (try r.bool()) {
+                    fail DecodeError { message: "an optional value that isn't there has no value" }
+                }
+                try of.value.read_value(mut r, mut remaining)
+            },
+            Codec.Record(fields) => {
+                var m = JavaHashMap<String, Tag>()
+                for (name, codec) in fields {
+                    match codec {
+                        Codec.Optional(of) => {
+                            if try r.bool() {
+                                m.insert(name.copy(), try of.value.read_value(mut r, mut remaining))
+                            }
+                        },
+                        _ => m.insert(name.copy(), try codec.read_value(mut r, mut remaining)),
+                    }
+                }
+                Tag.Compound(m)
+            },
+        }
+        if r.position() == start {
+            if remaining == 0 {
+                fail DecodeError { message: "too many zero-width values" }
+            }
+            remaining -= 1
+        }
+        return value
+    }
+
+    fn has_nbt(self) -> bool {
+        return match self {
+            Codec.Nbt => true,
+            Codec.List(of) => of.value.has_nbt(),
+            Codec.Optional(of) => of.value.has_nbt(),
+            Codec.Record(fields) => fields.any(|field| field.1.has_nbt()),
+            _ => false,
+        }
+    }
+
+    /// Check saved values before accepting them, not on each send to a recipient.
+    pub fn check(self, tag: Tag, synced: bool = true) ! String {
+        try check_nbt(tag)
+        var w = Writer.new()
+        try self.write(tag, mut w)
+        if let problem = w.problem() {
+            fail problem
+        }
+        // NBT charges decoded objects, not encoded bytes. Use the wire reader so
+        // each NBT field gets its own quota, even in lists and optional records.
+        if synced and self.has_nbt() {
+            var r = Reader.new(w.into_bytes())
+            if let err(e) = self.read(mut r) {
+                fail e.message
+            }
+        }
+    }
+}
+
+/// A custom data component type: `codec`, its value's shape on the wire and in NBT; `persistent`
+/// (default true), whether a stack's saved with it; `synced` (default true), whether clients are
+/// sent it.
+pub struct ComponentDef {
+    pub codec: Codec
+    pub persistent: bool = true
+    pub synced: bool = true
+}
+
+pub fn str_key(m: JavaHashMap<String, Tag>, key: str) -> String ! String {
+    if not m.contains(key) {
+        fail "no {key}"
+    }
+    let Tag.Str(v) = m[key] else fail "{key} isn't a string"
+    return v.copy()
+}
+
+fn simple_codec(name: String) -> Codec ! String {
+    return match name {
+        "unit" => Codec.Unit,
+        "bool" => Codec.Bool,
+        "byte" => Codec.Byte,
+        "short" => Codec.Short,
+        "int" => Codec.Int,
+        "long" => Codec.Long,
+        "float" => Codec.Float,
+        "double" => Codec.Double,
+        "varint" => Codec.VarInt,
+        "varlong" => Codec.VarLong,
+        "string" => Codec.Str,
+        "id" => Codec.Id,
+        "nbt" => Codec.Nbt,
+        "uuid" => Codec.Uuid,
+        "block_pos" => Codec.BlockPos,
+        _ => fail "{name} isn't a codec",
+    }
+}
+
+// A block position as `BlockPos.asLong` packs it: x in the top 26 bits, z in the next 26, y in
+// the low 12.
+fn pack_pos(x: i32, y: i32, z: i32) -> i64 ! String {
+    if x < -33554432 or x > 33554431 or z < -33554432 or z > 33554431 or y < -2048 or y > 2047 {
+        fail "block position out of range: {x}, {y}, {z}"
+    }
+    return ((i64(x) & 0x3FFFFFF) << 38) | ((i64(z) & 0x3FFFFFF) << 12) | (i64(y) & 0xFFF)
+}

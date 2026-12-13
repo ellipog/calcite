@@ -16,17 +16,21 @@
 /// a brushable block being brushed sends the side it was brushed from in its chunk's packet (CAL-747).
 module test.block_entity_updates
 
-import nbt.tag.{Tag}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag}
+import plugin.value_codec.{Codec, ComponentDef}
 import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight}
 import protocol.wire.{Reader}
 import registry.builtin.{builtin_entries, builtin_names}
-import registry.registries.{Registries}
+import registry.components.{ItemCodecs}
+import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
 import server.log.{Entry}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest, SavedTick}
+import storage.world.{gzipped, read_gzipped}
 import world.block_entity_updates.{block_entity_ids, block_entity_infos, block_entity_map, holds_anything, kept_packed, kind_of, load_static, ordered_block_entity_map, place_of, pos_from_tag, put_all_waiting, saved_block_entities, slots_dropped, update_tag}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
@@ -43,9 +47,9 @@ fn check(got: bool, what: str) {
 }
 
 // A block entity of `kind` at x, y, z, as a chunk saves it, with `own_data` its own data.
-fn saved(kind: str, x: i32, y: i32, z: i32, own_data: JavaHashMap<String, Tag>) -> Tag {
+fn saved(kind: String, x: i32, y: i32, z: i32, own_data: JavaHashMap<String, Tag>) -> Tag {
     var m = own_data.copy()
-    m.insert(String("id"), Tag.Str(String(kind)))
+    m.insert(String("id"), Tag.Str(kind.copy()))
     m.insert(String("x"), Tag.Int(x))
     m.insert(String("y"), Tag.Int(y))
     m.insert(String("z"), Tag.Int(z))
@@ -62,21 +66,21 @@ fn tags() {
         Tag.Compound(m) => m.copy(),
         _ => panic("not a compound"),
     }
-    let s = update_tag(String("minecraft:sign"), sign_tag, false)
+    let s = update_tag(String("minecraft:sign"), sign_tag, false, none)
     check(s.len() == 2 and s.contains("is_waxed") and s.contains("front_text"), "a sign's update tag isn't its own data")
-    let b = update_tag(String("minecraft:banner"), sign_tag, false)
+    let b = update_tag(String("minecraft:banner"), sign_tag, false, none)
     check(b.len() == 3 and b.contains("components"), "a banner's update tag hasn't its components")
-    check(update_tag(String("minecraft:chest"), sign_tag, false).is_empty(), "a chest has an update tag")
+    check(update_tag(String("minecraft:chest"), sign_tag, false, none).is_empty(), "a chest has an update tag")
     var spawner = JavaHashMap<String, Tag>()
     spawner.insert(String("Delay"), Tag.Short(20))
     spawner.insert(String("SpawnPotentials"), Tag.List(List<Tag>()))
-    let sp = update_tag(String("minecraft:mob_spawner"), spawner, false)
+    let sp = update_tag(String("minecraft:mob_spawner"), spawner, false, none)
     check(sp.len() == 1 and sp.contains("Delay"), "a spawner's update tag has its spawn potentials")
     var trial = JavaHashMap<String, Tag>()
     trial.insert(String("next_mob_spawns_at"), Tag.Long(40))
     trial.insert(String("total_mobs_spawned"), Tag.Int(0))
-    check(update_tag(String("minecraft:trial_spawner"), trial, false).is_empty(), "an inactive trial spawner sends when its next mob spawns")
-    let active = update_tag(String("minecraft:trial_spawner"), trial, true)
+    check(update_tag(String("minecraft:trial_spawner"), trial, false, none).is_empty(), "an inactive trial spawner sends when its next mob spawns")
+    let active = update_tag(String("minecraft:trial_spawner"), trial, true, none)
     check(active.len() == 1 and active.contains("next_mob_spawns_at"), "an active trial spawner doesn't send when its next mob spawns")
     println("ok tags")
 }
@@ -100,7 +104,7 @@ fn three(waxed: i8, twice: bool) -> List<Tag> {
 fn infos() {
     let ids = block_entity_ids()
     check(ids.get(String("minecraft:chest")) == some(1) and ids.get(String("minecraft:sign")) == some(7), "the block entity types' IDs")
-    let got = block_entity_infos(block_entity_map(three(0, false)), Set<i64>(), Map<i64, i32>(), ids)
+    let got = block_entity_infos(block_entity_map(three(0, false)), Set<i64>(), Map<i64, i32>(), ids, none)
     check(got.len() == 3, "a block entity wasn't sent")
     // A brushable block being brushed sends the side it was first brushed from, and its item
     // (CAL-747); one not being brushed only its item.
@@ -112,7 +116,7 @@ fn infos() {
     let brushed: List<Tag> = [saved("minecraft:brushable_block", 2, 64, 3, item.copy()), saved("minecraft:brushable_block", 4, 64, 5, item.copy())]
     var hits = Map<i64, i32>()
     hits.insert(BlockPos { x: 4, y: 64, z: 5 }.pack(), 3)
-    let brushed_infos = block_entity_infos(block_entity_map(brushed), Set<i64>(), hits, ids)
+    let brushed_infos = block_entity_infos(block_entity_map(brushed), Set<i64>(), hits, ids, none)
     check(brushed_infos.len() == 2, "a brushable block wasn't sent")
     for info in brushed_infos {
         let Tag.Compound(data) = info.data.copy() ?? Tag.End else panic("a brushable block sent nothing")
@@ -286,6 +290,62 @@ fn sent(level: mut Level) -> List<BlockEntityInfo> {
     _ = r.varint()!
     let p = ClientboundLevelChunkWithLight.read(mut r)!
     return p.chunk.block_entities.copy()
+}
+
+fn synced_updates() {
+    var ext = ItemExtensions()
+    ext.components.insert("test:local", ComponentDef { codec: Codec.Int, synced: false })
+    ext.components.insert("test:hidden", ComponentDef { codec: Codec.Int, synced: false })
+    ext.components.insert("test:speed", ComponentDef { codec: Codec.Int })
+    let regs = Shared(Registries { synced: [], builtin: builtin_registries(), item_extensions: some(Shared(ext)) })
+    let f = facts()
+    var level = flat_level(f)
+    level.shared_items = some(Shared(ItemCodecs.new(regs)))
+    let patch = #"{"test:local":8,"test:speed":9,"minecraft:custom_data":{components:{"test:local":42}}}"#
+    let stack = "\{id:\"minecraft:stone\",count:1,components:{patch}\}"
+    let slotted = "\{Slot:0b,id:\"minecraft:stone\",count:1,components:\{\"!test:hidden\":\{\},\"minecraft:use_remainder\":{stack},\"test:speed\":10\}\}"
+    let text = "\{text:\"stone\",hover_event:\{action:\"show_item\",id:\"minecraft:stone\",components:{patch}\}\}"
+    var expected = Map<u8, Tag>()
+    var x = 1
+    for (block, kind, fields) in [
+        ("oak_shelf", "shelf", "\{Items:[{slotted}],align_items_to_bottom:1b\}"),
+        ("campfire", "campfire", "\{Items:[{slotted}]\}"),
+        ("suspicious_sand", "brushable_block", "\{item:{stack}\}"),
+        ("decorated_pot", "decorated_pot", "\{item:{stack},sherds:\{back:{stack}\}\}"),
+        ("vault", "vault", "\{shared_data:\{display_item:{stack}\}\}"),
+        ("oak_sign", "sign", "\{front_text:\{messages:[{text}]\},back_text:\{filtered_messages:[{text}]\}\}"),
+        ("white_banner", "banner", "\{CustomName:{text},components:{patch}\}"),
+        ("beacon", "beacon", "\{CustomName:{text},lock:\{components:{patch}\}\}"),
+        ("player_head", "skull", "\{custom_name:{text}\}"),
+        ("test_instance_block", "test_instance_block", "\{data:\{error_message:{text}\},errors:[\{pos:[1,2,3],text:{text}\}]\}"),
+    ] {
+        let state = named(f, block)
+        set(mut level, x, -60, 3, state, "block entity not placed")
+        let Tag.Compound(data) = parse(fields)! else panic("missing fields")
+        let original = saved("minecraft:{kind}", x, -60, 3, data)
+        level.put_block_entity_tag(x, -60, 3, original.copy())
+        let want = parse(fields.replace("\"test:local\":8,", "").replace("\"!test:hidden\":\{\},", ""))!
+        let packet = level.block_entity_update(x, -60, 3, state) else panic("no update for {kind}")
+        check(packet.tag.java_equals(want), "live block entity leaked a local component or lost synced data")
+        expected.insert(u8.wrap(x * 16 + 3), want)
+        var acc = Accounter.unlimited()
+        let restored = Tag.Compound(read_gzipped(gzipped(level.saved_block_entity(x, -60, 3)!), mut acc)!)
+        check(restored.java_equals(original), "saved block entity changed")
+        level.put_block_entity_tag(x, -60, 3, restored)
+        x += 1
+    }
+    let chunk = sent(mut level)
+    check(chunk.len() == expected.len(), "missing block entity in initial chunk")
+    for entry in chunk {
+        let update = entry.data else panic("missing update")
+        check(update.java_equals(expected[entry.packed_xz]), "initial chunk differs from live update")
+    }
+    let command = "\{CustomName:{text},LastOutput:{text}\}"
+    let Tag.Compound(output) = parse(command)! else panic("command fields")
+    level.put_block_entity_tag(x, -60, 3, saved("minecraft:command_block", x, -60, 3, output))
+    check(level.custom_only_packet(x, -60, 3)!.tag.java_equals(parse(command.replace("\"test:local\":8,", ""))!), "command block output")
+    let Tag.Compound(spawn) = parse("\{SpawnData:\{entity:{stack}\}\}")! else panic("spawn fields")
+    check(update_tag("minecraft:mob_spawner", spawn, false, level.shared_items) == spawn, "opaque spawn data changed")
 }
 
 // What the level reported isn't in Calcite yet, one line each.
@@ -675,6 +735,7 @@ pub fn main() {
     map_ordered()
     infos()
     saving()
+    synced_updates()
     kept()
     kept_for_another()
     weathered()
