@@ -139,6 +139,8 @@ pub struct EventCall {
     // The event's ID, for its fields, and whether the handler can change them: all but `observe`.
     pub event: u32 = 0
     pub mutable: bool = false
+    // Only while the drop list still comes from the server, not a plugin.
+    pub break_frame: Shared<Tag>? = none
 }
 
 pub enum PlayerChange {
@@ -229,6 +231,7 @@ pub struct Effects {
     pub cancelled: bool? = none
     // One checked event snapshot for the whole invocation, including same-priority handlers.
     pub event_input: List<u8> = []
+    pub break_frame: Shared<Tag>? = none
     pub touched: List<String> = []
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
@@ -263,11 +266,39 @@ fn checked_drops(tag: Tag, bindings: Bindings, event: u32) -> Tag ! i32 {
     return Tag.List(drops)
 }
 
-fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> List<u8> ! i32 {
+fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, bindings: Bindings) -> (List<u8>, Shared<Tag>?) ! i32 {
     let info = event_field(call.event, name) else fail STATUS_NOT_FOUND
     if not info.mutable or not call.mutable { fail STATUS_DENIED }
     if value.len() > MAX_PAYLOAD or (value.is_empty() and not info.optional) { fail STATUS_BAD_ARGUMENT }
     var fields = JavaHashMap<String, Tag>()
+    if let original = call.break_frame {
+        // A spill repeats stack data for every split. Don't decode that server
+        // snapshot with the guest quota, or copy a list we're about to replace.
+        let Tag.Compound(m) = original.value else fail STATUS_BAD_LAYOUT
+        let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+        if name == "xp" {
+            // The only other mutable field is a fixed-width Int. Replacing it
+            // cannot grow the frame or its depth. Charge the whole result below.
+            if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
+            if input.len() > EFFECT_BYTES { fail STATUS_BUDGET_EXCEEDED }
+            fields = m.copy()
+            fields.insert(name.copy(), tag)
+            let frame = Shared(Tag.Compound(fields))
+            var bytes = List<u8>()
+            if let err(_) = frame.value.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
+            if bytes.len() != input.len() { fail STATUS_BAD_ARGUMENT }
+            return (bytes, some(frame))
+        }
+        if name != "drops" or not m.contains(name) { fail STATUS_BAD_ARGUMENT }
+        if tag.java_equals(m[name]) { return (input.copy(), call.break_frame.copy()) }
+        for (key, kept) in m {
+            if key != name { fields.insert(key.copy(), kept.copy()) }
+        }
+        fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
+        // Once the spill has been replaced, the ordinary guest frame limits
+        // cover the complete event, including later edits in this invocation.
+        return (try frame_event(fields), none)
+    }
     if not input.is_empty() {
         let ok(Tag.Compound(m)) = component_tag(input) else fail STATUS_BAD_LAYOUT
         fields = m
@@ -281,14 +312,14 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
         } else if info.ty == "list:item" {
             // An unchanged spill keeps its own spawn semantics, even when it
             // contains a broken tool that cannot be spawned as a replacement.
-            if call.event == EVENT_BLOCK_BREAK and fields.contains(name) and tag.java_equals(fields[name]) { return input.copy() }
+            if call.event == EVENT_BLOCK_BREAK and fields.contains(name) and tag.java_equals(fields[name]) { return (input.copy(), none) }
             fields.insert(name.copy(), try checked_drops(tag, bindings, call.event))
         } else {
             if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
             fields.insert(name.copy(), tag)
         }
     }
-    return try frame_event(fields)
+    return (try frame_event(fields), none)
 }
 
 /// Check the exact input a handler will read, including the surrounding
@@ -572,6 +603,11 @@ impl CoreState {
         }
         self.effect_left -= EFFECT_OVERHEAD + bytes
         return true
+    }
+
+    fn event(self) -> EventCall? {
+        let b = self.bindings else return none
+        return b.event.copy()
     }
 
     fn changes(mut self) -> Box<Effects> {
@@ -1358,7 +1394,7 @@ impl HostV1 for CoreHost {
 
     fn event_cancel(mut self, ctx: CtxToken, cancelled: bool) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.bindings?.event else {
+        let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
@@ -1370,7 +1406,7 @@ impl HostV1 for CoreHost {
 
     fn event_cancelled(mut self, ctx: CtxToken) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.bindings?.event else {
+        let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
@@ -1381,11 +1417,11 @@ impl HostV1 for CoreHost {
 
     fn event_set_field(mut self, ctx: CtxToken, field: String, value: List<u8>) -> i32 {
         var s = unsafe { state_at(self.state) }
-        let call = s.value.bindings?.event else {
+        let call = s.value.event() else {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
-        let framed = match changed_event(call, field, value, s.value.input, s.value.bindings!) {
+        let (framed, frame) = match changed_event(call, field, value, s.value.input, s.value.bindings!) {
             ok(bytes) => bytes,
             err(status) => {
                 unsafe { _ = s.into_ptr() }
@@ -1394,8 +1430,12 @@ impl HostV1 for CoreHost {
         }
         if not s.value.reserve(field.len() + value.len().max(framed.len())) { return exhausted(s) }
         s.value.input = framed.copy()
+        if let b = mut s.value.bindings {
+            if let event = mut b.event { event.break_frame = frame.copy() }
+        }
         var e = s.value.changes()
         e.value.event_input = framed
+        e.value.break_frame = frame
         if not e.value.touched.contains(field) { e.value.touched.push(field.copy()) }
         return leave(s, e, STATUS_OK)
     }

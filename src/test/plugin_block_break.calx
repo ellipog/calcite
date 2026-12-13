@@ -72,6 +72,36 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(state) = e.fields["state"] else fail AbiError { code: -1 }
     let Tag.List(drops) = e.fields["drops"] else fail AbiError { code: -1 }
     let Tag.Int(xp) = e.fields["xp"] else fail AbiError { code: -1 }
+    if pos[2] == -3 {
+        var total = 0
+        for drop in drops {
+            let Tag.Compound(item) = drop else fail AbiError { code: -1 }
+            let Tag.Int(count) = item["count"] else fail AbiError { code: -1 }
+            let Tag.Compound(parts) = item["components"] else fail AbiError { code: -1 }
+            let Tag.Compound(data) = parts["minecraft:custom_data"] else fail AbiError { code: -1 }
+            let Tag.ByteArray(blob) = data["blob"] else fail AbiError { code: -1 }
+            if blob.len() != 32768 or count > 30 { fail AbiError { code: -1 } }
+            total += count
+        }
+        if total != 1728 or drops.len() < 81 { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "spill {drops.len()}")
+        if pos[0] == -1 {
+            // Even a write-back is subject to the plugin payload limit.
+            if let err(reason) = ctx.event_set_field("drops", to_bytes(e.fields["drops"])) {
+                if reason.code != STATUS_BAD_ARGUMENT { fail reason }
+            } else { fail AbiError { code: -1 } }
+            try ctx.event_set_field("xp", to_bytes(Tag.Int(xp)))
+        } else if pos[0] == 0 {
+            try ctx.event_set_field("xp", to_bytes(Tag.Int(3)))
+        } else if pos[0] > 0 {
+            try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+            if pos[0] == 2 {
+                try ctx.log(LOG_LEVEL_INFO, "cleared")
+                fail AbiError { code: -1 }
+            }
+        }
+        return
+    }
     if pos[2] == 6 {
         let at = try ctx.player_location(player)
         let url = held_url() else fail AbiError { code: -1 }
@@ -150,6 +180,11 @@ pub fn watch(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.List(drops) = e.fields["drops"] else fail AbiError { code: -1 }
     let Tag.Int(xp) = e.fields["xp"] else fail AbiError { code: -1 }
     let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[2] == -3 {
+        if let err(reason) = ctx.event_set_field("drops", to_bytes(Tag.List([]))) {
+            if reason.code != STATUS_DENIED { fail reason }
+        } else { fail AbiError { code: -1 } }
+    }
     if pos[0] == 1 and pos[2] == -2 and xp == 7 {
         let Tag.Compound(item) = drops[0] else fail AbiError { code: -1 }
         if item["id"] != Tag.String("minecraft:emerald") or item["count"] != Tag.Int(2) { fail AbiError { code: -1 } }
@@ -1279,6 +1314,44 @@ fn creative_pairs(rig: mut Rig) {
     }
 }
 
+// A valid sub-MiB chest becomes a multi-MiB event when the spill copies the
+// component into each split. Creative mode leaves only those splits.
+fn large_spills(rig: mut Rig, listening: bool) -> List<String> {
+    let client = rig.join("Steve")
+    rig.console("gamemode creative Steve")
+    let blob = "[B;{"1b,".repeat(32767)}1b]"
+    var results = List<String>()
+    for x in -2..3 {
+        rig.console("setblock {x} -60 -3 chest")
+        rig.console("item fill block {x} -60 -3 container.* with apple[custom_data=\{blob:{blob}\}] 64")
+        assert(answer(mut rig, "execute if items block {x} -60 -3 container.* apple").ends_with(": 1728"), "full chest {x}")
+        rig.server.reseed_levels(0, 1685)
+        rig.tick()
+        _ = notices(mut rig)
+        dig(mut rig, client, x, START_DESTROY_BLOCK, 10 + x, -3)
+        let lines = notices(mut rig)
+        let count = count_of(mut rig, "@e[type=minecraft:item]")
+        let xp = ore_xp(mut rig)
+        assert(answer(mut rig, "execute if block {x} -60 -3 air").contains("Test passed"), "break {x}")
+        let cleared = listening and x == 1
+        let expected = if listening and x == 0 { 3 } else { 0 }
+        let n = if count == "0" { 0 } else { i32.parse(count[(count.find(": ") ?? panic(count)) + 2..]) ?? panic(count) }
+        assert(xp == expected and (if cleared { n == 0 } else { n >= 81 }), "{x}: {lines}, items {count}, xp {xp}")
+        if listening {
+            assert(not lines.is_empty() and lines[0].starts_with("spill "), "{x}: {lines}")
+            var seen: List<String> = [if cleared { lines[0].copy() } else { "spill {n}" }]
+            if x == 2 { seen.extend(["cleared", "fault miner"]) }
+            seen.push("false {n} {expected}")
+            assert(lines == seen, "{x}: {lines}")
+        }
+        if x != 1 {
+            results.push(answer(mut rig, "execute as @e[type=item] run data get entity @s Item.count"))
+        }
+        remove_rewards(mut rig)
+    }
+    return results
+}
+
 fn exercise(dir: String) {
     var plain = live_server("{dir}/plain", [])
     let baseline = parity(mut plain, false)
@@ -1867,6 +1940,16 @@ pub fn darkness_cases(name: str, cases: List<(str, str, str)>) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_SPILL_DIR") {
+        var plain = live_server("{dir}/plain-spill", [])
+        let baseline = large_spills(mut plain, false)
+        stopped(mut plain)
+        var listening = live_server(dir, ["miner"])
+        let observed = large_spills(mut listening, true)
+        stopped(mut listening)
+        assert(observed == baseline, "large spill parity")
+        return
+    }
     if let dir = variable("CALCITE_UPDATES_DIR") {
         let v = context_tables()
         var plain = recorded_server("{dir}/plain-updates", [], v, "{dir}/plain-updates/world")
@@ -1890,6 +1973,7 @@ pub fn main() {
     }
     let dir = miner_dir()
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
+    run_child("plugin_block_break", "CALCITE_SPILL_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir.copy(), true)
     for (_, key) in guard_cases() {
         run_child("plugin_block_break", key, dir.copy(), true)
