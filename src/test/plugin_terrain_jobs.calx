@@ -765,7 +765,28 @@ fn spawn_retry(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<Terr
     }
 }
 
-fn read_before_retry(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: Shared<TerrainHook>, occupied: mut List<Heap>, x: i32) {
+// The generator settles two seconds after its last work. Renewing its
+// scheduler parks the decorated neighbours, which a flush writes. The full
+// center stays unsaved in the far holder.
+fn await_renewal(path: String, level: mut Level, net: Net, center: ChunkPos) {
+    let neighbour = ChunkPos { x: center.x + 1, z: center.z }
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "scheduler never renewed")
+        net.poll(100, mut events)
+        level.flush_saves()
+        var disk = RegionStorage.new(path.copy(), false)
+        var lines = List<Entry>()
+        let parked = disk.read_chunk(neighbour, mut lines)
+        let held = disk.read_chunk(center, mut lines)
+        disk.close()!
+        let ChunkRead.Absent = held else panic("ordinary result was saved before the retry")
+        if let ChunkRead.Stored(_) = parked { return }
+    }
+}
+
+fn read_before_retry(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: Shared<TerrainHook>, occupied: mut List<Heap>, x: i32, renew: bool = false) {
     let net = Net.new()!
     if x == 1 {
         // The origin still needs fresh neighbours, but has no standing
@@ -816,8 +837,12 @@ fn read_before_retry(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut 
             }
         }
         if read and level.waiting_terrain() {
-            // Far below the 256-want renewal threshold and the two-second idle timeout.
-            assert(unsafe { Instant.now() }.nanos_since(start) < 2000000000, "scheduler could have settled")
+            if renew {
+                await_renewal(dir, mut level, net, center)
+            } else {
+                // Far below the 256-want renewal threshold and the two-second idle timeout.
+                assert(unsafe { Instant.now() }.nanos_since(start) < 2000000000, "scheduler could have settled")
+            }
             level.dispatch()
             assert(level.terrain_pending() and not level.waiting_terrain(), "retry not admitted")
         }
@@ -825,7 +850,18 @@ fn read_before_retry(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut 
     host.collect_terrain()
     let calls = host.plugins[0].guard.calls - before
     assert(calls == (if x == 0 { 25u64 } else { 29u64 }) and not level.terrain_pending(), "unexpected terrain calls: {calls}")
+    if renew {
+        // The retry reused the holder's result. Neither it nor a substitute was saved.
+        level.flush_saves()
+        var disk = RegionStorage.new(dir.copy(), false)
+        var lines = List<Entry>()
+        let ChunkRead.Absent = disk.read_chunk(center, mut lines) else panic("the retry saved over the holder's result")
+        disk.close()!
+    }
     close_level(mut level, net)
+    if renew {
+        assert(reopened(dir, center, ctx).block(0, 304, 0) == 2, "closing lost the holder's provider result")
+    }
 }
 
 fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: Shared<TerrainHook>) {
@@ -837,6 +873,7 @@ fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     let (_, used) = memory()
     for _ in used..1023usize { occupied.push(Heap.new(1048576)) }
     for x in [0, 1] { read_before_retry("{dir}/read-{x}", flat, ctx, mut host, hook, mut occupied, x) }
+    read_before_retry("{dir}/renew-0", flat, ctx, mut host, hook, mut occupied, 0, renew: true)
     spawn_retry(dir, flat, ctx, hook, mut occupied)
     let serial = generate("{dir}/serial", flat, ctx, some(hook.copy()), 1)
     host.collect_terrain()
