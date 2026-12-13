@@ -838,9 +838,11 @@ fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, messag
 }
 
 fn deferred_join(host: mut PluginHost, player: OnlinePlayer, c: mut Connection) -> (u64, Component)? {
+    // A listener installed after the join still gets the callback, not another announcement.
+    let deferred = c.player.join_message != none
     let message = player_message(mut host, EVENT_PLAYER_JOIN, player, c.player.join_message.take()) else return none
     // Adoption has finished by the time the callback runs, even if it replaced the message.
-    if c.player.join_silent { return none }
+    if not deferred or c.player.join_silent { return none }
     return some((c.player.joined, message))
 }
 
@@ -18608,7 +18610,7 @@ impl Network {
         self.apply_player_changes(pending, slots)
     }
 
-    fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>) {
+    fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>, leaving: u64? = none) {
         for (owner, change) in pending {
             // Later callbacks already saw these accepted changes before any disabling fault.
             let projected = match change {
@@ -18619,7 +18621,7 @@ impl Network {
             }
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change) }
         }
-        self.apply_inventory_changes()
+        self.apply_inventory_changes(leaving)
         self.expire_player_changes(slots)
     }
 
@@ -18630,16 +18632,22 @@ impl Network {
 
     // A closing player still belongs to their region for this callback. Keep the
     // tick's frozen net directory and any outstanding join notifications intact.
-    fn quit_message(mut self, con: mut Connection, message: own Component) -> Component? {
+    fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
         if not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
+        let view = self.plugin_snapshot()
         let lent = self.lend_player(con)
         if not lent { return some(message) }
         let mine = con.conn.slot()
+        let leaving = plugin_player(con)
+        let id = player_id(con)
+        var during = view.copy()
+        if not view.online(id) { during.players.push((leaving, id, con.player.level)) }
+        self.publish_plugin_services(during)
         var slots = self.by_joining()
         if not slots.contains(mine) { slots.push(mine) }
         var joined = List<usize>()
         let (directory, snapshot) = self.player_directory(slots, false, mut joined, true, some(mine))
-        self.bind_player_inventories(directory.value)
+        self.bind_player_inventories(directory.value, some(leaving))
         var said = some(message)
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver {
@@ -18648,7 +18656,7 @@ impl Network {
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory.copy())
             for player in directory.value {
-                if player.info.player != plugin_player(con) { continue }
+                if player.info.player != leaving { continue }
                 said = player_message(mut d.host, EVENT_PLAYER_QUIT, player, said.take())
                 break
             }
@@ -18659,8 +18667,11 @@ impl Network {
             d.host.bindings.worlds = 0
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
+            let writes = d.host.finish_quit(view, id, leaving)
+            // A previous disconnect's snapshot predates any transfer to a survivor.
+            if writes or not pending.is_empty() or not d.host.inventory_changes.is_empty() { journal_fresh = false }
         }
-        self.apply_player_changes(pending, slots)
+        self.apply_player_changes(pending, slots, some(leaving))
         self.take_lent(mut con, lent)
         return said
     }
@@ -18718,12 +18729,12 @@ impl Network {
         return outcome
     }
 
-    fn bind_player_inventories(mut self, directory: List<OnlinePlayer>) {
+    fn bind_player_inventories(mut self, directory: List<OnlinePlayer>, leaving: u64? = none) {
         self.bind_plugin_items()
         var inventories = List<PlayerItems>()
         for p in directory {
             if p.removed { continue }
-            let slot = self.plugin_slot(p.info.player) else continue
+            let slot = self.plugin_slot(p.info.player, leaving) else continue
             let c = self.connections[slot] else continue
             inventories.push(plugin_items(p.info.player, c.player.inventory, c.player.selected))
         }
@@ -18739,8 +18750,8 @@ impl Network {
     }
 
     // Later callbacks already observed these writes, even if the plugin has since
-    // faulted. Commit only to the original live session, then sync its menu once.
-    fn apply_inventory_changes(mut self) {
+    // faulted. Commit only to the original session, then sync each live menu once.
+    fn apply_inventory_changes(mut self, leaving: u64? = none) {
         var pending = List<InventoryChange>()
         if let d = mut self.driver {
             pending = d.host.inventory_changes.copy()
@@ -18750,11 +18761,13 @@ impl Network {
         var changed = Map<usize, u64>()
         for change in pending {
             if change.slot >= PLAYER_SLOTS { continue }
-            let slot = self.plugin_slot(change.player) else continue
+            let slot = self.plugin_slot(change.player, leaving) else continue
             if let c = mut self.connections[slot] {
                 if c.player.removed { continue }
                 c.player.inventory.set_slot(player_slot_id(change.slot), c.player.selected, change.stack.copy())
             }
+            // The quit callback's changes go into the disconnect save, not onto the wire.
+            if leaving == some(change.player) { continue }
             if not changed.contains(slot) { touched.push(slot) }
             let mask = changed.get(slot) ?? 0u64
             changed.insert(slot, mask | (1u64 << u64(change.slot)))
@@ -18801,9 +18814,17 @@ impl Network {
     }
 
     fn publish_plugin_services(mut self, world: PluginSnapshot) {
+        var quitting = List<(Uuid, u64)>()
+        if self.plugins_listen(EVENT_PLAYER_QUIT) {
+            for slot in self.connections {
+                let c = slot else continue
+                if c.handled or c.phase != Phase.Play or c.carried.reconfiguring or c.profile == none { continue }
+                if c.closing or c.gone or c.listed_out { quitting.push((player_id(c), plugin_player(c))) }
+            }
+        }
         if let d = mut self.driver {
             d.host.service_clock(self.world.game_time, self.clock.unix_ms)
-            d.host.publish_services(world, mut self.link)
+            d.host.publish_services(world, mut self.link, quitting)
         }
     }
 
@@ -18868,11 +18889,12 @@ impl Network {
         return some(slot)
     }
 
-    fn plugin_slot(self, raw: u64) -> usize? {
+    fn plugin_slot(self, raw: u64, leaving: u64? = none) -> usize? {
         let slot = usize(AbiHandle { raw: raw }.index())
         if slot >= self.connections.len() { return none }
         let c = self.connections[slot] else return none
-        if not in_world(c) or c.closing or c.gone or plugin_player(c) != raw { return none }
+        if plugin_player(c) != raw { return none }
+        if leaving != some(raw) and (not in_world(c) or c.closing or c.gone) { return none }
         return some(slot)
     }
 
@@ -118338,7 +118360,7 @@ impl Network {
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
             let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-            if let said = self.quit_message(mut con, message) { self.broadcast_system(said, Look.Quiet) }
+            if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
         }
         if woken {
             self.stop_sleep_in_bed(mut con, true, false)
@@ -118530,7 +118552,7 @@ impl Network {
         let p = con.profile.copy() else return fresh
         let board_before = self.world.scoreboard.stamp()
         let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-        if let said = self.quit_message(mut con, message) { self.broadcast_system(said, Look.Quiet) }
+        if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
         con.player.stats.award_custom("leave_game", 1)
         let scored = con.player.stats.take_scored()
         for packet in self.scored_packets(p, scored) {
@@ -126175,6 +126197,38 @@ fn plugin_inventory_reload() {
     server.reload_packs(source, repository, ["vanilla"])
     assert(server.items!.stack(repair, false) != none, "reloaded item tag")
     assert(server.driver!.host.bindings.items!.value.stack(repair, false) == server.items!.stack(repair, false), "plugins use the reloaded item tags")
+}
+
+@test
+fn plugin_inventory_quit_session() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    var c = server.connections[slot].take()!
+    c.player.menu.sent_all(Slots { inv: c.player.inventory.copy() })
+    c.gone = true
+    let leaving = plugin_player(c)
+    server.connections[slot] = some(c)
+    let change = InventoryChange { player: leaving, slot: 0, stack: some(stack_of("minecraft:stone")) }
+    if let d = mut server.driver { d.host.inventory_changes.push(change.copy()) }
+    server.apply_inventory_changes()
+    assert(server.connections[slot]!.player.inventory.items[0] == none, "ordinary writes must reject a gone session")
+    if let d = mut server.driver { d.host.inventory_changes.push(change.copy()) }
+    server.apply_inventory_changes(some(leaving))
+    var next = server.connections[slot].take()!
+    assert(next.player.inventory.items[0] == change.stack)
+    assert(next.player.menu_state == 0, "quit write tried to sync the departed player's menu")
+    next.gone = false
+    next.accepted += 1
+    next.player.inventory = Inventory.empty()
+    server.connections[slot] = some(next)
+    let old = OnlinePlayer { info: DirectoryInfo { player: leaving }, name: "Alex" }
+    server.bind_player_inventories([old], some(leaving))
+    assert(server.driver!.host.bindings.inventories!.value.is_empty(), "quit exposed a replacement session")
+    if let d = mut server.driver { d.host.inventory_changes.push(change) }
+    server.apply_inventory_changes(some(leaving))
+    assert(server.connections[slot]!.player.inventory.items[0] == none, "quit write reached a replacement session")
 }
 
 @test
