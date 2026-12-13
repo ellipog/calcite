@@ -619,28 +619,62 @@ fn shriekers(rig: mut Rig, listening: bool) -> String {
     return answer(mut rig, "data get entity Steve SelectedItem")
 }
 
-fn darkness_tables() -> Vanilla {
+fn dark_cases() -> List<(str, str, str)> {
+    return [
+        ("direct", "CALCITE_DARK_DIR", "CALCITE_DARK_REPLAY_DIR"),
+        ("inventory", "CALCITE_DARK_INVENTORY", "CALCITE_DARK_REPLAY_INVENTORY"),
+        ("function", "CALCITE_DARK_FUNCTION", "CALCITE_DARK_REPLAY_FUNCTION"),
+        ("nearby", "CALCITE_DARK_NEARBY", "CALCITE_DARK_REPLAY_NEARBY"),
+    ]
+}
+
+fn darkness_draw(first: str, second: str) -> String {
+    return #"{random_sequence:"minecraft:blocks/diamond_ore",pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:#{first}"},{type:"minecraft:item",name:"minecraft:#{second}"}]}]}"#
+}
+
+fn darkness_tables(kind: str) -> Vanilla {
     let base = load_vanilla_data()
     var regs = base.registries.value.copy()
     let tables = regs.find_reloadable("loot_table")!
     let id = regs.reloadable[tables].id_named("minecraft:blocks/sculk_shrieker")!
     let level = #"{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:type_specific/player":{level:1}}}"#
     var bytes = List<u8>()
-    parse(#"{pools:[{rolls:1,condition:#{level},entries:[{type:"minecraft:item",name:"minecraft:apple"}]}]}"#)!.write_any(mut bytes)!
+    let block = if kind == "nearby" { darkness_draw("apple", "stick") } else { #"{pools:[{rolls:1,condition:#{level},entries:[{type:"minecraft:item",name:"minecraft:apple"}]}]}"# }
+    parse(block)!.write_any(mut bytes)!
     regs.reloadable[tables].contents[usize.wrap(id)] = bytes
-    let adv = parse(#"{criteria:{dark:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:darkness":{}}}}},requirements:[["dark"]],rewards:{experience:7}}"#)!
+    let reward = match kind {
+        "inventory" => String(#"loot:{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:emerald"}]}]}"#),
+        "function" => String(#"function:"test:dark_reward""#),
+        "nearby" => "loot:{darkness_draw("emerald", "diamond")}",
+        _ => String("experience:7"),
+    }
+    let adv = parse(#"{criteria:{dark:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:darkness":{}}}}},requirements:[["dark"]],rewards:{#{reward}}}"#)!
     var all = base.advancements.value.all.copy()
     all.push(Advancement.of("test:dark", adv))
+    if kind == "inventory" {
+        all.push(Advancement.of("test:green", parse(#"{criteria:{green:{trigger:"minecraft:inventory_changed",conditions:{items:[{items:"minecraft:emerald"}]}}},requirements:[["green"]],rewards:{experience:7}}"#)!))
+    }
     var lines = List<Entry>()
     var v = with_registries(base, regs)
+    if kind == "function" {
+        v.world.functions.files.push((Identifier.parse("test:dark_reward")!, "experience add @s 7 points"))
+    }
     v.advancements = Shared(Advancements.made(all, mut lines))
     v.world.advancements = some(v.advancements.copy())
     return v
 }
 
-// Darkness grants level one before the block rolls its own loot. Cancel,
-// retry the same block from the other side, then explicitly empty the drops.
-fn darkness_loot(rig: mut Rig, listening: bool) -> String {
+fn heard_count(heard: List<String>, packet_name: str) -> i32 {
+    var count = 0
+    for name in heard {
+        if name == packet_name { count += 1 }
+    }
+    return count
+}
+
+// Darkness grants level one or advances the block's random sequence before
+// its roll. Cancel, retry from the other side, then explicitly empty the drops.
+fn darkness_loot(rig: mut Rig, listening: bool, kind: str) -> String {
     rig.server.reseed_levels(0, 1685)
     let client = rig.join("Steve")
     rig.console("gamemode survival Steve")
@@ -650,14 +684,39 @@ fn darkness_loot(rig: mut Rig, listening: bool) -> String {
     rig.console("attribute Steve minecraft:block_break_speed base set 1024")
     rig.console("tp Steve 0.5 -60 0.5")
     rig.accept_pending(client)
+    let nearby = kind == "nearby"
+    let recipient = if nearby { "Alex" } else { "Steve" }
+    let item = if nearby { "stick" } else { "apple" }
+    let reset = "random reset minecraft:blocks/diamond_ore 0 false true"
+    let probe = "random value 0..1000000 minecraft:blocks/diamond_ore"
+    var next = String()
+    if nearby {
+        let other = rig.join("Alex")
+        rig.console("gamemode survival Alex")
+        rig.console("tp Alex 3.5 -60 0.5")
+        rig.accept_pending(other)
+        // Pregrant the miner. Only Alex should draw from the shared sequence.
+        rig.console("effect give Steve minecraft:darkness 10")
+        rig.console("effect clear Steve minecraft:darkness")
+        assert(answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:dark=true\}]").contains("Test passed"))
+        rig.console("clear Steve minecraft:emerald")
+        rig.console("clear Steve minecraft:diamond")
+        rig.console(reset)
+        for draw in [0, 1] {
+            assert(answer(mut rig, "random value 0..1 minecraft:blocks/diamond_ore").ends_with(": {draw}"))
+        }
+        next = answer(mut rig, probe)
+    }
     let shrieker = "minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:1\}"
     var result = String()
     var errors = List<String>()
     for x in [0, -3] {
         if x == -3 {
             remove_rewards(mut rig)
-            rig.console("effect clear Steve minecraft:darkness")
-            rig.console("advancement revoke Steve everything")
+            rig.console("effect clear @a minecraft:darkness")
+            rig.console("advancement revoke {recipient} everything")
+            rig.console("clear {recipient} minecraft:emerald")
+            rig.console("clear {recipient} minecraft:diamond")
             rig.console("xp set Steve 0 levels")
         }
         rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_hoe")
@@ -665,43 +724,69 @@ fn darkness_loot(rig: mut Rig, listening: bool) -> String {
         rig.tick()
         let tool = answer(mut rig, "data get entity Steve SelectedItem")
         _ = notices(mut rig)
-        rig.clients[client].listening = true
-        rig.clients[client].heard.clear()
+        if nearby { rig.console(reset) }
+        for i in 0..rig.clients.len() {
+            rig.clients[i].listening = true
+            rig.clients[i].heard.clear()
+        }
         if x == 0 {
             rig.server.tape_levels()
             if listening { dig(mut rig, client, x, START_DESTROY_BLOCK, 1, -2) } else { rig.tick() }
             let kept = notices(mut rig)
-            if listening and kept != ["loot 5 minecraft:apple", "true 1 5"] { errors.push("cancel: {kept}") }
-            assert(not rig.clients[client].heard.contains("update_mob_effect"))
+            if listening and kept != ["loot 5 minecraft:{item}", "true 1 5"] { errors.push("cancel: {kept}") }
+            for c in rig.clients {
+                for name in ["update_mob_effect", "sound", "system_chat", "container_set_slot", "set_experience", "update_advancements"] {
+                    assert(not c.heard.contains(name), "{kind} cancel: {c.heard}")
+                }
+            }
             assert(answer(mut rig, "execute if block 0 -60 -2 {shrieker} unless entity @e[type=item] unless entity @e[type=experience_orb]").contains("Test passed"))
             assert(answer(mut rig, "data get entity Steve SelectedItem") == tool)
             rig.console("tp Steve -0.5 -60 0.5")
             rig.accept_pending(client)
         }
-        let before = answer(mut rig, "execute if entity @a[name=Steve,level=0,advancements=\{test:dark=false\}]")
+        let before = answer(mut rig, "execute if entity @a[name={recipient},level=0,advancements=\{test:dark=false\}]")
         assert(before.contains("Test passed"), "before x={x}: {before}")
+        assert(not answer(mut rig, "data get entity {recipient} Inventory").contains("minecraft:emerald"))
+        if kind == "inventory" {
+            assert(answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:green=false\}]").contains("Test passed"))
+        }
         dig(mut rig, client, x, START_DESTROY_BLOCK, if x == 0 { 2 } else { 3 }, -2)
         let report = notices(mut rig)
         let drops = lying(mut rig)
         let worn = answer(mut rig, "data get entity Steve SelectedItem")
         assert(worn.contains("\"minecraft:damage\": 1"), worn)
-        let after = answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:dark=true\}]")
+        let after = answer(mut rig, "execute if entity @a[name={recipient},advancements=\{test:dark=true\}]")
         assert(after.contains("Test passed"), "after x={x}: {after}, {report}, {drops}")
-        let total = if x == 0 { 7 } else { 14 }
-        assert(answer(mut rig, "execute if entity @a[name=Steve,nbt=\{XpLevel:1,XpTotal:{total}\}]").contains("Test passed"), "expected {total} XP")
-        var effects = 0
-        for name in rig.clients[client].heard {
-            if name == "update_mob_effect" { effects += 1 }
+        let total = if nearby { 0 } else if x == 0 { 7 } else { 14 }
+        let level = if nearby { 0 } else { 1 }
+        let inventory = answer(mut rig, "data get entity {recipient} Inventory")
+        if nearby {
+            assert(answer(mut rig, probe) == next, "expected exactly two draws")
+            assert(inventory.ends_with("[\{count: 1, Slot: 0b, id: \"minecraft:emerald\"\}]"), inventory)
+        } else if kind == "inventory" {
+            assert(inventory.contains("count: 1, Slot: 1b, id: \"minecraft:emerald\""), inventory)
+            assert(answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:green=true\}]").contains("Test passed"))
         }
-        assert(effects == 1, "darkness packets: {effects}")
+        assert(answer(mut rig, "execute if entity @a[name=Steve,nbt=\{XpLevel:{level},XpTotal:{total}\}]").contains("Test passed"), "expected {total} XP")
+        for i in 0..rig.clients.len() {
+            let heard = rig.clients[i].heard.copy()
+            let reward = not nearby or i != client
+            assert(heard_count(heard, "update_mob_effect") == 1, "{kind}: {heard}")
+            assert(heard_count(heard, "update_advancements") == (if reward { 1 } else { 0 }), "{kind}: {heard}")
+            assert(heard_count(heard, "container_set_slot") == (if kind == "inventory" { 2 } else { 1 }), "{kind}: {heard}")
+            assert(heard_count(heard, "set_experience") == (if nearby { 0 } else { 1 }), "{kind}: {heard}")
+        }
         let empty = listening and x == -3
         let expected: String = if empty { "false 0 0" } else { "false 1 5" }
-        if (listening and report != ["loot 5 minecraft:apple", expected]) or drops.contains("minecraft:apple") == empty {
+        assert(ore_xp(mut rig) == (if empty { 0 } else { 5 }), "{kind} block XP")
+        let items = answer(mut rig, "execute if entity @e[type=item]")
+        let correct = if empty { not items.contains("Test passed") } else { items.ends_with(": 1") and drops.contains("minecraft:{item}") }
+        if (listening and report != ["loot 5 minecraft:{item}", expected]) or not correct {
             errors.push("x={x}: {report}, spawned {drops}")
         }
-        if x == 0 { result = "{drops} {worn} {rig.server.take_tape(false)}" }
+        if x == 0 { result = "{drops} {worn} {inventory} {rig.server.take_tape(false)}" }
     }
-    assert(errors.is_empty(), "{errors}")
+    assert(errors.is_empty(), "{kind}: {errors}")
     return result
 }
 
@@ -1113,6 +1198,13 @@ fn checked_tables() -> Vanilla {
     let adv = parse(#"{criteria:{used:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_axe"}}}},requirements:[["used"]],rewards:{loot:[{pools:[#{origin},#{map}]},{pools:[#{overflow}]}]}}"#)!
     var all = base.advancements.value.all.copy()
     all.push(Advancement.of("test:wear", adv))
+    // A second, successful batch. The emerald must trigger its grant once,
+    // after both tables, so the second table still sees level zero.
+    let emerald = #"{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:emerald"}]}]}"#
+    let level = #"{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:type_specific/player":{level:1}}}"#
+    let early = #"{pools:[{rolls:1,condition:#{level},entries:[{type:"minecraft:item",name:"minecraft:apple"}]}]}"#
+    all.push(Advancement.of("test:batch", parse(#"{criteria:{used:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_axe"}}}},requirements:[["used"]],rewards:{loot:[#{emerald},#{early}]}}"#)!))
+    all.push(Advancement.of("test:green", parse(#"{criteria:{green:{trigger:"minecraft:inventory_changed",conditions:{items:[{items:"minecraft:emerald"}]}}},requirements:[["green"]],rewards:{experience:7,loot:{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:gold_ingot"}]}]}}}"#)!))
     var lines = List<Entry>()
     var v = with_registries(base, regs)
     v.advancements = Shared(Advancements.made(all, mut lines))
@@ -1173,7 +1265,11 @@ fn checked_maps(dir: String, v: Vanilla, listening: bool) -> String {
         if i == 0 { assert(not drops.contains("minecraft:"), "rejected spill: {drops}") }
         if i == 1 {
             assert(answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:wear=true\}]").contains("Test passed"), "wear advancement")
-            assert(not answer(mut rig, "data get entity Steve Inventory").contains("filled_map"), "rejected reward delivered")
+            let inventory = answer(mut rig, "data get entity Steve Inventory")
+            assert(not inventory.contains("filled_map"), "rejected reward delivered")
+            assert(not inventory.contains("apple"), "inventory listeners fired between tables")
+            assert(inventory.contains("count: 1, Slot: 1b, id: \"minecraft:emerald\"") and inventory.contains("count: 1, Slot: 2b, id: \"minecraft:gold_ingot\""), inventory)
+            assert(answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:green=true\},nbt=\{XpLevel:1,XpTotal:7\}]").contains("Test passed"), "nested grant")
         }
         result.push_str("{drops}\n")
         remove_rewards(mut rig)
@@ -1315,26 +1411,28 @@ fn replayed(dir: String) {
 }
 
 pub fn main() {
-    if let dir = variable("CALCITE_DARK_DIR") {
-        let v = darkness_tables()
-        var plain = recorded_server("{dir}/plain-dark", [], v, "{dir}/plain-dark/world")
-        let baseline = darkness_loot(mut plain, false)
-        stopped(mut plain)
-        var rig = recorded_server(dir, ["miner"], v, "{dir}/dark")
-        let observed = darkness_loot(mut rig, true)
-        assert(observed == baseline, "darkness: {observed} vs {baseline}")
-        stopped(mut rig)
-        _ = rig.server.take_logs()
-        write("{dir}/dark.log", rig.server.take_log())!
-        return
-    }
-    if let dir = variable("CALCITE_DARK_REPLAY_DIR") {
-        var replay = open_linked(darkness_tables(), Link.replay(read("{dir}/dark.log")!)!, "{dir}/dark-replay", true)
-        replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
-        replay.reseed_levels(0, 1685)
-        let report = replay.replay_all()
-        assert(report.same(), "darkness replay: {report.to_string()}")
-        return
+    for (kind, record_key, replay_key) in dark_cases() {
+        if let dir = variable(record_key) {
+            let v = darkness_tables(kind)
+            var plain = recorded_server("{dir}/plain-dark", [], v, "{dir}/plain-dark/{kind}")
+            let baseline = darkness_loot(mut plain, false, kind)
+            stopped(mut plain)
+            var rig = recorded_server(dir, ["miner"], v, "{dir}/dark-{kind}")
+            let observed = darkness_loot(mut rig, true, kind)
+            assert(observed == baseline, "darkness {kind}: {observed} vs {baseline}")
+            stopped(mut rig)
+            _ = rig.server.take_logs()
+            write("{dir}/dark-{kind}.log", rig.server.take_log())!
+            return
+        }
+        if let dir = variable(replay_key) {
+            var replay = open_linked(darkness_tables(kind), Link.replay(read("{dir}/dark-{kind}.log")!)!, "{dir}/dark-replay-{kind}", true)
+            replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
+            replay.reseed_levels(0, 1685)
+            let report = replay.replay_all()
+            assert(report.same(), "darkness {kind} replay: {report.to_string()}")
+            return
+        }
     }
     if let dir = variable("CALCITE_CHECKED_DIR") {
         let v = checked_tables()
@@ -1379,8 +1477,10 @@ pub fn main() {
     }
     let dir = fixture_dir("CALCITE_BREAK_FIXTURES", "miner", MINER, "\"events\", \"net_http\"")
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
-    run_child("plugin_block_break", "CALCITE_DARK_DIR", dir.copy(), true)
-    run_child("plugin_block_break", "CALCITE_DARK_REPLAY_DIR", dir.copy(), true)
+    for (_, record_key, replay_key) in dark_cases() {
+        run_child("plugin_block_break", record_key, dir.copy(), true)
+        run_child("plugin_block_break", replay_key, dir.copy(), true)
+    }
     run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_UPDATES_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_CHECKED_DIR", dir.copy(), true)

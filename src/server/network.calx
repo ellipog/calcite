@@ -494,7 +494,14 @@ enum LoginState {
 struct StagedGrant {
     at: usize
     batch: List<Tag?> = List<Tag?>()
+    changed: List<(usize, LootGrants)> = List<(usize, LootGrants)>()
     unlocked: List<(usize, List<StagedGrant>)> = List<(usize, List<StagedGrant>)>()
+}
+
+// Slot listeners can grant more loot while the outer menu broadcast is still in progress.
+struct MenuGrants {
+    preview: bool = false
+    slots: List<(usize, LootGrants)> = List<(usize, LootGrants)>()
 }
 
 struct LootGrants {
@@ -20409,18 +20416,28 @@ impl Network {
     // and each click run it: a container's, where they have one open (CAL-144), else their
     // inventory menu's.
     fn broadcast_menu(mut self, con: mut Connection) {
+        var grants = MenuGrants()
+        self.menu_changes(mut con, mut grants)
+    }
+
+    fn menu_changes(mut self, con: mut Connection, grants: mut MenuGrants) {
         if con.player.container != none {
-            self.broadcast_container(mut con)
+            self.container_changes(mut con, mut grants)
         } else {
-            self.broadcast_inventory(mut con)
+            self.inventory_changes(mut con, mut grants)
         }
+    }
+
+    fn broadcast_inventory(mut self, con: mut Connection) {
+        var grants = MenuGrants()
+        self.inventory_changes(mut con, mut grants)
     }
 
     // `broadcastChanges` of the player's inventory menu, a slot at a time: what its listeners see
     // changed, `triggerSlotListeners`, which sets off `inventory_changed` for the inventory's own
     // slots (CAL-164), then the slot, where the client hasn't got it, sent as `container_set_slot`
     // with the menu's next state ID; then the cursor's, as `set_cursor_item` (D374).
-    fn broadcast_inventory(mut self, con: mut Connection) {
+    fn inventory_changes(mut self, con: mut Connection, grants: mut MenuGrants) {
         if not self.items_ready() {
             return
         }
@@ -20434,9 +20451,10 @@ impl Network {
                 if let h = held.take() {
                     self.items = some(h)
                 }
-                self.inventory_changed(mut con, current.copy())
+                self.slot_grants(mut con, n, current.copy(), mut grants)
                 held = self.items.take()
             }
+            if grants.preview { continue }
             let taken = held.take() else return
             let send = con.player.menu.sync_slot(n, current.copy(), taken)
             if send {
@@ -20451,6 +20469,10 @@ impl Network {
             }
         }
         let taken = held.take() else return
+        if grants.preview {
+            self.items = some(taken)
+            return
+        }
         let carried = con.player.menu.sync_carried(taken)
         self.items = some(taken)
         if carried {
@@ -20488,20 +20510,46 @@ impl Network {
         }
     }
 
+    fn slot_grants(mut self, con: mut Connection, n: usize, current: Tag?, grants: mut MenuGrants) {
+        if grants.preview {
+            let matched = self.inventory_listeners(con, current)
+            if not matched.is_empty() {
+                let a = self.world.advancements.copy() else return
+                let nested = self.preview_grants(mut con, a.value, matched)
+                grants.slots.push((n, nested))
+            }
+            return
+        }
+        // The staged player's progress is already committed. Deliver its rolls at
+        // the same slot, before syncing it or looking at the next one.
+        for (slot, nested) in grants.slots {
+            if slot == n {
+                self.deliver_grants(mut con, nested)
+                return
+            }
+        }
+        self.inventory_changed(mut con, current)
+    }
+
+    fn inventory_changed(mut self, con: mut Connection, changed: Tag?) {
+        let matched = self.inventory_listeners(con, changed)
+        self.award_all(mut con, matched)
+    }
+
     // `CriteriaTriggers.INVENTORY_CHANGED.trigger` for the player, one of whose inventory's slots
     // came to hold `changed` (CAL-164): how many of the inventory's 43 slots, its 36 and then its
     // equipment's feet, legs, chest, head, offhand, body and saddle, are full, empty and
     // occupied; then each criterion listening whose bounds of those hold and whose items are there,
     // one alone being `changed`, more each in some slot, and whose player's condition holds,
     // awarded.
-    fn inventory_changed(mut self, con: mut Connection, changed: Tag?) {
+    fn inventory_listeners(mut self, con: Connection, changed: Tag?) -> List<Listener> {
         // Only those whose one item may be the stack's, so most aren't copied (CAL-227).
         let d = con.player.dim
-        let shared = self.levels[d].world_loot() else return
+        let shared = self.levels[d].world_loot() else return List<Listener>()
         let item = shared.value.item_key(changed.copy())
         let listening = con.player.advancements.listening_kept(String("minecraft:inventory_changed"), inventory_may_hold, item)
         if listening.is_empty() {
-            return
+            return List<Listener>()
         }
         var slots = List<Tag?>()
         for s in con.player.inventory.items {
@@ -20580,7 +20628,7 @@ impl Network {
         for m in missing {
             self.levels[d].unimplemented(m)
         }
-        self.award_all(mut con, matched)
+        return matched
     }
 
     // `CriteriaTriggers.CONSUME_ITEM.trigger` for the player, who used up `stack` (CAL-164).
@@ -22234,7 +22282,11 @@ impl Network {
             if let loot = rewards.loot {
                 let tables = self.reward_tables(loot)
                 grant.batch = self.roll_rewards(con, tables) ?? List<Tag?>()
-                self.preview_rewards(mut con, grant.batch, 0)
+                if self.preview_rewards(mut con, grant.batch, 0) {
+                    var menu = MenuGrants { preview: true }
+                    self.menu_changes(mut con, mut menu)
+                    grant.changed = menu.slots
+                }
             }
             if let recipes = self.world.recipes.copy() {
                 for id in rewards.recipes {
@@ -22255,7 +22307,7 @@ impl Network {
         return staged
     }
 
-    // Project unconditional inventory writes onto the same temporary player as
+    // Project unconditional self rewards onto the same temporary player as
     // reward loot. Never run the command queue here: commands may change the
     // world or send packets, neither of which a rejected roll can undo.
     fn preview_reward_function(mut self, con: mut Connection, name: String) {
@@ -22284,6 +22336,11 @@ impl Network {
                     Parsed.Return(_) => break,
                     // Dynamic control flow can change which lines execute.
                     Parsed.Execute(_, _) => return,
+                    Parsed.Experience(action, who, amount, levels) => {
+                        if action != "query" and reward_self(who) {
+                            _ = self.change_experience(mut con, action, amount, levels, false)
+                        }
+                    },
                     Parsed.Item(ItemAction.Set(how, ItemTarget.Entity(who), slots, from)) => {
                         if reward_self(who) {
                             self.preview_item_set(mut con, how, slots, from)
@@ -22535,7 +22592,7 @@ impl Network {
         self.give_experience(mut con, adv.rewards.experience)
         if let loot = adv.rewards.loot {
             if let ready = rolled {
-                self.reward_loot(mut con, ready.batch)
+                self.reward_loot(mut con, ready.batch, ready.changed)
             } else {
                 let tables = self.reward_tables(loot)
                 if let batch = self.roll_rewards(con, tables) {
@@ -22576,7 +22633,7 @@ impl Network {
     // once, `setNoPickUpDelay` and `setTarget`; then, where any went in, their menu's changes
     // sent, `broadcastChanges`. A table given in full is rolled as it is, `roll_inline_loot`
     // (CAL-497).
-    fn reward_loot(mut self, con: mut Connection, batch: List<Tag?>) {
+    fn reward_loot(mut self, con: mut Connection, batch: List<Tag?>, changed: List<(usize, LootGrants)> = []) {
         var changes = false
         for s in batch {
             if let stack = s {
@@ -22586,18 +22643,22 @@ impl Network {
             }
         }
         if changes {
-            self.broadcast_menu(mut con)
+            var menu = MenuGrants { slots: changed.copy() }
+            self.menu_changes(mut con, mut menu)
         }
     }
 
-    fn preview_rewards(self, con: mut Connection, batch: List<Tag?>, start: usize) {
-        let items = self.items else return
+    // Between tables only insert stacks. The menu hears the completed batch once.
+    fn preview_rewards(self, con: mut Connection, batch: List<Tag?>, start: usize) -> bool {
+        let items = self.items else return false
         let who = clicker(con)
+        var changes = false
         for i in start..batch.len() {
             if let stack = batch[i] {
-                _ = add_item(mut con.player.inventory, stack, items, who)
+                if add_item(mut con.player.inventory, stack, items, who) == none { changes = true }
             }
         }
+        return changes
     }
 
     fn roll_rewards(mut self, con: Connection, tables: List<Tag>) -> List<Tag?>? {
@@ -22622,7 +22683,7 @@ impl Network {
             var trial = con.copy()
             var staged = 0usize
             for i in 1usize..tables.len() {
-                self.preview_rewards(mut trial, batch, staged)
+                _ = self.preview_rewards(mut trial, batch, staged)
                 staged = batch.len()
                 let stacks = self.roll_reward(trial, tables[i]) else return none
                 batch.extend(stacks)
@@ -23431,6 +23492,13 @@ impl Network {
     // this call lent them, to pass to `maps_release` so nested rolls never take back an outer
     // loan (CAL-1443).
     fn maps_acquire(mut self, d: usize) -> bool {
+        // Reward tables also run inside break projections. Only the staged
+        // search on the live level may borrow the map allocator.
+        if self.levels[d].mining_view {
+            if self.levels[d].mining_maps { return false }
+            self.levels[d].mining_maps = true
+            return true
+        }
         if self.levels[d].map_loan != none {
             return false
         }
@@ -23442,6 +23510,10 @@ impl Network {
     // Takes back the maps `maps_acquire` lent to the level `d`.
     fn maps_release(mut self, d: usize, acquired: bool) {
         if acquired {
+            if self.levels[d].mining_view {
+                self.levels[d].mining_maps = false
+                return
+            }
             self.maps_back(d)
         }
     }
@@ -25540,9 +25612,14 @@ impl Network {
         con.player.container = some(open)
     }
 
+    fn broadcast_container(mut self, con: mut Connection) {
+        var grants = MenuGrants()
+        self.container_changes(mut con, mut grants)
+    }
+
     // `broadcastChanges` of the container's menu the player has open (CAL-144): each slot the
     // client hasn't got, sent with the menu's next state ID, then the cursor's.
-    fn broadcast_container(mut self, con: mut Connection) {
+    fn container_changes(mut self, con: mut Connection, grants: mut MenuGrants) {
         if not self.items_ready() {
             return
         }
@@ -25579,12 +25656,13 @@ impl Network {
             let heard = open.menu.listen(n, current.copy())
             con.player.container = some(open)
             // A crafter's menu, its own listener first, `slotChanged` (CAL-1201).
-            if heard {
+            if heard and not grants.preview {
                 self.crafter_refreshed(con)
             }
             if heard and of_inventory(slots, n) {
-                self.inventory_changed(mut con, current.copy())
+                self.slot_grants(mut con, n, current.copy(), mut grants)
             }
+            if grants.preview { continue }
             var o = con.player.container.take() else return
             let taken = self.items.take() else {
                 con.player.container = some(o)
@@ -25602,6 +25680,7 @@ impl Network {
                 self.send(mut con, ClientboundContainerSetSlot { container_id: id, state_id: state, slot: i16.wrap(n), stack: sent }, State.Play)
             }
         }
+        if grants.preview { return }
         var open = con.player.container.take() else return
         let taken = self.items.take() else {
             con.player.container = some(open)
@@ -41191,7 +41270,7 @@ impl Network {
 
     // `darken_around` while `con` is out of `self.connections`, visiting `con` at its `entered`
     // position among `level_slots(d)` and forwarding cross-player advancement chat (CAL-1446).
-    fn darken_around_with(mut self, d: usize, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?, con: mut Connection) {
+    fn darken_around_with(mut self, d: usize, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?, con: mut Connection, preview: bool = false) {
         var done_con = con.player.dim != d
         for slot in self.level_slots(d) {
             var before = false
@@ -41202,18 +41281,18 @@ impl Network {
             }
             if before {
                 done_con = true
-                self.darkens(mut con, at, radius, source, by)
+                self.darkens(mut con, at, radius, source, by, preview)
             }
             var other = self.connections[slot].take() else continue
             let was = self.catching_grant_chat
             self.catching_grant_chat = true
-            self.darkens(mut other, at, radius, source, by)
+            self.darkens(mut other, at, radius, source, by, preview)
             self.catching_grant_chat = was
             self.connections[slot] = some(other)
-            self.send_pending_grant_chat(mut con)
+            if not preview { self.send_pending_grant_chat(mut con) }
         }
         if not done_con {
-            self.darkens(mut con, at, radius, source, by)
+            self.darkens(mut con, at, radius, source, by, preview)
         }
     }
 
@@ -74944,9 +75023,10 @@ impl Network {
     }
 
     // The live flush handles these before wear and playerDestroy. Run the
-    // summon against the private level, and project the effect only onto the
-    // trial player, including its advancement rewards. Nothing is sent.
+    // summon against the private level. Other players' grants share its RNG,
+    // so keep their trial copies in entry order across all queued auras.
     fn preview_shrieker(mut self, d: usize, con: mut Connection) {
+        var live = List<(usize, Connection)>()
         for i in 0..self.levels[d].dropped.len() {
             match self.levels[d].dropped[i] {
                 Dropped.Warden(x, y, z, replies) => {
@@ -74954,9 +75034,21 @@ impl Network {
                         self.warden_reply(d, x, y, z)
                     }
                 },
-                Dropped.Darkness(x, y, z, radius) => self.darkens(mut con, (x, y, z), radius, none, none, true),
+                Dropped.Darkness(x, y, z, radius) => {
+                    if live.is_empty() {
+                        for slot in self.level_slots(d) {
+                            let other = self.connections[slot].take() else continue
+                            self.connections[slot] = some(other.copy())
+                            live.push((slot, other))
+                        }
+                    }
+                    self.darken_around_with(d, (x, y, z), radius, none, none, mut con, true)
+                },
                 _ => {},
             }
+        }
+        while let (slot, other) = live.pop() {
+            self.connections[slot] = some(other)
         }
     }
 
@@ -99295,6 +99387,32 @@ impl Network {
         return distance
     }
 
+    fn change_experience(mut self, con: mut Connection, action: String, amount: i32, levels: bool, audible: bool) -> bool {
+        if action == "add" {
+            if levels {
+                self.give_levels(mut con, amount, audible)
+            } else {
+                self.give_experience(mut con, amount, audible)
+            }
+        } else if levels {
+            if amount != con.player.status.xp_level {
+                con.player.status.xp_level = amount
+                con.player.status.sent_xp = -1
+            }
+        } else {
+            let limit = xp_needed(con.player.status.xp_level)
+            if amount >= limit { return false }
+            let need = f32.nearest(limit)
+            let most = (need - 1.0f32) / need
+            let set = (f32.nearest(amount) / need).max(0.0f32).min(most)
+            if set != con.player.status.xp_progress {
+                con.player.status.xp_progress = set
+                con.player.status.sent_xp = -1
+            }
+        }
+        return true
+    }
+
     // `experience`, `ExperienceCommand` (CAL-338), of the players named, none of them
     // `argument.entity.notfound.player`. `add` gives each the amount, `giveExperiencePoints` or
     // `giveExperienceLevels`; `set` sets each's level, `setExperienceLevels`, or their progress,
@@ -99324,32 +99442,7 @@ impl Network {
         var changed: List<usize> = List<usize>()
         for slot in who {
             var c = self.connections[slot].take() else continue
-            var did = true
-            if action == "add" {
-                if levels {
-                    self.give_levels(mut c, amount)
-                } else {
-                    self.give_experience(mut c, amount)
-                }
-            } else if levels {
-                if amount != c.player.status.xp_level {
-                    c.player.status.xp_level = amount
-                    c.player.status.sent_xp = -1
-                }
-            } else {
-                let limit = xp_needed(c.player.status.xp_level)
-                if amount >= limit {
-                    did = false
-                } else {
-                    let need = f32.nearest(limit)
-                    let most = (need - 1.0f32) / need
-                    let set = (f32.nearest(amount) / need).max(0.0f32).min(most)
-                    if set != c.player.status.xp_progress {
-                        c.player.status.xp_progress = set
-                        c.player.status.sent_xp = -1
-                    }
-                }
-            }
+            let did = self.change_experience(mut c, action, amount, levels, true)
             let d = c.player.dim
             self.connections[slot] = some(c)
             self.send_level_events(d)
