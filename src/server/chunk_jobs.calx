@@ -328,9 +328,13 @@ pub enum Done {
     Chunk(ChunkPos, List<Entry>, ChunkRead, List<Entry>, Loaded)
     /// Where the generator found a new world's spawn, and what it logged finding it.
     Spawn(BlockPos, List<Entry>)
+    /// A capacity failure is not a completed spawn search.
+    SpawnUnavailable
     /// The chunk, which the generator was told nothing wants before it made it, so it didn't
     /// (D243), with what the IO thread logged reading it and the workers logged making it.
     Withdrawn(ChunkPos, List<Entry>, List<Entry>)
+    /// No chunk was made. Retry after the provider can allocate a heap.
+    Unavailable(ChunkPos, List<Entry>, List<Entry>)
     /// The IO thread has written every chunk it was handed and closed the region files, as the
     /// server stops, and what it logged doing it.
     Closed(List<Entry>)
@@ -3458,11 +3462,6 @@ impl Task for GenWorker {
                             err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context.value.contain_test, mut budget, mut out),
                         }
                         held = kept
-                        // Keep synchronous reads moving, but never persist a
-                        // substitute made because the host ran out of heaps.
-                        if let Made.Terrain(x, z, chunk, _) = result {
-                            if chunk.filled.provider_unavailable { out.send(GenIn.Failed([(x, z)], [])) }
-                        }
                         let finished = match result {
                             Made.Finished(_, _, _, _, _) => true,
                             _ => false,
@@ -3751,7 +3750,7 @@ fn stage_of(made: Made) -> usize {
         Made.Ring(_, _, _, _, _) => 0,
         Made.Starts(_, _, _, _, _) => 1,
         Made.Biomes(_, _, _, _) => 2,
-        Made.Terrain(_, _, _, _) => 3,
+        Made.Terrain(_, _, _, _) | Made.Unavailable(_, _) => 3,
         Made.Decorated(_, _) => 4,
         Made.Finished(_, _, _, _, _) => 5,
     }
@@ -4039,6 +4038,21 @@ impl GenOut {
                     if let g = s.sched.take() {
                         var sched = g
                         sched.take(made)
+                        while let (x, z) = sched.unavailable.pop() {
+                            let key = chunk_key(x, z)
+                            s.sched_active.remove(key)
+                            _ = s.init_asks.remove(key)
+                            if let works = s.asked.remove(key) {
+                                for w in works {
+                                    s.withdrawals.push_last(Done.Unavailable(w.pos, w.io.copy(), w.made.copy()))
+                                }
+                            }
+                            if spawn_tries(s, x, z) {
+                                s.spawn = none
+                                s.spawn_wanted = false
+                                self.spawn_ended(mut s, Done.SpawnUnavailable)
+                            }
+                        }
                         // Each it decorated, for the server to record (CAL-903), with the points of
                         // interest it changed (CAL-960).
                         if not sched.decorations.is_empty() {
@@ -4346,7 +4360,7 @@ impl GenOut {
         // to it first, then what it keeps is parked, then the server's told it's drained, to save
         // those and close the region files (CAL-1066).
         let holding = s.renew_due or s.closing
-        if holding and sched.chunk_jobs_out() == 0 {
+        if holding and sched.chunk_jobs_out() == 0 and (not s.live_terrain or s.tasks_out == 0) {
             if s.closing {
                 if not s.close_sent {
                     sched.flush_finishing()
@@ -4862,7 +4876,10 @@ impl GenOut {
     // Hands back the chunk `w` asked for unmade, as nothing wants it (D243). What the generator
     // logged waits for the next chunk handed back.
     fn withdraw(mut self, s: mut GenState, w: own GenWork) {
-        let done = Done.Withdrawn(w.pos, w.io, w.made)
+        self.after_workers(mut s, Done.Withdrawn(w.pos, w.io, w.made))
+    }
+
+    fn after_workers(mut self, s: mut GenState, done: own Done) {
         if s.live_terrain and s.tasks_out != 0 {
             s.withdrawals.push_last(done)
             return
@@ -4913,9 +4930,13 @@ impl GenOut {
     // Hands back where the spawn is, with what was logged since the last, and lets go of the
     // chunks written while it was looked for.
     fn spawn_found(mut self, s: mut GenState, pos: BlockPos) {
-        self.done.send(Done.Spawn(pos, s.lines.copy()))
+        let answer = Done.Spawn(pos, s.lines.copy())
         s.lines.clear()
-        self.waker.wake()
+        self.spawn_ended(mut s, answer)
+    }
+
+    fn spawn_ended(mut self, s: mut GenState, answer: own Done) {
+        self.after_workers(mut s, answer)
         for k in s.held {
             _ = s.finished.remove(k)
         }
@@ -5360,6 +5381,10 @@ impl ChunkJobs {
         return self.wave != none
     }
 
+    pub fn terrain_capacity(self) -> bool {
+        return not self.paused and self.closing_away == 0 and (self.terrain == none or self.terrain!.value.capacity())
+    }
+
     /// Stop queue refill before taking any plugin permits. A failed handoff
     /// resumes the same scheduler and its unfinished requests.
     pub fn pause_terrain(mut self, pause: bool) -> Receiver<bool>? {
@@ -5734,15 +5759,15 @@ impl ChunkJobs {
         while let d = self.done.next() {
             if let wave = mut self.wave {
                 match d {
-                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Spawn(_, _) => wave.outstanding -= 1,
+                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) | Done.Spawn(_, _) | Done.SpawnUnavailable => wave.outstanding -= 1,
                     _ => {},
                 }
             }
             match d {
                 Done.Region(_, _, _) => self.regions_away -= 1,
                 Done.Chunk(_, _, _, _, _) => self.chunks_away -= 1,
-                Done.Withdrawn(_, _, _) => self.chunks_away -= 1,
-                Done.Spawn(_, _) => self.spawn_away -= 1,
+                Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) => self.chunks_away -= 1,
+                Done.Spawn(_, _) | Done.SpawnUnavailable => self.spawn_away -= 1,
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _, _) => {},
                 Done.Decorated(_, _, _, _) => {},

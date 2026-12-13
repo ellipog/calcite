@@ -913,6 +913,7 @@ enum Region {
 // wants any more (D243).
 enum Ask {
     Region(ChunkPos)
+    Spawn
     Chunk(ChunkPos)
     Drop(ChunkPos)
     // A chunk read for a status before `FULL`, its starts made where it's to have them (CAL-526).
@@ -941,6 +942,7 @@ enum Ask {
 // neighbour, `increaseGenerationRefCount`, which Calcite's generator doesn't (D243).
 struct Reading {
     chunks: OpenHashSet<i64> = OpenHashSet<i64>()
+    failed: OpenHashSet<i64> = OpenHashSet<i64>()
     unlit: OpenHashSet<i64> = OpenHashSet<i64>()
     promoting: OpenHashSet<i64> = OpenHashSet<i64>()
     unfinished: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -948,7 +950,8 @@ struct Reading {
 
 impl Holders for Reading {
     fn ready_for_saving(self, chunk: i64) -> bool {
-        return not self.chunks.contains(chunk) and not self.unlit.contains(chunk) and not self.promoting.contains(chunk) and not self.unfinished.contains(chunk)
+        // A failed request has no outstanding work to pin an expiring ticket.
+        return self.failed.contains(chunk) or (not self.chunks.contains(chunk) and not self.unlit.contains(chunk) and not self.promoting.contains(chunk) and not self.unfinished.contains(chunk))
     }
 }
 
@@ -1423,6 +1426,8 @@ pub struct Level {
     asks: List<Ask> = List<Ask>()
     terrain_batches: List<List<Ask>> = []
     terrain_backlog: Deque<Done>? = none
+    spawn_failed: bool = false
+    terrain_retried: Instant? = none
     // Whether chunks are read, and the threads that read them, which a replay hasn't, and what
     // chunks are made with.
     opened: bool = false
@@ -2687,6 +2692,10 @@ impl Level {
         self.jobs = some(jobs)
     }
 
+    pub fn spawn_unavailable(mut self) {
+        self.spawn_failed = true
+    }
+
     pub fn pause_terrain(mut self, pause: bool) -> Receiver<bool>? {
         if let jobs = mut self.jobs { return jobs.pause_terrain(pause) }
         return none
@@ -2698,6 +2707,18 @@ impl Level {
 
     pub fn terrain_pending(self) -> bool {
         return self.jobs != none and self.jobs!.terrain_pending()
+    }
+
+    // A full read can also be waiting on the light border's features.
+    pub fn terrain_blocked(self, pos: ChunkPos?) -> bool {
+        if self.reading.failed.is_empty() { return false }
+        let center = pos else return true
+        for z in center.z - 1..center.z + 2 {
+            for x in center.x - 1..center.x + 2 {
+                if self.reading.failed.contains(ChunkPos { x: x, z: z }.pack()) { return true }
+            }
+        }
+        return false
     }
 
     // A managed wait polls only its own level. A provider shared with a
@@ -11716,6 +11737,7 @@ impl Level {
 
     pub fn dispatch(mut self) {
         self.flush_light()
+        if self.spawn_failed or not self.reading.failed.is_empty() { self.retry_failed_terrain() }
         if not self.poi_asks.is_empty() {
             if let held = self.poi_jobs.take() {
                 var j = held
@@ -11732,6 +11754,35 @@ impl Level {
         let asks = self.asks.copy()
         self.asks.clear()
         self.send_asks(asks)
+    }
+
+    // Leave the holder loading, never writable. Don't keep a batch open or
+    // resubmit on every poll if heap allocation still fails below the cap.
+    fn retry_failed_terrain(mut self) {
+        if self.jobs == none or not self.jobs!.terrain_capacity() { return }
+        let now = unsafe { Instant.now() }
+        if let last = self.terrain_retried {
+            if now.nanos_since(last) < 250000000 { return }
+        }
+        self.terrain_retried = some(now)
+        if self.spawn_failed {
+            self.spawn_failed = false
+            self.asks.push(Ask.Spawn)
+        }
+        var keys = List<i64>()
+        for k in self.reading.failed { keys.push(k) }
+        self.reading.failed.clear()
+        keys.sort()
+        for k in keys {
+            if self.finish_asked.contains(k) and self.init_bodies.contains(k) {
+                self.read_again(k)
+            } else if self.reading.chunks.contains(k) or self.far.contains(k) {
+                if self.init_asked.contains(k) and not self.finish_asked.contains(k) {
+                    self.asks.push(Ask.Init(unpacked(k), INIT_WANT))
+                }
+                self.ask(k)
+            }
+        }
     }
 
     // A managed read may advance another level's already submitted batches,
@@ -11752,7 +11803,7 @@ impl Level {
             var control = List<Ask>()
             for a in asks {
                 match a {
-                    Ask.Chunk(_) => batch.push(a),
+                    Ask.Chunk(_) | Ask.Spawn => batch.push(a),
                     Ask.Init(p, what) => {
                         // FINISH can expand a pending decoration into a full
                         // pyramid. Let the original read deliver its snapshot
@@ -11777,7 +11828,12 @@ impl Level {
             while not blocked and not self.terrain_batches.is_empty() {
                 let next = self.terrain_batches.remove(0)
                 var reads = false
-                for a in next { if let Ask.Chunk(_) = a { reads = true } }
+                for a in next {
+                    match a {
+                        Ask.Chunk(_) | Ask.Spawn => reads = true,
+                        _ => {},
+                    }
+                }
                 control.extend(next)
                 // INIT_WANT can precede a read waiting for a save. It
                 // starts no wave and won't wake the owner on its own.
@@ -11788,6 +11844,7 @@ impl Level {
         for a in asks {
             match a {
                 Ask.Region(r) => jobs.ask_region(r),
+                Ask.Spawn => jobs.ask_spawn(),
                 Ask.Chunk(p) => jobs.ask_chunk(p),
                 Ask.Drop(p) => jobs.drop_chunk(p),
                 Ask.Proto(p, starts) => jobs.ask_proto(p, starts),
@@ -11822,6 +11879,8 @@ impl Level {
     /// never drains (CAL-1321).
     pub fn close_chunks(mut self, drains: bool) {
         self.terrain_batches.clear()
+        self.spawn_failed = false
+        self.reading.failed.clear()
         var keys = List<i64>()
         for k in self.unsaved {
             if not drains or not self.init_bodies.contains(k) {
@@ -13497,6 +13556,7 @@ impl Level {
             self.asked.insert(k, n - 1)
         }
         self.dropping.remove(k)
+        self.reading.failed.remove(k)
         for e in io {
             self.lines.push(e.copy())
         }
@@ -13822,6 +13882,14 @@ impl Level {
     /// again, it's asked for again, and if not, it goes. `false` if no read of it was asked for,
     /// which only a replay that's gone another way hands over.
     pub fn withdrawn(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>) -> bool {
+        return self.unmade(pos, io, made, false)
+    }
+
+    pub fn unavailable(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>) -> bool {
+        return self.unmade(pos, io, made, true)
+    }
+
+    fn unmade(mut self, pos: ChunkPos, io: List<Entry>, made: List<Entry>, failed: bool) -> bool {
         let k = pos.pack()
         let n = self.asked.get(k) ?? 0
         if n == 0 {
@@ -13839,15 +13907,23 @@ impl Level {
         for e in made {
             self.lines.push(e.copy())
         }
+        if failed {
+            if n > 1 { return true }
+            if self.finish_asked.contains(k) and self.init_bodies.contains(k) {
+                self.reading.failed.insert(k)
+                return true
+            }
+        }
         if self.reading.chunks.contains(k) {
             if self.held(k) {
-                self.ask(k)
+                if failed { self.reading.failed.insert(k) } else { self.ask(k) }
+                return true
             } else {
                 self.reading.chunks.remove(k)
                 _ = self.columns.take(k)
                 self.stale(k)
             }
-            return true
+            if not failed { return true }
         }
         if self.far.contains(k) {
             let loading = match self.far[k].body {
@@ -13855,7 +13931,7 @@ impl Level {
                 _ => false,
             }
             if loading {
-                self.ask(k)
+                if failed { self.reading.failed.insert(k) } else { self.ask(k) }
             }
         }
         return true
@@ -14295,6 +14371,10 @@ impl Level {
     // hasn't begun to (D243).
     fn unloaded(mut self, k: i64) {
         self.terrain_revision += 1
+        if self.reading.failed.contains(k) {
+            if not self.far.contains(k) { self.reading.failed.remove(k) }
+            self.reading.chunks.remove(k)
+        }
         // Discard any retained block or light broadcast changes for an unloaded holder (CAL-1421).
         if not self.light_bits.is_empty() {
             _ = self.light_bits.remove(k)
@@ -16649,6 +16729,7 @@ impl Level {
     // Lets the far chunk at `k` go, and its read if it's still being read.
     fn free_far(mut self, k: i64) {
         let f = self.far.remove(k) else return
+        if not self.reading.chunks.contains(k) { self.reading.failed.remove(k) }
         let Far { owner: owner, body: gone } = f
         match gone {
             Body.Loading => self.far_loads.insert(owner, (self.far_loads.get(owner) ?? 1) - 1),

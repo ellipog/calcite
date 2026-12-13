@@ -4,6 +4,8 @@ module test.plugin_terrain_jobs
 import auth.services.{Services}
 import chat.chat_type.{load_chat_types}
 import chat.component.{Component}
+import json.tree.{parse}
+import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
@@ -12,7 +14,7 @@ import plugin.service_host.{LiveInputs, Snapshot}
 import registry.registries.{Registries}
 import rig.nbt.{load_language}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, prepare, proto_of}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded, journal_bytes, prepare, proto_of, saved_of}
 import server.chunks.{Next}
 import server.configuration.{Configuration}
 import server.level.{Level}
@@ -23,17 +25,22 @@ import server.play.{World, block_states}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, list, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Event, Net}
 import std.plugin.{Heap, memory}
 import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
-import storage.region.{Compression}
+import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, Recovery, recover, spatial_key}
+import storage.world.{gzipped}
 import storage.world_gen.{WorldGenSettings}
+import world.blocks.{default_offsets, first_states}
 import world.chunk.{BlockStates, Chunk}
+import world.flat.{FlatWorld}
 import world.light.{LightStates}
 import world.modes.{GameType}
 import world.pos.{ChunkPos}
@@ -127,9 +134,11 @@ struct Ordered {
     ready: Shared<Receiver<bool>>
     committed: Shared<Receiver<bool>>
     owner_gate: bool = false
+    expect_failure: bool = false
 }
 
 impl TerrainProvider for Ordered {
+    fn capacity(self) -> bool { return self.inner.value.capacity() }
     fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
     fn draining(self) -> bool { return self.inner.value.draining() }
@@ -151,7 +160,7 @@ impl TerrainProvider for Ordered {
         }
         if z == 0 and x == 8 and self.reverse and not self.owner_gate {
             var signal = self.committed.value.sender()
-            signal.send(ok_call)
+            signal.send(ok_call != self.expect_failure)
         }
         return some(ok_call)
     }
@@ -531,6 +540,7 @@ struct Blocked {
 }
 
 impl TerrainProvider for Blocked {
+    fn capacity(self) -> bool { return self.inner.value.capacity() }
     fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
     fn draining(self) -> bool { return self.inner.value.draining() }
@@ -545,6 +555,85 @@ impl TerrainProvider for Blocked {
             assert(unsafe { release.wait_for(30000000000u64) } == some(true), "callback stranded")
         }
         return some(self.inner.value.replace(x, z, states, mut chunk))
+    }
+}
+
+fn pressure_reads(level: mut Level, net: Net) {
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    let center = ChunkPos { x: 0, z: 0 }
+    var delivered = false
+    level.dispatch()
+    while level.chunks_away() != 0 or (delivered and not level.full(center)) {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 60000000000, "heap pressure stalled: away={level.chunks_away()}, delivered={delivered}, wave={level.terrain_pending()}, blocked={level.terrain_blocked(some(center))}")
+        net.poll(100, mut events)
+        var pending = level.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, io, _, made, loaded) => {
+                    if pos == center { delivered = true }
+                    _ = level.read_chunk(pos, io, loaded, made)
+                },
+                Done.Proto(pos, io, _, made, proto) => _ = level.proto_read(pos, io, proto, made),
+                Done.Withdrawn(pos, io, made) => _ = level.withdrawn(pos, io, made),
+                Done.Unavailable(pos, io, made) => assert(level.unavailable(pos, io, made), "duplicate failure"),
+                _ => {},
+            }
+        }
+        while let step = level.take_light() { level.light_done(step) }
+        level.pump()
+        level.dispatch()
+    }
+}
+
+fn reopened(path: String, pos: ChunkPos, ctx: ChunkContext) -> Chunk {
+    var disk = RegionStorage.new(path.copy(), false)
+    var lines = List<Entry>()
+    let read = disk.read_chunk(pos, mut lines)
+    disk.close()!
+    let Loaded.Saved(saved) = prepare(pos, read, ctx, LightStates.with_table(some(ctx.table.copy())), mut lines) else panic("not saved: {path} {lines}")
+    return saved.chunk.value.copy()
+}
+
+fn journal_recovery(dir: String, level: mut Level, ctx: ChunkContext, pos: ChunkPos) {
+    let world = "{dir}/world"
+    let region = "dimensions/minecraft/overworld/region"
+    let rescue = "{dir}/rescue"
+    make_dir_all(world.copy())!
+    let data = LevelData.new_world("world", GameType.Survival, ServerProperties.defaults().difficulty, false, DataPacks { enabled: ["vanilla"], disabled: [] }, VANILLA_FEATURES)
+    var root = JavaHashMap<String, Tag>()
+    root.insert("Data", data.write(0))
+    write("{world}/level.dat", gzipped(Tag.Compound(root)))!
+    var lines = List<Entry>()
+    let snaps = level.journal_snapshots()
+    assert(snaps.len() == 1 and snaps[0].0 == pos, "wrong journal snapshots")
+    let bytes = journal_bytes(ctx, pos, snaps[0].1!)!
+    {
+        var journal = Journal.open(JournalSetup { folder: rescue.copy(), level: "world", max_bytes: 1 << 30, id: "5a", started_ms: 0, prefix: "journal" }, world.copy(), mut lines)
+        journal.add(1, [(spatial_key(region, pos), 1u64, bytes)], mut lines)
+    }
+    let Recovery.Done(_) = recover(rescue, world, "world", "after-retry", none, mut lines) else panic("no recovery: {lines}")
+    let back = reopened("{world}/{region}", pos, ctx)
+    assert(back.block(0, 304, 0) == 2 and back.block(3, 300, 4) == 5, "journal lost the provider or edit")
+}
+
+fn spawn_result(level: mut Level, net: Net) -> bool {
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "spawn search stalled")
+        net.poll(100, mut events)
+        var pending = level.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.SpawnUnavailable => {
+                    level.spawn_unavailable()
+                    return false
+                },
+                Done.Spawn(_, _) => return true,
+                _ => {},
+            }
+        }
     }
 }
 
@@ -581,17 +670,88 @@ fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     same(serial, concurrent[0])
     _ = host.take_notices()
     occupied.push(Heap.new(1048576))
-    _ = generate("{dir}/exhausted", flat, ctx, some(hook.copy()), 3)
+    let path = "{dir}/exhausted"
+    make_dir_all(path.copy())!
+    var live = ChunkJobs.new(path, ctx.copy(), some(flat.copy()), net.waker()!, 3, false)
+    live.bind_terrain(hook.copy())
+    var level = Level.new(4, 4)
+    var ground = FlatWorld.layered([1], ctx.format.plains, ctx.table.copy(), -64, 24)
+    level.ground(ground.take_chunk()!)
+    level.open(some(live), ctx.copy(), some(flat.copy()))
+    level.journal_chunks()
+    let center = ChunkPos { x: 0, z: 0 }
+    level.load_now(center)
+    pressure_reads(mut level, net)
     assert(host.take_notices() == [Notice.TerrainHeapUnavailable("ridge")], "missing or repeated heap exhaustion notice")
-    var disk = RegionStorage.new("{dir}/exhausted", false)
+    let edited = level.set_block(3, 300, 4, 5, 0)
+    let leaked = level.journal_snapshots().len()
+    level.save_all_flush()
+    level.sync_saves()
+    assert(not level.full(center) and not edited and leaked == 0, "substitute full={level.full(center)}, edit={edited}, journal={leaked}")
+    assert(level.terrain_blocked(some(center)) and not level.terrain_pending(), "failure did not release managed read")
+    for _ in 0..8 { level.dispatch() }
+    assert(level.chunks_away() == 0, "hot retry while exhausted")
+    var far = far_level("{dir}/far", flat, ctx, net, 1, hook.copy())
+    assert(far.next(center, false) == Next.Skip, "missing far request")
+    pressure_reads(mut far, net)
+    assert(far.terrain_blocked(some(center)), "missing far failure")
+    far.forget_far(center, 7)
+    assert(not far.terrain_blocked(some(center)), "withdrawn far request still waiting")
+    far.ask_spawn()
+    assert(not spawn_result(mut far, net) and not far.terrain_pending(), "invented a spawn or kept its wave open")
+    far.dispatch()
+    assert(far.chunks_away() == 0, "hot spawn retry")
+    _ = occupied.pop()
+    far.dispatch()
+    assert(far.terrain_pending() and spawn_result(mut far, net), "spawn did not resume on recovery")
+    close_level(mut far, net)
+    occupied.push(Heap.new(1048576))
+    let stopped = "{dir}/stopped"
+    make_dir_all(stopped.copy())!
+    var closing = ChunkJobs.new(stopped, ctx.copy(), some(flat.copy()), net.waker()!, 1, false)
+    closing.bind_terrain(hook.copy())
+    closing.ask_chunk(center)
+    var pending = false
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    while closing.terrain_pending() {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "failed request never returned")
+        net.poll(100, mut events)
+        var done = closing.take_done()
+        while let d = done.pop_first() {
+            if let Done.Unavailable(pos, _, _) = d { pending = pos == center }
+        }
+    }
+    assert(pending and closing.away() == 0, "substitute reached the owner")
+    closing.close()
+    _ = finish(net, mut closing, 0, false)
+    var disk = RegionStorage.new(stopped, false)
     var lines = List<Entry>()
     let ChunkRead.Absent = disk.read_chunk(ChunkPos { x: 1, z: 0 }, mut lines) else panic("parked a vanilla substitute")
     disk.close()!
     host.prepare_unload()
     host.resume_services()
     _ = occupied.pop()
-    let retry = generate("{dir}/exhausted", flat, ctx, some(hook.copy()), 3)
-    same(serial, retry)
+    level.load_now(center)
+    pressure_reads(mut level, net)
+    assert(level.full(center) and not level.terrain_blocked(some(center)), "same-level retry failed")
+    assert(level.set_block(3, 300, 4, 5, 0), "retry is not writable")
+    journal_recovery(dir, mut level, ctx, center)
+    level.save_all_flush()
+    level.sync_saves()
+    close_level(mut level, net)
+    let retry = reopened(path, center, ctx)
+    assert(retry.block(0, 304, 0) == 2 and retry.block(3, 300, 4) == 5, "save lost the provider or edit")
+    var parked = RegionStorage.new(path, false)
+    let neighbour = ChunkPos { x: 1, z: 0 }
+    let ChunkRead.Stored(bytes) = parked.read_chunk(neighbour, mut lines) else panic("no parked neighbour")
+    parked.close()!
+    let Saved.Decorated(part) = saved_of(ctx, neighbour, bytes).0 else panic("not parked at features")
+    var marker = false
+    for section in part.sections {
+        if section.y == 19 { marker = section.blocks!.get(0, 0, 0) == 2 }
+    }
+    assert(marker, "parked a substitute")
 }
 
 fn shutdown_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: own Shared<TerrainHook>) {
@@ -637,6 +797,15 @@ fn withdraw_full(setup: GenSetup) {
     flat.flat = some(FlatGen { layers: [1] })
     var sched = scheduler_for(flat.data!.value, flat)!
     var worker = Worker.new(flat.data!.value.copy(), flat)!
+    // Start reads can be the last user of a cancelled terrain dependency.
+    sched.want(0, 0)
+    while let (x, z) = sched.next_peek() { sched.peeked(x, z, Saved.Nothing) }
+    sched.want_starts(-9, -9)
+    sched.unwant(0, 0)
+    while sched.starts_tag(-9, -9, false) == none {
+        let job = sched.next() else panic("withdrawal stranded a starts read")
+        sched.take(worker.run(job))
+    }
     sched.want(0, 0)
     sched.want_decorated(1, 0, true)
     sched.unwant(0, 0)
@@ -769,6 +938,19 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
         let reply = server.rcon_reply()
         assert(reply.contains("{setup.seed}") and not server.driver!.host.plugins[0].enabled, "managed read failed: {reply}")
         assert(server.driver!.host.plugins[0].guard.faults == 25, "unexpected flat spawn batch")
+        if os() == "linux" {
+            var occupied = List<Heap>()
+            for _ in memory().1..1024usize { occupied.push(Heap.new(1048576)) }
+            let query = "execute positioned 1024 100 0 positioned over world_surface run seed"
+            let began = unsafe { Instant.now() }
+            server.rcon("forceload add 1024 0")
+            server.rcon(query)
+            assert(not server.rcon_reply().contains("{setup.seed}"), "managed read exposed substitute")
+            assert(unsafe { Instant.now() }.nanos_since(began) < 30000000000, "managed read waited for timeout")
+            _ = occupied.pop()
+            server.rcon(query)
+            assert(server.rcon_reply().contains("{setup.seed}"), "managed read did not recover")
+        }
     }
     server.halt()
     var events = List<Event>()
@@ -799,6 +981,144 @@ fn fixture(dir: String, calx: String, source: String) -> Settings {
     }
 }
 
+// A single section of plains. The snow layer is a placed feature of plains,
+// not part of terrain. Retaining even one plains quart at the far corner
+// of the ninth chunk must select it for the center.
+fn biome_features(dir: String, calx: String, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
+    let desert = setup.biomes.id_named("minecraft:desert")!
+    let snow_id = usize.wrap(setup.blocks.id_named("minecraft:snow")!)
+    let snow = first_states()[snow_id] + default_offsets()[snow_id]
+    let edited = source.replace("data[0] = 2", "data[0] = 2\n    for i in 0..64usize \{ if world != 1 or x != 1 or z != 1 or i != 63 \{ data[16384 + i * 4] = {desert} \} \}")
+    let variant = edited.replace("return if world == 2", "return if world != 0")
+    var host = terrain_host(fixture(dir, calx, variant), regs)
+    var flat = setup.copy()
+    flat.min_y = 304
+    flat.height = 16
+    flat.source = some(parse(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#)!)
+    flat.flat = some(FlatGen { layers: [1, 0, snow] })
+    var short = ctx.copy()
+    short.min_section = 19
+    short.sections = 1
+    let pos = ChunkPos { x: 0, z: 0 }
+    let vanilla = generate("{dir}/vanilla", flat, short, none, 1)
+    assert(vanilla.block(5, 306, 7) == snow, "missing vanilla feature")
+    for world in [2usize, 1usize, 0usize] {
+        var reference: Chunk? = none
+        var serialized = List<u8>()
+        for workers in [1, 3] {
+            let hook = host.terrain_hook(world, 3, type_id, flat.seed, 304, 16)!
+            let chunk = generate("{dir}/{world}-{workers}", flat, short, some(hook), workers)
+            host.collect_terrain()
+            if world == 0 {
+                same(vanilla, chunk)
+            } else {
+                assert(chunk.biome_at(5, 306, 7) == u32.wrap(desert) and chunk.block(0, 304, 0) == 2, "uncommitted terrain")
+                let layer = chunk.block(5, 306, 7)
+                assert(layer == (if world == 1 { snow } else { 0u32 }), "feature ignored committed quarts: world={world} layer={layer}")
+            }
+            let data = ChunkData.generated(short.format, pos, chunk.copy(), ChunkRest.empty(1))
+            let bytes = encode_tag(data.write(short.format)!, Compression.Deflate)
+            if workers == 1 { serialized = bytes.copy() } else { assert(serialized == bytes, "nondeterministic save") }
+            let length = i64.wrap((bytes.len() + 4095) / 4096 * 4096)
+            let read = ChunkRead.Stored(Stored { sectors: bytes, length: length, external: External.None })
+            var lines = List<Entry>()
+            let Loaded.Saved(back) = prepare(pos, read, short, LightStates.with_table(some(short.table.copy())), mut lines) else panic("missing serialized biomes")
+            // Disk compaction can remove the old, now unused palette entry.
+            for cell in 0..4096 {
+                let (x, y, z) = (cell & 15, 304 + (cell >> 8), (cell >> 4) & 15)
+                let expected = if world == 0 { short.format.plains } else { u32.wrap(desert) }
+                assert(back.chunk.value.biome_at(x, y, z) == expected and back.chunk.value.block(x, y, z) == chunk.block(x, y, z), "changed cell {cell} on disk")
+            }
+            if let one = reference { same(one, chunk) } else { reference = some(chunk) }
+        }
+    }
+    assert(host.plugins[0].guard.faults == 50, "wrong rollback count")
+    host.shutdown()
+}
+
+// Keep one batch open across the priming jobs. With a two-fault limit,
+// X=16 expires, X=8 faults first and X=0 trips. With 50 preceding failures
+// at negative X, the X=8 trip would fall outside coordinate retention.
+fn fault_identity(dir: String, calx: String, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32, overflow: bool) {
+    let variant = source.replace(#"return if world == 2 { 0 } else { -1 }"#, #"
+    if z == 0 and (x == 0 or x == 8 or x == 16) { panic("terrain panic {x}!") }
+    return if x < -3 { -1 } else { 0 }
+"#)
+    var settings = fixture(dir, calx, variant)
+    settings.fault_limit = if overflow { 51 } else { 2 }
+    if not overflow { settings.fault_window_seconds = 3 }
+    var host = terrain_host(settings.copy(), regs)
+    let hook = host.terrain_hook(0, 3, type_id, setup.seed, -64, 384)!
+    _ = host.take_notices()
+    var flat = setup.copy()
+    flat.flat = some(FlatGen { layers: [1] })
+    let net = Net.new()!
+    hook.value.batch(true)
+    make_dir_all("{dir}/prime")!
+    var prime = ChunkJobs.new("{dir}/prime", ctx.copy(), some(flat.copy()), net.waker()!, 1, false)
+    prime.bind_terrain(hook.copy())
+    if overflow {
+        for x in [-8, -16] { prime.ask_chunk(ChunkPos { x: x, z: 0 }) }
+    } else {
+        prime.ask_chunk(ChunkPos { x: 16, z: 0 })
+    }
+    _ = finish(net, mut prime, if overflow { 2 } else { 1 }, false)
+    if not overflow { unsafe { sleep(3100000000) } }
+    make_dir_all("{dir}/reverse")!
+    var jobs = ChunkJobs.new("{dir}/reverse", ctx.copy(), some(flat), net.waker()!, 3, false)
+    var ready = Receiver<bool>()
+    let keep = ready.sender()
+    jobs.bind_terrain(TerrainHook.new(Ordered { inner: hook.copy(), reverse: true, ready: Shared(ready.share()), committed: Shared(Receiver<bool>()), expect_failure: true }))
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    assert(unsafe { ready.wait_for(30000000000u64) } == some(true), "missing reverse gate")
+    _ = keep
+    jobs.ask_chunk(ChunkPos { x: 8, z: 0 })
+    _ = finish(net, mut jobs, 2, false)
+    assert(host.take_notices().is_empty() and host.plugins[0].enabled, "disabled inside batch")
+    hook.value.batch(false)
+    let trip = if overflow { 8 } else { 0 }
+    let limit = usize.wrap(settings.fault_limit)
+    var retained = 0
+    var paths = Set<String>()
+    var messages = List<String>()
+    var disabled = 0
+    for notice in host.take_notices() {
+        if let Notice.Faulted(f) = notice {
+            retained += 1
+            if f.disabled {
+                assert(f.message == "terrain panic {trip}!" and f.count == limit, "wrong disabling fault: {f}")
+                disabled += 1
+            }
+            if let path = f.report {
+                assert(not paths.contains(path), "duplicate panic report")
+                paths.insert(path.copy())
+                messages.push(f.message.copy())
+                let text = read_text(path)!!
+                assert(text.contains("Message: {f.message}\n") and text.contains("Disabled: {f.disabled}\n") and text.contains("Faults in window: {f.count}\n"), "notice disagrees with {path}: {f}")
+            }
+        }
+    }
+    assert(disabled == 1 and not host.plugins[0].enabled and host.take_notices().is_empty(), "missing or repeated disable")
+    assert(retained == (if overflow { 32 } else { 3 }) and host.plugins[0].guard.faults == u64(limit + 1), "fault retention changed totals")
+    if overflow {
+        assert(messages == ["terrain panic 8!"], "wrong overflow report: {messages}")
+    } else {
+        assert(messages == ["terrain panic 0!", "terrain panic 8!", "terrain panic 16!"], "unordered faults: {messages}")
+    }
+    let files = list(settings.reports)!
+    assert(files.len() == (if overflow { 2 } else { 3 }), "missing or duplicate report")
+    var trips = 0
+    for name in files {
+        let text = read_text("{settings.reports}/{name}")!!
+        if text.contains("Disabled: true") {
+            assert(text.contains("Message: terrain panic {trip}!") and text.contains("Faults in window: {limit}"), "wrong persisted trip")
+            trips += 1
+        }
+    }
+    assert(trips == 1, "expected exactly one persisted trip")
+    host.shutdown()
+}
+
 fn exercise(dir: String, calx: String) {
     let loaded = load_vanilla()!
     let regs = Shared(loaded.registries)
@@ -816,6 +1136,10 @@ fn exercise(dir: String, calx: String) {
     withdraw_full(setup)
     let template = String(PROVIDER).replace("TYPE_ID", "{type_id}")
     let source = template.replace("SKY_CLAIM", #"if abi.provider_claim(ctx, 0, "example:sky", 1, 0, mut claim) != 0 or not registration.set(3, i64.wrap(claim)) { return -1 }"#)
+    for overflow in [false, true] {
+        fault_identity("{dir}/fault-identity-{overflow}", calx, source, setup, ctx, regs, type_id, overflow)
+    }
+    biome_features("{dir}/biome-features", calx, source, setup, ctx, regs, type_id)
     let settings = fixture(dir, calx, source)
     var off = settings.copy()
     off.live_terrain = false

@@ -245,12 +245,12 @@ impl StageAccount {
             state.tripped = state.window.trips(count)
         }
         let count = state.window.times.len()
-        // An ordinary call can cross the threshold before *any* worker has
-        // reported. Do not change the winner under the queued callbacks.
-        let owner_trip = not worker and not already and state.tripped
-        let defer_notice = owner_trip and state.batches != 0
+        // Attribute the decision here, before report IO or coordinate sorting.
+        // Only the owner may revoke the provider, after all open batches.
+        let trip = not already and state.tripped
+        let defer_notice = trip and not worker and state.batches != 0
         self.put(state)
-        return (count, owner_trip and not defer_notice, defer_notice)
+        return (count, trip, defer_notice)
     }
 
     pub fn batch(self, opening: bool) {
@@ -312,10 +312,15 @@ impl StageAccount {
             state.totals.reports.insert(at, report)
             if state.totals.reports.len() > 32 {
                 var last = state.totals.reports.len() - 1
-                // Drop log-only records before faults, highest coordinate first.
+                // Drop logs before faults, highest coordinate first. The one
+                // threshold crossing always keeps its original position.
                 var i = last
                 while i > 0 and state.totals.reports[i].fault != none { i -= 1 }
-                if state.totals.reports[i].fault == none { last = i }
+                if state.totals.reports[i].fault == none {
+                    last = i
+                } else if state.totals.reports[last].fault!.disabled {
+                    last -= 1
+                }
                 _ = state.totals.reports.remove(last)
             }
         }
@@ -381,10 +386,9 @@ impl Guard {
             account.put(state)
             return ([], none, false)
         }
-        var totals = state.totals
+        let totals = state.totals
         state.totals = StageTotals {}
         let disable = state.tripped and not state.disabled
-        let count = state.window.times.len()
         if disable { state.disabled = true }
         account.put(state)
         self.calls += totals.calls
@@ -400,17 +404,6 @@ impl Guard {
                 f.disabled = true
                 f.deferred = false
                 return (totals.reports, some(f), totals.heap_unavailable)
-            }
-            // Attach the decision once, even when the triggering coordinate
-            // was outside the retained reports.
-            var i = totals.reports.len()
-            while i > 0 {
-                i -= 1
-                if let fault = mut totals.reports[i].fault {
-                    fault.disabled = true
-                    fault.count = count
-                    break
-                }
             }
         }
         return (totals.reports, notice, totals.heap_unavailable)
@@ -599,19 +592,20 @@ impl Guard {
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
-        let (count, disabled, deferred) = if let account = self.stages {
+        let (count, trip, deferred) = if let account = self.stages {
             account.fault(self.worker_setter != 0)
         } else {
             let n = self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch))
             (n, self.window.trips(n), false)
         }
-        if disabled {
+        let disabled = trip and not deferred
+        if disabled and (self.stages == none or self.worker_setter == 0) {
             self.disable()
             if let stages = self.stages { stages.close() }
         }
         var report: String? = none
         if kind != FaultKind.Failed {
-            report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, disabled, p)
+            report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, trip, p)
         }
         let fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled, deferred: deferred }
         if deferred { self.deferred_notice = some(fault.copy()) }
