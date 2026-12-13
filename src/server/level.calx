@@ -307,6 +307,12 @@ struct Columns {
     // as it's next read, those still there kept in their order and new ones after.
     listening: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
     stale: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The copies of the chunks set since they came, and of the saved block entities of each
+    // chunk's rest that has some, the last mob wave's columns shared, which the next wave's share
+    // again where the level's are as they were (CAL-1748). A chunk's go as it unloads, and all
+    // of them after a tick no wave ran in.
+    shared_live: OpenHashMap<i64, Shared<Chunk>> = OpenHashMap<i64, Shared<Chunk>>()
+    shared_rests: OpenHashMap<i64, SharedRestBlockEntities> = OpenHashMap<i64, SharedRestBlockEntities>()
     // The chunks read back since they came, whose listeners send their vibrations' particles
     // again, and the listeners, packed, that have (CAL-275).
     reload_chunks: OpenHashSet<i64> = OpenHashSet<i64>()
@@ -510,6 +516,7 @@ impl Columns {
     }
 
     fn remove_live(mut self, k: i64) -> Chunk? {
+        _ = self.shared_live.remove(k)
         let idx = self.live_idx.remove(k) else return none
         self.invalidate_rtick()
         let gone = self.live_chunks.swap_remove(idx)
@@ -719,6 +726,7 @@ impl Columns {
         self.flush_hoppers()
         self.invalidate_rtick()
         _ = self.remove_live(k)
+        _ = self.shared_rests.remove(k)
         _ = self.block_entities.remove(k)
         _ = self.pending.remove(k)
         self.clear_chunk_hoppers_held(k)
@@ -777,6 +785,7 @@ impl Columns {
         self.flush_hoppers()
         self.invalidate_rtick()
         let rest = self.rests.take(k)
+        _ = self.shared_rests.remove(k)
         let changed = self.remove_live(k)
         let entities = self.block_entities.remove(k)
         _ = self.orders.remove(k)
@@ -1555,13 +1564,9 @@ pub struct Level {
     terrain: Shared<MobTerrain>? = none
     terrain_revision: u64 = 0
     pub terrain_builds: usize = 0
-    // The copies of the chunks set since they came, and of the saved block entities of each
-    // chunk's rest that has some, the last mob wave's columns shared, which the next wave's share
-    // again where the level's are as they were (CAL-1748).
-    shared_live: OpenHashMap<i64, Shared<Chunk>> = OpenHashMap<i64, Shared<Chunk>>()
-    shared_rests: OpenHashMap<i64, SharedRestBlockEntities> = OpenHashMap<i64, SharedRestBlockEntities>()
-    /// Whether each mob wave's columns are checked against the level's as they're made, panicking
-    /// where a chunk's copy is stale; `none` reads `CALCITE_CHECK_TERRAIN` the first time.
+    /// Whether each mob wave's columns are checked against the level's as each wave reads them,
+    /// made or kept, panicking where they differ; `none` reads `CALCITE_CHECK_TERRAIN` the first
+    /// time.
     pub check_terrain: bool? = none
     /// Whether the game event being posted had the chunks within its reach asked for where it was
     /// raised, in its entity's move, as `GameEventDispatcher.post` asks for them there, so posting
@@ -2446,19 +2451,32 @@ impl Level {
     }
 
     pub fn mob_terrain(mut self, previous: own Shared<MobTerrain>?) -> Shared<MobTerrain> {
+        if self.check_terrain == none {
+            self.check_terrain = some(variable("CALCITE_CHECK_TERRAIN") != none)
+        }
+        let checking = self.check_terrain == some(true)
         if let old = previous {
             if old.value.revision == self.terrain_revision {
+                // Kept as the revision hasn't moved: checked all the same, so a change that
+                // didn't move it shows.
+                if checking {
+                    self.check_mob_terrain(old.value, "kept")
+                }
                 return old
             }
         }
         self.terrain_builds += 1
         let columns = self.terrain_columns()
-        if self.check_terrain == none {
-            self.check_terrain = some(variable("CALCITE_CHECK_TERRAIN") != none)
+        let (full, biomes) = self.terrain_sets()
+        let made = Shared(MobTerrain { columns: columns, full: full, biomes: biomes, light: self.light_data.copy(), flat: self.flat_light.copy(), revision: self.terrain_revision })
+        if checking {
+            self.check_mob_terrain(made.value, "made")
         }
-        if self.check_terrain == some(true) {
-            self.check_terrain_columns(columns)
-        }
+        return made
+    }
+
+    // The chunks a mob wave takes as full, and those whose biomes it reads from their bodies.
+    fn terrain_sets(self) -> (OpenHashSet<i64>, OpenHashSet<i64>) {
         var full = self.full_chunks.copy()
         var biomes = self.init_bodies.copy()
         for (k, _) in self.columns.slots {
@@ -2469,7 +2487,33 @@ impl Level {
                 biomes.insert(k)
             }
         }
-        return Shared(MobTerrain { columns: columns, full: full, biomes: biomes, light: self.light_data.copy(), flat: self.flat_light.copy(), revision: self.terrain_revision })
+        return (full, biomes)
+    }
+
+    /// Lets go of the mob waves' shared chunks and block entities if none were made since this
+    /// was last asked, as the waves have stopped, the players come together (CAL-1748).
+    pub fn let_go_of_idle_terrain(mut self) {
+        if self.terrain_builds == 0 {
+            self.columns.shared_live.clear()
+            self.columns.shared_rests.clear()
+        }
+        self.terrain_builds = 0
+    }
+
+    /// The set chunks and rests' block entities the mob waves' columns hold shared between
+    /// waves, and about how many bytes they hold that the level doesn't share with them: each
+    /// chunk's heightmaps and the sections it holds that the chunk has set since, and the rests'
+    /// block entities (CAL-1748).
+    pub fn terrain_shares(self) -> (usize, usize, u64) {
+        var bytes = 0u64
+        for (k, c) in self.columns.shared_live {
+            let i = self.columns.live_idx.get(k) else continue
+            bytes += c.value.bytes_apart_from(self.columns.live_chunks[i])
+        }
+        for (_, r) in self.columns.shared_rests {
+            bytes += u64(r.bytes.value.len())
+        }
+        return (self.columns.shared_live.len(), self.columns.shared_rests.len(), bytes)
     }
 
     // The columns a mob wave reads, the level's as they are now (CAL-1748). A chunk set since it
@@ -2482,20 +2526,20 @@ impl Level {
         for i in 0..self.columns.live_chunks.len() {
             let k = self.columns.live_keys[i]
             let changed = self.columns.live_chunks[i].take_changed()
-            if changed or not self.shared_live.contains(k) {
+            if changed or not self.columns.shared_live.contains(k) {
                 self.columns.live_chunks[i].share_own()
                 live.insert(k, Shared(self.columns.live_chunks[i].copy()))
             } else {
-                live.insert(k, self.shared_live[k].copy())
+                live.insert(k, self.columns.shared_live[k].copy())
             }
         }
-        self.shared_live = live.copy()
+        self.columns.shared_live = live.copy()
         var rests = OpenHashMap<i64, Shared<List<u8>>>()
         var kept = OpenHashMap<i64, SharedRestBlockEntities>()
         for k in self.columns.rests.with_block_entities() {
             let serial = self.columns.rests.serial(k) else continue
             var bytes: Shared<List<u8>>? = none
-            if let was = self.shared_rests.find(k) {
+            if let was = self.columns.shared_rests.find(k) {
                 if was.serial == serial {
                     bytes = some(was.bytes.copy())
                 }
@@ -2508,7 +2552,7 @@ impl Level {
             rests.insert(k, b.copy())
             kept.insert(k, SharedRestBlockEntities { serial: serial, bytes: b })
         }
-        self.shared_rests = kept
+        self.columns.shared_rests = kept
         var slots = OpenHashMap<i64, SlotView>()
         for (k, held) in self.columns.slots {
             match held {
@@ -2524,31 +2568,106 @@ impl Level {
         return TerrainColumns { hopper_batch: self.columns.hopper_batch.copy(), slots: slots, flat: flat, live: live, rest_block_entities: rests, block_entities: self.columns.block_entities.copy(), pending: self.columns.pending.copy(), orders: self.columns.orders.copy(), listening: self.columns.listening.copy(), stale: self.columns.stale.copy() }
     }
 
+    // Panics where what a mob wave reads, `t`, as it was `how` (made or kept), differs from the
+    // level as it is (CAL-1748): its columns, as `check_terrain_columns` checks them, the chunks
+    // it takes as full and reads biomes from, and the light.
+    fn check_mob_terrain(self, t: MobTerrain, how: str) {
+        if t.revision != self.terrain_revision {
+            panic("mob terrain {how} at revision {t.revision}, the level's {self.terrain_revision}")
+        }
+        self.check_terrain_columns(t.columns, how)
+        let (full, biomes) = self.terrain_sets()
+        if t.full != full {
+            panic("mob terrain {how} has {t.full.len()} chunks full, the level {full.len()}")
+        }
+        if t.biomes != biomes {
+            panic("mob terrain {how} reads the biomes of {t.biomes.len()} bodies, the level {biomes.len()}")
+        }
+        if t.light.len() != self.light_data.len() {
+            panic("mob terrain {how} has the light of {t.light.len()} chunks, the level {self.light_data.len()}")
+        }
+        for (k, l) in self.light_data {
+            let got = t.light.find(k) else panic("mob terrain {how} is missing the light of {unpacked(k)}")
+            if got.value != l.value {
+                panic("mob terrain {how} has the light of {unpacked(k)} as it isn't")
+            }
+        }
+        if t.flat != self.flat_light {
+            panic("mob terrain {how} has the flat chunk's light as it isn't")
+        }
+    }
+
     // Panics where `columns`, as `terrain_columns` made them, differ from the level's own: a
-    // chunk's copy that isn't as the chunk is, or a rest's block entities that aren't as it has
-    // them (CAL-1748).
-    fn check_terrain_columns(self, columns: TerrainColumns) {
+    // set chunk's copy, a saved or flat body, the block entities each chunk has (its own, its
+    // rest's or waiting, a hopper's cooldown applied), or which listen (CAL-1748).
+    fn check_terrain_columns(self, columns: TerrainColumns, how: str) {
+        if columns.slots.len() != self.columns.slots.len() {
+            panic("mob terrain {how} has {columns.slots.len()} columns, the level {self.columns.slots.len()}")
+        }
+        for (k, held) in self.columns.slots {
+            let got = columns.slots.find(k) else panic("mob terrain {how} is missing the column {unpacked(k)}")
+            let same = match held {
+                Body.Loading => match got {
+                    SlotView.Loading => true,
+                    _ => false,
+                },
+                Body.Flat => match got {
+                    SlotView.Flat => true,
+                    _ => false,
+                },
+                Body.Saved(s) => match got {
+                    SlotView.Saved(c) => c.value.same_as(s.chunk.value),
+                    _ => false,
+                },
+            }
+            if not same {
+                panic("mob terrain {how} has the body of {unpacked(k)} as it isn't")
+            }
+            if columns.block_entities_of(k) != self.columns.block_entities_of(k) {
+                panic("mob terrain {how} has the block entities of {unpacked(k)} as they aren't")
+            }
+        }
+        let flat_same = if let f = self.columns.flat {
+            if let c = columns.flat { c.same_as(f.chunk) } else { false }
+        } else {
+            columns.flat == none
+        }
+        if not flat_same {
+            panic("mob terrain {how} has the flat chunk as it isn't")
+        }
+        if columns.hopper_batch != self.columns.hopper_batch {
+            panic("mob terrain {how} has the hoppers' batch as it isn't")
+        }
+        if columns.block_entities != self.columns.block_entities {
+            panic("mob terrain {how} has the chunks' own block entities as they aren't")
+        }
+        if columns.pending != self.columns.pending {
+            panic("mob terrain {how} has the waiting block entities as they aren't")
+        }
+        if columns.orders != self.columns.orders or columns.listening != self.columns.listening or columns.stale != self.columns.stale {
+            panic("mob terrain {how} has the block entities' orders or listeners as they aren't")
+        }
         if columns.live.len() != self.columns.live_chunks.len() {
-            panic("mob terrain has {columns.live.len()} chunks set, the level {self.columns.live_chunks.len()}")
+            panic("mob terrain {how} has {columns.live.len()} chunks set, the level {self.columns.live_chunks.len()}")
         }
         for i in 0..self.columns.live_chunks.len() {
             let k = self.columns.live_keys[i]
-            let c = columns.live.find(k) else panic("mob terrain is missing the set chunk {unpacked(k)}")
+            let c = columns.live.find(k) else panic("mob terrain {how} is missing the set chunk {unpacked(k)}")
             if not c.value.same_as(self.columns.live_chunks[i]) {
-                panic("mob terrain's copy of the set chunk {unpacked(k)} isn't as the chunk is")
+                panic("mob terrain {how} has the set chunk {unpacked(k)} as it isn't")
             }
         }
         var with: usize = 0
         for k in self.columns.rests.with_block_entities() {
             let want = self.columns.rests.block_entity_bytes(k) else continue
             with += 1
-            let got = columns.rest_block_entities.find(k) else panic("mob terrain is missing the saved block entities of {unpacked(k)}")
+            let got = columns.rest_block_entities.find(k) else panic("mob terrain {how} is missing the saved block entities of {unpacked(k)}")
             if got.value != want {
-                panic("mob terrain's saved block entities of {unpacked(k)} aren't its rest's")
+                panic("mob terrain {how} has the saved block entities of {unpacked(k)} as they aren't")
             }
         }
         if columns.rest_block_entities.len() != with {
-            panic("mob terrain has the saved block entities of {columns.rest_block_entities.len()} chunks, the level {with}")
+            panic("mob terrain {how} has the saved block entities of {columns.rest_block_entities.len()} chunks, the level {with}")
         }
     }
 

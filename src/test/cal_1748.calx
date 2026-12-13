@@ -1,9 +1,14 @@
 module test.cal_1748
 
 // CAL-1748: the columns a split level's mob waves read are made again from the chunks set since
-// the last wave's, and the rests' block entities kept since, so blocks set between waves must
-// reach the next wave. With the level's check on, each wave's columns are compared with the
-// level's, which panics on a stale chunk or rest.
+// the last wave's, and the rests' block entities kept since, so what changes between waves must
+// reach the next wave. With the level's check on, each wave's terrain, made or kept, is compared
+// with the level's, which panics where any of it is stale. Each change below is one only a
+// single change mark or revision bump makes the next wave see: a block set under the surface,
+// which moves no heightmap; a biome filled; a block entity's contents; light spilling over a
+// chunk's border; water and lava flowing; a piston pushing; a chunk unloaded and read back, its
+// rest replaced; and TNT going off between two waves of one tick. The same is run on 1 worker and
+// on 4, which must go the same way.
 
 import std.crypto.{RsaKey}
 import std.pool.{set_workers, workers}
@@ -15,7 +20,35 @@ fn check(good: bool, what: String) {
     }
 }
 
-fn split_waves(rig: mut Rig, east: usize) {
+// Ticks once, noting how many times the mob waves' terrain was made in the tick.
+fn step(rig: mut Rig, builds: mut List<usize>) {
+    rig.tick_step()
+    let (made, _) = rig.server.mob_turn_cost(0)
+    builds.push(made)
+}
+
+fn steps(rig: mut Rig, n: i32, builds: mut List<usize>) {
+    for _ in 0..n {
+        step(mut rig, mut builds)
+    }
+}
+
+// Ticks till the block at `x`, `z` is loaded, or isn't, for at most 400 ticks.
+fn until_loaded(rig: mut Rig, x: i32, z: i32, loaded: bool, builds: mut List<usize>) {
+    for _ in 0..400 {
+        let now = answer(mut rig, "execute if loaded {x} -60 {z}").contains("passed")
+        if now == loaded {
+            return
+        }
+        step(mut rig, mut builds)
+    }
+    panic("the block at {x} {z} never became {if loaded { "loaded" } else { "unloaded" }}")
+}
+
+// Runs the changes with the waves split, and gives what came of them, to compare between worker
+// counts.
+fn split_waves(rig: mut Rig, east: usize) -> String {
+    var builds = List<usize>()
     rig.console(String("tp East 1024 -60 0"))
     rig.accept_pending(east)
     rig.tick_n(3)
@@ -24,40 +57,109 @@ fn split_waves(rig: mut Rig, east: usize) {
     rig.console(String("summon pig 1025 -60 1 \{Tags:[\"east\"]\}"))
     rig.console(String("summon cow 3 -60 3"))
     rig.console(String("summon cow 1027 -60 3"))
-    let (before, _) = rig.server.mob_turn_cost(0)
-    for i in 0..12 {
-        // The same chunks set each tick, so a chunk copied for one wave changes before the next.
+    steps(mut rig, 2, mut builds)
+    for i in 0..6 {
         let z = 2 + i
-        rig.console("setblock 4 -60 {z} stone")
-        rig.console("setblock 1028 -60 {z} oak_planks")
-        rig.console("fill 5 -61 {z} 6 -61 {z} glass")
-        if i % 3 == 0 {
-            rig.console("setblock 7 -60 {z} chest")
-            rig.console("setblock 1031 -60 {z} barrel")
+        // Under the surface: no heightmap moves, so only the block's own mark copies the chunk.
+        rig.console("setblock 4 -62 {z} stone")
+        rig.console("setblock 1028 -62 {z} stone")
+        // At the surface, a heightmap moves too.
+        rig.console("setblock 5 -60 {z} oak_planks")
+        if i % 2 == 1 {
+            rig.console("setblock 5 -60 {z - 1} air")
         }
-        if i % 4 == 1 {
-            rig.console("setblock 4 -60 {z - 1} air")
-        }
-        rig.tick_step()
+        step(mut rig, mut builds)
     }
-    let (after, _) = rig.server.mob_turn_cost(0)
+    // Only the biome fill's mark copies these again; the chunks were set above.
+    rig.console(String("fillbiome 0 -64 0 15 -48 15 minecraft:desert"))
+    rig.console(String("fillbiome 1024 -64 0 1039 -48 15 minecraft:snowy_plains"))
+    step(mut rig, mut builds)
+    // A block entity changed in place: no block set.
+    rig.console(String("setblock 2 -60 2 chest"))
+    rig.console(String("setblock 1026 -60 2 barrel"))
+    step(mut rig, mut builds)
+    rig.console(String("item replace block 2 -60 2 container.0 with diamond 3"))
+    rig.console(String("item replace block 1026 -60 2 container.4 with emerald 5"))
+    step(mut rig, mut builds)
+    rig.console(String("data merge block 2 -60 2 \{Lock:\{\}\}"))
+    step(mut rig, mut builds)
+    // Light spilling from one chunk into the next.
+    rig.console(String("setblock 15 -59 6 glowstone"))
+    rig.console(String("setblock 1039 -59 6 sea_lantern"))
+    steps(mut rig, 3, mut builds)
+    // Fluids flowing over ticks.
+    rig.console(String("setblock 10 -60 10 water"))
+    rig.console(String("setblock 1034 -60 10 lava"))
+    // A piston pushing, its moving block a block entity a while.
+    rig.console(String("setblock 12 -60 13 piston[facing=east]"))
+    rig.console(String("setblock 13 -60 13 cobblestone"))
+    step(mut rig, mut builds)
+    rig.console(String("setblock 11 -60 13 redstone_block"))
+    steps(mut rig, 12, mut builds)
+    // TNT after the first mobs and before the last goes off between two of a tick's waves.
+    rig.console(String("summon tnt 13 -60 9 \{fuse:6\}"))
+    rig.console(String("summon tnt 1037 -60 9 \{fuse:6\}"))
+    rig.console(String("summon pig 2 -60 12 \{Tags:[\"late\"]\}"))
+    rig.console(String("summon pig 1026 -60 12 \{Tags:[\"late\"]\}"))
+    let before_blast = builds.len()
+    steps(mut rig, 10, mut builds)
+    var twice = false
+    for i in before_blast..builds.len() {
+        twice = twice or builds[i] >= 2
+    }
+    check(twice, "the blast didn't come between two waves of a tick: {builds[before_blast..].copy()}")
+    let (live, _, bytes) = rig.server.mob_terrain_shares(0)
+    check(live > 0 and bytes > 0, "the split waves keep no shares: {live} chunks, {bytes} bytes")
+    // A chunk unloaded and read back twice, its chest's contents changed between, so its rest is
+    // replaced.
+    for round in 0..2 {
+        rig.console(String("tp East 1024 -60 6000"))
+        rig.accept_pending(east)
+        until_loaded(mut rig, 1026, 2, false, mut builds)
+        steps(mut rig, 3, mut builds)
+        rig.console(String("tp East 1024 -60 0"))
+        rig.accept_pending(east)
+        until_loaded(mut rig, 1026, 2, true, mut builds)
+        steps(mut rig, 3, mut builds)
+        rig.console("item replace block 1026 -60 2 container.{round} with gold_ingot {round + 1}")
+        steps(mut rig, 3, mut builds)
+    }
     check(rig.server.mob_turn_width(0) == 2, "the mobs never ran as two waves")
-    check(after > before, "no mob terrain was made")
-    let block = answer(mut rig, "execute if block 4 -60 13 stone").trim().copy()
-    check(block.contains("passed"), "the last block set isn't there: {block}")
+    var made: usize = 0
+    for b in builds {
+        made += b
+    }
+    check(made > builds.len() / 2, "mob terrain was made in {made} of {builds.len()} ticks")
+    var lines: List<String> = ["builds {builds}"]
+    for q in ["data get block 2 -60 2 Items", "data get block 1026 -60 2 Items", "data get entity @e[tag=west,limit=1] Pos", "data get entity @e[tag=east,limit=1] Pos", "execute if block 4 -62 7 stone", "execute if block 14 -60 13 cobblestone", "execute if block 13 -61 9 air"] {
+        lines.push(answer(mut rig, String(q)).trim().copy())
+    }
+    let out = lines.join("\n")
+    // Together, one wave runs, and the shares go after a tick without any.
+    rig.console(String("tp East 2 -60 2"))
+    rig.accept_pending(east)
+    steps(mut rig, 3, mut builds)
+    let (still, rests, kept) = rig.server.mob_terrain_shares(0)
+    check(still == 0 and rests == 0 and kept == 0, "with the waves stopped, shares are kept: {still} chunks, {rests} rests, {kept} bytes")
+    return out
 }
 
 pub fn main() {
     let original = unsafe { workers() }
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
+    var outs = List<String>()
     for threads in [1usize, 4usize] {
         set_workers(threads)
         let (made, _) = one_player(v, rsa, "cal1748-{threads}", "West", true, some(100))
         var rig = made
         let east = rig.join("East", some(200))
-        split_waves(mut rig, east)
+        outs.push(split_waves(mut rig, east))
     }
     set_workers(original)
+    if outs[0] != outs[1] {
+        panic("1 worker and 4 went other ways:\n{outs[0]}\n----\n{outs[1]}")
+    }
+    println(outs[0])
     println("ok")
 }
