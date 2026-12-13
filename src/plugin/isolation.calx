@@ -25,7 +25,7 @@ import plugin.capabilities.{Budgets}
 import plugin.host.{Effects, LogLine, collect_effects}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
-import std.fs.{exists}
+import std.fs.{FsError, absolute, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
 import std.plugin.{Heap, Slots, Stop}
 import std.pool.{workers}
@@ -94,6 +94,8 @@ pub struct Fault {
     pub count: usize
     /// Whether this fault disabled the plugin.
     pub disabled: bool
+    /// The owner will emit this notice when its open terrain batch closes.
+    pub deferred: bool = false
 }
 
 /// What a call came to.
@@ -183,15 +185,19 @@ struct StageTotals {
 
 struct StageState {
     batches: usize = 0
-    draining: bool = false
     disabled: bool = false
+    invocation: u64 = 0
+    window: FaultWindow
+    tripped: bool = false
     totals: StageTotals = StageTotals {}
 }
 
 /// Exactly one token, held only for accounting, never while calling a plugin.
-/// Workers publish outcomes, but only the owner advances the fault window.
+/// Sample the common clock under the token, before writing a report. The
+/// window is bounded by the limit; only the owner acts on a latched trip.
 pub struct StageAccount {
     state: Shared<Receiver<StageState>>
+    epoch: Instant
 }
 
 impl StageAccount {
@@ -221,20 +227,43 @@ impl StageAccount {
         self.put(state)
     }
 
+    pub fn next_invocation(self) -> u64 {
+        var state = self.take()
+        state.invocation += 1
+        let id = state.invocation
+        self.put(state)
+        return id
+    }
+
+    fn fault(self, worker: bool) -> (usize, bool, bool) {
+        var state = self.take()
+        let already = state.tripped
+        if not state.tripped {
+            let count = state.window.record(unsafe { Instant.now() }.nanos_since(self.epoch))
+            state.tripped = state.window.trips(count)
+        }
+        let count = state.window.times.len()
+        // An ordinary call can cross the threshold before *any* worker has
+        // reported. Do not change the winner under the queued callbacks.
+        let owner_trip = not worker and not already and state.tripped
+        let defer_notice = owner_trip and state.batches != 0
+        self.put(state)
+        return (count, owner_trip and not defer_notice, defer_notice)
+    }
+
     pub fn batch(self, opening: bool) {
         var state = self.take()
         if opening {
             state.batches += 1
         } else {
             state.batches -= 1
-            if state.batches == 0 and state.totals.faults != 0 { state.draining = true }
         }
         self.put(state)
     }
 
     pub fn draining(self) -> bool {
         let state = self.take()
-        let draining = state.draining and not state.disabled
+        let draining = (state.batches != 0 or state.totals.faults != 0 or state.tripped) and not state.disabled
         self.put(state)
         return draining
     }
@@ -286,6 +315,7 @@ pub struct Guard {
     slots: Slots? = none
     worker_setter: u64 = 0
     pub stages: StageAccount? = none
+    deferred_notice: Fault? = none
     window: FaultWindow
     tick_spent_ns: u64 = 0
     epoch: Instant
@@ -311,59 +341,53 @@ fn record_load(at: u64, status: i32) -> bool {
 impl Guard {
     pub fn share_stages(mut self) -> StageAccount {
         if let stages = self.stages { return stages.copy() }
-        let account = StageAccount { state: Shared(Receiver<StageState>()) }
-        account.put(StageState {})
+        let account = StageAccount { state: Shared(Receiver<StageState>()), epoch: self.epoch }
+        account.put(StageState { window: self.window.copy() })
         self.stages = some(account.copy())
         return account
     }
 
-    pub fn stage_reports(mut self, final_drain: bool) -> List<StageReport> {
-        let account = self.stages.copy() else return []
+    pub fn stage_reports(mut self, final_drain: bool) -> (List<StageReport>, Fault?) {
+        let account = self.stages.copy() else return ([], none)
         var state = account.take()
-        // A tick or notice poll can fall between any two terrain jobs. Stop
-        // admitting new level waves after a fault, but settle only the whole
-        // outstanding wave. Only final shutdown (not reversible handoff)
-        // can settle an unfinished wave while holding all callback permits.
+        // Neither a tick nor a notice poll defines a batch boundary.
         if state.batches != 0 and not final_drain and not state.disabled {
-            if state.totals.faults != 0 { state.draining = true }
             account.put(state)
-            return []
+            return ([], none)
         }
         var totals = state.totals
         state.totals = StageTotals {}
-        state.draining = false
+        let disable = state.tripped and not state.disabled
+        let count = state.window.times.len()
+        if disable { state.disabled = true }
         account.put(state)
         self.calls += totals.calls
         self.faults += totals.faults
         self.budget_hits += totals.hits
         self.busy_micros += totals.micros
         self.busy_ns += totals.micros * 1000
-        if totals.faults != 0 {
-            let now = unsafe { Instant.now() }.nanos_since(self.epoch)
-            var remaining = totals.faults
-            var retained = 0usize
-            for report in totals.reports { if report.fault != none { retained += 1 } }
-            for report in mut totals.reports {
-                if let fault = mut report.fault {
-                    retained -= 1
-                    fault.disabled = false
-                    fault.count = self.window.times.len()
-                    // Fold overflow into the last retained fault. Never grow
-                    // the window beyond the configured disable threshold.
-                    while remaining != 0 and not self.disabled {
-                        remaining -= 1
-                        fault.count = self.window.record(now)
-                        if self.window.trips(fault.count) {
-                            fault.disabled = true
-                            self.disable()
-                            account.close()
-                        }
-                        if retained != 0 { break }
-                    }
+        let notice = self.deferred_notice.take()
+        if disable {
+            self.disable()
+            if let held = notice {
+                var f = held
+                f.disabled = true
+                f.deferred = false
+                return (totals.reports, some(f))
+            }
+            // Attach the decision once, even when the triggering coordinate
+            // was outside the retained reports.
+            var i = totals.reports.len()
+            while i > 0 {
+                i -= 1
+                if let fault = mut totals.reports[i].fault {
+                    fault.disabled = true
+                    fault.count = count
+                    break
                 }
             }
         }
-        return totals.reports
+        return (totals.reports, notice)
     }
 
     /// Copy only the frozen load handles, never the global heap or tick accounting.
@@ -549,11 +573,12 @@ impl Guard {
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
-        // Live scratch guards last one call. They report a fault, never a
-        // provider-wide decision. Standalone guards keep their own window.
-        let deferred = self.worker_setter != 0 and self.stages != none
-        let count = if deferred { 0usize } else { self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch)) }
-        let disabled = self.window.trips(count)
+        let (count, disabled, deferred) = if let account = self.stages {
+            account.fault(self.worker_setter != 0)
+        } else {
+            let n = self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch))
+            (n, self.window.trips(n), false)
+        }
         if disabled {
             self.disable()
             if let stages = self.stages { stages.close() }
@@ -562,7 +587,9 @@ impl Guard {
         if kind != FaultKind.Failed {
             report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, disabled, p)
         }
-        return Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled }
+        let fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled, deferred: deferred }
+        if deferred { self.deferred_notice = some(fault.copy()) }
+        return fault
     }
 }
 
@@ -615,9 +642,27 @@ pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, m
     let base = "plugin-{file_time(time)}-{id}"
     var name = "{base}.txt"
     var n = 2
-    while exists("{dir}/{name}") {
-        name = "{base}-{n}.txt"
-        n += 1
+    if let err(_) = make_dir_all(dir) { return none }
+    loop {
+        let path = "{dir}/{name}"
+        let file = match create_new(path, 0o600) {
+            ok(f) => f,
+            err(FsError.Exists) => {
+                name = "{base}-{n}.txt"
+                n += 1
+                continue
+            },
+            err(_) => return none,
+        }
+        let text = c.friendly(ReportKind.Crash, time, u64.wrap(now.unix_ms) * 1000000)
+        if let err(_) = file.write_parts([(0u64, text.to_bytes())], false) {
+            if let err(_) = file.close() {}
+            return none
+        }
+        if let err(_) = file.close() { return none }
+        return match absolute(path) {
+            ok(full) => some(full),
+            err(_) => some(path),
+        }
     }
-    return c.save("{dir}/{name}", dir.copy(), ReportKind.Crash, time, u64.wrap(now.unix_ms) * 1000000)
 }

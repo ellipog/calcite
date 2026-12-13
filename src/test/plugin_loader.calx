@@ -47,7 +47,7 @@ import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES,
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
-import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
+import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard, write_report}
 import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
@@ -72,9 +72,10 @@ import std.path.{join, parent_dir}
 import std.plugin.{Heap, Stop, memory}
 import std.process.{Command, Output, current_exe, which}
 import std.registration
-import std.thread.{Task}
+import std.thread.{Task, sleep}
 import std.toml
 import std.zip.{Writer}
+import worldgen.generator.{TerrainHook}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -476,8 +477,44 @@ fn panics(n: i32) -> i32 {
     return xs[usize.wrap(n)]
 }
 
+struct ReportTask {
+    dir: String
+    index: i32
+    start: Receiver<bool>
+    result: Sender<(i32, String)>
+}
+
+impl Task for ReportTask {
+    fn run(own self) {
+        var start = self.start
+        _ = start.wait()!
+        let path = write_report(self.dir, "ridge", "worldgen.stage", FaultKind.OverBudget, "fault-{self.index}!", 1000, 0, false, none)!
+        var result = self.result
+        result.send((self.index, path))
+    }
+}
+
+fn simultaneous_reports(dir: String) {
+    let start = Receiver<bool>()
+    var go = start.sender()
+    var result = Receiver<(i32, String)>()
+    var threads = List<Thread>()
+    for i in 0..8 {
+        threads.push(unsafe { Thread.spawn(ReportTask { dir: dir.copy(), index: i, start: start.share(), result: result.sender() }) })
+    }
+    for _ in 0..8 { go.send(true) }
+    var names = Set<String>()
+    while let thread = threads.pop() {
+        thread.join()
+        let (i, path) = result.wait()!
+        check(not names.contains(path) and read_text(path)!!.contains("fault-{i}!"), "report overwritten: {path}")
+        names.insert(path)
+    }
+}
+
 fn guards(scratch: String) {
     let reports = join(scratch.copy(), "reports")
+    simultaneous_reports(reports)
     var g = Guard.new(String("demo"), Budgets { tick_ms: 10, worldgen_ms: 500, heap_mb: 8 }, 3, 60)!
     g.reports = reports.copy()
     let fine = g.run(String("on_call"), Budget.Tick, true, || panics(1))
@@ -2334,12 +2371,81 @@ fn terrain_threads(host: mut PluginHost, info: StageInfo, count: i32, seed: i64)
     return markers
 }
 
+fn terrain_plans(settings: Settings, states: BlockStates) {
+    var short_window = settings.copy()
+    short_window.cache = "{settings.cache}_plans"
+    short_window.fault_window_seconds = 1
+    var host = terrain_host(short_window, states)
+    var plans = List<Shared<TerrainHook>>()
+    for i in 0..18usize {
+        plans.push(host.terrain_hook(i, 18, if i == 17 { 2 } else { 0 }, -17, -32, 32)!)
+    }
+    _ = host.take_notices()
+    for plan in plans {
+        var chunk = Chunk.new(states, -32, 2, 0)
+        check(plan.value.replace(76, 0, states, mut chunk) and chunk.block(0, -32, 0) == 1, "wildcard winner lost to runner-up")
+    }
+    var tokens = Set<String>()
+    var old = CtxToken { raw: 0 }
+    for notice in host.take_notices() {
+        if let Notice.Log(id, _, token) = notice {
+            check(id == "terrain" and not tokens.contains(token), "scratch invocation reused: {token}")
+            old = CtxToken { raw: u64.parse(token)! }
+            tokens.insert(token.copy())
+        }
+    }
+    check(tokens.len() == 18, "all dimensions ran")
+    let hook = plans[0].copy()
+    var fresh = Chunk.new(states, -32, 2, 0)
+    // Pass the previous token's slot and serial back through the coordinates.
+    check(hook.value.replace(i32.wrap(old.slot()), i32.wrap(old.serial()), states, mut fresh), "previous scratch token accepted")
+    fresh = Chunk.new(states, -32, 2, 0)
+    hook.value.batch(true)
+    check(not hook.value.replace(0, 0, states, mut fresh), "first fault")
+    unsafe { sleep(1100000000) }
+    check(not hook.value.replace(0, 0, states, mut fresh), "expired fault")
+    hook.value.batch(false)
+    host.collect_terrain()
+    check(host.plugins[0].enabled and host.plugins[0].guard.faults == 2, "settlement compressed the window")
+    unsafe { sleep(1100000000) }
+    hook.value.batch(true)
+    check(not hook.value.replace(0, 0, states, mut fresh), "new wave fault")
+    let out = host.plugins[0].guard.settle("event", Budget.Tick, true, 10, some(-1), none, 1)
+    check(out.fault!.count == 2 and not out.fault!.disabled, "interleaved fault did not join the window")
+    host.new_tick()
+    check(host.plugins[0].enabled, "disabled before boundary")
+    hook.value.batch(false)
+    host.collect_terrain()
+    check(not host.plugins[0].enabled and host.plugins[0].guard.faults == 4, "mixed window failed to disable")
+    _ = host.take_notices()
+    let info = StageInfo { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+    let promoted = host.worldgen_provider(info)!
+    hook.value.batch(true)
+    for _ in 0..2 {
+        check(host.worldgen_stage(some(promoted), info, states, mut fresh) == STATUS_BAD_ARGUMENT, "ordinary fault")
+    }
+    host.new_tick()
+    check(host.plugins[1].enabled and hook.value.replace(1, 0, states, mut fresh), "ordinary fault revoked a queued callback")
+    hook.value.batch(false)
+    var faults = 0
+    var disabled = 0
+    for notice in host.take_notices() {
+        if let Notice.Faulted(f) = notice {
+            faults += 1
+            if f.disabled { disabled += 1 }
+        }
+    }
+    check(not host.plugins[1].enabled and faults == 2 and disabled == 1, "ordinary trip not settled exactly once")
+    host.shutdown()
+}
+
 fn native_worldgen(calx: String, root: String, scratch: String) {
     let dir = join(scratch.copy(), "generation")
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
     write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.terrain]\ngrant = [\"providers\"]\n[plugins.alpine]\ngrant = [\"providers\"]\n"))!
     let code = String(#"
 import calcite.abi
+import std.bytes.{u64_le}
 import std.registration
 
 @export_c("calcite_v1_on_load")
@@ -2355,6 +2461,12 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind != 4 or target == 0 or input_len != 4 { return -19 }
     var stage = List<u8>()
     if abi.worldgen_stage(ctx, mut stage) != 40 { return -19 }
+    if stage[16] == 76 { _ = abi.log(ctx, 1, "{ctx}") }
+    if stage[20] != 0 and stage[23] == 0 {
+        let old = (ctx & 0xff00000000000000u64) | u64_le(stage, 16)
+        var prior = List<u8>()
+        if abi.invocation_input(old, mut prior) != -8 { return -19 }
+    }
     if registration.get(7) != some(42i64) or registration.set(7, 9) { return -19 }
     var targets = List<u8>()
     if abi.scratch_read(ctx, 0x0800000100000000, 0, 1, mut targets) != 1 or targets != [37u8] { return -19 }
@@ -2388,6 +2500,7 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 "#), providers: true)
     let settings = Settings { dir: dir.copy(), calx: calx.copy(), cache: join(scratch.copy(), "terrain_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain", "alpine"], features: 1 | (1u64 << FEATURE_WORLDGEN), fault_limit: 2 }
     let states = BlockStates.new([1], [1], 1)
+    terrain_plans(settings, states)
     var host = terrain_host(settings, states)
     var info = StageInfo { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
     let claim = host.worldgen_provider(info)!
