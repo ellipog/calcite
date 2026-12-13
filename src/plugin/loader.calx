@@ -700,7 +700,7 @@ pub struct TerrainSlot {
     reports: String
     vanilla: Shared<Registries>?
     custom: Shared<PluginRegistries>
-    worlds: usize
+    worlds: Shared<List<(u64, String)>>?
     plugin: u32
     info: StageInfo
     seed: i64
@@ -753,7 +753,7 @@ impl TerrainSlot {
         var bindings = Bindings.empty(none)
         bindings.vanilla = self.vanilla.copy()
         bindings.custom = self.custom.copy()
-        bindings.worlds = self.worlds
+        bindings.worlds = self.worlds.copy()
         bindings.plugin = self.plugin
         return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, entry: self.entry, setter: setter, guard: guard, host: host, table: words }
     }
@@ -1690,6 +1690,7 @@ impl PluginHost {
         }
         var selection = self.generation_policy.copy()
         var choices = List<TerrainChoice>()
+        let directory = some(Shared(self.dimensions.copy()))
         while let claim = selection.provider(info.world, self.dimensions) {
             let i = usize(claim.index())
             if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { break }
@@ -1697,7 +1698,7 @@ impl PluginHost {
             b.vanilla = self.bindings.vanilla.copy()
             b.custom = self.bindings.custom.copy()
             b.plugin = claim.index()
-            b.worlds = worlds
+            b.worlds = directory.copy()
             let slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else break
             if self.plugins[i].pool == none {
                 if self.settings.terrain_inputs { self.plugins[i].guard.input_time(0) }
@@ -1814,7 +1815,7 @@ impl PluginHost {
 
     /// Reserve once per worker, not per job. Only locally checked, metered SDK
     /// builds can opt in. An older shim must never fall through to the live table.
-    pub fn terrain_slot(mut self, info: StageInfo, worlds: usize, seed: i64) -> TerrainSlot? {
+    pub fn terrain_slot(mut self, info: StageInfo, seed: i64) -> TerrainSlot? {
         if self.unload_prepared or info.stage != WORLDGEN_STAGE_TERRAIN { return none }
         let claim = self.worldgen_provider(info) else return none
         let i = usize(claim.index())
@@ -1822,7 +1823,7 @@ impl PluginHost {
         b.vanilla = self.bindings.vanilla.copy()
         b.custom = self.bindings.custom.copy()
         b.plugin = claim.index()
-        b.worlds = worlds
+        b.worlds = some(Shared(self.dimensions.copy()))
         return self.plugins[i].reserve_terrain(self.settings, b, info, seed, claim)
     }
 
@@ -1833,15 +1834,19 @@ impl PluginHost {
         let i = usize(claim.index())
         let live = self.worldgen_provider(info) else return STATUS_STALE_HANDLE
         if claim.raw != live.raw { return STATUS_STALE_HANDLE }
-        let gen = match Generation.bind(info, self.dimensions.len(), self.bindings.custom.value, table, chunk) {
+        let worlds = some(Shared(self.dimensions.copy()))
+        let gen = match Generation.bind(info, worlds, self.bindings.custom.value, table, chunk) {
             ok(g) => Shared(g),
             err(status) => return status,
         }
         var input = List<u8>()
         put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
+        let previous = self.bindings.worlds.take()
+        self.bindings.worlds = worlds
         self.bindings.generation = some(gen.copy())
         let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input)
         self.bindings.generation = none
+        self.bindings.worlds = previous
         if out.code() < 0 { return out.code() }
         if out.fault != none { return STATUS_BUDGET_EXCEEDED }
         gen.value.commit(out.effects.sections, mut chunk)
@@ -2169,6 +2174,7 @@ impl PluginHost {
         for p in self.plugins { if let pool = p.pool { pool.pause() } }
         self.collect_terrain()
         if let s = mut self.services { s.value.commit_writes() }
+        let worlds = if not self.dimensions.is_empty() { some(Shared(self.dimensions.copy())) } else { none }
         var at = self.load_order.len()
         while at > 0 {
             at -= 1
@@ -2177,7 +2183,9 @@ impl PluginHost {
                 self.bindings.plugin = u32.wrap(i)
                 let id = self.plugins[i].manifest.id.copy()
                 let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
-                var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                var bindings = self.bindings.copy()
+                bindings.worlds = worlds.copy()
+                var out = invoke(mut self.plugins[i], mut self.runtimes, bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
                 self.end_service_call(token, mut out)
                 self.posts.extend(out.effects.posts)
                 if let f = out.fault {

@@ -5,7 +5,7 @@ description: Phase 7 requirements for plugin world storage providers (P7.13f): p
 
 # World Storage Provider Contract (`P7.13f`)
 
-Status: design only (`D2280`, [CAL-1715](https://acta.aaenz.no/aaen-studios/calcite#CAL-1715)). Nothing on this page is implemented, and no part of it is a passed gate. It splits world storage out of the worldgen and dynamic worlds provider (`P7.13c`, [CAL-1567](https://acta.aaenz.no/aaen-studios/calcite#CAL-1567)) in the [plugin host design](DESIGN.md) (`D2274`).
+Status: design only (`D2280`, `D2281`, [CAL-1715](https://acta.aaenz.no/aaen-studios/calcite#CAL-1715), [CAL-1723](https://acta.aaenz.no/aaen-studios/calcite#CAL-1723)). Nothing on this page is implemented, and no part of it is a passed gate. It splits world storage out of the worldgen and dynamic worlds provider (`P7.13c`, [CAL-1567](https://acta.aaenz.no/aaen-studios/calcite#CAL-1567)) in the [plugin host design](DESIGN.md) (`D2274`).
 
 | Level | Card | Needed for |
 | --- | --- | --- |
@@ -20,8 +20,9 @@ Status: design only (`D2280`, [CAL-1715](https://acta.aaenz.no/aaen-studios/calc
 - **Rescue journal.** `storage.rescue` writes every chunk changed in play to a synced batch before its region file is written. A level's IO thread writes a chunk only after `ChunkGate` (`src/server/chunk_jobs.calx`) says a later batch is durable. Recovery runs on every start, before the world is read.
 - **ABI 1.0.** `plugins/api/v1/calcite_v1.toml` declares a `chunk_storage` provider (exclusive, `dynamic_worlds` feature, `worldgen` scope) with three ops. `load` and `save` take only a chunk's X and Z and the whole chunk NBT as Anvil saves it, and `flush` makes earlier saves durable. `world_create` takes a `storage` setting of `anvil`, `memory` or a plugin's target.
 - **Not routed.** `provider_claim` in `src/plugin/host.calx` accepts only the permissions and worldgen providers and returns `unsupported` for `chunk_storage`. The host does not implement `world_create`, so it returns `unsupported` too.
+- **No state between calls.** `src/plugin/isolation.calx` runs a native plugin's load with `Slots.start`, its registered callbacks with `Slots.run` and other calls with `Heap.run`. Each call's heap is reset when it returns. Only the registration handles frozen at load survive between calls, and Calx has no global variables, so a native plugin has no mutable instance state that persists. A WASM plugin's calls, worldgen stages included, go to its global store, which keeps its linear memory. Per-worker WASM store pools exist in `src/plugin/wasm.calx`, but nothing dispatches to them yet, and terrain workers take native plugins only.
 
-The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no entity or POI records, have no delete, presence or scan, and give a missing chunk and an unreadable one the same empty answer. The `worldgen` scope is stateless and seeded per chunk and stage, which suits generation but not open files, handles or ordered writes.
+The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no entity or POI records, have no delete, presence or scan, and give a missing chunk and an unreadable one the same empty answer. A failed read or write can only be a negative status, which counts as a fault toward auto-disable (D25). The `worldgen` scope is stateless and seeded per chunk and stage, which suits generation but not open files, handles or ordered writes.
 
 ## 2. Compatibility
 
@@ -32,16 +33,28 @@ The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no ent
 
 ## 3. P0: pinned providers and crash recovery (CAL-1716)
 
-**Storage context.** The host and provider negotiate a dedicated off-tick storage context, separate from the `worldgen` scope. A storage instance lives from open to close: open, then load, save, delete, presence, scan and flush, then drain and close. Calls never run on the tick, and results enter the tick as recorded inputs at the same cut a finished Anvil load would (D21), so `--replay` never calls the provider.
+**Storage context.** The host and provider negotiate a dedicated off-tick storage context, separate from the `worldgen` scope. A storage instance lives from open to close: open, then load, save, delete, presence, scan and flush, then drain and close. Calls never run on the tick, and results enter the tick as recorded inputs at the same cut a finished Anvil load would (D21), so `--replay` never calls the provider. Each world and dimension has its own store, written by one instance at a time (Lifecycle below).
 
-**Identity.** Every record is keyed by world, dimension, record kind and chunk coordinates. The world and dimension are stable names saved with the world, never runtime handles. The record kinds are chunk, entities and POI, matching the three region folders. Two worlds with the same coordinates never share a key.
+**Instance state.** An instance keeps its memory from open to close. Its calls do not reset it: a native provider runs in a persistent instance heap (`std.plugin.Instance`), not `Heap.run`, and a WASM provider in a store of its own. The SDK hands a `--safe-only` provider its state on each call, so it needs no `unsafe` code or globals. An instance may hold:
 
-**Selection.** Storage is chosen explicitly per world: in configuration for ordinary worlds and by `world_create`'s `storage` setting for dynamic ones. The world records the provider's ID and format version the first time it is written. On a later start:
+- the store handles described below, which the host owns and closes at drain and after a fault;
+- caches and indexes of its own stored records;
+- accepted saves it has not flushed yet.
+
+It may not hold files, sockets, processes or threads of its own, since the host cannot close them when a call faults. Calls into one instance run one at a time. Nothing in instance memory is durable or carried over: after a stop, a crash, a fault, a reload or a hot restart, a new instance starts empty and rebuilds what it needs from its store. A fault in a storage call ends that instance. The host closes its handles, counts the fault (D25), opens a new instance and replays the outstanding journal batches into it, as recovery does (step 4 below), so accepted saves the old instance lost are delivered again. A load returns the newest accepted revision of its key, whatever the instance has cached. Instance state is never an input to the tick, and `--replay` opens no instance, so a cache, a lost queue or a rebuilt index cannot change a replay.
+
+**Identity.** Every record is keyed by world, dimension, record kind and chunk coordinates. The world and dimension are stable names saved with the world, never runtime handles. The record kinds are chunk, entities and POI, matching the three region folders. Two worlds with the same coordinates never share a key. Open gives the instance its world and dimension names and the pinned format version, and each call names its record kind and coordinates.
+
+**Store.** The host places and opens each instance's store: a folder named for the provider's ID under `storage/` in the dimension's folder, beside `region/`, `entities/` and `poi/`, so a copy of the world folder carries it and the world lock covers it. Open gives the instance a handle to the store, never a path. The provider reads and writes only through that handle and the handles it opens under it: whole reads and writes of named files, rename, removal and sync, inside the store. P1 adds random and vectored I/O, locks and batches. A provider that keeps no files, such as an ephemeral one, ignores the store. A host path is not offered: it would reach past the provider's store, differ between a world and its copy, and mean nothing to a WASM provider.
+
+**Selection.** Storage is chosen explicitly per world: in configuration for ordinary worlds and by `world_create`'s `storage` setting for dynamic ones. Claiming `chunk_storage` only offers a store under the claim's target name, which configuration or `world_create` then names for a world. A claim never moves a world onto a provider. An empty target, which other providers use for everything, is refused for storage. Claim priority never changes the provider a world is pinned to. The world records the provider's ID and format version the first time it is written. On a later start:
 
 - a world pinned to a provider that is missing, disabled, faulted or reports another format does not open, with a translated error;
 - the host never falls back to Anvil, regenerates chunks, or fails over to another provider, and changing a world's provider is a conversion (P2), not a setting.
 
 **Records.** Chunk, entity and POI records go through the provider, including empty and deleted ones: an entity chunk with no entities and a removed POI section are tombstones, not missing keys. Presence checks and the structure-start reads generation makes on chunks that are not loaded go through it too.
+
+**Deletion.** A delete stores a tombstone for its key, with a base and a new revision as a save has. The host sends one where vanilla clears a record from its region file: an entity chunk saved empty while it is not in the storage's known-empty set (`EntityStorage.storeEntities` adds it to `emptyChunks` and writes `IOWorker.STORE_EMPTY`, and `RegionFileStorage.write` calls `RegionFile.clear`), and a record that P2's tools remove. Vanilla rewrites chunk and POI records whole and never clears them in play. A tombstone loads as vanilla reads a cleared record: an entity chunk with no entities, and a chunk that generates as if absent. An empty or truncated save payload is never a delete. The provider rejects it, so a broken write cannot erase a chunk. P2 compaction reclaims a tombstone's space, not the delete.
 
 **Order and revisions.**
 
@@ -60,6 +73,8 @@ The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no ent
 - transient: the call may succeed if repeated. The host retries with backoff, and the record stays dirty;
 - permanent: the provider cannot serve the key. Saves stop reporting done, and OPs are alerted. Nothing falls back.
 
+Each of these is the op's result, not a negative status. A negative status is a fault (D25), so a corrupt record or a full disk never counts toward auto-disabling the plugin.
+
 After a conflict the host reads the current base and reconciles its pending edits against it. It retries only with a full snapshot fenced by that base revision. If the base changes again, the check fails again. Edits that cannot be reconciled stay dirty rather than overwrite newer state.
 
 **Crash and journal sequencing.** The rescue journal keeps its role for provider worlds:
@@ -71,17 +86,19 @@ After a conflict the host reads the current base and reconciles its pending edit
 
 The host reports a world save done only when the durable prefix covers the save.
 
-**Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process and one instance write a world at a time. In a hot restart the parent drains and closes before the child opens. A reload opens the new instance only after the old one is closed.
+**Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process owns a world at a time, and each world and dimension store has one writer instance at a time, through reload and hot restart too. In a hot restart the parent drains and closes every instance before the child opens any. A reload, or a new instance after a fault, opens only after the old one is closed.
 
 **Ephemeral storage.** `memory` storage and providers that declare themselves ephemeral are never journaled and never reported as durable. Their worlds are gone after a stop. A provider is not described as persistent until its recovery tests pass.
 
-**Tests (P0).** Crash cuts between each step of a save across player, chunk, entity and POI changes; redelivered and failed flushes; a provider absent at start and reconnecting; two worlds with identical coordinates; Anvil parity with no provider; ephemeral worlds; deterministic `--replay`; and native and WASM providers with the same results.
+**Tests (P0).** Crash cuts between each step of a save across player, chunk, entity and POI changes; redelivered and failed flushes; a provider absent at start and reconnecting; two worlds with identical coordinates; Anvil parity with no provider; ephemeral worlds; deterministic `--replay`; and native and WASM providers with the same results. A fault in a storage call after accepted but unflushed saves, recovered by a new instance from the journal; an entity chunk emptied, unloaded and loaded again, matching Anvil's cleared record; two dimensions with identical coordinates kept in separate stores.
 
 Move an item from a player to a chest in one batch. Delay or fail the player write and crash after only the chunk provider has flushed. The batch must survive. After recovery, including repeated replay, the chest holds the item exactly once and the player no longer has it.
 
 ## 4. P1: lossless section deltas and bounded I/O (CAL-1717)
 
 **Negotiation.** A provider may accept section loads and delta saves. One that does not keeps the whole-NBT path. Both paths store the same chunk.
+
+**Batches.** A provider may also accept several saves or deletes in one call. Each keeps its own key, base, revision and result, a batch is not atomic across keys, and a provider that declines gets one call per record, with the same results. Byte offsets into whole-chunk NBT are not offered: they would tie the contract to one encoder's layout. A provider that wants sections negotiates the section path, which hands them over already split.
 
 **Lossless sections.** A section record keeps everything `storage.chunk`'s `SectionData` and `ChunkData` hold:
 
@@ -133,3 +150,14 @@ No speedup is promised by this gate.
 4. P2, then a production recommendation.
 
 P3 may follow P0 at any point.
+
+## 8. Open questions
+
+- **Ephemeral provider fault (P0, Elliot to decide).** What happens to a world whose ephemeral provider's instance faults and loses its records.
+- **Delete results (P0).** How a delete reports acceptance, a stale-base conflict and an idempotent redelivery. Its base and revision suggest it follows a save's rules.
+- **Duplicate keys in a batch (P1).** Whether one batch may name a key twice, and in what order such entries apply.
+- **POI sections (P0, P1).** When removing a POI section clears it within the saved record and when the whole record becomes a tombstone.
+- **Faults during flush and recovery (P0).** What a fault during a flush leaves acknowledged, and what happens if the provider is auto-disabled while recovery replays into it.
+- **Store handles (P0).** Which handles become invalid at a fault, at drain and at a hot restart's handoff, and what a call using one gets back.
+- **Claims (P0).** How two claims for one target resolve on a world's first selection, and whether `anvil` and `memory` are reserved targets.
+- **Compaction (P2).** What revision metadata of a tombstone survives compaction, so later saves still check their base.
