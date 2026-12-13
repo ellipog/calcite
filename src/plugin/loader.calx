@@ -66,7 +66,7 @@ import server.i18n.{Locale}
 import std.fs.{kind as file_kind, list, read_text}
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{join}
-import std.plugin.{Stop}
+import std.plugin.{Stop, memory}
 import std.time.{Instant, Timestamp}
 import std.toml
 import world.chunk.{BlockStates, Chunk}
@@ -206,6 +206,7 @@ pub enum Notice {
     Denied(String, List<String>, List<String>)
     PermissionConflict(String, List<String>)
     WorldgenConflict(String, String, List<String>)
+    TerrainHeapUnavailable(String)
     InvalidWorldgenOverride
     InvalidPermissionOverride
     RestoreFailed(String)
@@ -259,6 +260,55 @@ pub struct Plugin {
 
 const MAX_TERRAIN_WORKERS: usize = 16
 
+// Native heap slots are shared by all providers. Only allocation takes the
+// admission token. Running calls release their heaps and post completions
+// without it, so a failed allocation can wait for a real slot, not spin.
+struct TerrainScratch {
+    active: Shared<Receiver<usize>>
+    released: Shared<Receiver<bool>>
+}
+
+impl TerrainScratch {
+    fn new() -> TerrainScratch {
+        let active = Receiver<usize>()
+        var back = active.sender()
+        back.send(0)
+        return TerrainScratch { active: Shared(active), released: Shared(Receiver<bool>()) }
+    }
+
+    fn acquire(self, slot: TerrainSlot) -> Guard? {
+        var token = self.active.value.share()
+        var back = token.sender()
+        var active = token.wait()!
+        var done = self.released.value.share()
+        let keep = done.sender()
+        while done.next() != none { active -= 1 }
+        loop {
+            // Heap.new panics at std.plugin's 1024-slot limit. Avoid building
+            // a panic trace per waiter, but still require a real allocation.
+            if memory().1 < 1024 {
+                if let guard = Guard.new(slot.id.copy(), slot.budgets, slot.limit, slot.seconds) {
+                    back.send(active + 1)
+                    return some(guard)
+                }
+            }
+            if active == 0 {
+                back.send(0)
+                return none
+            }
+            // No new admissions while waiting: at most one retry per live call.
+            _ = done.wait()!
+            _ = keep
+            active -= 1
+        }
+    }
+
+    fn release(self) {
+        var back = self.released.value.sender()
+        back.send(true)
+    }
+}
+
 // Taking every permit drains running calls. Hold the permits across a handoff
 // until either the old process resumes or shutdown releases waiters with false.
 struct TerrainPool {
@@ -287,16 +337,21 @@ struct TerrainChoice {
 
 struct TerrainChain {
     choices: List<TerrainChoice>
+    scratch: TerrainScratch
 }
 
 impl TerrainProvider for TerrainChain {
+    fn queue(self, joining: bool) {
+        for choice in self.choices { choice.pool.account.queue(choice.slot.value.info.world, joining) }
+    }
+
     fn batch(self, opening: bool) {
         for choice in self.choices { choice.pool.account.batch(opening) }
     }
 
     fn draining(self) -> bool {
         for choice in self.choices {
-            if choice.pool.account.draining() { return true }
+            if choice.pool.account.draining(choice.slot.value.info.world) { return true }
         }
         return false
     }
@@ -308,7 +363,7 @@ impl TerrainProvider for TerrainChain {
         return false
     }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool? {
         for choice in self.choices {
             if choice.pool.account.disabled() { continue }
             var permits = choice.pool.permits.value.share()
@@ -320,22 +375,25 @@ impl TerrainProvider for TerrainChain {
             }
             // GenRun catches host panics without dropping locals. Return the
             // permit before propagating one to the generator's normal retry.
-            let result = match isolate(|| {
-                var candidate = chunk.copy()
-                if choice.slot.value.run_stage(choice.pool.account, x, z, states, mut candidate) { some(candidate) } else { none }
-            }) {
+            let result = match isolate(|| choice.slot.value.run_stage(self.scratch, x, z, states, chunk)) {
                 ok(generated) => generated,
                 err(p) => {
+                    self.scratch.release()
                     back.send(true)
                     panic(p.message)
                 },
             }
+            let (success, generated) = result else {
+                choice.pool.account.heap_unavailable()
+                back.send(true)
+                return none
+            }
+            self.scratch.release()
             back.send(true)
-            let generated = result else return false
-            chunk = generated
-            return true
+            if success { chunk = generated }
+            return some(success)
         }
-        return false
+        return some(false)
     }
 }
 
@@ -437,24 +495,27 @@ pub struct TerrainWorker {
 
 impl TerrainSlot {
     pub fn start(own self) -> TerrainWorker? {
-        var worker = self.worker() else return none
+        let guard = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds) else return none
+        var worker = self.worker(guard)
         worker.owner = self.owner
         return some(worker)
     }
 
-    fn run_stage(self, account: StageAccount, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool {
-        var worker = self.worker() else return false
-        worker.guard.stages = some(account.copy())
-        let (out, logs) = match worker.stage(x, z, states, mut chunk) {
+    fn run_stage(self, scratch: TerrainScratch, x: i32, z: i32, states: BlockStates, chunk: Chunk) -> (bool, Chunk)? {
+        let guard = scratch.acquire(self) else return none
+        var worker = self.worker(guard)
+        worker.guard.stages = some(self.account.copy())
+        var candidate = chunk.copy()
+        let (out, logs) = match worker.stage(x, z, states, mut candidate) {
             ok(result) => result,
-            err(_) => return false,
+            err(_) => return some((false, candidate)),
         }
-        account.publish(out, StageReport { world: self.info.world, x: x, z: z, logs: logs, fault: out.fault.copy() })
-        return out.fault == none and out.code() >= 0
+        self.account.publish(out, StageReport { world: self.info.world, x: x, z: z, logs: logs, fault: out.fault.copy() })
+        return some((out.fault == none and out.code() >= 0, candidate))
     }
 
-    fn worker(self) -> TerrainWorker? {
-        var guard = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds) else return none
+    fn worker(self, given: own Guard) -> TerrainWorker {
+        var guard = given
         guard.reports = self.reports.copy()
         let setter = self.scope.setter
         guard.use_worker(self.scope.copy())
@@ -466,7 +527,7 @@ impl TerrainSlot {
         bindings.custom = self.custom.copy()
         bindings.worlds = self.worlds
         bindings.plugin = self.plugin
-        return some(TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, entry: self.entry, setter: setter, guard: guard, host: host, table: words })
+        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, entry: self.entry, setter: setter, guard: guard, host: host, table: words }
     }
 }
 
@@ -836,6 +897,7 @@ pub struct PluginHost {
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
+    terrain_scratch: TerrainScratch? = none
     // Plugin index and priority mask in successful load order, per built-in event.
     events: Map<u32, List<(usize, u32)>> = Map<u32, List<(usize, u32)>>()
     pub bindings: Bindings
@@ -1363,7 +1425,8 @@ impl PluginHost {
             _ = selection.resolve()
         }
         if choices.is_empty() { return none }
-        return some(TerrainHook.new(TerrainChain { choices: choices }))
+        if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
+        return some(TerrainHook.new(TerrainChain { choices: choices, scratch: self.terrain_scratch!.copy() }))
     }
 
     pub fn collect_terrain(mut self) {
@@ -1373,7 +1436,8 @@ impl PluginHost {
     fn drain_terrain(mut self, final_drain: bool) {
         for i in 0..self.plugins.len() {
             if self.plugins[i].pool == none { continue }
-            let (reports, deferred) = self.plugins[i].guard.stage_reports(final_drain)
+            let (reports, deferred, unavailable) = self.plugins[i].guard.stage_reports(final_drain)
+            if unavailable { self.notices.push(Notice.TerrainHeapUnavailable(self.plugins[i].manifest.id.copy())) }
             if self.plugins[i].guard.disabled and self.plugins[i].enabled {
                 if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
                 let id = self.plugins[i].manifest.id.copy()

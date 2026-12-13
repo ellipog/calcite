@@ -274,9 +274,11 @@ pub fn structure_state(zip: Data, structures: Structures, possible: List<i32>, s
 
 pub interface TerrainProvider {
     fn batch(self, opening: bool)
+    fn queue(self, joining: bool)
     fn draining(self) -> bool
     fn active(self) -> bool
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool
+    // None is a host capacity failure, not a plugin choosing vanilla.
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool?
 }
 
 // The trait object erases Send. Only new can construct it, before erasure,
@@ -292,19 +294,23 @@ impl TerrainHook {
         self.provider.batch(opening)
     }
 
+    pub fn queue(self, joining: bool) {
+        self.provider.queue(joining)
+    }
+
     pub fn draining(self) -> bool {
         return self.provider.draining()
     }
 
     pub fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool {
-        return self.provider.replace(x, z, states, mut chunk)
+        return self.provider.replace(x, z, states, mut chunk) ?? false
     }
 
     pub fn new<T: TerrainProvider + Send>(provider: own T) -> Shared<TerrainHook> {
         return Shared(TerrainHook { provider: provider })
     }
 
-    fn fill(self, job: TerrainJob, table: BlockStates, min_y: i32, upscaled: mut List<BiomeContainer>) -> Filled? {
+    fn fill(self, job: TerrainJob, table: BlockStates, min_y: i32, upscaled: mut List<BiomeContainer>, unavailable: mut bool) -> Filled? {
         if job.biomes.len() != 9 or upscaled.is_empty() or not self.provider.active() { return none }
         var sections = List<Section>()
         for i in 0..upscaled.len() {
@@ -313,7 +319,11 @@ impl TerrainHook {
             sections.push(section)
         }
         var chunk = Chunk.of(min_y, sections)
-        if not self.provider.replace(job.x, job.z, table, mut chunk) { return none }
+        let replaced = self.provider.replace(job.x, job.z, table, mut chunk) else {
+            unavailable = true
+            return none
+        }
+        if not replaced { return none }
         var filled = air_filled(min_y, i32.wrap(upscaled.len()) * 16)
         filled.provider_materials = true
         for i in 0..upscaled.len() {
@@ -778,7 +788,8 @@ impl Terrain {
         let x = job.x
         let z = job.z
         var upscaled = try CachedChunkBiomes.upscale_chunk(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count())
-        let replacement = if let hook = job.hook { hook.value.fill(job, self.table, self.min_y, mut upscaled) } else { none }
+        var unavailable = false
+        let replacement = if let hook = job.hook { hook.value.fill(job, self.table, self.min_y, mut upscaled, mut unavailable) } else { none }
         var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
         self.ctx.reset()
         self.ctx.beard = job.beard
@@ -820,6 +831,7 @@ impl Terrain {
             self.faces = self.ctx.faces.take()
         }
         var f = made
+        f.provider_unavailable = unavailable
         var aquifer = noise_aquifer
         let (_, noise_height) = clamped(self.shape, self.min_y, self.height)
         if noise_height > 0 {
@@ -1522,10 +1534,11 @@ impl Worker {
                 other => return other,
             }
         }
+        var unavailable = false
         if (self.debug or self.flat_layers != none) and j.hook != none and j.biomes.len() == 9 {
             if let ok(b) = CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
                 var upscaled = b
-                if let filled = j.hook!.value.fill(j, self.g.env.facts.table, self.w.level_min, mut upscaled) {
+                if let filled = j.hook!.value.fill(j, self.g.env.facts.table, self.w.level_min, mut upscaled, mut unavailable) {
                     var rc = RegionChunk.of(self.g.env.facts, filled)
                     rc.upscaled_biomes = upscaled
                     return Made.Terrain(x, z, rc, [])
@@ -1535,6 +1548,7 @@ impl Worker {
         // The debug world's is air (CAL-499).
         if self.debug {
             var rc = RegionChunk.of(self.g.env.facts, air_filled(self.w.level_min, self.w.level_height))
+            rc.filled.provider_unavailable = unavailable
             if j.biomes.len() == 9 {
                 match CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
                     ok(u) => rc.upscaled_biomes = u,
@@ -1547,6 +1561,7 @@ impl Worker {
         if let full = self.flat_layers {
             let layers = if j.adjusted { self.flat_adjusted.copy() ?? full.copy() } else { full.copy() }
             var rc = RegionChunk.of(self.g.env.facts, flat_terrain(layers, self.g.env.facts.table, self.w.level_min, self.w.level_height))
+            rc.filled.provider_unavailable = unavailable
             if j.biomes.len() == 9 {
                 match CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
                     ok(u) => rc.upscaled_biomes = u,

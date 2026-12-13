@@ -177,6 +177,7 @@ impl StageReport {
 
 struct StageTotals {
     reports: List<StageReport> = []
+    heap_unavailable: bool = false
     calls: u64 = 0
     faults: u64 = 0
     hits: u64 = 0
@@ -185,6 +186,7 @@ struct StageTotals {
 
 struct StageState {
     batches: usize = 0
+    waiting: List<u64> = []
     disabled: bool = false
     invocation: u64 = 0
     window: FaultWindow
@@ -261,11 +263,35 @@ impl StageAccount {
         self.put(state)
     }
 
-    pub fn draining(self) -> bool {
+    // One turn per waiting dimension, in owner submission order. A dimension
+    // with more batches rejoins at the tail when it starts its next batch.
+    pub fn queue(self, world: u64, joining: bool) {
+        var state = self.take()
+        if joining {
+            state.waiting.push(world)
+        } else {
+            for i in 0..state.waiting.len() {
+                if state.waiting[i] == world {
+                    _ = state.waiting.remove(i)
+                    break
+                }
+            }
+        }
+        self.put(state)
+    }
+
+    pub fn draining(self, world: u64) -> bool {
         let state = self.take()
-        let draining = (state.batches != 0 or state.totals.faults != 0 or state.tripped) and not state.disabled
+        let behind = not state.waiting.is_empty() and state.waiting[0] != world
+        let draining = (behind or state.batches != 0 or state.totals.faults != 0 or state.tripped) and not state.disabled
         self.put(state)
         return draining
+    }
+
+    pub fn heap_unavailable(self) {
+        var state = self.take()
+        state.totals.heap_unavailable = true
+        self.put(state)
     }
 
     pub fn publish(self, out: Outcome, report: own StageReport) {
@@ -347,13 +373,13 @@ impl Guard {
         return account
     }
 
-    pub fn stage_reports(mut self, final_drain: bool) -> (List<StageReport>, Fault?) {
-        let account = self.stages.copy() else return ([], none)
+    pub fn stage_reports(mut self, final_drain: bool) -> (List<StageReport>, Fault?, bool) {
+        let account = self.stages.copy() else return ([], none, false)
         var state = account.take()
         // Neither a tick nor a notice poll defines a batch boundary.
         if state.batches != 0 and not final_drain and not state.disabled {
             account.put(state)
-            return ([], none)
+            return ([], none, false)
         }
         var totals = state.totals
         state.totals = StageTotals {}
@@ -373,7 +399,7 @@ impl Guard {
                 var f = held
                 f.disabled = true
                 f.deferred = false
-                return (totals.reports, some(f))
+                return (totals.reports, some(f), totals.heap_unavailable)
             }
             // Attach the decision once, even when the triggering coordinate
             // was outside the retained reports.
@@ -387,7 +413,7 @@ impl Guard {
                 }
             }
         }
-        return (totals.reports, notice)
+        return (totals.reports, notice, totals.heap_unavailable)
     }
 
     /// Copy only the frozen load handles, never the global heap or tick accounting.

@@ -3458,6 +3458,11 @@ impl Task for GenWorker {
                             err(p) => recovered(p, kind, again, changes.value.base.copy() ?? worker.copy(), changes.value, context.value.contain_test, mut budget, mut out),
                         }
                         held = kept
+                        // Keep synchronous reads moving, but never persist a
+                        // substitute made because the host ran out of heaps.
+                        if let Made.Terrain(x, z, chunk, _) = result {
+                            if chunk.filled.provider_unavailable { out.send(GenIn.Failed([(x, z)], [])) }
+                        }
                         let finished = match result {
                             Made.Finished(_, _, _, _, _) => true,
                             _ => false,
@@ -5261,11 +5266,21 @@ impl TerrainWave {
     fn drop(mut self) { self.hook.value.batch(false) }
 }
 
+@handle
+struct TerrainTurn {
+    hook: Shared<TerrainHook>
+}
+
+impl TerrainTurn {
+    fn drop(mut self) { self.hook.value.queue(false) }
+}
+
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
 pub struct ChunkJobs {
     terrain: Shared<TerrainHook>? = none
     wave: TerrainWave? = none
+    turn: TerrainTurn? = none
     paused: bool = false
     context: ChunkContext
     // The region files, until the IO thread takes them, and what wakes the poll.
@@ -5321,8 +5336,20 @@ impl ChunkJobs {
             return
         }
         let hook = self.terrain!.copy()
+        self.turn = none
         hook.value.batch(true)
         self.wave = some(TerrainWave { hook: hook })
+    }
+
+    pub fn queue_terrain(mut self, waiting: bool) {
+        if not waiting {
+            self.turn = none
+        } else if self.turn == none {
+            if let hook = self.terrain.copy() {
+                hook.value.queue(true)
+                self.turn = some(TerrainTurn { hook: hook })
+            }
+        }
     }
 
     pub fn draining_terrain(self) -> bool {
@@ -5761,6 +5788,7 @@ impl ChunkJobs {
     /// it held decorated and no further, then has the IO thread close, `close_io` (CAL-1066).
     /// What it finishes after isn't written: it's made again when it's next asked for.
     pub fn close(mut self) {
+        self.turn = none
         if self.storage != none {
             return
         }
