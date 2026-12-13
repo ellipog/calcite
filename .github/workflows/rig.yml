@@ -303,6 +303,9 @@ jobs:
             primary: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -484,6 +487,33 @@ jobs:
           path: calx-cache/obj
           key: calx-objects-${{ matrix.platform }}-debug-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
 
+      - name: Prune superseded object caches
+        if: matrix.primary && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: calx-objects-${{ matrix.platform }}-debug-
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          set -euo pipefail
+          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
+            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
+            | jq -rs --arg prefix "$CACHE_PREFIX" \
+              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
+            | tr -d '\r')
+          if [ -z "$candidates" ]; then
+            echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
+            exit 0
+          fi
+          echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
+          printf '%s\n' "$candidates"
+          while IFS=$'\t' read -r id created size key; do
+            [ -n "$id" ] || continue
+            echo "Deleting superseded cache $id ($key)"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
+          done <<< "$candidates"
+
   stack:
     name: Stack depth (${{ matrix.shard }})
     needs: [plan, calx-compiler]
@@ -499,6 +529,9 @@ jobs:
         shard: ["1/2", "2/2"]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -632,6 +665,32 @@ jobs:
             calcite/build/stack-depth/linux/stack_hook-*.o
           key: calx-objects-linux-stack-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
 
+      - name: Prune superseded object caches
+        if: matrix.shard == '1/2' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: calx-objects-linux-stack-
+        run: |
+          set -euo pipefail
+          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
+            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
+            | jq -rs --arg prefix "$CACHE_PREFIX" \
+              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
+            | tr -d '\r')
+          if [ -z "$candidates" ]; then
+            echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
+            exit 0
+          fi
+          echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
+          printf '%s\n' "$candidates"
+          while IFS=$'\t' read -r id created size key; do
+            [ -n "$id" ] || continue
+            echo "Deleting superseded cache $id ($key)"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
+          done <<< "$candidates"
+
   release-build:
     name: Build release (${{ matrix.os }})
     needs: [plan, calx-compiler]
@@ -653,6 +712,9 @@ jobs:
             archive_ext: zip
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -732,6 +794,12 @@ jobs:
         shell: bash
         run: echo "${{ github.workspace }}/calx/build/compiler/${{ matrix.platform }}" >> "$GITHUB_PATH"
 
+      - uses: actions/cache@v4
+        id: ci-cc-cache
+        with:
+          path: calcite/build/ci-cc
+          key: ci-cc-v2-${{ matrix.platform }}-${{ needs.plan.outputs.calx_sha }}-${{ hashFiles('calcite/tools/ci_cc.calx') }}
+
       - name: Build -O1 compiler wrapper for CI release builds
         working-directory: calcite
         shell: bash
@@ -751,8 +819,19 @@ jobs:
             wrap_dir="$RUNNER_TEMP/ci-cc"
             mkdir -p "$wrap_dir"
           fi
+          cached="build/ci-cc/ci-clang${ext}"
           wrap="$wrap_dir/ci-clang${ext}"
-          calx build --release tools/ci_cc.calx -o "$wrap"
+          if [ ! -f "$cached" ]; then
+            mkdir -p build/ci-cc
+            CALX_CACHE="$RUNNER_TEMP/ci-cc-cache" calx build --release tools/ci_cc.calx -o "$cached"
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              strip --strip-all "$cached"
+            fi
+          fi
+          cp "$cached" "$wrap"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            chmod +x "$wrap"
+          fi
           # Pin mtime so Calx's toolchain identity hash stays stable across runs.
           touch -d "2026-01-01T00:00:00Z" "$wrap"
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -830,10 +909,25 @@ jobs:
 
       - name: Prune unused objects before caching
         shell: bash
+        env:
+          PLAN_MODE: ${{ needs.plan.outputs.mode }}
+          RUN_TESTS: ${{ needs.plan.outputs.run_tests }}
+          RUN_PACKETS: ${{ needs.plan.outputs.run_packets }}
+          RUN_LOCKSTEP: ${{ needs.plan.outputs.run_lockstep }}
+          RUN_SIGNALS: ${{ needs.plan.outputs.run_signals }}
+          RUN_SCORE: ${{ needs.plan.outputs.run_score }}
+          RUN_BOT_BUILD: ${{ needs.plan.outputs.run_bot_build }}
         run: |
+          set -euo pipefail
           obj="$GITHUB_WORKSPACE/calx-cache/obj"
           if [ -d "$obj" ]; then
-            find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
+            all_built="$RUN_TESTS:$RUN_PACKETS:$RUN_LOCKSTEP:$RUN_SIGNALS:$RUN_SCORE:$RUN_BOT_BUILD"
+            size_kb=$(du -sk "$obj" 2>/dev/null | awk 'NR==1 {print $1}') || size_kb=0
+            if [ "$PLAN_MODE" = "full" ] || [ "$all_built" = "true:true:true:true:true:true" ] || [ "${size_kb:-0}" -gt 327680 ]; then
+              find "$obj" -type f ! -newer "$RUNNER_TEMP/build-start" -delete
+            else
+              echo "Preserving unused helper objects (mode=$PLAN_MODE, size=${size_kb:-0}K <= 327680K)"
+            fi
             du -sh "$obj" || true
           fi
 
@@ -842,6 +936,33 @@ jobs:
         with:
           path: calx-cache/obj
           key: calx-objects-${{ matrix.platform }}-release-ci2-${{ needs.plan.outputs.calx_sha }}-${{ github.sha }}
+
+      - name: Prune superseded object caches
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: calx-objects-${{ matrix.platform }}-release-ci2-
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          set -euo pipefail
+          candidates=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/caches" \
+            -f ref="refs/heads/main" -f key="$CACHE_PREFIX" -f sort="created_at" -f direction="desc" -F per_page=100 \
+            | jq -rs --arg prefix "$CACHE_PREFIX" \
+              '[.[].actions_caches[]? | select(.ref == "refs/heads/main" and (.key | startswith($prefix)))] | unique_by(.id) | sort_by(.created_at) | reverse | .[2:][] | "\(.id)\t\(.created_at)\t\(.size_in_bytes)\t\(.key)"' \
+            | tr -d '\r')
+          if [ -z "$candidates" ]; then
+            echo "No superseded $CACHE_PREFIX caches to delete on refs/heads/main."
+            exit 0
+          fi
+          echo "Superseded caches to delete on refs/heads/main (keeping newest 2 for $CACHE_PREFIX):"
+          printf '%s\n' "$candidates"
+          while IFS=$'\t' read -r id created size key; do
+            [ -n "$id" ] || continue
+            echo "Deleting superseded cache $id ($key)"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
+          done <<< "$candidates"
 
   release-tests:
     name: Release tests (${{ matrix.os }})
