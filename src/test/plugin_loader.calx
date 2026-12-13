@@ -51,6 +51,10 @@ import plugin.native_v1.{TABLE_BYTES, TABLE_HEADER_WORDS, TABLE_WORDS, table}
 import plugin.notices.{entries, ops_chat, took, why}
 import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
 import protocol.ids.{PROTOCOL_VERSION}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.log.{Level}
 import server.config.{CalciteConfig}
 import server.crash.{culprit_of, frames_in, panic_report, push_plugin_context}
 import server.i18n.{Locale}
@@ -2114,17 +2118,30 @@ fn native_aliases(scratch: String, demo: String) {
     check(stopped.len() == 1 and has_log(stopped, "primary", "bye"), "only primary unloads, once")
 }
 
+fn terrain_host(settings: Settings, states: BlockStates) -> PluginHost {
+    var host = PluginHost.start(settings.copy(), [])
+    if host.load_order != ["terrain", "alpine"] { panic("worldgen dependency order: {host.take_notices()}") }
+    var dimensions = Registry.new(Identifier.parse("minecraft:dimension_type")!, true)
+    for name in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+        dimensions.add(Identifier.parse(name)!, none)
+    }
+    host.bindings.vanilla = some(Shared(Registries { builtin: [], synced: [dimensions] }))
+    host.bindings.worlds = 1
+    host.bindings.custom = Shared(PluginRegistries.new([0, 0, 0, 0, 0, 0, 3], states.len()))
+    return host
+}
+
 fn native_worldgen(calx: String, root: String, scratch: String) {
     let dir = join(scratch.copy(), "generation")
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
-    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.terrain]\ngrant = [\"providers\"]\n"))!
-    source_plugin(join(dir.copy(), "terrain"), "terrain", "1.0.0", "", String(#"
+    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.terrain]\ngrant = [\"providers\"]\n[plugins.alpine]\ngrant = [\"providers\"]\n"))!
+    let code = String(#"
 import calcite.abi
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
-    return abi.provider_claim(ctx, 0, "*", 1, 0, mut claim)
+    CLAIMS
 }
 
 @export_c("calcite_v1_on_call")
@@ -2140,20 +2157,61 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     }
     return if stage[16] == 0 { -1 } else { 0 }
 }
+"#)
+    source_plugin(join(dir.copy(), "terrain"), "terrain", "1.0.0", "", code.replace("CLAIMS", #"
+    if abi.provider_claim(ctx, 0, "*", 1, -1, mut claim) != 0 { return -1 }
+    if abi.provider_claim(ctx, 0, "", 1, 0, mut claim) != -12 { return -1 }
+    return 0
 "#), providers: true)
-    var host = PluginHost.start(Settings { dir: dir, calx: calx.copy(), cache: join(scratch.copy(), "terrain_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain"], features: 1 | (1u64 << FEATURE_WORLDGEN) }, [])
-    let claim = host.worldgen_claim(0) ?? panic("worldgen claim failed: {host.take_notices()}")
+    source_plugin(join(dir.copy(), "alpine"), "alpine", "1.0.0", "[dependencies]\nterrain = \"^1.0\"\n", code.replace("data[0] = 1", "data[0] = 2").replace("CLAIMS", #"
+    if abi.provider_claim(ctx, 0, "bad ID", 1, 0, mut claim) != -1 { return -1 }
+    if abi.provider_claim(ctx, 0, "minecraft:overworld", 1, -1, mut claim) != 0 { return -1 }
+    return abi.provider_claim(ctx, 0, "minecraft:the_nether", 1, 10, mut claim)
+"#), providers: true)
+    let settings = Settings { dir: dir.copy(), calx: calx.copy(), cache: join(scratch.copy(), "terrain_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain", "alpine"], features: 1 | (1u64 << FEATURE_WORLDGEN), fault_limit: 2 }
     let states = BlockStates.new([1], [1], 1)
-    host.bindings.worlds = 1
-    host.bindings.custom = Shared(PluginRegistries.new([0, 0, 0, 0, 0, 0, 1], states.len()))
+    var host = terrain_host(settings, states)
     var info = StageInfo { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+    let claim = host.worldgen_provider(info)!
+    check(claim.index() == 0, "dependency wins priority tie")
+    let conflict = Notice.WorldgenConflict("minecraft:overworld", "terrain", ["alpine"])
+    check(host.worldgen_conflicts.contains(conflict.copy()) and host.worldgen_conflicts.len() == 2, "retain conflicts for joining operators")
+    check(host.take_notices().contains(conflict.copy()), "log conflict at load")
+    for loc in Locale.all() {
+        let warning = ops_chat(conflict.copy(), loc, 60)!
+        check(entries(conflict.copy(), loc, 5, 60)[0].level == Level.Warn and warning.contains("minecraft:overworld") and warning.contains("alpine") and warning.contains("terrain") and warning.contains("plugins/overrides.toml"), "localized conflict warning")
+    }
     var chunk = Chunk.new(states, -32, 2, 0)
     check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_BAD_ARGUMENT and chunk.highest_filled_section() == -1, "rollback both sections on guest failure")
     info.chunk_x = 1
     check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 1 and chunk.block(0, -16, 0) == 1, "commit both sections together")
     check(host.bindings.generation == none, "release the generation snapshot")
+    var nether = info
+    nether.dimension = entry_handle(REGISTRY_DIMENSION_TYPE, 1).raw
+    let alpine = host.worldgen_provider(nether)!
+    chunk = Chunk.new(states, -32, 2, 0)
+    check(alpine.index() == 1 and host.worldgen_stage(some(claim), nether, states, mut chunk) == STATUS_STALE_HANDLE, "reject the losing handle")
+    check(host.worldgen_stage(some(alpine), nether, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 2, "higher priority runs")
+    var end = info
+    end.dimension = entry_handle(REGISTRY_DIMENSION_TYPE, 2).raw
+    check(host.worldgen_provider(end)!.raw == claim.raw and host.worldgen_stage(some(alpine), end, states, mut chunk) == STATUS_STALE_HANDLE, "wildcard only")
+    info.chunk_x = 0
+    chunk = Chunk.new(states, -32, 2, 0)
+    check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_BAD_ARGUMENT and not host.plugins[0].enabled, "second failure disables winner")
+    check(host.worldgen_provider(info)!.raw == alpine.raw and host.worldgen_conflicts.is_empty(), "promote remaining provider")
+    check(host.worldgen_provider(end) == none and host.worldgen_stage(none, end, states, mut chunk) == STATUS_OK and chunk.highest_filled_section() == -1, "no matching replacement")
     host.shutdown()
     check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_STALE_HANDLE, "unloaded provider")
+    write_text(join(dir.copy(), "overrides.toml"), "[worldgen]\n\"minecraft:overworld\" = \"alpine\"\n\"*\" = \"terrain\"\n\"minecraft:the_end\" = \"missing\"\n")!
+    // Native libraries stay mapped after shutdown and cannot be initialized twice.
+    var second = settings.copy()
+    second.cache = join(scratch.copy(), "pinned_cache")
+    var pinned = terrain_host(second, states)
+    info.chunk_x = 1
+    check(pinned.worldgen_provider(nether)!.index() == 0 and pinned.worldgen_provider(end)!.index() == 0 and pinned.take_notices().contains(Notice.InvalidWorldgenOverride), "override priority and ignore invalid pin")
+    let selected = pinned.worldgen_provider(info)
+    check(pinned.worldgen_stage(selected, info, states, mut chunk) == STATUS_OK and chunk.block(0, -16, 0) == 2, "dispatch pinned provider")
+    pinned.shutdown()
 }
 
 fn end_to_end(calx: String, root: String, scratch: String) -> String {

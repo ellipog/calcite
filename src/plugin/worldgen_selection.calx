@@ -1,0 +1,122 @@
+module plugin.worldgen_selection
+
+import plugin.abi_v1.{AbiHandle, REGISTRY_DIMENSION_TYPE}
+import plugin.manifest.{id_problem}
+import plugin.registries.{PluginRegistries, entry_of}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import std.toml.{Toml}
+
+pub fn valid_target(target: String) -> bool {
+    if target == "*" { return true }
+    return match Identifier.parse(target) {
+        ok(id) => not id.path.is_empty() and id.to_string() == target,
+        err(_) => false,
+    }
+}
+
+pub fn dimension_name(raw: u64, custom: PluginRegistries, vanilla: Shared<Registries>?) -> String? {
+    let (kind, index) = entry_of(AbiHandle { raw: raw }) else return none
+    if kind != REGISTRY_DIMENSION_TYPE { return none }
+    if index >= custom.base(kind) {
+        let entry = custom.entry(kind, index) else return none
+        return some(entry.name.copy())
+    }
+    let regs = vanilla else return none
+    let i = regs.value.find("dimension_type") else return none
+    if usize(index) >= regs.value.synced[i].entries.len() { return none }
+    return some(regs.value.synced[i].entries[usize(index)].to_string())
+}
+
+pub struct Claimant {
+    pub index: usize
+    pub id: String
+    pub priorities: Map<String, i32>
+}
+
+pub struct Choice {
+    pub target: String
+    pub winner: String
+    pub others: List<String>
+}
+
+pub struct Selection {
+    pub claims: List<Claimant> = []
+    pins: Map<String, String> = Map<String, String>()
+    pub winners: Map<String, usize> = Map<String, usize>()
+}
+
+impl Selection {
+    pub fn remove(mut self, index: usize) {
+        for i in 0..self.claims.len() {
+            if self.claims[i].index == index {
+                _ = self.claims.remove(i)
+                return
+            }
+        }
+    }
+
+    pub fn configure(mut self, value: own Toml) -> bool {
+        let table = match value {
+            Toml.Table(t) => t,
+            _ => return false,
+        }
+        var valid = true
+        for (target, provider) in table {
+            let id = provider.as_str() else {
+                valid = false
+                continue
+            }
+            if not valid_target(target) or id_problem(id.copy()) != none {
+                valid = false
+                continue
+            }
+            self.pins.insert(target.copy(), id)
+        }
+        return valid
+    }
+
+    // A plugin's explicit priority replaces its own wildcard priority. Across
+    // plugins only priority matters, with the first loaded winning ties.
+    pub fn resolve(mut self) -> (List<Choice>, bool) {
+        self.winners.clear()
+        var targets = Set<String>()
+        for c in self.claims {
+            for (key, _) in c.priorities { targets.insert(key.copy()) }
+        }
+        for (key, _) in self.pins { targets.insert(key.copy()) }
+        var ordered = List<String>()
+        for key in targets { ordered.push(key.copy()) }
+        ordered.sort()
+        var conflicts = List<Choice>()
+        var valid = true
+        for key in ordered {
+            var best: usize? = none
+            var priority = 0
+            var pinned: usize? = none
+            var fallback: usize? = none
+            var ids = List<String>()
+            for i in 0..self.claims.len() {
+                let rank = self.claims[i].priorities.get(key) ?? self.claims[i].priorities.get("*") else continue
+                if best == none or rank > priority {
+                    best = some(i)
+                    priority = rank
+                }
+                let id = self.claims[i].id.copy()
+                if self.pins.contains(key) and self.pins[key] == id { pinned = some(i) }
+                if self.claims[i].priorities.contains("*") and self.pins.contains("*") and self.pins["*"] == id { fallback = some(i) }
+                ids.push(id)
+            }
+            if self.pins.contains(key) and pinned == none { valid = false }
+            let winner = pinned ?? fallback ?? best else continue
+            self.winners.insert(key.copy(), self.claims[winner].index)
+            if ids.len() > 1 {
+                let name = self.claims[winner].id.copy()
+                var others = List<String>()
+                for id in ids { if id != name { others.push(id.copy()) } }
+                conflicts.push(Choice { target: key.copy(), winner: name, others: others })
+            }
+        }
+        return (conflicts, valid)
+    }
+}

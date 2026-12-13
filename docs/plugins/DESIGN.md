@@ -194,6 +194,15 @@ Priorities: `early`, `normal`, `late`, `observe` (cannot mutate/cancel). Within 
      - A block's states are numbered when its properties are given, in its definition or by `block_states_register` before the next block is registered, so each block's states stay contiguous and in block ID order.
      - `src/plugin/net_hooks.calx` holds channels, configuration tasks, handshake interceptions and remap tables. The loader implements `NetPlugins`, and a plugin's host calls during an invocation are collected in `NetActions`, which the hooks apply after the call returns. `server.network` asks the hooks only when `NetHooks.active()` is true, and plugin tasks run as one configuration task after `synchronize_registries`.
 2. **Worldgen and Dynamic Worlds provider (`CAL-1567`):**
+   - Exclusive generation claims use a namespaced dimension ID, `*` or an empty target (all dimensions). A plugin's explicit claim supplies its priority instead of its wildcard for that dimension. Highest priority wins, then earliest dependency load order, with plugin IDs breaking ties among ready plugins.
+   - In `plugins/overrides.toml`, a dimension pin takes precedence over a wildcard pin. Only a plugin claiming all dimensions can be pinned as the wildcard. Invalid pins produce a warning and fall back to the next applicable rule. Disabling a provider reselects for subsequent calls, without retrying the failed stage.
+
+     ```toml
+     [worldgen]
+     "*" = "terrain"
+     "minecraft:overworld" = "alpine"
+     ```
+
    - Full custom chunk generator per dimension OR wrap/replace individual stages (`biomes`, `terrain`, `surface`, `carvers`, `features`, `structures`, `initial_mobs`, `spawn_position`).
    - Bulk chunk-section ABI: flat `u32` block-state and biome buffers, heightmaps, block-entity NBT lists, and entity spawn lists cross the ABI once per chunk stage.
    - Worker-thread-safe stateless plugin instances (native scratch heap or Wasmtime `Store` pool), deterministically seeded per `(world_seed, plugin_id, chunk_x, chunk_z, stage)`, supporting custom noise/density/biome sources, custom structures + `/locate`, and `/pregen`.
