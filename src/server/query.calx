@@ -13,7 +13,7 @@ module server.query
 
 import server.i18n.{console_query_running}
 import server.log.{Level, Log, Look}
-import std.net.{Ip, Net, Udp, interfaces}
+import std.net.{Ip, Net, Udp, host_name, resolve}
 import std.random.{Random}
 import std.text.utf8.{decode_lossy}
 
@@ -174,25 +174,65 @@ pub fn int_be(b: List<u8>, offset: usize, length: usize) -> i32 {
 }
 
 /// The machine's address, as `InetAddress.getLocalHost().getHostAddress()` gives it where the
-/// server has no `server-ip`: the first IPv4 address of an interface that's up and isn't the
-/// loopback, or else `127.0.0.1`. Java asks the name service for the machine's name, which
-/// Calcite can't, so a machine whose name the service gives another address says another.
-pub fn local_host() -> String {
-    let list = match interfaces() {
-        ok(l) => l,
-        err(_) => return String("127.0.0.1"),
-    }
-    for i in list {
-        if not i.up or i.loopback {
-            continue
-        }
-        for a in i.addresses {
-            if let Ip.V4(b) = a {
-                return "{b[0]}.{b[1]}.{b[2]}.{b[3]}"
+/// server has no `server-ip`: the name service's answer for the machine's name, `host_name` and
+/// `resolve`, its first IPv4 address, as `java.net.preferIPv6Addresses` is false, else its first;
+/// `0.0.0.0` where the name doesn't resolve, with vanilla's warning.
+pub fn local_host(out: mut Log) -> String {
+    match resolve(host_name()) {
+        ok(list) => {
+            if let ip = host_from(list) {
+                return host_address(ip)
             }
+        },
+        err(_) => {},
+    }
+    out.write("Server thread", Level.Warn, "Unable to determine local host IP, please set server-ip in server.properties", Look.Plain)
+    return String("0.0.0.0")
+}
+
+/// The address Java takes of the name service answer `addrs`, as `InetAddress.getLocalHost`
+/// does: the first IPv4 address, which `getAddressesFromNameService` puts first while
+/// `java.net.preferIPv6Addresses` is false, else the first; none where there is none.
+pub fn host_from(addrs: List<Ip>) -> Ip? {
+    if addrs.is_empty() {
+        return none
+    }
+    for i in 0..addrs.len() {
+        if addrs[i].is_v4() {
+            return some(addrs[i])
         }
     }
-    return String("127.0.0.1")
+    return some(addrs[0])
+}
+
+/// `InetAddress.getHostAddress` of `ip`: an IPv4 address as four numbers; an IPv6 one as its
+/// eight groups of hex, each without leading zeros, and its scope after `%` where it has one;
+/// an IPv4 address mapped into IPv6, `::ffff:a.b.c.d`, as Java reads it, the IPv4 one.
+pub fn host_address(ip: Ip) -> String {
+    match ip {
+        Ip.V4(b) => return "{b[0]}.{b[1]}.{b[2]}.{b[3]}",
+        Ip.V6(b, scope) => {
+            var mapped = b[10] == 0xFF and b[11] == 0xFF
+            for i in 0usize..10 {
+                mapped = mapped and b[i] == 0
+            }
+            if mapped {
+                return "{b[12]}.{b[13]}.{b[14]}.{b[15]}"
+            }
+            var out = String()
+            for i in 0usize..8 {
+                if i > 0 {
+                    out.push_str(":")
+                }
+                let group = (u32(b[i * 2]) << 8) | u32(b[i * 2 + 1])
+                out.push_str("{group:x}")
+            }
+            if scope != 0 {
+                out.push_str("%{scope}")
+            }
+            return out
+        },
+    }
 }
 
 /// The query listener as the server thread runs it: its socket and its answers.
@@ -219,7 +259,7 @@ impl Query {
             answers_info.host_ip = ip.copy()
         } else {
             ip = String("0.0.0.0")
-            answers_info.host_ip = local_host()
+            answers_info.host_ip = local_host(mut out)
         }
         let udp = match net.bind_udp(ip.copy(), p) {
             ok(u) => u,
