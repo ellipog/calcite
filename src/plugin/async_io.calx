@@ -1027,6 +1027,16 @@ enum Ask {
     Cancel(String, u64)
 }
 
+// Before takeover commits, keep only request data. Worker cancellation
+// channels belong to the driver and are created only when the job starts.
+enum Submission {
+    Http(HttpAsk)
+    File(u32, String, List<u8>)
+    Sql(String, List<Value>)
+    Socket(u32, String)
+    Send(List<u8>)
+}
+
 /// Requests staged by a guarded call or waiting for a region's barrier.
 pub struct IoQueue {
     player: u64 = 0
@@ -1041,8 +1051,12 @@ pub struct IoQueue {
 
 impl IoQueue {
     /// The queue of the region whose ID is `region`.
-    pub fn new(region: u32) -> IoQueue {
-        return IoQueue { slot: region, count: 0, asks: [], queued: Map<String, usize>() }
+    pub fn new(region: u32, serial: u32 = 0) -> IoQueue {
+        return IoQueue { slot: region, count: serial, asks: [], queued: Map<String, usize>() }
+    }
+
+    pub fn serial(self) -> u32 {
+        return self.count
     }
 
     pub fn global_call() -> IoQueue {
@@ -1136,6 +1150,8 @@ pub struct AsyncIo {
     submitted: u64 = 0
     // One-offs that completed at the last cut, dropped at the next.
     finished: List<u64>
+    holding: bool = false
+    held: Deque<(u64, Submission)> = Deque<(u64, Submission)>()
 }
 
 impl AsyncIo {
@@ -1148,6 +1164,48 @@ impl AsyncIo {
     /// How many operations are in flight or holding a result.
     pub fn in_flight(self) -> usize {
         return self.ops.len()
+    }
+
+    pub fn serial(self) -> u32 {
+        return self.count
+    }
+
+    // A tentative child may reserve handles, but must not start external work.
+    pub fn inherit(mut self, serial: u32, holding: bool) {
+        self.count = serial
+        self.holding = holding
+    }
+
+    pub fn release(mut self) {
+        self.holding = false
+        while let (h, submission) = self.held.pop_first() {
+            if self.ops.contains(h) { self.submit(h, submission) }
+        }
+    }
+
+    fn submit(mut self, h: u64, submission: own Submission) {
+        if self.replays { return }
+        if self.holding {
+            self.held.push_last((h, submission))
+            return
+        }
+        match submission {
+            Submission.Http(ask) => self.tell(Command.Http(h, ask)),
+            Submission.Socket(kind_of, address) => self.tell(Command.Socket(h, kind_of, address)),
+            Submission.Send(data) => self.tell(Command.Send(h, data)),
+            Submission.File(op, rel, data) => {
+                let root = self.folder(self.ops[h].plugin)
+                let cancel = Receiver<bool>()
+                self.ops[h].cancel = some(cancel.sender())
+                self.tell(Command.Work(h, Job.File(h, op, root, rel, data, cancel)))
+            },
+            Submission.Sql(statement, values) => {
+                let folder = self.folder(self.ops[h].plugin)
+                let cancel = Receiver<bool>()
+                self.ops[h].cancel = some(cancel.sender())
+                self.tell(Command.Work(h, Job.Sql(h, path.join(folder, "plugin.sqlite"), statement, values, cancel)))
+            },
+        }
     }
 
     fn count_of(self, plugin: String) -> usize {
@@ -1174,7 +1232,7 @@ impl AsyncIo {
 
     // Asks the driver, started the first time it's needed. Nothing is asked in a replay.
     fn tell(mut self, c: own Command) {
-        if self.replays {
+        if self.replays or self.holding {
             return
         }
         if self.to == none {
@@ -1352,7 +1410,7 @@ impl AsyncIo {
         if not self.ops[handle].socket or self.ops[handle].ended {
             return STATUS_BAD_HANDLE
         }
-        self.tell(Command.Send(handle, data.copy()))
+        self.submit(handle, Submission.Send(data.copy()))
         return STATUS_OK
     }
 
@@ -1431,6 +1489,7 @@ impl AsyncIo {
     /// Stops the driver thread and lets go of every connection, as the server stops.
     pub fn stop(mut self) {
         self.cancel_all(none)
+        self.held.clear()
         if let t = mut self.to {
             var stopped = Receiver<bool>()
             t.send(Command.Stop(stopped.sender()))
@@ -1522,35 +1581,22 @@ impl AsyncIo {
 
     fn start_http(mut self, h: u64, plugin: String, callback: u32, ask: HttpAsk) {
         self.add(h, plugin, callback, false)
-        self.tell(Command.Http(h, ask.copy()))
+        self.submit(h, Submission.Http(ask.copy()))
     }
 
     fn start_file(mut self, h: u64, plugin: String, callback: u32, op: u32, rel: String, data: List<u8>) {
-        if self.replays {
-            self.add(h, plugin, callback, false)
-            return
-        }
-        let root = self.folder(plugin)
         self.add(h, plugin, callback, false)
-        let cancel = Receiver<bool>()
-        self.ops[h].cancel = some(cancel.sender())
-        self.tell(Command.Work(h, Job.File(h, op, root, rel.copy(), data.copy(), cancel)))
+        self.submit(h, Submission.File(op, rel.copy(), data.copy()))
     }
 
     fn start_sql(mut self, h: u64, plugin: String, callback: u32, statement: String, values: List<Value>) {
         self.add(h, plugin, callback, false)
-        if self.replays {
-            return
-        }
-        let folder = self.folder(plugin)
-        let cancel = Receiver<bool>()
-        self.ops[h].cancel = some(cancel.sender())
-        self.tell(Command.Work(h, Job.Sql(h, path.join(folder, "plugin.sqlite"), statement.copy(), values.copy(), cancel)))
+        self.submit(h, Submission.Sql(statement.copy(), values.copy()))
     }
 
     fn start_socket(mut self, h: u64, plugin: String, callback: u32, kind_of: u32, address: String) {
         self.add(h, plugin, callback, true)
-        self.tell(Command.Socket(h, kind_of, address.copy()))
+        self.submit(h, Submission.Socket(kind_of, address.copy()))
     }
 
     // What completed outside since the last cut, in the order of the operations, then of arrival:
@@ -1586,6 +1632,7 @@ impl AsyncIo {
     /// a call to hand its plugin, in operation order. Nothing is recorded when nothing is in
     /// flight, so a server whose plugins use no I/O logs nothing.
     pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
+        if self.holding { return [] }
         for h in self.finished.copy() {
             var gone = false
             if let op = self.ops.find(h) {

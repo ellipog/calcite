@@ -15,10 +15,12 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
 import server.i18n.{Locale}
-import server.handoff.{Received, from_blob}
+import server.handoff.{HandedServer, Received, from_blob}
+import server.link.{Link}
 import server.restart.{plugins_carried}
 import std.env.{os, variable}
 import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
@@ -325,6 +327,49 @@ fn called(token: u64, kind: u32, target: u64, step: mut i32) ! AbiError {
 }
 "#
 
+const PENDING: str = #"
+import calcite.{CALL_KIND_ASYNC, CALL_KIND_MESSAGE, DATA_OWNER_GLOBAL, FILE_OP_APPEND, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+
+// The single player in the fixture's service snapshot.
+const PLAYER: u64 = 0x0100000100000001
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 1, 1, [])!
+    if not ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "started")!.is_empty() {
+        _ = ctx.async_file(FILE_OP_APPEND, "log", [66], 6)!
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    let ctx = GlobalCtx { token: token }
+    if kind == CALL_KIND_ASYNC {
+        ctx.log(LOG_LEVEL_INFO, "done {target}")!
+    } else if target == 1 {
+        ctx.log(LOG_LEVEL_INFO, "draw {ctx.random_u64()!}")!
+        if ctx.server_tick()! == 1 {
+            ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "started", [10, 0])!
+            ctx.message_send(MESSAGE_TARGET_PLAYER, PLAYER, 2, [], 0)!
+        } else if ctx.server_tick()! == 2 {
+            _ = ctx.async_file(FILE_OP_APPEND, "log", [65], 5)!
+        }
+    } else {
+        let local = RegionCtx { token: token }
+        if kind == CALL_KIND_MESSAGE {
+            _ = local.task_schedule(TASK_OWNER_PLAYER, PLAYER, 1, 0, 3, [])!
+            _ = local.random_bytes(11)!
+        } else {
+            local.log(LOG_LEVEL_INFO, "due {local.random_u64()!}")!
+        }
+    }
+    return 0
+}
+"#
+
 fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let src = join(dir.copy(), String(id))
     make_dir_all(src.copy())!
@@ -334,7 +379,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" { ", \"providers\"" } else if id == "notes" { ", \"files\"" } else { "" }
+    let providers = if id == "live" { ", \"providers\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -427,10 +472,123 @@ fn carry(base: own Settings, dir: String, new: bool) {
     assert(tasks == 1, "Steve's task: {logs}")
 }
 
+// No inherited sockets: take the actual format-8 bytes through the loader, player
+// settlement and phased dispatch on every platform, including Windows.
+fn pending(base: own Settings, dir: String, mode: String) {
+    var settings = base
+    settings.dir = join(settings.dir.copy(), "pending-only")
+    settings.trusted = ["pending"]
+    let file = join(settings.dir.copy(), "pending/files/log")
+    let blob = join(dir.copy(), "pending.blob")
+    let reference = join(dir.copy(), "pending.draws")
+    let log = join(dir.copy(), "pending.inputs")
+    let id = Uuid.new(10, 20)
+    let world = Snapshot { players: [(AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, id, 0)] }
+    if mode == "pending-old" or mode == "pending-resume" {
+        make_dir_all(join(settings.dir.copy(), "pending/files"))!
+        write_text(file.copy(), "")!
+        var old = PluginHost.start(settings, [])
+        old.reseed_services(1234)
+        old.begin_services(1, 1, world)
+        old.barrier_services(world)
+        old.new_tick()
+        old.global_services(2, 2, 2, world)
+        _ = lines(mut old)
+        old.prepare_unload()
+        let saved = old.carry_services()!
+        assert(saved.due.len() == 1 and saved.streams.len() == 2 and saved.global_io == 1)
+        assert(old.carry_services()!.encode() == saved.encode())
+        for _ in 0..5000 {
+            if read(file.copy())! == [65u8] { break }
+            unsafe { sleep(1000000) }
+        }
+        assert(read(file.copy())! == [65u8])
+        var tape = MemoryTape.recording()
+        assert(old.cut_io(mut tape).is_empty() and tape.kept.is_empty())
+        if mode == "pending-old" {
+            let handed = HandedServer { protocol: 778, contract: [], frozen_ms: 0, entity_ids: 0, joins: 0, accepts: 0, listener: -1, port: 0, players: [], used_nonces: [], plugins: saved.encode() }
+            write(blob, handed.to_blob())!
+            old.shutdown()
+            return
+        }
+        old.resume_services()
+        var done = 0
+        for _ in 0..5000 {
+            for c in old.cut_io(mut tape) { old.complete_io(c) }
+            for line in lines(mut old) { if line == "pending: done 5" { done += 1 } }
+            if done > 0 { break }
+            unsafe { sleep(1000000) }
+        }
+        assert(done == 1 and old.cut_io(mut tape).is_empty())
+        old.begin_services(3, 3, world)
+        let draws = lines(mut old)
+        assert(draws.len() == 2 and draws[0].starts_with("pending: draw ") and draws[1].starts_with("pending: due "), "{draws}")
+        write_text(reference, "{draws}")!
+        assert(read(file)! == [65u8])
+        return
+    }
+    let replay = mode == "pending-replay"
+    let net = Net.new()!
+    var tape = if replay { Link.replay(read(log.copy())!)! } else { Link.record(net) }
+    if not replay {
+        let Received.Handed(handed) = from_blob(read(blob)!) else panic("handoff")
+        settings.carried = plugins_carried(handed)!
+        settings.probation = true
+    }
+    var child = PluginHost.before_packs_with_inputs(settings, mut tape)
+    child.reseed_services(1234)
+    let abort = mode == "pending-abort"
+    child.settle_carried(if abort { [] } else { [id] })
+    let restored = child.carry_services()!
+    assert(restored.global_io == 2 and restored.due.is_empty() == abort)
+    var done = 0
+    for tick in 1i64..5000 {
+        child.new_tick()
+        child.start_service_tick(tick, tick + 10, tick)
+        child.publish_services(world, mut tape)
+        if tick == 3 and not replay { child.release_services() }
+        for c in child.cut_io(mut tape) { child.complete_io(c) }
+        child.global_services(tick, tick + 10, tick, world)
+        child.world_services(world)
+        child.barrier_services(world)
+        var draws = List<String>()
+        for line in lines(mut child) {
+            if line == "pending: done 6" { done += 1 } else { draws.push(line.copy()) }
+        }
+        if tick < 3 {
+            assert(draws.is_empty() and done == 0, "{draws}")
+            if not replay { assert(read(file.copy())! == [65u8]) }
+            if abort and tick == 2 {
+                child.shutdown()
+                assert(read(file)! == [65u8])
+                return
+            }
+        } else if tick == 3 {
+            assert(read(reference.copy())! == "{draws}".to_bytes(), "different continuation: {draws}")
+        } else {
+            assert(draws.len() == 1 and draws[0].starts_with("pending: draw "), "{draws}")
+            if done > 0 { break }
+        }
+        if not replay { unsafe { sleep(1000000) } }
+    }
+    assert(done == 1 and read(file)! == [65u8, 66])
+    if replay {
+        assert(tape.next_input() == none, "trailing restart input")
+        tape.finish()
+        assert(tape.report().same(), tape.report().to_string())
+    } else {
+        write(log, tape.take_log())!
+    }
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode.starts_with("pending-") {
+            pending(settings, dir, mode)
+            return
+        }
         if mode.starts_with("io-") {
             settings.dir = join(settings.dir.copy(), "notes-only")
             settings.trusted = ["notes"]
@@ -583,6 +741,7 @@ pub fn main() {
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
         build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
+        build(dir, calx, "pending", PENDING, join(plugins.copy(), "pending-only"))
         if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
             copy_dir_all(plugins, root)!
             remove_dir_all(dir)!
@@ -592,7 +751,7 @@ pub fn main() {
     // The child releases the mapped library before the parent removes the fixture.
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    var modes: List<str> = ["stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
+    var modes: List<str> = ["pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
         modes.push("carry-old")
