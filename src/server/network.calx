@@ -18588,12 +18588,17 @@ impl Network {
 
     // A closing player still belongs to their region for this callback. Keep the
     // tick's frozen net directory and any outstanding join notifications intact.
-    fn quit_message(mut self, con: mut Connection, message: own Component) -> Component? {
+    fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
         if not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
+        let view = self.plugin_snapshot()
         let lent = self.lend_player(con)
         if not lent { return some(message) }
         let mine = con.conn.slot()
         let leaving = plugin_player(con)
+        let id = player_id(con)
+        var during = view.copy()
+        if not view.online(id) { during.players.push((leaving, id, con.player.level)) }
+        self.publish_plugin_services(during)
         var slots = self.by_joining()
         if not slots.contains(mine) { slots.push(mine) }
         var joined = List<usize>()
@@ -18618,6 +18623,9 @@ impl Network {
             d.host.bindings.worlds = 0
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
+            let writes = d.host.finish_quit(view, id, leaving)
+            // A previous disconnect's snapshot predates any transfer to a survivor.
+            if writes or not pending.is_empty() or not d.host.inventory_changes.is_empty() { journal_fresh = false }
         }
         self.apply_player_changes(pending, slots, some(leaving))
         self.take_lent(mut con, lent)
@@ -18709,9 +18717,17 @@ impl Network {
     }
 
     fn publish_plugin_services(mut self, world: PluginSnapshot) {
+        var quitting = List<(Uuid, u64)>()
+        if self.plugins_listen(EVENT_PLAYER_QUIT) {
+            for slot in self.connections {
+                let c = slot else continue
+                if c.handled or c.phase != Phase.Play or c.carried.reconfiguring or c.profile == none { continue }
+                if c.closing or c.gone or c.listed_out { quitting.push((player_id(c), plugin_player(c))) }
+            }
+        }
         if let d = mut self.driver {
             d.host.service_clock(self.world.game_time, self.clock.unix_ms)
-            d.host.publish_services(world, mut self.link)
+            d.host.publish_services(world, mut self.link, quitting)
         }
     }
 
@@ -118067,7 +118083,7 @@ impl Network {
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
             let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-            if let said = self.quit_message(mut con, message) { self.broadcast_system(said, Look.Quiet) }
+            if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
         }
         if woken {
             self.stop_sleep_in_bed(mut con, true, false)
@@ -118259,7 +118275,7 @@ impl Network {
         let p = con.profile.copy() else return fresh
         let board_before = self.world.scoreboard.stamp()
         let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-        if let said = self.quit_message(mut con, message) { self.broadcast_system(said, Look.Quiet) }
+        if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
         con.player.stats.award_custom("leave_game", 1)
         let scored = con.player.stats.take_scored()
         for packet in self.scored_packets(p, scored) {

@@ -5,13 +5,17 @@ module test.plugin_join_quit_events
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
 import plugin.loader.{Notice}
+import server.log.{Entry}
 import std.env.{variable}
-import std.fs.{make_dir_all, write_text}
+import std.fs.{make_dir_all, write, write_text}
 import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, Recovery, recover}
 import storage.world.{read_compressed}
+import test.disconnect_journal_save.{copy_journal, rpc, stop_server, wait_saves}
 import test.restart_transfer.{quiet_plugin_join}
-import test.support.hostile.{leave_heard, stopped}
+import test.support.hostile.{Rig, leave_heard, stopped}
 import test.support.plugin_fixture.{closed, fixture_dir, live_server, published, run_child, system_chats}
+import world.modes.{GameType}
 
 const GREETER: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
@@ -79,6 +83,157 @@ pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 "#
+
+const COURIER: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_STALE_HANDLE}
+import calcite.attrs.{Owner, io, on, plugin, save, session}
+import calcite.kit.{Event, FileOp, IoResult, file, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "courier")
+pub struct Courier {
+    visits: Visits
+    current: Current
+    first: First
+    join: Join
+    tick: Tick
+    quit: Quit
+    later: Later
+}
+
+@save(per: Owner.Player)
+pub struct Visits {
+    pub count: i32 = 0
+}
+
+@session(per: Owner.Player)
+pub struct Current {
+    pub count: i32 = 0
+}
+
+@session(per: Owner.Global)
+pub struct First {
+    pub bob: i64 = 0
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    var visits = try Visits.of(ctx, p)
+    visits.count += 1
+    try visits.put(ctx, p)
+    var current = try Current.of(ctx, p)
+    current.count += 1
+    try current.put(ctx, p)
+    if try ctx.player_name(p) == "Bob" and visits.count == 1 {
+        try First { bob: i64.wrap(p.raw) }.put(ctx)
+    }
+}
+
+@on("tick_start")
+pub fn tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let old = Player { raw: u64.wrap((try First.of(ctx)).bob) }
+    if old.raw == 0 or try ctx.player_online(old) { return }
+    if let err(problem) = ctx.permission_check(old, "courier.use") {
+        if problem.code == STATUS_STALE_HANDLE { return }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "leaked session")
+}
+
+@on("player_quit")
+pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let name = try ctx.player_name(p)
+    let visits = try Visits.of(ctx, p)
+    let current = try Current.of(ctx, p)
+    _ = try ctx.permission_check(p, "courier.use")
+    if name == "Bob" {
+        let source = try ctx.player_inventory(try ctx.player_by_name("Carol"))
+        let target = try ctx.player_inventory(p)
+        let item = try ctx.inventory_get(source, 0)
+        try ctx.inventory_set(source, 0, [])
+        try ctx.inventory_set(target, 0, item)
+        if visits.count == 1 { _ = try file(ctx, FileOp.Read, "note", [], Later.callback()) }
+    }
+    try ctx.event_set_field("message", to_bytes(Tag.String("{name} {visits.count}/{current.count}")))
+}
+
+@io
+pub fn later(ctx: RegionCtx, _result: IoResult) ! AbiError {
+    let old = Player { raw: u64.wrap((try First.of(ctx)).bob) }
+    if let err(problem) = Visits.of(ctx, old) {
+        if problem.code == STATUS_STALE_HANDLE { try ctx.log(LOG_LEVEL_INFO, "retired") }
+    }
+}
+"#
+
+fn notices(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, line) = n { out.push(line.copy()) }
+        }
+    }
+    return out
+}
+
+fn quit_transfer(dir: String) {
+    var rig = live_server(dir.copy(), ["courier"])
+    let world = "{dir}/world"
+    make_dir_all("{world}/players/data")!
+    make_dir_all("{dir}/rescue")!
+    write("{world}/level.dat", [1u8, 2, 3])!
+    rig.server.set_management(none, none, 0, GameType.Survival)
+    rig.server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world.copy())
+    rig.server.open_journal(JournalSetup { folder: "{dir}/rescue", level: "world", max_bytes: 1 << 30, id: "quit", started_ms: 1, prefix: "journal" }, 10000)
+    _ = rig.join("Carol")
+    for (visit, item) in [(1, "minecraft:emerald"), (2, "minecraft:diamond")] {
+        let alice = rig.join("Alice")
+        let bob = rig.join("Bob")
+        rig.console("item replace entity Carol hotbar.0 with {item}")
+        rig.tick()
+        wait_saves(mut rig)
+        _ = rig.server.take_logs()
+        // Consecutive departures with no scoreboard objectives. Only Bob moves an item.
+        if visit == 2 {
+            rpc(mut rig, #"{"id":1,"method":"players/kick","params":[[{"player":{"name":"Bob"},"message":{"literal":"bye"}}]]}"#)
+        } else {
+            rig.net.close(rig.clients[bob].conn)
+            rig.clients[bob].closed = true
+        }
+        rig.net.close(rig.clients[alice].conn)
+        rig.clients[alice].closed = true
+        for _ in 0..10 { rig.wait_step() }
+        rig.tick()
+        wait_saves(mut rig)
+        let quits = system_chats(rig.server.take_logs())
+        assert(quits == ["Alice {visit}/1", "Bob {visit}/1"], "quit session records: {quits}")
+
+        let crashed = "{dir}/crash{visit}"
+        let restored = "{crashed}/world"
+        copy_journal("{dir}/rescue", "{crashed}/rescue")
+        make_dir_all(restored.copy())!
+        write("{restored}/level.dat", [1u8, 2, 3])!
+        var logs = List<Entry>()
+        let Recovery.Done(_) = recover("{crashed}/rescue", restored.copy(), "world", "test", none, mut logs) else panic("quit recovery failed")
+        for name in ["Bob", "Carol"] {
+            let id = Uuid.name_based("OfflinePlayer:{name}".to_bytes()).to_string()
+            var acc = Accounter.unlimited()
+            let saved = read_compressed("{restored}/players/data/{id}.dat", mut acc)!
+            let Tag.List(items) = saved["Inventory"] else panic("missing inventory for {name}")
+            if name == "Carol" {
+                assert(items.is_empty(), "duplicated {item} after recovery: {items}")
+            } else {
+                assert(items.len() == 1)
+                let Tag.Compound(stack) = items[0] else panic("missing transferred stack")
+                assert(stack["id"] == Tag.Str(String(item)), "lost {item} after recovery: {items}")
+            }
+        }
+    }
+    let lines = notices(mut rig)
+    assert(lines.contains("retired") and not lines.contains("leaked session"), "quit service visibility: {lines}")
+    stop_server(mut rig)
+}
 
 fn quit_fault(dir: String) {
     var rig = live_server(dir, ["ranks"], fault_limit: 1)
@@ -149,6 +304,10 @@ fn exercise(dir: String) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_QUIT_TRANSFER_DIR") {
+        quit_transfer(dir)
+        return
+    }
     if let dir = variable("CALCITE_QUIT_FAULT_DIR") {
         quit_fault(dir)
         return
@@ -160,6 +319,10 @@ pub fn main() {
     let dir = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "greeter", GREETER, "\"events\"")
     if not published(dir.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "greeter") {
         run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_NATIVE_DIR", dir)
+    }
+    let courier = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "courier", COURIER, "\"events\", \"world_write\", \"persistence\", \"files\"")
+    if not published(courier.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "courier") {
+        run_child("plugin_join_quit_events", "CALCITE_QUIT_TRANSFER_DIR", courier)
     }
     let ranks = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "ranks", QUIT_ONLY, "\"events\", \"session_op\", \"virtual\", \"world_write\"")
     if published(ranks.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "ranks") { return }
