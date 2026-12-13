@@ -60,7 +60,7 @@ import plugin.capabilities.{Budgets}
 import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_PLAYER_QUIT}
+import plugin.abi_v1.{EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.abi_v1.{Abilities as PluginAbilities}
@@ -848,6 +848,13 @@ fn player_event(key: own String, value: i64) -> List<u8> {
     var out = List<u8>()
     Tag.Compound(fields).write_any(mut out)!
     return out
+}
+
+struct MoveEffects {
+    support: bool
+    sounds: List<EntitySound>
+    posted: List<(String, (f64, f64, f64), u32?, EventSource, bool)>
+    reads: List<ChunkPos>
 }
 
 struct Player {
@@ -18498,7 +18505,7 @@ impl Network {
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), removed: c.player.removed, yaw: c.player.y_rot, pitch: c.player.x_rot })
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), removed: c.player.removed, yaw: c.player.y_rot, pitch: c.player.x_rot })
                 if joins or regional { online_slots.push(slot) }
             }
         }
@@ -18553,8 +18560,9 @@ impl Network {
         let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         var pending = List<(usize, PlayerChange)>()
         var said = List<(u64, Component)>()
+        let worlds = if services { view.worlds.copy() } else { self.plugin_worlds() }
         if let d = mut self.driver {
-            d.host.bindings.worlds = self.world.dims.len()
+            d.host.bindings.worlds = some(Shared(worlds))
             d.host.bindings.owners = snapshot
             if net {
                 self.net_tick_started = true
@@ -18578,7 +18586,7 @@ impl Network {
             if phase == PluginPhase.World { d.host.world_services(view) }
             d.host.bindings.inventories = none
             d.host.bindings.owners = none
-            d.host.bindings.worlds = 0
+            d.host.bindings.worlds = none
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             pending = d.host.player_changes.copy()
@@ -18618,7 +18626,7 @@ impl Network {
         var result: CommandResult? = none
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver {
-            d.host.bindings.worlds = self.world.dims.len()
+            d.host.bindings.worlds = some(Shared(view.worlds.copy()))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory)
@@ -18637,7 +18645,7 @@ impl Network {
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
-            d.host.bindings.worlds = 0
+            d.host.bindings.worlds = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
@@ -18708,11 +18716,12 @@ impl Network {
         if not slots.contains(mine) { slots.push(mine) }
         var joined = List<usize>()
         let (directory, snapshot) = self.player_directory(slots, false, mut joined, true, some(mine))
+        let worlds = self.plugin_worlds()
         self.bind_player_inventories(directory.value)
         var said = some(message)
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver {
-            d.host.bindings.worlds = self.world.dims.len()
+            d.host.bindings.worlds = some(Shared(worlds))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
             d.host.bindings.online = some(directory.copy())
@@ -18725,7 +18734,7 @@ impl Network {
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             d.host.bindings.owners = none
-            d.host.bindings.worlds = 0
+            d.host.bindings.worlds = none
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
@@ -18804,11 +18813,15 @@ impl Network {
             if not in_world(c) or c.closing or c.gone or c.profile == none { continue }
             players.push((plugin_player(c), player_id(c), c.player.level))
         }
+        return PluginSnapshot { players: players, worlds: self.plugin_worlds() }
+    }
+
+    fn plugin_worlds(self) -> List<(u64, String)> {
         var worlds = List<(u64, String)>()
         for d in 0..self.world.dims.len() {
             worlds.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, self.world.dims[d].id.to_string()))
         }
-        return PluginSnapshot { players: players, worlds: worlds }
+        return worlds
     }
 
     fn has_plugin_services(self) -> bool {
@@ -75627,7 +75640,7 @@ impl Network {
                     con.player.last_good = some((con.player.x, con.player.y, con.player.z))
                     // `hasChangedDimension` (D577).
                     con.player.changing_dimension = false
-                    return self.position_change(mut con, a.x, a.y, a.z, a.y_rot, a.x_rot, false, false)
+                    return self.position_change(mut con, a.x, a.y, a.z, a.y_rot, a.x_rot, false, false, false)
                 }
                 return true
             },
@@ -103222,7 +103235,71 @@ impl Network {
         let to_x = if has_pos { x } else { con.player.x }
         let to_y = if has_pos { y } else { con.player.y }
         let to_z = if has_pos { z } else { con.player.z }
-        return self.position_change(mut con, to_x, to_y, to_z, to_y_rot, to_x_rot, flags & 1 != 0, flags & 2 != 0)
+        return self.position_change(mut con, to_x, to_y, to_z, to_y_rot, to_x_rot, flags & 1 != 0, flags & 2 != 0, has_pos)
+    }
+
+    // Resolve actor ownership at the source, not at the speculative collision position.
+    fn cancel_walk(mut self, con: mut Connection, before: own Connection, to: (i32, i32, i32)) -> bool {
+        let slot = before.conn.slot()
+        if self.connections[slot] != none { return false }
+        let raw = plugin_player(before)
+        let (x, y, z) = to
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
+        fields.insert(String("from"), Tag.IntArray([mth_floor(before.player.x), mth_floor(before.player.y), mth_floor(before.player.z)]))
+        fields.insert(String("to"), Tag.IntArray([x, y, z]))
+        fields.insert(String("cause"), Tag.Int(i32.wrap(MOVE_CAUSE_WALK)))
+        self.connections[slot] = some(before)
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, snapshot) = self.player_directory(slots, false, mut joined, true)
+        let worlds = self.plugin_worlds()
+        self.bind_player_inventories(directory.value)
+        var cancelled = false
+        if let d = mut self.driver {
+            d.host.bindings.worlds = some(Shared(worlds))
+            d.host.bindings.owners = snapshot
+            d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            d.host.bindings.online = some(directory.copy())
+            for player in directory.value {
+                if player.info.player != raw { continue }
+                d.host.bindings.region = player.region
+                d.host.bindings.region_world = player.info.world
+                d.host.bindings.region_player = raw
+                cancelled = d.host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, compound_bytes(fields))
+                d.host.bindings.region_player = 0
+                d.host.bindings.region_world = 0
+                d.host.bindings.region = 0
+                break
+            }
+            d.host.bindings.inventories = none
+            d.host.bindings.online = none
+            d.host.bindings.profiles = none
+            d.host.bindings.owners = none
+            d.host.bindings.worlds = none
+        }
+        let original = self.connections[slot].take()!
+        if cancelled {
+            con = original
+        } else {
+            // The directory may have allocated the first entity handle of this life.
+            con.player.plugin_entity = original.player.plugin_entity
+        }
+        return cancelled
+    }
+
+    // Apply listener writes to the final player, so a plugin teleport isn't overwritten
+    // by the walk or its correction.
+    fn finish_walk(mut self, con: mut Connection) {
+        let lent = self.lend_player(con)
+        let slots = self.by_joining()
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver {
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        self.apply_player_changes(pending, slots)
+        self.take_lent(mut con, lent)
     }
 
     // `handlePlayerPositionChange` (D420): a move of the player's client to x, y, z turned `y_rot`
@@ -103246,7 +103323,7 @@ impl Network {
     // Asleep, a move further than a block from where their tick began sends them back, and
     // none's taken (D574). Riding, a move only turns them (CAL-179); and in an impulse's grace
     // time no move is wrong, `isInPostImpulseGraceTime`.
-    fn position_change(mut self, con: mut Connection, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, ground: bool, horizontal: bool) -> bool {
+    fn position_change(mut self, con: mut Connection, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, ground: bool, horizontal: bool, walk: bool) -> bool {
         // Riding, a move only turns them where they are, `absSnapTo`, and moves their view with
         // them, `ChunkMap.move` (CAL-179).
         if con.player.vehicle != none {
@@ -103294,7 +103371,11 @@ impl Network {
         let (lx, ly, lz) = con.player.last_good ?? (sx, sy, sz)
         let dy = ty - ly
         let stands = con.player.vertical_below
-        self.client_move(mut con, tx - lx, dy, tz - lz, ground)
+        // Only a position packet can be a walk. Server pushes, vehicle moves and
+        // teleport acknowledgements have separate paths.
+        let watching = walk and self.plugins_listen(EVENT_PLAYER_MOVE_BLOCK) and (mth_floor(sx), mth_floor(sy), mth_floor(sz)) != (mth_floor(tx), mth_floor(ty), mth_floor(tz))
+        var before = if watching { some(con.copy()) } else { none }
+        let effects = self.client_move(mut con, tx - lx, dy, tz - lz, ground, watching)
         let (wx, wz) = (tx - con.player.x, tz - con.player.z)
         let mode = con.player.mode
         let spectator = mode == GameType.Spectator
@@ -103304,6 +103385,21 @@ impl Network {
             self.logs.push(Entry.warn("{name} moved wrongly!"))
         }
         let blocked_new = not con.player.no_physics and ((wrong and self.box_free(con, old)) or self.meets_new(con, old, tx, ty, tz))
+        if watching {
+            if not blocked_new and self.cancel_walk(mut con, before.take()!, (mth_floor(tx), mth_floor(ty), mth_floor(tz))) {
+                let (yaw, pitch) = (con.player.y_rot, con.player.x_rot)
+                self.teleport(mut con, sx, sy, sz, yaw, pitch)
+                self.finish_walk(mut con)
+                return true
+            }
+            if let staged = effects {
+                let shared = self.levels[con.player.dim].shared_env()!
+                self.publish_move(mut con, shared.value.facts, (sx, sy, sz), staged)
+                self.finish_client_move(mut con, staged.reads)
+            } else {
+                self.moved_from(mut con, (sx, sy, sz))
+            }
+        }
         if blocked_new {
             self.teleport(mut con, sx, sy, sz, wrap_degrees(y_rot), wrap_degrees(x_rot))
             self.player_moved(mut con, sx, sy, sz, ground, false, false)
@@ -103333,6 +103429,7 @@ impl Network {
             self.acted(mut con)
         }
         con.player.last_good = some((con.player.x, con.player.y, con.player.z))
+        if watching { self.finish_walk(mut con) }
         return true
     }
 
@@ -103925,25 +104022,25 @@ impl Network {
     // them their waypoint follows, `setPosRaw`, before their steps are heard (CAL-174). Where the
     // level hasn't its facts or the living's aren't ready, the move takes them all the way, as
     // nothing's in its way (D420).
-    fn client_move(mut self, con: mut Connection, dx: f64, dy: f64, dz: f64, ground: bool) {
+    fn client_move(mut self, con: mut Connection, dx: f64, dy: f64, dz: f64, ground: bool, stage: bool) -> MoveEffects? {
         let d = con.player.dim
         self.levels[d].cache_chunk_for_reads(ChunkPos.containing(con.player.x, con.player.z).pack())
         let was = (con.player.x, con.player.y, con.player.z)
         if not self.living_ready(d) {
             uncollided(mut con, dx, dy, dz)
-            self.moved_from(mut con, was)
-            return
+            if not stage { self.moved_from(mut con, was) }
+            return none
         }
         let shared = self.levels[d].shared_env() else {
             uncollided(mut con, dx, dy, dz)
-            self.moved_from(mut con, was)
-            return
+            if not stage { self.moved_from(mut con, was) }
+            return none
         }
         let Env { facts: f, .. } = shared.value
         let lent = self.lend_moving(f) else {
             uncollided(mut con, dx, dy, dz)
-            self.moved_from(mut con, was)
-            return
+            if not stage { self.moved_from(mut con, was) }
+            return none
         }
         let (lf, m, t) = lent
         if con.player.on_ground and not ground and dy > 0.0 {
@@ -103971,15 +104068,28 @@ impl Network {
         body.body.others.clear()
         let posted = body.take_game_events()
         body_back(mut con, body)
-        if ground and not stands_on_something {
-            self.send_support(mut con, f)
-        }
-        self.moved_from(mut con, was)
-        self.play_steps(d, mut con, sounds)
-        self.post_player_events(d, f, mut con, posted)
+        let effects = MoveEffects { support: ground and not stands_on_something, sounds: sounds, posted: posted, reads: move_reads }
+        if not stage { self.publish_move(mut con, f, was, effects) }
         self.living_facts = some(lf)
         self.movement = some(m)
         self.item_facts = some(t)
+        if stage { return some(effects) }
+        self.finish_client_move(mut con, effects.reads)
+        return none
+    }
+
+    fn publish_move(mut self, con: mut Connection, f: Facts, was: (f64, f64, f64), effects: MoveEffects) {
+        let d = con.player.dim
+        if effects.support {
+            self.send_support(mut con, f)
+        }
+        self.moved_from(mut con, was)
+        self.play_steps(d, mut con, effects.sounds)
+        self.post_player_events(d, f, mut con, effects.posted)
+    }
+
+    fn finish_client_move(mut self, con: mut Connection, move_reads: List<ChunkPos>) {
+        let d = con.player.dim
         self.body_fall_reset(mut con)
         // A chunk its `move` read a block of that isn't full, as `getBlockSpeedFactor` reads the
         // block under a player teleported back into an unloaded chunk, loaded there and then, as
