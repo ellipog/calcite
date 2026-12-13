@@ -7,6 +7,7 @@ import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.lent.{Sequences}
 import server.level.{Dropped, Heard, Level, SPAWN_RADIUS}
+import server.tick_rate.{Sprinting, TickRate}
 import std.crypto.{RsaKey}
 import std.pool.{set_workers, workers}
 import registry.registries.{Registries}
@@ -1476,6 +1477,138 @@ fn test_simple_drop_positional_biome_reads(f: Facts, r: Registries) {
     println("PASS: High 1 positional biome-read fallback preserves 4-slot ChunkReads eviction and UNKNOWN ticket queuing (dirt & glass + non-positional fast path)")
 }
 
+// Review 6 High 1 regression: an item entry with `minecraft:explosion_decay` modifier emits
+// `[none]` when decay drops the stack to zero, so `StackCollector` + `pop_blown` -> `pop_resource`
+// still consumes three `next_double()` position RNG draws before seeing `none` (unlike a failed
+// `minecraft:survives_explosion` condition, which emits `[]`). The simple-drop compiler must
+// reject `minecraft:explosion_decay` modifiers and preserve exact post-`pop_blown` RNG state.
+fn test_simple_drop_explosion_decay_rng_parity(f: Facts, r: Registries) {
+    var r_mod = r.copy()
+    let table_reg_idx = r_mod.find_reloadable(String("loot_table"))!
+    var dirt_entry_idx: usize? = none
+    for i in 0..r_mod.reloadable[table_reg_idx].entries.len() {
+        if r_mod.reloadable[table_reg_idx].entries[i].to_string() == "minecraft:blocks/dirt" {
+            dirt_entry_idx = some(i)
+            break
+        }
+    }
+    let idx = dirt_entry_idx!
+    var mod_tag = JavaHashMap<String, Tag>()
+    mod_tag.insert(String("type"), Tag.Str(String("minecraft:explosion_decay")))
+    var entry_tag = JavaHashMap<String, Tag>()
+    entry_tag.insert(String("type"), Tag.Str(String("minecraft:item")))
+    entry_tag.insert(String("name"), Tag.Str(String("minecraft:dirt")))
+    entry_tag.insert(String("modifier"), Tag.Compound(mod_tag))
+    var pool_tag = JavaHashMap<String, Tag>()
+    pool_tag.insert(String("rolls"), Tag.Float(1.0f32))
+    pool_tag.insert(String("bonus_rolls"), Tag.Float(0.0f32))
+    pool_tag.insert(String("entries"), Tag.List([Tag.Compound(entry_tag)]))
+    var table_tag = JavaHashMap<String, Tag>()
+    table_tag.insert(String("type"), Tag.Str(String("minecraft:block")))
+    table_tag.insert(String("pools"), Tag.List([Tag.Compound(pool_tag)]))
+    table_tag.insert(String("random_sequence"), Tag.Str(String("minecraft:blocks/dirt")))
+    var encoded = List<u8>()
+    Tag.Compound(table_tag).write_any(mut encoded)!
+    r_mod.reloadable[table_reg_idx].contents[idx] = encoded
+
+    let custom_loot = Shared(Loot.new(Shared(r_mod)))
+    let dirt_state = named(f, "dirt")
+    let dirt_block = f.block(dirt_state)
+    let e = Explosion { x: 2.5, y: -56.5, z: 2.5, radius: 4.0f32, interaction: Interaction.DestroyWithDecay, calculator: Calculator.Plain }
+
+    // Compiler must reject the explosion_decay modifier table (Fallback).
+    var l_probe = make_level(f, r, 0)
+    l_probe.replace_loot(some(custom_loot.copy()))
+    let outcome = l_probe.roll_simple_explosion_drop(f, dirt_block, some(e.radius))
+    let is_fallback = match outcome {
+        SimpleDropOutcome.Fallback => true,
+        _ => false,
+    }
+    check(is_fallback, "Review 6 High 1: compiled simple drop unexpectedly accepted minecraft:explosion_decay modifier")
+
+    var saw_decayed_empty = false
+    for seed in [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64] {
+        var l_ref = make_level(f, r, seed)
+        var l_opt = make_level(f, r, seed)
+        l_ref.replace_loot(some(custom_loot.copy()))
+        l_opt.replace_loot(some(custom_loot.copy()))
+        _ = l_ref.set_block(2, -56, 2, dirt_state, UPDATE_ALL)
+        _ = l_opt.set_block(2, -56, 2, dirt_state, UPDATE_ALL)
+
+        let ref_drops = explosion_drops(f, mut l_ref, dirt_state, 2, -56, 2, none, none, some(e.radius))
+        if ref_drops.len() == 1 and ref_drops[0] == none {
+            saw_decayed_empty = true
+        }
+        var ref_stacks = none_blown()
+        for s in ref_drops {
+            collect_into(l_ref, mut ref_stacks, s.copy(), BlockPos { x: 2, y: -56, z: 2 })
+        }
+        _ = l_ref.set_block_limited(2, -56, 2, f.ids.air_state, 3, 512)
+        pop_blown(mut l_ref, ref_stacks)
+
+        var opt_stacks = none_blown()
+        _ = blow_block_state(f, mut l_opt, e, BlockPos { x: 2, y: -56, z: 2 }, dirt_state, mut opt_stacks)
+        pop_blown(mut l_opt, opt_stacks)
+
+        let ref_next = l_ref.next_int()
+        let opt_next = l_opt.next_int()
+        check(ref_next == opt_next, "Review 6 High 1 (seed={seed}): post-pop_blown RNG diverged: ref={ref_next} != opt={opt_next}")
+        let dr = l_ref.drop_stack_heard()
+        let do_ = l_opt.drop_stack_heard()
+        check(dr.len() == do_.len(), "Review 6 High 1 (seed={seed}): dropped len opt={do_.len()} != ref={dr.len()}")
+        for i in 0..dr.len() {
+            let (d_ref, off_ref) = dr[i]
+            let (d_opt, off_opt) = do_[i]
+            check(drop_heard_entry_sig(d_ref.copy(), off_ref) == drop_heard_entry_sig(d_opt.copy(), off_opt), "Review 6 High 1 (seed={seed}): dropped[{i}] diverged")
+        }
+    }
+    check(saw_decayed_empty, "Review 6 High 1: expected at least one seed to trigger decayed [none] stack")
+    println("PASS: Review 6 High 1 explosion_decay modifier falls back and preserves post-pop_blown gameplay RNG across 8 seeds")
+}
+
+// Review 6 Medium 3 unit regression: TickRate.sprint_gen increments monotonically on every new
+// sprint (including mid-sprint replacement and back-to-back sprints) without changing during ticks
+// or finish_sprint, so `--tick-times` never merges replaced sprints.
+fn test_tick_rate_sprint_gen_transitions() {
+    var tr = TickRate {}
+    check(tr.sprint_gen == 0u64, "sprint_gen must start at 0")
+    check(not tr.sprint(1000000), "first sprint should report going=false")
+    check(tr.sprint_gen == 1u64, "first sprint must set sprint_gen=1")
+    for i in 0u64..4u64 {
+        let now = (i + 1u64) * 1000000u64
+        let running = match tr.sprint_tick(now) {
+            Sprinting.Now => true,
+            _ => false,
+        }
+        check(running, "expected Sprinting.Now on tick {i}")
+        check(tr.sprint_gen == 1u64, "sprint_gen must remain 1 during sprint 1")
+        tr.end_tick_work(now + 500000u64)
+    }
+    // Replace running sprint with a 5-tick sprint.
+    check(tr.sprint(5), "replacing active sprint should report going=true")
+    check(tr.sprint_gen == 2u64, "replacement sprint must increment sprint_gen to 2")
+    for i in 0u64..5u64 {
+        let now = (i + 10u64) * 1000000u64
+        let running = match tr.sprint_tick(now) {
+            Sprinting.Now => true,
+            _ => false,
+        }
+        check(running, "expected Sprinting.Now on replacement tick {i}")
+        check(tr.sprint_gen == 2u64, "sprint_gen must remain 2 during replacement sprint")
+        tr.end_tick_work(now + 500000u64)
+    }
+    let done = match tr.sprint_tick(20000000u64) {
+        Sprinting.Done => true,
+        _ => false,
+    }
+    check(done, "expected Sprinting.Done after 5 replacement ticks")
+    _ = tr.finish_sprint()
+    check(tr.sprint_gen == 2u64, "finish_sprint must not alter sprint_gen")
+    check(not tr.sprint(2), "fresh sprint after finish should report going=false")
+    check(tr.sprint_gen == 3u64, "third sprint must increment sprint_gen to 3")
+    println("PASS: Review 6 Medium 3 TickRate.sprint_gen tracks distinct sprint lifetimes across replacement")
+}
+
 // R1 regression: exact 4-slot ChunkReads eviction and pending UNKNOWN ticket parity.
 // Preload (0,0) as the oldest slot behind three unrelated chunks, then detonate at (0.5,40.5,8.5):
 // the first westward ray enters (-1,0) and evicts (0,0), so the next ray must miss on (0,0) and
@@ -2170,6 +2303,8 @@ pub fn main() {
     test_h1_stack_merge_semantics_parity(f, r)
     test_m1_replace_loot_invalidation(f, r)
     test_simple_drop_positional_biome_reads(f, r)
+    test_simple_drop_explosion_decay_rng_parity(f, r)
+    test_tick_rate_sprint_gen_transitions()
     test_b3_all_air_weaving_unit_parity(f, r)
     test_overlapping_chain_and_blocks_parity(f, r)
     test_entity_blast_candidates_and_order_parity(f)

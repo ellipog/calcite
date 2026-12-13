@@ -22,7 +22,7 @@ module bench.tnt
 
 import std.cli.{cli}
 import std.env.{os, variable}
-import std.fs.{append_text, copy, current_dir, exists, is_dir, is_file, list, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
+import std.fs.{append_text, copy, current_dir, exists, is_dir, is_file, list, make_dir, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.io.{flush}
 import std.nbt.{Tag}
 import std.nbt.region.{RegionFile}
@@ -623,8 +623,81 @@ fn bits_per_entry(palette_len: usize) -> usize {
     return bits
 }
 
+fn be_u32(bytes: List<u8>, off: usize) -> u32 {
+    return (u32(bytes[off]) << 24u32) | (u32(bytes[off + 1]) << 16u32) | (u32(bytes[off + 2]) << 8u32) | u32(bytes[off + 3])
+}
+
+// Fail-closed raw Anvil `.mca` container validation run before `RegionFile.open_read` (which
+// follows Vanilla's permissive reader by zero-padding truncated headers and silently dropping
+// invalid location entries). Rejects truncated headers (<8192 bytes), invalid location entries
+// (sector < 2, count == 0 on nonzero entry, overlapping sectors, out-of-bounds offsets), and
+// truncated or invalid chunk headers (zero length, external-file flag, unknown compression id,
+// or payload overflowing allocated sectors or EOF).
+fn validate_raw_anvil_region(file_path: String) ! String {
+    let bytes = match read(file_path.copy()) {
+        ok(b) => b,
+        err(e) => fail("tnt: reading raw Anvil region {file_path}: {e}"),
+    }
+    if bytes.len() < 8192usize {
+        fail("tnt: truncated Anvil region header in {file_path}: {bytes.len()} bytes < 8192")
+    }
+    let max_sectors = (bytes.len() + 4095usize) / 4096usize
+    var claimed: List<bool> = []
+    for _ in 0usize..max_sectors {
+        claimed.push(false)
+    }
+    claimed[0] = true
+    claimed[1] = true
+    for i in 0usize..1024usize {
+        let entry = be_u32(bytes, i * 4usize)
+        if entry == 0u32 {
+            continue
+        }
+        let sector = usize(entry >> 8u32)
+        let count = usize(entry & 0xFFu32)
+        if sector < 2usize {
+            fail("tnt: Anvil region {file_path} slot {i} invalid sector offset {sector} < 2")
+        }
+        if count == 0usize {
+            fail("tnt: Anvil region {file_path} slot {i} has nonzero sector {sector} with zero sector count")
+        }
+        let base = sector * 4096usize
+        if base + 5usize > bytes.len() {
+            fail("tnt: Anvil region {file_path} slot {i} sector {sector} (byte {base}) exceeds file size {bytes.len()}")
+        }
+        if sector + count > max_sectors {
+            fail("tnt: Anvil region {file_path} slot {i} sector range [{sector}, {sector + count}) exceeds file sectors ({max_sectors})")
+        }
+        for s in sector..(sector + count) {
+            if claimed[s] {
+                fail("tnt: Anvil region {file_path} slot {i} overlaps already-claimed sector {s}")
+            }
+            claimed[s] = true
+        }
+        let clen = be_u32(bytes, base)
+        let comp = bytes[base + 4usize]
+        if clen == 0u32 {
+            fail("tnt: Anvil region {file_path} slot {i} chunk has zero length")
+        }
+        if (comp & 0x80u8) != 0u8 {
+            fail("tnt: Anvil region {file_path} slot {i} uses unsupported external chunk file flag (comp={comp})")
+        }
+        if comp < 1u8 or comp > 4u8 {
+            fail("tnt: Anvil region {file_path} slot {i} uses unknown compression id {comp}")
+        }
+        let needed = 4usize + usize(clen)
+        if needed > count * 4096usize {
+            fail("tnt: Anvil region {file_path} slot {i} chunk length {clen} exceeds allocated {count} sectors")
+        }
+        if base + needed > bytes.len() {
+            fail("tnt: Anvil region {file_path} slot {i} chunk payload ({base + needed} bytes) truncated at EOF ({bytes.len()} bytes)")
+        }
+    }
+}
+
 fn verify_arena_checked(dir: String, cx: i32, cz: i32, p: Preset, expected_live_items: i64?) -> ArenaOutcome ! String {
     let reg_path = path.join(dir.copy(), "world/dimensions/minecraft/overworld/region/r.0.0.mca")
+    try validate_raw_anvil_region(reg_path.copy())
     let reg = match RegionFile.open_read(reg_path.copy()) {
         ok(r) => r,
         err(e) => fail("tnt: opening region {reg_path}: {e}"),
@@ -825,6 +898,7 @@ fn verify_arena_checked(dir: String, cx: i32, cz: i32, p: Preset, expected_live_
             saw_timed_region = true
         }
         let rpath = path.join(ent_dir.copy(), rname.copy())
+        try validate_raw_anvil_region(rpath.copy())
         let ereg = match RegionFile.open_read(rpath.copy()) {
             ok(r) => r,
             err(e) => fail("tnt: opening entity region {rpath}: {e}"),
@@ -950,19 +1024,20 @@ fn verify_arena_checked(dir: String, cx: i32, cz: i32, p: Preset, expected_live_
 }
 
 fn parse_region_filename(name: String) -> (i32, i32)? {
-    if not name.starts_with("r.") or not name.ends_with(".mca") {
-        return none
-    }
-    let body = name[2..(name.len() - 4)].copy()
     var parts: List<String> = []
-    for part in body.split(".") {
+    for part in name.split(".") {
         parts.push(part.copy())
     }
-    if parts.len() != 2 {
+    if parts.len() != 4 or parts[0] != "r" or parts[3] != "mca" {
         return none
     }
-    let rx = i32.parse(parts[0].copy()) else return none
-    let rz = i32.parse(parts[1].copy()) else return none
+    let rx = i32.parse(parts[1].copy()) else return none
+    let rz = i32.parse(parts[2].copy()) else return none
+    // Bound region coordinates well inside Minecraft's world border ([-30M, +30M] blocks =>
+    // [-58,594, +58,594] regions) so rx * 32 and rx * 512 cannot overflow i32.
+    if rx < -60000 or rx > 60000 or rz < -60000 or rz > 60000 {
+        return none
+    }
     if "r.{rx}.{rz}.mca" != name {
         return none
     }
@@ -1007,6 +1082,12 @@ struct TrialResult {
 //   - the sum of the final marked sprint disagrees with `sprint_total_ms` beyond the 2-decimal
 //     MSPT rounding bound (`0.005 * window_ticks + 0.5 ms`).
 fn parse_tick_times_text(text: String, window_ticks: usize, sprint_total_ms: f64, label: String) -> (f64, f64, f64, f64, f64, usize) ! String {
+    if window_ticks == 0usize {
+        fail("tnt: invalid window_ticks=0 in {label}")
+    }
+    if sprint_total_ms.is_nan() or sprint_total_ms.is_infinite() or sprint_total_ms <= 0.0 {
+        fail("tnt: invalid sprint_total_ms ({sprint_total_ms}) in {label}; refusing to disable sum cross-check")
+    }
     var in_sprint = false
     var cur_sprint: List<(i64, i64)> = []
     var last_closed: List<(i64, i64)>? = none
@@ -1014,7 +1095,7 @@ fn parse_tick_times_text(text: String, window_ticks: usize, sprint_total_ms: f64
     for line in text.lines() {
         line_no += 1
         let trimmed = line.trim()
-        if trimmed.is_empty() or trimmed.starts_with("tick") {
+        if trimmed.is_empty() {
             continue
         }
         if trimmed == "#sprint-begin" {
@@ -1034,8 +1115,11 @@ fn parse_tick_times_text(text: String, window_ticks: usize, sprint_total_ms: f64
             cur_sprint = []
             continue
         }
+        if trimmed.starts_with("#sprint") {
+            fail("tnt: malformed reserved sprint marker at line {line_no} in {label}: `{trimmed}`")
+        }
         if trimmed.starts_with("#") {
-            continue
+            fail("tnt: unexpected comment line at line {line_no} in {label}: `{trimmed}`")
         }
         var cols: List<String> = []
         if trimmed.contains(",") {
@@ -1082,12 +1166,10 @@ fn parse_tick_times_text(text: String, window_ticks: usize, sprint_total_ms: f64
         sum_ms += ms
         slice.push(ms)
     }
-    if sprint_total_ms > 0.0 {
-        let tol_ms = 0.005 * f64.nearest(window_ticks) + 0.5
-        let diff_ms = (sum_ms - sprint_total_ms).abs()
-        if diff_ms > tol_ms {
-            fail("tnt: exact window sum {sum_ms:.2} ms disagrees with sprint report {sprint_total_ms:.2} ms by {diff_ms:.2} ms (tol={tol_ms:.2} ms) in {label}")
-        }
+    let tol_ms = 0.005 * f64.nearest(window_ticks) + 0.5
+    let diff_ms = (sum_ms - sprint_total_ms).abs()
+    if diff_ms > tol_ms {
+        fail("tnt: exact window sum {sum_ms:.2} ms disagrees with sprint report {sprint_total_ms:.2} ms by {diff_ms:.2} ms (tol={tol_ms:.2} ms) in {label}")
     }
     let s = sorted_f64(slice)
     let n = s.len()
@@ -1210,7 +1292,7 @@ fn write_synthetic_arena(dir: String, p: Preset, sec_mode: i32, ent_mode: i32) {
 
     var ereg = RegionFile.open(path.join(ent_dir.copy(), "r.0.0.mca"))!
     var ents: List<Tag> = []
-    if ent_mode == 0 or ent_mode == 9 or ent_mode == 10 or ent_mode == 11 or ent_mode == 12 {
+    if ent_mode == 0 or ent_mode >= 9 {
         ents.push(make_item_entity(String("minecraft:item"), 256.5, -38.0, 256.5, none))
         ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
     } else if ent_mode == 1 {
@@ -1267,6 +1349,45 @@ fn write_synthetic_arena(dir: String, p: Preset, sec_mode: i32, ent_mode: i32) {
     } else if ent_mode == 12 {
         // Unexpected non-region filename in entities/ directory (must fail closed).
         write_text(path.join(ent_dir, "bogus.mca"), String("bad"))!
+    } else if ent_mode == 13 {
+        // Review 6 Medium 2: truncated 3-byte entity region header ("bad") must fail closed.
+        write_text(path.join(ent_dir, "r.1.0.mca"), String("bad"))!
+    } else if ent_mode == 14 {
+        // Review 6 Medium 2: valid 12,288-byte r.1.0.mca with escaped TNT whose location entry
+        // sector-count byte is zeroed (would be hidden by permissive RegionFile.open_read).
+        let extra_path = path.join(ent_dir.copy(), "r.1.0.mca")
+        var extra_reg = RegionFile.open(extra_path.copy())!
+        let extra_ents: List<Tag> = [make_item_entity(String("minecraft:tnt"), 512.5, -38.0, 256.5, none)]
+        var extra_chunk = LinkedMap<String, Tag>()
+        extra_chunk.insert(String("Entities"), Tag.List(extra_ents))
+        extra_reg.write(32, 16, Tag.Compound(extra_chunk))!
+        extra_reg.close()!
+        var raw = read(extra_path.copy())!
+        let slot_off = (0usize + 16usize * 32usize) * 4usize
+        st_check(raw[slot_off + 3usize] != 0u8, "ent_mode 14 expected nonzero sector count for chunk (32,16)")
+        raw[slot_off + 3usize] = 0u8
+        write(extra_path, raw)!
+    } else if ent_mode == 15 {
+        // Review 6 Low 6: overlapping prefix/suffix filename `r.mca` must return validation error, not panic.
+        write_text(path.join(ent_dir, "r.mca"), String("bad"))!
+    } else if ent_mode == 16 {
+        // Review 6 Low 6: overflowing region coordinates must return validation error, not overflow rx * 32.
+        write_text(path.join(ent_dir, "r.2147483647.0.mca"), String("bad"))!
+    } else if ent_mode == 17 {
+        // Review 6 Medium 2: valid 8192-byte header with chunk payload truncated mid-stream.
+        let extra_path = path.join(ent_dir.copy(), "r.1.0.mca")
+        var extra_reg = RegionFile.open(extra_path.copy())!
+        let extra_ents: List<Tag> = [make_item_entity(String("minecraft:tnt"), 512.5, -38.0, 256.5, none)]
+        var extra_chunk = LinkedMap<String, Tag>()
+        extra_chunk.insert(String("Entities"), Tag.List(extra_ents))
+        extra_reg.write(32, 16, Tag.Compound(extra_chunk))!
+        extra_reg.close()!
+        let raw = read(extra_path.copy())!
+        var trunc: List<u8> = []
+        for i in 0usize..8200usize {
+            trunc.push(raw[i])
+        }
+        write(extra_path, trunc)!
     }
 }
 
@@ -1317,7 +1438,7 @@ fn make_selftest_root(dir_arg: String) -> String {
     }
 }
 
-fn run_self_tests(dir_arg: String) {
+fn run_self_tests(dir_arg: String, server_arg: String, eula_arg: String, port_arg: i32) {
     // 1. Explicit-marker exact-window parser regressions (warmup + settling + timed sprints).
     let w: usize = 100
 
@@ -1410,23 +1531,60 @@ fn run_self_tests(dir_arg: String) {
 
     // 1f. Nested #sprint-begin MUST FAIL CLOSED.
     let nested_text = String("1000 100\n#sprint-begin\n2000 100\n#sprint-begin\n3000 100\n#sprint-end\n")
-    match parse_tick_times_text(nested_text, 1, 0.0, String("nested-begin")) {
+    match parse_tick_times_text(nested_text, 1, 0.1, String("nested-begin")) {
         ok(_) => die("tnt --self-test FAIL: nested #sprint-begin accepted"),
         err(_) => {},
     }
 
     // 1g. Stray #sprint-end MUST FAIL CLOSED.
     let stray_text = String("1000 100\n#sprint-end\n2000 100\n")
-    match parse_tick_times_text(stray_text, 1, 0.0, String("stray-end")) {
+    match parse_tick_times_text(stray_text, 1, 0.1, String("stray-end")) {
         ok(_) => die("tnt --self-test FAIL: stray #sprint-end accepted"),
         err(_) => {},
     }
 
     // 1h. Sum mismatch against sprint_total_ms beyond 0.005*W + 0.5 ms MUST FAIL CLOSED.
-    match parse_tick_times_text(valid_text, w, 120.0, String("sum-mismatch")) {
+    match parse_tick_times_text(valid_text.copy(), w, 120.0, String("sum-mismatch")) {
         ok(_) => die("tnt --self-test FAIL: sum mismatch against sprint report (2.0 ms > 1.0 ms tol) was accepted"),
         err(_) => {},
     }
+
+    // 1i. Review 6 Medium 4: malformed final `#sprint-begin X` / `#sprint-end X` markers MUST FAIL
+    // CLOSED rather than being skipped as comments and substituting an earlier valid window.
+    let malformed_final = String("#sprint-begin\n1000 1000000\n2000000 1000000\n#sprint-end\n#sprint-begin X\n5000000 100000\n6000000 1900000\n#sprint-end X\n")
+    match parse_tick_times_text(malformed_final, 2, 2.0, String("malformed-final-marker")) {
+        ok((_, _, _, mx, _, _)) => die("tnt --self-test FAIL: malformed final #sprint-begin X substituted earlier window (max={mx})"),
+        err(_) => {},
+    }
+
+    // 1j. Review 6 Medium 4: zero, negative, or non-finite reported sprint_total_ms MUST FAIL
+    // CLOSED (must never silently disable the sum cross-check).
+    match parse_tick_times_text(valid_text.copy(), w, 0.0, String("zero-total")) {
+        ok(_) => die("tnt --self-test FAIL: sprint_total_ms=0.0 disabled sum cross-check"),
+        err(_) => {},
+    }
+    match parse_tick_times_text(valid_text.copy(), w, -1.0, String("neg-total")) {
+        ok(_) => die("tnt --self-test FAIL: negative sprint_total_ms accepted"),
+        err(_) => {},
+    }
+    match parse_tick_times_text(valid_text.copy(), w, 0.0 / 0.0, String("nan-total")) {
+        ok(_) => die("tnt --self-test FAIL: NaN sprint_total_ms accepted"),
+        err(_) => {},
+    }
+
+    // 1k. Review 6 Medium 4: arbitrary `tick`-prefixed garbage rows MUST FAIL CLOSED.
+    let garbage_tick_row = String("tick_garbage_row\n#sprint-begin\n1000 1000000\n2000000 1000000\n#sprint-end\n")
+    match parse_tick_times_text(garbage_tick_row, 2, 2.0, String("tick-garbage-row")) {
+        ok(_) => die("tnt --self-test FAIL: arbitrary tick-prefixed garbage row was ignored"),
+        err(_) => {},
+    }
+
+    // 1l. Review 6 Low 6 direct unit checks on parse_region_filename (no panic on overlapping prefix/suffix or overflow).
+    st_check(parse_region_filename(String("r.mca")) == none, "parse_region_filename(r.mca) must return none")
+    st_check(parse_region_filename(String("r.2147483647.0.mca")) == none, "parse_region_filename overflow rx must return none")
+    st_check(parse_region_filename(String("r.0.-2147483648.mca")) == none, "parse_region_filename overflow rz must return none")
+    st_check(parse_region_filename(String("r.0.0.mca")) == some((0, 0)), "parse_region_filename(r.0.0.mca) must succeed")
+    st_check(parse_region_filename(String("r.-1.0.mca")) == some((-1, 0)), "parse_region_filename(r.-1.0.mca) must succeed")
 
     // 2. Saved-world Anvil verifier regressions (real synthetic .mca files across all entity regions).
     let root = make_selftest_root(dir_arg)
@@ -1480,6 +1638,11 @@ fn run_self_tests(dir_arg: String) {
         ("escaped-item-outside-region", false, 0, 9, some(2i64)),
         ("escaped-tnt-outside-region", false, 0, 10, some(2i64)),
         ("bogus-entity-region-file", false, 0, 12, some(2i64)),
+        ("truncated-entity-region-header", false, 0, 13, some(2i64)),
+        ("zero-sector-count-hidden-tnt", false, 0, 14, some(2i64)),
+        ("overlap-prefix-suffix-r-mca", false, 0, 15, some(2i64)),
+        ("overflow-region-coord-filename", false, 0, 16, some(2i64)),
+        ("truncated-entity-chunk-payload", false, 0, 17, some(2i64)),
     ]
     for (name, use_heavy, smode, emode, exp_items) in neg_cases {
         let p_case = if use_heavy { p_heavy.copy() } else { p_small.copy() }
@@ -1493,8 +1656,96 @@ fn run_self_tests(dir_arg: String) {
             err(_) => {},
         }
     }
+    var live_msg = String("")
+    if not server_arg.is_empty() {
+        if server_arg.to_lower_root().ends_with(".jar") {
+            match remove_dir_all(root) { ok => {}, err(_) => {} }
+            die("tnt --self-test: --server live marker test requires a Calcite native binary, not a .jar")
+        }
+        if eula_arg.is_empty() or not is_file(eula_arg.copy()) {
+            match remove_dir_all(root) { ok => {}, err(_) => {} }
+            die("tnt --self-test: --eula-file is required when --server is provided")
+        }
+        run_live_marker_self_tests(root.copy(), server_arg, eula_arg, port_arg)
+        live_msg = String(" + 2 live server marker tests (shutdown & replacement)")
+    }
     match remove_dir_all(root) { ok => {}, err(_) => {} }
-    println("PASS: bench/tnt --self-test (8 explicit-marker parser cases + 19 Anvil saved-world verifier cases)")
+    println("PASS: bench/tnt --self-test (12 explicit-marker parser/filename cases + 24 Anvil saved-world verifier cases{live_msg})")
+}
+
+fn collect_marked_sprints(text: String, label: String) -> List<usize> {
+    var in_sprint = false
+    var cur: usize = 0
+    var sprints: List<usize> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if t == "#sprint-begin" {
+            st_check(not in_sprint, "{label}: nested #sprint-begin")
+            in_sprint = true
+            cur = 0
+        } else if t == "#sprint-end" {
+            st_check(in_sprint, "{label}: stray #sprint-end")
+            in_sprint = false
+            sprints.push(cur)
+        } else if t.starts_with("#") {
+            die("tnt --self-test FAIL: {label}: unexpected comment `{t}`")
+        } else if in_sprint {
+            cur += 1
+        }
+    }
+    st_check(not in_sprint, "{label}: unclosed #sprint-begin at EOF")
+    return sprints
+}
+
+// Review 6 Medium 3 live server regressions: verify that a live Calcite server emits closing
+// `#sprint-end` on mid-sprint `stop` shutdown and splits replaced sprints cleanly without merging.
+fn run_live_marker_self_tests(root: String, server_path: String, eula_path: String, port: i32) {
+    var sprint_rx = make_regex(#"Sprint completed with (\d+) ticks per second, or ([0-9]+(?:\.[0-9]+)?) ms per tick"#)
+
+    // Live 1: Mid-sprint shutdown (`tick sprint 1000000` -> confirm running -> `stop`).
+    let d_shut = path.join(root.copy(), "live-shutdown")
+    make_dir(d_shut.copy())!
+    copy(eula_path.copy(), path.join(d_shut.copy(), "eula.txt"))!
+    let tt_shut = path.join(d_shut.copy(), "tick_times.txt")
+    var s1 = setup_server(server_path.copy(), false, String(""), d_shut, port, tt_shut.copy(), String(""))
+    _ = s1.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
+    s1.send(String("tick sprint 1000000"))
+    _ = s1.wait_for(String("The game is sprinting"), CMD_TIMEOUT_MS)
+    _ = s1.ask(String("say live_shutdown_running"))
+    s1.stop_and_wait()
+    let shut_text = read_text(tt_shut)!!
+    let shut_sprints = collect_marked_sprints(shut_text, String("live-shutdown"))
+    st_check(shut_sprints.len() == 1usize and shut_sprints[0] >= 1usize, "live-shutdown expected 1 closed sprint with >=1 ticks, got {shut_sprints.len()}")
+
+    // Live 2: Mid-sprint replacement (`tick sprint 1000000` -> confirm ticks -> `tick sprint 5` -> complete -> `stop`).
+    let d_repl = path.join(root.copy(), "live-replace")
+    make_dir(d_repl.copy())!
+    copy(eula_path, path.join(d_repl.copy(), "eula.txt"))!
+    let tt_repl = path.join(d_repl.copy(), "tick_times.txt")
+    var s2 = setup_server(server_path, false, String(""), d_repl, port, tt_repl.copy(), String(""))
+    _ = s2.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
+    s2.send(String("tick sprint 1000000"))
+    _ = s2.wait_for(String("The game is sprinting"), CMD_TIMEOUT_MS)
+    _ = s2.ask(String("say live_replace_phase1"))
+    s2.send(String("tick sprint 5"))
+    let repl_out = s2.wait_for(String("Sprint completed with"), CMD_TIMEOUT_MS)
+    let (_, repl_mspt) = parse_sprint(mut s2, repl_out, mut sprint_rx)
+    let repl_total_ms = repl_mspt * 5.0
+    _ = s2.ask(String("say live_replace_done"))
+    s2.stop_and_wait()
+    let repl_text = read_text(tt_repl)!!
+    let repl_sprints = collect_marked_sprints(repl_text.copy(), String("live-replace"))
+    st_check(repl_sprints.len() == 2usize, "live-replace expected 2 separate closed sprints, got {repl_sprints.len()}")
+    st_check(repl_sprints[0] >= 1usize, "live-replace first interrupted sprint expected >=1 ticks, got {repl_sprints[0]}")
+    st_check(repl_sprints[1] == 5usize, "live-replace final replacement sprint expected exact 5 ticks, got {repl_sprints[1]}")
+    let reported_check = if repl_total_ms > 0.0 { repl_total_ms } else { 0.05 }
+    match parse_tick_times_text(repl_text, 5usize, reported_check, String("live-replace")) {
+        ok((_, _, _, _, _, n)) => st_check(n == 5usize, "live-replace parser count {n} != 5"),
+        err(e) => die("tnt --self-test FAIL: live-replace final 5-tick sprint rejected: {e}"),
+    }
 }
 
 @cli(name: "tnt")
@@ -1529,7 +1780,7 @@ struct Args {
 pub fn main() {
     let args = Args.parse()
     if args.self_test {
-        run_self_tests(args.dir.copy())
+        run_self_tests(args.dir.copy(), args.server.copy(), args.eula_file.copy(), args.port)
         return
     }
     if args.eula_file.is_empty() or not is_file(args.eula_file.copy()) {
