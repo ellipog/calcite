@@ -2610,6 +2610,60 @@ fn unload(_ctx: u64) -> i32 {
 }
 "#
 
+// After the last settlement, terrain trips in an ordinary callback and alpine in on_unload.
+// Only the recording has an outstanding worker fault. It must not enter either guard's totals.
+fn recorded_shutdown(settings: Settings, states: BlockStates) {
+    var taped = settings.copy()
+    taped.dir = "{settings.dir}_shutdown"
+    copy_dir_all(settings.dir.copy(), taped.dir.copy())!
+    append_text(join(taped.dir.copy(), "alpine/alpine.calx"), String(FAIL_UNLOAD))!
+    taped.terrain_inputs = true
+    for replaying in [false, true] {
+        taped.cache = "{settings.cache}_shutdown_{replaying}"
+        taped.replays = replaying
+        var host = terrain_host(taped)
+        let info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+        var moon = info
+        moon.world = terrain_world(1)
+        let terrain = host.worldgen_provider(info)!
+        let alpine = host.worldgen_provider(moon)!
+        check(terrain.index() == 0 and alpine.index() == 1, "selected shutdown providers")
+        if replaying {
+            check(host.replay_terrain(0, 3, 0, -17, -32, 32) != none, "no replay shutdown providers")
+        } else {
+            let hook = host.terrain_hook(0, 3, 0, -17, -32, 32)!
+            var worker = Chunk.new(states, -32, 2, 0)
+            check(not hook.value.replace(0, 0, states, mut worker), "unrecorded worker fault")
+        }
+        _ = host.take_notices()
+        let first = host.plugins[0].guard.calls
+        let second = host.plugins[1].guard.calls
+        var chunk = Chunk.new(states, -32, 2, 0)
+        check(host.worldgen_stage(some(alpine), moon, states, mut chunk) == STATUS_BAD_ARGUMENT, "first alpine fault")
+        check(host.worldgen_stage(some(terrain), info, states, mut chunk) == STATUS_BAD_ARGUMENT, "first terrain fault")
+        check(fault_notices(host.take_notices()) == (2, 0), "first owner faults")
+        check(host.worldgen_stage(some(terrain), info, states, mut chunk) == STATUS_BAD_ARGUMENT, "ordinary shutdown trip")
+        host.prepare_unload()
+        check(host.take_notices().is_empty() and not host.plugins[0].guard.disabled and not host.plugins[1].guard.disabled, "reversible preparation settled a trip")
+        host.shutdown()
+        let notices = host.take_notices()
+        check(fault_notices(notices) == (2, 2), "lost shutdown trips (replay {replaying}): {notices}")
+        var ordinary = false
+        var unload = false
+        for n in notices {
+            if let Notice.Faulted(f) = n {
+                check(f.count == 2 and not f.deferred, "wrong final fault: {f}")
+                if f.plugin == "terrain" and f.handler == "worldgen.stage" and f.kind == FaultKind.Failed { ordinary = true }
+                if f.plugin == "alpine" and f.handler == "on_unload" and f.kind == FaultKind.Panicked { unload = true }
+            }
+        }
+        check(ordinary and unload, "wrong shutdown handlers: {notices}")
+        check(host.plugins[0].guard.calls == first + 2 and host.plugins[1].guard.calls == second + 2 and host.plugins[0].guard.faults == 2 and host.plugins[1].guard.faults == 2, "shutdown recounted an owner or settled an unrecorded worker")
+        host.shutdown()
+        check(host.take_notices().is_empty(), "duplicate shutdown notices")
+    }
+}
+
 fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, info: StageInfo) {
     append_text(join(settings.dir.copy(), "alpine/alpine.calx"), String(FAIL_UNLOAD))!
     write_text(join(settings.dir.copy(), "overrides.toml"), "[worldgen]\n\"minecraft:overworld\" = \"alpine\"\n")!
@@ -2783,12 +2837,16 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     let settings = Settings { dir: dir.copy(), calx: calx.copy(), cache: join(scratch.copy(), "worker_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain", "alpine"], features: 1 | (1u64 << FEATURE_WORLDGEN), fault_limit: 2 }
     let states = BlockStates.new([1], [1], 1)
     if let chosen = variable("CALCITE_TERRAIN_CASE") {
-        check(chosen == "recorded_ordinary_trip", "no plugin_loader terrain case {chosen}: recorded_ordinary_trip")
-        recorded_ordinary_trip(settings, states)
+        match chosen {
+            "recorded_shutdown" => recorded_shutdown(settings, states),
+            "recorded_ordinary_trip" => recorded_ordinary_trip(settings, states),
+            _ => panic("no plugin_loader terrain case {chosen}: recorded_shutdown or recorded_ordinary_trip"),
+        }
         return
     }
     terrain_plans(settings, states)
     recorded_ordinary_trip(settings, states)
+    recorded_shutdown(settings, states)
     var host = terrain_host(settings)
     let info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
     let claim = host.worldgen_provider(info)!
