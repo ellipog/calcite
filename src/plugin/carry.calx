@@ -1,0 +1,318 @@
+/// What a hot restart carries of the plugins' services to the new process (CAL-909, CAL-1570):
+/// the session records, the tasks as the last barrier settled them, and the mail, kept for a
+/// target that's away, sent and not yet routed, or routed and not yet delivered. Saved records
+/// aren't among them, as the freeze saves them beside the world.
+///
+/// It goes in the handoff's blob as one byte array, which starts with its own `VERSION`, so what
+/// it holds can change without a new handoff format.
+module plugin.carry
+
+import java.uuid.{Uuid}
+import plugin.services.{Delivery, Follows, Message, Place, PostSnapshot, Scheduled, SchedulerSnapshot, Target}
+import plugin.storage.{Owner, SessionRecord}
+import protocol.wire.{DecodeError, Reader, Writer}
+
+/// The version of what's carried, its first byte.
+pub const VERSION: u8 = 1
+
+// The most of anything one list or byte array may hold, past what the bytes left already bound.
+const MOST: usize = 268435456
+const MOST_TEXT: usize = 65536
+
+/// The plugins' services as a hot restart hands them over.
+pub struct Carried {
+    /// The tick the old server's services last began, which the tasks' due ticks count from.
+    pub elapsed: i64
+    pub sessions: List<SessionRecord>
+    pub tasks: SchedulerSnapshot?
+    pub retained: PostSnapshot
+    /// Sent and not yet routed, by sender: none for the global phase.
+    pub queued: List<(u32?, Message)>
+    /// Routed at the last barrier, to be delivered as the next tick starts.
+    pub routed: List<Delivery>
+}
+
+impl Carried {
+    /// Whether there's nothing to carry.
+    pub fn is_empty(self) -> bool {
+        let no_tasks = if let t = self.tasks { t.tasks.is_empty() } else { true }
+        return self.sessions.is_empty() and no_tasks and self.retained.kept.is_empty() and self.queued.is_empty() and self.routed.is_empty()
+    }
+
+    /// Its bytes, `VERSION` first.
+    pub fn encode(self) -> List<u8> {
+        var w = Writer.new()
+        w.u8(VERSION)
+        w.i64(self.elapsed)
+        w.count(self.sessions.len())
+        for r in self.sessions {
+            w.raw_string(r.plugin)
+            write_owner(mut w, r.owner)
+            w.raw_string(r.name)
+            w.byte_array(r.nbt)
+        }
+        match self.tasks {
+            some(t) => {
+                w.bool(true)
+                w.i64(i64.wrap(u64(t.limit)))
+                w.i64(i64.wrap(t.next_id))
+                w.i64(i64.wrap(t.order))
+                w.count(t.serials.len())
+                for (r, serial) in t.serials {
+                    w.i32(i32.wrap(r))
+                    w.i64(i64.wrap(serial))
+                }
+                w.count(t.tasks.len())
+                for (id, s) in t.tasks {
+                    w.i64(i64.wrap(id))
+                    write_task(mut w, s)
+                }
+            },
+            none => w.bool(false),
+        }
+        w.count(self.retained.kept.len())
+        for (from, m) in self.retained.kept {
+            write_from(mut w, from)
+            write_message(mut w, m)
+        }
+        w.i64(i64.wrap(self.retained.dropped))
+        w.count(self.queued.len())
+        for (from, m) in self.queued {
+            write_from(mut w, from)
+            write_message(mut w, m)
+        }
+        w.count(self.routed.len())
+        for d in self.routed {
+            // The barrier routes only to the global phase or a region; the rest it keeps or drops.
+            match d.to {
+                Place.Region(r) => {
+                    w.u8(1)
+                    w.i32(i32.wrap(r))
+                },
+                _ => w.u8(0),
+            }
+            write_from(mut w, d.from)
+            write_message(mut w, d.message)
+        }
+        return w.into_bytes()
+    }
+
+    /// What `bytes` carry, or why they can't be read.
+    pub fn decode(bytes: own List<u8>) -> Carried ! DecodeError {
+        var r = Reader.new(bytes)
+        let version = try r.u8()
+        if version != VERSION {
+            fail DecodeError { message: "the plugins' services were carried as version {version}, and this server reads version {VERSION}" }
+        }
+        let elapsed = try r.i64()
+        var sessions = List<SessionRecord>()
+        let n_sessions = try r.count(MOST)
+        for _ in 0..n_sessions {
+            let plugin = try r.raw_string(MOST_TEXT)
+            let owner = try read_owner(mut r)
+            let name = try r.raw_string(MOST_TEXT)
+            let nbt = try r.byte_array(MOST)
+            sessions.push(SessionRecord { plugin: plugin, owner: owner, name: name, nbt: nbt })
+        }
+        var tasks: SchedulerSnapshot? = none
+        if try r.bool() {
+            let limit = try r.i64()
+            if limit < 0 {
+                fail DecodeError { message: "a task limit of {limit}" }
+            }
+            let next_id = u64.wrap(try r.i64())
+            let order = u64.wrap(try r.i64())
+            var serials = List<(u32, u64)>()
+            let n_serials = try r.count(MOST)
+            for _ in 0..n_serials {
+                let region = u32.wrap(try r.i32())
+                serials.push((region, u64.wrap(try r.i64())))
+            }
+            var list = List<(u64, Scheduled)>()
+            let n_tasks = try r.count(MOST)
+            for _ in 0..n_tasks {
+                let id = u64.wrap(try r.i64())
+                list.push((id, try read_task(mut r)))
+            }
+            tasks = some(SchedulerSnapshot { limit: usize.wrap(u64.wrap(limit)), next_id: next_id, order: order, serials: serials, tasks: list })
+        }
+        var kept = List<(u32?, Message)>()
+        let n_kept = try r.count(MOST)
+        for _ in 0..n_kept {
+            let from = try read_from(mut r)
+            kept.push((from, try read_message(mut r)))
+        }
+        let dropped = u64.wrap(try r.i64())
+        var queued = List<(u32?, Message)>()
+        let n_queued = try r.count(MOST)
+        for _ in 0..n_queued {
+            let from = try read_from(mut r)
+            queued.push((from, try read_message(mut r)))
+        }
+        var routed = List<Delivery>()
+        let n_routed = try r.count(MOST)
+        for _ in 0..n_routed {
+            let place = match try r.u8() {
+                0 => Place.Global,
+                1 => Place.Region(u32.wrap(try r.i32())),
+                other => fail DecodeError { message: "a delivery to place {other}" },
+            }
+            let from = try read_from(mut r)
+            routed.push(Delivery { to: place, from: from, message: try read_message(mut r) })
+        }
+        if r.left() != 0 {
+            fail DecodeError { message: "{r.left()} bytes after the plugins' services" }
+        }
+        return Carried { elapsed: elapsed, sessions: sessions, tasks: tasks, retained: PostSnapshot { kept: kept, dropped: dropped }, queued: queued, routed: routed }
+    }
+}
+
+fn write_tagged_uuid(w: mut Writer, kind: u8, id: Uuid) {
+    w.u8(kind)
+    w.uuid(id)
+}
+
+fn write_chunk(w: mut Writer, world: String, x: i32, z: i32) {
+    w.u8(3)
+    w.raw_string(world)
+    w.i32(x)
+    w.i32(z)
+}
+
+fn write_owner(w: mut Writer, owner: Owner) {
+    match owner {
+        Owner.Global => w.u8(0),
+        Owner.Player(id) => write_tagged_uuid(mut w, 1, id),
+        Owner.Entity(id) => write_tagged_uuid(mut w, 2, id),
+        Owner.Chunk(world, x, z) => write_chunk(mut w, world, x, z),
+        Owner.World(world) => {
+            w.u8(4)
+            w.raw_string(world)
+        },
+    }
+}
+
+fn read_owner(r: mut Reader) -> Owner ! DecodeError {
+    return match try r.u8() {
+        0 => Owner.Global,
+        1 => Owner.Player(try r.uuid()),
+        2 => Owner.Entity(try r.uuid()),
+        3 => {
+            let world = try r.raw_string(MOST_TEXT)
+            let x = try r.i32()
+            Owner.Chunk(world, x, try r.i32())
+        },
+        4 => Owner.World(try r.raw_string(MOST_TEXT)),
+        other => fail DecodeError { message: "a record owner of kind {other}" },
+    }
+}
+
+fn write_follows(w: mut Writer, follows: Follows) {
+    match follows {
+        Follows.Global => w.u8(0),
+        Follows.Player(id) => write_tagged_uuid(mut w, 1, id),
+        Follows.Entity(id) => write_tagged_uuid(mut w, 2, id),
+        Follows.Chunk(world, x, z) => write_chunk(mut w, world, x, z),
+    }
+}
+
+fn read_follows(r: mut Reader) -> Follows ! DecodeError {
+    return match try r.u8() {
+        0 => Follows.Global,
+        1 => Follows.Player(try r.uuid()),
+        2 => Follows.Entity(try r.uuid()),
+        3 => {
+            let world = try r.raw_string(MOST_TEXT)
+            let x = try r.i32()
+            Follows.Chunk(world, x, try r.i32())
+        },
+        other => fail DecodeError { message: "a task owner of kind {other}" },
+    }
+}
+
+fn write_target(w: mut Writer, target: Target) {
+    match target {
+        Target.Global => w.u8(0),
+        Target.Player(id) => write_tagged_uuid(mut w, 1, id),
+        Target.Entity(id) => write_tagged_uuid(mut w, 2, id),
+        Target.Chunk(world, x, z) => write_chunk(mut w, world, x, z),
+    }
+}
+
+fn read_target(r: mut Reader) -> Target ! DecodeError {
+    return match try r.u8() {
+        0 => Target.Global,
+        1 => Target.Player(try r.uuid()),
+        2 => Target.Entity(try r.uuid()),
+        3 => {
+            let world = try r.raw_string(MOST_TEXT)
+            let x = try r.i32()
+            Target.Chunk(world, x, try r.i32())
+        },
+        other => fail DecodeError { message: "a message target of kind {other}" },
+    }
+}
+
+fn write_task(w: mut Writer, t: Scheduled) {
+    w.i64(i64.wrap(t.order))
+    w.raw_string(t.plugin)
+    write_follows(mut w, t.follows)
+    w.i64(t.due)
+    w.i32(i32.wrap(t.period))
+    w.i32(i32.wrap(t.callback))
+    w.byte_array(t.captures)
+}
+
+fn read_task(r: mut Reader) -> Scheduled ! DecodeError {
+    let order = u64.wrap(try r.i64())
+    let plugin = try r.raw_string(MOST_TEXT)
+    let follows = try read_follows(mut r)
+    let due = try r.i64()
+    let period = u32.wrap(try r.i32())
+    let callback = u32.wrap(try r.i32())
+    let captures = try r.byte_array(MOST)
+    return Scheduled { order: order, plugin: plugin, follows: follows, due: due, period: period, callback: callback, captures: captures }
+}
+
+fn write_from(w: mut Writer, from: u32?) {
+    match from {
+        some(r) => {
+            w.bool(true)
+            w.i32(i32.wrap(r))
+        },
+        none => w.bool(false),
+    }
+}
+
+fn read_from(r: mut Reader) -> u32? ! DecodeError {
+    if try r.bool() {
+        return some(u32.wrap(try r.i32()))
+    }
+    return none
+}
+
+fn write_message(w: mut Writer, m: Message) {
+    w.raw_string(m.plugin)
+    w.raw_string(m.from_plugin)
+    write_target(mut w, m.target)
+    w.i32(i32.wrap(m.channel))
+    w.byte_array(m.payload)
+    w.i32(i32.wrap(m.flags))
+}
+
+fn read_message(r: mut Reader) -> Message ! DecodeError {
+    let plugin = try r.raw_string(MOST_TEXT)
+    let from_plugin = try r.raw_string(MOST_TEXT)
+    let target = try read_target(mut r)
+    let channel = u32.wrap(try r.i32())
+    let payload = try r.byte_array(MOST)
+    let flags = u32.wrap(try r.i32())
+    return Message { plugin: plugin, from_plugin: from_plugin, target: target, channel: channel, payload: payload, flags: flags }
+}
+
+/// Moves a carried task's due tick from the old server's count of ticks, which stood at `was`,
+/// to this one's, which stands at `now`: as many ticks away, and at least the next.
+pub fn rebase(due: i64, was: i64, now: i64) -> i64 {
+    let left = due - was
+    return now + if left < 1 { 1 } else { left }
+}

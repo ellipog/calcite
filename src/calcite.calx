@@ -77,6 +77,7 @@ import plugin.notices.{entries, ops_chat}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
+import server.i18n.{log_restart_plugin_state}
 import server.updater.{StagedUpdate, UpdateEvent, UpdateMsg, Updater, matches_running_build, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
@@ -111,6 +112,7 @@ import std.c.{CLibrary}
 import std.env.{args, os, variable}
 import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
+import std.path.{parent_dir}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
@@ -2102,7 +2104,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var plugins = if prewarming {
         PluginHost.empty()
     } else {
-        PluginHost.before_packs(plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale))
+        var plugin_config = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+        // Plugins' data goes beside the world's folder, where the saver writes it (D36).
+        plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
+        plugin_config.replays = replaying != none
+        if let level = level_data { plugin_config.game_time = level.time }
+        // A hot restart's plugin services are back before any plugin loads (CAL-909).
+        if let a = adoption {
+            match a.carried_plugins() {
+                ok(c) => plugin_config.carried = c,
+                err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
+            }
+        }
+        PluginHost.before_packs_with_inputs(plugin_config, mut link)
     }
     let plugin_packs = find_packs(plugins)
     for issue in plugin_packs.problems {
@@ -2781,6 +2795,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         if let n = net {
             let back = if config.restart_messages { config.restart_message_back.copy() } else { String() }
             let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.server_ip.copy(), restarter.test_once(), mut out)
+            // The plugins' state for players the old server had but this one didn't take goes.
+            network.settle_carried_plugins()
             if listening != 0 {
                 restarter.port = listening
                 restarter.ip = taking.ip()
