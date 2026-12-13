@@ -39,7 +39,7 @@ import std.bytes.{u64_le}
 import world.inventory.{Inventory}
 import plugin.abi_v1.{FN_INVENTORY_GET, FN_INVENTORY_SET, FN_INVENTORY_SIZE, FN_PLAYER_INVENTORY, HANDLE_INVENTORY}
 import plugin.abi_v1.{HANDLE_WORLD, Location, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid}
-import plugin.abi_v1.{CALL_KIND_TASK, CAP_PROVIDERS, FEATURE_WORLDGEN, HANDLE_PROVIDER, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN, REGISTRY_DIMENSION_TYPE, STATUS_CONFLICT, StageInfo}
+import plugin.abi_v1.{CALL_KIND_TASK, CAP_PROVIDERS, FEATURE_WORLDGEN, HANDLE_PROVIDER, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN, REGISTRY_DIMENSION_TYPE, STATUS_CONFLICT, StageInfo, WORLDGEN_STAGE_TERRAIN}
 import plugin.registries.{entry_handle}
 import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.wasm.{WasmConfig}
@@ -52,8 +52,8 @@ import plugin.host.{Bindings, EFFECT_BYTES, HostBox, InventoryChange, LOG_BYTES,
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD}
-import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard}
-import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, order}
+import plugin.isolation.{Budget, Fault, FaultKind, FaultWindow, Guard, write_report}
+import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
 import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor, run_call}
@@ -77,8 +77,10 @@ import std.path.{join, parent_dir}
 import std.plugin.{Heap, Stop, memory}
 import std.process.{Command, Output, current_exe, which}
 import std.registration
+import std.thread.{Task, sleep}
 import std.toml
 import std.zip.{Writer}
+import worldgen.generator.{TerrainHook}
 
 fn check(good: bool, what: String) {
     if not good {
@@ -481,8 +483,44 @@ fn panics(n: i32) -> i32 {
     return xs[usize.wrap(n)]
 }
 
+struct ReportTask {
+    dir: String
+    index: i32
+    start: Receiver<bool>
+    result: Sender<(i32, String)>
+}
+
+impl Task for ReportTask {
+    fn run(own self) {
+        var start = self.start
+        _ = start.wait()!
+        let path = write_report(self.dir, "ridge", "worldgen.stage", FaultKind.OverBudget, "fault-{self.index}!", 1000, 0, false, none)!
+        var result = self.result
+        result.send((self.index, path))
+    }
+}
+
+fn simultaneous_reports(dir: String) {
+    let start = Receiver<bool>()
+    var go = start.sender()
+    var result = Receiver<(i32, String)>()
+    var threads = List<Thread>()
+    for i in 0..8 {
+        threads.push(unsafe { Thread.spawn(ReportTask { dir: dir.copy(), index: i, start: start.share(), result: result.sender() }) })
+    }
+    for _ in 0..8 { go.send(true) }
+    var names = Set<String>()
+    while let thread = threads.pop() {
+        thread.join()
+        let (i, path) = result.wait()!
+        check(not names.contains(path) and read_text(path)!!.contains("fault-{i}!"), "report overwritten: {path}")
+        names.insert(path)
+    }
+}
+
 fn guards(scratch: String) {
     let reports = join(scratch.copy(), "reports")
+    simultaneous_reports(reports)
     var g = Guard.new(String("demo"), Budgets { tick_ms: 10, worldgen_ms: 500, heap_mb: 8 }, 3, 60)!
     g.reports = reports.copy()
     let fine = g.run(String("on_call"), Budget.Tick, true, || panics(1))
@@ -2386,6 +2424,128 @@ fn terrain_host(settings: Settings) -> PluginHost {
     return host
 }
 
+struct TerrainTask {
+    slot: TerrainSlot
+    offset: i32
+    stride: i32
+    done: Sender<u64>
+}
+
+impl Task for TerrainTask {
+    fn run(own self) {
+        var worker = self.slot.start()!
+        let states = BlockStates.new([1], [1], 1)
+        var x = self.offset
+        var markers = 0u64
+        while x <= 12 {
+            var chunk = Chunk.new(states, -32, 2, 0)
+            let (out, logs) = worker.stage(x, -x, states, mut chunk)!
+            check(out.code() == STATUS_OK and out.fault == none and logs.is_empty(), "worker callback {x}")
+            for y in [-32, -16] {
+                check(chunk.block(x, y, 0) == 1 and chunk.block(0, y, 0) == 0, "isolated column {x}, {y}")
+            }
+            var found = 0
+            for col in 0..16 {
+                if chunk.block(col, -32, 1) == 1 {
+                    markers |= u64.wrap(col + 1) << u64.wrap((x - 1) * 5)
+                    found += 1
+                }
+            }
+            check(found == 1, "one seed marker per chunk")
+            x += self.stride
+        }
+        var done = self.done
+        done.send(markers)
+    }
+}
+
+fn terrain_threads(host: mut PluginHost, info: StageInfo, count: i32, seed: i64) -> u64 {
+    var done = Receiver<u64>()
+    var threads = List<Thread>()
+    for i in 0..count {
+        let slot = host.terrain_slot(info, 1, seed)!
+        threads.push(unsafe { Thread.spawn(TerrainTask { slot: slot, offset: i + 1, stride: count, done: done.sender() }) })
+    }
+    var markers = 0u64
+    while let thread = threads.pop() {
+        thread.join()
+        markers |= done.wait()!
+    }
+    return markers
+}
+
+fn terrain_plans(settings: Settings, states: BlockStates) {
+    var short_window = settings.copy()
+    short_window.cache = "{settings.cache}_plans"
+    short_window.fault_window_seconds = 1
+    var host = terrain_host(short_window)
+    var worlds: List<(u64, String)> = [(terrain_world(0), "minecraft:overworld")]
+    for i in 1..18u32 { worlds.push((terrain_world(i), "example:world_{i}")) }
+    var tape = LiveInputs {}
+    host.publish_services(Snapshot { worlds: worlds }, mut tape)
+    var plans = List<Shared<TerrainHook>>()
+    for i in 0..18usize {
+        plans.push(host.terrain_hook(i, 18, if i == 17 { 2 } else { 0 }, -17, -32, 32)!)
+    }
+    _ = host.take_notices()
+    for plan in plans {
+        var chunk = Chunk.new(states, -32, 2, 0)
+        check(plan.value.replace(76, 0, states, mut chunk) and chunk.block(0, -32, 0) == 1, "wildcard winner lost to runner-up")
+    }
+    var tokens = Set<String>()
+    var old = CtxToken { raw: 0 }
+    for notice in host.take_notices() {
+        if let Notice.Log(id, _, token) = notice {
+            check(id == "terrain" and not tokens.contains(token), "scratch invocation reused: {token}")
+            old = CtxToken { raw: u64.parse(token)! }
+            tokens.insert(token.copy())
+        }
+    }
+    check(tokens.len() == 18, "all dimensions ran")
+    let hook = plans[0].copy()
+    var fresh = Chunk.new(states, -32, 2, 0)
+    // Pass the previous token's slot and serial back through the coordinates.
+    check(hook.value.replace(i32.wrap(old.slot()), i32.wrap(old.serial()), states, mut fresh), "previous scratch token accepted")
+    fresh = Chunk.new(states, -32, 2, 0)
+    hook.value.batch(true)
+    check(not hook.value.replace(0, 0, states, mut fresh), "first fault")
+    unsafe { sleep(1100000000) }
+    check(not hook.value.replace(0, 0, states, mut fresh), "expired fault")
+    hook.value.batch(false)
+    host.collect_terrain()
+    check(host.plugins[0].enabled and host.plugins[0].guard.faults == 2, "settlement compressed the window")
+    unsafe { sleep(1100000000) }
+    hook.value.batch(true)
+    check(not hook.value.replace(0, 0, states, mut fresh), "new wave fault")
+    let out = host.plugins[0].guard.settle("event", Budget.Tick, true, 10, some(-1), none, 1)
+    check(out.fault!.count == 2 and not out.fault!.disabled, "interleaved fault did not join the window")
+    host.new_tick()
+    check(host.plugins[0].enabled, "disabled before boundary")
+    hook.value.batch(false)
+    host.collect_terrain()
+    check(not host.plugins[0].enabled and host.plugins[0].guard.faults == 4, "mixed window failed to disable")
+    _ = host.take_notices()
+    let info = StageInfo { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+    let promoted = host.worldgen_provider(info)!
+    hook.value.batch(true)
+    for _ in 0..2 {
+        check(host.worldgen_stage(some(promoted), info, states, mut fresh) == STATUS_BAD_ARGUMENT, "ordinary fault")
+    }
+    host.new_tick()
+    check(host.plugins[1].enabled and hook.value.replace(1, 0, states, mut fresh), "ordinary fault revoked a queued callback")
+    hook.value.batch(false)
+    var faults = 0
+    var disabled = 0
+    for notice in host.take_notices() {
+        if let Notice.Faulted(f) = notice {
+            faults += 1
+            if f.disabled { disabled += 1 }
+        }
+    }
+    check(not host.plugins[1].enabled and faults == 2 and disabled == 1, "ordinary trip not settled exactly once")
+    host.shutdown()
+}
+
 fn sdk_terrain(host: mut PluginHost, states: BlockStates, info: StageInfo) {
     var end = info
     end.world = terrain_world(2)
@@ -2440,6 +2600,7 @@ fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, inf
     restart.cache = join(scratch.copy(), "restart_cache")
     var host = terrain_host(restart)
     let pinned = host.worldgen_provider(info)!
+    let hook = host.terrain_hook(0, 3, 0, -17, -32, 32)!
     let conflicts = host.worldgen_conflicts.copy()
     check(pinned.index() == 1 and not conflicts.is_empty(), "pinned winner before restart")
     _ = host.take_notices()
@@ -2462,6 +2623,9 @@ fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, inf
         } else {
             check(notices[1] == Notice.InvalidWorldgenOverride and host.worldgen_conflicts.is_empty(), "warn about the lost pin and clear conflicts")
         }
+        var generated = Chunk.new(states, -32, 2, 0)
+        check(hook.value.replace(1, 0, states, mut generated) and generated.block(0, -32, 0) == (if disabled { 1 } else { 2 }), "paused plan resumes with the surviving registration")
+        host.collect_terrain()
     }
     check(not host.plugins[1].enabled and host.plugins[0].enabled and host.bindings.permissions == some(0), "disable only the failed plugin")
     chunk = Chunk.new(states, -32, 2, 0)
@@ -2545,6 +2709,109 @@ fn call(ctx: u64, kind: u32, target: u64, _input_len: u32) -> i32 {
     host.shutdown()
 }
 
+fn worker_worldgen(calx: String, root: String, scratch: String) {
+    let dir = join(scratch.copy(), "worker_generation")
+    copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
+    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.terrain]\ngrant = [\"providers\"]\n[plugins.alpine]\ngrant = [\"providers\"]\n"))!
+    let code = String(#"
+import calcite.abi
+import std.bytes.{u64_le}
+import std.registration
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    if not registration.set(7, 42) { return -1 }
+    if abi.invocation_output(ctx, [37u8]) != 0 { return -1 }
+    var claim = 0u64
+    CLAIMS
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind != 4 or target == 0 or input_len != 4 { return -19 }
+    var stage = List<u8>()
+    if abi.worldgen_stage(ctx, mut stage) != 40 { return -19 }
+    if stage[16] == 76 { _ = abi.log(ctx, 1, "{ctx}") }
+    if stage[20] != 0 and stage[23] == 0 {
+        let old = (ctx & 0xff00000000000000u64) | u64_le(stage, 16)
+        var prior = List<u8>()
+        if abi.invocation_input(old, mut prior) != -8 { return -19 }
+    }
+    if registration.get(7) != some(42i64) or registration.set(7, 9) { return -19 }
+    var targets = List<u8>()
+    if abi.scratch_read(ctx, 0x0800000100000000, 0, 1, mut targets) != 1 or targets != [37u8] { return -19 }
+    var seed = 0u64
+    if stage[32] == 2 and abi.worldgen_seed(ctx, mut seed) != 0 { return -19 }
+    var data = List<u8>()
+    for y in -2..0 {
+        if abi.worldgen_section_read(ctx, y, mut data) != 16648 or data[0] != 0 { return -19 }
+        if stage[32] == 2 and stage[16] <= 12 {
+            data[usize(stage[16]) * 4] = 1
+            data[64 + usize.wrap(seed & 15) * 4] = 1
+        } else {
+            data[0] = 1
+        }
+        if abi.worldgen_section_write(ctx, y, data) != 0 { return -19 }
+    }
+    if stage[16] == 99 { panic("terrain fault") }
+    if stage[16] == 98 { loop {} }
+    return if stage[16] == 0 { -1 } else { 0 }
+}
+"#)
+    source_plugin(join(dir.copy(), "terrain"), "terrain", "1.0.0", "", code.replace("CLAIMS", #"
+    if abi.provider_claim(ctx, 0, "*", 1, -1, mut claim) != 0 { return -1 }
+    if abi.provider_claim(ctx, 0, "", 1, 0, mut claim) != -12 { return -1 }
+    return 0
+"#), providers: true)
+    source_plugin(join(dir.copy(), "alpine"), "alpine", "1.0.0", "[dependencies]\nterrain = \"^1.0\"\n", code.replace("data[0] = 1", "data[0] = 2").replace("CLAIMS", #"
+    if abi.provider_claim(ctx, 0, "bad ID", 1, 0, mut claim) != -1 { return -1 }
+    if abi.provider_claim(ctx, 0, "minecraft:overworld", 1, -1, mut claim) != 0 { return -1 }
+    return abi.provider_claim(ctx, 0, "example:moon", 1, 10, mut claim)
+"#), providers: true)
+    let settings = Settings { dir: dir.copy(), calx: calx.copy(), cache: join(scratch.copy(), "worker_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain", "alpine"], features: 1 | (1u64 << FEATURE_WORLDGEN), fault_limit: 2 }
+    let states = BlockStates.new([1], [1], 1)
+    terrain_plans(settings, states)
+    var host = terrain_host(settings)
+    let info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+    let claim = host.worldgen_provider(info)!
+    var terrain = info
+    terrain.stage = WORLDGEN_STAGE_TERRAIN
+    var slots = List<TerrainSlot>()
+    for _ in 0..16 { slots.push(host.terrain_slot(terrain, 1, -17)!) }
+    check(host.terrain_slot(terrain, 1, -17) == none, "bound reservations per provider")
+    slots.clear()
+    let markers = terrain_threads(mut host, terrain, 1, -17)
+    check(markers == terrain_threads(mut host, terrain, 3, -17), "same seed markers across worker counts")
+    check(markers != terrain_threads(mut host, terrain, 1, 17), "world seed changes terrain")
+    var worker = host.terrain_slot(terrain, 1, -17)!.start()!
+    var fresh = Chunk.new(states, -32, 2, 0)
+    let (caught, _) = worker.stage(99, 0, states, mut fresh)!
+    check(caught.fault!.kind == FaultKind.Panicked and fresh.highest_filled_section() == -1, "rollback panic after two writes")
+    var global = info
+    global.chunk_x = 1
+    check(host.worldgen_stage(some(claim), global, states, mut fresh) == STATUS_OK and fresh.block(0, -32, 0) == 1, "panic detaches worker table before global call")
+    fresh = Chunk.new(states, -32, 2, 0)
+    let (retry, _) = worker.stage(2, 0, states, mut fresh)!
+    check(retry.code() == STATUS_OK and fresh.block(2, -16, 0) == 1, "retry with frozen slots after panic")
+    fresh = Chunk.new(states, -32, 2, 0)
+    let (failed, _) = worker.stage(0, 0, states, mut fresh)!
+    check(failed.fault!.disabled and fresh.highest_filled_section() == -1, "worker fault limit rolls back both sections")
+    check(host.plugins[0].guard.faults == 0, "worker never borrows global guard")
+    var revoked = host.terrain_slot(terrain, 1, -17)!.start()!
+    let (timeout, _) = revoked.stage(98, 0, states, mut fresh)!
+    check(timeout.fault!.kind == FaultKind.OutOfFuel and fresh.highest_filled_section() == -1, "fuel trap discards writes")
+    for _ in 0..2 {
+        check(host.worldgen_stage(some(claim), info, states, mut fresh) == STATUS_BAD_ARGUMENT, "fault the worker owner")
+    }
+    if let ok(_) = revoked.stage(1, 0, states, mut fresh) { panic("disabled provider ran") }
+    var end = terrain
+    end.world = terrain_world(2)
+    check(host.terrain_slot(end, 3, -17) == none, "no slot without a provider")
+    var promoted = host.terrain_slot(terrain, 1, -17)!.start()!
+    host.shutdown()
+    if let ok(_) = promoted.stage(1, 0, states, mut fresh) { panic("unloaded provider ran") }
+}
+
 fn native_worldgen(calx: String, root: String, scratch: String) {
     let dir = join(scratch.copy(), "generation")
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
@@ -2623,6 +2890,13 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     var host = terrain_host(settings)
     var info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
     let claim = host.worldgen_provider(info)!
+    // Three installed worlds sharing one type select two SDK targets and a different owner.
+    for (world, marker) in [(0usize, 1u32), (1usize, 2u32), (2usize, 3u32)] {
+        let plan = host.terrain_hook(world, 3, 0, -17, -32, 32)!
+        var generated = Chunk.new(states, -32, 2, 0)
+        check(plan.value.replace(1, 0, states, mut generated) and generated.block(0, -32, 0) == marker, "wrong worker registration for world {world}")
+    }
+    check(host.terrain_hook(3, 4, 0, -17, -32, 32) == none, "wildcard requires an installed world")
     check(claim.index() == 0, "dependency wins priority tie")
     let conflict = Notice.WorldgenConflict("minecraft:overworld", "terrain", ["alpine"])
     check(host.worldgen_conflicts.contains(conflict.copy()) and host.worldgen_conflicts.len() == 2, "retain conflicts for joining operators")
@@ -2694,6 +2968,7 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 }
 
 fn end_to_end(calx: String, root: String, scratch: String) -> String {
+    worker_worldgen(calx, root, scratch)
     native_worldgen(calx, root, scratch)
     external_dependency(calx.copy(), root.copy(), scratch.copy())
     linked_main(calx.copy(), root.copy(), scratch.copy())

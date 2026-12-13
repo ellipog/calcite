@@ -18,7 +18,7 @@ import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.permissions.{PermissionProvider}
-import plugin.service_host.{ServiceHost}
+import plugin.service_host.{MAX_RANDOM_BYTES, ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
@@ -31,6 +31,7 @@ import server.regions.{Owners}
 import server.users.{Profiles}
 import std.bytes.{u64_le}
 import std.crypto.{random_bytes}
+import std.random.{Random}
 import world.blocks.{STATE_COUNT}
 import world.modes.{GameType}
 
@@ -470,6 +471,7 @@ impl Bindings {
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
     bindings: Bindings? = none
+    stage_random: Random? = none
     // Host-owned until collect_effects takes the box, including on failure.
     effects: u64 = 0
     effect_left: usize = 0
@@ -523,6 +525,7 @@ impl CoreState {
     pub fn end(mut self) {
         self.effects = 0
         self.bindings = none
+        self.stage_random = none
         self.live = 0
         self.inventory_grants.clear()
         self.kept.clear()
@@ -1103,6 +1106,13 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn worldgen_seed(mut self, ctx: CtxToken, out: mut u64) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        let seed = gen.value.seed else return STATUS_UNSUPPORTED
+        out = seed
+        return STATUS_OK
+    }
+
     fn worldgen_section_read(mut self, ctx: CtxToken, section_y: i32, out: mut ChunkSection) -> i32 {
         let gen = self.generation() else return STATUS_WRONG_PHASE
         var s = unsafe { state_at(self.state) }
@@ -1499,7 +1509,16 @@ impl HostV1 for CoreHost {
     }
 
     fn random_u64(mut self, ctx: CtxToken, out: mut u64) -> i32 {
-        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (at, token) = self.services() else {
+            var s = unsafe { state_at(self.state) }
+            var status = STATUS_UNSUPPORTED
+            if let rng = mut s.value.stage_random {
+                out = rng.next_u64()
+                status = STATUS_OK
+            }
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
         var h = unsafe { services_at(at) }
         let status = h.value.random_u64(token, mut out)
         unsafe { _ = h.into_ptr() }
@@ -1507,7 +1526,20 @@ impl HostV1 for CoreHost {
     }
 
     fn random_bytes(mut self, ctx: CtxToken, len: u32, out: mut List<u8>) -> i32 {
-        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let (at, token) = self.services() else {
+            var s = unsafe { state_at(self.state) }
+            var status = STATUS_UNSUPPORTED
+            if let rng = mut s.value.stage_random {
+                if len > MAX_RANDOM_BYTES {
+                    status = STATUS_BAD_ARGUMENT
+                } else {
+                    out = rng.bytes(usize(len))
+                    status = STATUS_OK
+                }
+            }
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
         var h = unsafe { services_at(at) }
         let status = h.value.random_bytes(token, len, mut out)
         unsafe { _ = h.into_ptr() }
@@ -1943,9 +1975,35 @@ impl HostBox {
         return self.at
     }
 
+    pub fn load_targets(self) -> List<u8> {
+        return self.state.value.targets.copy()
+    }
+
+    pub fn restore_targets(mut self, targets: own List<u8>) {
+        self.state.value.targets = targets
+    }
+
     /// Starts an invocation, as `CoreState.begin` does.
     pub fn begin(mut self, scope: u32, load: bool, input: List<u8>) -> CtxToken {
         return self.state.value.begin(scope, load, input)
+    }
+
+    /// Slot zero belongs to the persistent host. Scratch hosts share one
+    /// invocation sequence across workers and dimensions of this plugin.
+    pub fn begin_worker(mut self, scope: u32, input: List<u8>, id: u64) -> CtxToken {
+        _ = self.begin(scope, false, input)
+        // Workers have no ServiceHost. The seed stays readable while both
+        // random functions advance this invocation's private stream.
+        var stream: Random? = none
+        if let b = self.state.value.bindings {
+            if let gen = b.generation {
+                if let seed = gen.value.seed { stream = some(Random.new(seed)) }
+            }
+        }
+        self.state.value.stage_random = stream
+        let token = CtxToken.make(scope, false, u32.wrap(id % 0xffffff) + 1, u32.wrap(id / 0xffffff) + 1)
+        self.state.value.live = token.raw
+        return token
     }
 
     /// The token for the plugin's load, in the global scope.

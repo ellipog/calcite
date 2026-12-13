@@ -1,0 +1,1583 @@
+/// Deterministic bit-exact parity tests verifying optimized TNT and ItemEntity physics fast paths
+/// against reference collision, support, inside-block, fluid, and tick paths across vanilla 26.4 blocks.
+module test.tnt_physics_parity
+
+import nbt.tag.{Tag}
+import rig.registries.{load_vanilla}
+import world.attributes.{Wearing}
+import world.body.{Body, BodyFacts, EntitySound, Moved, PORTAL_DELAY}
+import world.chunk.{BlockStates}
+import world.clip.{border_shape}
+import world.collision.{Aabb, CollisionBlocks}
+import world.damage.{DamageTypes}
+import world.entity_data.{SILENT, TICKS_FROZEN, Value}
+import world.event_source.{EventSource}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, GatewayExit, Gateways, Inside, LAVA_IGNITE, Movement, PortalProcess, Rain, Touched, Travel, bubble_open_above, fluid_effects, inside_told, inside_told_for, touch_block, touch_block_with}
+import world.item_entity.{ItemEntity}
+import world.movement.{MovementStates, Mover, collide_with, swept}
+import world.tnt.{PrimedTnt}
+import worldgen.facts.{Facts}
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn key(x: i32, y: i32, z: i32) -> i64 {
+    return (i64(x) & 0xFFFFF) << 40 | (i64(y) & 0xFFFFF) << 20 | (i64(z) & 0xFFFFF)
+}
+
+fn state_of(f: Facts, name: str) -> u32 {
+    let b = f.block_named(String(name)) else panic("missing block {name}")
+    return f.default_state(b)
+}
+
+fn with_bool(f: Facts, s: u32, prop: str, val: bool) -> u32 {
+    return f.with_bool(s, String(prop), val)!
+}
+
+fn with_int(f: Facts, s: u32, prop: str, val: i32) -> u32 {
+    return f.with_int(s, String(prop), val)!
+}
+
+fn with_name(f: Facts, s: u32, prop: str, val: str) -> u32 {
+    return f.with_name(s, String(prop), String(val))!
+}
+
+fn tnt_tag() -> Tag {
+    var props = JavaHashMap<String, Tag>()
+    props.insert(String("unstable"), Tag.Str(String("false")))
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("Name"), Tag.Str(String("minecraft:tnt")))
+    m.insert(String("Properties"), Tag.Compound(props))
+    return Tag.Compound(m)
+}
+
+fn item_stack(name: str, count: i32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(name)))
+    m.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+struct TestWorld {
+    placed: Map<i64, u32> = Map<i64, u32>()
+    floor_y: i32 = -1000
+    floor_state: u32 = 0u32
+    min_cx: i32 = -8
+    max_cx: i32 = 8
+    min_cz: i32 = -8
+    max_cz: i32 = 8
+    border: (f64, f64, f64, f64)? = none
+    raining: bool = false
+    gateways_open: bool = true
+    end_within: bool = false
+    has_mov: bool = false
+    moving_pieces: Map<i64, List<(u32, f64, f64, f64)>> = Map<i64, List<(u32, f64, f64, f64)>>()
+    shulkers: Map<i64, f32> = Map<i64, f32>()
+}
+
+impl TestWorld {
+    fn set(mut self, x: i32, y: i32, z: i32, s: u32) {
+        self.placed.insert(key(x, y, z), s)
+    }
+
+    fn fill(mut self, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, s: u32) {
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    self.placed.insert(key(x, y, z), s)
+                }
+            }
+        }
+    }
+}
+
+impl CollisionBlocks for TestWorld {
+    fn collision_state(self, x: i32, y: i32, z: i32) -> u32? {
+        let cx = x >> 4
+        let cz = z >> 4
+        if cx < self.min_cx or cx > self.max_cx or cz < self.min_cz or cz > self.max_cz {
+            return none
+        }
+        let k = key(x, y, z)
+        if self.placed.contains(k) {
+            return some(self.placed[k])
+        }
+        if y <= self.floor_y {
+            return some(self.floor_state)
+        }
+        return some(0u32)
+    }
+
+    fn peek_loaded(self, cx: i32, cz: i32, y: i32) -> bool {
+        _ = y
+        return cx >= self.min_cx and cx <= self.max_cx and cz >= self.min_cz and cz <= self.max_cz
+    }
+
+    fn collision_border(self) -> (f64, f64, f64, f64)? {
+        return self.border
+    }
+
+    fn has_moving(self) -> bool {
+        return self.has_mov
+    }
+
+    fn moving_shape(self, x: i32, y: i32, z: i32, noclip: i32) -> List<(u32, f64, f64, f64)>? {
+        _ = noclip
+        let k = key(x, y, z)
+        if self.moving_pieces.contains(k) {
+            return some(self.moving_pieces[k].copy())
+        }
+        return none
+    }
+
+    fn shulker_progress(self, x: i32, y: i32, z: i32) -> f32 {
+        let k = key(x, y, z)
+        return if self.shulkers.contains(k) { self.shulkers[k] } else { 0.0f32 }
+    }
+}
+
+impl Rain for TestWorld {
+    fn rains_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return self.raining
+    }
+
+    fn precipitates_on(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return self.raining
+    }
+}
+
+impl Gateways for TestWorld {
+    fn gateway_open(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return self.gateways_open
+    }
+
+    fn gateway_exit(self, x: i32, y: i32, z: i32) -> GatewayExit {
+        _ = x + y + z
+        return GatewayExit.Nowhere
+    }
+
+    fn gateways_allowed(self) -> bool {
+        return true
+    }
+
+    fn end_leads_within(self) -> bool {
+        return self.end_within
+    }
+
+    fn end_exit_within(self) -> (f64, f64, f64, f32, f32)? {
+        return if self.end_within { some((100.5, 50.0, 0.5, 90.0f32, 0.0f32)) } else { none }
+    }
+
+    fn powered_at(self, x: i32, y: i32, z: i32) -> bool {
+        _ = x + y + z
+        return false
+    }
+}
+
+struct TestWearing {}
+
+impl Wearing for TestWearing {
+    fn worn_component(self, stack: Tag, name: String) -> Tag? {
+        let Tag.Compound(m) = stack else return none
+        if name != "minecraft:damage_resistant" or not m.contains("id") or m["id"] != Tag.Str(String("minecraft:netherite_ingot")) {
+            return none
+        }
+        var r = JavaHashMap<String, Tag>()
+        r.insert(String("types"), Tag.Str(String("#minecraft:is_fire")))
+        return some(Tag.Compound(r))
+    }
+
+    fn worn_types(self, set: Tag) -> List<i32> {
+        _ = set
+        return List<i32>()
+    }
+
+    fn worn_enchantments(self, stack: Tag) -> List<(i32, JavaHashMap<String, Tag>)> {
+        _ = stack
+        return List<(i32, JavaHashMap<String, Tag>)>()
+    }
+}
+
+fn ref_pos_before(a: (i32, i32, i32), b: (i32, i32, i32)) -> bool {
+    let (ax, ay, az) = a
+    let (bx, by, bz) = b
+    if ay != by {
+        return ay < by
+    }
+    if az != bz {
+        return az < bz
+    }
+    return ax < bx
+}
+
+fn ref_support_of(f: Facts, m: MovementStates, blocks: TestWorld, b: Aabb, x: f64, y: f64, z: f64, mover: Mover, ground: bool, mx: f64, mz: f64, had_none: bool) -> (i32, i32, i32)? {
+    if not ground {
+        return none
+    }
+    let below = Aabb { min_x: b.min_x, min_y: b.min_y - 1.0e-6, min_z: b.min_z, max_x: b.max_x, max_y: b.min_y, max_z: b.max_z }
+    let first = ref_nearest_at(f, m, blocks, below, x, y, z, mover)
+    if first != none or had_none {
+        return first
+    }
+    let back = Aabb { min_x: below.min_x - mx, min_y: below.min_y, min_z: below.min_z - mz, max_x: below.max_x - mx, max_y: below.max_y, max_z: below.max_z - mz }
+    return ref_nearest_at(f, m, blocks, back, x, y, z, mover)
+}
+
+fn ref_nearest_at(f: Facts, m: MovementStates, blocks: TestWorld, test: Aabb, px: f64, py: f64, pz: f64, mover: Mover) -> (i32, i32, i32)? {
+    let c = m.colliders(f, blocks, test, mover)
+    var best: (i32, i32, i32)? = none
+    var nearest = f64.MAX
+    for p in c.at {
+        let (bx, by, bz) = p
+        let dx = f64(bx) + 0.5 - px
+        let dy = f64(by) + 0.5 - py
+        let dz = f64(bz) + 0.5 - pz
+        let d = dx * dx + dy * dy + dz * dz
+        var take = d < nearest
+        if not take and d == nearest {
+            take = match best {
+                some(o) => ref_pos_before(o, p),
+                none => true,
+            }
+        }
+        if take {
+            best = some(p)
+            nearest = d
+        }
+    }
+    return best
+}
+
+fn ref_equal(a: f64, b: f64) -> bool {
+    return (a - b).abs() < 1.0e-5
+}
+
+fn ref_move_by(body: mut Body, f: Facts, m: MovementStates, t: BodyFacts, blocks: TestWorld, dx: f64, dy: f64, dz: f64, with_fall: bool) {
+    body.hit_ground = none
+    body.bounced_on = none
+    body.honey_fell = false
+    let (sx, sy, sz) = body.unstuck_move(dx, dy, dz)
+    if body.no_physics {
+        let went = Movement { from: (body.x, body.y, body.z), to: (body.x + sx, body.y + sy, body.z + sz), asked: some((sx, sy, sz)) }
+        body.record_move(went)
+        body.x = body.x + sx
+        body.y = body.y + sy
+        body.z = body.z + sz
+        return
+    }
+    let b = body.bounding_box()
+    let area = swept(b, sx, sy, sz)
+    let reach = if body.step > 0.0f32 { swept(area, 0.0, f64(body.step), 0.0) } else { area }
+    var near = List<Aabb>()
+    for o in body.others {
+        if o.intersects(reach.min_x, reach.min_y, reach.min_z, reach.max_x, reach.max_y, reach.max_z) {
+            near.push(o)
+        }
+    }
+    let border = border_shape(blocks.collision_border(), body.x, body.z, area)
+    let c = m.colliders(f, blocks, area, body.mover()).after_entities_and_border(near.copy(), border)
+    let (mx, my, mz) = collide_with(c, b, sx, sy, sz)
+    var pos_dy = 0.0
+    if mx * mx + my * my + mz * mz > 1.0e-7 or sx * sx + sy * sy + sz * sz - (mx * mx + my * my + mz * mz) < 1.0e-7 {
+        let to_y = body.y + my
+        pos_dy = to_y - body.y
+        let went = Movement { from: (body.x, body.y, body.z), to: (body.x + mx, to_y, body.z + mz), asked: some((sx, sy, sz)) }
+        body.record_move(went)
+        body.x = body.x + mx
+        body.y = to_y
+        body.z = body.z + mz
+    }
+    let x_hit = not ref_equal(sx, mx)
+    let z_hit = not ref_equal(sz, mz)
+    body.horizontal_collision = x_hit or z_hit
+    let vertically = sy.abs() > 0.0
+    if vertically or body.owned {
+        body.vertical_collision = sy != my
+        body.vertical_below = body.vertical_collision and sy < 0.0
+        body.on_ground = body.vertical_below
+        let found = ref_support_of(f, m, blocks, body.bounding_box(), body.x, body.y, body.z, body.mover(), body.vertical_below, mx, mz, body.no_blocks)
+        body.support = found
+        body.no_blocks = body.vertical_below and found == none
+    }
+    let (ex, ey, ez) = body.on_pos(f, t, blocks, 0.2f32)
+    let effect = blocks.collision_state(ex, ey, ez) ?? 0
+    if with_fall {
+        if let fell = body.fall_check(pos_dy) {
+            body.fell_on = some((fell, effect))
+            var landed_on = effect
+            if let (bx, by, bz) = body.support {
+                landed_on = blocks.collision_state(bx, by, bz) ?? 0
+            }
+            body.hit_ground = some(landed_on)
+            if f.is_a(f.block(effect), String("FarmBlock")) {
+                body.farmland_fall = some((fell, ex, ey, ez))
+            } else if f.is_a(f.block(effect), String("HoneyBlock")) {
+                body.honey_fell = true
+            }
+        }
+    }
+    if body.removed {
+        return
+    }
+    let went_m = Moved { mx: mx, my: my, mz: mz, pos_dy: pos_dy, x_hit: x_hit, z_hit: z_hit, vertically: vertically, effect: (ex, ey, ez), effect_state: effect }
+    body.bounce_after(f, m, t, went_m)
+    body.slow_by_block(f, m, t, blocks)
+}
+
+fn ref_tnt_blocks_act(p: mut PrimedTnt, f: Facts, t: BodyFacts, blocks: TestWorld, moves: List<Movement>, sounds: mut List<EntitySound>) {
+    if p.body.removed or p.body.no_physics {
+        return
+    }
+    if let a = p.body.step_on_block(f, t, blocks, none) {
+        p.acted.push(a)
+        p.acted_after.push(sounds.len())
+    }
+    let froze = p.body.extras.contains("TicksFrozen")
+    let was = (false, froze, p.body.fire)
+    let (inside, said) = inside_told(f, blocks, moves, p.body.width, p.body.height, p.body.fall, blocks.intersections_asked())
+    var told = said
+    var c = Collector()
+    for i in inside {
+        let done_m = told.done()
+        if not done_m.is_empty() {
+            p.acted.push(Acted.Met(done_m))
+            p.acted_after.push(sounds.len())
+        }
+        if p.body.removed {
+            break
+        }
+        let bef = told.before(i)
+        if not bef.is_empty() {
+            p.acted.push(Acted.Met(bef))
+            p.acted_after.push(sounds.len())
+        }
+        if i.block {
+            c.advance(i.step)
+            match touch_block(f, i, mut c, false, false, p.body.on_ground, p.body.y) {
+                Touched.Missing(what) => {
+                    p.acted.push(Acted.Missing(what))
+                    p.acted_after.push(sounds.len())
+                },
+                Touched.Plate(at) => {
+                    let by = p.body.event_source(none)
+                    p.acted.push(Acted.Plate((at, by)))
+                    p.acted_after.push(sounds.len())
+                },
+                Touched.Button(at) => {
+                    p.acted.push(Acted.Pressed(at))
+                    p.acted_after.push(sounds.len())
+                },
+                Touched.Tripwire(at) => {
+                    p.acted.push(Acted.Tripwire(at))
+                    p.acted_after.push(sounds.len())
+                },
+                Touched.Dripleaf(at) => {
+                    p.acted.push(Acted.Dripleaf(at))
+                    p.acted_after.push(sounds.len())
+                },
+                Touched.Rail(at) => {
+                    p.acted.push(Acted.Rail(at))
+                    p.acted_after.push(sounds.len())
+                },
+                Touched.Portal((px, py, pz)) => {
+                    if not p.body.removed and p.body.vehicle == none {
+                        p.body.inside_portal(px, py, pz, PORTAL_DELAY, false)
+                    }
+                },
+                Touched.EndPortal((px, py, pz)) => {
+                    if not p.body.removed and p.body.vehicle == none {
+                        p.body.inside_portal(px, py, pz, PORTAL_DELAY, true)
+                    }
+                },
+                Touched.Gateway(g) => {
+                    let (at, cursor) = g
+                    let (gx, gy, gz) = at
+                    if not p.body.removed and p.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
+                        p.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
+                        p.acted.push(Acted.Gateway((at, cursor)))
+                        p.acted_after.push(sounds.len())
+                    }
+                },
+                Touched.Web => p.body.web(),
+                Touched.Honey((hx, hy, hz)) => {
+                    if p.body.honey_slide(hx, hy, hz) {
+                        let hear: ((f64, f64, f64), i32)? = if p.silent() { none } else { some(((p.body.x, p.body.y, p.body.z), p.body.sound_source)) }
+                        p.acted.push(Acted.Honey(hear))
+                        p.acted_after.push(sounds.len())
+                    }
+                },
+                Touched.Bubble((drag, (bx, by, bz))) => {
+                    let above = bubble_open_above(f, blocks, bx, by, bz)
+                    p.body.bubble_column(drag, above)
+                    if above {
+                        p.acted.push(Acted.Bubbles((bx, by, bz)))
+                        p.acted_after.push(sounds.len())
+                    }
+                },
+                Touched.PowderSnow((_, sy, _)) => {
+                    if p.body.powder_snow() {
+                        let at = (p.body.x, f64(sy + 1), p.body.z)
+                        p.acted.push(Acted.Snow(at))
+                        p.acted_after.push(sounds.len())
+                    }
+                },
+                _ => {},
+            }
+        }
+        if i.fluid {
+            c.advance(i.step)
+            fluid_effects(f, i, mut c)
+        }
+    }
+    let done_end = told.done()
+    if not done_end.is_empty() {
+        p.acted.push(Acted.Met(done_end))
+        p.acted_after.push(sounds.len())
+    }
+    if not p.body.removed {
+        let rest_m = told.rest()
+        if not rest_m.is_empty() {
+            p.acted.push(Acted.Met(rest_m))
+            p.acted_after.push(sounds.len())
+        }
+    }
+    for e in c.finish() {
+        if p.body.removed {
+            break
+        }
+        match e {
+            BlockEffect.Apply(kind) => {
+                if kind == CLEAR_FREEZE {
+                    _ = p.body.extras.remove("TicksFrozen")
+                    p.data.set(TICKS_FROZEN, Value.Number(0))
+                } else if kind == EXTINGUISH {
+                    p.body.put_out()
+                } else if kind == FREEZE {
+                    _ = p.body.freeze(t.can_freeze("minecraft:tnt"))
+                    p.data.set(TICKS_FROZEN, Value.Number(p.body.frozen()))
+                }
+            },
+            _ => {},
+        }
+    }
+    let rained = p.body.in_rain(blocks)
+    let freezing = p.body.extras.contains("TicksFrozen")
+    p.body.after_inside(true, was, freezing, rained, mut sounds)
+}
+
+fn ref_tnt_tick(p: mut PrimedTnt, f: Facts, m: MovementStates, t: BodyFacts, blocks: TestWorld, fast_lava: bool, sounds: mut List<EntitySound>) -> bool {
+    p.body.xo = p.body.x
+    p.body.yo = p.body.y
+    p.body.zo = p.body.z
+    p.body.count_down_unhurt()
+    p.body.tick_count += 1
+    if p.body.portal_cooldown > 0 {
+        p.body.portal_cooldown -= 1
+    }
+    let alive = not p.body.removed
+    let unridden = p.body.vehicle == none
+    if let portal = p.body.portal_goes(alive and unridden, PORTAL_DELAY) {
+        if portal.within(blocks) {
+            if let done = p.body.gateway_goes(portal, blocks, false, true) {
+                if let Acted.Moved(_) = done {
+                    p.used_portal = true
+                }
+                p.acted.push(done)
+                p.acted_after.push(sounds.len())
+            }
+        } else {
+            let saved = p.saved()
+            let way = p.body.travel(portal, saved)
+            p.acted.push(Acted.Travel(way))
+            p.acted_after.push(sounds.len())
+        }
+    }
+    p.body.vy = p.body.vy - p.body.gravity_now()
+    let (vx, vy, vz) = (p.body.vx, p.body.vy, p.body.vz)
+    ref_move_by(mut p.body, f, m, t, blocks, vx, vy, vz, true)
+    for (a, heard) in p.body.moved_acts(f, t, blocks, false, mut sounds) {
+        p.acted.push(a.copy())
+        p.acted_after.push(heard)
+    }
+    p.body.finish_moves()
+    let moves = p.body.last_moves.copy()
+    ref_tnt_blocks_act(mut p, f, t, blocks, moves, mut sounds)
+    let drag = f64(0.98f32)
+    p.body.vx = p.body.vx * drag
+    p.body.vy = p.body.vy * drag
+    p.body.vz = p.body.vz * drag
+    if p.body.on_ground {
+        p.body.vx = p.body.vx * 0.7
+        p.body.vy = p.body.vy * -0.5
+        p.body.vz = p.body.vz * 0.7
+    }
+    let left = p.fuse() - 1
+    p.set_fuse(left)
+    let out = left <= 0
+    if out {
+        p.body.removed = true
+    } else {
+        let heard_before = sounds.len()
+        _ = p.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
+        if p.silent() {
+            while sounds.len() > heard_before {
+                _ = sounds.pop()
+            }
+        }
+        for (event, at) in p.body.take_posted() {
+            let made_by = EventSource { id: p.body.id, uuid: some(p.body.uuid) }
+            p.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by)))
+            p.acted_after.push(sounds.len())
+        }
+    }
+    p.body.precise = p.body.horizontal_collision or p.body.vertical_collision
+    return out
+}
+
+fn ref_item_blocks_act(it: mut ItemEntity, f: Facts, t: BodyFacts, types: DamageTypes, items: TestWearing, blocks: TestWorld, moves: List<Movement>, sounds: mut List<EntitySound>) {
+    if it.body.removed or it.body.no_physics {
+        return
+    }
+    if let a = it.body.step_on_block(f, t, blocks, it.thrower) {
+        it.acted.push(a)
+        it.acted_after.push(sounds.len())
+    }
+    let immune = it.fire_immune(types, items)
+    let froze = it.body.extras.contains("TicksFrozen")
+    let was = (it.body.burning(immune), froze, it.body.fire)
+    let (inside, said) = inside_told(f, blocks, moves, it.body.width, it.body.height, it.body.fall, blocks.intersections_asked())
+    var told = said
+    var c = Collector()
+    for i in inside {
+        let done_m = told.done()
+        if not done_m.is_empty() {
+            it.acted.push(Acted.Met(done_m))
+            it.acted_after.push(sounds.len())
+        }
+        if it.body.removed {
+            break
+        }
+        let bef = told.before(i)
+        if not bef.is_empty() {
+            it.acted.push(Acted.Met(bef))
+            it.acted_after.push(sounds.len())
+        }
+        if i.block {
+            c.advance(i.step)
+            match touch_block(f, i, mut c, false, true, it.body.on_ground, it.body.y) {
+                Touched.Cactus => {
+                    _ = it.hurt(types, items, types.id("cactus"), 1.0f32, false, EventSource {}, sounds.len())
+                },
+                Touched.Missing(what) => {
+                    it.acted.push(Acted.Missing(what))
+                    it.acted_after.push(sounds.len())
+                },
+                Touched.Plate(at) => {
+                    let by = it.body.event_source(none)
+                    it.acted.push(Acted.Plate((at, by)))
+                    it.acted_after.push(sounds.len())
+                },
+                Touched.Button(at) => {
+                    it.acted.push(Acted.Pressed(at))
+                    it.acted_after.push(sounds.len())
+                },
+                Touched.Tripwire(at) => {
+                    it.acted.push(Acted.Tripwire(at))
+                    it.acted_after.push(sounds.len())
+                },
+                Touched.Dripleaf(at) => {
+                    it.acted.push(Acted.Dripleaf(at))
+                    it.acted_after.push(sounds.len())
+                },
+                Touched.Rail(at) => {
+                    it.acted.push(Acted.Rail(at))
+                    it.acted_after.push(sounds.len())
+                },
+                Touched.Hopper(at) => {
+                    it.acted.push(Acted.Hopper(at))
+                    it.acted_after.push(sounds.len())
+                },
+                Touched.Portal((px, py, pz)) => {
+                    if not it.body.removed and it.body.vehicle == none {
+                        it.body.inside_portal(px, py, pz, PORTAL_DELAY, false)
+                    }
+                },
+                Touched.EndPortal((px, py, pz)) => {
+                    if not it.body.removed and it.body.vehicle == none {
+                        it.body.inside_portal(px, py, pz, PORTAL_DELAY, true)
+                    }
+                },
+                Touched.Gateway(g) => {
+                    let (at, cursor) = g
+                    let (gx, gy, gz) = at
+                    if not it.body.removed and it.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
+                        it.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
+                        it.acted.push(Acted.Gateway((at, cursor)))
+                        it.acted_after.push(sounds.len())
+                    }
+                },
+                Touched.Web => it.body.web(),
+                Touched.Honey((hx, hy, hz)) => _ = it.body.honey_slide(hx, hy, hz),
+                Touched.Bubble((drag, (bx, by, bz))) => {
+                    let above = bubble_open_above(f, blocks, bx, by, bz)
+                    it.body.bubble_column(drag, above)
+                    if above {
+                        it.acted.push(Acted.Bubbles((bx, by, bz)))
+                        it.acted_after.push(sounds.len())
+                    }
+                },
+                Touched.PowderSnow((_, sy, _)) => {
+                    if it.body.powder_snow() {
+                        let at = (it.body.x, f64(sy + 1), it.body.z)
+                        it.acted.push(Acted.Snow(at))
+                        it.acted_after.push(sounds.len())
+                    }
+                },
+                _ => {},
+            }
+        }
+        if i.fluid {
+            c.advance(i.step)
+            fluid_effects(f, i, mut c)
+        }
+    }
+    let done_end = told.done()
+    if not done_end.is_empty() {
+        it.acted.push(Acted.Met(done_end))
+        it.acted_after.push(sounds.len())
+    }
+    if not it.body.removed {
+        let rest_m = told.rest()
+        if not rest_m.is_empty() {
+            it.acted.push(Acted.Met(rest_m))
+            it.acted_after.push(sounds.len())
+        }
+    }
+    for e in c.finish() {
+        if it.body.removed {
+            break
+        }
+        match e {
+            BlockEffect.Apply(kind) => {
+                if kind == FREEZE {
+                    if it.body.freeze(t.can_freeze("minecraft:item")) {
+                        it.frozen_changed = true
+                    }
+                } else if kind == CLEAR_FREEZE {
+                    if it.body.set_frozen(0) {
+                        it.frozen_changed = true
+                    }
+                } else if kind == EXTINGUISH {
+                    it.body.put_out()
+                } else if kind == FIRE_IGNITE {
+                    if it.body.fire_ignite(immune, 0) {
+                        if it.body.set_frozen(0) {
+                            it.frozen_changed = true
+                        }
+                    }
+                } else if kind == LAVA_IGNITE {
+                    if not immune {
+                        it.body.ignite_for(300)
+                        if it.body.set_frozen(0) {
+                            it.frozen_changed = true
+                        }
+                    }
+                }
+            },
+            BlockEffect.InFire(amount) => {
+                _ = it.hurt(types, items, types.id("in_fire"), amount, false, EventSource {}, sounds.len())
+            },
+            BlockEffect.LavaHurt => {
+                if not immune {
+                    let hurt = it.hurt(types, items, types.id("lava"), 4.0f32, false, EventSource {}, sounds.len())
+                    if hurt and (it.health <= 0 or it.body.tick_count % 10 == 0) and not it.body.extras.contains("Silent") {
+                        let pitch = 2.0f32 + it.body.random.next_float() * 0.4f32
+                        sounds.push(EntitySound { sound: String("entity.generic.burn"), x: it.body.x, y: it.body.y, z: it.body.z, volume: 0.4f32, pitch: pitch, source: it.body.sound_source })
+                    }
+                }
+            },
+            BlockEffect.Doused(at) => {
+                if it.body.burning(immune) {
+                    it.acted.push(Acted.Doused(at))
+                    it.acted_after.push(sounds.len())
+                }
+            },
+            BlockEffect.Melted(at) => {
+                if it.body.burning(immune) {
+                    it.acted.push(Acted.Melted(at))
+                    it.acted_after.push(sounds.len())
+                }
+            },
+        }
+    }
+    if it.body.owned {
+        var move_dy = 0.0
+        for mv in moves {
+            move_dy = move_dy + (mv.to.1 - mv.from.1)
+        }
+        it.body.check_fall_now(f, t, blocks, move_dy)
+        if let (a, heard) = it.body.honey_fall_act(mut sounds) {
+            it.acted.push(a)
+            it.acted_after.push(heard)
+        }
+        if let st = it.body.hit_ground.take() {
+            let by = it.body.event_source(none)
+            let at = (it.body.x, it.body.y, it.body.z)
+            it.acted.push(Acted.GameEventBy((String("minecraft:hit_ground"), at, some(st), by)))
+            it.acted_after.push(sounds.len())
+        }
+    }
+    let rained = it.body.in_rain(blocks)
+    let freezing = it.body.extras.contains("TicksFrozen")
+    it.body.after_inside(immune, was, freezing, rained, mut sounds)
+}
+
+fn ref_item_tick(it: mut ItemEntity, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, items: TestWearing, blocks: TestWorld, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
+    it.body.count_down_unhurt()
+    if it.count() == 0 {
+        it.body.removed = true
+        return
+    }
+    it.body.tick_count += 1
+    it.body.powder_snow_tick()
+    if it.body.portal_cooldown > 0 {
+        it.body.portal_cooldown -= 1
+    }
+    let alive = not it.body.removed
+    let unridden = it.body.vehicle == none
+    if let p = it.body.portal_goes(alive and unridden, PORTAL_DELAY) {
+        if p.within(blocks) {
+            if let done = it.body.gateway_goes(p, blocks, false, true) {
+                it.acted.push(done)
+                it.acted_after.push(sounds.len())
+            }
+        } else {
+            let saved = it.saved()
+            let way = it.body.travel(p, saved)
+            it.acted.push(Acted.Travel(way))
+            it.acted_after.push(sounds.len())
+        }
+    }
+    _ = it.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
+    for (event, at) in it.body.take_posted() {
+        let made_by = EventSource { id: it.body.id, uuid: some(it.body.uuid), dampens: it.body.dampens }
+        it.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by)))
+        it.acted_after.push(sounds.len())
+    }
+    if it.body.fire > 0 {
+        let immune = it.fire_immune(types, items)
+        if it.body.fire_tick(immune) {
+            _ = it.hurt(types, items, types.id("on_fire"), 1.0f32, false, EventSource {}, sounds.len())
+        }
+    }
+    if it.body.in_lava() {
+        it.body.fall = it.body.fall * 0.5
+    }
+    if it.body.y < f64(min_y - 64) {
+        it.body.removed = true
+    }
+    let shown = it.body.fire_shown()
+    let next_flags = if shown { it.flags | 1i8 } else { it.flags & -2i8 }
+    if next_flags != it.flags {
+        it.flags = next_flags
+        it.flags_changed = true
+    }
+    it.body.first_tick = false
+    if it.pickup_delay > 0 and it.pickup_delay != 32767 {
+        it.pickup_delay -= 1
+    }
+    it.body.xo = it.body.x
+    it.body.yo = it.body.y
+    it.body.zo = it.body.z
+    let old_vx = it.body.vx
+    let old_vy = it.body.vy
+    let old_vz = it.body.vz
+    if it.body.in_water and it.body.water > f64(0.1f32) {
+        let drag = f64(0.99f32)
+        it.body.vx = it.body.vx * drag
+        it.body.vy = it.body.vy + if it.body.vy < f64(0.06f32) { f64(5.0e-4f32) } else { 0.0 }
+        it.body.vz = it.body.vz * drag
+    } else if it.body.in_lava() and it.body.lava > f64(0.1f32) {
+        let drag = f64(0.95f32)
+        it.body.vx = it.body.vx * drag
+        it.body.vy = it.body.vy + if it.body.vy < f64(0.06f32) { f64(5.0e-4f32) } else { 0.0 }
+        it.body.vz = it.body.vz * drag
+    } else if not it.body.no_gravity {
+        it.body.vy = it.body.vy + -0.04
+    }
+    let b = it.body.bounding_box()
+    let stuck = b.deflate(1.0e-7)
+    var in_boat = false
+    for o in it.body.others {
+        if o.intersects(stuck.min_x, stuck.min_y, stuck.min_z, stuck.max_x, stuck.max_y, stuck.max_z) {
+            in_boat = true
+            break
+        }
+    }
+    let border = border_shape(blocks.collision_border(), it.body.x, it.body.z, stuck)
+    for part in border {
+        if part.intersects(stuck.min_x, stuck.min_y, stuck.min_z, stuck.max_x, stuck.max_y, stuck.max_z) {
+            in_boat = true
+            break
+        }
+    }
+    it.body.no_physics = in_boat or not m.colliders(f, blocks, stuck, it.body.mover()).is_empty()
+    if it.body.no_physics {
+        let (x, z) = (it.body.x, it.body.z)
+        it.body.closest_space(f, blocks, x, (b.min_y + b.max_y) / 2.0, z)
+    }
+    if it.body.on_ground and not (it.body.vx * it.body.vx + it.body.vz * it.body.vz > f64(1.0e-5f32)) and (it.body.tick_count + it.body.id) % 4 != 0 {
+        let moves = it.body.last_moves.copy()
+        ref_item_blocks_act(mut it, f, t, types, items, blocks, moves, mut sounds)
+    } else {
+        let (vx, vy, vz) = (it.body.vx, it.body.vy, it.body.vz)
+        ref_move_by(mut it.body, f, m, t, blocks, vx, vy, vz, false)
+        for (a, heard) in it.body.moved_acts(f, t, blocks, false, mut sounds) {
+            it.acted.push(a.copy())
+            it.acted_after.push(heard)
+        }
+        it.body.finish_moves()
+        let moves = it.body.last_moves.copy()
+        ref_item_blocks_act(mut it, f, t, types, items, blocks, moves, mut sounds)
+        let air = 0.98f32
+        var ground = air
+        if it.body.on_ground {
+            let (bx, by, bz) = it.body.on_pos(f, t, blocks, 0.999999f32)
+            ground = ground * m.friction(f.block(blocks.collision_state(bx, by, bz) ?? 0))
+        }
+        it.body.vx = it.body.vx * f64(ground)
+        it.body.vy = it.body.vy * f64(air)
+        it.body.vz = it.body.vz * f64(ground)
+        if it.body.on_ground and it.body.vy < 0.0 {
+            it.body.vx = it.body.vx * 1.0
+            it.body.vy = it.body.vy * -0.5
+            it.body.vz = it.body.vz * 1.0
+        }
+    }
+    let went = it.body.xo.floor() != it.body.x.floor() or it.body.yo.floor() != it.body.y.floor() or it.body.zo.floor() != it.body.z.floor()
+    let rate = if went { 2 } else { 40 }
+    it.merge_due = it.body.tick_count % rate == 0
+    if it.age != -32768 {
+        it.age += 1
+    }
+    let any = it.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
+    for (event, at) in it.body.take_posted() {
+        let made_by = EventSource { id: it.body.id, uuid: some(it.body.uuid), dampens: it.body.dampens }
+        it.acted.push(Acted.GameEventBy((event.copy(), at, none, made_by)))
+        it.acted_after.push(sounds.len())
+    }
+    it.body.needs_sync = it.body.needs_sync or any
+    let sdx = it.body.vx - old_vx
+    let sdy = it.body.vy - old_vy
+    let sdz = it.body.vz - old_vz
+    if sdx * sdx + sdy * sdy + sdz * sdz > 0.01 {
+        it.body.needs_sync = true
+    }
+    if it.age >= 6000 {
+        it.body.removed = true
+    }
+}
+
+fn sounds_equal(a: List<EntitySound>, b: List<EntitySound>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let x = a[i].copy()
+        let y = b[i].copy()
+        if x.sound != y.sound or x.x.to_bits() != y.x.to_bits() or x.y.to_bits() != y.y.to_bits() or x.z.to_bits() != y.z.to_bits() or x.volume.to_bits() != y.volume.to_bits() or x.pitch.to_bits() != y.pitch.to_bits() or x.source != y.source or x.for_all != y.for_all {
+            return false
+        }
+    }
+    return true
+}
+
+fn len_str(s: String) -> String {
+    return "{s.len()}:{s}"
+}
+
+fn opt_len_str(s: String?) -> String {
+    return match s {
+        some(v) => "some({v.len()}:{v})",
+        none => String("none"),
+    }
+}
+
+fn encode_tag_canonical(t: Tag, out: mut String) {
+    match t {
+        Tag.End => out.push_str("E;"),
+        Tag.Byte(v) => out.push_str("B{v};"),
+        Tag.Short(v) => out.push_str("H{v};"),
+        Tag.Int(v) => out.push_str("I{v};"),
+        Tag.Long(v) => out.push_str("L{v};"),
+        Tag.Float(v) => out.push_str("F{v.to_bits()};"),
+        Tag.Double(v) => out.push_str("D{v.to_bits()};"),
+        Tag.Str(s) => out.push_str("S{s.len()}:{s};"),
+        Tag.ByteArray(xs) => {
+            out.push_str("BA{xs.len()}[")
+            for x in xs {
+                out.push_str("{x},")
+            }
+            out.push_str("];")
+        },
+        Tag.IntArray(xs) => {
+            out.push_str("IA{xs.len()}[")
+            for x in xs {
+                out.push_str("{x},")
+            }
+            out.push_str("];")
+        },
+        Tag.LongArray(xs) => {
+            out.push_str("LA{xs.len()}[")
+            for x in xs {
+                out.push_str("{x},")
+            }
+            out.push_str("];")
+        },
+        Tag.List(xs) => {
+            out.push_str("LS{xs.len()}[")
+            for x in xs {
+                encode_tag_canonical(x.copy(), mut out)
+            }
+            out.push_str("];")
+        },
+        Tag.Compound(m) => {
+            out.push_str("CP{m.len()}[")
+            for (k, v) in m {
+                out.push_str("K{k.len()}:{k}=")
+                encode_tag_canonical(v.copy(), mut out)
+            }
+            out.push_str("];")
+        },
+    }
+}
+
+fn tag_canonical(t: Tag) -> String {
+    var out = String()
+    encode_tag_canonical(t, mut out)
+    return out
+}
+
+fn tag_list_canonical(ts: List<Tag>) -> String {
+    var s = "TL{ts.len()}["
+    for i in 0..ts.len() {
+        s.push_str(tag_canonical(ts[i].copy()))
+    }
+    s.push_str("]")
+    return s
+}
+
+fn opt_tag_list_canonical(ts: List<Tag?>) -> String {
+    var s = "OL{ts.len()}["
+    for i in 0..ts.len() {
+        match ts[i] {
+            some(t) => s.push_str("some({tag_canonical(t.copy())});"),
+            none => s.push_str("none;"),
+        }
+    }
+    s.push_str("]")
+    return s
+}
+
+fn opt_tag_canonical(t: Tag?) -> String {
+    return match t {
+        some(v) => "some({tag_canonical(v)})",
+        none => String("none"),
+    }
+}
+
+fn event_source_tag(src: EventSource) -> String {
+    return "ES({src.id},{src.uuid},{src.owner},{src.spectator},{src.player},{src.careful},{src.dampens},{src.responsible},{src.living},{src.consumed},{src.removed})"
+}
+
+fn portal_process_tag(p: PortalProcess) -> String {
+    return "PP({p.x},{p.y},{p.z},{p.time},{p.inside},{p.end},{p.gateway})"
+}
+
+fn i32_list_tag(xs: List<i32>) -> String {
+    var s = "IL{xs.len()}["
+    for i in 0..xs.len() {
+        s.push_str("{xs[i]},")
+    }
+    s.push_str("]")
+    return s
+}
+
+fn acted_tag(a: Acted) -> String {
+    return match a {
+        Acted.Lit((x, y, z)) => "Lit({x},{y},{z})",
+        Acted.SensorStep(((x, y, z), (ex, ey, ez), src)) => "Sensor({x},{y},{z},{ex.to_bits()},{ey.to_bits()},{ez.to_bits()},{event_source_tag(src)})",
+        Acted.Shrieked(((x, y, z), (hi, lo))) => "Shriek({x},{y},{z},{hi},{lo})",
+        Acted.Pressed((x, y, z)) => "Press({x},{y},{z})",
+        Acted.Missing(s) => "Miss({len_str(s)})",
+        Acted.Event(v) => "Event({v})",
+        Acted.GameEventBy((name, (x, y, z), st, src)) => "GE({len_str(name)},{x.to_bits()},{y.to_bits()},{z.to_bits()},{st},{event_source_tag(src)})",
+        Acted.GameEventByRider((name, (x, y, z))) => "GER({len_str(name)},{x.to_bits()},{y.to_bits()},{z.to_bits()})",
+        Acted.Travel(tr) => "Travel({portal_process_tag(tr.portal)},{tr.x.to_bits()},{tr.y.to_bits()},{tr.z.to_bits()},{tr.width.to_bits()},{tr.height.to_bits()},{tr.fall.to_bits()},{tr.y_rot.to_bits()},{tr.x_rot.to_bits()},{tr.vx.to_bits()},{tr.vy.to_bits()},{tr.vz.to_bits()},{tr.goes},{tag_canonical(tr.saved)},{i32_list_tag(tr.riders)},{tr.centred},{tr.walks_on_snow},{tr.falling_block},{tr.stands_on_lava})",
+        Acted.Gateway(((x, y, z), (cx, cy, cz))) => "GW({x},{y},{z},{cx},{cy},{cz})",
+        Acted.Moved(gm) => "Moved({gm.id},{gm.x.to_bits()},{gm.y.to_bits()},{gm.z.to_bits()},{gm.vx.to_bits()},{gm.vy.to_bits()},{gm.vz.to_bits()},{gm.y_rot.to_bits()},{gm.x_rot.to_bits()},{gm.on_ground},{gm.told})",
+        Acted.OwnerInside(((x, y, z), (hi, lo))) => "OwnerIn({x},{y},{z},{hi},{lo})",
+        Acted.Doused((x, y, z)) => "Doused({x},{y},{z})",
+        Acted.Emptied(((x, y, z), stacks)) => "Emptied({x.to_bits()},{y.to_bits()},{z.to_bits()},{tag_list_canonical(stacks)})",
+        Acted.Dropped(((x, y, z), st)) => "Dropped({x.to_bits()},{y.to_bits()},{z.to_bits()},{tag_canonical(st)})",
+        Acted.ChestSpilled(((x, y, z), slots, table, seed)) => "Chest({x.to_bits()},{y.to_bits()},{z.to_bits()},{opt_tag_list_canonical(slots)},{opt_len_str(table)},{seed})",
+        Acted.Leashed(id) => "Leashed({id})",
+        Acted.Hopper((x, y, z)) => "Hopper({x},{y},{z})",
+        Acted.CartPull(((x, y, z), (cx, cy, cz))) => "CartPull({x},{y},{z},{cx.to_bits()},{cy.to_bits()},{cz.to_bits()})",
+        Acted.CartLoot((x, y, z)) => "CartLoot({x.to_bits()},{y.to_bits()},{z.to_bits()})",
+        Acted.CartTake((x, y, z)) => "CartTake({x.to_bits()},{y.to_bits()},{z.to_bits()})",
+        Acted.Shattered(((hi, lo), (x, y, z), silent, custom_name)) => "Shattered({hi},{lo},{x.to_bits()},{y.to_bits()},{z.to_bits()},{silent},{opt_tag_canonical(custom_name)})",
+        Acted.CartCommand => "CartCmd",
+        Acted.CartSpawner => "CartSpawn",
+        Acted.KnotLeft(id) => "KnotLeft({id})",
+        Acted.Dismount(id) => "Dismount({id})",
+        Acted.Check => "Check",
+        Acted.Redirected((id, owner)) => "Redirected({id},{owner})",
+        Acted.Destroyed(((x, y, z), drops, by_it)) => "Destroyed({x},{y},{z},{drops},{by_it})",
+        Acted.Snow((x, y, z)) => "Snow({x.to_bits()},{y.to_bits()},{z.to_bits()})",
+        Acted.Melted((x, y, z)) => "Melted({x},{y},{z})",
+        Acted.Met(ms) => {
+            var s = "Met({ms.len()}:"
+            for (pos, code) in ms {
+                s.push_str("{pos.x},{pos.y},{pos.z}:{code};")
+            }
+            s.push_str(")")
+            s
+        },
+        Acted.Honey(h) => match h {
+            some(((x, y, z), src)) => "Honey({x.to_bits()},{y.to_bits()},{z.to_bits()},{src})",
+            none => "Honey(none)",
+        },
+        Acted.Bubbles((x, y, z)) => "Bubbles({x},{y},{z})",
+        Acted.Plate(((x, y, z), src)) => "Plate({x},{y},{z},{event_source_tag(src)})",
+        Acted.Tripwire((x, y, z)) => "Trip({x},{y},{z})",
+        Acted.Dripleaf((x, y, z)) => "Drip({x},{y},{z})",
+        Acted.Rail((x, y, z)) => "Rail({x},{y},{z})",
+        Acted.Crits((x, y, z)) => "Crits({x.to_bits()},{y.to_bits()},{z.to_bits()})",
+        Acted.PassedFall((dist, mult, stal)) => "PassedFall({dist.to_bits()},{mult.to_bits()},{stal})",
+    }
+}
+
+fn test_acted_serializer_negative_controls() {
+    let base_src = EventSource { id: 7, uuid: some((1i64, 2i64)), owner: some((3i64, 4i64)), spectator: false, player: false, careful: false, dampens: false, responsible: some((5i64, 6i64)), living: false, consumed: false, removed: false }
+    let damp_src = EventSource { id: 7, uuid: some((1i64, 2i64)), owner: some((3i64, 4i64)), spectator: false, player: false, careful: false, dampens: true, responsible: some((5i64, 6i64)), living: false, consumed: false, removed: false }
+    let careful_src = EventSource { id: 7, uuid: some((1i64, 2i64)), owner: some((3i64, 4i64)), spectator: false, player: false, careful: true, dampens: false, responsible: some((5i64, 6i64)), living: false, consumed: false, removed: false }
+    let owner_src = EventSource { id: 7, uuid: some((1i64, 2i64)), owner: some((9i64, 4i64)), spectator: false, player: false, careful: false, dampens: false, responsible: some((5i64, 6i64)), living: false, consumed: false, removed: false }
+    let resp_src = EventSource { id: 7, uuid: some((1i64, 2i64)), owner: some((3i64, 4i64)), spectator: false, player: false, careful: false, dampens: false, responsible: none, living: false, consumed: false, removed: false }
+    check(acted_tag(Acted.GameEventBy((String("step"), (1.0, 2.0, 3.0), none, base_src))) != acted_tag(Acted.GameEventBy((String("step"), (1.0, 2.0, 3.0), none, damp_src))), "negative control: EventSource.dampens must affect GameEventBy tag")
+    check(acted_tag(Acted.SensorStep(((1, 2, 3), (1.0, 2.0, 3.0), base_src))) != acted_tag(Acted.SensorStep(((1, 2, 3), (1.0, 2.0, 3.0), careful_src))), "negative control: EventSource.careful must affect SensorStep tag")
+    check(acted_tag(Acted.Plate(((1, 2, 3), base_src))) != acted_tag(Acted.Plate(((1, 2, 3), owner_src))), "negative control: EventSource.owner must affect Plate tag")
+    check(acted_tag(Acted.Plate(((1, 2, 3), base_src))) != acted_tag(Acted.Plate(((1, 2, 3), resp_src))), "negative control: EventSource.responsible must affect Plate tag")
+    // Canonical NBT delimiter-collision negative control:
+    // {Tags:["a), Str(b"],id:"minecraft:bee"} vs {Tags:["a","b"],id:"minecraft:bee"} must never collide.
+    var m1 = JavaHashMap<String, Tag>()
+    m1.insert(String("Tags"), Tag.List([Tag.Str(String("a), Str(b"))]))
+    m1.insert(String("id"), Tag.Str(String("minecraft:bee")))
+    var m2 = JavaHashMap<String, Tag>()
+    m2.insert(String("Tags"), Tag.List([Tag.Str(String("a")), Tag.Str(String("b"))]))
+    m2.insert(String("id"), Tag.Str(String("minecraft:bee")))
+    let t1 = Tag.Compound(m1)
+    let t2 = Tag.Compound(m2)
+    check(not t1.java_equals(t2), "negative control setup: t1 and t2 must not be java_equals")
+    check(acted_tag(Acted.Dropped(((1.0, 2.0, 3.0), t1))) != acted_tag(Acted.Dropped(((1.0, 2.0, 3.0), t2))), "negative control: canonical NBT encoding must distinguish delimiter-spoofing string lists")
+
+    var tag_a = JavaHashMap<String, Tag>()
+    tag_a.insert(String("id"), Tag.Str(String("minecraft:item")))
+    var tag_b = JavaHashMap<String, Tag>()
+    tag_b.insert(String("id"), Tag.Str(String("minecraft:tnt")))
+    let tr_base = Travel { portal: PortalProcess { x: 1, y: 2, z: 3, time: 10, inside: true, end: false, gateway: false }, x: 1.5, y: 2.5, z: 3.5, width: 0.25f32, height: 0.25f32, fall: 1.25, y_rot: 10.0f32, x_rot: 5.0f32, vx: 0.1, vy: 0.2, vz: 0.3, goes: true, saved: Tag.Compound(tag_a.copy()), riders: [11] }
+    let tr_saved = Travel { portal: PortalProcess { x: 1, y: 2, z: 3, time: 10, inside: true, end: false, gateway: false }, x: 1.5, y: 2.5, z: 3.5, width: 0.25f32, height: 0.25f32, fall: 1.25, y_rot: 10.0f32, x_rot: 5.0f32, vx: 0.1, vy: 0.2, vz: 0.3, goes: true, saved: Tag.Compound(tag_b), riders: [11] }
+    let tr_fall = Travel { portal: PortalProcess { x: 1, y: 2, z: 3, time: 10, inside: true, end: false, gateway: false }, x: 1.5, y: 2.5, z: 3.5, width: 0.25f32, height: 0.25f32, fall: 2.5, y_rot: 10.0f32, x_rot: 5.0f32, vx: 0.1, vy: 0.2, vz: 0.3, goes: true, saved: Tag.Compound(tag_a.copy()), riders: [11] }
+    let tr_riders = Travel { portal: PortalProcess { x: 1, y: 2, z: 3, time: 10, inside: true, end: false, gateway: false }, x: 1.5, y: 2.5, z: 3.5, width: 0.25f32, height: 0.25f32, fall: 1.25, y_rot: 10.0f32, x_rot: 5.0f32, vx: 0.1, vy: 0.2, vz: 0.3, goes: true, saved: Tag.Compound(tag_a.copy()), riders: [11, 12] }
+    let tr_time = Travel { portal: PortalProcess { x: 1, y: 2, z: 3, time: 11, inside: true, end: false, gateway: false }, x: 1.5, y: 2.5, z: 3.5, width: 0.25f32, height: 0.25f32, fall: 1.25, y_rot: 10.0f32, x_rot: 5.0f32, vx: 0.1, vy: 0.2, vz: 0.3, goes: true, saved: Tag.Compound(tag_a), riders: [11] }
+    check(acted_tag(Acted.Travel(tr_base.copy())) != acted_tag(Acted.Travel(tr_saved)), "negative control: Travel.saved must affect Travel tag")
+    check(acted_tag(Acted.Travel(tr_base.copy())) != acted_tag(Acted.Travel(tr_fall)), "negative control: Travel.fall must affect Travel tag")
+    check(acted_tag(Acted.Travel(tr_base.copy())) != acted_tag(Acted.Travel(tr_riders)), "negative control: Travel.riders must affect Travel tag")
+    check(acted_tag(Acted.Travel(tr_base)) != acted_tag(Acted.Travel(tr_time)), "negative control: Travel.portal.time must affect Travel tag")
+}
+
+fn acted_equal(a: List<Acted>, aa: List<usize>, b: List<Acted>, ba: List<usize>) -> bool {
+    if a.len() != b.len() or aa != ba {
+        return false
+    }
+    for i in 0..a.len() {
+        if acted_tag(a[i]) != acted_tag(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn assert_body_exact(label: str, tick: i32, opt: Body, refb: Body) {
+    check(opt.x.to_bits() == refb.x.to_bits(), "{label} t={tick}: x mismatch {opt.x} vs {refb.x}")
+    check(opt.y.to_bits() == refb.y.to_bits(), "{label} t={tick}: y mismatch {opt.y} vs {refb.y}")
+    check(opt.z.to_bits() == refb.z.to_bits(), "{label} t={tick}: z mismatch {opt.z} vs {refb.z}")
+    check(opt.vx.to_bits() == refb.vx.to_bits(), "{label} t={tick}: vx mismatch {opt.vx} vs {refb.vx}")
+    check(opt.vy.to_bits() == refb.vy.to_bits(), "{label} t={tick}: vy mismatch {opt.vy} vs {refb.vy}")
+    check(opt.vz.to_bits() == refb.vz.to_bits(), "{label} t={tick}: vz mismatch {opt.vz} vs {refb.vz}")
+    check(opt.on_ground == refb.on_ground, "{label} t={tick}: on_ground mismatch")
+    check(opt.horizontal_collision == refb.horizontal_collision, "{label} t={tick}: horizontal_collision mismatch")
+    check(opt.vertical_collision == refb.vertical_collision, "{label} t={tick}: vertical_collision mismatch")
+    check(opt.vertical_below == refb.vertical_below, "{label} t={tick}: vertical_below mismatch")
+    check(opt.support == refb.support, "{label} t={tick}: support mismatch {opt.support} vs {refb.support}")
+    check(opt.no_blocks == refb.no_blocks, "{label} t={tick}: no_blocks mismatch")
+    check(opt.fall.to_bits() == refb.fall.to_bits(), "{label} t={tick}: fall mismatch")
+    check(opt.water.to_bits() == refb.water.to_bits(), "{label} t={tick}: water height mismatch")
+    check(opt.lava.to_bits() == refb.lava.to_bits(), "{label} t={tick}: lava height mismatch")
+    check(opt.in_water == refb.in_water, "{label} t={tick}: in_water mismatch")
+    check(opt.water_eyes == refb.water_eyes, "{label} t={tick}: water_eyes mismatch")
+    check(opt.lava_eyes == refb.lava_eyes, "{label} t={tick}: lava_eyes mismatch")
+    check(opt.fire == refb.fire, "{label} t={tick}: fire mismatch {opt.fire} vs {refb.fire}")
+    check(opt.no_physics == refb.no_physics, "{label} t={tick}: no_physics mismatch")
+    check(opt.removed == refb.removed, "{label} t={tick}: removed mismatch")
+    check(opt.portal_cooldown == refb.portal_cooldown, "{label} t={tick}: portal_cooldown mismatch")
+    check(opt.precise == refb.precise, "{label} t={tick}: precise mismatch")
+    check(opt.stuck.0.to_bits() == refb.stuck.0.to_bits() and opt.stuck.1.to_bits() == refb.stuck.1.to_bits() and opt.stuck.2.to_bits() == refb.stuck.2.to_bits(), "{label} t={tick}: stuck mismatch")
+}
+
+fn check_tnt_scenario(label: str, f: Facts, m: MovementStates, t: BodyFacts, w: TestWorld, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, fuse: i32, fast_lava: bool, silent: bool, ticks: i32) {
+    let tnt_s = state_of(f, "minecraft:tnt")
+    var opt = PrimedTnt.primed(10, 7777, x, y, z, 0.37, none, tnt_s, tnt_tag())
+    var refp = PrimedTnt.primed(10, 7777, x, y, z, 0.37, none, tnt_s, tnt_tag())
+    opt.body.vx = vx
+    opt.body.vy = vy
+    opt.body.vz = vz
+    refp.body.vx = vx
+    refp.body.vy = vy
+    refp.body.vz = vz
+    opt.set_fuse(fuse)
+    refp.set_fuse(fuse)
+    if silent {
+        opt.data.set(SILENT, Value.Bool(true))
+        refp.data.set(SILENT, Value.Bool(true))
+        opt.body.extras.insert(String("Silent"), Tag.Byte(1i8))
+        refp.body.extras.insert(String("Silent"), Tag.Byte(1i8))
+    }
+    var opt_sounds = List<EntitySound>()
+    var ref_sounds = List<EntitySound>()
+    for tick in 0..ticks {
+        let o_boom = opt.tick(f, m, t, w, fast_lava, mut opt_sounds)
+        let r_boom = ref_tnt_tick(mut refp, f, m, t, w, fast_lava, mut ref_sounds)
+        check(o_boom == r_boom, "{label} t={tick}: explode flag mismatch")
+        check(opt.fuse() == refp.fuse(), "{label} t={tick}: fuse mismatch")
+        check(opt.used_portal == refp.used_portal, "{label} t={tick}: used_portal mismatch")
+        assert_body_exact(label, tick, opt.body, refp.body)
+        check(acted_equal(opt.acted, opt.acted_after, refp.acted, refp.acted_after), "{label} t={tick}: acted mismatch")
+        check(sounds_equal(opt_sounds, ref_sounds), "{label} t={tick}: sounds mismatch ({opt_sounds.len()} vs {ref_sounds.len()})")
+        if o_boom {
+            break
+        }
+    }
+    let rng_opt = opt.body.random.next_long()
+    let rng_ref = refp.body.random.next_long()
+    check(rng_opt == rng_ref, "{label}: RNG state diverged ({rng_opt} vs {rng_ref})")
+}
+
+fn check_item_scenario(label: str, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, w: TestWorld, item_id: str, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, fast_lava: bool, silent: bool, init_fire: i32, ticks: i32) {
+    let items = TestWearing {}
+    var opt = ItemEntity.moving(20, 9999, x, y, z, item_stack(item_id, 3), vx, vy, vz)
+    var refi = ItemEntity.moving(20, 9999, x, y, z, item_stack(item_id, 3), vx, vy, vz)
+    opt.body.fire = init_fire
+    refi.body.fire = init_fire
+    if silent {
+        opt.body.extras.insert(String("Silent"), Tag.Byte(1i8))
+        refi.body.extras.insert(String("Silent"), Tag.Byte(1i8))
+    }
+    var opt_sounds = List<EntitySound>()
+    var ref_sounds = List<EntitySound>()
+    for tick in 0..ticks {
+        opt.tick_moving(f, m, t, types, items, w, -64, fast_lava, mut opt_sounds)
+        opt.tick_after(f, t, w, fast_lava, mut opt_sounds)
+        ref_item_tick(mut refi, f, m, t, types, items, w, -64, fast_lava, mut ref_sounds)
+        assert_body_exact(label, tick, opt.body, refi.body)
+        check(opt.health == refi.health, "{label} t={tick}: health mismatch {opt.health} vs {refi.health}")
+        check(opt.age == refi.age, "{label} t={tick}: age mismatch")
+        check(opt.flags == refi.flags, "{label} t={tick}: flags mismatch")
+        check(opt.merge_due == refi.merge_due, "{label} t={tick}: merge_due mismatch")
+        check(acted_equal(opt.acted, opt.acted_after, refi.acted, refi.acted_after), "{label} t={tick}: acted mismatch")
+        check(sounds_equal(opt_sounds, ref_sounds), "{label} t={tick}: sounds mismatch ({opt_sounds.len()} vs {ref_sounds.len()})")
+        if opt.body.removed {
+            break
+        }
+    }
+    let rng_opt = opt.body.random.next_long()
+    let rng_ref = refi.body.random.next_long()
+    check(rng_opt == rng_ref, "{label}: RNG state diverged ({rng_opt} vs {rng_ref})")
+}
+
+fn check_direct_primitives(f: Facts, m: MovementStates, t: BodyFacts) {
+    let stone = state_of(f, "minecraft:stone")
+    let slab_bot = with_name(f, state_of(f, "minecraft:oak_slab"), "type", "bottom")
+    let slab_top = with_name(f, state_of(f, "minecraft:oak_slab"), "type", "top")
+    let stair = with_name(f, state_of(f, "minecraft:oak_stairs"), "facing", "east")
+    let fence = state_of(f, "minecraft:oak_fence")
+    let wall = state_of(f, "minecraft:cobblestone_wall")
+    let bamboo = state_of(f, "minecraft:bamboo")
+    let scaff = state_of(f, "minecraft:scaffolding")
+    let psnow = state_of(f, "minecraft:powder_snow")
+    let shulker = with_name(f, state_of(f, "minecraft:shulker_box"), "facing", "up")
+    let lava = with_int(f, state_of(f, "minecraft:lava"), "level", 0)
+    let mpiston = state_of(f, "minecraft:moving_piston")
+
+    // World with >32 unit blocks (tests unit promotion past 32!), slabs, stairs, fences, bamboo, shulker, lava, piston.
+    var w = TestWorld { floor_y: 0, floor_state: stone, min_cx: -1, max_cx: 1, min_cz: -1, max_cz: 1 }
+    w.fill(-3, 1, -3, 3, 2, 3, stone)
+    w.fill(-1, 1, -1, 1, 2, 1, 0u32)
+    w.set(0, 1, 1, slab_bot)
+    w.set(1, 1, 0, slab_top)
+    w.set(-1, 1, 0, stair)
+    w.set(0, 1, -1, fence)
+    w.set(1, 1, 1, wall)
+    w.set(4, 1, 4, bamboo)
+    w.set(5, 1, 4, scaff)
+    w.set(6, 1, 4, psnow)
+    w.set(7, 1, 4, shulker)
+    w.shulkers.insert(key(7, 1, 4), 0.5f32)
+    w.set(8, 1, 4, shulker)
+    w.set(9, 1, 4, lava)
+    w.has_mov = true
+    w.set(10, 1, 4, mpiston)
+    w.moving_pieces.insert(key(10, 1, 4), [(stone, 0.25, 0.0, 0.0)])
+
+    let boxes: List<Aabb> = [
+        Aabb.of(0.01, 1.5, 0.01, 0.99, 2.48, 0.99),
+        Aabb.of(-0.4, 3.0, -0.4, 0.58, 3.98, 0.58),
+        Aabb.of(4.1, 1.0, 4.1, 5.08, 1.98, 5.08),
+        Aabb.of(6.8, 1.0, 3.8, 7.78, 1.98, 4.78),
+        Aabb.of(9.1, 1.6, 4.1, 10.08, 2.58, 5.08),
+        Aabb.of(15.6, 1.0, 15.6, 16.58, 1.98, 16.58),
+    ]
+    let deltas: List<(f64, f64, f64)> = [
+        (0.0, -0.8, 0.0),
+        (4.8, -3.5, -4.2),
+        (-4.5, 2.1, 4.9),
+        (0.00000005, -0.00000005, 0.3),
+        (1.5, -1.2, 0.4),
+        (-1.2, 0.0, -1.5),
+    ]
+    var tested = 0
+    for b in boxes {
+        for (dx, dy, dz) in deltas {
+            for stands_lava in [false, true] {
+                let mover = Mover { y: b.min_y, fall: 0.0, stands_on_lava: stands_lava }
+                let area = swept(b, dx, dy, dz)
+                let (ox, oy, oz) = m.collide_move_direct(f, w, b, area, dx, dy, dz, mover)
+                let c = m.colliders(f, w, area, mover)
+                let (rx, ry, rz) = collide_with(c, b, dx, dy, dz)
+                check(ox.to_bits() == rx.to_bits() and oy.to_bits() == ry.to_bits() and oz.to_bits() == rz.to_bits(), "collide_move_direct mismatch on case {tested}: ({ox},{oy},{oz}) vs ({rx},{ry},{rz})")
+                let sup_opt = m.supporting_at(f, w, area, (b.min_x + b.max_x) * 0.5, b.min_y, (b.min_z + b.max_z) * 0.5, mover)
+                let sup_ref = ref_nearest_at(f, m, w, area, (b.min_x + b.max_x) * 0.5, b.min_y, (b.min_z + b.max_z) * 0.5, mover)
+                check(sup_opt == sup_ref, "supporting_at mismatch on case {tested}: {sup_opt} vs {sup_ref}")
+                let hc_opt = m.has_collider(f, w, area, mover)
+                let hc_ref = not c.is_empty()
+                check(hc_opt == hc_ref, "has_collider mismatch on case {tested}: {hc_opt} vs {hc_ref}")
+                tested += 1
+            }
+        }
+    }
+
+    // Verify inside_told_for + touch_block_with + PlainSkip step-flush parity on Stone->Water->Stone->Fire
+    // and >16 plain blocks before Water->Stone->Fire!
+    var iw = TestWorld {}
+    let water = state_of(f, "minecraft:water")
+    let fire = state_of(f, "minecraft:fire")
+    let grass = state_of(f, "minecraft:short_grass")
+    iw.set(0, 1, 0, stone)
+    iw.set(0, 2, 0, water)
+    iw.set(1, 1, 0, fire)
+    for k in 0..20 {
+        iw.set(k + 5, 1, 0, grass)
+    }
+    iw.set(25, 1, 0, water)
+    iw.set(25, 2, 0, stone)
+    iw.set(26, 2, 0, fire)
+    let move_sets: List<List<Movement>> = [
+        [
+            Movement { from: (0.5, 1.0, 0.5), to: (0.5, 2.0, 0.5), asked: some((0.0, 1.0, 0.0)) },
+            Movement { from: (0.5, 1.0, 0.5), to: (1.5, 1.0, 0.5), asked: some((1.0, 0.0, 0.0)) },
+        ],
+        [
+            Movement { from: (5.5, 1.0, 0.5), to: (25.5, 1.0, 0.5), asked: some((20.0, 0.0, 0.0)) },
+            Movement { from: (25.5, 1.0, 0.5), to: (26.5, 2.0, 0.5), asked: some((1.0, 1.0, 0.0)) },
+        ],
+    ]
+    for mvs in move_sets {
+        for dbg in [false, true] {
+            let (opt_in, opt_told) = inside_told_for(f, t.inside, iw, mvs, 0.98f32, 0.98f32, 0.0, dbg)
+            let (ref_in, ref_told) = inside_told(f, iw, mvs, 0.98f32, 0.98f32, 0.0, dbg)
+            check(opt_told.met == ref_told.met, "inside_told_for debug met mismatch (dbg={dbg})")
+            var co = Collector()
+            var cr = Collector()
+            for i in opt_in {
+                if i.block {
+                    co.advance(i.step)
+                    _ = touch_block_with(f, t.inside, i, mut co, false, false, false, 1.0)
+                }
+                if i.fluid {
+                    co.advance(i.step)
+                    fluid_effects(f, i, mut co)
+                }
+            }
+            for i in ref_in {
+                if i.block {
+                    cr.advance(i.step)
+                    _ = touch_block(f, i, mut cr, false, false, false, 1.0)
+                }
+                if i.fluid {
+                    cr.advance(i.step)
+                    fluid_effects(f, i, mut cr)
+                }
+            }
+            let eo = co.finish()
+            let er = cr.finish()
+            check(eo.len() == er.len(), "inside Collector effect count mismatch: {eo.len()} vs {er.len()}")
+            for idx in 0..eo.len() {
+                check(effect_tag(eo[idx]) == effect_tag(er[idx]), "inside Collector effect[{idx}] mismatch")
+            }
+        }
+    }
+
+    // Verify touch_block_with == touch_block across EVERY block default state in vanilla 26.4!
+    for b in 0..f.block_count {
+        let st = f.default_state(b)
+        let i = Inside { x: 1, y: 2, z: 3, state: st, step: 0, block: true, fluid: false, precise: true, cursor: (1, 2, 3) }
+        for alive in [false, true] {
+            for item in [false, true] {
+                var c1 = Collector()
+                var c2 = Collector()
+                let t1 = touch_block_with(f, t.inside, i, mut c1, alive, item, true, 2.8)
+                let t2 = touch_block(f, i, mut c2, alive, item, true, 2.8)
+                check(touched_tag(t1) == touched_tag(t2), "touch_block_with mismatch on block {f.codec.blocks.name(b)}")
+                let e1 = c1.finish()
+                let e2 = c2.finish()
+                check(e1.len() == e2.len(), "touch_block_with collector len mismatch on block {f.codec.blocks.name(b)}")
+            }
+        }
+    }
+    println("primitives: {tested} sweep/support/has_collider cases + all {f.block_count} blocks + multi-stretch Collector parity ok")
+}
+
+fn effect_tag(e: BlockEffect) -> String {
+    return match e {
+        BlockEffect.Apply(k) => "Apply({k})",
+        BlockEffect.InFire(a) => "InFire({a.to_bits()})",
+        BlockEffect.LavaHurt => "LavaHurt",
+        BlockEffect.Doused((x, y, z)) => "Doused({x},{y},{z})",
+        BlockEffect.Melted((x, y, z)) => "Melted({x},{y},{z})",
+    }
+}
+
+fn touched_tag(t: Touched) -> String {
+    return match t {
+        Touched.Nothing => "Nothing",
+        Touched.Campfire(a) => "Campfire({a.to_bits()})",
+        Touched.Cactus => "Cactus",
+        Touched.Button((x, y, z)) => "Button({x},{y},{z})",
+        Touched.Plate((x, y, z)) => "Plate({x},{y},{z})",
+        Touched.Tripwire((x, y, z)) => "Tripwire({x},{y},{z})",
+        Touched.Dripleaf((x, y, z)) => "Dripleaf({x},{y},{z})",
+        Touched.Rail((x, y, z)) => "Rail({x},{y},{z})",
+        Touched.Hopper((x, y, z)) => "Hopper({x},{y},{z})",
+        Touched.Portal((x, y, z)) => "Portal({x},{y},{z})",
+        Touched.EndPortal((x, y, z)) => "EndPortal({x},{y},{z})",
+        Touched.Gateway(((x, y, z), (cx, cy, cz))) => "Gateway({x},{y},{z},{cx},{cy},{cz})",
+        Touched.Web => "Web",
+        Touched.Berry(a) => "Berry({a})",
+        Touched.WitherRose => "WitherRose",
+        Touched.PowderSnow((x, y, z)) => "PowderSnow({x},{y},{z})",
+        Touched.Honey((x, y, z)) => "Honey({x},{y},{z})",
+        Touched.Bubble((d, (x, y, z))) => "Bubble({d},{x},{y},{z})",
+        Touched.Crop((x, y, z)) => "Crop({x},{y},{z})",
+        Touched.Eyeblossom(s) => "Eyeblossom({s})",
+        Touched.LilyPad((x, y, z)) => "LilyPad({x},{y},{z})",
+        Touched.Frogspawn((x, y, z)) => "Frogspawn({x},{y},{z})",
+        Touched.Missing(s) => "Missing({s})",
+    }
+}
+
+pub fn main() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks_i = r.find_builtin(String("block")) ?? panic("no blocks")
+    let fluids_i = r.find_builtin(String("fluid")) ?? panic("no fluids")
+    let f = match Facts.new(r.builtin[blocks_i].copy(), r.builtin[fluids_i].copy(), BlockStates.new([1], [1], 1)) {
+        ok(made) => made,
+        err(e) => panic("the block facts: {e}"),
+    }
+    let m = MovementStates.new(f)
+    let t = BodyFacts.new(f)
+    let types = DamageTypes.vanilla()
+
+    check_direct_primitives(f, m, t)
+
+    let stone = state_of(f, "minecraft:stone")
+    let dirt = state_of(f, "minecraft:dirt")
+    let ice = state_of(f, "minecraft:blue_ice")
+    let soul_sand = state_of(f, "minecraft:soul_sand")
+    let slime = state_of(f, "minecraft:slime_block")
+    let slab_bot = with_name(f, state_of(f, "minecraft:oak_slab"), "type", "bottom")
+    let slab_wet = with_bool(f, slab_bot, "waterlogged", true)
+    let stair = with_name(f, state_of(f, "minecraft:oak_stairs"), "facing", "north")
+    let fence = state_of(f, "minecraft:oak_fence")
+    let cobweb = state_of(f, "minecraft:cobweb")
+    let honey = state_of(f, "minecraft:honey_block")
+    let water_src = with_int(f, state_of(f, "minecraft:water"), "level", 0)
+    let water_flow1 = with_int(f, state_of(f, "minecraft:water"), "level", 1)
+    let water_flow4 = with_int(f, state_of(f, "minecraft:water"), "level", 4)
+    let lava_src = with_int(f, state_of(f, "minecraft:lava"), "level", 0)
+    let lava_flow = with_int(f, state_of(f, "minecraft:lava"), "level", 2)
+    let nether_portal = state_of(f, "minecraft:nether_portal")
+    let end_portal = state_of(f, "minecraft:end_portal")
+    let end_gateway = state_of(f, "minecraft:end_gateway")
+    let fire = state_of(f, "minecraft:fire")
+    let soul_fire = state_of(f, "minecraft:soul_fire")
+    let bubble_up = with_bool(f, state_of(f, "minecraft:bubble_column"), "drag", false)
+    let bubble_down = with_bool(f, state_of(f, "minecraft:bubble_column"), "drag", true)
+    let psnow = state_of(f, "minecraft:powder_snow")
+    let water_cauldron = with_int(f, state_of(f, "minecraft:water_cauldron"), "level", 3)
+    let lava_cauldron = state_of(f, "minecraft:lava_cauldron")
+
+    // 1. Open air
+    let w_air = TestWorld {}
+    check_tnt_scenario("tnt_air", f, m, t, w_air, 0.5, 40.0, 0.5, 0.3, 0.5, -0.4, 80, false, false, 60)
+    check_item_scenario("item_air", f, m, t, types, w_air, "minecraft:stone", 0.5, 40.0, 0.5, 0.3, 0.5, -0.4, false, false, 0, 60)
+
+    // 2. Full blocks (stone, dirt, ice, soul sand, slime)
+    var w_full = TestWorld { floor_y: 0, floor_state: stone }
+    w_full.set(2, 0, 0, ice)
+    w_full.set(3, 0, 0, soul_sand)
+    w_full.set(4, 0, 0, slime)
+    w_full.set(1, 0, 0, dirt)
+    check_tnt_scenario("tnt_full", f, m, t, w_full, 0.5, 4.0, 0.5, 0.25, 0.1, 0.02, 80, false, false, 80)
+    check_item_scenario("item_full", f, m, t, types, w_full, "minecraft:stone", 0.5, 4.0, 0.5, 0.25, 0.1, 0.02, false, false, 0, 80)
+    check_tnt_scenario("tnt_slime", f, m, t, w_full, 4.5, 5.0, 0.5, 0.0, -0.5, 0.0, 80, false, false, 50)
+
+    // 3. Slabs & waterlogged slabs
+    var w_slab = TestWorld { floor_y: 0, floor_state: stone }
+    w_slab.fill(-2, 1, -2, 2, 1, 2, slab_bot)
+    w_slab.set(2, 1, 0, slab_wet)
+    check_tnt_scenario("tnt_slab", f, m, t, w_slab, 0.5, 4.0, 0.5, 0.18, 0.0, 0.05, 80, false, false, 60)
+    check_item_scenario("item_slab", f, m, t, types, w_slab, "minecraft:stone", 0.5, 4.0, 0.5, 0.18, 0.0, 0.05, false, false, 0, 60)
+
+    // 4. Stairs
+    var w_stair = TestWorld { floor_y: 0, floor_state: stone }
+    w_stair.fill(-2, 1, -2, 2, 1, 2, stair)
+    check_tnt_scenario("tnt_stair", f, m, t, w_stair, 0.5, 3.5, 0.5, 0.15, -0.1, -0.2, 80, false, false, 60)
+    check_item_scenario("item_stair", f, m, t, types, w_stair, "minecraft:stone", 0.5, 3.5, 0.5, 0.15, -0.1, -0.2, false, false, 0, 60)
+
+    // 5. Fences (tall 1.5 hitbox extending above block!)
+    var w_fence = TestWorld { floor_y: 0, floor_state: stone }
+    w_fence.fill(-1, 1, -1, 1, 1, 1, fence)
+    check_tnt_scenario("tnt_fence", f, m, t, w_fence, 0.5, 3.2, 0.5, 0.2, -0.2, 0.12, 80, false, false, 60)
+    check_item_scenario("item_fence", f, m, t, types, w_fence, "minecraft:stone", 0.5, 3.2, 0.5, 0.2, -0.2, 0.12, false, false, 0, 60)
+
+    // 6. Cobwebs
+    var w_web = TestWorld { floor_y: 0, floor_state: stone }
+    w_web.fill(-1, 1, -1, 1, 3, 1, cobweb)
+    check_tnt_scenario("tnt_web", f, m, t, w_web, 0.5, 3.5, 0.5, 0.4, -0.2, -0.3, 80, false, false, 50)
+    check_item_scenario("item_web", f, m, t, types, w_web, "minecraft:stone", 0.5, 3.5, 0.5, 0.4, -0.2, -0.3, false, false, 0, 50)
+
+    // 7. Honey (sliding & fallOn)
+    var w_honey = TestWorld { floor_y: 0, floor_state: stone }
+    w_honey.fill(1, 1, 0, 1, 5, 0, honey)
+    w_honey.set(0, 0, 0, honey)
+    check_tnt_scenario("tnt_honey", f, m, t, w_honey, 0.5, 5.2, 0.5, 0.05, -0.4, 0.0, 80, false, false, 60)
+    check_tnt_scenario("tnt_honey_silent", f, m, t, w_honey, 0.5, 5.2, 0.5, 0.05, -0.4, 0.0, 80, false, true, 60)
+    check_item_scenario("item_honey", f, m, t, types, w_honey, "minecraft:stone", 0.5, 5.2, 0.5, 0.05, -0.4, 0.0, false, false, 0, 60)
+
+    // 8. Still & flowing water
+    var w_water = TestWorld { floor_y: 0, floor_state: stone }
+    w_water.fill(-2, 1, -2, 0, 3, 2, water_src)
+    w_water.fill(1, 1, -2, 2, 2, 2, water_flow1)
+    w_water.fill(3, 1, -2, 4, 2, 2, water_flow4)
+    check_tnt_scenario("tnt_water", f, m, t, w_water, 0.5, 4.5, 0.5, 0.3, -0.3, 0.1, 80, false, false, 60)
+    check_tnt_scenario("tnt_water_silent", f, m, t, w_water, 0.5, 4.5, 0.5, 0.3, -0.3, 0.1, 80, false, true, 60)
+    check_item_scenario("item_water", f, m, t, types, w_water, "minecraft:stone", 0.5, 4.5, 0.5, 0.3, -0.3, 0.1, false, false, 0, 60)
+
+    // 9. Lava (normal & fast_lava, regular item & netherite)
+    var w_lava = TestWorld { floor_y: 0, floor_state: stone }
+    w_lava.fill(-1, 1, -1, 1, 2, 1, lava_src)
+    w_lava.fill(2, 1, -1, 3, 2, 1, lava_flow)
+    check_tnt_scenario("tnt_lava_slow", f, m, t, w_lava, 0.5, 3.5, 0.5, 0.25, -0.2, 0.0, 80, false, false, 50)
+    check_tnt_scenario("tnt_lava_fast", f, m, t, w_lava, 0.5, 3.5, 0.5, 0.25, -0.2, 0.0, 80, true, false, 50)
+    check_item_scenario("item_lava_burn", f, m, t, types, w_lava, "minecraft:stone", 0.5, 3.2, 0.5, 0.2, -0.2, 0.0, false, false, 0, 40)
+    check_item_scenario("item_lava_netherite", f, m, t, types, w_lava, "minecraft:netherite_ingot", 0.5, 3.2, 0.5, 0.2, -0.2, 0.0, true, false, 0, 40)
+
+    // 10. Portals (nether portal, end portal, end gateway)
+    var w_nether = TestWorld { floor_y: 0, floor_state: stone }
+    w_nether.fill(0, 1, 0, 0, 3, 0, nether_portal)
+    check_tnt_scenario("tnt_nether_portal", f, m, t, w_nether, 0.5, 2.0, 0.5, 0.0, 0.0, 0.0, 80, false, false, 20)
+    check_item_scenario("item_nether_portal", f, m, t, types, w_nether, "minecraft:stone", 0.5, 2.0, 0.5, 0.0, 0.0, 0.0, false, false, 0, 20)
+
+    var w_end = TestWorld { floor_y: 0, floor_state: stone, end_within: true }
+    w_end.set(0, 1, 0, end_portal)
+    check_tnt_scenario("tnt_end_portal", f, m, t, w_end, 0.5, 1.5, 0.5, 0.0, -0.1, 0.0, 80, false, false, 20)
+    check_item_scenario("item_end_portal", f, m, t, types, w_end, "minecraft:stone", 0.5, 1.5, 0.5, 0.0, -0.1, 0.0, false, false, 0, 20)
+
+    var w_gw = TestWorld { floor_y: 0, floor_state: stone, gateways_open: true }
+    w_gw.set(0, 1, 0, end_gateway)
+    check_tnt_scenario("tnt_gateway", f, m, t, w_gw, 0.5, 1.5, 0.5, 0.0, -0.1, 0.0, 80, false, false, 20)
+    check_item_scenario("item_gateway", f, m, t, types, w_gw, "minecraft:stone", 0.5, 1.5, 0.5, 0.0, -0.1, 0.0, false, false, 0, 20)
+
+    // 11. Fire, soul fire, powder snow, cauldrons, rain extinguish
+    var w_fire = TestWorld { floor_y: 0, floor_state: stone, raining: false }
+    w_fire.set(0, 1, 0, fire)
+    w_fire.set(1, 1, 0, soul_fire)
+    w_fire.set(2, 1, 0, water_cauldron)
+    w_fire.set(3, 1, 0, lava_cauldron)
+    w_fire.set(4, 1, 0, psnow)
+    check_tnt_scenario("tnt_fire", f, m, t, w_fire, 0.5, 1.2, 0.5, 0.22, 0.0, 0.0, 80, false, false, 40)
+    check_item_scenario("item_fire", f, m, t, types, w_fire, "minecraft:stone", 0.5, 1.2, 0.5, 0.22, 0.0, 0.0, false, false, 0, 40)
+    check_item_scenario("item_fire_silent", f, m, t, types, w_fire, "minecraft:stone", 0.5, 1.2, 0.5, 0.22, 0.0, 0.0, false, true, 100, 40)
+
+    // 12. Bubble columns (up & down, open above & closed above)
+    var w_bub = TestWorld { floor_y: 0, floor_state: stone }
+    w_bub.fill(0, 1, 0, 0, 3, 0, bubble_up)
+    w_bub.fill(2, 1, 0, 2, 3, 0, bubble_down)
+    w_bub.set(2, 4, 0, water_src)
+    check_tnt_scenario("tnt_bubble_up", f, m, t, w_bub, 0.5, 2.0, 0.5, 0.0, 0.0, 0.0, 80, false, false, 40)
+    check_tnt_scenario("tnt_bubble_down", f, m, t, w_bub, 2.5, 2.5, 0.5, 0.0, 0.0, 0.0, 80, false, false, 40)
+    check_item_scenario("item_bubble_up", f, m, t, types, w_bub, "minecraft:stone", 0.5, 2.0, 0.5, 0.0, 0.0, 0.0, false, false, 0, 40)
+    check_item_scenario("item_bubble_down", f, m, t, types, w_bub, "minecraft:stone", 2.5, 2.5, 0.5, 0.0, 0.0, 0.0, false, false, 0, 40)
+
+    // 13. Chunk boundary crossings (including unloaded chunk boundary!)
+    var w_chunk = TestWorld { floor_y: 0, floor_state: stone, min_cx: 0, max_cx: 1, min_cz: 0, max_cz: 1 }
+    w_chunk.set(16, 1, 16, slab_bot)
+    w_chunk.set(15, 1, 16, fence)
+    w_chunk.set(0, 1, 0, stone)
+    check_tnt_scenario("tnt_chunk_cross", f, m, t, w_chunk, 15.2, 4.0, 15.2, 0.35, 0.2, 0.35, 80, false, false, 60)
+    check_item_scenario("item_chunk_cross", f, m, t, types, w_chunk, "minecraft:stone", 15.2, 4.0, 15.2, 0.35, 0.2, 0.35, false, false, 0, 60)
+    check_tnt_scenario("tnt_unloaded_edge", f, m, t, w_chunk, 0.5, 3.0, 0.5, -0.4, 0.1, -0.4, 80, false, false, 40)
+
+    // 14. High-velocity blast-launched trajectories (up to +-5.0 blocks/tick!)
+    var w_blast = TestWorld { floor_y: 0, floor_state: stone }
+    w_blast.fill(10, 1, -4, 14, 12, 4, stone)
+    w_blast.fill(11, 2, -2, 13, 8, 2, 0u32)
+    w_blast.fill(10, 2, -1, 10, 4, 1, slab_bot)
+    w_blast.fill(10, 5, -1, 10, 6, 1, fence)
+    w_blast.fill(14, 1, -2, 18, 3, 2, water_src)
+    w_blast.fill(15, 1, 3, 18, 2, 5, lava_src)
+    w_blast.set(12, 3, 0, fire)
+    w_blast.set(12, 4, 0, cobweb)
+    check_tnt_scenario("tnt_blast_5", f, m, t, w_blast, 0.5, 5.0, 0.5, 4.9, 3.8, -4.5, 80, false, false, 80)
+    check_tnt_scenario("tnt_blast_neg5", f, m, t, w_blast, 18.5, 12.0, 0.5, -5.0, -4.8, 1.2, 80, false, false, 80)
+    check_item_scenario("item_blast_5", f, m, t, types, w_blast, "minecraft:stone", 0.5, 5.0, 0.5, 4.9, 3.8, -4.5, false, false, 0, 80)
+    check_item_scenario("item_blast_neg5", f, m, t, types, w_blast, "minecraft:stone", 18.5, 12.0, 0.5, -5.0, -4.8, 1.2, false, false, 0, 80)
+
+    // 15. Stuck item inside solid block + world border collision
+    var w_stuck = TestWorld { floor_y: 0, floor_state: stone, border: some((-10.0, -10.0, 10.0, 10.0)) }
+    w_stuck.fill(0, 1, 0, 0, 2, 0, stone)
+    check_item_scenario("item_stuck_stone", f, m, t, types, w_stuck, "minecraft:stone", 0.5, 1.2, 0.5, 0.0, 0.0, 0.0, false, false, 0, 30)
+    check_item_scenario("item_border_hit", f, m, t, types, w_stuck, "minecraft:stone", 9.5, 2.0, 0.5, 1.2, 0.0, 0.0, false, false, 0, 30)
+    check_tnt_scenario("tnt_border_hit", f, m, t, w_stuck, 9.2, 2.0, 0.5, 1.5, 0.0, 0.0, 80, false, false, 30)
+
+    test_acted_serializer_negative_controls()
+    println("ALL TNT & ITEM PHYSICS PARITY SCENARIOS PASSED BIT-EXACT!")
+    println("ok")
+}
