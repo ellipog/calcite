@@ -20,7 +20,7 @@ Status: design only (`D2280`, `D2281`, [CAL-1715](https://acta.aaenz.no/aaen-stu
 - **Rescue journal.** `storage.rescue` writes every chunk changed in play to a synced batch before its region file is written. A level's IO thread writes a chunk only after `ChunkGate` (`src/server/chunk_jobs.calx`) says a later batch is durable. Recovery runs on every start, before the world is read.
 - **ABI 1.0.** `plugins/api/v1/calcite_v1.toml` declares a `chunk_storage` provider (exclusive, `dynamic_worlds` feature, `worldgen` scope) with three ops. `load` and `save` take only a chunk's X and Z and the whole chunk NBT as Anvil saves it, and `flush` makes earlier saves durable. `world_create` takes a `storage` setting of `anvil`, `memory` or a plugin's target.
 - **Not routed.** `provider_claim` in `src/plugin/host.calx` accepts only the permissions and worldgen providers and returns `unsupported` for `chunk_storage`. The host does not implement `world_create`, so it returns `unsupported` too.
-- **No state between calls.** `src/plugin/isolation.calx` runs every native call in the plugin's heap with `std.plugin.Heap.run`, which resets the heap when the call returns, and Calx has no global variables, so a `--safe-only` native plugin keeps nothing in memory from one call to the next. A WASM plugin's global store keeps its linear memory, but `worldgen` calls run in per-worker stores that any worker may serve and that are replaced after a fault.
+- **No state between calls.** `src/plugin/isolation.calx` runs a native plugin's load with `Slots.start`, its registered callbacks with `Slots.run` and other calls with `Heap.run`. Each call's heap is reset when it returns. Only the registration handles frozen at load survive between calls, and Calx has no global variables, so a native plugin has no mutable instance state that persists. A WASM plugin's calls, worldgen stages included, go to its global store, which keeps its linear memory. Per-worker WASM store pools exist in `src/plugin/wasm.calx`, but nothing dispatches to them yet, and terrain workers take native plugins only.
 
 The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no entity or POI records, have no delete, presence or scan, and give a missing chunk and an unreadable one the same empty answer. A failed read or write can only be a negative status, which counts as a fault toward auto-disable (D25). The `worldgen` scope is stateless and seeded per chunk and stage, which suits generation but not open files, handles or ordered writes.
 
@@ -33,7 +33,7 @@ The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no ent
 
 ## 3. P0: pinned providers and crash recovery (CAL-1716)
 
-**Storage context.** The host and provider negotiate a dedicated off-tick storage context, separate from the `worldgen` scope. A storage instance lives from open to close: open, then load, save, delete, presence, scan and flush, then drain and close. Calls never run on the tick, and results enter the tick as recorded inputs at the same cut a finished Anvil load would (D21), so `--replay` never calls the provider. The host opens one instance per world and dimension.
+**Storage context.** The host and provider negotiate a dedicated off-tick storage context, separate from the `worldgen` scope. A storage instance lives from open to close: open, then load, save, delete, presence, scan and flush, then drain and close. Calls never run on the tick, and results enter the tick as recorded inputs at the same cut a finished Anvil load would (D21), so `--replay` never calls the provider. Each world and dimension has its own store, written by one instance at a time (Lifecycle below).
 
 **Instance state.** An instance keeps its memory from open to close. Its calls do not reset it: a native provider runs in a persistent instance heap (`std.plugin.Instance`), not `Heap.run`, and a WASM provider in a store of its own. The SDK hands a `--safe-only` provider its state on each call, so it needs no `unsafe` code or globals. An instance may hold:
 
@@ -54,7 +54,7 @@ It may not hold files, sockets, processes or threads of its own, since the host 
 
 **Records.** Chunk, entity and POI records go through the provider, including empty and deleted ones: an entity chunk with no entities and a removed POI section are tombstones, not missing keys. Presence checks and the structure-start reads generation makes on chunks that are not loaded go through it too.
 
-**Deletion.** A delete stores a tombstone for its key, with a base and a new revision as a save has. The host sends one where vanilla clears a record from its region file: an entity chunk that had entities and is saved empty (`EntityStorage.storeEntities` writes `IOWorker.STORE_EMPTY`, and `RegionFileStorage.write` calls `RegionFile.clear`), and a record that P2's tools remove. Vanilla rewrites chunk and POI records whole and never clears them in play. A tombstone loads as vanilla reads a cleared record: an entity chunk with no entities, and a chunk that generates as if absent. An empty or truncated save payload is never a delete. The provider rejects it, so a broken write cannot erase a chunk. P2 compaction reclaims a tombstone's space, not the delete.
+**Deletion.** A delete stores a tombstone for its key, with a base and a new revision as a save has. The host sends one where vanilla clears a record from its region file: an entity chunk saved empty while it is not in the storage's known-empty set (`EntityStorage.storeEntities` adds it to `emptyChunks` and writes `IOWorker.STORE_EMPTY`, and `RegionFileStorage.write` calls `RegionFile.clear`), and a record that P2's tools remove. Vanilla rewrites chunk and POI records whole and never clears them in play. A tombstone loads as vanilla reads a cleared record: an entity chunk with no entities, and a chunk that generates as if absent. An empty or truncated save payload is never a delete. The provider rejects it, so a broken write cannot erase a chunk. P2 compaction reclaims a tombstone's space, not the delete.
 
 **Order and revisions.**
 
@@ -86,7 +86,7 @@ After a conflict the host reads the current base and reconciles its pending edit
 
 The host reports a world save done only when the durable prefix covers the save.
 
-**Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process and one instance write a world at a time. In a hot restart the parent drains and closes before the child opens. A reload opens the new instance only after the old one is closed.
+**Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process owns a world at a time, and each world and dimension store has one writer instance at a time, through reload and hot restart too. In a hot restart the parent drains and closes every instance before the child opens any. A reload, or a new instance after a fault, opens only after the old one is closed.
 
 **Ephemeral storage.** `memory` storage and providers that declare themselves ephemeral are never journaled and never reported as durable. Their worlds are gone after a stop. A provider is not described as persistent until its recovery tests pass.
 
@@ -150,3 +150,14 @@ No speedup is promised by this gate.
 4. P2, then a production recommendation.
 
 P3 may follow P0 at any point.
+
+## 8. Open questions
+
+- **Ephemeral provider fault (P0, Elliot to decide).** What happens to a world whose ephemeral provider's instance faults and loses its records.
+- **Delete results (P0).** How a delete reports acceptance, a stale-base conflict and an idempotent redelivery. Its base and revision suggest it follows a save's rules.
+- **Duplicate keys in a batch (P1).** Whether one batch may name a key twice, and in what order such entries apply.
+- **POI sections (P0, P1).** When removing a POI section clears it within the saved record and when the whole record becomes a tombstone.
+- **Faults during flush and recovery (P0).** What a fault during a flush leaves acknowledged, and what happens if the provider is auto-disabled while recovery replays into it.
+- **Store handles (P0).** Which handles become invalid at a fault, at drain and at a hot restart's handoff, and what a call using one gets back.
+- **Claims (P0).** How two claims for one target resolve on a world's first selection, and whether `anvil` and `memory` are reserved targets.
+- **Compaction (P2).** What revision metadata of a tombstone survives compaction, so later saves still check their base.
