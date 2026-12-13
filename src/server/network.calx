@@ -119,7 +119,7 @@ import server.functions.{Function, FunctionFiles, Unmade, exception_message, ins
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Look}
 import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
-import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
+import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, STEP_AFTER_TICK, STEP_ALLOC_TRIM, STEP_AUTOSAVE, STEP_BE_RESUME, STEP_BE_SETUP, STEP_BE_TAIL, STEP_CLOCKS, STEP_COMMAND_TREES, STEP_CREAKINGS, STEP_DRAGON, STEP_ENTITIES_WAIT, STEP_ENTITY_CHUNKS, STEP_ENTITY_LOOP, STEP_FLUSH, STEP_GEN_TIMES, STEP_GRANTS, STEP_HEARING, STEP_HOOKS, STEP_ITEM_EDGES, STEP_JOURNAL, STEP_KILL_DEFERRED, STEP_LISTENERS, STEP_LOCATES, STEP_MOB_PARALLEL, STEP_MOB_PUBLISH, STEP_MOB_TERRAIN, STEP_MOB_VIEWS, STEP_OWNER_SCAN, STEP_OWNER_TURNS, STEP_PLAYER_TICKS, STEP_PLUGINS, STEP_RAIDS, STEP_READ_ARRIVED, STEP_RESPAWN_WAIT, STEP_RUN_SCHEDULED, STEP_SERVICES, STEP_SETTLE, STEP_STATUS, STEP_TASKS_IN, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
 import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_monitor_line_in, format_mspt_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
 import server.regions.{Contents as RegionContents, GLOBAL, Owners, Regions, WholeTick}
@@ -9089,18 +9089,37 @@ impl Network {
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
+        // Every step of the tick is timed while profiling, from here (CAL-1745).
+        self.profiler.open_tick()
+        let s_plugins = self.profiler.mark()
         if let d = mut self.driver {
             d.host.terrain_time(now)
             d.host.new_tick()
             d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
         }
+        let s_trees = self.profiler.step(STEP_PLUGINS, s_plugins)
         self.refresh_command_trees()
+        let s_posts = self.profiler.step(STEP_COMMAND_TREES, s_trees)
         self.flush_plugin_posts()
+        let s_clock = self.profiler.step(STEP_PLUGINS, s_posts)
         self.clock_handed(now)
         self.work_gate.ticked()
+        _ = self.profiler.step(STEP_SERVICES, s_clock)
         self.ticked(now)
+        let s_after = self.profiler.mark()
         self.record_starts()
         self.management_turn()
+        _ = self.profiler.step(STEP_AFTER_TICK, s_after)
+    }
+
+    /// The clock for a tick step the main loop times while profiling, or 0 (CAL-1745).
+    pub fn profile_mark(self) -> u64 {
+        return self.profiler.mark()
+    }
+
+    /// Ends the tick step `step` the main loop started at `t0`, `profile_mark` (CAL-1745).
+    pub fn profile_step(mut self, step: usize, t0: u64) -> u64 {
+        return self.profiler.step(step, t0)
     }
 
     /// With `rig-gate` and `rig-unpaced`, whether the next tick starts as soon as the gate opens,
@@ -9361,10 +9380,12 @@ impl Network {
     }
 
     fn ticked(mut self, now: u64) {
+        let s_services = self.profiler.mark()
         self.link.tick(now)
         self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
         self.authenticate()
+        _ = self.profiler.step(STEP_SERVICES, s_services)
         self.now = now
         // The tick that finds them prepared is the last of the wait, as `prepareLevels` ends
         // before the server says it's done and its first tick runs (CAL-556).
@@ -9383,15 +9404,19 @@ impl Network {
         }
         // A hot restart adopts its players between preparation and the first
         // gameplay tick. They need to see team broadcasts from that first callback.
+        let s_callbacks = self.profiler.mark()
         self.player_callbacks(PluginPhase.Packet)
+        _ = self.profiler.step(STEP_PLUGINS, s_callbacks)
         self.profiler.begin_tick(self.ticks + 1, now, self.clock.unix_ms)
         let p_between_0 = self.profiler.clock_ns()
+        let s_tasks = self.profiler.mark()
         // What the text filter answered while the server waited for the tick, as its `pollTask`
         // runs the tasks its workers handed it before the tick starts (CAL-506).
         self.filters_in()
         // The `debug` profiler and the `perf` recording start where they're due, as the main
         // loop starts them before the tick (CAL-363).
         self.profilers_start()
+        let s_settle = self.profiler.step(STEP_TASKS_IN, s_tasks)
         // What the chunk workers and light handed back while the tick waited is run on the main
         // thread before it starts, as vanilla's `pollTask` runs every task queued before its tick
         // (D1166): a chunk that came to be full meanwhile is promoted, `updateChunkStatus`, and
@@ -9403,10 +9428,13 @@ impl Network {
         // waits for what's queued before it starts (CAL-1286).
         self.settle_between()
         self.answer_light()
+        let s_wait = self.profiler.step(STEP_SETTLE, s_settle)
         self.entities_wait()
+        let s_carried = self.profiler.step(STEP_ENTITIES_WAIT, s_wait)
         // A player a hot restart carried on whose client's chunks are all here now reads again
         // what it sent, which this tick runs (CAL-1037).
         self.release_carried(now)
+        _ = self.profiler.step(STEP_TASKS_IN, s_carried)
         self.profiler.add_phase_since(PHASE_BETWEEN, p_between_0)
         // The tick starts, where vanilla's main-thread executor doesn't run: a chunk that comes
         // to a ticking level ticks from the pass after it (D447). What light's told in the tick
@@ -9426,7 +9454,10 @@ impl Network {
         // traveller's tick, `portal_ready_now` (CAL-527), and a dragon fight's scan in the End's,
         // `read_arena` (CAL-478). Its `managedBlock` polls as it waits, so light's told at once
         // till the tick runs.
-        if self.respawns_wait() {
+        let s_respawns = self.profiler.mark()
+        let respawns_wait = self.respawns_wait()
+        _ = self.profiler.step(STEP_RESPAWN_WAIT, s_respawns)
+        if respawns_wait {
             self.plugin_barrier()
             self.set_in_tick(false)
             self.park_light(false)
@@ -9441,7 +9472,9 @@ impl Network {
             self.plugin_barrier()
             self.console_inputs()
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
+            let s_trim = self.profiler.mark()
             self.maybe_trim_alloc()
+            _ = self.profiler.step(STEP_ALLOC_TRIM, s_trim)
             self.set_in_tick(false)
             self.park_light(false)
             self.profilers_end()
@@ -9455,46 +9488,59 @@ impl Network {
             self.flush()
             return false
         }
+        let s_clocks = self.profiler.mark()
         self.ticks += 1
         self.tick_rate.tick()
         self.tick_sample_out(now)
+        _ = self.profiler.step(STEP_CLOCKS, s_clocks)
         return true
     }
 
     fn finish_tick(mut self, now: u64) {
+        let s_gen = self.profiler.mark()
         self.gen_times_out()
+        let s_status = self.profiler.step(STEP_GEN_TIMES, s_gen)
         // The status is rebuilt every 5 seconds, as `tickServer` rebuilds it after the tick.
         if now >= self.status_due {
             self.status_due = now + STATUS_EXPIRE_NS
             self.rebuild_status()
         }
+        let s_hooks = self.profiler.step(STEP_STATUS, s_status)
         // The fishing hooks gone in the tick unlink their owners, `FishingHook.remove` (CAL-1363).
         self.settle_hooks_alone(true)
+        let s_grants = self.profiler.step(STEP_HOOKS, s_hooks)
         // Any grant still waiting for what it needs, given as the tick ends, none lost (CAL-1240).
         self.grants_due_slots()
+        _ = self.profiler.step(STEP_GRANTS, s_grants)
         // The autosave, as `tickServer` counts down to it after the tick, which a server that's
         // stopped and saved has no more of.
         self.autosave_in -= 1
         let p_save_0 = self.profiler.clock_ns()
+        let s_autosave = self.profiler.mark()
         if self.autosave_in <= 0 and not self.halted {
             self.profiler.mark_flag(FLAG_AUTOSAVE)
             self.autosave()
         }
+        let s_journal = self.profiler.step(STEP_AUTOSAVE, s_autosave)
         // Then the rescue journal's batch, as the tick left everything (CAL-1039).
         if self.journal_every > 0 and self.journal_in <= 1 {
             self.profiler.mark_flag(FLAG_JOURNAL)
         }
         self.journal_tick()
+        _ = self.profiler.step(STEP_JOURNAL, s_journal)
         self.profiler.add_phase_since(PHASE_PERSISTENCE, p_save_0)
         // Trim the main thread allocator only after chunk/IO activity settles for
         // `ALLOC_IDLE_TICKS` quiet ticks using `cx_alloc_idle()` (`trim_all(0)`), avoiding
         // `std.memory.trim()` (`trim_all(1)`) while worker threads are active and avoiding
         // periodic spikes on hot ticks (CLX-607, CAL-1508, CAL-1575).
+        let s_trim = self.profiler.mark()
         self.maybe_trim_alloc()
+        let s_ops = self.profiler.step(STEP_ALLOC_TRIM, s_trim)
         // Counted, `tallying`, with the time the caller says it took, `tick_took` (CAL-360).
         self.tallied = true
         // Who's sent the next tick's sample, as `endMetricsRecordingTick` asks (CAL-465).
         self.tick_time_subscribers = self.tick_time_ops()
+        _ = self.profiler.step(STEP_AFTER_TICK, s_ops)
         // Light's told at once till the next tick starts, as the rig's vanilla hands light what
         // its workers queued before its thread parks, so their race with that is always theirs
         // (CAL-312).
@@ -9506,6 +9552,7 @@ impl Network {
         // before its chunk sources' (CAL-1389). Before the tick's marker, so none of it answers
         // that.
         let p_tail_0 = self.profiler.clock_ns()
+        let s_arrived = self.profiler.mark()
         self.read_arrived(now)
         // With `rig-unpaced`, each player's told the tick's done, after all it sent them, which the
         // gate counts, as the rig's agent tells vanilla's as its `waitUntilNextTick` starts
@@ -9516,6 +9563,7 @@ impl Network {
             self.broadcast(tick_marker())
             self.answers_in(now)
         }
+        let s_tail = self.profiler.step(STEP_READ_ARRIVED, s_arrived)
         // What the tick changed of the levels' tickets settles before the next, as vanilla's
         // server, waiting for it, runs `pollTask`, whose chunk sources run
         // `runDistanceManagerUpdates` while it has time: a dead player taken out of their level
@@ -9527,14 +9575,19 @@ impl Network {
         self.profile_uploads_in()
         self.fetches_in()
         self.filters_in()
+        let s_settle = self.profiler.step(STEP_TASKS_IN, s_tail)
         self.settle_between()
+        let s_rpc = self.profiler.step(STEP_SETTLE, s_settle)
         self.rpc_ticked()
         self.stop_if_due()
+        _ = self.profiler.step(STEP_TASKS_IN, s_rpc)
         self.profiler.add_phase_since(PHASE_BETWEEN, p_tail_0)
         let p_flush_0 = self.profiler.clock_ns()
+        let s_flush = self.profiler.mark()
         self.sync_ranks()
         self.dispatch_all()
         self.flush_by_joining()
+        _ = self.profiler.step(STEP_FLUSH, s_flush)
         self.profiler.add_phase_since(PHASE_NETWORK, p_flush_0)
     }
 
@@ -9576,6 +9629,26 @@ impl Network {
         self.last_tick_took = took
         if not self.levels_ready {
             return
+        }
+        if self.profiler.active and self.profiler.sample_due() {
+            var loaded = 0usize
+            var live = 0usize
+            var lit = 0usize
+            for d in 0..self.levels.len() {
+                loaded += self.levels[d].chunk_count().0
+                let (l, g) = self.levels[d].live_and_lit_counts()
+                live += l
+                lit += g
+            }
+            var owners = 1usize
+            for d in 0..self.entities.len() {
+                if let es = self.entities[d] {
+                    if let regions = es.regions {
+                        owners = owners.max(regions.value.ids.len())
+                    }
+                }
+            }
+            self.profiler.sample_world(loaded, live, lit, owners)
         }
         if let (alert, skipped) = self.profiler.end_tick(took) {
             if let (src, owner) = self.monitor_source {
@@ -10516,11 +10589,15 @@ impl WholeTick for Network {
     // `processPacketsAndTick` runs the packets held for the tick first (CAL-150).
     fn packet_phase(mut self, now: u64) -> bool {
         let p_sched_0 = self.profiler.clock_ns()
+        let s_scheduled = self.profiler.mark()
         self.run_scheduled(now)
+        let s_deferred = self.profiler.step(STEP_RUN_SCHEDULED, s_scheduled)
         // What a packet handled off the server's queue left for its sender once they're back
         // (CAL-412).
         self.kill_deferred()
+        let s_locates = self.profiler.step(STEP_KILL_DEFERRED, s_deferred)
         self.locates_in()
+        _ = self.profiler.step(STEP_LOCATES, s_locates)
         self.profiler.add_phase_since(PHASE_SCHEDULED, p_sched_0)
         return self.advance_after_packets(now)
     }
@@ -10896,7 +10973,9 @@ impl Network {
         if runs {
             // Then its raids (CAL-170, CAL-167).
             let p_raid_0 = self.profiler.clock_ns()
+            let s_raids = self.profiler.mark()
             self.tick_raids(d)
+            _ = self.profiler.step_dim(d, STEP_RAIDS, s_raids)
             self.profiler.add_dim_phase_since(d, PHASE_ENTITIES, p_raid_0)
         }
         self.make_drops(d)
@@ -10997,20 +11076,29 @@ impl Network {
         }
         if self.levels[d].empty_time < EMPTY_TICKS {
             let p_ent_0 = self.profiler.clock_ns()
+            let s_dragon = self.profiler.mark()
             if runs {
                 self.tick_dragon_fight(d)
             }
+            _ = self.profiler.step_dim(d, STEP_DRAGON, s_dragon)
             // Its entities told what they heard first, then their listeners kept where they are
             // after their ticks, and told again what they heard as its block entities ticked
             // (CAL-275).
+            let s_hear = self.profiler.mark()
             self.hear_entities(d)
+            _ = self.profiler.step_dim(d, STEP_HEARING, s_hear)
+            let s_creak = self.profiler.mark()
             self.protect_creakings(d)
+            _ = self.profiler.step_dim(d, STEP_CREAKINGS, s_creak)
             self.tick_players(d)
+            let s_listen = self.profiler.mark()
             self.refresh_listeners(d)
+            _ = self.profiler.step_dim(d, STEP_LISTENERS, s_listen)
             self.profiler.add_dim_phase_since(d, PHASE_ENTITIES, p_ent_0)
             // What hoppers reach of the level's entities, given it as its block entities tick and
             // put back after (CAL-277).
             let p_be_0 = self.profiler.clock_ns()
+            let s_be_setup = self.profiler.mark()
             self.levels[d].profile_be = self.profiler.active
             let hopping = self.levels[d].ticks_hoppers()
             if hopping {
@@ -11028,6 +11116,7 @@ impl Network {
             self.ring_bells(d)
             self.refresh_entity_place(d)
             self.levels[d].begin_block_entities(runs)
+            _ = self.profiler.step_dim(d, STEP_BE_SETUP, s_be_setup)
             while let (sx, sy, sz) = self.levels[d].resume_block_entities() {
                 self.maps_back(d)
                 if hopping {
@@ -11076,6 +11165,7 @@ impl Network {
                     }
                 }
                 pop_context()
+                let s_be_glue = self.profiler.mark()
                 // What a moving piston or a shulker box's lid pushed moved in its own tick, before
                 // the next block entity ticks, as `moveCollidedEntities` moves it there, a moving
                 // piston's progress set after, and what that dropped made then (CAL-1108). A
@@ -11112,7 +11202,9 @@ impl Network {
                     self.put_entities(d, es)
                 }
                 self.maps_to(d, watery)
+                _ = self.profiler.step_dim(d, STEP_BE_RESUME, s_be_glue)
             }
+            let s_be_tail = self.profiler.mark()
             self.maps_back(d)
             if hopping {
                 self.hopper_world_back(d)
@@ -11133,13 +11225,16 @@ impl Network {
                     self.profiler.record_actor(true, d, be_kind, cx, cz, dt)
                 }
             }
+            _ = self.profiler.step_dim(d, STEP_BE_TAIL, s_be_tail)
             self.profiler.add_dim_phase_since(d, PHASE_BLOCK_ENTITIES, p_be_0)
         }
         self.make_drops(d)
         self.send_level_events(d)
         // `entityManager.tick` (CAL-148).
         let p_em_0 = self.profiler.clock_ns()
+        let s_em = self.profiler.mark()
         self.tick_entity_chunks(d)
+        _ = self.profiler.step_dim(d, STEP_ENTITY_CHUNKS, s_em)
         self.profiler.add_dim_phase_since(d, PHASE_ENTITIES, p_em_0)
         // `ChunkMap.sendEntityChanges` (26.4 `ServerLevel.java:459`, CAL-1525): runs after
         // `entityTickList`, `tickBlockEntities`, and `entityManager.tick`.
@@ -28682,7 +28777,9 @@ impl Network {
         }
         order.sort()
         // The items tick among them, in the order each came into the level (CAL-148).
+        let s_edges = self.profiler.mark()
         self.begin_items(d)
+        var s_loop = self.profiler.step_dim(d, STEP_ITEM_EDGES, s_edges)
         for (entered, slot) in order {
             self.tick_items(d, entered)
             // Re-check after `tick_items`: an earlier entity (e.g. a command block minecart) may
@@ -28715,10 +28812,14 @@ impl Network {
                 self.unseat_player(d, pid)
                 self.clear_tick_followers()
             }
+            let s_player = self.profiler.step_dim(d, STEP_ENTITY_LOOP, s_loop)
             self.player_tick(d, slot)
+            s_loop = self.profiler.step_dim(d, STEP_PLAYER_TICKS, s_player)
         }
         self.tick_items(d, u64.MAX)
+        let s_end = self.profiler.step_dim(d, STEP_ENTITY_LOOP, s_loop)
         self.end_items(d)
+        _ = self.profiler.step_dim(d, STEP_ITEM_EDGES, s_end)
     }
 
     // A player's tick among their level's entities, `tickNonPassenger`'s or `tickPassenger`'s
@@ -31025,6 +31126,7 @@ impl Network {
         // pre-tick hooks run alone; re-read the heads after each such turn.
         var views = MobViews()
         loop {
+            let s_scan = self.profiler.mark()
             var ready = List<usize>()
             var coordinator: usize? = none
             if let es = mut self.entities[d] {
@@ -31040,17 +31142,22 @@ impl Network {
                     es.list.end_owner()
                 }
             }
+            let s_turns = self.profiler.step_dim(d, STEP_OWNER_SCAN, s_scan)
             if let k = coordinator {
                 self.run_owner(d, before, k, true)
+                _ = self.profiler.step_dim(d, STEP_OWNER_TURNS, s_turns)
             } else if ready.len() > 1 {
                 self.run_mob_turns(d, before, ready, f, mut views)
+                let s_after = self.profiler.mark()
                 for k in ready {
                     self.run_owner(d, before, k, true)
                 }
+                _ = self.profiler.step_dim(d, STEP_OWNER_TURNS, s_after)
             } else {
                 if not ready.is_empty() {
                     self.run_owner(d, before, ready[0], false)
                 }
+                _ = self.profiler.step_dim(d, STEP_OWNER_TURNS, s_turns)
                 break
             }
         }
@@ -31085,7 +31192,10 @@ impl Network {
         self.portal_known_of.clear()
         let now = self.level_followers(d, f)
         let lf = self.living_facts.take() else panic("missing mob facts")
+        let s_terrain = self.profiler.mark()
+        let builds = self.levels[d].terrain_builds
         let terrain = self.levels[d].mob_terrain(views.terrain.take())
+        let s_views = if self.levels[d].terrain_builds != builds { self.profiler.step_dim(d, STEP_MOB_TERRAIN, s_terrain) } else { s_terrain }
         let min_y = self.world.dims[d].min_y
         var base = self.levels[d].lend_random()
         var es = self.take_entities(d)
@@ -31122,9 +31232,11 @@ impl Network {
             turns.push(turn)
         }
         views.terrain = some(terrain)
+        let s_run = self.profiler.step_dim(d, STEP_MOB_VIEWS, s_views)
         parallel for turn in mut turns {
             turn.run(f, self.movement!, self.item_facts!, lf, self.items!, min_y)
         }
+        let s_publish = self.profiler.step_dim(d, STEP_MOB_PARALLEL, s_run)
         // Publish all completed stages before any callback can visit a row.
         // The next wave starts only after their effects and resumes have run.
         regions.value.mob_width = regions.value.mob_width.max(turns.len())
@@ -31143,6 +31255,7 @@ impl Network {
         self.levels[d].give_back_random(base)
         self.put_entities(d, es)
         self.living_facts = some(lf)
+        _ = self.profiler.step_dim(d, STEP_MOB_PUBLISH, s_publish)
     }
 
     fn owner_followers(mut self, d: usize, f: Facts, owner: usize) -> List<Follower> {

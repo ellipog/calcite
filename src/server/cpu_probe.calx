@@ -1,0 +1,214 @@
+/// What a profile reads of the CPU on Linux (CAL-1745): the tick thread's time on a CPU and
+/// waiting for one, from `/proc/thread-self/schedstat`, and the CPU quota of the cgroup that
+/// limits the process and how often the kernel throttled it, from that cgroup's `cpu.max` and
+/// `cpu.stat` (v2) or `cpu.cfs_quota_us` and `cpu.stat` (v1). Elsewhere every reading is zero.
+/// A reading is a file read of a few microseconds, so it's taken only while profiling.
+module server.cpu_probe
+
+import std.env.{os}
+import std.fs.{read_text}
+
+/// The CPU quota of the cgroup that limits the process the most, and where its counts are.
+pub struct CpuLimit {
+    /// `v2`, `v1`, or empty where there's no cgroup CPU controller to read.
+    pub cgroup: String = String()
+    /// The microseconds of CPU the cgroup may use each period, 0 where it's unlimited.
+    pub quota_us: u64 = 0
+    /// The length of the cgroup's period in microseconds, 0 where it's unlimited.
+    pub period_us: u64 = 0
+    stat_path: String = String()
+    v1: bool = false
+}
+
+impl CpuLimit {
+    /// The processors' worth of CPU time the quota allows, 0.0 where it's unlimited.
+    pub fn cores(self) -> f64 {
+        if self.quota_us == 0 or self.period_us == 0 {
+            return 0.0
+        }
+        return f64.nearest(self.quota_us) / f64.nearest(self.period_us)
+    }
+
+    /// The cgroup's throttling counts so far, all zero where there's no cgroup to read.
+    pub fn stat(self) -> CgroupStat {
+        if self.stat_path.is_empty() {
+            return CgroupStat()
+        }
+        let text = read_small(self.stat_path.copy()) else return CgroupStat()
+        var st = CgroupStat()
+        for line in text.lines() {
+            let (key, value) = line.split_once(" ") else continue
+            let n = u64.parse(value.trim()) ?? 0
+            if key == "nr_periods" {
+                st.nr_periods = n
+            } else if key == "nr_throttled" {
+                st.nr_throttled = n
+            } else if key == "throttled_usec" {
+                st.throttled_us = n
+            } else if key == "throttled_time" and self.v1 {
+                // v1 counts nanoseconds.
+                st.throttled_us = n / 1000
+            }
+        }
+        return st
+    }
+}
+
+/// A cgroup's throttling counts: the periods it ran in, those it was throttled in, and the
+/// microseconds its tasks were held back, summed over the processors.
+pub struct CgroupStat {
+    pub nr_periods: u64 = 0
+    pub nr_throttled: u64 = 0
+    pub throttled_us: u64 = 0
+}
+
+impl CgroupStat {
+    /// The counts from `before` to this reading.
+    pub fn since(self, before: CgroupStat) -> CgroupStat {
+        return CgroupStat {
+            nr_periods: self.nr_periods.saturating_sub(before.nr_periods),
+            nr_throttled: self.nr_throttled.saturating_sub(before.nr_throttled),
+            throttled_us: self.throttled_us.saturating_sub(before.throttled_us),
+        }
+    }
+}
+
+/// The calling thread's nanoseconds on a CPU and waiting in a run queue for one, which includes
+/// the time its cgroup was throttled while it could run. Zero where the system can't say.
+pub struct ThreadSched {
+    pub run_ns: u64 = 0
+    pub wait_ns: u64 = 0
+}
+
+/// Whether the probes read anything on this system.
+pub fn probes() -> bool {
+    return os() == "linux"
+}
+
+/// The calling thread's scheduler times so far.
+pub fn thread_sched() -> ThreadSched {
+    if not probes() {
+        return ThreadSched()
+    }
+    let text = read_small(String("/proc/thread-self/schedstat")) else return ThreadSched()
+    let parts = text.split_whitespace()
+    if parts.len() < 2 {
+        return ThreadSched()
+    }
+    return ThreadSched { run_ns: u64.parse(parts[0].copy()) ?? 0, wait_ns: u64.parse(parts[1].copy()) ?? 0 }
+}
+
+/// The CPU limit of the process's cgroup or the nearest above it with the lowest quota, read once
+/// as a profile starts.
+pub fn cpu_limit() -> CpuLimit {
+    if not probes() {
+        return CpuLimit()
+    }
+    let groups = read_small(String("/proc/self/cgroup")) else return CpuLimit()
+    // cgroup v1 names its controllers, `4:cpu,cpuacct:/path`; v2 has one line, `0::/path`.
+    for line in groups.lines() {
+        let (_, rest) = line.split_once(":") else continue
+        let (controllers, path) = rest.split_once(":") else continue
+        var is_cpu = false
+        for c in controllers.split(",") {
+            if c == "cpu" {
+                is_cpu = true
+            }
+        }
+        if is_cpu {
+            for root in ["/sys/fs/cgroup/cpu,cpuacct", "/sys/fs/cgroup/cpu"] {
+                if read_small("{root}/cpu.stat") != none or read_small("{root}{path}/cpu.stat") != none {
+                    return limit_v1(String(root), "{path}")
+                }
+            }
+        }
+    }
+    for line in groups.lines() {
+        if line.starts_with("0::") {
+            return limit_v2("{line.trim_prefix("0::").trim()}")
+        }
+    }
+    return CpuLimit()
+}
+
+// The lowest `cpu.max` from the process's cgroup up, and the `cpu.stat` beside it, or the
+// process's own where none sets a quota.
+fn limit_v2(path: String) -> CpuLimit {
+    var best = CpuLimit { cgroup: String("v2"), stat_path: "/sys/fs/cgroup{path}/cpu.stat" }
+    var best_cores = 0.0
+    var at = path.copy()
+    loop {
+        let dir = if at == "/" or at.is_empty() { String("/sys/fs/cgroup") } else { "/sys/fs/cgroup{at}" }
+        if let max = read_small("{dir}/cpu.max") {
+            let parts = max.split_whitespace()
+            if parts.len() >= 2 and parts[0] != "max" {
+                let quota = u64.parse(parts[0].copy()) ?? 0
+                let period = u64.parse(parts[1].copy()) ?? 0
+                if quota > 0 and period > 0 {
+                    let cores = f64.nearest(quota) / f64.nearest(period)
+                    if best_cores == 0.0 or cores < best_cores {
+                        best_cores = cores
+                        best.quota_us = quota
+                        best.period_us = period
+                        best.stat_path = "{dir}/cpu.stat"
+                    }
+                }
+            }
+        }
+        if at == "/" or at.is_empty() {
+            break
+        }
+        at = parent_of(at)
+    }
+    return best
+}
+
+// As `limit_v2`, from v1's `cpu.cfs_quota_us`, which is -1 where it's unlimited.
+fn limit_v1(root: String, path: String) -> CpuLimit {
+    var best = CpuLimit { cgroup: String("v1"), v1: true, stat_path: "{root}{path}/cpu.stat" }
+    if read_small(best.stat_path.copy()) == none {
+        best.stat_path = "{root}/cpu.stat"
+    }
+    var best_cores = 0.0
+    var at = path.copy()
+    loop {
+        let dir = if at == "/" or at.is_empty() { root.copy() } else { "{root}{at}" }
+        if let q = read_small("{dir}/cpu.cfs_quota_us") {
+            let quota = i64.parse(q.trim()) ?? -1
+            let period = u64.parse((read_small("{dir}/cpu.cfs_period_us") ?? String()).trim()) ?? 0
+            if quota > 0 and period > 0 {
+                let cores = f64.nearest(quota) / f64.nearest(period)
+                if best_cores == 0.0 or cores < best_cores {
+                    best_cores = cores
+                    best.quota_us = u64.wrap(quota)
+                    best.period_us = period
+                    best.stat_path = "{dir}/cpu.stat"
+                }
+            }
+        }
+        if at == "/" or at.is_empty() {
+            break
+        }
+        at = parent_of(at)
+    }
+    return best
+}
+
+// `/a/b` of `/a/b/c`, and `/` of `/a`.
+fn parent_of(path: String) -> String {
+    let cut = path.find_last("/") ?? 0
+    if cut == 0 {
+        return String("/")
+    }
+    var p = path.copy()
+    p.truncate(cut)
+    return p
+}
+
+// A small system file's text, or `none` where it can't be read.
+fn read_small(path: String) -> String? {
+    return match read_text(path) {
+        ok(t) => t,
+        err(_) => none,
+    }
+}
