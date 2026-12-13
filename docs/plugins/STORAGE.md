@@ -47,31 +47,37 @@ The 1.0 ops cannot tell two worlds with the same coordinates apart, carry no ent
 
 - Calls for one key complete in the order the host issued them. Calls for different keys may run in parallel.
 - A read sees the host's own earlier writes to that key, durable or not.
-- Each save carries the revision it replaces. A provider rejects a save whose base revision is stale, and the host keeps the record dirty and saves it again from current state.
-- A record whose save failed, or that changed again while a save was in flight, stays dirty until a save of its newest state succeeds.
-- A redelivered save of a revision already stored has no further effect.
+- Each save names its base (the revision it replaces, or absence for a first write) and new revision. The provider checks the base and applies the save atomically. Redelivery of an already stored revision has no further effect.
+- A failed save or an edit made while a save is in flight leaves the record dirty. Only acceptance of its newest revision clears it. The host ignores stale acknowledgements.
 
-**Results.** Each load or save result is one of:
+**Results.** The negotiated ops distinguish:
 
-- absent: the key was never stored. This is benign, and the chunk generates as it would under Anvil;
+- present (load): the record, including a tombstone, and its revision;
+- accepted (save): the revision the provider accepted. This is not a durability acknowledgement;
+- conflict (save): the base is stale. The provider changes nothing and the host keeps current edits dirty;
+- absent (load): the key was never stored. This is benign, and the chunk generates as it would under Anvil;
 - corrupt: stored bytes do not read. The chunk is not generated over, the error is logged and shown to OPs, and the record stays as stored;
 - transient: the call may succeed if repeated. The host retries with backoff, and the record stays dirty;
 - permanent: the provider cannot serve the key. Saves stop reporting done, and OPs are alerted. Nothing falls back.
 
+After a conflict the host reads the current base and reconciles its pending edits against it. It retries only with a full snapshot fenced by that base revision. If the base changes again, the check fails again. Edits that cannot be reconciled stay dirty rather than overwrite newer state.
+
 **Crash and journal sequencing.** The rescue journal keeps its role for provider worlds:
 
 1. A record changed in play goes into a journal batch, synced, before the provider receives it, as `ChunkGate` holds Anvil writes now.
-2. The provider's successful `flush` reports the highest journal sequence it covers. Journal records at or below it may then be dropped, and none above it.
-3. Recovery opens the pinned provider first, then replays the journal's newer records into it through the same ordered save path. Revisions make replay idempotent.
-4. A world whose provider cannot open at recovery is left as it is, and the journal is kept.
+2. A successful `flush` reports the highest journal sequence it covers and acknowledges only the provider's covered, durable writes. It says nothing about unrelated records, even at earlier sequences.
+3. The host prunes only a contiguous prefix of whole batches. For each batch, every affected writer must acknowledge durability of its part: players, `level.dat`, other saved data, plugin data and every affected store. At a gap or failure the host keeps that batch and all later batches, even if later flushes succeed.
+4. Recovery opens the pinned provider before changing the world. If it cannot open, the world and journal stay intact. Otherwise the host replays outstanding batches in order, idempotently, through each record's owner. Only the provider's own chunk, entity and POI records go through its ordered save path. Replay skips revisions already applied or superseded.
 
-A save is reported done only after the provider's flush is durable and fenced against the journal.
+The host reports a world save done only when the durable prefix covers the save.
 
 **Lifecycle.** World unload, plugin reload and hot restart drain the storage instance: no new calls, in-flight calls complete or fail, a final flush, then close. One process and one instance write a world at a time. In a hot restart the parent drains and closes before the child opens. A reload opens the new instance only after the old one is closed.
 
 **Ephemeral storage.** `memory` storage and providers that declare themselves ephemeral are never journaled and never reported as durable. Their worlds are gone after a stop. A provider is not described as persistent until its recovery tests pass.
 
 **Tests (P0).** Crash cuts between each step of a save across player, chunk, entity and POI changes; redelivered and failed flushes; a provider absent at start and reconnecting; two worlds with identical coordinates; Anvil parity with no provider; ephemeral worlds; deterministic `--replay`; and native and WASM providers with the same results.
+
+Move an item from a player to a chest in one batch. Delay or fail the player write and crash after only the chunk provider has flushed. The batch must survive. After recovery, including repeated replay, the chest holds the item exactly once and the player no longer has it.
 
 ## 4. P1: lossless section deltas and bounded I/O (CAL-1717)
 
@@ -83,13 +89,13 @@ A save is reported done only after the provider's flush is durable and fenced ag
 - palettes by namespaced ID, as Anvil's are, so a stored section reads the same after registries change, custom entries included (D2277);
 - block and sky light, block and fluid ticks, block entities, heightmaps, structure starts and references, generation status, post-processing, blending and upgrade data, and fields Calcite does not read, kept as opaque bytes.
 
-**Deltas.** A delta save names the chunk's base and new revisions and carries only:
+**Deltas.** A delta save names the chunk's base and new revisions and applies all changes together in the new revision:
 
 - changed sections;
-- chunk-level fields changed without any section change (metadata-only edits, such as inhabited time or ticks);
-- clear masks for sections or fields to remove.
+- every changed chunk-level field, whether or not a section changed;
+- clear masks for removed sections or fields, alone or alongside updates.
 
-A rejected base revision makes the host send a full snapshot of the chunk instead. On the negotiated path the host builds no whole-chunk NBT for a save.
+Unmentioned sections and fields stay unchanged. A metadata-only edit needs no section payload. On a conflict the P0 retry uses a full snapshot of sections and metadata. The negotiated path builds no whole-chunk NBT, even for that retry.
 
 **Bounded I/O.** The storage context offers, for the provider's own store only:
 
@@ -100,7 +106,7 @@ A rejected base revision makes the host send a full snapshot of the chunk instea
 
 Memory mapping is not part of the contract. A host may use it where the platform allows, but WASM providers and some systems copy, and observable results are the same either way. Native and WASM providers share all semantics on this page.
 
-**Tests (P1).** A single-block edit and a metadata-only edit round-trip through deltas. Stale acknowledgements and out-of-order workers are rejected and recovered by snapshot. Final and proto biome sections round-trip unchanged. Each test measures bytes encoded, copied and written, and write amplification, with the rescue journal's records counted alongside the provider's writes. Wall time is reported, not used as the pass condition.
+**Tests (P1).** Round-trip a single-block edit, a metadata-only edit and a mixed delta that changes a block, updates its heightmap and clears a scheduled tick in one revision. Check that unrelated fields survive. Deliver worker results out of order and verify that stale acknowledgements cannot clear newer edits. Force a base conflict, advance the base again before the snapshot retry and verify that neither save overwrites newer state. Final and proto biome sections round-trip unchanged. Each test measures bytes encoded, copied and written, and write amplification, with the rescue journal's records counted alongside the provider's writes. Wall time is reported, not used as the pass condition.
 
 ## 5. Gate G7.9
 
@@ -117,7 +123,7 @@ No speedup is promised by this gate.
 
 **P2 (CAL-1718), before recommending a provider for production.** Bounded scans and inspection. Offline conversion between Anvil and a provider, in both directions, under the world lock, into a separate destination, with the source kept, every stream checked for equivalence, mismatches reported, interrupted runs resumed safely, and an explicit cutover that changes the world's pin. Compaction and space reuse run off the tick within a budget, never inside a flush. Counters for backed-up bytes, queue pressure, latency percentiles, write amplification, cache, retries and flush and maintenance time. Round-trip, interruption and recovery tests with native and WASM backends, documented limits and translated operator messages.
 
-**P3 (CAL-1719), optional.** Negotiated snapshots, incremental backup, isolated template clones, read-only mounts and verified rollback, taken at consistent checkpoints: the point a full save's flush is fenced against the journal. A chunk-store snapshot holds chunks, entities and POIs only. A full world backup also needs `level.dat`, players, saved data and `plugins-data/`. A backend may decline every P3 capability.
+**P3 (CAL-1719), optional.** Negotiated snapshots, incremental backup, isolated template clones, read-only mounts and verified rollback, taken at consistent checkpoints: the point the durable journal prefix covers a full save. A chunk-store snapshot holds chunks, entities and POIs only. A full world backup also needs `level.dat`, players, saved data and `plugins-data/`. A backend may decline every P3 capability.
 
 ## 7. Order
 
