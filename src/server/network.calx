@@ -5590,7 +5590,11 @@ impl Network {
                 _ = self.join_handed(none, players, changes, now, behind)
             },
             AdoptionStep.Back(message, took) => self.welcome_back(message, took),
-            AdoptionStep.Settle => self.settle_carried_plugins(),
+            AdoptionStep.Settle => {
+                // A transfer can abandon the staged joins without a Go.
+                self.discard_staged()
+                self.settle_carried_plugins()
+            },
         }
     }
 
@@ -5700,7 +5704,7 @@ impl Network {
             // Play's listener, as `handleConfigurationFinished` makes it.
             con.task = none
             con.outbound = State.Play
-            let entered = self.join(mut con)
+            let entered = self.join(mut con, joined)
             con.carried.adopting = false
             // What the join queued goes, and the stream carries on where it was.
             con.out = outbox
@@ -5930,15 +5934,19 @@ impl Network {
         }
     }
 
-    /// In the new process, where the players can't be carried on (CAL-909): the sockets handed
-    /// over that it won't take, closed here, which the old server sends their transfers on.
-    pub fn close_handed(mut self, sockets: List<i64>) {
+    fn discard_staged(mut self) {
         self.hot.staged.clear()
         self.hot.progress = none
         self.hot.progress_due = 0
         while let h = self.hot.progress_threads.pop() {
             h.join()
         }
+    }
+
+    /// In the new process, where the players can't be carried on (CAL-909): the sockets handed
+    /// over that it won't take, closed here, which the old server sends their transfers on.
+    pub fn close_handed(mut self, sockets: List<i64>) {
+        self.discard_staged()
         for s in sockets {
             close_socket(s)
         }
@@ -19284,7 +19292,7 @@ impl Network {
     // join message for the others, their place, the server's description, the tab list, the
     // world's border, time and spawn, then their view of the world, whose chunks go as the
     // tick it's run in ticks the connections, and their inventory.
-    fn join(mut self, con: mut Connection) -> bool {
+    fn join(mut self, con: mut Connection, adopted: List<(Connection, HandedPlayer)> = []) -> bool {
         con.outbound = State.Play
         con.phase = Phase.Play
         var found: GameProfile? = none
@@ -19680,6 +19688,11 @@ impl Network {
         // permission vote, leaving player_join for after placement as usual.
         if self.has_plugin_services() and self.driver!.host.bindings.permissions != none {
             var view = self.plugin_snapshot()
+            // Successful adoptions stay out of their slots until all joins finish.
+            // Omitting them here would end their plugin sessions on the next join.
+            for (accepted, _) in adopted {
+                view.players.push((plugin_player(accepted), player_id(accepted), accepted.player.level))
+            }
             view.players.push((plugin_player(con), profile.id, level))
             self.publish_plugin_services(view)
         }
@@ -126792,6 +126805,35 @@ fn plugin_rank_and_signed_chat() {
     assert(server.world.scoreboard.team("Steve") == none)
     server.player_change(0, PlayerChange.Remove("blue"))
     assert(not server.world.scoreboard.teams.contains("blue"))
+}
+
+@test
+fn replay_transfer_without_go() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var old = network
+    var con = old.connections[slot].take()!
+    if net.socket(con.conn) == none { return }
+    con.profile = some(GameProfile.offline("Steve"))
+    old.connections[slot] = some(con)
+    let handed = old.handed(net, -1, 0, none, 0, 0)
+    assert(handed.players.len() == 1)
+    let sockets = Net.new()!
+    let (recording, _, _) = connected_server(sockets)
+    var live = recording
+    live.link = Link.record(sockets)
+    live.link.adoption(AdoptionStep.Stage(0, handed.players.copy()))
+    live.stage_handed(handed.players, 0)
+    live.link.adoption(AdoptionStep.Check)
+    _ = live.staged_ready()
+    live.close_handed([])
+    live.link.adoption(AdoptionStep.Settle)
+    let (child, _, _) = connected_server(Net.new()!)
+    var replay = child
+    replay.link = Link.replay(live.take_log())!
+    assert(replay.replay_step() and replay.hot.staged.len() == 1)
+    assert(replay.replay_adoption() and replay.report().same(), replay.report().to_string())
+    assert(replay.hot.staged.is_empty() and replay.hot.replay_players.is_empty())
 }
 
 fn check_carried_tabs(handed: own List<HandedPlayer>) {

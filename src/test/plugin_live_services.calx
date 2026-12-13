@@ -15,7 +15,7 @@ import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
-import plugin.services.{Firing, Follows}
+import plugin.services.{Firing, Follows, Scheduler}
 import server.i18n.{Locale}
 import server.handoff.{HandedServer, Received, from_blob}
 import server.link.{Link}
@@ -227,7 +227,8 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 // mails each player the count, which their region relays to each player. A player's first mail
 // starts their session record and a task 40 ticks on, and `on_unload` mails the global phase.
 const CARRY: str = #"
-import calcite.{AbiError, CALL_KIND_MESSAGE, CALL_KIND_TASK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+import calcite.{AbiError, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_TASK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+import calcite.abi
 
 // A call that fails says which step failed rather than faulting.
 fn report(token: u64, what: String, step: i32, e: AbiError) -> i32 {
@@ -240,7 +241,8 @@ fn report(token: u64, what: String, step: i32, e: AbiError) -> i32 {
 fn load(token: u64) -> i32 {
     var step = 0
     if let err(e) = loaded(token, mut step) { return report(token, String("load"), step, e) }
-    return 0
+    var claim: u64 = 0
+    return abi.provider_claim(token, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
 }
 
 fn loaded(token: u64, step: mut i32) ! AbiError {
@@ -263,6 +265,7 @@ fn unload(token: u64) -> i32 {
 @export_c("calcite_v1_on_call")
 fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     _ = len
+    if kind == CALL_KIND_PROVIDER { return abi.invocation_output(token, [2]) }
     var step = 0
     if let err(e) = called(token, kind, target, mut step) { return report(token, "call {kind} {target}", step, e) }
     return 0
@@ -325,6 +328,9 @@ fn called(token: u64, kind: u32, target: u64, step: mut i32) ! AbiError {
         }
     } else if target == 7 or target == 8 {
         try ctx.log(LOG_LEVEL_INFO, "deferred {target} kept {kept}")
+    } else if target == 9 {
+        let capture = try ctx.invocation_input()
+        try ctx.log(LOG_LEVEL_INFO, "repeat {capture} kept {kept}")
     } else {
         try ctx.log(LOG_LEVEL_INFO, "task kept {kept}")
     }
@@ -383,7 +389,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" { ", \"providers\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
+    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -436,21 +442,25 @@ fn carry(base: own Settings, dir: String, mode: String) {
     if mode == "carry-config" or mode == "carry-disconnect" {
         settings.probation = true
         if let c = mut settings.carried {
+            let owner = Follows.Player(handed.players[0].profile.id)
             for callback in [7u32, 8u32] {
-                c.due.push(Firing { plugin: "carry", id: u64(callback), follows: Follows.Player(handed.players[0].profile.id), callback: callback, captures: [] })
+                c.due.push(Firing { plugin: "carry", id: u64(callback), follows: owner.copy(), callback: callback, captures: [] })
             }
+            var scheduler = Scheduler.restore(c.tasks!)!
+            assert(scheduler.schedule("carry", owner, c.elapsed, 1, 1, 9, [42]).0 == 0)
+            c.tasks = scheduler.snapshot()
         }
         let disconnect = mode == "carry-disconnect"
         let (taken, _) = plugin_carry_new(PluginHost.start(settings, []), handed, true, disconnect)
         var configured = taken
         var fired = List<String>()
         for line in lines(mut configured) {
-            if line.starts_with("carry: deferred") { fired.push(line.copy()) }
+            if line.starts_with("carry: deferred") or line.starts_with("carry: repeat") or line.starts_with("carry: task") { fired.push(line.copy()) }
         }
         if disconnect {
             assert(fired.is_empty(), "{fired}")
         } else {
-            assert(fired == [String("carry: deferred 7 kept 1"), "carry: deferred 8 kept 1"], "{fired}")
+            assert(fired == [String("carry: deferred 7 kept 1"), "carry: deferred 8 kept 1", "carry: task kept 1", "carry: repeat [42] kept 1", "carry: repeat [42] kept 1", "carry: repeat [42] kept 1", "carry: repeat [42] kept 1"], "{fired}")
         }
         return
     }
@@ -610,6 +620,7 @@ fn adoption(base: own Settings, dir: String, mode: String) {
     var settings = base
     let replay = mode.ends_with("replay")
     let io = mode.starts_with("adopt-io")
+    let both = mode.starts_with("adopt-both")
     let plugin = if io { String("pending") } else { String("carry") }
     settings.dir = join(settings.dir.copy(), "{plugin}-only")
     settings.trusted = [plugin.copy()]
@@ -625,11 +636,19 @@ fn adoption(base: own Settings, dir: String, mode: String) {
             write_text(file.copy(), "")!
         }
         settings.carried = plugins_carried(handed)!
+        if both {
+            if let c = mut settings.carried {
+                // Dispatch order differs from the order in which the players join.
+                for (i, callback) in [(1usize, 8u32), (0usize, 7u32)] {
+                    c.due.push(Firing { plugin: "carry", id: u64(callback), follows: Follows.Player(handed.players[i].profile.id), callback: callback, captures: [] })
+                }
+            }
+        }
         settings.probation = true
         restart = some(handed)
     }
-    let log = join(dir.copy(), "{plugin}.adoption")
-    var child = plugin_adoption(settings, restart, log)
+    let log = join(dir.copy(), if both { String("both.adoption") } else { "{plugin}.adoption" })
+    var child = plugin_adoption(settings, restart, log, both)
     let seen = lines(mut child)
     let state = child.carry_services()!
     if io {
@@ -642,7 +661,16 @@ fn adoption(base: own Settings, dir: String, mode: String) {
         assert(done == 1 and due == 1 and read(file)! == [66u8], "{seen}")
     } else {
         assert(seen.contains("carry: load kept") and seen.contains("carry: unload mail"), "{seen}")
-        assert(state.sessions.len() == 2, "Alex's session survived rejection")
+        if both {
+            var fired = List<String>()
+            for line in seen {
+                if line.starts_with("carry: deferred") { fired.push(line.copy()) }
+            }
+            assert(fired == [String("carry: deferred 8 kept 2"), "carry: deferred 7 kept 2"], "{seen}")
+            assert(state.sessions.len() == 3 and state.tasks!.tasks.len() == 3 and state.due.is_empty())
+        } else {
+            assert(state.sessions.len() == 2, "Alex's session survived rejection")
+        }
     }
     let trace = "{log}.trace"
     if replay {
@@ -838,6 +866,8 @@ pub fn main() {
         modes.push("carry-disconnect")
         modes.push("adopt-record")
         modes.push("adopt-replay")
+        modes.push("adopt-both-record")
+        modes.push("adopt-both-replay")
         modes.push("adopt-io-record")
         modes.push("adopt-io-replay")
     }
