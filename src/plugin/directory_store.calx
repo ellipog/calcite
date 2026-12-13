@@ -2,7 +2,7 @@
 /// and keeps staging/ on the same filesystem for atomic publication.
 module plugin.directory_store
 
-import plugin.bundle.{BUNDLE_MAX, read_bundle}
+import plugin.bundle.{BUNDLE_MAX, read_bundle, read_bundle_bytes, read_bundle_file}
 import plugin.directory_review.{Decision, Review, submission}
 import std.bytes.{from_hex, hex}
 import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, remove_file, rename_synced, try_lock}
@@ -56,6 +56,12 @@ fn open_catalog(root: String) -> Database ! SqliteError {
         fail e
     }
     return db
+}
+
+/// Published bytes and the identity they were checked against.
+pub struct Download {
+    pub release: Review
+    pub bytes: List<u8>
 }
 
 pub struct DirectoryStore {
@@ -225,6 +231,30 @@ impl DirectoryStore {
         if key.id != id or key.version != declared or key.sha256 != digest { return none }
         key.decision = Decision.ManuallyApproved
         return some(key)
+    }
+
+    /// The bytes published under this exact digest. A blob without a committed approved
+    /// row is not public, even under blobs/. The returned bytes are the ones checked.
+    pub fn download(self, digest: String) -> Download? ! StoreError {
+        if not canonical(digest) { return none }
+        let row = try self.db.query_one("SELECT id,version FROM reviews WHERE sha256=? AND published=1 AND decision='approved'",
+            [Value.Text(digest.copy())]) else return none
+        let id = row[0].as_text() else fail StoreError.InvalidRecord
+        let version = row[1].as_text() else fail StoreError.InvalidRecord
+        let path = "{self.root}/blobs/{digest}.calcite"
+        if try kind(path.copy()) != some(Kind.File) { return none }
+        let bytes = match read_bundle_file(path.copy()) {
+            ok(b) => b,
+            err(_) => return none,
+        }
+        let checked = match read_bundle_bytes(path, bytes.copy()) {
+            ok(bundle) => submission(bundle),
+            err(_) => none,
+        }
+        var key = checked else return none
+        if key.sha256 != digest or key.id != id or key.version != version { return none }
+        key.decision = Decision.ManuallyApproved
+        return some(Download { release: key, bytes: bytes })
     }
 }
 

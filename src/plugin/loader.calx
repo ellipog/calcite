@@ -54,7 +54,9 @@ import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo}
-import plugin.worldgen.{Generation, stage_claim}
+import plugin.worldgen.{Generation}
+import plugin.worldgen_selection.{Claimant, Selection}
+import std.toml.{Toml}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
@@ -105,6 +107,7 @@ pub struct Settings {
     pub game_time: i64 = 0
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
+    pub probation: bool = false
 }
 
 /// Which export a `Runtime` calls.
@@ -200,6 +203,8 @@ pub enum Notice {
     /// Capabilities a plugin asked for and wasn't granted, and names that aren't capabilities.
     Denied(String, List<String>, List<String>)
     PermissionConflict(String, List<String>)
+    WorldgenConflict(String, String, List<String>)
+    InvalidWorldgenOverride
     InvalidPermissionOverride
     RestoreFailed(String)
     /// A line a plugin logged: its ID, level and text.
@@ -538,7 +543,7 @@ pub fn made_manifest(a: Artifact) -> Manifest {
     }
 }
 
-fn permission_override(dir: String) -> String? ! String {
+fn provider_override(dir: String, key: String) -> Toml? ! String {
     let file = join(dir.copy(), "overrides.toml")
     match file_kind(file) {
         ok(none) => return none,
@@ -554,7 +559,11 @@ fn permission_override(dir: String) -> String? ! String {
         ok(d) => d,
         err(e) => fail "{e}",
     }
-    let value = doc.get(String("permissions")) else return none
+    return doc.get(key)
+}
+
+fn permission_override(dir: String) -> String? ! String {
+    let value = (try provider_override(dir, "permissions")) else return none
     let id = value.as_str() else fail "permissions"
     if let problem = id_problem(id.copy()) { fail problem }
     return some(id)
@@ -599,6 +608,8 @@ pub struct PluginHost {
     pub inventory_changes: List<InventoryChange> = []
     pub permission_tick: u64 = 0
     pub permission_conflict: Notice? = none
+    pub worldgen_conflicts: List<Notice> = []
+    generation_policy: Selection = Selection()
     // Plugin index and priority mask in successful load order, per built-in event.
     events: Map<u32, List<(usize, u32)>> = Map<u32, List<(usize, u32)>>()
     pub bindings: Bindings
@@ -626,6 +637,9 @@ pub struct PluginHost {
     // again, and the players whose state waits to see whether they're adopted.
     carried_tasks: Set<u64> = Set<u64>()
     carried_players: List<Uuid>? = none
+    awaiting_play: Map<Uuid, u64> = Map<Uuid, u64>()
+    carried_streams: List<(String, [u64; 4])> = []
+    released: bool = false
 }
 
 impl PluginHost {
@@ -720,6 +734,7 @@ impl PluginHost {
                         refused += 1
                     }
                 }
+                host.select_worldgen()
                 let took = unsafe { Instant.now() }.nanos_since(began) / 1000
                 host.notices.push(Notice.Summary(0, refused, took))
                 return host
@@ -753,6 +768,7 @@ impl PluginHost {
         }
         host.drop_carried_unloaded()
         host.select_permissions()
+        host.select_worldgen()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -996,7 +1012,10 @@ impl PluginHost {
         if ok_load {
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
-                p.worldgen = registration.worldgen
+                p.worldgen = not registration.worldgen.is_empty()
+                if p.worldgen {
+                    self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
+                }
                 for (event, mask) in registration.events {
                     if not self.events.contains(event) { self.events.insert(event, []) }
                     self.events[event].push((self.plugins.len(), mask))
@@ -1055,17 +1074,43 @@ impl PluginHost {
         return none
     }
 
-    pub fn worldgen_claim(self, i: usize) -> AbiHandle? {
-        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
-        return some(stage_claim(u32.wrap(i)))
+    fn select_worldgen(mut self) {
+        let valid = match provider_override(self.settings.dir, "worldgen") {
+            ok(some(value)) => self.generation_policy.configure(value),
+            ok(none) => true,
+            err(_) => false,
+        }
+        self.resolve_worldgen(valid)
     }
 
-    /// Run an explicitly selected replacement. No selection means no chunk copy or changes.
+    fn resolve_worldgen(mut self, valid: bool) {
+        let (conflicts, found) = self.generation_policy.resolve()
+        if (not valid or not found) and not self.generation_policy.warned_invalid {
+            self.notices.push(Notice.InvalidWorldgenOverride)
+            self.generation_policy.warned_invalid = true
+        }
+        var current = List<Notice>()
+        for c in conflicts {
+            let notice = Notice.WorldgenConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.worldgen_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.worldgen_conflicts = current
+    }
+
+    pub fn worldgen_provider(self, info: StageInfo) -> AbiHandle? {
+        let claim = self.generation_policy.provider(info.world, self.dimensions) else return none
+        let i = usize(claim.index())
+        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
+        return some(claim)
+    }
+
+    /// Recheck the selected handle at dispatch, including its dimension.
     pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
         let claim = provider else return 0
         if not claim.is(HANDLE_PROVIDER) { return STATUS_BAD_HANDLE }
         let i = usize(claim.index())
-        let live = self.worldgen_claim(i) else return STATUS_STALE_HANDLE
+        let live = self.worldgen_provider(info) else return STATUS_STALE_HANDLE
         if claim.raw != live.raw { return STATUS_STALE_HANDLE }
         let gen = match Generation.bind(info, self.bindings.worlds, self.bindings.custom.value, table, chunk) {
             ok(g) => Shared(g),
@@ -1092,6 +1137,7 @@ impl PluginHost {
         self.bindings.plugin = u32.wrap(i)
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input)
+        let claims = self.generation_policy.claims.len()
         var out = self.invoke_call(i, handler, scope, budget, kind, subject, input)
         self.end_service_call(token, mut out)
         if out.effects.invalidate { self.permissions_changed() }
@@ -1103,19 +1149,29 @@ impl PluginHost {
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
+        self.plugins.insert(i, p)
         if let f = out.fault {
-            if f.disabled {
-                if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
-                self.drop_services(p.manifest.id)
-                p.enabled = false
-                if let Backend.Wasm(_, _) = p.backend {
-                    p.backend = Backend.None
-                }
-            }
+            if f.disabled { self.disable_plugin(i) }
             self.notices.push(Notice.Faulted(f.copy()))
         }
-        self.plugins.insert(i, p)
+        self.resolve_after_disables(claims)
         return out
+    }
+
+    // Restore any borrowed plugin first: claims use permanent load-order slots.
+    fn disable_plugin(mut self, i: usize) {
+        if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
+        let id = self.plugins[i].manifest.id.copy()
+        self.drop_services(id)
+        self.plugins[i].enabled = false
+        if self.plugins[i].worldgen { self.generation_policy.remove(i) }
+        if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
+    }
+
+    // A permission callback and its caller, or several unloads, can trip together.
+    // Only announce conflicts among the surviving claims.
+    fn resolve_after_disables(mut self, previous_claims: usize) {
+        if self.generation_policy.claims.len() != previous_claims { self.resolve_worldgen(true) }
     }
 
     // Queue accepted stacks for the server and show them to subsequent callbacks.
@@ -1152,16 +1208,11 @@ impl PluginHost {
         self.bindings.voter = none
         var provider = returned.value.plugin.take()!
         self.drain_logs(mut provider)
+        self.plugins.insert(owner, provider)
         for f in returned.value.faults {
             self.notices.push(Notice.Faulted(f.copy()))
-            if f.disabled {
-                self.drop_permissions()
-                self.drop_services(provider.manifest.id)
-                provider.enabled = false
-                if let Backend.Wasm(_, _) = provider.backend { provider.backend = Backend.None }
-            }
+            if f.disabled { self.disable_plugin(owner) }
         }
-        self.plugins.insert(owner, provider)
         return out
     }
 
@@ -1388,6 +1439,14 @@ impl PluginHost {
     }
 
     pub fn resume_services(mut self) {
+        if not self.unload_prepared { return }
+        let claims = self.generation_policy.claims.len()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].enabled and self.plugins[i].guard.disabled {
+                self.disable_plugin(i)
+            }
+        }
+        self.resolve_after_disables(claims)
         self.unload_prepared = false
     }
 
@@ -1414,6 +1473,8 @@ impl PluginHost {
             }
         }
         self.load_order.clear()
+        self.generation_policy = Selection()
+        self.worldgen_conflicts.clear()
         self.events.clear()
         if let s = mut self.services { s.value.stop() }
     }
@@ -1424,12 +1485,27 @@ impl PluginHost {
         let replay = self.settings.replays or tape.tape_replays()
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {})
         var clock = List<u8>()
-        if not replay { put_u64_le(mut clock, u64.wrap(unsafe { Timestamp.now() }.unix_ms)) }
+        // Keep ordinary starts byte-identical. A replay has no parent or control socket.
+        if not replay {
+            put_u64_le(mut clock, u64.wrap(unsafe { Timestamp.now() }.unix_ms))
+            if self.settings.probation or self.settings.carried != none {
+                clock.push(if self.settings.probation { 1 } else { 0 })
+                if let c = self.settings.carried { clock.extend(c.encode()) }
+            }
+        }
         let stamp = tape.tape_pass(clock)
-        services.clock.begin(self.settings.game_time, if stamp.len() == 8 { i64.wrap(u64_le(stamp, 0)) } else { 0 })
+        services.clock.begin(self.settings.game_time, if stamp.len() >= 8 { i64.wrap(u64_le(stamp, 0)) } else { 0 })
+        if tape.tape_replays() and stamp.len() > 8 {
+            self.settings.probation = stamp[8] == 1
+            if stamp.len() > 9 {
+                if let ok(c) = Carried.decode(stamp[9..]) { self.settings.carried = some(c) }
+            }
+        }
         // Before any plugin's load, which then reads its sessions as they were.
         if let carried = self.settings.carried.take() {
             self.restore_carried(mut services, carried)
+        } else if self.settings.probation {
+            services.inherit_work(0, [], true)
         }
         unsafe {
             let p = Box(services).into_ptr()
@@ -1453,7 +1529,7 @@ impl PluginHost {
             s.value.commit_writes()
             s.value.settle_tasks()
             let (retained, queued) = s.value.post.carry()
-            carried = some(Carried { elapsed: s.value.task_tick(), sessions: s.value.store.session_records(), tasks: s.value.scheduler.snapshot(), retained: retained, queued: queued, routed: routed })
+            carried = some(Carried { elapsed: s.value.task_tick(), sessions: s.value.store.session_records(), tasks: s.value.scheduler.snapshot(), retained: retained, queued: queued, routed: routed, due: self.due.copy(), streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials() })
         }
         self.drain_service_logs()
         let c = carried else return none
@@ -1464,6 +1540,9 @@ impl PluginHost {
     // doesn't take is left out, and said so.
     fn restore_carried(mut self, services: mut ServiceHost, carried: own Carried) {
         var missed = List<String>()
+        services.inherit_work(carried.global_io, carried.regional_io, self.settings.probation)
+        self.carried_streams = carried.streams
+        self.due = carried.due
         if services.store.restore_session_records(carried.sessions) != STATUS_OK {
             missed.push(String("Carried.sessions"))
         }
@@ -1527,6 +1606,7 @@ impl PluginHost {
         self.carried_tasks.clear()
         var gone = List<String>()
         let loaded = self.load_order.copy()
+        self.due.retain(|f| loaded.contains(f.plugin))
         if let s = mut self.services {
             var kept = List<SessionRecord>()
             let records = s.value.store.session_records()
@@ -1570,8 +1650,13 @@ impl PluginHost {
     /// Once a hot restart's new process has taken its players over: what was carried for a player
     /// who isn't among `present`, such as one the restart couldn't keep connected, goes, as it
     /// would have as they left.
-    pub fn settle_carried(mut self, present: List<Uuid>) {
+    pub fn settle_carried(mut self, present: List<Uuid>, sessions: List<(Uuid, u64)> = []) {
         let carried = self.carried_players.take() else return
+        for (id, handle) in sessions { self.awaiting_play.insert(id, handle) }
+        self.due.retain(|f| match f.follows {
+            Follows.Player(id) => present.contains(id),
+            _ => true,
+        })
         self.carried_tasks.clear()
         if let s = mut self.services {
             for id in carried {
@@ -1628,6 +1713,7 @@ impl PluginHost {
     // Drops what the services keep of plugin `id` as it's disabled or unloads: its commands, nodes,
     // tasks and mail. Its saved data stays.
     fn drop_services(mut self, id: String) {
+        self.due.retain(|f| f.plugin != id)
         if let s = mut self.services {
             s.value.remove_plugin(id)
         }
@@ -1637,11 +1723,17 @@ impl PluginHost {
     pub fn reseed_services(mut self, seed: i64) {
         if let s = mut self.services {
             s.value.reseed(seed)
+            s.value.randoms.resume(self.carried_streams, self.load_order)
         }
+        self.carried_streams.clear()
     }
 
     pub fn has_services(self) -> bool {
         return self.services != none and not self.load_order.is_empty()
+    }
+
+    pub fn awaiting_carried_players(self) -> bool {
+        return not self.awaiting_play.is_empty()
     }
 
     pub fn regional_mail(self) -> bool {
@@ -1673,13 +1765,33 @@ impl PluginHost {
     }
 
     // Session identity includes the handle: a reconnect between snapshots still ends the old session.
-    pub fn publish_services<T: IoTape>(mut self, world: Snapshot, tape: mut T) {
+    pub fn publish_services<T: IoTape>(mut self, world: Snapshot, tape: mut T, quitting: List<(Uuid, u64)> = []) {
         if not self.has_services() { return }
         var now = Map<Uuid, u64>()
         for (handle, id, _) in world.players { now.insert(id, handle) }
+        // Keep records until player_quit, without publishing the handle to ordinary callbacks.
+        for (id, handle) in quitting {
+            if not now.contains(id) and self.present.get(id) == some(handle) { now.insert(id, handle) }
+        }
         var left = List<Uuid>()
         for (id, handle) in self.present {
             if now.get(id) != some(handle) { left.push(id) }
+        }
+        // A carried player can stay in Configuration past release. Bind the
+        // first playable snapshot to that connection, never just its UUID.
+        if not self.awaiting_play.is_empty() {
+            var waiting = Map<Uuid, u64>()
+            for (id, handle) in self.awaiting_play {
+                if now.get(id) == some(handle) { continue }
+                // A scoreboard send can close the reconfigured session before its first
+                // playable snapshot. Its closing callback still needs the carried records.
+                if not now.contains(id) and (world.configuring.contains(handle) or quitting.contains((id, handle))) {
+                    waiting.insert(id, handle)
+                } else {
+                    left.push(id)
+                }
+            }
+            self.awaiting_play = waiting
         }
         var came = List<Uuid>()
         for (handle, id, _) in world.players {
@@ -1697,6 +1809,7 @@ impl PluginHost {
             }
             for id in left {
                 s.value.left(Owner.Player(id))
+                self.due.retain(|f| f.follows != Follows.Player(id))
             }
             for id in came {
                 problems.extend(s.value.joined_with_inputs(Owner.Player(id), mut tape))
@@ -1705,6 +1818,20 @@ impl PluginHost {
         for p in problems {
             self.notices.push(Notice.Log(String("calcite"), LOG_LEVEL_WARN, p.copy()))
         }
+    }
+
+    pub fn finish_quit(mut self, world: own Snapshot, id: Uuid, handle: u64) -> bool {
+        let s = mut self.services else return false
+        s.value.set_world(world)
+        // Settle accepted writes while the original owner's saved file is still loaded.
+        let changed = s.value.has_pending_writes()
+        if changed { s.value.commit_writes() }
+        if self.present.get(id) == some(handle) {
+            _ = self.present.remove(id)
+            s.value.left(Owner.Player(id))
+            self.due.retain(|f| f.follows != Follows.Player(id))
+        }
+        return changed
     }
 
     fn bind_target(mut self, id: Uuid) -> bool {
@@ -1725,7 +1852,18 @@ impl PluginHost {
         return false
     }
 
+    pub fn release_services(mut self) {
+        self.released = true
+    }
+
     pub fn cut_io<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
+        if self.unload_prepared { return [] }
+        if self.settings.probation {
+            let decision = tape.tape_pass([if self.released { 1u8 } else { 0u8 }])
+            if decision != [1u8] { return [] }
+            self.settings.probation = false
+            if let s = mut self.services { s.value.release_work() }
+        }
         if let s = mut self.services { return s.value.cut(mut tape) }
         return []
     }
@@ -1802,9 +1940,10 @@ impl PluginHost {
     }
 
     pub fn global_services(mut self, elapsed: i64, game_time: i64, now_ms: i64, world: Snapshot) {
+        if self.unload_prepared { return }
         var firings = List<Firing>()
         if let s = mut self.services {
-            firings = s.value.tick(elapsed, now_ms, some(game_time))
+            firings = s.value.tick_for_play(elapsed, now_ms, game_time, self.awaiting_play)
         }
         self.route_mail(world)
         for _ in 0..self.mail.len() {
@@ -1817,14 +1956,22 @@ impl PluginHost {
     }
 
     pub fn world_services(mut self, world: Snapshot) {
+        if self.unload_prepared { return }
         self.route_mail(world)
         for _ in 0..self.mail.len() {
             let d = self.mail.pop_first()!
             if d.from == none and d.to != Place.Global { self.deliver(d) } else { self.mail.push_last(d) }
         }
-        let tasks = self.due.copy()
-        self.due.clear()
-        for f in tasks { self.fire(f) }
+        if self.settings.probation { return }
+        // Move, rather than copy, the captures of firings held across ticks.
+        var tasks = List<Firing>()
+        var held = List<Firing>()
+        while let f = self.due.pop() {
+            if f.follows.configuring(self.awaiting_play) { held.push(f) } else { tasks.push(f) }
+        }
+        held.reverse()
+        self.due = held
+        while let f = tasks.pop() { self.fire(f) }
     }
 
     pub fn begin_services(mut self, tick: i64, now_ms: i64, world: Snapshot) {

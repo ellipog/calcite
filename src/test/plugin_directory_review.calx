@@ -75,7 +75,13 @@ fn exact(key: Review) -> ReleasePin {
     return ReleasePin.Exact(key.version.copy(), key.sha256.copy())
 }
 
+fn served(store: DirectoryStore, key: Review, bytes: List<u8>) -> bool {
+    let got = store.download(key.sha256)! else return false
+    return got.release.matches(key) and got.release.decision == Decision.ManuallyApproved and got.bytes == bytes
+}
+
 fn unavailable(store: DirectoryStore, installed: Review, target: Review) {
+    check(store.download(target.sha256)! == none, "unavailable download")
     check(store.install_candidate(target.id, exact(target))! == none, "unavailable exact install")
     check(store.update_candidate(installed, exact(target))! == none, "unavailable exact update")
     check(store.update_candidate(installed, ReleasePin.Latest)! == none, "keep installed release")
@@ -112,7 +118,10 @@ fn publication() {
     check(not reopened.decide(first, Decision.ManuallyApproved)! and not reopened.decide(first, Decision.Rejected)!, "one decision")
     check(not reopened.publish("../staging/{digest}")!, "only canonical digest paths")
     check(not exists(public) and reopened.lookup("sample")! == none, "approval alone is private")
+    check(reopened.download(digest)! == none, "no download from staging")
     check(reopened.publish(digest)!, "publish after restart")
+    check(served(reopened, first, bytes), "download published bytes")
+    check(reopened.download("../blobs/{digest}")! == none and reopened.download(digest.to_upper_root())! == none, "only canonical download paths")
     check(reopened.stage(bytes.copy())!!.decision == Decision.ManuallyApproved, "resubmission")
     check(reopened.publish(digest)! and list("{dir}/staging")!.is_empty(), "idempotent promotion")
     for version in ["1+ci", "2"] {
@@ -127,7 +136,8 @@ fn publication() {
         unavailable(reopened, first, pending)
     }
     check(list("{dir}/blobs")!.len() == 1 and read(public)! == bytes, "last approved remains available")
-    let delayed = reopened.stage(bundle("1+ci", "", "delayed replacement"))!!
+    let late = bundle("1+ci", "", "delayed replacement")
+    let delayed = reopened.stage(late.copy())!!
     check(reopened.decide(delayed, Decision.ManuallyApproved)!, "approve earlier replacement")
     let changed = bundle("1+ci", "", "replacement")
     let update = reopened.stage(changed.copy())!!
@@ -143,6 +153,8 @@ fn publication() {
     check(exists("{dir}/blobs/{delayed.sha256}.calcite"), "earlier replacement moved")
     if let ok(_) = reopened.publish(update.sha256) { panic("expected interrupted publish") }
     check(read("{dir}/blobs/{update.sha256}.calcite")! == changed, "approved bytes")
+    check(reopened.download(update.sha256)! == none and reopened.download(delayed.sha256)! == none, "moved blob before commit")
+    check(served(reopened, first, bytes), "interrupted publish keeps prior download")
     reopened.close()!
     db.execute_script("DROP TRIGGER interrupt;")!
     db.close()!
@@ -151,7 +163,9 @@ fn publication() {
     unavailable(retry, first, update)
     check(retry.lookup("sample")!!.matches(first), "uncommitted move did not displace release")
     check(retry.review(hex(sha256(bundle("2", "", "held"))))!!.decision == Decision.Rejected, "durable rejection")
+    check(retry.download(delayed.sha256)! == none, "moved blob after restart")
     check(retry.publish(update.sha256)! and retry.lookup("sample")!!.matches(update), "recover moved blob")
+    check(served(retry, update, changed) and served(retry, first, bytes), "download after retry")
     let pinned = ReleasePin.Version(String("1+ci"))
     check(retry.update_candidate(first, pinned)!!.matches(update), "version pin follows replacement")
     check(retry.update_candidate(first, exact(first))! == none, "exact pin stays put")
@@ -162,11 +176,13 @@ fn publication() {
     check(retry.publish(delayed.sha256)!, "finish interrupted publication out of order")
     check(retry.lookup("sample")!!.matches(next), "late recovery cannot roll back latest version")
     check(retry.lookup("sample", some(String("1+ci")))!!.matches(update), "late recovery cannot roll back pinned version")
+    check(served(retry, delayed, late), "late recovery downloads its own bytes")
     retry.close()!
 
     let last = DirectoryStore.open(dir)!
     let original = last.install_candidate("sample", exact(first))!!
     check(original.matches(first) and original.decision == Decision.ManuallyApproved, "old approved bytes remain addressable")
+    check(served(last, first, bytes) and served(last, update, changed), "old approved downloads after restart")
     check(last.install_candidate("sample", pinned)!!.matches(update), "literal version after restart")
     check(last.install_candidate("Sample", exact(first))! == none, "wrong exact ID")
     check(last.install_candidate("sample", ReleasePin.Exact(String("1+CI"), digest.copy()))! == none, "wrong literal version")
@@ -182,7 +198,15 @@ fn publication() {
     catalog.execute_script("UPDATE reviews SET version='3' WHERE sha256='{next.sha256}';")!
     unavailable(last, first, next)
     check(last.install_candidate("sample", ReleasePin.Exact(String("3"), next.sha256.copy()))! == none, "stale catalog version")
-    catalog.execute_script("UPDATE reviews SET version='2' WHERE sha256='{next.sha256}';")!
+    catalog.execute_script("UPDATE reviews SET version='2', id='other' WHERE sha256='{next.sha256}';")!
+    check(last.download(next.sha256)! == none, "stale catalog ID")
+    catalog.execute_script("UPDATE reviews SET id='sample' WHERE sha256='{next.sha256}';")!
+    check(served(last, next, bundle("2", "", "new version")), "restored catalog row")
+    let unpublished = last.stage(bundle("4", "", "staged only"))!!
+    check(last.decide(unpublished, Decision.ManuallyApproved)!, "approve staged only")
+    catalog.execute_script("UPDATE reviews SET publication_order=99, published=1 WHERE sha256='{unpublished.sha256}';")!
+    check(last.download(unpublished.sha256)! == none, "committed row without a public blob")
+    catalog.execute_script("UPDATE reviews SET published=0, publication_order=NULL WHERE sha256='{unpublished.sha256}';")!
     catalog.close()!
     let latest = "{dir}/blobs/{next.sha256}.calcite"
     remove_file(latest)!
@@ -194,12 +218,14 @@ fn publication() {
     write("{dir}/blobs/{update.sha256}.calcite", bytes.copy())!
     check(last.update_candidate(first, pinned)! == none, "same-version digest mismatch")
     check(last.install_candidate("sample", exact(update))! == none, "no substitution with approved bytes")
-    check(read(public)! == bytes, "original remains intact")
+    check(last.download(update.sha256)! == none, "no download of substituted bytes")
+    check(read(public)! == bytes and served(last, first, bytes), "original remains intact")
     check(last.lookup("sample")! == none and not last.publish(next.sha256)!, "tampered public blob")
     let third = last.stage(bundle("3", "", "third"))!!
     let occupied = "{dir}/blobs/{third.sha256}.calcite"
     write(occupied, bytes.copy())!
     check(last.decide(third, Decision.ManuallyApproved)! and not last.publish(third.sha256)! and read(occupied)! == bytes, "do not replace existing blobs")
+    check(last.download(third.sha256)! == none, "occupied blob is not published")
     last.close()!
     remove_dir_all(dir)!
 }
