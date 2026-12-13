@@ -1,12 +1,15 @@
 module test.plugin_command_permissions
 
 import command.dispatcher.{entity_types}
-import plugin.abi_v1.{AbiHandle, HANDLE_PLAYER, HANDLE_WORLD, Location, Uuid}
+import java.uuid.{Uuid as PlayerId}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_TASK, EVENT_PLAYER_JOIN, HANDLE_PLAYER, HANDLE_WORLD, Location, SCOPE_REGION, Uuid}
 import plugin.bundle.{native_ext}
 import plugin.host.{PermissionSubject}
+import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, ops_chat}
 import plugin.permissions.{Answer}
+import plugin.service_host.{Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
 import protocol.play.{ServerboundClientTickEnd}
@@ -27,19 +30,30 @@ import world.pos.{BlockPos}
 
 fn sdk_provider() -> String {
     return String(#"
-import calcite.{RegionCtx}
-import calcite.attrs.{override, plugin}
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.attrs.{on, override, plugin}
+import calcite.kit.{Event}
 import std.bytes
 
 @plugin(id: "policy")
 pub struct Policy {
     check: Check
+    refresh: Refresh
+}
+
+@on("player_join")
+pub fn refresh(ctx: RegionCtx, _e: Event) ! AbiError {
+    // The pinned fixture grants the claim to ranks instead.
+    if let err(_) = ctx.permission_invalidate() { return }
 }
 
 @override("permissions", replace: true, priority: 10)
 pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
-    _ = ctx
     if op != 0 or bytes.u64_le(input, 0) == 0 { return [2] }
+    if input[8..] == String("ranks.blocked").to_bytes() {
+        if let ok(_) = ctx.permission_check(Player { raw: bytes.u64_le(input, 0) }, "ranks.blocked") { return [1] }
+        return [0]
+    }
     return if input[8..] == String("minecraft.command.give").to_bytes() { [1u8] } else { [0u8] }
 }
 "#)
@@ -50,12 +64,13 @@ fn provider(wasm: bool) -> String {
     let rank = if wasm { String("false") } else { String(#"fs.is_file(path.join(env.variable("CALCITE_PERMISSION_NATIVE_DIR")!, "revoked"))"#) }
     let code = String(#"
 import calcite.abi
-import calcite.{CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.{CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_TASK, PROTOCOL_STATE_PLAY, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import std.bytes
 
 @export_c("calcite_v1_on_load")
 fn on_load(ctx: u64) -> i32 {
     var claim: u64 = 0
+    if abi.permission_register(ctx, "ranks.blocked", 0) != 0 { return -3 }
     if abi.channel_register(ctx, "ranks:refresh", 1u32 << PROTOCOL_STATE_PLAY) != 0 { return -1 }
     if abi.provider_claim(ctx, PROVIDER_PERMISSIONS, "minecraft:overworld", PROVIDER_MODE_REPLACE, 0, mut claim) != STATUS_BAD_ARGUMENT { return -2 }
     return abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
@@ -64,6 +79,11 @@ fn on_load(ctx: u64) -> i32 {
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == CALL_KIND_MESSAGE { return abi.permission_invalidate(ctx) }
+    if kind == CALL_KIND_TASK {
+        if abi.permission_check(ctx, target, "minecraft.command.give") != 1 { return -6 }
+        if abi.permission_check(ctx, target, "ranks.blocked") != 0 { return -7 }
+        return 0
+    }
     if kind != CALL_KIND_PROVIDER { return -1 }
     var input = List<u8>()
     if target == 0 or abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(input_len) or bytes.u32_le(input, 0) != 0 { return -1 }
@@ -221,7 +241,7 @@ fn build(scratch: String, dir: String, wasm: bool, id: String, code: String) {
     write_text(join(scratch.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
     write_text(join(scratch.copy(), "{id}.calx"), code.copy())!
     let deps = if wasm and id == "policy" { "[dependencies]\nranks = \"*\"\n" } else { "" }
-    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"modded_clients\"]\n{deps}")!
+    write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\", \"modded_clients\", \"events\"]\n{deps}")!
     var args: List<String> = [String("build")]
     if wasm {
         args.push(String("--target"))
@@ -264,6 +284,22 @@ fn exercise(scratch: String, wasm: bool, pinned: bool) {
         assert(warnings[0].level == Level.Warn and chat.contains(winner) and chat.contains(other), "missing conflict warning")
     }
     if not pinned {
+        let raw = player().player
+        host.begin_services(1, 50, Snapshot { players: [(raw, PlayerId.new(0, 7), 0)] })
+        let owner = host.find("policy")!
+        let caller = host.find("ranks")!
+        let before = host.plugins[owner].guard.calls
+        for _ in 0..2 {
+            let result = host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, [])
+            assert(result.status == some(0) and result.fault == none, "provider overrides both defaults: {result.status}")
+        }
+        assert(host.plugins[owner].guard.calls == before + 2, "one provider vote per node, no recursion")
+        let version = host.bindings.permission_version
+        _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [10, 0])
+        assert(host.bindings.permission_version > version, "the selected provider invalidated its answers")
+        let again = host.plugins[owner].guard.calls
+        let checked = host.call(caller, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, raw, [])
+        assert(checked.status == some(0) and host.plugins[owner].guard.calls == again + 2, "same-tick invalidation asks again")
         assert(host.command_answer(player(), "minecraft.command.give") == some(Answer.Granted), "SDK grant")
         assert(host.command_answer(player(), "minecraft.command.say") == some(Answer.Denied), "SDK target lost after first vote")
         permission_adoption(host, ops_chat(conflict, Locale.Es, 60)!)

@@ -128,10 +128,12 @@ pub interface DataFiles {
 /// The plugin data files beside a world, in the folder `root`, the one the world's folder is in.
 pub struct DiskFiles {
     pub root: String
+    pub replay: bool = false
 }
 
 impl DataFiles for DiskFiles {
     fn read_file(self, key: String) -> List<u8>? ! String {
+        if self.replay { return none }
         return match read(path.join(self.root.copy(), key.copy())) {
             ok(b) => some(b),
             err(FsError.NotFound) => none,
@@ -160,6 +162,20 @@ impl Pending {
     /// Whether it holds nothing.
     pub fn is_empty(self) -> bool {
         return self.changes.is_empty()
+    }
+
+    pub fn merge(mut self, accepted: Pending) {
+        for (k, change) in accepted.changes {
+            self.changes.insert(k.copy(), change.copy())
+        }
+    }
+
+    pub fn lookup(self, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {
+        let (_, _, _, _, change) = self.changes.find(record_key(plugin, owner, lifetime, name)) else return none
+        return some(match change {
+            Change.Write(t) => to_bytes(t),
+            Change.Remove => List<u8>(),
+        })
     }
 
     /// Discard writes and removals from a session that ended before the barrier.
@@ -217,6 +233,7 @@ pub struct Store {
     held: Map<String, Set<String>>
     // The files changed since they were last flushed.
     dirty: SortedSet<String>
+    journal_dirty: SortedSet<String> = SortedSet<String>()
     generation: u64
     saving: Map<String, u64>
     done: Shared<Receiver<(String, u64, bool)>>
@@ -296,12 +313,7 @@ impl Store {
 
     /// As `read`, from a region's tick, whose own writes in `pending` it sees first.
     pub fn read_through(self, pending: Pending, files: dyn DataFiles, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8> {
-        if let (_, _, _, _, change) = pending.changes.find(record_key(plugin, owner, lifetime, name)) {
-            return match change {
-                Change.Write(t) => to_bytes(t),
-                Change.Remove => List<u8>(),
-            }
-        }
+        if let data = pending.lookup(plugin, owner, lifetime, name) { return data }
         return self.read(files, plugin, owner, lifetime, name)
     }
 
@@ -435,6 +447,7 @@ impl Store {
         if not records.is_empty() {
             self.files[file].entries.insert(entry, records)
         }
+        self.journal_dirty.insert(file.copy())
         self.dirty.insert(file)
     }
 
@@ -519,6 +532,18 @@ impl Store {
         }
     }
 
+    // A journal snapshot isn't an acknowledgement from the live file writer.
+    pub fn journal(mut self) -> List<(String, List<u8>, Receipt)> {
+        var out = List<(String, List<u8>, Receipt)>()
+        for key in self.journal_dirty {
+            if self.broken.contains(key) { continue }
+            let bytes = if self.files[key].entries.is_empty() { List<u8>() } else { encode_file(self.files[key], plugin_of(key)) }
+            out.push((key.copy(), bytes, Receipt { generation: 0, done: self.done.value.sender() }))
+        }
+        self.journal_dirty.clear()
+        return out
+    }
+
     /// Each file changed since the last flush, by its key from the folder the world's is in, and
     /// the bytes to write it with, in key order: an empty file for one whose records are all gone,
     /// which the saver removes. The writer returns the receipt after writing the file.
@@ -536,6 +561,7 @@ impl Store {
             out.push((key.copy(), bytes, receipt))
         }
         self.dirty.clear()
+        self.journal_dirty.clear()
         return out
     }
 

@@ -57,6 +57,7 @@ import plugin.net_hooks.{ConnHooks, NetActions, NetHooks, PLUGIN_TASK_TIMEOUT_MS
 import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Runtime, Settings as PluginSettings}
 import plugin.bundle.{Artifact}
 import plugin.capabilities.{Budgets}
+import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.abi_v1.{Abilities as PluginAbilities}
@@ -743,6 +744,13 @@ struct Rank {
     viewers: List<i32> = []
     synced_through: u64 = 0
     position: (f64, f64, f64)? = none
+}
+
+enum PluginPhase {
+    Join
+    Packet
+    Global
+    World
 }
 
 fn plugin_player(con: Connection) -> u64 {
@@ -4987,6 +4995,7 @@ impl Network {
             self.broadcast_changes(d)
         }
         // Handed to the saver as one, so it writes them in one go (CAL-909).
+        if let d = mut self.driver { d.host.prepare_unload() }
         if let held = self.saving.take() {
             var saving = held
             saving.hold()
@@ -5112,6 +5121,7 @@ impl Network {
     /// started it, what the new process journaled removed first: it ran on from the freeze, which
     /// this one's world goes on from instead.
     pub fn unseal_world(mut self) {
+        if let d = mut self.driver { d.host.resume_services() }
         for d in self.all_levels() {
             self.levels[d].unseal_saves()
             var es = self.take_entities(d)
@@ -5271,7 +5281,27 @@ impl Network {
         } else {
             String()
         }
-        return HandedServer { protocol: PROTOCOL_VERSION, contract: self.handoff_contract(), frozen_ms: frozen_ms, entity_ids: self.regions.last_entity_id(), joins: self.joins, accepts: self.accepts, listener: listener, port: port, ip: ip.copy(), players: players, used_nonces: self.restart.used.copy(), locale: handed_locale }
+        // What the plugins' services hold that the freeze didn't save (CAL-1570).
+        var plugins = List<u8>()
+        if let d = mut self.driver {
+            if let carried = d.host.carry_services() {
+                plugins = carried.encode()
+            }
+        }
+        return HandedServer { protocol: PROTOCOL_VERSION, contract: self.handoff_contract(), frozen_ms: frozen_ms, entity_ids: self.regions.last_entity_id(), joins: self.joins, accepts: self.accepts, listener: listener, port: port, ip: ip.copy(), players: players, used_nonces: self.restart.used.copy(), locale: handed_locale, plugins: plugins }
+    }
+
+    /// In the new process, once it has taken the players over (CAL-1570): what the old server's
+    /// plugins kept for a player who wasn't taken over goes, as it does when a player leaves.
+    /// A player still configuring again counts as taken over.
+    pub fn settle_carried_plugins(mut self) {
+        var present = List<Uuid>()
+        for c in self.connections {
+            let con = c else continue
+            if con.closing or con.gone { continue }
+            if let p = con.profile { present.push(p.id) }
+        }
+        if let d = mut self.driver { d.host.settle_carried(present) }
     }
 
     /// In the new process, before anything's loaded (CAL-909): the entity IDs, the joins and the
@@ -5680,7 +5710,7 @@ impl Network {
             self.items_see(mut con, true)
             self.connections[slot] = some(con)
         }
-        self.player_callbacks(false)
+        self.player_callbacks(PluginPhase.Join)
         // Join chat stays discarded. Send the notice after restoring session levels.
         for (slot, _) in slots {
             var con = self.connections[slot].take() else continue
@@ -5940,6 +5970,7 @@ impl Network {
         if let given = level {
             var data = given
             self.world.game_time = data.time
+            if let d = mut self.driver { d.host.service_clock(data.time, self.clock.unix_ms) }
             // Whether it's hardcore is the world's, `WorldData.isHardcore`, not server.properties',
             // which only a new world takes; its difficulty as `forceDifficulty` set it.
             self.world.settings.hardcore = data.difficulty.hardcore
@@ -6649,6 +6680,7 @@ impl Network {
     pub fn set_clock(mut self, now: Timestamp) {
         self.link.clock(now)
         self.clock = now
+        if let d = mut self.driver { d.host.service_clock(self.world.game_time, now.unix_ms) }
     }
 
     // The caller's clock as it hands something over, `now`, kept for the stopwatches, which start
@@ -7417,6 +7449,7 @@ impl Network {
             return
         }
         self.halted = true
+        if let d = mut self.driver { d.host.shutdown() }
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))
@@ -7862,7 +7895,10 @@ impl Network {
     // Saves `level.dat`, as `saveDataTag` does, with the game time and the wall clock's time now,
     // then the world gen settings, the first time, as `saveAndJoin` saves what's marked.
     fn save_level(mut self) {
+        if let d = mut self.driver { d.host.settle_service_writes() }
         var saving = self.saving.take() else return
+        saving.tick = u64.wrap(self.world.game_time)
+        if let d = mut self.driver { d.host.flush_services(mut saving) }
         if let kept = self.level_data.take() {
             var data = kept
             data.time = self.world.game_time
@@ -8030,6 +8066,9 @@ impl Network {
     // everything else as this tick has it (CAL-1040). A stopping server's too, as its last saves
     // go through the journal.
     fn journal_now(mut self) {
+        // A player save can precede this tick's global callbacks. Settle at the
+        // same point even when the journal is disabled or the log is replaying.
+        if let d = mut self.driver { d.host.settle_service_writes() }
         if self.journal_every > 0 {
             self.journal_snapshot()
         }
@@ -8074,6 +8113,7 @@ impl Network {
             }
         }
         self.journal_level_saves(mut saves)
+        if let d = mut self.driver { d.host.journal_services(mut saves) }
         // The chunks changed in play and the entity chunks, the same tick's (CAL-1040).
         let saver_busy = if let sv = self.saving { sv.busy() } else { false }
         // This batch's share of every entity chunk, so each is in one batch of every 10 seconds.
@@ -8728,6 +8768,7 @@ impl Network {
     pub fn tick(mut self, now: u64) {
         if let d = mut self.driver {
             d.host.new_tick()
+            d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
         }
         self.refresh_command_trees()
         self.flush_plugin_posts()
@@ -8984,13 +9025,14 @@ impl Network {
             }
             // The spawn's chunks are decorated at the world's time as it was saved.
             self.gen_times_out()
+            self.plugin_barrier()
             self.dispatch_all()
             self.flush()
             return
         }
         // A hot restart adopts its players between preparation and the first
         // gameplay tick. They need to see team broadcasts from that first callback.
-        self.player_callbacks(true)
+        self.player_callbacks(PluginPhase.Packet)
         self.profiler.begin_tick(self.ticks + 1, now, self.clock.unix_ms)
         let p_between_0 = self.profiler.clock_ns()
         // What the text filter answered while the server waited for the tick, as its `pollTask`
@@ -9034,6 +9076,7 @@ impl Network {
         // `read_arena` (CAL-478). Its `managedBlock` polls as it waits, so light's told at once
         // till the tick runs.
         if self.respawns_wait() {
+            self.plugin_barrier()
             self.set_in_tick(false)
             self.park_light(false)
             self.dispatch_all()
@@ -9044,6 +9087,7 @@ impl Network {
             self.profiler.mark_flag(FLAG_PAUSED)
             let p_net_0 = self.profiler.clock_ns()
             self.tick_connections(now)
+            self.plugin_barrier()
             self.console_inputs()
             self.profiler.add_phase_since(PHASE_NETWORK, p_net_0)
             self.maybe_trim_alloc()
@@ -10132,6 +10176,7 @@ impl WholeTick for Network {
     // world's world-wide steps, its border, weather, sleep and time, run at vanilla's point in its
     // level's tick in the world phase, as the one region has every world to itself (D52).
     fn global_phase(mut self, now: u64) {
+        self.player_callbacks(PluginPhase.Global)
         let p_fn_0 = self.profiler.clock_ns()
         self.tick_functions()
         self.profiler.add_phase_since(PHASE_FUNCTIONS, p_fn_0)
@@ -10151,6 +10196,7 @@ impl WholeTick for Network {
 
     // WHOLE holds the lent state throughout, so no actor needs a new share before levels tick.
     fn world_phase(mut self, now: u64) {
+        self.player_callbacks(PluginPhase.World)
         self.observe_hands()
         for d in self.all_levels() {
             // The thread's panic context names the level, as `tickChildren` fills a crash
@@ -10178,7 +10224,9 @@ impl WholeTick for Network {
     // and each player sent the chunks that are due.
     fn barrier(mut self) {
         let p_net_0 = self.profiler.clock_ns()
+        // Finish cross-region effects before services snapshot the players.
         self.deliver_entity_mail()
+        self.plugin_barrier()
         self.console_inputs()
         self.travel()
         self.plugin_handoffs()
@@ -18197,6 +18245,12 @@ impl Network {
                 if let access = mut con.command_access { access.version = 0 }
             }
         }
+        let seed = self.world.seed
+        if let d = mut self.driver { d.host.reseed_services(seed) }
+        if self.has_plugin_services() {
+            let view = self.plugin_snapshot()
+            self.publish_plugin_services(view)
+        }
     }
 
     fn refresh_commands(mut self, slot: usize, attempt: String? = none, suggesting: bool = false) {
@@ -18298,7 +18352,7 @@ impl Network {
         self.send_bytes(mut con, packet)
     }
 
-    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
+    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool = false) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
         var online = List<OnlinePlayer>()
         var online_slots = List<usize>()
         for slot in slots {
@@ -18316,13 +18370,13 @@ impl Network {
                     ping_ms: u32.wrap(c.latency),
                 }
                 online.push(OnlinePlayer { info: info, name: p.name.copy(), removed: c.player.removed, yaw: c.player.y_rot, pitch: c.player.x_rot })
-                if joins { online_slots.push(slot) }
+                if joins or regional { online_slots.push(slot) }
             }
         }
         // A join precedes the next barrier. Include the joining players without
         // moving any live actor state or allocating permanent region IDs.
         var snapshot: Shared<Owners>? = none
-        if not joined.is_empty() {
+        if regional or not joined.is_empty() {
             let placed = self.placed_players()
             var layout = Layout.new()
             _ = layout.update_with_tickets(placed, collect_ticket_anchors(self.levels))
@@ -18349,16 +18403,23 @@ impl Network {
         return (Shared(online), snapshot)
     }
 
-    fn player_callbacks(mut self, tick_start: bool) {
-        let net = tick_start and self.net_hooks.active()
+    fn player_callbacks(mut self, phase: PluginPhase) {
+        let net = phase == PluginPhase.Packet and self.net_hooks.active()
+        let services = self.has_plugin_services()
+        var regional = false
         let joins = if let driver = self.driver {
-            let listens = driver.host.listens(EVENT_PLAYER_JOIN)
-            if not net and not listens and not (tick_start and driver.host.listens(EVENT_TICK_START)) { return }
+            let listens = (phase == PluginPhase.Packet or phase == PluginPhase.Join) and driver.host.listens(EVENT_PLAYER_JOIN)
+            regional = (phase == PluginPhase.Packet and driver.host.regional_mail()) or (phase == PluginPhase.World and driver.host.world_callbacks())
             listens
         } else { return }
+        if phase == PluginPhase.World and not regional { return }
+        let view = if services { self.plugin_snapshot() } else { PluginSnapshot {} }
+        if services { self.publish_plugin_services(view) }
+        let tick_start = phase == PluginPhase.Packet and self.driver!.host.listens(EVENT_TICK_START)
+        if not net and not joins and not regional and not tick_start and not (phase == PluginPhase.Global and services) { return }
         let slots = self.by_joining()
         var joined = List<usize>()
-        let (directory, snapshot) = self.player_directory(slots, joins, mut joined)
+        let (directory, snapshot) = self.player_directory(slots, joins, mut joined, regional)
         let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver {
@@ -18371,6 +18432,7 @@ impl Network {
             }
             d.host.bindings.profiles = some(profiles)
             d.host.bindings.online = some(directory.copy())
+            if phase == PluginPhase.Packet { d.host.packet_services() }
             for i in joined {
                 d.host.bindings.region = directory.value[i].region
                 d.host.bindings.region_world = directory.value[i].info.world
@@ -18378,13 +18440,14 @@ impl Network {
                 d.host.bindings.region = 0
                 d.host.bindings.region_world = 0
             }
-            d.host.bindings.owners = none
-            d.host.bindings.worlds = 0
-            if tick_start and d.host.listens(EVENT_TICK_START) {
-                // Only regional callbacks see local changes made during joins.
+            if tick_start {
                 d.host.bindings.online = some(directory)
                 _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, player_event("tick", self.world.game_time))
             }
+            if phase == PluginPhase.Global { d.host.global_services(i64(self.ticks), self.world.game_time, self.clock.unix_ms, view) }
+            if phase == PluginPhase.World { d.host.world_services(view) }
+            d.host.bindings.owners = none
+            d.host.bindings.worlds = 0
             d.host.bindings.online = none
             d.host.bindings.profiles = none
             pending = d.host.player_changes.copy()
@@ -18401,6 +18464,39 @@ impl Network {
             if projected or self.plugin_enabled(owner) { self.player_change(owner, change) }
         }
         self.expire_player_changes(slots)
+    }
+
+    // Who's online and the worlds, as plugins' services see them.
+    fn plugin_snapshot(self) -> PluginSnapshot {
+        var players = List<(u64, Uuid, i32)>()
+        for slot in self.by_joining() {
+            let c = self.connections[slot] else continue
+            if not in_world(c) or c.closing or c.gone or c.profile == none { continue }
+            players.push((plugin_player(c), player_id(c), c.player.level))
+        }
+        var worlds = List<(u64, String)>()
+        for d in 0..self.world.dims.len() {
+            worlds.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, self.world.dims[d].id.to_string()))
+        }
+        return PluginSnapshot { players: players, worlds: worlds }
+    }
+
+    fn has_plugin_services(self) -> bool {
+        let d = self.driver else return false
+        return d.host.has_services()
+    }
+
+    fn publish_plugin_services(mut self, world: PluginSnapshot) {
+        if let d = mut self.driver {
+            d.host.service_clock(self.world.game_time, self.clock.unix_ms)
+            d.host.publish_services(world, mut self.link)
+        }
+    }
+
+    fn plugin_barrier(mut self) {
+        if not self.has_plugin_services() { return }
+        let world = self.plugin_snapshot()
+        if let d = mut self.driver { d.host.barrier_services(world) }
     }
 
     fn plugin_enabled(self, owner: usize) -> bool {
@@ -18595,7 +18691,11 @@ impl Network {
     }
 
     fn refresh_authority(mut self, con: mut Connection, id: Uuid, leaving: bool = false) {
+        let old = con.player.level
         con.player.level = self.effective_level(con, id)
+        if old != con.player.level {
+            if let d = mut self.driver { d.host.authority_changed() }
+        }
         // Neither the connection slot nor the UUID identifies a session after disconnect.
         if not leaving and self.con_is_op(con) { return }
         // These recipients are cached until tick end. Revoke access before the
@@ -19340,6 +19440,13 @@ impl Network {
         self.send(mut con, update, State.Play)
         let level = con.player.level
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
+        // The connection is still out of its slot. Load its records before the first
+        // permission vote, leaving player_join for after placement as usual.
+        if self.has_plugin_services() and self.driver!.host.bindings.permissions != none {
+            var view = self.plugin_snapshot()
+            view.players.push((plugin_player(con), profile.id, level))
+            self.publish_plugin_services(view)
+        }
         self.send_commands(mut con)
         self.send_recipe_book(mut con)
         self.send_scoreboard(mut con)
@@ -83558,7 +83665,7 @@ impl Network {
                 // Publish the placed player and apply join effects before decoding
                 // any play packets buffered behind FinishConfiguration.
                 self.connections[slot] = some(con)
-                self.player_callbacks(false)
+                self.player_callbacks(PluginPhase.Join)
                 con = self.connections[slot].take()!
                 self.warn_provider_conflicts(mut con)
                 con.held = false
@@ -124909,6 +125016,7 @@ impl Network {
             self.stop()
             return
         }
+        if let d = mut self.driver { d.host.shutdown() }
         self.halted = true
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))

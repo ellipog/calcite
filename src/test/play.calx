@@ -15,7 +15,7 @@
 /// validation can read their chat as a 26.3 client does (`ChatCheck`).
 module test.play
 
-import plugin.loader.{PluginHost}
+import plugin.loader.{PluginHost, Settings as PluginSettings}
 import plugin.net_hooks.{NetHooks}
 import protocol.play.{ClientboundEntityEvent}
 import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKind, ServerboundCommandSuggestion}
@@ -51,7 +51,9 @@ import server.chat.{MessageBody, checksum, key_payload, signed_payload}
 import server.chunks.{in_view, in_view_all, in_view_count}
 import server.configuration.{Configuration}
 import server.gate.{ack_channel}
-import server.handoff.{HandedServer, Received, from_blob}
+import server.handoff.{HandedPlayer, HandedServer, Received, from_blob}
+import plugin.services.{Follows}
+import plugin.storage.{Owner}
 import server.link.{Link}
 import server.log.{Entry}
 import server.management.{Job}
@@ -69,7 +71,7 @@ import std.http.server.{Response as Answer, Server}
 import std.crypto.{RsaKey}
 import std.hash.{Algorithm}
 import std.env.{os}
-import std.fs.{is_file, make_dir_all, remove_dir_all, write}
+import std.fs.{is_file, make_dir_all, read, remove_dir_all, write}
 import std.net.{Net, Conn, Event}
 import std.process.{processors}
 import std.thread.{Task, sleep}
@@ -524,7 +526,7 @@ impl Rig {
 
     // A player who logs in, goes through configuration and finishes it, and joins as the next
     // tick runs that, which sends their first chunks too (CAL-150).
-    fn join(mut self, name: String) -> usize {
+    fn join(mut self, name: String, first_command: String? = none) -> usize {
         let conn = self.net.connect("127.0.0.1", self.port)!
         self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, own_capture: own_capture(self.capture_dir, name), slot: self.ctx.slot, tx: self.ctx.tx.copy() })
         let at = self.clients.len() - 1
@@ -542,7 +544,12 @@ impl Rig {
         self.tick(50)
         self.clients[at].drain()
         self.clients[at].state = State.Play
-        self.send(at, packet(ServerboundFinishConfiguration {}, State.Configuration))
+        let finish = packet(ServerboundFinishConfiguration {}, State.Configuration)
+        if let first = first_command {
+            self.send_two(at, finish, command(first))
+        } else {
+            self.send(at, finish)
+        }
         self.tick(50)
         return at
     }
@@ -1901,6 +1908,164 @@ pub fn plugin_game_mode(host: own PluginHost) -> PluginHost {
     expect_bytes(mut rig, steve, "player_info_update", mode_entry("Alex", GameType.Adventure))
     check(rig.next(alex).name, "set_player_team")
     return rig.server.driver.take()!.host
+}
+
+// The join callback writes before the player's buffered save-all, then its global
+// message reads the result in the same tick. Replay has no saver or journal.
+pub fn plugin_save_replay(settings: PluginSettings, replaying: bool) -> PluginHost {
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    let net = Net.new()!
+    let log = "{settings.universe}/save.bin"
+    var tape = if replaying { Link.replay(read(log.copy())!)! } else { Link.record(net) }
+    var host = PluginHost.before_packs_with_inputs(settings.copy(), mut tape)
+    if host.find("live") == none { panic("live failed to load: {host.take_notices()}") }
+    host.bind_registries(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    var server = new_server(tape, Services.offline(), 0, 0, 0, ctx.rsa)
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    server.set_access(access)
+    server.install_plugins(host)
+    if replaying {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        return server.driver.take()!.host
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
+    let world = "{settings.universe}/world"
+    make_dir_all("{world}/players/data")!
+    rig.server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world)
+    _ = rig.join("Steve", some(String("save-all flush")))
+    assert(is_file("{settings.universe}/plugins-data/live/global.dat"), "missing regional write at save-all flush")
+    _ = rig.server.take_logs()
+    write(log, rig.server.take_log())!
+    return rig.server.driver.take()!.host
+}
+
+// Enter through FinishConfiguration, not a synthetic event on an already-published player.
+pub fn plugin_service_session(host: own PluginHost, root: String, hot: bool, reopen: bool, flush: bool) -> PluginHost {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    let world = "{root}/world"
+    make_dir_all("{world}/players/data")!
+    rig.server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world.copy())
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(4000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.install_plugins(host)
+    let steve = rig.join("Steve")
+    if not hot {
+        let first = permission_tree(mut rig, steve)
+        assert((literal_child(first, first.root, "say") != none) == reopen, "first command tree must use the saved visits before player_join")
+    }
+    if flush {
+        let id = GameProfile.offline("Steve").id
+        let file = "{root}/plugins-data/live/players/{id.to_string()}.dat"
+        assert(not is_file(file.copy()))
+        rig.server.command("/save-all flush")
+        rig.tick(50)
+        assert(is_file(file), "save-all flush returned without the join write")
+    }
+    if hot {
+        rig.tick(50)
+        var seen = List<String>()
+        loop {
+            let got = rig.next(steve)
+            if got.name == "nothing" { break }
+            assert(got.name != "closed")
+            if got.name == "system_chat" {
+                var r = Reader.new(got.body)
+                seen.push(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+            }
+        }
+        assert(seen.contains("message 4002") and seen.contains("timer 4003"), "regional effects: {seen}")
+        rig.server.freeze_for_restart(rig.now)
+    } else {
+        if not reopen and not flush {
+            let conn = rig.clients[steve].conn
+            rig.net.close(conn)
+            rig.settle()
+            rig.tick(50)
+            _ = rig.join("Steve")
+        }
+        rig.server.halt()
+    }
+    rig.saved()
+    return rig.server.driver.take()!.host
+}
+
+// A hot restart's old process with plugins (CAL-1570): Steve and Alex play a few ticks, then the
+// freeze runs each plugin's `on_unload` and the handoff takes what the services hold.
+pub fn plugin_carry_old(host: own PluginHost) -> (PluginHost, HandedServer) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(4000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.install_plugins(host)
+    _ = rig.join("Steve")
+    _ = rig.join("Alex")
+    for _ in 0..5 { rig.tick(50) }
+    rig.server.freeze_for_restart(rig.now)
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, CLOCK_MS, rig.now)
+    return (rig.server.driver.take()!.host, handed)
+}
+
+// The new process (CAL-1570): `host` loaded with what `restart` carried, as `calcite.calx` loads
+// it before taking over, and only Steve's connection taken over. Returns the host and, right
+// after the take-over settled, how many session records and tasks Steve and Alex still have.
+pub fn plugin_carry_new(host: own PluginHost, restart: own HandedServer) -> (PluginHost, String) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(5000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    var handed = restart
+    var steve_only = List<HandedPlayer>()
+    for p in handed.players {
+        if p.profile.name == "Steve" { steve_only.push(p.copy()) }
+    }
+    handed.players = steve_only
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, own_capture: none, slot: rig.ctx.slot, tx: rig.ctx.tx.copy() })
+    }
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.continue_counts(handed)
+    // The take-over runs no tick, so the plugins' services see none until it's done.
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick(50)
+    }
+    assert(rig.server.staged_ready(), "restart players not ready")
+    rig.server.install_plugins(host)
+    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 1, "Steve wasn't taken over")
+    rig.server.settle_carried_plugins()
+    let steve = GameProfile.offline("Steve").id
+    let alex = GameProfile.offline("Alex").id
+    var sessions = (0, 0)
+    var tasks = (0, 0)
+    if let d = mut rig.server.driver {
+        let c = d.host.carry_services() else panic("nothing carried over")
+        for r in c.sessions {
+            if r.owner == Owner.Player(steve) { sessions.0 += 1 }
+            if r.owner == Owner.Player(alex) { sessions.1 += 1 }
+        }
+        if let t = c.tasks {
+            for (_, s) in t.tasks {
+                if s.follows == Follows.Player(steve) { tasks.0 += 1 }
+                if s.follows == Follows.Player(alex) { tasks.1 += 1 }
+            }
+        }
+    }
+    rig.settle()
+    for _ in 0..60 { rig.tick(50) }
+    return (rig.server.driver.take()!.host, "sessions {sessions.0} {sessions.1} tasks {tasks.0} {tasks.1}")
 }
 
 // Join messages can arrive on either side of the permission update.
