@@ -3,8 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { legend } from '@/lib/profile-card';
-import { phaseShares, profilePreview, RANK_TONE } from '@/lib/profile-preview';
+import { phaseShares, profilePreview } from '@/lib/profile-preview';
 import { makeSampleProfile, type CalciteProfile } from '@/lib/profile-types';
 
 // A slow server: 2 players, 359 ticks over 53 s at 6.78 TPS, entities over half of every tick.
@@ -38,22 +37,16 @@ test('a shared profile previews its tick rate, length, players and where the tic
 	assert.deepEqual([v.tps, v.rate, v.mean, v.slowest], ['6.8', 20, '147.5', '374.4']);
 });
 
-test('the three largest phases keep their names and the profiler fills, the rest share one', () => {
+test('the three largest phases come largest first, with their share of all the phase time', () => {
 	const shares = phaseShares(slow());
 	assert.deepEqual(
 		shares.map((s) => s.label),
-		['Entities', 'Block Entities', 'Chunk Ticking', 'Rest'],
+		['Entities', 'Block Entities', 'Chunk Ticking'],
 	);
 	assert.deepEqual(
-		shares.map((s) => s.short),
-		['Entities', 'Block Ent.', 'Chunks', 'Rest'],
+		shares.map((s) => Math.round(s.share * 100)),
+		[59, 20, 9],
 	);
-	assert.deepEqual(
-		shares.map((s) => s.tone),
-		[...RANK_TONE],
-	);
-	assert.equal(Math.round(shares.reduce((a, s) => a + s.share, 0) * 1e9), 1e9);
-	assert.equal(Math.round(shares[3].share * 100), 12);
 });
 
 test('a profile with no phase time names none and says nothing of them', () => {
@@ -61,19 +54,6 @@ test('a profile with no phase time names none and says nothing of them', () => {
 	p.phases = [];
 	assert.deepEqual(phaseShares(p), []);
 	assert.ok(!profilePreview(p).description.includes('took'));
-});
-
-test("the card's legend uses the phases' full names, or their short ones when those don't fit", () => {
-	const p = slow();
-	assert.deepEqual(legend(phaseShares(p)), ['Entities 59%', 'Block Entities 20%', 'Chunk Ticking 9%', 'Rest 12%']);
-	const ms = 1e6;
-	p.phases = [
-		{ id: 'block_ticks', label: 'Block & Fluid Ticks', total_ns: 400 * ms, max_ns: 0, ticks: 359 },
-		{ id: 'functions', label: 'Datapack Functions', total_ns: 300 * ms, max_ns: 0, ticks: 359 },
-		{ id: 'network', label: 'Network & Packets', total_ns: 200 * ms, max_ns: 0, ticks: 359 },
-		{ id: 'other', label: 'Other', total_ns: 100 * ms, max_ns: 0, ticks: 359 },
-	];
-	assert.deepEqual(legend(phaseShares(p)), ['Blocks 40%', 'Functions 30%', 'Network 20%', 'Rest 10%']);
 });
 
 test('a link preview reads a private profile without claiming it', async () => {

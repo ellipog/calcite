@@ -1,20 +1,13 @@
 // What a shared profile's link preview says: its title and description for the tags, and the
-// numbers and phase shares its card (profile/[id]/opengraph-image.tsx) draws. Plain
-// functions of the profile, so the page's metadata and its card always agree.
+// figures its card (profile/[id]/opengraph-image.tsx) draws. Plain functions of the profile, so
+// the page's metadata and its card always agree.
 
 import { fmtDuration, PHASE_META, type CalciteProfile, type PhaseId } from '@/lib/profile-types';
 
-/** Ink coverage for a phase by its rank, as the profiler fills them (components/profile/parts.tsx):
- *  the largest solid, the next two at 50% and 25%, the rest together at 12%. */
-export const RANK_TONE = [1, 0.5, 0.25, 0.125] as const;
-
 export interface PhaseShare {
 	label: string;
-	/** The profiler's short name, for where the full one doesn't fit. */
-	short: string;
 	/** Share of the profile's tick time, 0..1. */
 	share: number;
-	tone: number;
 }
 
 export interface ProfilePreview {
@@ -24,9 +17,9 @@ export interface ProfilePreview {
 	rate: number;
 	mean: string;
 	slowest: string;
-	/** The three phases that took the most time, then the rest as one. */
+	/** The three phases that took the most time, largest first. */
 	phases: PhaseShare[];
-	/** Minecraft version, players, length: the line under the numbers. */
+	/** Minecraft version, players, length: the line under the card's title. */
 	facts: string;
 }
 
@@ -39,12 +32,7 @@ export function phaseShares(p: CalciteProfile): PhaseShare[] {
 	const total = rows.reduce((a, r) => a + r.ns, 0);
 	if (total <= 0) return [];
 	rows.sort((a, b) => b.ns - a.ns);
-	const named = rows.slice(0, 3).map((r, i) => {
-		const m = PHASE_META[r.id as PhaseId];
-		return { label: m?.label ?? r.id, short: m?.short ?? r.id, share: r.ns / total, tone: RANK_TONE[i] };
-	});
-	const rest = rows.slice(3).reduce((a, r) => a + r.ns, 0) / total;
-	return rest > 0 ? [...named, { label: 'Rest', short: 'Rest', share: rest, tone: RANK_TONE[3] }] : named;
+	return rows.slice(0, 3).map((r) => ({ label: PHASE_META[r.id as PhaseId]?.label ?? r.id, share: r.ns / total }));
 }
 
 export function profilePreview(p: CalciteProfile): ProfilePreview {
@@ -58,9 +46,8 @@ export function profilePreview(p: CalciteProfile): ProfilePreview {
 	const version = sv?.mc_version ? `Minecraft ${sv.mc_version}` : '';
 	const who = players(Math.max(0, Math.round(finite(sv?.players))));
 	const phases = phaseShares(p);
-	const named = phases.filter((ph) => ph.label !== 'Rest');
-	const where = named.length
-		? ` ${named[0].label} took ${pct(named[0].share)} of the tick time${named
+	const where = phases.length
+		? ` ${phases[0].label} took ${pct(phases[0].share)} of the tick time${phases
 				.slice(1)
 				.map((ph) => `, ${ph.label.toLowerCase()} ${pct(ph.share)}`)
 				.join('')}.`
