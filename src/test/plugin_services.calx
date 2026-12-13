@@ -15,11 +15,12 @@ import plugin.abi_v1.{
     HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_PLAYER, Memory,
     PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3,
     REGISTRY_COMMAND_ARGUMENT_TYPE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT,
-    STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_GLOBAL,
+    STATUS_BUDGET_EXCEEDED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_GLOBAL,
     TASK_OWNER_PLAYER, dispatch,
 }
 import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, read_suggestions}
-import plugin.host.{Bindings, HostBox, collect_effects}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, collect_effects}
+import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.registries.{PluginRegistries}
@@ -30,6 +31,9 @@ import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, m
 import protocol.chat.{FilterMask}
 import protocol.play.{ClientboundCommands, NodeKind}
 import protocol.wire.{Reader, Writer}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
 import server.commands.{packet as vanilla_packet}
 import server.saving.{Saving}
 import std.bytes
@@ -462,6 +466,29 @@ fn custom_commands(dir: String) {
         }
     }
     check(found.len() == 2, "both fallback nodes")
+
+    // Replies share the invocation's effect budget even when the codec drops most fields.
+    let invocation = services.value.begin("homes", SCOPE_GLOBAL, none, false, [])
+    bindings.service_ctx = invocation.raw
+    bindings.prepare_text()
+    var guest = HostBox.new("homes", CAPS_GRANTED, FEATURES_ALL)
+    _ = guest.attach(bindings)
+    let token = guest.begin(SCOPE_GLOBAL, false, [])
+    var api = guest.wasm_host()
+    var padded = LinkedMap<String, Tag>()
+    padded.insert("text", Tag.String("ok"))
+    padded.insert("ignored", Tag.ByteArray([0i8; MAX_PAYLOAD - 64]))
+    let large = nbt(Tag.Compound(padded))
+    let limit = EFFECT_BYTES / MAX_PAYLOAD
+    for _ in 1usize..limit {
+        same(api.command_reply(token, large, false), STATUS_OK, "large reply")
+    }
+    same(api.command_reply(token, large, true), STATUS_BUDGET_EXCEEDED, "charge discarded fields")
+    let small = nbt(Tag.String("ok"))
+    same(api.command_reply(token, small, true), STATUS_OK, "small failure still fits")
+    guest.end()
+    let replies = services.value.end(invocation)!.replies
+    check(replies.len() == limit and replies[limit - 1].1 and replies.all(|r| r.0 == small), "stage only normalized replies in order")
 }
 
 fn resource_arguments() {
@@ -474,7 +501,7 @@ fn resource_arguments() {
         check(reg.len() == 0 and reg.version() == 0, "bad registry changed the tree")
     }
     same(reg.register("homes", 1, spec(["lookup"], args, -1, "", "region", some(boundary.copy()))).0, STATUS_OK, "maximum registry")
-    for (word, id) in [("mob", "entity_type"), ("creature", ":entity_type"), ("custom", "custom:worldgen/my_type")] {
+    for (word, id) in [("mob", "entity_type"), ("creature", ":entity_type"), ("custom", "custom:worldgen/my_type"), ("song", "jukebox_song"), ("entry", "test:reloadable")] {
         let data = spec([word], args, -1, "", "region", some(String(id)))
         let handle = u64(reg.len() + 1)
         same(reg.register("homes", handle, data).0, STATUS_OK, "valid registry")
@@ -484,6 +511,25 @@ fn resource_arguments() {
     let merged = reg.merge(tree)
     _ = parsed(merged.tree, "mob cow", 0)
     _ = parsed(merged.tree, "creature cow", 0)
+    var songs = Registry.new(Identifier.parse("jukebox_song")!, true)
+    songs.add(Identifier.parse("test:pack")!, none)
+    songs.bind_network_tail(["homes:music"])!
+    var world = Registry.new(Identifier.parse("custom:worldgen/my_type")!, false)
+    world.add(Identifier.parse("custom:thing")!, none)
+    let empty = Registry.new(Identifier.parse("entity_type")!, false)
+    for name in ["old", "new"] {
+        var reloadable = Registry.new(Identifier.parse("test:reloadable")!, false)
+        reloadable.add(Identifier.parse(String(name))!, none)
+        let regs = Registries { builtin: [empty.copy()], synced: [songs.copy()], world: [world.copy()], reloadable: [reloadable] }
+        var bound = merged.tree.copy()
+        merged.bind_resources(regs, mut bound.resources)
+        check(bound.resources.len() == 4, "no duplicate or missing registry bindings")
+        _ = parsed(bound, "mob cow", 0)
+        _ = parsed(bound, "custom custom:thing", 0)
+        _ = parsed(bound, "song test:pack", 0)
+        _ = parsed(bound, "song homes:music", 0)
+        _ = parsed(bound, "entry {name}", 0)
+    }
     let packet = merged.packet_for(0, Set<String>())
     var writer = Writer.new()
     packet.write(mut writer)
@@ -948,6 +994,9 @@ fn service_host(dir: String) {
     check(back == "no", String("plain text of parsed markup"))
     same(h.command_reply(r7, comp, true), STATUS_OK, "a reply")
     same(h.command_reply(r7, [1, 2, 3], false), STATUS_BAD_ARGUMENT, "a reply that isn't a component")
+    var invalid = LinkedMap<String, Tag>()
+    invalid.insert("selector", Tag.String("@q"))
+    same(h.command_reply(r7, nbt(Tag.Compound(invalid)), false), STATUS_BAD_ARGUMENT, "invalid selector")
     var task = AbiHandle { raw: 0 }
     same(h.task_schedule(r7, TASK_OWNER_PLAYER, pl(1), 2, 0, 77, [4, 5], mut task), STATUS_OK, "a task on Steve")
     var other_task = AbiHandle { raw: 0 }

@@ -27,7 +27,9 @@ import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, Store}
-import plugin.text.{component_bytes, markup as parse_markup, plain, read_component}
+import plugin.text.{checked_wire, component_bytes, markup as parse_markup, plain, read_component}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
 import server.saving.{Save, Saving}
 import std.path.{join}
 
@@ -217,6 +219,7 @@ pub struct ServiceHost {
     provider: dyn PermissionProvider?
     plugins: Map<String, Plugin>
     calls: Map<u32, Call>
+    standalone_text: Shared<ItemCodecs>? = none
     serial: u32
     next_slot: u32
     next_command: u32
@@ -231,6 +234,13 @@ pub struct ServiceHost {
 const GLOBAL_CACHE: u32 = 4294967295
 
 impl ServiceHost {
+    pub fn stage_reply(mut self, ctx: CtxToken, checked: own List<u8>, failure: bool) -> i32 {
+        if let c = mut self.calls.find(ctx.slot()) {
+            c.replies.push((checked, failure))
+        }
+        return STATUS_OK
+    }
+
     pub fn register_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
         let plugin = self.plugin_of(ctx)
         let h = handle_of(HANDLE_COMMAND, u64(self.next_command))
@@ -881,13 +891,13 @@ impl HostV1 for ServiceHost {
     }
 
     fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {
-        if let err(_) = read_component(text) {
-            return STATUS_BAD_ARGUMENT
+        // Direct HostV1 calls have no loader bindings. Live calls use CoreHost's
+        // world codecs and shared invocation budget before staging here.
+        if self.standalone_text == none {
+            self.standalone_text = some(Shared(ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] }))))
         }
-        if let c = mut self.calls.find(ctx.slot()) {
-            c.replies.push((text.copy(), failure))
-        }
-        return STATUS_OK
+        let ok((checked, _)) = checked_wire(text, self.standalone_text) else return STATUS_BAD_ARGUMENT
+        return self.stage_reply(ctx, checked, failure)
     }
 
     fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {

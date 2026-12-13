@@ -1637,9 +1637,7 @@ fn vanilla_suggestions(rig: mut Rig, client: usize) {
 }
 
 pub fn registered_commands(host: own PluginHost, provider: bool) {
-    let rx = Receiver<CapturePacket>()
-    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
-    var rig = new_rig(ctx)
+    var rig = inventory_rig(some(String("routes:ticket")))
     let alex = rig.join("Alex")
     _ = rig.clients[alex].after(["login", "change_difficulty", "player_abilities", "set_held_slot", "update_recipes"])
     expect_bytes(mut rig, alex, "commands", fields(tree(0, 0)))
@@ -1649,6 +1647,9 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
     access.op(GameProfile.offline("Steve").id, 4)
     rig.server.set_access(access)
     rig.server.install_plugins(host)
+    // The hover item exists only in this world. No regional command has run yet.
+    rig.server.rcon("replyglobal")
+    check(rig.server.rcon_reply(), "replyglobal rejected 2")
     let steve = rig.join("Steve")
     let admin = permission_tree(mut rig, steve)
     let route = literal_child(admin, admin.root, "route")!
@@ -1657,8 +1658,10 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
     assert(name == "destination" and admin.nodes[usize.wrap(arg)].executable and suggestions != none)
     assert(literal_child(admin, admin.root, "routes:route") != none)
     assert(literal_child(admin, admin.root, "routes:list") != none)
+    assert(literal_child(admin, admin.root, "lookup") != none)
     let initial = changed_tree(mut rig, alex)
     assert((literal_child(initial, initial.root, "route") != none) == provider)
+    assert((literal_child(initial, initial.root, "lookup") != none) == provider)
     for c in mut rig.clients { c.drain() }
     if not provider { vanilla_suggestions(mut rig, alex) }
     rig.send(steve, play(ServerboundCommandSuggestion { request: 17, command: "/route ba" }))
@@ -1670,6 +1673,28 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
     assert(options.suggestions.len() == 2 and options.suggestions[0].text == "base" and options.suggestions[1].text == "bay")
     rig.send(steve, command("routes:route base"))
     check(chat_sent(mut rig, steve), Component.literal("route base").to_json())
+    rig.tick(50)
+    rig.clients[steve].drain()
+    rig.send(steve, play(ServerboundCommandSuggestion { request: 19, command: "/lookup minecraft:sto" }))
+    let matches = rig.next(steve)
+    check(matches.name, "command_suggestions")
+    var lookup_reader = Reader.new(matches.body)
+    let entries = ClientboundCommandSuggestions.read(mut lookup_reader)!
+    assert(entries.request == 19 and entries.start == 8 and entries.suggestions.any(|s| s.text == "minecraft:stone"))
+    rig.send(steve, command("lookup minecraft:stone"))
+    check(chat_sent(mut rig, steve), Component.literal("found minecraft:stone").to_json())
+    rig.send(steve, command("routes:lookup routes:ticket"))
+    check(chat_sent(mut rig, steve), Component.literal("found routes:ticket").to_json())
+    rig.send(steve, command("routes:lookup unknown_item"))
+    let unknown = chat_sent(mut rig, steve)
+    assert(unknown.contains("argument.resource.not_found") and not unknown.contains("found unknown_item"), unknown)
+    rig.send(steve, command("replylocal"))
+    let styled = Component.from_nbt(parse_snbt(#"{text:"replylocal rejected 2",color:"green",hover_event:{action:"show_item",id:"routes:ticket"}}"#)!)!
+    check(chat_sent(mut rig, steve), [Component.literal("first").to_json(), styled.to_json()].join(", "))
+    rig.server.command("replyglobal")
+    rig.tick(50)
+    let delivered = rig.logs()
+    assert(delivered.contains("replyglobal rejected 2"), delivered)
     for (line, yaw) in [
         ("turn 45", 45.0f32),
         ("turn 180", -180.0f32),
@@ -1741,6 +1766,7 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
     rig.tick(50)
     let changed = changed_tree(mut rig, alex)
     assert((literal_child(changed, changed.root, "route") != none) == not provider)
+    assert((literal_child(changed, changed.root, "lookup") != none) == not provider)
     if not provider {
         rig.server.command("deop Alex")
         rig.tick(50)
@@ -1995,12 +2021,17 @@ fn permission_packets(rig: mut Rig, steve: usize, alex: usize) {
     expect_mode(mut rig, alex, "Alex", GameType.Creative, Abilities.of(GameType.Creative))
 }
 
-fn inventory_rig() -> Rig {
+fn inventory_rig(extra_item: String? = none) -> Rig {
     let rx = Receiver<CapturePacket>()
     let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
     // The built-in registries, so the server reads items.
     var world = World.defaults()
-    world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    var registries = Registries { synced: [], builtin: builtin_registries() }
+    if let item = extra_item {
+        let at = registries.find_builtin("item")!
+        registries.builtin[at].add(Identifier.parse(item)!, none)
+    }
+    world.registries = some(Shared(registries))
     let net = Net.new()!
     let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
     let port = server.listen("127.0.0.1", 0)!
