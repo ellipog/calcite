@@ -164,12 +164,6 @@ impl Pending {
         return self.changes.is_empty()
     }
 
-    pub fn merge(mut self, accepted: Pending) {
-        for (k, change) in accepted.changes {
-            self.changes.insert(k.copy(), change.copy())
-        }
-    }
-
     pub fn lookup(self, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {
         let (_, _, _, _, change) = self.changes.find(record_key(plugin, owner, lifetime, name)) else return none
         return some(match change {
@@ -177,18 +171,111 @@ impl Pending {
             Change.Remove => List<u8>(),
         })
     }
+}
 
-    /// Discard writes and removals from a session that ended before the barrier.
-    pub fn end_session(mut self, owner: Owner) {
-        var gone = List<String>()
-        for (k, (_, who, lifetime, _, _)) in self.changes {
-            if lifetime == LIFETIME_SESSION and who == owner {
-                gone.push(k.copy())
+// A later local write or removal shadows the command only in its own region.
+// The next accepted command write starts with no such overrides.
+struct SavedCommand {
+    region: u32
+    newer_local: Set<u32> = Set<u32>()
+}
+
+/// Session records follow the bound handle. Player commands run in packet order, so
+/// their sender's own saved records also follow them between commands, by UUID even
+/// across a reconnect. Only the latest copy of each follows them to the barrier.
+pub struct RegionalWrites {
+    regions: SortedMap<u32, Pending> = SortedMap<u32, Pending>()
+    sessions: Map<String, (u64, u32)> = Map<String, (u64, u32)>()
+    saved_commands: Map<String, SavedCommand> = Map<String, SavedCommand>()
+}
+
+impl RegionalWrites {
+    /// Whether no region has staged a change.
+    pub fn is_empty(self) -> bool {
+        for (_, pending) in self.regions {
+            if not pending.is_empty() { return false }
+        }
+        return true
+    }
+
+    pub fn accept(mut self, region: u32, player: (u64, Uuid)?, writes: Pending, command: bool) {
+        if not self.regions.contains(region) { self.regions.insert(region, Pending.new()) }
+        for (k, change) in writes.changes {
+            var bound: u64? = none
+            if let (raw, id) = player {
+                if change.1 == Owner.Player(id) { bound = some(raw) }
+            }
+            if change.2 == LIFETIME_SESSION {
+                // Only the owner starts forwarding. A later edit by another player
+                // replaces that record without changing whose handle it follows.
+                if let (session, old) = mut self.sessions.find(k) {
+                    if old != region { _ = self.regions[old].changes.remove(k) }
+                    session = bound ?? session
+                    old = region
+                } else if let raw = bound {
+                    self.sessions.insert(k.copy(), (raw, region))
+                }
+            } else if command and bound != none {
+                if let old = self.saved_commands.remove(k) {
+                    if old.region != region { _ = self.regions[old.region].changes.remove(k) }
+                }
+                self.saved_commands.insert(k.copy(), SavedCommand { region: region })
+            } else if self.saved_commands.contains(k) {
+                if self.saved_commands[k].region == region {
+                    // The command's own copy has been replaced. Never forward its replacement.
+                    _ = self.saved_commands.remove(k)
+                } else {
+                    self.saved_commands[k].newer_local.insert(region)
+                }
+            }
+            self.regions[region].changes.insert(k.copy(), change.copy())
+        }
+    }
+
+    pub fn lookup(self, region: u32, player: u64?, plugin: String, owner: Owner, lifetime: u32, name: String, command: bool) -> List<u8>? {
+        var source = region
+        if lifetime == LIFETIME_SESSION and player != none {
+            if let (raw, r) = self.sessions.get(record_key(plugin, owner, lifetime, name)) {
+                if some(raw) == player { source = r }
+            }
+        } else if lifetime == LIFETIME_SAVED and command and player != none {
+            if let saved = self.saved_commands.find(record_key(plugin, owner, lifetime, name)) {
+                if not saved.newer_local.contains(region) { source = saved.region }
             }
         }
-        for k in gone {
-            _ = self.changes.remove(k)
+        let pending = self.regions.find(source) else return none
+        return pending.lookup(plugin, owner, lifetime, name)
+    }
+
+    pub fn end_session(mut self, owner: Owner) {
+        for pending in mut self.regions.values() {
+            var gone = List<String>()
+            for (k, (_, who, lifetime, _, _)) in pending.changes {
+                if lifetime == LIFETIME_SESSION and who == owner { gone.push(k.copy()) }
+            }
+            for k in gone {
+                _ = pending.changes.remove(k)
+                _ = self.sessions.remove(k)
+            }
         }
+    }
+
+    pub fn commit(mut self, store: mut Store, files: dyn DataFiles) {
+        for (region, writes) in self.regions {
+            for (k, (plugin, owner, lifetime, name, change)) in writes.changes {
+                // A local copy can predate the owner's first write. It stays local
+                // until the barrier, but must not overwrite the forwarded record.
+                if lifetime == LIFETIME_SESSION {
+                    if let (_, source) = self.sessions.get(k) {
+                        if source != region { continue }
+                    }
+                }
+                store.apply_change(files, plugin, owner, lifetime, name, change)
+            }
+        }
+        self.regions.clear()
+        self.sessions.clear()
+        self.saved_commands.clear()
     }
 }
 
@@ -454,20 +541,23 @@ impl Store {
     /// Applies what a region wrote in its tick, at the barrier, in the order it wrote it. Call it
     /// for each region in ascending region order.
     pub fn apply(mut self, files: dyn DataFiles, pending: mut Pending) {
-        let changes = pending.changes.copy()
+        for (_, (plugin, owner, lifetime, name, change)) in pending.changes {
+            self.apply_change(files, plugin, owner, lifetime, name, change)
+        }
         pending.changes.clear()
-        for (_, (plugin, owner, lifetime, name, change)) in changes {
-            if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
-                continue
-            }
-            match change {
-                Change.Write(t) => self.put(plugin, owner, lifetime, name, some(t.copy())),
-                Change.Remove => {
-                    if self.has(plugin, owner, lifetime, name) {
-                        self.put(plugin, owner, lifetime, name, none)
-                    }
-                },
-            }
+    }
+
+    fn apply_change(mut self, files: dyn DataFiles, plugin: String, owner: Owner, lifetime: u32, name: String, change: Change) {
+        if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
+            return
+        }
+        match change {
+            Change.Write(t) => self.put(plugin, owner, lifetime, name, some(t.copy())),
+            Change.Remove => {
+                if self.has(plugin, owner, lifetime, name) {
+                    self.put(plugin, owner, lifetime, name, none)
+                }
+            },
         }
     }
 

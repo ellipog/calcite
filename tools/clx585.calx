@@ -1,0 +1,788 @@
+module tools.clx585
+
+// Temporary CI workaround for CLX-585 (https://acta.aaenz.no/aaen-studios/clx#CLX-585).
+// Remove this module, tools/clx585_retry.calx, and the hooks in src/test/run.calx and
+// .github/workflows/rig.yml once CLX-585 is fixed upstream in Calx.
+//
+// When a CI build fails because the linker reports `undefined symbol` on stderr, this module
+// wipes only `$CALX_CACHE/obj` (after verifying it lives strictly under `$GITHUB_WORKSPACE` or
+// `$RUNNER_TEMP`), claims a per-job marker atomically with `create_new`, emits a `::warning::`
+// annotation so weekly hits can be counted, and retries the build once. A second failure fails
+// normally with both attempt logs kept.
+
+import std.env.{os, variable}
+import std.fs.{FsError, Kind, create_new, exists, is_dir, kind, make_dir_all, real_path, remove_dir_all, temp_dir, write_text}
+import std.io.{flush}
+import std.path
+import std.process.{Command, Output}
+
+pub struct RetryConfig {
+    pub enabled: bool
+    pub job: String
+    pub cache_restored: bool
+    pub cache_key: String
+    pub calx_cache: String?
+    pub workspace: String?
+    pub runner_temp: String?
+    pub marker: String?
+}
+
+fn non_empty_label(name: String) -> String? {
+    if let v = variable(name) {
+        if not v.trim().is_empty() {
+            return some(v)
+        }
+    }
+    return none
+}
+
+pub fn config_from_env() -> RetryConfig {
+    let enabled = (variable("CALCITE_CLX585_RETRY") ?? String()) == "1"
+    let job = non_empty_label(String("CALCITE_CLX585_JOB")) ?? non_empty_label(String("GITHUB_JOB")) ?? String("unknown")
+    let restored = (variable("CALCITE_CLX585_CACHE_RESTORED") ?? String()) == "true"
+    let cache_key = non_empty_label(String("CALCITE_CLX585_CACHE_KEY")) ?? String("none")
+    return RetryConfig {
+        enabled: enabled,
+        job: job,
+        cache_restored: restored,
+        cache_key: cache_key,
+        calx_cache: variable("CALX_CACHE"),
+        workspace: variable("GITHUB_WORKSPACE"),
+        runner_temp: variable("RUNNER_TEMP"),
+        marker: variable("CALCITE_CLX585_MARKER"),
+    }
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    return b >= 48 and b <= 57
+}
+
+fn is_ascii_letter(b: u8) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+/// True when `prefix` looks like a compiler source location (`foo.calx:12:5:`).
+fn is_source_location_prefix(prefix: String) -> bool {
+    let lower = prefix.to_lower_root()
+    for ext in [".calx:", ".c:", ".h:", ".cc:", ".cpp:", ".rs:"] {
+        if let idx = lower.find(ext) {
+            let after = idx + ext.len()
+            if after < lower.len() and is_ascii_digit(lower.byte_at(after)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// True when `raw_line` is a column-0 compiler source error (`foo.calx:4:10: error: ...`).
+fn is_compiler_error_line(raw_line: String) -> bool {
+    if raw_line.is_empty() or raw_line.starts_with(" ") or raw_line.starts_with("\t") {
+        return false
+    }
+    let line = raw_line.trim_end()
+    let lower = line.to_lower_root()
+    let err_idx = lower.find(": error:") else return false
+    return is_source_location_prefix(line[..err_idx].copy())
+}
+
+fn strip_matching_quotes(s: String) -> String {
+    if s.len() >= 2 {
+        let first = s.byte_at(0)
+        let last = s.byte_at(s.len() - 1)
+        if (first == 34 and last == 34) or (first == 39 and last == 39) {
+            return s[1..(s.len() - 1)].copy()
+        }
+    }
+    return s.copy()
+}
+
+/// True when the token before `: ` names a linker executable (`ld.lld`, `lld-link`, `ld`, etc.).
+fn is_linker_name(raw: String) -> bool {
+    let unquoted = strip_matching_quotes(raw.trim().copy())
+    let normalized = unquoted.replace("\\", "/")
+    if normalized.is_empty() {
+        return false
+    }
+    let parts = normalized.split("/")
+    let base = parts[parts.len() - 1].to_lower_root()
+    return base == "ld.lld" or base == "ld.lld.exe" or base == "lld-link" or base == "lld-link.exe" or base == "ld64.lld" or base == "ld" or base == "ld.exe" or base == "clang" or base == "clang.exe" or base == "clang++" or base == "clang++.exe"
+}
+
+fn extract_symbol_from_linker_line(line: String) -> String? {
+    let lower = line.to_lower_root()
+    if let idx = lower.find("undefined symbol:") {
+        let prefix = line[..idx].trim()
+        if is_source_location_prefix(prefix.copy()) {
+            return none
+        }
+        let prefix_lower = prefix.to_lower_root()
+        var ok_prefix = false
+        if prefix_lower == "error:" {
+            ok_prefix = true
+        } else if prefix_lower.ends_with(": error:") {
+            let before_err = prefix[..prefix.len() - 8].trim()
+            if is_linker_name(before_err.copy()) {
+                ok_prefix = true
+            }
+        } else if prefix_lower.ends_with(":") {
+            let before_colon = prefix[..prefix.len() - 1].trim()
+            if is_linker_name(before_colon.copy()) {
+                ok_prefix = true
+            }
+        }
+        if not ok_prefix {
+            return none
+        }
+        let sym = line[(idx + 17)..].trim()
+        return some(if sym.is_empty() { String("(unknown)") } else { sym.copy() })
+    }
+    if let idx = lower.find("undefined symbol ") {
+        let prefix = line[..idx].trim()
+        if is_source_location_prefix(prefix.copy()) {
+            return none
+        }
+        let prefix_lower = prefix.to_lower_root()
+        var ok_prefix = false
+        if prefix_lower.ends_with(": error:") {
+            let before_err = prefix[..prefix.len() - 8].trim()
+            if is_linker_name(before_err.copy()) {
+                ok_prefix = true
+            }
+        } else if prefix_lower.ends_with(":") {
+            let before_colon = prefix[..prefix.len() - 1].trim()
+            if is_linker_name(before_colon.copy()) {
+                ok_prefix = true
+            }
+        }
+        if not ok_prefix {
+            return none
+        }
+        let sym = line[(idx + 17)..].trim()
+        return some(if sym.is_empty() { String("(unknown)") } else { sym.copy() })
+    }
+    return none
+}
+
+/// Returns the first undefined symbol reported by the linker in `stderr`, or `none` if `stderr`
+/// does not contain a linker `undefined symbol` error (or contains a compiler source error).
+pub fn first_undefined_symbol(stderr: String) -> String? {
+    // A compiler source error aborts before linking; never match echoed source excerpts.
+    for raw_line in stderr.lines() {
+        if is_compiler_error_line(raw_line.copy()) {
+            return none
+        }
+    }
+    for raw_line in stderr.lines() {
+        // Real linker diagnostics begin at column 0; indented lines are compiler source excerpts.
+        if raw_line.is_empty() or raw_line.starts_with(" ") or raw_line.starts_with("\t") {
+            continue
+        }
+        let line = raw_line.trim_end()
+        if line.is_empty() or line.starts_with(">>>") {
+            continue
+        }
+        if let sym = extract_symbol_from_linker_line(line.copy()) {
+            return some(sym)
+        }
+    }
+    return none
+}
+
+fn escape_annotation_msg(s: String) -> String {
+    return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+}
+
+/// Formats the GitHub Actions `::warning::` annotation emitted on every CLX-585 retry.
+pub fn format_warning_annotation(job: String, restored: bool, cache_key: String, symbol: String, target: String) -> String {
+    let key = if cache_key.trim().is_empty() { String("none") } else { cache_key.trim().copy() }
+    let restored_str = if restored { "true" } else { "false" }
+    let msg = "CLX-585 workaround: retrying after linker undefined symbol | job={job.trim()} | restored={restored_str} | cache_key={key} | symbol={symbol.trim()} | target={target.trim()}"
+    return "::warning title=CLX-585 clean-cache retry::{escape_annotation_msg(msg)}"
+}
+
+fn normalize_for_compare(p: String, windows: bool) -> String {
+    var s = if windows { p.replace("\\", "/") } else { p.copy() }
+    while s.len() > 1 and s.ends_with("/") {
+        s = s[..s.len() - 1].copy()
+    }
+    return if windows { s.to_lower_root() } else { s }
+}
+
+fn is_bare_fs_root(norm: String, windows: bool) -> bool {
+    if norm.is_empty() or norm == "/" {
+        return true
+    }
+    if windows and norm.len() == 2 and is_ascii_letter(norm.byte_at(0)) and norm.byte_at(1) == 58 {
+        return true
+    }
+    return false
+}
+
+/// True when `child` is strictly inside `root` (not equal to `root`, and `root` is not a bare
+/// filesystem or drive root). Backslashes are path separators on Windows only.
+pub fn is_strictly_under(child: String, root: String, windows: bool) -> bool {
+    let c = normalize_for_compare(child, windows)
+    let r = normalize_for_compare(root, windows)
+    if c.is_empty() or is_bare_fs_root(r.copy(), windows) {
+        return false
+    }
+    let prefix = "{r}/"
+    return c.starts_with(prefix.copy()) and c.len() > prefix.len()
+}
+
+fn has_dotdot_segment(raw: String, windows: bool) -> bool {
+    let s = if windows { raw.replace("\\", "/") } else { raw.copy() }
+    for seg in s.split("/") {
+        if seg == ".." {
+            return true
+        }
+    }
+    return false
+}
+
+fn looks_absolute(raw: String, windows: bool) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    if not windows {
+        return raw.byte_at(0) == 47
+    }
+    if raw.len() >= 3 and is_ascii_letter(raw.byte_at(0)) and raw.byte_at(1) == 58 {
+        let sep = raw.byte_at(2)
+        return sep == 47 or sep == 92
+    }
+    return false
+}
+
+/// Validates `CALX_CACHE` and returns the resolved absolute path of `$CALX_CACHE/obj`.
+/// Refuses if `CALX_CACHE` is empty, has surrounding whitespace, is relative, contains `..`,
+/// does not exist, or resolves outside both `$GITHUB_WORKSPACE` and `$RUNNER_TEMP`, or if `obj`
+/// is a symlink or non-directory.
+pub fn resolve_safe_obj_dir(calx_cache: String?, workspace: String?, runner_temp: String?) -> String ! String {
+    let windows = os() == "windows"
+    let raw = match calx_cache {
+        some(v) => v.copy(),
+        none => fail "CLX-585 retry refused: CALX_CACHE is not set",
+    }
+    if raw.is_empty() {
+        fail "CLX-585 retry refused: CALX_CACHE is empty"
+    }
+    if raw != raw.trim() {
+        fail "CLX-585 retry refused: CALX_CACHE has leading or trailing whitespace: '{raw}'"
+    }
+    if not looks_absolute(raw.copy(), windows) or not path.is_absolute(raw.copy()) {
+        fail "CLX-585 retry refused: CALX_CACHE is not an absolute path: {raw}"
+    }
+    if has_dotdot_segment(raw.copy(), windows) {
+        fail "CLX-585 retry refused: CALX_CACHE contains '..': {raw}"
+    }
+    var roots: List<String> = []
+    for cand in [workspace.copy(), runner_temp.copy()] {
+        if let v = cand {
+            if not v.is_empty() and v == v.trim() and is_dir(v.copy()) {
+                if let ok(r) = real_path(v.copy()) {
+                    let norm = normalize_for_compare(r.copy(), windows)
+                    if not is_bare_fs_root(norm, windows) {
+                        roots.push(r)
+                    }
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        fail "CLX-585 retry refused: neither GITHUB_WORKSPACE nor RUNNER_TEMP points to an existing directory"
+    }
+    if not exists(raw.copy()) or not is_dir(raw.copy()) {
+        fail "CLX-585 retry refused: CALX_CACHE directory does not exist: {raw}"
+    }
+    let cache_real = match real_path(raw.copy()) {
+        ok(r) => r,
+        err(e) => fail "CLX-585 retry refused: resolving CALX_CACHE ({raw}): {e}",
+    }
+    var allowed = false
+    for r in roots {
+        if is_strictly_under(cache_real.copy(), r.copy(), windows) {
+            allowed = true
+        }
+    }
+    if not allowed {
+        fail "CLX-585 retry refused: CALX_CACHE ({cache_real}) is not strictly under GITHUB_WORKSPACE or RUNNER_TEMP"
+    }
+    let obj = path.join(cache_real.copy(), "obj")
+    match kind(obj.copy()) {
+        ok(none) => return path.normalize(obj),
+        ok(some(Kind.Dir)) => {},
+        ok(some(Kind.Link)) => fail "CLX-585 retry refused: object cache path is a symlink: {obj}",
+        ok(some(_)) => fail "CLX-585 retry refused: object cache path is not a directory: {obj}",
+        err(e) => fail "CLX-585 retry refused: inspecting object cache ({obj}): {e}",
+    }
+    let obj_real = match real_path(obj.copy()) {
+        ok(r) => r,
+        err(e) => fail "CLX-585 retry refused: resolving object cache ({obj}): {e}",
+    }
+    if not is_strictly_under(obj_real.copy(), cache_real.copy(), windows) or (path.file_name(obj_real.copy()) ?? String()) != "obj" {
+        fail "CLX-585 retry refused: resolved object cache escaped CALX_CACHE: {obj_real}"
+    }
+    return obj_real
+}
+
+/// Atomically claims the per-job once-only retry marker via `create_new` (O_CREAT|O_EXCL|O_NOFOLLOW).
+/// Fails closed if `marker` is missing, already claimed, or cannot be created.
+fn claim_retry_marker(marker: String?, target: String, sym: String) ! String {
+    let m = match marker {
+        some(v) => v.copy(),
+        none => fail "CLX-585 retry refused: CALCITE_CLX585_MARKER is not set",
+    }
+    if m.is_empty() or m != m.trim() {
+        fail "CLX-585 retry refused: CALCITE_CLX585_MARKER is empty or has surrounding whitespace"
+    }
+    let file = match create_new(m.copy(), 0o600) {
+        ok(f) => f,
+        err(FsError.Exists) => fail "CLX-585 workaround: retry already used in this job ({m}); not retrying {target}",
+        err(e) => fail "CLX-585 retry refused: could not claim marker {m}: {e}",
+    }
+    let payload = "{target}\n{sym}\n"
+    if let err(e) = file.write_parts([(0u64, payload.to_bytes())], false) {
+        if let err(_) = file.close() {}
+        fail "CLX-585 retry refused: could not write marker {m}: {e}"
+    }
+    if let err(e) = file.close() {
+        fail "CLX-585 retry refused: could not close marker {m}: {e}"
+    }
+}
+
+fn run_once(prog: String, cmd_args: List<String>, cwd: String, timeout_ms: u64?) -> Output ! String {
+    var c = Command.new(prog.copy()).args(cmd_args.copy()).dir(cwd.copy())
+    if let ms = timeout_ms {
+        c = c.timeout(ms)
+    }
+    return match c.output() {
+        ok(o) => o,
+        err(e) => fail "starting {prog}: {e}",
+    }
+}
+
+fn print_attempt_output(label: String, out: Output) {
+    println("=== CLX-585 workaround: {label} ===")
+    let stdout_text = out.text()
+    if not stdout_text.is_empty() {
+        print(stdout_text)
+        if not stdout_text.ends_with("\n") {
+            println("")
+        }
+    }
+    let stderr_text = out.error_text()
+    if not stderr_text.is_empty() {
+        print(stderr_text)
+        if not stderr_text.ends_with("\n") {
+            println("")
+        }
+    }
+    flush()
+}
+
+/// Runs `prog cmd_args` in `cwd`. If `cfg.enabled` and attempt 1 fails with a linker
+/// `undefined symbol` on stderr, validates `$CALX_CACHE/obj`, atomically claims the per-job
+/// marker, prints attempt 1 output, emits a `::warning::` annotation, prints and wipes only
+/// `$CALX_CACHE/obj`, and retries once. Both attempt logs are preserved on a second failure.
+pub fn run_command_with_retry(cfg: RetryConfig, target: String, prog: String, cmd_args: List<String>, cwd: String, timeout_ms: u64?) -> Output ! String {
+    let out1 = run_once(prog.copy(), cmd_args.copy(), cwd.copy(), timeout_ms)!
+    if out1.status.success() or not cfg.enabled {
+        return out1
+    }
+    let sym = first_undefined_symbol(out1.error_text()) else return out1
+    let obj_dir = match resolve_safe_obj_dir(cfg.calx_cache.copy(), cfg.workspace.copy(), cfg.runner_temp.copy()) {
+        ok(d) => d,
+        err(why) => {
+            eprintln(why)
+            return out1
+        },
+    }
+    if let err(why) = claim_retry_marker(cfg.marker.copy(), target.copy(), sym.copy()) {
+        eprintln(why)
+        return out1
+    }
+    print_attempt_output("attempt 1 failed ({target})", out1)
+    println(format_warning_annotation(cfg.job.copy(), cfg.cache_restored, cfg.cache_key.copy(), sym.copy(), target.copy()))
+    println("CLX-585 workaround: wiping object cache {obj_dir}")
+    flush()
+    if exists(obj_dir.copy()) {
+        if let err(e) = remove_dir_all(obj_dir.copy()) {
+            eprintln("CLX-585 workaround: failed to remove {obj_dir}: {e}")
+            return out1
+        }
+    }
+    let out2 = run_once(prog, cmd_args, cwd, timeout_ms)!
+    if out2.status.success() {
+        println("CLX-585 workaround: attempt 2 succeeded ({target}) after clean object cache rebuild")
+        flush()
+        return out2
+    }
+    println("=== CLX-585 workaround: attempt 2 failed ({target}); giving up (both attempt logs kept) ===")
+    flush()
+    return out2
+}
+
+@test
+fn detects_lld_and_lld_link_undefined_symbols() {
+    let linux_err = String("ld.lld: error: undefined symbol: world_mob__Mob__dont_hunt__TapedRandom\n>>> referenced by network.calx:47297\ncalx: linking failed\n")
+    assert(first_undefined_symbol(linux_err) == some(String("world_mob__Mob__dont_hunt__TapedRandom")), "linux ld.lld")
+
+    let win_err = String("lld-link: error: undefined symbol: server_network__Network__send__ClientboundPlayerCombatKill\n>>>               D:\\a\\calcite\\calcite/calx-cache\\obj\\d3b78.o\n")
+    assert(first_undefined_symbol(win_err) == some(String("server_network__Network__send__ClientboundPlayerCombatKill")), "windows lld-link")
+
+    let abs_linux = String("/usr/bin/ld.lld: error: undefined symbol: worldgen_end__place_end_island__Level__LegacyRandom\n")
+    assert(first_undefined_symbol(abs_linux) == some(String("worldgen_end__place_end_island__Level__LegacyRandom")), "absolute ld.lld")
+
+    let quoted_linux = String("\"/usr/bin/ld.lld\": error: undefined symbol: quoted__sym\n")
+    assert(first_undefined_symbol(quoted_linux) == some(String("quoted__sym")), "quoted linker path")
+
+    let colonless_ld = String("ld: undefined symbol 'colonless_sym'\n")
+    assert(first_undefined_symbol(colonless_ld) == some(String("'colonless_sym'")), "colonless ld diagnostic")
+
+    let abs_win = String("C:\\Users\\Tester\\.calx\\toolchain\\bin\\lld-link.exe: error: undefined symbol: foo__bar\n")
+    assert(first_undefined_symbol(abs_win) == some(String("foo__bar")), "absolute lld-link.exe")
+
+    let multi = String("ld.lld: error: undefined symbol: first_sym\nld.lld: error: undefined symbol: second_sym\n")
+    assert(first_undefined_symbol(multi) == some(String("first_sym")), "picks first undefined symbol")
+}
+
+@test
+fn ignores_compile_errors_and_echoed_source_excerpts() {
+    let calx_err = String("src/server/network.calx:42:9: error: undefined symbol: not_a_linker_error\n")
+    assert(first_undefined_symbol(calx_err) == none, "calx source diagnostic must not trigger")
+
+    // Exact Calx stderr sequence when source code contains `error: undefined symbol: ...`.
+    let echoed_excerpt = String("diagnostic.calx:4:10: error: expected the end of the line, found `:`\n      error: undefined symbol: not_a_linker_error\n           ^\n1 error\n")
+    assert(first_undefined_symbol(echoed_excerpt) == none, "echoed Calx source excerpt must not trigger")
+
+    let indented_only = String("      error: undefined symbol: indented_source_line\n")
+    assert(first_undefined_symbol(indented_only) == none, "indented error line must not trigger")
+
+    let c_err = String("tools/stack_hook.c:12:3: error: undefined symbol: foo\n")
+    assert(first_undefined_symbol(c_err) == none, "C source diagnostic must not trigger")
+
+    let type_err = String("src/foo.calx:10:5: error: unknown name `bar`\n")
+    assert(first_undefined_symbol(type_err) == none, "ordinary compile error must not trigger")
+
+    let ref_only = String(">>> referenced by undefined symbol: fake\n")
+    assert(first_undefined_symbol(ref_only) == none, "lld reference line must not trigger")
+}
+
+@test
+fn formats_warning_annotation_with_all_fields() {
+    let ann = format_warning_annotation(String("Stack depth (2/2)"), true, String("calx-objects-linux-stack-abc-def"), String("worldgen_end__place_end_island__Level__LegacyRandom"), String("calx build src/test/_suite.calx"))
+    assert(ann.starts_with("::warning title=CLX-585 clean-cache retry::CLX-585 workaround:"), "annotation prefix: {ann}")
+    assert(ann.contains("job=Stack depth (2/2)"), "job field")
+    assert(ann.contains("restored=true"), "restored field")
+    assert(ann.contains("cache_key=calx-objects-linux-stack-abc-def"), "cache key field")
+    assert(ann.contains("symbol=worldgen_end__place_end_island__Level__LegacyRandom"), "symbol field")
+
+    let cold = format_warning_annotation(String("Debug (windows 2/2)"), false, String(""), String("sym%1\nnext"), String("calx build _suite"))
+    assert(cold.contains("restored=false | cache_key=none"), "cold cache renders none: {cold}")
+    assert(cold.contains("symbol=sym%251%0Anext"), "escapes % and newline: {cold}")
+}
+
+fn is_refused(c: String?, w: String?, t: String?) -> bool {
+    return match resolve_safe_obj_dir(c, w, t) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+@test
+fn refuses_unsafe_calx_cache_paths_and_accepts_workspace_or_temp() {
+    let root = match temp_dir() {
+        ok(d) => d,
+        err(e) => panic("temp_dir: {e}"),
+    }
+    let ws = path.join(root.copy(), "workspace")
+    let rtmp = path.join(root.copy(), "runner_temp")
+    let outside = path.join(root.copy(), "outside")
+    let ws_cache = path.join(ws.copy(), "calx-cache")
+    let ws_obj = path.join(ws_cache.copy(), "obj")
+    let tmp_cache = path.join(rtmp.copy(), "alt-cache")
+    let out_cache = path.join(outside.copy(), "calx-cache")
+    for d in [ws_obj.copy(), tmp_cache.copy(), out_cache.copy()] {
+        if let err(e) = make_dir_all(d.copy()) {
+            panic("make_dir_all {d}: {e}")
+        }
+    }
+
+    // Valid under workspace and under runner_temp.
+    let ok_ws = match resolve_safe_obj_dir(some(ws_cache.copy()), some(ws.copy()), some(rtmp.copy())) {
+        ok(p) => p,
+        err(e) => panic("expected workspace cache allowed: {e}"),
+    }
+    assert((path.file_name(ok_ws.copy()) ?? String()) == "obj", "ends with obj: {ok_ws}")
+
+    let ok_tmp = match resolve_safe_obj_dir(some(tmp_cache.copy()), some(ws.copy()), some(rtmp.copy())) {
+        ok(p) => p,
+        err(e) => panic("expected runner_temp cache allowed: {e}"),
+    }
+    assert((path.file_name(ok_tmp.copy()) ?? String()) == "obj", "ends with obj under runner_temp: {ok_tmp}")
+
+    // Empty / unset / whitespace / relative / traversal / equal-to-root / outside / no-roots all refused.
+    assert(is_refused(none, some(ws.copy()), some(rtmp.copy())), "unset CALX_CACHE")
+    assert(is_refused(some(String("")), some(ws.copy()), some(rtmp.copy())), "empty CALX_CACHE")
+    assert(is_refused(some(" {ws_cache}"), some(ws.copy()), some(rtmp.copy())), "leading whitespace CALX_CACHE")
+    assert(is_refused(some("{ws_cache} "), some(ws.copy()), some(rtmp.copy())), "trailing whitespace CALX_CACHE")
+    assert(is_refused(some(String("calx-cache")), some(ws.copy()), some(rtmp.copy())), "relative CALX_CACHE")
+    assert(is_refused(some(path.join(ws.copy(), "../outside/calx-cache")), some(ws.copy()), some(rtmp.copy())), "dotdot CALX_CACHE")
+    assert(is_refused(some(ws.copy()), some(ws.copy()), some(rtmp.copy())), "equal to workspace")
+    assert(is_refused(some(rtmp.copy()), some(ws.copy()), some(rtmp.copy())), "equal to runner_temp")
+    assert(is_refused(some(out_cache.copy()), some(ws.copy()), some(rtmp.copy())), "outside workspace and runner_temp")
+    assert(is_refused(some(ws_cache.copy()), none, none), "no allowed roots")
+
+    // On Unix, a sibling dir containing a literal backslash (`workspace\sibling`) is outside
+    // `workspace`, and symlinked `obj` must be refused.
+    if os() != "windows" {
+        let backslash_sibling = "{ws}\\sibling"
+        if let err(e) = make_dir_all(path.join(backslash_sibling.copy(), "obj")) {
+            panic("make_dir_all backslash sibling: {e}")
+        }
+        assert(is_refused(some(backslash_sibling), some(ws.copy()), some(rtmp.copy())), "Linux backslash sibling outside workspace must be refused")
+
+        let spaced_dir = "{ws_cache} "
+        if let err(e) = make_dir_all(path.join(spaced_dir.copy(), "obj")) {
+            panic("make_dir_all spaced_dir: {e}")
+        }
+        assert(is_refused(some(spaced_dir), some(ws.copy()), some(rtmp.copy())), "trailing-space dir must not trim onto unspaced dir")
+
+        let sym_cache = path.join(ws.copy(), "sym-cache")
+        let sym_obj = path.join(sym_cache.copy(), "obj")
+        if let err(e) = make_dir_all(sym_cache.copy()) {
+            panic("make_dir_all sym_cache: {e}")
+        }
+        if let ok(o) = Command.new("ln").args(["-s", outside.copy(), sym_obj]).output() {
+            if o.status.success() {
+                assert(is_refused(some(sym_cache), some(ws.copy()), some(rtmp.copy())), "symlinked obj must be refused")
+            }
+        }
+    }
+
+    if let err(_) = remove_dir_all(root) {}
+}
+
+@test
+fn retries_once_on_forced_undefined_symbol_and_skips_compile_error() {
+    let root = match temp_dir() {
+        ok(d) => d,
+        err(e) => panic("temp_dir: {e}"),
+    }
+    let ws = path.join(root.copy(), "ws")
+    let rtmp = path.join(root.copy(), "tmp")
+    let cache = path.join(ws.copy(), "calx-cache")
+    let obj = path.join(cache.copy(), "obj")
+    let stale = path.join(obj.copy(), "stale.o")
+    let sibling = path.join(cache.copy(), "keep.txt")
+    for d in [obj.copy(), rtmp.copy()] {
+        if let err(e) = make_dir_all(d.copy()) {
+            panic("make_dir_all {d}: {e}")
+        }
+    }
+    if let err(e) = write_text(stale.copy(), String("stale")) {
+        panic("write stale: {e}")
+    }
+    if let err(e) = write_text(sibling.copy(), String("keep")) {
+        panic("write sibling: {e}")
+    }
+
+    // Build a tiny native test helper program so this test runs identically on Linux and Windows.
+    let helper_src = path.join(rtmp.copy(), "fake_link.calx")
+    let helper_bin = path.join(rtmp.copy(), if os() == "windows" { "fake_link.exe" } else { "fake_link" })
+    let helper_lines: List<String> = [
+        String(#"module fake_link"#),
+        String(#"import std.env.{args}"#),
+        String(#"import std.fs.{exists}"#),
+        String(#"import std.process.{exit}"#),
+        String(#"pub fn main() {"#),
+        String(#"    let a = args()"#),
+        String(#"    let mode = a[0].copy()"#),
+        String(#"    let check_file = a[1].copy()"#),
+        String(#"    if mode == "stale_recovers" {"#),
+        String(#"        if exists(check_file) {"#),
+        String(#"            eprintln("ld.lld: error: undefined symbol: world_mob__Mob__dont_hunt__TapedRandom")"#),
+        String(#"            eprintln("calx: linking failed")"#),
+        String(#"            exit(1)"#),
+        String(#"        }"#),
+        String(#"        println("linked cleanly")"#),
+        String(#"        exit(0)"#),
+        String(#"    }"#),
+        String(#"    if mode == "always_undef" {"#),
+        String(#"        eprintln("lld-link: error: undefined symbol: persistent__missing__sym")"#),
+        String(#"        exit(1)"#),
+        String(#"    }"#),
+        String(#"    eprintln("src/foo.calx:10:5: error: unknown name `bogus`")"#),
+        String(#"    exit(1)"#),
+        String(#"}"#),
+    ]
+    let helper_code = "{helper_lines.join("\n")}\n"
+    if let err(e) = write_text(helper_src.copy(), helper_code) {
+        panic("write helper: {e}")
+    }
+    let calx_bin = variable("CALX") ?? String("calx")
+    let helper_cache = path.join(rtmp.copy(), "helper-cache")
+    let built = match Command.new(calx_bin.copy()).args(["build", helper_src.copy(), "-o", helper_bin.copy()]).env(String("CALX_CACHE"), helper_cache).output() {
+        ok(o) => o,
+        err(e) => panic("building fake_link: {e}"),
+    }
+    assert(built.status.success(), "fake_link build failed: {built.error_text()}")
+
+    let marker = path.join(rtmp.copy(), "clx585-retried")
+    let cfg = RetryConfig {
+        enabled: true,
+        job: String("Unit test job"),
+        cache_restored: true,
+        cache_key: String("calx-objects-test-key"),
+        calx_cache: some(cache.copy()),
+        workspace: some(ws.copy()),
+        runner_temp: some(rtmp.copy()),
+        marker: some(marker.copy()),
+    }
+
+    // 1. Genuine compile error (including a real Calx file whose echoed source contains
+    //    `error: undefined symbol: ...`): must NOT wipe obj or claim marker.
+    let comp = match run_command_with_retry(cfg.copy(), String("compile_err"), helper_bin.copy(), [String("compile_err"), stale.copy()], ws.copy(), none) {
+        ok(o) => o,
+        err(e) => panic("compile_err run: {e}"),
+    }
+    assert(not comp.status.success(), "compile error fails")
+    assert(exists(stale.copy()), "compile error must not wipe obj")
+    assert(not exists(marker.copy()), "compile error must not spend retry budget")
+
+    let tricky_src = path.join(rtmp.copy(), "tricky.calx")
+    let tricky_out = path.join(rtmp.copy(), "tricky_bin")
+    let tricky_lines: List<String> = [
+        String(#"module tricky"#),
+        String(#"pub fn main() {"#),
+        String(#"    error: undefined symbol: not_a_linker_error"#),
+        String(#"}"#),
+    ]
+    if let err(e) = write_text(tricky_src.copy(), "{tricky_lines.join("\n")}\n") {
+        panic("write tricky.calx: {e}")
+    }
+    let tricky = match run_command_with_retry(cfg.copy(), String("tricky_calx"), calx_bin, [String("build"), tricky_src, String("-o"), tricky_out], ws.copy(), none) {
+        ok(o) => o,
+        err(e) => panic("tricky calx run: {e}"),
+    }
+    assert(not tricky.status.success(), "tricky compile error fails")
+    assert(exists(stale.copy()), "echoed Calx source excerpt must NOT wipe obj")
+    assert(not exists(marker.copy()), "echoed Calx source excerpt must NOT claim marker")
+
+    // 2. Missing marker or unwritable marker path: fail closed (NO wipe, NO retry).
+    let no_marker_cfg = RetryConfig {
+        enabled: true,
+        job: String("Unit test job"),
+        cache_restored: true,
+        cache_key: String("k"),
+        calx_cache: some(cache.copy()),
+        workspace: some(ws.copy()),
+        runner_temp: some(rtmp.copy()),
+        marker: none,
+    }
+    let no_marker_res = match run_command_with_retry(no_marker_cfg, String("stale_recovers"), helper_bin.copy(), [String("stale_recovers"), stale.copy()], ws.copy(), none) {
+        ok(o) => o,
+        err(e) => panic("no_marker run: {e}"),
+    }
+    assert(not no_marker_res.status.success(), "missing marker must fail closed without retry")
+    assert(exists(stale.copy()), "missing marker must not wipe obj")
+
+    let bad_marker_cfg = RetryConfig {
+        enabled: true,
+        job: String("Unit test job"),
+        cache_restored: true,
+        cache_key: String("k"),
+        calx_cache: some(cache.copy()),
+        workspace: some(ws.copy()),
+        runner_temp: some(rtmp.copy()),
+        marker: some(path.join(sibling.copy(), "cannot-create-under-file")),
+    }
+    let bad_marker_res = match run_command_with_retry(bad_marker_cfg, String("stale_recovers"), helper_bin.copy(), [String("stale_recovers"), stale.copy()], ws.copy(), none) {
+        ok(o) => o,
+        err(e) => panic("bad_marker run: {e}"),
+    }
+    assert(not bad_marker_res.status.success(), "unwritable marker must fail closed without retry")
+    assert(exists(stale.copy()), "unwritable marker must not wipe obj")
+
+    // 3. Forced stale-object undefined symbol: wipes only obj, keeps sibling, retries once, passes!
+    let rec = match run_command_with_retry(cfg.copy(), String("stale_recovers"), helper_bin.copy(), [String("stale_recovers"), stale.copy()], ws.copy(), none) {
+        ok(o) => o,
+        err(e) => panic("stale_recovers run: {e}"),
+    }
+    assert(rec.status.success(), "forced CLX-585 must retry and go green")
+    assert(rec.text().contains("linked cleanly"), "attempt 2 output returned")
+    assert(not exists(obj.copy()), "obj dir was wiped")
+    assert(exists(sibling.copy()), "sibling files outside obj must remain intact")
+    assert(exists(marker.copy()), "per-job retry marker claimed")
+
+    // 4. Persistent undefined symbol with fresh marker: fails on attempt 2 and does not loop.
+    if let err(e) = make_dir_all(obj.copy()) {
+        panic("recreate obj: {e}")
+    }
+    let marker2 = path.join(rtmp.copy(), "clx585-retried-2")
+    let cfg2 = RetryConfig {
+        enabled: true,
+        job: String("Unit test job"),
+        cache_restored: false,
+        cache_key: String("none"),
+        calx_cache: some(cache.copy()),
+        workspace: some(ws.copy()),
+        runner_temp: some(rtmp.copy()),
+        marker: some(marker2.copy()),
+    }
+    let persist = match run_command_with_retry(cfg2, String("always_undef"), helper_bin.copy(), [String("always_undef"), stale.copy()], ws.copy(), none) {
+        ok(o) => o,
+        err(e) => panic("always_undef run: {e}"),
+    }
+    assert(not persist.status.success(), "second failure fails normally")
+    assert(persist.error_text().contains("persistent__missing__sym"), "attempt 2 stderr preserved")
+    assert(not exists(obj.copy()), "obj wiped once before attempt 2")
+    assert(exists(marker2.copy()), "marker recorded")
+
+    // 5. Marker already spent: must NOT wipe obj or retry again.
+    if let err(e) = make_dir_all(obj.copy()) {
+        panic("recreate obj for marker test: {e}")
+    }
+    if let err(e) = write_text(stale.copy(), String("stale2")) {
+        panic("write stale2: {e}")
+    }
+    let spent = match run_command_with_retry(cfg.copy(), String("stale_recovers"), helper_bin.copy(), [String("stale_recovers"), stale.copy()], ws.copy(), none) {
+        ok(o) => o,
+        err(e) => panic("spent marker run: {e}"),
+    }
+    assert(not spent.status.success(), "spent marker must not retry")
+    assert(exists(stale.copy()), "spent marker must not wipe obj")
+
+    // 6. Unsafe CALX_CACHE outside workspace/runner_temp: must refuse, NOT wipe, NOT retry.
+    let outside = path.join(root.copy(), "outside-cache")
+    let outside_obj = path.join(outside.copy(), "obj")
+    let outside_file = path.join(outside_obj.copy(), "precious.o")
+    if let err(e) = make_dir_all(outside_obj.copy()) {
+        panic("make outside_obj: {e}")
+    }
+    if let err(e) = write_text(outside_file.copy(), String("keep")) {
+        panic("write precious: {e}")
+    }
+    let marker3 = path.join(rtmp.copy(), "clx585-retried-3")
+    let unsafe_cfg = RetryConfig {
+        enabled: true,
+        job: String("Unit test job"),
+        cache_restored: true,
+        cache_key: String("k"),
+        calx_cache: some(outside.copy()),
+        workspace: some(ws.copy()),
+        runner_temp: some(rtmp.copy()),
+        marker: some(marker3.copy()),
+    }
+    let refused = match run_command_with_retry(unsafe_cfg, String("stale_recovers"), helper_bin.copy(), [String("stale_recovers"), outside_file.copy()], ws.copy(), none) {
+        ok(o) => o,
+        err(e) => panic("unsafe run: {e}"),
+    }
+    assert(not refused.status.success(), "unsafe CALX_CACHE must fail without retry")
+    assert(exists(outside_file.copy()), "unsafe CALX_CACHE must NEVER wipe obj")
+    assert(not exists(marker3.copy()), "unsafe CALX_CACHE must not claim marker")
+
+    if let err(_) = remove_dir_all(root) {}
+}

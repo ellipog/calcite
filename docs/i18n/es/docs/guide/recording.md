@@ -39,7 +39,7 @@ Una reproducción que diverge se detiene en la primera diferencia e indica dónd
 
 Los archivos que el servidor lee al iniciar no están en el registro, así que reproduce con los mismos ajustes y el mismo mundo. Una reproducción no escribe nada en el mundo y solo registra en la consola.
 
-El entorno de plugins tiene su propio mecanismo de reproducción. Consulta [Lecturas asíncronas de archivos](../plugins/async-io.md).
+El entorno de plugins tiene su propio mecanismo de reproducción. Consulta [E/S asíncrona](../plugins/async-io.md).
 
 ## Por qué funciona {#why-it-works}
 

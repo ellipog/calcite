@@ -2,14 +2,18 @@
 /// them, its framing's edges, its replies cut at 4096 UTF-16 units, and the query's challenge,
 /// basic and full status bytes as `QueryThreadGs4` writes them; then both over sockets on
 /// 127.0.0.1, RCON's listener on its own thread handing its commands to this one, as the server
-/// thread runs them.
+/// thread runs them, the query with `server-ip` set, empty and `0.0.0.0`. Last, the address the
+/// query says it's at with no `server-ip`, from the machine's name, as `InetAddress.getLocalHost`
+/// reads it.
 module test.rcon
 
 import server.log.{Log}
-import server.query.{Answers, Query, QueryInfo}
+import server.query.{Answers, Query, QueryInfo, host_address, host_from, local_host_of, loopback}
 import server.rcon.{Rcon, Session, Step, int_le, packet, reply_packets, text_at}
-import std.net.{Address, Event, Ip, Net}
+import std.fs.{read, remove_dir_all, temp_dir}
+import std.net.{Address, Event, Interface, Ip, Net}
 import std.random.{Random}
+import std.time.{Timestamp}
 
 fn check(got: String, want: String, what: String) {
     if got != want {
@@ -381,8 +385,9 @@ fn complete(got: List<u8>) -> usize {
     return at
 }
 
-// The query over UDP: a handshake, then the basic and full status.
-fn query_socket() {
+// The query over UDP with `server_ip`, on a machine `name` names, where the name service is
+// `name_service`: a handshake, then the basic and full status, which say `host_ip`.
+fn query_socket(server_ip: str, host_ip: str, name: Fn() -> String) {
     let net = Net.new()!
     var out = Log.console()
     var threads = 1
@@ -391,7 +396,7 @@ fn query_socket() {
     loop {
         port += 1
         assert(port < 47900, "no port to bind")
-        if let started = Query.start(String("127.0.0.1"), port, info(), net, mut threads, mut out) {
+        if let started = Query.start_on(String(server_ip), port, info(), net, mut threads, mut out, name, false, name_service, both_loopbacks) {
             found = some(started)
             break
         }
@@ -435,13 +440,150 @@ fn query_socket() {
     var basic: List<u8> = [0, 1, 2, 3, 4]
     basic.extend("A Minecraft Server\u{0}SMP\u{0}world\u{0}1\u{0}20\u{0}".to_bytes())
     basic.extend([0xDD, 0x63])
-    basic.extend("127.0.0.1\u{0}".to_bytes())
-    check(hex(back[1]), hex(basic), "the basic status over UDP")
-    let tail = hex("hostip\u{0}127.0.0.1\u{0}\u{0}\u{1}player_\u{0}\u{0}Steve\u{0}\u{0}".to_bytes())
+    basic.extend("{host_ip}\u{0}".to_bytes())
+    check(hex(back[1]), hex(basic), "the basic status over UDP with server-ip {server_ip}")
+    let tail = hex("hostip\u{0}{host_ip}\u{0}\u{0}\u{1}player_\u{0}\u{0}Steve\u{0}\u{0}".to_bytes())
     let whole = hex(back[2].copy())
-    assert(whole.starts_with("000102030473706c69746e756d008000") and whole.ends_with(tail), "the full status over UDP: {whole}")
+    assert(whole.starts_with("000102030473706c69746e756d008000") and whole.ends_with(tail), "the full status over UDP with server-ip {server_ip}: {whole}")
     q.stop(mut out)
-    println("ok query socket")
+    println("ok query socket, server-ip \"{server_ip}\"")
+}
+
+// A machine the name service knows as `two-v4`.
+fn known_machine() -> String {
+    return String("two-v4")
+}
+
+// A machine whose name mustn't be asked for: `server-ip` says where the query is.
+fn unnamed() -> String {
+    panic("asked for the machine's name")
+}
+
+/// Checks what `InetAddress.getHostAddress` and `getLocalHost` make of addresses: Java writes
+/// IPv6 as its eight groups, not shortened, with a scope after `%`, an IPv4-mapped one too, as
+/// `Inet6Address` keeps it, and takes the first IPv4 address of the name service answer, as
+/// `preferIPv6Addresses` is off.
+fn hosts() {
+    check(host_address(Ip.V4([192, 168, 1, 2])), "192.168.1.2", "an IPv4 address")
+    check(host_address(Ip.V6([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0)), "2001:db8:0:0:0:0:0:1", "an IPv6 address")
+    check(host_address(Ip.V6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x04, 0x00, 0xAC, 0xFF, 0xFE, 0x10, 0x00, 0x02], 3)), "fe80:0:0:0:400:acff:fe10:2%3", "a scoped IPv6 address")
+    check(host_address(Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 2, 1], 0)), "0:0:0:0:0:ffff:c000:201", "an IPv4-mapped address")
+    let answer: List<Ip> = [Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0), Ip.V4([10, 0, 0, 1])]
+    check(host_address(host_from(answer) ?? Ip.V4([0, 0, 0, 0])), "10.0.0.1", "the first IPv4 address of an answer")
+    check("{host_from([]) == none}", "true", "no address of an empty answer")
+    check("{loopback([]) == Ip.V4([127, 0, 0, 1])}", "true", "the loopback with no interfaces")
+}
+
+// A name service that knows five names, in the order a system's might answer, and no other.
+fn name_service(name: String) -> List<Ip> {
+    let link = Ip.V6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x04, 0x00, 0xAC, 0xFF, 0xFE, 0x10, 0x00, 0x02], 3)
+    let global = Ip.V6([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7], 0)
+    let mapped = Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 2, 1], 0)
+    if name == "two-v4" {
+        return [Ip.V4([172, 16, 0, 2]), Ip.V4([172, 17, 0, 1])]
+    }
+    if name == "v6-only" {
+        return [link, global]
+    }
+    if name == "v6-first" {
+        return [link, Ip.V4([172, 16, 0, 2]), global]
+    }
+    if name == "mapped" {
+        return [global, mapped]
+    }
+    if name == "LocalHost" {
+        return [Ip.V4([10, 0, 0, 5])]
+    }
+    return List<Ip>()
+}
+
+const V6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+
+fn nic(name: str, up: bool, is_loopback: bool, addresses: own List<Ip>) -> Interface {
+    var prefixes = List<u8>()
+    for _ in addresses {
+        prefixes.push(64)
+    }
+    return Interface { name: String(name), index: 1, addresses: addresses, prefixes: prefixes, up: up, loopback: is_loopback, multicast: false }
+}
+
+// A machine with both loopback addresses, and one more.
+fn both_loopbacks() -> List<Interface> {
+    return [nic("lo", true, true, [Ip.V4([127, 0, 0, 1]), Ip.V6(V6_LOOPBACK, 0)]), nic("eth0", true, false, [Ip.V4([172, 16, 0, 2])])]
+}
+
+// A machine whose loopback has only `::1`.
+fn v6_loopback() -> List<Interface> {
+    return [nic("lo", true, true, [Ip.V6(V6_LOOPBACK, 0)]), nic("eth0", true, false, [Ip.V4([172, 16, 0, 2])])]
+}
+
+// A Mac with an interface that's up, IPv6 before IPv4, and one that's down.
+fn mac() -> List<Interface> {
+    let link = Ip.V6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x10, 0x2B, 0x3C, 0xFF, 0xFE, 0x4D, 0x5E, 0x6F], 4)
+    return [nic("lo0", true, true, [Ip.V4([127, 0, 0, 1]), Ip.V6(V6_LOOPBACK, 0)]), nic("en0", true, false, [link, Ip.V4([192, 168, 1, 5])]), nic("en1", false, false, [Ip.V4([10, 0, 0, 9])])]
+}
+
+// A Mac whose interface that's up has only IPv6.
+fn mac_v6() -> List<Interface> {
+    let link = Ip.V6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x10, 0x2B, 0x3C, 0xFF, 0xFE, 0x4D, 0x5E, 0x6F], 4)
+    return [nic("lo0", true, true, [Ip.V6(V6_LOOPBACK, 0), Ip.V4([127, 0, 0, 1])]), nic("en0", true, false, [link]), nic("en1", false, false, [Ip.V4([10, 0, 0, 9])])]
+}
+
+// A Mac with only its loopback up.
+fn mac_loopback_only() -> List<Interface> {
+    return [nic("lo0", true, true, [Ip.V6(V6_LOOPBACK, 0), Ip.V4([127, 0, 0, 1])]), nic("en1", false, false, [Ip.V4([10, 0, 0, 9])])]
+}
+
+// A machine that won't list its interfaces.
+fn no_interfaces() -> List<Interface> {
+    return List<Interface>()
+}
+
+// A name service that mustn't be asked: Java answers `localhost` without one.
+fn unasked(name: String) -> List<Ip> {
+    panic("looked up {name}")
+}
+
+/// Checks the address vanilla's query says it's at where `server-ip` is empty or `0.0.0.0`,
+/// from the machine's name as `InetAddress.getLocalHost` reads it, with a name service and
+/// interfaces made up: a name `gethostname` won't give, and `localhost`, are the loopback without
+/// a lookup; any other name is the first IPv4 address the name service answers, else its first;
+/// where it answers nothing, the interfaces' addresses on macOS, and elsewhere the loopback for
+/// `localhost` in another case; else `0.0.0.0`, with vanilla's warning in the log, which no other
+/// case writes.
+fn local_hosts() {
+    let dir = temp_dir()!
+    var file = unsafe { Log.open(dir.copy(), Timestamp.now()) }
+    check(local_host_of(String(""), false, unasked, both_loopbacks, mut file), "127.0.0.1", "no name")
+    check(local_host_of(String("localhost"), false, unasked, both_loopbacks, mut file), "127.0.0.1", "localhost")
+    check(local_host_of(String("localhost"), false, unasked, v6_loopback, mut file), "0:0:0:0:0:0:0:1", "localhost with only ::1")
+    check(local_host_of(String("localhost"), true, unasked, mac, mut file), "127.0.0.1", "localhost on macOS")
+    check(local_host_of(String("two-v4"), false, name_service, both_loopbacks, mut file), "172.16.0.2", "two IPv4 addresses")
+    check(local_host_of(String("v6-only"), false, name_service, both_loopbacks, mut file), "fe80:0:0:0:400:acff:fe10:2%3", "only IPv6")
+    check(local_host_of(String("v6-first"), false, name_service, both_loopbacks, mut file), "172.16.0.2", "IPv6 before IPv4")
+    check(local_host_of(String("mapped"), false, name_service, both_loopbacks, mut file), "2001:db8:0:0:0:0:0:7", "an IPv4-mapped address isn't IPv4")
+    check(local_host_of(String("LocalHost"), false, name_service, both_loopbacks, mut file), "10.0.0.5", "localhost in another case that resolves")
+    check(local_host_of(String("two-v4"), true, name_service, mac, mut file), "172.16.0.2", "a name that resolves on macOS")
+    check(local_host_of(String("LOCALHOST"), false, name_service, both_loopbacks, mut file), "127.0.0.1", "localhost in another case that doesn't resolve")
+    check(local_host_of(String("LOCALHOST"), false, name_service, v6_loopback, mut file), "0:0:0:0:0:0:0:1", "localhost in another case with only ::1")
+    check(local_host_of(String("localho\u{17F}t"), false, name_service, both_loopbacks, mut file), "127.0.0.1", "localhost with a long s")
+    check(local_host_of(String("mac-box"), true, name_service, mac, mut file), "192.168.1.5", "an unknown name on macOS")
+    check(local_host_of(String("mac-box"), true, name_service, mac_v6, mut file), "fe80:0:0:0:102b:3cff:fe4d:5e6f%4", "an unknown name on macOS with only IPv6")
+    check(local_host_of(String("mac-box"), true, name_service, mac_loopback_only, mut file), "127.0.0.1", "an unknown name on macOS with only the loopback")
+    check(local_host_of(String("LOCALHOST"), true, name_service, mac, mut file), "192.168.1.5", "localhost in another case on macOS")
+    check(local_host_of(String("nowhere"), false, name_service, both_loopbacks, mut file), "0.0.0.0", "a name that doesn't resolve")
+    check(local_host_of(String("mac-box"), true, name_service, no_interfaces, mut file), "0.0.0.0", "an unknown name on macOS without interfaces")
+    file.close()
+    let text = String.from_utf8(read("{dir}/latest.log")!)!
+    let lines = text.lines()
+    for line in lines {
+        if not line.ends_with("] [Server thread/WARN]: Unable to determine local host IP, please set server-ip in server.properties") {
+            panic("latest.log holds {text}")
+        }
+    }
+    check("{lines.len()}", "2", "the warnings in latest.log")
+    remove_dir_all(dir)!
+    println("ok local hosts")
 }
 
 pub fn main() {
@@ -449,6 +591,10 @@ pub fn main() {
     replies()
     answers()
     rcon_socket()
-    query_socket()
+    query_socket("127.0.0.1", "127.0.0.1", unnamed)
+    query_socket("", "172.16.0.2", known_machine)
+    query_socket("0.0.0.0", "172.16.0.2", known_machine)
+    hosts()
+    local_hosts()
     println("ok")
 }

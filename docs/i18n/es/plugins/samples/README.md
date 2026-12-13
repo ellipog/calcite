@@ -1,11 +1,11 @@
 ---
 title: Complementos de ejemplo
-description: Cinco plugins pequeños escritos en Calx proyectado, usados para diseñar el lenguaje y la API del host, y más adelante para probar el host de plugins.
+description: Cinco plugins pequeños usados para diseñar Calx y la API del host. Hogares está portado al SDK de plugins (API 1.0) y compila; los otros cuatro son borradores en Calx proyectado.
 ---
 
 # Complementos de ejemplo
 
-Estos cinco plugins se escribieron primero, en una sintaxis proyectada de Calx, antes de que existieran el lenguaje o la API del host (`P0.1`). Escribirlos mostró lo que ambos necesitan. En la Fase 7 se portan a la sintaxis real y pasan a ser la prueba de aceptación del host de plugins (G7.1), y en la Fase 9 se convierten en tutoriales.
+Estos cinco plugins se escribieron primero, en una sintaxis proyectada de Calx, antes de que existieran el lenguaje o la API del host (`P0.1`). Escribirlos mostró lo que ambos necesitan. Hogares ya está portado al SDK de plugins (API 1.0): compila como biblioteca nativa o como WebAssembly, y las pruebas de Calcite ejecutan ambas versiones en un servidor de prueba. Los otros cuatro siguen siendo borradores. La Fase 7 también los porta, y los cinco forman parte del criterio de aceptación del host de plugins (G7.1), que todavía no se ha cumplido. En la Fase 9 se convierten en tutoriales.
 
 | Complemento | Qué pone a prueba | Archivo |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ Estos cinco plugins se escribieron primero, en una sintaxis proyectada de Calx, 
 | Solicitudes de teletransporte (teletransporte entre regiones) | Mensajes entre instancias de región, traspaso de un jugador a otra región | [`tpa/tpa.calx`](tpa/tpa.calx) |
 | Suministros aéreos (evento temporal del mundo) | Planificador, instancia global, difusión a todas las regiones | [`supplydrop/supplydrop.calx`](supplydrop/supplydrop.calx) |
 
-Nada de esto compila todavía. La sintaxis es un borrador para fijar en `CALX_SPEC.md` v0, y las llamadas son un borrador para el esquema de la API del host ([`../api/HOST_API.md`](../api/HOST_API.md)).
+Hogares compila con el SDK, con su manifiesto en [`homes/homes.toml`](homes/homes.toml) y su paquete en [`homes/calx.toml`](homes/calx.toml). Los otros cuatro no compilan: su sintaxis es un borrador para fijar en `CALX_SPEC.md` v0, y sus llamadas son un borrador para el esquema de la API del host ([`../api/HOST_API.md`](../api/HOST_API.md)). El resto de esta página trata de los borradores y de lo que mostró escribirlos.
 
 ## Cómo se estructura un plugin {#how-a-plugin-is-laid-out}
 

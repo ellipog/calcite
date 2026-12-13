@@ -1,0 +1,179 @@
+module test.plugin_directory
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_dir, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{which}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, closed, published, run_child}
+
+const PROBE: str = #"
+import calcite.{CALL_KIND_COMMAND, CALL_KIND_TASK, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_WRONG_SCOPE, TASK_OWNER_PLAYER, World}
+import calcite.kit.{CommandInput, command_spec}
+import std.bytes
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    _ = ctx.command_register(command_spec(["probe"], [], -1, "", "region"))!
+    _ = ctx.command_register(command_spec(["dimensions"], [], -1, "", "global"))!
+    return 0
+}
+
+@export_c("calcite_v1_on_unload")
+fn unload(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    let end = ctx.world_by_name("minecraft:the_end")!
+    ctx.log(LOG_LEVEL_INFO, "unload {ctx.world_name(end)!}")!
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    let ctx = RegionCtx { token: token }
+    let input = ctx.invocation_input()!
+    if input.len() != usize(len) or target == 0 { return -1 }
+    var player = Player { raw: 0 }
+    if kind == CALL_KIND_COMMAND {
+        let command = CommandInput.read(input)!
+        if command.command == "dimensions" {
+            let global = GlobalCtx { token: token }
+            let end = global.world_by_name("minecraft:the_end")!
+            let err(denied) = ctx.player_locale(global.player_by_name("Alex")!) else return -2
+            if denied.code != STATUS_WRONG_SCOPE { return -3 }
+            global.log(LOG_LEVEL_INFO, global.world_name(end)!)!
+            return 0
+        }
+        player = command.sender.player()!
+        var captures = List<u8>()
+        bytes.put_u64_le(mut captures, player.raw)
+        bytes.put_u64_le(mut captures, ctx.player_by_name("Alex")!.raw)
+        _ = ctx.task_schedule(TASK_OWNER_PLAYER, player.raw, 20, 0, 1, captures)!
+    } else if kind == CALL_KIND_TASK {
+        player = Player { raw: bytes.u64_le(input, 0) }
+        let old = Player { raw: bytes.u64_le(input, 8) }
+        let err(stale) = ctx.player_locale(old) else return -4
+        if stale.code != STATUS_STALE_HANDLE { return -5 }
+    } else { return -6 }
+    let here = World { raw: ctx.player_location(player)!.world }
+    let key = ctx.world_name(here)!
+    if ctx.world_by_name(key)!.raw != here.raw { return -7 }
+    let away = ctx.world_by_name("minecraft:the_nether")!
+    if away.raw == here.raw { return -8 }
+    let err(missing) = ctx.world_by_name("example:absent") else return -9
+    let err(expired) = ctx.world_name(World { raw: away.raw + (1u64 << 32) }) else return -10
+    if missing.code != STATUS_NOT_FOUND or expired.code != STATUS_STALE_HANDLE { return -11 }
+    let phase = if kind == CALL_KIND_COMMAND { "command" } else { "task" }
+    ctx.log(LOG_LEVEL_INFO, "{phase} {ctx.player_name(player)!} {ctx.player_locale(player)!} {key} {ctx.world_name(away)!}")!
+    return 0
+}
+"#
+
+fn language(rig: mut Rig, at: usize, code: String) {
+    let info = ClientInformation { language: code.copy(), view_distance: 2, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+    rig.send(at, packet(ServerboundClientInformation { information: info }, State.Play))
+    rig.tick()
+}
+
+fn expect(rig: mut Rig, want: String) {
+    var lines = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic(f.message) }
+            if let Notice.Log(id, _, text) = n {
+                if id == "directory" { lines.push(text.copy()) }
+            }
+        }
+    }
+    assert(lines == [want.copy()], "expected {want}, got {lines}")
+}
+
+fn probe(rig: mut Rig, at: usize, who: String) {
+    rig.send(at, packet(ServerboundChatCommand { command: "probe" }, State.Play))
+    rig.tick()
+    expect(mut rig, "command {who} minecraft:overworld minecraft:the_nether")
+}
+
+fn exercise(dir: String, runtime: str) {
+    let net = Net.new()!
+    let server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "world"), false)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let alex = rig.join("Alex")
+    let steve = rig.join("Steve")
+    language(mut rig, alex, "ja_jp")
+    let vanilla = answer(mut rig, "list")
+    assert(vanilla.contains("Steve") and vanilla.contains("Alex") and rig.server.driver == none)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    } else {
+        settings.trusted = ["directory"]
+    }
+    var host = PluginHost.start(settings, [])
+    let notes = host.take_notices()
+    assert(host.load_order == [String("directory")] and host.plugins[0].runtime == runtime, "{runtime}: {notes}")
+    rig.server.install_plugins(host)
+    rig.tick()
+    assert(answer(mut rig, "list") == vanilla)
+    _ = answer(mut rig, "dimensions")
+    expect(mut rig, "minecraft:the_end")
+    probe(mut rig, alex, "Alex ja_jp")
+    language(mut rig, steve, "pt_br")
+    probe(mut rig, steve, "Steve pt_br")
+    closed(mut rig, alex)
+    let back = rig.join("Alex")
+    language(mut rig, steve, "es_mx")
+    rig.tick_n(20)
+    // Alex's task is gone. Steve's sees his latest settings and rejects Alex's old handle.
+    expect(mut rig, "task Steve es_mx minecraft:overworld minecraft:the_nether")
+    probe(mut rig, back, "Alex en_us")
+    // A failed handoff resumes the same host, then shutdown unloads it again.
+    assert(rig.server.driver!.host.bindings.worlds == none)
+    rig.server.freeze_for_restart(rig.now)
+    expect(mut rig, "unload minecraft:the_end")
+    assert(rig.server.driver!.host.bindings.worlds == none)
+    rig.server.unseal_world()
+    assert(rig.server.driver!.host.bindings.worlds == none)
+    _ = answer(mut rig, "dimensions")
+    expect(mut rig, "minecraft:the_end")
+    stopped(mut rig)
+    expect(mut rig, "unload minecraft:the_end")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_DIRECTORY_NATIVE") { exercise(dir, "native"); return }
+    if let dir = variable("CALCITE_DIRECTORY_WASM") { exercise(dir, "wasm"); return }
+    let prebuilt = variable("CALCITE_DIRECTORY_FIXTURES")
+    // The release workers have no compiler, so they must get both fixtures, and the build that
+    // makes them must make both. Only a local build without wasm-ld leaves WASM out.
+    let publishing = variable("CALCITE_BUILD_DIRECTORY_FIXTURES") != none
+    for wasm in [false, true] {
+        let runtime = if wasm { "wasm" } else { "native" }
+        if let root = prebuilt {
+            assert(is_dir(join(root.copy(), String(runtime))), "no prebuilt {runtime} directory fixture in {root}")
+        } else if wasm and which("wasm-ld") == none {
+            assert(not publishing, "the WASM directory fixture needs wasm-ld")
+            println("WASM SKIPPED: no wasm-ld, so only the native directory checks ran")
+            continue
+        }
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir, "directory", PROBE, "\"commands\"", wasm))
+        }
+        if published(dir, "CALCITE_BUILD_DIRECTORY_FIXTURES", runtime) { continue }
+        run_child("plugin_directory", if wasm { "CALCITE_DIRECTORY_WASM" } else { "CALCITE_DIRECTORY_NATIVE" }, dir)
+        println("{runtime} ok")
+    }
+    println("ok")
+}

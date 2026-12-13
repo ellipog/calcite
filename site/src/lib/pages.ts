@@ -18,4 +18,9 @@ export const PAGES = {
 		title: 'Download',
 		description: 'Nightly builds for Windows, Linux, and macOS.',
 	},
+	profile: {
+		path: '/profile',
+		title: 'Profiler',
+		description: 'Inspect Calcite tick timelines, flamegraphs, entity and block entity hotspots, chunk heatmaps, and lag spikes.',
+	},
 } as const;
