@@ -198,14 +198,15 @@ impl RegionalWrites {
                 if change.1 == Owner.Player(id) { bound = some(raw) }
             }
             if change.2 == LIFETIME_SESSION {
-                if let (session, old) = self.sessions.get(k) {
-                    if old == region {
-                        _ = self.sessions.remove(k)
-                    } else if bound == some(session) {
-                        _ = self.regions[old].changes.remove(k)
-                    }
+                // Only the owner starts forwarding. A later edit by another player
+                // replaces that record without changing whose handle it follows.
+                if let (session, old) = mut self.sessions.find(k) {
+                    if old != region { _ = self.regions[old].changes.remove(k) }
+                    session = bound ?? session
+                    old = region
+                } else if let raw = bound {
+                    self.sessions.insert(k.copy(), (raw, region))
                 }
-                if let raw = bound { self.sessions.insert(k.copy(), (raw, region)) }
             } else if command and bound != none {
                 if let old = self.saved_commands.remove(k) {
                     if old.region != region { _ = self.regions[old.region].changes.remove(k) }
@@ -252,7 +253,18 @@ impl RegionalWrites {
     }
 
     pub fn commit(mut self, store: mut Store, files: dyn DataFiles) {
-        for writes in mut self.regions.values() { store.apply(files, mut writes) }
+        for (region, writes) in self.regions {
+            for (k, (plugin, owner, lifetime, name, change)) in writes.changes {
+                // A local copy can predate the owner's first write. It stays local
+                // until the barrier, but must not overwrite the forwarded record.
+                if lifetime == LIFETIME_SESSION {
+                    if let (_, source) = self.sessions.get(k) {
+                        if source != region { continue }
+                    }
+                }
+                store.apply_change(files, plugin, owner, lifetime, name, change)
+            }
+        }
         self.regions.clear()
         self.sessions.clear()
         self.saved_commands.clear()
@@ -521,20 +533,23 @@ impl Store {
     /// Applies what a region wrote in its tick, at the barrier, in the order it wrote it. Call it
     /// for each region in ascending region order.
     pub fn apply(mut self, files: dyn DataFiles, pending: mut Pending) {
-        let changes = pending.changes.copy()
+        for (_, (plugin, owner, lifetime, name, change)) in pending.changes {
+            self.apply_change(files, plugin, owner, lifetime, name, change)
+        }
         pending.changes.clear()
-        for (_, (plugin, owner, lifetime, name, change)) in changes {
-            if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
-                continue
-            }
-            match change {
-                Change.Write(t) => self.put(plugin, owner, lifetime, name, some(t.copy())),
-                Change.Remove => {
-                    if self.has(plugin, owner, lifetime, name) {
-                        self.put(plugin, owner, lifetime, name, none)
-                    }
-                },
-            }
+    }
+
+    fn apply_change(mut self, files: dyn DataFiles, plugin: String, owner: Owner, lifetime: u32, name: String, change: Change) {
+        if lifetime == LIFETIME_SAVED and not self.ensure_loaded(files, plugin, owner) {
+            return
+        }
+        match change {
+            Change.Write(t) => self.put(plugin, owner, lifetime, name, some(t.copy())),
+            Change.Remove => {
+                if self.has(plugin, owner, lifetime, name) {
+                    self.put(plugin, owner, lifetime, name, none)
+                }
+            },
         }
     }
 
