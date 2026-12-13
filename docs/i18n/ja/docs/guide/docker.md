@@ -13,7 +13,7 @@ description: Calcite の Docker イメージ、Docker Compose、Pterodactyl と 
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
-`EULA=true` で [Minecraft EULA](https://aka.ms/MinecraftEULA) に同意します。指定しないと、サーバーはバニラの EULA の行を出力して停止します。初回起動では Mojang からバニラのデータをダウンロードするため、2 回目以降より時間がかかります。
+`EULA=true` で [Minecraft EULA](https://aka.ms/MinecraftEULA) に同意します。`EULA=true` がない場合、サーバーは `eula.txt` を読みます。そこで EULA に同意していなければ、同意するよう求めて停止します。初回起動では Mojang からバニラのデータをダウンロードするため、2 回目以降より時間がかかります。
 
 停止するには:
 
@@ -27,13 +27,13 @@ docker stop -t 60 calcite
 
 | タグ | 内容 |
 | --- | --- |
-| `nightly` | `main` の最新ナイトリー。毎晩更新されます |
-| `nightly-2026-12-13`、`nightly-2026-12-11.2` | 特定のリリース。変わることはありません |
+| `nightly` | `main` で公開された最新のナイトリーを指します |
+| `nightly-2026-12-13`、`nightly-2026-12-11.2` | 特定の Calcite リリース |
 | `sha-<commit>` | Calcite の特定コミットのビルド。コミットの先頭 7 桁の 16 進数で指定します（例: `sha-5bd20d2`） |
-| `26.3` | 古い Minecraft バージョン向けのメンテナンスブランチの最新ビルド |
+| `26.3` | 古い Minecraft バージョン向けのメンテナンスブランチで公開された最新のビルドを指します |
 | `26.3-2026-12-13` | メンテナンスブランチの特定のリリース |
 
-`latest` タグはありません。プレイヤーがいるサーバーではリリースタグを使い、タグを変えたときだけビルドが変わるようにしてください。ナイトリーは Calcite のテストを通過しただけのビルドなので、新しいものに移る前にワールドをバックアップしてください。
+`latest` タグはありません。プレイヤーがいるサーバーでは日付付きのタグを使ってください。まったく同じイメージが必要な場合は、`ghcr.io/ellipog/calcite@sha256:<digest>` のようにイメージのダイジェストで固定してください。ナイトリーは Calcite のテストを通過しただけのビルドなので、新しいものに移る前にワールドをバックアップしてください。
 
 更新するには、コンテナを停止・削除し、新しいタグと同じボリュームで作り直します。
 
@@ -92,13 +92,13 @@ docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=tru
 
 ### ヘルスチェック {#health}
 
-イメージのヘルスチェックは `127.0.0.1` のサーバーポートに接続します。`docker ps` はサーバーが接続を受け付けるまで `health: starting`、その後は `healthy` と表示します。
+イメージのヘルスチェックは `127.0.0.1` のサーバーポートに接続します。`docker ps` はサーバーが接続を受け付けるまで `health: starting`、その後は `healthy` と表示します。起動から 5 分たっても接続を受け付けない場合や、その後受け付けなくなった場合は `unhealthy` と表示します。
 
 ### コンソール {#the-console}
 
 上のコマンドのように `-it` を付けて起動したコンテナでは、`docker attach calcite` でサーバーのコンソールを開けます。`op <プレイヤー>` や `stop` などのコマンドをそこで入力します。Ctrl+P に続けて Ctrl+Q を押すとサーバーを動かしたまま抜けられ、Ctrl+C はサーバーを停止します。`-it` なしの場合、`docker logs -f calcite` で出力は見られますが、コマンドは入力できません。`docker exec` はコンテナ内で新しいプロセスを起動するもので、サーバーのコンソールにはつながりません。
 
-`-it` 付きで起動した場合、コンソールと `docker logs` は Calcite 独自の表示になります。`CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` を指定するとバニラと同じ行で表示します。
+`-it` 付きで起動した場合、コンソールと `docker logs` は Calcite 独自の表示になります。TTY がない場合、Calcite はバニラのログ行を使います。`CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` を指定すると、`-it` 付きでもバニラと同じ行で表示します。
 
 RCON も使えます。イメージには RCON クライアントが入っていないので、ホスト側のクライアントを使い、ポートはホストのループバックアドレスにだけ公開してください。
 
@@ -110,7 +110,7 @@ docker run -d -it --name calcite -p 25565:25565 -p 127.0.0.1:25575:25575 -v calc
 
 ## Docker Compose {#docker-compose}
 
-リポジトリの `docker/compose.yaml`:
+次の内容を `compose.yaml` として保存します。リポジトリの [`docker/compose.yaml`](https://github.com/ellipog/calcite/blob/main/docker/compose.yaml) と同じものです。
 
 ```yaml
 services:
@@ -131,6 +131,8 @@ services:
 volumes:
   calcite-data:
 ```
+
+`compose.yaml` のあるフォルダーで実行します。
 
 ```sh
 docker compose up -d
@@ -155,9 +157,9 @@ docker compose down
 
 egg は起動のたびに `server.properties` の `server-ip` を `0.0.0.0` に、`server-port` と `query.port` をサーバーに割り当てられたポートに設定します。
 
-更新するには、特定のリリースにしたい場合は `CALCITE_BUILD` を設定し、サーバーの設定から再インストールします。再インストールはサーバープログラムを置き換え、ワールドと設定ファイルはそのまま残します。
+更新するには、特定のリリースにしたい場合は `CALCITE_BUILD` を設定し、サーバーの設定から再インストールします。再インストールはサーバープログラムを置き換え、ワールドと設定ファイルはそのまま残します。再インストールが失敗した場合、サーバーは元の Calcite のまま残ります。
 
-初回起動時に、パネルが EULA への同意を求めます。インストールでは次の内容の `calcite.properties` が書き込まれます。
+初回起動時に、パネルが EULA への同意を求めます。初回のインストールでは、`calcite.properties` がない場合に次の内容で書き込みます。
 
 ```properties
 console-style=vanilla
@@ -167,7 +169,7 @@ auto-update=off
 hot-restart=false
 ```
 
-パネルのファイルマネージャーで変更できます。
+パネルのファイルマネージャーで変更できます。再インストールしても変更は残ります。
 
 ## 制限 {#limits}
 
@@ -179,12 +181,9 @@ hot-restart=false
 
 ### CPU 制限 {#cpu-limits}
 
-[CAL-1746](https://acta.aaenz.no/aaen-studios/calcite#CAL-1746) が入るまで、Calcite はスレッドプールの大きさをコンテナの CPU 制限ではなくホストのプロセッサー数から決めます。32 スレッドのホストで 4 CPU に制限すると（`--cpus 4`、またはパネルの 400%）、チャンクワーカーを 31 個起動し、ほかにも制限を超える数のスレッドを使うため、カーネルがティックスレッドを含むプロセス全体を絞り込み、TPS が落ちます。
+現在のビルドでは、Calcite はスレッドプールの大きさをコンテナの CPU 制限ではなくホストのプロセッサー数から決めます。32 スレッドのホストでは、4 CPU に制限しても（`--cpus 4`、またはパネルの 400%）、Calcite が生成ワーカーを最大 31 個使うことがあり、カーネルがティックスレッドを含むプロセス全体を絞り込むため、TPS が落ちます。
 
-それまでは次のどちらかを行ってください。
-
-- `chunk-workers` を制限より 1 少ない値にします。4 CPU なら `CALCITE_PROPERTY_CHUNK_WORKERS=3`、パネルでは `calcite.properties` に `chunk-workers=3` です。Calcite のスレッド設定はこれだけで、ほかのプールはプロセッサー数に従います。
-- `--cpuset-cpus 0-3`（パネルの CPU ピン留め）でプロセッサーを制限します。こちらは Calcite も数に入れます。
+`chunk-workers` を CPU 制限より 1 少ない値（最小 1）にしてください。4 CPU なら `CALCITE_PROPERTY_CHUNK_WORKERS=3`、パネルでは `calcite.properties` に `chunk-workers=3` です。Calcite のほかのプールはプロセッサー数に従います。`--cpuset-cpus 0-3`（パネルの CPU ピン留め）でプロセッサーを制限する方法も使えます。こちらは Calcite も数に入れます。
 
 ### 独自のイメージ {#your-own-image}
 

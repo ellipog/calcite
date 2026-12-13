@@ -13,7 +13,7 @@ The image is `ghcr.io/ellipog/calcite`, for x86-64 and ARM64:
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
-`EULA=true` accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA). Without it the server prints vanilla's EULA line and stops. The first start downloads vanilla's data from Mojang, so it takes longer than the next ones.
+`EULA=true` accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA). Without `EULA=true`, the server reads `eula.txt`. If you haven't accepted the EULA there, it asks you to accept it and stops. The first start downloads vanilla's data from Mojang, so it takes longer than the next ones.
 
 To stop it:
 
@@ -27,13 +27,13 @@ docker stop -t 60 calcite
 
 | Tag | What it is |
 | --- | --- |
-| `nightly` | The newest nightly from `main`. It moves each night |
-| `nightly-2026-12-13`, `nightly-2026-12-11.2` | One release. It never moves |
+| `nightly` | Follows the newest published nightly from `main` |
+| `nightly-2026-12-13`, `nightly-2026-12-11.2` | A particular Calcite release |
 | `sha-<commit>` | The build of one Calcite commit, by its first 7 hex digits, such as `sha-5bd20d2` |
-| `26.3` | The newest build of a maintenance branch, for an older Minecraft version |
+| `26.3` | Follows the newest published build of a maintenance branch, for an older Minecraft version |
 | `26.3-2026-12-13` | One release of a maintenance branch |
 
-There's no `latest` tag. On a server people play on, use a release tag, so the build changes only when you change the tag. Nightlies have passed Calcite's tests and nothing more, so back up the world before you move to a new one.
+There's no `latest` tag. On a server people play on, use a dated tag. Pin the image digest, as in `ghcr.io/ellipog/calcite@sha256:<digest>`, if you need the exact same image. Nightlies have passed Calcite's tests and nothing more, so back up the world before you move to a new one.
 
 To update, stop and remove the container and start it again from the new tag with the same volume:
 
@@ -92,13 +92,13 @@ The server writes only to `/data`, so the container also runs with `--read-only`
 
 ### Health
 
-The image's healthcheck connects to the server's port on `127.0.0.1`. `docker ps` shows `health: starting` until the server accepts connections, then `healthy`.
+The image's healthcheck connects to the server's port on `127.0.0.1`. `docker ps` shows `health: starting` until the server accepts connections, then `healthy`. If it isn't accepting connections five minutes after the start, or stops accepting them later, `docker ps` shows `unhealthy`.
 
 ### The console
 
 `docker attach calcite` opens the server's console when the container was started with `-it`, as in the commands above. Type commands there, such as `op <player>` or `stop`. Ctrl+P then Ctrl+Q leaves it with the server running, and Ctrl+C stops the server. Without `-it`, `docker logs -f calcite` shows the output and you can't type commands. `docker exec` starts a new process in the container, not the server's console.
 
-With `-it` the console and `docker logs` show Calcite's own look. `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` gives vanilla's lines.
+With `-it` the console and `docker logs` show Calcite's own look. Without a TTY, Calcite uses vanilla's log lines. `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` gives vanilla's lines with `-it` too.
 
 RCON works too. The image has no RCON client, so use one on the host, and publish the port only on the host's loopback address:
 
@@ -110,7 +110,7 @@ docker run -d -it --name calcite -p 25565:25565 -p 127.0.0.1:25575:25575 -v calc
 
 ## Docker Compose
 
-`docker/compose.yaml` in the repository:
+Save this as `compose.yaml`. It's [`docker/compose.yaml`](https://github.com/ellipog/calcite/blob/main/docker/compose.yaml) in the repository.
 
 ```yaml
 services:
@@ -131,6 +131,8 @@ services:
 volumes:
   calcite-data:
 ```
+
+In the folder with `compose.yaml`:
 
 ```sh
 docker compose up -d
@@ -155,9 +157,9 @@ Import it in the panel's admin area (Pterodactyl: Nests, Import Egg; Pelican: Eg
 
 On each start the egg sets `server-ip` to `0.0.0.0`, and `server-port` and `query.port` to the server's port allocation, in `server.properties`.
 
-To update, set `CALCITE_BUILD` if you want a particular release, and reinstall the server from its settings. A reinstall replaces the server program and keeps the world and the config files.
+To update, set `CALCITE_BUILD` if you want a particular release, and reinstall the server from its settings. A reinstall replaces the server program and keeps the world and the config files. If a reinstall fails, the server keeps the Calcite it had.
 
-On the first start the panel asks you to accept the EULA. The install writes `calcite.properties` with:
+On the first start the panel asks you to accept the EULA. The first install writes `calcite.properties`, if there's none, with:
 
 ```properties
 console-style=vanilla
@@ -167,7 +169,7 @@ auto-update=off
 hot-restart=false
 ```
 
-Change them in the panel's file manager.
+Change them in the panel's file manager. A reinstall keeps them.
 
 ## Limits
 
@@ -179,12 +181,9 @@ If you turn hot restart back on outside the image and upload a new `calcite` (th
 
 ### CPU limits
 
-Calcite sizes its thread pools from the processors the host has, not from a container's CPU limit, until [CAL-1746](https://acta.aaenz.no/aaen-studios/calcite#CAL-1746) lands. On a 32-thread host with a limit of 4 CPUs (`--cpus 4`, or 400% in a panel), it starts 31 chunk workers and more threads than the limit covers, and the kernel throttles the whole process, the tick thread too, so TPS drops.
+In current builds, Calcite sizes its thread pools from the processors the host has, not from a container's CPU limit. On a 32-thread host, Calcite may use up to 31 generation workers even with a four-CPU limit (`--cpus 4`, or 400% in a panel), and the kernel then throttles the whole process, the tick thread too, so TPS drops.
 
-Until then:
-
-- set `chunk-workers` to the limit minus one, such as `CALCITE_PROPERTY_CHUNK_WORKERS=3` for 4 CPUs, or `chunk-workers=3` in `calcite.properties` on a panel. It's the only thread setting Calcite has. Its other pools follow the processor count;
-- or limit the processors with `--cpuset-cpus 0-3` (a panel's CPU pinning), which Calcite does count.
+Set `chunk-workers` to one fewer than your CPU limit, with a minimum of 1: `CALCITE_PROPERTY_CHUNK_WORKERS=3` for 4 CPUs, or `chunk-workers=3` in `calcite.properties` on a panel. Calcite's other pools follow the processor count. Limiting the processors with `--cpuset-cpus 0-3` (a panel's CPU pinning) also works, since Calcite counts those.
 
 ### Your own image
 

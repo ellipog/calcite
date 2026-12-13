@@ -13,7 +13,7 @@ A imagem é `ghcr.io/ellipog/calcite`, para x86-64 e ARM64:
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
-`EULA=true` aceita o [EULA do Minecraft](https://aka.ms/MinecraftEULA). Sem ele, o servidor mostra a linha do EULA do vanilla e para. A primeira inicialização baixa os dados do vanilla da Mojang, então demora mais que as seguintes.
+`EULA=true` aceita o [EULA do Minecraft](https://aka.ms/MinecraftEULA). Sem `EULA=true`, o servidor lê o `eula.txt`. Se você não aceitou o EULA lá, ele pede que você aceite e para. A primeira inicialização baixa os dados do vanilla da Mojang, então demora mais que as seguintes.
 
 Para parar:
 
@@ -27,13 +27,13 @@ docker stop -t 60 calcite
 
 | Tag | O que é |
 | --- | --- |
-| `nightly` | A nightly mais recente da `main`. Muda toda noite |
-| `nightly-2026-12-13`, `nightly-2026-12-11.2` | Uma release específica. Nunca muda |
+| `nightly` | Acompanha a nightly publicada mais recente da `main` |
+| `nightly-2026-12-13`, `nightly-2026-12-11.2` | Uma release específica do Calcite |
 | `sha-<commit>` | A build de um commit do Calcite, pelos 7 primeiros dígitos hexadecimais, como `sha-5bd20d2` |
-| `26.3` | A build mais recente de uma branch de manutenção, para uma versão anterior do Minecraft |
+| `26.3` | Acompanha a build publicada mais recente de uma branch de manutenção, para uma versão anterior do Minecraft |
 | `26.3-2026-12-13` | Uma release específica de uma branch de manutenção |
 
-Não existe a tag `latest`. Num servidor em que as pessoas jogam, use uma tag de release, para que a build só mude quando você mudar a tag. As nightlies passaram só nos testes do Calcite, então faça backup do mundo antes de passar para uma nova.
+Não existe a tag `latest`. Num servidor em que as pessoas jogam, use uma tag com data. Fixe o digest da imagem, como em `ghcr.io/ellipog/calcite@sha256:<digest>`, se precisar exatamente da mesma imagem. As nightlies passaram só nos testes do Calcite, então faça backup do mundo antes de passar para uma nova.
 
 Para atualizar, pare e remova o contêiner e crie de novo a partir da nova tag, com o mesmo volume:
 
@@ -92,13 +92,13 @@ O servidor só escreve em `/data`, então o contêiner também roda com `--read-
 
 ### Saúde {#health}
 
-O healthcheck da imagem conecta na porta do servidor em `127.0.0.1`. O `docker ps` mostra `health: starting` até o servidor aceitar conexões, e depois `healthy`.
+O healthcheck da imagem conecta na porta do servidor em `127.0.0.1`. O `docker ps` mostra `health: starting` até o servidor aceitar conexões, e depois `healthy`. Se ele não aceitar conexões cinco minutos depois de iniciar, ou deixar de aceitar depois, o `docker ps` mostra `unhealthy`.
 
 ### O console {#the-console}
 
 `docker attach calcite` abre o console do servidor quando o contêiner foi iniciado com `-it`, como nos comandos acima. Digite os comandos ali, como `op <jogador>` ou `stop`. Ctrl+P e depois Ctrl+Q sai deixando o servidor rodando, e Ctrl+C para o servidor. Sem `-it`, `docker logs -f calcite` mostra a saída e não dá para digitar comandos. `docker exec` inicia um processo novo no contêiner, não o console do servidor.
 
-Com `-it`, o console e o `docker logs` mostram o visual próprio do Calcite. `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` mostra as linhas do vanilla.
+Com `-it`, o console e o `docker logs` mostram o visual próprio do Calcite. Sem TTY, o Calcite usa as linhas de log do vanilla. `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` mostra as linhas do vanilla também com `-it`.
 
 O RCON também funciona. A imagem não tem cliente RCON, então use um no host e publique a porta só no endereço de loopback do host:
 
@@ -110,7 +110,7 @@ docker run -d -it --name calcite -p 25565:25565 -p 127.0.0.1:25575:25575 -v calc
 
 ## Docker Compose {#docker-compose}
 
-`docker/compose.yaml` no repositório:
+Salve isto como `compose.yaml`. É o [`docker/compose.yaml`](https://github.com/ellipog/calcite/blob/main/docker/compose.yaml) do repositório.
 
 ```yaml
 services:
@@ -131,6 +131,8 @@ services:
 volumes:
   calcite-data:
 ```
+
+Na pasta do `compose.yaml`:
 
 ```sh
 docker compose up -d
@@ -155,9 +157,9 @@ Importe o egg na área de administração do painel (Pterodactyl: Nests, Import 
 
 A cada início, o egg define no `server.properties` `server-ip` como `0.0.0.0`, e `server-port` e `query.port` como a porta alocada ao servidor.
 
-Para atualizar, defina `CALCITE_BUILD` se quiser uma release específica e reinstale o servidor pelas configurações dele. A reinstalação troca o programa do servidor e mantém o mundo e os arquivos de configuração.
+Para atualizar, defina `CALCITE_BUILD` se quiser uma release específica e reinstale o servidor pelas configurações dele. A reinstalação troca o programa do servidor e mantém o mundo e os arquivos de configuração. Se uma reinstalação falhar, o servidor mantém o Calcite que tinha.
 
-Na primeira inicialização, o painel pede que você aceite o EULA. A instalação grava o `calcite.properties` com:
+Na primeira inicialização, o painel pede que você aceite o EULA. A primeira instalação grava o `calcite.properties`, se ele não existir, com:
 
 ```properties
 console-style=vanilla
@@ -167,7 +169,7 @@ auto-update=off
 hot-restart=false
 ```
 
-Dá para mudar esses valores no gerenciador de arquivos do painel.
+Dá para mudar esses valores no gerenciador de arquivos do painel. Uma reinstalação os mantém.
 
 ## Limites {#limits}
 
@@ -179,12 +181,9 @@ Se você religar o reinício sem queda fora da imagem e enviar um `calcite` novo
 
 ### Limites de CPU {#cpu-limits}
 
-Até [CAL-1746](https://acta.aaenz.no/aaen-studios/calcite#CAL-1746) ser concluído, o Calcite dimensiona seus pools de threads pelos processadores do host, não pelo limite de CPU do contêiner. Num host de 32 threads com limite de 4 CPUs (`--cpus 4`, ou 400% num painel), ele inicia 31 workers de chunks e mais threads do que o limite cobre, e o kernel estrangula o processo inteiro, inclusive a thread de ticks, e o TPS cai.
+Nas builds atuais, o Calcite dimensiona seus pools de threads pelos processadores do host, não pelo limite de CPU do contêiner. Num host de 32 threads, o Calcite pode usar até 31 workers de geração mesmo com um limite de quatro CPUs (`--cpus 4`, ou 400% num painel), e o kernel então estrangula o processo inteiro, inclusive a thread de ticks, e o TPS cai.
 
-Enquanto isso:
-
-- defina `chunk-workers` como o limite menos um, por exemplo `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPUs, ou `chunk-workers=3` no `calcite.properties` num painel. É a única configuração de threads que o Calcite tem; os outros pools seguem o número de processadores;
-- ou limite os processadores com `--cpuset-cpus 0-3` (o CPU pinning de um painel), que o Calcite conta.
+Defina `chunk-workers` como um a menos que o seu limite de CPU, com mínimo de 1: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPUs, ou `chunk-workers=3` no `calcite.properties` num painel. Os outros pools do Calcite seguem o número de processadores. Limitar os processadores com `--cpuset-cpus 0-3` (o CPU pinning de um painel) também funciona, porque o Calcite os conta.
 
 ### Sua própria imagem {#your-own-image}
 

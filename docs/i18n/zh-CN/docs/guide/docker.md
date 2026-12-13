@@ -13,7 +13,7 @@ description: Calcite 的 Docker 镜像、Docker Compose、Pterodactyl 与 Pelica
 docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
 
-`EULA=true` 表示接受 [Minecraft EULA](https://aka.ms/MinecraftEULA)。不设置时，服务端会输出原版的 EULA 提示行并停止。首次启动会从 Mojang 下载原版数据，因此比之后的启动更慢。
+`EULA=true` 表示接受 [Minecraft EULA](https://aka.ms/MinecraftEULA)。不设置 `EULA=true` 时，服务端会读取 `eula.txt`。如果你还没有在其中接受 EULA，服务端会提示你接受并停止。首次启动会从 Mojang 下载原版数据，因此比之后的启动更慢。
 
 停止服务端：
 
@@ -27,13 +27,13 @@ docker stop -t 60 calcite
 
 | 标签 | 含义 |
 | --- | --- |
-| `nightly` | `main` 上最新的每夜构建，每晚更新 |
-| `nightly-2026-12-13`、`nightly-2026-12-11.2` | 某一个版本，永不变动 |
+| `nightly` | 跟随 `main` 上最新发布的每夜构建 |
+| `nightly-2026-12-13`、`nightly-2026-12-11.2` | 某个特定的 Calcite 版本 |
 | `sha-<commit>` | 某个 Calcite 提交的构建，取提交的前 7 位十六进制，如 `sha-5bd20d2` |
-| `26.3` | 维护分支的最新构建，对应较旧的 Minecraft 版本 |
+| `26.3` | 跟随维护分支最新发布的构建，对应较旧的 Minecraft 版本 |
 | `26.3-2026-12-13` | 维护分支的某一个版本 |
 
-没有 `latest` 标签。在有玩家的服务器上请使用版本标签，这样只有你修改标签时构建才会变化。每夜构建只通过了 Calcite 自己的测试，换用新构建前请先备份世界。
+没有 `latest` 标签。在有玩家的服务器上请使用带日期的标签。如果需要完全相同的镜像，请固定镜像摘要，例如 `ghcr.io/ellipog/calcite@sha256:<digest>`。每夜构建只通过了 Calcite 自己的测试，换用新构建前请先备份世界。
 
 更新时，停止并删除容器，再用新标签和同一个卷重新创建：
 
@@ -92,13 +92,13 @@ docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=tru
 
 ### 健康检查 {#health}
 
-镜像的健康检查会连接 `127.0.0.1` 上的服务端端口。服务端开始接受连接之前，`docker ps` 显示 `health: starting`，之后显示 `healthy`。
+镜像的健康检查会连接 `127.0.0.1` 上的服务端端口。服务端开始接受连接之前，`docker ps` 显示 `health: starting`，之后显示 `healthy`。如果启动五分钟后仍未接受连接，或之后不再接受连接，`docker ps` 会显示 `unhealthy`。
 
 ### 控制台 {#the-console}
 
 容器以 `-it` 启动时（如上面的命令），`docker attach calcite` 会打开服务端控制台，可以在其中输入 `op <玩家>`、`stop` 等命令。先按 Ctrl+P 再按 Ctrl+Q 可以退出而不停止服务端，Ctrl+C 会停止服务端。没有 `-it` 时，`docker logs -f calcite` 只能查看输出，无法输入命令。`docker exec` 会在容器里启动一个新进程，不是服务端的控制台。
 
-使用 `-it` 启动时，控制台和 `docker logs` 显示 Calcite 自己的样式。设置 `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` 可改为原版的输出行。
+使用 `-it` 启动时，控制台和 `docker logs` 显示 Calcite 自己的样式。没有 TTY 时，Calcite 使用原版的日志行。设置 `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` 后，使用 `-it` 时也显示原版的输出行。
 
 也可以使用 RCON。镜像中没有 RCON 客户端，请在宿主机上使用客户端，并且只在宿主机的回环地址上发布端口：
 
@@ -110,7 +110,7 @@ docker run -d -it --name calcite -p 25565:25565 -p 127.0.0.1:25575:25575 -v calc
 
 ## Docker Compose {#docker-compose}
 
-仓库中的 `docker/compose.yaml`：
+将以下内容保存为 `compose.yaml`。它就是仓库中的 [`docker/compose.yaml`](https://github.com/ellipog/calcite/blob/main/docker/compose.yaml)。
 
 ```yaml
 services:
@@ -131,6 +131,8 @@ services:
 volumes:
   calcite-data:
 ```
+
+在 `compose.yaml` 所在的文件夹中运行：
 
 ```sh
 docker compose up -d
@@ -155,9 +157,9 @@ docker compose down
 
 每次启动时，egg 会把 `server.properties` 中的 `server-ip` 设为 `0.0.0.0`，并把 `server-port` 和 `query.port` 设为分配给服务器的端口。
 
-更新时，如需指定版本就设置 `CALCITE_BUILD`，然后在服务器设置中重新安装。重新安装会替换服务端程序，保留世界和配置文件。
+更新时，如需指定版本就设置 `CALCITE_BUILD`，然后在服务器设置中重新安装。重新安装会替换服务端程序，保留世界和配置文件。重新安装失败时，服务器会保留原来的 Calcite。
 
-首次启动时，面板会询问是否接受 EULA。安装过程会写入如下 `calcite.properties`：
+首次启动时，面板会询问是否接受 EULA。首次安装时，如果没有 `calcite.properties`，会写入如下内容：
 
 ```properties
 console-style=vanilla
@@ -167,7 +169,7 @@ auto-update=off
 hot-restart=false
 ```
 
-可在面板的文件管理器中修改。
+可在面板的文件管理器中修改。重新安装会保留这些值。
 
 ## 限制 {#limits}
 
@@ -179,12 +181,9 @@ hot-restart=false
 
 ### CPU 限制 {#cpu-limits}
 
-在 [CAL-1746](https://acta.aaenz.no/aaen-studios/calcite#CAL-1746) 完成之前，Calcite 按宿主机的处理器数量而不是容器的 CPU 限制来设定线程池大小。在 32 线程的宿主机上限制为 4 个 CPU（`--cpus 4`，或面板中的 400%）时，它会启动 31 个区块工作线程以及超出限制的其他线程，内核会节流整个进程，包括 tick 线程，导致 TPS 下降。
+在当前的构建中，Calcite 按宿主机的处理器数量而不是容器的 CPU 限制来设定线程池大小。在 32 线程的宿主机上，即使限制为 4 个 CPU（`--cpus 4`，或面板中的 400%），Calcite 也可能使用多达 31 个生成工作线程，内核随后会节流整个进程，包括 tick 线程，导致 TPS 下降。
 
-在此之前：
-
-- 把 `chunk-workers` 设为限制减一，例如 4 个 CPU 时用 `CALCITE_PROPERTY_CHUNK_WORKERS=3`，面板上则在 `calcite.properties` 中写 `chunk-workers=3`。这是 Calcite 唯一的线程设置，其余线程池跟随处理器数量；
-- 或者用 `--cpuset-cpus 0-3`（面板的 CPU 绑定）限制处理器，Calcite 会按此计数。
+请把 `chunk-workers` 设为比 CPU 限制少一，最小为 1：4 个 CPU 时用 `CALCITE_PROPERTY_CHUNK_WORKERS=3`，面板上则在 `calcite.properties` 中写 `chunk-workers=3`。Calcite 的其余线程池跟随处理器数量。用 `--cpuset-cpus 0-3`（面板的 CPU 绑定）限制处理器也可以，Calcite 会按此计数。
 
 ### 自建镜像 {#your-own-image}
 
