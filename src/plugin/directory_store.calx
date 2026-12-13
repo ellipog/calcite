@@ -1,0 +1,266 @@
+/// Local directory storage. Only blobs/ is public. The service owns the root
+/// and keeps staging/ on the same filesystem for atomic publication.
+module plugin.directory_store
+
+import plugin.bundle.{BUNDLE_MAX, read_bundle, read_bundle_bytes, read_bundle_file}
+import plugin.directory_review.{Decision, Review, submission}
+import std.bytes.{from_hex, hex}
+import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, remove_file, rename_synced, try_lock}
+import std.sqlite.{Database, SqliteError, Value}
+
+/// The plugin ID is supplied separately. Exact pins include the literal version and SHA-256.
+pub enum ReleasePin {
+    Latest
+    Version(String)
+    Exact(String, String)
+}
+
+fn canonical(digest: String) -> bool {
+    if digest.len() != 64 { return false }
+    let hash = from_hex(digest) else return false
+    return hex(hash) == digest
+}
+
+pub enum StoreError {
+    Files(FsError)
+    Catalog(SqliteError)
+    InvalidRecord
+}
+
+impl From<FsError> for StoreError {
+    fn from(value: own FsError) -> StoreError {
+        return StoreError.Files(value)
+    }
+}
+
+impl From<SqliteError> for StoreError {
+    fn from(value: own SqliteError) -> StoreError {
+        return StoreError.Catalog(value)
+    }
+}
+
+fn open_catalog(root: String) -> Database ! SqliteError {
+    let db = try Database.open("{root}/catalog.sqlite")
+    if let err(e) = db.execute_script(#"
+        PRAGMA synchronous = FULL;
+        CREATE TABLE IF NOT EXISTS reviews (
+            sha256 TEXT PRIMARY KEY NOT NULL,
+            id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            decision TEXT NOT NULL DEFAULT 'pending' CHECK(decision IN ('pending','approved','rejected')),
+            publication_order INTEGER UNIQUE CHECK(publication_order IS NULL OR decision = 'approved'),
+            published INTEGER NOT NULL DEFAULT 0 CHECK(published = 0 OR (published = 1 AND publication_order IS NOT NULL))
+        );
+        "#) {
+        if let err(_) = db.close() {}
+        fail e
+    }
+    return db
+}
+
+/// Published bytes and the identity they were checked against.
+pub struct Download {
+    pub release: Review
+    pub bytes: List<u8>
+}
+
+pub struct DirectoryStore {
+    root: String
+    lock: FileLock
+    db: Database
+}
+
+impl DirectoryStore {
+    /// One writer, including across processes. Readers need no lock.
+    pub fn open(root: String) -> DirectoryStore ! StoreError {
+        try make_dir_all(root.copy())
+        for name in ["staging", "blobs"] {
+            let dir = "{root}/{name}"
+            try make_dir_all(dir.copy())
+            if try kind(dir) != some(Kind.Dir) { fail StoreError.Files(FsError.BadPath) }
+        }
+        let lock = try try_lock("{root}/writer.lock", []) else fail StoreError.Files(FsError.Exists)
+        let db = match open_catalog(root) {
+            ok(connection) => connection,
+            err(e) => {
+                try lock.release()
+                fail StoreError.Catalog(e)
+            },
+        }
+        return DirectoryStore { root: root.copy(), lock: lock, db: db }
+    }
+
+    pub fn close(own self) ! StoreError {
+        if let err(e) = self.db.close() {
+            try self.lock.release()
+            fail StoreError.Catalog(e)
+        }
+        try self.lock.release()
+    }
+
+    /// Restaging identical bytes repairs staging without resetting a decision.
+    pub fn stage(self, bytes: own List<u8>) -> Review? ! StoreError {
+        let key = try self.stage_blob(bytes) else return none
+        _ = try self.db.execute("INSERT INTO reviews(sha256,id,version) VALUES(?,?,?) ON CONFLICT(sha256) DO NOTHING",
+            [Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
+        let saved = try self.review(key.sha256) else fail StoreError.InvalidRecord
+        if not saved.matches(key) { fail StoreError.InvalidRecord }
+        return some(saved)
+    }
+
+    fn stage_blob(self, bytes: own List<u8>) -> Review? ! FsError {
+        if u64(bytes.len()) > BUNDLE_MAX { return none }
+        let temp = "{self.root}/staging/incoming"
+        // A previous writer may have stopped partway through its upload.
+        if try kind(temp.copy()) == some(Kind.File) { try remove_file(temp.copy()) }
+        let file = try create_new(temp.copy(), 0o600)
+        if let err(e) = file.write_parts([(0u64, bytes)], true) {
+            if let err(_) = file.close() {}
+            fail e
+        }
+        try file.close()
+        let key = inspect(temp) else {
+            try remove_file(temp)
+            return none
+        }
+        let dest = "{self.root}/blobs/{key.sha256}.calcite"
+        if let current = try kind(dest.copy()) {
+            try remove_file(temp)
+            if current != Kind.File { fail FsError.Exists }
+            let public = inspect(dest) else fail FsError.Exists
+            if public.sha256 != key.sha256 { fail FsError.Exists }
+        } else {
+            try rename_synced(temp, "{self.root}/staging/{key.sha256}.calcite")
+        }
+        return some(key)
+    }
+
+    pub fn review(self, digest: String) -> Review? ! StoreError {
+        if not canonical(digest) { return none }
+        let row = try self.db.query_one("SELECT id,version,decision FROM reviews WHERE sha256=?", [Value.Text(digest.copy())]) else return none
+        let id = row[0].as_text() else fail StoreError.InvalidRecord
+        let version = row[1].as_text() else fail StoreError.InvalidRecord
+        let state = row[2].as_text() else fail StoreError.InvalidRecord
+        let decision = match state {
+            "pending" => Decision.Pending,
+            "approved" => Decision.ManuallyApproved,
+            "rejected" => Decision.Rejected,
+            _ => fail StoreError.InvalidRecord,
+        }
+        return some(Review { id: id, version: version, sha256: digest.copy(), decision: decision })
+    }
+
+    /// Trusted manual input only. A duplicate or conflicting decision changes nothing.
+    pub fn decide(self, key: Review, decision: Decision) -> bool ! StoreError {
+        let state = match decision {
+            Decision.Pending => return false,
+            Decision.ManuallyApproved => String("approved"),
+            Decision.Rejected => String("rejected"),
+        }
+        let changed = try self.db.execute("UPDATE reviews SET decision=? WHERE sha256=? AND id=? AND version=? AND decision='pending'",
+            [Value.Text(state), Value.Text(key.sha256.copy()), Value.Text(key.id.copy()), Value.Text(key.version.copy())])
+        return changed == 1
+    }
+
+    /// Reserve order before moving the blob so a delayed retry cannot displace
+    /// a newer release. Only the commit after the synced move makes it visible.
+    pub fn publish(self, digest: String) -> bool ! StoreError {
+        let saved = try self.review(digest) else return false
+        if saved.decision != Decision.ManuallyApproved { return false }
+        let dest = "{self.root}/blobs/{digest}.calcite"
+        let staged = "{self.root}/staging/{digest}.calcite"
+        let current = try kind(dest.copy())
+        let checked = if let existing = current {
+            if existing != Kind.File { return false }
+            inspect(dest)
+        } else {
+            if try kind(staged.copy()) != some(Kind.File) { return false }
+            inspect(staged)
+        }
+        let key = checked else return false
+        if not saved.matches(key) { return false }
+        _ = try self.db.execute(#"
+            UPDATE reviews SET publication_order=(SELECT coalesce(max(publication_order),0)+1 FROM reviews)
+            WHERE sha256=? AND publication_order IS NULL
+            "#, [Value.Text(digest.copy())])
+        if current == none { try rename_synced(staged, dest) }
+        _ = try self.db.execute("UPDATE reviews SET published=1 WHERE sha256=? AND published=0", [Value.Text(digest.copy())])
+        return true
+    }
+
+    /// Last publication for this ID, optionally at a literal manifest version.
+    pub fn lookup(self, id: String, version: String? = none) -> Review? ! StoreError {
+        let pin = if let v = version { ReleasePin.Version(v.copy()) } else { ReleasePin.Latest }
+        return try self.install_candidate(id, pin)
+    }
+
+    /// Verified identity only. A later consumer must still check the bytes against this digest.
+    pub fn install_candidate(self, id: String, pin: ReleasePin) -> Review? ! StoreError {
+        return try self.candidate(id, pin, Value.Null, Value.Null)
+    }
+
+    /// Only advance from a known publication. On none or error keep the installed bytes.
+    pub fn update_candidate(self, installed: Review, pin: ReleasePin) -> Review? ! StoreError {
+        if not canonical(installed.sha256) { return none }
+        return try self.candidate(installed.id, pin, Value.Text(installed.version.copy()), Value.Text(installed.sha256.copy()))
+    }
+
+    fn candidate(self, id: String, pin: ReleasePin, current_version: own Value, current_hash: own Value) -> Review? ! StoreError {
+        let (version, hash) = match pin {
+            ReleasePin.Latest => (Value.Null, Value.Null),
+            ReleasePin.Version(v) => (Value.Text(v.copy()), Value.Null),
+            ReleasePin.Exact(v, h) => (Value.Text(v.copy()), Value.Text(h.copy())),
+        }
+        // Select once before inspecting the blob. Never fall back to older bytes on failure.
+        let row = try self.db.query_one(#"
+            SELECT version,sha256 FROM reviews WHERE id=?1 AND (?2 IS NULL OR version=?2)
+            AND (?3 IS NULL OR sha256=?3) AND published=1 AND decision='approved'
+            AND (?5 IS NULL OR publication_order > (
+                SELECT publication_order FROM reviews WHERE id=?1 AND version=?4 AND sha256=?5
+                AND published=1 AND decision='approved'
+            ))
+            ORDER BY publication_order DESC LIMIT 1
+            "#,
+            [Value.Text(id.copy()), version, hash, current_version, current_hash]) else return none
+        let declared = row[0].as_text() else fail StoreError.InvalidRecord
+        let digest = row[1].as_text() else fail StoreError.InvalidRecord
+        if not canonical(digest) { return none }
+        let path = "{self.root}/blobs/{digest}.calcite"
+        if try kind(path.copy()) != some(Kind.File) { return none }
+        var key = inspect(path) else return none
+        if key.id != id or key.version != declared or key.sha256 != digest { return none }
+        key.decision = Decision.ManuallyApproved
+        return some(key)
+    }
+
+    /// The bytes published under this exact digest. A blob without a committed approved
+    /// row is not public, even under blobs/. The returned bytes are the ones checked.
+    pub fn download(self, digest: String) -> Download? ! StoreError {
+        if not canonical(digest) { return none }
+        let row = try self.db.query_one("SELECT id,version FROM reviews WHERE sha256=? AND published=1 AND decision='approved'",
+            [Value.Text(digest.copy())]) else return none
+        let id = row[0].as_text() else fail StoreError.InvalidRecord
+        let version = row[1].as_text() else fail StoreError.InvalidRecord
+        let path = "{self.root}/blobs/{digest}.calcite"
+        if try kind(path.copy()) != some(Kind.File) { return none }
+        let bytes = match read_bundle_file(path.copy()) {
+            ok(b) => b,
+            err(_) => return none,
+        }
+        let checked = match read_bundle_bytes(path, bytes.copy()) {
+            ok(bundle) => submission(bundle),
+            err(_) => none,
+        }
+        var key = checked else return none
+        if key.sha256 != digest or key.id != id or key.version != version { return none }
+        key.decision = Decision.ManuallyApproved
+        return some(Download { release: key, bytes: bytes })
+    }
+}
+
+fn inspect(path: String) -> Review? {
+    return match read_bundle(path) {
+        ok(bundle) => submission(bundle),
+        err(_) => none,
+    }
+}

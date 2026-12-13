@@ -1,0 +1,133 @@
+module test.plugin_worldgen
+
+import plugin.abi_v1.{AbiHandle, CHUNK_SECTION_SIZE, ChunkSection, CtxToken, FEATURES_ALL, FN_WORLDGEN_SECTION_READ, FN_WORLDGEN_SECTION_WRITE, FN_WORLDGEN_STAGE, HANDLE_PROVIDER, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, SCOPE_REGION, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, StageInfo, WORLDGEN_STAGE_TERRAIN}
+import plugin.host.{Bindings, HostBox, collect_effects}
+import plugin.loader.{PluginHost}
+import plugin.registries.{PluginRegistries, entry_handle}
+import plugin.worldgen.{Generation}
+import std.palette.{PalettedContainer}
+import world.chunk.{BlockStates, Chunk, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
+
+fn check(good: bool, what: str) {
+    if not good { panic(String(what)) }
+}
+
+fn address(data: List<u8>) -> u64 {
+    return unsafe { u64(data.as_ptr().addr()) }
+}
+
+fn read(host: mut HostBox, ctx: CtxToken, y: i32) -> ChunkSection {
+    let data = ChunkSection().encode()
+    let n = host.dispatch(FN_WORLDGEN_SECTION_READ, ctx, [u64.wrap(y), address(data), u64(data.len())])
+    check(n == i32.wrap(CHUNK_SECTION_SIZE), "section read")
+    return ChunkSection.decode(data)!
+}
+
+fn write(host: mut HostBox, ctx: CtxToken, y: i32, section: ChunkSection) -> i32 {
+    let data = section.encode()
+    return host.dispatch(FN_WORLDGEN_SECTION_WRITE, ctx, [u64.wrap(y), address(data), u64(data.len())])
+}
+
+fn rejected(info: StageInfo, b: Bindings, table: BlockStates, chunk: Chunk, expected: i32) {
+    match Generation.bind(info, b.worlds, b.custom.value, table, chunk) {
+        ok(_) => panic("accepted invalid stage"),
+        err(status) => check(status == expected, "stage validation status"),
+    }
+}
+
+pub fn main() {
+    let table = BlockStates.new([1], [1], 4)
+    var low = Section.new(table, 0)
+    _ = low.set_block(table, 3, 5, 7, 1)
+    low.set_biome(1, 1, 1, 2)
+    low.set_noise_biomes(some(PalettedContainer.new(1, table.noise_biome_strategy())))
+    var chunk = Chunk.of(-32, [low, Section.new(table, 3)])
+    chunk.hold_heightmap(WORLD_SURFACE_WG)
+    chunk.prime_heightmaps(table, [WORLD_SURFACE, WORLD_SURFACE_WG])
+    chunk.share()
+    chunk.set_section_hashes([(1, 2), (3, 4)])
+    let original = chunk.copy()
+    var b = Bindings.empty(none)
+    b.custom = Shared(PluginRegistries.new([0, 0, 0, 0, 0, 0, 1], table.len()))
+    let info = StageInfo { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, stage: WORLDGEN_STAGE_TERRAIN, min_y: -32, height: 32 }
+    rejected(info, b, table, chunk, STATUS_STALE_HANDLE)
+    b.worlds = some(Shared([(AbiHandle.make(HANDLE_WORLD, 0, 2).raw, String("example:replacement"))]))
+    rejected(info, b, table, chunk, STATUS_STALE_HANDLE)
+    b.worlds = some(Shared([(info.world, String("minecraft:overworld"))]))
+    var empty = PluginHost.empty()
+    check(empty.worldgen_stage(none, info, table, mut chunk) == STATUS_OK and chunk.sections_definitely_equal(original, 0) and chunk.biome_bytes() == original.biome_bytes(), "no provider keeps chunk data and hashes")
+    check(empty.worldgen_stage(some(AbiHandle { raw: info.world }), info, table, mut chunk) == STATUS_BAD_HANDLE, "wrong provider kind")
+    check(empty.worldgen_stage(some(AbiHandle.make(HANDLE_PROVIDER, 0, 2)), info, table, mut chunk) == STATUS_STALE_HANDLE, "missing provider")
+    var bad = info
+    bad.world = 0
+    rejected(bad, b, table, chunk, STATUS_BAD_HANDLE)
+    bad.world = AbiHandle.make(HANDLE_WORLD, 0, 2).raw
+    rejected(bad, b, table, chunk, STATUS_STALE_HANDLE)
+    bad.world = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    rejected(bad, b, table, chunk, STATUS_STALE_HANDLE)
+    bad = info
+    bad.dimension = entry_handle(REGISTRY_DIMENSION_TYPE, 1).raw
+    rejected(bad, b, table, chunk, STATUS_STALE_HANDLE)
+    bad = info
+    bad.chunk_x = 1875000
+    rejected(bad, b, table, chunk, STATUS_BAD_ARGUMENT)
+
+    var host = HostBox.new("terrain", 0, FEATURES_ALL)
+    let wrong = host.begin(SCOPE_REGION, false, [])
+    check(host.dispatch(FN_WORLDGEN_SECTION_READ, wrong, [0, 0, 0]) == STATUS_WRONG_SCOPE, "region call")
+    host.end()
+    let unbound = host.begin(SCOPE_WORLDGEN, false, [])
+    check(host.dispatch(FN_WORLDGEN_SECTION_READ, unbound, [0, 0, 0]) == STATUS_WRONG_PHASE, "unbound worker")
+    host.end()
+    for keep in [false, true] {
+        let gen = Shared(Generation.bind(info, b.worlds, b.custom.value, table, chunk)!)
+        b.generation = some(gen.copy())
+        let state = host.attach(b)
+        let ctx = host.begin(SCOPE_WORLDGEN, false, [])
+        let stage = StageInfo().encode()
+        check(host.dispatch(FN_WORLDGEN_STAGE, ctx, [address(stage), u64(stage.len())]) == i32.wrap(stage.len()) and stage == info.encode(), "stage metadata")
+        check(host.dispatch(FN_WORLDGEN_SECTION_READ, unbound, [0, 0, 0]) == STATUS_STALE_CONTEXT, "previous token")
+        for y in [-2147483648, -3, 0, 2147483647] {
+            check(host.dispatch(FN_WORLDGEN_SECTION_READ, ctx, [u64.wrap(y), 0, 0]) == STATUS_BAD_ARGUMENT, "absolute section range")
+        }
+        check(host.dispatch(FN_WORLDGEN_SECTION_WRITE, ctx, [u64.wrap(-2), 0, 12]) == STATUS_BAD_LAYOUT, "short record")
+        var data = read(mut host, ctx, -2)
+        check(data.non_air == 1 and data.states[1395] == 1 and data.biomes[0] == 1, "real blocks and noise biomes")
+        check(read(mut host, ctx, -1).biomes[63] == 3, "top section fallback")
+        check(write(mut host, ctx, 2147483647, data) == STATUS_BAD_ARGUMENT, "out-of-range write")
+        check(write(mut host, ctx, -2, data) == STATUS_OK, "first write")
+        data.states[1395] = 0
+        data.states[4095] = 1
+        data.biomes[57] = 2
+        data.non_air = 999
+        check(write(mut host, ctx, -2, data) == STATUS_OK, "stage a replacement")
+        data.non_air = 1
+        let expected = data.encode()
+        data.states[0] = table.len()
+        check(write(mut host, ctx, -2, data) == STATUS_BAD_ARGUMENT, "bad state")
+        data.states[0] = 0
+        data.biomes[63] = table.biome_count()
+        check(write(mut host, ctx, -2, data) == STATUS_BAD_ARGUMENT, "bad biome")
+        data.reserved = 1
+        check(write(mut host, ctx, -2, data) == STATUS_BAD_LAYOUT, "reserved field")
+        check(read(mut host, ctx, -2).encode() == expected, "failed writes leave the previous edit intact")
+        check(chunk.block(15, -17, 15) == 0, "unpublished while running")
+        let effects = collect_effects(state, keep)
+        host.end()
+        gen.value.commit(effects.sections, mut chunk)
+        if not keep {
+            check(chunk.sections_definitely_equal(original, 0), "failed invocation rolls back")
+            continue
+        }
+        check(chunk.section_hash(0) == none and chunk.block(15, -17, 15) == 1 and chunk.block(3, -27, 7) == 0, "commit")
+        check(chunk.height(WORLD_SURFACE, 3, 7) == -32 and chunk.height(WORLD_SURFACE_WG, 15, 15) == -16, "rebuild heights")
+        check(chunk.biome_at(1, -31, 1) == 2 and chunk.biome_at(7, -17, 11) == 2 and chunk.noise_biome(1, -5, 2) == 2, "preserve detail and update both biome grids")
+        b.generation = some(Shared(Generation.bind(info, b.worlds, b.custom.value, table, chunk)!))
+        let next = host.attach(b)
+        let fresh = host.begin(SCOPE_WORLDGEN, false, [])
+        check(read(mut host, fresh, -2).encode() == expected, "deterministic fresh invocation")
+        _ = collect_effects(next, true)
+        host.end()
+    }
+    println("ok")
+}

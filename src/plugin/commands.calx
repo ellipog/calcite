@@ -17,7 +17,8 @@
 /// `arg` and its `partial` text, and the plugin answers with an NBT list of strings.
 module plugin.commands
 
-import command.dispatcher.{Context, Kind, Node, Tree, Value}
+import command.coordinates.{Origin}
+import command.dispatcher.{Context, Kind, Node, PluginRun, Tree, Value}
 import math.mth.{floor}
 import nbt.snbt.{from_units, units_of}
 import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_OK}
@@ -186,13 +187,37 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
     return out
 }
 
+pub interface ArgumentParsers {
+    fn parser(self, requested: String) -> String
+}
+
+pub struct VanillaParsers {}
+
+impl ArgumentParsers for VanillaParsers {
+    fn parser(self, requested: String) -> String {
+        return requested.copy()
+    }
+}
+
+impl ArgumentParsers for PluginRegistries {
+    fn parser(self, requested: String) -> String {
+        if requested.find(":") == none { return requested.copy() }
+        let entry = self.named(REGISTRY_COMMAND_ARGUMENT_TYPE, requested) else return requested.copy()
+        let Def.Argument(arg) = entry.def else return requested.copy()
+        // This protocol has separate word, quoted_string and greedy_string parsers.
+        if arg.fallback == "brigadier:string" { return String("word") }
+        if arg.fallback.starts_with("brigadier:") { return arg.fallback.trim_prefix("brigadier:").copy() }
+        return arg.fallback.trim_prefix("minecraft:").copy()
+    }
+}
+
 impl CommandSpec {
     /// The spec `bytes` hold, as the module's top says, or why it isn't one.
     pub fn read(spec: List<u8>) -> CommandSpec ! String {
-        return try CommandSpec.read_with(spec, Map<String, String>())
+        return try CommandSpec.read_with(spec, VanillaParsers {})
     }
 
-    pub fn read_with(spec: List<u8>, fallbacks: Map<String, String>) -> CommandSpec ! String {
+    fn read_with<T: ArgumentParsers>(spec: List<u8>, definitions: T) -> CommandSpec ! String {
         var at: usize = 0
         let tag = match decode_any(spec, mut at) {
             ok(t) => t,
@@ -239,7 +264,7 @@ impl CommandSpec {
                     }
                 }
                 let requested = str_of(am, "parser") else fail "argument `{name}` has no parser"
-                let parser = if let fallback = fallbacks.find(requested.copy()) { fallback.copy() } else { requested }
+                let parser = definitions.parser(requested)
                 var known = false
                 for p in parsers() {
                     if parser == p {
@@ -287,31 +312,12 @@ struct Registered {
 pub struct CommandRegistry {
     commands: List<Registered>
     changes: u64
-    fallbacks: Map<String, String> = Map<String, String>()
 }
 
 impl CommandRegistry {
     /// None yet.
     pub fn new() -> CommandRegistry {
         return CommandRegistry { commands: [], changes: 0 }
-    }
-
-    /// Use the vanilla parser's properties as well as its ID. This protocol has
-    /// distinct word, quoted_string and greedy_string parsers.
-    pub fn with_plugins(custom: PluginRegistries) -> CommandRegistry {
-        var commands = CommandRegistry.new()
-        for entry in custom.custom(REGISTRY_COMMAND_ARGUMENT_TYPE) {
-            let Def.Argument(arg) = entry.def else continue
-            let parser = if arg.fallback == "brigadier:string" {
-                String("word")
-            } else if arg.fallback.starts_with("brigadier:") {
-                arg.fallback.trim_prefix("brigadier:").copy()
-            } else {
-                arg.fallback.trim_prefix("minecraft:").copy()
-            }
-            commands.fallbacks.insert(entry.name.copy(), parser)
-        }
-        return commands
     }
 
     /// How many times the commands changed, so the trees players were sent can be sent again.
@@ -323,7 +329,11 @@ impl CommandRegistry {
     /// host made: `STATUS_OK`, `bad_layout` for a spec that doesn't read, with why, or `conflict` for
     /// a path the plugin registered already.
     pub fn register(mut self, plugin: String, handle: u64, spec: List<u8>) -> (i32, String?) {
-        let s = match CommandSpec.read_with(spec, self.fallbacks) {
+        return self.register_with(plugin, handle, spec, VanillaParsers {})
+    }
+
+    pub fn register_with<T: ArgumentParsers>(mut self, plugin: String, handle: u64, spec: List<u8>, definitions: T) -> (i32, String?) {
+        let s = match CommandSpec.read_with(spec, definitions) {
             ok(v) => v,
             err(e) => return (STATUS_BAD_LAYOUT, some(e)),
         }
@@ -433,7 +443,9 @@ impl CommandRegistry {
                 }
             }
         }
-        t.plugin_range = some((first_plugin, t.nodes.len(), self.version()))
+        for (node, at) in runs {
+            t.plugin_runs.insert(node, PluginRun { version: self.version(), plugin: self.commands[at].plugin.copy(), handle: self.commands[at].handle })
+        }
         return Merged { tree: t, runs: runs, first_plugin: first_plugin, commands: self.commands.copy(), requirements: requirements }
     }
 }
@@ -481,21 +493,17 @@ pub struct Call {
     pub plugin: String
     pub handle: u64
     pub global: bool
+    /// The session encoded in the input, absent for console and RCON.
+    pub sender_player: u64?
     pub input: List<u8>
 }
 
-/// Resolves an `entity` or `game_profile` argument as written to a player's handle, as the host
-/// finds players, and a player sender's position and rotation for relative or local coordinates.
+/// Resolves player arguments and the execution origin for this command.
 pub interface PlayerFinder {
-    /// The handle of the one player `written` names, or `none`.
-    fn find(self, written: String) -> u64?
+    /// The player selected for this argument, or `none`. Equal selectors can roll independently.
+    fn find(self, name: String, written: String) -> u64?
 
-    /// The position `(x, y, z)` and rotation `(pitch, yaw)` of the sender `handle` for resolving
-    /// relative (`~`) and local (`^`) coordinates. Defaults to the origin `(0, 0, 0, 0, 0)`.
-    fn origin(self, handle: u64) -> (f64, f64, f64, f32, f32) {
-        _ = handle
-        return (0.0, 0.0, 0.0, 0.0f32, 0.0f32)
-    }
+    fn origin(self) -> Origin
 }
 
 /// A tree with plugins' commands in it, and which of its nodes runs which.
@@ -520,8 +528,13 @@ impl Merged {
         return packet(t, level)
     }
 
+    /// Sources without a plugin sender cannot use even global or permissionless commands.
+    pub fn hide(self, t: mut Tree) {
+        t.nodes[0].children.retain(|child| child < self.first_plugin)
+    }
+
     /// Prune the same branches for parsing, help and suggestions as for the client.
-    pub fn project(self, t: mut Tree, allowed: Set<String>) {
+    pub fn project(self, t: mut Tree, allowed: Set<String>, console: bool = false) {
         var denied = Set<usize>()
         // Plugins append children after their parents. Visit them bottom up, then the root.
         var i = self.tree.nodes.len()
@@ -539,7 +552,7 @@ impl Merged {
             t.nodes[i].children = kept
             if let at = self.runs.find(i) {
                 let perm = self.commands[at].spec.permission.copy()
-                t.nodes[i].executable = perm.is_empty() or allowed.contains(perm)
+                t.nodes[i].executable = if console { self.commands[at].spec.global } else { perm.is_empty() or allowed.contains(perm) }
             }
             if not t.nodes[i].executable and t.nodes[i].children.is_empty() {
                 denied.insert(i)
@@ -559,6 +572,12 @@ impl Merged {
         return out
     }
 
+    /// Whether a cached executable survives projection for this sender.
+    pub fn can_run(self, node: usize, sender: Source) -> bool {
+        let at = self.runs.find(node) else return false
+        return permitted(sender, self.commands[at].spec, false)
+    }
+
     /// The call `ctx`, a command `input` parsed to the end, makes to a plugin, or `none` where it's
     /// vanilla's: its arguments as values and as written, an `entity` argument as the player
     /// `finder` finds. A command for the console that only runs in a region is `none` too.
@@ -569,10 +588,7 @@ impl Merged {
         if not permitted(sender, c.spec, false) {
             return none
         }
-        let (ox, oy, oz, pitch, yaw) = match sender {
-            Source.Player(h, _) => finder.origin(h),
-            _ => (0.0, 0.0, 0.0, 0.0f32, 0.0f32),
-        }
+        let origin = finder.origin()
         let units = units_of(input)
         var args = LinkedMap<String, Tag>()
         var raw = LinkedMap<String, Tag>()
@@ -593,7 +609,7 @@ impl Merged {
                 Value.Id128(u) => Tag.IntArray(u.ints()),
                 Value.Place(coords) => {
                     let parser = arg_parser(c.spec, a.name)
-                    let (px, py, pz) = coords.position(ox, oy, oz, pitch, yaw)
+                    let (px, py, pz) = origin.point(coords)
                     if parser == "block_pos" {
                         Tag.IntArray([floor(px), floor(py), floor(pz)])
                     } else if parser == "column_pos" {
@@ -601,13 +617,13 @@ impl Merged {
                     } else if parser == "vec2" {
                         Tag.List([Tag.Double(px), Tag.Double(pz)])
                     } else if parser == "rotation" {
-                        let (rx, ry) = coords.turn(pitch, yaw)
+                        let (rx, ry) = coords.turn(origin.pitch, origin.yaw)
                         Tag.List([Tag.Float(rx), Tag.Float(ry)])
                     } else {
                         Tag.List([Tag.Double(px), Tag.Double(py), Tag.Double(pz)])
                     }
                 },
-                Value.Entities(_) | Value.Holder(_) => match finder.find(written) {
+                Value.Entities(_) | Value.Holder(_) => match finder.find(a.name, written) {
                     some(h) => Tag.Long(i64.wrap(h)),
                     none => Tag.String(written.copy()),
                 },
@@ -622,10 +638,10 @@ impl Merged {
         }
         var m = LinkedMap<String, Tag>()
         m.insert(String("command"), Tag.String(c.spec.path[0].copy()))
-        put_sender(mut m, sender)
+        let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(args))
         m.insert(String("raw"), Tag.Compound(raw))
-        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, input: bytes_of(Tag.Compound(m)) })
+        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, sender_player: player, input: bytes_of(Tag.Compound(m)) })
     }
 
     /// The suggestion request for the plugin argument at `node` that a client typed `partial` of,
@@ -665,10 +681,10 @@ impl Merged {
         s.insert(String("partial"), Tag.String(partial.copy()))
         var m = LinkedMap<String, Tag>()
         m.insert(String("command"), Tag.String(c.spec.path[0].copy()))
-        put_sender(mut m, sender)
+        let player = put_sender(mut m, sender)
         m.insert(String("args"), Tag.Compound(LinkedMap<String, Tag>()))
         m.insert(String("suggest"), Tag.Compound(s))
-        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, input: bytes_of(Tag.Compound(m)) })
+        return some(Call { plugin: c.plugin.copy(), handle: c.handle, global: c.spec.global, sender_player: player, input: bytes_of(Tag.Compound(m)) })
     }
 }
 
@@ -681,15 +697,17 @@ fn arg_parser(spec: CommandSpec, name: String) -> String {
     return String()
 }
 
-fn put_sender(m: mut LinkedMap<String, Tag>, sender: Source) {
+fn put_sender(m: mut LinkedMap<String, Tag>, sender: Source) -> u64? {
     match sender {
         Source.Player(h, _) => {
             m.insert(String("sender"), Tag.String(String("player")))
             m.insert(String("player"), Tag.Long(i64.wrap(h)))
+            return some(h)
         },
         Source.Console => m.insert(String("sender"), Tag.String(String("console"))),
         Source.Rcon => m.insert(String("sender"), Tag.String(String("rcon"))),
     }
+    return none
 }
 
 fn bytes_of(t: Tag) -> List<u8> {
