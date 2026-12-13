@@ -87,7 +87,7 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
             }
         }
         try ctx.log(LOG_LEVEL_INFO, "loot {xp}{ids}")
-        if pos[0] == 0 {
+        if pos[0] == 0 and (try ctx.player_location(player)).x >= 0.0 {
             try Event.cancel(ctx, true)
         } else if pos[0] == 2 {
             try ctx.event_set_field("drops", to_bytes(e.fields["drops"]))
@@ -617,6 +617,92 @@ fn shriekers(rig: mut Rig, listening: bool) -> String {
     rig.console("effect clear Steve")
     remove_rewards(mut rig)
     return answer(mut rig, "data get entity Steve SelectedItem")
+}
+
+fn darkness_tables() -> Vanilla {
+    let base = load_vanilla_data()
+    var regs = base.registries.value.copy()
+    let tables = regs.find_reloadable("loot_table")!
+    let id = regs.reloadable[tables].id_named("minecraft:blocks/sculk_shrieker")!
+    let level = #"{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:type_specific/player":{level:1}}}"#
+    var bytes = List<u8>()
+    parse(#"{pools:[{rolls:1,condition:#{level},entries:[{type:"minecraft:item",name:"minecraft:apple"}]}]}"#)!.write_any(mut bytes)!
+    regs.reloadable[tables].contents[usize.wrap(id)] = bytes
+    let adv = parse(#"{criteria:{dark:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:darkness":{}}}}},requirements:[["dark"]],rewards:{experience:7}}"#)!
+    var all = base.advancements.value.all.copy()
+    all.push(Advancement.of("test:dark", adv))
+    var lines = List<Entry>()
+    var v = with_registries(base, regs)
+    v.advancements = Shared(Advancements.made(all, mut lines))
+    v.world.advancements = some(v.advancements.copy())
+    return v
+}
+
+// Darkness grants level one before the block rolls its own loot. Cancel,
+// retry the same block from the other side, then explicitly empty the drops.
+fn darkness_loot(rig: mut Rig, listening: bool) -> String {
+    rig.server.reseed_levels(0, 1685)
+    let client = rig.join("Steve")
+    rig.console("gamemode survival Steve")
+    rig.console("difficulty normal")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule spawn_wardens true")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(client)
+    let shrieker = "minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:1\}"
+    var result = String()
+    var errors = List<String>()
+    for x in [0, -3] {
+        if x == -3 {
+            remove_rewards(mut rig)
+            rig.console("effect clear Steve minecraft:darkness")
+            rig.console("advancement revoke Steve everything")
+            rig.console("xp set Steve 0 levels")
+        }
+        rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_hoe")
+        rig.console("setblock {x} -60 -2 {shrieker}")
+        rig.tick()
+        let tool = answer(mut rig, "data get entity Steve SelectedItem")
+        _ = notices(mut rig)
+        rig.clients[client].listening = true
+        rig.clients[client].heard.clear()
+        if x == 0 {
+            rig.server.tape_levels()
+            if listening { dig(mut rig, client, x, START_DESTROY_BLOCK, 1, -2) } else { rig.tick() }
+            let kept = notices(mut rig)
+            if listening and kept != ["loot 5 minecraft:apple", "true 1 5"] { errors.push("cancel: {kept}") }
+            assert(not rig.clients[client].heard.contains("update_mob_effect"))
+            assert(answer(mut rig, "execute if block 0 -60 -2 {shrieker} unless entity @e[type=item] unless entity @e[type=experience_orb]").contains("Test passed"))
+            assert(answer(mut rig, "data get entity Steve SelectedItem") == tool)
+            rig.console("tp Steve -0.5 -60 0.5")
+            rig.accept_pending(client)
+        }
+        let before = answer(mut rig, "execute if entity @a[name=Steve,level=0,advancements=\{test:dark=false\}]")
+        assert(before.contains("Test passed"), "before x={x}: {before}")
+        dig(mut rig, client, x, START_DESTROY_BLOCK, if x == 0 { 2 } else { 3 }, -2)
+        let report = notices(mut rig)
+        let drops = lying(mut rig)
+        let worn = answer(mut rig, "data get entity Steve SelectedItem")
+        assert(worn.contains("\"minecraft:damage\": 1"), worn)
+        let after = answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:dark=true\}]")
+        assert(after.contains("Test passed"), "after x={x}: {after}, {report}, {drops}")
+        let total = if x == 0 { 7 } else { 14 }
+        assert(answer(mut rig, "execute if entity @a[name=Steve,nbt=\{XpLevel:1,XpTotal:{total}\}]").contains("Test passed"), "expected {total} XP")
+        var effects = 0
+        for name in rig.clients[client].heard {
+            if name == "update_mob_effect" { effects += 1 }
+        }
+        assert(effects == 1, "darkness packets: {effects}")
+        let empty = listening and x == -3
+        let expected: String = if empty { "false 0 0" } else { "false 1 5" }
+        if (listening and report != ["loot 5 minecraft:apple", expected]) or drops.contains("minecraft:apple") == empty {
+            errors.push("x={x}: {report}, spawned {drops}")
+        }
+        if x == 0 { result = "{drops} {worn} {rig.server.take_tape(false)}" }
+    }
+    assert(errors.is_empty(), "{errors}")
+    return result
 }
 
 fn parity(rig: mut Rig, listening: bool) -> String {
@@ -1229,6 +1315,27 @@ fn replayed(dir: String) {
 }
 
 pub fn main() {
+    if let dir = variable("CALCITE_DARK_DIR") {
+        let v = darkness_tables()
+        var plain = recorded_server("{dir}/plain-dark", [], v, "{dir}/plain-dark/world")
+        let baseline = darkness_loot(mut plain, false)
+        stopped(mut plain)
+        var rig = recorded_server(dir, ["miner"], v, "{dir}/dark")
+        let observed = darkness_loot(mut rig, true)
+        assert(observed == baseline, "darkness: {observed} vs {baseline}")
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write("{dir}/dark.log", rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_DARK_REPLAY_DIR") {
+        var replay = open_linked(darkness_tables(), Link.replay(read("{dir}/dark.log")!)!, "{dir}/dark-replay", true)
+        replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
+        replay.reseed_levels(0, 1685)
+        let report = replay.replay_all()
+        assert(report.same(), "darkness replay: {report.to_string()}")
+        return
+    }
     if let dir = variable("CALCITE_CHECKED_DIR") {
         let v = checked_tables()
         let plain = checked_maps(dir, v, false)
@@ -1272,6 +1379,8 @@ pub fn main() {
     }
     let dir = fixture_dir("CALCITE_BREAK_FIXTURES", "miner", MINER, "\"events\", \"net_http\"")
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
+    run_child("plugin_block_break", "CALCITE_DARK_DIR", dir.copy(), true)
+    run_child("plugin_block_break", "CALCITE_DARK_REPLAY_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_UPDATES_DIR", dir.copy(), true)
     run_child("plugin_block_break", "CALCITE_CHECKED_DIR", dir.copy(), true)
