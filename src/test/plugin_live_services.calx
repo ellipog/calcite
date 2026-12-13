@@ -19,13 +19,14 @@ import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ServerboundCommandSuggestion}
 import protocol.state.{State}
 import resources.identifier.{Identifier}
+import server.access.{Access}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import server.handoff.{Received, from_blob}
 import server.restart.{plugins_carried}
 import std.crypto.{RsaKey}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{copy_dir_all, glob, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
@@ -80,6 +81,8 @@ fn load(token: u64) -> i32 {
     let arg = arg_spec("destination", "word", LinkedMap<String, Tag>(), true)
     _ = ctx.command_register(command_spec(["route"], [arg.copy()], -1, "routes.use", "region"))!
     _ = ctx.command_register(command_spec(["list"], [arg], 0, "", "global"))!
+    _ = ctx.command_register(command_spec(["probe", "private"], [], -1, "", "region"))!
+    _ = ctx.command_register(command_spec(["probe"], [arg_spec("word", "word", LinkedMap<String, Tag>(), false)], -1, "", "global"))!
     _ = ctx.command_register(command_spec(["mark"], [arg_spec("pos", "block_pos", LinkedMap<String, Tag>(), false)], -1, "", "global"))!
     let (parser, props) = parser_of("Player")
     _ = ctx.command_register(command_spec(["visit"], [arg_spec("who", parser, props, false)], -1, "", "region"))!
@@ -108,10 +111,17 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
         GlobalCtx { token: token }.log(LOG_LEVEL_INFO, "scheduled marker")!
         return 0
     }
-    if cmd.command == "list" or cmd.command == "mark" {
+    if cmd.command == "probe" and cmd.args.is_empty() {
+        ctx.command_reply(to_bytes(Tag.String("private player")), false)!
+        return 0
+    }
+    if cmd.command == "list" or cmd.command == "mark" or cmd.command == "probe" {
         let who = match cmd.sender { Source.Console => "console", Source.Rcon => "rcon", Source.Player(_) => "player" }
         let global = GlobalCtx { token: token }
-        if cmd.command == "mark" {
+        if cmd.command == "probe" {
+            let word = arg_text(cmd, "word")! else return -11
+            global.command_reply(to_bytes(Tag.String("{who} {word}")), false)!
+        } else if cmd.command == "mark" {
             let pos = cmd.arg<BlockPos>("pos")! else return -10
             global.command_reply(to_bytes(Tag.String("{who} {pos.x} {pos.y} {pos.z}")), false)!
         } else if cmd.suggest != none {
@@ -142,6 +152,7 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     }
     if cmd.command == "openroute" or cmd.command == "closedroute" {
         ctx.log(LOG_LEVEL_INFO, cmd.command.copy())!
+        ctx.command_reply(to_bytes(Tag.String("ran {cmd.command}")), false)!
         return 0
     }
     if let (name, partial) = cmd.suggest {
@@ -561,18 +572,27 @@ fn carry(base: own Settings, dir: String, new: bool) {
 
 fn command_functions(host: own PluginHost, dir: String) {
     var v = load_vanilla_data()
-    v.world.functions.files.push((Identifier.parse("test:access")!, "openroute\nclosedroute"))
+    v.world.functions.files.push((Identifier.parse("test:access")!, "openroute\nclosedroute\nfunction test:inner"))
+    v.world.functions.files.push((Identifier.parse("test:inner")!, "execute as Steve run routes:list"))
     v.world.functions.files.push((Identifier.parse("test:scheduled")!, "marker\nexecute run routes:marker"))
     var logs = List<Entry>()
     let reward = Advancement.of("test:reward", parse(#"{criteria:{done:{trigger:"minecraft:impossible"}},requirements:[["done"]],rewards:{function:"test:access"}}"#)!)
     v.world.advancements = some(Shared(Advancements.made([reward], mut logs)))
     let net = Net.new()!
     var server = open_server(v, net, RsaKey.generate(1024), join(dir.copy(), "command-world"), false)
+    server.set_access(Access.load(dir.copy(), false, mut logs))
     server.install_plugins(host)
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let steve = rig.join("Steve")
     _ = answer(mut rig, "op Steve")
+    // A regional command rejected at parse time cannot run an execute modifier.
+    let rejected = String("execute summon minecraft:pig run route base")
+    rig.server.command(rejected.copy())
+    rig.tick()
+    let reply_rcon = answer(mut rig, rejected)
+    let pigs = answer(mut rig, "execute unless entity @e[type=pig]")
+    assert(pigs.contains("Test passed"), "rejected redirect: {reply_rcon}, pigs: {pigs}")
     // At the pig, only the player argument should resolve to Steve. A mixed
     // result also stays as written, even when it includes exactly one player.
     _ = answer(mut rig, "execute at Steve run summon pig ~4 ~ ~ \{NoAI:1b\}")
@@ -585,17 +605,40 @@ fn command_functions(host: own PluginHost, dir: String) {
     }
     // No votes from the login tree should authorize either inner command.
     if let d = mut rig.server.driver { d.host.new_tick() }
-    rig.send(steve, packet(ServerboundChatCommand { command: "function test:access" }, State.Play))
-    if let d = mut rig.server.driver {
-        let ran = lines(mut d.host)
-        assert(ran == [String("routes: closedroute")], "function grants: {ran}")
+    for who in ["player", "rcon", "console"] {
+        for debug in [false, true] {
+            let command = if debug { String("debug function test:access") } else { String("function test:access") }
+            if who == "player" {
+                rig.send(steve, packet(ServerboundChatCommand { command: command.copy() }, State.Play))
+            } else if who == "rcon" {
+                let reply = answer(mut rig, command.copy())
+                assert(not reply.contains("global rcon"), reply)
+            } else {
+                rig.server.command(command.copy())
+                rig.tick()
+            }
+            if let d = mut rig.server.driver {
+                let ran = lines(mut d.host)
+                var expected = List<String>()
+                if who == "player" { expected.push("routes: closedroute") }
+                expected.push("routes: list {who}")
+                assert(ran == expected, "{who} {command}: {ran}")
+            }
+            if debug {
+                let paths = glob("{dir}/debug/debug-trace-*.txt")!
+                assert(paths.len() == 1)
+                let trace = read_text(paths[0].copy())!!
+                assert(trace.contains("[M] global {who}"), trace)
+                assert(trace.contains("[M] ran closedroute") == (who == "player") and not trace.contains("[M] ran openroute"), trace)
+            }
+        }
     }
     // A reward has no player command to refresh the previous survival votes.
     _ = answer(mut rig, "gamemode creative Steve")
     let reply = answer(mut rig, "advancement grant Steve everything")
     if let d = mut rig.server.driver {
         let granted = lines(mut d.host)
-        assert(granted == [String("routes: openroute")], "reward grants: {granted} {reply}")
+        assert(granted == [String("routes: openroute"), "routes: list player"], "reward grants: {granted} {reply}")
     }
     _ = answer(mut rig, "schedule function test:scheduled 2t")
     _ = answer(mut rig, "alpha:marker")
