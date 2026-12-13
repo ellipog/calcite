@@ -24,6 +24,19 @@ export const SERVER_ES: ServerDict = {
 			title: 'Descargar',
 			description: 'Compilaciones nightly para Windows, Linux y macOS.',
 		},
+		profile: {
+			title: 'Perfilador',
+			description: 'Revisa la línea de tiempo de ticks de Calcite, flamegraphs, entidades y bloques con entidad más costosos, mapas de calor de chunks y picos de lag.',
+			kicker: 'Perfil',
+			private: {
+				title: 'Perfil privado',
+				description: 'Un perfil de servidor Calcite que solo ve el primer navegador que lo abre y que se borra al cerrar esa pestaña. Quien lo creó puede compartirlo 24 horas.',
+			},
+			gone: {
+				title: 'Perfil no disponible',
+				description: 'Este perfil de servidor Calcite caducó o se eliminó. Los perfiles compartidos duran 24 horas y los privados se borran al cerrar su pestaña.',
+			},
+		},
 		docs: {
 			title: 'Documentación: ejecutar un servidor',
 			kicker: 'Documentación',

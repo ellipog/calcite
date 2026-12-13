@@ -2,8 +2,8 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { ProfileViewer } from '@/components/profile/profile-viewer';
 import { isLocale } from '@/lib/i18n/config';
+import { getServerDict } from '@/lib/i18n/server';
 import { meta } from '@/lib/meta';
-import { UNSHARED_PROFILE } from '@/lib/pages';
 import { profilePreview } from '@/lib/profile-preview';
 import { isValidProfileId, peekProfile } from '@/lib/profile-store';
 
@@ -16,8 +16,9 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	const { locale, id } = await params;
 	if (!isLocale(locale)) return {};
 	const res = isValidProfileId(id) ? await peekProfile(id) : ({ status: 'missing' } as const);
-	const text =
-		res.status !== 'ok' ? UNSHARED_PROFILE.gone : res.meta.mode === 'shared' ? profilePreview(res.profile) : UNSHARED_PROFILE.private;
+	const p = getServerDict(locale).pages.profile;
+	// a shared profile's own numbers are in English, as the viewer they open is
+	const text = res.status === 'ok' ? profilePreview(res.profile) : res.status === 'private' ? p.private : p.gone;
 	const m = meta({ title: text.title, description: text.description, path: `/profile/${id}`, locale });
 	return { ...m, alternates: { canonical: m.alternates?.canonical }, robots: { index: false, follow: false } };
 }

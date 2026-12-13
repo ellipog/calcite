@@ -6,15 +6,19 @@ import { fmtDuration, PHASE_META, type CalciteProfile, type PhaseId } from '@/li
 
 export interface PhaseShare {
 	label: string;
+	/** The viewer's short name for the phase, for when the full label doesn't fit. */
+	short: string;
 	/** Share of the profile's tick time, 0..1. */
 	share: number;
 }
 
 export interface ProfilePreview {
 	title: string;
+	/** 160 characters or less, always ending with the slowest tick. */
 	description: string;
 	tps: string;
-	rate: number;
+	/** The target tick rate as the server set it: "20", "12.5". */
+	rate: string;
 	mean: string;
 	slowest: string;
 	/** The three phases that took the most time, largest first. */
@@ -32,12 +36,39 @@ export function phaseShares(p: CalciteProfile): PhaseShare[] {
 	const total = rows.reduce((a, r) => a + r.ns, 0);
 	if (total <= 0) return [];
 	rows.sort((a, b) => b.ns - a.ns);
-	return rows.slice(0, 3).map((r) => ({ label: PHASE_META[r.id as PhaseId]?.label ?? r.id, share: r.ns / total }));
+	return rows.slice(0, 3).map((r) => {
+		const m = PHASE_META[r.id as PhaseId];
+		return { label: m?.label ?? r.id, short: m?.short ?? r.id, share: r.ns / total };
+	});
+}
+
+/** The longest description a search result or chat app shows whole. */
+const MAX_DESCRIPTION = 160;
+
+// Where the tick time went, as long as it fits: every phase by its full label, then by its short
+// one, then one phase fewer, down to none. The slowest tick always stays.
+function describe(head: string, phases: PhaseShare[], tail: string): string {
+	for (let n = phases.length; n > 0; n--) {
+		for (const name of [(ph: PhaseShare) => ph.label, (ph: PhaseShare) => ph.short]) {
+			const shown = phases.slice(0, n);
+			const where = ` ${name(shown[0])} took ${pct(shown[0].share)} of the tick time${shown
+				.slice(1)
+				.map((ph) => `, ${name(ph).toLowerCase()} ${pct(ph.share)}`)
+				.join('')}.`;
+			const d = `${head}${where}${tail}`;
+			if (d.length <= MAX_DESCRIPTION) return d;
+		}
+	}
+	const d = `${head}${tail}`;
+	if (d.length <= MAX_DESCRIPTION) return d;
+	// only a version string far longer than any real one gets here
+	return `${head.slice(0, MAX_DESCRIPTION - tail.length - 1).trimEnd()}…${tail}`;
 }
 
 export function profilePreview(p: CalciteProfile): ProfilePreview {
 	const s = p.summary, sv = p.server;
-	const rate = Math.max(1, Math.round(finite(sv?.tick_rate, 20)));
+	// the server sets any rate, 12.5 as well as 20, and the viewer shows it as set
+	const rate = String(Number(Math.max(1, finite(sv?.tick_rate, 20)).toFixed(2)));
 	const tps = finite(s?.tps_avg).toFixed(1);
 	const mean = finite(s?.mspt_mean).toFixed(1);
 	const slowest = finite(s?.mspt_max).toFixed(1);
@@ -46,13 +77,7 @@ export function profilePreview(p: CalciteProfile): ProfilePreview {
 	const version = sv?.mc_version ? `Minecraft ${sv.mc_version}` : '';
 	const who = players(Math.max(0, Math.round(finite(sv?.players))));
 	const phases = phaseShares(p);
-	const where = phases.length
-		? ` ${phases[0].label} took ${pct(phases[0].share)} of the tick time${phases
-				.slice(1)
-				.map((ph) => `, ${ph.label.toLowerCase()} ${pct(ph.share)}`)
-				.join('')}.`
-		: '';
-	const description = `${length}${version ? ` on ${version}` : ''} with ${who}.${where} Slowest tick ${slowest} ms.`;
+	const description = describe(`${length}${version ? ` on ${version}` : ''} with ${who}.`, phases, ` Slowest tick ${slowest} ms.`);
 	return {
 		title: `Profile: ${tps} TPS, ${mean} ms a tick`,
 		description,

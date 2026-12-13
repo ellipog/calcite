@@ -24,6 +24,19 @@ export const SERVER_JA: ServerDict = {
 			title: 'ダウンロード',
 			description: 'Windows・Linux・macOS 向けのナイトリービルド。',
 		},
+		profile: {
+			title: 'プロファイラ',
+			description: 'Calcite のティックのタイムライン、フレームグラフ、エンティティとブロックエンティティのホットスポット、チャンクのヒートマップ、ラグスパイクを調べられます。',
+			kicker: 'プロファイル',
+			private: {
+				title: '非公開のプロファイル',
+				description: '最初に開いたブラウザでしか見られない Calcite サーバーのプロファイルです。そのタブを閉じると削除されます。作成者は 24 時間共有できます。',
+			},
+			gone: {
+				title: 'プロファイルはありません',
+				description: 'この Calcite サーバーのプロファイルは期限切れか削除済みです。共有したものは 24 時間、非公開のものはタブを閉じるまで残ります。',
+			},
+		},
 		docs: {
 			title: 'ドキュメント：サーバーの運用',
 			kicker: 'ドキュメント',

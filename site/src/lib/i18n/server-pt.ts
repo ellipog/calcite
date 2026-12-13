@@ -24,6 +24,19 @@ export const SERVER_PT: ServerDict = {
 			title: 'Baixar',
 			description: 'Builds nightly para Windows, Linux e macOS.',
 		},
+		profile: {
+			title: 'Profiler',
+			description: 'Veja a linha do tempo de ticks do Calcite, flamegraphs, as entidades e blocos com entidade mais pesados, mapas de calor de chunks e picos de lag.',
+			kicker: 'Perfil',
+			private: {
+				title: 'Perfil privado',
+				description: 'Um perfil de servidor Calcite que só o primeiro navegador a abri-lo pode ver, apagado quando essa aba fecha. Quem o criou pode compartilhá-lo por 24 horas.',
+			},
+			gone: {
+				title: 'Perfil indisponível',
+				description: 'Este perfil de servidor Calcite expirou ou foi apagado. Perfis compartilhados duram 24 horas, e os privados somem quando a aba fecha.',
+			},
+		},
 		docs: {
 			title: 'Documentação: como rodar um servidor',
 			kicker: 'Documentação',

@@ -277,17 +277,19 @@ export async function getProfile(
 
 /** Reads a profile without changing anything: no claim, no lease renewed, no edit token granted,
  *  nothing deleted. Link previews use it, since a chat app unfurling a private link must not take
- *  its first open, and with it the edit token, from the person it was made for. */
+ *  its first open, and with it the edit token, from the person it was made for. Only a shared
+ *  profile comes back with its data; a private one is only `private`, so no preview can show it. */
 export async function peekProfile(
 	id: string,
-): Promise<{ status: 'ok'; meta: ProfileMeta; profile: CalciteProfile } | { status: 'missing' } | { status: 'expired'; reason: 'closed' | 'expired' }> {
+): Promise<{ status: 'ok'; profile: CalciteProfile } | { status: 'private' } | { status: 'missing' } | { status: 'expired'; reason: 'closed' | 'expired' }> {
 	const meta = await readMeta(id);
 	if (!meta) return { status: 'missing' };
 	const now = Date.now();
 	if (isExpired(meta, now)) return { status: 'expired', reason: expiryReason(meta, now) };
+	if (meta.mode !== 'shared') return { status: 'private' };
 	const profile = await readProfileData(id);
 	if (!profile) return { status: 'missing' };
-	return { status: 'ok', meta, profile };
+	return { status: 'ok', profile };
 }
 
 /** Promotes an ephemeral profile to a 24-hour shareable link. */
