@@ -182,14 +182,14 @@ struct StageTotals {
 }
 
 struct StageState {
-    window: FaultWindow
-    epoch: Instant
+    batches: usize = 0
+    draining: bool = false
     disabled: bool = false
     totals: StageTotals = StageTotals {}
 }
 
 /// Exactly one token, held only for accounting, never while calling a plugin.
-/// Tick and generation faults share the same rolling window.
+/// Workers publish outcomes, but only the owner advances the fault window.
 pub struct StageAccount {
     state: Shared<Receiver<StageState>>
 }
@@ -221,13 +221,22 @@ impl StageAccount {
         self.put(state)
     }
 
-    fn fault(self) -> (usize, bool) {
+    pub fn batch(self, opening: bool) {
         var state = self.take()
-        let count = state.window.record(unsafe { Instant.now() }.nanos_since(state.epoch))
-        let trips = not state.disabled and state.window.trips(count)
-        if trips { state.disabled = true }
+        if opening {
+            state.batches += 1
+        } else {
+            state.batches -= 1
+            if state.batches == 0 and state.totals.faults != 0 { state.draining = true }
+        }
         self.put(state)
-        return (count, trips)
+    }
+
+    pub fn draining(self) -> bool {
+        let state = self.take()
+        let draining = state.draining and not state.disabled
+        self.put(state)
+        return draining
     }
 
     pub fn publish(self, out: Outcome, report: own StageReport) {
@@ -239,7 +248,6 @@ impl StageAccount {
             if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { state.totals.hits += 1 }
         }
         // Bound retained output between owner polls even during a long spawn search.
-        // Keep the disabling report regardless of earlier log traffic.
         if not report.logs.is_empty() or report.fault != none {
             var at = state.totals.reports.len()
             while at > 0 {
@@ -253,7 +261,6 @@ impl StageAccount {
                 var i = last
                 while i > 0 and state.totals.reports[i].fault != none { i -= 1 }
                 if state.totals.reports[i].fault == none { last = i }
-                if let f = state.totals.reports[last].fault { if f.disabled { last -= 1 } }
                 _ = state.totals.reports.remove(last)
             }
         }
@@ -305,22 +312,57 @@ impl Guard {
     pub fn share_stages(mut self) -> StageAccount {
         if let stages = self.stages { return stages.copy() }
         let account = StageAccount { state: Shared(Receiver<StageState>()) }
-        account.put(StageState { window: self.window.copy(), epoch: self.epoch })
+        account.put(StageState {})
         self.stages = some(account.copy())
         return account
     }
 
-    pub fn stage_reports(mut self) -> List<StageReport> {
+    pub fn stage_reports(mut self, final_drain: bool) -> List<StageReport> {
         let account = self.stages.copy() else return []
         var state = account.take()
-        let totals = state.totals
+        // A tick or notice poll can fall between any two terrain jobs. Stop
+        // admitting new level waves after a fault, but settle only the whole
+        // outstanding wave. Only final shutdown (not reversible handoff)
+        // can settle an unfinished wave while holding all callback permits.
+        if state.batches != 0 and not final_drain and not state.disabled {
+            if state.totals.faults != 0 { state.draining = true }
+            account.put(state)
+            return []
+        }
+        var totals = state.totals
         state.totals = StageTotals {}
+        state.draining = false
         account.put(state)
         self.calls += totals.calls
         self.faults += totals.faults
         self.budget_hits += totals.hits
         self.busy_micros += totals.micros
         self.busy_ns += totals.micros * 1000
+        if totals.faults != 0 {
+            let now = unsafe { Instant.now() }.nanos_since(self.epoch)
+            var remaining = totals.faults
+            var retained = 0usize
+            for report in totals.reports { if report.fault != none { retained += 1 } }
+            for report in mut totals.reports {
+                if let fault = mut report.fault {
+                    retained -= 1
+                    fault.disabled = false
+                    fault.count = self.window.times.len()
+                    // Fold overflow into the last retained fault. Never grow
+                    // the window beyond the configured disable threshold.
+                    while remaining != 0 and not self.disabled {
+                        remaining -= 1
+                        fault.count = self.window.record(now)
+                        if self.window.trips(fault.count) {
+                            fault.disabled = true
+                            self.disable()
+                            account.close()
+                        }
+                        if retained != 0 { break }
+                    }
+                }
+            }
+        }
         return totals.reports
     }
 
@@ -507,14 +549,14 @@ impl Guard {
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
-        let (count, disabled) = if let stages = self.stages {
-            stages.fault()
-        } else {
-            let count = self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch))
-            (count, self.window.trips(count))
-        }
+        // Live scratch guards last one call. They report a fault, never a
+        // provider-wide decision. Standalone guards keep their own window.
+        let deferred = self.worker_setter != 0 and self.stages != none
+        let count = if deferred { 0usize } else { self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch)) }
+        let disabled = self.window.trips(count)
         if disabled {
             self.disable()
+            if let stages = self.stages { stages.close() }
         }
         var report: String? = none
         if kind != FaultKind.Failed {
@@ -554,9 +596,12 @@ pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, m
         (String("Fault"), String(kind.name())),
         (String("Message"), message.copy()),
         (String("Took"), "{micros} µs"),
-        (String("Faults in window"), "{count}"),
-        (String("Disabled"), "{disabled}"),
     ]
+    // A live worker writes crash details before the owner settles the batch.
+    if count != 0 {
+        about.push((String("Faults in window"), "{count}"))
+        about.push((String("Disabled"), "{disabled}"))
+    }
     if let caught = p {
         about.push((String("Thread"), caught.thread.copy()))
         about.push((String("Location"), caught.location.copy()))

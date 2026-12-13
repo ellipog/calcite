@@ -5213,9 +5213,23 @@ impl ChunkGate {
     }
 }
 
+// Count outstanding owner requests, not currently executing callbacks: even a
+// single worker can have a gap between the failing chunk and its neighbours.
+@handle
+struct TerrainWave {
+    hook: Shared<TerrainHook>
+    outstanding: usize = 1
+}
+
+impl TerrainWave {
+    fn drop(mut self) { self.hook.value.batch(false) }
+}
+
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
 pub struct ChunkJobs {
+    terrain: Shared<TerrainHook>? = none
+    wave: TerrainWave? = none
     context: ChunkContext
     // The region files, until the IO thread takes them, and what wakes the poll.
     storage: RegionStorage?
@@ -5259,7 +5273,23 @@ impl ChunkJobs {
     /// Only the asynchronous generator gets the provider. Never install it on
     /// the level's synchronous generator for lookups and placement.
     pub fn bind_terrain(mut self, hook: own Shared<TerrainHook>) {
-        if let setup = mut self.gen { setup.terrain_hook = some(hook) }
+        if let setup = mut self.gen { setup.terrain_hook = some(hook.copy()) }
+        self.terrain = some(hook)
+    }
+
+    fn begin_wave(mut self) {
+        if self.terrain == none { return }
+        if let wave = mut self.wave {
+            wave.outstanding += 1
+            return
+        }
+        let hook = self.terrain!.copy()
+        hook.value.batch(true)
+        self.wave = some(TerrainWave { hook: hook })
+    }
+
+    pub fn draining_terrain(self) -> bool {
+        return self.terrain != none and self.terrain!.value.draining()
     }
 
     /// The jobs for the region files in `folder`, which make chunks with `context`, generate those
@@ -5311,6 +5341,7 @@ impl ChunkJobs {
     pub fn ask_spawn(mut self) {
         self.start()
         if let held = self.to_gen.take() {
+            self.begin_wave()
             var g = held
             g.send(GenIn.Spawn)
             self.to_gen = some(g)
@@ -5522,6 +5553,7 @@ impl ChunkJobs {
 
     /// Asks for the chunk at `pos`, starting another worker if each started has a chunk.
     pub fn ask_chunk(mut self, pos: ChunkPos) {
+        self.begin_wave()
         self.start()
         let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS }
         let reader_cap = self.most.min(io_limit)
@@ -5614,6 +5646,12 @@ impl ChunkJobs {
     pub fn take_done(mut self) -> Deque<Done> {
         var back = Deque<Done>()
         while let d = self.done.next() {
+            if let wave = mut self.wave {
+                match d {
+                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Spawn(_, _) => wave.outstanding -= 1,
+                    _ => {},
+                }
+            }
             match d {
                 Done.Region(_, _, _) => self.regions_away -= 1,
                 Done.Chunk(_, _, _, _, _) => self.chunks_away -= 1,
@@ -5632,6 +5670,7 @@ impl ChunkJobs {
             }
             back.push_last(d)
         }
+        if self.wave != none and self.wave!.outstanding == 0 { self.wave = none }
         return back
     }
 
