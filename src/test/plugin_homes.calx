@@ -1,0 +1,164 @@
+/// Build the checked-in Homes package, then drive each runtime over loopback.
+module test.plugin_homes
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat, ON_GROUND, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{make_dir_all, read, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, which}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{closed, run_child}
+
+const SAMPLE: str = "plugins/samples/homes"
+
+fn build(calx: String, wasm: bool) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    write(join(plugins.copy(), "homes.toml"), read("{SAMPLE}/homes.toml")!)!
+    let ext = if wasm { "wasm" } else { native_ext() }
+    var args: List<String> = ["build"]
+    if wasm {
+        args.push("--target")
+        args.push("wasm32")
+    } else {
+        args.push("--plugin")
+    }
+    args.push("homes.calx")
+    args.push("-o")
+    args.push(join(plugins, "homes.{ext}"))
+    let built = Command.new(calx.copy()).args(args).dir(String(SAMPLE)).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+    run_child("plugin_homes", if wasm { "CALCITE_HOMES_WASM" } else { "CALCITE_HOMES_NATIVE" }, dir)
+}
+
+fn receive(rig: mut Rig, at: usize, want: str) -> List<u8> {
+    for _ in 0..200 {
+        if let packets = mut rig.clients[at].command_packets {
+            while let (name, body) = packets.pop() {
+                if name == want { return body }
+            }
+        }
+        rig.wait_step()
+    }
+    let notes = if let d = mut rig.server.driver { d.host.take_notices() } else { [] }
+    panic("missing {want}: {notes}, closed {rig.clients[at].closed}")
+}
+
+fn expect(rig: mut Rig, at: usize, text: str) {
+    var r = Reader.new(receive(mut rig, at, "system_chat"))
+    let chat = ClientboundSystemChat.read(mut r)!.content.to_json()
+    assert(chat.contains(text), "expected {text}, got {chat}")
+}
+
+fn command(rig: mut Rig, at: usize, line: String, text: str) {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick()
+    expect(mut rig, at, text)
+}
+
+fn complete(rig: mut Rig, at: usize, expected: List<String>) {
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundCommandSuggestion { request: 17, command: "/home ba" }, State.Play))
+    var r = Reader.new(receive(mut rig, at, "command_suggestions"))
+    let result = ClientboundCommandSuggestions.read(mut r)!
+    assert(result.request == 17)
+    if not expected.is_empty() { assert(result.start == 6 and result.length == 2) }
+    var names = List<String>()
+    for entry in result.suggestions { names.push(entry.text.copy()) }
+    assert(names == expected, "expected {expected}, got {names}")
+}
+
+fn walk(rig: mut Rig, at: usize, x: f64) {
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(at, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: 0.5, flags: ON_GROUND }, State.Play))
+    rig.tick()
+    assert(not rig.clients[at].closed and not rig.clients[at].pending)
+}
+
+fn exercise(dir: String, runtime: str) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" {
+        settings.wasm = some(WasmConfig { allow_download: true })
+    } else {
+        settings.trusted = ["homes"]
+    }
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    assert(host.load_order == [String("homes")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    assert(host.plugins[0].trusted == (runtime == "native"))
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "world"), false)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let first = rig.join("Alex")
+    command(mut rig, first, "homes", "No homes yet.")
+    command(mut rig, first, "sethome", "Home home set.")
+    command(mut rig, first, "sethome abcdefghijklmnopq", "1-16")
+    command(mut rig, first, "sethome bad.name", "1-16")
+    command(mut rig, first, "sethome Base", "Home base set.")
+    command(mut rig, first, "sethome barn-2", "Home barn-2 set.")
+    command(mut rig, first, "sethome base", "Home base set.")
+    command(mut rig, first, "sethome fourth", "Home limit: 3.")
+    complete(mut rig, first, ["barn-2", "base"])
+    command(mut rig, first, "home base", "Teleporting in 60 ticks.")
+    closed(mut rig, first)
+    let other = rig.join("Steve")
+    complete(mut rig, other, [])
+    command(mut rig, other, "homes", "No homes yet.")
+    closed(mut rig, other)
+    let alex = rig.join("Alex")
+    command(mut rig, alex, "homes", "Homes: barn-2, base, home")
+    // The saved record survives, but the previous session's task must not fire.
+    rig.tick_n(60)
+    assert(not rig.clients[alex].pending and rig.clients[alex].command_packets!.is_empty())
+    rig.console("op Alex")
+    command(mut rig, alex, "sethome fourth", "Home fourth set.")
+    command(mut rig, alex, "delhome base", "Deleted home base.")
+    command(mut rig, alex, "home base", "No home called base.")
+    complete(mut rig, alex, ["barn-2"])
+    walk(mut rig, alex, 1.5)
+    command(mut rig, alex, "home", "Teleporting in 60 ticks.")
+    walk(mut rig, alex, 2.5)
+    rig.tick_n(60)
+    expect(mut rig, alex, "Teleport cancelled")
+    assert(not rig.clients[alex].pending)
+    command(mut rig, alex, "home barn-2", "Teleporting in 60 ticks.")
+    rig.tick_n(30)
+    command(mut rig, alex, "home", "Teleporting in 60 ticks.")
+    rig.tick_n(57)
+    assert(not rig.clients[alex].pending)
+    rig.tick_n(3)
+    expect(mut rig, alex, "Welcome home.")
+    assert(rig.clients[alex].pending and rig.clients[alex].at == (0.5, -60.0, 0.5))
+    rig.accept_pending(alex)
+    assert(rig.server.driver!.host.plugins[0].enabled)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HOMES_NATIVE") { exercise(dir, "native"); return }
+    if let dir = variable("CALCITE_HOMES_WASM") { exercise(dir, "wasm"); return }
+    let calx = variable("CALX") ?? which("calx") else {
+        println("no compiler to build Homes")
+        return
+    }
+    build(calx, false)
+    if which("wasm-ld") != none {
+        build(calx, true)
+    } else {
+        println("no wasm-ld, skipped Homes on Wasmtime")
+    }
+    println("ok")
+}
