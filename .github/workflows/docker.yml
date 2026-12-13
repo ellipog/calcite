@@ -3,11 +3,17 @@
 # SIGTERM, which must end it with status 0, then started again on the same volume.
 #
 # Pull requests build and test the newest main nightly and push nothing. Images are pushed only:
-# - after a nightly or maintenance build is published (workflow_run of `nightly`), for that release;
+# - after a nightly or maintenance build is published (workflow_run of `nightly`), for the release
+#   that run published;
 # - when docker/server changes on main, for the newest main nightly;
 # - by hand from main (workflow_dispatch), for a given release tag.
-# Tags: the release tag (nightly-2026-12-13), sha-<commit> (7 hex), and the line's own tag:
-# `nightly` for main's nightlies, the branch (26.3) for a maintenance line.
+# Tags: the release tag (nightly-2026-12-13), sha-<commit> (7 hex), and the line's own tag,
+# `nightly` for main's nightlies or the branch (26.3) for a maintenance line, when the release is
+# still the newest of its line.
+#
+# The jobs that build and test have only read access and keep no credentials. `publish` alone can
+# push: it runs only on main's events, after both architectures' tests pass, and builds from the
+# layers the tests cached.
 name: docker
 
 on:
@@ -34,8 +40,9 @@ on:
 permissions:
   contents: read
 
+# Each run of main's events is its own group, so no release waits behind another or is dropped.
 concurrency:
-  group: docker-${{ github.event_name }}-${{ github.ref }}
+  group: docker-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -47,11 +54,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
+      checks: read
       packages: read
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
       commit: ${{ steps.pick.outputs.commit }}
-      tags: ${{ steps.pick.outputs.tags }}
+      line: ${{ steps.pick.outputs.line }}
       publish: ${{ steps.pick.outputs.publish }}
     steps:
       - name: Pick the release
@@ -61,25 +70,42 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           WANTED: ${{ inputs.tag }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
-          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30")
-          main_nightly='select((.draft | not) and (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$")))'
+          valid='^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$'
+          newest_main_nightly() {
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq '
+              [.[] | select((.draft | not) and (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$")))]
+              | sort_by(.published_at) | reverse | .[0].tag_name // ""'
+          }
+          tag=""
           case "$EVENT" in
             workflow_run)
-              # The release the nightly run just published: the newest of any line.
-              tag=$(jq -r '[.[] | select(.draft | not)] | sort_by(.published_at) | reverse | .[0].tag_name // ""' <<< "$releases") ;;
+              # The tag the triggering run's publish job announced ("Published <title> as <tag>").
+              # A run that published nothing has no such job, and nothing is built.
+              job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name == "publish" and .conclusion == "success") | .id][0] // ""')
+              if [ -n "$job" ]; then
+                tag=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" \
+                  --jq '[.[] | select(.annotation_level == "notice") | .message | capture("^Published .* as (?<t>[^ ]+)$").t][0] // ""')
+              fi
+              if [ -z "$tag" ]; then
+                echo "::notice::Nightly run $RUN_ID published no release"
+                echo "tag=" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi ;;
             workflow_dispatch)
-              if [ -n "$WANTED" ]; then tag=$WANTED; else tag=$(jq -r "[.[] | $main_nightly] | sort_by(.published_at) | reverse | .[0].tag_name // \"\"" <<< "$releases"); fi ;;
+              tag=${WANTED:-$(newest_main_nightly)} ;;
             *)
-              tag=$(jq -r "[.[] | $main_nightly] | sort_by(.published_at) | reverse | .[0].tag_name // \"\"" <<< "$releases") ;;
+              tag=$(newest_main_nightly) ;;
           esac
-          if ! [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$ ]]; then
+          if ! [[ "$tag" =~ $valid ]] || [[ "$tag" == *..* ]]; then
             echo "::error::No release tag to build (got '$tag')"
             exit 1
           fi
           info=$(curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/nightly.json")
-          commit=$(jq -r '.commit' <<< "$info")
+          commit=$(jq -r '.commit // ""' <<< "$info")
           kind=$(jq -r '.kind // "nightly"' <<< "$info")
           branch=$(jq -r '.branch // "main"' <<< "$info")
           glibc=$(jq -r '.glibc // ""' <<< "$info")
@@ -92,38 +118,28 @@ jobs:
             echo "::error::$tag needs glibc $glibc, newer than the image's 2.36: move docker/server's base to a newer Debian"
             exit 1
           fi
-          tags="$tag sha-${commit:0:7}"
+          line=""
           if [ "$kind" = "nightly" ] && [ "$branch" = "main" ]; then
-            tags="$tags nightly"
+            line=nightly
           elif [[ "$branch" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-            tags="$tags $branch"
+            line=$branch
           fi
           publish=false
           if [ "$REF" = "refs/heads/main" ] && [ "$EVENT" != "pull_request" ]; then
             publish=true
           fi
-          # A nightly run that published nothing new leaves the newest release as it was; one
-          # already pushed isn't rebuilt.
-          if [ "$publish" = true ] && [ "$EVENT" = workflow_run ]; then
-            registry_token=$(curl -fsSL -u "$GITHUB_ACTOR:$GH_TOKEN" "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull" | jq -r '.token // ""') || registry_token=""
-            if [ -n "$registry_token" ] && curl -fsSI -o /dev/null -H "Authorization: Bearer $registry_token" \
-                -H 'Accept: application/vnd.oci.image.index.v1+json' \
-                "https://ghcr.io/v2/${IMAGE#ghcr.io/}/manifests/$tag"; then
-              echo "::notice::$IMAGE:$tag is already published"
-              publish=false
-            fi
-          fi
           {
             echo "tag=$tag"
             echo "commit=$commit"
-            echo "tags=$tags"
+            echo "line=$line"
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
-          echo "::notice::Building $tag ($commit) as: $tags (publish: $publish)"
+          echo "::notice::Building $tag ($commit), line '$line', publish: $publish"
 
-  build:
+  test:
     needs: resolve
-    name: build (${{ matrix.arch }})
+    if: needs.resolve.outputs.tag != ''
+    name: test (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -136,20 +152,32 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
       COMMIT: ${{ needs.resolve.outputs.commit }}
       TEST_IMAGE: calcite-test:${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Shellcheck
+        run: shellcheck -s sh docker/server/entrypoint.sh && shellcheck docker/server/healthcheck.sh
       - uses: docker/setup-buildx-action@v3
       - name: Build
-        run: |
-          docker buildx build --load --platform "linux/${{ matrix.arch }}" \
-            --build-arg "CALCITE_TAG=$TAG" --build-arg "CALCITE_COMMIT=$COMMIT" \
-            -t "$TEST_IMAGE" -f docker/server/Dockerfile docker/server
-          docker image ls "$TEST_IMAGE"
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/server
+          file: docker/server/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: ${{ env.TEST_IMAGE }}
+          build-args: |
+            CALCITE_TAG=${{ env.TAG }}
+            CALCITE_COMMIT=${{ env.COMMIT }}
+          cache-from: type=gha,scope=calcite-${{ matrix.arch }}
+          cache-to: type=gha,scope=calcite-${{ matrix.arch }},mode=max
+      - name: Size
+        run: docker image ls "$TEST_IMAGE"
       - name: Without the EULA it says so and stops
         run: |
           set -euo pipefail
@@ -206,52 +234,116 @@ jobs:
           stop_clean
           docker rm calcite-test > /dev/null
           docker volume rm calcite-test-data > /dev/null
-      - name: Push by digest
-        id: push
-        if: needs.resolve.outputs.publish == 'true'
+      - name: Settings that must not go wrong
         run: |
           set -euo pipefail
-          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker buildx build --platform "linux/${{ matrix.arch }}" \
-            --build-arg "CALCITE_TAG=$TAG" --build-arg "CALCITE_COMMIT=$COMMIT" \
-            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
-            --metadata-file metadata.json \
-            -f docker/server/Dockerfile docker/server
-          digest=$(jq -r '."containerimage.digest"' metadata.json)
-          mkdir -p digests
-          touch "digests/${digest#sha256:}"
-      - if: needs.resolve.outputs.publish == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: digest-${{ matrix.arch }}
-          path: digests/*
-          retention-days: 1
+          docker volume create calcite-edge-data > /dev/null
+          # A calcite.properties that already sets auto-update and hot-restart keeps them.
+          docker run --rm -v calcite-edge-data:/data --entrypoint sh "$TEST_IMAGE" \
+            -c 'printf "auto-update=check\nhot-restart=true\n" > /data/calcite.properties'
+          # A line break in a value can't pass for another variable; SERVER_PROPERTY_SERVER_PORT
+          # wins over SERVER_PORT and the healthcheck follows it; leading spaces are kept.
+          docker run -d --name calcite-edge -v calcite-edge-data:/data \
+            -e EULA=true -e ONLINE_MODE=true \
+            -e MOTD="$(printf 'hello\nSERVER_PROPERTY_ONLINE_MODE=anything')" \
+            -e SERVER_PORT=25565 -e SERVER_PROPERTY_SERVER_PORT=25568 \
+            -e CALCITE_PROPERTY_RESTART_MESSAGE_START='  spaced' \
+            "$TEST_IMAGE" > /dev/null
+          ready=no
+          for _ in $(seq 1 300); do
+            if docker logs calcite-edge 2>&1 | grep -qF ')! For help, type "help"'; then ready=yes; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' calcite-edge)" != true ]; then break; fi
+            sleep 1
+          done
+          docker logs calcite-edge > edge.log 2>&1
+          if [ "$ready" != yes ]; then cat edge.log; echo "::error::The server wasn't ready"; exit 1; fi
+          docker exec calcite-edge cat server.properties > edge-server.txt
+          docker exec calcite-edge cat calcite.properties > edge-calcite.txt
+          fail() { cat edge-server.txt edge-calcite.txt; echo "::error::$1"; exit 1; }
+          grep -qx 'online-mode=true' edge-server.txt || fail "online-mode isn't true"
+          if grep -q '^SERVER_PROPERTY' edge-server.txt; then fail "a value's second line became a line of its own"; fi
+          grep -q '^motd=hello\\nSERVER_PROPERTY_ONLINE_MODE' edge-server.txt || fail "the MOTD's line break isn't escaped"
+          grep -qx 'server-port=25568' edge-server.txt || fail "server-port isn't SERVER_PROPERTY_SERVER_PORT's"
+          grep -qF 'on *:25568' edge.log || fail "the server isn't listening on 25568"
+          docker exec calcite-edge calcite-healthcheck || fail "the healthcheck didn't find port 25568"
+          grep -qx 'auto-update=check' edge-calcite.txt || fail "auto-update=check was overwritten"
+          grep -qx 'hot-restart=true' edge-calcite.txt || fail "hot-restart=true was overwritten"
+          grep -qxF 'restart-message-start=\  spaced' edge-calcite.txt || fail "leading spaces weren't escaped"
+          # The program is root's and read-only to the server, whatever uid it runs as.
+          [ -z "$(docker exec calcite-edge find /opt/calcite ! -user 0 -o -perm /022)" ] || fail "/opt/calcite has files not owned by root or writable by others"
+          docker run --rm --user 1001:1001 --entrypoint sh "$TEST_IMAGE" \
+            -c 'for f in /opt/calcite /opt/calcite/*; do [ ! -w "$f" ] || { echo "$f is writable"; exit 1; }; done'
+          docker stop -t 60 calcite-edge > /dev/null
+          [ "$(docker inspect -f '{{.State.ExitCode}}' calcite-edge)" = 0 ] || fail "exit code isn't 0"
+          docker rm calcite-edge > /dev/null
+          docker volume rm calcite-edge-data > /dev/null
 
   publish:
-    needs: [resolve, build]
-    if: needs.resolve.outputs.publish == 'true'
+    needs: [resolve, test]
+    if: needs.resolve.outputs.publish == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      COMMIT: ${{ needs.resolve.outputs.commit }}
+      LINE: ${{ needs.resolve.outputs.line }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          path: digests
-          pattern: digest-*
-          merge-multiple: true
+          persist-credentials: false
+      # Only if a cached layer is missing does an ARM64 step run under emulation.
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - name: Tag the multi-arch image
+      - name: Tags
+        id: tags
         env:
-          TAGS: ${{ needs.resolve.outputs.tags }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          args=()
-          for t in $TAGS; do args+=(-t "$IMAGE:$t"); done
-          sources=()
-          for d in digests/*; do sources+=("$IMAGE@sha256:$(basename "$d")"); done
-          [ "${#sources[@]}" = 2 ] || { echo "::error::Expected 2 digests, got ${#sources[@]}"; exit 1; }
-          docker buildx imagetools create "${args[@]}" "${sources[@]}"
-          for t in $TAGS; do docker buildx imagetools inspect "$IMAGE:$t" | head -n 3; done
-          echo "::notice::Published $IMAGE as: $TAGS"
+          tags="$IMAGE:$TAG,$IMAGE:sha-${COMMIT:0:7}"
+          # The line's tag moves only to the newest release of that line, so a late run for an
+          # older release doesn't take it back.
+          if [ -n "$LINE" ]; then
+            if [ "$LINE" = nightly ]; then
+              filter='test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$")'
+            else
+              filter="(. == \"nightly-$LINE\" or startswith(\"$LINE-\"))"
+            fi
+            newest=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
+              --jq "[.[] | select((.draft | not) and (.tag_name | $filter))] | sort_by(.published_at) | reverse | .[0].tag_name // \"\"")
+            if [ "$newest" = "$TAG" ]; then
+              tags="$tags,$IMAGE:$LINE"
+            else
+              echo "::notice::$TAG isn't the newest of line $LINE ($newest), so $IMAGE:$LINE stays"
+            fi
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/server
+          file: docker/server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            CALCITE_TAG=${{ env.TAG }}
+            CALCITE_COMMIT=${{ env.COMMIT }}
+          cache-from: |
+            type=gha,scope=calcite-amd64
+            type=gha,scope=calcite-arm64
+      - name: Show
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE:$TAG"
+          echo "::notice::Published $TAGS"

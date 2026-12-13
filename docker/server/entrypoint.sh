@@ -5,7 +5,12 @@
 #   SERVER_PROPERTY_<KEY>=value        any server.properties key
 #   CALCITE_PROPERTY_<KEY>=value       any calcite.properties key
 # <KEY> is lowercased, with __ read as . and _ as -: SERVER_PROPERTY_QUERY__PORT is query.port.
-# Settings from the environment are written on every start, over what the files say.
+# Settings from the environment are written on every start, over what the files say, and
+# SERVER_PROPERTY_<KEY> after the named variables, so SERVER_PROPERTY_SERVER_PORT wins over
+# SERVER_PORT.
+#
+# Names and values are read with awk's ENVIRON, never by parsing `env` or with eval, so a value
+# holding a newline can't pass for another variable.
 set -eu
 
 cd /data || exit 1
@@ -14,46 +19,64 @@ if [ ! -w /data ]; then
     exit 1
 fi
 
-# Sets `key` to `value` in the properties file `file`, replacing the line that sets it or adding
-# one. A backslash is written as \\, as java.util.Properties reads it.
+# Whether the environment variable named $1 is set, empty or not.
+is_set() {
+    NAME="$1" awk 'BEGIN { exit !(ENVIRON["NAME"] in ENVIRON) }'
+}
+
+# Writes `key=value` into the properties file `file`, from the environment variable named
+# `name`, in place of the line that sets `key`, or at the end. With `only_new`, a file that
+# already sets `key` is left alone. The value is escaped as java.util.Properties reads it: a
+# backslash as \\, a line break as \n or \r, and leading white space as "\ " or \t, so the
+# value is one line and keeps its spaces.
 set_property() {
     file=$1
     key=$2
-    value=$(printf '%s' "$3" | tr '\n\r' '  ' | sed 's/\\/\\\\/g')
+    name=$3
+    only_new=${4:-}
     tmp="$file.entrypoint-$$"
-    if [ -f "$file" ]; then
-        KEY="$key" VALUE="$value" awk '
-            BEGIN { key = ENVIRON["KEY"]; value = ENVIRON["VALUE"]; done = 0 }
-            {
-                line = $0
-                sub(/^[ \t]+/, "", line)
-                first = substr(line, 1, 1)
-                at = index(line, "=")
-                if (first != "#" && first != "!" && at > 0) {
-                    name = substr(line, 1, at - 1)
-                    sub(/[ \t]+$/, "", name)
-                    if (name == key) {
-                        if (!done) print key "=" value
-                        done = 1
-                        next
-                    }
-                }
-                print
+    touch "$file"
+    KEY="$key" NAME="$name" ONLY_NEW="$only_new" awk '
+        function escaped(s,    out, i, c) {
+            out = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") out = out "\\\\"
+                else if (c == "\n") out = out "\\n"
+                else if (c == "\r") out = out "\\r"
+                else if (out == "" && c == " ") out = out "\\ "
+                else if (out == "" && c == "\t") out = out "\\t"
+                else if (out == "" && c == "\f") out = out "\\f"
+                else out = out c
             }
-            END { if (!done) print key "=" value }
-        ' "$file" > "$tmp"
-    else
-        printf '%s=%s\n' "$key" "$value" > "$tmp"
-    fi
+            return out
+        }
+        BEGIN {
+            key = ENVIRON["KEY"]
+            line_out = key "=" escaped(ENVIRON[ENVIRON["NAME"]])
+            only_new = ENVIRON["ONLY_NEW"] != ""
+            found = 0
+        }
+        {
+            line = $0
+            sub(/^[ \t\f]+/, "", line)
+            first = substr(line, 1, 1)
+            at = index(line, "=")
+            if (first != "#" && first != "!" && at > 0) {
+                name = substr(line, 1, at - 1)
+                sub(/[ \t\f]+$/, "", name)
+                if (name == key) {
+                    if (only_new) { print; found = 1; next }
+                    if (!found) print line_out
+                    found = 1
+                    next
+                }
+            }
+            print
+        }
+        END { if (!found) print line_out }
+    ' "$file" > "$tmp"
     mv -f "$tmp" "$file"
-}
-
-# The environment variable `name`'s value, if it's set.
-is_set() {
-    eval "[ \"\${$1+x}\" = x ]"
-}
-value_of() {
-    eval "printf '%s' \"\${$1}\""
 }
 
 case "${EULA:-}" in
@@ -76,29 +99,34 @@ for pair in \
 do
     name=${pair%%:*}
     if is_set "$name"; then
-        set_property server.properties "${pair#*:}" "$(value_of "$name")"
+        set_property server.properties "${pair#*:}" "$name"
     fi
 done
 
 # The image's version is its tag: Calcite doesn't update itself, and a restart is a container
-# restart. CALCITE_PROPERTY_AUTO_UPDATE and CALCITE_PROPERTY_HOT_RESTART override these. Calcite
-# writes its commented defaults only where there's no calcite.properties, so a new one says where
-# they are.
+# restart. So auto-update and hot-restart start off, where calcite.properties doesn't set them.
+# Calcite writes its commented defaults only where there's no calcite.properties, so a new one
+# says where they are.
 if [ ! -e calcite.properties ]; then
     printf '%s\n' "# Calcite's own settings. Unset ones take their defaults, listed in https://calcitemc.com/docs/configuration" > calcite.properties
 fi
-set_property calcite.properties auto-update off
-set_property calcite.properties hot-restart false
+OFF=off FALSE=false
+export OFF FALSE
+set_property calcite.properties auto-update OFF only-new
+set_property calcite.properties hot-restart FALSE only-new
 
-for name in $(env | sed -n 's/^\(\(SERVER\|CALCITE\)_PROPERTY_[A-Za-z0-9_]*\)=.*/\1/p'); do
+# SERVER_PROPERTY_* and CALCITE_PROPERTY_* names, one a line. A name can't hold a line break.
+awk 'BEGIN { for (n in ENVIRON) if (n ~ /^(SERVER|CALCITE)_PROPERTY_[A-Z0-9][A-Z0-9_]*$/) print n }' | sort |
+while IFS= read -r name; do
     case "$name" in
         SERVER_PROPERTY_*) file=server.properties; suffix=${name#SERVER_PROPERTY_} ;;
         *) file=calcite.properties; suffix=${name#CALCITE_PROPERTY_} ;;
     esac
     key=$(printf '%s' "$suffix" | tr '[:upper:]' '[:lower:]' | sed 's/__/./g; s/_/-/g')
-    if [ -n "$key" ]; then
-        set_property "$file" "$key" "$(value_of "$name")"
-    fi
+    case "$key" in
+        *[!a-z0-9.-]* | '' | -* | .*) echo "Skipping $name: not a property name" >&2 ;;
+        *) set_property "$file" "$key" "$name" ;;
+    esac
 done
 
 exec /opt/calcite/calcite "$@"

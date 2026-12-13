@@ -29,7 +29,10 @@ RUN set -eu; \
     curl -fsSL --retry 3 -o "$asset" "$base/$asset"; \
     curl -fsSL --retry 3 -o SHA256SUMS "$base/SHA256SUMS"; \
     grep " ${asset}\$" SHA256SUMS | sha256sum -c -; \
-    tar -xzf "$asset"; \
+    tar --no-same-owner --no-same-permissions -xzf "$asset"; \
+    chown -R 0:0 calcite; \
+    find calcite -type d -exec chmod 0755 {} +; \
+    find calcite -type f -exec chmod 0644 {} +; \
     chmod 0755 calcite/calcite
 
 FROM ${DEBIAN}
@@ -49,7 +52,9 @@ RUN apt-get update \
  && useradd --uid 1000 --gid 1000 --home-dir /data --no-create-home --shell /usr/sbin/nologin calcite \
  && mkdir -p /data \
  && chown 1000:1000 /data
-COPY --from=fetch /fetch/calcite /opt/calcite
+# Root owned and read-only to everyone else, so the server, whatever uid it runs as, cannot
+# change its own program.
+COPY --from=fetch --chown=0:0 /fetch/calcite /opt/calcite
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/calcite-entrypoint
 COPY --chmod=0755 healthcheck.sh /usr/local/bin/calcite-healthcheck
 ENV CALCITE_TAG=${CALCITE_TAG}
