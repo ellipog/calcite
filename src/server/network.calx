@@ -6504,11 +6504,12 @@ impl Network {
 
     /// Saves players' data to `players`, and the world's `level.dat` to its folder at `world`,
     /// from now on, on the saver's thread (D189). Until this, and replaying, nothing is saved.
-    pub fn open_saving(mut self, players: own PlayerFiles, world: own String) {
+    /// With `coalesce` off, recovery tests exercise every unheld request boundary.
+    pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
         self.data_files = some(SavedFiles.at(join_path(world, "data")))
         self.generated_folder = some(join_path(world, "generated"))
         match self.link.waker() {
-            ok(waker) => self.saving = some(Saving.start(players, world, waker)),
+            ok(waker) => self.saving = some(Saving.start(players, world, waker, coalesce)),
             err(_) => self.logs.push(Entry.error("Can't save the world: there's nothing to wake the server's poll with")),
         }
     }
@@ -7897,12 +7898,19 @@ impl Network {
 
     // Saves the player's data, as `PlayerList.save` does: as it was read as they joined, or a
     // new player's, with where they are now (D189); then their statistics, `stats`, and their
-    // advancements (CAL-164). With the rescue journal, a batch of
-    // everything as this tick leaves it goes first, so the player saved is never newer than the
-    // chests and dropped items they handed items to (CAL-1040).
+    // advancements (CAL-164). The departing player is out of their slot, so send their
+    // files with the snapshot in one request. Neither side of a transfer can reach
+    // the journal without the other, even if the saver drains after each request.
     fn save_player_as(mut self, con: Connection, stats: PlayerStats) {
-        self.journal_now()
-        self.hand_player_saves(con, stats)
+        if let d = mut self.driver { d.host.settle_service_writes() }
+        if self.journal_every > 0 {
+            var files = self.player_saves(con, stats, true)
+            var live = List<Save>()
+            while let s = files.pop_first() { live.push(s) }
+            self.journal_snapshot_with([], live)
+        } else {
+            self.hand_player_saves(con, stats)
+        }
     }
 
     // What `save_player_as` saves handed to the saver, with no journal batch first.
@@ -8193,7 +8201,7 @@ impl Network {
         self.journal_snapshot_with(List<Save>())
     }
 
-    fn journal_snapshot_with(mut self, extra: own List<Save>) {
+    fn journal_snapshot_with(mut self, extra: own List<Save>, live: own List<Save> = []) {
         let tick = u64.wrap(self.world.game_time)
         let progress = self.journal_batches % journal_batches_in(JOURNAL_PROGRESS_TICKS, self.journal_every) == 0
         self.journal_batches += 1
@@ -8253,7 +8261,7 @@ impl Network {
         }
         var saving = self.saving.take() else return
         saving.tick = tick
-        saving.snapshot(tick, saves)
+        saving.snapshot(tick, saves, live)
         self.saving = some(saving)
     }
 
@@ -18294,6 +18302,9 @@ impl Network {
                     self.disconnect(mut con, refused)
                     return false
                 }
+                if self.plugins_listen(EVENT_PLAYER_QUIT) {
+                    if let profile = con.profile { self.finish_kicked_session(profile.id) }
+                }
                 // Play's listener is new, `ServerGamePacketListenerImpl`, so its keep-alive
                 // timer starts now, with none pending, as `ServerCommonPacketListenerImpl`'s
                 // constructor has it (D517).
@@ -19236,6 +19247,21 @@ impl Network {
             } else if o.state == PROTOCOL_STATE_PLAY {
                 self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
             }
+        }
+    }
+
+    // A management kick removes the player from the list before the connection
+    // tick runs their quit callback. Finish it before a second client already
+    // configuring with that UUID reads the save or takes over the plugin records.
+    fn finish_kicked_session(mut self, id: Uuid) {
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if not c.listed_out or c.handled or c.phase != Phase.Play or player_id(c) != id { continue }
+            }
+            var old = self.connections[slot].take() else continue
+            self.lost(mut old)
+            old.handled = true
+            self.connections[slot] = some(old)
         }
     }
 
