@@ -1,9 +1,8 @@
 // Build with `calx build --plugin homes.calx` or `calx build --target wasm32 homes.calx`.
 // Install the resulting library or homes.wasm beside homes.toml in the server's plugins folder.
-import calcite.{AbiError, GlobalCtx, Location, LOCATION_SIZE, MOVE_CAUSE_WALK, Player, RegionCtx, STATUS_BAD_LAYOUT, Task, World}
-import calcite.attrs.{Access, Owner, Priority, config, on, permission, plugin, save, session, task}
-import calcite.kit.{CommandInput, Event, Part, Place, TaskOn, Text, arg_spec, arg_text, command_spec, is_command, reply, suggest, tell}
-import std.bytes
+import calcite.{AbiError, GlobalCtx, Location, LOCATION_SIZE, MOVE_CAUSE_WALK, Player, RegionCtx, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Task, Uuid, World}
+import calcite.attrs.{Access, Owner, Priority, config, nbt, on, permission, plugin, save, session, task}
+import calcite.kit.{CommandInput, Event, Nbt, Part, Place, TaskOn, Text, arg_spec, arg_text, command_spec, from_bytes, is_command, reply, suggest, tell, to_bytes}
 import std.nbt.{Tag}
 
 @plugin(id: "homes", name: "Homes", version: "0.2.0")
@@ -38,9 +37,18 @@ pub struct Saved {
     pub homes: SortedMap<String, Place> = SortedMap<String, Place>()
 }
 
-@session(per: Owner.Player)
+@session(per: Owner.Player, version: 2)
 pub struct Pending {
     pub task_id: u64 = 0
+    // Version 1 has no sequence. Keep counting across cancellations and completions.
+    pub sequence: u64 = 0
+}
+
+@nbt
+pub struct Trip {
+    pub player: Uuid
+    pub sequence: u64
+    pub destination: Place
 }
 
 // Older records used a world-local key. Only accept one in its original world.
@@ -68,23 +76,78 @@ fn cancelled(loc: String) -> Text {
     return say(loc, "Teleport cancelled because you moved.", "你移动了，传送已取消。", "移動したためテレポートを中止しました。", "Teletransporte cancelado porque te moviste.", "Teletransporte cancelado porque você se moveu.")
 }
 
-fn teleport(ctx: RegionCtx, p: Player, dest: Location, loc: String) ! AbiError {
-    try ctx.player_teleport(p, dest)
+fn unavailable(loc: String) -> Text {
+    return say(loc, "Home world unavailable.", "家的世界不可用。", "家のワールドは利用できません。", "El mundo de la casa no está disponible.", "O mundo da casa está indisponível.")
+}
+
+fn teleport(ctx: RegionCtx, p: Player, world: World, to: Place, loc: String) ! AbiError {
+    let dest = Location { world: world.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch }
+    if let err(e) = ctx.player_teleport(p, dest) {
+        // A dead player is still online. Commit the one-shot's clear before respawn.
+        if e.code == STATUS_STALE_HANDLE { return }
+        fail e
+    }
     try tell(ctx, p, say(loc, "Welcome home.", "欢迎回家。", "おかえりなさい。", "Bienvenido a casa.", "Boas-vindas de volta."))
+}
+
+// Old captures contain only process-local handles, sometimes with an origin.
+// The host follows a live player but doesn't expose which one to the callback.
+// Only a sole player is unambiguous, and the saved home must confirm the world.
+fn legacy(ctx: RegionCtx, captures: List<u8>) -> Trip? ! AbiError {
+    let players = try ctx.server_players()
+    if players.len() != 1 { return none }
+    let p = Player { raw: players[0].player }
+    let pending = try Pending.of(ctx, p)
+    if pending.sequence != 0 or pending.task_id == 0 { return none }
+    let dest = Location.read(captures, captures.len() - LOCATION_SIZE)
+    let world = World { raw: dest.world }
+    let ok(name) = ctx.world_name(world) else return none
+    let saved = try Saved.of(ctx, p)
+    var matched: Place? = none
+    for (_, home) in saved.homes {
+        if home.x != dest.x or home.y != dest.y or home.z != dest.z or home.yaw != dest.yaw or home.pitch != dest.pitch { continue }
+        // A reused world slot must not select a different home at the same coordinates.
+        if home.world != name and not (home.world.starts_with("local/") and (try WorldKey.of(ctx, world)).key == home.world) { return none }
+        matched = some(home.copy())
+    }
+    var to = matched else return none
+    to.world = name
+    return some(Trip { player: try ctx.player_uuid(p), sequence: 0, destination: to })
 }
 
 @task
 pub fn warmup(ctx: RegionCtx, captures: List<u8>) ! AbiError {
-    // A carried warmup from the previous version also has an origin before the destination.
-    if captures.len() != 8 + LOCATION_SIZE and captures.len() != 8 + 2 * LOCATION_SIZE { fail AbiError { code: STATUS_BAD_LAYOUT } }
-    let p = Player { raw: bytes.u64_le(captures, 0) }
-    let dest = Location.read(captures, captures.len() - LOCATION_SIZE)
-    let pending = try Pending.of(ctx, p)
-    if pending.task_id == 0 { return }
-    try Pending {}.put(ctx, p)
+    let trip = if captures.len() == 8 + LOCATION_SIZE or captures.len() == 8 + 2 * LOCATION_SIZE {
+        let old = try legacy(ctx, captures) else return
+        old
+    } else {
+        let ok(t) = Trip.from_nbt(try from_bytes(captures)) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        t
+    }
+    let p = try ctx.player_by_uuid(trip.player)
+    var pending = try Pending.of(ctx, p)
+    // A due callback may already be queued when another /home replaces it.
+    if pending.task_id == 0 or pending.sequence != trip.sequence { return }
+    pending.task_id = 0
+    try pending.put(ctx, p)
+    let world = match ctx.world_by_name(trip.destination.world) {
+        ok(w) => w,
+        err(e) => if e.code == STATUS_NOT_FOUND { return } else { fail e },
+    }
     let cfg = try Config.get(ctx)
-    let loc = language(ctx, p, cfg)
-    try teleport(ctx, p, dest, loc)
+    try teleport(ctx, p, world, trip.destination, language(ctx, p, cfg))
+}
+
+fn cancel(ctx: RegionCtx, p: Player, pending: mut Pending) -> bool ! AbiError {
+    if pending.task_id == 0 { return false }
+    var active = true
+    if let err(e) = ctx.task_cancel(Task { raw: pending.task_id }) {
+        if e.code != STATUS_STALE_HANDLE { fail e }
+        active = false
+    }
+    pending.task_id = 0
+    try pending.put(ctx, p)
+    return active
 }
 
 // Wait for the final veto before cancelling a player's task.
@@ -92,38 +155,33 @@ pub fn warmup(ctx: RegionCtx, captures: List<u8>) ! AbiError {
 pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
     if e.get<u32>("cause") != some(MOVE_CAUSE_WALK) or (try ctx.event_cancelled()) { return }
-    let pending = try Pending.of(ctx, p)
+    var pending = try Pending.of(ctx, p)
     if pending.task_id == 0 { return }
     let cfg = try Config.get(ctx)
     if not cfg.cancel_on_move { return }
-    try ctx.task_cancel(Task { raw: pending.task_id })
-    try Pending {}.put(ctx, p)
-    try tell(ctx, p, cancelled(language(ctx, p, cfg)))
+    if try cancel(ctx, p, mut pending) { try tell(ctx, p, cancelled(language(ctx, p, cfg))) }
 }
 
 fn go(ctx: RegionCtx, p: Player, to: Place, cfg: Config, loc: String) ! Text {
-    var key = to.world.copy()
-    if key.starts_with("local/") {
+    var dest = to.copy()
+    if dest.world.starts_with("local/") {
         let here = World { raw: (try ctx.player_location(p)).world }
-        if (try WorldKey.of(ctx, here)).key == key { key = try ctx.world_name(here) }
+        if (try WorldKey.of(ctx, here)).key != dest.world { fail unavailable(loc) }
+        dest.world = try ctx.world_name(here)
     }
-    let ok(world) = ctx.world_by_name(key) else fail say(loc, "Home world unavailable.", "家的世界不可用。", "家のワールドは利用できません。", "El mundo de la casa no está disponible.", "O mundo da casa está indisponível.")
-    let dest = Location { world: world.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch }
-    let pending = try Pending.of(ctx, p)
-    if pending.task_id != 0 {
-        try ctx.task_cancel(Task { raw: pending.task_id })
-        try Pending {}.put(ctx, p)
-    }
+    let ok(world) = ctx.world_by_name(dest.world) else fail unavailable(loc)
+    var pending = try Pending.of(ctx, p)
+    _ = try cancel(ctx, p, mut pending)
     let delay = u32.try_from(cfg.warmup_ticks) ?? 0
     if delay == 0 {
-        try teleport(ctx, p, dest, loc)
+        try teleport(ctx, p, world, dest, loc)
         return
     }
-    var data = List<u8>()
-    bytes.put_u64_le(mut data, p.raw)
-    dest.put(mut data)
-    let handle = try Warmup.after(ctx, TaskOn.Player(p), delay, 0, data)
-    try Pending { task_id: handle.raw }.put(ctx, p)
+    pending.sequence += 1
+    let trip = Trip { player: try ctx.player_uuid(p), sequence: pending.sequence, destination: dest }
+    let handle = try Warmup.after(ctx, TaskOn.Player(p), delay, 0, to_bytes(trip.to_nbt()))
+    pending.task_id = handle.raw
+    try pending.put(ctx, p)
     try reply(ctx, say(loc, "Teleporting in {delay} ticks.", "{delay} 刻后传送。", "{delay} ティック後にテレポートします。", "Teletransporte en {delay} ticks.", "Teletransporte em {delay} ticks."), false)
 }
 
