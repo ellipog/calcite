@@ -76,6 +76,8 @@ docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=tr
 
 修改 `SERVER_PORT` 时，请发布对应的端口：`-e SERVER_PORT=25570 -p 25570:25570`。
 
+`SERVER_PROPERTY_*` 和 `CALCITE_PROPERTY_*` 在上面的变量之后应用，因此 `SERVER_PROPERTY_SERVER_PORT` 优先于 `SERVER_PORT`。
+
 ### 数据 {#data}
 
 服务端的文件都在 `/data`：世界、`server.properties`、`calcite.properties`、`eula.txt`、玩家列表和 `logs/`。服务端以用户 `calcite`（uid 1000、gid 1000）运行。像上面那样使用命名卷无需额外操作。挂载自己的目录时，该目录必须对 uid 1000 可写：
@@ -85,6 +87,8 @@ mkdir data
 sudo chown 1000:1000 data
 docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
+
+服务端只写入 `/data`，因此容器也可以使用 `--read-only` 运行。
 
 ### 健康检查 {#health}
 
@@ -169,7 +173,7 @@ hot-restart=false
 
 ### 热重启与自动更新 {#hot-restart-and-auto-update}
 
-镜像和 egg 关闭了[热重启](../hosting.md#hot-restarts)和自动更新：版本由镜像标签或 `CALCITE_BUILD` 决定。在镜像中，Calcite 位于 `/opt/calcite`，归 root 所有，服务端无法替换它。
+镜像和 egg 关闭了[热重启](../hosting.md#hot-restarts)和自动更新：版本由镜像标签或 `CALCITE_BUILD` 决定。在镜像中，Calcite 位于 `/opt/calcite`，归 root 所有，服务端无法替换它。 只有当 `calcite.properties` 中没有设置时，镜像才会写入 `auto-update=off` 和 `hot-restart=false`，因此你在那里设置的值会保留。
 
 如果在镜像之外重新开启热重启，并上传新的 `calcite`（通过面板的文件管理器、SFTP 或复制到卷中），文件可能会丢失可执行权限，热重启随之失败。每次上传后请运行 `chmod +x calcite`。
 

@@ -76,6 +76,8 @@ docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=tr
 
 `SERVER_PORT` を変えた場合は、そのポートを公開してください: `-e SERVER_PORT=25570 -p 25570:25570`。
 
+`SERVER_PROPERTY_*` と `CALCITE_PROPERTY_*` は上の変数の後に適用されるため、`SERVER_PROPERTY_SERVER_PORT` は `SERVER_PORT` より優先されます。
+
 ### データ {#data}
 
 サーバーのファイルは `/data` にあります: ワールド、`server.properties`、`calcite.properties`、`eula.txt`、プレイヤーリスト、`logs/`。サーバーはユーザー `calcite`（uid 1000、gid 1000）で動きます。上のような名前付きボリュームなら追加の作業は不要です。自分のフォルダーをマウントする場合は、uid 1000 が書き込めるようにしてください。
@@ -85,6 +87,8 @@ mkdir data
 sudo chown 1000:1000 data
 docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
+
+サーバーが書き込むのは `/data` だけなので、コンテナは `--read-only` でも動きます。
 
 ### ヘルスチェック {#health}
 
@@ -169,7 +173,7 @@ hot-restart=false
 
 ### ホットリスタートと自動更新 {#hot-restart-and-auto-update}
 
-イメージと egg では[ホットリスタート](../hosting.md#hot-restarts)と自動更新がオフになっています。バージョンはイメージのタグまたは `CALCITE_BUILD` で決まります。イメージ内の Calcite は `/opt/calcite` にあり root の所有なので、サーバーが置き換えることはできません。
+イメージと egg では[ホットリスタート](../hosting.md#hot-restarts)と自動更新がオフになっています。バージョンはイメージのタグまたは `CALCITE_BUILD` で決まります。イメージ内の Calcite は `/opt/calcite` にあり root の所有なので、サーバーが置き換えることはできません。 イメージが `auto-update=off` と `hot-restart=false` を書き込むのは `calcite.properties` で設定されていない場合だけなので、そこで設定した値はそのまま残ります。
 
 イメージの外でホットリスタートを再びオンにし、新しい `calcite` をアップロードした場合（パネルのファイルマネージャー、SFTP、ボリュームへのコピーなど）、ファイルの実行権限が失われてリスタートに失敗することがあります。アップロードのたびに `chmod +x calcite` を実行してください。
 

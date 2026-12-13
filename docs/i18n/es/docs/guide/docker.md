@@ -76,6 +76,8 @@ Las claves que ninguna variable define conservan lo que hay en los archivos, as�
 
 Si cambias `SERVER_PORT`, publica ese puerto: `-e SERVER_PORT=25570 -p 25570:25570`.
 
+`SERVER_PROPERTY_*` y `CALCITE_PROPERTY_*` se aplican después de las variables anteriores, así que `SERVER_PROPERTY_SERVER_PORT` prevalece sobre `SERVER_PORT`.
+
 ### Datos {#data}
 
 Los archivos del servidor están en `/data`: el mundo, `server.properties`, `calcite.properties`, `eula.txt`, las listas de jugadores y `logs/`. El servidor se ejecuta como el usuario `calcite`, uid 1000 y gid 1000. Un volumen con nombre, como arriba, no necesita nada más. Una carpeta propia montada ahí debe poder escribirla el uid 1000:
@@ -85,6 +87,8 @@ mkdir data
 sudo chown 1000:1000 data
 docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
+
+El servidor solo escribe en `/data`, así que el contenedor también funciona con `--read-only`.
 
 ### Estado de salud {#health}
 
@@ -169,7 +173,7 @@ Puedes cambiarlos en el gestor de archivos del panel.
 
 ### Reinicio en caliente y actualización automática {#hot-restart-and-auto-update}
 
-La imagen y los eggs desactivan los [reinicios en caliente](../hosting.md#hot-restarts) y la actualización automática: la versión es la etiqueta de la imagen o `CALCITE_BUILD`. En la imagen, Calcite está en `/opt/calcite` y pertenece a root, así que el servidor no puede reemplazarlo.
+La imagen y los eggs desactivan los [reinicios en caliente](../hosting.md#hot-restarts) y la actualización automática: la versión es la etiqueta de la imagen o `CALCITE_BUILD`. En la imagen, Calcite está en `/opt/calcite` y pertenece a root, así que el servidor no puede reemplazarlo. La imagen escribe `auto-update=off` y `hot-restart=false` solo donde `calcite.properties` no los define, así que un valor que pongas ahí se mantiene.
 
 Si vuelves a activar el reinicio en caliente fuera de la imagen y subes un `calcite` nuevo (con el gestor de archivos de un panel, por SFTP o copiándolo a un volumen), el archivo puede perder el permiso de ejecución y entonces el reinicio falla. Ejecuta `chmod +x calcite` después de cada subida.
 

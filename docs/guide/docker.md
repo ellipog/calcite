@@ -76,6 +76,8 @@ Keys set by no variable keep what's in the files, so you can also edit them in t
 
 If you change `SERVER_PORT`, publish that port instead: `-e SERVER_PORT=25570 -p 25570:25570`.
 
+`SERVER_PROPERTY_*` and `CALCITE_PROPERTY_*` are applied after the variables above, so `SERVER_PROPERTY_SERVER_PORT` wins over `SERVER_PORT`.
+
 ### Data
 
 The server's files are in `/data`: the world, `server.properties`, `calcite.properties`, `eula.txt`, the player lists and `logs/`. The server runs as the user `calcite`, uid 1000 and gid 1000. A named volume, as above, needs nothing more. A folder of your own mounted there must be writable by uid 1000:
@@ -85,6 +87,8 @@ mkdir data
 sudo chown 1000:1000 data
 docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
+
+The server writes only to `/data`, so the container also runs with `--read-only`.
 
 ### Health
 
@@ -169,7 +173,7 @@ Change them in the panel's file manager.
 
 ### Hot restart and auto-update
 
-The image and the eggs turn [hot restarts](../hosting.md#hot-restarts) and auto-update off: the image tag or `CALCITE_BUILD` is the version. In the image, Calcite in `/opt/calcite` is owned by root, so the server can't replace it.
+The image and the eggs turn [hot restarts](../hosting.md#hot-restarts) and auto-update off: the image tag or `CALCITE_BUILD` is the version. In the image, Calcite in `/opt/calcite` is owned by root, so the server can't replace it. The image writes `auto-update=off` and `hot-restart=false` only where `calcite.properties` doesn't set them, so a value you set there stays.
 
 If you turn hot restart back on outside the image and upload a new `calcite` (through a panel's file manager, SFTP, or a copy onto a volume), the upload can lose the file's execute bit and the restart then fails. Run `chmod +x calcite` after each upload.
 

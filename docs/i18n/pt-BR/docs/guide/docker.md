@@ -76,6 +76,8 @@ As chaves que nenhuma variável define mantêm o que está nos arquivos, então 
 
 Se mudar `SERVER_PORT`, publique essa porta: `-e SERVER_PORT=25570 -p 25570:25570`.
 
+`SERVER_PROPERTY_*` e `CALCITE_PROPERTY_*` são aplicadas depois das variáveis acima, então `SERVER_PROPERTY_SERVER_PORT` prevalece sobre `SERVER_PORT`.
+
 ### Dados {#data}
 
 Os arquivos do servidor ficam em `/data`: o mundo, `server.properties`, `calcite.properties`, `eula.txt`, as listas de jogadores e `logs/`. O servidor roda como o usuário `calcite`, uid 1000 e gid 1000. Um volume nomeado, como acima, não precisa de mais nada. Uma pasta sua montada ali precisa ter permissão de escrita para o uid 1000:
@@ -85,6 +87,8 @@ mkdir data
 sudo chown 1000:1000 data
 docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
 ```
+
+O servidor só escreve em `/data`, então o contêiner também roda com `--read-only`.
 
 ### Saúde {#health}
 
@@ -169,7 +173,7 @@ Dá para mudar esses valores no gerenciador de arquivos do painel.
 
 ### Reinício sem queda e atualização automática {#hot-restart-and-auto-update}
 
-A imagem e os eggs desligam os [reinícios sem queda](../hosting.md#hot-restarts) e a atualização automática: a versão é a tag da imagem ou o `CALCITE_BUILD`. Na imagem, o Calcite fica em `/opt/calcite` e pertence ao root, então o servidor não consegue substituí-lo.
+A imagem e os eggs desligam os [reinícios sem queda](../hosting.md#hot-restarts) e a atualização automática: a versão é a tag da imagem ou o `CALCITE_BUILD`. Na imagem, o Calcite fica em `/opt/calcite` e pertence ao root, então o servidor não consegue substituí-lo. A imagem escreve `auto-update=off` e `hot-restart=false` só onde o `calcite.properties` não os define, então um valor que você colocar lá permanece.
 
 Se você religar o reinício sem queda fora da imagem e enviar um `calcite` novo (pelo gerenciador de arquivos de um painel, por SFTP ou copiando para um volume), o arquivo pode perder a permissão de execução e aí o reinício falha. Rode `chmod +x calcite` depois de cada envio.
 
