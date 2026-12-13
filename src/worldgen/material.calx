@@ -9,7 +9,6 @@
 module worldgen.material
 
 import json.tree.{Json, Member, as_string, get}
-import nbt.tag.{Tag}
 import pack.data.{Data}
 import random.any.{AnyPositional, AnyRandom}
 import registry.registry.{Registry}
@@ -27,7 +26,7 @@ import worldgen.normal.{NormalNoise, read_parameters}
 import worldgen.providers.{Anchor, GenContext, anchor_field}
 import worldgen.sampler.{Context, Program, fill, ore_may_be_positive, sample, volume}
 import worldgen.temperature.{Temperatures}
-import worldgen.terrain.{Aquifer, Filled, Shape, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, reprime_wg_heightmaps, update}
+import worldgen.terrain.{Aquifer, Filled, Shape, UPGRADE_HEIGHT, UPGRADE_MIN_Y, clamped, reprime_wg_heightmaps, terrain_state, update}
 
 /// What a rule gives where it gives nothing: vanilla's `null`.
 pub const NONE: u32 = 0xFFFFFFFF
@@ -372,7 +371,7 @@ fn noise_named(rules: mut Rules, functions: Functions, zip: Data, id: String) ->
 /// `BlockState.CODEC`.
 fn state_field(members: List<Member>, key: str, codec: StateCodec) -> u32 ! String {
     let value = field(members, key) else fail no_key(key, members)
-    return try codec.decode(Tag.from_json(value))
+    return try terrain_state(codec, value, key)
 }
 
 /// `DensityFunction.CODEC`.
@@ -1841,7 +1840,7 @@ pub fn build_surface_fused<B: BlockBiomes>(f: mut Filled, functions: mut Functio
 
 fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, shape_opt: Shape?, mat: Materials, rules: Rules, states: BlockStates, ctx: mut Context, biomes: mut B, aquifer: mut Aquifer, has_aquifer: bool, carving: CarvingData?, cx: i32, cz: i32) ! Thrown {
     let level_min = f.min_y
-    let noise_low = if f.col_max_y.is_empty() { mat.low } else { f.noise_low }
+    let noise_low = if f.provider_materials { level_min } else if f.col_max_y.is_empty() { mat.low } else { f.noise_low }
     let noise_height = if f.col_max_y.is_empty() { f.height } else { f.noise_height }
     if noise_height <= 0 {
         reprime_wg_heightmaps(mut f, states)
@@ -2013,12 +2012,23 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                 some(cd) => cd.col_any(x, z),
                 none => false,
             }
-            if not has_carve {
-                if root != NOTHING and not col.top.is_empty() {
-                    var all = col.spans()
-                    try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, mut all)
-                    col.put_spans(all)
+            if root != NOTHING and not col.top.is_empty() {
+                var all = col.spans()
+                try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, mut all)
+                col.put_spans(all)
+            }
+            // Density normally supplies only solid runs. A provider can also
+            // name the material. Keep it for carving instead of painting over it.
+            if f.provider_materials {
+                for r in 0..col.top.len() {
+                    for y in col.bottom[r]..=col.top[r] {
+                        let at = usize.wrap(y - level_min)
+                        let state = u32(f.states[(at << 8) | column])
+                        if state != mat.default_block { col.made[at] = state }
+                    }
                 }
+            }
+            if not has_carve {
                 col_rule_marks.clear()
                 let col_xz = usize.wrap((z << 4) | x)
                 let nruns_col = col.top.len()
@@ -2079,14 +2089,7 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                         rmi += 1
                     }
                 }
-            } else {
-                // Carved column: evaluate solid runs via `apply_spans`, then run exact `ChunkTerrainBuilder.fillColumn`.
-                if root != NOTHING and not col.top.is_empty() {
-                    var all = col.spans()
-                    try apply_spans(rules, tree, c, mat, functions.program, mut biomes, mut cur, mut col, mut ctx, root, mut all)
-                    col.put_spans(all)
-                }
-                if let cd = carving {
+            } else if let cd = carving {
                 let col_xz = usize.wrap((z << 4) | x)
                 let air16 = u16.wrap(AIR_STATE)
                 var solid_above = 0
@@ -2188,7 +2191,6 @@ fn build_surface_core<B: BlockBiomes>(f: mut Filled, functions: mut Functions, s
                         col.made[usize.wrap(at_y - level_min)] = NONE
                         at_y -= 1
                     }
-                }
                 }
             }
             if surface_biome == mat.frozen_ocean or surface_biome == mat.deep_frozen_ocean {
