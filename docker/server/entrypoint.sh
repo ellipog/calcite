@@ -25,10 +25,13 @@ is_set() {
 }
 
 # Writes `key=value` into the properties file `file`, from the environment variable named
-# `name`, in place of the line that sets `key`, or at the end. With `only_new`, a file that
-# already sets `key` is left alone. The value is escaped as java.util.Properties reads it: a
-# backslash as \\, a line break as \n or \r, and leading white space as "\ " or \t, so the
-# value is one line and keeps its spaces.
+# `name`, in place of the lines that set `key`, or at the end. With `only_new`, a file that
+# already sets `key` is left alone. A line sets `key` as java.util.Properties reads it: after
+# any leading white space, the key ends at the first `=`, `:`, space, tab or form feed, so
+# `key=v`, `key: v` and `key v` all count, and a line ending in an odd number of backslashes
+# goes on in the next. The value is escaped as java.util.Properties reads it: a backslash as
+# \\, a line break as \n or \r, and leading white space as "\ " or \t, so the value is one
+# line and keeps its spaces.
 set_property() {
     file=$1
     key=$2
@@ -51,26 +54,38 @@ set_property() {
             }
             return out
         }
+        function goes_on(s) {
+            return match(s, /\\+$/) && RLENGTH % 2 == 1
+        }
         BEGIN {
             key = ENVIRON["KEY"]
             line_out = key "=" escaped(ENVIRON[ENVIRON["NAME"]])
             only_new = ENVIRON["ONLY_NEW"] != ""
             found = 0
+            continued = 0
+            dropping = 0
         }
         {
+            # A line that goes on from the one before belongs to that line, not a key of its own.
+            if (continued) {
+                continued = goes_on($0)
+                if (!dropping) print
+                next
+            }
+            dropping = 0
             line = $0
             sub(/^[ \t\f]+/, "", line)
             first = substr(line, 1, 1)
-            at = index(line, "=")
-            if (first != "#" && first != "!" && at > 0) {
-                name = substr(line, 1, at - 1)
-                sub(/[ \t\f]+$/, "", name)
-                if (name == key) {
-                    if (only_new) { print; found = 1; next }
-                    if (!found) print line_out
-                    found = 1
-                    next
-                }
+            if (line == "" || first == "#" || first == "!") { print; next }
+            continued = goes_on(line)
+            at = match(line, /[=: \t\f]/)
+            name = at > 0 ? substr(line, 1, at - 1) : line
+            if (name == key) {
+                if (only_new) { print; found = 1; next }
+                if (!found) print line_out
+                found = 1
+                dropping = 1
+                next
             }
             print
         }

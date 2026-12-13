@@ -10,6 +10,11 @@ ARG DEBIAN=docker.io/library/debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff6
 
 FROM ${DEBIAN} AS fetch
 ARG CALCITE_TAG
+# The SHA-256 of each architecture's tarball (nightly.json's `assets`). CI always gives them, so a
+# release published again under the same tag is fetched again, and a tarball that differs from
+# them fails the build. Left empty, the release's SHA256SUMS is used.
+ARG CALCITE_SHA256_AMD64=""
+ARG CALCITE_SHA256_ARM64=""
 ARG TARGETARCH
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -21,14 +26,21 @@ RUN set -eu; \
       */*|*..*) echo "CALCITE_TAG is not a release tag: $CALCITE_TAG" >&2; exit 1 ;; \
     esac; \
     case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
-      amd64) asset=calcite-linux-x64.tar.gz ;; \
-      arm64) asset=calcite-linux-arm64.tar.gz ;; \
+      amd64) asset=calcite-linux-x64.tar.gz; want="$CALCITE_SHA256_AMD64" ;; \
+      arm64) asset=calcite-linux-arm64.tar.gz; want="$CALCITE_SHA256_ARM64" ;; \
       *) echo "no Calcite build for ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     base="https://github.com/ellipog/calcite/releases/download/${CALCITE_TAG}"; \
     curl -fsSL --retry 3 -o "$asset" "$base/$asset"; \
-    curl -fsSL --retry 3 -o SHA256SUMS "$base/SHA256SUMS"; \
-    grep " ${asset}\$" SHA256SUMS | sha256sum -c -; \
+    if [ -z "$want" ]; then \
+      curl -fsSL --retry 3 -o SHA256SUMS "$base/SHA256SUMS"; \
+      want=$(awk -v a="$asset" '$2 == a || $2 == "*" a { print $1 }' SHA256SUMS); \
+    fi; \
+    case "$want" in \
+      *[!0-9a-f]*|"") echo "no SHA-256 for $asset" >&2; exit 1 ;; \
+    esac; \
+    [ "${#want}" -eq 64 ] || { echo "not a SHA-256 for $asset: $want" >&2; exit 1; }; \
+    printf '%s  %s\n' "$want" "$asset" | sha256sum -c -; \
     tar --no-same-owner --no-same-permissions -xzf "$asset"; \
     chown -R 0:0 calcite; \
     find calcite -type d -exec chmod 0755 {} +; \
