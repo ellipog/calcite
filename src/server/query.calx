@@ -13,7 +13,8 @@ module server.query
 
 import server.i18n.{console_query_running}
 import server.log.{Level, Log, Look}
-import std.net.{Ip, Net, Udp, host_name, interfaces, resolve}
+import std.env.{os}
+import std.net.{Interface, Ip, Net, Udp, host_name, interfaces, resolve}
 import std.random.{Random}
 import std.text.utf8.{decode_lossy}
 
@@ -174,23 +175,33 @@ pub fn int_be(b: List<u8>, offset: usize, length: usize) -> i32 {
 }
 
 /// The machine's address, as `InetAddress.getLocalHost().getHostAddress()` gives it where the
-/// server has no `server-ip`: `local_host_of` the name `host_name` gives, which `resolve` looks
-/// up.
+/// server's `server-ip` is empty or `0.0.0.0`: `local_host_of` the name `host_name` gives, which
+/// `resolve` looks up.
 pub fn local_host(out: mut Log) -> String {
-    return local_host_of(host_name(), looked_up, interface_addresses, mut out)
+    return local_host_of(host_name(), os() == "macos", looked_up, machine_interfaces, mut out)
 }
 
-/// What vanilla's query says it's at, with no `server-ip`, on a machine `gethostname` calls
-/// `name`, or `""` where it won't say, which Java takes as `localhost`. `localhost` is the
-/// loopback address without a lookup: `127.0.0.1` where `bound` has it, as
-/// `java.net.preferIPv6Addresses` is false, else `::1` where it has that, else `127.0.0.1`. Any
-/// other name is `host_from` of what `lookup` answers for it; where that's nothing, Java throws,
-/// and vanilla warns and says `0.0.0.0`.
-pub fn local_host_of(name: String, lookup: Fn(String) -> List<Ip>, bound: Fn() -> List<Ip>, out: mut Log) -> String {
+/// What vanilla's query says it's at, where `server-ip` is empty or `0.0.0.0`, on a machine
+/// `gethostname` calls `name`, or `""` where it won't say, which Java takes as `localhost`.
+/// `localhost` is the loopback address without a lookup: `127.0.0.1` where one of `nics` has it,
+/// as `java.net.preferIPv6Addresses` is false, else `::1` where one has that, else `127.0.0.1`.
+/// Any other name is `host_from` of what `lookup` answers for it. Where it answers nothing, Java
+/// on `macos` takes the addresses of the machine's interfaces instead (`own_addresses`), and
+/// elsewhere the loopback where the name is `localhost` in another case; where that leaves
+/// nothing, Java throws, and vanilla warns and says `0.0.0.0`.
+pub fn local_host_of(name: String, macos: bool, lookup: Fn(String) -> List<Ip>, nics: Fn() -> List<Interface>, out: mut Log) -> String {
     if name.is_empty() or name == "localhost" {
-        return host_address(loopback(bound()))
+        return host_address(loopback(addresses_of(nics())))
     }
-    if let ip = host_from(lookup(name)) {
+    var answer = lookup(name)
+    if answer.is_empty() {
+        if macos {
+            answer = own_addresses(nics())
+        } else if is_localhost(name) {
+            return host_address(loopback(addresses_of(nics())))
+        }
+    }
+    if let ip = host_from(answer) {
         return host_address(ip)
     }
     out.write("Server thread", Level.Warn, "Unable to determine local host IP, please set server-ip in server.properties", Look.Plain)
@@ -205,17 +216,64 @@ fn looked_up(name: String) -> List<Ip> {
     }
 }
 
-// The addresses of the machine's interfaces, for `NetworkInterface.isBoundInetAddress`.
-fn interface_addresses() -> List<Ip> {
+// The machine's interfaces, none where the system won't say.
+fn machine_interfaces() -> List<Interface> {
+    return match interfaces() {
+        ok(list) => list,
+        err(_) => List<Interface>(),
+    }
+}
+
+// Every address of `nics`, for `NetworkInterface.isBoundInetAddress`.
+fn addresses_of(nics: List<Interface>) -> List<Ip> {
     var out = List<Ip>()
-    if let ok(list) = interfaces() {
-        for i in list {
-            for a in i.addresses {
-                out.push(a)
-            }
+    for i in nics {
+        for a in i.addresses {
+            out.push(a)
         }
     }
     return out
+}
+
+/// `lookupIfLocalhost`, what Java on macOS answers for the machine's own name where the name
+/// service has no answer: the addresses of the interfaces of `nics` that are up, but not the
+/// loopback's, unless no other interface that's up has one.
+pub fn own_addresses(nics: List<Interface>) -> List<Ip> {
+    var others = List<Ip>()
+    var loops = List<Ip>()
+    for i in nics {
+        if not i.up {
+            continue
+        }
+        for a in i.addresses {
+            if i.loopback {
+                loops.push(a)
+            } else {
+                others.push(a)
+            }
+        }
+    }
+    return if others.is_empty() { loops } else { others }
+}
+
+// Whether `name` is `localhost` as Java's `equalsIgnoreCase` reads it, a UTF-16 unit at a time:
+// ASCII letters in either case, and `ſ`, U+017F, whose uppercase is `S`, for the `s`.
+fn is_localhost(name: String) -> bool {
+    let want = "localhost".to_bytes()
+    if name.utf16_len() != want.len() {
+        return false
+    }
+    var at: usize = 0
+    for c in name.chars() {
+        let u = u16(c)
+        let w = u16(want[at])
+        at += 1
+        let folded = if u >= 0x41 and u <= 0x5A { u + 32 } else { u }
+        if folded != w and not (u == 0x17F and w == 0x73) {
+            return false
+        }
+    }
+    return true
 }
 
 /// `Inet6AddressImpl.loopbackAddress` while `java.net.preferIPv6Addresses` is false: `127.0.0.1`
