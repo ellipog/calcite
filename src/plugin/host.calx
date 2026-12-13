@@ -23,6 +23,8 @@ import plugin.permissions.{PermissionProvider}
 import plugin.service_host.{ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{component_tag}
+import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
+import plugin.worldgen.{Generation, SectionEdits, stage_claim}
 import protocol.wire.{Reader}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
@@ -101,6 +103,7 @@ pub struct LogLine {
 }
 
 pub struct Registration {
+    pub worldgen: bool = false
     pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
@@ -217,6 +220,7 @@ fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
 }
 
 pub struct Effects {
+    pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
     pub inventory: List<InventoryChange> = []
     pub invalidate: bool = false
@@ -333,6 +337,7 @@ pub struct PermissionSubject {
 }
 
 pub struct Bindings {
+    pub generation: Shared<Generation>? = none
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: usize = 0
@@ -342,6 +347,7 @@ pub struct Bindings {
     pub net_profiles: Shared<Profiles>? = none
     pub region: u32 = 0
     pub region_world: u64 = 0
+    pub region_player: u64 = 0
     pub permissions: u32? = none
     pub voter: dyn PermissionProvider? = none
     pub subject: PermissionSubject? = none
@@ -726,6 +732,13 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    fn generation(self) -> Shared<Generation>? {
+        let s = unsafe { state_at(self.state) }
+        let gen = if let b = s.value.bindings { b.generation.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        return gen
+    }
+
     fn directory(self) -> Shared<List<OnlinePlayer>>? {
         let s = unsafe { state_at(self.state) }
         var online: Shared<List<OnlinePlayer>>? = none
@@ -1073,9 +1086,33 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn worldgen_stage(mut self, ctx: CtxToken, out: mut StageInfo) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        out = gen.value.info
+        return STATUS_OK
+    }
+
+    fn worldgen_section_read(mut self, ctx: CtxToken, section_y: i32, out: mut ChunkSection) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        let e = s.value.changes()
+        let status = gen.value.read(e.value.sections, section_y, mut out)
+        return leave(s, e, status)
+    }
+
+    fn worldgen_section_write(mut self, ctx: CtxToken, section_y: i32, section: ChunkSection) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(CHUNK_SECTION_SIZE) { return exhausted(s) }
+        var e = s.value.changes()
+        let status = gen.value.write(mut e.value.sections, section_y, section)
+        return leave(s, e, status)
+    }
+
     fn provider_claim(mut self, ctx: CtxToken, provider: u32, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
-        if provider != PROVIDER_PERMISSIONS { return STATUS_UNSUPPORTED }
-        // The SDK's default "*" and the ABI's empty target both mean all permissions.
+        let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0
+        if provider != PROVIDER_PERMISSIONS and not worldgen { return STATUS_UNSUPPORTED }
+        // Only explicit, whole-provider replacements are supported here.
         if (not target.is_empty() and target != "*") or mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
         if not ctx.in_load() or s.value.bindings == none {
@@ -1084,6 +1121,12 @@ impl HostV1 for CoreHost {
         }
         let plugin = s.value.bindings!.plugin
         var e = s.value.registration()
+        if worldgen {
+            if e.value.load!.worldgen { return leave(s, e, STATUS_CONFLICT) }
+            if let reg = mut e.value.load { reg.worldgen = true }
+            out = stage_claim(plugin)
+            return leave(s, e, STATUS_OK)
+        }
         if e.value.load!.permission_priority != none { return leave(s, e, STATUS_CONFLICT) }
         if let reg = mut e.value.load { reg.permission_priority = some(priority) }
         out = AbiHandle.make(HANDLE_PROVIDER, plugin, 1)
@@ -1458,9 +1501,17 @@ impl HostV1 for CoreHost {
     fn command_register(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
-        let status = h.value.command_register(token, spec, mut out)
+        // A load's staged registry already includes its committed dependencies.
+        // Borrow it only for this spec, never publish it to the shared services.
+        var s = unsafe { state_at(self.state) }
+        let e = s.value.changes()
+        let status = if let reg = e.value.load {
+            h.value.register_command(token, spec, mut out, reg.custom)
+        } else {
+            h.value.register_command(token, spec, mut out, s.value.bindings!.custom.value)
+        }
         unsafe { _ = h.into_ptr() }
-        return status
+        return leave(s, e, status)
     }
 
     fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {
@@ -1576,6 +1627,62 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
         let status = h.value.message_send_plugin(token, plugin, channel, payload)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_http(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_http(token, request, callback, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_file(mut self, ctx: CtxToken, op: u32, path: String, data: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_file(token, op, path, data, callback, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_sql(mut self, ctx: CtxToken, sql: String, params: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_sql(token, sql, params, callback, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_socket(mut self, ctx: CtxToken, kind: u32, address: String, callback: u32, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_socket(token, kind, address, callback, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_send(mut self, ctx: CtxToken, op: AbiHandle, data: List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_send(token, op, data)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_result(token, op, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.async_cancel(token, op)
         unsafe { _ = h.into_ptr() }
         return status
     }

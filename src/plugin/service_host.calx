@@ -21,7 +21,7 @@ import plugin.abi_v1.{
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape}
-import plugin.commands.{CommandRegistry}
+import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
@@ -179,6 +179,9 @@ pub struct Call {
     pub token: CtxToken
     pub plugin: String
     pub region: u32?
+    // Set for guarded loader calls (zero outside a player session).
+    guarded_player: u64? = none
+    staged: IoQueue? = none
     pub input: List<u8>
     pub output: List<u8>
     pub replies: List<(List<u8>, bool)>
@@ -224,6 +227,21 @@ pub struct ServiceHost {
 const GLOBAL_CACHE: u32 = 4294967295
 
 impl ServiceHost {
+    pub fn register_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let h = handle_of(HANDLE_COMMAND, u64(self.next_command))
+        let (status, why) = self.commands.register_with(plugin, h.raw, spec, definitions)
+        if status != STATUS_OK {
+            if let w = why {
+                self.logs.push((plugin, 3, w))
+            }
+            return status
+        }
+        self.next_command += 1
+        out = h
+        return STATUS_OK
+    }
+
     /// The services of a server whose world's folder is in `universe`, plugins in `plugins`, with
     /// the world's `seed`, asking `world` about handles; `replays` for a `--replay`.
     pub fn new(universe: String, plugins: String, seed: i64, replays: bool, world: own dyn World) -> ServiceHost {
@@ -423,12 +441,12 @@ impl ServiceHost {
 
     /// Starts an invocation of `plugin` in `scope`, in region `region` for a region's, during its
     /// load if `load`, with `input`: the token to call it with.
-    pub fn begin(mut self, plugin: String, scope: u32, region: u32?, load: bool, input: List<u8>) -> CtxToken {
+    pub fn begin(mut self, plugin: String, scope: u32, region: u32?, load: bool, input: List<u8>, player: u64? = none) -> CtxToken {
         self.serial += 1
         let slot = self.next_slot
         self.next_slot += 1
         let token = CtxToken.make(scope, load, self.serial, slot)
-        self.calls.insert(slot, Call { token: token, plugin: plugin.copy(), region: region, input: input.copy(), output: [], replies: [], kept: none })
+        self.calls.insert(slot, Call { token: token, plugin: plugin.copy(), region: region, guarded_player: player, input: input.copy(), output: [], replies: [], kept: none })
         return token
     }
 
@@ -449,6 +467,14 @@ impl ServiceHost {
             return none
         }
         if success {
+            if let staged = call.staged.take() {
+                if let r = call.region {
+                    self.queues[r].commit(staged)
+                } else {
+                    var direct = staged
+                    self.io.adopt(mut direct)
+                }
+            }
             if let writes = call.writes.take() {
                 if let r = call.region {
                     if not self.pending.contains(r) { self.pending.insert(r, Pending.new()) }
@@ -813,18 +839,7 @@ impl HostV1 for ServiceHost {
     }
 
     fn command_register(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
-        let plugin = self.plugin_of(ctx)
-        let h = handle_of(HANDLE_COMMAND, u64(self.next_command))
-        let (status, why) = self.commands.register(plugin, h.raw, spec)
-        if status != STATUS_OK {
-            if let w = why {
-                self.logs.push((plugin, 3, w))
-            }
-            return status
-        }
-        self.next_command += 1
-        out = h
-        return STATUS_OK
+        return self.register_command(ctx, spec, mut out, VanillaParsers {})
     }
 
     fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {
@@ -1078,6 +1093,12 @@ impl HostV1 for ServiceHost {
     }
 
     fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
+        if let call = self.calls.find(ctx.slot()) {
+            if let q = call.staged {
+                let status = q.staged_status(op.raw, STATUS_OK)
+                if status != STATUS_OK { return status }
+            }
+        }
         return self.io.result(self.plugin_of(ctx), op.raw, mut out)
     }
 
@@ -1091,16 +1112,30 @@ impl HostV1 for ServiceHost {
 }
 
 impl ServiceHost {
-    // The I/O queue of the region `ctx` runs in, taken out to use, or `none` for the global phase.
+    // Native invocations cannot send to the driver's queue from the plugin heap.
+    // Stage until the guard returns, then start global work or commit to the region.
     fn queue_for(mut self, ctx: CtxToken) -> IoQueue? {
-        let r = self.region_of(ctx) else return none
+        let region = self.region_of(ctx)
+        if not self.calls.contains(ctx.slot()) { return none }
+        if let player = self.calls[ctx.slot()].guarded_player {
+            let staged = self.calls[ctx.slot()].staged.take()
+            let r = region else return some(staged ?? IoQueue.global_call())
+            if not self.queues.contains(r) { self.queues.insert(r, IoQueue.new(r)) }
+            var q = staged ?? IoQueue.new(r)
+            q.resume(self.queues[r], self.calls[ctx.slot()].plugin, player)
+            return some(q)
+        }
+        let r = region else return none
         return some(self.queues.remove(r) ?? IoQueue.new(r))
     }
 
     // Puts a region's queue back.
     fn put_queue(mut self, ctx: CtxToken, q: own IoQueue?) {
-        let r = self.region_of(ctx) else return
-        if let queue = q {
+        let queue = q else return
+        if self.calls[ctx.slot()].guarded_player != none {
+            if let r = self.region_of(ctx) { self.queues[r].reserve(queue) }
+            self.calls[ctx.slot()].staged = some(queue)
+        } else if let r = self.region_of(ctx) {
             self.queues.insert(r, queue)
         }
     }
