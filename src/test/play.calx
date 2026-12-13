@@ -32,7 +32,8 @@ import pack.resources.{KnownPack}
 import protocol.chat.{ArgumentSignature, ChatSession, ChatTypeBound, ClientboundPlayerChat, FilterMask, LastSeenUpdate, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatAck, ServerboundChatCommand, ServerboundChatCommandSigned, ServerboundChatSessionUpdate, SignedBody}
 import protocol.codec.{Codec, Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundCustomPayload, ServerboundKeepAlive}
-import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.configuration.{ClientboundFinishConfiguration, ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.frame.{MAX_FRAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{DATA_VERSION, packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
@@ -156,9 +157,9 @@ fn new_server(link: own Link, services: own Services, rate_limit: i32, login_thr
 }
 
 // As `new_server`, in `world`.
-fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, world: own World, rsa: RsaKey) -> Network {
+fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, world: own World, rsa: RsaKey, synced: own List<Registry> = []) -> Network {
     let packs: List<KnownPack?> = [some(core())]
-    let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: [], builtin: [] }, packs)
+    let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: synced, builtin: [] }, packs)
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: rate_limit, login_throttle: login_throttle }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     var lang = Language.empty()
@@ -2133,14 +2134,24 @@ pub fn plugin_carry_old(host: own PluginHost) -> (PluginHost, HandedServer) {
 
 // Record with two real staged players, optionally one unreadable stream and a split,
 // encrypted frame. Replay gets neither the handoff nor the player folder.
-pub fn plugin_adoption(settings: own PluginSettings, restart: own HandedServer?, log: String, both: bool) -> PluginHost {
+pub fn plugin_adoption(settings: own PluginSettings, restart: own HandedServer?, log: String, both: bool, reconfigure: bool) -> PluginHost {
     let net = if restart != none { some(Net.new()!) } else { none }
     var tape = if let n = net { Link.record(n) } else { Link.replay(read(log.copy())!)! }
     var host = PluginHost.before_packs_with_inputs(settings, mut tape)
     host.bind_registries(Shared(Registries { synced: [], builtin: builtin_registries() }))
     if both { assert(host.bindings.permissions != none) }
     let expected: List<String> = if both { [String("Steve"), String("Alex")] } else { [String("Steve")] }
-    var server = new_server(tape, Services.offline(), 0, 0, 0, RsaKey.generate(1024))
+    var synced = List<Registry>()
+    if reconfigure {
+        // The packet fits a frame only if the adopted stream still compresses.
+        var registry = Registry.new(Identifier.parse("test:large")!, true)
+        registry.add(Identifier.parse("test:entry")!, none)
+        var data = List<u8>()
+        Tag.ByteArray([0i8; MAX_FRAME]).write_any(mut data)!
+        registry.contents.push(data)
+        synced.push(registry)
+    }
+    var server = new_server_in(tape, Services.offline(), 0, 0, World.defaults(), RsaKey.generate(1024), synced)
     server.install_plugins(host)
     if let old = restart { server.continue_counts(old) } else { server.replay_counts() }
     var level = JavaHashMap<String, Tag>()
@@ -2159,12 +2170,13 @@ pub fn plugin_adoption(settings: own PluginSettings, restart: own HandedServer?,
     if let driver = mut server.driver { driver.host.post_listen() }
     var handed = restart else {
         assert(server.replay_adoption(), server.report().to_string())
-        assert(server.player_names() == expected)
+        if not reconfigure { assert(server.player_names() == expected) }
         server.save_everything()
         server.server_started()
         server.rejoined_notes()
         let report = server.replay_all()
         assert(report.same() and report.compared > 0, report.to_string())
+        assert(server.player_names() == expected)
         return server.driver.take()!.host
     }
     let sockets = net!
@@ -2183,15 +2195,21 @@ pub fn plugin_adoption(settings: own PluginSettings, restart: own HandedServer?,
     handed.players[1].socket = second
     if not both { handed.players[1].encoder = [] }
     let key = "not-a-public-key".to_bytes()
+    // Compress even the short acknowledgement during reconfiguration.
+    let threshold = if reconfigure { 0 } else if both { -1 } else { 64 }
+    var codec = Codec.new()
+    codec.start_encryption(key, key, key, key)
+    codec.start_compression(threshold)
     var decoder = Decoder.new()
     var encoder = Encoder.new()
     decoder.start_encryption(key, key)
     encoder.start_encryption(key, key)
-    decoder.start_compression(64)
-    encoder.start_compression(64)
-    let frame = encoder.encode(command("list"))!
+    decoder.start_compression(threshold)
+    encoder.start_compression(threshold)
+    let frame = codec.encode(if reconfigure { play(ServerboundConfigurationAcknowledged {}) } else { command("list") })!
     decoder.push(frame[..1])
     handed.players[0].decoder = decoder.handed()
+    handed.players[0].encoder = encoder.handed()
     handed.players[1].unsent = key.copy()
     server.stage_handed(handed.players, 10)
     var events = List<Event>()
@@ -2201,23 +2219,53 @@ pub fn plugin_adoption(settings: own PluginSettings, restart: own HandedServer?,
         for e in events { _ = server.handle(e, 20) }
     }
     assert(server.staged_ready())
-    assert(server.adopt_handed(sockets, handed.players, [], 30, 2) == expected.len())
+    let changes: List<String> = if reconfigure { [String("registries")] } else { [] }
+    assert(server.adopt_handed(sockets, handed.players, changes, 30, 2) == expected.len())
     server.welcome_back("back in \{ms\}", 123)
     server.settle_carried_plugins()
-    assert(server.player_names() == expected)
+    if not reconfigure { assert(server.player_names() == expected) }
     server.save_everything()
     server.server_started()
     server.rejoined_notes()
     sockets.write(client, frame[1..])
+    if reconfigure {
+        sockets.write(client, codec.encode(packet(ServerboundClientInformation { information: information() }, State.Configuration))!)
+        sockets.write(client, codec.encode(packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))!)
+    }
     sockets.flush()
-    for tick in 1u64..16 {
+    var saw_registry = false
+    var configuring = reconfigure
+    var last_tick = if reconfigure { 200u64 } else { 15u64 }
+    var tick = 0u64
+    while tick < last_tick {
+        tick += 1
         if tick == 3 {
             if let driver = mut server.driver { driver.host.release_services() }
         }
         sockets.poll(2, mut events)
         for e in events { _ = server.handle(e, tick * 50000000) }
+        if configuring {
+            _ = codec.read_from(sockets, client)
+            while let body = codec.next()! {
+                var reader = Reader.new(body)
+                let kind = reader.varint()!
+                if kind == ClientboundRegistryData.id(State.Configuration) {
+                    assert(reader.left() > MAX_FRAME)
+                    saw_registry = true
+                }
+                if kind == ClientboundFinishConfiguration.id(State.Configuration) {
+                    assert(saw_registry)
+                    sockets.write(client, codec.encode(packet(ServerboundFinishConfiguration {}, State.Configuration))!)
+                    sockets.flush()
+                    configuring = false
+                    last_tick = tick + 15
+                    break
+                }
+            }
+        }
         server.tick(tick * 50000000)
     }
+    assert(not configuring and server.player_names() == expected)
     _ = server.take_logs()
     let bytes = server.take_log()
     assert(find_bytes(bytes, key) == none, "transport state in the input log")
