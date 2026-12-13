@@ -6811,7 +6811,7 @@ impl Network {
                                 }
                             }
                             var j = ChunkJobs.new(regions[d].copy(), made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers, self.world.settings.sync_chunk_writes)
-                            if let hook = terrain { j.bind_terrain(hook) }
+                            if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
                             if let path = self.world.settings.stage_times {
                                 j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
                             }
@@ -6843,6 +6843,20 @@ impl Network {
             }
             let made = context else return
             let jobs = all_jobs[d].take()
+            var ids: List<String>? = none
+            if self.link.replaying() {
+                if let driver = mut self.driver {
+                    if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
+                        ids = driver.host.replay_terrain(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+                        if ids != none and self.world.dims[d].gen == none {
+                            var flat = setup
+                            flat.structures = self.structures_on
+                            self.world.dims[d].gen = some(flat)
+                            self.world.dims[d].flat_spawn = none
+                        }
+                    }
+                }
+            }
             self.levels[d].set_poi_tags(village, bee_home)
             self.levels[d].open(jobs, made, self.world.dims[d].gen.copy())
             self.levels[d].place_with(self.world.dims[d].place_gen.copy())
@@ -6852,6 +6866,11 @@ impl Network {
             // Replaying, light runs here, a step each time the recording's light took one (D264).
             if not reads {
                 self.levels[d].light_as_recorded()
+            }
+            // Replaying, the level's generator makes each chunk's terrain as the recording's
+            // providers did, from what the log hands it, as a replay runs none (CAL-1689).
+            if let selected = ids {
+                self.levels[d].replay_terrain(selected)
             }
         }
         // `MinecraftServer.createLevels` (CAL-1541): a debug world opens frozen on every load,
@@ -7140,6 +7159,10 @@ impl Network {
                 // What the workers made of what the IO thread read is made again here, from it.
                 var made = List<Entry>()
                 let loaded = self.levels[d].make(pos, bytes, mut made)
+                if let why = self.levels[d].terrain_problem() {
+                    self.link.diverged(why)
+                    return
+                }
                 let given = self.fresh_ids(d, pos, loaded)
                 if not self.levels[d].read_chunk(pos, io, given, made) {
                     self.link.diverged("the IO thread read chunk {pos.x}, {pos.z} of dimension {d}, which the server didn't ask for")
@@ -7172,17 +7195,34 @@ impl Network {
                     return
                 }
                 self.levels[d].redecorated_here(pos)
+                if let why = self.levels[d].terrain_problem() {
+                    self.link.diverged(why)
+                    return
+                }
                 self.level_lines()
                 self.levels[d].dispatch()
             },
-            Input.Decorated(d, pos) => {
+            Input.Decorated(d, pos, kept) => {
                 // The chunk the recording's generator decorated next, for this one's to decorate
                 // in turn (CAL-903).
                 if d >= self.levels.len() {
                     self.link.diverged("the generator decorated chunk {pos.x}, {pos.z} of dimension {d}, which the server doesn't have")
                     return
                 }
-                self.levels[d].decorated_in_recording(pos)
+                if let why = self.levels[d].decorated_in_recording(pos, kept) {
+                    self.link.diverged(why)
+                }
+            },
+            // The terrain the recording's generator made of a chunk, held for this one's to make
+            // it so (CAL-1689).
+            Input.Terrain(d, pos, record) => {
+                if d >= self.levels.len() {
+                    self.link.diverged("the generator of dimension {d}, which the server doesn't have, made terrain for chunk {pos.x}, {pos.z}")
+                    return
+                }
+                if let why = self.levels[d].take_terrain(pos, record) {
+                    self.link.diverged(why)
+                }
             },
             Input.RefsSaved(d, pos, stage) => {
                 // The recording's generator read the chunk's saved references back here, which
@@ -7193,6 +7233,11 @@ impl Network {
                     return
                 }
                 self.levels[d].refs_saved_in_recording(pos, stage)
+            },
+            Input.RefsDropped(d, pos) => {
+                if d >= self.levels.len() or not self.levels[d].refs_dropped_in_recording(pos) {
+                    self.link.diverged("the generator released references not kept for chunk {pos.x}, {pos.z} of dimension {d}")
+                }
             },
             Input.GenPois(d, changes) => {
                 // The points of interest the recording's generator's decoration changed, as it
@@ -9045,6 +9090,7 @@ impl Network {
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
         if let d = mut self.driver {
+            d.host.terrain_time(now)
             d.host.new_tick()
             d.host.start_service_tick(i64(self.ticks) + 1, self.world.game_time, self.clock.unix_ms)
         }
@@ -9288,8 +9334,35 @@ impl Network {
         }
     }
 
+    // Recording or replaying with a terrain provider selected, settles what its calls logged and
+    // faulted at this point of each tick, as the log keeps it: a replay acts on what the
+    // recording settled, without running it (CAL-1689). Live, the host settles them as it polls.
+    fn settle_plugin_terrain(mut self) {
+        let replaying = self.link.replaying()
+        var live = List<u8>()
+        if let d = mut self.driver {
+            if not d.host.records_terrain() { return }
+            if not replaying { live = d.host.settle_terrain() }
+        } else {
+            return
+        }
+        let settled = self.link.plugin_terrain(live)
+        self.apply_plugin_terrain(settled)
+    }
+
+    fn apply_plugin_terrain(mut self, settled: List<u8>) {
+        if let d = mut self.driver {
+            if d.host.records_terrain() {
+                if let why = d.host.apply_terrain(settled, self.link.replaying()) { self.link.diverged(why) }
+                return
+            }
+        }
+        self.link.diverged("the server settled terrain calls without a selected provider")
+    }
+
     fn ticked(mut self, now: u64) {
         self.link.tick(now)
+        self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
         self.authenticate()
         self.now = now
@@ -57968,7 +58041,9 @@ impl Network {
         if self.link.replaying() {
             while let next = self.link.next_in_pass() {
                 match next {
-                    InPass.Step => {},
+                    InPass.Step(terrain) => {
+                        if not terrain.is_empty() { self.link.diverged("unexpected terrain settlement in an entity wait") }
+                    },
                     InPass.End => break,
                     InPass.Given(input) => match input {
                         Input.Entities(_, _, _, _) | Input.Saved(_) => self.given(input),
@@ -117636,7 +117711,14 @@ impl Network {
         if self.link.replaying() {
             while let next = self.link.next_in_pass() {
                 match next {
-                    InPass.Step => {
+                    InPass.Step(terrain) => {
+                        if not terrain.is_empty() {
+                            if p.join {
+                                self.link.diverged("unexpected terrain settlement in a points of interest wait")
+                                return false
+                            }
+                            self.apply_plugin_terrain(terrain)
+                        }
                         self.replay_starts()
                         return true
                     },
@@ -117654,6 +117736,7 @@ impl Network {
             self.link.pass_end()
             return false
         }
+        var terrain = List<u8>()
         if p.steps > 0 {
             var threaded = false
             for i in 0..self.levels.len() {
@@ -117705,6 +117788,14 @@ impl Network {
                     }
                 }
                 if not p.join {
+                    // A managed read may need another batch before the next tick.
+                    // Settle closed batches on this step, before retrying queued reads.
+                    if self.link.recording() {
+                        if let driver = mut self.driver {
+                            if driver.host.records_terrain() { terrain = driver.host.settle_terrain(skip_empty: true) }
+                        }
+                        if not terrain.is_empty() { self.apply_plugin_terrain(terrain) }
+                    }
                     for level in mut self.levels { level.retry_terrain() }
                 }
                 if arrived or self.link.recording() {
@@ -117712,7 +117803,7 @@ impl Network {
                 }
             }
         }
-        self.link.pass_step()
+        self.link.pass_step(terrain)
         p.steps += 1
         return true
     }
@@ -117773,7 +117864,7 @@ impl Network {
     // way.
     fn pass_given(mut self, input: own Input) {
         match input {
-            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.GenPois(_, _) | Input.GenSets(_, _) | Input.GenData(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) | Input.Drained(_) | Input.RefsSaved(_, _, _) => self.given(input),
+            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _, _) | Input.GenPois(_, _) | Input.GenSets(_, _) | Input.GenData(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) | Input.Drained(_) | Input.RefsSaved(_, _, _) | Input.RefsDropped(_, _) | Input.Terrain(_, _, _) => self.given(input),
             _ => self.link.diverged(String("the server was handed something its loop hands it in a main-thread pass in its tick")),
         }
     }
@@ -118668,8 +118759,8 @@ impl Network {
                 // then the points of interest it changed, added or taken out, as vanilla's
                 // `updatePOIOnBlockStateChange` tasks, which the replay takes from the log
                 // (CAL-960).
-                Done.Decorated(pos, changes, sets, data) => {
-                    self.link.chunk_decorated(dim, pos)
+                Done.Decorated(pos, changes, sets, data, kept) => {
+                    self.link.chunk_decorated(dim, pos, kept)
                     if not changes.is_empty() {
                         var given = List<(BlockPos, i32, i32)>()
                         for c in changes {
@@ -118712,6 +118803,10 @@ impl Network {
                 // chunk's references back at the same point of its decoration and finishing as
                 // this one's did (CAL-1357).
                 Done.RefsSaved(pos, stage) => self.link.refs_saved(dim, pos, stage),
+                Done.RefsDropped(pos) => self.link.refs_dropped(dim, pos),
+                // Recorded, ahead of the chunk, for a replay's generator, which runs no provider,
+                // to make its terrain as this one's did (CAL-1689).
+                Done.Terrain(pos, record) => self.link.terrain(dim, pos, record),
                 // Not recorded: it changes only what an old chunk's next save writes, which a
                 // replay's chunks don't read back different (CAL-502).
                 Done.Blended(pos, blending) => self.levels[dim].blended(pos, blending.copy()),

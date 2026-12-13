@@ -41,6 +41,8 @@ pub const LOAD_BUDGET_MS: i32 = 5000
 pub const DEFAULT_FAULT_LIMIT: i32 = 5
 /// `plugin-fault-window-seconds`'s default.
 pub const DEFAULT_FAULT_WINDOW_SECONDS: i32 = 60
+/// Reports retained per settlement, preferring faults over log-only calls.
+pub const MAX_STAGE_REPORTS: usize = 32
 /// Where fault reports go.
 pub const REPORTS_DIR: str = "crash-reports"
 
@@ -136,14 +138,18 @@ impl FaultWindow {
     /// Counts a fault at `now`, nanoseconds on a clock that only goes forward: the faults within
     /// the window, this one included.
     pub fn record(mut self, now: u64) -> usize {
+        self.expire(now)
+        self.times.push_last(now)
+        return self.times.len()
+    }
+
+    fn expire(mut self, now: u64) {
         while let first = self.times.first() {
-            if now - first < self.window_ns {
+            if now < first or now - first < self.window_ns {
                 break
             }
             _ = self.times.pop_first()
         }
-        self.times.push_last(now)
-        return self.times.len()
     }
 
     /// Whether `count` faults disable the plugin.
@@ -170,11 +176,25 @@ pub struct StageReport {
 }
 
 impl StageReport {
-    fn precedes(self, other: StageReport) -> bool {
+    pub fn precedes(self, other: StageReport) -> bool {
         if self.world != other.world { return self.world < other.world }
         if self.x != other.x { return self.x < other.x }
         return self.z <= other.z
     }
+}
+
+/// What settling a plugin's terrain calls came to: what its guard counted of them, how many
+/// faults its window took in, and the reports kept, their faults counted (CAL-1689).
+pub struct StageSettled {
+    pub heap_unavailable: bool = false
+    pub owner_trip: bool = false
+    pub calls: u64 = 0
+    pub faults: u64 = 0
+    pub hits: u64 = 0
+    pub micros: u64 = 0
+    pub nanos: u64 = 0
+    pub records: usize = 0
+    pub reports: List<StageReport> = []
 }
 
 struct StageTotals {
@@ -265,6 +285,12 @@ impl StageAccount {
         return (count, trip, defer_notice)
     }
 
+    fn latch_trip(self) {
+        var state = self.take()
+        state.tripped = true
+        self.put(state)
+    }
+
     pub fn batch(self, opening: bool) {
         var state = self.take()
         if opening {
@@ -323,7 +349,7 @@ impl StageAccount {
                 at -= 1
             }
             state.totals.reports.insert(at, report)
-            if state.totals.reports.len() > 32 {
+            if state.totals.reports.len() > MAX_STAGE_REPORTS {
                 var last = state.totals.reports.len() - 1
                 // Drop logs before faults, highest coordinate first. The one
                 // threshold crossing always keeps its original position.
@@ -361,6 +387,8 @@ pub struct Guard {
     pub stages: StageAccount? = none
     deferred_notice: Fault? = none
     window: FaultWindow
+    // Only providers sharing the input log's tick clock use this, for all of their callbacks.
+    input_ns: u64? = none
     tick_spent_ns: u64 = 0
     epoch: Instant
 }
@@ -383,6 +411,18 @@ fn record_load(at: u64, status: i32) -> bool {
 }
 
 impl Guard {
+    pub fn fault_limit(self) -> usize {
+        return self.window.limit
+    }
+
+    pub fn input_time(mut self, now: u64) {
+        self.input_ns = some(now.max(self.input_ns ?? 0))
+    }
+
+    fn fault_time(self) -> u64 {
+        return self.input_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
+    }
+
     pub fn share_stages(mut self) -> StageAccount {
         if let stages = self.stages { return stages.copy() }
         let account = StageAccount { state: Shared(Receiver<StageState>()), epoch: self.epoch }
@@ -391,13 +431,13 @@ impl Guard {
         return account
     }
 
-    pub fn stage_reports(mut self, final_drain: bool) -> (List<StageReport>, Fault?, bool) {
-        let account = self.stages.copy() else return ([], none, false)
+    fn take_stage(mut self, final_drain: bool) -> (StageTotals, bool)? {
+        let account = self.stages.copy() else return none
         var state = account.take()
         // Neither a tick nor a notice poll defines a batch boundary.
         if state.batches != 0 and not final_drain and not state.disabled {
             account.put(state)
-            return ([], none, false)
+            return none
         }
         let totals = state.totals
         state.totals = StageTotals {}
@@ -409,17 +449,117 @@ impl Guard {
         self.budget_hits += totals.hits
         self.busy_micros += totals.micros
         self.busy_ns += totals.nanos
-        let notice = self.deferred_notice.take()
-        if disable {
-            self.disable()
-            if let held = notice {
-                var f = held
-                f.disabled = true
-                f.deferred = false
-                return (totals.reports, some(f), totals.heap_unavailable)
+        return some((totals, disable))
+    }
+
+    pub fn stage_reports(mut self, final_drain: bool) -> (List<StageReport>, Fault?, bool) {
+        let (totals, disable) = self.take_stage(final_drain) else return ([], none, false)
+        if disable { self.disable() }
+        let notice = self.take_deferred_notice()
+        return (totals.reports, notice, totals.heap_unavailable)
+    }
+
+    pub fn take_deferred_notice(mut self) -> Fault? {
+        let held = self.deferred_notice.take() else return none
+        var f = held
+        f.disabled = self.disabled
+        f.deferred = false
+        return some(f)
+    }
+
+    /// Taped calls use the tick clock and settle in report order. Untaped calls
+    /// keep their original shared window and crossing in `stage_reports`.
+    pub fn stage_settle(mut self, final_drain: bool) -> StageSettled {
+        let (batch, owner_trip) = self.take_stage(final_drain) else return StageSettled {}
+        if owner_trip { self.disable() }
+        var totals = batch
+        var records: usize = 0
+        if totals.faults != 0 {
+            let now = self.fault_time()
+            var remaining = totals.faults
+            var retained = 0usize
+            for report in totals.reports { if report.fault != none { retained += 1 } }
+            for report in mut totals.reports {
+                if let fault = mut report.fault {
+                    retained -= 1
+                    fault.disabled = false
+                    fault.count = self.window.times.len()
+                    // Fold overflow into the last retained fault. Never grow
+                    // the window beyond the configured disable threshold.
+                    while remaining != 0 and not self.disabled {
+                        remaining -= 1
+                        fault.count = self.window.record(now)
+                        records += 1
+                        if self.window.trips(fault.count) {
+                            fault.disabled = true
+                            self.disable()
+                            if let account = self.stages { account.close() }
+                        }
+                        if retained != 0 { break }
+                    }
+                }
             }
         }
-        return (totals.reports, notice, totals.heap_unavailable)
+        return StageSettled { heap_unavailable: totals.heap_unavailable, owner_trip: owner_trip, calls: totals.calls, faults: totals.faults, hits: totals.hits, micros: totals.micros, nanos: totals.nanos, records: records, reports: totals.reports }
+    }
+
+    /// Checks the counters and the exact decision `stage_settle` would make without touching
+    /// the guard. Only the last retained fault can stand for more than one call.
+    pub fn accepts_stage(self, stage: StageSettled) -> bool {
+        if stage.calls > u64.MAX - self.calls or stage.faults > u64.MAX - self.faults or stage.hits > u64.MAX - self.budget_hits or stage.micros > u64.MAX - self.busy_micros or stage.nanos > u64.MAX - self.busy_ns {
+            return false
+        }
+        if stage.owner_trip != (self.deferred_notice != none) { return false }
+        let closed = self.disabled or stage.owner_trip
+        var window = self.window.copy()
+        if not closed and stage.faults != 0 {
+            window.expire(self.input_ns ?? 0)
+        }
+        let before = window.times.len()
+        let allowed = if closed { 0usize } else { window.limit - before }
+        if u64(stage.records) != stage.faults.min(u64(allowed)) { return false }
+        var left = stage.faults.min(u64(MAX_STAGE_REPORTS))
+        var counted = 0usize
+        for report in stage.reports {
+            if let fault = report.fault {
+                if left == 0 { return false }
+                left -= 1
+                let previous = counted
+                counted = if left == 0 { stage.records } else { (counted + 1).min(stage.records) }
+                let trips = counted > previous and before + counted == window.limit
+                if fault.count != before + counted or fault.disabled != trips { return false }
+            }
+        }
+        return left == 0
+    }
+
+    /// Applies a validated settlement on the same tick clock as ordinary callbacks.
+    pub fn replay_stage(mut self, settled: StageSettled) {
+        if settled.owner_trip {
+            self.disable()
+            if let account = self.stages { account.close() }
+        }
+        self.calls += settled.calls
+        self.faults += settled.faults
+        self.budget_hits += settled.hits
+        self.busy_micros += settled.micros
+        self.busy_ns += settled.nanos
+        if settled.records != 0 {
+            let now = self.input_ns ?? 0
+            for _ in 0usize..settled.records {
+                _ = self.window.record(now)
+            }
+        }
+        for report in settled.reports {
+            if let fault = report.fault {
+                if fault.disabled and not self.disabled {
+                    self.disable()
+                    if let account = self.stages {
+                        account.close()
+                    }
+                }
+            }
+        }
     }
 
     /// Copy only the frozen load handles, never the global heap or tick accounting.
@@ -608,11 +748,21 @@ impl Guard {
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
-        let (count, trip, deferred) = if let account = self.stages {
-            account.fault(self.worker_setter != 0)
+        let (count, trip, deferred) = if self.input_ns != none and self.worker_setter != 0 {
+            // The recording owner counts these when the whole batch settles.
+            (0usize, false, false)
+        } else if self.input_ns == none and self.stages != none {
+            self.stages!.fault(self.worker_setter != 0)
+        } else if self.deferred_notice != none {
+            (self.window.times.len(), false, false)
         } else {
-            let n = self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch))
-            (n, self.window.trips(n), false)
+            let n = self.window.record(self.fault_time())
+            let crossed = self.window.trips(n)
+            // Replay has no worker batches. Both sides wait for the first recorded
+            // settlement of this provider, which cannot precede its last open batch.
+            let hold = crossed and self.stages != none
+            if hold { self.stages!.latch_trip() }
+            (n, crossed, hold)
         }
         let disabled = trip and not deferred
         if disabled and (self.stages == none or self.worker_setter == 0) {
