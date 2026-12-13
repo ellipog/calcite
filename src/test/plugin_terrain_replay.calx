@@ -11,7 +11,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import protocol.wire.{Writer}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded}
 import server.level.{Level}
 import server.link.{Input, Link}
 import server.log.{Entry}
@@ -23,6 +23,7 @@ import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
 import test.plugin_terrain_jobs.{Builds, child_builds, in_child, provider, run_child}
+import test.refs_saved_staged.{decorated_text, references_text}
 import world.biome_palette.{BiomeContainer}
 import world.chunk.{BlockStates, Chunk, Section}
 import world.flat.{FlatWorld}
@@ -187,9 +188,9 @@ impl TerrainProvider for Ordered {
     }
 }
 
-// Hold the first worker inside the provider until its owner has withdrawn the request.
+// Hold the requested terrain until its owner has withdrawn the request.
 struct Paused {
-    first: Shared<Receiver<bool>>
+    pos: ChunkPos
     started: Shared<Receiver<bool>>
     resume: Shared<Receiver<bool>>
 }
@@ -200,31 +201,32 @@ impl TerrainProvider for Paused {
     fn active(self) -> bool { return true }
 
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
-        var once = self.first.value.share()
-        if once.next() != none {
+        if x == self.pos.x and z == self.pos.z {
             var ready = self.started.value.sender()
             ready.send(true)
             var gate = self.resume.value.share()
             assert(unsafe { gate.wait_for(30000000000u64) } == some(true), "worker not released")
+        }
+        // Give the mineshafts solid ground to carve into.
+        for y in -64..64 {
+            for cz in 0..16 {
+                for cx in 0..16 {
+                    _ = chunk.set_block(states, cx, y, cz, 1)
+                }
+            }
         }
         _ = chunk.set_block(states, 0, 304, 0, u32.wrap(2 + ((x + z) & 1)))
         return some(String("ridge"))
     }
 }
 
-fn withdrawn(world: World, dir: String) {
-    make_dir_all(dir.copy())!
-    let net = Net.new()!
-    var jobs = ChunkJobs.new(dir, world.ctx.copy(), some(world.setup.copy()), net.waker()!, 1, false)
-    let first = Receiver<bool>()
-    var once = first.sender()
-    once.send(true)
+fn withdraw(jobs: mut ChunkJobs, net: Net, pos: ChunkPos) {
     var started = Receiver<bool>()
     let keep = started.sender()
     let gate = Receiver<bool>()
     var resume = gate.sender()
-    jobs.bind_terrain(TerrainHook.new(Paused { first: Shared(first), started: Shared(started.share()), resume: Shared(gate) }), true)
-    let pos = ChunkPos { x: 0, z: 0 }
+    jobs.bind_terrain(TerrainHook.new(Paused { pos: pos, started: Shared(started.share()), resume: Shared(gate) }), true)
+    jobs.init_only(pos, INIT_WANT)
     jobs.ask_chunk(pos)
     assert(unsafe { started.wait_for(30000000000u64) } == some(true), "no worker entered the provider")
     _ = keep
@@ -232,16 +234,16 @@ fn withdrawn(world: World, dir: String) {
     resume.send(true)
     var events = List<Event>()
     let start = unsafe { Instant.now() }
-    loop {
+    var dropped = false
+    // Wait for the generator to settle and its park to reach IO, not just for the drop.
+    while not dropped or not jobs.scan_starts(pos).stored {
         assert(unsafe { Instant.now() }.nanos_since(start) < 120000000000, "withdrawal stalled")
         net.poll(50, mut events)
         var pending = jobs.take_done()
         while let done = pending.pop_first() {
             match done {
-                Done.Withdrawn(_, _, _) => jobs.close(),
+                Done.Withdrawn(_, _, _) => dropped = true,
                 Done.Terrain(_, _) | Done.Decorated(_, _, _, _) | Done.Chunk(_, _, _, _, _) => panic("withdrawn terrain reached the log"),
-                Done.Drained => jobs.close_io(),
-                Done.Closed(_) => return,
                 Done.Logged(e) => panic("withdrawal failed: {e}"),
                 _ => {},
             }
@@ -268,17 +270,19 @@ struct Recording {
     ticks: u64
     seen: Effects
     chunks: Map<i64, Chunk>
+    details: Map<i64, (String, String)>
     arrivals: List<(u64, i64)>
 }
 
 // Records `waves` of chunks asked of `workers` chunk workers, one wave after another, with what
 // the workers hand back recorded as `Network.dimension_read` records it and a tick of the loop
 // after each poll.
-fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, path: String, workers: i32, waves: List<List<ChunkPos>>, ordered: bool, saved: bool) -> Recording {
+fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, path: String, workers: i32, waves: List<List<ChunkPos>>, ordered: bool, saved: bool, park: bool = false) -> Recording {
     var link = Link.record(Net.new()!)
     var ticks = 0u64
     var seen = Effects {}
     var chunks = Map<i64, Chunk>()
+    var details = Map<i64, (String, String)>()
     var arrivals = List<(u64, i64)>()
     var wave = 0
     for asks in waves {
@@ -288,6 +292,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
         let net = Net.new()!
         var jobs = ChunkJobs.new(dir, world.ctx.copy(), some(world.setup.copy()), net.waker()!, workers, false)
         jobs.hand_back_looks()
+        if park { withdraw(mut jobs, net, asks[0]) }
         var signal = Receiver<bool>()
         let keep = signal.sender()
         let waits = ordered and hook != none
@@ -331,6 +336,10 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
                         link.chunk_read(0, pos, io, bytes)
                         arrivals.push((ticks, pos.pack()))
                         chunks.insert(key(pos.x, pos.z), s.chunk.value.copy())
+                        if world.setup.structures {
+                            let rest = s.rest!.unpack()
+                            details.insert(pos.pack(), (references_text(rest), decorated_text(rest)))
+                        }
                         received += 1
                         if received == asks.len() { jobs.close() }
                     },
@@ -346,12 +355,13 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     }
     // The last batch settles at the next tick.
     tick(mut link, mut host, mut ticks, mut seen)
-    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, arrivals: arrivals }
+    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, details: details, arrivals: arrivals }
 }
 
 struct Replayed {
     seen: Effects
     chunks: Map<i64, Chunk>
+    details: Map<i64, (String, String)>
     arrivals: List<(u64, i64)>
     stopped: String?
     // Each terrain record's chunk and what made it, in the log's order.
@@ -378,6 +388,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
     var seen = Effects {}
     var terrain = List<String>()
     var chunks = Map<i64, Chunk>()
+    var details = Map<i64, (String, String)>()
     var arrivals = List<(u64, i64)>()
     while let input = link.next_input() {
         match input {
@@ -397,6 +408,10 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
                 if let Loaded.Saved(s) = loaded {
                     arrivals.push((ticks, pos.pack()))
                     chunks.insert(pos.pack(), s.chunk.value.copy())
+                    if world.setup.structures {
+                        let rest = s.rest!.unpack()
+                        details.insert(pos.pack(), (references_text(rest), decorated_text(rest)))
+                    }
                 } else {
                     link.diverged("no chunk at {pos.x}, {pos.z}")
                     continue
@@ -431,7 +446,7 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
         }
     }
     if arrivals.len() != asks.len() { link.diverged(String("missing chunk arrival")) }
-    return Replayed { seen: seen, chunks: chunks, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain() }
+    return Replayed { seen: seen, chunks: chunks, details: details, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain() }
 }
 
 // The replay went as the recording did: the same effects at the same ticks, every record taken,
@@ -445,7 +460,36 @@ fn matches(rec: Recording, back: Replayed, asks: List<ChunkPos>, what: str) {
     for p in asks {
         let a = rec.chunks.find(key(p.x, p.z)) else panic("{what}: no chunk {p.x}, {p.z} recorded")
         let b = back.chunks.find(key(p.x, p.z)) else panic("{what}: no chunk {p.x}, {p.z} replayed")
+        if let (refs, entities) = rec.details.find(p.pack()) {
+            let (got, placed) = back.details.find(p.pack()) else panic("{what}: missing chunk details")
+            assert(got == refs, "{what}: references {got} instead of {refs}")
+            assert(placed == entities, "{what}: entities differ")
+        }
         same(a, b, "{what}, chunk {p.x}, {p.z}")
+    }
+}
+
+// Reading this chunk's saved mineshafts back changes their order (refs_saved_staged).
+// The same terrain is a genuine save for a new generator, but not for the one that parked it.
+fn withdrawn(world: World, dir: String) {
+    var w = world.copy()
+    w.setup.seed = 20261103
+    w.setup.structures = true
+    let pos = ChunkPos { x: 3, z: -3 }
+    let asks: List<ChunkPos> = [pos]
+    var host = PluginHost.empty()
+    for workers in [1, 3] {
+        let path = "{dir}/{workers}"
+        let parked = record_waves(w, mut host, none, path, workers, [asks.copy()], false, false, true)
+        let back = replay_log(w, parked.log, mut host, some([String("ridge")]), asks)
+        matches(parked, back, asks, "re-request after parking")
+        assert(parked.chunks[pos.pack()].block(0, 304, 0) == 2, "lost the parked provider block")
+        assert(not back.terrain.contains("3 -3 ridge"), "unused terrain reached the tape")
+        let hook = TerrainHook.new(Paused { pos: pos, started: Shared(Receiver<bool>()), resume: Shared(Receiver<bool>()) })
+        let saved = record_waves(w, mut host, some(hook), path, workers, [asks.copy()], false, false)
+        let control = replay_log(w, saved.log, mut host, some([String("ridge")]), asks)
+        matches(saved, control, asks, "saved before the run")
+        assert(parked.details[pos.pack()].0 != saved.details[pos.pack()].0, "saved mineshafts did not change order")
     }
 }
 

@@ -56,7 +56,7 @@ import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode_cached, unpack_cut_into}
-import storage.regions.{ChunkRead, RegionStorage, StartsScan, read_root_cut, unpack_root}
+import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag, read_root_cut, unpack_root}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -3057,6 +3057,21 @@ fn references_in(structures: Tag) -> Tag? {
     return some(t.copy())
 }
 
+// A look that replaces an unused terrain record must carry the terrain, but not the
+// references the generator ignores on its own park. Only change the log's copy: a new
+// server reading the same save really does read its references back (CAL-1334).
+fn parked_look(pos: ChunkPos, stored: mut Stored) {
+    var lines = List<Entry>()
+    let ok(some(Tag.Compound(fields))) = unpack_root(pos, stored, mut lines) else return
+    var root = fields
+    if let Tag.Compound(structures) = mut root.find("structures") {
+        _ = structures.remove("References")
+    }
+    let bytes = encode_tag(Tag.Compound(root), Compression.Deflate)
+    let length = i64.wrap(bytes.len())
+    stored = Stored { sectors: bytes, length: length, external: External.None }
+}
+
 /// The chunk at `pos`, which the server holds whole, with `rest`, as its region file holds it:
 /// with `light`, the engine's, as a packet has it, its light on where `light_on` (CAL-855), or as
 /// the generator finished it, unlit, if it's `none`, saved at the game time `last_update` with
@@ -4155,6 +4170,7 @@ impl GenOut {
                 // so the server logs it as it's handed the look and a replay's as it takes the look
                 // in, and not with whichever chunk's handed back next (CAL-1262).
                 var lines = List<Entry>()
+                var look_read = read
                 if let g = s.sched.take() {
                     var sched = g
                     let before = sched.problems.len()
@@ -4167,9 +4183,15 @@ impl GenOut {
                     if is_full {
                         _ = s.own_terrain.remove(pk)
                         _ = s.own_parked.remove(pk)
+                    } else if s.own_parked.contains(pk) {
+                        if recorded and s.own_terrain.contains(pk) and refs != none {
+                            if let stored = mut look_read {
+                                parked_look(ChunkPos { x: x, z: z }, mut stored)
+                            }
+                        }
                     } else {
                         // Not one this run's generator parked, carried on as from memory (CAL-1334).
-                        sched.saved_refs(x, z, if s.own_parked.contains(pk) { none } else { refs })
+                        sched.saved_refs(x, z, refs)
                     }
                     if recorded {
                         for i in before..sched.problems.len() {
@@ -4180,7 +4202,7 @@ impl GenOut {
                     s.sched = some(sched)
                 }
                 if recorded {
-                    self.done.send(Done.Look(ChunkPos { x: x, z: z }, read, lines))
+                    self.done.send(Done.Look(ChunkPos { x: x, z: z }, look_read, lines))
                     self.waker.wake()
                 }
             },
