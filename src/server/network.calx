@@ -199,7 +199,7 @@ import world.arrow.{ALLOWED, Arrow, ArrowAttack, ArrowHit, BlockStruck, CREATIVE
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.explosion.{Calculator, Cause, Explosion, Rays, blow_block, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places, trace_rays}
+import world.explosion.{Blown, Calculator, Cause, Explosion, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
@@ -262,7 +262,7 @@ import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
 import world.lent_world.{LentWorld}
 import world.containers.{chest_connected_pos}
-import worldgen.generator.{GenTime, setup_data, start_template_service}
+import worldgen.generator.{GenTime, TerrainHook, setup_data, start_template_service}
 import worldgen.debug_gen.{MOB_BABY_Y, MOB_Y, debug_entity_index}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
@@ -4196,6 +4196,8 @@ pub struct Network {
     // `entity_travel` (D578, CAL-527).
     portal_known_of: List<PortalKnown> = List<PortalKnown>()
     movement: MovementStates? = none
+    cached_watery: List<i32>? = none
+    cached_tnt_block: (u32, Tag)? = none
     item_facts: BodyFacts? = none
     living_facts: LivingFacts? = none
     // The living facts as they were made, never lent out, which an enchantment's mob effect is
@@ -5135,7 +5137,7 @@ impl Network {
             self.broadcast_changes(d)
         }
         // Handed to the saver as one, so it writes them in one go (CAL-909).
-        if let d = mut self.driver { d.host.prepare_unload() }
+        self.stop_plugins(true)
         if let held = self.saving.take() {
             var saving = held
             saving.hold()
@@ -5263,6 +5265,7 @@ impl Network {
     pub fn unseal_world(mut self) {
         if let d = mut self.driver { d.host.resume_services() }
         for d in self.all_levels() {
+            _ = self.levels[d].pause_terrain(false)
             self.levels[d].unseal_saves()
             var es = self.take_entities(d)
             if let held = es.jobs.take() {
@@ -6793,7 +6796,22 @@ impl Network {
                 if let made = context {
                     match self.link.waker() {
                         ok(waker) => {
+                            var terrain: Shared<TerrainHook>? = none
+                            if let driver = mut self.driver {
+                                if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
+                                    terrain = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+                                    // A uniform flat level normally needs only its placer.
+                                    // A selected replacement makes those chunks vary too.
+                                    if terrain != none and self.world.dims[d].gen == none {
+                                        var flat = setup
+                                        flat.structures = self.structures_on
+                                        self.world.dims[d].gen = some(flat)
+                                        self.world.dims[d].flat_spawn = none
+                                    }
+                                }
+                            }
                             var j = ChunkJobs.new(regions[d].copy(), made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers, self.world.settings.sync_chunk_writes)
+                            if let hook = terrain { j.bind_terrain(hook) }
                             if let path = self.world.settings.stage_times {
                                 j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
                             }
@@ -7702,7 +7720,7 @@ impl Network {
             return
         }
         self.halted = true
-        if let d = mut self.driver { d.host.shutdown() }
+        self.stop_plugins(false)
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))
@@ -9466,6 +9484,11 @@ impl Network {
                 return false
             },
         }
+    }
+
+    /// Monotonic identifier of the current sprint (`0` before any sprint has started).
+    pub fn sprint_gen(self) -> u64 {
+        return self.tick_rate.sprint_gen
     }
 
     /// `endTickWork` at `now`, after a sprint's tick (CAL-360).
@@ -12760,6 +12783,11 @@ impl Network {
             }
         }
         var lf_opt = self.living_facts.take()
+        let has_players = not self.level_slots(d).is_empty()
+        var last_cx: i32 = 0
+        var last_cz: i32 = 0
+        var last_ticking = false
+        var has_last_chunk = false
         var out = List<Sent>()
         for (id, player) in order {
             if player {
@@ -12866,7 +12894,16 @@ impl Network {
                     idle = true
                 }
                 if not idle {
-                    let ticking = self.levels[d].entity_ticking(ChunkPos { x: ox, z: oz })
+                    let ticking = if has_last_chunk and ox == last_cx and oz == last_cz {
+                        last_ticking
+                    } else {
+                        let t = self.levels[d].entity_ticking(ChunkPos { x: ox, z: oz })
+                        last_cx = ox
+                        last_cz = oz
+                        last_ticking = t
+                        has_last_chunk = true
+                        t
+                    }
                     if not tr_sec_changed and not ticking {
                         if let (_, _, _, dirty) = es.list.track_state(id) {
                             if not dirty {
@@ -12876,13 +12913,23 @@ impl Network {
                     }
                     if not idle {
                         kind = es.list.entity_kind(id)
-                        if kind == 3u8 or kind == 4u8 {
+                        if kind == 11u8 {
+                            let (did, pk) = es.list.track_tnt_send(id, mut es.trackers[id], ticking, has_players, mut out)
+                            if did {
+                                handled = true
+                                packed_dirty = pk
+                                if has_players and not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
+                                    has_viewers = true
+                                    seen_by = es.trackers[id].seen_by.copy()
+                                }
+                            }
+                        } else if kind == 3u8 or kind == 4u8 {
                             let (did, pk, at) = es.list.track_living_send(id, mut es.trackers[id], lf_opt, ticking, mut out)
                             if did {
                                 handled = true
                                 packed_dirty = pk
                                 attrs_dirty = at
-                                if not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
+                                if has_players and not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
                                     has_viewers = true
                                     seen_by = es.trackers[id].seen_by.copy()
                                 }
@@ -12890,7 +12937,7 @@ impl Network {
                         } else if kind == 1u8 {
                             if es.list.track_item_send(id, mut es.trackers[id], ticking, mut out) {
                                 handled = true
-                                if not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
+                                if has_players and not out.is_empty() and not es.trackers[id].seen_by.is_empty() {
                                     has_viewers = true
                                     seen_by = es.trackers[id].seen_by.copy()
                                 }
@@ -14628,6 +14675,9 @@ impl Network {
     // played, `SoundEvent.getRange` of a volume of 1 or less (CAL-125); and particles to those
     // whose block's middle is within 32, as `ServerLevel.sendParticles` sends them (CAL-143).
     fn send_level_events(mut self, d: usize) {
+        if not self.levels[d].has_events() {
+            return
+        }
         let heard = self.levels[d].take_heard()
         self.send_heard(d, heard)
     }
@@ -17085,6 +17135,70 @@ impl Network {
         return out
     }
 
+    pub fn level_exp_epoch(self, d: usize) -> u64 {
+        return self.levels[d].exp_epoch()
+    }
+
+    pub fn level_exp_all_air_replays(self, d: usize) -> u64 {
+        return self.levels[d].exp_all_air_replays()
+    }
+
+    pub fn level_block_edit_count(self, d: usize) -> u64 {
+        return self.levels[d].block_edit_count()
+    }
+
+    pub fn tnt_item_snapshot(self, d: usize) -> (String, i32, i32) {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.tnt_item_snapshot()
+            }
+        }
+        return (String(), 0, 0)
+    }
+
+    pub fn tnt_velocity(self, d: usize, id: i32) -> (f64, f64, f64)? {
+        if d < self.entities.len() {
+            if let es = self.entities[d] {
+                return es.list.tnt_velocity(id)
+            }
+        }
+        return none
+    }
+
+    pub fn block_box_snapshot(self, d: usize, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> (String, i32, i32) {
+        var out = String()
+        var non_air = 0
+        var tnt = 0
+        if d < self.levels.len() {
+            var tnt_block: u32? = none
+            if let sh = self.levels[d].shared_env() {
+                tnt_block = match sh.value.facts.named_block(String("tnt")) {
+                    ok(b) => some(b),
+                    err(_) => none,
+                }
+            }
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    for x in x0..=x1 {
+                        let st = self.levels[d].spawn_state(x, y, z)
+                        if st != 0u32 {
+                            non_air += 1
+                            out.push_str("{x},{y},{z}={st};")
+                            if let tb = tnt_block {
+                                if let sh = self.levels[d].shared_env() {
+                                    if sh.value.facts.block(st) == tb {
+                                        tnt += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (out, non_air, tnt)
+    }
+
     fn placed_players(self, leaving: usize? = none) -> List<Placed> {
         var placed = List<Placed>()
         for i in 0..self.connections.len() {
@@ -18488,6 +18602,20 @@ impl Network {
         var h = hooks
         h.freeze()
         self.net_hooks = h
+    }
+
+    // Fence queued work as well as running callbacks before revocation. A
+    // worker falling back after revocation could park permanent vanilla data.
+    fn stop_plugins(mut self, handoff: bool) {
+        if self.driver == none { return }
+        var fences = List<Receiver<bool>>()
+        for level in mut self.levels {
+            if let fence = level.pause_terrain(true) { fences.push(fence) }
+        }
+        for fence in mut fences { _ = fence.wait() }
+        if let driver = mut self.driver {
+            if handoff { driver.host.prepare_unload() } else { driver.host.shutdown() }
+        }
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
@@ -26786,24 +26914,106 @@ impl Network {
         var drops = self.levels[d].drop_stack_heard()
         let heard = self.levels[d].take_heard()
         var sent = 0usize
+        var held_es: LevelEntities? = none
         while let (dropped, before) = drops.pop() {
-            while sent < before and sent < heard.len() {
-                self.send_heard(d, [heard[sent].copy()])
-                sent += 1
+            if sent < before and sent < heard.len() {
+                if let es = held_es.take() {
+                    self.put_entities(d, es)
+                }
+                while sent < before and sent < heard.len() {
+                    self.send_heard(d, [heard[sent].copy()])
+                    sent += 1
+                }
             }
-            let immediate = heard_at_once(dropped)
-            let spill = is_spill(dropped)
-            _ = self.make_drop(d, dropped, none)
-            if spill and not drops.is_empty() {
-                self.continue_spill(d, mut drops, before)
+            match dropped {
+                Dropped.Tnt(p) => {
+                    if p.fuse != none {
+                        let got = match self.cached_tnt_block {
+                            some((s, t)) => some((s, t.copy())),
+                            none => {
+                                let fetched = self.tnt_block(d)
+                                if self.items != none {
+                                    if let (s, t) = fetched {
+                                        self.cached_tnt_block = some((s, t.copy()))
+                                    }
+                                }
+                                fetched
+                            },
+                        }
+                        if let (state, block) = got {
+                            let id = self.take_entity_id()
+                            let seed = self.entity_seed(id)
+                            var t = PrimedTnt.primed(id, seed, p.x, p.y, p.z, p.turn, p.owner, state, block)
+                            if let fuse = p.fuse {
+                                t.set_fuse(fuse)
+                            }
+                            if held_es == none {
+                                held_es = some(self.take_entities(d))
+                            }
+                            var es = held_es.take()!
+                            let uuid = t.body.uuid
+                            if es.list.id_with_uuid(uuid) != none or self.player_uuid_loaded(d, uuid) {
+                                self.warn_duplicate_uuid("PrimedTnt", t.body)
+                            } else {
+                                self.register_tnt(mut es, d, t, none)
+                            }
+                            held_es = some(es)
+                        }
+                        continue
+                    }
+                    if let es = held_es.take() {
+                        self.put_entities(d, es)
+                    }
+                    _ = self.make_drop(d, Dropped.Tnt(p), none)
+                    self.send_level_events(d)
+                },
+                Dropped.Item(x, y, z, stack) => {
+                    var is_broken = false
+                    if let items = self.items {
+                        if broken(stack.copy(), items) {
+                            is_broken = true
+                        }
+                    }
+                    if not is_broken {
+                        let id = self.take_entity_id()
+                        let seed = self.entity_seed(id)
+                        var e = ItemEntity.new(id, seed, x, y, z, stack)
+                        e.pickup_delay = 10
+                        if held_es == none {
+                            held_es = some(self.take_entities(d))
+                        }
+                        var es = held_es.take()!
+                        let uuid = e.body.uuid
+                        if es.list.id_with_uuid(uuid) != none or self.player_uuid_loaded(d, uuid) {
+                            self.warn_duplicate_uuid("ItemEntity", e.body)
+                        } else {
+                            self.register_item(mut es, d, e, none)
+                        }
+                        held_es = some(es)
+                    }
+                },
+                other => {
+                    if let es = held_es.take() {
+                        self.put_entities(d, es)
+                    }
+                    let immediate = heard_at_once(other)
+                    let spill = is_spill(other)
+                    _ = self.make_drop(d, other, none)
+                    if spill and not drops.is_empty() {
+                        self.continue_spill(d, mut drops, before)
+                    }
+                    if immediate {
+                        // Its sound, `TntBlock.prime`'s, right after it's added, before what was heard
+                        // after it was primed, a dispenser's click and smoke (CAL-378); and a sulfur
+                        // cube's a dispenser fed, lit or sheared, `equipItem`'s, `primeTime`'s and
+                        // `shear`'s, before the dispenser's too (CAL-402).
+                        self.send_level_events(d)
+                    }
+                },
             }
-            if immediate {
-                // Its sound, `TntBlock.prime`'s, right after it's added, before what was heard
-                // after it was primed, a dispenser's click and smoke (CAL-378); and a sulfur
-                // cube's a dispenser fed, lit or sheared, `equipItem`'s, `primeTime`'s and
-                // `shear`'s, before the dispenser's too (CAL-402).
-                self.send_level_events(d)
-            }
+        }
+        if let es = held_es.take() {
+            self.put_entities(d, es)
         }
         var rest = List<Heard>()
         while sent < heard.len() {
@@ -48588,68 +48798,117 @@ impl Network {
         // it's full (CAL-699); where it can't be, the rest read it as air, which is said.
         var rays = Rays()
         loop {
-            let waiting = trace_rays(f, mut self.levels[d], e, mut rays, false) else break
+            let waiting = self.levels[d].trace_rays_fast_compact(f, e, mut rays, false) else break
             if not self.read_now(d, waiting) {
                 _ = trace_rays(f, mut self.levels[d], e, mut rays, true)
                 break
             }
         }
-        var places = rays.places()
+        var pending = self.levels[d].exp_take_pending(mut rays)
+        let place_count = pending.place_count
         self.blast_entities(d, f, e, source)
         // Refresh cat/minecart snapshots after `blast_entities` may have killed or blasted sitting
         // cats or minecarts before `blow_block` notifies comparators (CAL-1472).
         self.refresh_entity_place(d)
         if e.interacts() {
-            self.sequences_to(d)
-            // What a creaking heart's creaking dies of (CAL-412).
-            self.levels[d].blast_damage = some(source)
-            // `interactWithBlocks`, each block in turn; a beehive's bees let out made as they
-            // come, `addFreshEntity`, and the bees about it angered, `angerNearbyBees`, before the
-            // next (CAL-503).
-            var blasted = e.copy()
-            blasted.frees_bees = self.blast_frees_bees(d, e)
-            shuffle_places(mut self.levels[d], mut places)
-            // What it came from lent the level as what the blocks' drops read as `THIS_ENTITY`,
-            // `getDirectSourceEntity`, with what their tables ask of it (CAL-678).
-            if let id = e.source {
-                var tables = List<Tag>()
-                for p in places {
-                    let state = self.levels[d].state_here(p.x, p.y, p.z) ?? 0
-                    for t in self.drop_tables(d, state, p.x, p.y, p.z) {
-                        if not tables.contains(t) {
-                            tables.push(t.copy())
+            if pending.all_air and self.levels[d].block_edit_count() == pending.edits_before and self.levels[d].exp_pending_chunks_resident(pending) {
+                self.levels[d].advance_shuffle_rng_fast(place_count)
+            } else {
+                if pending.all_air {
+                    self.levels[d].note_exp_all_air_replay()
+                    pending.places = self.levels[d].exp_materialize_air(e, pending)
+                    pending.all_air = false
+                    pending.compact = false
+                }
+                let cache_intact = pending.compact and self.levels[d].exp_epoch() == pending.epoch
+                let edited = self.levels[d].block_edit_count() != pending.edits_before
+                let need_this = (not cache_intact) or pending.needs_this_entity or edited
+                self.sequences_to(d)
+                // What a creaking heart's creaking dies of (CAL-412).
+                let prev_blast_damage = self.levels[d].blast_damage
+                self.levels[d].blast_damage = some(source)
+                // `interactWithBlocks`, each block in turn; a beehive's bees let out made as they
+                // come, `addFreshEntity`, and the bees about it angered, `angerNearbyBees`, before the
+                // next (CAL-503).
+                var blasted = e.copy()
+                blasted.frees_bees = self.blast_frees_bees(d, e)
+                if pending.compact {
+                    self.levels[d].shuffle_u16_fast(mut pending.cells)
+                } else {
+                    self.levels[d].shuffle_places_fast(mut pending.places)
+                }
+                // What it came from lent the level as what the blocks' drops read as `THIS_ENTITY`,
+                // `getDirectSourceEntity`, with what their tables ask of it (CAL-678).
+                var lent_this = false
+                if e.source != none and need_this {
+                    let scan_places = pending.positions()
+                    let id = e.source!
+                    var tables = List<Tag>()
+                    var seen_states = List<u32>()
+                    let moving_piston = f.ids.moving_piston
+                    for p in scan_places {
+                        let state = if cache_intact and not edited {
+                            self.levels[d].explosion_cached_state(p.x, p.y, p.z) ?? 0
+                        } else {
+                            self.levels[d].state_here(p.x, p.y, p.z) ?? 0
+                        }
+                        if f.is_air(state) {
+                            continue
+                        }
+                        let has_be = f.has_block_entity(state)
+                        let is_mp = f.block(state) == moving_piston
+                        if not has_be and not is_mp {
+                            if seen_states.contains(state) {
+                                continue
+                            }
+                            seen_states.push(state)
+                        }
+                        for t in self.drop_tables(d, state, p.x, p.y, p.z) {
+                            if not tables.contains(t) {
+                                tables.push(t.copy())
+                            }
                         }
                     }
+                    self.lend_entity(d, id, tables)
+                    lent_this = true
+                } else {
+                    self.lend_loot(d)
                 }
-                self.lend_entity(d, id, tables)
-            } else {
-                self.lend_loot(d)
-            }
-            var b = none_blown()
-            // The world's maps lent for each block, for a container's loot rolled as it breaks
-            // (CAL-899).
-            let watery = self.watery_biomes()
-            // The navigations told of each block as it's broken, `sendBlockUpdated`, before the
-            // next, where its entities aren't out being ticked (CAL-753).
-            for p in places {
-                self.maps_to(d, watery)
-                let broke = blow_block(f, mut self.levels[d], blasted, p, mut b)
-                self.maps_back(d)
-                if broke {
-                    self.make_drops(d)
-                    self.anger_bees_about(d, p.x, p.y, p.z, none)
+                var b = none_blown()
+                let watery = match self.cached_watery {
+                    some(w) => w.copy(),
+                    none => {
+                        let w = self.watery_biomes()
+                        self.cached_watery = some(w.copy())
+                        w
+                    },
                 }
-                self.renavigate(d)
+                var last_ci: usize = 99
+                if pending.compact {
+                    var cursor: usize = 0
+                    while let (p, state) = self.levels[d].exp_next_pending_cell(f, pending, mut cursor, mut last_ci) {
+                        self.blow_with_maps(d, f, blasted, p, state, mut b, watery)
+                    }
+                } else {
+                    for p in pending.places {
+                        let state = self.levels[d].explosion_live_state(p.x, p.y, p.z, mut last_ci)
+                        if f.is_air(state) {
+                            continue
+                        }
+                        self.blow_with_maps(d, f, blasted, p, state, mut b, watery)
+                    }
+                }
+                if lent_this {
+                    self.take_back_entity(d)
+                }
+                pop_blown(mut self.levels[d], b)
+                self.levels[d].blast_damage = prev_blast_damage
             }
-            if e.source != none {
-                self.take_back_entity(d)
-            }
-            pop_blown(mut self.levels[d], b)
-            self.levels[d].blast_damage = none
         }
+        self.levels[d].clear_exp_cache()
         if e.fire {
             // Each fire too, `createFire`, as it's set (CAL-753).
-            for p in places {
+            for p in pending.places {
                 let lent_maps = self.maps_acquire(d)
                 set_fires(f, mut self.levels[d], [p])
                 self.maps_release(d, lent_maps)
@@ -48658,27 +48917,44 @@ impl Network {
         }
         self.make_drops(d)
         self.send_level_events(d)
-        let particle = blast_particle(look, e.small(), self.particle_id(if e.small() { look.small.copy() } else { look.large.copy() }))
-        var shown = List<BlastParticle>()
-        var index = 0usize
-        for (name, scaling, speed, weight) in look.blocks {
-            let option = if index < look.block_options.len() { look.block_options[index].copy() } else { List<u8>() }
-            index += 1
-            shown.push(BlastParticle { particle: Particle { id: self.particle_id(name.copy()), option: option }, scaling: scaling, speed: speed, weight: weight })
-        }
-        let sound = self.blast_sound(look)
-        let count = i32.wrap(places.len())
+        let count = i32.wrap(place_count)
         self.blast_count = count
-        for slot in self.level_slots(d) {
-            var con = self.connections[slot].take() else continue
-            let (dx, dy, dz) = (con.player.x - e.x, con.player.y - e.y, con.player.z - e.z)
-            if not con.player.removed and dx * dx + dy * dy + dz * dz < 4096.0 {
-                let explode_sound: SoundHolder? = if silent { none } else { some(sound.copy()) }
-                let packet = ClientboundExplode { center: Point { x: e.x, y: e.y, z: e.z }, radius: e.radius, block_count: count, particle: some(particle.copy()), sound: explode_sound, block_particles: shown.copy() }
-                self.send_explosion(mut con, packet)
+        let slots = self.level_slots(d)
+        if not slots.is_empty() {
+            let particle = blast_particle(look, e.small(), self.particle_id(if e.small() { look.small.copy() } else { look.large.copy() }))
+            var shown = List<BlastParticle>()
+            var index = 0usize
+            for (name, scaling, speed, weight) in look.blocks {
+                let option = if index < look.block_options.len() { look.block_options[index].copy() } else { List<u8>() }
+                index += 1
+                shown.push(BlastParticle { particle: Particle { id: self.particle_id(name.copy()), option: option }, scaling: scaling, speed: speed, weight: weight })
             }
-            self.connections[slot] = some(con)
+            let sound = self.blast_sound(look)
+            for slot in slots {
+                var con = self.connections[slot].take() else continue
+                let (dx, dy, dz) = (con.player.x - e.x, con.player.y - e.y, con.player.z - e.z)
+                if not con.player.removed and dx * dx + dy * dy + dz * dz < 4096.0 {
+                    let explode_sound: SoundHolder? = if silent { none } else { some(sound.copy()) }
+                    let packet = ClientboundExplode { center: Point { x: e.x, y: e.y, z: e.z }, radius: e.radius, block_count: count, particle: some(particle.copy()), sound: explode_sound, block_particles: shown.copy() }
+                    self.send_explosion(mut con, packet)
+                }
+                self.connections[slot] = some(con)
+            }
         }
+    }
+
+    // Even a simple block can break a neighbor outside the rays whose loot needs maps.
+    // Return only our loan before processing drops and notifying navigations (CAL-899, CAL-753).
+    fn blow_with_maps(mut self, d: usize, f: Facts, e: Explosion, p: BlockPos, state: u32, b: mut Blown, watery: List<i32>) {
+        let acquired = self.levels[d].map_loan == none
+        self.maps_to(d, watery)
+        let broke = blow_block_state(f, mut self.levels[d], e, p, state, mut b)
+        self.maps_release(d, acquired)
+        if broke {
+            self.make_drops(d)
+            self.anger_bees_about(d, p.x, p.y, p.z, none)
+        }
+        self.renavigate(d)
     }
 
     // `hurtEntities` of `e` in the level `d` (CAL-182), with `source`: nothing where its radius is
@@ -48706,8 +48982,8 @@ impl Network {
         var m = self.movement.take() else return
         var all = self.take_entities(d)
         var remote = Map<i32, ((i64, i64), Reached)>()
-        let ids = all.list.blast_targets(area, e.source ?? -1, resistance, mut remote)
-        for id in ids {
+        let cands = all.list.blast_candidates(area, e.source ?? -1, e.x, e.y, e.z, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote)
+        for r in cands {
             // `getSeenPercent`'s clips read a chunk that isn't full there and then, `getChunk`
             // waiting for it, `managedBlock`: where one's read, the entities and states are put
             // back for a main-thread pass, `read_now`, and the clips go again once it's full
@@ -48715,29 +48991,11 @@ impl Network {
             loop {
                 let before = self.levels[d].reads_waiting()
                 var got: Blasted? = none
-                if not remote.contains(id) and all.list.is_player(id) {
-                    let slot = self.player_slot(d, id) else break
+                if r.is_player {
+                    let slot = self.player_slot(d, r.id) else break
                     got = self.blasted_player(f, m, d, e, slot, area, resistance)
                 } else {
-                    // A warden digging or emerging ignores it, `ignoreExplosion` (CAL-207).
-                    if not remote.contains(id) and all.list.ignores_explosion(id) {
-                        break
-                    }
-                    let r = if let hit = remote.find(id) { some(hit.1) } else { all.list.reached(id, resistance) } else break
-                    // An item and an armor stand ignore what doesn't touch them, an invisible
-                    // armor stand all.
-                    if (r.kind == 1 or r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not e.affects_blocklike() {
-                        break
-                    }
-                    if r.kind == 4 and r.invisible {
-                        break
-                    }
-                    // What hangs on a block ignores one from something in water, TNT gone off in
-                    // it, `BlockAttachedEntity.ignoreExplosion` (CAL-1016).
-                    if (r.kind == 2048 or r.kind == HANGING) and e.source_wet {
-                        break
-                    }
-                    got = blasted_at(f, m, self.levels[d], e, r, r.flying)
+                    got = blasted_at_level(f, m, mut self.levels[d], e, r, r.flying)
                 }
                 let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
                     if let b = got {
@@ -48759,33 +49017,44 @@ impl Network {
             }
         }
         let parts = all.list.parts_reached(area, e.source ?? -1)
-        self.put_entities(d, all)
         var parts_blasted = List<(Blasted, (i32, (i64, i64))?)>()
-        for r in parts {
-            loop {
-                let before = self.levels[d].reads_waiting()
-                let got = blasted_at(f, m, self.levels[d], e, r, false)
-                let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
-                    if let b = got {
-                        parts_blasted.push((b, r.remote_dragon))
+        var kept_all: LevelEntities? = none
+        if parts.is_empty() {
+            kept_all = some(all)
+        } else {
+            self.put_entities(d, all)
+            for r in parts {
+                loop {
+                    let before = self.levels[d].reads_waiting()
+                    let got = blasted_at_level(f, m, mut self.levels[d], e, r, false)
+                    let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
+                        if let b = got {
+                            parts_blasted.push((b, r.remote_dragon))
+                        }
+                        break
                     }
-                    break
-                }
-                self.movement = some(m)
-                let loaded = self.seen_read_now(d, at, waiting)
-                m = self.movement.take() ?? panic("the movement states are taken already")
-                if not loaded {
-                    if let b = got {
-                        parts_blasted.push((b, r.remote_dragon))
+                    self.movement = some(m)
+                    let loaded = self.seen_read_now(d, at, waiting)
+                    m = self.movement.take() ?? panic("the movement states are taken already")
+                    if not loaded {
+                        if let b = got {
+                            parts_blasted.push((b, r.remote_dragon))
+                        }
+                        break
                     }
-                    break
                 }
             }
         }
         self.movement = some(m)
+        if blasted.is_empty() and parts_blasted.is_empty() {
+            if let es = kept_all.take() {
+                self.put_entities(d, es)
+            }
+            return
+        }
         // What it came from hurts only what its team allows, `doTeamsAllowDamage` (CAL-1370): none on
         // its team where that doesn't allow friendly fire, as a team is allied only to itself.
-        let teamed = self.take_entities(d)
+        let teamed = kept_all.take() ?? self.take_entities(d)
         if not remote.is_empty() or parts_blasted.any(|hit| hit.1 != none) {
             self.observe_mob_gear(d, d, teamed.list, source.cause)
         }
@@ -48798,22 +49067,52 @@ impl Network {
                 blasted[i].spared = self.entity_team_serial(teamed.list, blasted[i].id) == from_team
             }
         }
-        self.put_entities(d, teamed)
+        var taken: LevelEntities? = some(teamed)
+        let kb_mult = knockback_multiplier(e, false)
         for b in blasted {
             if let slot = b.slot {
+                if let es = taken.take() {
+                    self.put_entities(d, es)
+                }
                 self.blast_player(slot, e, source, b)
             } else if let hit = remote.find(b.id) {
-                if let es = mut self.entities[d] {
+                if let es = mut taken {
+                    es.list.mail(EntityMail.Area(b.id, hit.0, Box(AreaEffect.Blast(e.copy(), source, b, self.blast_source.copy()))))
+                } else if let es = mut self.entities[d] {
                     es.list.mail(EntityMail.Area(b.id, hit.0, Box(AreaEffect.Blast(e.copy(), source, b, self.blast_source.copy()))))
                 }
+            } else if b.kind == 1024 {
+                if taken == none {
+                    taken = some(self.take_entities(d))
+                }
+                let power = knockback_power(b.dist, b.exposure, kb_mult, b.resistance)
+                let (wx, wy, wz) = b.way
+                var pushed = false
+                if let es = mut taken {
+                    pushed = es.list.push_tnt_free_at(b.idx, b.id, wx * power, wy * power, wz * power)
+                }
+                if not pushed {
+                    var es = taken.take() ?? self.take_entities(d)
+                    es = self.blast_entity(es, d, e, source, b)
+                    taken = some(es)
+                }
             } else {
-                let es = self.take_entities(d)
-                let back = self.blast_entity(es, d, e, source, b)
-                self.put_entities(d, back)
+                var es = taken.take() ?? self.take_entities(d)
+                if b.kind == 1 {
+                    es = self.blast_entity(es, d, e, source, b)
+                    if es.list.has_riders() {
+                        self.put_entities(d, es)
+                    } else {
+                        taken = some(es)
+                    }
+                } else {
+                    es = self.blast_entity(es, d, e, source, b)
+                    self.put_entities(d, es)
+                }
             }
         }
         if not parts_blasted.is_empty() {
-            var later = self.take_entities(d)
+            var later = taken.take() ?? self.take_entities(d)
             for (b, dragon) in parts_blasted {
                 if let (id, uuid) = dragon {
                     later.list.mail(EntityMail.Area(id, uuid, Box(AreaEffect.Blast(e.copy(), source, b, self.blast_source.copy()))))
@@ -48822,6 +49121,8 @@ impl Network {
                 }
             }
             self.put_entities(d, later)
+        } else if let es = taken.take() {
+            self.put_entities(d, es)
         }
     }
 
@@ -48902,7 +49203,34 @@ impl Network {
             return all
         }
         if damages(e) and not b.spared {
-            all = self.blast_hurt(all, d, source, b.id, b.kind, damage_amount(e, b.dist_sqr, b.exposure))
+            if b.kind == 1 {
+                if not (source.mob_cause() and not self.world.mob_griefing) {
+                    let by = self.cause_source(d, all.list, source)
+                    var gone = false
+                    var events = List<((f64, f64, f64), EventSource)>()
+                    var spills = List<((f64, f64, f64), List<Tag>)>()
+                    if let lf = self.living_facts {
+                        if let items = self.items {
+                            if let res = all.list.hurt_item_in_place(b.id, lf.damage, items, source.kind, damage_amount(e, b.dist_sqr, b.exposure), source.creative, by, 0) {
+                                gone = res.0
+                                events = res.1
+                                spills = res.2
+                            }
+                        }
+                    }
+                    for (at, made) in events {
+                        self.post_by_entity(d, "minecraft:entity_damage", at, made)
+                    }
+                    for spilled in spills {
+                        all = self.shown_emptied(all, d, spilled)
+                    }
+                    if gone {
+                        return self.gone_now(all, d, b.id)
+                    }
+                }
+            } else {
+                all = self.blast_hurt(all, d, source, b.id, b.kind, damage_amount(e, b.dist_sqr, b.exposure))
+            }
         }
         if all.list.vehicle_of(b.id) == none {
             let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
@@ -49700,28 +50028,31 @@ impl Network {
         if not self.world.explosions.tnt_explodes {
             return
         }
-        let types = match self.living_facts {
-            some(lf) => lf.damage.copy(),
+        let (exp_kind, player_exp_kind) = match self.living_facts {
+            some(lf) => (lf.damage.id("explosion"), lf.damage.id("player_explosion")),
             none => return,
         }
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
-        let es = self.take_entities(d)
-        let owner = self.shooter_of(d, es.list, b.owner)
+        var owner: Shooter? = none
         var cart_cause = -1
-        if b.cart and owner == none {
-            if b.cause_id >= 0 {
-                cart_cause = b.cause_id
-            } else if let u = b.owner {
-                cart_cause = es.list.id_with_uuid(u) ?? -1
+        if b.owner != none or (b.cart and b.cause_id >= 0) {
+            let es = self.take_entities(d)
+            owner = self.shooter_of(d, es.list, b.owner)
+            if b.cart and owner == none {
+                if b.cause_id >= 0 {
+                    cart_cause = b.cause_id
+                } else if let u = b.owner {
+                    cart_cause = es.list.id_with_uuid(u) ?? -1
+                }
             }
+            self.put_entities(d, es)
         }
-        self.put_entities(d, es)
-        var source = Damage { kind: types.id("explosion"), direct: id, at: some(b.at) }
+        var source = Damage { kind: exp_kind, direct: id, at: some(b.at) }
         var indirect: (i64, i64)? = none
         var by_player = false
         if let o = owner {
-            source.kind = types.id("player_explosion")
+            source.kind = player_exp_kind
             source.cause = o.id
             source.player = o.player
             source.creative = o.creative
@@ -49741,17 +50072,18 @@ impl Network {
             // before detonation, keeping `PLAYER_EXPLOSION` and `cause_uuid` for villager murder
             // witness gossip (CAL-1496).
             if let u = b.owner {
-                source.kind = types.id("player_explosion")
+                source.kind = player_exp_kind
                 source.cause = cart_cause
                 source.cause_uuid = some(u)
             }
         }
-        var calculator = match f.block_named(String("minecraft:nether_portal")) {
-            some(portal) => if b.portal { Calculator.Portal(portal) } else { Calculator.Plain },
-            none => Calculator.Plain,
-        }
+        var calculator = Calculator.Plain
         if b.rails {
             calculator = Calculator.Rails
+        } else if b.portal {
+            if let portal = f.block_named(String("minecraft:nether_portal")) {
+                calculator = Calculator.Portal(portal)
+            }
         }
         let interaction = self.world.explosions.interaction(Cause.Tnt, self.world.mob_griefing)
         let e = Explosion { x: b.x, y: b.y, z: b.z, radius: b.power, interaction: interaction, calculator: calculator, source: some(id), indirect: indirect, by_player: by_player, mob_griefing: self.world.mob_griefing, source_wet: b.wet, source_uuid: b.source_uuid }
@@ -53210,8 +53542,14 @@ impl Network {
     // already, or are out being ticked, which tells them of the rest as the next one's tick
     // begins (CAL-735).
     fn renavigate(mut self, d: usize) {
-        if self.navigations_told(d) {
-            return
+        if d < self.entities.len() {
+            if let es = mut self.entities[d] {
+                if not es.list.renavigate_needs_mobs(self.levels[d]) {
+                    return
+                }
+            } else {
+                return
+            }
         }
         let lf = self.living_facts.take() else return
         if let m = self.movement.take() {
@@ -53227,16 +53565,6 @@ impl Network {
             self.movement = some(m)
         }
         self.living_facts = some(lf)
-    }
-
-    // Whether there's nothing `renavigate` may tell the level `d`'s navigations now: its
-    // entities out, or told of every block it sent (CAL-735).
-    fn navigations_told(self, d: usize) -> bool {
-        if d >= self.entities.len() {
-            return false
-        }
-        let es = self.entities[d] else return true
-        return es.list.told_of_sent(self.levels[d])
     }
 
     // A wither's bar, `bar`, taken from those who saw it as it goes, `stopSeenByPlayer` (CAL-401).
@@ -53990,6 +54318,19 @@ impl Network {
     // `updatePlayer` of primed TNT's tracker for the player `con` (CAL-182).
     fn tnt_seen(mut self, tr: mut Tracker, p: PrimedTnt, con: mut Connection) {
         if self.comes_to_see(mut tr, p.body, mut con) {
+            if tr.values_stale {
+                if tr.stale_tnt_fuse == 80 {
+                    tr.values = none
+                } else {
+                    var w = Writer.new()
+                    w.u8(8u8)
+                    w.varint(1)
+                    w.varint(tr.stale_tnt_fuse)
+                    w.u8(255u8)
+                    tr.values = some(w.into_bytes())
+                }
+                tr.values_stale = false
+            }
             self.pair_tnt(mut con, tr, p)
         }
     }
@@ -54704,32 +55045,36 @@ impl Network {
             }
             self.piglin_alerts = piglins_left
         }
-        var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
-        for (dim, (bx, by, bz), uuid) in self.forgiven.copy() {
-            if dim == d {
-                all.list.tell_player_died(bx, by, bz, uuid)
-            } else {
-                forgiven_left.push((dim, (bx, by, bz), uuid))
+        if not self.forgiven.is_empty() {
+            var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
+            for (dim, (bx, by, bz), uuid) in self.forgiven.copy() {
+                if dim == d {
+                    all.list.tell_player_died(bx, by, bz, uuid)
+                } else {
+                    forgiven_left.push((dim, (bx, by, bz), uuid))
+                }
             }
+            self.forgiven = forgiven_left
         }
-        self.forgiven = forgiven_left
         // What of the effects of what players ride changed while they were out, for those riding
         // it, `sendEffectToPassengers` and `onEffectsRemoved` (CAL-701): a rider being worked on,
         // out of their slot, is sent it before anything more they're sent, `rider_pending`
         // (CAL-734).
         var rider_told = List<(List<usize>, List<i32>, i32, List<RiderTold>)>()
-        for v in all.list.player_vehicles() {
-            var slots = List<usize>()
-            var held = List<i32>()
-            for p in all.list.player_riders_of(v) {
-                match self.slot_of_entity(p) {
-                    some(slot) => slots.push(slot),
-                    none => held.push(p),
+        if all.list.has_riders() {
+            for v in all.list.player_vehicles() {
+                var slots = List<usize>()
+                var held = List<i32>()
+                for p in all.list.player_riders_of(v) {
+                    match self.slot_of_entity(p) {
+                        some(slot) => slots.push(slot),
+                        none => held.push(p),
+                    }
                 }
-            }
-            let told = all.list.take_rider_told(v)
-            if not told.is_empty() {
-                rider_told.push((slots, held, v, told))
+                let told = all.list.take_rider_told(v)
+                if not told.is_empty() {
+                    rider_told.push((slots, held, v, told))
+                }
             }
         }
         // The `ENTITY_DISMOUNT`s of what got off something as it or that was taken away,
@@ -59570,6 +59915,12 @@ impl Network {
         if self.uuid_refused(d, "PrimedTnt", p.body) {
             return
         }
+        var es = self.take_entities(d)
+        self.register_tnt(mut es, d, p, except)
+        self.put_entities(d, es)
+    }
+
+    fn register_tnt(mut self, es: mut LevelEntities, d: usize, p: own PrimedTnt, except: i32?) {
         self.entries += 1
         var tnt = p
         tnt.body.entered = self.entries
@@ -59582,11 +59933,9 @@ impl Network {
             }
             self.connections[slot] = some(con)
         }
-        var es = self.take_entities(d)
         es.track_add(id, false)
         es.trackers.insert(id, tr)
         es.list.add_tnt(tnt)
-        self.put_entities(d, es)
     }
 
     // `addFreshEntity` of the falling block `p` in the level `d`, as `add_tnt` adds primed TNT
@@ -86731,6 +87080,8 @@ impl Network {
         self.commands = none
         self.mob_kinds.clear()
         self.envs_lent.clear()
+        self.cached_watery = none
+        self.cached_tnt_block = none
         if self.items != none {
             let items = codecs_of(registries.copy(), self.lang)
             self.install_item_codecs(items)
@@ -117145,7 +117496,7 @@ impl Network {
         let opened = self.pass_open(some(d), false) else return false
         var p = opened
         loop {
-            let there = self.levels[d].reached(pos, level, starts)
+            let there = self.levels[d].reached(pos, level, starts) or self.levels[d].terrain_blocked(some(pos))
             if not self.pass_more(mut p, there) {
                 break
             }
@@ -117307,6 +117658,10 @@ impl Network {
             var threaded = false
             for i in 0..self.levels.len() {
                 if p.takes(i) and self.levels[i].threaded() {
+                    if p.level == none and self.levels[i].terrain_blocked(none) {
+                        self.link.pass_end()
+                        return false
+                    }
                     threaded = true
                 }
             }
@@ -117322,6 +117677,18 @@ impl Network {
                 }
                 unsafe { thread.sleep(PASS_PARK_NANOS) }
                 var arrived = false
+                if not p.join {
+                    if let target = p.level {
+                        if self.levels[target].waiting_terrain() {
+                            for other in 0..self.levels.len() {
+                                if other != target and self.levels[other].poll_terrain() {
+                                    if let driver = mut self.driver { driver.host.collect_terrain() }
+                                    arrived = true
+                                }
+                            }
+                        }
+                    }
+                }
                 for i in 0..self.levels.len() {
                     if p.takes(i) {
                         if self.pois_read_in(i) {
@@ -117336,6 +117703,9 @@ impl Network {
                             }
                         }
                     }
+                }
+                if not p.join {
+                    for level in mut self.levels { level.retry_terrain() }
                 }
                 if arrived or self.link.recording() {
                     break
@@ -118223,14 +118593,21 @@ impl Network {
         for dim in 0..self.levels.len() {
             _ = self.dimension_read(dim)
         }
+        for level in mut self.levels { level.retry_terrain() }
     }
 
     // Takes in what the dimension's IO thread and chunk workers have done, as `chunks_read`, the
     // random sequences with it, as what it comes to may drop.
     fn dimension_read(mut self, dim: usize) -> bool {
+        let batch = self.levels[dim].terrain_pending()
         var done = self.levels[dim].take_done()
         if done.is_empty() {
             return false
+        }
+        // A managed block can go an entire tick without a notice poll.
+        // Settle the closed batch before dispatching any deferred requests.
+        if batch and not self.levels[dim].terrain_pending() {
+            if let driver = mut self.driver { driver.host.collect_terrain() }
         }
         self.note_alloc_activity()
         self.sequences_to(dim)
@@ -118264,6 +118641,10 @@ impl Network {
                         _ = self.levels[dim].read_chunk(pos, io, given, made)
                     }
                 },
+                Done.Unavailable(pos, io, made) => {
+                    _ = self.levels[dim].unavailable(pos, io, made)
+                },
+                Done.SpawnUnavailable => self.levels[dim].spawn_unavailable(),
                 Done.Withdrawn(pos, io, made) => {
                     if need_pump {
                         self.levels[dim].pump()
@@ -123000,7 +123381,20 @@ fn blasted_at<B: CollisionBlocks>(f: Facts, m: MovementStates, ground: B, e: Exp
     let way = blast_way(e, (r.x, r.y + r.eyes, r.z))
     let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
     let exposure = if sees { seen_percent(f, m, ground, r.mover, (e.x, e.y, e.z), r.bounds) } else { 0.0f32 }
-    return some(Blasted { id: r.id, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying })
+    return some(Blasted { id: r.id, idx: r.idx, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying })
+}
+
+fn blasted_at_level(f: Facts, m: MovementStates, ground: mut Level, e: Explosion, r: Reached, flying: bool) -> Blasted? {
+    let (dx, dy, dz) = (r.x - e.x, r.y - e.y, r.z - e.z)
+    let dist_sqr = dx * dx + dy * dy + dz * dz
+    let dist = reach_part(e, dist_sqr)
+    if dist > 1.0 {
+        return none
+    }
+    let way = blast_way(e, (r.x, r.y + r.eyes, r.z))
+    let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
+    let exposure = if sees { ground.seen_percent_fast(f, m, r.mover, (e.x, e.y, e.z), r.bounds) } else { 0.0f32 }
+    return some(Blasted { id: r.id, idx: r.idx, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying })
 }
 
 // The player `con` slowed across to 0.6 and their sprint stopped, its flag with it, as a
@@ -125814,7 +126208,7 @@ impl Network {
             self.stop()
             return
         }
-        if let d = mut self.driver { d.host.shutdown() }
+        self.stop_plugins(false)
         self.halted = true
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))

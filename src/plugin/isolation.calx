@@ -20,12 +20,12 @@
 ///   report and `/quarantine` keeps it from loading again (`server.crash.culprit_of`).
 module plugin.isolation
 
-import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED, status_name}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.capabilities.{Budgets}
-import plugin.host.{Effects, collect_effects}
+import plugin.host.{Effects, LogLine, collect_effects}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
-import std.fs.{exists}
+import std.fs.{FsError, absolute, create_new, make_dir_all}
 import std.panic.{Panic, isolate, pop_context}
 import std.plugin.{Heap, Slots, Stop}
 import std.pool.{workers}
@@ -94,6 +94,8 @@ pub struct Fault {
     pub count: usize
     /// Whether this fault disabled the plugin.
     pub disabled: bool
+    /// The owner will emit this notice when its open terrain batch closes.
+    pub deferred: bool = false
 }
 
 /// What a call came to.
@@ -105,6 +107,8 @@ pub struct Outcome {
     pub fault: Fault?
     /// How long it took, in microseconds.
     pub micros: u64
+    /// Elapsed time before rounding, zero for a skipped call.
+    pub nanos: u64 = 0
 }
 
 impl Outcome {
@@ -157,6 +161,186 @@ pub struct GuardMetrics {
     pub heap_bytes: usize
 }
 
+pub struct StageReport {
+    pub world: u64
+    pub x: i32
+    pub z: i32
+    pub logs: List<LogLine>
+    pub fault: Fault?
+}
+
+impl StageReport {
+    fn precedes(self, other: StageReport) -> bool {
+        if self.world != other.world { return self.world < other.world }
+        if self.x != other.x { return self.x < other.x }
+        return self.z <= other.z
+    }
+}
+
+struct StageTotals {
+    reports: List<StageReport> = []
+    heap_unavailable: bool = false
+    calls: u64 = 0
+    faults: u64 = 0
+    hits: u64 = 0
+    micros: u64 = 0
+    nanos: u64 = 0
+}
+
+struct StageState {
+    batches: usize = 0
+    waiting: List<u64> = []
+    disabled: bool = false
+    invocation: u64 = 0
+    window: FaultWindow
+    fault_time_ns: u64? = none
+    tripped: bool = false
+    totals: StageTotals = StageTotals {}
+}
+
+/// Exactly one token, held only for accounting, never while calling a plugin.
+/// Sample the common clock under the token, before writing a report. The
+/// window is bounded by the limit; only the owner acts on a latched trip.
+pub struct StageAccount {
+    state: Shared<Receiver<StageState>>
+    epoch: Instant
+}
+
+impl StageAccount {
+    fn take(self) -> StageState {
+        var rx = self.state.value.share()
+        let hold = rx.sender()
+        let state = rx.wait()!
+        _ = hold
+        return state
+    }
+
+    fn put(self, state: own StageState) {
+        var back = self.state.value.sender()
+        back.send(state)
+    }
+
+    pub fn disabled(self) -> bool {
+        let state = self.take()
+        let disabled = state.disabled
+        self.put(state)
+        return disabled
+    }
+
+    pub fn close(self) {
+        var state = self.take()
+        state.disabled = true
+        self.put(state)
+    }
+
+    pub fn next_invocation(self) -> u64 {
+        var state = self.take()
+        state.invocation += 1
+        let id = state.invocation
+        self.put(state)
+        return id
+    }
+
+    /// Control only the shared fault window in tests, never a call's budget.
+    pub fn set_fault_time_for_test(self, ns: u64) {
+        var state = self.take()
+        state.fault_time_ns = some(ns)
+        self.put(state)
+    }
+
+    fn fault(self, worker: bool) -> (usize, bool, bool) {
+        var state = self.take()
+        let already = state.tripped
+        if not state.tripped {
+            let now = state.fault_time_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
+            let count = state.window.record(now)
+            state.tripped = state.window.trips(count)
+        }
+        let count = state.window.times.len()
+        // Attribute the decision here, before report IO or coordinate sorting.
+        // Only the owner may revoke the provider, after all open batches.
+        let trip = not already and state.tripped
+        let defer_notice = trip and not worker and state.batches != 0
+        self.put(state)
+        return (count, trip, defer_notice)
+    }
+
+    pub fn batch(self, opening: bool) {
+        var state = self.take()
+        if opening {
+            state.batches += 1
+        } else {
+            state.batches -= 1
+        }
+        self.put(state)
+    }
+
+    // One turn per waiting dimension, in owner submission order. A dimension
+    // with more batches rejoins at the tail when it starts its next batch.
+    pub fn queue(self, world: u64, joining: bool) {
+        var state = self.take()
+        if joining {
+            state.waiting.push(world)
+        } else {
+            for i in 0..state.waiting.len() {
+                if state.waiting[i] == world {
+                    _ = state.waiting.remove(i)
+                    break
+                }
+            }
+        }
+        self.put(state)
+    }
+
+    pub fn draining(self, world: u64) -> bool {
+        let state = self.take()
+        let behind = not state.waiting.is_empty() and state.waiting[0] != world
+        let draining = (behind or state.batches != 0 or state.totals.faults != 0 or state.tripped) and not state.disabled
+        self.put(state)
+        return draining
+    }
+
+    pub fn heap_unavailable(self) {
+        var state = self.take()
+        state.totals.heap_unavailable = true
+        self.put(state)
+    }
+
+    pub fn publish(self, out: Outcome, report: own StageReport) {
+        var state = self.take()
+        state.totals.calls += 1
+        state.totals.micros += out.micros
+        state.totals.nanos += out.nanos
+        if let f = report.fault {
+            state.totals.faults += 1
+            if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { state.totals.hits += 1 }
+        }
+        // Bound retained output between owner polls even during a long spawn search.
+        if not report.logs.is_empty() or report.fault != none {
+            var at = state.totals.reports.len()
+            while at > 0 {
+                if state.totals.reports[at - 1].precedes(report) { break }
+                at -= 1
+            }
+            state.totals.reports.insert(at, report)
+            if state.totals.reports.len() > 32 {
+                var last = state.totals.reports.len() - 1
+                // Drop logs before faults, highest coordinate first. The one
+                // threshold crossing always keeps its original position.
+                var i = last
+                while i > 0 and state.totals.reports[i].fault != none { i -= 1 }
+                if state.totals.reports[i].fault == none {
+                    last = i
+                } else if state.totals.reports[last].fault!.disabled {
+                    last -= 1
+                }
+                _ = state.totals.reports.remove(last)
+            }
+        }
+        self.put(state)
+    }
+}
+
 /// One plugin's calls: its heap, budgets, fault window and counters.
 pub struct Guard {
     pub id: String
@@ -173,6 +357,9 @@ pub struct Guard {
     pub reports: String = REPORTS_DIR
     heap: Heap? = none
     slots: Slots? = none
+    worker_setter: u64 = 0
+    pub stages: StageAccount? = none
+    deferred_notice: Fault? = none
     window: FaultWindow
     tick_spent_ns: u64 = 0
     epoch: Instant
@@ -196,6 +383,55 @@ fn record_load(at: u64, status: i32) -> bool {
 }
 
 impl Guard {
+    pub fn share_stages(mut self) -> StageAccount {
+        if let stages = self.stages { return stages.copy() }
+        let account = StageAccount { state: Shared(Receiver<StageState>()), epoch: self.epoch }
+        account.put(StageState { window: self.window.copy() })
+        self.stages = some(account.copy())
+        return account
+    }
+
+    pub fn stage_reports(mut self, final_drain: bool) -> (List<StageReport>, Fault?, bool) {
+        let account = self.stages.copy() else return ([], none, false)
+        var state = account.take()
+        // Neither a tick nor a notice poll defines a batch boundary.
+        if state.batches != 0 and not final_drain and not state.disabled {
+            account.put(state)
+            return ([], none, false)
+        }
+        let totals = state.totals
+        state.totals = StageTotals {}
+        let disable = state.tripped and not state.disabled
+        if disable { state.disabled = true }
+        account.put(state)
+        self.calls += totals.calls
+        self.faults += totals.faults
+        self.budget_hits += totals.hits
+        self.busy_micros += totals.micros
+        self.busy_ns += totals.nanos
+        let notice = self.deferred_notice.take()
+        if disable {
+            self.disable()
+            if let held = notice {
+                var f = held
+                f.disabled = true
+                f.deferred = false
+                return (totals.reports, some(f), totals.heap_unavailable)
+            }
+        }
+        return (totals.reports, notice, totals.heap_unavailable)
+    }
+
+    /// Copy only the frozen load handles, never the global heap or tick accounting.
+    pub fn registrations(self) -> Slots? {
+        return self.slots.copy()
+    }
+
+    pub fn use_worker(mut self, scope: own WorkerScope) {
+        self.worker_setter = scope.setter
+        self.slots = some(scope.slots)
+    }
+
     /// The guard for plugin `id`, with `budgets`, disabled after `limit` faults within `seconds`.
     pub fn new(id: own String, budgets: Budgets, limit: i32, seconds: i32, native: bool = true) -> Guard? {
         var heap: Heap? = none
@@ -288,6 +524,14 @@ impl Guard {
                         ok(s) => returned = some(s),
                         err(e) => stop = some(e),
                     }
+                    // A panic or fuel trap bypasses guest cleanup. Detach before settle
+                    // can disable the guard and free this heap.
+                    let setter = self.worker_setter
+                    if setter != 0 {
+                        if let err(e) = h.run(|| set_table(setter, 0), FUEL_PER_MS) {
+                            stop = some(e)
+                        }
+                    }
                 } else {
                     match h.run(f, fuel) {
                         ok(s) => returned = some(s),
@@ -298,6 +542,7 @@ impl Guard {
             none => stop = some(Stop.Stopped),
         }
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
+        if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
         let ns = unsafe { Instant.now() }.nanos_since(start)
         pop_context()
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
@@ -324,7 +569,7 @@ impl Guard {
         let limit = if budget == Budget.Tick { i64(self.budgets.tick_ms) } else { ms }
         let over = spent > u64.wrap(limit) * 1000000
         let status = returned ?? 0
-        return match stop {
+        var out = match stop {
             none => {
                 if over {
                     let fault = self.fault(handler, FaultKind.OverBudget, "{f64.nearest(spent) / 1000000.0:.6} ms / {limit} ms", micros, none)
@@ -346,6 +591,8 @@ impl Guard {
             },
             some(Stop.Stopped) => Outcome { status: none, fault: none, micros: micros },
         }
+        out.nanos = ns
+        return out
     }
 
     /// Disables it now, freeing its heap, as a hot unload or an operator would.
@@ -361,17 +608,39 @@ impl Guard {
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
-        let now = unsafe { Instant.now() }.nanos_since(self.epoch)
-        let count = self.window.record(now)
-        let disabled = self.window.trips(count)
-        if disabled {
+        let (count, trip, deferred) = if let account = self.stages {
+            account.fault(self.worker_setter != 0)
+        } else {
+            let n = self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch))
+            (n, self.window.trips(n), false)
+        }
+        let disabled = trip and not deferred
+        if disabled and (self.stages == none or self.worker_setter == 0) {
             self.disable()
+            if let stages = self.stages { stages.close() }
         }
         var report: String? = none
         if kind != FaultKind.Failed {
-            report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, disabled, p)
+            report = write_report(self.reports.copy(), self.id.copy(), handler.copy(), kind, message.copy(), micros, count, trip, p)
         }
-        return Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled }
+        let fault = Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled, deferred: deferred }
+        if deferred { self.deferred_notice = some(fault.copy()) }
+        return fault
+    }
+}
+
+pub struct WorkerScope {
+    pub slots: Slots
+    pub setter: u64
+}
+
+pub fn set_table(entry: u64, table_addr: u64) -> u32 {
+    unsafe {
+        let cell: [u64; 1] = [entry]
+        let f = cell.as_ptr().cast<extern "C" fn(*const u64) -> u32>().read()
+        let ptr_cell: [u64; 1] = [table_addr]
+        let p = ptr_cell.as_ptr().cast<*const u64>().read()
+        return f(p)
     }
 }
 
@@ -390,9 +659,12 @@ pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, m
         (String("Fault"), String(kind.name())),
         (String("Message"), message.copy()),
         (String("Took"), "{micros} µs"),
-        (String("Faults in window"), "{count}"),
-        (String("Disabled"), "{disabled}"),
     ]
+    // A live worker writes crash details before the owner settles the batch.
+    if count != 0 {
+        about.push((String("Faults in window"), "{count}"))
+        about.push((String("Disabled"), "{disabled}"))
+    }
     if let caught = p {
         about.push((String("Thread"), caught.thread.copy()))
         about.push((String("Location"), caught.location.copy()))
@@ -406,9 +678,27 @@ pub fn write_report(dir: String, id: String, handler: String, kind: FaultKind, m
     let base = "plugin-{file_time(time)}-{id}"
     var name = "{base}.txt"
     var n = 2
-    while exists("{dir}/{name}") {
-        name = "{base}-{n}.txt"
-        n += 1
+    if let err(_) = make_dir_all(dir) { return none }
+    loop {
+        let path = "{dir}/{name}"
+        let file = match create_new(path, 0o600) {
+            ok(f) => f,
+            err(FsError.Exists) => {
+                name = "{base}-{n}.txt"
+                n += 1
+                continue
+            },
+            err(_) => return none,
+        }
+        let text = c.friendly(ReportKind.Crash, time, u64.wrap(now.unix_ms) * 1000000)
+        if let err(_) = file.write_parts([(0u64, text.to_bytes())], false) {
+            if let err(_) = file.close() {}
+            return none
+        }
+        if let err(_) = file.close() { return none }
+        return match absolute(path) {
+            ok(full) => some(full),
+            err(_) => some(path),
+        }
     }
-    return c.save("{dir}/{name}", dir.copy(), ReportKind.Crash, time, u64.wrap(now.unix_ms) * 1000000)
 }

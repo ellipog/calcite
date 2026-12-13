@@ -88,6 +88,7 @@ pub struct Loot {
     // Pre-decoded NBT trees for `TABLES` and `PREDICATES`, avoiding repeated binary NBT parsing.
     decoded_tables: List<Tag?> = List<Tag?>()
     decoded_predicates: List<Tag?> = List<Tag?>()
+    simple_drops: List<SimpleBlockDrop?> = List<SimpleBlockDrop?>()
     /// Which reading of the data this is, new each time it's read again, as a reload decodes the
     /// tables and item modifiers again, each `set_components`'s predicates new (CAL-665).
     pub epoch: i64 = 0
@@ -95,6 +96,15 @@ pub struct Loot {
     /// their union, read once with the data (CAL-825): what an enchantment's loot context gives
     /// its entities beyond what loot reads of them anyway. Nothing with vanilla's data.
     pub enchant_asks: Asks = Asks()
+}
+
+pub struct SimpleBlockDrop {
+    pub empty: bool = false
+    pub item_id: String = String()
+    pub max_stack: i32 = 64
+    pub survives: bool = false
+    pub requires_no_tool: bool = false
+    pub seq: String? = none
 }
 
 impl Loot {
@@ -144,7 +154,16 @@ impl Loot {
                 })
             }
         }
-        var loot = Loot { registries: registries, items: items, enchanting: enchanting, cooking: cooking, brewing: brewing, places: places, names: names, decoded_tables: decoded_tables, decoded_predicates: decoded_predicates }
+        var loot = Loot { registries: registries, items: items, enchanting: enchanting, cooking: cooking, brewing: brewing, places: places, names: names, decoded_tables: decoded_tables, decoded_predicates: decoded_predicates, simple_drops: List<SimpleBlockDrop?>() }
+        var simple_drops = List<SimpleBlockDrop?>()
+        simple_drops.reserve(loot.decoded_tables.len())
+        for dt in loot.decoded_tables {
+            simple_drops.push(match dt {
+                some(t) => compile_simple_drop(loot, t),
+                none => none,
+            })
+        }
+        loot.simple_drops = simple_drops
         var asks = Asks()
         var seen = List<String>()
         for r in loot.enchanting.requirements {
@@ -224,6 +243,14 @@ impl Loot {
     /// The loot table `name`, a whole ID, as its codec wrote it.
     pub fn table(self, name: String) -> Tag? {
         return self.entry(TABLES, name)
+    }
+
+    pub fn simple_drop(self, name: String) -> SimpleBlockDrop? {
+        let index = self.names[TABLES].get(name) else return none
+        if index < self.simple_drops.len() {
+            return self.simple_drops[index].copy()
+        }
+        return none
     }
 
     /// What every one of its tables, predicates, modifiers, providers, trades, slot sources,
@@ -9247,4 +9274,195 @@ pub fn block_int<R: RandomSource>(loot: Loot, f: Facts, random: mut R, state: u3
         },
         other => return other.number_int() ?? 0,
     }
+}
+
+fn is_const_num(t: Tag, target: i32) -> bool {
+    match t {
+        Tag.Compound(m) => {
+            if text_of(m, "type") != "minecraft:constant" or not m.contains("value") {
+                return false
+            }
+            if let v = m["value"].number_double() {
+                return v == f64(target)
+            }
+            return false
+        },
+        other => {
+            if let v = other.number_double() {
+                return v == f64(target)
+            }
+            return false
+        },
+    }
+}
+
+fn is_survives_explosion_cond(t: Tag) -> bool {
+    let Tag.Compound(m) = t else return false
+    let kind = text_of(m, "type")
+    if kind == "minecraft:survives_explosion" {
+        return true
+    }
+    if kind == "minecraft:all_of" and m.contains("terms") {
+        if let Tag.List(terms) = m["terms"] {
+            if terms.len() == 1 {
+                return is_survives_explosion_cond(terms[0])
+            }
+        }
+    }
+    return false
+}
+
+fn is_false_without_tool(loot: Loot, t: Tag, visited: mut List<String>) -> bool {
+    match t {
+        Tag.Str(id) => {
+            if visited.contains(id) {
+                return false
+            }
+            let named = loot.entry(PREDICATES, id.copy()) else return false
+            visited.push(id.copy())
+            let res = is_false_without_tool(loot, named, mut visited)
+            _ = visited.pop()
+            return res
+        },
+        Tag.Compound(m) => {
+            let kind = text_of(m, "type")
+            if kind == "minecraft:all_of" {
+                if not m.contains("terms") {
+                    return false
+                }
+                let terms = loot.holders_in(PREDICATES, m["terms"].copy())
+                if not terms.is_empty() {
+                    return is_false_without_tool(loot, terms[0], mut visited)
+                }
+                return false
+            }
+            if kind == "minecraft:any_of" {
+                if not m.contains("terms") {
+                    return true
+                }
+                let terms = loot.holders_in(PREDICATES, m["terms"].copy())
+                for term in terms {
+                    if not is_false_without_tool(loot, term, mut visited) {
+                        return false
+                    }
+                }
+                return true
+            }
+            if kind != "minecraft:match_tool" or not m.contains("predicate") {
+                return false
+            }
+            var roll = Roll { missing: List<String>(), visited: List<String>() }
+            let matched = item_matches(loot, mut roll, m["predicate"], none)
+            let ok_throw = match roll.thrown {
+                none => true,
+                some(_) => false,
+            }
+            return not matched and roll.missing.is_empty() and ok_throw
+        },
+        _ => return false,
+    }
+}
+
+fn parse_simple_item_entry(items: ItemCodecs, em: JavaHashMap<String, Tag>, pool_survives: bool, requires_no_tool: bool, seq: String?) -> SimpleBlockDrop? {
+    if text_of(em, "type") != "minecraft:item" {
+        return none
+    }
+    let weight = if em.contains("weight") { em["weight"].number_int() ?? 1 } else { 1 }
+    let quality = if em.contains("quality") { em["quality"].number_int() ?? 0 } else { 0 }
+    if weight <= 0 or quality != 0 {
+        return none
+    }
+    var survives = pool_survives
+    if em.contains("condition") {
+        if survives or not is_survives_explosion_cond(em["condition"]) {
+            return none
+        }
+        survives = true
+    }
+    if em.contains("modifier") {
+        // Reject item modifiers (including `minecraft:explosion_decay`): unlike a failed
+        // `minecraft:survives_explosion` condition (which emits no stack), a decayed stack
+        // emits `[none]` so `StackCollector` + `pop_resource` still consumes position RNG draws.
+        return none
+    }
+    let item_id = text_of(em, "name")
+    if item_id.is_empty() or not item_id.contains(":") or item_id == "minecraft:air" {
+        return none
+    }
+    var probe = JavaHashMap<String, Tag>()
+    probe.insert(String("id"), Tag.Str(item_id.copy()))
+    probe.insert(String("count"), Tag.Int(1))
+    let max_stack = items.max_stack_size(Tag.Compound(probe)).max(1)
+    return some(SimpleBlockDrop { empty: false, item_id: item_id, max_stack: max_stack, survives: survives, requires_no_tool: requires_no_tool, seq: seq.copy() })
+}
+
+fn compile_simple_drop(loot: Loot, table: Tag) -> SimpleBlockDrop? {
+    let Tag.Compound(m) = table else return none
+    if m.contains("modifier") {
+        return none
+    }
+    let seq: String? = if m.contains("random_sequence") {
+        match m["random_sequence"] {
+            Tag.Str(s) => some(s.copy()),
+            _ => none,
+        }
+    } else {
+        none
+    }
+    if not m.contains("pools") {
+        return some(SimpleBlockDrop { empty: true, seq: seq })
+    }
+    let Tag.List(pools) = m["pools"] else return none
+    if pools.is_empty() {
+        return some(SimpleBlockDrop { empty: true, seq: seq })
+    }
+    if pools.len() != 1 {
+        return none
+    }
+    let Tag.Compound(pm) = pools[0] else return none
+    if pm.contains("modifier") {
+        return none
+    }
+    if not pm.contains("rolls") or not is_const_num(pm["rolls"], 1) {
+        return none
+    }
+    if pm.contains("bonus_rolls") and not is_const_num(pm["bonus_rolls"], 0) {
+        return none
+    }
+    var pool_survives = false
+    if pm.contains("condition") {
+        if not is_survives_explosion_cond(pm["condition"]) {
+            return none
+        }
+        pool_survives = true
+    }
+    if not pm.contains("entries") {
+        return none
+    }
+    let Tag.List(entries) = pm["entries"] else return none
+    if entries.len() != 1 {
+        return none
+    }
+    let Tag.Compound(em) = entries[0] else return none
+    let ekind = text_of(em, "type")
+    if ekind == "minecraft:item" {
+        return parse_simple_item_entry(loot.items, em, pool_survives, false, seq)
+    }
+    if ekind == "minecraft:alternatives" {
+        if em.contains("condition") or em.contains("modifier") or not em.contains("children") {
+            return none
+        }
+        let Tag.List(children) = em["children"] else return none
+        if children.len() != 2 {
+            return none
+        }
+        let Tag.Compound(c0) = children[0] else return none
+        var visited = List<String>()
+        if not c0.contains("condition") or not is_false_without_tool(loot, c0["condition"], mut visited) {
+            return none
+        }
+        let Tag.Compound(c1) = children[1] else return none
+        return parse_simple_item_entry(loot.items, c1, pool_survives, true, seq)
+    }
+    return none
 }

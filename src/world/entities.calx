@@ -478,6 +478,8 @@ pub struct Reached {
     pub kind: i32
     pub invisible: bool
     pub resistance: f64
+    pub idx: usize = 0
+    pub is_player: bool = false
     pub remote_dragon: (i32, (i64, i64))? = none
     pub team: i32? = none
     pub flying: bool = false
@@ -505,6 +507,7 @@ pub struct AreaPlayer {
 // the victim's own turn must finish before the hurt and push.
 pub struct Blasted {
     pub id: i32
+    pub idx: usize = 0
     pub slot: usize? = none
     pub kind: i32
     pub dist: f64
@@ -835,6 +838,7 @@ pub struct Entities {
     copper_golem_ids: List<i32> = List<i32>()
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
+    mob_ids: List<i32> = List<i32>()
     /// Whether `refresh_entity_place` must refresh because a Cart or Cat was removed or initial state is pending.
     pub place_dirty: bool = true
     any_riders: bool = false
@@ -3458,6 +3462,43 @@ impl Entities {
         return out
     }
 
+    pub fn tnt_velocity(self, id: i32) -> (f64, f64, f64)? {
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            if let Entity.Tnt(t) = e.value! {
+                if not t.body.removed and t.body.id == id {
+                    return some((t.body.vx, t.body.vy, t.body.vz))
+                }
+            }
+        }
+        return none
+    }
+
+    pub fn tnt_item_snapshot(self) -> (String, i32, i32) {
+        var out = String()
+        var tnt_count = 0
+        var item_count = 0
+        for row in 0..self.home.len() {
+            let e = self.stores[self.source(row)].rows[self.offset[row]] else continue
+            match e.value! {
+                Entity.Tnt(t) => {
+                    if not t.body.removed {
+                        tnt_count += 1
+                        out.push_str("T({t.body.id},{t.body.x.to_bits()},{t.body.y.to_bits()},{t.body.z.to_bits()},{t.body.vx.to_bits()},{t.body.vy.to_bits()},{t.body.vz.to_bits()},{t.fuse()},{t.power.to_bits()},{t.owner});")
+                    }
+                },
+                Entity.Item(it) => {
+                    if not it.body.removed {
+                        item_count += 1
+                        out.push_str("I({it.body.id},{it.body.x.to_bits()},{it.body.y.to_bits()},{it.body.z.to_bits()},{it.body.vx.to_bits()},{it.body.vy.to_bits()},{it.body.vz.to_bits()},{it.age},{it.pickup_delay},{it.stack});")
+                    }
+                },
+                _ => {},
+            }
+        }
+        return (out, tnt_count, item_count)
+    }
+
     /// The item `id`, which must be here and an item. Its stack and place are the caller's to
     /// read.
     pub fn item(self, id: i32) -> ItemEntity {
@@ -4643,11 +4684,14 @@ impl Entities {
     fn put_new(mut self, id: i32, key: i64, e: own Entity) {
         // A warden among the wardens here, whom what's taken out tells why (CAL-1206), plus
         // incremental per-kind indices so tick-hot lookups never scan every store.
-        let (warden, is_cat, is_cart, is_arrow, is_creaking, is_copper_golem, is_llama) = match e {
-            Entity.Mob(m) => (m.species == WARDEN, m.species == CAT, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, llama_kind(m.species)),
-            Entity.Cart(_) => (false, false, true, false, false, false, false),
-            Entity.Arrow(_) => (false, false, false, true, false, false, false),
-            _ => (false, false, false, false, false, false, false),
+        let (is_mob, warden, is_cat, is_cart, is_arrow, is_creaking, is_copper_golem, is_llama) = match e {
+            Entity.Mob(m) => (true, m.species == WARDEN, m.species == CAT, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, llama_kind(m.species)),
+            Entity.Cart(_) => (false, false, false, true, false, false, false, false),
+            Entity.Arrow(_) => (false, false, false, false, true, false, false, false),
+            _ => (false, false, false, false, false, false, false, false),
+        }
+        if is_mob and not self.mob_ids.contains(id) {
+            self.mob_ids.push(id)
         }
         if warden and not self.warden_ids.contains(id) {
             self.warden_ids.push(id)
@@ -6233,6 +6277,46 @@ impl Entities {
             }
         }
         return handled
+    }
+
+    pub fn track_tnt_send(mut self, id: i32, tr: mut ItemTracker, ticking: bool, has_players: bool, out: mut List<Sent>) -> (bool, List<u8>?) {
+        let idx = self.at.get(id) else return (false, none)
+        var handled = false
+        var packed: List<u8>? = none
+        if let slot = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
+            if let cx_ev = mut slot.value {
+                match mut cx_ev {
+                    Entity.Tnt(p) => {
+                        handled = true
+                        if tr.section_changed or p.body.needs_sync or ticking {
+                            let dirty = p.data.is_dirty()
+                            tr.send_thrown_changes(mut p.body, dirty, mut out)
+                            tr.section_changed = false
+                            var has_dirty = false
+                            for s in out {
+                                if let Sent.Dirty = s {
+                                    has_dirty = true
+                                    break
+                                }
+                            }
+                            if has_dirty {
+                                if not has_players and p.data.only_tnt_fuse_non_default() {
+                                    p.data.clear_dirty()
+                                    tr.values_stale = true
+                                    tr.stale_tnt_fuse = p.fuse()
+                                } else if let pk = p.data.pack_dirty() {
+                                    tr.values = p.data.pack_non_default()
+                                    tr.values_stale = false
+                                    packed = some(pk)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return (handled, packed)
     }
 
     /// Whether a bred mob awaits its post-tick `push_bred` pass (CAL-589).
@@ -10548,13 +10632,293 @@ impl Entities {
     /// `pushFromExplosion` of the entity `id`, `Entity.push`: its motion more by x, y, z where
     /// each is finite, and its tracker to send it (CAL-182).
     pub fn push_entity(mut self, id: i32, x: f64, y: f64, z: f64) {
-        if not self.at.contains(id) {
-            return
+        let i = self.at.get(id) else return
+        if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
+            if let ent = mut bx.value {
+                push_in_place(mut ent, x, y, z)
+            }
         }
-        let i = self.at[id]
-        let e_bx = self.stores[self.home[i]].rows[self.offset[i]].take() else return
-        let e = unbox_entity(e_bx)
-        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(pushed_by(e, x, y, z)))
+    }
+
+    pub fn push_tnt_free(mut self, id: i32, x: f64, y: f64, z: f64) -> bool {
+        let i = self.at.get(id) else return true
+        if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
+            if let ent = mut bx.value {
+                if let Entity.Tnt(p) = mut ent {
+                    if p.body.vehicle == none and p.body.passengers.is_empty() {
+                        p.body.push(x, y, z)
+                        return true
+                    }
+                    return false
+                }
+            }
+        }
+        return false
+    }
+
+    pub fn push_tnt_free_at(mut self, idx: usize, id: i32, x: f64, y: f64, z: f64) -> bool {
+        if idx < self.home.len() {
+            if let bx = mut self.stores[self.home[idx]].rows[self.offset[idx]] {
+                if let ent = mut bx.value {
+                    if let Entity.Tnt(p) = mut ent {
+                        if p.body.id == id {
+                            if p.body.vehicle == none and p.body.passengers.is_empty() {
+                                p.body.push(x, y, z)
+                                return true
+                            }
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        return self.push_tnt_free(id, x, y, z)
+    }
+
+    pub fn blast_candidates(mut self, area: Aabb, except: i32, ex: f64, ey: f64, ez: f64, reach: f64, affects_blocklike: bool, source_wet: bool, resistance: u32, remote: mut Map<i32, ((i64, i64), Reached)>) -> List<Reached> {
+        if self.sender() == none or self.commanding {
+            return self.find_blast_candidates(area, except, ex, ey, ez, reach, affects_blocklike, source_wet, resistance)
+        }
+        var out = List<Reached>()
+        for id in self.blast_targets(area, except, resistance, mut remote) {
+            if not remote.contains(id) and self.is_player(id) {
+                out.push(Reached {
+                    id: id,
+                    bounds: Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 },
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    eyes: 0.0,
+                    mover: Mover { y: 0.0, fall: 0.0 },
+                    kind: 0,
+                    invisible: false,
+                    resistance: 0.0,
+                    idx: 0,
+                    is_player: true,
+                })
+                continue
+            }
+            if not remote.contains(id) and self.ignores_explosion(id) {
+                continue
+            }
+            var r = if let hit = remote.find(id) { some(hit.1) } else { self.reached(id, resistance) } else continue
+            if (r.kind == 1 or r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not affects_blocklike {
+                continue
+            }
+            if r.kind == 4 and r.invisible {
+                continue
+            }
+            if (r.kind == 2048 or r.kind == HANGING) and source_wet {
+                continue
+            }
+            let dx = r.x - ex
+            let dy = r.y - ey
+            let dz = r.z - ez
+            if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                continue
+            }
+            if not remote.contains(id) {
+                if let idx = self.at.get(id) {
+                    r.idx = idx
+                }
+            }
+            out.push(r)
+        }
+        return out
+    }
+
+    pub fn find_blast_candidates(self, b: Aabb, except: i32, ex: f64, ey: f64, ez: f64, reach: f64, affects_blocklike: bool, source_wet: bool, resistance: u32) -> List<Reached> {
+        var out = List<Reached>()
+        if self.chunk_sections.is_empty() {
+            return out
+        }
+        let x0 = section(b.min_x - 2.0)
+        let y0 = section(b.min_y - 4.0)
+        let z0 = section(b.min_z - 2.0)
+        let x1 = section(b.max_x + 2.0)
+        let y1 = section(b.max_y + 0.0)
+        let z1 = section(b.max_z + 2.0)
+        let has_thrown = not self.thrown_off.is_empty()
+        let has_players = not self.players_in.is_empty()
+        let pos_z0 = if z0 < 0 { 0 } else { z0 }
+        let neg_z1 = if z1 >= 0 { -1 } else { z1 }
+        let kinds = 2047 | FALLING | BOATS | CARTS | PLAYERS | PROPS | KNOTS | HANGING
+        for sx in x0..=x1 {
+            for pass in 0..2 {
+                let zs = if pass == 0 { pos_z0 } else { z0 }
+                let ze = if pass == 0 { z1 } else { neg_z1 }
+                if zs > ze {
+                    continue
+                }
+                for sz in zs..=ze {
+                    let ck = ChunkPos { x: sx, z: sz }.pack()
+                    if not self.chunk_accessible(ck) {
+                        continue
+                    }
+                    let secs = self.chunk_sections.find(ck) else continue
+                    for key in secs {
+                        let sy = i32.wrap((key << 44) >> 44)
+                        if sy < y0 or sy > y1 {
+                            continue
+                        }
+                        let sec = self.sections.find(key) else continue
+                        for id in sec {
+                            if id == except or (has_thrown and self.thrown_off.contains(id)) {
+                                continue
+                            }
+                            if has_players and self.players_in.contains(id) {
+                                out.push(Reached {
+                                    id: id,
+                                    bounds: Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 },
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: 0.0,
+                                    eyes: 0.0,
+                                    mover: Mover { y: 0.0, fall: 0.0 },
+                                    kind: 0,
+                                    invisible: false,
+                                    resistance: 0.0,
+                                    idx: 0,
+                                    is_player: true,
+                                })
+                                continue
+                            }
+                            let idx = self.at.get(id) else continue
+                            let e = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                            match e.value! {
+                                Entity.Tnt(p) => {
+                                    let bounds = p.body.bounding_box()
+                                    if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                                        continue
+                                    }
+                                    let dx = p.body.x - ex
+                                    let dy = p.body.y - ey
+                                    let dz = p.body.z - ez
+                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                                        continue
+                                    }
+                                    out.push(Reached { id: p.body.id, bounds: bounds, x: p.body.x, y: p.body.y, z: p.body.z, eyes: 0.0, mover: p.body.mover(), kind: 1024, invisible: false, resistance: 0.0, idx: idx, is_player: false })
+                                },
+                                Entity.Item(i) => {
+                                    if not affects_blocklike {
+                                        continue
+                                    }
+                                    let bounds = i.body.bounding_box()
+                                    if not bounds.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                                        continue
+                                    }
+                                    let dx = i.body.x - ex
+                                    let dy = i.body.y - ey
+                                    let dz = i.body.z - ez
+                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                                        continue
+                                    }
+                                    out.push(Reached { id: i.body.id, bounds: bounds, x: i.body.x, y: i.body.y, z: i.body.z, eyes: f64(i.body.eyes), mover: i.body.mover(), kind: 1, invisible: false, resistance: 0.0, idx: idx, is_player: false })
+                                },
+                                Entity.Mob(m) => {
+                                    if not mob_intersects(m.living.body, b) or m.ignores_explosion() {
+                                        continue
+                                    }
+                                    let dx = m.living.body.x - ex
+                                    let dy = m.living.body.y - ey
+                                    let dz = m.living.body.z - ez
+                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                                        continue
+                                    }
+                                    var r = reached_body(m.living.body, 8, false, m.living.attributes.value(resistance))
+                                    r.idx = idx
+                                    out.push(r)
+                                },
+                                _ => {
+                                    let kind = match e.value! {
+                                        Entity.Orb(_) => 2,
+                                        Entity.Stand(_) => 4,
+                                        Entity.Arrow(_) => 16,
+                                        Entity.Thrown(_) => 32,
+                                        Entity.Cloud(_) => 64,
+                                        Entity.Crystal(_) => 128,
+                                        Entity.Eye(_) => 256,
+                                        Entity.Fireball(_) => 512,
+                                        Entity.Falling(_) => FALLING,
+                                        Entity.Boat(_) => BOATS,
+                                        Entity.Cart(_) => CARTS,
+                                        Entity.Knot(_) => 2048,
+                                        Entity.Hanging(_) => HANGING,
+                                        Entity.Fangs(_) => 8192,
+                                        Entity.Bolt(_) => 32768,
+                                        Entity.Omen(_) => OMENS,
+                                        Entity.Prop(_) => PROPS,
+                                        _ => 0,
+                                    }
+                                    if kind & kinds == 0 {
+                                        continue
+                                    }
+                                    let other = box_of(e.value!)
+                                    if not other.intersects(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z) {
+                                        continue
+                                    }
+                                    var r = match e.value! {
+                                        Entity.Orb(o) => reached_body(o.body, 2, false, 0.0),
+                                        Entity.Stand(a) => reached_body(a.living.body, 4, a.invisible, a.living.attributes.value(resistance)),
+                                        Entity.Arrow(a) => reached_body(a.body, 16, false, 0.0),
+                                        Entity.Thrown(p) => reached_body(p.body, 32, false, 0.0),
+                                        Entity.Cloud(c) => reached_body(c.body, 64, false, 0.0),
+                                        Entity.Crystal(c) => reached_body(c.body, 128, false, 0.0),
+                                        Entity.Eye(eye) => reached_body(eye.body, 256, false, 0.0),
+                                        Entity.Fireball(fb) => reached_body(fb.body, 512, false, 0.0),
+                                        Entity.Falling(p) => reached_body(p.body, FALLING, false, 0.0),
+                                        Entity.Boat(p) => reached_body(p.body, BOATS, false, 0.0),
+                                        Entity.Cart(p) => reached_body(p.body, CARTS, false, 0.0),
+                                        Entity.Knot(k) => reached_body(k.body, 2048, false, 0.0),
+                                        Entity.Hanging(k) => reached_body(k.body, HANGING, false, 0.0),
+                                        Entity.Prop(k) => reached_body(k.body, PROPS, false, 0.0),
+                                        _ => continue,
+                                    }
+                                    if (r.kind == 4 or r.kind == 2048 or r.kind == HANGING) and not affects_blocklike {
+                                        continue
+                                    }
+                                    if r.kind == 4 and r.invisible {
+                                        continue
+                                    }
+                                    if (r.kind == 2048 or r.kind == HANGING) and source_wet {
+                                        continue
+                                    }
+                                    let dx = r.x - ex
+                                    let dy = r.y - ey
+                                    let dz = r.z - ez
+                                    if (dx * dx + dy * dy + dz * dz).sqrt() / reach > 1.0 {
+                                        continue
+                                    }
+                                    r.idx = idx
+                                    out.push(r)
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    pub fn hurt_item_in_place<W: Wearing>(mut self, id: i32, types: DamageTypes, items: W, kind: i32, amount: f32, creative: bool, by: EventSource, heard: usize) -> (bool, List<((f64, f64, f64), EventSource)>, List<((f64, f64, f64), List<Tag>)>)? {
+        let i = self.at.get(id) else return none
+        if let bx = mut self.stores[self.home[i]].rows[self.offset[i]] {
+            if let ent = mut bx.value {
+                if let Entity.Item(item) = mut ent {
+                    _ = item.hurt(types, items, kind, amount, creative, by, heard)
+                    let gone = item.body.removed
+                    let events = item.take_damage_events()
+                    let spills = item.take_emptied()
+                    return some((gone, events, spills))
+                }
+            }
+        }
+        return none
+    }
+
+    pub fn has_riders(self) -> bool {
+        return self.any_riders
     }
 
     /// `PotentSulfurBlockEntity.LAUNCH_ENTITY_TICKER` of what's in `b`, an erupting geyser's
@@ -11691,6 +12055,15 @@ impl Entities {
             }
         }
         self.pearl_ids.truncate(wpe)
+        var wmb: usize = 0
+        for i in 0..self.mob_ids.len() {
+            let cid = self.mob_ids[i]
+            if self.at.contains(cid) {
+                self.mob_ids[wmb] = cid
+                wmb += 1
+            }
+        }
+        self.mob_ids.truncate(wmb)
     }
 
     /// The boxes of what's collided with by nothing in particular, `CAN_BE_COLLIDED_WITH`, which
@@ -12704,6 +13077,7 @@ impl Entities {
         let kind: u8 = match taken.value! {
             Entity.Mob(_) => 4u8,
             Entity.Stand(_) => 3u8,
+            Entity.Tnt(_) => 2u8,
             Entity.Item(_) => 1u8,
             _ => 0u8,
         }
@@ -12711,6 +13085,8 @@ impl Entities {
             self.tick_mob_box(i, taken, MobStage.Start(ticks), lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
         } else if kind == 3u8 {
             self.tick_stand_box(i, taken, 0, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
+        } else if kind == 2u8 {
+            self.tick_tnt_box(i, taken, f, m, t, blocks, fast_lava, mut sounds)
         } else if kind == 1u8 {
             self.tick_item_box(i, taken, f, m, t, lf.damage, codecs, blocks, min_y, fast_lava, mut sounds)
         } else {
@@ -12947,6 +13323,49 @@ impl Entities {
         }
         if due {
             self.keep_acted(id, bb, [Acted.Check], [sounds.len()])
+        }
+    }
+
+    fn tick_tnt_box<B: CollisionBlocks + Rain + Gateways>(mut self, i: usize, taken: own Box<Entity?>, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
+        var bx = taken
+        var id: i32 = 0
+        var key: i64 = 0
+        var removed = false
+        var was_tnt = false
+        if let ent = mut bx.value {
+            if let Entity.Tnt(p) = mut ent {
+                was_tnt = true
+                let out = p.tick(f, m, t, blocks, fast_lava, mut sounds)
+                if let landed = p.body.farmland_fall.take() {
+                    let (fell, _, _, _) = landed
+                    _ = self.farmland_draw(fell)
+                }
+                id = p.body.id
+                if not p.acted.is_empty() {
+                    self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+                    p.acted.clear()
+                    p.acted_after.clear()
+                }
+                if out {
+                    let (x, y, z) = p.blast_at()
+                    let snap = snapshot_looted(String("minecraft:tnt"), p.body, p.saved(), none)
+                    self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, loot: some(snap) }))
+                    self.shown_by.push(id)
+                    self.shown_after.push(sounds.len())
+                }
+                key = section_key(p.body.x, p.body.y, p.body.z)
+                removed = p.body.removed
+            }
+        }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(bx)
+        if not was_tnt {
+            return
+        }
+        self.heard = sounds.len()
+        if removed {
+            self.remove(id)
+        } else {
+            self.move_section(id, key)
         }
     }
 
@@ -16870,6 +17289,42 @@ impl Entities {
         return self.sent_seen >= total or blocks.sent_first() >= total
     }
 
+    /// Advances `sent_seen` and invalidates `path_types` in place whenever no mob is currently
+    /// navigating; returns `true` only when a navigating mob may need `recomputePath`.
+    pub fn renavigate_needs_mobs<B: NavLevel>(mut self, blocks: B) -> bool {
+        let total = blocks.sent_total()
+        var i = blocks.sent_first()
+        if self.sent_seen > i {
+            i = self.sent_seen
+        }
+        if i >= total {
+            self.sent_seen = total
+            return false
+        }
+        if not self.mob_ids.is_empty() {
+            for id in self.mob_ids {
+                if let idx = self.at.get(id) {
+                    if let slot = self.stores[self.source(idx)].rows[self.offset[idx]] {
+                        if let Entity.Mob(mob) = slot.value {
+                            if mob.navigating() {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.sent_seen = total
+        if not self.path_types.is_empty() {
+            while i < total {
+                let b = blocks.sent_at(i)
+                i += 1
+                self.path_types.invalidate(b.x, b.y, b.z)
+            }
+        }
+        return false
+    }
+
     fn take_sent<B: CollisionBlocks + NavLevel>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) {
         let total = blocks.sent_total()
         var i = blocks.sent_first()
@@ -16882,16 +17337,11 @@ impl Entities {
         }
         // Each mob's navigation, `getNavigation`, a steering rider's what it rides', which so is
         // told twice, as each of them has it (CAL-1129).
-        var ids = List<i32>()
-        for row in 0..self.home.len() {
-            if let e = self.stores[self.source(row)].rows[self.offset[row]] {
-                if let Entity.Mob(mob) = e.value {
-                    ids.push(mob.living.body.id)
-                }
-            }
-        }
         var going = List<i32>()
-        for id in ids {
+        for id in self.mob_ids {
+            if not self.at.contains(id) {
+                continue
+            }
             let owner = self.navigation_owner(id, lf.non_controlling_rider)
             let slot = self.stores[self.source(self.at[owner])].rows[self.offset[self.at[owner]]] else continue
             let Entity.Mob(mob) = slot.value else continue
@@ -24568,113 +25018,37 @@ fn reached_feet(body: Body, kind: i32) -> Reached {
 
 // The entity pushed by x, y, z, `Entity.push` (CAL-182), but an arrow in the ground,
 // `AbstractArrow.push`, as one lodged in the TNT it lit is.
-fn pushed_by(e: own Entity, x: f64, y: f64, z: f64) -> Entity {
-    return match e {
-        Entity.Item(i) => {
-            var it = i
-            it.body.push(x, y, z)
-            Entity.Item(it)
-        },
-        Entity.Orb(o) => {
-            var it = o
-            it.body.push(x, y, z)
-            Entity.Orb(it)
-        },
-        Entity.Stand(a) => {
-            var it = a
-            it.living.body.push(x, y, z)
-            Entity.Stand(it)
-        },
-        Entity.Mob(m) => {
-            var it = m
-            it.living.body.push(x, y, z)
-            Entity.Mob(it)
-        },
-        Entity.Arrow(a) => {
-            var it = a
+fn push_in_place(e: mut Entity, x: f64, y: f64, z: f64) {
+    match mut e {
+        Entity.Item(it) => it.body.push(x, y, z),
+        Entity.Orb(it) => it.body.push(x, y, z),
+        Entity.Stand(it) => it.living.body.push(x, y, z),
+        Entity.Mob(it) => it.living.body.push(x, y, z),
+        Entity.Arrow(it) => {
             if not it.in_ground() {
                 it.body.push(x, y, z)
             }
-            Entity.Arrow(it)
         },
-        Entity.Thrown(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Thrown(it)
-        },
-        Entity.Cloud(c) => {
-            var it = c
-            it.body.push(x, y, z)
-            Entity.Cloud(it)
-        },
-        Entity.Crystal(c) => {
-            var it = c
-            it.body.push(x, y, z)
-            Entity.Crystal(it)
-        },
-        Entity.Eye(eye) => {
-            var it = eye
-            it.body.push(x, y, z)
-            Entity.Eye(it)
-        },
-        Entity.Fireball(b) => {
+        Entity.Thrown(it) => it.body.push(x, y, z),
+        Entity.Cloud(it) => it.body.push(x, y, z),
+        Entity.Crystal(it) => it.body.push(x, y, z),
+        Entity.Eye(it) => it.body.push(x, y, z),
+        Entity.Fireball(it) => {
             // A wind charge isn't pushed, `AbstractWindCharge.push` (CAL-207).
-            var it = b
             if not wind_kind(it.kind) {
                 it.body.push(x, y, z)
             }
-            Entity.Fireball(it)
         },
-        Entity.Tnt(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Tnt(it)
-        },
-        Entity.Falling(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Falling(it)
-        },
-        Entity.Boat(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Boat(it)
-        },
-        Entity.Cart(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Cart(it)
-        },
-        Entity.Knot(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Knot(it)
-        },
-        Entity.Hanging(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Hanging(it)
-        },
-        Entity.Fangs(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Fangs(it)
-        },
-        Entity.Bolt(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Bolt(it)
-        },
-        Entity.Omen(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Omen(it)
-        },
-        Entity.Prop(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Prop(it)
-        },
+        Entity.Tnt(it) => it.body.push(x, y, z),
+        Entity.Falling(it) => it.body.push(x, y, z),
+        Entity.Boat(it) => it.body.push(x, y, z),
+        Entity.Cart(it) => it.body.push(x, y, z),
+        Entity.Knot(it) => it.body.push(x, y, z),
+        Entity.Hanging(it) => it.body.push(x, y, z),
+        Entity.Fangs(it) => it.body.push(x, y, z),
+        Entity.Bolt(it) => it.body.push(x, y, z),
+        Entity.Omen(it) => it.body.push(x, y, z),
+        Entity.Prop(it) => it.body.push(x, y, z),
     }
 }
 
