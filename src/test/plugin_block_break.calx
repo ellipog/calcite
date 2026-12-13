@@ -20,17 +20,18 @@ import server.play.{World, WorldState}
 import server.properties.{ServerProperties}
 import std.crypto.{RsaKey}
 import std.env.{os, variable}
-import std.fs.{is_file, make_dir_all, read, write, write_text}
+import std.fs.{is_dir, is_file, make_dir_all, read, remove_dir_all, write, write_text}
 import std.http.server.{Request, Response, Server}
 import std.net.{Net}
 import std.path.{join}
+import std.pool.{set_workers}
 import storage.level.{LevelData, REDSTONE_EXPERIMENTS}
 import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag, unpack_root}
 import storage.world_gen.{WorldGenSettings}
-import test.support.hostile.{Client, Rig, Vanilla, answer, load_vanilla_data, named, open_linked, open_server, packet, stopped, with_registries}
-import test.support.plugin_fixture.{closed, fixture_dir, live_server, plugin_host, published, recorded_server, run_child, system_chats}
+import test.support.hostile.{Client, Rig, Vanilla, answer, load_vanilla_data, named, open_linked, open_server, packet, stopped, use_on, with_registries}
+import test.support.plugin_fixture.{case_workers, closed, fixture_dir, live_server, plugin_host, published, recorded_server, run_child, run_child_on, system_chats}
 import world.advancements.{Advancement, Advancements}
 import world.clocks.{Clocks}
 import world.digging.{Digging, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
@@ -39,9 +40,9 @@ import world.weather.{Weather}
 
 const MINER: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
-import calcite.attrs.{Priority, io, on, plugin}
+import calcite.attrs.{Priority, command, io, on, plugin}
 import calcite.kit
-import calcite.kit.{Event, IoResult, Request, to_bytes}
+import calcite.kit.{Event, IoResult, Request, Text, to_bytes}
 import std.env.{variable}
 import std.fs.{read_text}
 import std.nbt.{Tag}
@@ -52,6 +53,21 @@ pub struct Miner {
     invalid: Invalid
     dig: Dig
     held: Held
+    ping: Ping
+}
+
+// Cancels the event, or logs that it can't be, where a break's dry run stopped (CAL-1685).
+fn cancel(ctx: RegionCtx) ! AbiError {
+    if let err(reason) = Event.cancel(ctx, true) {
+        if reason.code != STATUS_DENIED { fail reason }
+        try ctx.log(LOG_LEVEL_INFO, "denied")
+    }
+}
+
+// A guest call a reward function makes, which a break's dry run can't make (CAL-1685).
+@command("minerping")
+pub fn ping(ctx: RegionCtx) ! Text {
+    if let err(_) = ctx.log(LOG_LEVEL_INFO, "ping") { fail Text.parse(String("ping failed")) }
 }
 
 // Where the test holds the requests a break at z 6 sends, as it wrote it beside the fixture.
@@ -123,8 +139,8 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
         }
         try ctx.log(LOG_LEVEL_INFO, "loot {xp}{ids}")
         if pos[0] == 0 and (try ctx.player_location(player)).x >= 0.0 {
-            try Event.cancel(ctx, true)
-        } else if pos[0] == 2 {
+            try cancel(ctx)
+        } else if pos[0] == 2 or pos[0] == -4 {
             try ctx.event_set_field("drops", to_bytes(e.fields["drops"]))
             try ctx.event_set_field("xp", to_bytes(e.fields["xp"]))
         } else if pos[0] == 3 {
@@ -139,6 +155,10 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
             }
         } else if pos[0] == -3 and xp > 0 {
             try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+            try ctx.event_set_field("xp", to_bytes(Tag.Int(0)))
+        } else if pos[0] == -5 {
+            try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+        } else if pos[0] == -6 {
             try ctx.event_set_field("xp", to_bytes(Tag.Int(0)))
         } else if pos[0] == 1 or pos[0] == -2 {
             var item = LinkedMap<String, Tag>()
@@ -156,7 +176,7 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} {pos[0]} {pos[1]} {pos[2]} {state} {drops.len()} {xp}")
     if pos[0] == 0 and pos[2] == 2 and (try ctx.player_location(player)).x < 0.0 { return }
     if pos[0] == 0 or pos[2] == 3 {
-        try Event.cancel(ctx, true)
+        try cancel(ctx)
     } else if pos[0] == 1 {
         try ctx.event_set_field("drops", to_bytes(Tag.List([])))
         try ctx.event_set_field("xp", to_bytes(Tag.Int(3)))
@@ -627,21 +647,30 @@ fn shriekers(rig: mut Rig, listening: bool) -> String {
         _ = notices(mut rig)
         rig.clients[0].listening = true
         rig.clients[0].heard.clear()
-        if listening {
-            dig(mut rig, 0, 0, START_DESTROY_BLOCK, seq, -2)
-            let kept = notices(mut rig)
-            assert(kept == ["loot 5", "true 0 5"], "cancel shrieker: {kept}")
-        } else { rig.tick() }
-        assert(not rig.clients[0].heard.contains("update_mob_effect"), "projected darkness escaped")
-        assert(not rig.clients[0].heard.contains("sound"), "projected summon or reply was audible")
-        assert(answer(mut rig, "data get entity Steve SelectedItem") == tool, "cancelled wear")
-        assert(answer(mut rig, "execute if block 0 -60 -2 {shrieker}").contains("Test passed"))
-        assert(answer(mut rig, "execute unless entity @e[type=minecraft:warden]").contains("Test passed"))
-        assert(answer(mut rig, "execute unless entity @e[type=minecraft:experience_orb]").contains("Test passed"))
-        dig(mut rig, 0, -1, START_DESTROY_BLOCK, seq + 1, -2)
+        // A warden that comes can't be taken back, so where one can, the break's dry run stops
+        // and it can't be cancelled: its event's dispatched as it goes, the cancel denied, and
+        // both servers break the shrieker at x 0 (CAL-1685).
+        var at = -1
+        if blocked {
+            if listening {
+                dig(mut rig, 0, 0, START_DESTROY_BLOCK, seq, -2)
+                let kept = notices(mut rig)
+                assert(kept == ["loot 5", "true 0 5"], "cancel shrieker: {kept}")
+            } else { rig.tick() }
+            assert(not rig.clients[0].heard.contains("update_mob_effect"), "projected darkness escaped")
+            assert(not rig.clients[0].heard.contains("sound"), "projected summon or reply was audible")
+            assert(answer(mut rig, "data get entity Steve SelectedItem") == tool, "cancelled wear")
+            assert(answer(mut rig, "execute if block 0 -60 -2 {shrieker}").contains("Test passed"))
+            assert(answer(mut rig, "execute unless entity @e[type=minecraft:warden]").contains("Test passed"))
+            assert(answer(mut rig, "execute unless entity @e[type=minecraft:experience_orb]").contains("Test passed"))
+        } else { at = 0 }
+        dig(mut rig, 0, at, START_DESTROY_BLOCK, seq + 1, -2)
         seq += 2
         let allowed = notices(mut rig)
-        if listening { assert(allowed == ["loot 5", "false 0 5"], "allow shrieker: {allowed}") }
+        if listening {
+            let expected = if blocked { allowed == ["loot 5", "false 0 5"] } else { allowed == ["loot 5", "denied", "false 0 5"] }
+            assert(expected, "allow shrieker: {allowed}")
+        }
         var effects = 0
         for name in rig.clients[0].heard {
             if name == "update_mob_effect" { effects += 1 }
@@ -652,6 +681,9 @@ fn shriekers(rig: mut Rig, listening: bool) -> String {
         let made = answer(mut rig, "execute if entity @e[type=minecraft:warden]")
         assert(if blocked { not made.contains("Test passed") } else { made.ends_with("1") }, "blocked={blocked}: {made}")
         assert(ore_xp(mut rig) == 5, "shrieker XP")
+        if not blocked {
+            rig.console("setblock -1 -60 -2 minecraft:air")
+        }
     }
     rig.console("difficulty peaceful")
     rig.console("effect clear Steve")
@@ -661,10 +693,12 @@ fn shriekers(rig: mut Rig, listening: bool) -> String {
 
 // The command the darkness advancement's function runs, for the kinds that reward one: XP
 // straight, an emerald given or put in a slot, whose inventory_changed criterion grants level
-// one (CAL-1687 B14), or a draw from the sequence the block's roll draws from next (B15).
+// one (CAL-1687 B14), a draw from the sequence the block's roll draws from next (B15), or XP
+// through `execute` (CAL-1720 B22).
 fn dark_command(kind: str) -> str? {
     return match kind {
         "function" => some("experience add @s 7 points"),
+        "execute" => some("execute as @s run experience add @s 7 points"),
         "give" => some("give @s minecraft:emerald"),
         "item" => some("item replace entity @s hotbar.1 with minecraft:emerald"),
         "random" => some("random value 0..1 minecraft:blocks/diamond_ore"),
@@ -763,8 +797,13 @@ fn darkness_loot(rig: mut Rig, listening: bool, kind: str) -> String {
     let shrieker = "minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:1\}"
     var result = String()
     var errors = List<String>()
-    for x in [0, -3] {
-        if x == -3 {
+    // B22's function rewards through `execute`, then a break that writes back what it was given,
+    // one that empties the drops and one that zeroes the XP, apart (CAL-1720).
+    let xs: List<i32> = if kind == "execute" { [0, -3, -4, -5, -6] } else { [0, -3] }
+    if kind == "execute" { rig.console("attribute Steve minecraft:block_interaction_range base set 64") }
+    for at in 0..xs.len() {
+        let x = xs[at]
+        if x != 0 {
             remove_rewards(mut rig)
             rig.console("effect clear @a minecraft:darkness")
             rig.console("advancement revoke {recipient} everything")
@@ -782,8 +821,10 @@ fn darkness_loot(rig: mut Rig, listening: bool, kind: str) -> String {
             rig.clients[i].listening = true
             rig.clients[i].heard.clear()
         }
-        if x == 0 {
-            rig.server.tape_levels()
+        // Darkness reaches Alex too, whose reward a break's dry run can't take back, so that
+        // break can't be cancelled: the cancel the miner tries at x 0 is denied (CAL-1685).
+        if x == 0 { rig.server.tape_levels() }
+        if x == 0 and not nearby {
             if listening { dig(mut rig, client, x, START_DESTROY_BLOCK, 1, -2) } else { rig.tick() }
             let kept = notices(mut rig)
             if listening and kept != ["loot 5 minecraft:{item}", "true 1 5"] { errors.push("cancel: {kept}") }
@@ -803,14 +844,14 @@ fn darkness_loot(rig: mut Rig, listening: bool, kind: str) -> String {
         if granting {
             assert(answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:green=false\}]").contains("Test passed"))
         }
-        dig(mut rig, client, x, START_DESTROY_BLOCK, if x == 0 { 2 } else { 3 }, -2)
+        dig(mut rig, client, x, START_DESTROY_BLOCK, if x == 0 { 2 } else { -x }, -2)
         let report = notices(mut rig)
         let drops = lying(mut rig)
         let worn = answer(mut rig, "data get entity Steve SelectedItem")
         assert(worn.contains("\"minecraft:damage\": 1"), worn)
         let after = answer(mut rig, "execute if entity @a[name={recipient},advancements=\{test:dark=true\}]")
         assert(after.contains("Test passed"), "after x={x}: {after}, {report}, {drops}")
-        let total = if drawn { 0 } else if x == 0 { 7 } else { 14 }
+        let total = if drawn { 0 } else { 7 * (i32.wrap(at) + 1) }
         let level = if drawn { 0 } else { 1 }
         let inventory = answer(mut rig, "data get entity {recipient} Inventory")
         if drawn {
@@ -832,12 +873,18 @@ fn darkness_loot(rig: mut Rig, listening: bool, kind: str) -> String {
             assert(heard_count(heard, "container_set_slot") == (if granting { 2 } else { 1 }), "{kind}: {heard}")
             assert(heard_count(heard, "set_experience") == (if drawn { 0 } else { 1 }), "{kind}: {heard}")
         }
-        let empty = listening and x == -3
-        let expected: String = if empty { "false 0 0" } else { "false 1 5" }
-        assert(ore_xp(mut rig) == (if empty { 0 } else { 5 }), "{kind} block XP")
+        // Emptying the drops leaves the block's XP, and zeroing that leaves the drops and the
+        // reward's seven points (B22).
+        let no_drops = listening and (x == -3 or x == -5)
+        let no_xp = listening and (x == -3 or x == -6)
+        let expected = "false {if no_drops { 0 } else { 1 }} {if no_xp { 0 } else { 5 }}"
+        assert(ore_xp(mut rig) == (if no_xp { 0 } else { 5 }), "{kind} block XP at {x}")
         let items = answer(mut rig, "execute if entity @e[type=item]")
-        let correct = if empty { not items.contains("Test passed") } else { items.ends_with(": 1") and drops.contains("minecraft:{item}") }
-        if (listening and report != ["loot 5 minecraft:{item}", expected]) or not correct {
+        let correct = if no_drops { not items.contains("Test passed") } else { items.ends_with(": 1") and drops.contains("minecraft:{item}") }
+        var wanted: List<String> = ["loot 5 minecraft:{item}"]
+        if nearby and x == 0 { wanted.push(String("denied")) }
+        wanted.push(expected)
+        if (listening and report != wanted) or not correct {
             errors.push("x={x}: {report}, spawned {drops}")
         }
         if x == 0 { result = "{drops} {worn} {inventory} {rig.server.take_tape(false)}" }
@@ -1903,40 +1950,269 @@ pub fn replayed(dir: String) {
 
 // Each suite gets a private copy of the miner. Only this module publishes the release fixture.
 pub fn miner_dir() -> String {
-    return fixture_dir("CALCITE_BREAK_FIXTURES", "miner", MINER, "\"events\", \"net_http\"")
+    return fixture_dir("CALCITE_BREAK_FIXTURES", "miner", MINER, "\"events\", \"commands\", \"net_http\"")
+}
+
+// The worker counts each darkness and abort case runs with, and replays with, each in a child
+// of its own (CAL-1685).
+fn worker_counts() -> List<usize> {
+    return [1, 4]
+}
+
+// Runs each of `cases` in children, recording then replaying, once for each worker count.
+fn case_children(name: str, cases: List<(str, str, str)>) {
+    let dir = miner_dir()
+    let counts = worker_counts()
+    for i in 0..cases.len() {
+        let (_, record_key, replay_key) = cases[i]
+        for at in 0..counts.len() {
+            let last = i + 1 == cases.len() and at + 1 == counts.len()
+            run_child_on(name, record_key, dir.copy(), counts[at], true)
+            run_child_on(name, replay_key, dir.copy(), counts[at], not last)
+        }
+    }
+    println("ok")
 }
 
 pub fn darkness_cases(name: str, cases: List<(str, str, str)>) {
+    let threads = case_workers()
     for (kind, record_key, replay_key) in cases {
         if let dir = variable(record_key) {
+            set_workers(threads)
             let v = darkness_tables(kind)
-            var plain = recorded_server("{dir}/plain-dark", [], v, "{dir}/plain-dark/{kind}")
+            var plain = recorded_server("{dir}/plain-dark-{threads}", [], v, "{dir}/plain-dark-{threads}/{kind}")
             let baseline = darkness_loot(mut plain, false, kind)
             stopped(mut plain)
-            var rig = recorded_server(dir, ["miner"], v, "{dir}/dark-{kind}")
+            var rig = recorded_server(dir, ["miner"], v, "{dir}/dark-{kind}-{threads}")
             let observed = darkness_loot(mut rig, true, kind)
-            assert(observed == baseline, "darkness {kind}: {observed} vs {baseline}")
+            assert(observed == baseline, "darkness {kind} with {threads} workers: {observed} vs {baseline}")
             stopped(mut rig)
             _ = rig.server.take_logs()
-            write("{dir}/dark-{kind}.log", rig.server.take_log())!
+            write("{dir}/dark-{kind}-{threads}.log", rig.server.take_log())!
             return
         }
         if let dir = variable(replay_key) {
-            var replay = open_linked(darkness_tables(kind), Link.replay(read("{dir}/dark-{kind}.log")!)!, "{dir}/dark-replay-{kind}", true)
+            set_workers(threads)
+            var replay = open_linked(darkness_tables(kind), Link.replay(read("{dir}/dark-{kind}-{threads}.log")!)!, "{dir}/dark-replay-{kind}-{threads}", true)
             replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
             replay.reseed_levels(0, 1685)
             let report = replay.replay_all()
-            assert(report.same(), "darkness {kind} replay: {report.to_string()}")
+            assert(report.same(), "darkness {kind} replay with {threads} workers: {report.to_string()}")
             return
         }
     }
-    let dir = miner_dir()
-    for i in 0..cases.len() {
-        let (_, record_key, replay_key) = cases[i]
-        run_child(name, record_key, dir.copy(), true)
-        run_child(name, replay_key, dir.copy(), i + 1 < cases.len())
+    case_children(name, cases)
+}
+
+// The line of the reward function a break's dry run stops at, by what stops it (CAL-1685): a
+// guest's command, another dimension, another player, an entity that isn't a player, or a
+// command that can't be taken back, which stops it before the function's first line.
+fn abort_line(kind: str) -> str {
+    return match kind {
+        "guest" => "function test:ping",
+        "dimension" => "execute in minecraft:the_nether run scoreboard players add @s runs 10",
+        "stranger" => "execute as @a run scoreboard players add @s runs 10",
+        "entity" => "tag @e add seen",
+        "save" => "save-all",
+        _ => panic("no abort kind {kind}"),
     }
-    println("ok")
+}
+
+// The shrieker's apple at level one, as `darkness_tables` has it; the darkness advancement
+// rewarding seven points, a map of the mineshaft in Steve's chunk, which takes a map ID, and
+// the function; and a loot shulker's and a loot chest's container loot rewarding the function
+// too. An item component of the plugins' own makes each container's roll a checked one, which
+// has a dry run of its own (CAL-1685).
+fn aborted_tables(kind: str) -> Vanilla {
+    let base = load_vanilla_data()
+    var plugins = PluginRegistries.of(base.registries.value, 0)
+    var codec = List<u8>()
+    parse(#"{codec:nbt}"#)!.write_any(mut codec)!
+    let (status, _) = plugins.register(1, "test", REGISTRY_DATA_COMPONENT_TYPE, "raw", codec)
+    assert(status == 0, plugins.last_error)
+    plugins.freeze()
+    var regs = plugins.with_items(base.registries)!.value.copy()
+    let tables = regs.find_reloadable("loot_table")!
+    let id = regs.reloadable[tables].id_named("minecraft:blocks/sculk_shrieker")!
+    let level = #"{type:"minecraft:entity_properties",entity:"this",predicate:{"minecraft:type_specific/player":{level:1}}}"#
+    var bytes = List<u8>()
+    parse(#"{pools:[{rolls:1,condition:#{level},entries:[{type:"minecraft:item",name:"minecraft:apple"}]}]}"#)!.write_any(mut bytes)!
+    regs.reloadable[tables].contents[usize.wrap(id)] = bytes
+    let map = #"{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:filled_map",modifier:{type:"minecraft:exploration_map",destination:"minecraft:mineshaft",search_radius:0}}]}"#
+    var all = base.advancements.value.all.copy()
+    all.push(Advancement.of("test:dark", parse(#"{criteria:{dark:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:darkness":{}}}}},requirements:[["dark"]],rewards:{experience:7,loot:[{pools:[#{map}]}],function:"test:dark_reward"}}"#)!))
+    all.push(Advancement.of("test:shulker", parse(#"{criteria:{looted:{trigger:"minecraft:player_generates_container_loot",conditions:{loot_tables:"minecraft:chests/simple_dungeon"}}},requirements:[["looted"]],rewards:{function:"test:dark_reward"}}"#)!))
+    all.push(Advancement.of("test:chest", parse(#"{criteria:{looted:{trigger:"minecraft:player_generates_container_loot",conditions:{loot_tables:"minecraft:chests/abandoned_mineshaft"}}},requirements:[["looted"]],rewards:{function:"test:dark_reward"}}"#)!))
+    var lines = List<Entry>()
+    var v = with_registries(base, regs)
+    let reward = "give @s minecraft:emerald\nscoreboard players add @s runs 1\nrandom value 0..1000000 test:abort\n{abort_line(kind)}\nscoreboard players add @s runs 100"
+    v.world.functions.files.push((Identifier.parse("test:dark_reward")!, reward))
+    v.world.functions.files.push((Identifier.parse("test:ping")!, String("minerping")))
+    v.advancements = Shared(Advancements.made(all, mut lines))
+    v.world.advancements = some(v.advancements.copy())
+    return v
+}
+
+// A saving, recording server in `folder` for an abort case, its chunk 0 0 written first with a
+// mineshaft's start in it, as `checked_maps` writes one, the miner loaded where `listening` and
+// no plugins at all where not; functions read at level 4 for `save-all`.
+fn abort_server(dir: String, listening: bool, v: Vanilla, folder: String) -> Rig {
+    if is_dir(folder.copy()) { remove_dir_all(folder.copy())! }
+    let pos = ChunkPos { x: 0, z: 0 }
+    let region = "{folder}/dim0/region"
+    make_dir_all(region.copy())!
+    let structures = #"{References:{"minecraft:mineshaft":[L;0L]},starts:{"minecraft:mineshaft":{id:"minecraft:mineshaft",ChunkX:0,ChunkZ:0,references:0,Children:[{id:"minecraft:mscorridor",BB:[I;0,-64,0,15,64,15],O:0,GD:0}]}}}"#
+    let root = parse(#"{DataVersion:#{DATA_VERSION},status:"minecraft:full",xPos:0,zPos:0,sections:[],structures:#{structures}}"#)!
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(region, false)
+    storage.write([(pos, some(encode_tag(root, Compression.Deflate)))], 0, mut lines)!
+    storage.close()!
+    let net = Net.new()!
+    var server = open_linked(v, Link.record(net), folder.copy(), false)
+    server.set_function_level(4)
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    if listening { server.install_plugins(plugin_host(dir, ["miner"])) }
+    server.reseed_levels(0, 1685)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+// The mineshaft's references and the maps saved in `folder`, as `checked_maps` reads them.
+fn saved_maps(folder: String) -> String {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var lines = List<Entry>()
+    var saved = RegionStorage.new("{folder}/dim0/region", false)
+    let stored = saved.read_stored(pos, mut lines)!!
+    saved.close()!
+    let Tag.Compound(chunk) = unpack_root(pos, stored, mut lines)!! else panic("missing chunk")
+    let Tag.Compound(index) = chunk["structures"] else panic("missing structures")
+    let Tag.Compound(starts) = index["starts"] else panic("missing starts")
+    let Tag.Compound(mine) = starts["minecraft:mineshaft"] else panic("missing mineshaft")
+    var out = "references {mine["references"].to_snbt()}, maps"
+    for id in 0..3 {
+        if is_file("{folder}/data/minecraft/maps/{id}.dat") { out.push_str(" {id}") }
+    }
+    return out
+}
+
+// Steve breaks a shrieker whose darkness rewards a function `kind` stops a break's dry run in,
+// then a loot shulker whose container loot rewards it, then opens a loot chest whose loot does
+// too, with the miner listening or not (CAL-1685). Neither break can be cancelled, each is
+// dispatched once, the miner's cancel denied, and the chest, with no event, dispatches none.
+// What's left, sent and drawn must match a server without the plugin: blocks, drops, inventory,
+// XP, scores, tags, map IDs, the entity IDs the clients see, random sequences, the levels' draws
+// and the logs.
+fn aborted_loot(rig: mut Rig, listening: bool, kind: str) -> String {
+    let client = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(client)
+    rig.console("fill 0 -64 0 15 -61 15 minecraft:stone")
+    rig.console("gamemode survival Steve")
+    rig.console("difficulty normal")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.console("scoreboard objectives add runs dummy")
+    rig.console("summon minecraft:armor_stand 3.5 -60 3.5")
+    if kind == "stranger" {
+        let other = rig.join("Alex")
+        rig.console("tp Alex 81.5 -60 0.5")
+        rig.accept_pending(other)
+        rig.console("gamemode survival Alex")
+    }
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_hoe")
+    rig.console("setblock 0 -60 -2 minecraft:sculk_shrieker[can_summon=true,shrieking=true]\{warning_level:1\}")
+    rig.tick_n(2)
+    _ = notices(mut rig)
+    _ = rig.server.take_logs()
+    for i in 0..rig.clients.len() {
+        rig.clients[i].listening = true
+        rig.clients[i].heard.clear()
+    }
+    rig.server.tape_levels()
+    let pinged: List<String> = if kind == "guest" { [String("ping")] } else { [] }
+    var errors = List<String>()
+    var result = String()
+    dig(mut rig, client, 0, START_DESTROY_BLOCK, 1, -2)
+    let shrieked = notices(mut rig)
+    var wanted = pinged.copy()
+    wanted.extend([String("loot 5 minecraft:apple"), String("denied"), String("false 1 5")])
+    if listening and shrieked != wanted { errors.push("shrieker: {shrieked}") }
+    result.push_str("shrieker {lying(mut rig)} {ore_xp(mut rig)}\n")
+    remove_rewards(mut rig)
+    rig.console("setblock 0 -60 -2 minecraft:shulker_box\{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:42L\}")
+    rig.tick()
+    _ = notices(mut rig)
+    dig(mut rig, client, 0, START_DESTROY_BLOCK, 2, -2)
+    let looted = notices(mut rig)
+    wanted = pinged.copy()
+    wanted.extend([String("loot 0 minecraft:shulker_box"), String("denied"), String("false 1 0")])
+    if listening and looted != wanted { errors.push("shulker: {looted}") }
+    result.push_str("shulker {lying(mut rig)}\n")
+    remove_rewards(mut rig)
+    rig.console("setblock 2 -60 -2 minecraft:chest\{LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:42L\}")
+    rig.tick()
+    _ = notices(mut rig)
+    rig.send(client, use_on(BlockPos { x: 2, y: -60, z: -2 }, 3))
+    rig.tick()
+    let opened = notices(mut rig)
+    if listening and opened != pinged { errors.push("chest: {opened}") }
+    result.push_str("chest {answer(mut rig, "data get block 2 -60 -2 Items")}\n")
+    var queries: List<str> = ["data get entity Steve Inventory", "data get entity Steve XpTotal", "data get entity Steve XpLevel", "scoreboard players list Steve", "data get entity Steve Tags"]
+    queries.extend(["execute as @e[type=minecraft:armor_stand] run data get entity @s Tags", "advancement test Steve test:dark", "advancement test Steve test:shulker", "advancement test Steve test:chest"])
+    queries.extend(["random value 0..1000000 test:abort", "random value 0..1000000 minecraft:blocks/sculk_shrieker", "random value 0..1000000 minecraft:chests/simple_dungeon", "random value 0..1000000 minecraft:chests/abandoned_mineshaft"])
+    if kind == "stranger" {
+        queries.extend(["data get entity Alex XpTotal", "scoreboard players list Alex", "data get entity Alex Inventory"])
+    }
+    for query in queries {
+        result.push_str("{query}: {answer(mut rig, "{query}")}\n")
+    }
+    for c in rig.clients {
+        result.push_str("{c.name} heard {c.heard} seen {c.seen}\n")
+    }
+    for e in rig.server.take_logs() {
+        result.push_str("log {e.message}\n")
+    }
+    result.push_str(rig.server.take_tape(false))
+    assert(errors.is_empty(), "{kind}: {errors}")
+    return result
+}
+
+// Each abort case of `cases` recorded in a child of its own with one worker and several, with
+// the miner listening and with no plugins, then replayed in another, as `darkness_cases` runs
+// its own (CAL-1685).
+pub fn abort_cases(name: str, cases: List<(str, str, str)>) {
+    let threads = case_workers()
+    for (kind, record_key, replay_key) in cases {
+        if let dir = variable(record_key) {
+            set_workers(threads)
+            let v = aborted_tables(kind)
+            let plain_folder = "{dir}/abort-plain-{kind}-{threads}"
+            var plain = abort_server(dir.copy(), false, v, plain_folder.copy())
+            let baseline = aborted_loot(mut plain, false, kind)
+            stopped(mut plain)
+            let folder = "{dir}/abort-{kind}-{threads}"
+            var rig = abort_server(dir.copy(), true, v, folder.copy())
+            let observed = aborted_loot(mut rig, true, kind)
+            stopped(mut rig)
+            assert(observed == baseline, "abort {kind} with {threads} workers: {observed}\nvs\n{baseline}")
+            let (plain_maps, maps) = (saved_maps(plain_folder), saved_maps(folder))
+            assert(maps == plain_maps, "abort {kind} with {threads} workers: {maps} vs {plain_maps}")
+            _ = rig.server.take_logs()
+            write("{dir}/abort-{kind}-{threads}.log", rig.server.take_log())!
+            return
+        }
+        if let dir = variable(replay_key) {
+            set_workers(threads)
+            var replay = open_linked(aborted_tables(kind), Link.replay(read("{dir}/abort-{kind}-{threads}.log")!)!, "{dir}/abort-replay-{kind}-{threads}", true)
+            replay.set_function_level(4)
+            replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
+            replay.reseed_levels(0, 1685)
+            let report = replay.replay_all()
+            assert(report.same(), "abort {kind} replay with {threads} workers: {report.to_string()}")
+            return
+        }
+    }
+    case_children(name, cases)
 }
 
 pub fn main() {

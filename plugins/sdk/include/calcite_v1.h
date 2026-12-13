@@ -896,7 +896,8 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
- * uncancels it. (ID 75)
+ * uncancels it. Returns `denied` in an `observe` handler, or where this event can't be cancelled,
+ * such as a `block_break` that can't be. (ID 75)
  */
 CALCITE_V1_IMPORT("event_cancel") int32_t calcite_v1_event_cancel(uint64_t ctx, uint32_t cancelled);
 /* Whether the current event is cancelled so far. (ID 76) */

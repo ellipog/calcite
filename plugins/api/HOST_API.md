@@ -173,6 +173,7 @@ interface Argument {
 - Within a priority, plugins run in a fixed order: dependencies first, then by plugin ID. Nothing depends on load timing.
 - `early`, `normal` and `late` can change the outcome. `observe` runs last, sees the final outcome, and can't change it.
 - A cancelled event stays cancelled unless a later handler explicitly un-cancels it.
+- `event_cancel` returns `denied` where the event can't be cancelled. A `block_break` can't be when the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward function has run. Its `drops` and `xp` can still be changed.
 - Events carry views for things in the region and snapshots for things that may be elsewhere.
 
 The events the samples need:

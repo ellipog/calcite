@@ -173,6 +173,7 @@ interface Argument {
 - Dentro de una prioridad, los plugins se ejecutan en un orden fijo: primero las dependencias y después por ID de plugin. Nada depende del momento de carga.
 - `early`, `normal` y `late` pueden cambiar el resultado. `observe` corre al final, ve el resultado definitivo y no puede cambiarlo.
 - Un evento cancelado sigue cancelado a menos que un manejador posterior lo descancele explícitamente.
+- `event_cancel` devuelve `denied` cuando el evento no se puede cancelar. Un `block_break` no se puede cancelar cuando las recompensas de progresos que provoca ejecutan algo que el servidor no puede deshacer, como un comando de un plugin o un cambio en otro jugador: para entonces el bloque ya no está y la función de recompensa ya se ejecutó. Sus `drops` y `xp` se pueden seguir cambiando.
 - Los eventos llevan vistas para lo que está en la región e instantáneas para lo que puede estar en otro sitio.
 
 Los eventos que necesitan los ejemplos:

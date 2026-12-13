@@ -214,7 +214,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 
 ## block_break
 
-A player broke a block. Cancelling restores it.
+A player broke a block. Cancelling restores it. A break can't be cancelled when the advancement rewards it sets off run something the server can't take back, such as a plugin command or a change to another player: by then the block is gone and the reward function has run, so `event_cancel` returns `denied`. Its `drops` and `xp` can still be changed.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
