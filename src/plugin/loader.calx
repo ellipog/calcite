@@ -105,6 +105,7 @@ pub struct Settings {
     pub game_time: i64 = 0
     /// What a hot restart's old server carried of the services, which they start from.
     pub carried: Carried? = none
+    pub probation: bool = false
 }
 
 /// Which export a `Runtime` calls.
@@ -603,6 +604,9 @@ pub struct PluginHost {
     // again, and the players whose state waits to see whether they're adopted.
     carried_tasks: Set<u64> = Set<u64>()
     carried_players: List<Uuid>? = none
+    awaiting_play: Map<Uuid, u64> = Map<Uuid, u64>()
+    carried_streams: List<(String, [u64; 4])> = []
+    released: bool = false
 }
 
 impl PluginHost {
@@ -1417,12 +1421,27 @@ impl PluginHost {
         let replay = self.settings.replays or tape.tape_replays()
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {})
         var clock = List<u8>()
-        if not replay { put_u64_le(mut clock, u64.wrap(unsafe { Timestamp.now() }.unix_ms)) }
+        // Keep ordinary starts byte-identical. A replay has no parent or control socket.
+        if not replay {
+            put_u64_le(mut clock, u64.wrap(unsafe { Timestamp.now() }.unix_ms))
+            if self.settings.probation or self.settings.carried != none {
+                clock.push(if self.settings.probation { 1 } else { 0 })
+                if let c = self.settings.carried { clock.extend(c.encode()) }
+            }
+        }
         let stamp = tape.tape_pass(clock)
-        services.clock.begin(self.settings.game_time, if stamp.len() == 8 { i64.wrap(u64_le(stamp, 0)) } else { 0 })
+        services.clock.begin(self.settings.game_time, if stamp.len() >= 8 { i64.wrap(u64_le(stamp, 0)) } else { 0 })
+        if tape.tape_replays() and stamp.len() > 8 {
+            self.settings.probation = stamp[8] == 1
+            if stamp.len() > 9 {
+                if let ok(c) = Carried.decode(stamp[9..]) { self.settings.carried = some(c) }
+            }
+        }
         // Before any plugin's load, which then reads its sessions as they were.
         if let carried = self.settings.carried.take() {
             self.restore_carried(mut services, carried)
+        } else if self.settings.probation {
+            services.inherit_work(0, [], true)
         }
         unsafe {
             let p = Box(services).into_ptr()
@@ -1446,7 +1465,7 @@ impl PluginHost {
             s.value.commit_writes()
             s.value.settle_tasks()
             let (retained, queued) = s.value.post.carry()
-            carried = some(Carried { elapsed: s.value.task_tick(), sessions: s.value.store.session_records(), tasks: s.value.scheduler.snapshot(), retained: retained, queued: queued, routed: routed })
+            carried = some(Carried { elapsed: s.value.task_tick(), sessions: s.value.store.session_records(), tasks: s.value.scheduler.snapshot(), retained: retained, queued: queued, routed: routed, due: self.due.copy(), streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials() })
         }
         self.drain_service_logs()
         let c = carried else return none
@@ -1457,6 +1476,9 @@ impl PluginHost {
     // doesn't take is left out, and said so.
     fn restore_carried(mut self, services: mut ServiceHost, carried: own Carried) {
         var missed = List<String>()
+        services.inherit_work(carried.global_io, carried.regional_io, self.settings.probation)
+        self.carried_streams = carried.streams
+        self.due = carried.due
         if services.store.restore_session_records(carried.sessions) != STATUS_OK {
             missed.push(String("Carried.sessions"))
         }
@@ -1520,6 +1542,7 @@ impl PluginHost {
         self.carried_tasks.clear()
         var gone = List<String>()
         let loaded = self.load_order.copy()
+        self.due.retain(|f| loaded.contains(f.plugin))
         if let s = mut self.services {
             var kept = List<SessionRecord>()
             let records = s.value.store.session_records()
@@ -1563,8 +1586,13 @@ impl PluginHost {
     /// Once a hot restart's new process has taken its players over: what was carried for a player
     /// who isn't among `present`, such as one the restart couldn't keep connected, goes, as it
     /// would have as they left.
-    pub fn settle_carried(mut self, present: List<Uuid>) {
+    pub fn settle_carried(mut self, present: List<Uuid>, sessions: List<(Uuid, u64)> = []) {
         let carried = self.carried_players.take() else return
+        for (id, handle) in sessions { self.awaiting_play.insert(id, handle) }
+        self.due.retain(|f| match f.follows {
+            Follows.Player(id) => present.contains(id),
+            _ => true,
+        })
         self.carried_tasks.clear()
         if let s = mut self.services {
             for id in carried {
@@ -1621,6 +1649,7 @@ impl PluginHost {
     // Drops what the services keep of plugin `id` as it's disabled or unloads: its commands, nodes,
     // tasks and mail. Its saved data stays.
     fn drop_services(mut self, id: String) {
+        self.due.retain(|f| f.plugin != id)
         if let s = mut self.services {
             s.value.remove_plugin(id)
         }
@@ -1630,11 +1659,17 @@ impl PluginHost {
     pub fn reseed_services(mut self, seed: i64) {
         if let s = mut self.services {
             s.value.reseed(seed)
+            s.value.randoms.resume(self.carried_streams, self.load_order)
         }
+        self.carried_streams.clear()
     }
 
     pub fn has_services(self) -> bool {
         return self.services != none and not self.load_order.is_empty()
+    }
+
+    pub fn awaiting_carried_players(self) -> bool {
+        return not self.awaiting_play.is_empty()
     }
 
     pub fn regional_mail(self) -> bool {
@@ -1674,6 +1709,20 @@ impl PluginHost {
         for (id, handle) in self.present {
             if now.get(id) != some(handle) { left.push(id) }
         }
+        // A carried player can stay in Configuration past release. Bind the
+        // first playable snapshot to that connection, never just its UUID.
+        if not self.awaiting_play.is_empty() {
+            var waiting = Map<Uuid, u64>()
+            for (id, handle) in self.awaiting_play {
+                if now.get(id) == some(handle) { continue }
+                if not now.contains(id) and world.configuring.contains(handle) {
+                    waiting.insert(id, handle)
+                } else {
+                    left.push(id)
+                }
+            }
+            self.awaiting_play = waiting
+        }
         var came = List<Uuid>()
         for (handle, id, _) in world.players {
             if self.present.get(id) != some(handle) { came.push(id) }
@@ -1690,6 +1739,7 @@ impl PluginHost {
             }
             for id in left {
                 s.value.left(Owner.Player(id))
+                self.due.retain(|f| f.follows != Follows.Player(id))
             }
             for id in came {
                 problems.extend(s.value.joined_with_inputs(Owner.Player(id), mut tape))
@@ -1718,7 +1768,18 @@ impl PluginHost {
         return false
     }
 
+    pub fn release_services(mut self) {
+        self.released = true
+    }
+
     pub fn cut_io<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
+        if self.unload_prepared { return [] }
+        if self.settings.probation {
+            let decision = tape.tape_pass([if self.released { 1u8 } else { 0u8 }])
+            if decision != [1u8] { return [] }
+            self.settings.probation = false
+            if let s = mut self.services { s.value.release_work() }
+        }
         if let s = mut self.services { return s.value.cut(mut tape) }
         return []
     }
@@ -1795,9 +1856,10 @@ impl PluginHost {
     }
 
     pub fn global_services(mut self, elapsed: i64, game_time: i64, now_ms: i64, world: Snapshot) {
+        if self.unload_prepared { return }
         var firings = List<Firing>()
         if let s = mut self.services {
-            firings = s.value.tick(elapsed, now_ms, some(game_time))
+            firings = s.value.tick_for_play(elapsed, now_ms, game_time, self.awaiting_play)
         }
         self.route_mail(world)
         for _ in 0..self.mail.len() {
@@ -1810,14 +1872,22 @@ impl PluginHost {
     }
 
     pub fn world_services(mut self, world: Snapshot) {
+        if self.unload_prepared { return }
         self.route_mail(world)
         for _ in 0..self.mail.len() {
             let d = self.mail.pop_first()!
             if d.from == none and d.to != Place.Global { self.deliver(d) } else { self.mail.push_last(d) }
         }
-        let tasks = self.due.copy()
-        self.due.clear()
-        for f in tasks { self.fire(f) }
+        if self.settings.probation { return }
+        // Move, rather than copy, the captures of firings held across ticks.
+        var tasks = List<Firing>()
+        var held = List<Firing>()
+        while let f = self.due.pop() {
+            if f.follows.configuring(self.awaiting_play) { held.push(f) } else { tasks.push(f) }
+        }
+        held.reverse()
+        self.due = held
+        while let f = tasks.pop() { self.fire(f) }
     }
 
     pub fn begin_services(mut self, tick: i64, now_ms: i64, world: Snapshot) {
