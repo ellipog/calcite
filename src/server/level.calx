@@ -1732,6 +1732,8 @@ pub struct Level {
     // (CAL-164).
     key: String = String()
     exp_cache: ExplosionCache = ExplosionCache()
+    exp_epoch_counter: u64 = 0
+    block_edits: u64 = 0
     simple_drop_epoch: i64 = -1
     simple_drop_cache: List<SimpleBlockDrop?> = List<SimpleBlockDrop?>()
     simple_drop_ok: List<u8> = List<u8>()
@@ -8163,8 +8165,9 @@ impl Level {
     pub fn replace_loot(mut self, fresh: own Shared<Loot>?) {
         self.columns.flush_hoppers()
         self.cooking_examples.clear()
+        self.simple_drop_cache.clear()
         self.simple_drop_ok.clear()
-        self.simple_drop_epoch = 0
+        self.simple_drop_epoch = -1
         self.loot = fresh
     }
 
@@ -13208,6 +13211,7 @@ impl Level {
         let li = self.columns.live_idx[k]
         _ = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
+        self.block_edits += 1
         self.columns.refresh_rtick_live(k, li)
         _ = self.packets.remove(k)
     }
@@ -18237,6 +18241,9 @@ impl DropLevel for Level {
     }
 
     fn roll_simple_explosion_drop(mut self, f: Facts, block: u32, radius: f32?) -> SimpleDropOutcome {
+        if self.loot == none {
+            return SimpleDropOutcome.Fallback
+        }
         self.ensure_simple_drop_cache(f)
         let bi = usize(block)
         if bi >= self.simple_drop_cache.len() {
@@ -18465,6 +18472,7 @@ impl BlockLevel for Level {
         let set = self.columns.live_chunks[li].set_block(t, x & 15, y, z & 15, state)
         self.table = some(t)
         let old = set else return false
+        self.block_edits += 1
         if self.exp_cache.valid {
             let ex = x - self.exp_cache.min_x
             let ey = y - self.exp_cache.min_y
@@ -18485,6 +18493,7 @@ impl BlockLevel for Level {
                     }
                     self.exp_cache.l1_mask_stamp[(usize.wrap(lly) << 4) | usize.wrap(llz)] = 0u32
                     if state != AIR_STATE {
+                        self.exp_cache.placed_non_air = true
                         self.exp_cache.l1_all_air_cube = false
                         self.exp_cache.l1_non_empty_y = self.exp_cache.l1_non_empty_y | u16.wrap(1u32 << u32.wrap(lly))
                     }
@@ -21942,6 +21951,40 @@ const EXP_CHUNK_LIVE: u8 = 1
 const EXP_CHUNK_SAVED: u8 = 2
 const EXP_CHUNK_FLAT: u8 = 3
 
+pub struct ExpPending {
+    pub epoch: u64 = 0
+    pub edits_before: u64 = 0
+    pub all_air: bool = false
+    pub compact: bool = false
+    pub place_count: usize = 0
+    pub needs_this_entity: bool = false
+    pub min_x: i32 = 0
+    pub min_y: i32 = 0
+    pub min_z: i32 = 0
+    pub air_replay_seed: i64? = none
+    pub cells: List<u16> = List<u16>()
+    pub places: List<BlockPos> = List<BlockPos>()
+}
+
+impl ExpPending {
+    pub fn positions(self) -> List<BlockPos> {
+        if not self.compact {
+            return self.places.copy()
+        }
+        var out = List<BlockPos>()
+        out.reserve(self.cells.len())
+        for c in self.cells {
+            let cell = usize(c)
+            out.push(BlockPos {
+                x: self.min_x + i32.wrap(cell & 15),
+                y: self.min_y + i32.wrap(cell >> 8),
+                z: self.min_z + i32.wrap((cell >> 4) & 15),
+            })
+        }
+        return out
+    }
+}
+
 struct ExplosionCache {
     ready: bool = false
     valid: bool = false
@@ -21953,7 +21996,9 @@ struct ExplosionCache {
     l1_cells_ready: bool = false
     pub all_air_fast: bool = false
     pub unique_count: usize = 0
+    blown_len: usize = 0
     ordered_len: usize = 0
+    air_replay_seed: i64? = none
     pub has_complex_block: bool = false
     pub placed_non_air: bool = false
     touched_mask: u32 = 0u32
@@ -21999,11 +22044,6 @@ struct ExplosionCache {
     air_bits: List<u64> = List<u64>()
     blown_cells: List<u16> = List<u16>()
     ordered_cells: List<u16> = List<u16>()
-    bkt_cur_stamp: u32 = 0u32
-    bkt_stamp: List<u32> = List<u32>()
-    bkt_head: List<u16> = List<u16>()
-    bkt_tail: List<u16> = List<u16>()
-    bkt_next: List<u16> = List<u16>()
     unique: List<BlockPos> = List<BlockPos>()
 }
 
@@ -22091,29 +22131,8 @@ impl ExplosionCache {
             self.l1_known_mask.push(0u16)
             self.l1_solid_mask.push(0u16)
         }
-        self.bkt_stamp.reserve(EXP_L1_CELLS)
-        self.bkt_head.reserve(EXP_L1_CELLS)
-        self.bkt_tail.reserve(EXP_L1_CELLS)
-        self.bkt_next.reserve(EXP_L1_CELLS)
-        for _ in 0..EXP_L1_CELLS {
-            self.bkt_stamp.push(0u32)
-            self.bkt_head.push(0u16)
-            self.bkt_tail.push(0u16)
-            self.bkt_next.push(0u16)
-        }
         self.unique.reserve(1024)
         self.ready = true
-    }
-
-    fn next_bkt_stamp(mut self) -> u32 {
-        if self.bkt_cur_stamp >= 0xFFFF_FFFCu32 {
-            for i in 0..EXP_L1_CELLS {
-                self.bkt_stamp[i] = 0u32
-            }
-            self.bkt_cur_stamp = 0u32
-        }
-        self.bkt_cur_stamp += 1u32
-        return self.bkt_cur_stamp
     }
 
     fn next_stamp(mut self) -> u32 {
@@ -22213,7 +22232,14 @@ fn exp_frac(v: f64) -> f64 {
 impl Level {
     fn ensure_simple_drop_cache(mut self, f: Facts) {
         let some_loot = self.loot.copy()
-        let shared = some_loot else return
+        let shared = some_loot else {
+            if not self.simple_drop_cache.is_empty() or not self.simple_drop_ok.is_empty() {
+                self.simple_drop_cache.clear()
+                self.simple_drop_ok.clear()
+                self.simple_drop_epoch = -1
+            }
+            return
+        }
         let epoch = shared.value.epoch
         let count = usize(f.block_count)
         if self.simple_drop_epoch == epoch and self.simple_drop_cache.len() == count {
@@ -22258,11 +22284,20 @@ impl Level {
         return self.exp_cache.l1_cells_ready
     }
 
+    pub fn exp_epoch(self) -> u64 {
+        return self.exp_epoch_counter
+    }
+
+    pub fn block_edit_count(self) -> u64 {
+        return self.block_edits
+    }
+
     pub fn exp_needs_this_entity(self) -> bool {
         return not self.exp_cache.l1_valid or self.exp_cache.has_complex_block
     }
 
     pub fn clear_exp_cache(mut self) {
+        self.exp_epoch_counter += 1
         self.exp_cache.valid = false
         self.exp_cache.l1_valid = false
         self.exp_cache.l1_all_air_cube = false
@@ -22270,7 +22305,9 @@ impl Level {
         self.exp_cache.l1_cells_ready = false
         self.exp_cache.all_air_fast = false
         self.exp_cache.unique_count = 0
+        self.exp_cache.blown_len = 0
         self.exp_cache.ordered_len = 0
+        self.exp_cache.air_replay_seed = none
         self.exp_cache.has_complex_block = false
         self.exp_cache.placed_non_air = false
         self.exp_cache.touched_mask = 0u32
@@ -22349,10 +22386,15 @@ impl Level {
     }
 
     fn prepare_exp_cache(mut self, bx0: i32, by0: i32, bz0: i32) -> bool {
+        self.exp_epoch_counter += 1
         self.exp_cache.l1_valid = false
         self.exp_cache.l1_all_air_cube = false
+        self.exp_cache.l1_cells_ready = false
         self.exp_cache.all_air_fast = false
         self.exp_cache.unique_count = 0
+        self.exp_cache.blown_len = 0
+        self.exp_cache.ordered_len = 0
+        self.exp_cache.air_replay_seed = none
         self.exp_cache.has_complex_block = false
         self.exp_cache.placed_non_air = false
         if self.sections == 0 or self.region != none or self.peeking or self.post_center != none {
@@ -22639,7 +22681,8 @@ impl Level {
         let off_y = 6755399441055744.0 - f64(min_y)
         let off_z = 6755399441055744.0 - f64(min_z)
 
-        if all_air_cube and not e.fire {
+        if all_air_cube and compact and fast_rng and not e.fire {
+            let start_seed = rng_seed
             let c_cbit = 1u32 << u32.wrap(c_lci)
             var touched_mask: u32 = c_cbit
             self.touch_full_chunk(self.exp_cache.l1_chunk_key[c_lci])
@@ -22869,6 +22912,8 @@ impl Level {
             }
             self.exp_cache.all_air_fast = true
             self.exp_cache.unique_count = unique_count
+            self.exp_cache.blown_len = 0
+            self.exp_cache.air_replay_seed = some(start_seed)
             rays.finish_ordered(List<BlockPos>())
             return none
         }
@@ -23039,96 +23084,286 @@ impl Level {
             self.random_slot[0].set_raw_seed_untaped(rng_seed)
         }
         self.exp_cache.has_complex_block = has_complex
-        if non_air_count == 0 and not e.fire {
+        if non_air_count == 0 and compact and not e.fire {
             self.exp_cache.all_air_fast = true
             self.exp_cache.unique_count = blown_len
+            self.exp_cache.blown_len = blown_len
+            self.exp_cache.air_replay_seed = none
             rays.finish_ordered(List<BlockPos>())
             return none
         }
-        var cap: usize = 16
-        while blown_len > (cap * 3) / 4 {
-            cap = cap * 2
-        }
-        if cap <= EXP_L1_CELLS {
-            let bkt_st = self.exp_cache.next_bkt_stamp()
-            let mask = cap - 1
-            unsafe {
-                let bc_p = self.exp_cache.blown_cells.as_ptr()
-                let bst_p = self.exp_cache.bkt_stamp.as_mut_ptr()
-                let bh_p = self.exp_cache.bkt_head.as_mut_ptr()
-                let bt_p = self.exp_cache.bkt_tail.as_mut_ptr()
-                let bn_p = self.exp_cache.bkt_next.as_mut_ptr()
-                for i in 0usize..blown_len {
-                    let cell = usize(bc_p.add(i).read())
-                    let x = min_x + i32.wrap(cell & 15)
-                    let z = min_z + i32.wrap((cell >> 4) & 15)
-                    let y = min_y + i32.wrap(cell >> 8)
-                    let h = (y + z * 31) * 31 + x
-                    let sp = h ^ i32.wrap(u32.wrap(h) >> 16)
-                    let b = usize.wrap(sp) & mask
-                    bn_p.add(i).write(0xFFFFu16)
-                    if bst_p.add(b).read() != bkt_st {
-                        bst_p.add(b).write(bkt_st)
-                        bh_p.add(b).write(u16.wrap(i))
-                        bt_p.add(b).write(u16.wrap(i))
-                    } else {
-                        let prev = usize(bt_p.add(b).read())
-                        bn_p.add(prev).write(u16.wrap(i))
-                        bt_p.add(b).write(u16.wrap(i))
-                    }
-                }
-                if compact {
-                    let oc_p = self.exp_cache.ordered_cells.as_mut_ptr()
-                    var out_i: usize = 0
-                    for b in 0usize..cap {
-                        if bst_p.add(b).read() != bkt_st {
-                            continue
-                        }
-                        var cur = usize(bh_p.add(b).read())
-                        while cur != 0xFFFFusize {
-                            oc_p.add(out_i).write(bc_p.add(cur).read())
-                            out_i += 1
-                            cur = usize(bn_p.add(cur).read())
-                        }
-                    }
-                    self.exp_cache.ordered_len = out_i
-                    self.exp_cache.unique_count = out_i
-                    self.exp_cache.l1_cells_ready = true
-                    self.exp_cache.l1_single_chunk = full_cmask == c_cbit
-                    self.exp_cache.l1_single_ci = self.exp_cache.l1_chunk_ci[c_lci]
-                    rays.finish_ordered(List<BlockPos>())
-                    return none
-                }
-                var ordered = List<BlockPos>()
-                ordered.reserve(blown_len)
-                for b in 0usize..cap {
-                    if bst_p.add(b).read() != bkt_st {
-                        continue
-                    }
-                    var cur = usize(bh_p.add(b).read())
-                    while cur != 0xFFFFusize {
-                        let cell = usize(bc_p.add(cur).read())
-                        ordered.push(BlockPos {
-                            x: min_x + i32.wrap(cell & 15),
-                            y: min_y + i32.wrap(cell >> 8),
-                            z: min_z + i32.wrap((cell >> 4) & 15),
-                        })
-                        cur = usize(bn_p.add(cur).read())
-                    }
-                }
-                rays.finish_ordered(ordered)
-                return none
+        var seen = JavaHashSet<BlockPos>()
+        unsafe {
+            let bc_p = self.exp_cache.blown_cells.as_ptr()
+            for i in 0usize..blown_len {
+                let cell = usize(bc_p.add(i).read())
+                seen.insert(BlockPos {
+                    x: min_x + i32.wrap(cell & 15),
+                    y: min_y + i32.wrap(cell >> 8),
+                    z: min_z + i32.wrap((cell >> 4) & 15),
+                })
             }
         }
-        self.exp_cache.unique.clear()
-        for i in 0usize..blown_len {
-            let cell = usize(self.exp_cache.blown_cells[i])
-            let lx = i32.wrap(cell & 15)
-            let lz = i32.wrap((cell >> 4) & 15)
-            let ly = i32.wrap(cell >> 8)
-            self.exp_cache.unique.push(BlockPos { x: min_x + lx, y: min_y + ly, z: min_z + lz })
+        if compact {
+            unsafe {
+                let oc_p = self.exp_cache.ordered_cells.as_mut_ptr()
+                var out_i: usize = 0
+                for p in seen {
+                    let cell = (usize.wrap(p.y - min_y) << 8) | (usize.wrap(p.z - min_z) << 4) | usize.wrap(p.x - min_x)
+                    oc_p.add(out_i).write(u16.wrap(cell))
+                    out_i += 1
+                }
+                self.exp_cache.ordered_len = out_i
+                self.exp_cache.unique_count = out_i
+            }
+            self.exp_cache.l1_cells_ready = true
+            self.exp_cache.l1_single_chunk = full_cmask == c_cbit
+            self.exp_cache.l1_single_ci = self.exp_cache.l1_chunk_ci[c_lci]
+            rays.finish_ordered(List<BlockPos>())
+            return none
         }
-        rays.finish_unique(self.exp_cache.unique)
+        var ordered = List<BlockPos>()
+        ordered.reserve(seen.len())
+        for p in seen {
+            ordered.push(p)
+        }
+        rays.finish_ordered(ordered)
+        return none
+    }
+
+    pub fn exp_take_pending(self, rays: mut Rays) -> ExpPending {
+        let all_air = self.exp_cache.all_air_fast
+        let compact = not all_air and self.exp_cache.l1_cells_ready
+        var pending = ExpPending {
+            epoch: self.exp_epoch_counter,
+            edits_before: self.block_edits,
+            all_air: all_air,
+            compact: compact,
+            needs_this_entity: self.exp_needs_this_entity(),
+            min_x: self.exp_cache.l1_min_x,
+            min_y: self.exp_cache.l1_min_y,
+            min_z: self.exp_cache.l1_min_z,
+            air_replay_seed: self.exp_cache.air_replay_seed,
+        }
+        if all_air {
+            pending.place_count = self.exp_cache.unique_count
+            if pending.air_replay_seed == none and self.exp_cache.blown_len > 0 {
+                let n = self.exp_cache.blown_len
+                pending.cells.reserve(n)
+                unsafe {
+                    let bc_p = self.exp_cache.blown_cells.as_ptr()
+                    for i in 0usize..n {
+                        pending.cells.push(bc_p.add(i).read())
+                    }
+                }
+            }
+        } else if compact {
+            let n = self.exp_cache.ordered_len
+            pending.place_count = n
+            pending.cells.reserve(n)
+            unsafe {
+                let oc_p = self.exp_cache.ordered_cells.as_ptr()
+                for i in 0usize..n {
+                    pending.cells.push(oc_p.add(i).read())
+                }
+            }
+        } else {
+            pending.places = rays.take_places()
+            pending.place_count = pending.places.len()
+        }
+        return pending
+    }
+
+    pub fn exp_materialize_air(mut self, e: Explosion, pending: ExpPending) -> List<BlockPos> {
+        if pending.place_count == 0 {
+            return List<BlockPos>()
+        }
+        var seen = JavaHashSet<BlockPos>()
+        if let seed0 = pending.air_replay_seed {
+            self.exp_cache.ensure_init()
+            var seed = seed0
+            unsafe {
+                let sx_p = self.exp_cache.ray_sx.as_ptr()
+                let sy_p = self.exp_cache.ray_sy.as_ptr()
+                let sz_p = self.exp_cache.ray_sz.as_ptr()
+                for ri in 0usize..1352 {
+                    seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                    let rf = f32.nearest(i32.wrap(seed >> 24)) * 5.9604645e-8f32
+                    var power = e.radius * (0.7f32 + rf * 0.6f32)
+                    var xp = e.x
+                    var yp = e.y
+                    var zp = e.z
+                    let rsx = sx_p.add(ri).read()
+                    let rsy = sy_p.add(ri).read()
+                    let rsz = sz_p.add(ri).read()
+                    while power > 0.0f32 {
+                        seen.insert(BlockPos {
+                            x: mth_floor(xp),
+                            y: mth_floor(yp),
+                            z: mth_floor(zp),
+                        })
+                        xp += rsx
+                        yp += rsy
+                        zp += rsz
+                        power -= 0.22500001f32
+                    }
+                }
+            }
+        } else {
+            for c in pending.cells {
+                let cell = usize(c)
+                seen.insert(BlockPos {
+                    x: pending.min_x + i32.wrap(cell & 15),
+                    y: pending.min_y + i32.wrap(cell >> 8),
+                    z: pending.min_z + i32.wrap((cell >> 4) & 15),
+                })
+            }
+        }
+        var out = List<BlockPos>()
+        out.reserve(seen.len())
+        for p in seen {
+            out.push(p)
+        }
+        return out
+    }
+
+    pub fn shuffle_u16_fast(mut self, cells: mut List<u16>) {
+        let n = cells.len()
+        if n <= 1 {
+            return
+        }
+        if not self.random_slot.is_empty() {
+            if let raw = self.random_slot[0].raw_seed_if_untaped() {
+                var seed = raw
+                unsafe {
+                    let oc_p = cells.as_mut_ptr()
+                    var i = n
+                    while i > 1 {
+                        let bound = i32.wrap(i)
+                        let j_i32 = if (bound & -bound) == bound {
+                            seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                            i32.wrap((i64(bound) * (seed >> 17)) >> 31)
+                        } else {
+                            var got = 0
+                            loop {
+                                seed = (seed * 0x5DEECE66D + 11) & 0xFFFFFFFFFFFF
+                                let sample = i32.wrap(seed >> 17)
+                                let rem = sample % bound
+                                if sample - rem + (bound - 1) >= 0 {
+                                    got = rem
+                                    break
+                                }
+                            }
+                            got
+                        }
+                        i -= 1
+                        let j = usize.wrap(j_i32)
+                        let tmp = oc_p.add(i).read()
+                        oc_p.add(i).write(oc_p.add(j).read())
+                        oc_p.add(j).write(tmp)
+                    }
+                }
+                self.random_slot[0].set_raw_seed_untaped(seed)
+                return
+            }
+        }
+        var i = n
+        while i > 1 {
+            let j = usize.wrap(self.next_int_below(i32.wrap(i)))
+            i -= 1
+            let tmp = cells[i]
+            cells[i] = cells[j]
+            cells[j] = tmp
+        }
+    }
+
+    pub fn exp_next_pending_cell(mut self, f: Facts, pending: ExpPending, cursor: mut usize, last_ci: mut usize) -> (BlockPos, u32)? {
+        let n = pending.cells.len()
+        let air = f.ids.air_state
+        if self.exp_epoch_counter != pending.epoch or not self.exp_cache.l1_valid {
+            while cursor < n {
+                let cell = usize(pending.cells[cursor])
+                cursor += 1
+                let x = pending.min_x + i32.wrap(cell & 15)
+                let z = pending.min_z + i32.wrap((cell >> 4) & 15)
+                let y = pending.min_y + i32.wrap(cell >> 8)
+                let state = match self.state(f, x, y, z) {
+                    ok(s) => s,
+                    err(thrown) => {
+                        self.unimplemented(thrown.message)
+                        air
+                    },
+                }
+                if state == air or f.is_air(state) {
+                    continue
+                }
+                return some((BlockPos { x: x, y: y, z: z }, state))
+            }
+            return none
+        }
+        let min_x = pending.min_x
+        let min_y = pending.min_y
+        let min_z = pending.min_z
+        let l1_cx0 = self.exp_cache.l1_cx0
+        let l1_cz0 = self.exp_cache.l1_cz0
+        let single = self.exp_cache.l1_single_chunk
+        let placed = self.exp_cache.placed_non_air
+        if single and last_ci == 99 and cursor < n {
+            let sci = self.exp_cache.l1_single_ci
+            self.touch_full_chunk(self.exp_cache.chunk_key[sci])
+            last_ci = sci
+        }
+        unsafe {
+            let oc_p = pending.cells.as_ptr()
+            let st_p = self.exp_cache.l1_state.as_ptr()
+            let lci_p = self.exp_cache.l1_chunk_ci.as_ptr()
+            let ck_p = self.exp_cache.chunk_key.as_ptr()
+            while cursor < n {
+                let cell = usize(oc_p.add(cursor).read())
+                cursor += 1
+                if not placed and st_p.add(cell).read() == air {
+                    if not single {
+                        let x = min_x + i32.wrap(cell & 15)
+                        let z = min_z + i32.wrap((cell >> 4) & 15)
+                        let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                        let ci = lci_p.add(lci).read()
+                        if ci != last_ci {
+                            self.touch_full_chunk(ck_p.add(ci).read())
+                            last_ci = ci
+                        }
+                    }
+                    continue
+                }
+                let x = min_x + i32.wrap(cell & 15)
+                let z = min_z + i32.wrap((cell >> 4) & 15)
+                let y = min_y + i32.wrap(cell >> 8)
+                let ci = if single {
+                    self.exp_cache.l1_single_ci
+                } else {
+                    let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                    let c = lci_p.add(lci).read()
+                    if c != last_ci {
+                        self.touch_full_chunk(ck_p.add(c).read())
+                        last_ci = c
+                    }
+                    c
+                }
+                let state = if self.exp_cache.chunk_kind[ci] == EXP_CHUNK_LIVE {
+                    self.columns.live_chunks[self.exp_cache.chunk_live[ci]].block(x & 15, y, z & 15)
+                } else if let li = self.columns.live_idx.get(ck_p.add(ci).read()) {
+                    self.exp_cache.chunk_kind[ci] = EXP_CHUNK_LIVE
+                    self.exp_cache.chunk_live[ci] = li
+                    self.exp_cache.chunk_saved[ci] = none
+                    self.columns.live_chunks[li].block(x & 15, y, z & 15)
+                } else {
+                    self.exp_slot_block(ci, x, y, z)
+                }
+                if state == air or f.is_air(state) {
+                    continue
+                }
+                return some((BlockPos { x: x, y: y, z: z }, state))
+            }
+        }
         return none
     }
 

@@ -227,6 +227,8 @@ fn tail_text(text: String, max_lines: usize) -> String {
 struct Server {
     proc: Child
     log: String
+    boot: Instant
+    clock_offset_ns: i64 = 0
     seq: i32 = 0
 }
 
@@ -235,6 +237,27 @@ impl Server {
         self.proc.kill()
         _ = self.proc.wait()
         die("{message}\nSee log: {self.log}")
+    }
+
+    fn elapsed_ns(self) -> i64 {
+        return i64.wrap(unsafe { Instant.now() }.nanos_since(self.boot))
+    }
+
+    fn server_ns(self) -> i64 {
+        return self.elapsed_ns() - self.clock_offset_ns
+    }
+
+    fn calibrate_clock(mut self, done_reply: String, done_rx: mut Regex) {
+        let now_ns = self.elapsed_ns()
+        for line in done_reply.lines() {
+            if let m = done_rx.captures(line.copy()) {
+                if let secs = f64.parse(m.get(1) ?? String("")) {
+                    let srv_ns = i64.saturate(secs * 1.0e9)
+                    self.clock_offset_ns = now_ns - srv_ns
+                    return
+                }
+            }
+        }
     }
 
     fn wait_for(mut self, key: String, timeout_ms: i64) -> String {
@@ -270,13 +293,15 @@ impl Server {
         return self.wait_for(key, CMD_TIMEOUT_MS)
     }
 
-    fn sprint_timed(mut self, ticks: i32) -> (String, f64) {
+    fn sprint_timed(mut self, ticks: i32) -> (String, f64, i64, i64) {
         self.send("tick sprint {ticks}")
         _ = self.wait_for(String("The game is sprinting"), CMD_TIMEOUT_MS)
         let t0 = unsafe { Instant.now() }
+        let start_srv_ns = self.server_ns()
         let reply = self.wait_for(String("Sprint completed"), CMD_TIMEOUT_MS)
+        let end_srv_ns = self.server_ns()
         let wall_ms = unsafe { Instant.now() }.secs_since(t0) * 1000.0
-        return (reply, wall_ms)
+        return (reply, wall_ms, start_srv_ns, end_srv_ns)
     }
 
     fn sprint(mut self, ticks: i32) -> String {
@@ -304,7 +329,7 @@ impl Server {
     }
 }
 
-fn setup_server(server_path: String, is_jar: bool, java_bin: String, dir: String, port: i32, tick_times_path: own String, profile_path: own String) -> Server {
+fn setup_server(server_path: String, is_jar: bool, java_bin: String, dir: String, port: i32, tick_times_path: own String) -> Server {
     let props = "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nwhite-list=true\nlevel-type=minecraft\\:flat\nlevel-seed=1675\ngenerate-structures=false\nview-distance=6\nsimulation-distance=6\ndifficulty=peaceful\npause-when-empty-seconds=0\n"
     write_file(path.join(dir.copy(), "server.properties"), props)
     let cmd = if is_jar {
@@ -326,17 +351,14 @@ fn setup_server(server_path: String, is_jar: bool, java_bin: String, dir: String
             cargs.push(String("--tick-times"))
             cargs.push(tick_times_path)
         }
-        if not profile_path.is_empty() {
-            cargs.push(String("--profile"))
-            cargs.push(profile_path)
-        }
         Command.new(server_path.copy()).args(cargs)
     }
+    let boot = unsafe { Instant.now() }
     let proc = match cmd.dir(dir.copy()).timeout(PROC_TIMEOUT_MS).ends_with_this().stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
         ok(c) => c,
         err(e) => die("tnt: launching server {server_path}: {e}"),
     }
-    return Server { proc: proc, log: path.join(dir, "session.log") }
+    return Server { proc: proc, log: path.join(dir, "session.log"), boot: boot }
 }
 
 fn fill_expect(s: mut Server, command: String, expected_blocks: i32, strict: bool) {
@@ -357,11 +379,16 @@ fn query_count(s: mut Server, census_rx: mut Regex, selector: str) -> i32 {
     for line in out.lines() {
         if let m = census_rx.captures(line.copy()) {
             if let raw = m.get(1) {
-                return i32.parse(raw) ?? 0
+                if let n = i32.parse(raw) {
+                    return n
+                }
             }
         }
+        if line.contains("Test failed") {
+            return 0
+        }
     }
-    return 0
+    s.abort("tnt: census command `execute if entity {selector}` returned unexpected output:\n{tail_text(out, 10)}")
 }
 
 fn parse_sprint(s: mut Server, reply: String, sprint_rx: mut Regex) -> (f64, f64) {
@@ -379,16 +406,40 @@ fn parse_sprint(s: mut Server, reply: String, sprint_rx: mut Regex) -> (f64, f64
     s.abort("tnt: could not parse sprint report from:\n{tail_text(reply, 10)}")
 }
 
-fn parse_query_percentiles(reply: String, pct_rx: mut Regex) -> (f64, f64, f64) {
+fn parse_query_percentiles(s: mut Server, reply: String, pct_rx: mut Regex) -> (f64, f64, f64) {
     for line in reply.lines() {
         if let m = pct_rx.captures(line.copy()) {
-            let p50 = f64.parse(m.get(1) ?? String("0")) ?? 0.0
-            let p95 = f64.parse(m.get(2) ?? String("0")) ?? 0.0
-            let p99 = f64.parse(m.get(3) ?? String("0")) ?? 0.0
-            return (p50, p95, p99)
+            if let p50 = f64.parse(m.get(1) ?? String("")) {
+                if let p95 = f64.parse(m.get(2) ?? String("")) {
+                    if let p99 = f64.parse(m.get(3) ?? String("")) {
+                        return (p50, p95, p99)
+                    }
+                }
+            }
         }
     }
-    return (0.0, 0.0, 0.0)
+    s.abort("tnt: could not parse `tick query` percentiles from:\n{tail_text(reply, 10)}")
+}
+
+fn assert_arena_bounds(cx: i32, cz: i32, p: Preset, require_r00: bool) {
+    let fl_c0x = (cx >> 4) - FORCELOAD_RAD
+    let fl_c1x = (cx >> 4) + FORCELOAD_RAD
+    let fl_c0z = (cz >> 4) - FORCELOAD_RAD
+    let fl_c1z = (cz >> 4) + FORCELOAD_RAD
+    let x0 = cx - p.pad_half
+    let x1 = cx + p.pad_half - 1
+    let z0 = cz - p.pad_half
+    let z1 = cz + p.pad_half - 1
+    let c0x = x0 >> 4
+    let c1x = x1 >> 4
+    let c0z = z0 >> 4
+    let c1z = z1 >> 4
+    if c0x < fl_c0x + 2 or c1x > fl_c1x - 2 or c0z < fl_c0z + 2 or c1z > fl_c1z - 2 {
+        die("tnt: preset `{p.name}` arena chunks ({c0x}..{c1x}, {c0z}..{c1z}) exceed safe margin inside forceload box ({fl_c0x}..{fl_c1x}, {fl_c0z}..{fl_c1z})")
+    }
+    if require_r00 and (fl_c0x < 0 or fl_c1x > 31 or fl_c0z < 0 or fl_c1z > 31) {
+        die("tnt: timed arena forceload box ({fl_c0x}..{fl_c1x}, {fl_c0z}..{fl_c1z}) escapes region r.0.0.mca")
+    }
 }
 
 fn forceload_box(s: mut Server, cx: i32, cz: i32, chunk_rad: i32) {
@@ -475,17 +526,17 @@ fn build_arena(s: mut Server, cx: i32, cz: i32, p: Preset, strict: bool) {
     }
 }
 
-fn ignite_arena(s: mut Server, cx: i32, cz: i32, p: Preset) {
+fn ignite_arena(s: mut Server, census_rx: mut Regex, cx: i32, cz: i32, p: Preset) {
     if p.cluster {
         // Summon 256 primed TNT inside the 4x4 bowl with deterministic staggered fuses 1..16 (16 detonations/tick).
         for wave in 0..16 {
             let fuse = wave + 1
             for gx in 0..4 {
                 for gz in 0..4 {
-                    let sx = cx - 2 + gx
-                    let sz = cz - 2 + gz
-                    let sy = PAD_TOP_Y + 1
-                    s.send("summon minecraft:tnt {sx}.5 {sy}.1 {sz}.5 \{fuse:{fuse}s\}")
+                    let fx = f64(cx - 2 + gx) + 0.5
+                    let fy = f64(PAD_TOP_Y + 1) + 0.1
+                    let fz = f64(cz - 2 + gz) + 0.5
+                    s.send("summon minecraft:tnt {fx:.1} {fy:.1} {fz:.1} \{fuse:{fuse}s\}")
                 }
             }
             if wave % 4 == 3 {
@@ -493,11 +544,28 @@ fn ignite_arena(s: mut Server, cx: i32, cz: i32, p: Preset) {
             }
         }
         _ = s.ask(String("time query gametime"))
+        let spawned = query_count(mut s, mut census_rx, "@e[type=minecraft:tnt]")
+        if spawned != p.total_tnt {
+            s.abort("tnt: expected {p.total_tnt} primed TNT after cluster ignition, got {spawned}")
+        }
     } else {
         // Replace the single center TNT block with an air pocket + fuse:1s trigger TNT for exact total_tnt count and radial wave.
         let ty_mid = PAD_TOP_Y + 1 + p.h / 2
-        _ = s.ask("setblock {cx} {ty_mid} {cz} minecraft:air")
-        _ = s.ask("summon minecraft:tnt {cx}.5 {ty_mid}.0 {cz}.5 \{fuse:1s\}")
+        let sb_out = s.ask("setblock {cx} {ty_mid} {cz} minecraft:air")
+        if not sb_out.contains("Changed the block") {
+            s.abort("tnt: trigger setblock failed:\n{tail_text(sb_out, 10)}")
+        }
+        let fx = f64(cx) + 0.5
+        let fy = f64(ty_mid)
+        let fz = f64(cz) + 0.5
+        let sm_out = s.ask("summon minecraft:tnt {fx:.1} {fy:.1} {fz:.1} \{fuse:1s\}")
+        if not sm_out.contains("Summoned new") {
+            s.abort("tnt: trigger summon failed:\n{tail_text(sm_out, 10)}")
+        }
+        let spawned = query_count(mut s, mut census_rx, "@e[type=minecraft:tnt]")
+        if spawned != 1 {
+            s.abort("tnt: expected 1 trigger TNT after ignition, got {spawned}")
+        }
     }
 }
 
@@ -638,33 +706,39 @@ fn verify_arena(dir: String, cx: i32, cz: i32, p: Preset) -> ArenaOutcome {
     var saved_tnt_entities: i64 = 0
     var entity_hash: u64 = 14695981039346656037u64
     let ent_path = path.join(dir, "world/dimensions/minecraft/overworld/entities/r.0.0.mca")
-    if is_file(ent_path.copy()) {
-        if let ok(ereg) = RegionFile.open_read(ent_path) {
-            for (gx, gz) in ereg.chunks() {
-                if gx < (cx >> 4) - FORCELOAD_RAD or gx > (cx >> 4) + FORCELOAD_RAD or gz < (cz >> 4) - FORCELOAD_RAD or gz > (cz >> 4) + FORCELOAD_RAD {
-                    continue
-                }
-                if let ok(some(chunk)) = ereg.read(gx, gz) {
-                    if let Tag.List(entities) = chunk.get("Entities") ?? Tag.End {
-                        for e in entities {
-                            let kind = (e.get("id") ?? Tag.End).as_str() ?? String("")
-                            if kind == "minecraft:tnt" {
-                                saved_tnt_entities += 1
-                            } else if kind == "minecraft:item" {
-                                saved_items += 1
-                                let item = e.get("Item") ?? Tag.End
-                                let cnt = (item.get("count") ?? Tag.End).as_int() ?? 1
-                                let iid = (item.get("id") ?? Tag.End).as_str() ?? String("")
-                                saved_item_count += cnt
-                                entity_hash = fnv_mix_str(entity_hash, iid)
-                                entity_hash = fnv_mix_u64(entity_hash, u64.wrap(cnt))
-                                if let pos = e.get("Pos") {
-                                    for axis in 0usize..3usize {
-                                        let v = (pos.at(axis) ?? Tag.End).as_float() ?? 0.0
-                                        entity_hash = fnv_mix_u64(entity_hash, v.to_bits())
-                                    }
-                                }
-                            }
+    if not is_file(ent_path.copy()) {
+        die("tnt: missing saved entity region file: {ent_path}")
+    }
+    let ereg = match RegionFile.open_read(ent_path.copy()) {
+        ok(r) => r,
+        err(e) => die("tnt: opening entity region {ent_path}: {e}"),
+    }
+    for (gx, gz) in ereg.chunks() {
+        if gx < (cx >> 4) - FORCELOAD_RAD or gx > (cx >> 4) + FORCELOAD_RAD or gz < (cz >> 4) - FORCELOAD_RAD or gz > (cz >> 4) + FORCELOAD_RAD {
+            continue
+        }
+        let chunk_opt = match ereg.read(gx, gz) {
+            ok(c) => c,
+            err(e) => die("tnt: reading entity chunk ({gx}, {gz}): {e}"),
+        }
+        let chunk = chunk_opt else continue
+        if let Tag.List(entities) = chunk.get("Entities") ?? Tag.End {
+            for e in entities {
+                let kind = (e.get("id") ?? Tag.End).as_str() ?? String("")
+                if kind == "minecraft:tnt" {
+                    saved_tnt_entities += 1
+                } else if kind == "minecraft:item" {
+                    saved_items += 1
+                    let item = e.get("Item") ?? Tag.End
+                    let cnt = (item.get("count") ?? Tag.End).as_int() ?? 1
+                    let iid = (item.get("id") ?? Tag.End).as_str() ?? String("")
+                    saved_item_count += cnt
+                    entity_hash = fnv_mix_str(entity_hash, iid)
+                    entity_hash = fnv_mix_u64(entity_hash, u64.wrap(cnt))
+                    if let pos = e.get("Pos") {
+                        for axis in 0usize..3usize {
+                            let v = (pos.at(axis) ?? Tag.End).as_float() ?? 0.0
+                            entity_hash = fnv_mix_u64(entity_hash, v.to_bits())
                         }
                     }
                 }
@@ -711,38 +785,77 @@ struct TrialResult {
     outcome: ArenaOutcome
 }
 
-fn parse_tick_times_window(file_path: String, window_ticks: usize) -> (f64, f64, f64, f64) {
-    let text = match read_text(file_path) {
-        ok(t) => t ?? String(""),
-        err(_) => return (0.0, 0.0, 0.0, 0.0),
+fn parse_tick_times_window(file_path: String, start_ns: i64, end_ns: i64, window_ticks: usize) -> (f64, f64, f64, f64, usize) {
+    let text = match read_text(file_path.copy()) {
+        ok(t) => t ?? die("tnt: empty --tick-times file: {file_path}"),
+        err(e) => die("tnt: reading --tick-times file {file_path}: {e}"),
     }
-    var vals: List<f64> = []
+    var samples: List<(i64, f64)> = []
     for line in text.lines() {
         let trimmed = line.trim()
         if trimmed.is_empty() or trimmed.starts_with("#") or trimmed.starts_with("tick") {
             continue
         }
         var cols: List<String> = []
-        for part in trimmed.split(",") {
-            cols.push(part.trim())
+        if trimmed.contains(",") {
+            for part in trimmed.split(",") {
+                let t = part.trim()
+                if not t.is_empty() {
+                    cols.push(t)
+                }
+            }
+        } else {
+            for part in trimmed.split(" ") {
+                let t = part.trim()
+                if not t.is_empty() {
+                    cols.push(t)
+                }
+            }
         }
         if cols.len() >= 2 {
-            // Format: tick_start_ns,work_ns or similar; second column is work_ns (or ms).
-            if let ns = f64.parse(cols[1].copy()) {
-                vals.push(ns / 1.0e6)
+            if let at = i64.parse(cols[0].copy()) {
+                if let ns = f64.parse(cols[1].copy()) {
+                    samples.push((at, ns / 1.0e6))
+                }
             }
         }
     }
-    if vals.is_empty() {
-        return (0.0, 0.0, 0.0, 0.0)
+    if samples.is_empty() {
+        die("tnt: parsed 0 tick rows from --tick-times file: {file_path}")
     }
-    // Take the last window_ticks+5 ticks (before shutdown idle ticks) - we read right after timed sprint.
-    let start = if vals.len() > window_ticks { vals.len() - window_ticks } else { 0 }
+    // Select ticks whose server timestamp falls inside the timed sprint window (small clock-skew pad).
+    let pad_ns: i64 = 15000000
     var slice: List<f64> = []
-    var i = start
-    while i < vals.len() {
-        slice.push(vals[i])
-        i += 1
+    for (at, busy_ms) in samples {
+        if at >= start_ns - pad_ns and at <= end_ns + pad_ns {
+            slice.push(busy_ms)
+        }
+    }
+    // If edge tolerance caught 1-2 surrounding frozen ticks, trim to the exact `window_ticks` with highest total window work.
+    if slice.len() > window_ticks {
+        var best_start: usize = 0
+        var best_sum = -1.0
+        var cur_sum = 0.0
+        var k: usize = 0
+        while k < slice.len() {
+            cur_sum += slice[k]
+            if k >= window_ticks {
+                cur_sum -= slice[k - window_ticks]
+            }
+            if k + 1 >= window_ticks and cur_sum > best_sum {
+                best_sum = cur_sum
+                best_start = k + 1 - window_ticks
+            }
+            k += 1
+        }
+        var trimmed_slice: List<f64> = []
+        for idx in best_start..(best_start + window_ticks) {
+            trimmed_slice.push(slice[idx])
+        }
+        slice = trimmed_slice
+    }
+    if slice.is_empty() {
+        die("tnt: no --tick-times rows matched timed sprint [{start_ns}..{end_ns}] in {file_path} (total rows={samples.len()})")
     }
     let s = sorted_f64(slice)
     let n = s.len()
@@ -750,7 +863,7 @@ fn parse_tick_times_window(file_path: String, window_ticks: usize) -> (f64, f64,
     let p95 = s[usize.wrap(i64.saturate(f64.nearest(n) * 0.95)).min(n - 1)]
     let p99 = s[usize.wrap(i64.saturate(f64.nearest(n) * 0.99)).min(n - 1)]
     let mx = s[n - 1]
-    return (p50, p95, p99, mx)
+    return (p50, p95, p99, mx, n)
 }
 
 @cli(name: "tnt")
@@ -761,7 +874,7 @@ struct Args {
     dir: String = ""
     /// Existing eula.txt to copy from your server.
     eula_file: String
-    /// Workload preset: small (65 TNT), medium (513), heavy (1001), scale (2049), cluster (256 tight).
+    /// Workload preset: small (64 TNT), medium (512), heavy (1000), scale (2048), cluster (256 tight).
     preset: String = "medium"
     /// Number of independent reset trials to run (default: 5).
     trials: i32 = 5
@@ -773,7 +886,7 @@ struct Args {
     java: String = ""
     /// Capture Calcite --profile JSON on trial 1 (do not use for final timed runs).
     profile: bool
-    /// Capture Calcite --tick-times CSV for exact per-tick stats.
+    /// Capture Calcite --tick-times log for exact per-tick stats.
     tick_times: bool
 }
 
@@ -793,10 +906,13 @@ pub fn main() {
     }
 
     let p = preset_of(args.preset.copy())
+    assert_arena_bounds(WARM_CX, WARM_CZ, p, false)
+    assert_arena_bounds(TIMED_CX, TIMED_CZ, p, true)
     let is_jar = args.server.to_lower_root().ends_with(".jar")
     let java_bin = if is_jar { find_java(args.java.copy()) } else { String("") }
     let root_dir = prepare_dir(args.dir.copy())
 
+    var done_rx = make_regex(#"Done \(([0-9]+(?:\.[0-9]+)?)s\)!"#)
     var sprint_rx = make_regex(#"Sprint completed with (\d+) ticks per second, or ([0-9]+(?:\.[0-9]+)?) ms per tick"#)
     var pct_rx = make_regex(#"Percentiles: P50: ([0-9]+(?:\.[0-9]+)?)ms P95: ([0-9]+(?:\.[0-9]+)?)ms P99: ([0-9]+(?:\.[0-9]+)?)ms"#)
     var census_rx = make_regex(#"Test passed\. Count: (\d+)"#)
@@ -815,11 +931,12 @@ pub fn main() {
         if let err(e) = copy(args.eula_file.copy(), path.join(tdir.copy(), "eula.txt")) {
             die("tnt: copying eula.txt: {e}")
         }
-        let tt_path = if args.tick_times and not is_jar { path.join(tdir.copy(), "tick_times.csv") } else { String("") }
-        let prof_path = if args.profile and not is_jar and trial == 1 { path.join(tdir.copy(), "profile.json") } else { String("") }
+        let tt_path = if args.tick_times and not is_jar { path.join(tdir.copy(), "tick_times.txt") } else { String("") }
+        let prof_enabled = args.profile and not is_jar and trial == 1
 
-        var s = setup_server(args.server.copy(), is_jar, java_bin.copy(), tdir.copy(), args.port, tt_path.copy(), String(""))
-        _ = s.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
+        var s = setup_server(args.server.copy(), is_jar, java_bin.copy(), tdir.copy(), args.port, tt_path.copy())
+        let done_out = s.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
+        s.calibrate_clock(done_out, mut done_rx)
         let freeze_out = s.ask(String("tick freeze"))
         if not freeze_out.contains("frozen") {
             s.abort("tnt: tick freeze failed:\n{tail_text(freeze_out, 10)}")
@@ -831,7 +948,7 @@ pub fn main() {
             for w in 0..args.warmups {
                 build_arena(mut s, WARM_CX, WARM_CZ, p, w == 0)
                 _ = s.sprint(8)
-                ignite_arena(mut s, WARM_CX, WARM_CZ, p)
+                ignite_arena(mut s, mut census_rx, WARM_CX, WARM_CZ, p)
                 _ = s.sprint(p.window_ticks)
                 _ = s.ask(String("kill @e[type=minecraft:item]"))
                 _ = s.ask(String("kill @e[type=minecraft:tnt]"))
@@ -851,20 +968,20 @@ pub fn main() {
             s.abort("tnt: expected 0 primed TNT before ignition, got {pre_tnt}")
         }
 
-        ignite_arena(mut s, TIMED_CX, TIMED_CZ, p)
+        ignite_arena(mut s, mut census_rx, TIMED_CX, TIMED_CZ, p)
 
-        if not prof_path.is_empty() {
+        if prof_enabled {
             _ = s.ask(String("profile start --local"))
         }
 
-        let (reply, wall_ms) = s.sprint_timed(p.window_ticks)
+        let (reply, wall_ms, sprint_start_ns, sprint_end_ns) = s.sprint_timed(p.window_ticks)
         let (sprint_tps, sprint_mspt) = parse_sprint(mut s, reply, mut sprint_rx)
         let sprint_total_ms = sprint_mspt * f64(p.window_ticks)
 
         let q_out = s.ask(String("tick query"))
-        let (q_p50, q_p95, q_p99) = parse_query_percentiles(q_out, mut pct_rx)
+        let (q_p50, q_p95, q_p99) = parse_query_percentiles(mut s, q_out, mut pct_rx)
 
-        if not prof_path.is_empty() {
+        if prof_enabled {
             let stop_out = s.ask(String("profile stop"))
             println("  profile stop: {tail_text(stop_out, 5)}")
         }
@@ -874,6 +991,9 @@ pub fn main() {
             s.abort("tnt: trial {trial} did not finish! {rem_tnt} primed TNT still active after {p.window_ticks} ticks")
         }
         let live_items = query_count(mut s, mut census_rx, "@e[type=minecraft:item]")
+        if live_items <= 0 {
+            s.abort("tnt: trial {trial} reported {live_items} live item entities after detonation")
+        }
 
         s.stop_and_wait()
 
@@ -881,22 +1001,28 @@ pub fn main() {
         if outcome.tnt_remaining != 0 or outcome.saved_tnt_entities != 0 {
             die("tnt: trial {trial} incomplete detonation: {outcome.tnt_remaining} TNT blocks, {outcome.saved_tnt_entities} TNT entities left")
         }
+        if outcome.blocks_destroyed <= 0 or outcome.saved_items <= 0 {
+            die("tnt: trial {trial} implausible outcome: destroyed={outcome.blocks_destroyed} blocks, saved_items={outcome.saved_items}")
+        }
 
         var tt_p50 = 0.0
         var tt_p95 = 0.0
         var tt_p99 = 0.0
         var tt_max = 0.0
+        var tt_n: usize = 0
         if not tt_path.is_empty() {
-            let (a, b, c, d) = parse_tick_times_window(tt_path, usize.wrap(p.window_ticks))
+            let (a, b, c, d, n) = parse_tick_times_window(tt_path, sprint_start_ns, sprint_end_ns, usize.wrap(p.window_ticks))
             tt_p50 = a
             tt_p95 = b
             tt_p99 = c
             tt_max = d
+            tt_n = n
         }
 
         // Throughput based on server-reported sprint completion time (pure simulation work, no frozen-loop idle).
         let tnt_per_sec = if sprint_total_ms > 0.0 { f64(p.total_tnt) / (sprint_total_ms / 1000.0) } else { 0.0 }
-        println("  trial {trial}/{args.trials}: sprint_total={sprint_total_ms:.1} ms ({tnt_per_sec:.1} TNT/s), wall={wall_ms:.1} ms, sprint={sprint_mspt:.2} ms/tick ({sprint_tps:.0} TPS), query p50/p95/max={q_p50:.1}/{q_p95:.1}/{q_p99:.1} ms, destroyed={outcome.blocks_destroyed} blks, items={live_items} (saved {outcome.saved_items} stacks / {outcome.saved_item_count} pcs), bhash={outcome.block_hash}")
+        let tt_note = if tt_n > 0 { ", tick-times({tt_n}) p50/p95/p99/max={tt_p50:.2}/{tt_p95:.2}/{tt_p99:.2}/{tt_max:.2} ms" } else { String("") }
+        println("  trial {trial}/{args.trials}: sprint_total={sprint_total_ms:.1} ms ({tnt_per_sec:.1} TNT/s), wall={wall_ms:.1} ms, sprint={sprint_mspt:.2} ms/tick ({sprint_tps:.0} TPS), query p50/p95/max={q_p50:.1}/{q_p95:.1}/{q_p99:.1} ms{tt_note}, destroyed={outcome.blocks_destroyed} blks, items={live_items} (saved {outcome.saved_items} stacks / {outcome.saved_item_count} pcs), bhash={outcome.block_hash}")
         flush()
 
         results.push(TrialResult {
@@ -926,6 +1052,11 @@ pub fn main() {
     var p50s: List<f64> = []
     var p95s: List<f64> = []
     var p99s: List<f64> = []
+    var destroyed_list: List<f64> = []
+    var stacks_list: List<f64> = []
+    var pcs_list: List<f64> = []
+    var tt_p99s: List<f64> = []
+    var tt_maxs: List<f64> = []
     for r in results {
         walls.push(r.wall_ms)
         stotals.push(r.sprint_total_ms)
@@ -935,6 +1066,11 @@ pub fn main() {
         p50s.push(r.q_p50)
         p95s.push(r.q_p95)
         p99s.push(r.q_p99_max)
+        destroyed_list.push(f64.nearest(r.outcome.blocks_destroyed))
+        stacks_list.push(f64.nearest(r.outcome.saved_items))
+        pcs_list.push(f64.nearest(r.outcome.saved_item_count))
+        tt_p99s.push(r.tt_p99)
+        tt_maxs.push(r.tt_max)
     }
 
     let first_bhash = results[0].outcome.block_hash
@@ -958,5 +1094,9 @@ pub fn main() {
     println("  tick query p50  : median {median_f64(p50s.copy()):.1} ms  (min {min_f64(p50s.copy()):.1} - max {max_f64(p50s):.1} ms)")
     println("  tick query p95  : median {median_f64(p95s.copy()):.1} ms  (min {min_f64(p95s.copy()):.1} - max {max_f64(p95s):.1} ms)")
     println("  tick query max  : median {median_f64(p99s.copy()):.1} ms  (min {min_f64(p99s.copy()):.1} - max {max_f64(p99s):.1} ms)")
-    println("  outcomes (t1)   : destroyed={results[0].outcome.blocks_destroyed} blocks, items={results[0].outcome.saved_items} stacks ({results[0].outcome.saved_item_count} pcs), bhash={first_bhash} (all_match={all_bhash_match}), ehash={first_ehash} (all_match={all_ehash_match})")
+    if args.tick_times and not is_jar {
+        println("  tick-times p99  : median {median_f64(tt_p99s.copy()):.2} ms  (min {min_f64(tt_p99s.copy()):.2} - max {max_f64(tt_p99s):.2} ms)")
+        println("  tick-times max  : median {median_f64(tt_maxs.copy()):.2} ms  (min {min_f64(tt_maxs.copy()):.2} - max {max_f64(tt_maxs):.2} ms)")
+    }
+    println("  outcomes (all)  : destroyed med {median_f64(destroyed_list.copy()):.0} (min {min_f64(destroyed_list.copy()):.0} - max {max_f64(destroyed_list):.0}) blks, items med {median_f64(stacks_list.copy()):.0} (min {min_f64(stacks_list.copy()):.0} - max {max_f64(stacks_list):.0}) stacks / med {median_f64(pcs_list.copy()):.0} (min {min_f64(pcs_list.copy()):.0} - max {max_f64(pcs_list):.0}) pcs, bhash={first_bhash} (all_match={all_bhash_match}), ehash={first_ehash} (all_match={all_ehash_match})")
 }

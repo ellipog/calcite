@@ -6,29 +6,34 @@ import random.taped.{TapedRandom}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, Loaded}
 import server.lent.{Sequences}
-import server.level.{Dropped, Level, SPAWN_RADIUS}
+import server.level.{Dropped, Heard, Level, SPAWN_RADIUS}
+import std.crypto.{RsaKey}
 import std.pool.{set_workers, workers}
 import registry.registries.{Registries}
 import storage.chunk.{ChunkFormat}
+import test.cal_1580.{before_delivery}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped}
 import world.attributes.{attribute_id}
 import world.boat.{Boat}
 import world.body.{BodyFacts, EntitySound}
-import world.chunk.{BlockStates}
+import world.chunk.{BlockStates, HEIGHTMAP_KINDS}
 import world.collision.{Aabb}
 import world.crystal.{EndCrystal}
 import world.drops.{SimpleDropOutcome, explosion_drops}
 import world.entities.{Entities, HANGING, Reached}
 import world.experience_orb.{ExperienceOrb}
-import world.explosion.{Calculator, Explosion, Interaction, Rays, blow_block_state, blow_blocks, direction, knockback_multiplier, knockback_power, none_blown, pop_blown, reach_part, seen_percent, set_fires, trace_rays}
+import world.explosion.{Calculator, Explosion, Interaction, Rays, blow_block_state, blow_blocks, collect_into, collect_simple_into, direction, knockback_multiplier, knockback_power, none_blown, pop_blown, reach_part, seen_percent, set_fires, trace_rays}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.item_entity.{ItemEntity}
 import world.level_writer.{UPDATE_ALL}
 import world.living.{ArmorStand, LivingFacts}
 import world.loot.{Loot}
+import world.menu.{count_of, same_components, with_count}
 import world.minecart.{Minecart}
 import world.movement.{MovementStates, Mover}
 import world.pos.{BlockPos, ChunkPos}
 import world.random_sequences.{RandomSequences}
+import world.ticks.{ScheduledTick}
 import world.tnt.{PrimedTnt}
 import worldgen.facts.{Facts}
 import worldgen.providers.{GenContext}
@@ -435,6 +440,21 @@ fn test_simple_drop_compiler_parity(f: Facts, r: Registries) {
     println("PASS: simple_explosion_drop compiler parity ({block_names.len()} blocks x 30 rolls: {fast_hits} fast, {fallback_hits} fallback, exact NBT & RNG)")
 }
 
+fn heard_summary(h: Heard) -> String {
+    return match h {
+        Heard.Event(e) => "Ev({e.kind},{e.x},{e.y},{e.z},{e.data},{e.except},{e.global})",
+        Heard.Sound(s) => "Snd({s.sound},{s.x.to_bits()},{s.y.to_bits()},{s.z.to_bits()},{s.volume.to_bits()},{s.pitch.to_bits()},{s.seed},{s.source},{s.except},{s.entity},{s.inline},{s.fixed_range})",
+        Heard.Block(b) => "Blk({b.x},{b.y},{b.z},{b.block},{b.b0},{b.b1},{b.moved})",
+        Heard.Particles(p) => "Par({p.particle},{p.state},{p.x.to_bits()},{p.y.to_bits()},{p.z.to_bits()},{p.count},{p.dx.to_bits()},{p.dy.to_bits()},{p.dz.to_bits()},{p.speed.to_bits()},{p.forced})",
+        Heard.Pulse(_) => "Pulse",
+        Heard.Debug(_) => "Debug",
+    }
+}
+
+fn tick_summary(t: ScheduledTick) -> String {
+    return "Tk({t.kind},{t.x},{t.y},{t.z},{t.trigger},{t.priority},{t.sub})"
+}
+
 fn run_compact_chain_sequence(f: Facts, r: Registries, seed: i64, center_cx: i32, center_cz: i32, rich: bool, blasts: List<Explosion>) -> (List<String>, String) {
     var l_ref = make_level_at(f, r, seed, center_cx, center_cz)
     var l_opt = make_level_at(f, r, seed, center_cx, center_cz)
@@ -485,37 +505,41 @@ fn run_compact_chain_sequence(f: Facts, r: Registries, seed: i64, center_cx: i32
             set_fires(f, mut l_ref, places_ref)
         }
 
-        // Exact production compact path from Network.explode_with.
+        // Exact production compact path from Network.explode.
         var rays_opt = Rays()
         _ = l_opt.trace_rays_fast_compact(f, e, mut rays_opt, true)
-        let all_air = l_opt.exp_all_air()
-        let compact_cells = not all_air and l_opt.exp_cells_ready()
-        if all_air {
-            let uc = l_opt.exp_unique_count()
-            l_opt.advance_shuffle_rng_fast(uc)
-        } else if compact_cells {
-            l_opt.shuffle_ordered_cells_fast()
-            var b = none_blown()
-            var cursor: usize = 0
-            var last_ci: usize = 99
-            while let (p, state) = l_opt.exp_next_blown(f, mut cursor, mut last_ci) {
-                _ = blow_block_state(f, mut l_opt, e, p, state, mut b)
-            }
-            pop_blown(mut l_opt, b)
+        var pending = l_opt.exp_take_pending(mut rays_opt)
+        if pending.all_air and l_opt.block_edit_count() == pending.edits_before {
+            l_opt.advance_shuffle_rng_fast(pending.place_count)
         } else {
-            var places_opt = rays_opt.places()
-            l_opt.shuffle_places_fast(mut places_opt)
-            var b = none_blown()
-            var last_ci: usize = 99
-            for p in places_opt {
-                let state = l_opt.explosion_live_state(p.x, p.y, p.z, mut last_ci)
-                if not f.is_air(state) {
+            if pending.all_air {
+                pending.places = l_opt.exp_materialize_air(e, pending)
+                pending.all_air = false
+                pending.compact = false
+            }
+            if pending.compact {
+                l_opt.shuffle_u16_fast(mut pending.cells)
+                var b = none_blown()
+                var cursor: usize = 0
+                var last_ci: usize = 99
+                while let (p, state) = l_opt.exp_next_pending_cell(f, pending, mut cursor, mut last_ci) {
                     _ = blow_block_state(f, mut l_opt, e, p, state, mut b)
                 }
-            }
-            pop_blown(mut l_opt, b)
-            if e.fire {
-                set_fires(f, mut l_opt, places_opt)
+                pop_blown(mut l_opt, b)
+            } else {
+                l_opt.shuffle_places_fast(mut pending.places)
+                var b = none_blown()
+                var last_ci: usize = 99
+                for p in pending.places {
+                    let state = l_opt.explosion_live_state(p.x, p.y, p.z, mut last_ci)
+                    if not f.is_air(state) {
+                        _ = blow_block_state(f, mut l_opt, e, p, state, mut b)
+                    }
+                }
+                pop_blown(mut l_opt, b)
+                if e.fire {
+                    set_fires(f, mut l_opt, pending.places)
+                }
             }
         }
         l_opt.clear_exp_cache()
@@ -533,7 +557,7 @@ fn run_compact_chain_sequence(f: Facts, r: Registries, seed: i64, center_cx: i32
         }
         for x in (ox - 12)..(ox + 24) {
             for z in (oz - 12)..(oz + 24) {
-                for kind in 0..4 {
+                for kind in 0..HEIGHTMAP_KINDS {
                     let hr = l_ref.height_at(kind, x, z)
                     let ho = l_opt.height_at(kind, x, z)
                     check(hr == ho, "blast {bi}: heightmap[{kind}] at ({x},{z}) opt={ho} != ref={hr}")
@@ -553,9 +577,19 @@ fn run_compact_chain_sequence(f: Facts, r: Registries, seed: i64, center_cx: i32
         let hr = l_ref.take_heard()
         let ho = l_opt.take_heard()
         check(hr.len() == ho.len(), "blast {bi}: heard len opt={ho.len()} != ref={hr.len()}")
+        for i in 0..hr.len() {
+            let sr = heard_summary(hr[i])
+            let so = heard_summary(ho[i])
+            check(sr == so, "blast {bi}: heard[{i}] opt={so} != ref={sr}")
+        }
         let tr = l_ref.block_ticks_in((ox - 16, -64, oz - 16), (ox + 32, -40, oz + 32))
         let to = l_opt.block_ticks_in((ox - 16, -64, oz - 16), (ox + 32, -40, oz + 32))
         check(tr.len() == to.len(), "blast {bi}: scheduled ticks len opt={to.len()} != ref={tr.len()}")
+        for i in 0..tr.len() {
+            let sr = tick_summary(tr[i])
+            let so = tick_summary(to[i])
+            check(sr == so, "blast {bi}: scheduled_tick[{i}] opt={so} != ref={sr}")
+        }
         let rr = l_ref.next_long()
         let ro = l_opt.next_long()
         check(rr == ro, "blast {bi}: post-blast RNG opt={ro} != ref={rr}")
@@ -710,7 +744,8 @@ fn test_entity_blast_candidates_and_order_parity(f: Facts) {
                     }
                     ref_sigs.push(reached_sig(r))
                 }
-                let got = es.find_blast_candidates(area, except, ex, ey, ez, reach, affects, wet, resistance)
+                var remote_empty = Map<i32, ((i64, i64), Reached)>()
+                let got = es.blast_candidates(area, except, ex, ey, ez, reach, affects, wet, resistance, mut remote_empty)
                 var opt_sigs = List<String>()
                 for r in got {
                     if r.is_player {
@@ -719,14 +754,14 @@ fn test_entity_blast_candidates_and_order_parity(f: Facts) {
                         opt_sigs.push(reached_sig(r))
                     }
                 }
-                check(opt_sigs.len() == ref_sigs.len(), "find_blast_candidates len opt={opt_sigs.len()} != ref={ref_sigs.len()} at ({ex},{ey},{ez}) aff={affects} wet={wet}")
+                check(opt_sigs.len() == ref_sigs.len(), "blast_candidates len opt={opt_sigs.len()} != ref={ref_sigs.len()} at ({ex},{ey},{ez}) aff={affects} wet={wet}")
                 for i in 0..ref_sigs.len() {
-                    check(opt_sigs[i] == ref_sigs[i], "find_blast_candidates[{i}] opt={opt_sigs[i]} != ref={ref_sigs[i]}")
+                    check(opt_sigs[i] == ref_sigs[i], "blast_candidates[{i}] opt={opt_sigs[i]} != ref={ref_sigs[i]}")
                 }
             }
         }
     }
-    println("PASS: find_blast_candidates exact vanilla section-scan order + filter parity ({checks_done} queries across +/- sections)")
+    println("PASS: blast_candidates + find_blast_candidates exact vanilla section-scan order + filter parity ({checks_done} queries across +/- sections)")
 }
 
 fn run_tnt_cannon_sim(f: Facts, r: Registries, use_opt: bool) -> (String, f64) {
@@ -807,7 +842,9 @@ fn run_tnt_cannon_sim(f: Facts, r: Registries, use_opt: bool) -> (String, f64) {
             let reach = f64(e.reach())
             let area = Aabb { min_x: (ex - reach - 1.0).floor(), min_y: (ey - reach - 1.0).floor(), min_z: (ez - reach - 1.0).floor(), max_x: (ex + reach + 1.0).floor(), max_y: (ey + reach + 1.0).floor(), max_z: (ez + reach + 1.0).floor() }
             if use_opt {
-                let cands = es.find_blast_candidates(area, src_id, ex, ey, ez, reach, e.affects_blocklike(), e.source_wet, resistance)
+                var pending = level.exp_take_pending(mut rays)
+                var remote_empty = Map<i32, ((i64, i64), Reached)>()
+                let cands = es.blast_candidates(area, src_id, ex, ey, ez, reach, e.affects_blocklike(), e.source_wet, resistance, mut remote_empty)
                 for cand in cands {
                     let dx = cand.x - ex; let dy = cand.y - ey; let dz = cand.z - ez
                     let dist = reach_part(e, dx * dx + dy * dy + dz * dz)
@@ -817,30 +854,35 @@ fn run_tnt_cannon_sim(f: Facts, r: Registries, use_opt: bool) -> (String, f64) {
                     let (wx, wy, wz) = direction(e, (cand.x, cand.y + cand.eyes, cand.z))
                     _ = es.push_tnt_free_at(cand.idx, cand.id, wx * power, wy * power, wz * power)
                 }
-                if level.exp_all_air() {
-                    let uc = level.exp_unique_count()
-                    level.advance_shuffle_rng_fast(uc)
-                } else if level.exp_cells_ready() {
-                    level.shuffle_ordered_cells_fast()
-                    var b = none_blown()
-                    var cursor: usize = 0
-                    var last_ci: usize = 99
-                    while let (p, state) = level.exp_next_blown(f, mut cursor, mut last_ci) {
-                        _ = blow_block_state(f, mut level, e, p, state, mut b)
-                    }
-                    pop_blown(mut level, b)
+                if pending.all_air and level.block_edit_count() == pending.edits_before {
+                    level.advance_shuffle_rng_fast(pending.place_count)
                 } else {
-                    var places = rays.places()
-                    level.shuffle_places_fast(mut places)
-                    var b = none_blown()
-                    var last_ci: usize = 99
-                    for p in places {
-                        let st = level.explosion_live_state(p.x, p.y, p.z, mut last_ci)
-                        if not f.is_air(st) {
-                            _ = blow_block_state(f, mut level, e, p, st, mut b)
-                        }
+                    if pending.all_air {
+                        pending.places = level.exp_materialize_air(e, pending)
+                        pending.all_air = false
+                        pending.compact = false
                     }
-                    pop_blown(mut level, b)
+                    if pending.compact {
+                        level.shuffle_u16_fast(mut pending.cells)
+                        var b = none_blown()
+                        var cursor: usize = 0
+                        var last_ci: usize = 99
+                        while let (p, state) = level.exp_next_pending_cell(f, pending, mut cursor, mut last_ci) {
+                            _ = blow_block_state(f, mut level, e, p, state, mut b)
+                        }
+                        pop_blown(mut level, b)
+                    } else {
+                        level.shuffle_places_fast(mut pending.places)
+                        var b = none_blown()
+                        var last_ci: usize = 99
+                        for p in pending.places {
+                            let st = level.explosion_live_state(p.x, p.y, p.z, mut last_ci)
+                            if not f.is_air(st) {
+                                _ = blow_block_state(f, mut level, e, p, st, mut b)
+                            }
+                        }
+                        pop_blown(mut level, b)
+                    }
                 }
                 level.clear_exp_cache()
             } else {
@@ -889,6 +931,445 @@ fn test_tnt_cannon_fuses_motion_knockback_parity(f: Facts, r: Registries) {
     println("PASS: technical water-trough TNT cannon tick-by-tick parity (payload launched to x={x_opt:.2}, ref={x_ref:.2}, exact motion/fuses/knockback/redstone/1-vs-4 workers)")
 }
 
+// B1 regression: exact Astra counterexample (seed 0, radius 4 at (0.5, 0.5, 0.5) with 5 TNT
+// blocks at (-2,-6,1), (-3,-2,-5), (-1,2,-3), (0,-2,3), (2,2,5)) where JavaHashSet treeifies
+// a bucket during intermediate resizes, causing final-bucket reconstruction to diverge at index 311.
+fn test_b1_tree_bin_five_tnt_parity(f: Facts, r: Registries) {
+    let tnt = named(f, "tnt")
+    let tnt_coords: List<(i32, i32, i32)> = [
+        (-2, -6, 1),
+        (-3, -2, -5),
+        (-1, 2, -3),
+        (0, -2, 3),
+        (2, 2, 5),
+    ]
+    for fire in [false, true] {
+        for compact in [false, true] {
+            var l_ref = make_level(f, r, 0)
+            var l_opt = make_level(f, r, 0)
+            for (x, y, z) in tnt_coords {
+                _ = l_ref.set_block(x, y, z, tnt, UPDATE_ALL)
+                _ = l_opt.set_block(x, y, z, tnt, UPDATE_ALL)
+            }
+            l_ref.set_random(TapedRandom.new(0))
+            l_opt.set_random(TapedRandom.new(0))
+            let e = Explosion {
+                x: 0.5,
+                y: 0.5,
+                z: 0.5,
+                radius: 4.0f32,
+                fire: fire,
+                interaction: Interaction.DestroyWithDecay,
+                calculator: Calculator.Plain,
+            }
+            var rays_ref = Rays()
+            _ = trace_rays(f, mut l_ref, e, mut rays_ref, true)
+            let places_ref = rays_ref.places()
+
+            var rays_opt = Rays()
+            if compact {
+                _ = l_opt.trace_rays_fast_compact(f, e, mut rays_opt, true)
+            } else {
+                _ = l_opt.trace_rays_fast(f, e, mut rays_opt, true)
+            }
+            let pending = l_opt.exp_take_pending(mut rays_opt)
+            let places_opt = pending.positions()
+            check(places_opt.len() == places_ref.len(), "B1 fire={fire} compact={compact}: len opt={places_opt.len()} != ref={places_ref.len()}")
+            for i in 0..places_ref.len() {
+                let a = places_ref[i]
+                let b = places_opt[i]
+                check(a.x == b.x and a.y == b.y and a.z == b.z, "B1 fire={fire} compact={compact}: place[{i}] opt=({b.x},{b.y},{b.z}) != ref=({a.x},{a.y},{a.z})")
+            }
+            check(l_ref.next_long() == l_opt.next_long(), "B1 fire={fire} compact={compact}: post-ray RNG mismatch")
+            l_opt.clear_exp_cache()
+        }
+    }
+    println("PASS: B1 tree-bin 5-TNT seed-0 JavaHashSet order parity (compact, non-compact, fire=true/false, all indices exact)")
+}
+
+// Reference Vanilla tryMerge + addOrAppendStack oracle matching origin/main src/world/explosion.calx.
+fn make_item_tag(id: str, count: i32, custom_name: str? = none) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(String(id)))
+    m.insert(String("count"), Tag.Int(count))
+    if let name = custom_name {
+        var comps = JavaHashMap<String, Tag>()
+        comps.insert(String("minecraft:custom_name"), Tag.Str(String(name)))
+        m.insert(String("components"), Tag.Compound(comps))
+    }
+    return Tag.Compound(m)
+}
+
+fn ref_try_merge(level: Level, to: own Tag?, input: own Tag?) -> (Tag?, Tag?) {
+    let shared = level.loot.copy() else return (to, input)
+    let into = to.copy() else return (to, input)
+    let from = input.copy() else return (to, input)
+    let had = count_of(to)
+    let coming = count_of(input)
+    if coming + had > shared.value.items.max_stack_size(from) {
+        return (to, input)
+    }
+    if not same_components(to, input) {
+        return (to, input)
+    }
+    let most = shared.value.items.max_stack_size(into)
+    let room = (if most < 16 { most } else { 16 }) - had
+    let delta = if room < coming { room } else { coming }
+    return (with_count(into, had + delta), with_count(from, coming - delta))
+}
+
+fn ref_collect(level: Level, stacks: mut List<(BlockPos, Tag?)>, stack: own Tag?, p: BlockPos) {
+    var input = stack
+    for i in 0..stacks.len() {
+        let (into, left) = ref_try_merge(level, stacks[i].1.copy(), input)
+        stacks[i].1 = into
+        input = left
+        if count_of(input) <= 0 {
+            return
+        }
+    }
+    stacks.push((p, input))
+}
+
+// H1 regression: StackCollector.tryMerge negative-delta (20 + 1 -> 16 + 5), boundary counts
+// (1, 15, 16, 17, 20, 64), stack limits (1, 16, 64), and component-bearing stacks.
+fn drop_item_info(d: Dropped) -> (i32, i32, i32, Tag) {
+    return match d {
+        Dropped.Item(x, y, z, stack) => (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()), stack.copy()),
+        _ => panic("H1 expected Dropped.Item"),
+    }
+}
+
+fn test_h1_stack_merge_semantics_parity(f: Facts, r: Registries) {
+    let l_ref = make_level(f, r, 1001)
+    var l_opt = make_level(f, r, 1001)
+    let counts: List<i32> = [1, 15, 16, 17, 20, 64]
+    let items: List<(str, i32)> = [
+        ("minecraft:stone", 64),
+        ("minecraft:snowball", 16),
+        ("minecraft:iron_sword", 1),
+    ]
+    var cases = 0
+    for (item_id, max_stack) in items {
+        for init_c in counts {
+            for add_c in [1, 2, 4, 15, 16, 17, 20, 64] {
+                if init_c > max_stack or add_c > max_stack {
+                    continue
+                }
+                cases += 1
+                var ref_stacks = List<(BlockPos, Tag?)>()
+                ref_collect(l_ref, mut ref_stacks, some(make_item_tag(item_id, init_c)), BlockPos { x: 1, y: -56, z: 1 })
+                ref_collect(l_ref, mut ref_stacks, some(make_item_tag(item_id, add_c)), BlockPos { x: 2, y: -56, z: 2 })
+
+                var b = none_blown()
+                collect_into(l_opt, mut b, some(make_item_tag(item_id, init_c)), BlockPos { x: 1, y: -56, z: 1 })
+                if add_c == 1 {
+                    collect_simple_into(l_opt, mut b, String(item_id), max_stack, BlockPos { x: 2, y: -56, z: 2 })
+                } else {
+                    collect_into(l_opt, mut b, some(make_item_tag(item_id, add_c)), BlockPos { x: 2, y: -56, z: 2 })
+                }
+                pop_blown(mut l_opt, b)
+                let opt_drops = l_opt.take_dropped()
+                check(opt_drops.len() == ref_stacks.len(), "H1 {item_id} {init_c}+{add_c}: len opt={opt_drops.len()} != ref={ref_stacks.len()}")
+                for i in 0..ref_stacks.len() {
+                    let (rp, rt) = ref_stacks[i]
+                    let (ox, oy, oz, ost) = drop_item_info(opt_drops[i].copy())
+                    check(ox == rp.x and oy == rp.y and oz == rp.z, "H1 {item_id} {init_c}+{add_c} [{i}]: pos ({ox},{oy},{oz}) != ({rp.x},{rp.y},{rp.z})")
+                    let r_sig = match rt { some(t) => tag_summary(t), none => String("none") }
+                    let o_sig = tag_summary(ost)
+                    check(o_sig == r_sig, "H1 {item_id} {init_c}+{add_c} [{i}]: stack opt={o_sig} != ref={r_sig}")
+                }
+                // Explicit Astra counterexample check: 20 + 1 with max_stack 64 -> [16, 5].
+                if item_id == "minecraft:stone" and init_c == 20 and add_c == 1 {
+                    check(opt_drops.len() == 2, "H1 20+1 expected 2 stacks")
+                    let (_, _, _, s0) = drop_item_info(opt_drops[0].copy())
+                    let (_, _, _, s1) = drop_item_info(opt_drops[1].copy())
+                    check(count_of(some(s0)) == 16, "H1 20+1 first stack must be 16")
+                    check(count_of(some(s1)) == 5, "H1 20+1 second stack must be 5")
+                }
+            }
+        }
+    }
+    // Component-bearing vs plain stack + negative delta on matching components.
+    var ref_c = List<(BlockPos, Tag?)>()
+    var b_c = none_blown()
+    let seq: List<(Tag, BlockPos)> = [
+        (make_item_tag("minecraft:stone", 20, some("named")), BlockPos { x: 0, y: 0, z: 0 }),
+        (make_item_tag("minecraft:stone", 1), BlockPos { x: 1, y: 0, z: 0 }),
+        (make_item_tag("minecraft:stone", 1, some("named")), BlockPos { x: 2, y: 0, z: 0 }),
+        (make_item_tag("minecraft:stone", 15), BlockPos { x: 3, y: 0, z: 0 }),
+        (make_item_tag("minecraft:stone", 3), BlockPos { x: 4, y: 0, z: 0 }),
+    ]
+    for (tag, pos) in seq {
+        ref_collect(l_ref, mut ref_c, some(tag.copy()), pos)
+        collect_into(l_opt, mut b_c, some(tag.copy()), pos)
+    }
+    pop_blown(mut l_opt, b_c)
+    let opt_c = l_opt.take_dropped()
+    check(opt_c.len() == ref_c.len(), "H1 components len opt={opt_c.len()} != ref={ref_c.len()}")
+    for i in 0..ref_c.len() {
+        let (rp, rt) = ref_c[i]
+        let (ox, oy, oz, ost) = drop_item_info(opt_c[i].copy())
+        check(ox == rp.x and oy == rp.y and oz == rp.z, "H1 components[{i}] pos mismatch")
+        check(tag_summary(ost) == tag_summary(rt!), "H1 components[{i}] tag mismatch")
+    }
+    println("PASS: H1 StackCollector.tryMerge negative-delta & component oracle parity ({cases} count/limit combos + 20+1->16+5 + components)")
+}
+
+// M1 regression: replace_loot(none) must clear simple_drop_cache so removed loot falls back
+// instead of serving stale cached drops, and reinstalling epoch-0 Loot must rebuild cleanly.
+fn test_m1_replace_loot_invalidation(f: Facts, r: Registries) {
+    var level = make_level(f, r, 555)
+    let stone_block = f.block(named(f, "stone"))
+    let before = level.roll_simple_explosion_drop(f, stone_block, none)
+    let got_item = match before {
+        SimpleDropOutcome.Item(id, _) => id == "minecraft:cobblestone",
+        _ => false,
+    }
+    check(got_item, "M1 expected stone -> minecraft:cobblestone before replace_loot(none)")
+    level.replace_loot(none)
+    let after_clear = level.roll_simple_explosion_drop(f, stone_block, none)
+    let is_fallback = match after_clear {
+        SimpleDropOutcome.Fallback => true,
+        _ => false,
+    }
+    check(is_fallback, "M1 replace_loot(none) served stale simple_drop_cache instead of Fallback")
+    // Reinstall a fresh epoch-0 Loot and verify cache rebuilds properly.
+    level.replace_loot(some(Shared(Loot.new(Shared(r.copy())))))
+    let after_reinstall = level.roll_simple_explosion_drop(f, stone_block, none)
+    let rebuilt_ok = match after_reinstall {
+        SimpleDropOutcome.Item(id, _) => id == "minecraft:cobblestone",
+        _ => false,
+    }
+    check(rebuilt_ok, "M1 reinstall fresh epoch-0 Loot failed to rebuild simple_drop_cache")
+    println("PASS: M1 replace_loot(none) invalidates simple_drop_cache and fresh Loot reinstall rebuilds cleanly")
+}
+
+// B3 regression (unit level): all_air_cube (air_replay_seed != none) AND non_air_count == 0
+// when entity callbacks place cobwebs between ray tracing and block destruction.
+fn test_b3_all_air_weaving_unit_parity(f: Facts, r: Registries) {
+    let cobweb = named(f, "cobweb")
+    let stone = named(f, "stone")
+    let air = f.ids.air_state
+    for mode in [0, 1] {
+        var l_ref = make_level(f, r, 8888)
+        var l_opt = make_level(f, r, 8888)
+        // Mode 0: pure all_air_cube (e at y=40.5, entire 16x16x16 cube air -> air_replay_seed path).
+        // Mode 1: non_air_count == 0 with a stone block at edge of L1 cube (y=34) -> blown_cells path.
+        if mode == 1 {
+            _ = l_ref.set_block(8, 33, 8, stone, UPDATE_ALL)
+            _ = l_opt.set_block(8, 33, 8, stone, UPDATE_ALL)
+        }
+        l_ref.set_random(TapedRandom.new(8888))
+        l_opt.set_random(TapedRandom.new(8888))
+        let e = Explosion {
+            x: 8.5,
+            y: 40.5,
+            z: 8.5,
+            radius: 4.0f32,
+            interaction: Interaction.DestroyWithDecay,
+            calculator: Calculator.Plain,
+        }
+        var rays_ref = Rays()
+        _ = trace_rays(f, mut l_ref, e, mut rays_ref, true)
+        var places_ref = rays_ref.places()
+
+        var rays_opt = Rays()
+        _ = l_opt.trace_rays_fast_compact(f, e, mut rays_opt, true)
+        var pending = l_opt.exp_take_pending(mut rays_opt)
+        check(pending.all_air, "B3 mode {mode}: expected all_air=true before callback")
+        if mode == 0 {
+            check(pending.air_replay_seed != none, "B3 mode 0: expected air_replay_seed != none")
+        } else {
+            check(pending.air_replay_seed == none, "B3 mode 1: expected air_replay_seed == none (blown_cells backup)")
+        }
+
+        // Simulate Weaving placing 3 cobwebs inside the blast radius during blast_entities!
+        let webs: List<(i32, i32, i32)> = [(8, 40, 8), (9, 40, 8), (8, 40, 9)]
+        for (wx, wy, wz) in webs {
+            _ = l_ref.set_block(wx, wy, wz, cobweb, UPDATE_ALL)
+            _ = l_opt.set_block(wx, wy, wz, cobweb, UPDATE_ALL)
+        }
+        _ = l_ref.take_dropped()
+        _ = l_opt.take_dropped()
+
+        // Reference blows all 3 cobwebs.
+        l_ref.clear_exp_cache()
+        blow_blocks(f, mut l_ref, e, mut places_ref)
+
+        // Optimized production Network.explode branch detects block_edit_count() != pending.edits_before!
+        check(l_opt.block_edit_count() != pending.edits_before, "B3 mode {mode}: block_edit_count did not increment")
+        pending.places = l_opt.exp_materialize_air(e, pending)
+        pending.all_air = false
+        pending.compact = false
+        l_opt.shuffle_places_fast(mut pending.places)
+        var b = none_blown()
+        var last_ci: usize = 99
+        for p in pending.places {
+            let st = l_opt.explosion_live_state(p.x, p.y, p.z, mut last_ci)
+            if not f.is_air(st) {
+                _ = blow_block_state(f, mut l_opt, e, p, st, mut b)
+            }
+        }
+        pop_blown(mut l_opt, b)
+        l_opt.clear_exp_cache()
+
+        for (wx, wy, wz) in webs {
+            check(l_ref.spawn_state(wx, wy, wz) == air, "B3 mode {mode}: ref did not destroy cobweb ({wx},{wy},{wz})")
+            check(l_opt.spawn_state(wx, wy, wz) == air, "B3 mode {mode}: opt left cobweb ({wx},{wy},{wz}) intact")
+        }
+        let dr = l_ref.take_dropped()
+        let do_ = l_opt.take_dropped()
+        check(dr.len() == do_.len(), "B3 mode {mode}: dropped len opt={do_.len()} != ref={dr.len()}")
+        for i in 0..dr.len() {
+            check(drop_summary(dr[i].copy()) == drop_summary(do_[i].copy()), "B3 mode {mode}: drop[{i}] mismatch")
+        }
+        check(l_ref.next_long() == l_opt.next_long(), "B3 mode {mode}: terminal RNG mismatch")
+    }
+    println("PASS: B3 all_air + Weaving cobwebs unit parity (both air_replay_seed and blown_cells backup paths destroy all 3 webs & match RNG)")
+}
+
+// B2 & B3 live server regressions through real Network.explode:
+// - B2: outer TNT detonates next to an end_crystal + stone/TNT cluster; the inner end_crystal
+//   explosion fires synchronously inside outer blast_entities, and outer TNT must still destroy
+//   its own outer blocks (distant from the crystal) and chain TNT.
+// - B3: outer TNT detonates in air above a stone floor with a Weaving armor_stand in blast reach;
+//   Weaving places cobwebs inside blast_entities and the outer explosion destroys them live.
+fn test_b2_and_b3_live_server_regressions(v: Vanilla, rsa: RsaKey) {
+    // B2: nested explosion via end_crystal during outer TNT's blast_entities.
+    let (made_b2, c_b2) = one_player(v, rsa, String("cal1675-b2-nested"), String("Tester"))
+    var rig = made_b2
+    rig.console(String("tp Tester 24.5 -58 0.5 0 0"))
+    rig.accept_pending(c_b2)
+    rig.tick()
+    // Outer TNT at (0.5, -59.0, 0.5) has reach 8; end_crystal at (6.5, -59.0, 0.5) is 6 blocks east.
+    // Stone target wall at x=-3..-2, y=-59..-58, z=-1..1 is within outer TNT radius (<=3.5 blocks)
+    // but >8.5 blocks away from the end_crystal at x=6.5 (out of end_crystal's own blast radius!).
+    // If B2 corrupted outer pending cells, the stone wall at x=-3..-2 would survive!
+    rig.console(String("fill -3 -59 -1 -2 -58 1 minecraft:dirt"))
+    rig.console(String("setblock 6 -60 0 minecraft:bedrock"))
+    rig.console(String("summon minecraft:end_crystal 6.5 -59.0 0.5"))
+    rig.console(String("summon minecraft:tnt 0.5 -59.0 0.5 \{fuse:1s\}"))
+    rig.tick()
+    let crystal_alive = answer(mut rig, String("execute if entity @e[type=end_crystal]"))
+    check(not crystal_alive.contains("Test passed"), "B2 end_crystal did not trigger nested explosion: {crystal_alive}")
+    let dirt_remaining = answer(mut rig, String("execute if block -2 -59 0 minecraft:dirt"))
+    check(not dirt_remaining.contains("Test passed"), "B2 nested explosion clobbered outer TNT pending cells (dirt at -2 -59 0 survived!): {dirt_remaining}")
+    // Also verify Wind-Charged dying armor_stand firing nested Trigger explosion inside outer TNT blast_entities.
+    rig.console(String("fill -3 -59 20 -2 -58 22 minecraft:dirt"))
+    rig.console(String("summon minecraft:armor_stand 4.5 -59.0 21.5 \{Health:1f,active_effects:[\{id:\"minecraft:wind_charged\",duration:600\}]\}"))
+    rig.console(String("summon minecraft:tnt 0.5 -59.0 21.5 \{fuse:1s\}"))
+    rig.tick()
+    let wc_alive = answer(mut rig, String("execute if entity @e[type=armor_stand]"))
+    check(not wc_alive.contains("Test passed"), "B2 wind_charged armor_stand did not die in outer blast: {wc_alive}")
+    let dirt_wc = answer(mut rig, String("execute if block -2 -59 21 minecraft:dirt"))
+    check(not dirt_wc.contains("Test passed"), "B2 nested Wind-Charged explosion clobbered outer TNT pending cells (dirt at -2 -59 21 survived!): {dirt_wc}")
+    stopped(mut rig)
+
+    // B3: live Weaving armor_stand killed inside all_air outer TNT's blast_entities.
+    let (made_b3, c_b3) = one_player(v, rsa, String("cal1675-b3-weaving"), String("Weaver"))
+    var rig3 = made_b3
+    rig3.console(String("tp Weaver 24.5 12 0.5 0 0"))
+    rig3.accept_pending(c_b3)
+    rig3.tick()
+    // Build a 3x3 stone floor at y=8 with pure air above (y>=9).
+    // Place a Weaving armor_stand at (0.5, 9.0, 0.5) and detonate a TNT at (0.5, 13.0, 0.5)
+    // (radius 4: rays reach down to y=9, air everywhere y>=9; stone floor at y=8 stays below rays).
+    rig3.console(String("fill -2 8 -2 2 8 2 minecraft:stone"))
+    rig3.console(String("fill -6 9 -6 6 22 6 minecraft:air"))
+    rig3.console(String("summon minecraft:armor_stand 0.5 9.0 0.5 \{Health:1f,active_effects:[\{id:\"minecraft:weaving\",duration:600\}]\}"))
+    rig3.console(String("summon minecraft:tnt 0.5 12.0 0.5 \{fuse:1s\}"))
+    rig3.tick()
+    let stand_alive = answer(mut rig3, String("execute if entity @e[type=armor_stand]"))
+    check(not stand_alive.contains("Test passed"), "B3 weaving armor_stand did not die in blast: {stand_alive}")
+    let webs_left = answer(mut rig3, String("fill -2 9 -2 2 11 2 minecraft:air replace minecraft:cobweb"))
+    check(not webs_left.contains("Successfully filled"), "B3 all_air blast left Weaving cobwebs intact: {webs_left}")
+    stopped(mut rig3)
+    println("PASS: B2 (live nested end_crystal explosion) & B3 (live Weaving cobwebs in all_air blast) server regressions")
+}
+
+// H2 regression: REAL regional-scheduler 1-vs-4 worker parity across active ownership boundary.
+// West at x=0 and East at x=1024 occupy distinct entity regions; TNT detonates simultaneously in
+// both regions with remote victims teleported across the ownership cut, proving blast_candidates
+// -> blast_targets -> deferred EntityMail -> barrier delivery + 20-tick chain physics, entity
+// traces, RNG tapes, and final blocks/items are 100% identical between 1 and 4 workers.
+fn run_regional_tnt_scenario(v: Vanilla, rsa: RsaKey, threads: usize) -> (String, String, String) {
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    let (made, west) = one_player(v, rsa, "cal1675-h2-reg-{threads}", String("West"), true, some(100))
+    var rig = made
+    let east = rig.join(String("East"), some(200))
+    rig.server.seed_entities(1675)
+    rig.server.reseed_levels(0, 1675)
+    rig.server.trace_entities()
+    rig.server.tape_levels()
+    rig.console(String("gamerule natural_health_regeneration false"))
+    rig.console(String("gamerule fire_spread_radius_around_player 0"))
+    rig.console(String("difficulty normal"))
+    rig.console(String("gamemode survival @a"))
+    rig.console(String("tp West 0.5 -60 0.5"))
+    rig.accept_pending(west)
+    rig.console(String("tp East 1024.5 -60 0.5"))
+    rig.accept_pending(east)
+    rig.tick_n(3)
+    let west_id = rig.clients[west].id
+    let east_id = rig.clients[east].id
+    check(rig.server.entity_region(0, west_id) != rig.server.entity_region(0, east_id), "H2 players did not split into distinct regions")
+
+    // Build identical blast arenas (stone, dirt, chained TNT) + victims in both regions.
+    for x in [0, 1024] {
+        rig.console("fill {x + 5} -60 4 {x + 9} -59 8 minecraft:stone")
+        rig.console("setblock {x + 6} -58 6 minecraft:tnt")
+        rig.console("setblock {x + 8} -58 6 minecraft:tnt")
+        rig.console("summon minecraft:pig {x + 7}.5 -58 6.5 \{Tags:[\"away{x}\"],NoAI:1b,Health:10f\}")
+        rig.console("summon minecraft:pig {x + 7}.5 -58 7.5 \{Tags:[\"local{x}\"],NoAI:1b,Health:10f\}")
+    }
+    rig.tick()
+    // Teleport victims across the active ownership cut so each region's blast hits remote victims!
+    for x in [0, 1024] {
+        rig.console("tp @e[tag=away{1024 - x}] {x + 7}.5 -58 5.5")
+        rig.console("summon minecraft:tnt {x + 7}.5 -58 6.0 \{fuse:1s\}")
+    }
+    // Detonation tick BEFORE remote EntityMail barrier delivery: remote victims must wait for barrier!
+    before_delivery(mut rig)
+    var deferred = List<i32>()
+    for (p, _, _, _, _) in rig.server.entity_turns(0) {
+        if p.tags.contains("away0") or p.tags.contains("away1024") {
+            check(rig.server.living_turn(0, p.id)!.1 == 10.0f32, "H2 early remote blast damage on {p.id}")
+            deferred.push(p.id)
+        }
+    }
+    check(deferred.len() == 2, "H2 expected 2 remote blast victims, got {deferred.len()}")
+    rig.server.barrier()
+    for id in deferred {
+        check(rig.server.living_turn(0, id)!.1 < 10.0f32, "H2 remote blast victim {id} did not receive deferred damage after barrier")
+    }
+    // Continue 20 ticks so chained TNT entities prime, move, detonate, and spawn drops across both regions!
+    rig.tick_n(20)
+    var state_summary = String()
+    for x in [0, 1024] {
+        let items = answer(mut rig, "execute if entity @e[type=item,x={x},y=-64,z=0,dx=20,dy=20,dz=20]")
+        let tnt_left = answer(mut rig, "execute if entity @e[type=tnt,x={x},y=-64,z=0,dx=20,dy=20,dz=20]")
+        state_summary.push_str("x={x}:items={items.trim()}:tnt={tnt_left.trim()};")
+    }
+    let traced = rig.server.take_trace()
+    let taped = rig.server.take_tape(false)
+    stopped(mut rig)
+    set_workers(prior)
+    return (traced, taped, state_summary)
+}
+
+fn test_h2_regional_scheduler_worker_parity(v: Vanilla, rsa: RsaKey) {
+    let (trace_1, tape_1, state_1) = run_regional_tnt_scenario(v, rsa, 1)
+    let (trace_4, tape_4, state_4) = run_regional_tnt_scenario(v, rsa, 4)
+    check(not trace_1.is_empty(), "H2 empty entity trace")
+    check(not tape_1.is_empty(), "H2 empty RNG tape")
+    check(trace_1 == trace_4, "H2 regional 1-worker vs 4-worker entity trace diverged")
+    check(tape_1 == tape_4, "H2 regional 1-worker vs 4-worker RNG tape diverged")
+    check(state_1 == state_4, "H2 regional 1-worker vs 4-worker world/item state diverged: 1=[{state_1}] vs 4=[{state_4}]")
+    println("PASS: H2 real regional-scheduler 1-vs-4 worker parity (active ownership cut, remote blast mail, chained TNT, exact trace={trace_1.len()}B & tape={tape_1.len()}B)")
+}
+
 pub fn main() {
     let loaded = load_vanilla()!
     let r = loaded.registries.copy()
@@ -899,10 +1380,18 @@ pub fn main() {
         err(e) => panic("facts: {e}"),
     }
     test_ray_and_shuffle_parity(f, r)
+    test_b1_tree_bin_five_tnt_parity(f, r)
     test_seen_percent_parity(f, r)
     test_simple_drop_compiler_parity(f, r)
+    test_h1_stack_merge_semantics_parity(f, r)
+    test_m1_replace_loot_invalidation(f, r)
+    test_b3_all_air_weaving_unit_parity(f, r)
     test_overlapping_chain_and_blocks_parity(f, r)
     test_entity_blast_candidates_and_order_parity(f)
     test_tnt_cannon_fuses_motion_knockback_parity(f, r)
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    test_b2_and_b3_live_server_regressions(v, rsa)
+    test_h2_regional_scheduler_worker_parity(v, rsa)
     println("ALL DETERMINISTIC PARITY CHECKS PASSED!")
 }
