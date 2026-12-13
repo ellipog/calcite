@@ -18645,7 +18645,7 @@ impl Network {
         self.apply_player_changes(pending, slots)
     }
 
-    fn invoke_command(mut self, call: PluginCall, slot: usize?, suggesting: bool) -> CommandResult? {
+    fn invoke_command(mut self, call: PluginCall, suggesting: bool) -> CommandResult? {
         let owner = self.driver!.host.find(call.plugin) else return none
         if not self.plugin_enabled(owner) { return none }
         let view = self.plugin_snapshot()
@@ -18656,17 +18656,17 @@ impl Network {
         var region: u32 = 0
         var world: u64 = 0
         var session: u64 = 0
-        if not call.global {
-            let sender = slot else return none
-            let raw = plugin_player(self.connections[sender]!)
-            for player in directory.value {
-                if player.info.player == raw {
-                    region = player.region
-                    world = player.info.world
-                    session = raw
-                    break
-                }
+        // A queued sender can still own its connection after a kick. Check the
+        // exact session the plugin will see, independently of command authority.
+        if let raw = call.sender_player {
+            let i = directory.value.position(|p| p.info.player == raw) else return none
+            if not call.global {
+                region = directory.value[i].region
+                world = directory.value[i].info.world
+                session = raw
             }
+        }
+        if not call.global {
             if world == 0 { return none }
             self.bind_player_inventories(directory.value)
         }
@@ -18723,6 +18723,29 @@ impl Network {
         return some(ctx)
     }
 
+    // Apply ordering and limits to the parser's full candidate set before
+    // deciding whether the result can be represented by one player handle.
+    fn plugin_selected(mut self, source: Source, s: Selector, players_only: bool) -> usize? ! Failure {
+        if players_only {
+            let slots = try self.players_selected(source, s)
+            return if slots.len() == 1 { some(slots[0]) } else { none }
+        }
+        let picked = try self.entities_picked(source, s)
+        if picked.len() != 1 { return none }
+        let Picked.Player(slot) = picked[0] else return none
+        return some(slot)
+    }
+
+    // A kicked player can still be selected until the queue drains, but the
+    // callback's online directory already excludes them. Never reroll the selector.
+    fn plugin_argument_handle(self, selected: usize?) -> u64? {
+        let slot = selected else return none
+        let c = self.connections[slot] else return none
+        let raw = plugin_player(c)
+        if c.profile == none or self.plugin_slot(raw) != some(slot) { return none }
+        return some(raw)
+    }
+
     fn plugin_command(mut self, source: Source, parsed: own ParseContext, input: String, run: PluginRun) -> i32 ! Failure {
         self.ready_commands()
         let failed = Failure.alone(Component.translatable("command.failed", []))
@@ -18743,29 +18766,28 @@ impl Network {
         }
         var players = CommandPlayers { position: (source.x, source.y, source.z, source.x_rot, source.y_rot) }
         for arg in ctx.arguments {
-            let slots = match arg.value {
-                ArgValue.Entities(s) => try self.players_selected(source, s),
-                ArgValue.Holder(Holder.Picked(s)) => try self.players_selected(source, s),
+            let (selected, required_player) = match arg.value {
+                ArgValue.Entities(s) => {
+                    let part = ctx.nodes.find(|p| p.start == arg.start) else fail failed
+                    let DispatchKind.Argument(ArgType.Entity(single, players_only)) = self.plugin_commands!.tree.nodes[part.node].kind else fail failed
+                    (try self.plugin_selected(source, s, players_only), single and players_only)
+                },
+                // The only holder parser plugins can register is game_profile.
+                ArgValue.Holder(Holder.Picked(s)) => (try self.plugin_selected(source, s, true), false),
                 ArgValue.Holder(Holder.Named(name)) => {
                     let slot = if let id = Uuid.parse(name.copy()) { self.player_with(id) } else { self.player_called(name) }
-                    if let found = slot { [found] } else { List<usize>() }
+                    (slot, false)
                 },
                 _ => continue,
             }
-            if slots.len() == 1 {
-                let c = self.connections[slots[0]] else fail failed
-                players.arguments.insert(arg.name.copy(), plugin_player(c))
-            } else {
-                for part in ctx.nodes {
-                    if part.start != arg.start { continue }
-                    if let DispatchKind.Argument(ArgType.Entity(true, true)) = self.plugin_commands!.tree.nodes[part.node].kind {
-                        fail Failure.alone(Component.translatable("argument.entity.notfound.player", []))
-                    }
-                }
+            if let raw = self.plugin_argument_handle(selected) {
+                players.arguments.insert(arg.name.copy(), raw)
+            } else if required_player {
+                fail Failure.alone(Component.translatable("argument.entity.notfound.player", []))
             }
         }
         let call = self.plugin_commands!.call(ctx, input, sender, players) else fail failed
-        let result = self.invoke_command(call, source.permission_player, false) else fail failed
+        let result = self.invoke_command(call, false) else fail failed
         var count = 1
         for (bytes, failure) in result.replies {
             let message = match read_component(bytes) { ok(m) => m, err(_) => continue }
@@ -84440,7 +84462,7 @@ impl Network {
         self.commands = some(set.restore())
         // A callback can change permissions or unload its commands. Restore the shared tree first.
         for ask in asks {
-            let reply = self.invoke_command(ask, some(slot), true) else continue
+            let reply = self.invoke_command(ask, true) else continue
             var b = Builder.new(command.copy(), start)
             for text in read_suggestions(reply.output) {
                 if text.len() <= 32767 { b.suggest(text.copy(), none) }
