@@ -18,7 +18,7 @@ module test.play
 import plugin.abi_v1.{STATUS_OUT_OF_REGION}
 import plugin.loader.{Notice as PluginNotice, PluginHost, Settings as PluginSettings}
 import plugin.net_hooks.{NetHooks}
-import protocol.play.{ClientboundEntityEvent}
+import protocol.play.{ClientboundEntityEvent, ServerboundConfigurationAcknowledged}
 import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKind, ServerboundCommandSuggestion}
 
 import auth.profile.{GameProfile}
@@ -31,9 +31,10 @@ import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag}
 import pack.resources.{KnownPack}
 import protocol.chat.{ArgumentSignature, ChatSession, ChatTypeBound, ClientboundPlayerChat, FilterMask, LastSeenUpdate, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatAck, ServerboundChatCommand, ServerboundChatCommandSigned, ServerboundChatSessionUpdate, SignedBody}
-import protocol.codec.{Codec}
+import protocol.codec.{Codec, Decoder, Encoder}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundDisconnect, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundCustomPayload, ServerboundKeepAlive}
-import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.configuration.{ClientboundFinishConfiguration, ClientboundRegistryData, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.frame.{MAX_FRAME}
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{DATA_VERSION, packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
@@ -68,6 +69,7 @@ import world.weather.{Weather}
 import server.status.{ServerStatus}
 import server.text_filter.{TextFilter}
 import json.tree.{Json, parse}
+import std.bytes.{find as find_bytes}
 import std.http.server.{Response as Answer, Server}
 import std.crypto.{RsaKey}
 import std.hash.{Algorithm}
@@ -156,9 +158,9 @@ fn new_server(link: own Link, services: own Services, rate_limit: i32, login_thr
 }
 
 // As `new_server`, in `world`.
-fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, world: own World, rsa: RsaKey) -> Network {
+fn new_server_in(link: own Link, services: own Services, rate_limit: i32, login_throttle: i32, world: own World, rsa: RsaKey, synced: own List<Registry> = []) -> Network {
     let packs: List<KnownPack?> = [some(core())]
-    let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: [], builtin: [] }, packs)
+    let configuration = Configuration.new("calcite", [], [Identifier { namespace: "minecraft", path: "vanilla" }], Registries { synced: synced, builtin: [] }, packs)
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: rate_limit, login_throttle: login_throttle }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
     var lang = Language.empty()
@@ -1681,6 +1683,16 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
     assert(bad.contains("route bad") and bad.contains("red"), bad)
     rig.server.rcon("routes:list")
     check(rig.server.rcon_reply(), "global rcon")
+    rig.server.rcon("help probe")
+    check(rig.server.rcon_reply(), "/probe <word>")
+    rig.server.rcon("probe private")
+    let sibling = rig.server.rcon_reply()
+    rig.server.command("probe private")
+    rig.tick(50)
+    let console = rig.logs()
+    assert(sibling == "rcon private" and console.contains("console private"), "rcon: {sibling}, console: {console}")
+    rig.send(steve, command("probe private"))
+    check(chat_sent(mut rig, steve), Component.literal("private player").to_json())
     rig.server.rcon("execute positioned 10 64 20 run mark ~ ~ ~")
     check(rig.server.rcon_reply(), "rcon 10 64 20")
     for (anchor, pos, y) in [("feet", "^ ^ ^", 64), ("eyes", "^ ^ ^", 65), ("eyes", "~ ~ ~", 64)] {
@@ -1688,7 +1700,7 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
         check(chat_sent(mut rig, steve), Component.literal("player 10 {y} 20").to_json())
     }
     rig.server.rcon("route base")
-    assert(not rig.server.rcon_reply().contains("route base"))
+    assert(rig.server.rcon_reply().contains("command.unknown.command"))
     rig.server.rcon("help")
     let help = rig.server.rcon_reply()
     assert(help.contains("/routes:list") and not help.contains("/routes:route"), help)
@@ -1752,6 +1764,76 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
     rig.send(steve, command("routes:list"))
     expect_bytes(mut rig, steve, "commands", fields(tree(4, 0)))
     assert(not chat_sent(mut rig, steve).contains("global player"))
+}
+
+fn help_reply(rig: mut Rig, client: usize, joined: usize, input: String, gated: bool = false) -> List<String> {
+    rig.send(client, command(input))
+    var chat = List<String>()
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" { break }
+        assert(got.name != "closed", input)
+        var r = Reader.new(got.body)
+        if got.name == "system_chat" {
+            let line = ClientboundSystemChat.read(mut r)!.content.to_json()
+            if not line.contains("global player") { chat.push(line) }
+        } else if got.name == "commands" {
+            let nodes = ClientboundCommands.read(mut r)!.nodes.len()
+            assert(nodes == joined, "{input}: tree {nodes} of {joined}")
+        }
+    }
+    var callbacks = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let PluginNotice.Log(id, _, text) = n { callbacks.push("{id}: {text}") }
+            if let PluginNotice.Faulted(f) = n { panic("{f.plugin} faulted: {f.message}") }
+        }
+    }
+    var expected = List<String>()
+    if gated { expected.push("routes: list player") }
+    assert(callbacks == expected, "{input}: {callbacks}")
+    return chat
+}
+
+// The gate's plugin lookup must not narrow the operator's help to the plugin root.
+pub fn plugin_gate_help(host: own PluginHost) {
+    assert(host.bindings.permissions != none)
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    var world = World.defaults()
+    world.functions.files.push((Identifier.parse("test:gate")!, "routes:list\nreturn 1"))
+    let net = Net.new()!
+    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+    rig.server.install_plugins(host)
+    rig.server.rcon("scoreboard objectives add gate dummy")
+    let steve = rig.join("Steve")
+    let joined = permission_tree(mut rig, steve).nodes.len()
+    rig.clients[steve].drain()
+    for (topic, count) in [("say", 1usize), ("gamemode", 3usize)] {
+        let direct = help_reply(mut rig, steve, joined, "help {topic}")
+        assert(direct.len() == count, "help {topic}: {direct}")
+        if topic == "say" {
+            check(direct[0], Component.literal("/say <message>").to_json())
+        } else {
+            // The provider denies creative even to operators.
+            let shown = direct.join(" ")
+            assert(shown.contains("survival") and not shown.contains("creative"), shown)
+        }
+        for _ in 0..2 {
+            let gated = help_reply(mut rig, steve, joined, "execute if function test:gate run help {topic}", true)
+            assert(gated == direct, "gated help {gated}, direct {direct}")
+        }
+        let plain = help_reply(mut rig, steve, joined, "execute store result score #plain gate run help {topic}")
+        let stored = help_reply(mut rig, steve, joined, "execute store result score #gated gate if function test:gate run help {topic}", true)
+        assert(plain == direct and stored == direct, "stored help: {plain}, {stored}")
+        rig.server.rcon("execute if score #plain gate matches {count} if score #gated gate = #plain gate")
+        check(rig.server.rcon_reply(), "commands.execute.conditional.pass")
+    }
 }
 
 // What the plugin `id` logged since the last call, added to `seen`. A fault fails the test.
@@ -2426,10 +2508,238 @@ pub fn plugin_carry_old(host: own PluginHost) -> (PluginHost, HandedServer) {
     return (rig.server.driver.take()!.host, handed)
 }
 
+// What an operator's command brings back over the next few ticks, every reply joined.
+fn replies_to(rig: mut Rig, client: usize, line: str) -> String {
+    rig.send(client, command(String(line)))
+    var replies = List<String>()
+    for _ in 0..5 {
+        let said = chat_sent(mut rig, client)
+        if not said.is_empty() { replies.push(said) }
+        rig.tick(50)
+    }
+    return replies.join(" | ")
+}
+
+fn op_steve(rig: mut Rig) {
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+}
+
+// The old process of a hot restart serving plugin commands: `alpha:marker` and the routes are in
+// the tree Steve joined with, and `routes:list` runs once before the freeze.
+pub fn plugin_command_carry_old(host: own PluginHost) -> (PluginHost, HandedServer) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(4000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    op_steve(mut rig)
+    rig.server.install_plugins(host)
+    let steve = rig.join("Steve")
+    let joined = permission_tree(mut rig, steve)
+    for name in ["marker", "alpha:marker", "route", "routes:list"] {
+        assert(literal_child(joined, joined.root, name) != none, "old process tree lacks {name}")
+    }
+    for c in mut rig.clients { c.drain() }
+    check(replies_to(mut rig, steve, "routes:list"), Component.literal("global player").to_json())
+    rig.server.freeze_for_restart(rig.now)
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, CLOCK_MS, rig.now)
+    return (rig.server.driver.take()!.host, handed)
+}
+
+// The new process takes Steve's connection over with only `routes` loaded (CAL-1677). The
+// carried client gets this process's tree, without the gone plugin's `marker`, and an allowed
+// region and global command each reply once after the take-over.
+pub fn plugin_command_carry_new(host: own PluginHost, restart: own HandedServer) -> PluginHost {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(5000))
+    rig.server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    op_steve(mut rig)
+    var handed = restart
+    assert(handed.players.len() == 1 and handed.players[0].profile.name == "Steve", "handed {handed.players.len()}")
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, own_capture: none, slot: rig.ctx.slot, tx: rig.ctx.tx.copy() })
+    }
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick(50)
+    }
+    assert(rig.server.staged_ready(), "restart players not ready")
+    rig.server.install_plugins(host)
+    assert(rig.server.adopt_handed(rig.net, handed.players, List<String>(), rig.now) == 1, "Steve wasn't taken over")
+    rig.server.settle_carried_plugins()
+    rig.settle()
+    let carried = changed_tree(mut rig, 0)
+    for name in ["route", "routes:route", "routes:list", "probe", "visit"] {
+        assert(literal_child(carried, carried.root, name) != none, "carried tree lacks {name}")
+    }
+    for name in ["marker", "alpha:marker"] {
+        assert(literal_child(carried, carried.root, name) == none, "carried tree still has {name}")
+    }
+    // Commands wait, unread, until the carried chunks are full (CAL-1037).
+    for _ in 0..60 { rig.tick(50) }
+    for c in mut rig.clients { c.drain() }
+    check(replies_to(mut rig, 0, "route base"), Component.literal("route base").to_json())
+    check(replies_to(mut rig, 0, "routes:list"), Component.literal("global player").to_json())
+    let stale = replies_to(mut rig, 0, "alpha:marker")
+    assert(stale.contains("command.unknown.command") and not stale.contains("|"), stale)
+    return rig.server.driver.take()!.host
+}
+
+// Record with two real staged players, optionally one unreadable stream and a split,
+// encrypted frame. Replay gets neither the handoff nor the player folder.
+pub fn plugin_adoption(settings: own PluginSettings, restart: own HandedServer?, log: String, both: bool, reconfigure: bool) -> PluginHost {
+    let net = if restart != none { some(Net.new()!) } else { none }
+    var tape = if let n = net { Link.record(n) } else { Link.replay(read(log.copy())!)! }
+    var host = PluginHost.before_packs_with_inputs(settings, mut tape)
+    host.bind_registries(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    if both { assert(host.bindings.permissions != none) }
+    let expected: List<String> = if both { [String("Steve"), String("Alex")] } else { [String("Steve")] }
+    var synced = List<Registry>()
+    if reconfigure {
+        // The packet fits a frame only if the adopted stream still compresses.
+        var registry = Registry.new(Identifier.parse("test:large")!, true)
+        registry.add(Identifier.parse("test:entry")!, none)
+        var data = List<u8>()
+        Tag.ByteArray([0i8; MAX_FRAME]).write_any(mut data)!
+        registry.contents.push(data)
+        synced.push(registry)
+    }
+    var server = new_server_in(tape, Services.offline(), 0, 0, World.defaults(), RsaKey.generate(1024), synced)
+    server.install_plugins(host)
+    if let old = restart { server.continue_counts(old) } else { server.replay_counts() }
+    var level = JavaHashMap<String, Tag>()
+    level.insert(String("Time"), Tag.Long(5000))
+    server.set_level(some(LevelData.parse(level)), "Saved", "calcite")
+    server.prepare_levels()
+    if restart == none {
+        while not server.ready() { assert(server.replay_step(), server.report().to_string()) }
+    } else {
+        server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+        server.tick(1)
+        assert(server.ready())
+        // prepare_world sweeps after the final tick has made ready() true.
+        server.sweep(1)
+    }
+    if let driver = mut server.driver { driver.host.post_listen() }
+    var handed = restart else {
+        assert(server.replay_adoption(), server.report().to_string())
+        if not reconfigure { assert(server.player_names() == expected) }
+        server.save_everything()
+        server.server_started()
+        server.rejoined_notes()
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        assert(server.player_names() == expected)
+        return server.driver.take()!.host
+    }
+    let sockets = net!
+    let folder = "{log}.players"
+    make_dir_all(folder.copy())!
+    var data = JavaHashMap<String, Tag>()
+    data.insert("Pos", Tag.List([Tag.Double(3.5), Tag.Double(-60.0), Tag.Double(5.25)]))
+    data.insert("DataVersion", Tag.Int(DATA_VERSION))
+    let id = GameProfile.offline("Steve").id
+    write_compressed(Tag.Compound(data), "{folder}/{id.to_string()}.dat")!
+    server.set_spawn(flat_spawn(), 0, some(PlayerFiles { folder: folder }))
+    assert(handed.players.len() == 2 and handed.players[0].profile.id == id)
+    let (client, socket) = sockets.pair()!
+    let (_, second) = sockets.pair()!
+    handed.players[0].socket = socket
+    handed.players[1].socket = second
+    if not both { handed.players[1].encoder = [] }
+    let key = "not-a-public-key".to_bytes()
+    // Compress even the short acknowledgement during reconfiguration.
+    let threshold = if reconfigure { 0 } else if both { -1 } else { 64 }
+    var codec = Codec.new()
+    codec.start_encryption(key, key, key, key)
+    codec.start_compression(threshold)
+    var decoder = Decoder.new()
+    var encoder = Encoder.new()
+    decoder.start_encryption(key, key)
+    encoder.start_encryption(key, key)
+    decoder.start_compression(threshold)
+    encoder.start_compression(threshold)
+    let frame = codec.encode(if reconfigure { play(ServerboundConfigurationAcknowledged {}) } else { command("list") })!
+    decoder.push(frame[..1])
+    handed.players[0].decoder = decoder.handed()
+    handed.players[0].encoder = encoder.handed()
+    handed.players[1].unsent = key.copy()
+    server.stage_handed(handed.players, 10)
+    var events = List<Event>()
+    for _ in 0..100 {
+        if server.staged_ready() { break }
+        sockets.poll(1, mut events)
+        for e in events { _ = server.handle(e, 20) }
+    }
+    assert(server.staged_ready())
+    let changes: List<String> = if reconfigure { [String("registries")] } else { [] }
+    assert(server.adopt_handed(sockets, handed.players, changes, 30, 2) == expected.len())
+    server.welcome_back("back in \{ms\}", 123)
+    server.settle_carried_plugins()
+    if not reconfigure { assert(server.player_names() == expected) }
+    server.save_everything()
+    server.server_started()
+    server.rejoined_notes()
+    sockets.write(client, frame[1..])
+    if reconfigure {
+        sockets.write(client, codec.encode(packet(ServerboundClientInformation { information: information() }, State.Configuration))!)
+        sockets.write(client, codec.encode(packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))!)
+    }
+    sockets.flush()
+    var saw_registry = false
+    var configuring = reconfigure
+    var last_tick = if reconfigure { 200u64 } else { 15u64 }
+    var tick = 0u64
+    while tick < last_tick {
+        tick += 1
+        if tick == 3 {
+            if let driver = mut server.driver { driver.host.release_services() }
+        }
+        sockets.poll(2, mut events)
+        for e in events { _ = server.handle(e, tick * 50000000) }
+        if configuring {
+            _ = codec.read_from(sockets, client)
+            while let body = codec.next()! {
+                var reader = Reader.new(body)
+                let kind = reader.varint()!
+                if kind == ClientboundRegistryData.id(State.Configuration) {
+                    assert(reader.left() > MAX_FRAME)
+                    saw_registry = true
+                }
+                if kind == ClientboundFinishConfiguration.id(State.Configuration) {
+                    assert(saw_registry)
+                    sockets.write(client, codec.encode(packet(ServerboundFinishConfiguration {}, State.Configuration))!)
+                    sockets.flush()
+                    configuring = false
+                    last_tick = tick + 15
+                    break
+                }
+            }
+        }
+        server.tick(tick * 50000000)
+    }
+    assert(not configuring and server.player_names() == expected)
+    _ = server.take_logs()
+    let bytes = server.take_log()
+    assert(find_bytes(bytes, key) == none, "transport state in the input log")
+    write(log.copy(), bytes)!
+    return server.driver.take()!.host
+}
+
 // The new process (CAL-1570): `host` loaded with what `restart` carried, as `calcite.calx` loads
 // it before taking over, and only Steve's connection taken over. Returns the host and, right
 // after the take-over settled, how many session records and tasks Steve and Alex still have.
-pub fn plugin_carry_new(host: own PluginHost, restart: own HandedServer) -> (PluginHost, String) {
+pub fn plugin_carry_new(host: own PluginHost, restart: own HandedServer, reconfigure: bool = false, disconnect: bool = false) -> (PluginHost, String) {
     let rx = Receiver<CapturePacket>()
     var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
     var level = JavaHashMap<String, Tag>()
@@ -2456,7 +2766,8 @@ pub fn plugin_carry_new(host: own PluginHost, restart: own HandedServer) -> (Plu
     }
     assert(rig.server.staged_ready(), "restart players not ready")
     rig.server.install_plugins(host)
-    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 1, "Steve wasn't taken over")
+    let changes: List<String> = if reconfigure { [String("registries")] } else { List<String>() }
+    assert(rig.server.adopt_handed(rig.net, handed.players, changes, rig.now) == 1, "Steve wasn't taken over")
     rig.server.settle_carried_plugins()
     let steve = GameProfile.offline("Steve").id
     let alex = GameProfile.offline("Alex").id
@@ -2476,6 +2787,36 @@ pub fn plugin_carry_new(host: own PluginHost, restart: own HandedServer) -> (Plu
         }
     }
     rig.settle()
+    if reconfigure {
+        rig.send(0, play(ServerboundConfigurationAcknowledged {}))
+        rig.clients[0].state = State.Configuration
+        if let d = mut rig.server.driver { d.host.release_services() }
+        // Outlast both the period-one repeat and the original 40-tick one-shot.
+        for _ in 0..80 { rig.tick(50) }
+        if let d = mut rig.server.driver {
+            let saved = d.host.carry_services()!
+            assert(saved.due.len() == 2 and saved.tasks!.tasks.len() == 3)
+        }
+        if disconnect {
+            rig.net.close(rig.clients[0].conn)
+            rig.settle()
+            rig.tick(50)
+            if let d = mut rig.server.driver {
+                let saved = d.host.carry_services()!
+                assert(saved.due.is_empty() and saved.tasks!.tasks.len() == 1)
+            }
+            _ = rig.join("Steve")
+        } else {
+            rig.send(0, packet(ServerboundClientInformation { information: information() }, State.Configuration))
+            rig.send(0, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
+            rig.tick(50)
+            rig.clients[0].state = State.Play
+            rig.send(0, packet(ServerboundFinishConfiguration {}, State.Configuration))
+        }
+        for _ in 0..4 { rig.tick(50) }
+        if let d = mut rig.server.driver { assert(d.host.carry_services()!.due.is_empty()) }
+        return (rig.server.driver.take()!.host, String())
+    }
     for _ in 0..60 { rig.tick(50) }
     return (rig.server.driver.take()!.host, "sessions {sessions.0} {sessions.1} tasks {tasks.0} {tasks.1}")
 }

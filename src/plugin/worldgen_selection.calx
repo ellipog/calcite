@@ -1,0 +1,133 @@
+module plugin.worldgen_selection
+
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
+import plugin.manifest.{id_problem}
+import resources.identifier.{Identifier}
+import std.toml.{Toml}
+
+pub fn valid_target(target: String) -> bool {
+    if target == "*" { return true }
+    return match Identifier.parse(target) {
+        ok(id) => not id.path.is_empty() and id.to_string() == target,
+        err(_) => false,
+    }
+}
+
+pub struct Claim {
+    pub handle: AbiHandle
+    pub priority: i32
+}
+
+pub struct Claimant {
+    pub index: usize
+    pub id: String
+    pub targets: Map<String, Claim>
+}
+
+impl Claimant {
+    fn claim(self, key: String) -> Claim? {
+        return self.targets.get(key) ?? self.targets.get("*")
+    }
+}
+
+pub struct Choice {
+    pub target: String
+    pub winner: String
+    pub others: List<String>
+}
+
+pub struct Selection {
+    pub claims: List<Claimant> = []
+    pins: Map<String, String> = Map<String, String>()
+    winners: Map<String, AbiHandle> = Map<String, AbiHandle>()
+    pub warned_invalid: bool = false
+}
+
+impl Selection {
+    // The world directory is published at install, before the first tick.
+    // StageInfo.dimension is a registry type, shared by potentially many worlds.
+    pub fn provider(self, raw: u64, worlds: List<(u64, String)>) -> AbiHandle? {
+        if self.winners.is_empty() { return none }
+        let world = AbiHandle { raw: raw }
+        if not world.is(HANDLE_WORLD) or world.generation() != 1 or usize(world.index()) >= worlds.len() { return none }
+        for (handle, key) in worlds {
+            if handle == raw and not key.is_empty() {
+                return self.winners.get(key) ?? self.winners.get("*")
+            }
+        }
+        return none
+    }
+
+    pub fn remove(mut self, index: usize) {
+        for i in 0..self.claims.len() {
+            if self.claims[i].index == index {
+                _ = self.claims.remove(i)
+                return
+            }
+        }
+    }
+
+    pub fn configure(mut self, value: own Toml) -> bool {
+        let table = match value {
+            Toml.Table(t) => t,
+            _ => return false,
+        }
+        var valid = true
+        for (target, provider) in table {
+            let id = provider.as_str() else {
+                valid = false
+                continue
+            }
+            if not valid_target(target) or id_problem(id.copy()) != none {
+                valid = false
+                continue
+            }
+            self.pins.insert(target.copy(), id)
+        }
+        return valid
+    }
+
+    // A plugin's explicit priority replaces its own wildcard priority. Across
+    // plugins only priority matters, with the first loaded winning ties.
+    pub fn resolve(mut self) -> (List<Choice>, bool) {
+        self.winners.clear()
+        var targets = Set<String>()
+        for c in self.claims {
+            for (key, _) in c.targets { targets.insert(key.copy()) }
+        }
+        for (key, _) in self.pins { targets.insert(key.copy()) }
+        var ordered = List<String>()
+        for key in targets { ordered.push(key.copy()) }
+        ordered.sort()
+        var conflicts = List<Choice>()
+        var valid = true
+        for key in ordered {
+            var best: usize? = none
+            var priority = 0
+            var pinned: usize? = none
+            var fallback: usize? = none
+            var ids = List<String>()
+            for i in 0..self.claims.len() {
+                let claim = self.claims[i].claim(key) else continue
+                if best == none or claim.priority > priority {
+                    best = some(i)
+                    priority = claim.priority
+                }
+                let id = self.claims[i].id.copy()
+                if self.pins.contains(key) and self.pins[key] == id { pinned = some(i) }
+                if self.claims[i].targets.contains("*") and self.pins.contains("*") and self.pins["*"] == id { fallback = some(i) }
+                ids.push(id)
+            }
+            if self.pins.contains(key) and pinned == none { valid = false }
+            let winner = pinned ?? fallback ?? best else continue
+            self.winners.insert(key.copy(), self.claims[winner].claim(key)!.handle)
+            if ids.len() > 1 {
+                let name = self.claims[winner].id.copy()
+                var others = List<String>()
+                for id in ids { if id != name { others.push(id.copy()) } }
+                conflicts.push(Choice { target: key.copy(), winner: name, others: others })
+            }
+        }
+        return (conflicts, valid)
+    }
+}

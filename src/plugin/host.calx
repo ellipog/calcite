@@ -24,7 +24,8 @@ import plugin.service_host.{ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
-import plugin.worldgen.{Generation, SectionEdits, stage_claim}
+import plugin.worldgen.{Generation, SectionEdits}
+import plugin.worldgen_selection.{Claim, valid_target}
 import protocol.wire.{Reader}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
@@ -103,7 +104,7 @@ pub struct LogLine {
 }
 
 pub struct Registration {
-    pub worldgen: bool = false
+    pub worldgen: Map<String, Claim> = Map<String, Claim>()
     pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
@@ -265,8 +266,12 @@ fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>
             fields.insert(name.copy(), tag)
         }
     }
-    // Normalization can expand hover SNBT. Check the exact next handler's input,
-    // including the surrounding compound's depth, bytes and NBT allocation quota.
+    return try frame_event(fields)
+}
+
+/// Check the exact input a handler will read, including the surrounding
+/// compound's depth, byte length and NBT allocation quota after normalization.
+pub fn frame_event(fields: own JavaHashMap<String, Tag>) -> List<u8> ! i32 {
     var framed = List<u8>()
     if let err(_) = Tag.Compound(fields).write_any(mut framed) { fail STATUS_BAD_ARGUMENT }
     if framed.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
@@ -306,6 +311,8 @@ pub struct OnlinePlayer {
     pub name: String
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
+    // Only the quit callback sees this session. It can still change saved state.
+    pub departing: bool = false
     pub gliding: bool = false
     // The snapshot's invisible bit alone cannot distinguish an effect from spectator mode.
     pub invisibility_effect: bool = false
@@ -794,7 +801,13 @@ impl CoreHost {
 
     fn queue_player(self, change: own PlayerChange, bytes: usize, target: AbiHandle? = none) -> i32 {
         if let h = target {
-            if self.lookup(h) == none { return STATUS_STALE_HANDLE }
+            let p = self.lookup(h) else return STATUS_STALE_HANDLE
+            if p.departing {
+                match change {
+                    PlayerChange.Membership(_, _) => {},
+                    _ => return STATUS_STALE_HANDLE,
+                }
+            }
         } else if self.directory() == none { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
@@ -979,7 +992,8 @@ impl HostV1 for CoreHost {
             return STATUS_BAD_ARGUMENT
         }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
-        if p.removed { return STATUS_STALE_HANDLE }
+        // Neither an immediate move nor a barrier handoff can run after disconnect.
+        if p.removed or p.departing { return STATUS_STALE_HANDLE }
         let dim = usize(world.index())
         var s = unsafe { state_at(self.state) }
         let worlds = if let b = s.value.bindings { b.worlds } else { 0usize }
@@ -1011,7 +1025,8 @@ impl HostV1 for CoreHost {
 
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
         if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
-        if let err(e) = self.local_player(player) { return e }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
         let tag = match component_tag(text) {
             ok(t) => t,
             err(_) => return STATUS_BAD_LAYOUT,
@@ -1113,18 +1128,22 @@ impl HostV1 for CoreHost {
         let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0
         if provider != PROVIDER_PERMISSIONS and not worldgen { return STATUS_UNSUPPORTED }
         // Only explicit, whole-provider replacements are supported here.
-        if (not target.is_empty() and target != "*") or mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
+        let key = if target.is_empty() { String("*") } else { target.copy() }
+        if mode != PROVIDER_MODE_REPLACE or (if worldgen { not valid_target(key) } else { key != "*" }) { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
         if not ctx.in_load() or s.value.bindings == none {
             unsafe { _ = s.into_ptr() }
             return STATUS_WRONG_PHASE
         }
         let plugin = s.value.bindings!.plugin
+        if worldgen and not s.value.reserve(key.len()) { return exhausted(s) }
         var e = s.value.registration()
         if worldgen {
-            if e.value.load!.worldgen { return leave(s, e, STATUS_CONFLICT) }
-            if let reg = mut e.value.load { reg.worldgen = true }
-            out = stage_claim(plugin)
+            if e.value.load!.worldgen.contains(key) { return leave(s, e, STATUS_CONFLICT) }
+            // Generation 1 is permissions. The load effect budget bounds the
+            // number of successful registrations well below 24 bits.
+            out = AbiHandle.make(HANDLE_PROVIDER, plugin, 2 + u32.wrap(e.value.load!.worldgen.len()))
+            if let reg = mut e.value.load { reg.worldgen.insert(key, Claim { handle: out, priority: priority }) }
             return leave(s, e, STATUS_OK)
         }
         if e.value.load!.permission_priority != none { return leave(s, e, STATUS_CONFLICT) }
