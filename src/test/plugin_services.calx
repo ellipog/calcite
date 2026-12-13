@@ -21,7 +21,7 @@ import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Sour
 import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
-import plugin.service_host.{ServiceHost, World}
+import plugin.service_host.{ServiceHost, Snapshot, World}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked, plain}
@@ -717,6 +717,79 @@ fn scheduled(dir: String, regions: List<u32>) -> List<u64> {
     return ids
 }
 
+fn staged_handoff(dir: String) {
+    let steve = pl(1)
+    let alex = pl(2)
+    let world = Snapshot { players: [(steve, uid(STEVE), 0), (alex, uid(ALEX), 0)] }
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, world)
+    _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    _ = h.add_plugin("tpa", "{dir}/plugins/tpa", CAPS_GRANTED)
+    let first = h.begin("homes", SCOPE_REGION, some(7), false, [], some(steve))
+    var trip = AbiHandle { raw: 0 }
+    var other = AbiHandle { raw: 0 }
+    var global = AbiHandle { raw: 0 }
+    assert(h.task_schedule(first, TASK_OWNER_PLAYER, steve, 1, 0, 1, [], mut trip) == STATUS_OK)
+    assert(h.task_schedule(first, TASK_OWNER_PLAYER, alex, 1, 0, 2, [], mut other) == STATUS_OK)
+    assert(h.task_schedule(first, TASK_OWNER_GLOBAL, 0, 1, 0, 3, [], mut global) == STATUS_OK)
+    assert(h.data_write(first, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 1)) == STATUS_OK)
+    assert(h.data_write(first, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "trip", record("n", 2)) == STATUS_OK)
+    assert(h.data_write(first, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", record("n", 3)) == STATUS_OK)
+    _ = h.end(first)
+
+    var out = List<u8>()
+    for (plugin, player) in [(String("tpa"), steve), (String("homes"), alex), (String("homes"), 0u64)] {
+        let unrelated = h.begin(plugin, SCOPE_REGION, some(2), false, [], some(player))
+        assert(h.data_read(unrelated, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) == 0)
+        assert(h.data_read(unrelated, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", mut out) == 0)
+        assert(h.task_cancel(unrelated, trip) == STATUS_STALE_HANDLE)
+        assert(h.task_cancel(unrelated, other) == STATUS_STALE_HANDLE)
+        _ = h.end(unrelated)
+    }
+    let bad = h.begin("homes", SCOPE_REGION, some(2), false, [], some(steve))
+    assert(h.data_read(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "trip", mut out) == 0)
+    assert(h.data_read(bad, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", mut out) == 0)
+    assert(h.task_cancel(bad, other) == STATUS_STALE_HANDLE and h.task_cancel(bad, global) == STATUS_STALE_HANDLE)
+    assert(h.task_cancel(bad, trip) == STATUS_OK)
+    assert(h.data_remove(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip") == STATUS_OK)
+    assert(h.data_read(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) == 0)
+    h.abort(bad)
+
+    let next = h.begin("homes", SCOPE_REGION, some(2), false, [], some(steve))
+    assert(h.data_read(next, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) > 0 and out == record("n", 1))
+    assert(h.task_cancel(next, trip) == STATUS_OK)
+    assert(h.data_write(next, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 4)) == STATUS_OK)
+    _ = h.end(next)
+    assert(h.scheduler.snapshot() == none and h.store.session_records().is_empty())
+    let back = h.begin("homes", SCOPE_REGION, some(7), false, [], some(steve))
+    assert(h.data_read(back, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) > 0 and out == record("n", 4))
+    assert(h.task_cancel(back, trip) == STATUS_STALE_HANDLE)
+    _ = h.end(back)
+    _ = h.barrier(Places {})
+    let due = h.tick(1, 0)
+    assert(due.len() == 2 and due[0].callback == 2 and due[1].callback == 3)
+    let settled = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) > 0 and out == record("n", 4))
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "trip", mut out) > 0 and out == record("n", 2))
+    _ = h.end(settled)
+
+    // A reconnect reuses the UUID and slot, but not the session.
+    let leaving = h.begin("homes", SCOPE_REGION, some(7), false, [], some(steve))
+    assert(h.data_write(leaving, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 5)) == STATUS_OK)
+    assert(h.task_schedule(leaving, TASK_OWNER_PLAYER, steve, 1, 0, 4, [], mut trip) == STATUS_OK)
+    _ = h.end(leaving)
+    let fresh = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    h.set_world(Snapshot { players: [(fresh, uid(STEVE), 0)] })
+    h.left(Owner.Player(uid(STEVE)))
+    let rejoined = h.begin("homes", SCOPE_REGION, some(2), false, [], some(fresh))
+    assert(h.data_read(rejoined, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) == STATUS_STALE_HANDLE)
+    assert(h.data_read(rejoined, DATA_OWNER_PLAYER, fresh, LIFETIME_SESSION, "trip", mut out) == 0)
+    assert(h.task_cancel(rejoined, trip) == STATUS_STALE_HANDLE)
+    _ = h.end(rejoined)
+    _ = h.barrier(Places {})
+    assert(h.tick(2, 0).is_empty())
+    h.stop()
+}
+
 fn cancel_on_expiry(dir: String) {
     var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
     _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
@@ -756,6 +829,7 @@ fn cancel_on_expiry(dir: String) {
 
 fn service_host(dir: String) {
     cancel_on_expiry(dir)
+    staged_handoff(dir)
     check(scheduled(dir, [7, 0]) == scheduled(dir, [0, 7]), String("stable regional handles"))
     let universe = path.join(dir.copy(), "host")
     let plugins = path.join(universe.copy(), "plugins")

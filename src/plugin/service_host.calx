@@ -26,7 +26,7 @@ import plugin.config.{PluginConfig}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
-import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, Store}
+import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, Store}
 import plugin.text.{component_bytes, markup as parse_markup, plain, read_component}
 import server.saving.{Save, Saving}
 import std.path.{join}
@@ -217,7 +217,7 @@ pub struct ServiceHost {
     next_slot: u32
     next_command: u32
     next_service: u64
-    pending: SortedMap<u32, Pending>
+    pending: RegionalWrites = RegionalWrites {}
     queues: SortedMap<u32, IoQueue>
     caches: Map<u32, RegionCache>
     features: u64
@@ -265,7 +265,6 @@ impl ServiceHost {
             next_slot: 1,
             next_command: 1,
             next_service: 1,
-            pending: SortedMap<u32, Pending>(),
             queues: SortedMap<u32, IoQueue>(),
             caches: Map<u32, RegionCache>(),
             features: FEATURES_ALL,
@@ -352,9 +351,7 @@ impl ServiceHost {
     /// they're flushed.
     pub fn left(mut self, owner: Owner) {
         self.store.end_session(owner)
-        for pending in mut self.pending.values() {
-            pending.end_session(owner)
-        }
+        self.pending.end_session(owner)
         let follows = match owner {
             Owner.Player(id) => some(Follows.Player(id)),
             Owner.Entity(id) => some(Follows.Entity(id)),
@@ -477,14 +474,14 @@ impl ServiceHost {
             }
             if let writes = call.writes.take() {
                 if let r = call.region {
-                    if not self.pending.contains(r) { self.pending.insert(r, Pending.new()) }
-                    self.pending[r].merge(writes)
+                    let player = self.session(call.guarded_player)
+                    self.pending.accept(r, player, writes)
                 } else {
                     var direct = writes
                     self.store.apply(self.files, mut direct)
                 }
             }
-            self.scheduler.accept(call.tasks, call.plugin, call.region)
+            self.scheduler.accept(call.tasks, call.plugin, call.region, call.guarded_player)
             for m in call.messages { self.post.send(call.region, m.copy()) }
             self.console.extend(call.commands.copy())
             if let config = call.config.take() {
@@ -574,8 +571,7 @@ impl ServiceHost {
     }
 
     pub fn commit_writes(mut self) {
-        for writes in mut self.pending.values() { self.store.apply(self.files, mut writes) }
-        self.pending.clear()
+        self.pending.commit(mut self.store, self.files)
     }
 
     /// Stages a reload of `plugin`'s config for the barrier: `none`, or why it's refused.
@@ -633,6 +629,13 @@ impl ServiceHost {
             return c.region
         }
         return none
+    }
+
+    fn session(self, player: u64?) -> (u64, Uuid)? {
+        let raw = player else return none
+        if raw == 0 { return none }
+        let id = self.world.player_uuid(raw) else return none
+        return some((raw, id))
     }
 
     // The owner a data call's `owner` and `key` name, or the status of why not.
@@ -895,8 +898,9 @@ impl HostV1 for ServiceHost {
             }
         }
         if let r = self.region_of(ctx) {
-            if let p = self.pending.find(r) {
-                out = self.store.read_through(p, self.files, plugin, o, lifetime, name)
+            let player = self.calls[ctx.slot()].guarded_player
+            if let bytes = self.pending.lookup(r, if player == some(key) { player } else { none }, plugin, o, lifetime, name) {
+                out = bytes
                 return i32.wrap(u64(out.len()))
             }
         }
@@ -979,7 +983,8 @@ impl HostV1 for ServiceHost {
         }
         let plugin = self.plugin_of(ctx)
         let region = self.region_of(ctx)
-        let status = self.scheduler.stage_cancel(mut self.calls[ctx.slot()].tasks, plugin, id_of(task), region)
+        let player = self.session(self.calls[ctx.slot()].guarded_player)
+        let status = self.scheduler.stage_cancel(mut self.calls[ctx.slot()].tasks, plugin, id_of(task), region, player)
         return if status == STATUS_NOT_FOUND { STATUS_STALE_HANDLE } else { status }
     }
 

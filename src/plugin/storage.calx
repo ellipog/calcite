@@ -164,12 +164,6 @@ impl Pending {
         return self.changes.is_empty()
     }
 
-    pub fn merge(mut self, accepted: Pending) {
-        for (k, change) in accepted.changes {
-            self.changes.insert(k.copy(), change.copy())
-        }
-    }
-
     pub fn lookup(self, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {
         let (_, _, _, _, change) = self.changes.find(record_key(plugin, owner, lifetime, name)) else return none
         return some(match change {
@@ -177,18 +171,65 @@ impl Pending {
             Change.Remove => List<u8>(),
         })
     }
+}
 
-    /// Discard writes and removals from a session that ended before the barrier.
-    pub fn end_session(mut self, owner: Owner) {
-        var gone = List<String>()
-        for (k, (_, who, lifetime, _, _)) in self.changes {
-            if lifetime == LIFETIME_SESSION and who == owner {
-                gone.push(k.copy())
+/// Only the bound player's own session records follow a change of region. Keep one
+/// copy of each such write so region order cannot undo a later write or removal.
+pub struct RegionalWrites {
+    regions: SortedMap<u32, Pending> = SortedMap<u32, Pending>()
+    sessions: Map<String, (u64, u32)> = Map<String, (u64, u32)>()
+}
+
+impl RegionalWrites {
+    pub fn accept(mut self, region: u32, player: (u64, Uuid)?, writes: Pending) {
+        if not self.regions.contains(region) { self.regions.insert(region, Pending.new()) }
+        for (k, change) in writes.changes {
+            if change.2 == LIFETIME_SESSION {
+                var bound: u64? = none
+                if let (raw, id) = player {
+                    if change.1 == Owner.Player(id) { bound = some(raw) }
+                }
+                if let (session, old) = self.sessions.get(k) {
+                    if old == region {
+                        _ = self.sessions.remove(k)
+                    } else if bound == some(session) {
+                        _ = self.regions[old].changes.remove(k)
+                    }
+                }
+                if let raw = bound { self.sessions.insert(k.copy(), (raw, region)) }
+            }
+            self.regions[region].changes.insert(k.copy(), change.copy())
+        }
+    }
+
+    pub fn lookup(self, region: u32, player: u64?, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {
+        var source = region
+        if lifetime == LIFETIME_SESSION and player != none {
+            if let (raw, r) = self.sessions.get(record_key(plugin, owner, lifetime, name)) {
+                if some(raw) == player { source = r }
             }
         }
-        for k in gone {
-            _ = self.changes.remove(k)
+        let pending = self.regions.find(source) else return none
+        return pending.lookup(plugin, owner, lifetime, name)
+    }
+
+    pub fn end_session(mut self, owner: Owner) {
+        for pending in mut self.regions.values() {
+            var gone = List<String>()
+            for (k, (_, who, lifetime, _, _)) in pending.changes {
+                if lifetime == LIFETIME_SESSION and who == owner { gone.push(k.copy()) }
+            }
+            for k in gone {
+                _ = pending.changes.remove(k)
+                _ = self.sessions.remove(k)
+            }
         }
+    }
+
+    pub fn commit(mut self, store: mut Store, files: dyn DataFiles) {
+        for writes in mut self.regions.values() { store.apply(files, mut writes) }
+        self.regions.clear()
+        self.sessions.clear()
     }
 }
 

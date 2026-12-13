@@ -144,14 +144,15 @@ pub struct SchedulerSnapshot {
 
 struct RegionalTasks {
     serial: u64 = 0
-    pending: List<(u64, Scheduled)> = []
+    // The submitting session is needed only while the handle is provisional.
+    pending: List<(u64, Scheduled, u64?)> = []
     canceled: Set<u64> = Set<u64>()
 }
 
 /// A call reserves handles, but publishes neither additions nor cancellations until accepted.
 pub struct TaskBatch {
     pending: List<(u64, Scheduled)> = []
-    canceled: Set<u64> = Set<u64>()
+    canceled: Map<u64, u32?> = Map<u64, u32?>()
 }
 
 /// Every plugin's tasks.
@@ -268,7 +269,7 @@ impl Scheduler {
     pub fn stage(mut self, batch: mut TaskBatch, plugin: String, follows: Follows, now: i64, delay: u32, period: u32, callback: u32, captures: List<u8>, region: u32?) -> (i32, u64) {
         // A cancellation in this call can free the last slot for its replacement.
         var active = self.count(plugin) + batch.pending.len()
-        for id in batch.canceled {
+        for (id, _) in batch.canceled {
             if self.tasks.contains(id) { active -= 1 }
         }
         if active >= self.limit {
@@ -281,7 +282,7 @@ impl Scheduler {
                 self.regions.insert(r, RegionalTasks {})
             }
             var queued = 0usize
-            for (id, t) in self.regions[r].pending {
+            for (id, t, _) in self.regions[r].pending {
                 if t.plugin == plugin and not batch.canceled.contains(id) {
                     queued += 1
                 }
@@ -307,30 +308,43 @@ impl Scheduler {
         return (STATUS_OK, id)
     }
 
-    pub fn stage_cancel(self, batch: mut TaskBatch, plugin: String, id: u64, region: u32?) -> i32 {
+    pub fn stage_cancel(self, batch: mut TaskBatch, plugin: String, id: u64, region: u32?, player: (u64, Uuid)? = none) -> i32 {
         let before = batch.pending.len()
         batch.pending.retain(|item| item.0 != id)
         if batch.pending.len() != before { return STATUS_OK }
         if batch.canceled.contains(id) { return STATUS_NOT_FOUND }
-        var mine = if let t = self.tasks.find(id) { t.plugin == plugin } else { false }
-        if let r = region {
-            if let q = self.regions.find(r) {
-                if q.canceled.contains(id) { return STATUS_NOT_FOUND }
-                for (key, task) in q.pending {
-                    if key == id and task.plugin == plugin { mine = true }
+        if let t = self.tasks.find(id) {
+            if t.plugin != plugin { return STATUS_NOT_FOUND }
+            if let r = region {
+                if let q = self.regions.find(r) {
+                    if q.canceled.contains(id) { return STATUS_NOT_FOUND }
                 }
             }
+            batch.canceled.insert(id, region)
+            return STATUS_OK
         }
-        if not mine { return STATUS_NOT_FOUND }
-        batch.canceled.insert(id)
-        return STATUS_OK
+        // A regional handle names its issuing queue even after a split or merge.
+        // Only the same player session may follow it into a different region.
+        let current = region else return STATUS_NOT_FOUND
+        let origin = u32.wrap(id)
+        let q = self.regions.find(origin) else return STATUS_NOT_FOUND
+        for (key, task, session) in q.pending {
+            if key != id or task.plugin != plugin { continue }
+            if current != origin {
+                let (raw, uuid) = player else return STATUS_NOT_FOUND
+                if session != some(raw) or task.follows != Follows.Player(uuid) { return STATUS_NOT_FOUND }
+            }
+            batch.canceled.insert(id, some(origin))
+            return STATUS_OK
+        }
+        return STATUS_NOT_FOUND
     }
 
-    pub fn accept(mut self, batch: TaskBatch, plugin: String, region: u32?) {
-        for id in batch.canceled { _ = self.cancel(plugin, id, region) }
+    pub fn accept(mut self, batch: TaskBatch, plugin: String, region: u32?, player: u64? = none) {
+        for (id, source) in batch.canceled { _ = self.cancel(plugin, id, source) }
         for (id, scheduled) in batch.pending {
             if let r = region {
-                self.regions[r].pending.push((id, scheduled.copy()))
+                self.regions[r].pending.push((id, scheduled.copy(), player))
             } else {
                 self.tasks.insert(id, scheduled.copy())
             }
@@ -352,7 +366,7 @@ impl Scheduler {
             counts.insert(t.plugin.copy(), (counts.get(t.plugin) ?? 0) + 1)
         }
         for q in mut self.regions.values() {
-            for (id, t) in q.pending {
+            for (id, t, _) in q.pending {
                 let n = counts.get(t.plugin) ?? 0
                 if n < self.limit {
                     counts.insert(t.plugin.copy(), n + 1)
