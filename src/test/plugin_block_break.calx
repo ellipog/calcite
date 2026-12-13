@@ -51,6 +51,7 @@ import std.nbt.{Tag}
 pub struct Miner {
     watch: Watch
     invalid: Invalid
+    veto: Veto
     dig: Dig
     held: Held
     ping: Ping
@@ -62,6 +63,15 @@ fn cancel(ctx: RegionCtx) ! AbiError {
         if reason.code != STATUS_DENIED { fail reason }
         try ctx.log(LOG_LEVEL_INFO, "denied")
     }
+}
+
+// How a change to the event's `field` went: " ok", or " denied" where it's refused.
+fn tried(ctx: RegionCtx, field: String, value: Tag) -> String ! AbiError {
+    if let err(reason) = ctx.event_set_field(field, to_bytes(value)) {
+        if reason.code != STATUS_DENIED { fail reason }
+        return String(" denied")
+    }
+    return String(" ok")
 }
 
 // A guest call a reward function makes, which a break's dry run can't make (CAL-1685).
@@ -116,6 +126,37 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
                 fail AbiError { code: -1 }
             }
         }
+        return
+    }
+    if pos[2] == 9 {
+        // What a handler does commits as it returns, cancelled or not (CAL-1685): the tool the
+        // player mines with, in the first hotbar slot, replaced by a stick before `veto` cancels.
+        var stick = LinkedMap<String, Tag>()
+        stick.insert("id", Tag.String("minecraft:stick"))
+        stick.insert("count", Tag.Int(1))
+        try ctx.inventory_set(try ctx.player_inventory(player), 0, to_bytes(Tag.Compound(stick)))
+        try ctx.log(LOG_LEVEL_INFO, "wrote {drops.len()} {xp}")
+        return
+    }
+    if pos[2] == -4 {
+        // A late event, the dry run stopped at the tool's wear, of a block whose removal spilled
+        // what it held or its cooking XP before the wear, as in vanilla (CAL-1685): it shows them
+        // with the block's own drop, but refuses a change to a kind of which some spawned.
+        var ids = String()
+        for drop in drops {
+            let Tag.Compound(item) = drop else fail AbiError { code: -1 }
+            let Tag.String(id) = item["id"] else fail AbiError { code: -1 }
+            var count = 1
+            if item.contains("count") {
+                if let Tag.Int(n) = item["count"] { count = n }
+            }
+            ids.push_str(" {count} {id}")
+        }
+        try ctx.log(LOG_LEVEL_INFO, "worn {xp}{ids}")
+        let emptied = try tried(ctx, String("drops"), Tag.List([]))
+        let zeroed = try tried(ctx, String("xp"), Tag.Int(0))
+        try ctx.log(LOG_LEVEL_INFO, "edits{emptied}{zeroed}")
+        try cancel(ctx)
         return
     }
     if pos[2] == 6 {
@@ -183,10 +224,19 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 
+// Cancels the break at z 9 after `dig` replaced the tool (CAL-1685).
+@on("block_break", priority: Priority.Normal)
+pub fn veto(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    if pos[2] == 9 { try Event.cancel(ctx, true) }
+}
+
 @on("block_break", priority: Priority.Late)
 pub fn invalid(ctx: RegionCtx, e: Event) ! AbiError {
-    if e.fields["xp"] != Tag.Int(7) { return }
     let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    // At x 1, `veto`'s cancel taken back.
+    if pos[0] == 1 and pos[2] == 9 { try Event.cancel(ctx, false) }
+    if e.fields["xp"] != Tag.Int(7) { return }
     if pos[0] != 1 or pos[2] != -2 { return }
     let bad = Tag.Compound(LinkedMap<String, Tag>())
     if let err(reason) = ctx.event_set_field("drops", to_bytes(Tag.List([bad]))) {
@@ -417,6 +467,46 @@ fn edge(rig: mut Rig) {
     assert(answer(mut rig, "execute if block {x} -60 2 minecraft:air").contains("Test passed"))
     assert(answer(mut rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:netherrack\"\}\}]").contains("Test passed"))
     remove_rewards(mut rig)
+}
+
+// What a handler does commits as it returns, cancelled or not (CAL-1685). Steve, reaching 64
+// blocks from `edge`, mines netherrack at z 9 with a pickaxe the miner's first handler replaces
+// by a stick; its next cancels, and at x 1 its last takes the cancel back. The netherrack at x 0
+// stays, and Steve's sent it back before the dig's acknowledged; the one at x 1 breaks as the
+// pickaxe it began with breaks it, its drop and wear. Steve's left the stick either way.
+fn committed(rig: mut Rig) {
+    remove_rewards(mut rig)
+    rig.console("fill 0 -60 9 1 -60 9 minecraft:netherrack")
+    for x in 0..2 {
+        rig.console("item replace entity Steve hotbar.0 with minecraft:diamond_pickaxe[minecraft:enchantments=\{\"minecraft:efficiency\":5\}]")
+        rig.tick()
+        _ = notices(mut rig)
+        rig.clients[0].heard.clear()
+        rig.clients[0].block_updates.clear()
+        rig.clients[0].acks.clear()
+        let sequence = 50 + x
+        dig(mut rig, 0, x, START_DESTROY_BLOCK, sequence, 9)
+        let cancelled = x == 0
+        let lines = notices(mut rig)
+        assert(lines == ["wrote 1 0", "{cancelled} 1 0"], "committed {x}: {lines}")
+        assert(answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:stick").contains("Test passed"), "committed {x}: no stick")
+        assert(answer(mut rig, "execute unless items entity Steve container.* minecraft:diamond_pickaxe").contains("Test passed"), "committed {x}: pickaxe left")
+        let heard = rig.clients[0].heard.copy()
+        let updates = rig.clients[0].block_updates.copy()
+        let acks = rig.clients[0].acks.copy()
+        assert(acks == [sequence], "committed {x}: acks {acks}")
+        if cancelled {
+            assert(answer(mut rig, "execute if block 0 -60 9 minecraft:netherrack").contains("Test passed"))
+            assert(answer(mut rig, "execute unless entity @e[type=minecraft:item]").contains("Test passed"))
+            let update = heard.position(|name| name == "block_update") ?? panic("committed: no block update in {heard}")
+            let ack = heard.position(|name| name == "block_changed_ack") ?? panic("committed: no ack in {heard}")
+            assert(updates.len() == 1 and update < ack, "committed: {heard}, updates {updates}")
+        } else {
+            assert(answer(mut rig, "execute if block 1 -60 9 minecraft:air").contains("Test passed"))
+            assert(answer(mut rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:netherrack\"\}\}]").contains("Test passed"))
+        }
+        remove_rewards(mut rig)
+    }
 }
 
 // Alex, joined and put in creative at 0.5 -60 4.5, by the netherrack at z 6: the client's place.
@@ -1495,6 +1585,7 @@ fn exercise(dir: String) {
     plants(mut rig)
     containers(mut rig)
     edge(mut rig)
+    committed(mut rig)
     held(mut rig, dir)
     stopped(mut rig)
 }
@@ -1950,7 +2041,7 @@ pub fn replayed(dir: String) {
 
 // Each suite gets a private copy of the miner. Only this module publishes the release fixture.
 pub fn miner_dir() -> String {
-    return fixture_dir("CALCITE_BREAK_FIXTURES", "miner", MINER, "\"events\", \"commands\", \"net_http\"")
+    return fixture_dir("CALCITE_BREAK_FIXTURES", "miner", MINER, "\"events\", \"commands\", \"net_http\", \"world_write\"")
 }
 
 // The worker counts each darkness and abort case runs with, and replays with, each in a child
@@ -2009,7 +2100,7 @@ pub fn darkness_cases(name: str, cases: List<(str, str, str)>) {
 // command that can't be taken back, which stops it before the function's first line.
 fn abort_line(kind: str) -> str {
     return match kind {
-        "guest" => "function test:ping",
+        "guest" | "wear" => "function test:ping",
         "dimension" => "execute in minecraft:the_nether run scoreboard players add @s runs 10",
         "stranger" => "execute as @a run scoreboard players add @s runs 10",
         "entity" => "tag @e add seen",
@@ -2043,6 +2134,10 @@ fn aborted_tables(kind: str) -> Vanilla {
     all.push(Advancement.of("test:dark", parse(#"{criteria:{dark:{trigger:"minecraft:effects_changed",conditions:{effects:{"minecraft:darkness":{}}}}},requirements:[["dark"]],rewards:{experience:7,loot:[{pools:[#{map}]}],function:"test:dark_reward"}}"#)!))
     all.push(Advancement.of("test:shulker", parse(#"{criteria:{looted:{trigger:"minecraft:player_generates_container_loot",conditions:{loot_tables:"minecraft:chests/simple_dungeon"}}},requirements:[["looted"]],rewards:{function:"test:dark_reward"}}"#)!))
     all.push(Advancement.of("test:chest", parse(#"{criteria:{looted:{trigger:"minecraft:player_generates_container_loot",conditions:{loot_tables:"minecraft:chests/abandoned_mineshaft"}}},requirements:[["looted"]],rewards:{function:"test:dark_reward"}}"#)!))
+    if kind == "wear" {
+        // A diamond pickaxe's wear rewarding the function too, for `worn_spills`.
+        all.push(Advancement.of("test:wear", parse(#"{criteria:{wear:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_pickaxe"}}}},requirements:[["wear"]],rewards:{function:"test:dark_reward"}}"#)!))
+    }
     var lines = List<Entry>()
     var v = with_registries(base, regs)
     let reward = "give @s minecraft:emerald\nscoreboard players add @s runs 1\nrandom value 0..1000000 test:abort\n{abort_line(kind)}\nscoreboard players add @s runs 100"
@@ -2180,6 +2275,70 @@ fn aborted_loot(rig: mut Rig, listening: bool, kind: str) -> String {
     return result
 }
 
+// Steve breaks a chest holding apples and coal, then a furnace holding the gold it smelted,
+// with a diamond pickaxe whose wear, `test:wear`, rewards a function a guest's command stops a
+// break's dry run in, with the miner listening or not (CAL-1685). What the block's removal drops,
+// the chest's contents and the furnace's cooking XP, spawns before the wear, as in vanilla; the
+// late event shows it with the block's own drop, refuses a change to a kind of which some
+// spawned, and a cancel. What's left, sent and drawn must match a server without the plugin.
+fn worn_spills(rig: mut Rig, listening: bool) -> String {
+    let client = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(client)
+    rig.console("fill 0 -64 0 15 -61 15 minecraft:stone")
+    rig.console("gamemode survival Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.console("scoreboard objectives add runs dummy")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe")
+    rig.tick_n(2)
+    _ = notices(mut rig)
+    _ = rig.server.take_logs()
+    rig.clients[client].listening = true
+    rig.clients[client].heard.clear()
+    rig.server.tape_levels()
+    let chest = #"minecraft:chest{Items:[{Slot:0b,id:"minecraft:apple",count:2},{Slot:1b,id:"minecraft:coal",count:3}]}"#
+    let furnace = #"minecraft:furnace{RecipesUsed:{"minecraft:gold_ingot_from_smelting_raw_gold":3},Items:[{Slot:2b,id:"minecraft:gold_ingot",count:3}]}"#
+    let cases: List<(str, List<String>)> = [
+        (chest, [String("ping"), String("worn 0 2 minecraft:apple 3 minecraft:coal 1 minecraft:chest"), String("edits denied ok"), String("denied"), String("false 3 0")]),
+        (furnace, [String("ping"), String("worn 3 3 minecraft:gold_ingot 1 minecraft:furnace"), String("edits denied denied"), String("denied"), String("false 2 3")]),
+    ]
+    var errors = List<String>()
+    var result = String()
+    var sequence = 1
+    for (block, wanted) in cases {
+        rig.console("advancement revoke Steve only test:wear")
+        rig.console("setblock 0 -60 -4 {block}")
+        rig.tick()
+        _ = notices(mut rig)
+        dig(mut rig, client, 0, START_DESTROY_BLOCK, sequence, -4)
+        sequence += 1
+        let lines = notices(mut rig)
+        if listening and lines != wanted { errors.push("{block}: {lines}") }
+        let spawned = lying(mut rig)
+        let xp = ore_xp(mut rig)
+        let removed = answer(mut rig, "execute if block 0 -60 -4 minecraft:air")
+        let kept = if block == chest { spawned.contains("minecraft:apple") and spawned.contains("minecraft:coal") and spawned.contains("minecraft:chest") and xp == 0 } else { spawned.contains("minecraft:gold_ingot") and spawned.contains("minecraft:furnace") and xp == 3 }
+        if not kept or not removed.contains("Test passed") { errors.push("{block}: spawned {spawned}, XP {xp}, {removed}") }
+        result.push_str("{block}: {spawned} {xp} {removed}\n")
+        remove_rewards(mut rig)
+    }
+    var queries: List<str> = ["data get entity Steve Inventory", "data get entity Steve XpTotal", "scoreboard players list Steve", "advancement test Steve test:wear"]
+    queries.extend(["random value 0..1000000 test:abort", "random value 0..1000000 minecraft:blocks/chest", "random value 0..1000000 minecraft:blocks/furnace"])
+    for query in queries {
+        result.push_str("{query}: {answer(mut rig, "{query}")}\n")
+    }
+    for c in rig.clients {
+        result.push_str("{c.name} heard {c.heard} seen {c.seen}\n")
+    }
+    for e in rig.server.take_logs() {
+        result.push_str("log {e.message}\n")
+    }
+    result.push_str(rig.server.take_tape(false))
+    assert(errors.is_empty(), "wear: {errors}")
+    return result
+}
+
 // Each abort case of `cases` recorded in a child of its own with one worker and several, with
 // the miner listening and with no plugins, then replayed in another, as `darkness_cases` runs
 // its own (CAL-1685).
@@ -2191,11 +2350,11 @@ pub fn abort_cases(name: str, cases: List<(str, str, str)>) {
             let v = aborted_tables(kind)
             let plain_folder = "{dir}/abort-plain-{kind}-{threads}"
             var plain = abort_server(dir.copy(), false, v, plain_folder.copy())
-            let baseline = aborted_loot(mut plain, false, kind)
+            let baseline = if kind == "wear" { worn_spills(mut plain, false) } else { aborted_loot(mut plain, false, kind) }
             stopped(mut plain)
             let folder = "{dir}/abort-{kind}-{threads}"
             var rig = abort_server(dir.copy(), true, v, folder.copy())
-            let observed = aborted_loot(mut rig, true, kind)
+            let observed = if kind == "wear" { worn_spills(mut rig, true) } else { aborted_loot(mut rig, true, kind) }
             stopped(mut rig)
             assert(observed == baseline, "abort {kind} with {threads} workers: {observed}\nvs\n{baseline}")
             let (plain_maps, maps) = (saved_maps(plain_folder), saved_maps(folder))
