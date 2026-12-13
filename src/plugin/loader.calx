@@ -28,7 +28,7 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
-import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.async_io.{Completion, IoTape}
 import plugin.carry.{Carried, rebase}
 import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
@@ -1185,7 +1185,10 @@ pub struct PluginHost {
     // The players whose plugin data is loaded, as of the last tick.
     present: Map<Uuid, u64> = Map<Uuid, u64>()
     dimensions: List<(u64, String)> = []
-    due: List<Firing> = []
+    // Task IDs the global phase found due for the world phase. They stay cancellable until taken.
+    due: List<u64> = []
+    // Firings a hot restart's older server had taken from its scheduler but not yet run.
+    carried_due: List<Firing> = []
     unload_prepared: bool = false
     // What a hot restart carried that isn't settled yet: the tasks a plugin's load may schedule
     // again, and the players whose state waits to see whether they're adopted.
@@ -1865,7 +1868,7 @@ impl PluginHost {
         }
         self.bindings.plugin = u32.wrap(i)
         let id = self.plugins[i].manifest.id.copy()
-        let token = self.begin_service_call(id, scope, false, input)
+        let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND)
         let claims = self.generation_policy.claims.len()
         var out = self.invoke_call(i, handler, scope, budget, kind, subject, input)
         self.end_service_call(token, mut out)
@@ -2301,8 +2304,21 @@ impl PluginHost {
         if let s = mut self.services {
             s.value.commit_writes()
             s.value.settle_tasks()
+            let elapsed = s.value.task_tick()
+            var due = self.carried_due.copy()
+            let tasks = if self.due.is_empty() {
+                s.value.scheduler.snapshot()
+            } else {
+                // Mirror world_services after the older firings. Advance repeats only in the
+                // handoff, leaving the live queue intact if the restart fails.
+                var scheduler = s.value.scheduler.copy()
+                for id in self.due {
+                    if let f = scheduler.take_for_play(elapsed, id, self.awaiting_play) { due.push(f) }
+                }
+                scheduler.snapshot()
+            }
             let (retained, queued) = s.value.post.carry()
-            carried = some(Carried { elapsed: s.value.task_tick(), sessions: s.value.store.session_records(), tasks: s.value.scheduler.snapshot(), retained: retained, queued: queued, routed: routed, due: self.due.copy(), streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials() })
+            carried = some(Carried { elapsed: elapsed, sessions: s.value.store.session_records(), tasks: tasks, retained: retained, queued: queued, routed: routed, due: due, streams: s.value.randoms.snapshot(), global_io: s.value.io.serial(), regional_io: s.value.regional_serials() })
         }
         self.drain_service_logs()
         let c = carried else return none
@@ -2315,7 +2331,7 @@ impl PluginHost {
         var missed = List<String>()
         services.inherit_work(carried.global_io, carried.regional_io, self.settings.probation)
         self.carried_streams = carried.streams
-        self.due = carried.due
+        self.carried_due = carried.due
         if services.store.restore_session_records(carried.sessions) != STATUS_OK {
             missed.push(String("Carried.sessions"))
         }
@@ -2379,7 +2395,7 @@ impl PluginHost {
         self.carried_tasks.clear()
         var gone = List<String>()
         let loaded = self.load_order.copy()
-        self.due.retain(|f| loaded.contains(f.plugin))
+        self.carried_due.retain(|f| loaded.contains(f.plugin))
         if let s = mut self.services {
             var kept = List<SessionRecord>()
             let records = s.value.store.session_records()
@@ -2426,7 +2442,7 @@ impl PluginHost {
     pub fn settle_carried(mut self, present: List<Uuid>, sessions: List<(Uuid, u64)> = []) {
         let carried = self.carried_players.take() else return
         for (id, handle) in sessions { self.awaiting_play.insert(id, handle) }
-        self.due.retain(|f| match f.follows {
+        self.carried_due.retain(|f| match f.follows {
             Follows.Player(id) => present.contains(id),
             _ => true,
         })
@@ -2442,11 +2458,11 @@ impl PluginHost {
 
     // Starts a call of plugin `id` in `scope` with the services: its token there, which the
     // call's bindings carry, or none without services.
-    fn begin_service_call(mut self, id: String, scope: u32, load: bool, input: List<u8>) -> CtxToken? {
+    fn begin_service_call(mut self, id: String, scope: u32, load: bool, input: List<u8>, command: bool = false) -> CtxToken? {
         let region: u32? = if scope == SCOPE_REGION { some(self.bindings.region) } else { none }
         var token: CtxToken? = none
         if let s = mut self.services {
-            token = some(s.value.begin(id, scope, region, load, input, some(self.bindings.region_player)))
+            token = some(s.value.begin(id, scope, region, load, input, some(self.bindings.region_player), command))
         }
         let t = token else return none
         self.bindings.services = self.services_at
@@ -2486,7 +2502,7 @@ impl PluginHost {
     // Drops what the services keep of plugin `id` as it's disabled or unloads: its commands, nodes,
     // tasks and mail. Its saved data stays.
     fn drop_services(mut self, id: String) {
-        self.due.retain(|f| f.plugin != id)
+        self.carried_due.retain(|f| f.plugin != id)
         if let s = mut self.services {
             s.value.remove_plugin(id)
         }
@@ -2517,7 +2533,7 @@ impl PluginHost {
     }
 
     pub fn world_callbacks(self) -> bool {
-        if not self.due.is_empty() { return true }
+        if not self.due.is_empty() or not self.carried_due.is_empty() { return true }
         for d in self.mail {
             if d.from == none and d.to != Place.Global { return true }
         }
@@ -2582,7 +2598,7 @@ impl PluginHost {
             }
             for id in left {
                 s.value.left(Owner.Player(id))
-                self.due.retain(|f| f.follows != Follows.Player(id))
+                self.carried_due.retain(|f| f.follows != Follows.Player(id))
             }
             for id in came {
                 problems.extend(s.value.joined_with_inputs(Owner.Player(id), mut tape))
@@ -2602,7 +2618,7 @@ impl PluginHost {
         if self.present.get(id) == some(handle) {
             _ = self.present.remove(id)
             s.value.left(Owner.Player(id))
-            self.due.retain(|f| f.follows != Follows.Player(id))
+            self.carried_due.retain(|f| f.follows != Follows.Player(id))
         }
         return changed
     }
@@ -2684,7 +2700,15 @@ impl PluginHost {
         self.clear_region()
     }
 
-    fn fire(mut self, f: Firing) {
+    // Tasks stay scheduled until taken here, so a cancellation accepted since the global phase
+    // still stops them.
+    fn fire(mut self, task: u64) {
+        let firing = if let s = mut self.services { s.value.take_for_play(task, self.awaiting_play) } else { none }
+        let f = firing else return
+        self.fire_taken(f)
+    }
+
+    fn fire_taken(mut self, f: Firing) {
         let i = self.find(f.plugin) else return
         let scope = match f.follows {
             Follows.Global => SCOPE_GLOBAL,
@@ -2714,17 +2738,18 @@ impl PluginHost {
 
     pub fn global_services(mut self, elapsed: i64, game_time: i64, now_ms: i64, world: Snapshot) {
         if self.unload_prepared { return }
-        var firings = List<Firing>()
+        var firings = List<(u64, bool)>()
         if let s = mut self.services {
-            firings = s.value.tick_for_play(elapsed, now_ms, game_time, self.awaiting_play)
+            s.value.global_tick(elapsed, now_ms, game_time)
+            firings = s.value.ready_for_play(self.awaiting_play)
         }
         self.route_mail(world)
         for _ in 0..self.mail.len() {
             let d = self.mail.pop_first()!
             if d.to == Place.Global { self.deliver(d) } else { self.mail.push_last(d) }
         }
-        for f in firings {
-            if f.follows == Follows.Global { self.fire(f) } else { self.due.push(f.copy()) }
+        for (id, global) in firings {
+            if global { self.fire(id) } else if not self.due.contains(id) { self.due.push(id) }
         }
     }
 
@@ -2736,15 +2761,19 @@ impl PluginHost {
             if d.from == none and d.to != Place.Global { self.deliver(d) } else { self.mail.push_last(d) }
         }
         if self.settings.probation { return }
-        // Move, rather than copy, the captures of firings held across ticks.
-        var tasks = List<Firing>()
+        // An older server's carry had already taken these from its scheduler. Move, rather
+        // than copy, their captures, and hold those whose player is still in Configuration.
+        var taken = List<Firing>()
         var held = List<Firing>()
-        while let f = self.due.pop() {
-            if f.follows.configuring(self.awaiting_play) { held.push(f) } else { tasks.push(f) }
+        while let f = self.carried_due.pop() {
+            if f.follows.configuring(self.awaiting_play) { held.push(f) } else { taken.push(f) }
         }
         held.reverse()
-        self.due = held
-        while let f = tasks.pop() { self.fire(f) }
+        self.carried_due = held
+        while let f = taken.pop() { self.fire_taken(f) }
+        let tasks = self.due.copy()
+        self.due.clear()
+        for id in tasks { self.fire(id) }
     }
 
     pub fn begin_services(mut self, tick: i64, now_ms: i64, world: Snapshot) {

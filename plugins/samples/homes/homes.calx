@@ -1,134 +1,290 @@
-// Sample addon 1 of 5: homes.
-// Stresses commands, persistent per-player data and teleporting.
-// Imagined Calx syntax from Phase 0. Nothing here compiles yet. ../README.md explains the conventions.
+// Build with `calx build --plugin homes.calx` or `calx build --target wasm32 homes.calx`.
+// Install the resulting library or homes.wasm beside homes.toml in the server's plugins folder.
+import calcite.{AbiError, GlobalCtx, Location, LOCATION_SIZE, MOVE_CAUSE_WALK, Player, RegionCtx, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Task, Uuid, World}
+import calcite.attrs.{Access, Owner, Priority, config, nbt, on, permission, plugin, save, session, task}
+import calcite.kit.{CommandInput, Event, Nbt, Part, Place, TaskOn, Text, arg_spec, arg_text, command_spec, from_bytes, is_command, reply, suggest, tell, to_bytes}
+import std.nbt.{Tag}
 
-@plugin(id: "homes", name: "Homes", version: "0.1.0", api: 1)
-module homes
+@plugin(id: "homes", name: "Homes", version: "0.2.0")
+pub struct Homes {
+    config: Config
+    use_homes: UseHomes
+    unlimited: Unlimited
+    saved: Saved
+    world: WorldKey
+    pending: Pending
+    commands: Commands
+    warmup: Warmup
+    moved: Moved
+}
 
-import calcite.{Player, Location, Task, Text, Argument, Brigadier, Suggest, Permission, PlayerMoveBlock, MoveCause, everyone, op}
-
-// Loaded from plugins/homes/config.toml. On reload, the new values are swapped in at the tick barrier,
-// so every region sees the same config during a tick.
 @config
-struct Config {
-    max_homes: i32 = 3
-    warmup_ticks: i32 = 60        // 0 teleports at once
-    cancel_on_move: bool = true
+pub struct Config {
+    pub max_homes: i32 = 3
+    pub warmup_ticks: i32 = 60
+    pub cancel_on_move: bool = true
+    pub language: String = "en"
 }
 
-@permission("homes.use", default: everyone)
-const USE: Permission
+@permission("homes.use")
+pub struct UseHomes {}
 
-// Lifts the max_homes limit.
-@permission("homes.unlimited", default: op)
-const UNLIMITED: Permission
+@permission("homes.unlimited", default: Access.Op)
+pub struct Unlimited {}
 
-// Saved per player, keyed by UUID, in Calcite's own files beside the world (D36).
-// It travels with the player between regions, so whichever region they're in can read it.
-// New fields take their default when older data loads.
-@save(per: Player)
-struct Homes {
-    homes: SortedMap<HomeName, Location> = {}
+@save(per: Owner.Player)
+pub struct Saved {
+    pub homes: SortedMap<String, Place> = SortedMap<String, Place>()
 }
 
-// Per player, never saved, dropped when they log out. It travels with the player too.
-@session(per: Player)
-struct Pending {
-    warmup: Task? = none
+@session(per: Owner.Player, version: 2)
+pub struct Pending {
+    pub task_id: u64 = 0
+    // Version 1 has no sequence. Keep counting across cancellations and completions.
+    pub sequence: u64 = 0
 }
 
-// A home's name. Making it an argument type gives the command tree its client-side parser,
-// its validation and its tab completion, and every command that takes one gets all three.
-struct HomeName(String)
+@nbt
+pub struct Trip {
+    pub player: Uuid
+    pub sequence: u64
+    pub destination: Place
+}
 
-impl Argument for HomeName {
-    const parser = Brigadier.word
+// Older records used a world-local key. Only accept one in its original world.
+@save(per: Owner.World)
+pub struct WorldKey {
+    pub key: String = ""
+}
 
-    fn parse(raw: String) -> HomeName ! Text {
-        if raw.len() > 16 or not raw.all(|c| c.is_ascii_alphanumeric() or c == '_' or c == '-') {
-            fail t"<red>Home names are up to 16 letters, digits, _ or -."
-        }
-        return HomeName(raw.to_lower())
-    }
-
-    // Runs in the sender's region, where their saved data is.
-    fn suggest(s: Suggest, sender: Player) {
-        for name in sender.data(Homes).homes.keys() {
-            s.add(name.0)
-        }
+fn language(ctx: RegionCtx, p: Player, cfg: Config) -> String {
+    return match ctx.player_locale(p) {
+        ok(loc) => loc.to_lower_root(),
+        err(_) => cfg.language.copy(),
     }
 }
 
-region {
-    // The signature is the command tree: /sethome [name], where name is a HomeName defaulting to "home".
-    // Failing with a Text sends it to the sender in place of a success message.
-    @command("sethome", permission: USE)
-    fn sethome(p: Player, name: HomeName = HomeName("home")) ! Text {
-        // A view of the player's data: writes go straight to it, and it can't outlive this handler.
-        let data = p.data(Homes)
-        let full = data.homes.len() >= config.max_homes
-        if full and not data.homes.has(name) and not p.has(UNLIMITED) {
-            fail t"<red>You already have {config.max_homes} homes. Delete one with /delhome."
+fn say(loc: String, en: String, zh: String, ja: String, es: String, pt: String) -> Text {
+    if loc.starts_with("zh") { return Text.plain(zh) }
+    if loc.starts_with("ja") { return Text.plain(ja) }
+    if loc.starts_with("es") { return Text.plain(es) }
+    if loc.starts_with("pt") { return Text.plain(pt) }
+    return Text.plain(en)
+}
+
+fn cancelled(loc: String) -> Text {
+    return say(loc, "Teleport cancelled because you moved.", "你移动了，传送已取消。", "移動したためテレポートを中止しました。", "Teletransporte cancelado porque te moviste.", "Teletransporte cancelado porque você se moveu.")
+}
+
+fn unavailable(loc: String) -> Text {
+    return say(loc, "Home world unavailable.", "家的世界不可用。", "家のワールドは利用できません。", "El mundo de la casa no está disponible.", "O mundo da casa está indisponível.")
+}
+
+fn invalid_location(loc: String) -> Text {
+    return say(loc, "Invalid home location.", "家的位置无效。", "家の位置が無効です。", "La ubicación de la casa no es válida.", "A localização da casa é inválida.")
+}
+
+// Place records can contain coordinates and rotations that player_teleport rejects.
+fn valid_destination(to: Place) -> bool {
+    return to.x >= -30000000.0 and to.x < 30000000.0 and
+        to.z >= -30000000.0 and to.z < 30000000.0 and
+        to.y >= -20000000.0 and to.y < 20000000.0 and
+        to.yaw.is_finite() and to.pitch.is_finite()
+}
+
+fn teleport(ctx: RegionCtx, p: Player, world: World, to: Place, loc: String) ! AbiError {
+    let dest = Location { world: world.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch }
+    if let err(e) = ctx.player_teleport(p, dest) {
+        // A dead player is still online. Commit the one-shot's clear before respawn.
+        if e.code == STATUS_STALE_HANDLE { return }
+        fail e
+    }
+    try tell(ctx, p, say(loc, "Welcome home.", "欢迎回家。", "おかえりなさい。", "Bienvenido a casa.", "Boas-vindas de volta."))
+}
+
+// Old captures contain only process-local handles, sometimes with an origin.
+// The host follows a live player but doesn't expose which one to the callback.
+// Only a sole player is unambiguous, and the saved home must confirm the world.
+fn legacy(ctx: RegionCtx, captures: List<u8>) -> Trip? ! AbiError {
+    let players = try ctx.server_players()
+    if players.len() != 1 { return none }
+    let p = Player { raw: players[0].player }
+    let pending = try Pending.of(ctx, p)
+    if pending.sequence != 0 or pending.task_id == 0 { return none }
+    let dest = Location.read(captures, captures.len() - LOCATION_SIZE)
+    let world = World { raw: dest.world }
+    let ok(name) = ctx.world_name(world) else return none
+    let saved = try Saved.of(ctx, p)
+    var matched: Place? = none
+    for (_, home) in saved.homes {
+        if home.x != dest.x or home.y != dest.y or home.z != dest.z or home.yaw != dest.yaw or home.pitch != dest.pitch { continue }
+        // A reused world slot must not select a different home at the same coordinates.
+        if home.world != name and not (home.world.starts_with("local/") and (try WorldKey.of(ctx, world)).key == home.world) { return none }
+        matched = some(home.copy())
+    }
+    var to = matched else return none
+    to.world = name
+    return some(Trip { player: try ctx.player_uuid(p), sequence: 0, destination: to })
+}
+
+@task
+pub fn warmup(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let trip = if captures.len() == 8 + LOCATION_SIZE or captures.len() == 8 + 2 * LOCATION_SIZE {
+        let old = try legacy(ctx, captures) else return
+        old
+    } else {
+        let ok(t) = Trip.from_nbt(try from_bytes(captures)) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        t
+    }
+    let p = try ctx.player_by_uuid(trip.player)
+    var pending = try Pending.of(ctx, p)
+    // A due callback may already be queued when another /home replaces it.
+    if pending.task_id == 0 or pending.sequence != trip.sequence { return }
+    pending.task_id = 0
+    try pending.put(ctx, p)
+    if not valid_destination(trip.destination) { return }
+    let world = match ctx.world_by_name(trip.destination.world) {
+        ok(w) => w,
+        err(e) => if e.code == STATUS_NOT_FOUND { return } else { fail e },
+    }
+    let cfg = try Config.get(ctx)
+    try teleport(ctx, p, world, trip.destination, language(ctx, p, cfg))
+}
+
+fn cancel(ctx: RegionCtx, p: Player, pending: mut Pending) -> bool ! AbiError {
+    if pending.task_id == 0 { return false }
+    var active = true
+    if let err(e) = ctx.task_cancel(Task { raw: pending.task_id }) {
+        if e.code != STATUS_STALE_HANDLE { fail e }
+        active = false
+    }
+    pending.task_id = 0
+    try pending.put(ctx, p)
+    return active
+}
+
+// Wait for the final veto before cancelling a player's task.
+@on("player_move_block", priority: Priority.Observe)
+pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    if e.get<u32>("cause") != some(MOVE_CAUSE_WALK) or (try ctx.event_cancelled()) { return }
+    var pending = try Pending.of(ctx, p)
+    if pending.task_id == 0 { return }
+    let cfg = try Config.get(ctx)
+    if not cfg.cancel_on_move { return }
+    if try cancel(ctx, p, mut pending) { try tell(ctx, p, cancelled(language(ctx, p, cfg))) }
+}
+
+fn go(ctx: RegionCtx, p: Player, to: Place, cfg: Config, loc: String) ! Text {
+    if not valid_destination(to) { fail invalid_location(loc) }
+    var dest = to.copy()
+    if dest.world.starts_with("local/") {
+        let here = World { raw: (try ctx.player_location(p)).world }
+        if (try WorldKey.of(ctx, here)).key != dest.world { fail unavailable(loc) }
+        dest.world = try ctx.world_name(here)
+    }
+    let ok(world) = ctx.world_by_name(dest.world) else fail unavailable(loc)
+    var pending = try Pending.of(ctx, p)
+    _ = try cancel(ctx, p, mut pending)
+    let delay = u32.try_from(cfg.warmup_ticks) ?? 0
+    if delay == 0 {
+        try teleport(ctx, p, world, dest, loc)
+        return
+    }
+    pending.sequence += 1
+    let trip = Trip { player: try ctx.player_uuid(p), sequence: pending.sequence, destination: dest }
+    let handle = try Warmup.after(ctx, TaskOn.Player(p), delay, 0, to_bytes(trip.to_nbt()))
+    pending.task_id = handle.raw
+    try pending.put(ctx, p)
+    try reply(ctx, say(loc, "Teleporting in {delay} ticks.", "{delay} 刻后传送。", "{delay} ティック後にテレポートします。", "Teletransporte en {delay} ticks.", "Teletransporte em {delay} ticks."), false)
+}
+
+fn valid(name: String) -> bool {
+    if name.is_empty() or name.len() > 16 { return false }
+    for c in name.runes() {
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_') { return false }
+    }
+    return true
+}
+
+fn matching(saved: Saved, prefix: String) -> List<String> {
+    var choices = List<String>()
+    for (name, _) in saved.homes {
+        if name.starts_with(prefix) { choices.push(name.copy()) }
+    }
+    return choices
+}
+
+fn run(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
+    var saved = try Saved.of(ctx, p)
+    if let (_, partial) = cmd.suggest {
+        try suggest(ctx, matching(saved, partial.to_lower_root()))
+        return
+    }
+    let cfg = try Config.get(ctx)
+    let loc = language(ctx, p, cfg)
+    if cmd.command == "homes" {
+        let names = matching(saved, "").join(", ")
+        let list = if names.is_empty() {
+            say(loc, "No homes yet.", "还没有家。", "家がありません。", "No tienes casas.", "Você não tem casas.")
+        } else {
+            say(loc, "Homes: {names}", "家：{names}", "家: {names}", "Casas: {names}", "Casas: {names}")
         }
-        data.homes.put(name, p.location())
-        p.send(t"<green>Home <white>{name.0}</white> set.")
+        try reply(ctx, list, false)
+        return
+    }
+    let raw = (try arg_text(cmd, "name")) ?? String("home")
+    if not valid(raw) {
+        fail say(loc, "Use 1-16 letters (A-Z), digits, _ or -.", "请使用 1 至 16 个英文字母、数字、_ 或 -。", "英数字、_、- を1～16文字使用してください。", "Usa de 1 a 16 letras (A-Z), dígitos, _ o -.", "Use de 1 a 16 letras (A-Z), dígitos, _ ou -.")
+    }
+    let name = raw.to_lower_root()
+    if cmd.command == "sethome" {
+        let max = cfg.max_homes.max(0)
+        if not saved.homes.contains(name) and saved.homes.len() >= usize.wrap(max) and not (try Unlimited.check(ctx, p)) {
+            fail say(loc, "Home limit: {max}.", "家的上限：{max}。", "家の上限: {max}。", "Límite de casas: {max}.", "Limite de casas: {max}.")
+        }
+        let at = try ctx.player_location(p)
+        let key = try ctx.world_name(World { raw: at.world })
+        let home = Place { world: key, x: at.x, y: at.y, z: at.z, yaw: at.yaw, pitch: at.pitch }
+        if not valid_destination(home) { fail invalid_location(loc) }
+        saved.homes.insert(name.copy(), home)
+        try saved.put(ctx, p)
+        try reply(ctx, say(loc, "Home {name} set.", "已设置家 {name}。", "家 {name} を設定しました。", "Casa {name} guardada.", "Casa {name} definida."), false)
+        return
+    }
+    if not saved.homes.contains(name) {
+        fail say(loc, "No home called {name}.", "找不到家 {name}。", "家 {name} が見つかりません。", "No hay una casa llamada {name}.", "Não há casa chamada {name}.")
+    }
+    if cmd.command == "home" {
+        try go(ctx, p, saved.homes[name], cfg, loc)
+        return
+    }
+    _ = saved.homes.remove(name)
+    try saved.put(ctx, p)
+    try reply(ctx, say(loc, "Deleted home {name}.", "已删除家 {name}。", "家 {name} を削除しました。", "Casa {name} eliminada.", "Casa {name} excluída."), false)
+}
+
+// Argument.suggest_arg only gets a prefix. A Part also sees the sending player.
+pub struct Commands {}
+
+impl Part for Commands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let word = arg_spec("name", "word", LinkedMap<String, Tag>(), true)
+        for name in ["home", "sethome", "delhome", "homes"] {
+            let args = if name == "homes" { List<Tag>() } else { [word.copy()] }
+            let optional = if name == "delhome" { -1 } else { 0 }
+            _ = try ctx.command_register(command_spec([String(name)], args, optional, "homes.use", "region"))
+        }
     }
 
-    @command("home", permission: USE)
-    fn home(p: Player, name: HomeName = HomeName("home")) ! Text {
-        let to = p.data(Homes).homes.get(name) else fail t"<red>No home called <white>{name.0}</white>."
-        let pending = p.data(Pending)
-        if let old = pending.warmup {
-            old.cancel()
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if not is_command(kind) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        let p = cmd.sender.player() else return none
+        let ctx = RegionCtx { token: token }
+        if let err(text) = run(ctx, cmd, p) {
+            if let err(e) = reply(ctx, text, true) { return some(e.code) }
         }
-        if config.warmup_ticks == 0 {
-            p.teleport(to)
-            return
-        }
-        p.send(t"<gray>Teleporting in {config.warmup_ticks / 20} seconds. Don't move.")
-        // A task on a player runs in whichever region the player is in when it fires, and is dropped if
-        // they log out first. It may capture only values that can cross regions (to is a plain
-        // Location), and it gets the player back as a fresh view.
-        pending.warmup = p.after(ticks: config.warmup_ticks) |p| {
-            p.data(Pending).warmup = none
-            // Teleporting is a request. If the home is in another region or dimension, the player is
-            // handed over at the tick barrier, and the host loads the destination chunk first.
-            p.teleport(to)
-            p.send(t"<green>Welcome home.")
-        }
-    }
-
-    @command("delhome", permission: USE)
-    fn delhome(p: Player, name: HomeName) ! Text {
-        if p.data(Homes).homes.remove(name) == none {
-            fail t"<red>No home called <white>{name.0}</white>."
-        }
-        p.send(t"<green>Deleted home <white>{name.0}</white>.")
-    }
-
-    @command("homes", permission: USE)
-    fn homes(p: Player) {
-        let homes = p.data(Homes).homes
-        if homes.is_empty() {
-            p.send(t"<gray>No homes yet. Set one with /sethome.")
-            return
-        }
-        // Clicking a name runs /home <name>.
-        let names = homes.keys().map(|n| t"<white>{n.0}".on_click(run: "/home " + n.0).on_hover(t"Teleport"))
-        p.send(t"<green>Homes ({homes.len()}): " + Text.join(t"<gray>, ", names))
-    }
-
-    // Fires only when a player enters a different block, not for every small step or turn of the head,
-    // so a handler like this costs almost nothing on a busy server.
-    @on(PlayerMoveBlock)
-    fn moved(e: PlayerMoveBlock) {
-        if not config.cancel_on_move or e.cause != MoveCause.Walk {
-            return
-        }
-        let pending = e.player.data(Pending)
-        let task = pending.warmup else return
-        task.cancel()
-        pending.warmup = none
-        e.player.send(t"<red>Teleport cancelled because you moved.")
+        return some(0)
     }
 }

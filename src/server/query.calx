@@ -13,7 +13,8 @@ module server.query
 
 import server.i18n.{console_query_running}
 import server.log.{Level, Log, Look}
-import std.net.{Ip, Net, Udp, interfaces}
+import std.env.{os}
+import std.net.{Interface, Ip, Net, Udp, host_name, interfaces, resolve}
 import std.random.{Random}
 import std.text.utf8.{decode_lossy}
 
@@ -173,26 +174,149 @@ pub fn int_be(b: List<u8>, offset: usize, length: usize) -> i32 {
     return i32.wrap(u32(b[offset]) << 24 | u32(b[offset + 1]) << 16 | u32(b[offset + 2]) << 8 | u32(b[offset + 3]))
 }
 
-/// The machine's address, as `InetAddress.getLocalHost().getHostAddress()` gives it where the
-/// server has no `server-ip`: the first IPv4 address of an interface that's up and isn't the
-/// loopback, or else `127.0.0.1`. Java asks the name service for the machine's name, which
-/// Calcite can't, so a machine whose name the service gives another address says another.
-pub fn local_host() -> String {
-    let list = match interfaces() {
-        ok(l) => l,
-        err(_) => return String("127.0.0.1"),
+/// What vanilla's query says it's at, where `server-ip` is empty or `0.0.0.0`, on a machine
+/// `gethostname` calls `name`, or `""` where it won't say, which Java takes as `localhost`.
+/// `localhost` is the loopback address without a lookup: `127.0.0.1` where one of `nics` has it,
+/// as `java.net.preferIPv6Addresses` is false, else `::1` where one has that, else `127.0.0.1`.
+/// Any other name is `host_from` of what `lookup` answers for it. Where it answers nothing, Java
+/// on `macos` takes the addresses of the machine's interfaces instead (`own_addresses`), and
+/// elsewhere the loopback where the name is `localhost` in another case; where that leaves
+/// nothing, Java throws, and vanilla warns and says `0.0.0.0`.
+pub fn local_host_of(name: String, macos: bool, lookup: Fn(String) -> List<Ip>, nics: Fn() -> List<Interface>, out: mut Log) -> String {
+    if name.is_empty() or name == "localhost" {
+        return host_address(loopback(addresses_of(nics())))
     }
-    for i in list {
-        if not i.up or i.loopback {
+    var answer = lookup(name)
+    if answer.is_empty() {
+        if macos {
+            answer = own_addresses(nics())
+        } else if is_localhost(name) {
+            return host_address(loopback(addresses_of(nics())))
+        }
+    }
+    if let ip = host_from(answer) {
+        return host_address(ip)
+    }
+    out.write("Server thread", Level.Warn, "Unable to determine local host IP, please set server-ip in server.properties", Look.Plain)
+    return String("0.0.0.0")
+}
+
+// What the name service answers for `name`, nothing where it doesn't know it.
+fn looked_up(name: String) -> List<Ip> {
+    return match resolve(name) {
+        ok(list) => list,
+        err(_) => List<Ip>(),
+    }
+}
+
+// The machine's interfaces, none where the system won't say.
+fn machine_interfaces() -> List<Interface> {
+    return match interfaces() {
+        ok(list) => list,
+        err(_) => List<Interface>(),
+    }
+}
+
+// Every address of `nics`, for `NetworkInterface.isBoundInetAddress`.
+fn addresses_of(nics: List<Interface>) -> List<Ip> {
+    var out = List<Ip>()
+    for i in nics {
+        for a in i.addresses {
+            out.push(a)
+        }
+    }
+    return out
+}
+
+/// `lookupIfLocalhost`, what Java on macOS answers for the machine's own name where the name
+/// service has no answer: the addresses of the interfaces of `nics` that are up, but not the
+/// loopback's, unless no other interface that's up has one.
+pub fn own_addresses(nics: List<Interface>) -> List<Ip> {
+    var others = List<Ip>()
+    var loops = List<Ip>()
+    for i in nics {
+        if not i.up {
             continue
         }
         for a in i.addresses {
-            if let Ip.V4(b) = a {
-                return "{b[0]}.{b[1]}.{b[2]}.{b[3]}"
+            if i.loopback {
+                loops.push(a)
+            } else {
+                others.push(a)
             }
         }
     }
-    return String("127.0.0.1")
+    return if others.is_empty() { loops } else { others }
+}
+
+// Whether `name` is `localhost` as Java's `equalsIgnoreCase` reads it, a UTF-16 unit at a time:
+// ASCII letters in either case, and `ſ`, U+017F, whose uppercase is `S`, for the `s`.
+fn is_localhost(name: String) -> bool {
+    let want = "localhost".to_bytes()
+    if name.utf16_len() != want.len() {
+        return false
+    }
+    var at: usize = 0
+    for c in name.chars() {
+        let u = u16(c)
+        let w = u16(want[at])
+        at += 1
+        let folded = if u >= 0x41 and u <= 0x5A { u + 32 } else { u }
+        if folded != w and not (u == 0x17F and w == 0x73) {
+            return false
+        }
+    }
+    return true
+}
+
+/// `Inet6AddressImpl.loopbackAddress` while `java.net.preferIPv6Addresses` is false: `127.0.0.1`
+/// where an interface has it, of the addresses `bound`, else `::1` where one has that, else
+/// `127.0.0.1`.
+pub fn loopback(bound: List<Ip>) -> Ip {
+    let v4 = Ip.V4([127, 0, 0, 1])
+    let v6 = Ip.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0)
+    if bound.contains(v4) or not bound.contains(v6) {
+        return v4
+    }
+    return v6
+}
+
+/// The address Java takes of the name service answer `addrs`, as `InetAddress.getLocalHost`
+/// does: the first IPv4 address, which `lookupAllHostAddr` puts first while
+/// `java.net.preferIPv6Addresses` is false, else the first; none where there is none.
+pub fn host_from(addrs: List<Ip>) -> Ip? {
+    if addrs.is_empty() {
+        return none
+    }
+    for i in 0..addrs.len() {
+        if addrs[i].is_v4() {
+            return some(addrs[i])
+        }
+    }
+    return some(addrs[0])
+}
+
+/// `InetAddress.getHostAddress` of `ip`: an IPv4 address as four numbers; an IPv6 one, an
+/// IPv4-mapped one too, as `Inet6Address` keeps it, as its eight groups of hex, each without
+/// leading zeros, and its scope after `%` where it has one.
+pub fn host_address(ip: Ip) -> String {
+    match ip {
+        Ip.V4(b) => return "{b[0]}.{b[1]}.{b[2]}.{b[3]}",
+        Ip.V6(b, scope) => {
+            var out = String()
+            for i in 0usize..8 {
+                if i > 0 {
+                    out.push_str(":")
+                }
+                let group = (u32(b[i * 2]) << 8) | u32(b[i * 2 + 1])
+                out.push_str("{group:x}")
+            }
+            if scope != 0 {
+                out.push_str("%{scope}")
+            }
+            return out
+        },
+    }
 }
 
 /// The query listener as the server thread runs it: its socket and its answers.
@@ -206,8 +330,15 @@ impl Query {
     /// what the answers say, the server's `Net`, and `threads` the `GenericThread`s started so
     /// far: the socket bound, with what vanilla logs, or none where the port's out of range or
     /// the socket can't be bound, with vanilla's warning. `info`'s `host_ip` is `server-ip`, or
-    /// the machine's address where it's empty or `0.0.0.0`.
+    /// the machine's address where it's empty or `0.0.0.0`, as `InetAddress.getLocalHost()`
+    /// gives it: `local_host_of` the name `host_name` gives, which `resolve` looks up.
     pub fn start(server_ip: String, port: i32, info: own QueryInfo, net: Net, threads: mut i32, out: mut Log) -> Query? {
+        return Query.start_on(server_ip, port, info, net, mut threads, mut out, host_name, os() == "macos", looked_up, machine_interfaces)
+    }
+
+    /// `start` on a machine `name` names, asked only where `server_ip` is empty or `0.0.0.0`,
+    /// with what `local_host_of` takes for the rest.
+    pub fn start_on(server_ip: String, port: i32, info: own QueryInfo, net: Net, threads: mut i32, out: mut Log, name: Fn() -> String, macos: bool, lookup: Fn(String) -> List<Ip>, nics: Fn() -> List<Interface>) -> Query? {
         let p = u16.try_from(port) ?? 0
         if p == 0 {
             out.write("Server thread", Level.Warn, "Invalid query port {port} found in server.properties (queries disabled)", Look.Plain)
@@ -219,7 +350,7 @@ impl Query {
             answers_info.host_ip = ip.copy()
         } else {
             ip = String("0.0.0.0")
-            answers_info.host_ip = local_host()
+            answers_info.host_ip = local_host_of(name(), macos, lookup, nics, mut out)
         }
         let udp = match net.bind_udp(ip.copy(), p) {
             ok(u) => u,

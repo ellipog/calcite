@@ -25,7 +25,7 @@ import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.registries.{PluginRegistries}
-import plugin.service_host.{ServiceHost, World}
+import plugin.service_host.{ServiceHost, Snapshot, World}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked, plain}
@@ -934,7 +934,397 @@ fn scheduled(dir: String, regions: List<u32>) -> List<u64> {
     return ids
 }
 
+fn saved_order(dir: String, a: u32, b: u32) {
+    let steve = pl(1)
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, Snapshot { players: [(steve, uid(STEVE), 0)] })
+    _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    let old = h.begin("homes", SCOPE_REGION, some(b), false, [], some(steve))
+    assert(h.data_remove(old, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map") == STATUS_OK)
+    assert(h.data_write(old, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "gone", record("n", 1)) == STATUS_OK)
+    _ = h.end(old)
+    let first = h.begin("homes", SCOPE_REGION, some(a), false, [], some(steve), command: true)
+    assert(h.data_write(first, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", record("n", 2)) == STATUS_OK)
+    assert(h.data_write(first, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "gone", record("n", 2)) == STATUS_OK)
+    _ = h.end(first)
+
+    var out = List<u8>()
+    for accept in [false, true] {
+        let walk = h.begin("homes", SCOPE_REGION, some(b), false, [], some(steve))
+        assert(h.data_write(walk, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", record("n", 3)) == STATUS_OK)
+        assert(h.data_remove(walk, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "gone") == STATUS_OK)
+        if accept { _ = h.end(walk) } else { h.abort(walk) }
+        // Only B sees its walk. A command in a third region still sees A.
+        let away = h.begin("homes", SCOPE_REGION, some(5), false, [], some(steve), command: true)
+        for key in ["map", "gone"] {
+            assert(h.data_read(away, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, String(key), mut out) > 0 and out == record("n", 2))
+        }
+        _ = h.end(away)
+        let next = h.begin("homes", SCOPE_REGION, some(b), false, [], some(steve), command: true)
+        assert(h.data_read(next, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) > 0)
+        var pos = 0usize
+        let n = decode_any(out, mut pos)!.get("n")!.as_int()!
+        let gone = h.data_read(next, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "gone", mut out)
+        assert(n == (if accept { 3 } else { 2 }) and (gone == 0) == accept, "{a} to {b}, walk accepted: {accept}, n: {n}, gone bytes: {gone}")
+        if accept {
+            assert(h.data_write(next, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", record("n", i32.wrap(n + 1))) == STATUS_OK)
+            assert(h.data_remove(next, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "gone") == STATUS_OK)
+        }
+        _ = h.end(next)
+    }
+    let back = h.begin("homes", SCOPE_REGION, some(a), false, [], some(steve), command: true)
+    assert(h.data_read(back, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) > 0 and out == record("n", 4))
+    assert(h.data_read(back, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "gone", mut out) == 0)
+    _ = h.end(back)
+    _ = h.barrier(Places {})
+    let settled = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) > 0 and out == record("n", 4))
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "gone", mut out) == 0)
+    _ = h.end(settled)
+    h.stop()
+}
+
+fn staged_handoff(dir: String) {
+    let steve = pl(1)
+    let alex = pl(2)
+    let world = Snapshot { players: [(steve, uid(STEVE), 0), (alex, uid(ALEX), 0)] }
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, world)
+    _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    _ = h.add_plugin("tpa", "{dir}/plugins/tpa", CAPS_GRANTED)
+    let first = h.begin("homes", SCOPE_REGION, some(7), false, [], some(steve))
+    var trip = AbiHandle { raw: 0 }
+    var other = AbiHandle { raw: 0 }
+    var global = AbiHandle { raw: 0 }
+    assert(h.task_schedule(first, TASK_OWNER_PLAYER, steve, 1, 0, 1, [], mut trip) == STATUS_OK)
+    assert(h.task_schedule(first, TASK_OWNER_PLAYER, alex, 1, 0, 2, [], mut other) == STATUS_OK)
+    assert(h.task_schedule(first, TASK_OWNER_GLOBAL, 0, 1, 0, 3, [], mut global) == STATUS_OK)
+    assert(h.data_write(first, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 1)) == STATUS_OK)
+    assert(h.data_write(first, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "trip", record("n", 2)) == STATUS_OK)
+    assert(h.data_write(first, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", record("n", 3)) == STATUS_OK)
+    _ = h.end(first)
+
+    let command = h.begin("homes", SCOPE_REGION, some(7), false, [], some(steve), command: true)
+    assert(h.data_write(command, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", record("n", 1)) == STATUS_OK)
+    assert(h.data_write(command, DATA_OWNER_PLAYER, alex, LIFETIME_SAVED, "map", record("n", 2)) == STATUS_OK)
+    assert(h.data_write(command, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "local", record("n", 3)) == STATUS_OK)
+    _ = h.end(command)
+    let local = h.begin("homes", SCOPE_REGION, some(7), false, [], some(alex))
+    assert(h.data_write(local, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "local", record("n", 4)) == STATUS_OK)
+    _ = h.end(local)
+
+    var out = List<u8>()
+    for (plugin, player) in [(String("tpa"), steve), (String("homes"), alex), (String("homes"), 0u64)] {
+        let read = h.begin(plugin, SCOPE_REGION, some(2), false, [], some(player), command: true)
+        assert(h.data_read(read, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) == 0)
+        assert(h.data_read(read, DATA_OWNER_PLAYER, alex, LIFETIME_SAVED, "map", mut out) == 0)
+        _ = h.end(read)
+        let unrelated = h.begin(plugin, SCOPE_REGION, some(2), false, [], some(player))
+        assert(h.data_read(unrelated, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) == 0)
+        assert(h.data_read(unrelated, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", mut out) == 0)
+        assert(h.task_cancel(unrelated, trip) == STATUS_STALE_HANDLE)
+        assert(h.task_cancel(unrelated, other) == STATUS_STALE_HANDLE)
+        _ = h.end(unrelated)
+    }
+    let bad = h.begin("homes", SCOPE_REGION, some(2), false, [], some(steve))
+    assert(h.data_read(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) == 0)
+    assert(h.data_read(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "trip", mut out) == 0)
+    assert(h.data_read(bad, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", mut out) == 0)
+    assert(h.task_cancel(bad, other) == STATUS_STALE_HANDLE and h.task_cancel(bad, global) == STATUS_STALE_HANDLE)
+    assert(h.task_cancel(bad, trip) == STATUS_OK)
+    assert(h.data_remove(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip") == STATUS_OK)
+    assert(h.data_read(bad, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) == 0)
+    h.abort(bad)
+
+    let failed = h.begin("homes", SCOPE_REGION, some(2), false, [], some(steve), command: true)
+    assert(h.data_read(failed, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "trip", mut out) == 0)
+    assert(h.data_read(failed, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "local", mut out) == 0)
+    assert(h.data_read(failed, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "map", mut out) == 0)
+    assert(h.data_read(failed, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) > 0 and out == record("n", 1))
+    assert(h.data_remove(failed, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map") == STATUS_OK)
+    assert(h.data_read(failed, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) == 0)
+    h.abort(failed)
+
+    let next = h.begin("homes", SCOPE_REGION, some(2), false, [], some(steve))
+    assert(h.data_read(next, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) > 0 and out == record("n", 1))
+    assert(h.task_cancel(next, trip) == STATUS_OK)
+    assert(h.data_write(next, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 4)) == STATUS_OK)
+    assert(h.data_write(next, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", record("n", 5)) == STATUS_OK)
+    _ = h.end(next)
+    assert(h.scheduler.snapshot() == none and h.store.session_records().is_empty())
+    // Alex never wrote his own record. His two local copies stay independent,
+    // and region 7 still applies last even though region 2 wrote later.
+    assert(session_trip(mut h, "homes", some(5), some(alex), alex).0 == 0)
+    assert(session_trip(mut h, "homes", some(2), some(alex), alex).1 == record("n", 5))
+    assert(session_trip(mut h, "homes", some(7), some(alex), alex).1 == record("n", 3))
+    let back = h.begin("homes", SCOPE_REGION, some(7), false, [], some(steve))
+    assert(h.data_read(back, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) > 0 and out == record("n", 4))
+    assert(h.task_cancel(back, trip) == STATUS_STALE_HANDLE)
+    _ = h.end(back)
+    _ = h.barrier(Places {})
+    let due = h.tick(1, 0)
+    assert(due.len() == 2 and due[0].callback == 2 and due[1].callback == 3)
+    let settled = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) > 0 and out == record("n", 1))
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "local", mut out) > 0 and out == record("n", 4))
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) > 0 and out == record("n", 4))
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, alex, LIFETIME_SESSION, "trip", mut out) > 0 and out == record("n", 3))
+    assert(h.data_read(settled, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "trip", mut out) > 0 and out == record("n", 2))
+    _ = h.end(settled)
+
+    // A reconnect reuses the UUID and slot, but not the session.
+    let leaving = h.begin("homes", SCOPE_REGION, some(7), false, [], some(steve), command: true)
+    assert(h.data_write(leaving, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", record("n", 6)) == STATUS_OK)
+    assert(h.data_remove(leaving, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "local") == STATUS_OK)
+    assert(h.data_write(leaving, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 5)) == STATUS_OK)
+    assert(h.task_schedule(leaving, TASK_OWNER_PLAYER, steve, 1, 0, 4, [], mut trip) == STATUS_OK)
+    _ = h.end(leaving)
+    let fresh = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    h.set_world(Snapshot { players: [(fresh, uid(STEVE), 0)] })
+    h.left(Owner.Player(uid(STEVE)))
+    assert(h.joined(Owner.Player(uid(STEVE))).is_empty())
+    let rejoined = h.begin("homes", SCOPE_REGION, some(2), false, [], some(fresh), command: true)
+    assert(h.data_read(rejoined, DATA_OWNER_PLAYER, steve, LIFETIME_SAVED, "map", mut out) == STATUS_STALE_HANDLE)
+    assert(h.data_read(rejoined, DATA_OWNER_PLAYER, fresh, LIFETIME_SAVED, "map", mut out) > 0 and out == record("n", 6))
+    assert(h.data_read(rejoined, DATA_OWNER_PLAYER, fresh, LIFETIME_SAVED, "local", mut out) == 0)
+    assert(h.data_write(rejoined, DATA_OWNER_PLAYER, fresh, LIFETIME_SAVED, "map", record("n", 7)) == STATUS_OK)
+    assert(h.data_read(rejoined, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", mut out) == STATUS_STALE_HANDLE)
+    assert(h.data_read(rejoined, DATA_OWNER_PLAYER, fresh, LIFETIME_SESSION, "trip", mut out) == 0)
+    assert(h.task_cancel(rejoined, trip) == STATUS_STALE_HANDLE)
+    _ = h.end(rejoined)
+    _ = h.barrier(Places {})
+    assert(h.tick(2, 0).is_empty())
+    let saved = h.begin("homes", SCOPE_GLOBAL, none, false, [])
+    assert(h.data_read(saved, DATA_OWNER_PLAYER, fresh, LIFETIME_SAVED, "map", mut out) > 0 and out == record("n", 7))
+    assert(h.data_read(saved, DATA_OWNER_PLAYER, fresh, LIFETIME_SAVED, "local", mut out) == 0)
+    _ = h.end(saved)
+    h.stop()
+}
+
+fn seen_bytes(out: List<u8>) -> String {
+    for n in [1i32, 2, 3, 4, 5, 6] {
+        if out == record("n", n) { return "n {n}" }
+    }
+    return if out.is_empty() { String("nothing") } else { "{out}" }
+}
+
+// The session record `trip` of `who`, read by a callback of `plugin` in `region` bound to `bound`:
+// its status and bytes.
+fn session_trip(h: mut ServiceHost, plugin: str, region: u32?, bound: u64?, who: u64) -> (i32, List<u8>) {
+    let scope = if region == none { SCOPE_GLOBAL } else { SCOPE_REGION }
+    let ctx = h.begin(String(plugin), scope, region, false, [], bound)
+    var out = List<u8>()
+    let status = h.data_read(ctx, DATA_OWNER_PLAYER, who, LIFETIME_SESSION, "trip", mut out)
+    _ = h.end(ctx)
+    return (status, out)
+}
+
+// The steps of one case that failed, in order.
+struct Steps {
+    failed: List<String> = List<String>()
+}
+
+impl Steps {
+    fn trip(mut self, got: (i32, List<u8>), want: List<u8>, step: String) {
+        let (status, out) = got
+        if status != i32.wrap(u64(want.len())) or out != want {
+            self.failed.push("{step}: read {seen_bytes(out)} (status {status}), want {seen_bytes(want)}")
+        }
+    }
+
+    fn status(mut self, got: i32, want: i32, step: String) {
+        if got != want { self.failed.push("{step}: status {got}, want {want}") }
+    }
+
+    fn text(self) -> String {
+        var s = String()
+        for f in self.failed {
+            if not s.is_empty() { s.push_str("; ") }
+            s.push_str(f)
+        }
+        return s
+    }
+}
+
+// B3 (CAL-1686): Steve writes his session record in A and moves to B in the same tick. A callback
+// in B, bound to Alex or to Steve himself, then updates or removes Steve's record. Steve's next
+// callback in B must read that accepted value, or his own forwarded one when the call aborted, and
+// the barrier must keep what he read. Also checks plugin and third-region isolation, stale handles,
+// later owner writes, the return to A, the barrier, the end of the session and a reconnect.
+// `older` false skips step 1 and `call` false skips step 3: the controls that tell an older copy
+// coming back apart from what the call in B did.
+fn cross_player_session(dir: String, a: u32, b: u32, older: bool, call: bool, owner_writes: bool, remove: bool, accept: bool, settle: bool) -> Steps {
+    let steve = pl(1)
+    let alex = pl(2)
+    let writer = if owner_writes { steve } else { alex }
+    let root = "{dir}/b3-{a}-{b}-{older}-{call}-{owner_writes}-{remove}-{accept}-{settle}"
+    var h = ServiceHost.new(root.copy(), "{root}/plugins", 7, false, Snapshot { players: [(steve, uid(STEVE), 0), (alex, uid(ALEX), 0)] })
+    _ = h.add_plugin("homes", "{root}/plugins/homes", CAPS_GRANTED)
+    _ = h.add_plugin("tpa", "{root}/plugins/tpa", CAPS_GRANTED)
+    var steps = Steps {}
+
+    // 1. An older copy local to B, written for Steve by a callback bound to Alex.
+    if older {
+        let first = h.begin("homes", SCOPE_REGION, some(b), false, [], some(alex))
+        assert(h.data_write(first, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 1)) == STATUS_OK)
+        _ = h.end(first)
+    }
+    // 2. Steve's own write in A, then a same-tick move to B.
+    let mine = h.begin("homes", SCOPE_REGION, some(a), false, [], some(steve))
+    assert(h.data_write(mine, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 2)) == STATUS_OK)
+    _ = h.end(mine)
+    steps.trip(session_trip(mut h, "homes", some(b), some(steve), steve), record("n", 2), String("2 forwarded beats older local"))
+
+    // 3. The write or removal in B.
+    if call {
+        let cross = h.begin("homes", SCOPE_REGION, some(b), false, [], some(writer))
+        if remove {
+            assert(h.data_remove(cross, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip") == STATUS_OK)
+        } else {
+            assert(h.data_write(cross, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 3)) == STATUS_OK)
+        }
+        if accept { _ = h.end(cross) } else { h.abort(cross) }
+    }
+    let want = if not call or not accept { record("n", 2) } else if remove { List<u8>() } else { record("n", 3) }
+
+    // 4. Another plugin in B and Alex in a third region see none of it, and a stale handle for
+    // Steve neither reads nor writes his record.
+    steps.trip(session_trip(mut h, "tpa", some(b), some(steve), steve), List<u8>(), String("4 other plugin"))
+    steps.trip(session_trip(mut h, "homes", some(5), some(alex), steve), List<u8>(), String("4 third region"))
+    let stale = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    let old = h.begin("homes", SCOPE_REGION, some(b), false, [], some(steve))
+    var ignored = List<u8>()
+    steps.status(h.data_read(old, DATA_OWNER_PLAYER, stale, LIFETIME_SESSION, "trip", mut ignored), STATUS_STALE_HANDLE, String("4 stale read"))
+    steps.status(h.data_write(old, DATA_OWNER_PLAYER, stale, LIFETIME_SESSION, "trip", record("n", 6)), STATUS_STALE_HANDLE, String("4 stale write"))
+    _ = h.end(old)
+
+    // 5. Steve's next callback in B.
+    steps.trip(session_trip(mut h, "homes", some(b), some(steve), steve), want.copy(), String("5 Steve reads B"))
+    if settle {
+        // 6. The barrier keeps what he read.
+        _ = h.barrier(Places {})
+        steps.trip(session_trip(mut h, "homes", none, none, steve), want.copy(), String("6 barrier keeps read"))
+        steps.trip(session_trip(mut h, "homes", some(b), some(steve), steve), want.copy(), String("6 B after barrier"))
+    }
+
+    // 7. Steve's later write in B follows him back to A and through the barrier.
+    let later = h.begin("homes", SCOPE_REGION, some(b), false, [], some(steve))
+    assert(h.data_write(later, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 4)) == STATUS_OK)
+    _ = h.end(later)
+    steps.trip(session_trip(mut h, "homes", some(a), some(steve), steve), record("n", 4), String("7 back in A"))
+    // A third region sees only what a barrier committed, not Steve's pending write.
+    let committed = if settle { want.copy() } else { List<u8>() }
+    steps.trip(session_trip(mut h, "homes", some(5), some(alex), steve), committed, String("7 third region"))
+    _ = h.barrier(Places {})
+    steps.trip(session_trip(mut h, "homes", none, none, steve), record("n", 4), String("7 through barrier"))
+
+    // 8. A write for Steve from Alex before he leaves goes with his session.
+    let leaving = h.begin("homes", SCOPE_REGION, some(a), false, [], some(steve))
+    assert(h.data_write(leaving, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 5)) == STATUS_OK)
+    _ = h.end(leaving)
+    let last = h.begin("homes", SCOPE_REGION, some(b), false, [], some(alex))
+    assert(h.data_write(last, DATA_OWNER_PLAYER, steve, LIFETIME_SESSION, "trip", record("n", 6)) == STATUS_OK)
+    _ = h.end(last)
+    let fresh = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
+    h.set_world(Snapshot { players: [(fresh, uid(STEVE), 0), (alex, uid(ALEX), 0)] })
+    h.left(Owner.Player(uid(STEVE)))
+    _ = h.joined(Owner.Player(uid(STEVE)))
+    for r in [a, b] {
+        let (status, _) = session_trip(mut h, "homes", some(r), some(fresh), steve)
+        steps.status(status, STATUS_STALE_HANDLE, "8 old handle in {r}")
+        steps.trip(session_trip(mut h, "homes", some(r), some(fresh), fresh), List<u8>(), "8 new session in {r}")
+    }
+    _ = h.barrier(Places {})
+    steps.trip(session_trip(mut h, "homes", none, none, fresh), List<u8>(), String("8 nothing survives"))
+    h.stop()
+    return steps
+}
+
+// One case's PASS or FAIL line; true when it failed.
+fn b3_case(dir: String, a: u32, b: u32, older: bool, call: bool, owner_writes: bool, remove: bool, accept: bool, settle: bool) -> bool {
+    let steps = cross_player_session(dir, a, b, older, call, owner_writes, remove, accept, settle)
+    let who = if not call { "no-call" } else if owner_writes { "steve" } else { "alex" }
+    let change = if remove { "remove" } else { "update" }
+    let ended = if accept { "accepted" } else { "aborted" }
+    let what = if call { "{who} {change} {ended}" } else { String(who) }
+    let first = if older { "" } else { " no-older" }
+    let when = if settle { "barrier-first" } else { "barrier-after" }
+    if steps.failed.is_empty() {
+        println("b3 PASS {a}->{b} {what}{first} {when}")
+        return false
+    }
+    println("b3 FAIL {a}->{b} {what}{first} {when}: {steps.text()}")
+    return true
+}
+
+// Alex writing Steve's record after Steve moved is B3. Steve writing it himself, and no move at
+// all, are the controls. So are no call in B at all, and an aborted call with no older copy.
+fn cross_player_sessions(dir: String) {
+    var cases = 0
+    var failed = 0
+    for (a, b) in [(7u32, 2u32), (2u32, 7u32), (7u32, 7u32)] {
+        for owner_writes in [false, true] {
+            for remove in [false, true] {
+                for accept in [true, false] {
+                    for settle in [false, true] {
+                        cases += 1
+                        if b3_case(dir.copy(), a, b, true, true, owner_writes, remove, accept, settle) { failed += 1 }
+                    }
+                }
+            }
+        }
+    }
+    for (a, b) in [(7u32, 2u32), (2u32, 7u32), (7u32, 7u32)] {
+        for settle in [false, true] {
+            cases += 2
+            if b3_case(dir.copy(), a, b, true, false, false, false, false, settle) { failed += 1 }
+            if b3_case(dir.copy(), a, b, false, true, false, false, false, settle) { failed += 1 }
+        }
+    }
+    assert(failed == 0, "B3: {failed} of {cases} cross-player session cases failed")
+}
+
+fn cancel_on_expiry(dir: String) {
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, TestWorld {})
+    _ = h.add_plugin("homes", "{dir}/plugins/homes", CAPS_GRANTED)
+    _ = h.add_plugin("tpa", "{dir}/plugins/tpa", CAPS_GRANTED)
+    let first = h.begin("homes", SCOPE_REGION, some(7), false, [])
+    var handles = List<AbiHandle>()
+    for period in [0u32, 1, 0, 2] {
+        var task = AbiHandle { raw: 0 }
+        assert(h.task_schedule(first, TASK_OWNER_PLAYER, pl(1), 1, period, 12, [], mut task) == STATUS_OK)
+        handles.push(task)
+    }
+    _ = h.end(first)
+    _ = h.barrier(Places {})
+    let ordered = h.scheduler.snapshot()!.tasks
+    let other = h.begin("tpa", SCOPE_REGION, some(2), false, [])
+    assert(h.task_cancel(other, handles[3]) == STATUS_STALE_HANDLE)
+    _ = h.end(other)
+    let bad = h.begin("homes", SCOPE_REGION, some(2), false, [])
+    assert(h.task_cancel(bad, handles[2]) == STATUS_OK)
+    h.abort(bad)
+    let accepted = h.begin("homes", SCOPE_REGION, some(2), false, [])
+    assert(h.task_cancel(accepted, handles[0]) == STATUS_OK)
+    assert(h.task_cancel(accepted, handles[1]) == STATUS_OK)
+    _ = h.end(accepted)
+    assert(h.scheduler.count("homes") == 4 and h.scheduler.snapshot() == none)
+    let due = h.tick(1, 0)
+    assert(due.len() == 2 and due[0].id == ordered[2].0 and due[1].id == ordered[3].0, "expected only the two uncancelled handles, got {due}")
+    let later = h.begin("homes", SCOPE_REGION, some(7), false, [])
+    assert(h.task_cancel(later, handles[2]) == STATUS_STALE_HANDLE)
+    _ = h.end(later)
+    _ = h.barrier(Places {})
+    assert(h.tick(2, 0).is_empty())
+    let again = h.tick(3, 0)
+    assert(again.len() == 1 and again[0].id == due[1].id)
+    h.stop()
+}
+
 fn service_host(dir: String) {
+    cancel_on_expiry(dir)
+    saved_order(dir, 7, 2)
+    saved_order(dir, 2, 7)
+    staged_handoff(dir)
+    cross_player_sessions(dir)
     check(scheduled(dir, [7, 0]) == scheduled(dir, [0, 7]), String("stable regional handles"))
     let universe = path.join(dir.copy(), "host")
     let plugins = path.join(universe.copy(), "plugins")

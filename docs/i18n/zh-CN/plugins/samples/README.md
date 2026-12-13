@@ -1,11 +1,11 @@
 ---
 title: 示例扩展
-description: 五个用设想版 Calx 编写的小型插件，用于反推语言与宿主 API 设计，并将在后续用于测试插件宿主。
+description: 五个用于反推 Calx 语言与宿主 API 设计的小型插件。家园传送已移植到插件 SDK（API 1.0）并可构建，其余四个仍是用设想版 Calx 编写的草案。
 ---
 
 # 示例扩展
 
-这五个插件在 Calx 语言与宿主 API 尚未存在时先行以设想语法编写（`P0.1`），借此摸清语言与 API 各自需要具备的能力。第 7 阶段会将它们迁移至正式语法并作为插件宿主的验收测试（G7.1），第 9 阶段则会转化为教程。
+这五个插件在 Calx 语言与宿主 API 尚未存在时先行以设想语法编写（`P0.1`），借此摸清语言与 API 各自需要具备的能力。家园传送现已移植到插件 SDK（API 1.0），可构建为原生库或 WebAssembly，Calcite 的测试会在测试服务器上运行这两种构建。其余四个仍是草案。第 7 阶段也会迁移它们，五个示例共同构成插件宿主验收标准（G7.1）的一部分，该标准尚未通过。第 9 阶段它们会转化为教程。
 
 | 扩展 | 重点验证 | 文件 |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ description: 五个用设想版 Calx 编写的小型插件，用于反推语言�
 | 传送请求 (跨区域传送) | 区域实例间消息传递、跨区域移交玩家 | [`tpa/tpa.calx`](tpa/tpa.calx) |
 | 空投补给 (定时世界事件) | 调度器、全局实例、向所有区域广播 | [`supplydrop/supplydrop.calx`](supplydrop/supplydrop.calx) |
 
-这些代码目前还不能编译。其中的语法是供 `CALX_SPEC.md` v0 定案的草案，API 调用则是宿主 API 草案（[`../api/HOST_API.md`](../api/HOST_API.md)）的输入。
+家园传送基于 SDK 构建，清单位于 [`homes/homes.toml`](homes/homes.toml)，包配置位于 [`homes/calx.toml`](homes/calx.toml)。其余四个还不能编译：其中的语法是供 `CALX_SPEC.md` v0 定案的草案，API 调用则是宿主 API 草案（[`../api/HOST_API.md`](../api/HOST_API.md)）的输入。本页其余内容介绍这些草案以及编写它们得出的结论。
 
 ## 插件代码结构 {#how-a-plugin-is-laid-out}
 
