@@ -35,6 +35,10 @@ on:
         description: Run every test, probe, and check regardless of changed files
         type: boolean
         default: false
+      calx_ref:
+        description: Optional Calx git ref (branch, tag, or SHA) to test instead of the latest complete release
+        type: string
+        default: ""
 
 concurrency:
   group: rig-${{ github.ref }}
@@ -77,53 +81,136 @@ jobs:
       stack_scope: ${{ steps.plan.outputs.stack_scope }}
       need_java: ${{ steps.plan.outputs.need_java }}
       need_jar: ${{ steps.plan.outputs.need_jar }}
+      need_wasmtime: ${{ steps.plan.outputs.need_wasmtime }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: calcite
-          fetch-depth: 1
+          fetch-depth: 2
 
       - name: Resolve Calx commit and release
         id: calx
         env:
           GH_TOKEN: ${{ github.token }}
           REF_BRANCH: ${{ github.base_ref || github.ref_name }}
+          CALX_REF: ${{ inputs.calx_ref || '' }}
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          sha=$(gh api repos/ellipog/calx/commits/main --jq .sha)
-          release=$(gh api "repos/ellipog/calx/releases?per_page=30" --jq "map(select(.target_commitish == \"$sha\" and (.tag_name | startswith(\"v\")) and (.draft | not)))[0].tag_name // \"\"")
+          releases_json=$(gh api "repos/ellipog/calx/releases?per_page=20")
+          sha=""
+          release=""
           version=""
-          if [ -n "$release" ] && [ "$(gh api "repos/ellipog/calx/commits/$release" --jq .sha)" = "$sha" ]; then
-            version=${release#v}
-            assets=$(gh api "repos/ellipog/calx/releases/tags/$release" --jq '.assets[].name')
-            for a in "calx-$version-windows-x64.zip" "calx-$version-linux-x64.tar.gz"; do
-              if ! grep -qxF "$a" <<< "$assets" || ! grep -qxF "$a.sha256" <<< "$assets"; then
-                release=""
-                version=""
-              fi
-            done
+          if [ -n "$CALX_REF" ]; then
+            if ! [[ "$CALX_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$CALX_REF" == *..* ]]; then
+              echo "::error::Invalid calx_ref: $CALX_REF"
+              exit 1
+            fi
+            sha=$(gh api "repos/ellipog/calx/commits/$CALX_REF" --jq .sha)
+            candidate=$(gh api "repos/ellipog/calx/releases?per_page=30" --jq "
+              [ .[]
+                | select((.target_commitish == \"$sha\" or .tag_name == \"$CALX_REF\") and (.tag_name | startswith(\"v\")) and (.draft | not))
+                | (.tag_name | ltrimstr(\"v\")) as \$v
+                | (.assets | map(.name)) as \$names
+                | select(
+                    (\$names | index(\"calx-\" + \$v + \"-linux-x64.tar.gz\")) != null
+                    and (\$names | index(\"calx-\" + \$v + \"-linux-x64.tar.gz.sha256\")) != null
+                    and (\$names | index(\"calx-\" + \$v + \"-windows-x64.zip\")) != null
+                    and (\$names | index(\"calx-\" + \$v + \"-windows-x64.zip.sha256\")) != null
+                  )
+                | .tag_name
+              ][0] // \"\"
+            ")
+            if [ -n "$candidate" ] && [ "$(gh api "repos/ellipog/calx/commits/$candidate" --jq .sha)" = "$sha" ]; then
+              release="$candidate"
+              version=${release#v}
+            fi
           else
-            release=""
+            candidate=$(jq -r '
+              [ .[]
+                | select((.tag_name | startswith("v")) and (.draft | not))
+                | (.tag_name | ltrimstr("v")) as $v
+                | (.assets | map(.name)) as $names
+                | select(
+                    ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                    and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
+                    and ($names | index("calx-" + $v + "-windows-x64.zip")) != null
+                    and ($names | index("calx-" + $v + "-windows-x64.zip.sha256")) != null
+                  )
+                | .tag_name
+              ][0] // ""
+            ' <<< "$releases_json")
+            if [ -n "$candidate" ]; then
+              sha=$(gh api "repos/ellipog/calx/commits/$candidate" --jq .sha)
+              release="$candidate"
+              version=${release#v}
+            else
+              sha=$(gh api repos/ellipog/calx/commits/main --jq .sha)
+            fi
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
+            exit 1
           fi
           plan_release="$release"
           plan_version="$version"
           if [ -z "$plan_release" ]; then
-            plan_release=$(gh api "repos/ellipog/calx/releases?per_page=20" --jq 'map(select((.tag_name | startswith("v")) and (.draft | not)))[0].tag_name // ""')
+            plan_release=$(jq -r '
+              [ .[]
+                | select((.tag_name | startswith("v")) and (.draft | not))
+                | (.tag_name | ltrimstr("v")) as $v
+                | (.assets | map(.name)) as $names
+                | select(
+                    ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                    and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
+                  )
+                | .tag_name
+              ][0] // ""
+            ' <<< "$releases_json")
+            if [ -z "$plan_release" ]; then
+              echo "::error::Could not find a published Calx Linux release."
+              exit 1
+            fi
             plan_version=${plan_release#v}
           fi
+          plan_log_of() {
+            local run_id="$1"
+            for job in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=30" --jq '.jobs[] | select(.name == "Plan") | .id'); do
+              curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" | tr -d '\r\0' || true
+            done
+          }
           calx_changed="false"
-          last_run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$REF_BRANCH" --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""') || last_run=""
-          if [ -z "$last_run" ] && [ "$REF_BRANCH" != "main" ]; then
-            last_run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""') || last_run=""
+          last_push_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$REF_BRANCH" --event push --status success --limit 1 --json databaseId,headSha,createdAt --jq '.[0] // empty') || last_push_json=""
+          if [ -z "$last_push_json" ] && [ "$REF_BRANCH" != "main" ]; then
+            last_push_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch main --event push --status success --limit 1 --json databaseId,headSha,createdAt --jq '.[0] // empty') || last_push_json=""
           fi
-          if [ -n "$last_run" ]; then
-            last_sha=$(
-              for job in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$last_run/jobs?per_page=30" --jq '.jobs[] | select(.name == "Plan") | .id'); do
-                curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" | grep -a -o -E 'calx-commit=[0-9a-f]{40}' | head -1 | cut -d= -f2 || true
-              done
-            )
+          if [ -n "$last_push_json" ]; then
+            last_run=$(jq -r '.databaseId // ""' <<< "$last_push_json")
+            last_push_created=$(jq -r '.createdAt // ""' <<< "$last_push_json")
+            last_log=$(plan_log_of "$last_run")
+            last_sha=$(grep -a -o -E 'calx-commit=[0-9a-f]{40}' <<< "$last_log" | head -1 | cut -d= -f2 || true)
             if [ -n "$last_sha" ] && [ "$last_sha" != "$sha" ]; then
               calx_changed="true"
+              wd_json=$(gh run list -R "$GITHUB_REPOSITORY" --workflow rig.yml --branch "$REF_BRANCH" --event workflow_dispatch --status success --limit 1 --json databaseId,headSha,createdAt --jq '.[0] // empty') || wd_json=""
+              if [ -n "$wd_json" ]; then
+                wd_run=$(jq -r '.databaseId // ""' <<< "$wd_json")
+                wd_head=$(jq -r '.headSha // ""' <<< "$wd_json")
+                wd_created=$(jq -r '.createdAt // ""' <<< "$wd_json")
+                base_sha=""
+                if [ "$EVENT" = "pull_request" ] && git -C calcite rev-parse --verify --quiet HEAD^2 >/dev/null && git -C calcite rev-parse --verify --quiet HEAD^1 >/dev/null; then
+                  base_sha=$(git -C calcite rev-parse HEAD^1)
+                elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+                  base_sha="$PUSH_BEFORE"
+                fi
+                if [ -n "$wd_run" ] && [ -n "$base_sha" ] && [ "$wd_head" = "$base_sha" ] && [[ ! "$wd_created" < "$last_push_created" ]]; then
+                  wd_log=$(plan_log_of "$wd_run")
+                  wd_calx=$(grep -a -o -E 'calx-commit=[0-9a-f]{40}' <<< "$wd_log" | head -1 | cut -d= -f2 || true)
+                  if [ "$wd_calx" = "$sha" ] && grep -a -q -E '(^|[[:space:]])mode=full([[:space:]]|$)' <<< "$wd_log"; then
+                    calx_changed="false"
+                  fi
+                fi
+              fi
             fi
           fi
           echo "calx-commit=$sha"
@@ -175,14 +262,24 @@ jobs:
         run: |
           set -euo pipefail
           args=(tools/ci_plan.calx --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
-          if [ "$FORCE_FULL" = "true" ] || [ "$CALX_CHANGED" = "true" ]; then
+          if [ "$FORCE_FULL" = "true" ]; then
             args+=(--full)
-          elif [ "$EVENT" = "pull_request" ] && [ -n "$PR_BASE" ]; then
-            if git fetch --no-tags --depth=1 origin "$PR_BASE"; then
+          elif [ "$EVENT" = "pull_request" ]; then
+            if git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+              args+=(--base HEAD^1 --head HEAD)
+              if [ "$CALX_CHANGED" = "true" ]; then
+                args+=(--calx-changed)
+              fi
+            elif [ -n "$PR_BASE" ] && git fetch --no-tags --depth=1 origin "$PR_BASE"; then
               args+=(--base "$PR_BASE" --head HEAD)
+              if [ "$CALX_CHANGED" = "true" ]; then
+                args+=(--calx-changed)
+              fi
             else
               args+=(--full)
             fi
+          elif [ "$CALX_CHANGED" = "true" ]; then
+            args+=(--full)
           elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
             if git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"; then
               args+=(--base "$PUSH_BEFORE" --head "$GITHUB_SHA")
@@ -402,6 +499,7 @@ jobs:
       # The pinned Wasmtime sidecar test.plugin_wasm downloads into cache/ the first time
       # (CAL-1571), kept between runs.
       - uses: actions/cache@v4
+        if: needs.plan.outputs.need_wasmtime == 'true'
         with:
           path: calcite/cache/wasmtime-*
           key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
@@ -575,18 +673,20 @@ jobs:
 
       - uses: actions/cache@v4
         id: jar-cache
+        if: needs.plan.outputs.need_jar == 'true'
         with:
           path: calcite/oracle/jars
           key: server-jar-v3-${{ hashFiles('calcite/oracle/versions.json') }}
 
       - name: Fetch the server jar
-        if: steps.jar-cache.outputs.cache-hit != 'true'
+        if: needs.plan.outputs.need_jar == 'true' && steps.jar-cache.outputs.cache-hit != 'true'
         working-directory: calcite
         run: calx oracle/fetch.calx
 
       # The pinned Wasmtime sidecar test.plugin_wasm downloads into cache/ the first time
       # (CAL-1571), kept between runs.
       - uses: actions/cache@v4
+        if: needs.plan.outputs.need_wasmtime == 'true'
         with:
           path: calcite/cache/wasmtime-*
           key: wasmtime-sidecar-${{ runner.os }}-${{ hashFiles('calcite/src/plugin/wasm_sidecar.calx') }}
@@ -595,6 +695,11 @@ jobs:
         run: |
           touch "$RUNNER_TEMP/build-start"
           sleep 1
+
+      - name: Test stack_depth tool
+        if: matrix.shard == '1/2'
+        working-directory: calcite
+        run: calx test tools/stack_depth.calx
 
       # Each unit test's deepest stack in a Windows debug build, estimated on Linux, against
       # 6 MiB of the 8 MiB every Calx thread has (CAL-1379).

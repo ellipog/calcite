@@ -23,7 +23,7 @@ module tools.stack_depth
 import std.cli.{cli}
 import std.env.{os, variable}
 import std.bytes.{hex}
-import std.fs.{exists, glob, make_dir_all, metadata, read, read_text, real_path, remove_dir_all, remove_file, set_modified, write_text}
+import std.fs.{exists, glob, make_dir_all, metadata, read, read_text, real_path, remove_dir_all, remove_file, set_modified, temp_dir, write_text}
 import std.hash.{sha1}
 import std.io.{flush}
 import std.path
@@ -46,6 +46,8 @@ struct Args {
     shard: String?
     /// Read test names (one per line) from a file.
     only_file: String?
+    /// Compile every module for Windows instead of only those needed by recorded stacks.
+    all_frames: bool = false
     /// Check only the tests named, such as play or mob.
     @positional
     only: List<String>
@@ -249,9 +251,152 @@ impl Task for CompileWorker {
     }
 }
 
+struct SymbolFilter {
+    ident_syms: Set<String>
+    other_syms: List<String>
+    min_len: usize
+    max_len: usize
+    first_byte: List<bool>
+}
+
+fn is_ident_start(b: u8) -> bool {
+    return (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or b == 95u8
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    return is_ident_start(b) or (b >= 48u8 and b <= 57u8)
+}
+
+fn is_c_ident(s: String) -> bool {
+    let bytes = s.to_bytes()
+    if bytes.is_empty() or not is_ident_start(bytes[0]) {
+        return false
+    }
+    for i in 1..bytes.len() {
+        if not is_ident_byte(bytes[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn build_symbol_filter(needed_syms: Set<String>) -> SymbolFilter {
+    var ident_syms = Set<String>()
+    var other_syms = List<String>()
+    var min_len: usize = 0
+    var max_len: usize = 0
+    var first_byte = List<bool>()
+    for _ in 0..256 {
+        first_byte.push(false)
+    }
+    for sym in needed_syms {
+        if sym.is_empty() or sym == "??" {
+            continue
+        }
+        if is_c_ident(sym.copy()) {
+            let bytes = sym.to_bytes()
+            let n = bytes.len()
+            if ident_syms.is_empty() or n < min_len {
+                min_len = n
+            }
+            if n > max_len {
+                max_len = n
+            }
+            first_byte[usize(bytes[0])] = true
+            ident_syms.insert(sym.copy())
+        } else {
+            other_syms.push(sym.copy())
+            if let dot = sym.find(".") {
+                let prefix = sym[..dot].copy()
+                if is_c_ident(prefix.copy()) {
+                    let bytes = prefix.to_bytes()
+                    let n = bytes.len()
+                    if ident_syms.is_empty() or n < min_len {
+                        min_len = n
+                    }
+                    if n > max_len {
+                        max_len = n
+                    }
+                    first_byte[usize(bytes[0])] = true
+                    ident_syms.insert(prefix)
+                }
+            }
+        }
+    }
+    return SymbolFilter {
+        ident_syms: ident_syms,
+        other_syms: other_syms,
+        min_len: min_len,
+        max_len: max_len,
+        first_byte: first_byte,
+    }
+}
+
+/// Returns true if `text` contains at least one needed symbol, `##` token pasting, or a
+/// Calx header-instantiated token-pasting template (`calx_{sort,btree,heap,slots}.h`).
+fn text_matches_filter(text: String, filter: SymbolFilter) -> bool {
+    if text.contains("calx_sort.h") or text.contains("calx_btree.h") or text.contains("calx_heap.h") or text.contains("calx_slots.h") {
+        return true
+    }
+    let bytes = text.to_bytes()
+    let n = bytes.len()
+    let has_idents = not filter.ident_syms.is_empty()
+    var i: usize = 0
+    while i < n {
+        let b = bytes[i]
+        if b == 35u8 and i + 1 < n and bytes[i + 1] == 35u8 {
+            return true
+        }
+        if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n and is_ident_byte(bytes[i]) {
+                i += 1
+            }
+            let len = i - start
+            if has_idents and len >= filter.min_len and len <= filter.max_len and filter.first_byte[usize(b)] {
+                if filter.ident_syms.contains(text[start..i].copy()) {
+                    return true
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    for sym in filter.other_syms {
+        if text.contains(sym) {
+            return true
+        }
+    }
+    return false
+}
+
+fn source_matches_filter(source: String, filter: SymbolFilter) -> bool {
+    let text = match read_text(source) {
+        ok(some(t)) => t,
+        ok(none) => return true,
+        err(_) => return true,
+    }
+    return text_matches_filter(text, filter)
+}
+
+fn prune_stale_su(su_dir: String, keep: Set<String>) {
+    let kept = match glob(path.join(su_dir.copy(), "*")) {
+        ok(f) => f,
+        err(e) => die("stack_depth: listing {su_dir}: {e}"),
+    }
+    for file in kept {
+        if not keep.contains(file.copy()) {
+            if let err(e) = remove_file(file.copy()) {
+                die("stack_depth: removing {file}: {e}")
+            }
+        }
+    }
+}
+
 /// Compiles each of the suite's modules for Windows with -fstack-usage, those not done already,
 /// `jobs` at once, and gives the .su files of them all.
-fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtime: String, id: String) -> List<String> {
+fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtime: String, id: String, needed_syms: Set<String>, all_frames: bool) -> List<String> {
     let c_dir = path.join(work.copy(), "c")
     let su_dir = path.join(work.copy(), "windows-su")
     if exists(c_dir.copy()) {
@@ -267,15 +412,25 @@ fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtim
         ok(f) => f,
         err(e) => die("stack_depth: listing {c_dir}: {e}"),
     }
+    let filter = build_symbol_filter(needed_syms)
+    var keep = Set<String>()
     var su_files = List<String>()
     var to_compile = List<CompileJob>()
+    var skipped: usize = 0
     for source in sources {
         let key = file_hash(source.copy(), id.copy())
         let su = path.join(su_dir.copy(), "{key}.su")
-        su_files.push(su.copy())
+        // Always keep cached .su files for every existing .c module, even when skipped by symbol filtering.
+        keep.insert(su.copy())
         if exists(su.copy()) {
+            su_files.push(su.copy())
             continue
         }
+        if not all_frames and not source_matches_filter(source.copy(), filter) {
+            skipped += 1
+            continue
+        }
+        su_files.push(su.copy())
         let size = match metadata(source.copy()) {
             ok(m) => m.size,
             err(_) => 0u64,
@@ -286,7 +441,7 @@ fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtim
     if compiled > 0 {
         // Compile biggest modules first so large files like server_network.c never stall the tail.
         to_compile.sort_by(|a, b| b.size.cmp(a.size))
-        let workers = jobs.min(compiled)
+        let workers = jobs.max(1).min(compiled)
         let queue = Receiver<CompileJob>()
         var done = Receiver<String?>()
         var to_workers = queue.sender()
@@ -316,22 +471,13 @@ fn windows_frames(clang: String, calx: String, work: String, jobs: usize, runtim
         }
     }
     // Frames no module has now, so a cache CI keeps doesn't grow without end.
-    var keep = Set<String>()
-    for su in su_files {
-        keep.insert(su.copy())
+    // Modules skipped by symbol filtering remain in `keep` so restored .su files are never wiped.
+    prune_stale_su(su_dir, keep)
+    if skipped > 0 {
+        println("windows frames: {sources.len()} modules, {compiled} compiled, {skipped} skipped")
+    } else {
+        println("windows frames: {sources.len()} modules, {compiled} compiled")
     }
-    let kept = match glob(path.join(su_dir.copy(), "*")) {
-        ok(f) => f,
-        err(e) => die("stack_depth: listing {su_dir}: {e}"),
-    }
-    for file in kept {
-        if not keep.contains(file.copy()) {
-            if let err(e) = remove_file(file.copy()) {
-                die("stack_depth: removing {file}: {e}")
-            }
-        }
-    }
-    println("windows frames: {sources.len()} modules, {compiled} compiled")
     flush()
     return su_files
 }
@@ -366,15 +512,7 @@ fn read_report(file: String) -> Stack? {
     return some(Stack { tests: tests, exe: exe, used: used, offsets: offsets, at: at })
 }
 
-/// The functions' linkage names at `offsets` in `exe`.
-fn symbolize(symbolizer: String, exe: String, offsets: List<String>) -> List<String> {
-    if offsets.is_empty() {
-        return []
-    }
-    let out = match Command.new(symbolizer).arg("--obj={exe}").arg("--functions=linkage").arg("--no-inlines").args(offsets).read() {
-        ok(t) => t,
-        err(e) => die("stack_depth: llvm-symbolizer on {exe}: {e}"),
-    }
+fn parse_symbolizer_output(out: String) -> List<String> {
     // Two lines each, the name and where it is, then a blank one.
     var names = List<String>()
     let lines = out.lines()
@@ -388,6 +526,162 @@ fn symbolize(symbolizer: String, exe: String, offsets: List<String>) -> List<Str
         }
     }
     return names
+}
+
+/// The functions' linkage names at `offsets` in `exe`.
+fn symbolize_checked(symbolizer: String, exe: String, offsets: List<String>) -> List<String> ! String {
+    if offsets.is_empty() {
+        return []
+    }
+    let out = match Command.new(symbolizer).arg("--obj={exe}").arg("--functions=linkage").arg("--no-inlines").args(offsets).read() {
+        ok(t) => t,
+        err(e) => fail "stack_depth: llvm-symbolizer on {exe}: {e}",
+    }
+    let names = parse_symbolizer_output(out)
+    if names.len() != offsets.len() {
+        fail "stack_depth: llvm-symbolizer on {exe} returned {names.len()} names for {offsets.len()} offsets"
+    }
+    return names
+}
+
+struct SymbolizeJob {
+    exe: String
+    offsets: List<String>
+}
+
+struct SymbolizeResult {
+    exe: String
+    offsets: List<String>
+    names: List<String>
+    err_msg: String?
+}
+
+struct SymbolizeWorker {
+    symbolizer: String
+    tasks: Receiver<SymbolizeJob>
+    out: Sender<SymbolizeResult>
+}
+
+impl Task for SymbolizeWorker {
+    fn run(own self) {
+        while let job = self.tasks.wait() {
+            match symbolize_checked(self.symbolizer.copy(), job.exe.copy(), job.offsets.copy()) {
+                ok(names) => self.out.send(SymbolizeResult { exe: job.exe, offsets: job.offsets, names: names, err_msg: none }),
+                err(e) => self.out.send(SymbolizeResult { exe: job.exe, offsets: job.offsets, names: [], err_msg: some(e) }),
+            }
+        }
+    }
+}
+
+/// Symbolizes every recorded stack in parallel across `jobs` workers, deduplicating offsets per exe.
+fn symbolize_all(symbolizer: String, stacks: List<Stack>, jobs: usize) -> List<List<String>> {
+    var unique_by_exe = Map<String, Set<String>>()
+    for s in stacks {
+        if s.offsets.is_empty() {
+            continue
+        }
+        if not unique_by_exe.contains(s.exe) {
+            unique_by_exe.insert(s.exe.copy(), Set<String>())
+        }
+        for off in s.offsets {
+            unique_by_exe[s.exe].insert(off.copy())
+        }
+    }
+
+    let max_jobs = jobs.max(1)
+    var work_items = List<SymbolizeJob>()
+    for (exe, set) in unique_by_exe {
+        var offs = List<String>()
+        for off in set {
+            offs.push(off.copy())
+        }
+        offs.sort()
+        let per_job = ((offs.len() + max_jobs - 1) / max_jobs).min(512usize).max(1usize)
+        var start: usize = 0
+        while start < offs.len() {
+            let end = (start + per_job).min(offs.len())
+            var chunk = List<String>()
+            for k in start..end {
+                chunk.push(offs[k].copy())
+            }
+            work_items.push(SymbolizeJob { exe: exe.copy(), offsets: chunk })
+            start = end
+        }
+    }
+
+    var resolved = Map<String, Map<String, String>>()
+    if not work_items.is_empty() {
+        let workers = max_jobs.min(work_items.len())
+        let queue = Receiver<SymbolizeJob>()
+        var done = Receiver<SymbolizeResult>()
+        var to_workers = queue.sender()
+        var threads = List<Thread>()
+        for _ in 0..workers {
+            threads.push(unsafe { Thread.spawn(SymbolizeWorker { symbolizer: symbolizer.copy(), tasks: queue.share(), out: done.sender() }) })
+        }
+        queue.close()
+        for item in work_items {
+            to_workers.send(item.copy())
+        }
+        to_workers.close()
+        var first_err: String? = none
+        var left = work_items.len()
+        while left > 0 {
+            let res = done.wait() else {
+                if first_err == none {
+                    first_err = some(String("stack_depth: symbolize workers stopped early"))
+                }
+                break
+            }
+            left -= 1
+            if let e = res.err_msg {
+                if first_err == none {
+                    first_err = some(e.copy())
+                }
+                continue
+            }
+            if not resolved.contains(res.exe) {
+                resolved.insert(res.exe.copy(), Map<String, String>())
+            }
+            for k in 0..res.offsets.len() {
+                resolved[res.exe].insert(res.offsets[k].copy(), res.names[k].copy())
+            }
+        }
+        while let t = threads.pop() {
+            t.join()
+        }
+        if let e = first_err {
+            die(e)
+        }
+    }
+
+    var out = List<List<String>>()
+    for s in stacks {
+        var names = List<String>()
+        if resolved.contains(s.exe) {
+            for off in s.offsets {
+                if let name = resolved[s.exe].find(off) {
+                    names.push(name.copy())
+                } else {
+                    names.push(String("??"))
+                }
+            }
+        }
+        out.push(names)
+    }
+    return out
+}
+
+fn collect_needed_symbols(all_names: List<List<String>>) -> Set<String> {
+    var needed = Set<String>()
+    for names in all_names {
+        for name in names {
+            if not name.is_empty() and name != "??" {
+                needed.insert(name.copy())
+            }
+        }
+    }
+    return needed
 }
 
 /// A process's stack with each frame on it as Windows has it: the Linux stack, plus for each
@@ -522,12 +816,22 @@ pub fn main() {
         }
         die("stack_depth: no test wrote a report")
     }
-    let windows = frames(windows_frames(clang, calx, work, jobs, runtime, id))
-    var all = List<Estimate>()
+    var stacks = List<Stack>()
     for file in files {
-        let s = read_report(file.copy()) else continue
-        let names = symbolize(symbolizer.copy(), s.exe.copy(), s.offsets.copy())
-        all.push(estimate(s, names, windows))
+        if let s = read_report(file.copy()) {
+            stacks.push(s)
+        }
+    }
+    if stacks.is_empty() {
+        die("stack_depth: no test wrote a report")
+    }
+    let all_names = symbolize_all(symbolizer.copy(), stacks, jobs)
+    let needed_syms = collect_needed_symbols(all_names)
+    let all_frames = args.all_frames or (variable(String("STACK_ALL_FRAMES")) ?? String("")) == "1"
+    let windows = frames(windows_frames(clang, calx, work, jobs, runtime, id, needed_syms, all_frames))
+    var all = List<Estimate>()
+    for i in 0..stacks.len() {
+        all.push(estimate(stacks[i].copy(), all_names[i].copy(), windows))
     }
     all.sort_by(|a, b| b.windows.cmp(a.windows))
     if all.is_empty() {
@@ -563,4 +867,59 @@ pub fn main() {
     if not tests_passed {
         exit(1)
     }
+}
+
+@test
+fn symbol_filter_matches_needed_and_token_pasting() {
+    var needed = Set<String>()
+    needed.insert(String("worldgen_terrain__fill"))
+    needed.insert(String("??"))
+    needed.insert(String(""))
+    let filter = build_symbol_filter(needed)
+
+    assert(text_matches_filter(String(#"void worldgen_terrain__fill(void) {}"#), filter), "exact identifier must match")
+    assert(not text_matches_filter(String(#"void worldgen_terrain__fill_extra(void) {}"#), filter), "longer identifier should not false-match")
+    assert(not text_matches_filter(String(#"const char* s = "??"; void other_fn(void) {}"#), filter), "unknown ?? symbol must not trigger compiles")
+    assert(text_matches_filter(String(#"#define MK(a, b) a ## b"#), filter), "token pasting ## must always trigger defensive fallback")
+    assert(text_matches_filter(String("#define CX_SORT_NAME cx_sort_i64\n#include \"calx_sort.h\"\n"), filter), "header-instantiated calx_sort.h template must always match")
+    assert(text_matches_filter(String("#include \"calx_btree.h\"\n"), filter), "header-instantiated calx_btree.h template must always match")
+    assert(text_matches_filter(String("#include \"calx_heap.h\"\n"), filter), "header-instantiated calx_heap.h template must always match")
+    assert(text_matches_filter(String("#include \"calx_slots.h\"\n"), filter), "header-instantiated calx_slots.h template must always match")
+
+    var special = Set<String>()
+    special.insert(String("foo.llvm.1"))
+    let special_filter = build_symbol_filter(special)
+    assert(text_matches_filter(String("// foo.llvm.1\n"), special_filter), "non-ident symbol must still match via fallback")
+    assert(text_matches_filter(String(#"void foo(void) {}"#), special_filter), "compiler-suffixed symbol must also match its base C identifier")
+}
+
+@test
+fn parse_symbolizer_output_extracts_linkage_names() {
+    let raw = String("world_anvil__rename\n/repo/src/world/anvil.calx:42:5\n\n??\n??:0:0\n\ntest_anvil__main\n/repo/src/test/anvil.calx:10:1\n\n")
+    let names = parse_symbolizer_output(raw)
+    assert(names == [String("world_anvil__rename"), String("??"), String("test_anvil__main")], "{names}")
+    let needed = collect_needed_symbols([names])
+    assert(needed.contains(String("world_anvil__rename")) and needed.contains(String("test_anvil__main")), "real symbols collected")
+    assert(not needed.contains(String("??")), "?? excluded from needed symbols")
+}
+
+@test
+fn prune_stale_su_preserves_skipped_modules_and_removes_removed_c() {
+    let dir = temp_dir()!
+    let compiled_su = path.join(dir.copy(), "compiled.su")
+    let skipped_cached_su = path.join(dir.copy(), "skipped_cached.su")
+    let stale_su = path.join(dir.copy(), "deleted_module.su")
+    write_text(compiled_su.copy(), String("a.c:1:1:fn_a\t64\tstatic\n"))!
+    write_text(skipped_cached_su.copy(), String("b.c:1:1:fn_b\t128\tstatic\n"))!
+    write_text(stale_su.copy(), String("old.c:1:1:fn_old\t32\tstatic\n"))!
+
+    var keep = Set<String>()
+    keep.insert(compiled_su.copy())
+    keep.insert(skipped_cached_su.copy())
+    prune_stale_su(dir.copy(), keep)
+
+    assert(exists(compiled_su), "compiled .su must remain")
+    assert(exists(skipped_cached_su), "cached .su for skipped module must not be deleted")
+    assert(not exists(stale_su), "stale .su whose .c no longer exists must be pruned")
+    remove_dir_all(dir)!
 }
