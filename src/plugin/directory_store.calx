@@ -1,0 +1,88 @@
+/// Local directory storage. Only blobs/ is public. The service owns the root
+/// and keeps staging/ on the same filesystem for atomic publication.
+module plugin.directory_store
+
+import plugin.bundle.{BUNDLE_MAX, read_bundle}
+import plugin.directory_review.{Review, approved, submission}
+import std.bytes.{from_hex, hex}
+import std.fs.{FileLock, FsError, Kind, create_new, kind, make_dir_all, remove_file, rename_synced, try_lock}
+
+pub struct DirectoryStore {
+    root: String
+    lock: FileLock
+}
+
+impl DirectoryStore {
+    /// One writer, including across processes. Readers need no lock.
+    pub fn open(root: String) -> DirectoryStore ! FsError {
+        try make_dir_all(root.copy())
+        for name in ["staging", "blobs"] {
+            let dir = "{root}/{name}"
+            try make_dir_all(dir.copy())
+            if try kind(dir) != some(Kind.Dir) { fail FsError.BadPath }
+        }
+        let lock = try try_lock("{root}/writer.lock", []) else fail FsError.Exists
+        return DirectoryStore { root: root.copy(), lock: lock }
+    }
+
+    pub fn close(own self) ! FsError {
+        try self.lock.release()
+    }
+
+    /// Invalid uploads never receive a review key. All submissions start pending.
+    pub fn stage(self, bytes: own List<u8>) -> Review? ! FsError {
+        if u64(bytes.len()) > BUNDLE_MAX { return none }
+        let temp = "{self.root}/staging/incoming"
+        // A previous writer may have stopped partway through its upload.
+        if try kind(temp.copy()) == some(Kind.File) { try remove_file(temp.copy()) }
+        let file = try create_new(temp.copy(), 0o600)
+        if let err(e) = file.write_parts([(0u64, bytes)], true) {
+            if let err(_) = file.close() {}
+            fail e
+        }
+        try file.close()
+        let key = inspect(temp) else {
+            try remove_file(temp)
+            return none
+        }
+        let dest = "{self.root}/blobs/{key.sha256}.calcite"
+        if let current = try kind(dest.copy()) {
+            try remove_file(temp)
+            if current != Kind.File { fail FsError.Exists }
+            let public = inspect(dest) else fail FsError.Exists
+            if public.sha256 != key.sha256 { fail FsError.Exists }
+        } else {
+            try rename_synced(temp, "{self.root}/staging/{key.sha256}.calcite")
+        }
+        return some(key)
+    }
+
+    /// Reinspect at promotion, even on retry. Neither an upload's filename nor
+    /// an earlier review of another build at the same version is sufficient.
+    pub fn publish(self, digest: String, reviews: List<Review>) -> bool ! FsError {
+        if digest.len() != 64 { return false }
+        let hash = from_hex(digest) else return false
+        if hex(hash) != digest { return false }
+        let dest = "{self.root}/blobs/{digest}.calcite"
+        let staged = "{self.root}/staging/{digest}.calcite"
+        let current = try kind(dest.copy())
+        let checked = if let existing = current {
+            if existing != Kind.File { return false }
+            inspect(dest)
+        } else {
+            if try kind(staged.copy()) != some(Kind.File) { return false }
+            inspect(staged)
+        }
+        let key = checked else return false
+        if key.sha256 != digest or not approved(key, reviews) { return false }
+        if current == none { try rename_synced(staged, dest) }
+        return true
+    }
+}
+
+fn inspect(path: String) -> Review? {
+    return match read_bundle(path) {
+        ok(bundle) => submission(bundle),
+        err(_) => none,
+    }
+}

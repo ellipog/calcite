@@ -1,7 +1,9 @@
 module test.plugin_directory_review
 
 import plugin.directory_review.{Decision, Review, eligible}
+import plugin.directory_store.{DirectoryStore}
 import std.bytes.{hex}
+import std.fs.{exists, list, read, remove_dir_all, temp_dir, write}
 import std.hash.{sha256}
 import std.zip.{Writer}
 
@@ -68,7 +70,53 @@ fn exact_identity() {
     check(eligible(spaced.copy(), [approval(spaced, String(" 1.2 "))]), "exact whitespace")
 }
 
+fn publication() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    if let ok(second) = DirectoryStore.open(dir) {
+        second.close()!
+        panic("two directory writers")
+    }
+    let bytes = bundle("1+ci", "approved = true", "original")
+    let first = store.stage(bytes.copy())!!
+    let digest = first.sha256.copy()
+    let public = "{dir}/blobs/{digest}.calcite"
+    check(first.id == "sample" and first.version == "1+ci" and digest == hex(sha256(bytes)), "identity from upload")
+    check(first.decision == Decision.Pending and not store.publish(digest, [first])!, "starts pending")
+    check(store.stage([1, 2, 3])! == none and list("{dir}/blobs")!.is_empty(), "nothing public yet")
+    store.close()!
+
+    let reopened = DirectoryStore.open(dir)!
+    let decision = approval(bytes, "1+ci")
+    check(not reopened.publish("../staging/{digest}", [decision.copy()])!, "only canonical digest paths")
+    check(not reopened.publish(digest, [decision.copy(), decision.copy()])!, "ambiguous review")
+    check(not exists(public) and reopened.publish(digest, [decision.copy()])!, "publish after restart")
+    check(reopened.stage(bytes.copy())!!.decision == Decision.Pending, "resubmission")
+    check(reopened.publish(digest, [decision.copy()])! and list("{dir}/staging")!.is_empty(), "idempotent promotion")
+    let changed = bundle("1+ci", "", "replacement")
+    var update = reopened.stage(changed.copy())!!
+    update.decision = Decision.Rejected
+    check(not reopened.publish(update.sha256, [decision.copy(), update.copy()])!, "rejected replacement")
+    check(list("{dir}/blobs")!.len() == 1 and read(public)! == bytes, "last approved remains available")
+    update.decision = Decision.ManuallyApproved
+    let private_path = "{dir}/staging/{update.sha256}.calcite"
+    write(private_path, bytes.copy())!
+    check(not reopened.publish(update.sha256, [decision.copy(), update.copy()])!, "different approved bytes under staged key")
+    _ = reopened.stage(changed.copy())!
+    check(reopened.publish(update.sha256, [update.copy()])!, "fresh approval")
+    check(read("{dir}/blobs/{update.sha256}.calcite")! == changed, "approved bytes")
+    let third = reopened.stage(bundle("2", "", "third"))!!
+    let occupied = "{dir}/blobs/{third.sha256}.calcite"
+    write(occupied, bytes.copy())!
+    var next = third.copy()
+    next.decision = Decision.ManuallyApproved
+    check(not reopened.publish(third.sha256, [decision, next])! and read(occupied)! == bytes, "do not replace existing blobs")
+    reopened.close()!
+    remove_dir_all(dir)!
+}
+
 pub fn main() {
+    publication()
     submissions()
     exact_identity()
     let invalid = bundle(String("1"), String("protocol = false"), "original")
