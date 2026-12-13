@@ -16,7 +16,7 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{packet_names}
 import protocol.login.{ServerboundHello, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundBlockUpdate, ClientboundLevelEvent, PlayIn}
+import protocol.play.{ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundLevelEvent, ClientboundRemoveEntities, ClientboundSound, PlayIn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import random.legacy.{LegacyRandom}
@@ -288,6 +288,10 @@ pub struct Client {
     pub heard: List<String> = List<String>()
     pub sound_ids: List<i32> = List<i32>()
     pub level_event_ids: List<i32> = List<i32>()
+    // Entity events and removals in wire order, keyed by network ID.
+    pub entity_events: List<(i32, i8?)> = []
+    pub self_motions: usize = 0
+    pub sounds: List<ClientboundSound> = []
     pub suggestion_ids: List<i32> = List<i32>()
     pub block_updates: List<i32> = List<i32>()
     pub broken_states: List<i32> = List<i32>()
@@ -351,7 +355,9 @@ impl Client {
                 if name == "command_suggestions" {
                     self.suggestion_ids.push(varint_or(mut r, -1))
                 } else if name == "sound" {
-                    self.sound_ids.push(varint_or(mut r, 0) - 1)
+                    let sound = ClientboundSound.read(mut r)!
+                    self.sound_ids.push(sound.sound.id - 1)
+                    self.sounds.push(sound)
                 } else if name == "block_update" {
                     self.block_updates.push(ClientboundBlockUpdate.read(mut r)!.state)
                 } else if name == "level_event" {
@@ -359,6 +365,17 @@ impl Client {
                     self.level_event_ids.push(event.kind)
                     if event.kind == 2001 {
                         self.broken_states.push(event.data)
+                    }
+                } else if name == "set_entity_motion" {
+                    if varint_or(mut r, -1) == self.id {
+                        self.self_motions += 1
+                    }
+                } else if name == "entity_event" {
+                    let event = ClientboundEntityEvent.read(mut r)!
+                    self.entity_events.push((event.entity_id, some(event.event)))
+                } else if name == "remove_entities" {
+                    for removed in ClientboundRemoveEntities.read(mut r)!.entity_ids {
+                        self.entity_events.push((removed, none))
                     }
                 }
             }
@@ -576,9 +593,16 @@ impl Rig {
         }
     }
 
+    pub fn game_time(mut self) -> i32 {
+        let clock = answer(mut self, "time query gametime").split_whitespace()
+        return i32.parse(clock[clock.len() - 2])!
+    }
+
     /// A player who logs in, goes through configuration, joins, accepts their teleport, has their
     /// client loaded and their first chunks: the client's place in `clients`.
-    pub fn join(mut self, name: String) -> usize {
+    /// `play_at` holds the final acknowledgement until a given world tick,
+    /// so both the world clock and player age agree across loopback runs.
+    pub fn join(mut self, name: String, play_at: i32? = none) -> usize {
         let conn = self.net.connect("127.0.0.1", self.port)!
         self.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login, name: name.copy() })
         let at = self.clients.len() - 1
@@ -593,6 +617,11 @@ impl Rig {
         self.send(at, packet(ServerboundClientInformation { information: information() }, State.Configuration))
         self.send(at, packet(ServerboundSelectKnownPacks { packs: [core()] }, State.Configuration))
         self.until_finished(at)
+        if let tick = play_at {
+            let now = self.game_time()
+            assert(now <= tick, "{name} finished configuration at tick {now}, expected by {tick}")
+            self.tick_n(tick - now)
+        }
         self.clients[at].state = State.Play
         self.send(at, packet(ServerboundFinishConfiguration {}, State.Configuration))
         self.tick()
@@ -744,12 +773,15 @@ pub fn decodes(bytes: List<u8>) -> bool {
 }
 
 /// A server with one player joined, `name`, their world in `folder`, and the player's place.
-pub fn one_player(v: Vanilla, rsa: RsaKey, folder: String, name: String) -> (Rig, usize) {
+pub fn one_player(v: Vanilla, rsa: RsaKey, folder: String, name: String, disable_spawns: bool = false, play_at: i32? = none) -> (Rig, usize) {
     let net = Net.new()!
     let server = new_server(v, net, rsa, "{WORLDS}/{folder}")
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
-    let c = rig.join(name)
+    if disable_spawns {
+        rig.console("gamerule spawn_mobs false")
+    }
+    let c = rig.join(name, play_at)
     return (rig, c)
 }
 

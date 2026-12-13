@@ -337,6 +337,7 @@ fn named_packet(name: String, body: own Writer) -> List<u8> {
 }
 
 struct TestClient {
+    name: String
     conn: Conn
     codec: Codec
     state: State
@@ -344,6 +345,8 @@ struct TestClient {
     entity_id: i32 = -1
     pending_tp: bool = false
     teleport_id: i32 = 0
+    pong: i64 = 0
+    block_ack: i32 = -1
     at: (f64, f64, f64) = (0.5, -60.0, 0.5)
     added_entities: List<(i32, i32)> = List<(i32, i32)>()
     removed_entities: List<i32> = List<i32>()
@@ -391,6 +394,10 @@ impl TestClient {
                             let tz = r.f64()!
                             self.at = (tx, ty, tz)
                             self.pending_tp = true
+                        } else if name == "pong_response" {
+                            self.pong = r.i64()!
+                        } else if name == "block_changed_ack" {
+                            self.block_ack = r.varint()!
                         } else if name == "chunk_batch_finished" {
                             var cw = Writer.new()
                             cw.f32(64.0f32)
@@ -480,12 +487,12 @@ impl Harness {
         return Harness { net: net, port: port, server: server, folder: folder.copy() }
     }
 
-    fn settle(mut self) {
+    fn settle(mut self, wait_ms: i64 = 0) {
         var quiet = 0
         loop {
             let busy = self.server.chunks_away() > 0 or self.server.sends_away() > 0
             var events = List<Event>()
-            self.net.poll(if busy { 2i64 } else { 0i64 }, mut events)
+            self.net.poll(if busy { 2i64 } else if quiet == 0 { wait_ms } else { 0i64 }, mut events)
             if events.is_empty() {
                 quiet += 1
                 if (not busy and quiet >= 1) or quiet >= 2000 {
@@ -546,20 +553,47 @@ impl Harness {
         self.settle()
     }
 
-    fn ack_tp(mut self, idx: usize) {
-        if self.clients[idx].pending_tp {
-            self.clients[idx].pending_tp = false
-            let (tx, ty, tz) = self.clients[idx].at
-            let tid = self.clients[idx].teleport_id
-            self.clients[idx].send(self.net, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
-            self.settle()
+    // A pong fences earlier packets in both directions without advancing the world.
+    fn fence(mut self, idx: usize) {
+        let token = self.clients[idx].pong + 1
+        var w = Writer.new()
+        w.i64(token)
+        self.send(idx, named_packet(String("ping_request"), w))
+        for _ in 0..200 {
+            if self.clients[idx].pong == token {
+                return
+            }
+            self.settle(5)
         }
+        panic("missing loopback pong {token}")
+    }
+
+    fn ack_tp(mut self, idx: usize) {
+        let tid = self.server.player_awaiting_teleport(self.clients[idx].name) else return
+        if not self.clients[idx].pending_tp or self.clients[idx].teleport_id != tid {
+            self.fence(idx)
+        }
+        check(self.clients[idx].pending_tp and self.clients[idx].teleport_id == tid, "missing teleport {tid}")
+        self.clients[idx].pending_tp = false
+        let (tx, ty, tz) = self.clients[idx].at
+        self.send(idx, make_packet(ServerboundAcceptTeleportation { teleport_id: tid, x: tx, y: ty, z: tz, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    }
+
+    // Receipt queues the action. Only the tick's block acknowledgement proves it ran.
+    fn action_tick(mut self, idx: usize, sequence: i32) {
+        self.fence(idx)
+        self.tick()
+        if self.clients[idx].block_ack != sequence {
+            self.fence(idx)
+        }
+        check(self.clients[idx].block_ack == sequence, "expected block ack {sequence}, got {self.clients[idx].block_ack}")
+        check(self.server.player_awaiting_teleport(self.clients[idx].name) == none, "teleport pending at block action {sequence}")
     }
 
     fn join(mut self, name: String) -> usize {
         let idx = self.clients.len()
         let conn = self.net.connect("127.0.0.1", self.port)!
-        self.clients.push(TestClient { conn: conn, codec: Codec.new(), state: State.Login })
+        self.clients.push(TestClient { name: name.copy(), conn: conn, codec: Codec.new(), state: State.Login })
         self.settle()
         self.send(idx, make_packet(ClientIntention { protocol_version: 778, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
         self.send(idx, make_packet(ServerboundHello { name: name.copy(), profile_id: Uuid.new(0, 0) }, State.Login))
@@ -635,7 +669,7 @@ fn test_piglin_lazy_movement(v: Vanilla) {
     // Summon piglin and break chest in the SAME tick before any entity tick initializes `movement`.
     _ = h.console(String("summon minecraft:piglin 4.5 -60 0.5 \{NoAI:1b,IsImmuneToZombification:1b,Tags:[\"pg_lazy\"]\}"))
     h.send(alice, make_packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 1u8, sequence: 1 }, State.Play))
-    h.tick()
+    h.action_tick(alice, 1)
     let broken = h.console(String("execute if block 2 -60 0 minecraft:air"))
     check(broken.contains("Test passed"), "chest should have been broken in survival: {broken}")
     let angry = h.console(String("data get entity @e[tag=pg_lazy,limit=1] Brain.memories.\"minecraft:angry_at\""))
@@ -669,7 +703,7 @@ fn run_loopback(v: Vanilla) {
     h.send(alice, make_packet(ServerboundMovePlayerPos { x: 1.3 - 5.0e-8, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
     h.send(alice, make_packet(ServerboundClientTickEnd {}, State.Play))
     h.send(alice, make_packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -61, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 10 }, State.Play))
-    h.tick()
+    h.action_tick(alice, 10)
     let placed_5e8 = h.console(String("execute if block 0 -60 0 minecraft:stone"))
     check(placed_5e8.contains("Test passed"), "placement with 5e-8 grazing overlap should succeed: {placed_5e8}")
 
@@ -677,7 +711,7 @@ fn run_loopback(v: Vanilla) {
     h.send(alice, make_packet(ServerboundMovePlayerPos { x: 1.3 - 2.0e-7, y: -60.0, z: 0.5, flags: 1u8 }, State.Play))
     h.send(alice, make_packet(ServerboundClientTickEnd {}, State.Play))
     h.send(alice, make_packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -61, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 11 }, State.Play))
-    h.tick()
+    h.action_tick(alice, 11)
     let blocked_2e7 = h.console(String("execute if block 0 -60 0 minecraft:air"))
     check(blocked_2e7.contains("Test passed"), "placement with 2e-7 overlap should be blocked: {blocked_2e7}")
     println("ok live_is_unobstructed_epsilon")
@@ -725,7 +759,7 @@ fn run_loopback(v: Vanilla) {
     _ = h.console(String("item replace entity Alice weapon.mainhand with minecraft:wither_skeleton_skull 1"))
     h.tick()
     h.send(alice, make_packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 7, y: -59, z: 6 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 12 }, State.Play))
-    h.tick()
+    h.action_tick(alice, 12)
     let cleared = h.console(String("execute if block 7 -58 6 minecraft:air"))
     check(cleared.contains("Test passed"), "wither spawn should have cleared final skull to air: {cleared}")
     let wither_spawned = h.console(String("execute if entity @e[type=minecraft:wither]"))
