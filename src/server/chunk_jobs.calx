@@ -56,7 +56,7 @@ import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode_cached, unpack_cut_into}
-import storage.regions.{ChunkRead, RegionStorage, StartsScan, read_root_cut, unpack_root}
+import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag, read_root_cut, unpack_root}
 import world.biome_palette.{BiomeContainer}
 import world.block_entity_updates.{pos_from_tag}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES, OCEAN_FLOOR, OCEAN_FLOOR_WG, Section, WORLD_SURFACE, WORLD_SURFACE_WG}
@@ -71,7 +71,8 @@ import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{read_structures, start_ids_read}
 import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_data, started_data}
-import worldgen.generator.{TerrainHook}
+import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
+import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
@@ -357,8 +358,9 @@ pub enum Done {
     /// the blocks it set through a `BulkSectionAccess` in the full chunks it read through an
     /// imposter, for the server to set in its own, as vanilla sets them in the live chunk
     /// (CAL-1185); and the block entities it changed the data of in those chunks, with the data
-    /// it left them, for the server to take in its own (CAL-1245).
-    Decorated(ChunkPos, List<PoiChange>, List<(i32, i32, i32, u32)>, List<(i32, i32, i32, Tag)>)
+    /// it left them, for the server to take in its own (CAL-1245). For eager replay,
+    /// whether the job's references were kept across an in-flight save.
+    Decorated(ChunkPos, List<PoiChange>, List<(i32, i32, i32, u32)>, List<(i32, i32, i32, Tag)>, bool?)
     /// The chunk the server holds decorated and no further as a decoration beside it changed it,
     /// which takes the place of what it holds (CAL-901).
     Redecorated(ChunkPos, SavedChunk)
@@ -372,6 +374,12 @@ pub enum Done {
     /// `Scheduler.refs_saved_staged`, which the server records for a replay's generator to read
     /// them back at the same point (CAL-1357).
     RefsSaved(ChunkPos, u8)
+    /// The scheduler released the references kept across an in-flight save.
+    RefsDropped(ChunkPos)
+    /// What a terrain call the provider's hooked into came to for the chunk, as
+    /// `worldgen.terrain_tape` writes it, which the server records ahead of the chunk, for a
+    /// replay's generator to make it so (CAL-1689). Only a recording server's workers send it.
+    Terrain(ChunkPos, List<u8>)
     /// What a worker logged as a panic was contained, where nothing else carries it (CAL-1046).
     Logged(Entry)
     /// The chunk the server handed to be saved, which panicked as it was encoded, so it wasn't
@@ -3056,6 +3064,21 @@ fn references_in(structures: Tag) -> Tag? {
     return some(t.copy())
 }
 
+// A look that replaces an unused terrain record must carry the terrain, but not the
+// references the generator ignores on its own park. Only change the log's copy: a new
+// server reading the same save really does read its references back (CAL-1334).
+fn parked_look(pos: ChunkPos, stored: mut Stored) {
+    var lines = List<Entry>()
+    let ok(some(Tag.Compound(fields))) = unpack_root(pos, stored, mut lines) else return
+    var root = fields
+    if let Tag.Compound(structures) = mut root.find("structures") {
+        _ = structures.remove("References")
+    }
+    let bytes = encode_tag(Tag.Compound(root), Compression.Deflate)
+    let length = i64.wrap(bytes.len())
+    stored = Stored { sectors: bytes, length: length, external: External.None }
+}
+
 /// The chunk at `pos`, which the server holds whole, with `rest`, as its region file holds it:
 /// with `light`, the engine's, as a packet has it, its light on where `light_on` (CAL-855), or as
 /// the generator finished it, unlit, if it's `none`, saved at the game time `last_update` with
@@ -3174,6 +3197,7 @@ enum GenIn {
     LoadStarts(StartsAsk)
     // The biome source's biomes at some quarts (CAL-167).
     Sample(SampleAsk)
+    Terrain(i32, i32, List<u8>)
     Made(u32, Made, u64)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     Written(List<i64>, List<Entry>)
@@ -3758,6 +3782,8 @@ struct GenState {
     // and the chunks looked at (CAL-114).
     record_looks: bool = false
     looked: Map<i64, bool> = Map<i64, bool>()
+    terrain: PendingTerrain = PendingTerrain {}
+    record_terrain: bool = false
 }
 
 // How often the stage times are written while the workers are busy: every second.
@@ -3862,7 +3888,7 @@ impl Task for GenThread {
                         next = unsafe { inbox.wait_for(SETTLE_NANOS - quiet) }
                     }
                     if next == none {
-                        settle(mut s)
+                        settle(mut s, mut out)
                         s.settled = true
                         write_stages(mut s)
                     }
@@ -4046,6 +4072,7 @@ impl GenOut {
                     reply.send(none_there)
                 }
             },
+            GenIn.Terrain(x, z, bytes) => s.terrain.made(x, z, bytes),
             GenIn.Made(epoch, made, nanos) => {
                 let stage = stage_of(made)
                 s.stage_nanos[stage] += nanos
@@ -4057,6 +4084,7 @@ impl GenOut {
                     if let g = s.sched.take() {
                         var sched = g
                         sched.take(made)
+                        self.refs_dropped(s.record_terrain, mut sched)
                         while let (x, z) = sched.unavailable.pop() {
                             let key = chunk_key(x, z)
                             s.sched_active.remove(key)
@@ -4084,13 +4112,17 @@ impl GenOut {
                         // interest it changed (CAL-960).
                         if not sched.decorations.is_empty() {
                             for i in 0..sched.decorations.len() {
-                                let (dx, dz) = sched.decorations[i]
+                                let (dx, dz, kept) = sched.decorations[i]
+                                var records = s.terrain.decorating(dx, dz)
+                                while let (x, z, bytes) = records.pop() {
+                                    self.done.send(Done.Terrain(ChunkPos { x: x, z: z }, bytes))
+                                }
                                 let changes = if i < sched.decoration_pois.len() { sched.decoration_pois[i].copy() } else { List<PoiChange>() }
                                 // And the blocks it set in full chunks (CAL-1185).
                                 let sets = if i < sched.decoration_sets.len() { sched.decoration_sets[i].copy() } else { List<(i32, i32, i32, u32)>() }
                                 // And the block entities it changed in full chunks (CAL-1245).
                                 let data = if i < sched.decoration_data.len() { sched.decoration_data[i].copy() } else { List<(i32, i32, i32, Tag)>() }
-                                self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }, changes, sets, data))
+                                self.done.send(Done.Decorated(ChunkPos { x: dx, z: dz }, changes, sets, data, if s.record_terrain { kept } else { none }))
                             }
                             sched.decorations.clear()
                             sched.decoration_pois.clear()
@@ -4205,6 +4237,7 @@ impl GenOut {
                 // so the server logs it as it's handed the look and a replay's as it takes the look
                 // in, and not with whichever chunk's handed back next (CAL-1262).
                 var lines = List<Entry>()
+                var look_read = read
                 if let g = s.sched.take() {
                     var sched = g
                     let before = sched.problems.len()
@@ -4217,9 +4250,15 @@ impl GenOut {
                     if is_full {
                         _ = s.own_terrain.remove(pk)
                         _ = s.own_parked.remove(pk)
+                    } else if s.own_parked.contains(pk) {
+                        if recorded and s.own_terrain.contains(pk) and refs != none {
+                            if let stored = mut look_read {
+                                parked_look(ChunkPos { x: x, z: z }, mut stored)
+                            }
+                        }
                     } else {
                         // Not one this run's generator parked, carried on as from memory (CAL-1334).
-                        sched.saved_refs(x, z, if s.own_parked.contains(pk) { none } else { refs })
+                        sched.saved_refs(x, z, refs)
                     }
                     if recorded {
                         for i in before..sched.problems.len() {
@@ -4230,7 +4269,7 @@ impl GenOut {
                     s.sched = some(sched)
                 }
                 if recorded {
-                    self.done.send(Done.Look(ChunkPos { x: x, z: z }, read, lines))
+                    self.done.send(Done.Look(ChunkPos { x: x, z: z }, look_read, lines))
                     self.waker.wake()
                 }
             },
@@ -4397,11 +4436,12 @@ impl GenOut {
                     sched.flush_finishing()
                     _ = self.hand_snapshots(mut s, mut sched)
                     _ = park(mut s, mut sched)
+                    self.refs_dropped(s.record_terrain, mut sched)
                     self.drained(mut s)
                     progressed = true
                 }
             } else {
-                sched = renewed(mut s, sched)
+                sched = renewed(mut s, sched, mut self)
                 s.renew_due = false
                 progressed = true
             }
@@ -4766,8 +4806,22 @@ impl GenOut {
             var sched = g
             sched.unwant(pos.x, pos.z)
             sched.unwant_decorated(pos.x, pos.z)
+            self.refs_dropped(s.record_terrain, mut sched)
             s.sched = some(sched)
         }
+    }
+
+    // Withdrawals can be fenced behind workers or leave a finish running.
+    // Send cache changes at the scheduler operation, not at the withdrawal.
+    fn refs_dropped(mut self, record: bool, sched: mut Scheduler) {
+        if sched.refs_dropped.is_empty() { return }
+        if record {
+            for (x, z) in sched.refs_dropped {
+                self.done.send(Done.RefsDropped(ChunkPos { x: x, z: z }))
+            }
+            self.waker.wake()
+        }
+        sched.refs_dropped.clear()
     }
 
     // The chunk at `pos` saved with its references as its holder let it go, `GenIn.RefsSaved`
@@ -4996,9 +5050,10 @@ impl GenOut {
 // is saved, to carry on from (CAL-114), and the new one knows each chunk finished and not yet
 // written as full, and decorates the terrain this run saved by rank, as the old one would have,
 // so what it makes is what the old one would have.
-fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
+fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     var parting = old
     let held = park(mut s, mut parting)
+    out.refs_dropped(s.record_terrain, mut parting)
     for p in parting.problems {
         s.lines.push(p.copy().on(gen_thread()))
     }
@@ -5083,6 +5138,7 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
 // busy while freed goes back to the system: what's free now, and the next time what's been freed
 // since, as the workers let go of their copies (CLX-114, D226).
 fn init_gen_state(s: mut GenState, setup: own GenSetup, shared_templates: own Sender<TemplateAsk>?, to_inbox: own Sender<GenIn>) {
+    s.record_terrain = s.record_looks and setup.terrain_hook != none
     match setup_data(setup, mut s.lines) {
         ok(zip) => {
             match Worker.new(zip, setup) {
@@ -5142,13 +5198,13 @@ fn ensure_gen_workers(s: mut GenState, want: usize) {
     s.workers_spawned = spawned
 }
 
-fn settle(s: mut GenState) {
+fn settle(s: mut GenState, out: mut GenOut) {
     if not s.asked.is_empty() or s.spawn != none or s.spawn_wanted or not s.protos.is_empty() or not s.protos_now.is_empty() {
         return
     }
     if let g = s.sched.take() {
         if g.holds_any() and g.chunk_jobs_out() == 0 {
-            s.sched = some(renewed(mut s, g))
+            s.sched = some(renewed(mut s, g, mut out))
             forget(mut s)
         } else {
             s.sched = some(g)
@@ -5194,6 +5250,9 @@ fn park(s: mut GenState, sched: mut Scheduler) -> List<Parked> {
             _ = s.own_terrain.remove(key)
         } else {
             s.own_terrain.insert(key, true)
+            if s.terrain.parked(p.x, p.z) {
+                _ = s.looked.remove(key)
+            }
         }
         s.parking.insert(key, true)
         s.own_parked.insert(key, true)
@@ -5322,6 +5381,34 @@ impl ChunkGate {
     }
 }
 
+// Hand the result to the scheduler before the worker returns its terrain job. It only goes
+// into the log if a decoration consumes it, even if the original request was withdrawn.
+struct TerrainRecorder {
+    inner: Shared<TerrainHook>
+    inbox: Shared<Receiver<GenIn>>
+}
+
+impl TerrainProvider for TerrainRecorder {
+    fn capacity(self) -> bool { return self.inner.value.capacity() }
+    fn queue(self, joining: bool) { self.inner.value.queue(joining) }
+    fn batch(self, opening: bool) { self.inner.value.batch(opening) }
+    fn draining(self) -> bool { return self.inner.value.draining() }
+    fn active(self) -> bool { return true }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
+        let before = biome_snapshot(chunk)
+        let result = if self.inner.value.active() { self.inner.value.dispatch(x, z, states, mut chunk) } else { TerrainResult.Vanilla }
+        let id: String? = match result {
+            TerrainResult.Unavailable => return TerrainResult.Unavailable,
+            TerrainResult.Vanilla => none,
+            TerrainResult.Replaced(name) => some(name.copy()),
+        }
+        var back = self.inbox.value.sender()
+        back.send(GenIn.Terrain(x, z, encode_terrain(id, before, chunk)))
+        return result
+    }
+}
+
 // A level dispatch (or the spawn search) owns a wave. Withdrawals arrive
 // only after the generator's worker fence.
 @handle
@@ -5392,9 +5479,13 @@ pub struct ChunkJobs {
 impl ChunkJobs {
     /// Only the asynchronous generator gets the provider. Never install it on
     /// the level's synchronous generator for lookups and placement.
-    pub fn bind_terrain(mut self, hook: own Shared<TerrainHook>) {
-        if let setup = mut self.gen { setup.terrain_hook = some(hook.copy()) }
-        self.terrain = some(hook)
+    /// Recording, `record`, a chunk's terrain is handed back just before the first decoration
+    /// that uses it (CAL-1689).
+    pub fn bind_terrain(mut self, hook: own Shared<TerrainHook>, record: bool = false) {
+        let bound = if record { TerrainHook.new(TerrainRecorder { inner: hook, inbox: Shared(self.gen_inbox.share()) }) } else { hook }
+        if record { self.hand_back_looks() }
+        if let setup = mut self.gen { setup.terrain_hook = some(bound.copy()) }
+        self.terrain = some(bound)
     }
 
     fn begin_wave(mut self) {
@@ -5817,10 +5908,12 @@ impl ChunkJobs {
                 Done.Spawn(_, _) | Done.SpawnUnavailable => self.spawn_away -= 1,
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _, _) => {},
-                Done.Decorated(_, _, _, _) => {},
+                Done.Decorated(_, _, _, _, _) => {},
                 Done.Redecorated(_, _) => {},
                 Done.Drained => {},
                 Done.RefsSaved(_, _) => {},
+                Done.RefsDropped(_) => {},
+                Done.Terrain(_, _) => {},
                 Done.Logged(_) => {},
                 Done.NotSaved(_) => {},
                 Done.Blended(_, _) => {},

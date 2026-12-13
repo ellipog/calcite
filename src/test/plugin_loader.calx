@@ -2546,6 +2546,91 @@ fn terrain_plans(settings: Settings, states: BlockStates) {
     host.shutdown()
 }
 
+// How many fault notices there are, and how many of those disabled their plugin.
+fn fault_notices(notices: List<Notice>) -> (i32, i32) {
+    var faults = 0
+    var disabled = 0
+    for notice in notices {
+        if let Notice.Faulted(f) = notice {
+            faults += 1
+            if f.disabled { disabled += 1 }
+        }
+    }
+    return (faults, disabled)
+}
+
+// `terrain_plans`' ordinary trip, recorded and replayed. Recording, an ordinary callback's fault
+// that crosses the threshold while a terrain batch is open waits for the batch's settlement, as
+// live: nothing is revoked in the batch, so the worker calls on either side of the crossing are
+// the same provider's, and nothing is disabled before the settlement the input log keeps. The
+// replay, whose worker calls come from the log, makes the same ordinary calls and disables at
+// that settlement too, with the same notices and counts. Run alone by
+// CALCITE_TERRAIN_CASE=recorded_ordinary_trip.
+fn recorded_ordinary_trip(settings: Settings, states: BlockStates) {
+    let info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+    var recording = settings.copy()
+    recording.cache = "{settings.cache}_recorded"
+    recording.terrain_inputs = true
+    var host = terrain_host(recording)
+    let hook = host.terrain_hook(0, 3, 0, -17, -32, 32)!
+    _ = host.take_notices()
+    let provider = host.worldgen_provider(info)!
+    let owner = usize(provider.index())
+    hook.value.batch(true)
+    // Past x 12 the winner writes 1 at the section's first block, its runner-up 2.
+    var before = Chunk.new(states, -32, 2, 0)
+    check(hook.value.replace(13, 0, states, mut before) and before.block(0, -32, 0) == 1, "recorded worker call before the crossing")
+    for _ in 0..2 {
+        var chunk = Chunk.new(states, -32, 2, 0)
+        check(host.worldgen_stage(some(provider), info, states, mut chunk) == STATUS_BAD_ARGUMENT, "recorded ordinary fault")
+    }
+    let closed = host.plugins[owner].guard.stages!.disabled()
+    check(host.plugins[owner].enabled and not host.plugins[owner].guard.disabled and not closed, "recorded ordinary fault revoked the provider mid-batch: guard disabled {host.plugins[owner].guard.disabled}, account closed {closed}")
+    let open = host.settle_terrain()
+    check(host.apply_terrain(open.copy(), false) == none and host.plugins[owner].enabled, "tick settled an open batch")
+    var after = Chunk.new(states, -32, 2, 0)
+    let replaced = hook.value.replace(14, 0, states, mut after)
+    check(replaced and after.block(0, -32, 0) == 1, "recorded worker call after the crossing: replaced {replaced}, marker {after.block(0, -32, 0)}")
+    hook.value.batch(false)
+    host.new_tick()
+    check(host.plugins[owner].enabled, "recorded ordinary trip disabled before its settlement")
+    let settled = host.settle_terrain()
+    let problem = host.apply_terrain(settled.copy(), false)
+    check(problem == none, "recorded settlement: {problem ?? String()}")
+    let (faults, disabled) = fault_notices(host.take_notices())
+    check(not host.plugins[owner].enabled and faults == 2 and disabled == 1, "recorded ordinary trip not settled exactly once: {faults} faults, {disabled} disabling")
+    let promoted = host.worldgen_provider(info)!
+    check(promoted.raw != provider.raw, "recording did not promote the next provider")
+    let calls = host.plugins[owner].guard.calls
+    let counted = host.plugins[owner].guard.faults
+    host.shutdown()
+
+    var replaying = settings.copy()
+    replaying.cache = "{settings.cache}_replayed"
+    replaying.terrain_inputs = true
+    replaying.replays = true
+    var back = terrain_host(replaying)
+    check(back.replay_terrain(0, 3, 0, -17, -32, 32) != none, "replay reserved no provider")
+    _ = back.take_notices()
+    let again = back.worldgen_provider(info)!
+    check(usize(again.index()) == owner, "replay selected another provider")
+    for _ in 0..2 {
+        var chunk = Chunk.new(states, -32, 2, 0)
+        check(back.worldgen_stage(some(again), info, states, mut chunk) == STATUS_BAD_ARGUMENT, "replayed ordinary fault")
+    }
+    back.new_tick()
+    check(back.apply_terrain(open, true) == none, "replay refused the open batch")
+    check(back.plugins[owner].enabled and not back.plugins[owner].guard.disabled, "replayed ordinary trip disabled before the recorded settlement")
+    let refused = back.apply_terrain(settled, true)
+    check(refused == none, "replayed settlement: {refused ?? String()}")
+    let (replayed_faults, replayed_disabled) = fault_notices(back.take_notices())
+    check(back.worldgen_provider(info)!.raw == promoted.raw, "replay promoted a different provider")
+    let replayed_calls = back.plugins[owner].guard.calls
+    let replayed_counted = back.plugins[owner].guard.faults
+    check(not back.plugins[owner].enabled and replayed_faults == faults and replayed_disabled == disabled and replayed_calls == calls and replayed_counted == counted, "replayed ordinary trip: {replayed_faults} faults, {replayed_disabled} disabling, {replayed_calls} calls, {replayed_counted} counted; recorded {faults}, {disabled}, {calls}, {counted}")
+    back.shutdown()
+}
+
 fn sdk_terrain(host: mut PluginHost, states: BlockStates, info: StageInfo) {
     var end = info
     end.world = terrain_world(2)
@@ -2592,6 +2677,60 @@ fn unload(_ctx: u64) -> i32 {
     panic("unload failed")
 }
 "#
+
+// After the last settlement, terrain trips in an ordinary callback and alpine in on_unload.
+// Only the recording has an outstanding worker fault. It must not enter either guard's totals.
+fn recorded_shutdown(settings: Settings, states: BlockStates) {
+    var taped = settings.copy()
+    taped.dir = "{settings.dir}_shutdown"
+    copy_dir_all(settings.dir.copy(), taped.dir.copy())!
+    append_text(join(taped.dir.copy(), "alpine/alpine.calx"), String(FAIL_UNLOAD))!
+    taped.terrain_inputs = true
+    for replaying in [false, true] {
+        taped.cache = "{settings.cache}_shutdown_{replaying}"
+        taped.replays = replaying
+        var host = terrain_host(taped)
+        let info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+        var moon = info
+        moon.world = terrain_world(1)
+        let terrain = host.worldgen_provider(info)!
+        let alpine = host.worldgen_provider(moon)!
+        check(terrain.index() == 0 and alpine.index() == 1, "selected shutdown providers")
+        if replaying {
+            check(host.replay_terrain(0, 3, 0, -17, -32, 32) != none, "no replay shutdown providers")
+        } else {
+            let hook = host.terrain_hook(0, 3, 0, -17, -32, 32)!
+            var worker = Chunk.new(states, -32, 2, 0)
+            check(not hook.value.replace(0, 0, states, mut worker), "unrecorded worker fault")
+        }
+        _ = host.take_notices()
+        let first = host.plugins[0].guard.calls
+        let second = host.plugins[1].guard.calls
+        var chunk = Chunk.new(states, -32, 2, 0)
+        check(host.worldgen_stage(some(alpine), moon, states, mut chunk) == STATUS_BAD_ARGUMENT, "first alpine fault")
+        check(host.worldgen_stage(some(terrain), info, states, mut chunk) == STATUS_BAD_ARGUMENT, "first terrain fault")
+        check(fault_notices(host.take_notices()) == (2, 0), "first owner faults")
+        check(host.worldgen_stage(some(terrain), info, states, mut chunk) == STATUS_BAD_ARGUMENT, "ordinary shutdown trip")
+        host.prepare_unload()
+        check(host.take_notices().is_empty() and not host.plugins[0].guard.disabled and not host.plugins[1].guard.disabled, "reversible preparation settled a trip")
+        host.shutdown()
+        let notices = host.take_notices()
+        check(fault_notices(notices) == (2, 2), "lost shutdown trips (replay {replaying}): {notices}")
+        var ordinary = false
+        var unload = false
+        for n in notices {
+            if let Notice.Faulted(f) = n {
+                check(f.count == 2 and not f.deferred, "wrong final fault: {f}")
+                if f.plugin == "terrain" and f.handler == "worldgen.stage" and f.kind == FaultKind.Failed { ordinary = true }
+                if f.plugin == "alpine" and f.handler == "on_unload" and f.kind == FaultKind.Panicked { unload = true }
+            }
+        }
+        check(ordinary and unload, "wrong shutdown handlers: {notices}")
+        check(host.plugins[0].guard.calls == first + 2 and host.plugins[1].guard.calls == second + 2 and host.plugins[0].guard.faults == 2 and host.plugins[1].guard.faults == 2, "shutdown recounted an owner or settled an unrecorded worker")
+        host.shutdown()
+        check(host.take_notices().is_empty(), "duplicate shutdown notices")
+    }
+}
 
 fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, info: StageInfo) {
     append_text(join(settings.dir.copy(), "alpine/alpine.calx"), String(FAIL_UNLOAD))!
@@ -2770,7 +2909,17 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
 "#), providers: true)
     let settings = Settings { dir: dir.copy(), calx: calx.copy(), cache: join(scratch.copy(), "worker_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain", "alpine"], features: 1 | (1u64 << FEATURE_WORLDGEN), fault_limit: 2 }
     let states = BlockStates.new([1], [1], 1)
+    if let chosen = variable("CALCITE_TERRAIN_CASE") {
+        match chosen {
+            "recorded_shutdown" => recorded_shutdown(settings, states),
+            "recorded_ordinary_trip" => recorded_ordinary_trip(settings, states),
+            _ => panic("no plugin_loader terrain case {chosen}: recorded_shutdown or recorded_ordinary_trip"),
+        }
+        return
+    }
     terrain_plans(settings, states)
+    recorded_ordinary_trip(settings, states)
+    recorded_shutdown(settings, states)
     var host = terrain_host(settings)
     let info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
     let claim = host.worldgen_provider(info)!
@@ -3257,6 +3406,14 @@ fn end_to_end(calx: String, root: String, scratch: String) -> String {
 }
 
 pub fn main() {
+    // One terrain case alone, in a process of its own, as libraries stay mapped until exit.
+    if variable("CALCITE_TERRAIN_CASE") != none and variable("CALCITE_TEST_NATIVE_DIR") == none {
+        let scratch = temp_dir()!
+        worker_worldgen(calx_path()!, repo_root(), scratch.copy())
+        remove_dir_all(scratch)!
+        println("ok")
+        return
+    }
     if let dir = variable("CALCITE_TEST_NATIVE_DIR") {
         let demo = end_to_end(calx_path()!, repo_root(), dir)
         heap_exhaustion(dir, demo)

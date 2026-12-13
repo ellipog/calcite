@@ -12,6 +12,7 @@ import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.services.{Randoms, mix}
+import plugin.source_compiler.{Request, calx_version, compile}
 import random.any.{AnyRandom}
 import registry.registries.{Registries}
 import rig.nbt.{load_language}
@@ -27,8 +28,9 @@ import server.play.{World, block_states}
 import server.properties.{ServerProperties}
 import server.status.{ServerStatus}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, list, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.fs.{absolute, copy, copy_dir_all, is_dir, is_file, list, make_dir_all, read_text, remove_dir_all, set_mode, temp_dir, write, write_text}
 import std.net.{Event, Net}
+import std.path.{join}
 import std.plugin.{Heap, memory}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
@@ -49,11 +51,15 @@ import world.pos.{BlockPos, ChunkPos}
 import worldgen.biome_manager.{Zoom}
 import worldgen.density.{data_json}
 import worldgen.flat_gen.{FlatGen}
-import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, Worker}
+import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult, Worker}
 import worldgen.region.{Region}
 import worldgen.scheduler.{Saved, scheduler_for}
 import worldgen.terrain.{air_filled}
+import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 
+// The dimension type it's given goes in the second block, as two more than its ID, so the source
+// doesn't depend on the registries and release builds can make it without the server jar. From
+// granite on, surface rules leave the block alone, where stone would become grass.
 const PROVIDER: str = #"
 import calcite.abi
 import std.bytes.{i32_le}
@@ -74,7 +80,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     var stage = List<u8>()
     var seed = 0u64
     if abi.worldgen_stage(ctx, mut stage) != 40 or abi.worldgen_seed(ctx, mut seed) != 0 { return -1 }
-    if i32_le(stage, 8) != TYPE_ID or i32_le(stage, 32) != 2 { return -1 }
+    if i32_le(stage, 32) != 2 { return -1 }
     let x = i32_le(stage, 16)
     let z = i32_le(stage, 20)
     let world = i32_le(stage, 0)
@@ -85,6 +91,7 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     var data = List<u8>()
     if abi.worldgen_section_read(ctx, 19, mut data) != 16648 { return -1 }
     data[0] = 2
+    data[4] = u8.wrap(2 + i32_le(stage, 8))
     data[64 + usize.wrap(seed & 15) * 4] = 2
     if world == 2 and z == 0 and (x == 0 or x == 8) {
         var first = 0u64
@@ -111,12 +118,122 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
+// Stands in for calx on a release worker, which has no compiler: it says the version of the calx
+// that built the fixtures, which a host hashes with each source plugin to find its build, and
+// builds nothing, so a source the fixtures don't hold fails to load.
+const STANDIN: str = ##"
+import std.env.{args}
+import std.process.{exit}
+
+fn main() {
+    let given = args()
+    if given.len() == 1 and given[0] == "--version" {
+        println(#"VERSION"#)
+        return
+    }
+    eprintln("this stands in for calx, and the terrain fixtures hold no build of this source")
+    exit(1)
+}
+"##
+
+/// The calx a terrain test's hosts build their providers with, and on a release worker the
+/// fixtures' builds they start with.
+pub struct Builds {
+    pub calx: String
+    /// The fixtures' build cache, or empty where the hosts build their own.
+    pub cache: String = String()
+}
+
+impl Builds {
+    /// `path` for a host's own cache, holding the fixtures' builds where there are any.
+    pub fn cache_at(self, path: own String) -> String {
+        if not self.cache.is_empty() {
+            copy_dir_all(self.cache.copy(), path.copy())!
+        }
+        return path
+    }
+}
+
+fn standin_name() -> String {
+    return if os() == "windows" { String("calx.exe") } else { String("calx") }
+}
+
+/// Builds `providers` as a host builds source plugins, into the cache in `root`, beside the
+/// stand-in for calx, with `dir` to work in.
+pub fn publish(root: String, dir: String, calx: String, providers: List<(str, String)>) {
+    copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
+    let version = calx_version(calx.copy()) ?? panic("{calx} doesn't run")
+    for (id, source) in providers {
+        provider(dir, id, source)
+        let request = Request {
+            id: String(id), dir: "{dir}/plugins/{id}", main: "{id}.calx", trusted: false, trusted_source: true,
+            calx: calx.copy(), calx_version: version.copy(), sdk: "{dir}/plugins/sdk", cache: "{root}/cache",
+        }
+        match compile(request) {
+            ok(_) => {},
+            err(e) => panic("{id} didn't build: {e}"),
+        }
+    }
+    make_dir_all("{dir}/standin")!
+    write_text("{dir}/standin/calx.calx", String(STANDIN).replace("VERSION", version))!
+    let out = join(root.copy(), standin_name())
+    let built = Command.new(calx.copy()).args(["build", "--release", "calx.calx", "-o", out]).dir("{dir}/standin").output()!
+    assert(built.status.success(), "the stand-in for calx didn't build: {built.text()}{built.error_text()}")
+}
+
+/// Runs `test` in a child, which builds its native terrain providers with calx or, on a release
+/// worker, which has no compiler, takes them from the fixtures in CALCITE_TERRAIN_FIXTURES. With
+/// CALCITE_BUILD_TERRAIN_FIXTURES the child builds those fixtures and runs nothing.
+pub fn run_child(test: str) {
+    let dir = temp_dir()!
+    var child = Command.new(current_exe()).arg(test).env("CALCITE_TERRAIN_DIR", join(dir.copy(), "work"))
+    if let root = variable("CALCITE_TERRAIN_FIXTURES") {
+        let fixtures = join(absolute(root)!, test)
+        let standin = join(fixtures.copy(), standin_name())
+        let cache = join(fixtures.copy(), "cache")
+        assert(is_file(standin.copy()) and is_dir(cache.copy()), "{test}: no terrain fixtures in {fixtures}")
+        // Artifacts lose the bit that lets the stand-in run.
+        let calx = join(dir.copy(), standin_name())
+        copy(standin, calx.copy())!
+        set_mode(calx.copy(), 0o755)!
+        child = child.env("CALCITE_TERRAIN_CALX", calx).env("CALCITE_TERRAIN_CACHE", cache)
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("{test} builds native terrain providers with calx, or takes them from CALCITE_TERRAIN_FIXTURES")
+        child = child.env("CALCITE_TERRAIN_CALX", calx)
+        if let root = variable("CALCITE_BUILD_TERRAIN_FIXTURES") {
+            child = child.env("CALCITE_TERRAIN_PUBLISH", join(absolute(root)!, test))
+        }
+    }
+    // Plugins build with calx's own compiler, not a CI wrapper.
+    let run = child.env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(run.status.success(), "{run.text()}{run.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+/// Whether this is a test's child, which `run_child` started.
+pub fn in_child() -> bool {
+    return variable("CALCITE_TERRAIN_DIR") != none
+}
+
+/// In a test's child: its directory and builds, or none once it has published the fixtures it was
+/// asked to.
+pub fn child_builds(providers: List<(str, String)>) -> (String, Builds)? {
+    let dir = variable("CALCITE_TERRAIN_DIR") ?? panic("not a terrain test's child")
+    let calx = variable("CALCITE_TERRAIN_CALX") ?? panic("no calx for the child")
+    if let root = variable("CALCITE_TERRAIN_PUBLISH") {
+        publish(root, dir, calx, providers)
+        return none
+    }
+    return some((dir, Builds { calx: calx, cache: variable("CALCITE_TERRAIN_CACHE") ?? String() }))
+}
+
 // One custom block of 167 * 166 states, numbered after vanilla's 37840, so
 // its states run past 65536. Every chunk gets a stone floor at Y=-64. At
 // (0,0), world 0 puts the block's first state on the snow fill layer at
 // Y=-62 and 65535 below it, world 1 puts granite there, and world 2 writes ID 65536 into section
 // -3 before a valid write of 65535 into section -4.
-const CUSTOM_PROVIDER: str = #"
+pub const CUSTOM_PROVIDER: str = #"
 import calcite.abi
 import std.bytes.{i32_le}
 import std.registration
@@ -250,7 +367,7 @@ impl TerrainProvider for Ordered {
     fn draining(self) -> bool { return self.inner.value.draining() }
     fn active(self) -> bool { return true }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool? {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
         if z == 0 and x == 0 and self.reverse {
             var rx = self.committed.value.share()
             let keep = rx.sender()
@@ -259,16 +376,20 @@ impl TerrainProvider for Ordered {
             assert(unsafe { rx.wait_for(30000000000u64) } == some(true), "missing release")
             _ = keep
         }
-        let ok_call = self.inner.value.replace(x, z, states, mut chunk)
+        let result = self.inner.value.dispatch(x, z, states, mut chunk)
         if z == 0 and x == 0 and not self.reverse {
             var signal = self.ready.value.sender()
             signal.send(true)
         }
         if z == 0 and x == 8 and self.reverse and not self.owner_gate {
             var signal = self.committed.value.sender()
-            signal.send(ok_call != self.expect_failure)
+            signal.send(match result {
+                TerrainResult.Replaced(_) => not self.expect_failure,
+                TerrainResult.Vanilla => self.expect_failure,
+                TerrainResult.Unavailable => false,
+            })
         }
-        return some(ok_call)
+        return result
     }
 }
 
@@ -311,10 +432,10 @@ fn close_level(level: mut Level, net: Net) {
 
 // In the serial case the owner polls after the fault, in the parallel case
 // before it. X=8 and X=16 belong to the next dispatch in both cases.
-fn level_batches(dir: String, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32, spawn: bool) {
+fn level_batches(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32, spawn: bool) {
     var both = settings.copy()
     let path = "{dir}/level-{workers}-{spawn}"
-    both.cache = "{path}/cache"
+    both.cache = builds.cache_at("{path}/cache")
     both.trusted_source.push("valley")
     both.fault_limit = 1
     var host = terrain_host(both, regs)
@@ -371,10 +492,10 @@ fn level_batches(dir: String, setup: GenSetup, ctx: ChunkContext, settings: Sett
     host.shutdown()
 }
 
-fn shared_levels(dir: String, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32) {
+fn shared_levels(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32) {
     var both = settings.copy()
     let path = "{dir}/fair-{workers}"
-    both.cache = "{path}/cache"
+    both.cache = builds.cache_at("{path}/cache")
     both.trusted_source.push("valley")
     both.fault_limit = 1
     var host = terrain_host(both, regs)
@@ -456,11 +577,11 @@ fn shared_levels(dir: String, setup: GenSetup, ctx: ChunkContext, settings: Sett
     host.shutdown()
 }
 
-fn promotion(dir: String, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32, early: bool) -> List<Chunk> {
+fn promotion(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settings: Settings, regs: Shared<Registries>, type_id: i32, workers: i32, early: bool) -> List<Chunk> {
     var both = settings.copy()
     let path = "{dir}/promotion-{workers}-{early}"
     make_dir_all(path.copy())!
-    both.cache = "{path}/cache"
+    both.cache = builds.cache_at("{path}/cache")
     both.trusted_source.push("valley")
     both.fault_limit = 1
     var host = terrain_host(both, regs)
@@ -532,6 +653,10 @@ fn promotion(dir: String, setup: GenSetup, ctx: ChunkContext, settings: Settings
 }
 
 fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool = false) -> Map<i32, Chunk> {
+    return finish_with_terrain(net, mut jobs, count, saved, keep, none)
+}
+
+fn finish_with_terrain(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool, recording: (TerrainTape, ChunkContext)?) -> Map<i32, Chunk> {
     var events = List<Event>()
     let start = unsafe { Instant.now() }
     var result = Map<i32, Chunk>()
@@ -542,6 +667,11 @@ fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool = f
         var pending = jobs.take_done()
         while let done = pending.pop_first() {
             match done {
+                Done.Terrain(pos, bytes) => {
+                    if let (tape, ctx) = recording {
+                        if let why = tape.take_in(pos.x, pos.z, bytes, ctx.table, usize.wrap(ctx.sections), ["ridge"]) { panic(why) }
+                    }
+                },
                 Done.Chunk(pos, _, _, _, loaded) => {
                     let Loaded.Saved(s) = loaded else panic("generator returned no chunk at {pos.x}")
                     result.insert(pos.x, s.chunk.value.copy())
@@ -618,9 +748,9 @@ fn random_stages(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     }
 }
 
-fn mixed(dir: String, setup: GenSetup, ctx: ChunkContext, settings: own Settings, regs: Shared<Registries>, type_id: i32, workers: i32) -> List<Chunk> {
+fn mixed(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settings: own Settings, regs: Shared<Registries>, type_id: i32, workers: i32) -> List<Chunk> {
     var both = settings
-    both.cache = "{dir}/both-{workers}"
+    both.cache = builds.cache_at("{dir}/both-{workers}")
     both.trusted_source.push("valley")
     both.fault_limit = 1
     var host = terrain_host(both, regs)
@@ -676,7 +806,8 @@ fn mixed(dir: String, setup: GenSetup, ctx: ChunkContext, settings: own Settings
     return chunks
 }
 
-fn provider(dir: String, id: str, source: String) {
+/// A source plugin `id` in `dir`'s plugins folder, a terrain provider with `source`.
+pub fn provider(dir: String, id: str, source: String) {
     let folder = "{dir}/plugins/{id}"
     make_dir_all(folder.copy())!
     // Fixture builds and runtime loads hash the same manifest.
@@ -700,7 +831,7 @@ impl TerrainProvider for Blocked {
     fn draining(self) -> bool { return self.inner.value.draining() }
     fn active(self) -> bool { return true }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool? {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
         var hold = self.hold.value.share()
         if hold.next() != none {
             var signal = self.ready.value.sender()
@@ -708,7 +839,7 @@ impl TerrainProvider for Blocked {
             var release = self.release.value.share()
             assert(unsafe { release.wait_for(30000000000u64) } == some(true), "callback stranded")
         }
-        return some(self.inner.value.replace(x, z, states, mut chunk))
+        return self.inner.value.dispatch(x, z, states, mut chunk)
     }
 }
 
@@ -1225,7 +1356,9 @@ fn withdraw_batch(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plu
     _ = finish(net, mut jobs, 0, false)
 }
 
-fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own PluginHost, live: bool) {
+// The uniform flat world's server on `link` with `host`'s plugins, its spawn searched as the world
+// opens, and the Overworld's chunk context. A replay opens no folders, as a replay has none.
+fn flat_open(dir: String, setup: GenSetup, regs: Shared<Registries>, link: own Link, host: own PluginHost) -> (Network, ChunkContext) {
     let lang = load_language()!
     let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!), regs.value)!
     let props = ServerProperties.defaults()
@@ -1235,18 +1368,42 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
     world.settings.chunk_workers = 3
     let context = world.dims[0].context.copy()!
     assert(world.dims[0].gen == none and world.dims[0].place_gen != none, "not uniform flat")
-    let net = Net.new()!
     let login = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("test"), 1, none), motd: "test" }
     let config = Configuration.new("calcite", [], [], regs.value, [none])
-    var server = Network.new(Link.live(net), status, login, lang, Services.offline(), config, world)
+    let replaying = link.replaying()
+    var server = Network.new(link, status, login, lang, Services.offline(), config, world)
     server.install_plugins(host)
     let data = LevelData.new_world("world", GameType.Survival, props.difficulty, false, DataPacks { enabled: ["vanilla"], disabled: [] }, VANILLA_FEATURES)
     server.set_level(some(data), "world", "calcite")
     server.set_world_gen(gen.write(), false)
-    make_dir_all(dir.copy())!
-    server.open_world(["{dir}/region"])
-    server.open_entities(["{dir}/entities", "{dir}/nether", "{dir}/end"])
+    if replaying {
+        server.open_world([])
+        server.open_entities([])
+    } else {
+        make_dir_all(dir.copy())!
+        server.open_world(["{dir}/region"])
+        server.open_entities(["{dir}/entities", "{dir}/nether", "{dir}/end"])
+    }
+    return (server, context)
+}
+
+// Halts the server, then polls until its saves and closing chunk sources are done.
+fn flat_halt(server: mut Network, net: Net) {
+    server.halt()
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    while server.saves_away() != 0 or server.closing() != 0 {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "flat shutdown stalled")
+        net.poll(100, mut events)
+        for e in events { _ = server.handle(e, 0) }
+    }
+}
+
+fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own PluginHost, live: bool) {
+    let net = Net.new()!
+    let (opened, context) = flat_open(dir.copy(), setup, regs, Link.live(net), host)
+    var server = opened
     assert(server.spawn_chosen() != live, "flat spawn skipped provider or lost fast path")
     if live {
         // No tick or outer event loop between the faulting spawn search and
@@ -1255,6 +1412,9 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
         server.rcon("execute positioned 512 100 0 positioned over world_surface run seed")
         let reply = server.rcon_reply()
         assert(reply.contains("{setup.seed}") and not server.driver!.host.plugins[0].enabled, "managed read failed: {reply}")
+        for e in server.take_logs() {
+            assert(not e.message.contains("Gave up waiting on the server thread"), "live managed read gave up")
+        }
         assert(server.driver!.host.plugins[0].guard.faults == 25, "unexpected flat spawn batch")
         if os() == "linux" {
             var occupied = List<Heap>()
@@ -1270,14 +1430,7 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
             assert(server.rcon_reply().contains("{setup.seed}"), "managed read did not recover")
         }
     }
-    server.halt()
-    var events = List<Event>()
-    let start = unsafe { Instant.now() }
-    while server.saves_away() != 0 or server.closing() != 0 {
-        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "flat shutdown stalled")
-        net.poll(100, mut events)
-        for e in events { _ = server.handle(e, 0) }
-    }
+    flat_halt(mut server, net)
     if live {
         var region = RegionStorage.new("{dir}/region", false)
         let pos = ChunkPos { x: 32, z: 0 }
@@ -1289,23 +1442,106 @@ fn flat_server(dir: String, setup: GenSetup, regs: Shared<Registries>, host: own
     }
 }
 
-fn fixture(dir: String, calx: String, source: String) -> Settings {
+// Each plugin's state, which a replay must come to as the recording did: enabled, then its
+// guard's calls and faults.
+fn disposition(server: Network) -> String {
+    let d = server.driver else return String("no plugin driver")
+    var out = String()
+    for i in 0..d.host.plugins.len() {
+        out.push_str("{i}: {d.host.plugins[i].enabled} {d.host.plugins[i].guard.calls} {d.host.plugins[i].guard.faults}; ")
+    }
+    return out
+}
+
+// The faulting flat spawn, then a command's synchronous read before any tick, recorded with
+// terrain inputs, then replayed. The live control is `flat_server`'s. The spawn search's faults
+// are settled where the input log keeps them, by the first tick at the latest, so the read must
+// get past them without one. Whether it got there is the reply and the pass not giving up, not
+// the time it took.
+fn flat_recorded(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Registries>, settings: Settings) {
+    let net = Net.new()!
+    var link = Link.record(net)
+    var recording = settings.copy()
+    recording.cache = builds.cache_at("{dir}/record-cache")
+    recording.terrain_inputs = true
+    var host = PluginHost.before_packs_with_inputs(recording, mut link)
+    host.bind_registries(regs)
+    let (opened, _) = flat_open("{dir}/record", setup, regs, link, host)
+    var server = opened
+    assert(not server.spawn_chosen(), "recorded flat spawn skipped provider")
+    assert(server.driver!.host.records_terrain(), "flat recording keeps no terrain inputs")
+    server.rcon("forceload add 512 0")
+    let began = unsafe { Instant.now() }
+    server.rcon("execute positioned 512 100 0 positioned over world_surface run seed")
+    let waited = unsafe { Instant.now() }.nanos_since(began)
+    let reply = server.rcon_reply()
+    var gave_up = false
+    for e in server.take_logs() {
+        if e.message.contains("Gave up waiting on the server thread") { gave_up = true }
+    }
+    assert(not gave_up and reply.contains("{setup.seed}"), "recorded managed read failed, pass gave up {gave_up}, {waited} ns: {reply}")
+    assert(not server.driver!.host.plugins[0].enabled and server.driver!.host.plugins[0].guard.faults == 25, "spawn batch not settled before the first tick")
+    let before_tick = disposition(server)
+    server.tick(50000000)
+    assert(not server.driver!.host.plugins[0].enabled, "the faulting provider is still enabled after the first tick")
+    flat_halt(mut server, net)
+    _ = server.take_logs()
+    let recorded = disposition(server)
+    let log = server.take_log()
+    var replaying = settings.copy()
+    replaying.cache = builds.cache_at("{dir}/replay-cache")
+    replaying.terrain_inputs = true
+    replaying.replays = true
+    var tape = Link.replay(log)!
+    var back = PluginHost.before_packs_with_inputs(replaying, mut tape)
+    back.bind_registries(regs)
+    let (replayed, _) = flat_open("{dir}/replay", setup, regs, tape, back)
+    var replay = replayed
+    assert(replay.replay_step() and replay.replay_step(), "missing recorded commands")
+    _ = replay.take_logs()
+    assert(replay.rcon_reply() == reply and disposition(replay) == before_tick, "managed read or provider disposition diverged before the first tick")
+    let report = replay.replay_all()
+    assert(report.same(), "the recorded flat read replays differently: {report.to_string()}")
+    let replayed_as = disposition(replay)
+    assert(replayed_as == recorded, "the replay's providers came to {replayed_as}, the recording's to {recorded}")
+}
+
+// One case alone, CALCITE_TERRAIN_CASE, so an earlier failure in `exercise` can't hide it.
+fn terrain_case(chosen: String, dir: String, builds: Builds, setup: GenSetup, regs: Shared<Registries>, sources: List<(str, String)>) {
+    let settings = fixture(dir, builds, sources[0].1)
+    provider(dir, "valley", sources[1].1)
+    var flat = settings.copy()
+    flat.cache = builds.cache_at("{dir}/flat-cache")
+    flat.fault_limit = 1
+    flat.trusted_source.push("valley")
+    if chosen == "flat_live" {
+        var live = PluginHost.before_packs(flat)
+        live.bind_registries(regs)
+        flat_server("{dir}/flat", setup, regs, live, true)
+    } else if chosen == "flat_recorded" {
+        flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
+    } else {
+        panic("no terrain case {chosen}: flat_live or flat_recorded")
+    }
+}
+
+fn fixture(dir: String, builds: Builds, source: String) -> Settings {
     provider(dir, "ridge", source)
     copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
     write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\n[plugins.valley]\ngrant = [\"providers\"]\n")!
     return Settings {
-        dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy(),
-        compile_source: true, trusted_source: ["ridge"], calx: calx.copy(), live_terrain: true, fault_limit: 40,
+        dir: "{dir}/plugins", cache: builds.cache_at("{dir}/cache"), reports: "{dir}/reports", universe: dir.copy(),
+        compile_source: true, trusted_source: ["ridge"], calx: builds.calx.copy(), live_terrain: true, fault_limit: 40,
     }
 }
 
 // Two stone blocks in different quarts of the same noise chunk. Neither
 // biome the provider writes belongs to the fixed plains source.
-fn biome_surface(dir: String, calx: String, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
+fn biome_surface(dir: String, builds: Builds, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
     let desert = setup.biomes.id_named("minecraft:desert")!
     let snowy = setup.biomes.id_named("minecraft:snowy_plains")!
-    let edited = source.replace("data[0] = 2", "data[0] = 1\n    data[12 * 4] = 1\n    data[16384] = {desert}\n    data[16384 + 3 * 4] = {snowy}")
-    var host = terrain_host(fixture(dir, calx, edited), regs)
+    var host = terrain_host(fixture(dir, builds, source), regs)
+    if host.load_order != ["ridge"] { panic("surface provider did not load: {host.take_notices()}") }
     var noise = setup.copy()
     noise.source = some(parse(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#)!)
     let Json.Object(base) = data_json(setup.data!.value, setup.settings, "noise_settings")! else panic("missing noise settings")
@@ -1323,13 +1559,27 @@ fn biome_surface(dir: String, calx: String, source: String, setup: GenSetup, ctx
     }
     noise.inline_settings = some(Json.Object(members))
     let hook = host.terrain_hook(2, 3, type_id, noise.seed, noise.min_y, noise.height)!
-    let chunk = generate("{dir}/noise", noise, ctx, some(hook), 1)
+    let tape = TerrainTape.new()
+    let net = Net.new()!
+    make_dir_all("{dir}/noise")!
+    var jobs = ChunkJobs.new("{dir}/noise", ctx.copy(), some(noise.copy()), net.waker()!, 1, false)
+    jobs.bind_terrain(hook, record: true)
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    var chunks = finish_with_terrain(net, mut jobs, 1, false, false, some((tape.copy(), ctx.copy())))
+    let chunk = chunks.remove(0)!
     assert(chunk.biome_at(0, 304, 0) == u32.wrap(desert) and chunk.biome_at(12, 304, 0) == u32.wrap(snowy), "missing provider biomes")
     let snow = first_states()[usize.wrap(setup.blocks.id_named("minecraft:snow_block")!)]
     let sand = first_states()[usize.wrap(setup.blocks.id_named("minecraft:sand")!)]
     assert(chunk.block(12, 304, 0) == snow, "snowy plains did not select snow")
     assert(chunk.block(0, 304, 0) == sand, "desert surface was {chunk.block(0, 304, 0)}, expected sand {sand}, snow is {snow}")
     host.shutdown()
+
+    // Replay the workers' pre-surface results without a provider, on three workers instead of one.
+    let replay = TerrainHook.new(ReplayTerrain.new(tape.copy()))
+    let back = generate("{dir}/replay", noise, ctx, some(replay), 3)
+    if let why = tape.problem() { panic(why) }
+    assert(tape.len() == 0, "unused surface terrain records")
+    same(chunk, back)
 }
 
 // The terrain of (2,0) is parked by (0,0) and participates in (3,0)'s
@@ -1373,13 +1623,11 @@ fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<Te
 // A single section of plains. The snow layer is a placed feature of plains,
 // not part of terrain. Retaining even one plains quart at the far corner
 // of the ninth chunk must select it for the center.
-fn biome_features(dir: String, calx: String, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
+fn biome_features(dir: String, builds: Builds, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
     let desert = setup.biomes.id_named("minecraft:desert")!
     let snow_id = usize.wrap(setup.blocks.id_named("minecraft:snow")!)
     let snow = first_states()[snow_id] + default_offsets()[snow_id]
-    let edited = source.replace("data[0] = 2", "data[0] = 2\n    for i in 0..64usize \{ if world != 1 or x != 1 or z != 1 or i != 63 \{ data[16384 + i * 4] = {desert} \} \}")
-    let variant = edited.replace("return if world == 2", "return if world != 0")
-    var host = terrain_host(fixture(dir, calx, variant), regs)
+    var host = terrain_host(fixture(dir, builds, source), regs)
     var flat = setup.copy()
     flat.min_y = 304
     flat.height = 16
@@ -1429,12 +1677,8 @@ fn biome_features(dir: String, calx: String, source: String, setup: GenSetup, ct
 // Keep one batch open across the priming jobs. With a two-fault limit,
 // X=16 expires, X=8 faults first and X=0 trips. With 50 preceding failures
 // at negative X, the X=8 trip would fall outside coordinate retention.
-fn fault_identity(dir: String, calx: String, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32, overflow: bool) {
-    let variant = source.replace(#"return if world == 2 { 0 } else { -1 }"#, #"
-    if z == 0 and (x == 0 or x == 8 or x == 16) { panic("terrain panic {x}!") }
-    return if x < -3 { -1 } else { 0 }
-"#)
-    var settings = fixture(dir, calx, variant)
+fn fault_identity(dir: String, builds: Builds, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32, overflow: bool) {
+    var settings = fixture(dir, builds, source)
     settings.fault_limit = if overflow { 51 } else { 2 }
     if not overflow { settings.fault_window_seconds = 3 }
     var host = terrain_host(settings.copy(), regs)
@@ -1512,6 +1756,45 @@ fn fault_identity(dir: String, calx: String, source: String, setup: GenSetup, ct
     }
     assert(trips == 1, "expected exactly one persisted trip")
     host.shutdown()
+}
+
+// The release builder has no server jar. Resolve the biome on the worker,
+// not while assembling its source, so it hashes identically on both hosts.
+fn provider_sources() -> List<(str, String)> {
+    let template = String(PROVIDER)
+    let source = template.replace("SKY_CLAIM", #"if abi.provider_claim(ctx, 0, "example:sky", 1, 0, mut claim) != 0 or not registration.set(3, i64.wrap(claim)) { return -1 }"#)
+    let wildcard = template.replace("SKY_CLAIM", "")
+    let faults = source.replace(#"return if world == 2 { 0 } else { -1 }"#, #"
+    if z == 0 and (x == 0 or x == 8 or x == 16) { panic("terrain panic {x}!") }
+    return if x < -3 { -1 } else { 0 }
+"#)
+    let edited = source.replace("data[0] = 2", #"
+    data[0] = 2
+    var desert = 0u64
+    if abi.id_resolve(ctx, 5, "minecraft:desert", mut desert) != 0 { return -1 }
+    for i in 0..64usize { if world != 1 or x != 1 or z != 1 or i != 63 { data[16384 + i * 4] = u8.wrap(desert) } }
+"#)
+    let surface = source.replace(#"std.bytes.{i32_le}"#, #"std.bytes.{i32_le, set_u32_le}"#).replace("data[0] = 2", #"
+    data[0] = 1
+    data[12 * 4] = 1
+    var desert = 0u64
+    var snowy = 0u64
+    if abi.id_resolve(ctx, 5, "minecraft:desert", mut desert) != 0 { return -1 }
+    if abi.id_resolve(ctx, 5, "minecraft:snowy_plains", mut snowy) != 0 { return -1 }
+    // A registry handle's low 32 bits are the section's runtime ID.
+    set_u32_le(mut data, 16384, u32.wrap(desert))
+    set_u32_le(mut data, 16384 + 3 * 4, u32.wrap(snowy))
+"#)
+    return [
+        ("ridge", source.copy()),
+        ("valley", source.replace("return if world == 2", "return if world != 2").replace("data[0] = 2", "data[0] = 3")),
+        ("ridge", wildcard.copy()),
+        ("valley", wildcard.replace("data[0] = 2", "data[0] = 3")),
+        ("ridge", faults),
+        ("ridge", edited.replace("return if world == 2", "return if world != 0")),
+        ("ridge", String(CUSTOM_PROVIDER)),
+        ("ridge", surface),
+    ]
 }
 
 // Chunks (0,0) and (1,0) to full on one worker, keeping what the IO thread
@@ -1649,19 +1932,15 @@ fn custom_features(dir: String, setup: GenSetup, ctx: ChunkContext, hook: Shared
     assert(r.chunks[0].non_air[0] == 0 and r.chunks[0].filled.states.is_empty() and r.get_height(facts, WORLD_SURFACE, 0, 0)! == height)
 }
 
-// B17 and B18. The world's constructor numbers the provider's states after
-// vanilla's for the IO thread and the worker's table. Decoration reads them
-// through the worker's facts.
-fn custom_states(dir: String, calx: String, setup: GenSetup, regs: Shared<Registries>, type_id: i32) {
+pub fn custom_plugins(dir: String) {
     provider(dir, "ridge", String(CUSTOM_PROVIDER))
     copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
     write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\", \"registries\"]\n")!
-    let settings = Settings {
-        dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy(),
-        compile_source: true, trusted_source: ["ridge"], calx: calx.copy(), live_terrain: true, fault_limit: 40,
-    }
-    var host = terrain_host(settings, regs)
-    if host.load_order != ["ridge"] { panic("custom provider did not load: {host.take_notices()}") }
+}
+
+// The world's constructor numbers the provider's states after vanilla's for
+// the IO thread and the worker's table. Decoration reads them through the worker's facts.
+pub fn custom_world(host: PluginHost, setup: GenSetup, regs: Shared<Registries>) -> (GenSetup, ChunkContext) {
     let custom = host.bindings.custom.copy()
     let total = custom.value.state_total()
     assert(total == STATE_COUNT + 167 * 166 and custom.value.block_state(STATE_COUNT) != none and custom.value.block_state(65535) != none and custom.value.block_state(65536) != none, "registry did not number 65535 and 65536: {total} states")
@@ -1671,8 +1950,21 @@ fn custom_states(dir: String, calx: String, setup: GenSetup, regs: Shared<Regist
     var world = World.load_with_plugins(ServerProperties.defaults(), setup.seed, regs, types, gen.dimensions, setup.data, Shared(lang.copy()), some(custom.copy()))!
     world.set_data(setup.data!)
     let ctx = world.dims[0].context.copy()!
-    var flat = world.dims[0].place_gen.copy()!
+    let flat = world.dims[0].place_gen.copy()!
     assert(ctx.table.len() == total and flat.table.len() == total, "world tables: {ctx.table.len()} and {flat.table.len()}, registry {total}")
+    return (flat, ctx)
+}
+
+fn custom_states(dir: String, builds: Builds, setup: GenSetup, regs: Shared<Registries>, type_id: i32) {
+    custom_plugins(dir)
+    let settings = Settings {
+        dir: "{dir}/plugins", cache: builds.cache_at("{dir}/cache"), reports: "{dir}/reports", universe: dir.copy(),
+        compile_source: true, trusted_source: ["ridge"], calx: builds.calx.copy(), live_terrain: true, fault_limit: 40,
+    }
+    var host = terrain_host(settings, regs)
+    if host.load_order != ["ridge"] { panic("custom provider did not load: {host.take_notices()}") }
+    let (given, ctx) = custom_world(host, setup, regs)
+    var flat = given
     custom_noise(flat)
     custom_features(dir, flat, ctx, host.terrain_hook(0, 3, type_id, flat.seed, -64, 384)!)
     let snow_id = usize.wrap(setup.blocks.id_named("minecraft:snow")!)
@@ -1730,7 +2022,7 @@ fn custom_states(dir: String, calx: String, setup: GenSetup, regs: Shared<Regist
     host.shutdown()
 }
 
-fn exercise(dir: String, calx: String) {
+fn exercise(dir: String, builds: Builds) {
     let loaded = load_vanilla()!
     let regs = Shared(loaded.registries)
     let type_id = regs.value.synced[regs.value.find("dimension_type")!].id_named("minecraft:overworld")!
@@ -1744,18 +2036,21 @@ fn exercise(dir: String, calx: String) {
         biomes: regs.value.synced[regs.value.find("worldgen/biome")!].copy(),
     }
     let ctx = ChunkContext { format: ChunkFormat.new(regs.value)!, table: table, min_section: -4, sections: 24, sky_light: true }
-    withdraw_full(setup)
-    let template = String(PROVIDER).replace("TYPE_ID", "{type_id}")
-    let source = template.replace("SKY_CLAIM", #"if abi.provider_claim(ctx, 0, "example:sky", 1, 0, mut claim) != 0 or not registration.set(3, i64.wrap(claim)) { return -1 }"#)
-    biome_surface("{dir}/biome-surface", calx, source, setup, ctx, regs, type_id)
-    for overflow in [false, true] {
-        fault_identity("{dir}/fault-identity-{overflow}", calx, source, setup, ctx, regs, type_id, overflow)
+    let sources = provider_sources()
+    if let chosen = variable("CALCITE_TERRAIN_CASE") {
+        terrain_case(chosen, dir, builds, setup, regs, sources)
+        return
     }
-    biome_features("{dir}/biome-features", calx, source, setup, ctx, regs, type_id)
-    let settings = fixture(dir, calx, source)
+    withdraw_full(setup)
+    biome_surface("{dir}/biome-surface", builds, sources[7].1, setup, ctx, regs, type_id)
+    for overflow in [false, true] {
+        fault_identity("{dir}/fault-identity-{overflow}", builds, sources[4].1, setup, ctx, regs, type_id, overflow)
+    }
+    biome_features("{dir}/biome-features", builds, sources[5].1, setup, ctx, regs, type_id)
+    let settings = fixture(dir, builds, sources[0].1)
     var off = settings.copy()
     off.live_terrain = false
-    off.cache = "{dir}/off"
+    off.cache = builds.cache_at("{dir}/off")
     var gated = PluginHost.before_packs(off)
     assert(gated.load_order.is_empty(), "worldgen exposed without a live generator")
     gated.shutdown()
@@ -1767,6 +2062,7 @@ fn exercise(dir: String, calx: String) {
     let one = generate("{dir}/one", setup, ctx, some(hook.copy()), 1)
     let first = host.take_notices()
     assert(one.block(0, 304, 0) == 2, "missing plugin marker: {one.block(0, 304, 0)}, {host.plugins[0].guard.calls} calls: {first}")
+    assert(one.block(1, 304, 0) == u32.wrap(type_id + 2), "the provider was given dimension type {i32.wrap(one.block(1, 304, 0)) - 2}, not {type_id}")
     let once = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
     let rolled_back = generate("{dir}/once", setup, ctx, some(once), 3)
     host.collect_terrain()
@@ -1819,7 +2115,7 @@ fn exercise(dir: String, calx: String) {
     same(stale, vanilla)
 
     var stop = settings.copy()
-    stop.cache = "{dir}/stop-cache"
+    stop.cache = builds.cache_at("{dir}/stop-cache")
     var stopping = terrain_host(stop, regs)
     let failing = stopping.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
     withdraw_batch("{dir}/withdraw", setup, ctx, mut stopping, failing.copy(), false)
@@ -1828,53 +2124,46 @@ fn exercise(dir: String, calx: String) {
     let active = stopping.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
     shutdown_batch("{dir}/shutdown", setup, ctx, mut stopping, active)
 
-    let wildcard = template.replace("SKY_CLAIM", "")
-    let shared = fixture("{dir}/wildcard", calx, wildcard)
-    provider("{dir}/wildcard", "valley", wildcard.replace("data[0] = 2", "data[0] = 3"))
-    provider(dir, "valley", source.replace("return if world == 2", "return if world != 2").replace("data[0] = 2", "data[0] = 3"))
+    let shared = fixture("{dir}/wildcard", builds, sources[2].1)
+    provider("{dir}/wildcard", "valley", sources[3].1)
+    provider(dir, "valley", sources[1].1)
     var reference = List<Chunk>()
     for workers in [1, 3] {
-        shared_levels("{dir}/wildcard", setup, ctx, shared, regs, type_id, workers)
+        shared_levels("{dir}/wildcard", builds, setup, ctx, shared, regs, type_id, workers)
         for early in [true, false] {
-            let made = promotion(dir, setup, ctx, settings, regs, type_id, workers, early)
+            let made = promotion(dir, builds, setup, ctx, settings, regs, type_id, workers, early)
             if reference.is_empty() { reference = made.copy() }
             for i in 0..3usize { same(reference[i], made[i]) }
         }
     }
     flat_server("{dir}/uniform", setup, regs, PluginHost.empty(), false)
     var flat = settings.copy()
-    flat.cache = "{dir}/flat-cache"
+    flat.cache = builds.cache_at("{dir}/flat-cache")
     flat.fault_limit = 1
     flat.trusted_source.push("valley")
-    var live = PluginHost.before_packs(flat)
+    var live = PluginHost.before_packs(flat.copy())
     live.bind_registries(regs)
     flat_server("{dir}/flat", setup, regs, live, true)
+    flat_recorded("{dir}/flat-recorded", builds, setup, regs, flat)
 
     // A fault must not retry the failed call on the runner-up. Subsequent
     // chunks use the promoted provider without rebuilding the generator.
     for workers in [1, 3] {
-        level_batches(dir, setup, ctx, settings, regs, type_id, workers, false)
-        level_batches(dir, setup, ctx, settings, regs, type_id, workers, true)
+        level_batches(dir, builds, setup, ctx, settings, regs, type_id, workers, false)
+        level_batches(dir, builds, setup, ctx, settings, regs, type_id, workers, true)
     }
-    let concurrent = mixed(dir, setup, ctx, settings.copy(), regs, type_id, 3)
-    let serial = mixed(dir, setup, ctx, settings, regs, type_id, 1)
+    let concurrent = mixed(dir, builds, setup, ctx, settings.copy(), regs, type_id, 3)
+    let serial = mixed(dir, builds, setup, ctx, settings, regs, type_id, 1)
     for i in 0..6usize { same(serial[i], concurrent[i]) }
-    custom_states("{dir}/custom-states", calx, setup, regs, type_id)
+    custom_states("{dir}/custom-states", builds, setup, regs, type_id)
 }
 
 pub fn main() {
-    let calx = variable("CALX") ?? which("calx") else {
-        println("no calx, skipping native generation")
-        println("ok")
+    if not in_child() {
+        run_child("plugin_terrain_jobs")
         return
     }
-    if let dir = variable("CALCITE_TERRAIN_JOBS_DIR") {
-        exercise(dir, calx)
-        return
+    if let (dir, builds) = child_builds(provider_sources()) {
+        exercise(dir, builds)
     }
-    let dir = temp_dir()!
-    let child = Command.new(current_exe()).arg("plugin_terrain_jobs").env("CALCITE_TERRAIN_JOBS_DIR", dir.copy()).output()!
-    assert(child.status.success(), "{child.text()}{child.error_text()}")
-    remove_dir_all(dir)!
-    println("ok")
 }

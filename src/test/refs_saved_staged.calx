@@ -8,18 +8,30 @@
 /// same references, blocks, block entities and entities. A read back before the decoration, or
 /// once it's done, gives the references of the finished chunk vanilla's order; one while it's out
 /// or once the finishing's out leaves them as made, as finishing one with none read back does.
+/// Then the references a decoration kept for chunk 3, -2, saved while it was out, let go of
+/// (CAL-1689 B11): its waiting finishing withdrawn and asked for again, and, held decorated, an
+/// idle renewal of the scheduler before it's asked for full. And (B12) chunk 3, -2 parked as
+/// terrain by a renewal, then decorated for 4, -2 alone and saved while out, so it keeps no
+/// references, then parked again and asked for full. A replay of each recording must finish every
+/// chunk, and hand back the snapshot, as the recording did.
 module test.refs_saved_staged
 
 import nbt.tag.{Tag}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import rig.registries.{load_vanilla}
+import server.link.{Input, Link}
+import server.log.{Entry}
 import server.play.{block_states}
-import storage.chunk.{ChunkRest}
-import world.chunk.{Chunk}
-import worldgen.generator.{GenSetup, Job, Worker}
+import std.net.{Net}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
+import storage.regions.{ChunkRead, read_root}
+import world.chunk.{BlockStates, Chunk}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup, Job, TerrainHook, TerrainProvider, TerrainResult, Worker, decorated_chunk, parked_data, started_data}
 import worldgen.references.{chunk_key}
-import worldgen.scheduler.{Saved, scheduler_for}
+import worldgen.scheduler.{Generator, Saved, Scheduler, scheduler_for}
+import worldgen.terrain_tape.{PendingTerrain, ReplayTerrain, TerrainTape, encode_terrain}
 
 const SEED: i64 = 20261103
 
@@ -52,7 +64,7 @@ fn blocks_hash(c: Chunk) -> u64 {
 
 // The chunk's references, and what its decoration left in it: block entities and entities, in
 // order, but for the entities' UUIDs, which are drawn at random.
-fn decorated_text(r: ChunkRest) -> String {
+pub fn decorated_text(r: ChunkRest) -> String {
     var be = List<String>()
     for b in r.block_entities {
         be.push("{b}")
@@ -68,7 +80,7 @@ fn decorated_text(r: ChunkRest) -> String {
     return "{be.join(String("; "))} | {es.join(String("; "))}"
 }
 
-fn references_text(r: ChunkRest) -> String {
+pub fn references_text(r: ChunkRest) -> String {
     let Tag.Compound(m) = r.structures else return String()
     let refs = m.find("References") else return String()
     return "{refs}"
@@ -96,7 +108,7 @@ fn due_at(x: i32, z: i32, stage: u8) -> bool {
 // The chunks finished, each its references and what its decoration left in it, and its blocks:
 // `how` 0 reading none back, 1 as a running server's generator reads each back at its stage, 2
 // as a replay's, told them all first.
-fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u64)> {
+fn finished(zip: Data, setup: GenSetup, how: u8) -> (Map<i64, (String, String, u64)>, List<(i32, i32)>) {
     var w = Worker.new(zip.copy(), setup.copy())!
     var s = scheduler_for(zip.copy(), setup.copy())!
     for (x, z, stage) in chunks() {
@@ -110,6 +122,7 @@ fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u6
         s.want(x, z)
     }
     var out = Map<i64, (String, String, u64)>()
+    var order = List<(i32, i32)>()
     while out.len() < chunks().len() {
         if let spot = s.next_peek() {
             let (px, pz) = spot
@@ -121,6 +134,7 @@ fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u6
         // Read back while its decoration or its finishing is out.
         if how == 1 {
             if let (kind, x, z) = at {
+                if kind == 1 { order.push((x, z)) }
                 if due_at(x, z, kind) {
                     check("{s.refs_saved_staged(x, z)}", "{kind}", "the stage of chunk {x}, {z}'s read back")
                 }
@@ -143,7 +157,505 @@ fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u6
             }
         }
     }
+    return (out, order)
+}
+
+fn same_output(a: (Chunk, ChunkRest), b: (Chunk, ChunkRest), what: str) {
+    check(references_text(a.1), references_text(b.1), "{what} references")
+    check(decorated_text(a.1), decorated_text(b.1), "{what} entities")
+    check("{blocks_hash(a.0)}", "{blocks_hash(b.0)}", "{what} blocks")
+}
+
+// A taped decoration runs before the level asks for a snapshot or a finished chunk.
+// A save while the job is out must not reorder the references it brings back.
+fn eager_decoration(zip: Data, setup: GenSetup, running: Map<i64, (String, String, u64)>, order: List<(i32, i32)>) {
+    var scripted = Generator.new(zip.copy(), setup)!
+    var eager = Generator.new(zip.copy(), setup)!
+    let table = scripted.table()
+    for (x, z, stage) in chunks() {
+        scripted.refs_saved_at(x, z, stage)
+        // Also save the stage-2 neighbour while its job is out, then read it again below.
+        eager.refs_saved_at(x, z, if stage == 2 { 1u8 } else { stage })
+    }
+    for (x, z) in order {
+        scripted.script(x, z)
+        eager.replay_decoration(x, z)!
+        if due_at(x, z, 2) { eager.refs_saved_at(x, z, 2) }
+        if due_at(x, z, 1) or due_at(x, z, 2) {
+            let snapshot = decorated_chunk(table, scripted.decorated(x, z)!)
+            check(references_text(snapshot.1), running[chunk_key(x, z)].0, "scripted snapshot against recording")
+            same_output(decorated_chunk(table, eager.decorated(x, z)!), snapshot, "eager snapshot")
+        }
+    }
+    for (x, z, stage) in chunks() {
+        let (refs, entities, blocks) = running[chunk_key(x, z)].copy()
+        let full = scripted.full(x, z)!
+        check(references_text(full.1), refs, "scripted finish against recording at stage {stage}")
+        check(decorated_text(full.1), entities, "scripted entities against recording at stage {stage}")
+        check("{blocks_hash(full.0)}", "{blocks}", "scripted blocks against recording at stage {stage}")
+        same_output(eager.full(x, z)!, full, "eager finish")
+    }
+}
+
+// Record the vanilla fallback, leaving the mineshafts and their terrain alone.
+struct Vanilla {
+    records: Shared<Receiver<(i32, i32, List<u8>)>>
+}
+
+impl TerrainProvider for Vanilla {
+    fn capacity(self) -> bool { return true }
+    fn queue(self, joining: bool) { _ = joining }
+    fn batch(self, opening: bool) { _ = opening }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return true }
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
+        _ = states
+        var back = self.records.value.sender()
+        back.send((x, z, encode_terrain(none, [], chunk)))
+        return TerrainResult.Vanilla
+    }
+}
+
+// Both runs ask for the same full chunk. Only one asks directly for its neighbour
+// before that neighbour's decoration returns, after the stage-1 read in both runs.
+fn neighbour(zip: Data, setup: GenSetup, direct: bool) -> String {
+    let pos = ChunkPos { x: 3, z: -2 }
+    var records = Receiver<(i32, i32, List<u8>)>()
+    var live = setup.copy()
+    live.terrain_hook = some(TerrainHook.new(Vanilla { records: Shared(records.share()) }))
+    var w = Worker.new(zip.copy(), live)!
+    var s = scheduler_for(zip.copy(), setup.copy())!
+    s.by_asking = true
+    s.want(4, -2)
+    var pending = PendingTerrain {}
+    var log = Link.record(Net.new()!)
+    var saved = false
+    var snapshot: (Chunk, ChunkRest)? = none
+    var full: (Chunk, ChunkRest)? = none
+    while full == none {
+        if let (x, z) = s.next_peek() {
+            s.peeked_with(x, z, Saved.Nothing, none)
+            continue
+        }
+        let job = s.next() else panic("neighbour generation stalled")
+        if chunk_job(job) == some((1u8, pos.x, pos.z)) {
+            let stage = s.refs_saved_staged(pos.x, pos.z)
+            assert(stage == 1 and not saved, "expected one in-flight save")
+            saved = true
+            log.refs_saved(0, pos, stage)
+            if direct { s.want_decorated(pos.x, pos.z, true) }
+        }
+        s.take(w.run(job))
+        while let (x, z, bytes) = records.next() {
+            pending.made(x, z, bytes)
+        }
+        for (dx, dz, kept) in s.decorations {
+            var used = pending.decorating(dx, dz)
+            while let (x, z, bytes) = used.pop() {
+                log.terrain(0, ChunkPos { x: x, z: z }, bytes)
+            }
+            log.chunk_decorated(0, ChunkPos { x: dx, z: dz }, kept)
+        }
+        s.decorations.clear()
+        while let (x, z, chunk, rest) = s.take_finished() {
+            log.chunk_read(0, ChunkPos { x: x, z: z }, [], ChunkRead.Absent)
+            if x == 4 and z == -2 {
+                assert(saved and s.is_decorated(pos.x, pos.z), "missing neighbour decoration")
+                if not direct { s.want_decorated(pos.x, pos.z, true) }
+                snapshot = some(decorated_chunk(setup.table, s.take_snapshot()!))
+                log.chunk_init(0, pos)
+                s.want(pos.x, pos.z)
+            } else {
+                assert(x == pos.x and z == pos.z, "unexpected finished chunk")
+                full = some((chunk, rest))
+            }
+        }
+    }
+    let tape = TerrainTape.new()
+    var back = setup.copy()
+    back.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy())))
+    var eager = Generator.new(zip.copy(), back)!
+    var replay = Link.replay(log.take_log())!
+    var saw_snapshot = false
+    var saw_full = false
+    while let input = replay.next_input() {
+        match input {
+            Input.RefsSaved(0, p, stage) => eager.refs_saved_at(p.x, p.z, stage),
+            Input.Terrain(0, p, bytes) => assert(tape.take_in(p.x, p.z, bytes, setup.table, 24, []) == none, "bad terrain"),
+            Input.Decorated(0, p, kept) => {
+                let expected = if p == pos { some(direct) } else { none }
+                assert(kept == expected, "incorrect retention at {p.x}, {p.z}")
+                eager.replay_decoration(p.x, p.z, kept)!
+            },
+            Input.InitRead(0, p) => {
+                let got = decorated_chunk(setup.table, eager.decorated(p.x, p.z)!)
+                same_output(got, snapshot!, "neighbour snapshot")
+                saw_snapshot = true
+            },
+            Input.Chunk(0, p, _, _) => {
+                let got = eager.full(p.x, p.z)!
+                if p == pos {
+                    same_output(got, full!, "neighbour finish")
+                    saw_full = true
+                }
+            },
+            _ => panic("unexpected input"),
+        }
+    }
+    assert(saw_snapshot and saw_full and replay.report().stopped == none, "incomplete replay")
+    assert(tape.len() == 0 and tape.problem() == none, "terrain consumed out of order")
+    return references_text(full!.1)
+}
+
+// A chunk's references, what its decoration left in it, and its blocks.
+fn outline(chunk: Chunk, rest: ChunkRest) -> (String, String, u64) {
+    return (references_text(rest), decorated_text(rest), blocks_hash(chunk))
+}
+
+// Each way the replay's chunk differs from the recording's.
+fn differences(got: (String, String, u64), want: (String, String, u64), what: String) -> List<String> {
+    var out = List<String>()
+    if got.0 != want.0 {
+        out.push("{what} references: replay {got.0}, recording {want.0}")
+    }
+    if got.1 != want.1 {
+        out.push("{what} entities: replay {got.1}, recording {want.1}")
+    }
+    if got.2 != want.2 {
+        out.push("{what} blocks: replay {got.2}, recording {want.2}")
+    }
     return out
+}
+
+// The starts of a chunk's structures, none where there are none.
+fn starts_of(structures: Tag) -> Tag? {
+    let Tag.Compound(m) = structures else return none
+    let t = m.find("starts") else return none
+    return some(t.copy())
+}
+
+fn written_and_read(format: ChunkFormat, data: own ChunkData) -> ChunkData {
+    var bytes = List<u8>()
+    data.write_bytes(format, mut bytes)!
+    let Tag.Compound(fields) = read_root(bytes)! else panic("a parked chunk's root isn't a compound")
+    var lines = List<Entry>()
+    return ChunkData.parse(format, -4, 24, fields, mut lines)! ?? panic("a parked chunk has no status")
+}
+
+// The idle renewal the generator's thread makes, `chunk_jobs.renewed` with `park`, as
+// test.parking makes it: what the old scheduler kept written and read back, the full chunks known
+// as full, and any chunk at `held`, which the server holds decorated and no further, carried on
+// from as the server has it, wanted decorated and not handed back.
+fn renewal(old: own Scheduler, held: ChunkPos?, full: List<ChunkPos>, format: ChunkFormat, table: BlockStates, disk: mut Map<i64, ChunkData>, pending: mut PendingTerrain, log: mut Link) -> Scheduler {
+    var s = old
+    for (x, z, structures) in s.parked_starts() {
+        disk.insert(chunk_key(x, z), written_and_read(format, started_data(format, table, x, z, -4, 24, structures.copy())))
+    }
+    var own_terrain = Map<i64, bool>()
+    var kept: ChunkData? = none
+    var parked = s.parked()
+    while let p = parked.pop() {
+        if held == some(ChunkPos { x: p.x, z: p.z }) {
+            var data = parked_data(format, table, p)
+            data.status = format.init_light_status()
+            kept = some(data)
+        } else {
+            let key = chunk_key(p.x, p.z)
+            if not p.decorated {
+                own_terrain.insert(key, true)
+                _ = pending.parked(p.x, p.z)
+            }
+            disk.insert(key, written_and_read(format, parked_data(format, table, p)))
+        }
+    }
+    for (x, z) in s.refs_dropped { log.refs_dropped(0, ChunkPos { x: x, z: z }) }
+    var fresh = s.renewed()
+    fresh.own_terrain = own_terrain
+    for f in full {
+        fresh.peeked(f.x, f.z, Saved.Full)
+    }
+    if let h = held {
+        fresh.peeked(h.x, h.z, Saved.Decorated(kept ?? panic("the held chunk at {h.x}, {h.z} wasn't parked")))
+        fresh.want_decorated(h.x, h.z, false)
+    }
+    return fresh
+}
+
+// B11: chunk 4, -2 asked for full, and chunk 3, -2 saved while its decoration's out and asked for
+// before that decoration's back, so the decoration keeps the references it went out with. Then,
+// where not `renew`, it was asked for full, and its finishing, still waiting for the decorations
+// beside it, is withdrawn as `drop_chunk` withdraws it and asked for again, as the level's
+// `withdrawn` asks again for a chunk a holder still has. Where `renew`, it was asked for
+// decorated, is handed back once 4, -2 is finished, carried through an idle renewal of the
+// scheduler as the server holds it, then asked for full, as `init_only`'s `INIT_FINISH` promotes
+// it. A replay of the recording must finish each chunk, and hand back the snapshot, as the
+// recording did, and use all its terrain; what differs is given back.
+fn kept_then_dropped(zip: Data, setup: GenSetup, format: ChunkFormat, renew: bool) -> List<String> {
+    let what = if renew { "renewal" } else { "withdrawal" }
+    let pos = ChunkPos { x: 3, z: -2 }
+    let far = ChunkPos { x: 4, z: -2 }
+    var records = Receiver<(i32, i32, List<u8>)>()
+    var live = setup.copy()
+    live.terrain_hook = some(TerrainHook.new(Vanilla { records: Shared(records.share()) }))
+    var w = Worker.new(zip.copy(), live)!
+    let table = w.table()
+    var s = scheduler_for(zip.copy(), setup.copy())!
+    s.by_asking = true
+    s.want(far.x, far.z)
+    var pending = PendingTerrain {}
+    var log = Link.record(Net.new()!)
+    var disk = Map<i64, ChunkData>()
+    var saved = false
+    var dropped = false
+    var renew_now = false
+    var snapshot: (String, String, u64)? = none
+    var fulls = Map<i64, (String, String, u64)>()
+    while not fulls.contains(chunk_key(pos.x, pos.z)) or not fulls.contains(chunk_key(far.x, far.z)) {
+        if let (x, z) = s.next_peek() {
+            var found = Saved.Nothing
+            var starts: Tag? = none
+            if let data = disk.find(chunk_key(x, z)) {
+                starts = if format.has_starts(data.status) { starts_of(data.structures) } else { none }
+                if format.has_terrain(data.status) {
+                    found = if format.has_features(data.status) { Saved.Decorated(data.copy()) } else { Saved.Terrain(data.copy()) }
+                }
+            }
+            s.peeked_with(x, z, found, starts)
+            continue
+        }
+        if let (x, z) = s.next_read() {
+            panic("{what}: no whole save of the full chunk at {x}, {z} to read")
+        }
+        let job = s.next() else panic("{what}: generation stalled")
+        if chunk_job(job) == some((1u8, pos.x, pos.z)) {
+            let stage = s.refs_saved_staged(pos.x, pos.z)
+            assert(stage == 1 and not saved, "{what}: expected one in-flight save")
+            saved = true
+            log.refs_saved(0, pos, stage)
+            if renew { s.want_decorated(pos.x, pos.z, true) } else { s.want(pos.x, pos.z) }
+        }
+        s.take(w.run(job))
+        while let (x, z, bytes) = records.next() {
+            pending.made(x, z, bytes)
+        }
+        for (dx, dz, kept) in s.decorations {
+            var used = pending.decorating(dx, dz)
+            while let (x, z, bytes) = used.pop() {
+                log.terrain(0, ChunkPos { x: x, z: z }, bytes)
+            }
+            let expected = if dx == pos.x and dz == pos.z { some(true) } else { none }
+            assert(kept == expected, "{what}: retention at {dx}, {dz}")
+            log.chunk_decorated(0, ChunkPos { x: dx, z: dz }, kept)
+        }
+        s.decorations.clear()
+        if not renew and not dropped and s.is_decorated(pos.x, pos.z) {
+            dropped = true
+            log.chunk_withdrawn(0, pos, [], [])
+            s.unwant(pos.x, pos.z)
+            s.unwant_decorated(pos.x, pos.z)
+            for (x, z) in s.refs_dropped { log.refs_dropped(0, ChunkPos { x: x, z: z }) }
+            s.refs_dropped.clear()
+            s.want(pos.x, pos.z)
+        }
+        while let (x, z, chunk, rest) = s.take_finished() {
+            log.chunk_read(0, ChunkPos { x: x, z: z }, [], ChunkRead.Absent)
+            fulls.insert(chunk_key(x, z), outline(chunk, rest))
+            if renew and x == far.x and z == far.z {
+                assert(saved and s.is_decorated(pos.x, pos.z), "{what}: missing neighbour decoration")
+                // No finish was waiting. Withdrawing one must leave the snapshot alone.
+                s.unwant(pos.x, pos.z)
+                assert(s.refs_dropped.is_empty(), "a missing finish released references")
+                let (sc, sr) = decorated_chunk(setup.table, s.take_snapshot()!)
+                snapshot = some(outline(sc, sr))
+                log.chunk_init(0, pos)
+                renew_now = true
+            }
+        }
+        if renew_now {
+            renew_now = false
+            let fresh = renewal(s, some(pos), [far], format, table, mut disk, mut pending, mut log)
+            s = fresh
+            s.mark_finishing(pos.x, pos.z)
+            s.want(pos.x, pos.z)
+        }
+    }
+    assert(saved and (renew or dropped), "{what}: the chunk wasn't saved and let go of")
+    let tape = TerrainTape.new()
+    var back = setup.copy()
+    back.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy())))
+    var eager = Generator.new(zip.copy(), back)!
+    var replay = Link.replay(log.take_log())!
+    var problems = List<String>()
+    var saw_withdrawn = false
+    var saw_snapshot = false
+    var released = false
+    var finished_count: usize = 0
+    while let input = replay.next_input() {
+        match input {
+            Input.RefsSaved(0, p, stage) => eager.refs_saved_at(p.x, p.z, stage),
+            Input.Terrain(0, p, bytes) => assert(tape.take_in(p.x, p.z, bytes, setup.table, 24, []) == none, "{what}: bad terrain"),
+            Input.Decorated(0, p, kept) => {
+                eager.replay_decoration(p.x, p.z, kept)!
+            },
+            Input.RefsDropped(0, p) => {
+                assert(not released and p == pos and (if renew { saw_snapshot } else { saw_withdrawn }), "{what}: unexpected reference release")
+                assert(eager.refs_dropped(p.x, p.z), "{what}: the decoration kept no references")
+                released = true
+            },
+            // Withdrawn accounts for the request, not the reference cache.
+            Input.Withdrawn(0, p, _, _) => {
+                assert(not renew and p == pos, "{what}: unexpected withdrawal at {p.x}, {p.z}")
+                saw_withdrawn = true
+            },
+            Input.InitRead(0, p) => {
+                let (gc, gr) = decorated_chunk(setup.table, eager.decorated(p.x, p.z)!)
+                for d in differences(outline(gc, gr), snapshot!, "{what} snapshot {p.x}, {p.z}") {
+                    problems.push(d.copy())
+                }
+                saw_snapshot = true
+            },
+            Input.Chunk(0, p, _, _) => {
+                let (gc, gr) = eager.full(p.x, p.z)!
+                let want = fulls.find(chunk_key(p.x, p.z)) else panic("{what}: the recording didn't finish {p.x}, {p.z}")
+                for d in differences(outline(gc, gr), want, "{what} finish {p.x}, {p.z}") {
+                    problems.push(d.copy())
+                }
+                finished_count += 1
+            },
+            _ => panic("{what}: unexpected input"),
+        }
+    }
+    assert(released and saw_withdrawn != renew and saw_snapshot == renew and finished_count == fulls.len() and replay.report().stopped == none, "{what}: incomplete replay")
+    if tape.len() != 0 {
+        problems.push("{what}: {tape.len()} terrain records left on the tape")
+    }
+    if let p = tape.problem() {
+        problems.push("{what} tape: {p}")
+    }
+    return problems
+}
+
+// B12: chunk 5, -2 finished, so chunk 3, -2's terrain is made and used by 4, -2's decoration, and
+// an idle renewal parks it as terrain, letting its references go. Then 4, -2 is asked for full,
+// and 3, -2, decorated for it and for nothing else, is saved while that decoration's out, so the
+// decoration keeps no references (kept false). With none cached, the decoration made them again.
+// Another renewal parks 3, -2 decorated, then it's asked for full. A replay of the recording must
+// take every input it gave, any references let go of among them, finish each chunk as the
+// recording did, and use all its terrain; what differs is given back.
+fn reinserted_then_parked(zip: Data, setup: GenSetup, format: ChunkFormat) -> List<String> {
+    let what = "kept false"
+    let pos = ChunkPos { x: 3, z: -2 }
+    let near = ChunkPos { x: 4, z: -2 }
+    let east = ChunkPos { x: 5, z: -2 }
+    var records = Receiver<(i32, i32, List<u8>)>()
+    var live = setup.copy()
+    live.terrain_hook = some(TerrainHook.new(Vanilla { records: Shared(records.share()) }))
+    var w = Worker.new(zip.copy(), live)!
+    let table = w.table()
+    var s = scheduler_for(zip.copy(), setup.copy())!
+    s.by_asking = true
+    s.want(east.x, east.z)
+    var pending = PendingTerrain {}
+    var log = Link.record(Net.new()!)
+    var disk = Map<i64, ChunkData>()
+    var renewals = 0
+    var saved = false
+    var fulls = Map<i64, (String, String, u64)>()
+    while not fulls.contains(chunk_key(pos.x, pos.z)) {
+        if let (x, z) = s.next_peek() {
+            var found = Saved.Nothing
+            var starts: Tag? = none
+            if let data = disk.find(chunk_key(x, z)) {
+                starts = if format.has_starts(data.status) { starts_of(data.structures) } else { none }
+                if format.has_terrain(data.status) {
+                    found = if format.has_features(data.status) { Saved.Decorated(data.copy()) } else { Saved.Terrain(data.copy()) }
+                }
+            }
+            s.peeked_with(x, z, found, starts)
+            continue
+        }
+        if let (x, z) = s.next_read() {
+            panic("{what}: no whole save of the full chunk at {x}, {z} to read")
+        }
+        let job = s.next() else panic("{what}: generation stalled after {renewals} renewals")
+        if renewals == 1 and chunk_job(job) == some((1u8, pos.x, pos.z)) {
+            let stage = s.refs_saved_staged(pos.x, pos.z)
+            assert(stage == 1 and not saved, "{what}: expected one in-flight save")
+            saved = true
+            log.refs_saved(0, pos, stage)
+        }
+        s.take(w.run(job))
+        while let (x, z, bytes) = records.next() {
+            pending.made(x, z, bytes)
+        }
+        for (dx, dz, kept) in s.decorations {
+            var used = pending.decorating(dx, dz)
+            while let (x, z, bytes) = used.pop() {
+                log.terrain(0, ChunkPos { x: x, z: z }, bytes)
+            }
+            let expected = if dx == pos.x and dz == pos.z and renewals == 1 { some(false) } else { none }
+            assert(kept == expected, "{what}: retention at {dx}, {dz}")
+            log.chunk_decorated(0, ChunkPos { x: dx, z: dz }, kept)
+        }
+        s.decorations.clear()
+        var renew_now = false
+        while let (x, z, chunk, rest) = s.take_finished() {
+            log.chunk_read(0, ChunkPos { x: x, z: z }, [], ChunkRead.Absent)
+            fulls.insert(chunk_key(x, z), outline(chunk, rest))
+            if (x == east.x and z == east.z) or (x == near.x and z == near.z) { renew_now = true }
+        }
+        if renew_now {
+            var full = List<ChunkPos>()
+            full.push(east)
+            if renewals != 0 { full.push(near) }
+            let fresh = renewal(s, none, full, format, table, mut disk, mut pending, mut log)
+            s = fresh
+            renewals += 1
+            let next = if renewals == 1 { near } else { pos }
+            s.want(next.x, next.z)
+        }
+    }
+    assert(saved and renewals == 2, "{what}: the chunk wasn't saved while out and parked twice")
+    let tape = TerrainTape.new()
+    var back = setup.copy()
+    back.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy())))
+    var eager = Generator.new(zip.copy(), back)!
+    var replay = Link.replay(log.take_log())!
+    var problems = List<String>()
+    var finished_count: usize = 0
+    while let input = replay.next_input() {
+        match input {
+            Input.RefsSaved(0, p, stage) => eager.refs_saved_at(p.x, p.z, stage),
+            Input.Terrain(0, p, bytes) => assert(tape.take_in(p.x, p.z, bytes, setup.table, 24, []) == none, "{what}: bad terrain"),
+            Input.Decorated(0, p, kept) => {
+                eager.replay_decoration(p.x, p.z, kept)!
+            },
+            Input.RefsDropped(0, p) => {
+                if not eager.refs_dropped(p.x, p.z) {
+                    problems.push("{what}: the recording let go of references at {p.x}, {p.z} that the replay's decoration didn't keep")
+                }
+            },
+            Input.Chunk(0, p, _, _) => {
+                let (gc, gr) = eager.full(p.x, p.z)!
+                let want = fulls.find(chunk_key(p.x, p.z)) else panic("{what}: the recording didn't finish {p.x}, {p.z}")
+                for d in differences(outline(gc, gr), want, "{what} finish {p.x}, {p.z}") {
+                    problems.push(d.copy())
+                }
+                finished_count += 1
+            },
+            _ => panic("{what}: unexpected input"),
+        }
+    }
+    if finished_count != fulls.len() or replay.report().stopped != none {
+        problems.push("{what}: the replay finished {finished_count} of {fulls.len()} chunks, stopped early {replay.report().stopped != none}")
+    }
+    if tape.len() != 0 {
+        problems.push("{what}: {tape.len()} terrain records left on the tape")
+    }
+    if let p = tape.problem() {
+        problems.push("{what} tape: {p}")
+    }
+    return problems
 }
 
 pub fn main() {
@@ -156,9 +668,13 @@ pub fn main() {
     let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
     let setup = GenSetup { settings: String("minecraft:overworld"), blocks: loaded.registries.builtin[b].copy(), fluids: loaded.registries.builtin[f].copy(), biomes: loaded.registries.synced[bi].copy(), table: table, uncarvable: uncarvable, seed: SEED }
 
-    let made = finished(zip.copy(), setup.copy(), 0)
-    let running = finished(zip.copy(), setup.copy(), 1)
-    let replay = finished(zip.copy(), setup.copy(), 2)
+    let direct = neighbour(zip, setup, true)
+    let speculative = neighbour(zip, setup, false)
+    assert(direct != speculative, "the stage-1 save did not change the speculative references")
+    let (made, _) = finished(zip.copy(), setup.copy(), 0)
+    let (running, order) = finished(zip.copy(), setup.copy(), 1)
+    eager_decoration(zip, setup, running, order)
+    let (replay, _) = finished(zip.copy(), setup.copy(), 2)
     for (x, z, stage) in chunks() {
         let key = chunk_key(x, z)
         let (refs, decorated, blocks) = running[key].copy()
@@ -171,6 +687,18 @@ pub fn main() {
         let (made_refs, _, _) = made[key].copy()
         let as_made = stage == 1 or stage == 3
         check("{refs == made_refs}", "{as_made}", "whether chunk {x}, {z}'s references read back at stage {stage} are as made")
+    }
+    // Each runs before any fails, so a failure shows each way the replay goes wrong.
+    let format = ChunkFormat.new(loaded.registries)!
+    var problems = kept_then_dropped(zip, setup, format, false)
+    for p in kept_then_dropped(zip, setup, format, true) {
+        problems.push(p.copy())
+    }
+    for p in reinserted_then_parked(zip, setup, format) {
+        problems.push(p.copy())
+    }
+    if not problems.is_empty() {
+        panic("the replay of references let go of differs from the recording:\n{problems.join(String("\n"))}")
     }
     println("ok")
 }
