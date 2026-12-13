@@ -11,6 +11,7 @@ import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.service_host.{LiveInputs, Snapshot}
+import plugin.services.{Randoms, mix}
 import registry.registries.{Registries}
 import rig.nbt.{load_language}
 import rig.registries.{load_vanilla}
@@ -80,6 +81,25 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     if abi.worldgen_section_read(ctx, 19, mut data) != 16648 { return -1 }
     data[0] = 2
     data[64 + usize.wrap(seed & 15) * 4] = 2
+    if world == 2 and z == 0 and (x == 0 or x == 8) {
+        var first = 0u64
+        var bytes = List<u8>()
+        let a = abi.random_u64(ctx, mut first)
+        let b = abi.random_bytes(ctx, 11, mut bytes)
+        if a != 0 or b != 11 {
+            _ = abi.log(ctx, 1, "random_u64={a} random_bytes={b}")
+        } else {
+            var buf = List<u8>()
+            if abi.random_bytes(ctx, 0, mut buf) != 0 or abi.random_bytes(ctx, 65537, mut buf) != -1 { return -1 }
+            if abi.random_u64(ctx ^ 1, mut seed) != -8 or abi.random_bytes(ctx ^ 1, 1, mut buf) != -8 { return -1 }
+            if x == 8 and abi.random_bytes(ctx, 65536, mut buf) != 65536 { return -1 }
+            var last = 0u64
+            var again = 0u64
+            if abi.random_u64(ctx, mut last) != 0 or abi.worldgen_seed(ctx, mut again) != 0 or again != seed { return -1 }
+            _ = abi.log(ctx, 1, "draw {x} {seed} {first} {bytes} {last}")
+            data[128 + usize.wrap(last & 15) * 4] = 2
+        }
+    }
     if abi.worldgen_section_write(ctx, 19, data) != 0 { return -1 }
     if world == 1 and (x != 0 or z != 0) { return 0 }
     return if world == 2 { 0 } else { -1 }
@@ -470,6 +490,48 @@ fn same(a: Chunk, b: Chunk) {
     }
 }
 
+fn draws(seed: i64, x: i32) -> (String, i32) {
+    let key = "chunk {x} 0 stage 2"
+    let stage = mix(u64.wrap(seed), "ridge\u{0}{key}")
+    var rng = Randoms.new(seed)
+    let first = rng.next("ridge", key)
+    let bytes = rng.bytes("ridge", key, 11)
+    if x == 8 { _ = rng.bytes("ridge", key, 65536) }
+    let last = rng.next("ridge", key)
+    return ("draw {x} {stage} {first} {bytes} {last}", i32.wrap(last & 15))
+}
+
+fn random_stages(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: Shared<TerrainHook>) {
+    var flat = setup.copy()
+    flat.flat = some(FlatGen { layers: [1] })
+    let net = Net.new()!
+    var reference = Map<i32, Chunk>()
+    _ = host.take_notices()
+    for workers in [1, 3] {
+        let path = "{dir}/{workers}"
+        make_dir_all(path.copy())!
+        var jobs = ChunkJobs.new(path, ctx.copy(), some(flat.copy()), net.waker()!, workers, false)
+        var ready = Receiver<bool>()
+        let keep = ready.sender()
+        jobs.bind_terrain(TerrainHook.new(Ordered { inner: hook.copy(), reverse: workers > 1, ready: Shared(ready.share()), committed: Shared(Receiver<bool>()) }))
+        jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+        assert(unsafe { ready.wait_for(30000000000u64) } == some(true), "missing random gate")
+        _ = keep
+        jobs.ask_chunk(ChunkPos { x: 8, z: 0 })
+        let chunks = finish(net, mut jobs, 2, false)
+        var logs = List<String>()
+        for notice in host.take_notices() {
+            if let Notice.Log(_, _, text) = notice { logs.push(text.copy()) }
+        }
+        for x in [0, 8] {
+            let (expected, col) = draws(setup.seed, x)
+            assert(logs.contains(expected), "expected {expected}: {logs}")
+            assert(chunks[x].block(col, 304, 2) == 2, "missing random column at {x}")
+            if workers == 1 { reference.insert(x, chunks[x].copy()) } else { same(reference[x], chunks[x]) }
+        }
+    }
+}
+
 fn mixed(dir: String, setup: GenSetup, ctx: ChunkContext, settings: own Settings, regs: Shared<Registries>, type_id: i32, workers: i32) -> List<Chunk> {
     var both = settings
     both.cache = "{dir}/both-{workers}"
@@ -703,6 +765,69 @@ fn spawn_retry(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<Terr
     }
 }
 
+fn read_before_retry(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: Shared<TerrainHook>, occupied: mut List<Heap>, x: i32) {
+    let net = Net.new()!
+    if x == 1 {
+        // The origin still needs fresh neighbours, but has no standing
+        // column. The ordinary read finishes the next spiral candidate.
+        make_dir_all(dir.copy())!
+        var region = RegionStorage.new(dir.copy(), false)
+        var lines = List<Entry>()
+        let origin = ChunkPos { x: 0, z: 0 }
+        let air = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+        let data = ChunkData.generated(ctx.format, origin, air, ChunkRest.empty(24))
+        region.write([(origin, some(encode_tag(data.write(ctx.format)!, Compression.Deflate)))], 0, mut lines)!
+        region.close()!
+    }
+    var level = far_level(dir, setup, ctx, net, 1, hook.copy())
+    let center = ChunkPos { x: x, z: 0 }
+    occupied.push(Heap.new(1048576))
+    level.ask_spawn()
+    assert(level.next(center, false) == Next.Skip, "ordinary read")
+    level.dispatch()
+    assert(level.waiting_terrain() and not spawn_result(mut level, net), "read was not behind failed spawn")
+    _ = occupied.pop()
+    host.collect_terrain()
+    let before = host.plugins[0].guard.calls
+    let start = unsafe { Instant.now() }
+    level.dispatch()
+    assert(level.terrain_pending() and level.waiting_terrain(), "retry overtook read")
+    var events = List<Event>()
+    var read = false
+    var found: BlockPos? = none
+    while found == none {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 10000000000, "spawn stalled after ordinary read={read}")
+        net.poll(50, mut events)
+        var pending = level.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, io, _, made, loaded) => {
+                    let Loaded.Saved(s) = loaded else panic("ordinary read failed")
+                    assert(not read and pos == center and s.chunk.value.block(0, 304, 0) == 2, "wrong ordinary result")
+                    _ = level.read_chunk(pos, io, loaded.copy(), made)
+                    read = true
+                },
+                Done.Spawn(pos, _) => {
+                    assert(read and found == none and pos == BlockPos { x: x * 16, y: 305, z: 0 }, "wrong retry: {pos}")
+                    found = some(pos)
+                },
+                Done.SpawnUnavailable | Done.Unavailable(_, _, _) => panic("capacity restored"),
+                _ => {},
+            }
+        }
+        if read and level.waiting_terrain() {
+            // Far below the 256-want renewal threshold and the two-second idle timeout.
+            assert(unsafe { Instant.now() }.nanos_since(start) < 2000000000, "scheduler could have settled")
+            level.dispatch()
+            assert(level.terrain_pending() and not level.waiting_terrain(), "retry not admitted")
+        }
+    }
+    host.collect_terrain()
+    let calls = host.plugins[0].guard.calls - before
+    assert(calls == (if x == 0 { 25u64 } else { 29u64 }) and not level.terrain_pending(), "unexpected terrain calls: {calls}")
+    close_level(mut level, net)
+}
+
 fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: Shared<TerrainHook>) {
     // Other platforms may commit a MiB per heap. Linux only touches the headers.
     if os() != "linux" { return }
@@ -711,6 +836,7 @@ fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     var occupied = List<Heap>()
     let (_, used) = memory()
     for _ in used..1023usize { occupied.push(Heap.new(1048576)) }
+    for x in [0, 1] { read_before_retry("{dir}/read-{x}", flat, ctx, mut host, hook, mut occupied, x) }
     spawn_retry(dir, flat, ctx, hook, mut occupied)
     let serial = generate("{dir}/serial", flat, ctx, some(hook.copy()), 1)
     host.collect_terrain()
@@ -1261,6 +1387,7 @@ fn exercise(dir: String, calx: String) {
     var host = terrain_host(settings.copy(), regs)
     if host.load_order != ["ridge"] { panic("provider did not load: {host.take_notices()}") }
     let hook = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    random_stages("{dir}/random", setup, ctx, mut host, hook)
     heap_pressure("{dir}/pressure", setup, ctx, mut host, hook)
     let one = generate("{dir}/one", setup, ctx, some(hook.copy()), 1)
     let first = host.take_notices()
@@ -1278,14 +1405,15 @@ fn exercise(dir: String, calx: String) {
     for notice in host.take_notices() {
         if let Notice.Log(_, _, message) = notice { ordered.push(message.copy()) }
     }
-    assert(ordered == ["terrain 0", "terrain 1", "terrain 2"], "worker logs not in coordinate order: {ordered}")
+    let (draw, _) = draws(setup.seed, 0)
+    assert(ordered == ["terrain 0", draw.copy(), "terrain 1", "terrain 2"], "worker logs not in coordinate order: {ordered}")
     let saved = generate("{dir}/saved", setup, ctx, some(hook.copy()), 3, true)
     assert(saved.block(0, 304, 0) == 2, "fresh neighbour missed provider")
     var logged = List<String>()
     for notice in host.take_notices() {
         if let Notice.Log(_, _, message) = notice { logged.push(message.copy()) }
     }
-    assert(logged == ["terrain 0"], "called provider for saved terrain or full chunk: {logged}")
+    assert(logged == ["terrain 0", draw], "called provider for saved terrain or full chunk: {logged}")
     let fail_hook = host.terrain_hook(0, 3, type_id, setup.seed, -64, 384)!
     make_dir_all("{dir}/failed")!
     let net = Net.new()!

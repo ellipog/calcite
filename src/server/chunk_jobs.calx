@@ -3563,6 +3563,9 @@ struct SpawnFind {
     offsets: List<(i32, i32)>
     at: usize
     asked: bool
+    // A full read can consume a FINISH result between attempts. Keep just
+    // the remaining spiral's immutable chunks, not another delivery or save.
+    completed: Map<i64, Shared<Chunk>> = Map<i64, Shared<Chunk>>()
 }
 
 // The offsets of the 11×11 chunks around a new world's spawn chunk, in the order
@@ -4053,6 +4056,12 @@ impl GenOut {
                             if spawn_tries(s, x, z) {
                                 var find = s.spawn.take()!
                                 find.asked = false
+                                // spawn_ended releases the active search's held chunks.
+                                for i in find.at..find.offsets.len() {
+                                    let (ox, oz) = find.offsets[i]
+                                    let k = chunk_key(find.x + ox, find.z + oz)
+                                    if s.finished.contains(k) { find.completed.insert(k, s.finished[k].chunk.copy()) }
+                                }
                                 s.spawn_retry = some(find)
                                 s.spawn_wanted = false
                                 self.spawn_ended(mut s, Done.SpawnUnavailable)
@@ -4551,7 +4560,10 @@ impl GenOut {
             let (ox, oz) = find.offsets[find.at]
             let key = chunk_key(find.x + ox, find.z + oz)
             any = true
-            if s.finished.contains(key) {
+            if let chunk = find.completed.remove(key) {
+                s.spawn = some(find)
+                self.check_spawn(mut s, chunk.value)
+            } else if s.finished.contains(key) {
                 let saved = s.finished[key].copy()
                 s.spawn = some(find)
                 self.check_spawn(mut s, saved.chunk.value)
@@ -4604,6 +4616,16 @@ impl GenOut {
     // a scheduler that started again, goes.
     fn finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, saved: own SavedChunk) {
         let fkey = chunk_key(x, z)
+        if epoch == s.epoch {
+            if let retry = mut s.spawn_retry {
+                for i in retry.at..retry.offsets.len() {
+                    if retry.offsets[i] == (x - retry.x, z - retry.z) {
+                        retry.completed.insert(fkey, saved.chunk.copy())
+                        break
+                    }
+                }
+            }
+        }
         s.sched_active.remove(fkey)
         s.want_queued.remove(fkey)
         s.want_full.remove(fkey)
@@ -4967,6 +4989,8 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
         s.lines.push(p.copy().on(gen_thread()))
     }
     s.epoch += 1
+    if let retry = mut s.spawn_retry { retry.completed.clear() }
+    if let find = mut s.spawn { find.completed.clear() }
     var fresh = parting.renewed()
     fresh.own_terrain = s.own_terrain.copy()
     for (k, _) in s.full_unwritten {
