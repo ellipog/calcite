@@ -162,6 +162,7 @@ fn z_of(n: i64) -> i32 {
 struct Node {
     missing: u32
     state: u8
+    refs_saved_while_out: bool = false
     dependents: List<i64>
     asked: u64 = 0
 }
@@ -290,8 +291,9 @@ pub struct Scheduler {
     permitted: Map<i64, bool> = Map<i64, bool>()
     held_back: List<i64> = List<i64>()
     /// The decorations taken in by asking, in the order they were, for the server to record for
-    /// a replay (CAL-903).
-    pub decorations: List<(i32, i32)> = List<(i32, i32)>()
+    /// a replay (CAL-903). For a save while the job was out, include whether the
+    /// returned references were kept. Requests can change right up to completion.
+    pub decorations: List<(i32, i32, bool?)> = List<(i32, i32, bool?)>()
     /// The blocks each of `decorations` set whose points of interest changed, in its order, for
     /// the server to add or take out (CAL-960).
     pub decoration_pois: List<List<PoiChange>> = List<List<PoiChange>>()
@@ -1325,7 +1327,7 @@ impl Scheduler {
     }
 
     /// Takes in what a job made. A finished chunk is kept to be taken with `take_finished`.
-    pub fn take(mut self, made: own Made, keep_refs: i64? = none) {
+    pub fn take(mut self, made: own Made, recorded_refs: (i64, bool)? = none) {
         match made {
             Made.Ring(set, index, cx, cz, problems) => {
                 for i in 0..self.rings.sets.len() {
@@ -1438,7 +1440,11 @@ impl Scheduler {
                 let DecorateJob { x: x, z: z, chunks: chunks, starts: starts, refs: refs, pois: pois, sets: sets, block_entities: changed_data, changed_mask: changed_mask, .. } = job
                 // Its references, which its finishing saves, if it's to be finished (D288).
                 let key = chunk_key(x, z)
-                if self.nodes.contains(node(FINISH, x, z)) or self.init_wanted.contains(key) or keep_refs == some(key) {
+                var keep = self.nodes.contains(node(FINISH, x, z)) or self.init_wanted.contains(key)
+                if let (target, retained) = recorded_refs {
+                    if target == key { keep = retained }
+                }
+                if keep {
                     self.refs.insert(key, refs)
                 }
                 var rest = chunks
@@ -1450,7 +1456,8 @@ impl Scheduler {
                 self.merge(x, z, starts)
                 self.noted(problems)
                 if self.by_asking {
-                    self.decorations.push((x, z))
+                    let saved = self.nodes[node(DECORATE, x, z)].refs_saved_while_out
+                    self.decorations.push((x, z, if saved { some(keep) } else { none }))
                     self.decoration_pois.push(pois)
                     self.decoration_sets.push(sets)
                     self.decoration_data.push(changed_data)
@@ -2043,6 +2050,9 @@ impl Scheduler {
     /// this thread took it in, so a replay's reads it back at that point, `refs_saved_at`.
     pub fn refs_saved_staged(mut self, x: i32, z: i32) -> u8 {
         let stage = self.refs_stage(x, z)
+        if stage == REFS_DECORATING {
+            self.nodes[node(DECORATE, x, z)].refs_saved_while_out = true
+        }
         self.refs_saved(x, z)
         return stage
     }
@@ -2601,16 +2611,19 @@ impl Generator {
 
     /// A taped decoration consumes its terrain now, even if the request is later withdrawn
     /// and no finished chunk ever arrives. Do not request a level-34 snapshot.
-    pub fn replay_decoration(mut self, x: i32, z: i32) ! Thrown {
+    pub fn replay_decoration(mut self, x: i32, z: i32, kept_refs: bool? = none) ! Thrown {
         self.script(x, z)
-        // A read while the job is out counts towards made_refs, but the job returns
-        // the earlier order. Keep that order for a later snapshot or finish.
+        // Only a direct request at completion kept the job's pre-save order.
+        // Older tapes didn't say which, and assumed a direct request for a stage-1 read.
         let key = chunk_key(x, z)
-        let keep = self.s.refs_due.contains(key) and self.s.refs_due[key].contains(REFS_DECORATING)
-        try self.run_decorations(x, z, if keep { some(key) } else { none })
+        var keep = kept_refs
+        if keep == none and self.s.refs_due.contains(key) and self.s.refs_due[key].contains(REFS_DECORATING) {
+            keep = some(true)
+        }
+        try self.run_decorations(x, z, if let retained = keep { some((key, retained)) } else { none })
     }
 
-    fn run_decorations(mut self, x: i32, z: i32, keep_refs: i64? = none) ! Thrown {
+    fn run_decorations(mut self, x: i32, z: i32, recorded_refs: (i64, bool)? = none) ! Thrown {
         loop {
             if let at = self.s.next_peek() {
                 let (px, pz) = at
@@ -2623,7 +2636,7 @@ impl Generator {
                 continue
             }
             if let job = self.s.next() {
-                self.s.take(self.worker.run(job), keep_refs)
+                self.s.take(self.worker.run(job), recorded_refs)
                 continue
             }
             if let d = self.scripted.pop_first() {
