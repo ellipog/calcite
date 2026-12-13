@@ -17,7 +17,8 @@ import world.attributes.{attribute_id}
 import world.boat.{Boat}
 import world.body.{BodyFacts, EntitySound}
 import world.chunk.{BlockStates, HEIGHTMAP_KINDS}
-import world.collision.{Aabb}
+import world.clip.{clip_collider}
+import world.collision.{Aabb, CollisionBlocks}
 import world.crystal.{EndCrystal}
 import world.drops.{SimpleDropOutcome, explosion_drops}
 import world.entities.{Entities, HANGING, Reached}
@@ -290,6 +291,39 @@ fn test_ray_and_shuffle_parity(f: Facts, r: Registries) {
     println("PASS: ray + JavaHashSet order + direct LCG + shuffle + cross-region + tape parity (34 cases)")
 }
 
+fn seen_percent_ref_clip_collider<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, center: (f64, f64, f64), bb: Aabb) -> f32 {
+    let xs = 1.0 / ((bb.max_x - bb.min_x) * 2.0 + 1.0)
+    let ys = 1.0 / ((bb.max_y - bb.min_y) * 2.0 + 1.0)
+    let zs = 1.0 / ((bb.max_z - bb.min_z) * 2.0 + 1.0)
+    let x_offset = (1.0 - (1.0 / xs).floor() * xs) / 2.0
+    let z_offset = (1.0 - (1.0 / zs).floor() * zs) / 2.0
+    if xs < 0.0 or ys < 0.0 or zs < 0.0 {
+        return 0.0f32
+    }
+    var hits = 0
+    var count = 0
+    var xx = 0.0
+    while xx <= 1.0 {
+        var yy = 0.0
+        while yy <= 1.0 {
+            var zz = 0.0
+            while zz <= 1.0 {
+                let x = bb.min_x + xx * (bb.max_x - bb.min_x)
+                let y = bb.min_y + yy * (bb.max_y - bb.min_y)
+                let z = bb.min_z + zz * (bb.max_z - bb.min_z)
+                if clip_collider(f, m, blocks, mover, (x + x_offset, y, z + z_offset), center).missed {
+                    hits += 1
+                }
+                count += 1
+                zz += zs
+            }
+            yy += ys
+        }
+        xx += xs
+    }
+    return f32.nearest(hits) / f32.nearest(count)
+}
+
 fn test_seen_percent_parity(f: Facts, r: Registries) {
     let m = MovementStates.new(f)
     var l_ref = make_level(f, r, 777)
@@ -323,9 +357,11 @@ fn test_seen_percent_parity(f: Facts, r: Registries) {
             let bb = Aabb { min_x: px - w * 0.5, min_y: py, min_z: pz - w * 0.5, max_x: px + w * 0.5, max_y: py + h, max_z: pz + w * 0.5 }
             let stands_lava = rng.next_int_below(10) == 0
             let mover = Mover { y: py, fall: 0.0, stands_on_lava: stands_lava }
+            let oracle_v = seen_percent_ref_clip_collider(f, m, l_ref, mover, (cx, cy, cz), bb)
             let ref_v = seen_percent(f, m, l_ref, mover, (cx, cy, cz), bb)
             let opt_v = l_opt.seen_percent_fast(f, m, mover, (cx, cy, cz), bb)
-            check(ref_v.to_bits() == opt_v.to_bits(), "seen_percent mismatch at ({cx},{cy},{cz}) box ({px},{py},{pz}) ref={ref_v} opt={opt_v}")
+            check(oracle_v.to_bits() == ref_v.to_bits(), "seen_percent vs original clip_collider oracle mismatch at ({cx},{cy},{cz}) box ({px},{py},{pz}) oracle={oracle_v} ref={ref_v}")
+            check(oracle_v.to_bits() == opt_v.to_bits(), "seen_percent_fast vs original clip_collider oracle mismatch at ({cx},{cy},{cz}) box ({px},{py},{pz}) oracle={oracle_v} opt={opt_v}")
             checked += 1
         }
         l_opt.clear_exp_cache()
@@ -378,12 +414,70 @@ fn tag_summary(t: Tag) -> String {
     return "{t}"
 }
 
+fn opt_tag_summary(t: Tag?) -> String {
+    return match t {
+        some(v) => tag_summary(v),
+        none => String("none"),
+    }
+}
+
+fn tag_list_summary(ts: List<Tag?>) -> String {
+    var s = String("[")
+    for i in 0..ts.len() {
+        if i > 0 {
+            s.push_str(",")
+        }
+        s.push_str(opt_tag_summary(ts[i].copy()))
+    }
+    s.push_str("]")
+    return s
+}
+
 fn drop_summary(d: Dropped) -> String {
     return match d {
         Dropped.Item(x, y, z, stack) => "item({x.to_bits()},{y.to_bits()},{z.to_bits()},{tag_summary(stack)})",
+        Dropped.PushUp(boxes) => {
+            var s = String("pushup(")
+            for b in boxes {
+                s.push_str("[{b.min_x.to_bits()},{b.min_y.to_bits()},{b.min_z.to_bits()},{b.max_x.to_bits()},{b.max_y.to_bits()},{b.max_z.to_bits()}]")
+            }
+            s.push_str(")")
+            s
+        },
+        Dropped.Lasting(x, y, z, stack) => "lasting({x.to_bits()},{y.to_bits()},{z.to_bits()},{tag_summary(stack)})",
+        Dropped.Fresh(x, y, z, stack) => "fresh({x.to_bits()},{y.to_bits()},{z.to_bits()},{tag_summary(stack)})",
+        Dropped.Spilled(x, y, z, stack, vx, vy, vz) => "spilled({x.to_bits()},{y.to_bits()},{z.to_bits()},{tag_summary(stack)},{vx.to_bits()},{vy.to_bits()},{vz.to_bits()})",
+        Dropped.Popped(x, y, z, stack, vx, vy, vz) => "popped({x.to_bits()},{y.to_bits()},{z.to_bits()},{tag_summary(stack)},{vx.to_bits()},{vy.to_bits()},{vz.to_bits()})",
         Dropped.Orb(x, y, z, amt, cnt) => "orb({x.to_bits()},{y.to_bits()},{z.to_bits()},{amt},{cnt})",
-        Dropped.Tnt(p) => "tnt({p.x.to_bits()},{p.y.to_bits()},{p.z.to_bits()},{p.fuse},{p.turn.to_bits()})",
-        _ => "other",
+        Dropped.Tnt(p) => "tnt({p.x.to_bits()},{p.y.to_bits()},{p.z.to_bits()},{p.fuse},{p.turn.to_bits()},{p.owner},{p.dispensed})",
+        Dropped.Silverfish(x, y, z) => "silverfish({x.to_bits()},{y.to_bits()},{z.to_bits()})",
+        Dropped.Turtle(x, y, z, home) => "turtle({x.to_bits()},{y.to_bits()},{z.to_bits()},{home})",
+        Dropped.Ghastling(x, y, z, rot) => "ghastling({x.to_bits()},{y.to_bits()},{z.to_bits()},{rot.to_bits()})",
+        Dropped.Sniffer(x, y, z, rot) => "sniffer({x.to_bits()},{y.to_bits()},{z.to_bits()},{rot.to_bits()})",
+        Dropped.Tadpole(x, y, z, rot) => "tadpole({x.to_bits()},{y.to_bits()},{z.to_bits()},{rot.to_bits()})",
+        Dropped.Bee(b) => "bee({b.x.to_bits()},{b.y.to_bits()},{b.z.to_bits()},{tag_summary(b.tag)},{b.hive},{b.ticks},{b.flower},{b.delivered},{b.target},{b.stay_out},{b.bee},{opt_tag_summary(b.kept)},{b.before},{b.after.len()},{b.hive_state})",
+        Dropped.Discarded(kind) => "discarded({kind})",
+        Dropped.Golem(kind, x, y, z) => "golem({kind},{x.to_bits()},{y.to_bits()},{z.to_bits()})",
+        Dropped.Wither(x, y, z, rot) => "wither({x.to_bits()},{y.to_bits()},{z.to_bits()},{rot.to_bits()})",
+        Dropped.CrafterCrafted(x, y, z, slot, grid) => "crafter({x},{y},{z},{slot},{tag_list_summary(grid)})",
+        Dropped.Shot(sh) => "shot({tag_summary(sh.stack)},{sh.x.to_bits()},{sh.y.to_bits()},{sh.z.to_bits()},{sh.dx},{sh.dy},{sh.dz},{sh.power.to_bits()},{sh.uncertainty.to_bits()},{sh.aim})",
+        Dropped.Vehicle(v) => "vehicle({v.kind},{tag_summary(v.stack)},{v.x.to_bits()},{v.y.to_bits()},{v.z.to_bits()},{v.y_rot.to_bits()},{v.snapped.to_bits()})",
+        Dropped.Equip(id, slot, stack) => "equip({id},{slot},{tag_summary(stack)})",
+        Dropped.Egg(kind, stack, x, y, z, down) => "egg({kind},{tag_summary(stack)},{x},{y},{z},{down})",
+        Dropped.Bucketed(kind, stack, x, y, z) => "bucketed({kind},{tag_summary(stack)},{x},{y},{z})",
+        Dropped.DispensedTool(id, pt) => "tool({id},{pt.pos.x},{pt.pos.y},{pt.pos.z},{pt.front},{pt.slot},{tag_summary(pt.tool)},{pt.brush})",
+        Dropped.Cut(id) => "cut({id})",
+        Dropped.Chest(id) => "chest({id})",
+        Dropped.Swallow(id, stack) => "swallow({id},{tag_summary(stack)})",
+        Dropped.Prime(id) => "prime({id})",
+        Dropped.Darkness(x, y, z, rad) => "darkness({x.to_bits()},{y.to_bits()},{z.to_bits()},{rad.to_bits()})",
+        Dropped.Warden(x, y, z, reply) => "warden({x},{y},{z},{reply})",
+        Dropped.HeartGone(u) => "heartgone({u})",
+        Dropped.HeartBroken(u, id) => "heartbroken({u},{id})",
+        Dropped.HeartBlown(u, dmg) => "heartblown({u},{dmg.kind},{dmg.cause},{dmg.direct},{dmg.at},{dmg.player},{dmg.mob})",
+        Dropped.ReserveFalling => "reserve_falling",
+        Dropped.Falling(x, y, z, st, hurt) => "falling({x},{y},{z},{st},{hurt})",
+        Dropped.Structure => "structure",
     }
 }
 
@@ -445,9 +539,9 @@ fn heard_summary(h: Heard) -> String {
         Heard.Event(e) => "Ev({e.kind},{e.x},{e.y},{e.z},{e.data},{e.except},{e.global})",
         Heard.Sound(s) => "Snd({s.sound},{s.x.to_bits()},{s.y.to_bits()},{s.z.to_bits()},{s.volume.to_bits()},{s.pitch.to_bits()},{s.seed},{s.source},{s.except},{s.entity},{s.inline},{s.fixed_range})",
         Heard.Block(b) => "Blk({b.x},{b.y},{b.z},{b.block},{b.b0},{b.b1},{b.moved})",
-        Heard.Particles(p) => "Par({p.particle},{p.state},{p.x.to_bits()},{p.y.to_bits()},{p.z.to_bits()},{p.count},{p.dx.to_bits()},{p.dy.to_bits()},{p.dz.to_bits()},{p.speed.to_bits()},{p.forced})",
-        Heard.Pulse(_) => "Pulse",
-        Heard.Debug(_) => "Debug",
+        Heard.Particles(p) => "Par({p.particle},{p.state},{p.x.to_bits()},{p.y.to_bits()},{p.z.to_bits()},{p.count},{p.dx.to_bits()},{p.dy.to_bits()},{p.dz.to_bits()},{p.speed.to_bits()},{p.speeds},{p.randomization},{p.option},{p.forced})",
+        Heard.Pulse(p) => "Pulse({p.x},{p.y},{p.z},{p.levels},{p.primary},{p.secondary},{p.lit},{p.conduit},{p.sulfur},{p.top})",
+        Heard.Debug(d) => "Debug({d.chunk.x},{d.chunk.z},{d.entity},{d.live},{d.sync},{d.packet})",
     }
 }
 
@@ -1117,7 +1211,7 @@ fn test_h1_stack_merge_semantics_parity(f: Facts, r: Registries) {
 }
 
 // M1 regression: replace_loot(none) must clear simple_drop_cache so removed loot falls back
-// instead of serving stale cached drops, and reinstalling epoch-0 Loot must rebuild cleanly.
+// instead of serving stale cached drops, and reinstalling a fresh Loot must rebuild cleanly.
 fn test_m1_replace_loot_invalidation(f: Facts, r: Registries) {
     var level = make_level(f, r, 555)
     let stone_block = f.block(named(f, "stone"))
@@ -1134,15 +1228,106 @@ fn test_m1_replace_loot_invalidation(f: Facts, r: Registries) {
         _ => false,
     }
     check(is_fallback, "M1 replace_loot(none) served stale simple_drop_cache instead of Fallback")
-    // Reinstall a fresh epoch-0 Loot and verify cache rebuilds properly.
+    // Reinstall a fresh Loot instance and verify simple_drop_cache rebuilds cleanly.
     level.replace_loot(some(Shared(Loot.new(Shared(r.copy())))))
     let after_reinstall = level.roll_simple_explosion_drop(f, stone_block, none)
     let rebuilt_ok = match after_reinstall {
         SimpleDropOutcome.Item(id, _) => id == "minecraft:cobblestone",
         _ => false,
     }
-    check(rebuilt_ok, "M1 reinstall fresh epoch-0 Loot failed to rebuild simple_drop_cache")
+    check(rebuilt_ok, "M1 reinstall fresh Loot failed to rebuild simple_drop_cache")
     println("PASS: M1 replace_loot(none) invalidates simple_drop_cache and fresh Loot reinstall rebuilds cleanly")
+}
+
+// R1 regression: exact 4-slot ChunkReads eviction and pending UNKNOWN ticket parity.
+// Preload (0,0) as the oldest slot behind three unrelated chunks, then detonate at (0.5,40.5,8.5):
+// the first westward ray enters (-1,0) and evicts (0,0), so the next ray must miss on (0,0) and
+// queue an UNKNOWN ticket for (0,0) in BOTH all-air and stone-bearing L1 paths.
+fn test_r1_chunk_reads_eviction_and_ticket_parity(f: Facts, r: Registries) {
+    let stone = named(f, "stone")
+    for mode in [0, 1] {
+        var l_ref = make_level(f, r, 9100 + i64(mode))
+        var l_opt = make_level(f, r, 9100 + i64(mode))
+        if mode == 1 {
+            // Non-air L1 path: place stone in (0,0) and (-1,0) inside the L1 cube.
+            _ = l_ref.set_block(2, 40, 8, stone, UPDATE_ALL)
+            _ = l_opt.set_block(2, 40, 8, stone, UPDATE_ALL)
+            _ = l_ref.set_block(-2, 40, 8, stone, UPDATE_ALL)
+            _ = l_opt.set_block(-2, 40, 8, stone, UPDATE_ALL)
+        }
+        // Preload ChunkReads so (0,0) sits in slot 3 (oldest) behind three unrelated chunks.
+        for (cx, cz) in [(0, 0), (1, 1), (1, -1), (0, 1)] {
+            l_ref.preload_asked_chunk(cx, cz)
+            l_opt.preload_asked_chunk(cx, cz)
+        }
+        l_ref.clear_pending_chunk_tickets()
+        l_opt.clear_pending_chunk_tickets()
+        check(l_ref.asked_chunks_snapshot() == l_opt.asked_chunks_snapshot(), "R1 mode {mode}: pre-blast ChunkReads mismatch")
+
+        let e = Explosion { x: 0.5, y: 40.5, z: 8.5, radius: 4.0f32, interaction: Interaction.DestroyWithDecay, calculator: Calculator.Plain }
+        var ref_rays = Rays()
+        _ = trace_rays(f, mut l_ref, e, mut ref_rays, true)
+        var opt_rays = Rays()
+        _ = l_opt.trace_rays_fast_compact(f, e, mut opt_rays, true)
+
+        let ref_snap = l_ref.asked_chunks_snapshot()
+        let opt_snap = l_opt.asked_chunks_snapshot()
+        check(ref_snap == opt_snap, "R1 mode {mode}: ChunkReads slots/tickets diverged:\n  ref={ref_snap}\n  opt={opt_snap}")
+        check(ref_snap.contains("0:0@33") and ref_snap.contains("-1:0@33"), "R1 mode {mode}: expected both (-1,0) and evicted (0,0) UNKNOWN tickets in {ref_snap}")
+        if mode == 0 {
+            check(l_opt.exp_all_air(), "R1 mode 0: expected all_air L1 path")
+            let pending = l_opt.exp_take_pending(mut opt_rays)
+            check(pending.place_count == ref_rays.places().len(), "R1 mode 0: unique count mismatch")
+        } else {
+            let pending = l_opt.exp_take_pending(mut opt_rays)
+            let rp = ref_rays.places()
+            let op = pending.positions()
+            check(rp == op, "R1 mode 1: blown positions mismatch ({rp.len()} vs {op.len()})")
+        }
+        check(l_ref.next_long() == l_opt.next_long(), "R1 mode {mode}: RNG mismatch")
+    }
+    println("PASS: R1 L1 ray tracing 4-slot ChunkReads eviction & UNKNOWN ticket parity (both all-air and non-air paths)")
+}
+
+// R2 regression: replacing the last non-air block in a section with minecraft:cave_air empties
+// the section so Chunk.block returns canonical minecraft:air. Vanilla's resulting-state check
+// returns false without notifying neighbors or triggering an adjacent observer.
+fn test_r2_non_canonical_air_set_block_regression(f: Facts, r: Registries) {
+    let stone = named(f, "stone")
+    let cave_air = named(f, "cave_air")
+    let air = f.ids.air_state
+    let obs_up = f.with_name(named(f, "observer"), String("facing"), String("up"))!
+
+    var level = make_level(f, r, 9200)
+    // Put observer at (8, 31, 8) (top of section sy=1: y=16..31) facing UP into (8, 32, 8)
+    // (bottom of section sy=2: y=32..47, where (8, 32, 8) is the ONLY non-air block in sy=2).
+    _ = level.set_block(8, 31, 8, obs_up, UPDATE_ALL)
+    _ = level.set_block(8, 32, 8, stone, UPDATE_ALL)
+    level.game_time += 10
+    _ = level.take_block_ticks()
+    _ = level.take_heard()
+    check(level.block_ticks_in((7, 30, 7), (9, 33, 9)).is_empty(), "R2 setup: observer ticks not drained")
+
+    // Replace the last stone in section sy=2 with minecraft:cave_air.
+    // Section sy=2 becomes all-air, so Chunk.block(8, 32, 8) reads back canonical minecraft:air (!= cave_air).
+    let cave_ok = level.set_block(8, 32, 8, cave_air, UPDATE_ALL)
+    let cave_ticks = level.block_ticks_in((7, 30, 7), (9, 33, 9)).len()
+    let cave_heard = level.take_heard()
+    check(not cave_ok, "R2 expected set_block(cave_air) on last non-air block in section to return false")
+    check(cave_ticks == 0, "R2 cave_air unexpectedly notified adjacent observer ({cave_ticks} ticks)")
+    check(cave_heard.is_empty(), "R2 cave_air unexpectedly emitted heard events ({cave_heard.len()})")
+    check(level.spawn_state(8, 32, 8) == air, "R2 section did not read back canonical air")
+
+    // Positive control: replacing the same single stone with canonical minecraft:air DOES return true and trigger the observer.
+    _ = level.set_block(8, 32, 8, stone, UPDATE_ALL)
+    level.game_time += 10
+    _ = level.take_block_ticks()
+    check(level.block_ticks_in((7, 30, 7), (9, 33, 9)).is_empty(), "R2 positive control: setup ticks not drained")
+    let air_ok = level.set_block(8, 32, 8, air, UPDATE_ALL)
+    let air_ticks = level.block_ticks_in((7, 30, 7), (9, 33, 9)).len()
+    check(air_ok, "R2 expected set_block(canonical air) to return true")
+    check(air_ticks == 1, "R2 positive control: canonical air did not trigger adjacent observer at (8, 31, 8) (got {air_ticks} ticks)")
+    println("PASS: R2 non-canonical air (cave_air) last-block-in-section resulting-state check & observer parity")
 }
 
 // B3 regression (unit level): all_air_cube (air_replay_seed != none) AND non_air_count == 0
@@ -1230,70 +1415,86 @@ fn test_b3_all_air_weaving_unit_parity(f: Facts, r: Registries) {
 }
 
 // B2 & B3 live server regressions through real Network.explode:
-// - B2: outer TNT detonates next to an end_crystal + stone/TNT cluster; the inner end_crystal
-//   explosion fires synchronously inside outer blast_entities, and outer TNT must still destroy
-//   its own outer blocks (distant from the crystal) and chain TNT.
-// - B3: outer TNT detonates in air above a stone floor with a Weaving armor_stand in blast reach;
-//   Weaving places cobwebs inside blast_entities and the outer explosion destroys them live.
+// - B2: outer TNT kills a Wind-Charged mob inside blast_entities; the inner Wind-Charged Trigger
+//   explosion fires synchronously (positively verified via exp_epoch delta + witness trapdoor
+//   outside outer TNT ray reach), while outer TNT still destroys its own distant dirt wall.
+// - B3: outer TNT detonates high in pure open air (y=16, L1 cube y=9..23 all air -> all_air path)
+//   above a y=8 stone floor with a Weaving armor_stand at y=9; positively verifies Weaving placed
+//   cobwebs, triggered the all_air block_edit_count replay, and the outer blast destroyed them.
 fn test_b2_and_b3_live_server_regressions(v: Vanilla, rsa: RsaKey) {
-    // B2: nested explosion via end_crystal during outer TNT's blast_entities.
+    // B2: genuine nested Wind-Charged explosion inside outer TNT blast_entities.
     let (made_b2, c_b2) = one_player(v, rsa, String("cal1675-b2-nested"), String("Tester"))
     var rig = made_b2
-    rig.console(String("tp Tester 24.5 -58 0.5 0 0"))
+    rig.console(String("tp Tester 24.5 -58 21.5 0 0"))
     rig.accept_pending(c_b2)
     rig.tick()
-    // Outer TNT at (0.5, -59.0, 0.5) has reach 8; end_crystal at (6.5, -59.0, 0.5) is 6 blocks east.
-    // Stone target wall at x=-3..-2, y=-59..-58, z=-1..1 is within outer TNT radius (<=3.5 blocks)
-    // but >8.5 blocks away from the end_crystal at x=6.5 (out of end_crystal's own blast radius!).
-    // If B2 corrupted outer pending cells, the stone wall at x=-3..-2 would survive!
-    rig.console(String("fill -3 -59 -1 -2 -58 1 minecraft:dirt"))
-    rig.console(String("setblock 6 -60 0 minecraft:bedrock"))
-    rig.console(String("summon minecraft:end_crystal 6.5 -59.0 0.5"))
-    rig.console(String("summon minecraft:tnt 0.5 -59.0 0.5 \{fuse:1s\}"))
-    rig.tick()
-    let crystal_alive = answer(mut rig, String("execute if entity @e[type=end_crystal]"))
-    check(not crystal_alive.contains("Test passed"), "B2 end_crystal did not trigger nested explosion: {crystal_alive}")
-    let dirt_remaining = answer(mut rig, String("execute if block -2 -59 0 minecraft:dirt"))
-    check(not dirt_remaining.contains("Test passed"), "B2 nested explosion clobbered outer TNT pending cells (dirt at -2 -59 0 survived!): {dirt_remaining}")
-    // Also verify Wind-Charged dying armor_stand firing nested Trigger explosion inside outer TNT blast_entities.
+    // Outer TNT at (0.5, -59.0, 21.5) has max ray reach <= 7.2 blocks.
+    // Dirt target wall at x=-3..-2 is within outer TNT radius (<= 3.5) and > 7.5 blocks from Wind-Charged pig at x=5.5.
+    // Witness oak_trapdoor[open=false] at (8, -59, 21) is 7.5 blocks from outer TNT (strictly outside outer ray reach)
+    // and only 2.5 blocks from the Wind-Charged pig at (5.5, -59.0, 21.5) (inside its radius-3.5 Trigger gust).
     rig.console(String("fill -3 -59 20 -2 -58 22 minecraft:dirt"))
-    rig.console(String("summon minecraft:armor_stand 4.5 -59.0 21.5 \{Health:1f,active_effects:[\{id:\"minecraft:wind_charged\",duration:600\}]\}"))
+    rig.console(String("setblock 8 -59 21 minecraft:oak_trapdoor[open=false]"))
+    rig.console(String("summon minecraft:armor_stand 5.5 -59.0 21.5 \{Tags:[\"wc\"]\}"))
+    rig.console(String("effect give @e[tag=wc] minecraft:wind_charged 60"))
     rig.console(String("summon minecraft:tnt 0.5 -59.0 21.5 \{fuse:1s\}"))
+    let epoch_before = rig.server.level_exp_epoch(0)
     rig.tick()
-    let wc_alive = answer(mut rig, String("execute if entity @e[type=armor_stand]"))
+    let epoch_after = rig.server.level_exp_epoch(0)
+    let wc_alive = answer(mut rig, String("execute if entity @e[tag=wc]"))
     check(not wc_alive.contains("Test passed"), "B2 wind_charged armor_stand did not die in outer blast: {wc_alive}")
+    // Each explosion increments exp_epoch twice (prepare + clear), or at least >= 2 explosions ran (delta >= 4).
+    check(epoch_after >= epoch_before + 4, "B2 nested Wind-Charged explosion did not fire (epoch before={epoch_before}, after={epoch_after})")
+    let trapdoor_flipped = answer(mut rig, String("execute if block 8 -59 21 minecraft:oak_trapdoor[open=true]"))
+    check(trapdoor_flipped.contains("Test passed"), "B2 nested Wind-Charged Trigger gust did not flip witness trapdoor at (8,-59,21): {trapdoor_flipped}")
     let dirt_wc = answer(mut rig, String("execute if block -2 -59 21 minecraft:dirt"))
     check(not dirt_wc.contains("Test passed"), "B2 nested Wind-Charged explosion clobbered outer TNT pending cells (dirt at -2 -59 21 survived!): {dirt_wc}")
     stopped(mut rig)
 
     // B3: live Weaving armor_stand killed inside all_air outer TNT's blast_entities.
-    let (made_b3, c_b3) = one_player(v, rsa, String("cal1675-b3-weaving"), String("Weaver"))
-    var rig3 = made_b3
-    rig3.console(String("tp Weaver 24.5 12 0.5 0 0"))
-    rig3.accept_pending(c_b3)
-    rig3.tick()
-    // Build a 3x3 stone floor at y=8 with pure air above (y>=9).
-    // Place a Weaving armor_stand at (0.5, 9.0, 0.5) and detonate a TNT at (0.5, 13.0, 0.5)
-    // (radius 4: rays reach down to y=9, air everywhere y>=9; stone floor at y=8 stays below rays).
-    rig3.console(String("fill -2 8 -2 2 8 2 minecraft:stone"))
-    rig3.console(String("fill -6 9 -6 6 22 6 minecraft:air"))
-    rig3.console(String("summon minecraft:armor_stand 0.5 9.0 0.5 \{Health:1f,active_effects:[\{id:\"minecraft:weaving\",duration:600\}]\}"))
-    rig3.console(String("summon minecraft:tnt 0.5 12.0 0.5 \{fuse:1s\}"))
-    rig3.tick()
-    let stand_alive = answer(mut rig3, String("execute if entity @e[type=armor_stand]"))
-    check(not stand_alive.contains("Test passed"), "B3 weaving armor_stand did not die in blast: {stand_alive}")
-    let webs_left = answer(mut rig3, String("fill -2 9 -2 2 11 2 minecraft:air replace minecraft:cobweb"))
-    check(not webs_left.contains("Successfully filled"), "B3 all_air blast left Weaving cobwebs intact: {webs_left}")
-    stopped(mut rig3)
-    println("PASS: B2 (live nested end_crystal explosion) & B3 (live Weaving cobwebs in all_air blast) server regressions")
+    // Exercise BOTH live all_air sub-paths:
+    // - mode 0 (TNT at y=15.95 -> by0=16, L1 cube y=9..23 strictly above stone at y=8 -> all_air_cube == true, air_replay_seed path)
+    // - mode 1 (TNT at y=15.95 + unreachable stone at L1 corner (7,23,7) -> non_air_count == 0, blown_cells path)
+    for b3_mode in [0, 1] {
+        let (made_b3, c_b3) = one_player(v, rsa, "cal1675-b3-weaving-{b3_mode}", String("Weaver"))
+        var rig3 = made_b3
+        rig3.server.seed_entities(1675)
+        rig3.server.reseed_levels(0, 1676)
+        rig3.console(String("tp Weaver 24.5 14 0.5 0 0"))
+        rig3.accept_pending(c_b3)
+        rig3.tick()
+        // Pure air everywhere in [-8..8, 8..28, -8..8] except sturdy stone at (0, 8, 0):
+        // - mode 0: TNT at y=15.95 (by0=16, L1 cube [-7..7, 9..23, -7..7] all air -> all_air_cube == true, air_replay_seed path).
+        // - mode 1: same TNT at y=15.95 + unreachable stone at L1 corner (7, 23, 7) (dist=12.1 > reach -> all_air_cube == false, non_air_count == 0, blown_cells path).
+        // Weaving armor_stand at (0.5, 9.0, 0.5) places a cobweb at (0, 9, 0) during blast_entities (+1 edit),
+        // triggering the all_air replay (+1 replay), and outer TNT's replayed rays destroy it (+1 edit -> total >= +2, 0 cobwebs left).
+        rig3.console(String("fill -8 8 -8 8 28 8 minecraft:air"))
+        rig3.console(String("setblock 0 8 0 minecraft:stone"))
+        if b3_mode == 1 {
+            rig3.console(String("setblock 7 23 7 minecraft:stone"))
+        }
+        rig3.console(String("summon minecraft:armor_stand 0.5 9.0 0.5 \{Tags:[\"wv\"]\}"))
+        rig3.console(String("effect give @e[tag=wv] minecraft:weaving 60"))
+        rig3.console(String("summon minecraft:tnt 0.5 15.95 0.5 \{NoGravity:1b,fuse:1s\}"))
+        let replays_before = rig3.server.level_exp_all_air_replays(0)
+        let edits_before = rig3.server.level_block_edit_count(0)
+        rig3.tick()
+        let replays_after = rig3.server.level_exp_all_air_replays(0)
+        let edits_after = rig3.server.level_block_edit_count(0)
+        let stand_alive = answer(mut rig3, String("execute if entity @e[tag=wv]"))
+        check(not stand_alive.contains("Test passed"), "B3 mode {b3_mode}: weaving armor_stand did not die in blast: {stand_alive}")
+        let web_still = answer(mut rig3, String("execute if block 0 9 0 minecraft:cobweb"))
+        check(replays_after == replays_before + 1, "B3 mode {b3_mode}: outer explosion did not execute all_air replay after Weaving cobweb placement (before={replays_before}, after={replays_after})")
+        check(edits_after >= edits_before + 2, "B3 mode {b3_mode}: expected >= 2 block edits (cobweb placement + outer destruction), got {edits_before} -> {edits_after}, web_at_0_9_0={web_still}")
+        let webs_left = answer(mut rig3, String("fill -2 9 -2 2 11 2 minecraft:air replace minecraft:cobweb"))
+        check(not webs_left.contains("Successfully filled"), "B3 mode {b3_mode}: all_air blast left Weaving cobwebs intact: {webs_left}")
+        stopped(mut rig3)
+    }
+    println("PASS: B2 (live nested Wind-Charged explosion: epoch+4, witness trapdoor flipped, outer dirt destroyed) & B3 (live Weaving cobweb in both all_air sub-paths: replay=1, edits+2, cobweb destroyed)")
 }
 
-// H2 regression: REAL regional-scheduler 1-vs-4 worker parity across active ownership boundary.
-// West at x=0 and East at x=1024 occupy distinct entity regions; TNT detonates simultaneously in
-// both regions with remote victims teleported across the ownership cut, proving blast_candidates
-// -> blast_targets -> deferred EntityMail -> barrier delivery + 20-tick chain physics, entity
-// traces, RNG tapes, and final blocks/items are 100% identical between 1 and 4 workers.
-fn run_regional_tnt_scenario(v: Vanilla, rsa: RsaKey, threads: usize) -> (String, String, String) {
+// H2 / R5 regression: REAL regional-scheduler 1-vs-4 worker parity across active ownership boundary
+// with an actual ownership-crossing TNT chain, completion assertion, and per-tick TNT/item/block parity.
+fn run_regional_tnt_scenario(v: Vanilla, rsa: RsaKey, threads: usize) -> (String, String, String, String) {
     let prior = unsafe { workers() }
     set_workers(threads)
     let (made, west) = one_player(v, rsa, "cal1675-h2-reg-{threads}", String("West"), true, some(100))
@@ -1316,58 +1517,83 @@ fn run_regional_tnt_scenario(v: Vanilla, rsa: RsaKey, threads: usize) -> (String
     let east_id = rig.clients[east].id
     check(rig.server.entity_region(0, west_id) != rig.server.entity_region(0, east_id), "H2 players did not split into distinct regions")
 
-    // Build identical blast arenas (stone, dirt, chained TNT) + victims in both regions.
+    // Build identical blast arenas + chained TNT blocks + pigs + primed TNT to cross the ownership cut.
     for x in [0, 1024] {
-        rig.console("fill {x + 5} -60 4 {x + 9} -59 8 minecraft:stone")
+        rig.console("fill {x + 5} -60 4 {x + 11} -59 8 minecraft:stone")
         rig.console("setblock {x + 6} -58 6 minecraft:tnt")
         rig.console("setblock {x + 8} -58 6 minecraft:tnt")
+        rig.console("setblock {x + 10} -58 6 minecraft:tnt")
         rig.console("summon minecraft:pig {x + 7}.5 -58 6.5 \{Tags:[\"away{x}\"],NoAI:1b,Health:10f\}")
         rig.console("summon minecraft:pig {x + 7}.5 -58 7.5 \{Tags:[\"local{x}\"],NoAI:1b,Health:10f\}")
+        rig.console("summon minecraft:tnt {x + 7}.5 -58 5.5 \{Tags:[\"cross{x}\"],fuse:12s\}")
     }
     rig.tick()
-    // Teleport victims across the active ownership cut so each region's blast hits remote victims!
+    // Teleport both remote pigs AND remote primed TNTs across the active ownership boundary!
+    // Each region's trigger blast now hits a primed TNT owned by the OTHER region, knocking it via
+    // deferred EntityMail.Area so the cross-region TNT flies and detonates in the destination arena.
     for x in [0, 1024] {
         rig.console("tp @e[tag=away{1024 - x}] {x + 7}.5 -58 5.5")
+        rig.console("tp @e[tag=cross{1024 - x}] {x + 8}.5 -58 5.5")
         rig.console("summon minecraft:tnt {x + 7}.5 -58 6.0 \{fuse:1s\}")
     }
-    // Detonation tick BEFORE remote EntityMail barrier delivery: remote victims must wait for barrier!
+    // Detonation tick BEFORE remote EntityMail barrier delivery: remote pigs AND remote TNTs must wait!
     before_delivery(mut rig)
-    var deferred = List<i32>()
+    var deferred_pigs = List<i32>()
+    var deferred_tnts = List<i32>()
     for (p, _, _, _, _) in rig.server.entity_turns(0) {
         if p.tags.contains("away0") or p.tags.contains("away1024") {
-            check(rig.server.living_turn(0, p.id)!.1 == 10.0f32, "H2 early remote blast damage on {p.id}")
-            deferred.push(p.id)
+            check(rig.server.living_turn(0, p.id)!.1 == 10.0f32, "H2 early remote blast damage on pig {p.id}")
+            deferred_pigs.push(p.id)
+        }
+        if p.tags.contains("cross0") or p.tags.contains("cross1024") {
+            deferred_tnts.push(p.id)
         }
     }
-    check(deferred.len() == 2, "H2 expected 2 remote blast victims, got {deferred.len()}")
+    check(deferred_pigs.len() == 2, "H2 expected 2 remote blast pigs, got {deferred_pigs.len()}")
+    check(deferred_tnts.len() == 2, "H2 expected 2 cross-region primed TNTs, got {deferred_tnts.len()}")
+    let (pre_snap, _, _) = rig.server.tnt_item_snapshot(0)
     rig.server.barrier()
-    for id in deferred {
-        check(rig.server.living_turn(0, id)!.1 < 10.0f32, "H2 remote blast victim {id} did not receive deferred damage after barrier")
+    for id in deferred_pigs {
+        check(rig.server.living_turn(0, id)!.1 < 10.0f32, "H2 remote blast pig {id} did not receive deferred damage after barrier")
     }
-    // Continue 20 ticks so chained TNT entities prime, move, detonate, and spawn drops across both regions!
-    rig.tick_n(20)
-    var state_summary = String()
+    let (post_snap, _, _) = rig.server.tnt_item_snapshot(0)
+    check(pre_snap != post_snap, "H2 cross-region primed TNTs did not receive deferred blast knockback across barrier")
+
+    // Advance 60 ticks (well past 10..29 tick chain fuse range), recording full per-tick TNT & item snapshots.
+    var tick_log = String()
+    for tk in 0..60 {
+        rig.tick()
+        let (snap, _, _) = rig.server.tnt_item_snapshot(0)
+        tick_log.push_str("tk={tk}:{snap}\n")
+    }
+    let (_, final_tnt_entities, final_item_entities) = rig.server.tnt_item_snapshot(0)
+    check(final_tnt_entities == 0, "H2 TNT chain did not complete within 60 ticks ({final_tnt_entities} primed TNTs left)")
+    check(final_item_entities > 0, "H2 expected item drops after cross-region TNT chain completion")
+
+    var block_summary = String()
     for x in [0, 1024] {
-        let items = answer(mut rig, "execute if entity @e[type=item,x={x},y=-64,z=0,dx=20,dy=20,dz=20]")
-        let tnt_left = answer(mut rig, "execute if entity @e[type=tnt,x={x},y=-64,z=0,dx=20,dy=20,dz=20]")
-        state_summary.push_str("x={x}:items={items.trim()}:tnt={tnt_left.trim()};")
+        let (bsnap, non_air, tnt_blocks) = rig.server.block_box_snapshot(0, x + 2, -62, 1, x + 14, -55, 11)
+        check(tnt_blocks == 0, "H2 TNT blocks remained unexploded at x={x}: {tnt_blocks}")
+        check(non_air > 0, "H2 unexpected empty arena at x={x}")
+        block_summary.push_str("arena({x}):na={non_air}:{bsnap}\n")
     }
     let traced = rig.server.take_trace()
     let taped = rig.server.take_tape(false)
     stopped(mut rig)
     set_workers(prior)
-    return (traced, taped, state_summary)
+    return (traced, taped, tick_log, block_summary)
 }
 
 fn test_h2_regional_scheduler_worker_parity(v: Vanilla, rsa: RsaKey) {
-    let (trace_1, tape_1, state_1) = run_regional_tnt_scenario(v, rsa, 1)
-    let (trace_4, tape_4, state_4) = run_regional_tnt_scenario(v, rsa, 4)
+    let (trace_1, tape_1, ticks_1, blocks_1) = run_regional_tnt_scenario(v, rsa, 1)
+    let (trace_4, tape_4, ticks_4, blocks_4) = run_regional_tnt_scenario(v, rsa, 4)
     check(not trace_1.is_empty(), "H2 empty entity trace")
     check(not tape_1.is_empty(), "H2 empty RNG tape")
     check(trace_1 == trace_4, "H2 regional 1-worker vs 4-worker entity trace diverged")
     check(tape_1 == tape_4, "H2 regional 1-worker vs 4-worker RNG tape diverged")
-    check(state_1 == state_4, "H2 regional 1-worker vs 4-worker world/item state diverged: 1=[{state_1}] vs 4=[{state_4}]")
-    println("PASS: H2 real regional-scheduler 1-vs-4 worker parity (active ownership cut, remote blast mail, chained TNT, exact trace={trace_1.len()}B & tape={tape_1.len()}B)")
+    check(ticks_1 == ticks_4, "H2 regional 1-worker vs 4-worker per-tick TNT/item state diverged")
+    check(blocks_1 == blocks_4, "H2 regional 1-worker vs 4-worker final block states diverged")
+    println("PASS: H2 real regional-scheduler 1-vs-4 worker parity (ownership-crossing TNT chain completed, 60t per-tick TNT/item={ticks_1.len()}B, blocks={blocks_1.len()}B, trace={trace_1.len()}B, tape={tape_1.len()}B)")
 }
 
 pub fn main() {
@@ -1381,6 +1607,8 @@ pub fn main() {
     }
     test_ray_and_shuffle_parity(f, r)
     test_b1_tree_bin_five_tnt_parity(f, r)
+    test_r1_chunk_reads_eviction_and_ticket_parity(f, r)
+    test_r2_non_canonical_air_set_block_regression(f, r)
     test_seen_percent_parity(f, r)
     test_simple_drop_compiler_parity(f, r)
     test_h1_stack_merge_semantics_parity(f, r)

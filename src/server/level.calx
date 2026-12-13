@@ -1733,6 +1733,7 @@ pub struct Level {
     key: String = String()
     exp_cache: ExplosionCache = ExplosionCache()
     exp_epoch_counter: u64 = 0
+    exp_all_air_replays_count: u64 = 0
     block_edits: u64 = 0
     simple_drop_epoch: i64 = -1
     simple_drop_cache: List<SimpleBlockDrop?> = List<SimpleBlockDrop?>()
@@ -18547,6 +18548,11 @@ impl BlockLevel for Level {
             if f.block(here) != block {
                 return false
             }
+        } else if state != AIR_STATE {
+            let here = self.columns.live_chunks[li].block(x & 15, y, z & 15)
+            if f.block(here) != block {
+                return false
+            }
         }
         if flags & UPDATE_SKIP_ON_PLACE == 0 and not f.is_plain_place(block) {
             hooks_ran = true
@@ -18555,11 +18561,11 @@ impl BlockLevel for Level {
                 err(thrown) => self.report(thrown.message),
             }
         }
-        if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else { state }) == block {
+        if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else if state == AIR_STATE { AIR_STATE } else { self.columns.live_chunks[li].block(x & 15, y, z & 15) }) == block {
             self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
             hooks_ran = true
         }
-        let now = if hooks_ran { self.block_state(x, y, z) ?? state } else { state }
+        let now = if hooks_ran { self.block_state(x, y, z) ?? state } else if state == AIR_STATE { AIR_STATE } else { self.columns.live_chunks[li].block(x & 15, y, z & 15) }
         if now != state {
             return true
         }
@@ -22288,6 +22294,46 @@ impl Level {
         return self.exp_epoch_counter
     }
 
+    pub fn exp_all_air_replays(self) -> u64 {
+        return self.exp_all_air_replays_count
+    }
+
+    pub fn note_exp_all_air_replay(mut self) {
+        self.exp_all_air_replays_count += 1
+    }
+
+    pub fn preload_asked_chunk(self, cx: i32, cz: i32) {
+        self.touch_full_chunk(ChunkPos { x: cx, z: cz }.pack())
+    }
+
+    pub fn clear_pending_chunk_tickets(self) {
+        self.asked_chunks.taken()
+    }
+
+    pub fn asked_chunks_snapshot(self) -> String {
+        var out = String("slots=[")
+        for i in 0usize..4 {
+            if i > 0 {
+                out.push_str(",")
+            }
+            match self.asked_chunks.slot(i) {
+                some((k, st)) => out.push_str("{i32.wrap(k)}:{i32.wrap(k >> 32)}:{st}"),
+                none => out.push_str("none"),
+            }
+        }
+        out.push_str("] pending=[")
+        let n = self.asked_chunks.pending()
+        for i in 0..n {
+            if i > 0 {
+                out.push_str(",")
+            }
+            let (k, lv) = self.asked_chunks.pending_at(i)
+            out.push_str("{i32.wrap(k)}:{i32.wrap(k >> 32)}@{lv}")
+        }
+        out.push_str("]")
+        return out
+    }
+
     pub fn block_edit_count(self) -> u64 {
         return self.block_edits
     }
@@ -22324,6 +22370,29 @@ impl Level {
         if not self.asked_chunks.hit(k, READ_FULL, true) {
             self.asked_chunks.miss(k, READ_FULL, true, true)
         }
+    }
+
+    fn exp_l1_resident_mask(self, full_cmask: u32) -> u32 {
+        if self.sections == 0 or self.region != none or self.peeking or self.asked_chunks.aside() {
+            return full_cmask
+        }
+        var mask: u32 = 0u32
+        for lci in 0usize..4 {
+            let bit = 1u32 << u32.wrap(lci)
+            if (full_cmask & bit) != 0u32 and self.asked_chunks.hit(self.exp_cache.l1_chunk_key[lci], READ_FULL, true) {
+                mask = mask | bit
+            }
+        }
+        return mask
+    }
+
+    fn exp_l1_touch(self, lci: usize, full_cmask: u32, resident_mask: mut u32) {
+        let bit = 1u32 << u32.wrap(lci)
+        if (resident_mask & bit) != 0u32 {
+            return
+        }
+        self.asked_chunks.miss(self.exp_cache.l1_chunk_key[lci], READ_FULL, true, true)
+        resident_mask = self.exp_l1_resident_mask(full_cmask)
     }
 
     fn exp_slot_block(self, ci: usize, x: i32, y: i32, z: i32) -> u32 {
@@ -22684,21 +22753,19 @@ impl Level {
         if all_air_cube and compact and fast_rng and not e.fire {
             let start_seed = rng_seed
             let c_cbit = 1u32 << u32.wrap(c_lci)
-            var touched_mask: u32 = c_cbit
-            self.touch_full_chunk(self.exp_cache.l1_chunk_key[c_lci])
+            var resident_mask: u32 = self.exp_l1_resident_mask(full_cmask)
             var unique_count: usize = 0
             unsafe {
                 let sx_p = self.exp_cache.ray_sx.as_ptr()
                 let sy_p = self.exp_cache.ray_sy.as_ptr()
                 let sz_p = self.exp_cache.ray_sz.as_ptr()
                 let ab_p = self.exp_cache.air_bits.as_mut_ptr()
-                let ck_p = self.exp_cache.l1_chunk_key.as_ptr()
                 for wi in 0usize..64 {
                     ab_p.add(wi).write(0u64)
                 }
                 ab_p.add(c_idx >> 6).write(1u64 << u64(c_idx & 63))
                 var ri: usize = 0
-                while ri < 1352 and touched_mask != full_cmask {
+                while ri < 1352 and resident_mask != full_cmask {
                     let rsx = sx_p.add(ri).read()
                     let rsy = sy_p.add(ri).read()
                     let rsz = sz_p.add(ri).read()
@@ -22708,6 +22775,9 @@ impl Level {
                     } else {
                         self.next_float()
                     }
+                    if (resident_mask & c_cbit) == 0u32 {
+                        self.exp_l1_touch(c_lci, full_cmask, mut resident_mask)
+                    }
                     var power = e.radius * (0.7f32 + rf * 0.6f32) - 0.22500001f32
                     var xp = e.x + rsx
                     var yp = e.y + rsy
@@ -22716,14 +22786,12 @@ impl Level {
                         let lx = usize.wrap((xp.floor() + off_x).to_bits() & 15u64)
                         let ly = usize.wrap((yp.floor() + off_y).to_bits() & 15u64)
                         let lz = usize.wrap((zp.floor() + off_z).to_bits() & 15u64)
-                        if touched_mask != full_cmask {
+                        if resident_mask != full_cmask {
                             let x = min_x + i32.wrap(lx)
                             let z = min_z + i32.wrap(lz)
                             let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
-                            let cbit = 1u32 << u32.wrap(lci)
-                            if (touched_mask & cbit) == 0u32 {
-                                touched_mask = touched_mask | cbit
-                                self.touch_full_chunk(ck_p.add(lci).read())
+                            if (resident_mask & (1u32 << u32.wrap(lci))) == 0u32 {
+                                self.exp_l1_touch(lci, full_cmask, mut resident_mask)
                             }
                         }
                         let idx = (ly << 8) | (lz << 4) | lx
@@ -22959,8 +23027,7 @@ impl Level {
         }
         var blown_len: usize = 0
         let c_cbit = 1u32 << u32.wrap(c_lci)
-        var touched_mask: u32 = c_cbit
-        self.touch_full_chunk(self.exp_cache.l1_chunk_key[c_lci])
+        var resident_mask: u32 = self.exp_l1_resident_mask(full_cmask)
         let l1_blown_stamp = l1_stamp + 1u32
         unsafe {
             let sd_ok_p = self.simple_drop_ok.as_ptr()
@@ -22971,7 +23038,6 @@ impl Level {
             let wr_p = self.exp_cache.l1_wear.as_mut_ptr()
             let bs_p = self.exp_cache.l1_state.as_mut_ptr()
             let bc_p = self.exp_cache.blown_cells.as_mut_ptr()
-            let ck_p = self.exp_cache.l1_chunk_key.as_ptr()
             let ci_p = self.exp_cache.l1_chunk_ci.as_ptr()
             for ri in 0usize..1352 {
                 let rsx = sx_p.add(ri).read()
@@ -22982,6 +23048,9 @@ impl Level {
                     f32.nearest(i32.wrap(rng_seed >> 24)) * 5.9604645e-8f32
                 } else {
                     self.next_float()
+                }
+                if resident_mask != full_cmask and (resident_mask & c_cbit) == 0u32 {
+                    self.exp_l1_touch(c_lci, full_cmask, mut resident_mask)
                 }
                 var power = e.radius * (0.7f32 + rf * 0.6f32)
                 power -= c_wear
@@ -23007,9 +23076,17 @@ impl Level {
                             break
                         }
                     }
+                    if resident_mask != full_cmask {
+                        let x = min_x + i32.wrap(lx)
+                        let z = min_z + i32.wrap(lz)
+                        let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                        if (resident_mask & (1u32 << u32.wrap(lci))) == 0u32 {
+                            self.exp_l1_touch(lci, full_cmask, mut resident_mask)
+                        }
+                    }
                     let idx = (ly << 8) | (lz << 4) | lx
                     let st = st_p.add(idx).read()
-                    if ((u32(l1_air_y) >> u32.wrap(ly)) & 1u32) != 0u32 and touched_mask == full_cmask {
+                    if ((u32(l1_air_y) >> u32.wrap(ly)) & 1u32) != 0u32 {
                         if st != l1_blown_stamp {
                             bs_p.add(idx).write(air)
                             wr_p.add(idx).write(0.0f32)
@@ -23035,13 +23112,6 @@ impl Level {
                         let y = min_y + i32.wrap(ly)
                         let z = min_z + i32.wrap(lz)
                         let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
-                        if touched_mask != full_cmask {
-                            let cbit = 1u32 << u32.wrap(lci)
-                            if (touched_mask & cbit) == 0u32 {
-                                touched_mask = touched_mask | cbit
-                                self.touch_full_chunk(ck_p.add(lci).read())
-                            }
-                        }
                         let bstate = if (u32(l1_air_y) & (1u32 << u32.wrap(ly))) != 0u32 {
                             air
                         } else {
