@@ -15,7 +15,7 @@
 /// validation can read their chat as a 26.3 client does (`ChatCheck`).
 module test.play
 
-import plugin.loader.{PluginHost, Settings as PluginSettings}
+import plugin.loader.{Notice as PluginNotice, PluginHost, Settings as PluginSettings}
 import plugin.net_hooks.{NetHooks}
 import protocol.play.{ClientboundEntityEvent}
 import protocol.play.{ClientboundCommands, ClientboundCommandSuggestions, NodeKind, ServerboundCommandSuggestion}
@@ -2044,6 +2044,78 @@ pub fn plugin_game_mode(host: own PluginHost) -> PluginHost {
     expect_bytes(mut rig, steve, "player_info_update", mode_entry("Alex", GameType.Adventure))
     check(rig.next(alex).name, "set_player_team")
     return rig.server.driver.take()!.host
+}
+
+fn io_notices(server: mut Network, seen: mut List<String>) {
+    if let d = mut server.driver {
+        for n in d.host.take_notices() {
+            if let PluginNotice.Log(id, _, text) = n {
+                if id == "notes" { seen.push(text.copy()) }
+            }
+            if let PluginNotice.Faulted(f) = n { panic(f.message) }
+        }
+    }
+}
+
+fn idle_inputs(settings: PluginSettings, install: bool, rsa: RsaKey) -> List<u8> {
+    var tape = Link.record(Net.new()!)
+    var empty = settings.copy()
+    empty.dir = "{settings.universe}/empty"
+    let host = if install { PluginHost.before_packs_with_inputs(empty, mut tape) } else { PluginHost.empty() }
+    assert(not host.has_services())
+    var server = new_server(tape, Services.offline(), 0, 0, 0, rsa)
+    if install { server.install_plugins(host) }
+    server.tick(50000000)
+    server.tick(100000000)
+    return server.take_log()
+}
+
+pub fn plugin_io_replay(settings: PluginSettings, replaying: bool) -> List<String> {
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    let net = Net.new()!
+    let log = "{settings.universe}/io.bin"
+    var tape = if replaying { Link.replay(read(log.copy())!)! } else { Link.record(net) }
+    var host = PluginHost.before_packs_with_inputs(settings.copy(), mut tape)
+    if host.find("notes") == none { panic("notes failed to load: {host.take_notices()}") }
+    host.bind_registries(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    var server = new_server(tape, Services.offline(), 0, 0, 0, ctx.rsa)
+    server.install_plugins(host)
+    var seen = List<String>()
+    if replaying {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        io_notices(mut server, mut seen)
+        if let d = mut server.driver { d.host.shutdown() }
+        return seen
+    }
+    assert(idle_inputs(settings, true, ctx.rsa) == idle_inputs(settings, false, ctx.rsa), "empty plugin host changed the recording")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
+    let steve = rig.join("Steve")
+    for _ in 0..500 {
+        unsafe { sleep(1000000) }
+        rig.tick(50)
+        io_notices(mut rig.server, mut seen)
+        if seen.len() >= 3 { break }
+    }
+    rig.tick(50)
+    io_notices(mut rig.server, mut seen)
+    var messages = List<String>()
+    loop {
+        let got = rig.next(steve)
+        if got.name == "nothing" { break }
+        assert(got.name != "closed")
+        if got.name == "system_chat" {
+            var r = Reader.new(got.body)
+            messages.push(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+        }
+    }
+    assert(messages.contains("original"), "missing regional effect: {messages}, {seen}")
+    _ = rig.server.take_logs()
+    write(log, rig.server.take_log())!
+    if let d = mut rig.server.driver { d.host.shutdown() }
+    return seen
 }
 
 // The join callback writes before the player's buffered save-all, then its global

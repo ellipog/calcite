@@ -10,7 +10,7 @@ import command.dispatcher.{Context, Tree, argument_type, entity_types, finish, p
 import java.uuid.{Uuid}
 import plugin.abi_v1.{
     AbiHandle, CAPS_GRANTED, CAP_NET_HTTP, CAP_PERSISTENCE, DATA_OWNER_CHUNK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD,
-    FN_ASYNC_HTTP, FN_CONFIG_READ, FN_DATA_READ, FN_DATA_WRITE, FN_PERMISSION_REGISTER, FN_RANDOM_U64, HANDLE_CHUNK, HANDLE_COMMAND,
+    FEATURES_ALL, FN_ASYNC_HTTP, FN_CONFIG_READ, FN_DATA_READ, FN_DATA_WRITE, FN_PERMISSION_REGISTER, FN_RANDOM_U64, HANDLE_CHUNK, HANDLE_COMMAND,
     HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_PLAYER, Memory,
     PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3,
     REGISTRY_COMMAND_ARGUMENT_TYPE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT,
@@ -18,7 +18,7 @@ import plugin.abi_v1.{
     TASK_OWNER_PLAYER, dispatch,
 }
 import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, read_suggestions}
-import plugin.registries.{PluginRegistries}
+import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
 import plugin.service_host.{ServiceHost, World}
@@ -27,6 +27,7 @@ import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED,
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked, plain}
 import protocol.chat.{FilterMask}
 import protocol.play.{ClientboundCommands, NodeKind}
+import server.commands.{packet as vanilla_packet}
 import server.saving.{Saving}
 import std.bytes
 import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write_text}
@@ -251,7 +252,7 @@ fn spec(path_words: List<str>, args: List<(str, str, bool)>, optional_from: i32,
         var am = LinkedMap<String, Tag>()
         am.insert(String("name"), Tag.String(String(name)))
         am.insert(String("parser"), Tag.String(String(parser)))
-        if parser == "integer" {
+        if parser == "integer" or parser == "homes:number" {
             var props = LinkedMap<String, Tag>()
             props.insert(String("min"), Tag.Int(1))
             props.insert(String("max"), Tag.Int(10))
@@ -310,16 +311,54 @@ fn parsed(t: Tree, input: String, level: i32) -> Context {
     }
 }
 
-fn commands() {
-    var plugins = PluginRegistries.new([], 0)
-    var definition = LinkedMap<String, Tag>()
-    definition.insert("fallback", Tag.String("brigadier:integer"))
-    same(plugins.register(1, "homes", REGISTRY_COMMAND_ARGUMENT_TYPE, "number", nbt(Tag.Compound(definition))).0, STATUS_OK, "custom parser")
-    same(plugins.register(1, "homes", REGISTRY_COMMAND_ARGUMENT_TYPE, "label", []).0, STATUS_OK, "default parser")
-    plugins.freeze()
-    var custom = CommandRegistry.with_plugins(plugins)
-    same(custom.register("homes", 100, spec(["label"], [("custom_label", "homes:label", false), ("custom_number", "homes:number", false)], -1, "", "region")).0, STATUS_OK, "custom command")
-    let packet = custom.merge(Tree.vanilla()).packet_for(0, Set<String>())
+fn custom_commands(dir: String) {
+    let root = path.join(dir.copy(), "custom")
+    var services = Box(ServiceHost.new(root.copy(), "{root}/plugins", 1, false, TestWorld {}))
+    check(services.value.commands.merge(Tree.vanilla()).packet_for(0, Set<String>()) == vanilla_packet(Tree.vanilla(), 0), "no plugins keep the vanilla tree")
+    var bindings = Bindings.empty(none)
+    for id in [String("homes"), String("failed"), String("guest")] {
+        _ = services.value.add_plugin(id, "{root}/plugins/{id}", CAPS_GRANTED)
+        let token = services.value.begin(id, SCOPE_GLOBAL, none, true, [])
+        bindings.service_ctx = token.raw
+        unsafe {
+            let p = services.into_ptr()
+            bindings.services = u64(p.addr())
+            services = p.to_box()
+        }
+        var h = HostBox.new(id.copy(), CAPS_GRANTED, FEATURES_ALL)
+        let state = h.attach(bindings)
+        let ctx = h.begin_load()
+        var host = h.wasm_host()
+        var out = AbiHandle { raw: 0 }
+        let label = spec(["label"], [("custom_label", "homes:label", false)], -1, "", "region")
+        let lost = spec(["lost"], [("lost", "failed:label", false)], -1, "", "region")
+        if id == "homes" {
+            same(host.command_register(ctx, label, mut out), STATUS_BAD_LAYOUT, "no forward references")
+            var definition = LinkedMap<String, Tag>()
+            definition.insert("fallback", Tag.String("brigadier:integer"))
+            same(host.registry_register(ctx, REGISTRY_COMMAND_ARGUMENT_TYPE, "number", nbt(Tag.Compound(definition)), mut out), STATUS_OK, "custom parser")
+            same(host.registry_register(ctx, REGISTRY_COMMAND_ARGUMENT_TYPE, "label", [], mut out), STATUS_OK, "default parser")
+            same(host.command_register(ctx, label, mut out), STATUS_OK, "earlier in this load")
+        } else if id == "failed" {
+            same(host.registry_register(ctx, REGISTRY_COMMAND_ARGUMENT_TYPE, "label", [], mut out), STATUS_OK, "temporary parser")
+            same(host.command_register(ctx, lost, mut out), STATUS_OK, "temporary command")
+        } else {
+            same(host.command_register(ctx, lost, mut out), STATUS_BAD_LAYOUT, "failed load left no parser")
+            same(host.command_register(ctx, spec(["number"], [("custom_number", "homes:number", false)], -1, "", "region"), mut out), STATUS_OK, "committed dependency")
+        }
+        var effects = collect_effects(state, id != "failed")
+        h.end()
+        if id == "failed" {
+            services.value.abort(token)
+            services.value.remove_plugin(id)
+        } else {
+            _ = services.value.end(token)
+            if let registration = effects.load.take() { bindings.commit(registration) }
+        }
+        bindings.plugin += 1
+    }
+    check(services.value.commands.len() == 2, "only successful commands remain")
+    let packet = services.value.commands.merge(Tree.vanilla()).packet_for(0, Set<String>())
     var found = Set<String>()
     for node in packet.nodes {
         if let NodeKind.Argument { name, parser, properties, .. } = node.kind {
@@ -327,13 +366,16 @@ fn commands() {
                 if name == "custom_label" {
                     check(parser == argument_type("word") and properties.is_empty(), "default word fallback")
                 } else {
-                    check(parser == argument_type("integer") and properties == [0], "numeric fallback")
+                    check(parser == argument_type("integer") and properties == [3, 0, 0, 0, 1, 0, 0, 0, 10], "numeric fallback with bounds")
                 }
                 found.insert(name.copy())
             }
         }
     }
     check(found.len() == 2, "both fallback nodes")
+}
+
+fn commands() {
     // Specs that don't read.
     for (bad, why) in [
         (spec([], [], -1, "", "region"), "no words"),
@@ -674,7 +716,7 @@ fn scheduled(dir: String, regions: List<u32>) -> List<u64> {
     return ids
 }
 
-fn host(dir: String) {
+fn service_host(dir: String) {
     check(scheduled(dir, [7, 0]) == scheduled(dir, [0, 7]), String("stable regional handles"))
     let universe = path.join(dir.copy(), "host")
     let plugins = path.join(universe.copy(), "plugins")
@@ -940,9 +982,10 @@ pub fn main() {
     permissions()
     config(dir.copy())
     text()
+    custom_commands(dir)
     commands()
     deterministic()
-    host(dir.copy())
+    service_host(dir.copy())
     through_dispatch(dir.copy())
     remove_dir_all(dir)!
     println("ok")
