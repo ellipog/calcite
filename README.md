@@ -8,17 +8,19 @@
   <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
 </p>
 
-A Minecraft Java Edition server written from scratch in [Calx](https://calxlang.com).
+A Minecraft Java Edition 26.4 server written from scratch in [Calx](https://calxlang.com).
 
-Goals:
+## Current status
 
-- **Plugin development.** Native Calx plugins at full speed and sandboxed WASM addons, both built against one documented host API.
-- **Performance.** Worldgen, lighting, chunk I/O, packet encoding, compression and saving run across cores off the tick thread, with the same result on one thread as on 32. The simulation tick still runs on one thread; parallel lockstep regions are planned.
-- **Vanilla parity.** Worldgen matches block for block and behavior matches vanilla, checked bit for bit by an oracle rig. Bugs and exploits are fixed and listed.
+**Phase 7: plugin support is in development.** Native Calx plugins and sandboxed WebAssembly plugins share the `calcite_v1` API. Plugins can already save data, schedule tasks, send messages and change player inventories. Work continues on gameplay events, hot reload and the plugin directory.
 
-Status: Phases 0 to 5 have passed their gates, and Phase 6, simulation, is under way: mobs and their brains, redstone, fluids, combat, items' uses, the world-wide systems and vanilla's commands, each compared with vanilla's in the rig's sessions. Before Phase 5 came the design, the oracle rig, the data tables generated from the vanilla jar, the Calx compiler core, and the protocol: Mojang's own client joins in online mode, walks and chats with signed chat, the login and configuration suites match vanilla packet for packet, and a recorded session replays exactly. Calx runs the Phase 3 tick-loop benchmark in about 0.7× the time of its Rust reference ([results](https://github.com/ellipog/calx#performance)).
+**Phases 0 to 6 have passed their gates.** You can join with the vanilla client in online mode and use signed chat. The [oracle rig](rig/README.md) compares recorded sessions against vanilla, including mob AI, redstone, fluids, combat, items and commands.
 
-Phase 5 made the world: chunks, storage, regions and worldgen. On the [benchmarks](bench/README.md)' reference machine, an i9-13900K:
+**Parallelism.** World generation, lighting, chunk I/O, packet encoding, compression and saving run off the tick thread. The live server still ticks the world as one region. Parallel simulation across regions is in development.
+
+## Benchmarks
+
+These [measurements](bench/README.md) are from an i9-13900K. The world generation comparison used Minecraft 26.3.
 
 - **Worldgen matches vanilla.** The Overworld, the Nether and the End pass the worldgen suites on the rig's seed grid. With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's; the blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either.
 - **Worlds round-trip** between vanilla and Calcite, and worldgen, lighting and chunk I/O give identical results on one thread and on many from the same input log.
@@ -39,7 +41,7 @@ There's no release yet. Each night the newest commit whose tests passed is built
 - [Build plan](docs/PLAN.md): phases, tasks and gates
 - [Decision log](docs/decisions.md): everything that's settled, and why
 - [Pregenerating chunks](docs/pregen.md): `/pregen`, Chunky built in
-- [Host API sketch](plugins/api/HOST_API.md): the plugin contract
+- [Write your first Calx plugin](docs/plugins/first-plugin.md) · [Package a plugin](docs/plugins/packaging.md) · [API reference](docs/plugins/api/README.md)
 - [Source](src/README.md): Calcite's Calx modules and their tests
 - [Oracle rig](rig/README.md): how Calcite is checked against vanilla, bit for bit
 - [Benchmarks](bench/README.md): the server timed with 100 players, per commit; generating a world, with Terralith and Terratonic beside vanilla, Paper and C2ME, and without; Mojang's own client joining and flying, with the server's memory; and the light engine against vanilla's

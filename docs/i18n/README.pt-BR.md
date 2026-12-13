@@ -8,17 +8,19 @@
   <a href="https://calcitemc.com/discord"><img alt="Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white"></a>
 </p>
 
-Um servidor de Minecraft Java Edition escrito do zero em [Calx](https://calxlang.com).
+Um servidor de Minecraft Java Edition 26.4 escrito do zero em [Calx](https://calxlang.com).
 
-Objetivos:
+## Estado atual
 
-- **Desenvolvimento de plugins.** Plugins nativos em Calx em velocidade máxima e addons WASM em sandbox, ambos construídos sobre uma única API de host documentada.
-- **Desempenho.** Geração de mundo, iluminação, E/S de chunks, codificação de pacotes, compressão e salvamento rodam em vários núcleos fora da thread de tick, com o mesmo resultado em 1 thread ou em 32. O tick de simulação ainda roda em uma única thread; regiões paralelas em sincronia estão planejadas.
-- **Paridade com o vanilla.** A geração de mundo bate bloco a bloco e o comportamento é igual ao do vanilla, conferido bit a bit por um banco de testes oráculo (*oracle rig*). Bugs e exploits são corrigidos e listados.
+**Fase 7: suporte a plugins em desenvolvimento.** Os plugins nativos em Calx e os de WebAssembly executados em ambiente isolado usam a mesma API `calcite_v1`. Já é possível salvar dados, agendar tarefas, enviar mensagens e alterar o inventário dos jogadores. O trabalho continua nos eventos do jogo, na recarga de plugins sem reiniciar o servidor e no catálogo de plugins.
 
-Status: as fases 0 a 5 passaram pelos seus gates, e a fase 6, simulação, está em andamento: mobs e seus cérebros, redstone, fluidos, combate, usos de itens, os sistemas globais do mundo e os comandos do vanilla, cada um comparado com o vanilla nas sessões do rig. Antes da fase 5 vieram o design, o rig, as tabelas de dados geradas a partir do jar do vanilla, o núcleo do compilador Calx e o protocolo: o cliente oficial da Mojang entra em modo online, anda e conversa com chat assinado, as suítes de login e de configuração batem pacote a pacote com o vanilla, e uma sessão gravada é reproduzida com exatidão. O Calx roda o benchmark do loop de ticks da fase 3 em cerca de 0.7× do tempo da sua referência em Rust ([resultados](https://github.com/ellipog/calx#performance)).
+**As fases 0 a 6 passaram nos testes de aceitação.** Você pode entrar com o cliente vanilla no modo online e usar o chat assinado. O [banco de testes](../../rig/README.md) compara sessões gravadas com o vanilla, incluindo IA dos mobs, redstone, fluidos, combate, itens e comandos.
 
-A fase 5 construiu o mundo: chunks, armazenamento, regiões e geração de mundo. Na máquina de referência dos [benchmarks](../../bench/README.md), um i9-13900K:
+**Paralelismo.** A geração do mundo, a iluminação, a E/S de chunks, a codificação de pacotes, a compressão e o salvamento rodam fora da thread de simulação. O servidor ainda simula o mundo como uma única região. A simulação de várias regiões em paralelo está em desenvolvimento.
+
+## Desempenho
+
+Estas [medições](../../bench/README.md) foram feitas em um i9-13900K. A comparação de geração de mundo usou o Minecraft 26.3.
 
 - **A geração de mundo bate com o vanilla.** O Overworld, o Nether e o End passam nas suítes de geração de mundo na grade de seeds do rig. Com Terralith e Terratonic, cada um dos 264 chunks amostrados tem o que o vanilla deve ter; os blocos que diferem são os decididos pela ordem em que os chunks são decorados, algo que o vanilla também não fixa.
 - **Os mundos vão e voltam** entre o vanilla e o Calcite, e geração de mundo, iluminação e E/S de chunks dão resultados idênticos em uma thread ou em várias a partir do mesmo log de entradas.
@@ -39,7 +41,7 @@ Ainda não saiu nenhuma versão. Toda noite, o commit mais recente cujos testes 
 - [Plano de desenvolvimento](../PLAN.md): fases, tarefas e gates
 - [Registro de decisões](../decisions.md): tudo o que está decidido e por quê
 - [Pré-geração de chunks](../pregen.md): `/pregen`, o Chunky embutido
-- [Rascunho da API de host](../../plugins/api/HOST_API.md): o contrato dos plugins
+- [Crie seu primeiro plugin em Calx](pt-BR/docs/plugins/first-plugin.md) · [Empacote um plugin](pt-BR/docs/plugins/packaging.md) · [Referência da API](../plugins/api/README.md)
 - [Código-fonte](../../src/README.md): os módulos do Calcite em Calx e seus testes
 - [Oracle rig](../../rig/README.md): como o Calcite é conferido com o vanilla, bit a bit
 - [Benchmarks](../../bench/README.md): o servidor cronometrado com 100 jogadores, por commit; a geração de um mundo, com Terralith e Terratonic ao lado de vanilla, Paper e C2ME, e sem eles; o cliente da Mojang entrando e voando, com a memória do servidor; e o motor de luz contra o do vanilla
