@@ -89,10 +89,12 @@ pub enum ArgType {
     Vec3
     Vec3Uncentered
     Rotation
+    /// `minecraft:angle`: a yaw or an offset from the source's yaw.
+    Angle
     /// `minecraft:entity_anchor`: `feet` or `eyes`.
     Anchor
-    /// `minecraft:resource`: an entry of the registry named.
-    Resource(String)
+    /// `minecraft:resource`: a registry and, for synchronized plugin arguments, its full wire list.
+    Resource(String, Shared<List<Identifier>>?)
     /// `minecraft:resource_selector`: the entries of the registry named whose IDs a pattern with
     /// `*` and `?` matches, `ResourceSelectorArgument` (CAL-365).
     ResourceSelector(String)
@@ -521,6 +523,8 @@ pub enum Value {
     Particle(String, Tag)
     Shown(Component)
     Place(Coordinates)
+    /// `AngleArgument.SingleAngle`: degrees and whether they're relative.
+    Angle(f32, bool)
     /// An anchor: whether it's the eyes rather than the feet.
     Eyes(bool)
     /// An item and the components it changes.
@@ -968,7 +972,11 @@ pub fn suggest_node(t: Tree, at: usize, b: mut Builder, known: Known) {
             },
             // `ResourceArgument`, `ResourceSelectorArgument`, `ResourceOrIdArgument`: `ELEMENTS`;
             // `ResourceOrTagArgument`: `ALL` (CAL-1182).
-            ArgType.Resource(registry) => suggest_registry(t, registry, false, mut b),
+            ArgType.Resource(registry, bound) => if let names = bound {
+                b.suggest_resources(names.value)
+            } else {
+                suggest_registry(t, registry, false, mut b)
+            },
             ArgType.ResourceSelector(registry) => suggest_registry(t, registry, false, mut b),
             ArgType.Loot(registry) => suggest_registry(t, registry, false, mut b),
             ArgType.Feature => suggest_registry(t, String("minecraft:worldgen/feature"), false, mut b),
@@ -1719,6 +1727,16 @@ fn read_node(t: Tree, at: usize, r: mut Reader, context: mut Context, level: i32
     }
 }
 
+fn read_resource(r: mut Reader, registry: String, names: List<Identifier>) -> Value ! SyntaxError {
+    let id = try r.read_identifier()
+    for n in names {
+        if n.namespace == id.namespace and n.path == id.path {
+            return Value.Id(id)
+        }
+    }
+    fail r.error_here("argument.resource.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
+}
+
 // An argument of the type `reads`, as its `parse` reads it from the reader's place.
 fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, resources: List<ResourceNames>, items: Shared<ItemCodecs>?, blocks: Shared<BlockNames>?, loot: Shared<LootCodecs>?, features: Shared<FeatureCheck>?, validating: bool) -> Value ! SyntaxError {
     let start = r.at
@@ -1875,23 +1893,28 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.Vec3 => return Value.Place(try vec3(mut r, true)),
         ArgType.Vec3Uncentered => return Value.Place(try vec3(mut r, false)),
         ArgType.Rotation => return Value.Place(try rotation(mut r)),
-        ArgType.Resource(registry) => {
+        ArgType.Angle => {
+            if not r.can_read() { fail r.error_here("argument.angle.incomplete", []) }
+            let relative = r.peek() == '~'
+            if relative { r.skip() }
+            let degrees = if r.can_read() and r.peek() != ' ' { try r.read_float() } else { 0.0f32 }
+            if not degrees.is_finite() { fail r.error_here("argument.angle.invalid", []) }
+            return Value.Angle(degrees, relative)
+        },
+        ArgType.Resource(registry, bound) => {
             // `ResourceArgument.parse`: an identifier, then the entry of that name, or why not
             // after it. A registry the tree wasn't given doesn't read yet.
-            var known: List<Identifier>? = none
-            for n in resources {
-                if n.registry == registry {
-                    known = some(n.names.copy())
+            if let names = bound {
+                return try read_resource(mut r, registry, names.value)
+            }
+            var i = resources.len()
+            while i > 0 {
+                i -= 1
+                if resources[i].registry == registry {
+                    return try read_resource(mut r, registry, resources[i].names)
                 }
             }
-            let names = known else fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.copy(), cursor: r.at }
-            let id = try r.read_identifier()
-            for n in names {
-                if n.namespace == id.namespace and n.path == id.path {
-                    return Value.Id(id)
-                }
-            }
-            fail r.error_here("argument.resource.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
+            fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.copy(), cursor: r.at }
         },
         ArgType.Item => {
             let codecs = items else fail SyntaxError { message: Component.literal("Calcite can't read items yet"), input: r.text.copy(), cursor: r.at }
@@ -2691,6 +2714,9 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
     if name == "rotation" {
         return ArgType.Rotation
     }
+    if name == "angle" {
+        return ArgType.Angle
+    }
     if name == "entity_anchor" {
         return ArgType.Anchor
     }
@@ -2791,10 +2817,10 @@ fn arg_type(name: String, properties: List<u8>) -> ArgType {
         return ArgType.ItemSlot
     }
     if name == "resource" {
-        // Its registry's name, as the packet writes a string.
+        // Resolve a default namespace before looking up the registry by its full name.
         var w = WireReader.new(properties.copy())
-        return match w.string(32767) {
-            ok(registry) => ArgType.Resource(registry),
+        return match Identifier.read(mut w) {
+            ok(registry) => ArgType.Resource(registry.to_string(), none),
             err(_) => ArgType.Unread(name.copy()),
         }
     }

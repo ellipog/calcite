@@ -7,27 +7,34 @@
 module test.plugin_services
 
 import command.coordinates.{Origin}
-import command.dispatcher.{Context, Tree, argument_type, entity_types, finish, parse}
+import command.dispatcher.{Context, Tree, argument_type, entity_type_names, entity_types, finish, parse}
 import java.uuid.{Uuid}
+import nbt.snbt.{parse_compound}
 import plugin.abi_v1.{
     AbiHandle, CAPS_GRANTED, CAP_NET_HTTP, CAP_PERSISTENCE, DATA_OWNER_CHUNK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD,
     FEATURES_ALL, FN_ASYNC_HTTP, FN_CONFIG_READ, FN_DATA_READ, FN_DATA_WRITE, FN_PERMISSION_REGISTER, FN_RANDOM_U64, HANDLE_CHUNK, HANDLE_COMMAND,
     HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, HostV1, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_PLAYER, Memory,
     PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_OP_LEVEL_2, PERMISSION_DEFAULT_OP_LEVEL_3,
     REGISTRY_COMMAND_ARGUMENT_TYPE, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT,
-    STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_GLOBAL,
+    STATUS_BUDGET_EXCEEDED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_GLOBAL,
     TASK_OWNER_PLAYER, dispatch,
 }
 import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Source, read_suggestions}
-import plugin.host.{Bindings, HostBox, collect_effects}
+import plugin.host.{Bindings, EFFECT_BYTES, HostBox, collect_effects}
+import plugin.net_hooks.{MAX_PAYLOAD}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
+import plugin.registries.{PluginRegistries}
 import plugin.service_host.{ServiceHost, World}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked, plain}
 import protocol.chat.{FilterMask}
 import protocol.play.{ClientboundCommands, NodeKind}
+import protocol.wire.{Reader, Writer}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
 import server.commands.{packet as vanilla_packet}
 import server.saving.{Saving}
 import std.bytes
@@ -241,7 +248,7 @@ fn text() {
 
 // --- commands ------------------------------------------------------------------------------------
 
-fn spec(path_words: List<str>, args: List<(str, str, bool)>, optional_from: i32, permission: str, scope: str) -> List<u8> {
+fn spec(path_words: List<str>, args: List<(str, str, bool)>, optional_from: i32, permission: str, scope: str, registry: String? = none) -> List<u8> {
     var m = LinkedMap<String, Tag>()
     var p = List<Tag>()
     for w in path_words {
@@ -253,6 +260,11 @@ fn spec(path_words: List<str>, args: List<(str, str, bool)>, optional_from: i32,
         var am = LinkedMap<String, Tag>()
         am.insert(String("name"), Tag.String(String(name)))
         am.insert(String("parser"), Tag.String(String(parser)))
+        if let id = registry {
+            var props = LinkedMap<String, Tag>()
+            props.insert("registry", Tag.String(id.copy()))
+            am.insert("props", Tag.Compound(props))
+        }
         if parser == "integer" or parser == "homes:number" {
             var props = LinkedMap<String, Tag>()
             props.insert(String("min"), Tag.Int(1))
@@ -310,6 +322,87 @@ fn parsed(t: Tree, input: String, level: i32) -> Context {
         ok(c) => c,
         err(_) => panic("{input} doesn't parse"),
     }
+}
+
+// Each name two siblings share in a packet, as `parent/name`; the client's Brigadier merges such
+// siblings into the first, so it never sees the second's kind.
+fn twins(t: ClientboundCommands) -> List<String> {
+    var out = List<String>()
+    for i in 0..t.nodes.len() {
+        var seen = Set<String>()
+        for c in t.nodes[i].children {
+            let called = match t.nodes[usize.wrap(c)].kind {
+                NodeKind.Literal(w) => w.copy(),
+                NodeKind.Argument { name, .. } => name.copy(),
+                _ => String(),
+            }
+            if called.is_empty() {
+                continue
+            }
+            if seen.contains(called) {
+                out.push("{i}/{called}")
+            } else {
+                seen.insert(called.copy())
+            }
+        }
+    }
+    return out
+}
+
+// A plugin's literal and argument with one name under one parent would reach the client as siblings
+// it merges by name, while the server takes the literal first, so the second of them is refused, in
+// either order, and leaves nothing behind. Other names, other parents and other plugins' commands
+// stay allowed. Every case is tried before a failure.
+fn sibling_kinds() {
+    var wrong = List<String>()
+    for (first, s1, second, s2, allowed, probe, what) in [
+        ("notes", spec(["note"], [("body", "message", false)], -1, "", "global"), "notes", spec(["note", "body"], [], -1, "", "global"), false, "note body", "an argument, then a literal of its name"),
+        ("notes", spec(["note", "body"], [], -1, "", "global"), "notes", spec(["note"], [("body", "message", false)], -1, "", "global"), false, "note body", "a literal, then an argument of its name"),
+        ("notes", spec(["note"], [("body", "message", false)], -1, "", "global"), "notes", spec(["note", "body", "list"], [], -1, "", "global"), false, "note body list", "an argument and an intermediate literal"),
+        ("notes", spec(["tools", "note"], [("body", "word", false)], -1, "", "global"), "notes", spec(["tools", "note", "body"], [], -1, "", "global"), false, "tools note body", "a nested word argument, then a literal of its name"),
+        ("notes", spec(["tools", "note", "body"], [], -1, "", "global"), "notes", spec(["tools", "note"], [("body", "greedy_string", false)], -1, "", "global"), false, "tools note body", "a nested literal, then a text argument of its name"),
+        ("notes", spec(["note"], [("text", "message", false)], -1, "", "global"), "notes", spec(["note", "body"], [], -1, "", "global"), true, "note body", "an argument and a literal with other names"),
+        ("notes", spec(["note"], [("body", "message", false)], -1, "", "global"), "notes", spec(["other", "body"], [], -1, "", "global"), true, "note body", "a literal of the name under another parent"),
+        ("notes", spec(["note"], [("body", "message", false)], -1, "", "global"), "notes", spec(["note", "x", "body"], [], -1, "", "global"), true, "note body", "a literal of the name a level down"),
+        ("alpha", spec(["note"], [("body", "message", false)], -1, "", "global"), "beta", spec(["note", "body"], [], -1, "", "global"), true, "note body", "another plugin's literal of the name"),
+    ] {
+        var reg = CommandRegistry.new()
+        let (a, _) = reg.register(String(first), 1, s1)
+        if a != STATUS_OK {
+            wrong.push("{what}: the first gives {a}")
+            continue
+        }
+        let count = reg.len()
+        let version = reg.version()
+        let (b, why) = reg.register(String(second), 2, s2)
+        if allowed {
+            if b != STATUS_OK {
+                wrong.push("{what}: the second gives {b}, want {STATUS_OK}")
+            }
+        } else {
+            if b != STATUS_CONFLICT or why == none {
+                wrong.push("{what}: the second gives {b}, want {STATUS_CONFLICT} with why")
+            }
+            if reg.len() != count or reg.version() != version {
+                wrong.push("{what}: left {reg.len() - count} commands, version {version} to {reg.version()}")
+            }
+        }
+        let merged = reg.merge(Tree.vanilla())
+        var runs = String("nothing")
+        if let ok(ctx) = finish(parse(merged.tree, String(probe), 4, entity_types())) {
+            if let call = merged.call(ctx, String(probe), Source.Console, Names {}) {
+                runs = "handle {call.handle}"
+            }
+        }
+        let doubled = twins(merged.packet_for(0, Set<String>()))
+        if not doubled.is_empty() {
+            wrong.push("{what}: the tree sends siblings {doubled.join(", ")}, the client keeps the first, and the server runs {runs} for `{probe}`")
+        }
+        if not allowed and runs != "handle 1" {
+            wrong.push("{what}: the server runs {runs} for `{probe}`, want handle 1, the command kept")
+        }
+    }
+    check(wrong.is_empty(), "sibling kinds:\n{wrong.join("\n")}")
 }
 
 fn custom_commands(dir: String) {
@@ -374,6 +467,111 @@ fn custom_commands(dir: String) {
         }
     }
     check(found.len() == 2, "both fallback nodes")
+
+    // The hover item's SNBT expands to three more levels on the wire. Player
+    // failures add a red compound and its extra list; successes do not.
+    let depth_call = services.value.begin("homes", SCOPE_REGION, none, false, [])
+    bindings.service_ctx = depth_call.raw
+    bindings.prepare_text()
+    var player = HostBox.new("homes", CAPS_GRANTED, FEATURES_ALL)
+    _ = player.attach(bindings)
+    let ctx = player.begin(SCOPE_REGION, false, [])
+    var host = player.wasm_host()
+    same(host.command_reply(ctx, hover_message(507), true), STATUS_OK, "failure at wire depth 512")
+    same(host.command_reply(ctx, hover_message(508), true), STATUS_BAD_ARGUMENT, "failure exceeds wire depth")
+    same(host.command_reply(ctx, hover_message(509), true), STATUS_BAD_ARGUMENT, "failure needs two wrapper levels")
+    same(host.command_reply(ctx, hover_message(509), false), STATUS_OK, "success at wire depth 512")
+    player.end()
+    let staged = services.value.end(depth_call)!.replies
+    check(staged.len() == 2 and staged[0].1 and not staged[1].1, "only deliverable replies staged")
+
+    // Replies share the invocation's effect budget even when the codec drops most fields.
+    let invocation = services.value.begin("homes", SCOPE_GLOBAL, none, false, [])
+    bindings.service_ctx = invocation.raw
+    var guest = HostBox.new("homes", CAPS_GRANTED, FEATURES_ALL)
+    _ = guest.attach(bindings)
+    let token = guest.begin(SCOPE_GLOBAL, false, [])
+    var api = guest.wasm_host()
+    var padded = LinkedMap<String, Tag>()
+    padded.insert("text", Tag.String("ok"))
+    padded.insert("ignored", Tag.ByteArray([0i8; MAX_PAYLOAD - 64]))
+    let large = nbt(Tag.Compound(padded))
+    let limit = EFFECT_BYTES / MAX_PAYLOAD
+    for _ in 1usize..limit {
+        same(api.command_reply(token, large, false), STATUS_OK, "large reply")
+    }
+    same(api.command_reply(token, large, true), STATUS_BUDGET_EXCEEDED, "charge discarded fields")
+    let small = nbt(Tag.String("ok"))
+    same(api.command_reply(token, small, true), STATUS_OK, "small failure still fits")
+    guest.end()
+    let replies = services.value.end(invocation)!.replies
+    check(replies.len() == limit and replies[limit - 1].1 and replies.all(|r| r.0 == small), "stage only normalized replies in order")
+}
+
+fn hover_message(depth: usize) -> List<u8> {
+    let data = "{"\{a:".repeat(depth)}0{"\}".repeat(depth)}"
+    let hover = String(#"{text:"ok",hover_event:{action:"show_item",id:"minecraft:stone",components:{"minecraft:custom_data":"DATA"}}}"#)
+    var out = List<u8>()
+    parse_compound(hover.replace("DATA", data))!.write_any(mut out)!
+    return out
+}
+
+fn resource_arguments() {
+    var reg = CommandRegistry.new()
+    let boundary = "x:{"a".repeat(32765)}"
+    let args: List<(str, str, bool)> = [("entry", "resource", false)]
+    for id in ["{boundary}a", String("Bad:item"), String("..:item"), String("a:b:c"), String("a:bad path")] {
+        let (status, why) = reg.register("homes", 1, spec(["lookup"], args, -1, "", "region", some(id.copy())))
+        check(status == STATUS_BAD_LAYOUT and why != none, "bad registry accepted: {id.len()} bytes")
+        check(reg.len() == 0 and reg.version() == 0, "bad registry changed the tree")
+    }
+    same(reg.register("homes", 1, spec(["lookup"], args, -1, "", "region", some(boundary.copy()))).0, STATUS_OK, "maximum registry")
+    for (word, id) in [("mob", "entity_type"), ("creature", ":entity_type"), ("custom", "custom:worldgen/my_type"), ("song", "jukebox_song"), ("entry", "test:reloadable")] {
+        let data = spec([word], args, -1, "", "region", some(String(id)))
+        let handle = u64(reg.len() + 1)
+        same(reg.register("homes", handle, data).0, STATUS_OK, "valid registry")
+    }
+    var tree = Tree.vanilla()
+    tree.resources = [entity_type_names()]
+    let merged = reg.merge(tree)
+    _ = parsed(merged.tree, "mob cow", 0)
+    _ = parsed(merged.tree, "creature cow", 0)
+    var songs = Registry.new(Identifier.parse("jukebox_song")!, true)
+    songs.add(Identifier.parse("test:pack")!, none)
+    songs.bind_network_tail(["homes:music"])!
+    var world = Registry.new(Identifier.parse("custom:worldgen/my_type")!, false)
+    world.add(Identifier.parse("custom:thing")!, none)
+    let empty = Registry.new(Identifier.parse("entity_type")!, false)
+    for name in ["old", "new"] {
+        var reloadable = Registry.new(Identifier.parse("test:reloadable")!, false)
+        reloadable.add(Identifier.parse(String(name))!, none)
+        let regs = Registries { builtin: [empty.copy()], synced: [songs.copy()], world: [world.copy()], reloadable: [reloadable] }
+        var bound = merged.tree.copy()
+        merged.bind_resources(regs, mut bound)
+        check(bound.resources.len() == 3, "only non-synchronized registries use the shared tree lists")
+        _ = parsed(bound, "mob cow", 0)
+        _ = parsed(bound, "custom custom:thing", 0)
+        _ = parsed(bound, "song test:pack", 0)
+        _ = parsed(bound, "song homes:music", 0)
+        _ = parsed(bound, "entry {name}", 0)
+    }
+    let packet = merged.packet_for(0, Set<String>())
+    var writer = Writer.new()
+    packet.write(mut writer)
+    check(writer.problem() == none, "could not write the commands packet")
+    var reader = Reader.new(writer.into_bytes())
+    let back = ClientboundCommands.read(mut reader)!
+    check(reader.left() == 0 and back == packet, "commands packet round trip")
+    var found = 0
+    for node in back.nodes {
+        if let NodeKind.Argument { name, parser, properties, .. } = node.kind {
+            if name == "entry" and parser == argument_type("resource") {
+                var prop = Reader.new(properties.copy())
+                if prop.string(32767)! == boundary { found += 1 }
+            }
+        }
+    }
+    same(found, 2, "both lookup roots keep the full registry")
 }
 
 fn commands() {
@@ -821,6 +1019,9 @@ fn service_host(dir: String) {
     check(back == "no", String("plain text of parsed markup"))
     same(h.command_reply(r7, comp, true), STATUS_OK, "a reply")
     same(h.command_reply(r7, [1, 2, 3], false), STATUS_BAD_ARGUMENT, "a reply that isn't a component")
+    var invalid = LinkedMap<String, Tag>()
+    invalid.insert("selector", Tag.String("@q"))
+    same(h.command_reply(r7, nbt(Tag.Compound(invalid)), false), STATUS_BAD_ARGUMENT, "invalid selector")
     var task = AbiHandle { raw: 0 }
     same(h.task_schedule(r7, TASK_OWNER_PLAYER, pl(1), 2, 0, 77, [4, 5], mut task), STATUS_OK, "a task on Steve")
     var other_task = AbiHandle { raw: 0 }
@@ -983,6 +1184,77 @@ fn through_dispatch(dir: String) {
     check((CAPS_GRANTED >> u64(CAP_PERSISTENCE)) & 1 == 1, String("persistence is granted on request"))
 }
 
+// A `message` argument's name is its signature's name, which the client reads as at most 16
+// characters (`ArgumentSignature` in protocol.chat), so registering one with a longer name, directly
+// or through a custom type falling back to `message`, fails and leaves nothing behind. Names on
+// arguments that aren't signed keep the 64 a word allows. Every case is tried before a failure.
+fn message_argument_names() {
+    let max_name = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcd"
+    let over_name = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde"
+    check(String(max_name).len() == 64 and String(over_name).len() == 65 and String("announcement_text").len() == 17, String("name lengths"))
+    var wrong = List<String>()
+    var custom = PluginRegistries.new([], 0)
+    var definition = LinkedMap<String, Tag>()
+    definition.insert("fallback", Tag.String("minecraft:message"))
+    let (defined, _) = custom.register(0, String("notes"), REGISTRY_COMMAND_ARGUMENT_TYPE, String("speech"), nbt(Tag.Compound(definition)))
+    same(defined, STATUS_OK, "a custom type falling back to message")
+    var reg = CommandRegistry.new()
+    for (bytes_of, aliased, want, what) in [
+        (spec(["say16"], [("announcement_tex", "message", false)], -1, "", "region"), false, STATUS_OK, "a 16-character message argument"),
+        (spec(["alias16"], [("announcement_tex", "notes:speech", false)], -1, "", "region"), true, STATUS_OK, "a 16-character argument of a type falling back to message"),
+        (spec(["words64"], [(max_name, "word", false), ("announcement_text", "greedy_string", false)], -1, "", "region"), false, STATUS_OK, "64- and 17-character names on unsigned arguments"),
+        (spec(["before"], [(max_name, "word", false), ("announcement_tex", "message", false)], -1, "", "region"), false, STATUS_OK, "a 64-character word before a 16-character message"),
+    ] {
+        let (got, _) = if aliased { reg.register_with(String("notes"), 1, bytes_of, custom.copy()) } else { reg.register(String("notes"), 1, bytes_of) }
+        if got != want {
+            wrong.push("{what}: got {got}, want {want}")
+        }
+    }
+    var many = List<(str, str, bool)>()
+    for n in ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16"] {
+        many.push((n, "word", false))
+    }
+    for (word, bytes_of, aliased, what) in [
+        ("say17", spec(["say17"], [("announcement_text", "message", false)], -1, "", "region"), false, "a 17-character message argument"),
+        ("after17", spec(["after17"], [("to", "word", false), ("announcement_text", "message", false)], -1, "", "region"), false, "a 17-character message argument after a word"),
+        ("alias17", spec(["alias17"], [("announcement_text", "notes:speech", false)], -1, "", "region"), true, "a 17-character argument of a type falling back to message"),
+        ("far", spec(["far"], [(over_name, "word", false)], -1, "", "region"), false, "a 65-character name"),
+        ("many", spec(["many"], many.copy(), -1, "", "region"), false, "17 arguments"),
+    ] {
+        let count = reg.len()
+        let version = reg.version()
+        let (got, why) = if aliased { reg.register_with(String("notes"), 2, bytes_of, custom.copy()) } else { reg.register(String("notes"), 2, bytes_of) }
+        if got != STATUS_BAD_LAYOUT or why == none {
+            wrong.push("{what}: got {got}, want {STATUS_BAD_LAYOUT} with why")
+        }
+        if reg.len() != count or reg.version() != version {
+            wrong.push("{what}: left {reg.len() - count} commands, version {version} to {reg.version()}")
+        }
+        // Nothing of the path remains, so a name that fits takes it.
+        let (again, _) = reg.register(String("notes"), 3, spec([word], [("text", "message", false)], -1, "", "region"))
+        if again != STATUS_OK {
+            wrong.push("{what}: its path then gives {again}, want {STATUS_OK}")
+        }
+    }
+    // What the client gets: every message argument's name fits its signature.
+    let packet = reg.merge(Tree.vanilla()).packet_for(0, Set<String>())
+    var messages = 0
+    for node in packet.nodes {
+        if let NodeKind.Argument { name, parser, .. } = node.kind {
+            if parser == argument_type("message") {
+                messages += 1
+                if name.len() > 16 {
+                    wrong.push("the tree sends message argument `{name}`, {name.len()} characters")
+                }
+            }
+        }
+    }
+    if messages == 0 {
+        wrong.push(String("the tree has no message arguments"))
+    }
+    check(wrong.is_empty(), "message argument names:\n{wrong.join("\n")}")
+}
+
 pub fn main() {
     let dir = temp_dir()!
     aborted(dir)
@@ -990,7 +1262,10 @@ pub fn main() {
     config(dir.copy())
     text()
     custom_commands(dir)
+    resource_arguments()
     commands()
+    sibling_kinds()
+    message_argument_names()
     deterministic()
     service_host(dir.copy())
     through_dispatch(dir.copy())
