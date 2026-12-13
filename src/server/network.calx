@@ -496,6 +496,16 @@ struct StagedGrant {
     batch: List<Tag?> = List<Tag?>()
     changed: List<(usize, LootGrants)> = List<(usize, LootGrants)>()
     unlocked: List<(usize, List<StagedGrant>)> = List<(usize, List<StagedGrant>)>()
+    commands: List<RewardCommand> = List<RewardCommand>()
+}
+
+// A checked roll commits progress and random streams before the reward function runs.
+// Reuse its draws and slot grants only at the command that made them.
+struct RewardCommand {
+    function: usize
+    line: usize
+    sample: i32? = none
+    menus: Deque<MenuGrants> = Deque<MenuGrants>()
 }
 
 // Slot listeners can grant more loot while the outer menu broadcast is still in progress.
@@ -3210,6 +3220,8 @@ struct Pose {
 }
 
 struct Source {
+    // The checked reward's place in the queue's rolls, function and line.
+    reward_line: (usize, usize, usize)? = none
     // A sign has the player's output and entity, but its own command authority.
     permission_player: usize? = none
     output: Output
@@ -3763,6 +3775,7 @@ pub struct Network {
     // may run; and the result callbacks, commands, lists of sources and sums its entries name by
     // place, all let go once it's done.
     queue_running: bool = false
+    reward_commands: List<List<RewardCommand>> = List<List<RewardCommand>>()
     queue_overflow: bool = false
     queue: List<QueueEntry> = List<QueueEntry>()
     queue_new: List<QueueEntry> = List<QueueEntry>()
@@ -20569,7 +20582,11 @@ impl Network {
     fn slot_grants(mut self, con: mut Connection, n: usize, current: Tag?, grants: mut MenuGrants) {
         if grants.preview {
             let matched = self.inventory_listeners(con, current)
-            if not matched.is_empty() {
+            // Even a miss may have drawn from the level random. Only an unstaged
+            // slot should run its predicates on delivery.
+            if matched.is_empty() {
+                grants.slots.push((n, LootGrants()))
+            } else {
                 let a = self.world.advancements.copy() else return
                 let nested = self.preview_grants(mut con, a.value, matched)
                 grants.slots.push((n, nested))
@@ -22356,7 +22373,7 @@ impl Network {
                 }
             }
             if let name = rewards.function {
-                self.preview_reward_function(mut con, name)
+                self.preview_reward_function(mut con, name, mut grant.commands)
             }
             staged.grants.push(grant)
         }
@@ -22366,7 +22383,7 @@ impl Network {
     // Project unconditional self rewards onto the same temporary player as
     // reward loot. Never run the command queue here: commands may change the
     // world or send packets, neither of which a rejected roll can undo.
-    fn preview_reward_function(mut self, con: mut Connection, name: String) {
+    fn preview_reward_function(mut self, con: mut Connection, name: String, commands: mut List<RewardCommand>) {
         // in_context queues a nested grant behind the current command.
         if self.queue_running { return }
         let id = match Identifier.parse(name) {
@@ -22382,6 +22399,7 @@ impl Network {
             if start == 0 { left -= 1 }
             for i in start..self.functions[f].lines.len() {
                 if left <= 0 { return }
+                var command = RewardCommand { function: f, line: i }
                 match self.functions[f].lines[i].copy() {
                     Parsed.Function(callee, false, FunctionArgs.None) => {
                         let next = self.library_function(callee) else continue
@@ -22392,6 +22410,11 @@ impl Network {
                     Parsed.Return(_) => break,
                     // Dynamic control flow can change which lines execute.
                     Parsed.Execute(_, _) => return,
+                    Parsed.Random(range, _, sequence) => {
+                        if let ok(value) = self.random_sample(con.player.dim, range, sequence, true) {
+                            command.sample = some(value)
+                        }
+                    },
                     Parsed.Experience(action, who, amount, levels) => {
                         if action != "query" and reward_self(who) {
                             _ = self.change_experience(mut con, action, amount, levels, false)
@@ -22399,39 +22422,52 @@ impl Network {
                     },
                     Parsed.Item(ItemAction.Set(how, ItemTarget.Entity(who), slots, from)) => {
                         if reward_self(who) {
-                            self.preview_item_set(mut con, how, slots, from)
+                            self.preview_item_set(mut con, how, slots, from, mut command)
                         }
                     },
                     Parsed.Give(who, input, count) => {
                         if reward_self(who) {
-                            self.preview_give(mut con, input, count)
+                            self.preview_give(mut con, input, count, mut command)
                         }
                     },
                     _ => {},
+                }
+                if command.sample != none or not command.menus.is_empty() {
+                    commands.push(command)
                 }
                 left -= 1
             }
         }
     }
 
-    fn preview_give(self, con: mut Connection, input: ItemInput, count: i32) {
-        let items = self.items else return
-        let stack = match made_stack(items, input) {
-            ok(some(st)) => st,
-            _ => return,
+    fn preview_command_menu(mut self, con: mut Connection, command: mut RewardCommand) {
+        var menu = MenuGrants { preview: true }
+        self.menu_changes(mut con, mut menu)
+        command.menus.push_last(MenuGrants { slots: menu.slots })
+    }
+
+    fn preview_give(mut self, con: mut Connection, input: ItemInput, count: i32, command: mut RewardCommand) {
+        let (stack, most) = match self.items {
+            some(items) => {
+                let ok(some(st)) = made_stack(items, input) else return
+                let size = items.max_stack_size(st)
+                (st, size)
+            },
+            none => return,
         }
-        let most = items.max_stack_size(stack)
         if count > most * 100 { return }
         var left = count
-        let who = clicker(con)
         while left > 0 {
             let n = min(most, left)
-            _ = add_item(mut con.player.inventory, with_count(stack.copy(), n) ?? stack.copy(), items, who)
+            let piece = with_count(stack.copy(), n) ?? stack.copy()
+            if self.preview_rewards(mut con, [some(piece)], 0) {
+                self.preview_command_menu(mut con, mut command)
+            }
             left -= n
         }
     }
 
-    fn preview_item_set(mut self, con: mut Connection, how: String, slots: SlotsGiven, from: ItemFrom) {
+    fn preview_item_set(mut self, con: mut Connection, how: String, slots: SlotsGiven, from: ItemFrom, command: mut RewardCommand) {
         let ids = range_slots(slots.name.copy() ?? String()) else return
         var stacks = List<Tag?>()
         match from {
@@ -22457,12 +22493,14 @@ impl Network {
         }
         if stacks.is_empty() { return }
         var provider = item_provider(how, stacks)
+        var changed = false
         for id in ids {
             if not provider.has_next() { break }
-            if player_has_slot(id) {
-                _ = self.write_player_slot(mut con, id, provider.next(), false)
+            if player_has_slot(id) and self.write_player_slot(mut con, id, provider.next(), false) {
+                changed = true
             }
         }
+        if changed { self.preview_command_menu(mut con, mut command) }
     }
 
     fn after_loot(mut self, con: mut Connection, pending: own LootAwards?, success: bool) {
@@ -22668,7 +22706,7 @@ impl Network {
                         self.connections[slot] = some(con.copy())
                         lent = true
                     }
-                    self.reward_function(slot, f)
+                    self.reward_function(slot, f, rolled)
                     if lent {
                         if let back = self.connections[slot].take() {
                             con = back
@@ -86832,15 +86870,31 @@ impl Network {
     // `ServerFunctionManager.execute` with their source, `createCommandSourceStack`, its output
     // suppressed, at the game masters' level. A macro function isn't run, as `execute` runs
     // none.
-    fn reward_function(mut self, slot: usize, f: usize) {
+    fn reward_function(mut self, slot: usize, f: usize, rolled: StagedGrant?) {
         if f >= self.functions.len() or self.functions[f].is_macro() {
             return
         }
         var sender = self.player_source(slot) else return
         sender.level = GAMEMASTERS
         sender.silent = true
+        if let grant = rolled {
+            if not grant.commands.is_empty() {
+                sender.reward_line = some((self.reward_commands.len(), f, 0usize))
+                var commands = grant.commands.copy()
+                commands.reverse()
+                self.reward_commands.push(commands)
+            }
+        }
         let id = self.functions[f].id.copy()
         self.in_context(sender, Action.Call(f, sender, 0, false), 0, some(id))
+    }
+
+    fn reward_command(mut self, source: Source) -> RewardCommand? {
+        let (at, f, i) = source.reward_line else return none
+        if at >= self.reward_commands.len() or self.reward_commands[at].is_empty() { return none }
+        let next = self.reward_commands[at].len() - 1
+        if self.reward_commands[at][next].function != f or self.reward_commands[at][next].line != i { return none }
+        return self.reward_commands[at].pop()
     }
 
     // `ServerFunctionManager.execute` (D567): the function `f` run by the game loop's source.
@@ -87721,6 +87775,7 @@ impl Network {
         self.queue_overflow = false
         self.queue.clear()
         self.queue_new.clear()
+        self.reward_commands.clear()
         self.frames.clear()
         self.callbacks.clear()
         self.plans.clear()
@@ -88607,7 +88662,9 @@ impl Network {
                 // `BuildContexts.Unbound`, traced (CAL-363).
                 let at_depth = self.frames[frame].depth
                 self.trace_command(at_depth, text)
-                try self.build(s, [s], plan, 0, frame, 0)
+                var sender = s
+                if let (at, _, _) = s.reward_line { sender.reward_line = some((at, f, i)) }
+                try self.build(sender, [sender], plan, 0, frame, 0)
             },
             Action.Lines(f, i, s) => {
                 self.queue_next(frame, Action.Line(f, i, s))
@@ -89676,6 +89733,7 @@ impl Network {
     // said, `getReplaceSuccess`, the item named where it's an item argument's.
     fn set_items(mut self, s: Source, owners: List<Owner>, slots: SlotsGiven, items: own Provider, known: Tag?) -> i32 ! Failure {
         var provider = items
+        var menus = if let command = self.reward_command(s) { command.menus } else { Deque<MenuGrants>() }
         var picked = 0
         var told = Tracked()
         var block: (i32, i32, i32)? = none
@@ -89687,7 +89745,7 @@ impl Network {
             match p {
                 Owner.Of(one) => {
                     told.track(one, n)
-                    self.items_changed(one, n)
+                    self.items_changed(one, n, menus.pop_first() ?? MenuGrants())
                 },
                 Owner.Block(_, x, y, z) => {
                     told.track_block(n)
@@ -89718,7 +89776,7 @@ impl Network {
             match p {
                 Owner.Of(one) => {
                     told.track(one, updated - before)
-                    self.items_changed(one, updated - before)
+                    self.items_changed(one, updated - before, MenuGrants())
                 },
                 Owner.Block(_, x, y, z) => {
                     told.track_block(updated - before)
@@ -89735,7 +89793,7 @@ impl Network {
     // `EntityItemAccessor.setItems`' end for a player whose `n` slots took what they were given
     // (D571): where some did, the sounds their equipment made sent, then their menu's changes,
     // `broadcastChanges`. Another entity's sounds were played as it took them (CAL-165).
-    fn items_changed(mut self, owner: Picked, n: i32) {
+    fn items_changed(mut self, owner: Picked, n: i32, staged: own MenuGrants) {
         let Picked.Player(p) = owner else return
         if n <= 0 or p >= self.connections.len() {
             return
@@ -89743,7 +89801,8 @@ impl Network {
         var con = self.connections[p].take() else return
         let d = con.player.dim
         self.send_level_events_with(d, mut con)
-        self.broadcast_menu(mut con)
+        var menu = staged
+        self.menu_changes(mut con, mut menu)
         self.connections[p] = some(con)
     }
 
@@ -91695,7 +91754,20 @@ impl Network {
     // `MinecraftServer.getRandomSequence`, made from the world's seed where it isn't yet
     // (CAL-498).
     fn random_command(mut self, source: Source, range: Ints, roll: bool, sequence: Identifier?) -> i32 ! Failure {
-        let d = source.dim
+        let ready = if let command = self.reward_command(source) { command.sample } else { none }
+        let value = if let n = ready { n } else { try self.random_sample(source.dim, range, sequence, false) }
+        if roll {
+            let least = range.min ?? i32.MIN
+            let most = range.max ?? i32.MAX
+            let message = Component.translatable_args(String("commands.random.roll"), [Argument.Text(self.source_name(source)), Argument.Number(Tag.Int(value)), Argument.Number(Tag.Int(least)), Argument.Number(Tag.Int(most))])
+            self.broadcast_system(message, Look.Plain)
+        } else {
+            self.success(source, Component.translatable_args(String("commands.random.sample.success"), [Argument.Number(Tag.Int(value))]), false)
+        }
+        return value
+    }
+
+    fn random_sample(mut self, d: usize, range: Ints, sequence: Identifier?, preview: bool) -> i32 ! Failure {
         // `getRandomSequence` is asked before the range is checked, so a sequence is made even
         // where the range then fails.
         let name = match sequence {
@@ -91706,7 +91778,7 @@ impl Network {
         if sequence != none {
             self.sequences_to(d)
             let lent = self.levels[d].lend_sequence(name.copy()) else {
-                self.levels[d].unimplemented(String("Random sequences where a level hasn't them"))
+                if not preview { self.levels[d].unimplemented(String("Random sequences where a level hasn't them")) }
                 fail Failure.alone(Component.literal(cmd_cant_random_seq(self.active_cmd_locale)))
             }
             drawn = some(lent)
@@ -91733,12 +91805,6 @@ impl Network {
             var r = self.levels[d].lend_random()
             value = r.next_int_below(most - least + 1) + least
             self.levels[d].give_back_random(r)
-        }
-        if roll {
-            let message = Component.translatable_args(String("commands.random.roll"), [Argument.Text(self.source_name(source)), Argument.Number(Tag.Int(value)), Argument.Number(Tag.Int(least)), Argument.Number(Tag.Int(most))])
-            self.broadcast_system(message, Look.Plain)
-        } else {
-            self.success(source, Component.translatable_args(String("commands.random.sample.success"), [Argument.Number(Tag.Int(value))]), false)
         }
         return value
     }
@@ -93575,7 +93641,7 @@ impl Network {
                         }
                         i += 1
                     }
-                    self.items_changed(p, took)
+                    self.items_changed(p, took, MenuGrants())
                 }
             },
             LootTarget.Give(_) => {
@@ -101143,6 +101209,7 @@ impl Network {
             fail Failure.alone(Component.translatable_args("commands.give.failed.toomanyitems", [Argument.Number(Tag.Int(most)), Argument.Text(shown)]))
         }
         let proto = made ?? air_stack()
+        var menus = if let command = self.reward_command(source) { command.menus } else { Deque<MenuGrants>() }
         for slot in who {
             if empty {
                 break
@@ -101171,7 +101238,8 @@ impl Network {
                         let d = con.player.dim
                         self.levels[d].play_sound_from_source(String("entity.item.pickup"), con.player.x, con.player.y, con.player.z, PLAYERS_SOURCE, 0.2f32, pitch)
                         self.send_level_events_with(d, mut con)
-                        self.broadcast_menu(mut con)
+                        var menu = menus.pop_first() ?? MenuGrants()
+                        self.menu_changes(mut con, mut menu)
                     },
                     some(rest) => self.drop_from(mut con, rest, false, DROP_THEIRS),
                 }
