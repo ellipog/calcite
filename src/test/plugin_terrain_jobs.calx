@@ -43,7 +43,7 @@ import world.chunk.{BlockStates, Chunk}
 import world.flat.{FlatWorld}
 import world.light.{LightStates}
 import world.modes.{GameType}
-import world.pos.{ChunkPos}
+import world.pos.{BlockPos, ChunkPos}
 import worldgen.flat_gen.{FlatGen}
 import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, Worker}
 import worldgen.scheduler.{Saved, scheduler_for}
@@ -425,7 +425,7 @@ fn promotion(dir: String, setup: GenSetup, ctx: ChunkContext, settings: Settings
     return chunks
 }
 
-fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool) -> Map<i32, Chunk> {
+fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool = false) -> Map<i32, Chunk> {
     var events = List<Event>()
     let start = unsafe { Instant.now() }
     var result = Map<i32, Chunk>()
@@ -443,8 +443,12 @@ fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool) -> Map<i32, Ch
                         assert(s.chunk.value.block(0, 304, 0) == u32.wrap(pos.x + 3), "overwrote saved chunk {pos.x}")
                     }
                     received += 1
-                    if received == count { jobs.close() }
+                    if received == count {
+                        if keep { return result }
+                        jobs.close()
+                    }
                 },
+                Done.Spawn(_, _) | Done.SpawnUnavailable => panic("stale spawn completion"),
                 Done.Drained => jobs.close_io(),
                 Done.Closed(_) => return result,
                 Done.Logged(e) => panic("generation failed: {e}"),
@@ -637,6 +641,68 @@ fn spawn_result(level: mut Level, net: Net) -> bool {
     }
 }
 
+fn spawn_attempt(net: Net, jobs: mut ChunkJobs) -> BlockPos? {
+    jobs.ask_spawn()
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "spawn retry stalled")
+        net.poll(100, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.SpawnUnavailable => {
+                    assert(jobs.away() == 0 and not jobs.terrain_pending(), "spawn wave left open")
+                    return none
+                },
+                Done.Spawn(pos, _) => return some(pos),
+                Done.Logged(e) => panic("spawn failed: {e}"),
+                _ => {},
+            }
+        }
+    }
+}
+
+// The origin and its neighbours are full but have no spawn column. Only
+// a later candidate needs fresh terrain, after the origin has finished.
+fn spawn_retry(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<TerrainHook>, occupied: mut List<Heap>) {
+    let net = Net.new()!
+    var reference: BlockPos? = none
+    for mode in ["continuous", "immediate", "renew", "cancel"] {
+        let path = "{dir}/spawn-{mode}"
+        make_dir_all(path.copy())!
+        var region = RegionStorage.new(path.copy(), false)
+        var lines = List<Entry>()
+        for z in -1..=1 {
+            for x in -1..=1 {
+                let pos = ChunkPos { x: x, z: z }
+                let air = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+                let data = ChunkData.generated(ctx.format, pos, air, ChunkRest.empty(24))
+                region.write([(pos, some(encode_tag(data.write(ctx.format)!, Compression.Deflate)))], 0, mut lines)!
+            }
+        }
+        region.close()!
+        var jobs = ChunkJobs.new(path, ctx.copy(), some(flat.copy()), net.waker()!, 1, false)
+        jobs.bind_terrain(hook.copy())
+        if mode != "continuous" {
+            occupied.push(Heap.new(1048576))
+            assert(spawn_attempt(net, mut jobs) == none, "spawn substitute while exhausted")
+            if mode == "renew" {
+                assert(spawn_attempt(net, mut jobs) == none, "repeated failure published a spawn")
+                unsafe { sleep(2300000000) }
+            }
+            _ = occupied.pop()
+        }
+        if mode != "cancel" {
+            let found = spawn_attempt(net, mut jobs)!
+            assert(found.y == 305 and (found.x >> 4 != 0 or found.z >> 4 != 0), "spawned on air or fallback: {found}")
+            if let expected = reference { assert(found == expected, "spawn changed on retry") } else { reference = some(found) }
+        }
+        jobs.close()
+        _ = finish(net, mut jobs, 0, false)
+    }
+}
+
 fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut PluginHost, hook: Shared<TerrainHook>) {
     // Other platforms may commit a MiB per heap. Linux only touches the headers.
     if os() != "linux" { return }
@@ -645,6 +711,7 @@ fn heap_pressure(dir: String, setup: GenSetup, ctx: ChunkContext, host: mut Plug
     var occupied = List<Heap>()
     let (_, used) = memory()
     for _ in used..1023usize { occupied.push(Heap.new(1048576)) }
+    spawn_retry(dir, flat, ctx, hook, mut occupied)
     let serial = generate("{dir}/serial", flat, ctx, some(hook.copy()), 1)
     host.collect_terrain()
     let before = host.plugins[0].guard.calls
@@ -981,6 +1048,44 @@ fn fixture(dir: String, calx: String, source: String) -> Settings {
     }
 }
 
+// The terrain of (2,0) is parked by (0,0) and participates in (3,0)'s
+// decoration. One stray plains quart would select the snow feature.
+fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<TerrainHook>) {
+    let net = Net.new()!
+    var reference: Chunk? = none
+    var serialized = List<u8>()
+    let pos = ChunkPos { x: 3, z: 0 }
+    for workers in [1, 3] {
+        for mode in ["continuous", "reopen", "renew"] {
+            let path = "{dir}/{mode}-{workers}"
+            make_dir_all(path.copy())!
+            var jobs = ChunkJobs.new(path, ctx.copy(), some(flat.copy()), net.waker()!, workers, false)
+            jobs.bind_terrain(hook.copy())
+            jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+            _ = finish(net, mut jobs, 1, false, mode != "reopen")
+            if mode == "reopen" {
+                jobs = ChunkJobs.new(path, ctx.copy(), some(flat.copy()), net.waker()!, workers, false)
+                jobs.bind_terrain(hook.copy())
+            }
+            if mode == "renew" { unsafe { sleep(2300000000) } }
+            if mode != "continuous" {
+                jobs.flush()
+                let parked = jobs.read_starts_now(ChunkPos { x: 2, z: 0 })
+                assert(parked.chunk != none, "missing parked terrain in {mode}")
+            }
+            jobs.ask_chunk(pos)
+            let chunks = finish(net, mut jobs, 1, false)
+            let layer = chunks[3].block(5, 306, 7)
+            assert(layer == 0, "parked desert selected plains snow: {mode}, {workers} workers, layer={layer}")
+            if let one = reference { same(one, chunks[3]) } else { reference = some(chunks[3].copy()) }
+            let data = ChunkData.generated(ctx.format, pos, chunks[3], ChunkRest.empty(1))
+            assert(data.provider_biomes == none, "decoration quarts leaked into a full save")
+            let bytes = encode_tag(data.write(ctx.format)!, Compression.Deflate)
+            if serialized.is_empty() { serialized = bytes } else { assert(bytes == serialized, "save changed after {mode}") }
+        }
+    }
+}
+
 // A single section of plains. The snow layer is a placed feature of plains,
 // not part of terrain. Retaining even one plains quart at the far corner
 // of the ninth chunk must select it for the center.
@@ -1002,6 +1107,7 @@ fn biome_features(dir: String, calx: String, source: String, setup: GenSetup, ct
     let pos = ChunkPos { x: 0, z: 0 }
     let vanilla = generate("{dir}/vanilla", flat, short, none, 1)
     assert(vanilla.block(5, 306, 7) == snow, "missing vanilla feature")
+    biome_restart(dir, flat, short, host.terrain_hook(2, 3, type_id, flat.seed, 304, 16)!)
     for world in [2usize, 1usize, 0usize] {
         var reference: Chunk? = none
         var serialized = List<u8>()
@@ -1049,6 +1155,8 @@ fn fault_identity(dir: String, calx: String, source: String, setup: GenSetup, ct
     if not overflow { settings.fault_window_seconds = 3 }
     var host = terrain_host(settings.copy(), regs)
     let hook = host.terrain_hook(0, 3, type_id, setup.seed, -64, 384)!
+    let account = host.plugins[0].guard.stages!.copy()
+    account.set_fault_time_for_test(0)
     _ = host.take_notices()
     var flat = setup.copy()
     flat.flat = some(FlatGen { layers: [1] })
@@ -1063,7 +1171,9 @@ fn fault_identity(dir: String, calx: String, source: String, setup: GenSetup, ct
         prime.ask_chunk(ChunkPos { x: 16, z: 0 })
     }
     _ = finish(net, mut prime, if overflow { 2 } else { 1 }, false)
-    if not overflow { unsafe { sleep(3100000000) } }
+    // X=16 expires exactly here. Keep X=8 and X=0 together even if writing
+    // the first panic report takes longer than the entire window.
+    account.set_fault_time_for_test(3000000000)
     make_dir_all("{dir}/reverse")!
     var jobs = ChunkJobs.new("{dir}/reverse", ctx.copy(), some(flat), net.waker()!, 3, false)
     var ready = Receiver<bool>()
@@ -1085,6 +1195,7 @@ fn fault_identity(dir: String, calx: String, source: String, setup: GenSetup, ct
     for notice in host.take_notices() {
         if let Notice.Faulted(f) = notice {
             retained += 1
+            if not overflow and not f.disabled { assert(f.count == 1, "wrong expiry count: {f}") }
             if f.disabled {
                 assert(f.message == "terrain panic {trip}!" and f.count == limit, "wrong disabling fault: {f}")
                 disabled += 1
@@ -1098,7 +1209,7 @@ fn fault_identity(dir: String, calx: String, source: String, setup: GenSetup, ct
             }
         }
     }
-    assert(disabled == 1 and not host.plugins[0].enabled and host.take_notices().is_empty(), "missing or repeated disable")
+    assert(disabled == 1 and not host.plugins[0].enabled and host.take_notices().is_empty(), "missing or repeated disable: overflow={overflow}, disabled={disabled}, retained={retained}, faults={host.plugins[0].guard.faults}")
     assert(retained == (if overflow { 32 } else { 3 }) and host.plugins[0].guard.faults == u64(limit + 1), "fault retention changed totals")
     if overflow {
         assert(messages == ["terrain panic 8!"], "wrong overflow report: {messages}")
