@@ -8,10 +8,8 @@
 /// takes pending effects even after a trap and commits them only on success within budget.
 module plugin.host
 
-import chat.component.{Component}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
-import nbt.path.{too_deep}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import plugin.abi_v1.{event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
@@ -22,11 +20,10 @@ import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.permissions.{PermissionProvider}
 import plugin.service_host.{ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
-import plugin.text.{component_tag}
+import plugin.text.{checked_message, checked_wire, component_tag}
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.worldgen_selection.{Claim, valid_target}
-import protocol.wire.{Reader}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
@@ -47,9 +44,6 @@ pub const LOG_LINES: usize = 128
 // list capacity, an entry and allocator headers.
 pub const EFFECT_BYTES: usize = 8 * 1048576
 const EFFECT_OVERHEAD: usize = 256
-
-// The recursive text codec uses several stack frames per level of guest NBT.
-const MAX_MESSAGE_DEPTH: usize = 32
 
 /// A plugin's memory as a native plugin has it: the process's own, read and written in place.
 /// Nothing can check a native pointer, so only a null pointer with bytes, or a range that wraps
@@ -234,16 +228,6 @@ pub struct Effects {
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
     /// The command replies the call gave, each with whether it's a failure.
     pub replies: List<(List<u8>, bool)> = List<(List<u8>, bool)>()
-}
-
-// Player sends and event replacements use the same registry-aware text codec.
-fn checked_message(tag: Tag, codecs: Shared<ItemCodecs>?) -> Tag ! i32 {
-    if too_deep(tag, usize.wrap(MAX_DEPTH) - 1 - MAX_MESSAGE_DEPTH) { fail STATUS_BAD_ARGUMENT }
-    let items = codecs else fail STATUS_WRONG_PHASE
-    return match items.value.text_component(tag) {
-        ok(c) => c.to_nbt(),
-        err(_) => fail STATUS_BAD_ARGUMENT,
-    }
 }
 
 fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, codecs: Shared<ItemCodecs>?) -> List<u8> ! i32 {
@@ -750,6 +734,15 @@ impl CoreHost {
         return worlds
     }
 
+    fn message_codecs(self) -> Shared<ItemCodecs>? {
+        let s = unsafe { state_at(self.state) }
+        let codecs = if let b = s.value.bindings {
+            if b.items != none { b.items.copy() } else { b.text_codecs.copy() }
+        } else { none }
+        unsafe { _ = s.into_ptr() }
+        return codecs
+    }
+
     fn generation(self) -> Shared<Generation>? {
         let s = unsafe { state_at(self.state) }
         let gen = if let b = s.value.bindings { b.generation.copy() } else { none }
@@ -1047,28 +1040,11 @@ impl HostV1 for CoreHost {
         if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
         if p.departing { return STATUS_STALE_HANDLE }
-        let tag = match component_tag(text) {
-            ok(t) => t,
-            err(_) => return STATUS_BAD_LAYOUT,
-        }
-        let s = unsafe { state_at(self.state) }
-        let codecs = if let b = s.value.bindings { b.text_codecs.copy() } else { none }
-        unsafe { _ = s.into_ptr() }
-        let message = match checked_message(tag, codecs) {
+        let (checked, bytes) = match checked_wire(text, self.message_codecs()) {
             ok(c) => c,
             err(status) => return status,
         }
-        // Stage only what the codec accepted, but still charge for discarded fields.
-        var checked = List<u8>()
-        if let err(_) = message.write_any(mut checked) { return STATUS_BAD_ARGUMENT }
-        if checked.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
-        let bytes = if checked.len() > text.len() { checked.len() } else { text.len() }
-        // Normalizing SNBT in a hover item can exceed the wire depth limit. Use
-        // delivery's trusted decoder, not the guest byte quota, before charging.
-        var reader = Reader.new(checked)
-        if let err(_) = Component.read(mut reader) { return STATUS_BAD_ARGUMENT }
-        if reader.left() != 0 { return STATUS_BAD_ARGUMENT }
-        return self.queue_player(PlayerChange.Send(player.raw, reader.into_bytes(), overlay), bytes)
+        return self.queue_player(PlayerChange.Send(player.raw, checked, overlay), bytes)
     }
 
     fn team_create(mut self, ctx: CtxToken, team: String) -> i32 {
@@ -1572,8 +1548,13 @@ impl HostV1 for CoreHost {
 
     fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        // API 1.0 reports malformed reply NBT as bad_argument, unlike player_send.
+        let ok((checked, bytes)) = checked_wire(text, self.message_codecs(), failure) else return STATUS_BAD_ARGUMENT
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        unsafe { _ = s.into_ptr() }
         var h = unsafe { services_at(at) }
-        let status = h.value.command_reply(token, text, failure)
+        let status = h.value.stage_reply(token, checked, failure)
         unsafe { _ = h.into_ptr() }
         return status
     }

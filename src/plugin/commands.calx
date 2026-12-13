@@ -18,12 +18,15 @@
 module plugin.commands
 
 import command.coordinates.{Origin}
-import command.dispatcher.{Context, Kind, Node, PluginRun, Tree, Value}
-import math.mth.{floor}
+import command.dispatcher.{ArgType, Context, Kind, Node, PluginRun, ResourceNames, Tree, Value}
+import math.mth.{floor, wrap_degrees}
 import nbt.snbt.{from_units, units_of}
 import plugin.abi_v1.{REGISTRY_COMMAND_ARGUMENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_OK}
 import plugin.registries.{Def, PluginRegistries}
 import protocol.play.{ClientboundCommands, CustomSuggestion}
+import protocol.wire.{MAX_STRING, Writer}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
 import server.commands.{packet}
 import std.nbt.{Tag, decode_any, encode_any}
 import std.text.mutf8
@@ -171,18 +174,11 @@ fn properties(parser: String, props: LinkedMap<String, Tag>) -> List<u8> ! Strin
         out.push(1)
     } else if parser == "resource" {
         let registry = str_of(props, "registry") else fail String("a `resource` needs its `registry`")
-        let bytes = registry.to_bytes()
-        var n = bytes.len()
-        loop {
-            let low = u8.wrap(n & 127)
-            n = n >> 7
-            if n == 0 {
-                out.push(low)
-                break
-            }
-            out.push(low | 128)
-        }
-        out.extend(bytes)
+        _ = try Identifier.parse(registry)
+        var writer = Writer.new()
+        writer.string(registry, MAX_STRING)
+        if let problem = writer.problem() { fail problem }
+        return writer.into_bytes()
     }
     return out
 }
@@ -265,6 +261,10 @@ impl CommandSpec {
                 }
                 let requested = str_of(am, "parser") else fail "argument `{name}` has no parser"
                 let parser = definitions.parser(requested)
+                // The client signs a message under this name (ArgumentSignature in protocol.chat).
+                if parser == "message" and name.len() > 16 {
+                    fail "message argument `{name}` has a name longer than 16 characters"
+                }
                 var known = false
                 for p in parsers() {
                     if parser == p {
@@ -299,6 +299,19 @@ impl CommandSpec {
         }
         return CommandSpec { path: path, args: args, optional_from: optional_from, permission: str_of(m, "permission") ?? String(), global: scope == "global" }
     }
+
+    // Brigadier keys children by name, regardless of kind. Only the first argument can
+    // share a parent with a literal, since all path words precede the arguments.
+    fn argument_matches_literal(self, other: CommandSpec) -> bool {
+        let n = self.path.len()
+        if self.args.is_empty() or other.path.len() <= n or self.args[0].name != other.path[n] {
+            return false
+        }
+        for i in 0..n {
+            if self.path[i] != other.path[i] { return false }
+        }
+        return true
+    }
 }
 
 // A command a plugin registered: the plugin, its handle and its spec.
@@ -327,7 +340,7 @@ impl CommandRegistry {
 
     /// `command_register` for `plugin`: the spec read, checked and kept under `handle`, which the
     /// host made: `STATUS_OK`, `bad_layout` for a spec that doesn't read, with why, or `conflict` for
-    /// a path the plugin registered already.
+    /// a duplicate path or a literal and argument sharing a child name.
     pub fn register(mut self, plugin: String, handle: u64, spec: List<u8>) -> (i32, String?) {
         return self.register_with(plugin, handle, spec, VanillaParsers {})
     }
@@ -338,8 +351,12 @@ impl CommandRegistry {
             err(e) => return (STATUS_BAD_LAYOUT, some(e)),
         }
         for c in self.commands {
-            if c.plugin == plugin and c.spec.path == s.path {
+            if c.plugin != plugin { continue }
+            if c.spec.path == s.path {
                 return (STATUS_CONFLICT, some("{plugin} has /{s.path.join(" ")} already"))
+            }
+            if s.argument_matches_literal(c.spec) or c.spec.argument_matches_literal(s) {
+                return (STATUS_CONFLICT, some("/{s.path.join(" ")} and /{c.spec.path.join(" ")} use the same name for a literal and an argument"))
             }
         }
         if not crate_ok(plugin) {
@@ -519,6 +536,37 @@ pub struct Merged {
 }
 
 impl Merged {
+    // Only the execution tree needs these names. Keep vanilla's filtered lists
+    // (notably recipes), and share one binding across aliases and commands.
+    pub fn bind_resources(self, r: Registries, t: mut Tree) {
+        var synced = Map<String, Shared<List<Identifier>>>()
+        for i in self.first_plugin..self.tree.nodes.len() {
+            let Kind.Argument(ArgType.Resource(key, _)) = self.tree.nodes[i].kind else continue
+            if let at = r.find(key) {
+                // Vanilla may already have a pack-only list for this registry.
+                if not synced.contains(key) {
+                    var entries = r.synced[at].entries.copy()
+                    while let name = r.synced[at].network_name(entries.len()) {
+                        let ok(id) = Identifier.parse(name) else break
+                        entries.push(id)
+                    }
+                    synced.insert(key.copy(), Shared(entries))
+                }
+                t.nodes[i].kind = Kind.Argument(ArgType.Resource(key.copy(), some(synced[key].copy())))
+                continue
+            }
+            if t.resources.any(|n| n.registry == key) { continue }
+            let names = if let at = r.find_builtin(key) {
+                r.builtin[at].entries.copy()
+            } else if let at = r.find_world(key) {
+                r.world[at].entries.copy()
+            } else if let at = r.find_reloadable(key) {
+                r.reloadable[at].entries.copy()
+            } else { continue }
+            t.resources.push(ResourceNames { registry: key.copy(), names: names })
+        }
+    }
+
     /// The commands a player whose operator level is `level` may use, as `ClientboundCommands`
     /// sends them: vanilla's as `server.commands.packet` copies them, and each plugin's whose
     /// permission `allowed` grants. `allowed` is the nodes the player has.
@@ -603,6 +651,7 @@ impl Merged {
                 Value.Int(n) => Tag.Int(n),
                 Value.Long(n) => Tag.Long(n),
                 Value.Float(f) => Tag.Float(f),
+                Value.Angle(degrees, relative) => Tag.Float(wrap_degrees(if relative { degrees + origin.yaw } else { degrees })),
                 Value.Double(d) => Tag.Double(d),
                 Value.Text(s) => Tag.String(s.copy()),
                 Value.Message(m) => Tag.String(m.text.copy()),
