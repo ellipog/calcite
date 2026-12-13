@@ -15,6 +15,7 @@
 /// validation can read their chat as a 26.3 client does (`ChatCheck`).
 module test.play
 
+import plugin.abi_v1.{STATUS_OUT_OF_REGION}
 import plugin.loader.{Notice as PluginNotice, PluginHost, Settings as PluginSettings}
 import plugin.net_hooks.{NetHooks}
 import protocol.play.{ClientboundEntityEvent}
@@ -71,7 +72,7 @@ import std.http.server.{Response as Answer, Server}
 import std.crypto.{RsaKey}
 import std.hash.{Algorithm}
 import std.env.{os}
-import std.fs.{is_file, make_dir_all, read, remove_dir_all, write}
+import std.fs.{is_file, make_dir_all, read, remove_dir_all, remove_file, write}
 import std.net.{Net, Conn, Event}
 import std.process.{processors}
 import std.thread.{Task, sleep}
@@ -1714,6 +1715,165 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
     rig.send(steve, command("routes:list"))
     expect_bytes(mut rig, steve, "commands", fields(tree(4, 0)))
     assert(not chat_sent(mut rig, steve).contains("global player"))
+}
+
+// What the plugin `id` logged since the last call, added to `seen`. A fault fails the test.
+fn plugin_lines(server: mut Network, id: str, seen: mut List<String>) {
+    if let d = mut server.driver {
+        for n in d.host.take_notices() {
+            if let PluginNotice.Log(from, _, text) = n {
+                if from == id { seen.push(text.copy()) }
+            }
+            if let PluginNotice.Faulted(f) = n { panic(f.message) }
+        }
+    }
+}
+
+// The system chat that came for `client` since the last read, its keep-alives answered.
+fn system_text(rig: mut Rig, client: usize) -> List<String> {
+    var out = List<String>()
+    loop {
+        let got = rig.clients[client].next()
+        if got.name == "nothing" or got.name == "closed" { return out }
+        if got.name == "keep_alive" {
+            var r = Reader.new(got.body)
+            let challenge = r.i64()!
+            rig.send(client, play(ServerboundKeepAlive { challenge: challenge }))
+        } else if got.name == "system_chat" {
+            var r = Reader.new(got.body)
+            out.push(ClientboundSystemChat.read(mut r)!.content.get_string(Language.empty()))
+        }
+    }
+}
+
+// Ticks until the routes plugin logs what a fetch read, keeping its lines in `lines` and each
+// fetched note one of `clients` was sent in `notes`, as "client text". Then three more ticks,
+// in which nothing more may come of it.
+fn await_fetch(rig: mut Rig, clients: List<usize>, lines: mut List<String>, notes: mut List<String>) {
+    var done: i32 = -1
+    for _ in 0..400 {
+        rig.tick(50)
+        for c in clients {
+            for text in system_text(mut rig, c) {
+                if text.starts_with("fetched") { notes.push("{c} {text}") }
+            }
+        }
+        let before = lines.len()
+        plugin_lines(mut rig.server, "routes", mut lines)
+        if done >= 0 {
+            assert(lines.len() == before, "more after the fetch: {lines}")
+            done += 1
+            if done == 3 { return }
+        } else {
+            for line in lines {
+                if line.starts_with("fetched ") { done = 0 }
+            }
+        }
+    }
+    panic("no fetch result: {lines}")
+}
+
+// The line in `lines` that starts with `start`, which there must be one of.
+fn line_from(lines: List<String>, start: String) -> String {
+    var found = List<String>()
+    for line in lines {
+        if line.starts_with(start) { found.push(line.copy()) }
+    }
+    assert(found.len() == 1, "{start}: {lines}")
+    return found[0].copy()
+}
+
+// A regional plugin command that starts a file read, run by the second player to join (CAL-1682),
+// who may run it as an operator or by the permission provider's vote. The read's callback runs
+// in the sender's region: it sees where they are and reaches only them, not a player in another
+// region. A sender who leaves and joins again before the read's result is in gets nothing in
+// either session, and the callback reaches no one. Then the new session fetches as the first did.
+// The callback reads again until the note is there, so the test decides when the result comes.
+pub fn regional_command_io(host: own PluginHost, provider: bool, files: String) {
+    let rx = Receiver<CapturePacket>()
+    var rig = new_rig(PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) })
+    rig.server.set_clock(Timestamp { unix_ms: CLOCK_MS })
+    if not provider {
+        var access = Access.empty(false)
+        access.op(GameProfile.offline("Alex").id, 2)
+        rig.server.set_access(access)
+    }
+    rig.server.install_plugins(host)
+    let note = "{files}/note"
+    make_dir_all(files)!
+    write(note.copy(), "note".to_bytes())!
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.server.rcon("tp Steve 1600 -60 0")
+    rig.server.rcon("tp Alex 40.25 -60 8.75")
+    rig.tick(50)
+    rig.tick(50)
+    _ = system_text(mut rig, steve)
+    _ = system_text(mut rig, alex)
+    let denied = " denied {STATUS_OUT_OF_REGION}"
+    let ax: f64 = 40.25
+    let ay: f64 = -60.0
+    let az: f64 = 8.75
+    let spot = "{ax} {ay} {az}"
+    var lines = List<String>()
+    var notes = List<String>()
+    plugin_lines(mut rig.server, "routes", mut lines)
+    assert(lines.is_empty(), "before the fetch: {lines}")
+
+    rig.send(alex, command("fetch"))
+    await_fetch(mut rig, [steve, alex], mut lines, mut notes)
+    assert(lines.len() == 3, "fetch: {lines}")
+    let sent = line_from(lines, String("fetch "))
+    let old = sent.split(" ")[1].copy()
+    check(sent, "fetch {old} at {spot}")
+    check(line_from(lines, String("fetched note Alex ")), "fetched note Alex {old} at {spot}")
+    let far = line_from(lines, String("fetched note Steve "))
+    assert(far.ends_with(denied), far)
+    assert(notes == ["{alex} fetched note"], "fetched notes: {notes}")
+
+    // Alex fetches with no note there, leaves and joins again. Only then is the note written.
+    remove_file(note.copy())!
+    lines.clear()
+    notes.clear()
+    rig.send(alex, command("fetch"))
+    rig.tick(50)
+    plugin_lines(mut rig.server, "routes", mut lines)
+    assert(lines == ["fetch {old} at {spot}"], "fetch before leaving: {lines}")
+    let conn = rig.clients[alex].conn
+    rig.net.close(conn)
+    rig.settle()
+    rig.tick(50)
+    let back = rig.join("Alex")
+    _ = system_text(mut rig, steve)
+    _ = system_text(mut rig, back)
+    write(note.copy(), "note".to_bytes())!
+    await_fetch(mut rig, [steve, back], mut lines, mut notes)
+    assert(lines.len() == 3, "after the return: {lines}")
+    check(line_from(lines, String("fetched note Steve ")), far)
+    let returned = line_from(lines, String("fetched note Alex "))
+    let fresh = returned.split(" ")[3].copy()
+    assert(fresh != old, "the new session has the old one's handle: {returned}")
+    check(returned, "fetched note Alex {fresh}{denied}")
+    assert(notes.is_empty(), "the result reached a player: {notes}")
+
+    // The new session's own fetch.
+    rig.server.rcon("tp Alex -16.75 -60 24.25")
+    rig.tick(50)
+    _ = system_text(mut rig, steve)
+    _ = system_text(mut rig, back)
+    let bx: f64 = -16.75
+    let bz: f64 = 24.25
+    let there = "{bx} {ay} {bz}"
+    lines.clear()
+    notes.clear()
+    rig.send(back, command("fetch"))
+    await_fetch(mut rig, [steve, back], mut lines, mut notes)
+    assert(lines.len() == 3, "fetch again: {lines}")
+    check(line_from(lines, String("fetch ")), "fetch {fresh} at {there}")
+    check(line_from(lines, String("fetched note Alex ")), "fetched note Alex {fresh} at {there}")
+    check(line_from(lines, String("fetched note Steve ")), far)
+    assert(notes == ["{back} fetched note"], "fetched notes: {notes}")
+    if let d = mut rig.server.driver { d.host.shutdown() }
 }
 
 pub fn permission_adoption(host: own PluginHost, warning: String) {
