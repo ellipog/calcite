@@ -72,7 +72,7 @@ import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{read_structures, start_ids_read}
 import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_data, started_data}
 import worldgen.generator.{TerrainHook, TerrainProvider}
-import worldgen.terrain_tape.{biome_snapshot, encode_terrain}
+import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
@@ -3173,6 +3173,7 @@ enum GenIn {
     LoadStarts(StartsAsk)
     // The biome source's biomes at some quarts (CAL-167).
     Sample(SampleAsk)
+    Terrain(i32, i32, List<u8>)
     Made(u32, Made, u64)
     Finished(u32, i32, i32, SavedChunk, u64, List<Entry>)
     Written(List<i64>, List<Entry>)
@@ -3734,6 +3735,7 @@ struct GenState {
     // and the chunks looked at (CAL-114).
     record_looks: bool = false
     looked: Map<i64, bool> = Map<i64, bool>()
+    terrain: PendingTerrain = PendingTerrain {}
 }
 
 // How often the stage times are written while the workers are busy: every second.
@@ -4021,6 +4023,7 @@ impl GenOut {
                     reply.send(none_there)
                 }
             },
+            GenIn.Terrain(x, z, bytes) => s.terrain.made(x, z, bytes),
             GenIn.Made(epoch, made, nanos) => {
                 let stage = stage_of(made)
                 s.stage_nanos[stage] += nanos
@@ -4037,6 +4040,10 @@ impl GenOut {
                         if not sched.decorations.is_empty() {
                             for i in 0..sched.decorations.len() {
                                 let (dx, dz) = sched.decorations[i]
+                                var records = s.terrain.decorating(dx, dz)
+                                while let (x, z, bytes) = records.pop() {
+                                    self.done.send(Done.Terrain(ChunkPos { x: x, z: z }, bytes))
+                                }
                                 let changes = if i < sched.decoration_pois.len() { sched.decoration_pois[i].copy() } else { List<PoiChange>() }
                                 // And the blocks it set in full chunks (CAL-1185).
                                 let sets = if i < sched.decoration_sets.len() { sched.decoration_sets[i].copy() } else { List<(i32, i32, i32, u32)>() }
@@ -5090,6 +5097,9 @@ fn park(s: mut GenState, sched: mut Scheduler) -> List<Parked> {
             _ = s.own_terrain.remove(key)
         } else {
             s.own_terrain.insert(key, true)
+            if s.terrain.parked(p.x, p.z) {
+                _ = s.looked.remove(key)
+            }
         }
         s.parking.insert(key, true)
         s.own_parked.insert(key, true)
@@ -5218,13 +5228,11 @@ impl ChunkGate {
     }
 }
 
-// Recording, hands back what each terrain call the provider's hooked into came to, on the queue
-// the chunk comes back on, so the log has it ahead of the chunk (CAL-1689). Every call is
-// handed back, the generator's own terrain too, so a chunk made again is replayed as it was made
-// the last time.
+// Hand the result to the scheduler before the worker returns its terrain job. It only goes
+// into the log if a decoration consumes it, even if the original request was withdrawn.
 struct TerrainRecorder {
     inner: Shared<TerrainHook>
-    done: Shared<Receiver<Done>>
+    inbox: Shared<Receiver<GenIn>>
 }
 
 impl TerrainProvider for TerrainRecorder {
@@ -5235,8 +5243,8 @@ impl TerrainProvider for TerrainRecorder {
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
         let before = biome_snapshot(chunk)
         let id = if self.inner.value.active() { self.inner.value.replace(x, z, states, mut chunk) } else { none }
-        var back = self.done.value.sender()
-        back.send(Done.Terrain(ChunkPos { x: x, z: z }, encode_terrain(id.copy(), before, chunk)))
+        var back = self.inbox.value.sender()
+        back.send(GenIn.Terrain(x, z, encode_terrain(id.copy(), before, chunk)))
         return id
     }
 }
@@ -5300,10 +5308,11 @@ pub struct ChunkJobs {
 impl ChunkJobs {
     /// Only the asynchronous generator gets the provider. Never install it on
     /// the level's synchronous generator for lookups and placement.
-    /// Recording, `record`, each terrain call is handed back as `Done.Terrain` for the input log
-    /// (CAL-1689).
+    /// Recording, `record`, a chunk's terrain is handed back just before the first decoration
+    /// that uses it (CAL-1689).
     pub fn bind_terrain(mut self, hook: own Shared<TerrainHook>, record: bool = false) {
-        let bound = if record { TerrainHook.new(TerrainRecorder { inner: hook, done: Shared(self.done.share()) }) } else { hook }
+        let bound = if record { TerrainHook.new(TerrainRecorder { inner: hook, inbox: Shared(self.gen_inbox.share()) }) } else { hook }
+        if record { self.hand_back_looks() }
         if let setup = mut self.gen { setup.terrain_hook = some(bound.copy()) }
         self.terrain = some(bound)
     }

@@ -41,6 +41,8 @@ pub const LOAD_BUDGET_MS: i32 = 5000
 pub const DEFAULT_FAULT_LIMIT: i32 = 5
 /// `plugin-fault-window-seconds`'s default.
 pub const DEFAULT_FAULT_WINDOW_SECONDS: i32 = 60
+/// Reports retained per settlement, preferring faults over log-only calls.
+pub const MAX_STAGE_REPORTS: usize = 32
 /// Where fault reports go.
 pub const REPORTS_DIR: str = "crash-reports"
 
@@ -132,14 +134,18 @@ impl FaultWindow {
     /// Counts a fault at `now`, nanoseconds on a clock that only goes forward: the faults within
     /// the window, this one included.
     pub fn record(mut self, now: u64) -> usize {
+        self.expire(now)
+        self.times.push_last(now)
+        return self.times.len()
+    }
+
+    fn expire(mut self, now: u64) {
         while let first = self.times.first() {
-            if now - first < self.window_ns {
+            if now < first or now - first < self.window_ns {
                 break
             }
             _ = self.times.pop_first()
         }
-        self.times.push_last(now)
-        return self.times.len()
     }
 
     /// Whether `count` faults disable the plugin.
@@ -166,7 +172,7 @@ pub struct StageReport {
 }
 
 impl StageReport {
-    fn precedes(self, other: StageReport) -> bool {
+    pub fn precedes(self, other: StageReport) -> bool {
         if self.world != other.world { return self.world < other.world }
         if self.x != other.x { return self.x < other.x }
         return self.z <= other.z
@@ -266,7 +272,7 @@ impl StageAccount {
                 at -= 1
             }
             state.totals.reports.insert(at, report)
-            if state.totals.reports.len() > 32 {
+            if state.totals.reports.len() > MAX_STAGE_REPORTS {
                 var last = state.totals.reports.len() - 1
                 // Drop log-only records before faults, highest coordinate first.
                 var i = last
@@ -298,6 +304,8 @@ pub struct Guard {
     worker_setter: u64 = 0
     pub stages: StageAccount? = none
     window: FaultWindow
+    // Only providers sharing the input log's tick clock use this, for all of their callbacks.
+    input_ns: u64? = none
     tick_spent_ns: u64 = 0
     epoch: Instant
 }
@@ -320,6 +328,18 @@ fn record_load(at: u64, status: i32) -> bool {
 }
 
 impl Guard {
+    pub fn fault_limit(self) -> usize {
+        return self.window.limit
+    }
+
+    pub fn input_time(mut self, now: u64) {
+        self.input_ns = some(now.max(self.input_ns ?? 0))
+    }
+
+    fn fault_time(self) -> u64 {
+        return self.input_ns ?? unsafe { Instant.now() }.nanos_since(self.epoch)
+    }
+
     pub fn share_stages(mut self) -> StageAccount {
         if let stages = self.stages { return stages.copy() }
         let account = StageAccount { state: Shared(Receiver<StageState>()) }
@@ -357,7 +377,7 @@ impl Guard {
         self.busy_ns += totals.micros * 1000
         var records: usize = 0
         if totals.faults != 0 {
-            let now = unsafe { Instant.now() }.nanos_since(self.epoch)
+            let now = self.fault_time()
             var remaining = totals.faults
             var retained = 0usize
             for report in totals.reports { if report.fault != none { retained += 1 } }
@@ -385,9 +405,35 @@ impl Guard {
         return StageSettled { calls: totals.calls, faults: totals.faults, hits: totals.hits, micros: totals.micros, records: records, reports: totals.reports }
     }
 
-    /// Counts what settling its terrain calls came to as the input log kept it, `stage_settle`'s
-    /// as it was recorded, in a replay, which runs no provider (CAL-1689): its faults go in its
-    /// window now, and a fault that disabled it as it was recorded disables it here.
+    /// Checks the counters and the exact decision `stage_settle` would make without touching
+    /// the guard. Only the last retained fault can stand for more than one call.
+    pub fn accepts_stage(self, stage: StageSettled) -> bool {
+        if stage.calls > u64.MAX - self.calls or stage.faults > u64.MAX - self.faults or stage.hits > u64.MAX - self.budget_hits or stage.micros > u64.MAX - self.busy_micros or stage.micros > (u64.MAX - self.busy_ns) / 1000 {
+            return false
+        }
+        var window = self.window.copy()
+        if not self.disabled and stage.faults != 0 {
+            window.expire(self.input_ns ?? 0)
+        }
+        let before = window.times.len()
+        let allowed = if self.disabled { 0usize } else { window.limit - before }
+        if u64(stage.records) != stage.faults.min(u64(allowed)) { return false }
+        var left = stage.faults.min(u64(MAX_STAGE_REPORTS))
+        var counted = 0usize
+        for report in stage.reports {
+            if let fault = report.fault {
+                if left == 0 { return false }
+                left -= 1
+                let previous = counted
+                counted = if left == 0 { stage.records } else { (counted + 1).min(stage.records) }
+                let trips = counted > previous and before + counted == window.limit
+                if fault.count != before + counted or fault.disabled != trips { return false }
+            }
+        }
+        return left == 0
+    }
+
+    /// Applies a validated settlement on the same tick clock as ordinary callbacks.
     pub fn replay_stage(mut self, settled: StageSettled) {
         self.calls += settled.calls
         self.faults += settled.faults
@@ -395,7 +441,7 @@ impl Guard {
         self.busy_micros += settled.micros
         self.busy_ns += settled.micros * 1000
         if settled.records != 0 {
-            let now = unsafe { Instant.now() }.nanos_since(self.epoch)
+            let now = self.input_ns ?? 0
             for _ in 0usize..settled.records {
                 _ = self.window.record(now)
             }
@@ -598,7 +644,7 @@ impl Guard {
         // Live scratch guards last one call. They report a fault, never a
         // provider-wide decision. Standalone guards keep their own window.
         let deferred = self.worker_setter != 0 and self.stages != none
-        let count = if deferred { 0usize } else { self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch)) }
+        let count = if deferred { 0usize } else { self.window.record(self.fault_time()) }
         let disabled = self.window.trips(count)
         if disabled {
             self.disable()

@@ -4,11 +4,13 @@ module test.plugin_terrain_replay
 
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
+import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
 import plugin.loader.{Notice, PluginHost, Settings}
 import protocol.wire.{Writer}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
+import server.level.{Level}
 import server.link.{Input, Link}
 import server.log.{Entry}
 import server.play.{block_states}
@@ -17,14 +19,14 @@ import std.net.{Event, Net}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.region.{Compression}
-import storage.regions.{RegionStorage, StartsScan, encode_tag}
+import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
 import test.plugin_terrain_jobs.{Builds, child_builds, in_child, provider, run_child}
 import world.biome_palette.{BiomeContainer}
 import world.chunk.{BlockStates, Chunk, Section}
+import world.flat.{FlatWorld}
 import world.pos.{ChunkPos}
-import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, setup_data}
-import worldgen.scheduler.{Generator}
-import worldgen.terrain_tape.{MAX_HELD, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_terrain}
+import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider}
+import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_terrain}
 
 // Marks the first blocks of the section at Y 304, the second with two more than the dimension
 // type's ID, and sets a biome cell there, logs at the chunks the waves ask for, and fails:
@@ -122,8 +124,10 @@ fn notice_line(n: Notice) -> String? {
 // `Network.ticked` settles them: replaying, what the recording settled is acted on.
 fn tick(link: mut Link, host: mut PluginHost, ticks: mut u64, seen: mut Effects) {
     ticks += 1
-    link.tick(ticks * 50)
+    let now = ticks * 50000000
+    link.tick(now)
     if host.records_terrain() {
+        host.terrain_time(now)
         let replaying = link.replaying()
         let live = if replaying { List<u8>() } else { host.settle_terrain() }
         let settled = link.plugin_terrain(live)
@@ -181,6 +185,68 @@ impl TerrainProvider for Ordered {
     }
 }
 
+// Hold the first worker inside the provider until its owner has withdrawn the request.
+struct Paused {
+    first: Shared<Receiver<bool>>
+    started: Shared<Receiver<bool>>
+    resume: Shared<Receiver<bool>>
+}
+
+impl TerrainProvider for Paused {
+    fn batch(self, opening: bool) { _ = opening }
+    fn draining(self) -> bool { return false }
+    fn active(self) -> bool { return true }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
+        var once = self.first.value.share()
+        if once.next() != none {
+            var ready = self.started.value.sender()
+            ready.send(true)
+            var gate = self.resume.value.share()
+            assert(unsafe { gate.wait_for(30000000000u64) } == some(true), "worker not released")
+        }
+        _ = chunk.set_block(states, 0, 304, 0, u32.wrap(2 + ((x + z) & 1)))
+        return some(String("ridge"))
+    }
+}
+
+fn withdrawn(world: World, dir: String) {
+    make_dir_all(dir.copy())!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(dir, world.ctx.copy(), some(world.setup.copy()), net.waker()!, 1, false)
+    let first = Receiver<bool>()
+    var once = first.sender()
+    once.send(true)
+    var started = Receiver<bool>()
+    let keep = started.sender()
+    let gate = Receiver<bool>()
+    var resume = gate.sender()
+    jobs.bind_terrain(TerrainHook.new(Paused { first: Shared(first), started: Shared(started.share()), resume: Shared(gate) }), true)
+    let pos = ChunkPos { x: 0, z: 0 }
+    jobs.ask_chunk(pos)
+    assert(unsafe { started.wait_for(30000000000u64) } == some(true), "no worker entered the provider")
+    _ = keep
+    jobs.drop_chunk(pos)
+    resume.send(true)
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 120000000000, "withdrawal stalled")
+        net.poll(50, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Withdrawn(_, _, _) => jobs.close(),
+                Done.Terrain(_, _) | Done.Decorated(_, _, _, _) | Done.Chunk(_, _, _, _, _) => panic("withdrawn terrain reached the log"),
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_) => return,
+                Done.Logged(e) => panic("withdrawal failed: {e}"),
+                _ => {},
+            }
+        }
+    }
+}
+
 fn save_neighbours(dir: String, ctx: ChunkContext) {
     var region = RegionStorage.new(dir.copy(), false)
     var lines = List<Entry>()
@@ -200,6 +266,7 @@ struct Recording {
     ticks: u64
     seen: Effects
     chunks: Map<i64, Chunk>
+    arrivals: List<(u64, i64)>
 }
 
 // Records `waves` of chunks asked of `workers` chunk workers, one wave after another, with what
@@ -210,6 +277,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     var ticks = 0u64
     var seen = Effects {}
     var chunks = Map<i64, Chunk>()
+    var arrivals = List<(u64, i64)>()
     var wave = 0
     for asks in waves {
         let dir = "{path}/{wave}"
@@ -217,6 +285,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
         if saved { save_neighbours(dir, world.ctx) }
         let net = Net.new()!
         var jobs = ChunkJobs.new(dir, world.ctx.copy(), some(world.setup.copy()), net.waker()!, workers, false)
+        jobs.hand_back_looks()
         var signal = Receiver<bool>()
         let keep = signal.sender()
         let waits = ordered and hook != none
@@ -246,9 +315,19 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
             while let done = pending.pop_first() {
                 match done {
                     Done.Terrain(pos, made) => link.terrain(0, pos, made),
+                    Done.Look(pos, stored, _) => {
+                        let read = match stored {
+                            some(s) => ChunkRead.Stored(s),
+                            none => ChunkRead.Absent,
+                        }
+                        link.chunk_looked(0, pos, read)
+                    },
                     Done.Decorated(pos, _, _, _) => link.chunk_decorated(0, pos),
-                    Done.Chunk(pos, _, _, _, loaded) => {
+                    Done.Chunk(pos, io, bytes, _, loaded) => {
                         let Loaded.Saved(s) = loaded else panic("the generator returned no chunk at {pos.x}, {pos.z}")
+                        if s.init_only { link.chunk_init(0, pos) }
+                        link.chunk_read(0, pos, io, bytes)
+                        arrivals.push((ticks, pos.pack()))
                         chunks.insert(key(pos.x, pos.z), s.chunk.value.copy())
                         received += 1
                         if received == asks.len() { jobs.close() }
@@ -265,12 +344,13 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
     }
     // The last batch settles at the next tick.
     tick(mut link, mut host, mut ticks, mut seen)
-    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks }
+    return Recording { log: link.take_log(), ticks: ticks, seen: seen, chunks: chunks, arrivals: arrivals }
 }
 
 struct Replayed {
     seen: Effects
     chunks: Map<i64, Chunk>
+    arrivals: List<(u64, i64)>
     stopped: String?
     // Each terrain record's chunk and what made it, in the log's order.
     terrain: List<String>
@@ -278,30 +358,57 @@ struct Replayed {
     left: usize
 }
 
-// Replays `log` as `Network.given` hands it over, the terrain the recording made held for the
-// level's generator, which then makes the chunks at `asks` with its decorations in the
-// recording's order, with no provider called. With `ids` none, as no provider's selected, the
-// generator has no hook, as the network's has none then.
+// Process each arrival before reading the next input, as Network.given does.
 fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<String>?, asks: List<ChunkPos>) -> Replayed {
     var link = match Link.replay(log.copy()) {
         ok(l) => l,
         err(e) => panic("the log doesn't replay: {e}"),
     }
-    let tape = TerrainTape.new()
-    let selected = ids.copy() ?? List<String>()
+    var level = Level.new(4, 4)
+    var flat = FlatWorld.empty(world.ctx.table.copy(), -64, 24, world.ctx.format.plains)
+    level.ground(flat.take_chunk()!)
+    level.open(none, world.ctx.copy(), some(world.setup.copy()))
+    level.light_as_recorded()
+    if let selected = ids { level.replay_terrain(selected.copy()) }
+    for p in asks { level.load_now(p) }
     let sections = usize.wrap(world.setup.height / 16)
     var ticks = 0u64
     var seen = Effects {}
     var terrain = List<String>()
-    var decorations = List<ChunkPos>()
+    var chunks = Map<i64, Chunk>()
+    var arrivals = List<(u64, i64)>()
     while let input = link.next_input() {
         match input {
-            Input.Tick(_) => tick(mut link, mut host, mut ticks, mut seen),
+            Input.Tick(now) => {
+                assert(now == (ticks + 1) * 50000000, "wrong tick time")
+                tick(mut link, mut host, mut ticks, mut seen)
+            },
+            Input.Look(0, pos, read) => level.looked(pos, read),
+            Input.InitRead(0, pos) => level.init_read_next(pos),
+            Input.Chunk(0, pos, io, bytes) => {
+                var lines = List<Entry>()
+                let loaded = level.make(pos, bytes, mut lines)
+                if let why = level.terrain_problem() {
+                    link.diverged(why)
+                    continue
+                }
+                if let Loaded.Saved(s) = loaded {
+                    arrivals.push((ticks, pos.pack()))
+                    chunks.insert(pos.pack(), s.chunk.value.copy())
+                } else {
+                    link.diverged("no chunk at {pos.x}, {pos.z}")
+                    continue
+                }
+                if not level.read_chunk(pos, io, loaded, lines) {
+                    link.diverged("unexpected chunk at {pos.x}, {pos.z}")
+                }
+                level.dispatch()
+            },
             Input.Decorated(d, pos) => {
                 if d != 0 {
                     link.diverged("a decoration in dimension {d}")
-                } else {
-                    decorations.push(pos)
+                } else if let why = level.decorated_in_recording(pos) {
+                    link.diverged(why)
                 }
             },
             Input.Terrain(d, pos, made) => {
@@ -314,33 +421,15 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
                 }
                 if d != 0 {
                     link.diverged("terrain for dimension {d}")
-                } else if ids == none {
-                    link.diverged(String("terrain where the replay selected no provider"))
-                } else if let why = tape.take_in(pos.x, pos.z, made, world.setup.table, sections, selected) {
+                } else if let why = level.take_terrain(pos, made) {
                     link.diverged(why)
                 }
             },
             _ => link.diverged(String("the log handed the replay something else")),
         }
     }
-    let stopped = link.report().stopped
-    var chunks = Map<i64, Chunk>()
-    if stopped == none and not asks.is_empty() {
-        var setup = world.setup.copy()
-        if ids != none {
-            setup.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy())))
-        }
-        var lines = List<Entry>()
-        var g = Generator.new(setup_data(setup, mut lines)!, setup)!
-        for p in decorations {
-            g.script(p.x, p.z)
-        }
-        for p in asks {
-            let (made, _) = g.full(p.x, p.z)!
-            chunks.insert(key(p.x, p.z), made)
-        }
-    }
-    return Replayed { seen: seen, chunks: chunks, stopped: stopped, terrain: terrain, left: tape.len() }
+    if arrivals.len() != asks.len() { link.diverged(String("missing chunk arrival")) }
+    return Replayed { seen: seen, chunks: chunks, arrivals: arrivals, stopped: link.report().stopped, terrain: terrain, left: level.pending_terrain() }
 }
 
 // The replay went as the recording did: the same effects at the same ticks, every record taken,
@@ -350,6 +439,7 @@ fn matches(rec: Recording, back: Replayed, asks: List<ChunkPos>, what: str) {
     assert(back.stopped == none, "{what}: the replay stopped: {why}")
     assert(back.seen.ticked == rec.seen.ticked, "{what}: the replay's effects differ: {rec.seen.ticked} against {back.seen.ticked}")
     assert(back.left == 0, "{what}: the replay's generator left {back.left} terrain records")
+    assert(back.arrivals == rec.arrivals, "{what}: the chunk arrivals differ")
     for p in asks {
         let a = rec.chunks.find(key(p.x, p.z)) else panic("{what}: no chunk {p.x}, {p.z} recorded")
         let b = back.chunks.find(key(p.x, p.z)) else panic("{what}: no chunk {p.x}, {p.z} replayed")
@@ -522,46 +612,61 @@ fn codec(table: BlockStates, plains: u32) {
     assert(damaged.contains("damaged") and fresh.len() == 1, "a damaged record was held: {damaged}")
     let flat = fresh.take_in(3, 0, bytes, table, 23, ids) ?? String()
     assert(flat.contains("damaged"), "a record of another height was held")
+
+    // A worker can finish after withdrawal. Only the neighbour's shared result reaches the
+    // tape; the unused result leaves with its parked proto, even across more than a tape full.
+    var pending = PendingTerrain {}
+    let shared = TerrainTape.new()
+    for i in 0usize..=MAX_HELD {
+        let x = i32.wrap(i) * 8
+        pending.made(x - 1, 0, [1u8, 0u8])
+        pending.made(x + 1, 0, [1u8, 0u8])
+        for (cx, cz, record) in pending.decorating(x + 2, 0) {
+            assert(shared.take_in(cx, cz, record, table, 24, ids) == none, "withdrawals filled the tape")
+        }
+        assert(shared.take(x + 1, 0) != none and shared.len() == 0, "shared terrain wasn't delivered exactly once")
+        assert(pending.parked(x - 1, 0) and pending.decorating(x, 0).is_empty(), "unused terrain survived parking")
+    }
 }
 
 // What a recording's terrain providers settled, written as `settle_terrain` writes it: one
 // plugin's, with a report faulted with `kind` where given.
-fn settled_bytes(plugin: usize, id: str, calls: i64, faults: i64, records: usize, kind: u8?) -> List<u8> {
+fn settled_bytes(plugin: usize, id: str, calls: i64, faults: i64, records: usize, kind: u8?, disabled: bool = false, count: usize = 1, owner: str = "ridge", micros: i64 = 3) -> List<u8> {
     var w = Writer.new()
     w.u8(1)
     w.count(1)
-    settled_entry(mut w, plugin, id, calls, faults, records, kind)
+    settled_entry(mut w, plugin, id, calls, faults, records, kind, disabled, count, owner, micros)
     return w.into_bytes()
 }
 
-fn settled_entry(w: mut Writer, plugin: usize, id: str, calls: i64, faults: i64, records: usize, kind: u8?) {
+fn settled_entry(w: mut Writer, plugin: usize, id: str, calls: i64, faults: i64, records: usize, kind: u8?, disabled: bool = false, count: usize = 1, owner: str = "ridge", micros: i64 = 3) {
     w.count(plugin)
     w.raw_string(String(id))
     w.varlong(calls)
     w.varlong(faults)
     w.varlong(0)
-    w.varlong(0)
+    w.varlong(micros)
     w.count(records)
     let code = kind else {
         w.count(0)
         return
     }
     w.count(1)
-    w.varlong(0)
+    w.varlong(i64.wrap(AbiHandle.make(HANDLE_WORLD, 2, 1).raw))
     w.varint(0)
     w.varint(0)
     w.count(1)
     w.varint(1)
     w.raw_string(String("line"))
     w.bool(true)
-    w.raw_string(String(id))
-    w.raw_string(String("worldgen:terrain"))
+    w.raw_string(String(owner))
+    w.raw_string(String("worldgen.stage"))
     w.u8(code)
     w.raw_string(String("failed"))
     w.varlong(3)
     w.bool(false)
-    w.count(1)
-    w.bool(false)
+    w.count(count)
+    w.bool(disabled)
 }
 
 // What a log settled that the replay's host can't act on stops the replay, and none of it is
@@ -576,18 +681,28 @@ fn settlement(host: mut PluginHost) {
         (settled_bytes(0, "ridge", 1, 2, 0, none), "with more faults than calls"),
         (settled_bytes(0, "ridge", 2, 1, 2, none), "with more faults counted than settled"),
         (settled_bytes(0, "ridge", 1, 1, 1, some(9u8)), "with a fault of an unknown kind"),
+        (settled_bytes(0, "ridge", i64(i32.MAX), i64(i32.MAX), usize.wrap(i32.MAX), none), "with unbounded records"),
+        (settled_bytes(0, "ridge", 1, 0, 0, some(3u8), disabled: true), "disabling without a fault"),
+        (settled_bytes(0, "ridge", 1, 1, 1, some(3u8), disabled: true), "disabling before the limit"),
+        (settled_bytes(0, "ridge", 1, 1, 1, some(3u8), count: 2), "with the wrong window count"),
+        (settled_bytes(0, "ridge", 1, 1, 1, some(3u8), owner: "valley"), "with a different fault owner"),
+        (settled_bytes(0, "ridge", 1, 1, 0, some(3u8)), "not counting a fault"),
+        (settled_bytes(0, "ridge", 1, 1, 1, some(2u8)), "not counting a budget hit"),
+        (settled_bytes(0, "ridge", 1, 0, 0, none, micros: i64.MAX), "overflowing nanoseconds"),
     ] {
         assert(host.apply_terrain(bytes, true) != none, "settled terrain calls {what} were acted on")
     }
     var trailing = settled_bytes(0, "ridge", 1, 0, 0, none)
     trailing.push(0)
     assert(host.apply_terrain(trailing, true) != none, "settled terrain calls with a byte left over were acted on")
-    var w = Writer.new()
-    w.u8(1)
-    w.count(2)
-    settled_entry(mut w, 0, "ridge", 5, 0, 0, none)
-    settled_entry(mut w, 3, "ridge", 5, 0, 0, none)
-    assert(host.apply_terrain(w.into_bytes(), true) != none and host.plugins[0].guard.calls == calls, "part of a damaged settlement was acted on")
+    for next in [0usize, 3usize] {
+        var w = Writer.new()
+        w.u8(1)
+        w.count(2)
+        settled_entry(mut w, 0, "ridge", 5, 1, 1, some(3u8))
+        settled_entry(mut w, next, "ridge", 5, 0, 0, none)
+        assert(host.apply_terrain(w.into_bytes(), true) != none and host.plugins[0].guard.calls == calls and host.plugins[0].guard.faults == 0 and host.plugins[0].enabled and host.take_notices().is_empty(), "part of a damaged settlement was acted on")
+    }
     assert(host.apply_terrain(settled_bytes(0, "ridge", 2, 1, 1, some(3u8)), true) == none and host.plugins[0].guard.calls == calls + 2 and host.plugins[0].guard.faults >= 1, "a settlement wasn't acted on")
     var faulted = false
     for n in host.take_notices() {
@@ -633,6 +748,7 @@ fn exercise(dir: String, builds: Builds) {
     let plains = ctx.format.plains
     let world = World { setup: setup, ctx: ctx, regs: regs, type_id: type_id }
     codec(table, plains)
+    withdrawn(world, "{dir}/withdrawn")
     let sources = provider_sources()
     plugins("{dir}/one", [("ridge", sources[0].1.copy())])
     plugins("{dir}/two", sources)
@@ -680,11 +796,14 @@ fn exercise(dir: String, builds: Builds) {
     np.shutdown()
     matches(plain, plain_back, row(0), "no provider")
     assert(plain_back.terrain.is_empty(), "terrain was recorded with no provider: {plain_back.terrain}")
-    // A replay's generator holding no record for a chunk makes the generator's own terrain.
+    // The first decoration must not silently use vanilla if the terrain is absent or late.
     var empty = open_host(world, dir, builds, "none", "untaped", nobody, 40, true)
-    let untaped = replay_log(world, plain.log, mut empty, some(nobody.copy()), row(0))
+    var late = Link.record(Net.new()!)
+    late.chunk_decorated(0, row(0)[0])
+    late.terrain(0, row(0)[0], [1u8, 0u8])
+    let untaped = replay_log(world, late.take_log(), mut empty, some(one.copy()), row(0))
     empty.shutdown()
-    matches(plain, untaped, row(0), "no record held")
+    assert((untaped.stopped ?? String()).contains("missing terrain"), "late terrain was accepted")
     for p in row(0) {
         let made = serial.chunks.find(key(p.x, p.z)) else panic("no serial chunk")
         let generated = plain.chunks.find(key(p.x, p.z)) else panic("no plain chunk")
@@ -779,10 +898,10 @@ fn exercise(dir: String, builds: Builds) {
     }
     var sp = open_host(world, dir, builds, "one", "saved-replay", one, 40, true)
     let saved_ids = sp.replay_terrain(2, 3, type_id, seed, -64, 384)
-    let saved_back = replay_log(world, saved.log, mut sp, saved_ids, [])
+    let saved_asks: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }, ChunkPos { x: 2, z: 0 }]
+    let saved_back = replay_log(world, saved.log, mut sp, saved_ids, saved_asks)
     sp.shutdown()
-    let saved_why = saved_back.stopped.copy() ?? String()
-    assert(saved_back.stopped == none and saved_back.seen.ticked == saved.seen.ticked, "the saved replay went otherwise: {saved_why}")
+    matches(saved, saved_back, saved_asks, "fresh, saved terrain and full")
     let fresh_only: List<String> = ["log ridge terrain 0 0"]
     assert(saved_back.seen.logs == fresh_only, "the provider was called for saved terrain or a full chunk: {saved_back.seen.logs}")
     assert(saved_back.terrain.contains("0 0 ridge"), "the fresh chunk's terrain wasn't recorded")
@@ -839,6 +958,8 @@ fn tags() {
     _ = rec.plugin_terrain(live.copy())
     assert(take(mut rec, mut log) == 56u8, "settled terrain calls weren't recorded under tag 56")
     rec.starts_read(0, ChunkPos { x: 1, z: 2 }, StartsScan { stored: true })
+    rec.saved_pois_read(0, [])
+    rec.fetched_starts_read(0, ChunkPos { x: 3, z: 4 }, none)
     _ = take(mut rec, mut log)
     let record: List<u8> = [9u8, 10u8]
     rec.terrain(1, ChunkPos { x: 3, z: -4 }, record.copy())
@@ -852,7 +973,8 @@ fn tags() {
         _ => false,
     }
     assert(ticked, "the tick didn't come back first")
-    let (scans, _, _) = back.starts_answers()
+    let (scans, pois, fetched) = back.starts_answers()
+    assert(pois.len() == 1 and fetched.len() == 1 and fetched[0].1.z == 4, "mixed reads were hidden by the settlement")
     assert(scans.len() == 1 and scans[0].1.x == 1 and scans[0].1.z == 2, "the structure starts read after the settled calls weren't taken past them: {scans.len()}")
     assert(back.plugin_terrain(List<u8>()) == live, "the settled calls came back otherwise")
     let terrain = match back.next_input() {

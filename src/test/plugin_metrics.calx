@@ -1,7 +1,7 @@
 module test.plugin_metrics
 
 import plugin.capabilities.{Budgets}
-import plugin.isolation.{Budget, FaultKind, Guard}
+import plugin.isolation.{Budget, FaultKind, Guard, StageReport}
 import std.fs.{remove_dir_all, temp_dir}
 import std.panic.{Panic}
 import std.plugin.{Stop}
@@ -12,7 +12,49 @@ fn check(good: bool, what: String) {
     }
 }
 
+fn mixed_window() {
+    var live = Guard.new("ridge", Budgets {}, 3, 1, native: false)!
+    let account = live.share_stages()
+    var replay = Guard.new("ridge", Budgets {}, 3, 1, native: false)!
+    for now in [0u64, 1000000001u64] {
+        live.input_time(now)
+        replay.input_time(now)
+        var worker = Guard.new("ridge", Budgets {}, 3, 1, native: false)!
+        let out = worker.settle("worldgen.stage", Budget.Worldgen, true, 100, some(-1), none, 1000)
+        account.publish(out, StageReport { world: 0, x: 0, z: 0, logs: [], fault: out.fault.copy() })
+        let stage = live.stage_settle(false)
+        check(replay.accepts_stage(stage) and stage.reports[0].fault!.count == 1, "previous tick's faults must expire")
+        replay.replay_stage(stage)
+        let a = live.settle("event", Budget.Tick, true, 5, some(-1), none, 1000)
+        let b = replay.settle("event", Budget.Tick, true, 5, some(-1), none, 1000)
+        check(a.fault!.count == 2 and b.fault!.count == 2 and not replay.disabled, "replay compressed the shared window")
+    }
+    replay.input_time(2000000001)
+    let next = replay.settle("event", Budget.Tick, true, 5, some(-1), none, 1000)
+    check(next.fault!.count == 1, "ordinary callback did not expire terrain at the boundary")
+}
+
+fn folded_faults() {
+    var live = Guard.new("ridge", Budgets {}, 40, 1, native: false)!
+    var replay = Guard.new("ridge", Budgets {}, 40, 1, native: false)!
+    let account = live.share_stages()
+    var worker = Guard.new("ridge", Budgets {}, 100, 1, native: false)!
+    for i in 0..76 {
+        let out = worker.settle("worldgen.stage", Budget.Worldgen, true, 100, some(-1), none, 1000)
+        account.publish(out, StageReport { world: 0, x: i, z: 0, logs: [], fault: out.fault.copy() })
+    }
+    let stage = live.stage_settle(false)
+    check(stage.reports.len() == 32 and stage.records == 40 and replay.accepts_stage(stage), "last report folds overflow up to the limit")
+    replay.calls = u64.MAX - 75
+    check(not replay.accepts_stage(stage), "a settlement cannot wrap lifetime counters")
+    replay.calls = 0
+    replay.replay_stage(stage)
+    check(replay.disabled and replay.faults == 76, "the folded fault disables at the recorded limit")
+}
+
 pub fn main() {
+    mixed_window()
+    folded_faults()
     let scratch = temp_dir()!
     var guard = Guard.new("clock", Budgets { tick_ms: 1 }, 5, 60, native: false)!
     guard.reports = "{scratch}/clock"

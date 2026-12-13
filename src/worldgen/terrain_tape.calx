@@ -1,7 +1,7 @@
 /// What a terrain provider made of a chunk, as the input log keeps it, and the tape a replay's
 /// generator reads it back from (CAL-1689).
 ///
-/// Recording, each terrain call the provider's hooked into is recorded as the worker makes it:
+/// Recording, each terrain call is recorded when a decoration first uses its result:
 /// the generator's own terrain, where no provider replaced it, or the provider's ID with each
 /// section's blocks and the biomes of those whose biomes it changed. A replay has no workers and
 /// runs no provider: its level holds the records the log hands it, and its generator's terrain
@@ -196,8 +196,40 @@ fn held_key(x: i32, z: i32) -> i64 {
     return (i64(z) << 32) | (i64(x) & 0xffffffff)
 }
 
+/// The generator thread keeps a worker's result as long as the scheduler keeps its undecorated
+/// terrain. Withdrawing one request doesn't tell us whether a neighbour will still use it.
+pub struct PendingTerrain {
+    records: Map<i64, List<u8>> = Map<i64, List<u8>>()
+}
+
+impl PendingTerrain {
+    pub fn made(mut self, x: i32, z: i32, bytes: own List<u8>) {
+        self.records.insert(held_key(x, z), bytes)
+    }
+
+    /// A decoration reads its nine chunks. A shared chunk is recorded only on first use.
+    pub fn decorating(mut self, x: i32, z: i32) -> List<(i32, i32, List<u8>)> {
+        var out = List<(i32, i32, List<u8>)>()
+        if self.records.is_empty() { return out }
+        for dz in -1..2 {
+            for dx in -1..2 {
+                if let bytes = self.records.remove(held_key(x + dx, z + dz)) {
+                    out.push((x + dx, z + dz, bytes))
+                }
+            }
+        }
+        return out
+    }
+
+    /// If unused terrain goes to disk, replay needs the saved look on its next use instead.
+    pub fn parked(mut self, x: i32, z: i32) -> bool {
+        return self.records.remove(held_key(x, z)) != none
+    }
+}
+
 struct Held {
     records: Map<i64, TerrainRecord> = Map<i64, TerrainRecord>()
+    missing: String? = none
 }
 
 /// The records a replay's log handed its level that its generator hasn't made the chunks of yet,
@@ -261,11 +293,21 @@ impl TerrainTape {
     }
 
     /// Takes the record held for the chunk at `x`, `z`, if there is one.
-    pub fn take(self, x: i32, z: i32) -> TerrainRecord? {
+    pub fn take(self, x: i32, z: i32, required: bool = false) -> TerrainRecord? {
         var held = self.take_held()
         let record = held.records.remove(held_key(x, z))
+        if required and record == none and held.missing == none {
+            held.missing = some("missing terrain for chunk {x}, {z} when the replay needed it")
+        }
         self.put_back(held)
         return record
+    }
+
+    pub fn problem(self) -> String? {
+        let held = self.take_held()
+        let why = held.missing.copy()
+        self.put_back(held)
+        return why
     }
 
     /// How many chunks' records it holds.
@@ -278,9 +320,8 @@ impl TerrainTape {
 }
 
 /// A replay's terrain provider. Each chunk its generator makes takes the record its level holds
-/// for it, the provider's terrain or the generator's own. A chunk with none keeps the generator's
-/// own, as one the recording's level made on its own thread, which no provider is hooked into,
-/// did.
+/// for it, the provider's terrain or an explicit record of the generator's own. A missing
+/// record stops the replay at the input that needed it.
 pub struct ReplayTerrain {
     tape: TerrainTape
 }
@@ -305,7 +346,7 @@ impl TerrainProvider for ReplayTerrain {
     }
 
     fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
-        let record = self.tape.take(x, z) else return none
+        let record = self.tape.take(x, z, required: true) else return none
         let id = record.id.copy() else return none
         record.apply(states, mut chunk)
         return some(id)
