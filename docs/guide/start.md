@@ -123,6 +123,8 @@ To stop the server, type `stop` in its console, or press Ctrl+C. SIGTERM, which 
 
 ## Docker
 
+Calcite has its own image, `ghcr.io/ellipog/calcite`, and eggs for Pterodactyl and Pelican: see [Docker and hosting panels](docker.md). To build an image yourself on another base:
+
 A minimal image needs libcurl and the CA certificates added. This `Dockerfile` runs the nightly with its files in `/data`, picking `calcite-linux-x64.tar.gz` or `calcite-linux-arm64.tar.gz` from Docker's `TARGETARCH` so the same file builds on both x86-64 and ARM64:
 
 ```dockerfile
@@ -151,3 +153,4 @@ The first start stops at the EULA, as on any system: set `eula=true` in `data/eu
 - [Configuration](configuration.md): what you can set, and how.
 - [Pregenerating chunks](../pregen.md): make a world's chunks before anyone walks there.
 - [Behind a proxy](proxies.md): run it behind Velocity.
+- [Docker and hosting panels](docker.md): the image, Docker Compose, Pterodactyl and Pelican.

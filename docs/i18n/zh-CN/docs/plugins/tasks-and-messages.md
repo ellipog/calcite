@@ -1,0 +1,83 @@
+---
+title: 任务和消息
+description: 延迟或定时运行代码，以及在插件的各个实例之间和向其他插件发送数据。
+---
+
+# 任务和消息
+
+任务在一段延迟之后运行插件的回调，可以只运行一次，也可以重复运行；到期时，它在所跟随的对象当时所在的位置运行。消息把字节从插件的一个实例带到另一个实例，或带到另一个插件，并在之后的某个阶段到达，从不在发送它的调用期间到达。任务或消息所需的内容都以字节形式随其传递。
+
+失败的处理函数不会安排任务，也不会发送消息：它安排的任务和发送的消息会与它的其他更改一起被丢弃。
+
+## 示例 {#example}
+
+全局实例每五分钟向每名在线玩家发送一条提示。消息到达时，由当时拥有该玩家的区域处理。
+
+```calx
+import calcite.{AbiError, GlobalCtx, Player, RegionCtx, Uuid}
+import calcite.attrs.{every, message, plugin}
+import calcite.kit.{Delivery, Text, To, tell}
+
+@plugin(id: "tips", name: "Tips", version: "0.1.0")
+pub struct Tips {
+    round: Round
+    tip: Tip
+}
+
+@message(region: "show")
+pub struct Tip {
+    player: Uuid
+    text: String
+}
+
+@every(ticks: 6000)
+pub fn round(ctx: GlobalCtx) ! AbiError {
+    for info in try ctx.server_players() {
+        let tip = Tip { player: Uuid { most: info.uuid_most, least: info.uuid_least }, text: String("Sneak to stand on the edge of a block.") }
+        try tip.send(ctx, To.Player(Player { raw: info.player }), Delivery())
+    }
+}
+
+pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
+    let player = try ctx.player_by_uuid(m.player)
+    try tell(ctx, player, Text.plain(m.text))
+}
+```
+
+`@every` 在插件加载时为全局实例安排一个重复任务。任务以及插件自身实例之间的消息都不需要能力。
+
+## 任务 {#tasks}
+
+任务跟随一个所有者，即 `TaskOn`：`TaskOn.Global` 表示全局实例，`TaskOn.Player(p)` 表示一名玩家。全局任务在全局阶段运行，使用 `GlobalCtx`。玩家的任务在世界阶段运行，在当时拥有该玩家的区域中运行，使用 `RegionCtx`，玩家离开时任务随之消失。`TaskOn.Entity` 和 `TaskOn.Chunk` 在 API 中存在，但实体和区块尚未在任务和消息服务中注册名称，因此在它们上安排任务会以 `stale_handle` 失败。
+
+`delay` 和 `period` 以游戏刻为单位。在第 T 刻安排的任务首次在第 T + `delay` 刻运行，`delay` 为 0 时按 1 计算，因此任务从不在安排它的那一刻运行。`period` 大于 0 时，此后每隔 `period` 刻再运行一次，直到被取消或其所有者消失；为 0 时只运行一次。
+
+回调是插件自选的一个数字，宿主会把它连同捕获数据（安排任务时给出的字节）一起交回。`@task` 用于 `fn(ctx: RegionCtx, captures: List<u8>)`，或使用 `GlobalCtx` 的同样形式，它会选定这个数字，并生成该组件的 `after(ctx, on, delay, period, captures)` 来安排任务。跟随玩家的任务使用 `RegionCtx`，全局任务使用 `GlobalCtx`。`fn(ctx: GlobalCtx)` 上的 `@every(ticks:, delay:)` 是一个没有捕获数据的全局定时器。捕获数据最多 64 KiB。在其中放入任务重新找到目标所需的内容，如玩家的 UUID，就像 [Homes 示例](../../../../../plugins/samples/homes/homes.calx)的预热那样。
+
+一个插件最多可以有 65,536 个任务。在区域中安排的任务在游戏刻结束时的同步屏障处提交。如果多个区域在同一游戏刻内占用了插件最后的空闲名额，区域 ID 较小者优先，其次按任务的安排顺序；宿主会为每个被拒绝的任务记录日志，其句柄随之失效。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `task_schedule(owner, key, delay, period, callback, captures)` | 安排一个任务并返回其句柄。`owner` 是一个 `TASK_OWNER_*`，`key` 是其句柄，全局实例为 0。`schedule(ctx, on, delay, period, callback, captures)` 和 `@task` 的 `after` 对其进行了封装。区域或全局实例。 | 所有者未知、捕获数据超过 64 KiB，或插件已有 65,536 个任务时返回 `bad_argument`。键不是该所有者类型的句柄时返回 `bad_handle`。玩家在游戏刻开始时不在线时返回 `stale_handle`，对所有实体和区块也返回 `stale_handle`。 |
+| `task_cancel(task)` | 取消一个任务，包括本游戏刻到期但尚未运行的任务。`cancel_task(ctx, task)` 对其进行了封装。区域或全局实例。 | 句柄不是任务时返回 `bad_handle`。任务已运行过一次、已被取消、失去了所有者或属于其他插件时返回 `stale_handle`。 |
+
+## 消息 {#messages}
+
+消息发往一个 `To`：`To.Global` 表示插件的全局实例，`To.Player(p)` 表示消息到达时拥有该玩家的区域。`To.Entity` 和 `To.Chunk` 目前与任务一样以 `stale_handle` 失败。
+
+接收方按通道区分消息，通道是一个数字。带有 `@message(channel:, region:, global:)` 的结构体用其 `send(ctx, to, how)` 发送，该方法将其编码为 NBT，并在该通道上被读回，通道默认是根据结构体名称生成的数字。`region` 和 `global` 指定在消息到达处处理它的函数，即 `fn(ctx: RegionCtx, m: Self) ! AbiError` 以及使用 `GlobalCtx` 的同样形式。到达处没有处理函数的消息会被丢弃。处理函数不会得知消息的发送者，也不会得知消息发给了哪名玩家，因此请把这些信息放进消息中。
+
+`Delivery` 决定当消息送达时目标玩家已离开该如何处理。默认丢弃。使用 `Delivery { offline_keep: true }` 时，消息会保留到玩家再次进入，服务器上最多保留 1,024 条、共 8 MiB；超出时丢弃。`load: true` 要求宿主加载区块目标所在的区块，在区块目标可用之前不起作用。
+
+宿主在每个游戏刻结束时的同步屏障处路由消息，并在全局阶段和世界阶段开始时再次路由。每条消息按固定顺序送往下一个运行其目标的阶段：先是保留的消息，然后是全局实例的消息，然后按区域 ID 升序是各区域的消息，每个发送者的消息按其发送顺序排列。来自全局实例的消息在同一游戏刻的世界阶段到达玩家所在的区域。从区域发往全局实例的消息在下一个全局阶段到达；如果是在数据包阶段发送的，则在同一游戏刻稍后到达。从区域发往玩家的消息在下一个游戏刻的数据包阶段到达。服务器目前将整个世界作为一个区域运行。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `message_send(target, key, channel, payload, flags)` | 在某个通道上向插件自己的某个实例发送负载。`target` 是一个 `MESSAGE_TARGET_*`，`key` 是其句柄，全局实例为 0。`flags` 即 `Delivery` 的标志：1 表示为离线玩家保留，2 表示加载区块。`send(ctx, to, channel, payload, how)` 和 `@message` 结构体的 `send` 对其进行了封装。区域或全局实例。 | 目标未知、`flags` 大于 3 或负载超过 1 MiB 时返回 `bad_argument`。`bad_handle` 和 `stale_handle` 与 `task_schedule` 相同。 |
+| `message_send_plugin(plugin, channel, payload)` | 按插件 ID，在某个通道上向另一个插件的全局实例发送负载。需要 `messaging`，该能力在申请后即授予。`send_plugin(ctx, plugin, channel, payload)` 对其进行了封装。区域或全局实例。 | 没有 `messaging` 时返回 `missing_capability`。插件未加载时返回 `not_found`。负载超过 1 MiB 时返回 `bad_argument`。 |
+
+接收方插件在其全局实例中、在该通道上收到负载，与收到自己的消息相同。接收方中带有显式 `channel:` 和 `global` 处理函数的 `@message` 结构体会读取它，因此发送方传入该通道，以及一个字段相同的结构体的 NBT：`send_plugin(ctx, String("other"), 7, to_bytes(m.to_nbt()))`。
+
+插件卸载时，其任务以及发往它和来自它的消息都会被丢弃。
+
+参考文档（英文）：[task](../../../../../docs/plugins/api/task.md)、[message](../../../../../docs/plugins/api/message.md)。

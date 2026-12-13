@@ -1,0 +1,104 @@
+---
+title: Jugadores
+description: Cómo encontrar jugadores, leer dónde están, y enviarles mensajes, teletransportarlos y cambiarlos.
+---
+
+# Jugadores
+
+Un plugin identifica a un jugador con un handle `Player`. Los manejadores obtienen uno del evento (`e.player("player")`), y `server_players`, `player_by_name` y `player_by_uuid` buscan jugadores. Un handle representa una sesión: cuando el jugador se va, `player_online` dice que no y las demás llamadas fallan con `stale_handle`.
+
+```calx
+import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, tell, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "lobby", name: "Lobby", version: "0.1.0")
+pub struct Lobby {
+    join: Join
+}
+
+// Everyone joins in adventure mode, on the lobby team, with bread in the
+// first hotbar slot if it's empty.
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if try ctx.player_game_mode(player) != GAME_MODE_ADVENTURE {
+        try ctx.player_set_game_mode(player, GAME_MODE_ADVENTURE)
+    }
+    try ctx.team_create(String("lobby"))
+    try ctx.player_set_team(player, String("lobby"))
+    let bag = try ctx.player_inventory(player)
+    if (try ctx.inventory_get(bag, 0)).is_empty() {
+        var bread = LinkedMap<String, Tag>()
+        bread.insert(String("id"), Tag.String(String("minecraft:bread")))
+        bread.insert(String("count"), Tag.Int(3))
+        try ctx.inventory_set(bag, 0, to_bytes(Tag.Compound(bread)))
+    }
+    let name = try ctx.player_name(player)
+    try tell(ctx, player, Text.plain("Welcome, {name}"))
+}
+```
+
+El plugin solicita `events`, `player_admin` y `world_write` en `plugin.toml`, que se conceden al solicitarlas.
+
+Los cambios se ponen en cola y se aplican en orden cuando el manejador termina. Las lecturas posteriores en la misma llamada ya los ven, así que `player_game_mode` devuelve el nuevo modo justo después de `player_set_game_mode`.
+
+## Regiones {#regions}
+
+La mayoría de las llamadas solo funcionan con un jugador de la región que llama, y fallan con `out_of_region` para un jugador que está en otra. Un manejador de un evento sobre un jugador se ejecuta en la región de ese jugador. Las búsquedas (`player_by_name`, `player_by_uuid`, `player_online`, `player_name`, `player_uuid`) funcionan en cualquier región, en la instancia global y en el hilo de red.
+
+## Encontrar jugadores {#finding-players}
+
+| Llamada | Devuelve | Falla con |
+| --- | --- | --- |
+| `player_by_uuid(uuid)` | El jugador conectado con ese UUID o, si no lo hay, un jugador que el servidor ya ha visto antes. | `not_found`. `wrong_phase` durante la carga. |
+| `player_by_name(name)` | Lo mismo, por nombre, sin distinguir mayúsculas de minúsculas. | `not_found`. `wrong_phase` durante la carga. |
+| `player_online(player)` | Si el jugador está conectado, según el inicio del tick. Un handle de una sesión anterior está desconectado. | `wrong_phase` durante la carga. |
+| `player_name(player)` | El nombre del jugador. | `stale_handle` para un jugador que el servidor no conoce. |
+| `player_uuid(player)` | El UUID del jugador. | `stale_handle`. |
+| `player_locale(player)` | El idioma que tiene configurado el cliente, como `en_us`. También funciona en el hilo de red, con cualquier jugador conectado. | `stale_handle`. `out_of_region` en una región o en la instancia global para un jugador de otra región. |
+
+Un handle de un jugador desconectado que ya se ha visto antes solo funciona con `player_name`, `player_uuid` y `player_online`.
+
+## Leer un jugador {#reading-a-player}
+
+| Llamada | Devuelve | Falla con |
+| --- | --- | --- |
+| `player_location(player)` | Una `Location`: el handle del mundo, `x`, `y`, `z`, `yaw` y `pitch`. | `out_of_region`, `stale_handle`. |
+| `player_game_mode(player)` | `GAME_MODE_SURVIVAL`, `GAME_MODE_CREATIVE`, `GAME_MODE_ADVENTURE` o `GAME_MODE_SPECTATOR`. | `out_of_region`, `stale_handle`. |
+| `player_abilities(player)` | Un `Abilities`: `flags` (1 invulnerable, 2 volando, 4 puede volar, 8 creativo: rompe bloques al instante y no gasta objetos), `fly_speed` y `walk_speed`. | `out_of_region`, `stale_handle`. |
+| `player_entity(player)` | La `Entity` del jugador, para `entity_snapshot`. Reaparecer, cambiar de mundo o irse la invalida. | `unsupported` antes de que exista la entidad del jugador. `out_of_region`, `stale_handle`. |
+| `player_inventory(player)` | El inventario del jugador, para esta llamada. Consulta [Inventarios](inventories.md). | `out_of_region`, `stale_handle`. |
+
+## Cambiar un jugador {#changing-a-player}
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `player_send(player, text, overlay)` | Envía un mensaje del sistema, o una línea sobre la barra rápida cuando `overlay` es true. `text` es un componente de texto NBT, que crea `Text.component`. `tell` la envuelve. | `bad_layout` si `text` no es NBT, `bad_argument` si no es un componente de texto o pasa de 1 MiB. `stale_handle` para un jugador que se está yendo. |
+| `player_teleport(player, to)` | Mueve al jugador a una `Location`. Dentro de la región ocurre al momento. Si no, el jugador pasa a la región del destino cuando se cargan sus chunks. Requiere `world_write`. | `bad_argument` si una coordenada, el yaw o el pitch no es finito, si X o Z no está entre -30.000.000 y 30.000.000 (este último excluido), o si Y no está entre -20.000.000 y 20.000.000 (este último excluido). `bad_handle` si `to.world` no es un mundo. `stale_handle` para un mundo que no está cargado. |
+| `player_set_game_mode(player, mode)` | Cambia el modo de juego, como hace `/gamemode`. Requiere `player_admin`. | `bad_argument` para un modo desconocido. |
+| `player_set_abilities(player, abilities)` | Cambia las habilidades y las envía al cliente. Requiere `player_admin`. | `bad_argument` para flags por encima de 15, volar sin poder volar o una velocidad fuera de 0 a 1. |
+| `player_kick(player, reason)` | Desconecta al jugador con un motivo. | `unsupported`. |
+| `player_transfer(player, server, port)` | Envía al jugador a otro servidor, como hace `/transfer`. | `unsupported`. |
+| `player_connection(player)` | La conexión del jugador, para payloads personalizados y paquetes sin procesar. | `unsupported`. |
+
+Aún no están en el host: `player_kick`, `player_connection`, `player_transfer`. Devuelven `unsupported`.
+
+## Equipos, prefijos y niveles de operador {#teams-prefixes-and-operator-levels}
+
+Funcionan en una región o en la instancia global, con cualquier jugador conectado.
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `team_create(team)` | Crea un equipo del marcador, que se guarda con el mundo, si no existe. Requiere `world_write`. | `bad_argument` salvo que el nombre tenga de 1 a 16 letras ASCII, dígitos, puntos, guiones bajos o guiones. |
+| `team_remove(team)` | Elimina un equipo y sus membresías. Requiere `world_write`. | `bad_argument` para un nombre no válido. |
+| `team_format(team, color, prefix, suffix)` | Fija el color de un equipo (de 0 a 15, o -1 para restablecerlo) y el marcado antes y después de los nombres de sus miembros. Las demás opciones del equipo se mantienen. Un equipo inexistente se ignora. Requiere `world_write`. | `bad_argument` para un nombre no válido, un color fuera de rango o un prefijo o sufijo de más de 256 bytes. |
+| `player_set_team(player, team)` | Pasa al jugador a un equipo, o lo saca de su equipo con `""`. Un equipo inexistente se ignora. Requiere `world_write`. | `bad_argument` para un nombre no válido. `stale_handle` para un jugador que no está conectado. |
+| `player_set_prefix(player, prefix)` | Muestra marcado antes del nombre del jugador en el chat, en la lista de jugadores y en una etiqueta sobre su cabeza, hasta que se borra con `""`. No cambia los equipos ni el chat firmado. Requiere `virtual`. | `bad_argument` por encima de 256 bytes. `stale_handle`. |
+| `player_set_op_level(player, level)` | Da al jugador un nivel de operador de 0 a 4 hasta que se borra, se desconecta o el plugin se descarga. `ops.json` no cambia. Requiere `session_op`. | `bad_argument` fuera de 0 a 4. `stale_handle`. |
+| `player_clear_op_level(player)` | Quita el nivel de operador del plugin y vuelve al guardado del jugador. Requiere `session_op`. | `stale_handle`. |
+
+`session_op` nunca se concede al solicitarla, ni siquiera a un plugin de confianza. La concede el operador en `plugins/capabilities.toml`.
+
+Referencia (en inglés): [jugador](../../../../../docs/plugins/api/player.md).

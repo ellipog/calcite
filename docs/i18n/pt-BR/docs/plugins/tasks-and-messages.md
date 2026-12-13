@@ -1,0 +1,83 @@
+---
+title: Tarefas e mensagens
+description: Como executar código mais tarde ou em um timer, e enviar dados entre as instâncias de um plugin e para outros plugins.
+---
+
+# Tarefas e mensagens
+
+Uma tarefa executa um callback do plugin depois de um atraso, uma vez ou repetidamente, onde quer que esteja aquilo que ela acompanha na hora em que vence. Uma mensagem leva bytes de uma das instâncias de um plugin para outra, ou para outro plugin, e chega em uma fase posterior, nunca durante a chamada que a enviou. O que uma tarefa ou mensagem precisa viaja com ela como bytes.
+
+Um handler que falha não agenda tarefas nem envia mensagens: o que ele agendou e enviou é descartado junto com o resto das suas alterações.
+
+## Exemplo {#example}
+
+A cada cinco minutos, a instância global envia uma dica a cada jogador online. A mensagem é tratada na região em que o jogador está quando ela chega.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Player, RegionCtx, Uuid}
+import calcite.attrs.{every, message, plugin}
+import calcite.kit.{Delivery, Text, To, tell}
+
+@plugin(id: "tips", name: "Tips", version: "0.1.0")
+pub struct Tips {
+    round: Round
+    tip: Tip
+}
+
+@message(region: "show")
+pub struct Tip {
+    player: Uuid
+    text: String
+}
+
+@every(ticks: 6000)
+pub fn round(ctx: GlobalCtx) ! AbiError {
+    for info in try ctx.server_players() {
+        let tip = Tip { player: Uuid { most: info.uuid_most, least: info.uuid_least }, text: String("Sneak to stand on the edge of a block.") }
+        try tip.send(ctx, To.Player(Player { raw: info.player }), Delivery())
+    }
+}
+
+pub fn show(ctx: RegionCtx, m: Tip) ! AbiError {
+    let player = try ctx.player_by_uuid(m.player)
+    try tell(ctx, player, Text.plain(m.text))
+}
+```
+
+`@every` agenda uma tarefa repetida na instância global quando o plugin carrega. Nem as tarefas nem as mensagens entre as instâncias do próprio plugin exigem uma capacidade.
+
+## Tarefas {#tasks}
+
+Uma tarefa acompanha um dono, um `TaskOn`: `TaskOn.Global`, a instância global, ou `TaskOn.Player(p)`, um jogador. Uma tarefa global roda na fase global com um `GlobalCtx`. A tarefa de um jogador roda na fase do mundo, na região em que o jogador estiver no momento, com um `RegionCtx`, e deixa de existir quando o jogador sai. `TaskOn.Entity` e `TaskOn.Chunk` estão na API, mas entidades e chunks ainda não são nomeados para os serviços de tarefas e mensagens, então agendar em um deles falha com `stale_handle`.
+
+`delay` e `period` são em ticks. Uma tarefa agendada no tick T roda pela primeira vez no tick T + `delay`, e um `delay` de 0 conta como 1, então uma tarefa nunca roda no tick que a agendou. Com um `period` acima de 0, ela roda de novo a cada `period` ticks depois disso, até ser cancelada ou seu dono deixar de existir; com 0, roda uma vez.
+
+O callback é um número que o plugin escolhe, e o host o devolve com as capturas: os bytes dados quando a tarefa foi agendada. `@task` em `fn(ctx: RegionCtx, captures: List<u8>)`, ou o mesmo com `GlobalCtx`, escolhe o número e cria o `after(ctx, on, delay, period, captures)` da parte, que a agenda. Use `RegionCtx` para uma tarefa que acompanha um jogador e `GlobalCtx` para uma global. `@every(ticks:, delay:)` em `fn(ctx: GlobalCtx)` é um timer global sem capturas. As capturas podem ter até 64 KiB. Coloque nelas o que a tarefa precisa para encontrar seu alvo de novo, como o UUID de um jogador, como faz o aquecimento do [exemplo Homes](../../../../../plugins/samples/homes/homes.calx).
+
+Um plugin pode ter até 65.536 tarefas. Uma tarefa agendada em uma região é confirmada na barreira no fim do tick. Se várias regiões ocuparem as últimas vagas livres do plugin em um mesmo tick, vencem os IDs de região menores e, depois, a ordem em que as tarefas foram agendadas; o host registra no log cada tarefa que rejeita, e o handle dela fica obsoleto.
+
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `task_schedule(owner, key, delay, period, callback, captures)` | Agenda uma tarefa e retorna seu handle. `owner` é um `TASK_OWNER_*` e `key` o handle dele, ou 0 para a instância global. `schedule(ctx, on, delay, period, callback, captures)` e o `after` de `@task` a envolvem. Região ou instância global. | `bad_argument` para um dono desconhecido, capturas com mais de 64 KiB, ou um plugin com 65.536 tarefas. `bad_handle` para uma chave que não é o tipo de handle do dono. `stale_handle` para um jogador que não está online no início do tick, e para toda entidade e todo chunk. |
+| `task_cancel(task)` | Cancela uma tarefa, incluindo uma que vence neste tick e ainda não rodou. `cancel_task(ctx, task)` a envolve. Região ou instância global. | `bad_handle` para um handle que não é de tarefa. `stale_handle` para uma tarefa que já rodou uma vez, foi cancelada, perdeu o dono ou é de outro plugin. |
+
+## Mensagens {#messages}
+
+Uma mensagem vai para um `To`: `To.Global`, a instância global do plugin, ou `To.Player(p)`, a região em que um jogador estiver quando a mensagem chegar. `To.Entity` e `To.Chunk` falham com `stale_handle` por enquanto, como acontece com as tarefas.
+
+O destinatário distingue as mensagens pelo canal, um número. Uma struct com `@message(channel:, region:, global:)` é enviada com seu `send(ctx, to, how)`, que a codifica como NBT, e é lida de volta no canal, que por padrão é um número derivado do nome da struct. `region` e `global` nomeiam as funções, `fn(ctx: RegionCtx, m: Self) ! AbiError` e a mesma com `GlobalCtx`, que a tratam onde ela chega. Uma mensagem sem handler onde chega é descartada. O handler não fica sabendo quem enviou a mensagem, nem para qual jogador ela foi, então coloque isso na mensagem.
+
+`Delivery` diz o que fazer com uma mensagem para um jogador que já saiu quando ela é entregue. Por padrão, ela é descartada. Com `Delivery { offline_keep: true }`, ela é guardada até o jogador entrar de novo, até um limite de 1.024 mensagens guardadas e 8 MiB delas no servidor; acima disso, é descartada. `load: true` pede ao host que carregue o chunk de um alvo de chunk, o que não faz nada até que alvos de chunk funcionem.
+
+O host encaminha as mensagens na barreira no fim de cada tick e de novo quando as fases global e do mundo começam. Cada uma vai, em uma ordem fixa, para a próxima fase que executa seu alvo: primeiro as guardadas, depois as da instância global, depois as de cada região em ordem crescente de ID de região, as de cada remetente na ordem em que ele as enviou. Uma mensagem da instância global chega à região de um jogador na fase do mundo do mesmo tick. Uma mensagem de uma região para a instância global chega na próxima fase global, que é mais tarde no mesmo tick se foi enviada na fase de pacotes. Uma mensagem de uma região para um jogador chega na fase de pacotes do tick seguinte. Hoje o servidor executa o mundo como uma única região.
+
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `message_send(target, key, channel, payload, flags)` | Envia um payload em um canal para uma das instâncias do próprio plugin. `target` é um `MESSAGE_TARGET_*` e `key` o handle dele, ou 0 para a instância global. `flags` são as de `Delivery`: 1 para guardá-la para um jogador offline, 2 para carregar um chunk. `send(ctx, to, channel, payload, how)` e o `send` de uma struct `@message` a envolvem. Região ou instância global. | `bad_argument` para um alvo desconhecido, `flags` acima de 3, ou um payload com mais de 1 MiB. `bad_handle` e `stale_handle` como `task_schedule` os gera. |
+| `message_send_plugin(plugin, channel, payload)` | Envia um payload em um canal para a instância global de outro plugin, pelo ID dele. Exige `messaging`, que é concedida mediante solicitação. `send_plugin(ctx, plugin, channel, payload)` a envolve. Região ou instância global. | `missing_capability` sem `messaging`. `not_found` para um plugin que não está carregado. `bad_argument` para um payload com mais de 1 MiB. |
+
+O plugin que recebe pega o payload no canal em sua instância global, como pega as próprias mensagens. Uma struct `@message` ali com um `channel:` explícito e um handler `global` o lê, então quem envia passa esse canal e o NBT de uma struct com os mesmos campos: `send_plugin(ctx, String("other"), 7, to_bytes(m.to_nbt()))`.
+
+Quando um plugin é descarregado, as tarefas dele e as mensagens para ele e dele são descartadas.
+
+Referência (em inglês): [task](../../../../../docs/plugins/api/task.md), [message](../../../../../docs/plugins/api/message.md).
