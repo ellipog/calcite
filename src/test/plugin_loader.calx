@@ -842,12 +842,14 @@ fn player_lookups() {
     bindings.profiles = some(cache.profiles_snapshot(0))
     bindings.region = 1
     bindings.region_world = nether
+    let custom = AbiHandle.make(HANDLE_WORLD, 0, 1)
+    bindings.worlds = some(Shared([(custom.raw, String("example:islands")), (nether, String("minecraft:the_nether"))]))
     let other = AbiHandle.make(HANDLE_PLAYER, 4, 1)
     let unowned = AbiHandle.make(HANDLE_PLAYER, 5, 1)
     let removed = AbiHandle.make(HANDLE_PLAYER, 6, 1)
     let retired = AbiHandle.make(HANDLE_ENTITY, 6, 2)
     bindings.online = some(Shared([
-        OnlinePlayer { info: info, name: "Steve", region: 1, yaw: 90.0f32, pitch: -10.0f32, snapshot: snapshot },
+        OnlinePlayer { info: info, name: "Steve", locale: "zh_cn", region: 1, yaw: 90.0f32, pitch: -10.0f32, snapshot: snapshot },
         OnlinePlayer { info: PlayerInfo { player: alex, world: nether }, name: "Alex", region: 2, snapshot: EntitySnapshot { entity: remote.raw } },
         OnlinePlayer { info: PlayerInfo { player: other.raw, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Pat", region: 1, snapshot: EntitySnapshot { entity: foreign.raw } },
         OnlinePlayer { info: PlayerInfo { player: unowned.raw, world: nether }, name: "Lee" },
@@ -880,6 +882,13 @@ fn player_lookups() {
     check(host.player_by_name(ctx, "SAM", mut found) == STATUS_OK and host.player_online(ctx, found) == 0, "cached profile")
     let offline = found
     var name = String()
+    check(host.world_by_name(ctx, "example:islands", mut found) == STATUS_OK and found == custom, "custom world by dimension key")
+    check(host.world_name(ctx, custom, mut name) == STATUS_OK and name == "example:islands", "custom key from the directory")
+    check(host.world_name(ctx, AbiHandle.make(HANDLE_WORLD, 2, 1), mut name) == STATUS_STALE_HANDLE, "unloaded dimension")
+    check(host.player_locale(ctx, offline, mut name) == STATUS_STALE_HANDLE, "no offline locale")
+    check(host.player_locale(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut name) == STATUS_STALE_HANDLE, "previous session locale")
+    check(host.player_locale(ctx, AbiHandle { raw: alex }, mut name) == STATUS_OUT_OF_REGION, "remote locale")
+    check(host.player_locale(ctx, other, mut name) == STATUS_OUT_OF_REGION, "locale in another world")
     var id = Uuid {}
     check(host.player_name(ctx, offline, mut name) == STATUS_OK and name == "Sam", "offline name")
     check(host.player_uuid(ctx, offline, mut id) == STATUS_OK and id == Uuid { most: 8, least: 9 }, "offline UUID")
@@ -911,6 +920,10 @@ fn player_lookups() {
     check(host.player_game_mode(permission, AbiHandle { raw: steve }, mut mode) == STATUS_OK and mode == 3, "permission subject wins")
     check(host.player_location(permission, other, mut where) == STATUS_STALE_HANDLE, "only the permission subject")
     check(host.player_by_name(permission, "Sam", mut found) == STATUS_WRONG_PHASE, "no permission directory")
+    check(host.world_name(permission, AbiHandle { raw: nether }, mut name) == STATUS_OK and name == "minecraft:the_nether", "permission subject world")
+    check(host.world_name(permission, custom, mut name) == STATUS_STALE_HANDLE, "only the subject world")
+    check(host.world_by_name(permission, "example:islands", mut found) == STATUS_WRONG_PHASE, "no permission world directory")
+    check(host.player_locale(permission, AbiHandle { raw: steve }, mut name) == STATUS_WRONG_PHASE, "no permission session directory")
     check(host.player_name(permission, offline, mut name) == STATUS_STALE_HANDLE, "no cached permission identity")
     h.end()
     bindings.subject = none
@@ -920,6 +933,7 @@ fn player_lookups() {
     _ = h.attach(bindings)
     let net = h.begin(SCOPE_NET, false, [])
     check(host.player_by_name(net, "Steve", mut found) == STATUS_OK and found.raw == steve, "net directory")
+    check(host.player_locale(net, found, mut name) == STATUS_OK and name == "zh_cn", "frozen net locale")
     check(host.player_by_uuid(net, id, mut found) == STATUS_OK and found == offline, "offline net identity")
     h.end()
     _ = h.attach(bindings)
@@ -952,7 +966,7 @@ fn player_teleports() {
     var layout = Layout.new()
     _ = layout.update(placed)
     var bindings = Bindings.empty(none)
-    bindings.worlds = 2
+    bindings.worlds = some(Shared([(overworld, String("minecraft:overworld")), (AbiHandle.make(HANDLE_WORLD, 1, 1).raw, String("minecraft:the_nether"))]))
     bindings.region = 1
     bindings.region_world = overworld
     bindings.owners = some(Shared(Owners.of_layout(layout, placed)))
@@ -2449,7 +2463,7 @@ fn terrain_threads(host: mut PluginHost, info: StageInfo, count: i32, seed: i64)
     var done = Receiver<u64>()
     var threads = List<Thread>()
     for i in 0..count {
-        let slot = host.terrain_slot(info, 1, seed)!
+        let slot = host.terrain_slot(info, seed)!
         threads.push(unsafe { Thread.spawn(TerrainTask { slot: slot, offset: i + 1, stride: count, done: done.sender() }) })
     }
     var markers = 0u64
@@ -2730,9 +2744,14 @@ fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, inf
     check(pinned.index() == 1 and not conflicts.is_empty(), "pinned winner before restart")
     _ = host.take_notices()
     var chunk = Chunk.new(states, -32, 2, 0)
+    let outer: List<(u64, String)> = [(info.world, String("example:outer"))]
     for disabled in [false, true] {
+        host.bindings.worlds = some(Shared(outer.copy()))
         host.prepare_unload()
+        check(host.bindings.worlds!.value == outer, "restore the directory after an unload fault")
         host.resume_services()
+        check(host.bindings.worlds!.value == outer, "resume with the original directory")
+        host.bindings.worlds = none
         let notices = host.take_notices()
         check(notices.len() == (if disabled { 2 } else { 1 }), "one unload fault per handoff: {notices}")
         let Notice.Faulted(f) = notices[0] else panic("missing unload fault")
@@ -2907,13 +2926,13 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     var terrain = info
     terrain.stage = WORLDGEN_STAGE_TERRAIN
     var slots = List<TerrainSlot>()
-    for _ in 0..16 { slots.push(host.terrain_slot(terrain, 1, -17)!) }
-    check(host.terrain_slot(terrain, 1, -17) == none, "bound reservations per provider")
+    for _ in 0..16 { slots.push(host.terrain_slot(terrain, -17)!) }
+    check(host.terrain_slot(terrain, -17) == none, "bound reservations per provider")
     slots.clear()
     let markers = terrain_threads(mut host, terrain, 1, -17)
     check(markers == terrain_threads(mut host, terrain, 3, -17), "same seed markers across worker counts")
     check(markers != terrain_threads(mut host, terrain, 1, 17), "world seed changes terrain")
-    var worker = host.terrain_slot(terrain, 1, -17)!.start()!
+    var worker = host.terrain_slot(terrain, -17)!.start()!
     var fresh = Chunk.new(states, -32, 2, 0)
     let (caught, _) = worker.stage(99, 0, states, mut fresh)!
     check(caught.fault!.kind == FaultKind.Panicked and fresh.highest_filled_section() == -1, "rollback panic after two writes")
@@ -2927,7 +2946,7 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     let (failed, _) = worker.stage(0, 0, states, mut fresh)!
     check(failed.fault!.disabled and fresh.highest_filled_section() == -1, "worker fault limit rolls back both sections")
     check(host.plugins[0].guard.faults == 0, "worker never borrows global guard")
-    var revoked = host.terrain_slot(terrain, 1, -17)!.start()!
+    var revoked = host.terrain_slot(terrain, -17)!.start()!
     let (timeout, _) = revoked.stage(98, 0, states, mut fresh)!
     check(timeout.fault!.kind == FaultKind.OutOfFuel and fresh.highest_filled_section() == -1, "fuel trap discards writes")
     for _ in 0..2 {
@@ -2936,8 +2955,8 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if let ok(_) = revoked.stage(1, 0, states, mut fresh) { panic("disabled provider ran") }
     var end = terrain
     end.world = terrain_world(2)
-    check(host.terrain_slot(end, 3, -17) == none, "no slot without a provider")
-    var promoted = host.terrain_slot(terrain, 1, -17)!.start()!
+    check(host.terrain_slot(end, -17) == none, "no slot without a provider")
+    var promoted = host.terrain_slot(terrain, -17)!.start()!
     host.shutdown()
     if let ok(_) = promoted.stage(1, 0, states, mut fresh) { panic("unloaded provider ran") }
 }
@@ -2947,7 +2966,7 @@ fn native_worldgen(calx: String, root: String, scratch: String) {
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
     write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.terrain]\ngrant = [\"providers\"]\n[plugins.alpine]\ngrant = [\"providers\"]\n"))!
     source_plugin(join(dir.copy(), "terrain"), "terrain", "1.0.0", "", String(#"
-import calcite.{AbiError, RegionCtx, WorldgenCtx}
+import calcite.{AbiError, RegionCtx, STATUS_BAD_HANDLE, STATUS_STALE_HANDLE, World, WorldgenCtx}
 import calcite.attrs.{override, plugin}
 
 @plugin(id: "terrain")
@@ -2973,6 +2992,11 @@ pub fn overworld(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! Abi
         try ctx.worldgen_section_write(y, section)
     }
     let stage = try ctx.worldgen_stage()
+    let name = try ctx.world_name(World { raw: stage.world })
+    if name != "minecraft:overworld" { fail AbiError { code: -19 } }
+    let err(stale) = ctx.world_name(World { raw: stage.world + (1u64 << 32) }) else fail AbiError { code: -19 }
+    let err(wrong) = ctx.world_name(World { raw: stage.dimension }) else fail AbiError { code: -19 }
+    if stale.code != STATUS_STALE_HANDLE or wrong.code != STATUS_BAD_HANDLE { fail AbiError { code: -19 } }
     if stage.chunk_x == 0 { fail AbiError { code: -1 } }
     return []
 }
@@ -3031,10 +3055,15 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         check(entries(conflict.copy(), loc, 5, 60)[0].level == Level.Warn and warning.contains("minecraft:overworld") and warning.contains("alpine") and warning.contains("terrain") and warning.contains("plugins/overrides.toml"), "localized conflict warning")
     }
     var chunk = Chunk.new(states, -32, 2, 0)
-    check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_BAD_ARGUMENT and chunk.highest_filled_section() == -1, "rollback both sections on guest failure")
+    let outer: List<(u64, String)> = [(info.world, String("example:outer"))]
+    host.bindings.worlds = some(Shared(outer.copy()))
+    let failed = host.worldgen_stage(some(claim), info, states, mut chunk)
+    check(failed == STATUS_BAD_ARGUMENT and chunk.highest_filled_section() == -1, "rollback both sections on guest failure: {failed}")
+    check(host.bindings.worlds!.value == outer and host.bindings.generation == none, "restore the outer directory after a fault")
+    host.bindings.worlds = none
     info.chunk_x = 1
     sdk_terrain(mut host, states, info)
-    check(host.bindings.generation == none, "release the generation snapshot")
+    check(host.bindings.generation == none and host.bindings.worlds == none, "release the generation snapshot and directory")
     var moon = info
     moon.world = terrain_world(1)
     let alpine = host.worldgen_provider(moon)!
