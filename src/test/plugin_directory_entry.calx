@@ -1,0 +1,321 @@
+module test.plugin_directory_entry
+
+// Public directory entries checked against real bundles and independent reviews (CAL-1707).
+// Every changed entry passes the v1 schema first, so each case is a disagreement only this
+// check finds.
+
+import plugin.directory_entry.{entry_problems}
+import plugin.directory_review.{Decision, Review}
+import std.bytes.{hex}
+import std.env.{script}
+import std.fs.{current_dir, is_file, read_text}
+import std.hash.{sha256}
+import std.json
+import std.json.{Json}
+import std.json.schema.{Draft, Validator}
+import std.path
+import std.zip.{Writer}
+
+struct Fixture {
+    name: String
+    id: String
+    version: String
+    entry: String
+    // The example's placeholder digest, replaced with the bundle's.
+    placeholder: String
+    capabilities: String
+    rows: usize
+    toml: String
+    files: List<String>
+}
+
+// The repository's root: the nearest folder holding oracle/versions.json, from this test up.
+fn repo_root() -> String {
+    let here = match current_dir() {
+        ok(d) => d,
+        err(_) => String("."),
+    }
+    var dir = script() ?? here
+    loop {
+        if is_file(path.join(dir.copy(), "oracle/versions.json")) {
+            return dir
+        }
+        let up = path.parent_dir(dir.copy()) ?? panic("no oracle/versions.json above {dir}")
+        if up == dir {
+            panic("no oracle/versions.json above {dir}")
+        }
+        dir = up
+    }
+}
+
+fn read(file: str) -> String {
+    return read_text(path.join(repo_root(), "plugins/directory/{file}"))! ?? panic("{file} isn't UTF-8")
+}
+
+fn parse(text: String) -> Json {
+    return match json.parse(text) {
+        ok(value) => value,
+        err(e) => panic("invalid test JSON: {e}"),
+    }
+}
+
+fn plugin() -> Fixture {
+    return Fixture {
+        name: "plugin",
+        id: "example_homes",
+        version: "1.2.0",
+        entry: read("plugin.example.json"),
+        placeholder: String("a").repeat(64),
+        capabilities: "[\"commands\", \"persistence\"]",
+        rows: 1,
+        toml: "id = 'example_homes'\nname = 'Example Homes'\nversion = '1.2.0'\napi_version = '1.0'\nmc_version = '26.4'\nprotocol = [778]\ncapabilities = ['commands', 'persistence']\n",
+        files: ["plugin.wasm"],
+    }
+}
+
+fn port() -> Fixture {
+    return Fixture {
+        name: "port",
+        id: "example-lanterns",
+        version: "2.0.1",
+        entry: read("port.example.json"),
+        placeholder: String("b").repeat(64),
+        capabilities: "[\"events\", \"modded_clients\"]",
+        rows: 2,
+        toml: "id = 'example-lanterns'\nversion = '2.0.1'\napi_version = '1.0'\nmc_version = '26.4'\nprotocol = 778\ncapabilities = ['events', 'modded_clients']\n",
+        files: ["native/linux-x64.so", "native/linux-arm64.so", "native/windows-x64.dll", "native/windows-arm64.dll", "native/macos-arm64.dylib", "plugin.wasm"],
+    }
+}
+
+// The fixture's entry sent by `route`: a manual entry has no provenance badge.
+fn routed(f: Fixture, route: str) -> String {
+    if route == "manual" {
+        return f.entry.replace(#""provenance_badge": "Verified CI Build","#, "").replace(#""byo_ci""#, #""manual""#)
+    }
+    return f.entry.replace(#""manual""#, #""byo_ci""#)
+}
+
+fn bundle(toml: String, files: List<String>, payload: str) -> List<u8> {
+    var zip = Writer.new()
+    zip.add(String("plugin.toml"), toml.to_bytes())
+    for f in files {
+        zip.add(f.copy(), String(payload).to_bytes())
+    }
+    return zip.finish()
+}
+
+fn digest(bytes: List<u8>) -> String {
+    return hex(sha256(bytes))
+}
+
+fn review(id: String, version: String, bytes: List<u8>, decision: Decision) -> Review {
+    return Review { id: id.copy(), version: version.copy(), sha256: digest(bytes), decision: decision }
+}
+
+fn changed(text: String, before: String, after: String) -> String {
+    let out = text.replace(before.copy(), after)
+    if out == text {
+        panic("missing fixture text: {before}")
+    }
+    return out
+}
+
+fn quoted(key: str, value: String) -> String {
+    return "\"{key}\": \"{value}\""
+}
+
+// Each row's `field`, as the check names it.
+fn rows(f: Fixture, field: str) -> List<String> {
+    var out: List<String> = []
+    for i in 0usize..f.rows {
+        out.push("compatibility[{i}].{field}")
+    }
+    return out
+}
+
+// The check's problems for `entry`, which must pass the schema.
+fn problems(v: mut Validator, entry: String, bytes: List<u8>, reviews: List<Review>) -> List<String> {
+    let value = parse(entry)
+    if let e = v.validate(value.copy())! {
+        panic("fixture fails the schema: {e.json_path()}: {e.message}")
+    }
+    return entry_problems(value, bytes.copy(), reviews)
+}
+
+fn clean(v: mut Validator, entry: String, bytes: List<u8>, reviews: List<Review>, what: String) {
+    let found = problems(mut v, entry, bytes, reviews)
+    if not found.is_empty() {
+        panic("{what}: {found[0]}")
+    }
+}
+
+// Problems about each of `fields` and nothing else.
+fn flags(v: mut Validator, entry: String, bytes: List<u8>, reviews: List<Review>, fields: List<String>, what: String) {
+    let found = problems(mut v, entry, bytes, reviews)
+    for field in fields {
+        var hit = false
+        for p in found {
+            hit = hit or p.starts_with("{field}:")
+        }
+        if not hit {
+            panic("{what}: no {field} problem")
+        }
+    }
+    for p in found {
+        var known = false
+        for field in fields {
+            known = known or p.starts_with("{field}:")
+        }
+        if not known {
+            panic("{what}: unexpected {p}")
+        }
+    }
+}
+
+fn identity(v: mut Validator, f: Fixture, route: str) {
+    let what = "{f.name} {route}"
+    let bytes = bundle(f.toml, f.files, "original")
+    let sha = digest(bytes)
+    let entry = routed(f, route).replace(f.placeholder.copy(), sha.copy())
+    let approval = review(f.id, f.version, bytes, Decision.ManuallyApproved)
+    clean(mut v, entry.copy(), bytes, [approval.copy()], "{what}: consistent")
+
+    flags(mut v, entry.copy(), bytes, List<Review>(), ["approval"], "{what}: no review")
+    for state in [Decision.Pending, Decision.Rejected] {
+        var held = approval.copy()
+        held.decision = state
+        flags(mut v, entry.copy(), bytes, [held.copy()], ["approval"], "{what}: not approved")
+        flags(mut v, entry.copy(), bytes, [approval.copy(), held.copy()], ["approval"], "{what}: conflicting decisions")
+    }
+    flags(mut v, entry.copy(), bytes, [approval.copy(), approval.copy()], ["approval"], "{what}: two approvals")
+    var other = approval.copy()
+    other.id = String("other-plugin")
+    flags(mut v, entry.copy(), bytes, [other], ["approval"], "{what}: review of another ID")
+
+    flags(mut v, changed(entry, quoted("id", f.id), quoted("id", "other-plugin")), bytes, [approval.copy()], ["approval.id"], "{what}: entry ID")
+    let parts = f.version.split(".")
+    for version in ["{f.version}+ci.7", "{f.version}-rc.1", "{parts[0]}.{parts[1]}"] {
+        let claim = changed(entry, quoted("version", f.version), quoted("version", version))
+        flags(mut v, claim, bytes, [approval.copy()], ["approval.version"], "{what}: entry version {version}")
+        flags(mut v, entry.copy(), bytes, [review(f.id, version, bytes, Decision.ManuallyApproved)], ["approval"], "{what}: review of version {version}")
+    }
+    flags(mut v, changed(entry, sha, String("c").repeat(64)), bytes, [approval.copy()], ["approval.sha256"], "{what}: entry digest")
+
+    // Replacement bytes under the same ID and version never inherit the approval.
+    let next = bundle(f.toml, f.files, "replacement")
+    flags(mut v, entry.copy(), next, [approval.copy()], ["approval.sha256", "approval"], "{what}: replaced bytes")
+    let renamed = changed(entry, sha, digest(next))
+    flags(mut v, renamed.copy(), next, [approval.copy()], ["approval"], "{what}: replacement without review")
+    for state in [Decision.Pending, Decision.Rejected] {
+        let reviews: List<Review> = [approval.copy(), review(f.id, f.version, next, state)]
+        flags(mut v, renamed.copy(), next, reviews.copy(), ["approval"], "{what}: replacement not approved")
+        clean(mut v, entry.copy(), bytes, reviews, "{what}: prior approval kept")
+    }
+    clean(mut v, renamed, next, [approval.copy(), review(f.id, f.version, next, Decision.ManuallyApproved)], "{what}: fresh approval")
+
+    // A build suffix is part of the literal version on every side.
+    let suffixed = "{f.version}+ci.7"
+    let built = bundle(changed(f.toml, "version = '{f.version}'", "version = '{suffixed}'"), f.files, "original")
+    let claim = changed(entry, sha, digest(built))
+    let exact = review(f.id, suffixed, built, Decision.ManuallyApproved)
+    let with_suffix = changed(claim, quoted("version", f.version), quoted("version", suffixed))
+    clean(mut v, with_suffix.copy(), built, [exact.copy()], "{what}: build suffix")
+    flags(mut v, claim.copy(), built, [exact.copy()], ["approval.version"], "{what}: suffix dropped from entry")
+    flags(mut v, with_suffix.copy(), built, [review(f.id, f.version, built, Decision.ManuallyApproved)], ["approval"], "{what}: suffix dropped from review")
+    flags(mut v, with_suffix, bytes, [exact, approval], ["approval.version", "approval.sha256"], "{what}: suffix only in entry")
+}
+
+// A changed bundle, approved as it is, against the unchanged entry's claims.
+fn rebuilt(v: mut Validator, f: Fixture, toml: String, files: List<String>, fields: List<String>, what: str) {
+    let entry = f.entry.replace(f.placeholder.copy(), digest(bundle(f.toml, f.files, "original")))
+    let other = bundle(toml, files, "original")
+    let claim = changed(entry, digest(bundle(f.toml, f.files, "original")), digest(other))
+    flags(mut v, claim, other, [review(f.id, f.version, other, Decision.ManuallyApproved)], fields, "{f.name}: {what}")
+}
+
+fn claims(v: mut Validator, f: Fixture) {
+    let what = f.name.copy()
+    let bytes = bundle(f.toml, f.files, "original")
+    let sha = digest(bytes)
+    let entry = f.entry.replace(f.placeholder.copy(), sha.copy())
+    let approved: List<Review> = [review(f.id, f.version, bytes, Decision.ManuallyApproved)]
+
+    var no_wasm: List<String> = []
+    for file in f.files {
+        if file != "plugin.wasm" {
+            no_wasm.push(file.copy())
+        }
+    }
+    rebuilt(mut v, f, f.toml, no_wasm, ["targets"], "bundle without plugin.wasm")
+    var extra = f.files.copy()
+    extra.push(String("native/macos-x64.dylib"))
+    rebuilt(mut v, f, f.toml, extra, ["targets"], "unlisted native build")
+    var twice = f.files.copy()
+    twice.push(String("native/linux-x64.dll"))
+    if not twice.contains(String("native/linux-x64.so")) {
+        twice.push(String("native/linux-x64.so"))
+    }
+    rebuilt(mut v, f, f.toml, twice, ["targets"], "two libraries for one target")
+    rebuilt(mut v, f, changed(f.toml, "capabilities = [", "capabilities = ['files', "), f.files, ["capabilities"], "unlisted capability")
+    rebuilt(mut v, f, changed(f.toml, "capabilities = [", "capabilities = ['session_op', "), f.files, ["capabilities"], "capability the schema can't list")
+    rebuilt(mut v, f, changed(f.toml, "api_version = '1.0'", "api_version = '1.2'"), f.files, ["api_version"], "newer bundle API")
+    rebuilt(mut v, f, changed(f.toml, "mc_version = '26.4'", "mc_version = '26.5'"), f.files, rows(f, "mc_version"), "bundle pinned elsewhere")
+    rebuilt(mut v, f, changed(f.toml, "778", "777"), f.files, rows(f, "protocol"), "bundle pinned to another protocol")
+
+    let wasm = #""plugin.wasm": "WASM Sandboxed""#
+    if f.files.len() > 1 {
+        flags(mut v, changed(entry, wasm, #""macos-x64": "Safe Native Calx""#), bytes, approved.copy(), ["targets"], "{what}: native build for WASM")
+        flags(mut v, changed(entry, #""macos-arm64": "Safe Native Calx","#, ""), bytes, approved.copy(), ["targets"], "{what}: unlisted native build")
+    } else {
+        flags(mut v, changed(entry, wasm, "{wasm}, \"linux-x64\": \"Safe Native Calx\""), bytes, approved.copy(), ["targets"], "{what}: claimed native build")
+        flags(mut v, changed(entry, wasm, #""linux-x64": "Trusted Native""#), bytes, approved.copy(), ["targets"], "{what}: native for WASM")
+    }
+    flags(mut v, changed(entry, #""capabilities": ["#, #""capabilities": ["sockets", "#), bytes, approved.copy(), ["capabilities"], "{what}: claimed capability")
+    flags(mut v, changed(entry, f.capabilities, "[]"), bytes, approved.copy(), ["capabilities"], "{what}: no capabilities")
+    flags(mut v, changed(entry, #""api_version": "1.0""#, #""api_version": "1.1""#), bytes, approved.copy(), ["api_version"], "{what}: entry API")
+    clean(mut v, changed(entry, #""api_version": "1.0""#, #""api_version": "1""#), bytes, approved.copy(), "{what}: API 1 is 1.0")
+    flags(mut v, changed(entry, #""mc_version": "26.4""#, #""mc_version": "26.3""#), bytes, approved.copy(), rows(f, "mc_version"), "{what}: entry Minecraft version")
+    flags(mut v, changed(entry, #""protocol": 778"#, #""protocol": 779"#), bytes, approved.copy(), rows(f, "protocol"), "{what}: entry protocol")
+
+    // An unpinned bundle supports whatever rows the entry lists, and a protocol list any of its own.
+    let open_mc = changed(f.toml, "mc_version = '26.4'\n", "")
+    let unpinned = bundle(changed(open_mc, "protocol", "# protocol"), f.files, "unpinned")
+    let protocol_only = bundle(open_mc, f.files, "protocol only")
+    let elsewhere = changed(changed(entry, #""mc_version": "26.4""#, #""mc_version": "26.3""#), #""protocol": 778"#, #""protocol": 777"#)
+    clean(mut v, changed(elsewhere, sha, digest(unpinned)), unpinned, [review(f.id, f.version, unpinned, Decision.ManuallyApproved)], "{what}: unpinned")
+    flags(mut v, changed(elsewhere, sha, digest(protocol_only)), protocol_only, [review(f.id, f.version, protocol_only, Decision.ManuallyApproved)], rows(f, "protocol"), "{what}: protocol pin alone")
+    let either = bundle(changed(f.toml.replace("[778]", "778"), "protocol = 778", "protocol = [777, 778]"), f.files, "two protocols")
+    let older = changed(changed(entry, #""protocol": 778"#, #""protocol": 777"#), sha, digest(either))
+    clean(mut v, older, either, [review(f.id, f.version, either, Decision.ManuallyApproved)], "{what}: listed protocol")
+
+    // Trust text in the entry or the upload never stands in for the review, and isn't checked.
+    var trusting = entry.replace("Safe Native Calx", "Trusted Native").replace("unofficial", "confirmed_official")
+    if not trusting.contains("provenance_badge") {
+        trusting = changed(trusting, #""submission": "manual","#, #""submission": "byo_ci", "provenance_badge": "Verified CI Build","#)
+    }
+    flags(mut v, trusting.copy(), bytes, List<Review>(), ["approval"], "{what}: trust claims without review")
+    clean(mut v, trusting, bytes, approved.copy(), "{what}: trust claims")
+    let boasting = bundle("{f.toml}approved = true\nverified_ci = true\nofficial = true\nbadge = 'Trusted Native'\n", f.files, "original")
+    flags(mut v, changed(entry, sha, digest(boasting)), boasting, approved, ["approval"], "{what}: upload claims approval")
+}
+
+fn unreadable(v: mut Validator) {
+    let entry = plugin().entry
+    flags(mut v, entry.copy(), String("not a zip").to_bytes(), List<Review>(), ["bundle"], "not a zip")
+    flags(mut v, entry.copy(), bundle("id = 'example_homes'\nversion = '1.2.0'\n", ["plugin.wasm"], "x"), List<Review>(), ["bundle"], "manifest without api_version")
+    var zip = Writer.new()
+    zip.add(String("plugin.wasm"), String("x").to_bytes())
+    flags(mut v, entry, zip.finish(), List<Review>(), ["bundle"], "no manifest")
+}
+
+pub fn main() {
+    var v = Validator.new(parse(read("entry-v1.schema.json")), Draft.Draft202012).with_all_formats()
+    for f in [plugin(), port()] {
+        for route in ["manual", "byo_ci"] {
+            identity(mut v, f.copy(), route)
+        }
+        claims(mut v, f.copy())
+    }
+    unreadable(mut v)
+    println("ok")
+}
