@@ -39,7 +39,7 @@ import storage.regions.{ChunkRead, RegionStorage, encode_tag}
 import storage.rescue.{Journal, JournalSetup, Recovery, recover, spatial_key}
 import storage.world.{gzipped}
 import storage.world_gen.{WorldGenSettings}
-import world.blocks.{default_offsets, first_states}
+import world.blocks.{STATE_COUNT, default_offsets, first_states}
 import world.chunk.{BlockStates, Chunk}
 import world.flat.{FlatWorld}
 import world.light.{LightStates}
@@ -103,6 +103,87 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     if abi.worldgen_section_write(ctx, 19, data) != 0 { return -1 }
     if world == 1 and (x != 0 or z != 0) { return 0 }
     return if world == 2 { 0 } else { -1 }
+}
+"#
+
+// One custom block of 167 * 166 states, numbered after vanilla's 37840, so
+// its states run past 65536. Every chunk gets a stone floor at Y=-64. At
+// (0,0), world 0 puts the block's first state on the snow fill layer at
+// Y=-62 and 65535 below it, world 1 puts granite there, and world 2 writes ID 65536 into section
+// -3 before a valid write of 65535 into section -4.
+const CUSTOM_PROVIDER: str = #"
+import calcite.abi
+import std.bytes.{i32_le}
+import std.registration
+
+fn be(def: mut List<u8>, v: i32) {
+    def.push(u8.wrap(v >> 24))
+    def.push(u8.wrap(v >> 16))
+    def.push(u8.wrap(v >> 8))
+    def.push(u8.wrap(v))
+}
+
+fn property(def: mut List<u8>, name: u8, count: i32) {
+    def.push(9)
+    def.push(0)
+    def.push(1)
+    def.push(name)
+    def.push(3)
+    be(mut def, count)
+    for v in 0..count { be(mut def, v) }
+}
+
+fn put(data: mut List<u8>, cell: usize, state: u32) {
+    data[cell * 4] = u8.wrap(state)
+    data[cell * 4 + 1] = u8.wrap(state >> 8)
+    data[cell * 4 + 2] = u8.wrap(state >> 16)
+    data[cell * 4 + 3] = u8.wrap(state >> 24)
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    if abi.provider_claim(ctx, 0, "*", 1, 0, mut claim) != 0 or not registration.set(2, i64.wrap(claim)) { return -1 }
+    var block = 0u64
+    if abi.registry_register(ctx, 0, "wide", [10, 0], mut block) != 0 { return -1 }
+    var def: List<u8> = [10, 10, 0, 10, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115]
+    property(mut def, 97, 167)
+    property(mut def, 98, 166)
+    def.push(0)
+    def.push(0)
+    var first = 0u32
+    if abi.block_states_register(ctx, block, def, mut first) != 0 or not registration.set(4, i64(first)) { return -1 }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind != 4 or target == 0 or len != 4 or registration.get(2) != some(i64.wrap(target)) { return -1 }
+    var stage = List<u8>()
+    if abi.worldgen_stage(ctx, mut stage) != 40 or i32_le(stage, 32) != 2 { return -1 }
+    let world = i32_le(stage, 0)
+    let x = i32_le(stage, 16)
+    let z = i32_le(stage, 20)
+    var low = List<u8>()
+    if abi.worldgen_section_read(ctx, -4, mut low) != 16648 { return -1 }
+    for cell in 0..256usize { put(mut low, cell, 1) }
+    if x != 0 or z != 0 { return abi.worldgen_section_write(ctx, -4, low) }
+    if world != 2 {
+        if world == 0 { put(mut low, 256, 65535) }
+        put(mut low, 512, if world == 0 { u32.wrap(registration.get(4) ?? 0) } else { 2 })
+        return abi.worldgen_section_write(ctx, -4, low)
+    }
+    var high = List<u8>()
+    if abi.worldgen_section_read(ctx, -3, mut high) != 16648 { return -1 }
+    put(mut high, 0, 65536)
+    put(mut high, 1, 2)
+    let wide = abi.worldgen_section_write(ctx, -3, high)
+    put(mut low, 256, 65535)
+    put(mut low, 257, 2)
+    let valid = abi.worldgen_section_write(ctx, -4, low)
+    _ = abi.log(ctx, 1, "writes {wide} {valid}")
+    // Ignore the rejected write. The host must still discard both sections.
+    return 0
 }
 "#
 
@@ -593,7 +674,9 @@ fn mixed(dir: String, setup: GenSetup, ctx: ChunkContext, settings: own Settings
 fn provider(dir: String, id: str, source: String) {
     let folder = "{dir}/plugins/{id}"
     make_dir_all(folder.copy())!
-    write_text("{folder}/plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    // Fixture builds and runtime loads hash the same manifest.
+    let capabilities = if source == CUSTOM_PROVIDER { "\"providers\", \"registries\"" } else { "\"providers\"" }
+    write_text("{folder}/plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{capabilities}]\n")!
     write_text("{folder}/calx.toml", "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
     write_text("{folder}/{id}.calx", source.copy())!
 }
@@ -1393,6 +1476,136 @@ fn fault_identity(dir: String, calx: String, source: String, setup: GenSetup, ct
     host.shutdown()
 }
 
+// Chunks (0,0) and (1,0) to full on one worker, keeping what the IO thread
+// and workers logged, contained panics included.
+fn custom_run(path: String, flat: GenSetup, ctx: ChunkContext, hook: own Shared<TerrainHook>?) -> (Map<i32, Chunk>, List<String>) {
+    make_dir_all(path.copy())!
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(path, ctx.copy(), some(flat.copy()), net.waker()!, 1, false)
+    if let plan = hook { jobs.bind_terrain(plan) }
+    for x in 0..2 { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    var chunks = Map<i32, Chunk>()
+    var lines = List<String>()
+    var received = 0
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 120000000000, "generator stalled: {lines}")
+        net.poll(250, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, io, _, made, loaded) => {
+                    for e in io { lines.push("{e}") }
+                    for e in made { lines.push("{e}") }
+                    if let Loaded.Saved(s) = loaded { chunks.insert(pos.x, s.chunk.value.copy()) }
+                    if not chunks.contains(pos.x) { lines.push("no chunk at {pos.x}") }
+                    received += 1
+                    if received == 2 { jobs.close() }
+                },
+                Done.Logged(e) => lines.push("{e}"),
+                Done.Drained => jobs.close_io(),
+                Done.Closed(closing) => {
+                    for e in closing { lines.push("{e}") }
+                    return (chunks, lines)
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+// Writes the chunk through the world's codec, custom states included, and
+// reads it back.
+fn saved_back(path: String, pos: ChunkPos, chunk: Chunk, ctx: ChunkContext) -> Chunk {
+    make_dir_all(path.copy())!
+    var region = RegionStorage.new(path.copy(), false)
+    var lines = List<Entry>()
+    let data = ChunkData.generated(ctx.format, pos, chunk.copy(), ChunkRest.empty(24))
+    region.write([(pos, some(encode_tag(data.write(ctx.format)!, Compression.Deflate)))], 0, mut lines)!
+    region.close()!
+    return reopened(path, pos, ctx)
+}
+
+// B17 and B18. The world's constructor numbers the provider's states after
+// vanilla's for the IO thread and the worker's table. Decoration reads them
+// through the worker's facts.
+fn custom_states(dir: String, calx: String, setup: GenSetup, regs: Shared<Registries>, type_id: i32) {
+    provider(dir, "ridge", String(CUSTOM_PROVIDER))
+    copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
+    write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\", \"registries\"]\n")!
+    let settings = Settings {
+        dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy(),
+        compile_source: true, trusted_source: ["ridge"], calx: calx.copy(), live_terrain: true, fault_limit: 40,
+    }
+    var host = terrain_host(settings, regs)
+    if host.load_order != ["ridge"] { panic("custom provider did not load: {host.take_notices()}") }
+    let custom = host.bindings.custom.copy()
+    let total = custom.value.state_total()
+    assert(total == STATE_COUNT + 167 * 166 and custom.value.block_state(STATE_COUNT) != none and custom.value.block_state(65535) != none and custom.value.block_state(65536) != none, "registry did not number 65535 and 65536: {total} states")
+    let lang = load_language()!
+    let types = load_chat_types(vanilla_only(vanilla_jar("oracle/jars/server-26.4.jar")!), regs.value)!
+    let gen = WorldGenSettings.new_world(setup.seed, false, "minecraft:flat")
+    var world = World.load_with_plugins(ServerProperties.defaults(), setup.seed, regs, types, gen.dimensions, setup.data, Shared(lang.copy()), some(custom.copy()))!
+    world.set_data(setup.data!)
+    let ctx = world.dims[0].context.copy()!
+    var flat = world.dims[0].place_gen.copy()!
+    assert(ctx.table.len() == total and flat.table.len() == total, "world tables: {ctx.table.len()} and {flat.table.len()}, registry {total}")
+    let snow_id = usize.wrap(setup.blocks.id_named("minecraft:snow")!)
+    let snow = first_states()[snow_id] + default_offsets()[snow_id]
+    let origin = ChunkPos { x: 0, z: 0 }
+
+    // B17: the snow layer is filled where it's air. A provider's block there
+    // stays, as granite does, and nothing around it turns to air.
+    flat.flat = some(FlatGen { layers: [1, 0, snow] })
+    let (plain, plain_lines) = custom_run("{dir}/b17-vanilla", flat, ctx, none)
+    assert(plain_lines.is_empty() and plain[0].block(0, -64, 0) == 1 and plain[0].block(0, -62, 0) == snow and plain[1].block(5, -62, 7) == snow, "vanilla flat control: {plain_lines}")
+    for (index, marker) in [(1usize, 2u32), (0usize, STATE_COUNT)] {
+        let hook = host.terrain_hook(index, 3, type_id, flat.seed, -64, 384)!
+        let (chunks, lines) = custom_run("{dir}/b17-{index}", flat, ctx, some(hook))
+        host.collect_terrain()
+        _ = host.take_notices()
+        assert(chunks.contains(0) and chunks.contains(1), "B17 world {index} lost chunks: {lines}")
+        let (block, fill, floor) = (chunks[0].block(0, -62, 0), chunks[0].block(5, -62, 7), chunks[0].block(5, -64, 7))
+        let (east_fill, east_floor) = (chunks[1].block(5, -62, 7), chunks[1].block(5, -64, 7))
+        let back = saved_back("{dir}/b17-{index}-saved", origin, chunks[0], ctx)
+        let reopened_block = back.block(0, -62, 0)
+        let seen = "block {block}, fill {fill}, floor {floor}, east fill {east_fill}, east floor {east_floor}, reopened {reopened_block}"
+        println("B17 world {index} (marker {marker}): {seen}; faults {host.plugins[0].guard.faults}; lines {lines}")
+        assert(lines.is_empty() and host.plugins[0].guard.faults == 0, "B17 worker failure: {lines}")
+        assert(block == marker and fill == snow and floor == 1 and east_fill == snow and east_floor == 1 and reopened_block == marker, "B17 marker {marker}: {seen}")
+        if index == 0 {
+            assert(chunks[0].block(0, -63, 0) == 65535 and back.block(0, -63, 0) == 65535, "lost representable state 65535")
+        }
+    }
+
+    // B18: 65536 is written first, then a valid section with 65535.
+    // The server's chunks and the world's codec hold 65536.
+    var control = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+    _ = control.set_block(ctx.table, 0, -48, 0, 65536)
+    let control_back = saved_back("{dir}/b18-codec", origin, control, ctx)
+    assert(control.block(0, -48, 0) == 65536 and control_back.block(0, -48, 0) == 65536, "codec control: {control.block(0, -48, 0)} and {control_back.block(0, -48, 0)}")
+    flat.flat = some(FlatGen { layers: [1] })
+    let wide_hook = host.terrain_hook(2, 3, type_id, flat.seed, -64, 384)!
+    let (wide_chunks, wide_lines) = custom_run("{dir}/b18", flat, ctx, some(wide_hook))
+    host.collect_terrain()
+    var writes = List<String>()
+    for notice in host.take_notices() {
+        if let Notice.Log(_, _, message) = notice { writes.push(message.copy()) }
+    }
+    assert(wide_chunks.contains(0), "B18 lost chunk (0,0): {wide_lines}")
+    let center = wide_chunks[0].copy()
+    let (wide, wide_marker, high, high_marker) = (center.block(0, -48, 0), center.block(1, -48, 0), center.block(0, -63, 0), center.block(1, -63, 0))
+    let wide_back = saved_back("{dir}/b18-saved", origin, center, ctx)
+    let (wide_reopened, high_reopened) = (wide_back.block(0, -48, 0), wide_back.block(0, -63, 0))
+    let seen = "writes {writes}, (0,-48,0) {wide}, (1,-48,0) {wide_marker}, (0,-63,0) {high}, (1,-63,0) {high_marker}, reopened {wide_reopened} and {high_reopened}, faults {host.plugins[0].guard.faults}"
+    println("B18: {seen}; lines {wide_lines}")
+    assert(wide_lines.is_empty() and writes == ["writes -1 0"] and host.plugins[0].guard.faults == 1, "B18: {seen}; {wide_lines}")
+    assert(wide == 0 and high == 0 and wide_marker == 0 and high_marker == 0 and wide_reopened == 0 and high_reopened == 0, "B18 partial commit: {seen}")
+    assert(wide_back.block(1, -48, 0) == 0 and wide_back.block(1, -63, 0) == 0 and center.block(0, -64, 0) == 1, "B18 persisted markers or lost vanilla floor")
+    host.shutdown()
+}
+
 fn exercise(dir: String, calx: String) {
     let loaded = load_vanilla()!
     let regs = Shared(loaded.registries)
@@ -1521,6 +1734,7 @@ fn exercise(dir: String, calx: String) {
     let concurrent = mixed(dir, setup, ctx, settings.copy(), regs, type_id, 3)
     let serial = mixed(dir, setup, ctx, settings, regs, type_id, 1)
     for i in 0..6usize { same(serial[i], concurrent[i]) }
+    custom_states("{dir}/custom-states", calx, setup, regs, type_id)
 }
 
 pub fn main() {
