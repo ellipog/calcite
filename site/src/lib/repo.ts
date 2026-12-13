@@ -80,6 +80,7 @@ export function changed(path: string): string | undefined {
 
 export const GUIDE = 'docs/guide/README.md';
 const ABI_DIR = 'docs/plugins/api';
+const HOST_API = 'plugins/api/HOST_API.md';
 const builtDocs = new Map<Locale, Doc[]>();
 
 /** Keep each index's reading order. The ABI has distinct pages with the same title. */
@@ -94,14 +95,36 @@ export function docs(locale: Locale = DEFAULT_LOCALE): Doc[] {
 	const reference = doc('plugin-api', `${ABI_DIR}/README.md`, g.reference, locale);
 	const files = [...reference.body.matchAll(/^\| \[[^\]]+\]\(([\w-]+\.md)\) \|/gm)].map((m) => m[1]);
 	if (!files.length) throw new Error(`No reference pages found in ${reference.path}`);
+	// The plugin guide pages HOST_API.md lists, less any the running guide already has.
+	const plugins = pluginGuidePaths().filter((p) => !pages.includes(p));
+	const group = phases().phases.find((p) => p.n === 7)?.state === 'done' ? g.pluginsDone : g.pluginsDesign;
 	const result = [
 		...pages.map((p) => doc(slug(p), p, g.running, locale)),
-		doc('host-api', 'plugins/api/HOST_API.md', phases().phases.find((p) => p.n === 7)?.state === 'done' ? g.pluginsDone : g.pluginsDesign, locale),
+		doc('host-api', HOST_API, group, locale),
+		...plugins.map((p) => doc(slug(p), p, group, locale)),
 		reference,
 		...files.map((file) => doc(`plugin-api-${slug(file)}`, `${ABI_DIR}/${file}`, g.reference, locale)),
 	];
 	if (process.env.NODE_ENV === 'production') builtDocs.set(locale, result);
 	return result;
+}
+
+/** The plugin guide pages, in the order HOST_API.md's "## Pages" list gives them. */
+function pluginGuidePaths(): string[] {
+	const host = read(HOST_API);
+	return [...host.slice(host.indexOf('## Pages')).matchAll(/^\d+\. \[[^\]]+\]\(([^)]+)\)$/gm)].map((m) =>
+		posix.normalize(posix.join(posix.dirname(HOST_API), m[1])),
+	);
+}
+
+/** The plugin guide pages as the site shows them, in HOST_API.md's order. */
+export function pluginGuides(locale: Locale = DEFAULT_LOCALE): Doc[] {
+	const all = docs(locale);
+	return pluginGuidePaths().map((p) => {
+		const page = all.find((d) => d.path === p);
+		if (!page) throw new Error(`${HOST_API} lists ${p}, which isn't a docs page`);
+		return page;
+	});
 }
 
 export function guideIndex(locale: Locale = DEFAULT_LOCALE): Doc {

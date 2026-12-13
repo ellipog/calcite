@@ -1,0 +1,1692 @@
+module tools.check_plugin_guides
+
+// Checks the plugin guide's name coverage of the calcite_v1 ABI (CAL-1731, gate G7.5): every
+// function, event and provider in plugins/api/v1/calcite_v1.toml is named on at least one guide
+// page, in English and in each translation under docs/i18n/, and each page's status lines say what
+// the host doesn't do yet, as the code says it. It counts names, not how well a page explains them.
+//
+//     calx tools/check_plugin_guides.calx [--list] [--status] [--examples] [--summary PATH]
+//
+// The guide is plugins/api/HOST_API.md and the pages its "## Pages" list links to. A page names a
+// function by its identifier in code, inline or fenced (`player_name`, `ctx.player_name(p)`), and
+// an event or a provider by its name quoted in code (`"player_join"`, `@on("player_join")`,
+// `"worldgen"`), which keeps the event `player_kick` apart from the function `player_kick`.
+//
+// Status comes from the code. A function is in the host when the live host, `CoreHost` in
+// src/plugin/host.calx, implements its `HostV1` method, or when `HostV1` has no method for it
+// because `dispatch` serves it. An event is fired when its `EVENT_` constant is passed as the event
+// to the loader's `dispatch`, `dispatch_event` or `dispatch_fields`, or to a function that passes
+// its own parameter on as one. A provider is routed when the live host's `provider_claim` accepts
+// its `PROVIDER_` constant (`provider != X` on a line that returns an error, or `provider == X` on
+// one that doesn't) and the server passes one of its `PROVIDER_<NAME>_OP_` operations as a call's
+// argument. Imports, comments, strings, listener checks, comparisons and `@test` functions don't
+// count. src/test/ and the generated src/plugin/abi_v1.calx are left out.
+//
+// Limits: the checker follows a constant only where it's written as a call's argument or compared
+// with `provider` in `provider_claim`. A constant held in a local alias, read from a table or picked
+// in a `match` isn't seen, so an event or provider wired that way reads as not working until it's
+// passed directly. These are false negatives; a page can't claim something works that the checker
+// doesn't see.
+//
+// A page that names something the host doesn't do yet says so on a status line, one per kind,
+// starting with one of the markers in `markers_for`: in English "Not in the host yet:" and so on,
+// and in each translation the same marker in its language. A negative line lists what the page
+// names that doesn't work yet; a positive line lists what the page names that does. A translated
+// page has the same status lines, with the same items, and the same Calx examples.
+//
+// Every relative link on a page must reach a file. A translated page sits deeper than the English
+// one, so it links an untranslated file, such as the generated reference, by its path from there:
+// `../../../../../docs/plugins/api/events.md` from docs/i18n/<locale>/docs/plugins/.
+//
+// `--examples` also compiles each Calx example on the English pages that declares a `@plugin`,
+// with `calx check --plugin` against plugins/sdk.
+
+import std.cli.{cli}
+import std.fs.{is_dir, is_file, make_dir_all, read_text, remove_dir_all, temp_dir, walk, write_text}
+import std.path
+import std.process.{Command, exit}
+import std.regex.{Regex}
+import std.toml.{Toml, parse as toml_parse}
+import tools.repo.{die, find_calx, root, under}
+
+const LOCALES: [str; 4] = ["zh-CN", "ja", "es", "pt-BR"]
+const SCHEMA: str = "plugins/api/v1/calcite_v1.toml"
+const INDEX: str = "plugins/api/HOST_API.md"
+const REFERENCE_DIR: str = "docs/plugins/api/"
+const ABI_MODULE: str = "src/plugin/abi_v1.calx"
+const HOST_MODULE: str = "src/plugin/host.calx"
+const LIVE_HOST: str = "CoreHost"
+const TODO: str = "tools/plugin_guides_todo.txt"
+const SDK: str = "plugins/sdk"
+
+/// What a schema item is.
+pub enum Kind {
+    Function
+    Event
+    Provider
+}
+
+impl Kind {
+    fn word(self) -> str {
+        return match self {
+            Kind.Function => "function",
+            Kind.Event => "event",
+            Kind.Provider => "provider",
+        }
+    }
+
+    fn plural(self) -> str {
+        return match self {
+            Kind.Function => "functions",
+            Kind.Event => "events",
+            Kind.Provider => "providers",
+        }
+    }
+
+    // What "works" means for the kind, for messages: "isn't in the host yet".
+    fn missing_phrase(self) -> str {
+        return match self {
+            Kind.Function => "isn't in the host yet",
+            Kind.Event => "isn't fired yet",
+            Kind.Provider => "isn't routed yet",
+        }
+    }
+
+    fn index(self) -> usize {
+        return match self {
+            Kind.Function => 0,
+            Kind.Event => 1,
+            Kind.Provider => 2,
+        }
+    }
+}
+
+fn kinds() -> List<Kind> {
+    return [Kind.Function, Kind.Event, Kind.Provider]
+}
+
+/// A status line's marker: the words the line starts with, the kind it lists, and whether it lists
+/// what works (positive) or what doesn't (negative).
+pub struct Marker {
+    words: str
+    kind: Kind
+    positive: bool
+}
+
+fn marker(words: str, kind: Kind, positive: bool) -> Marker {
+    return Marker { words: words, kind: kind, positive: positive }
+}
+
+/// The status markers of a language, "en" or one of `LOCALES`.
+pub fn markers_for(language: str) -> List<Marker> {
+    let words: [str; 5] = match language {
+        "zh-CN" => ["宿主尚未实现：", "当前已触发：", "尚未触发：", "当前已路由：", "尚未路由："],
+        "ja" => ["まだホストにないもの：", "現在発火するもの：", "まだ発火しないもの：", "現在ルーティングされるもの：", "まだルーティングされないもの："],
+        "es" => ["Aún no están en el host:", "Se disparan hoy:", "Aún no se disparan:", "Se enrutan hoy:", "Aún no se enrutan:"],
+        "pt-BR" => ["Ainda não estão no host:", "Disparados hoje:", "Ainda não disparados:", "Roteados hoje:", "Ainda não roteados:"],
+        _ => ["Not in the host yet:", "Fired today:", "Not fired yet:", "Routed today:", "Not routed yet:"],
+    }
+    return [
+        marker(words[0], Kind.Function, false),
+        marker(words[1], Kind.Event, true),
+        marker(words[2], Kind.Event, false),
+        marker(words[3], Kind.Provider, true),
+        marker(words[4], Kind.Provider, false),
+    ]
+}
+
+// The marker of `language` for the same kind and sense as `m`.
+fn same_marker(language: str, m: Marker) -> Marker {
+    for t in markers_for(language) {
+        if t.kind == m.kind and t.positive == m.positive {
+            return t
+        }
+    }
+    return m
+}
+
+/// The schema's names, by kind.
+pub struct Schema {
+    functions: List<String>
+    events: List<String>
+    providers: List<String>
+}
+
+impl Schema {
+    fn names(self, kind: Kind) -> List<String> {
+        return match kind {
+            Kind.Function => self.functions.copy(),
+            Kind.Event => self.events.copy(),
+            Kind.Provider => self.providers.copy(),
+        }
+    }
+
+    fn has(self, kind: Kind, name: String) -> bool {
+        return match kind {
+            Kind.Function => self.functions.contains(name),
+            Kind.Event => self.events.contains(name),
+            Kind.Provider => self.providers.contains(name),
+        }
+    }
+}
+
+/// What the code does today: the names of each kind that work.
+pub struct Working {
+    functions: Set<String>
+    events: Set<String>
+    providers: Set<String>
+}
+
+impl Working {
+    fn has(self, kind: Kind, name: String) -> bool {
+        return match kind {
+            Kind.Function => self.functions.contains(name),
+            Kind.Event => self.events.contains(name),
+            Kind.Provider => self.providers.contains(name),
+        }
+    }
+}
+
+/// A status line on a page: its line number, its marker and the items it lists.
+pub struct StatusLine {
+    line: usize
+    marker: Marker
+    items: List<String>
+}
+
+/// What one page names: the items of each kind its code names, its status lines and its Calx
+/// examples.
+pub struct PageNames {
+    named: [Set<String>; 3]
+    status: List<StatusLine>
+    examples: List<String>
+}
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.new(pattern) {
+        ok(re) => re,
+        err(e) => die("check_plugin_guides: invalid regex '{pattern}': {e}"),
+    }
+}
+
+fn read_or_die(p: String) -> String {
+    return match read_text(p.copy()) {
+        ok(t) => t ?? die("check_plugin_guides: '{p}' isn't UTF-8"),
+        err(e) => die("check_plugin_guides: can't read '{p}': {e}"),
+    }
+}
+
+// --- the schema ------------------------------------------------------------------------------------
+
+fn names_of(doc: LinkedMap<String, Toml>, key: str) -> List<String> {
+    var out: List<String> = []
+    let arr = doc.find(String(key)) else return out
+    if let Toml.Array(items) = arr {
+        for item in items {
+            if let Toml.Table(t) = item {
+                if let Toml.Str(name) = t.find(String("name")) {
+                    out.push(name.copy())
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// The schema's function, event and provider names, in schema order.
+pub fn parse_schema(text: String) -> Schema {
+    let doc = match toml_parse(text) {
+        ok(Toml.Table(t)) => t,
+        ok(_) => die("check_plugin_guides: {SCHEMA} isn't a table"),
+        err(e) => die("check_plugin_guides: {SCHEMA}: {e}"),
+    }
+    return Schema { functions: names_of(doc.copy(), "function"), events: names_of(doc.copy(), "event"), providers: names_of(doc, "provider") }
+}
+
+// --- the guide's pages -----------------------------------------------------------------------------
+
+/// The repository paths of the guide's pages: the index, then each page its "## Pages" list links
+/// to, in order. Links out of the repository or into the generated reference aren't guide pages.
+pub fn guide_pages(index_text: String) -> List<String> {
+    var pages: List<String> = [String(INDEX)]
+    var in_list = false
+    var item_re = regex(String(#"^\d+\. \[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)"#))
+    for raw in index_text.lines() {
+        if raw.starts_with("## ") {
+            in_list = raw.trim() == "## Pages"
+            continue
+        }
+        if not in_list {
+            continue
+        }
+        if let caps = item_re.captures(raw.trim()) {
+            if let link = caps.get(1) {
+                if link.contains(":") {
+                    continue
+                }
+                let dir = path.parent_dir(String(INDEX)) ?? String(".")
+                let target = path.normalize(path.join(dir, link)).replace("\\", "/")
+                if not target.starts_with(REFERENCE_DIR) and not pages.contains(target.copy()) {
+                    pages.push(target)
+                }
+            }
+        }
+    }
+    return pages
+}
+
+// The code on each line of a Markdown page: the whole line inside a fenced block, else its inline
+// code spans joined by spaces. Prose has no names.
+fn code_lines(text: String) -> List<String> {
+    var out: List<String> = []
+    var fence = String()
+    for raw in text.lines() {
+        let t = raw.trim()
+        if fence.is_empty() {
+            if t.starts_with("```") or t.starts_with("~~~") {
+                fence = t[0..3].copy()
+                out.push(String())
+                continue
+            }
+            var code = String()
+            var parts = raw.split("`")
+            var i: usize = 1
+            while i < parts.len() {
+                code.push_str(parts[i].copy())
+                code.push(' ')
+                i += 2
+            }
+            parts.clear()
+            out.push(code)
+        } else {
+            if t.starts_with(fence.copy()) {
+                fence = String()
+                out.push(String())
+                continue
+            }
+            out.push(raw.copy())
+        }
+    }
+    return out
+}
+
+// The prose of each line of a Markdown page: empty inside a fenced block, else the line without
+// its inline code spans.
+fn prose_lines(text: String) -> List<String> {
+    var out: List<String> = []
+    var fence = String()
+    for raw in text.lines() {
+        let t = raw.trim()
+        if fence.is_empty() {
+            if t.starts_with("```") or t.starts_with("~~~") {
+                fence = t[0..3].copy()
+                out.push(String())
+                continue
+            }
+            var prose = String()
+            var parts = raw.split("`")
+            var i: usize = 0
+            while i < parts.len() {
+                prose.push_str(parts[i].copy())
+                prose.push(' ')
+                i += 2
+            }
+            parts.clear()
+            out.push(prose)
+        } else {
+            if t.starts_with(fence.copy()) {
+                fence = String()
+            }
+            out.push(String())
+        }
+    }
+    return out
+}
+
+/// The body of each ```calx block on a page, in order.
+pub fn calx_blocks(text: String) -> List<String> {
+    var out: List<String> = []
+    var inside = false
+    var block = String()
+    for raw in text.lines() {
+        let t = raw.trim()
+        if not inside {
+            if t == "```calx" {
+                inside = true
+                block = String()
+            }
+            continue
+        }
+        if t == "```" {
+            inside = false
+            out.push(block.copy())
+            continue
+        }
+        block.push_str(raw.copy())
+        block.push('\n')
+    }
+    return out
+}
+
+/// The items `code` names: functions by identifier outside quotes, events and providers by name in
+/// quotes, each kind in the order they come.
+pub fn items_in(code: String, schema: Schema) -> [List<String>; 3] {
+    var out: [List<String>; 3] = [[], [], []]
+    var quoted_re = regex(String(#""([a-z0-9_:]*)""#))
+    var ident_re = regex(String(#"[A-Za-z_][A-Za-z0-9_]*"#))
+    for caps in quoted_re.captures_all(code.copy()) {
+        let name = caps.get(1) ?? String()
+        if schema.has(Kind.Event, name.copy()) and not out[1].contains(name.copy()) {
+            out[1].push(name.copy())
+        }
+        if schema.has(Kind.Provider, name.copy()) and not out[2].contains(name.copy()) {
+            out[2].push(name)
+        }
+    }
+    let bare = quoted_re.replace_all(code, String(" "))
+    for m in ident_re.find_all(bare) {
+        if schema.has(Kind.Function, m.text.copy()) and not out[0].contains(m.text.copy()) {
+            out[0].push(m.text.copy())
+        }
+    }
+    return out
+}
+
+fn marker_of(line: String, marks: List<Marker>) -> Marker? {
+    var t = line.trim().copy()
+    for lead in ["- ", "* ", "> "] {
+        if t.starts_with(lead) {
+            t = t[2..].trim().copy()
+        }
+    }
+    for m in marks {
+        if t.starts_with(m.words) {
+            return some(m)
+        }
+    }
+    return none
+}
+
+/// For each line of `text`, whether it opens, closes or sits inside a fenced block.
+fn fenced(text: String) -> List<bool> {
+    var out: List<bool> = []
+    var fence = String()
+    for raw in text.lines() {
+        let t = raw.trim()
+        if fence.is_empty() {
+            if t.starts_with("```") or t.starts_with("~~~") {
+                fence = t[0..3].copy()
+                out.push(true)
+            } else {
+                out.push(false)
+            }
+        } else {
+            if t.starts_with(fence.copy()) {
+                fence = String()
+            }
+            out.push(true)
+        }
+    }
+    return out
+}
+
+/// What a page in `language` names, its status lines and its examples. A status line is prose: a
+/// marker inside a fenced block doesn't count.
+fn read_page(text: String, schema: Schema, language: str) -> PageNames {
+    var named: [Set<String>; 3] = [Set<String>(), Set<String>(), Set<String>()]
+    var status: List<StatusLine> = []
+    let marks = markers_for(language)
+    let raw_lines = text.lines()
+    let in_fence = fenced(text.copy())
+    let codes = code_lines(text.copy())
+    var i: usize = 0
+    while i < codes.len() {
+        let items = items_in(codes[i].copy(), schema.copy())
+        for k in kinds() {
+            for name in items[k.index()] {
+                named[k.index()].insert(name.copy())
+            }
+        }
+        if in_fence[i] {
+            i += 1
+            continue
+        }
+        if let m = marker_of(raw_lines[i].copy(), marks.copy()) {
+            status.push(StatusLine { line: i + 1, marker: m, items: items[m.kind.index()].copy() })
+        }
+        i += 1
+    }
+    return PageNames { named: named, status: status, examples: calx_blocks(text) }
+}
+
+fn sorted(s: Set<String>) -> List<String> {
+    var out: List<String> = []
+    for x in s {
+        out.push(x.copy())
+    }
+    out.sort()
+    return out
+}
+
+fn sorted_list(l: List<String>) -> List<String> {
+    var out = l.copy()
+    out.sort()
+    return out
+}
+
+fn quoted(kind: Kind, names: List<String>) -> String {
+    var out: List<String> = []
+    for n in names {
+        out.push(if kind == Kind.Function { "`{n}`" } else { "`\"{n}\"`" })
+    }
+    return out.join(", ")
+}
+
+/// The status errors for an English page: each kind the page names something of that doesn't work
+/// has one status line, which lists exactly what its marker says.
+pub fn check_status(page: String, names: PageNames, today: Working) -> List<String> {
+    var errors: List<String> = []
+    for k in kinds() {
+        var works: List<String> = []
+        var broken: List<String> = []
+        for n in sorted(names.named[k.index()].copy()) {
+            if today.has(k, n.copy()) {
+                works.push(n.copy())
+            } else {
+                broken.push(n.copy())
+            }
+        }
+        var lines: List<StatusLine> = []
+        for s in names.status {
+            if s.marker.kind == k {
+                lines.push(s.copy())
+            }
+        }
+        if lines.len() > 1 {
+            errors.push("{page}:{lines[1].line}: a second {k.word()} status line; keep one per page")
+            continue
+        }
+        if lines.is_empty() {
+            if not broken.is_empty() {
+                errors.push("{page}: names {quoted(k, broken.copy())}, which {k.missing_phrase()}; add a line starting \"{negative_words(k)}\" listing them")
+            }
+            continue
+        }
+        let s = lines[0].copy()
+        let want = if s.marker.positive { works.copy() } else { broken.copy() }
+        let have = sorted_list(s.items.copy())
+        if want.is_empty() {
+            if s.marker.positive {
+                errors.push("{page}:{s.line}: nothing this page names works yet; list what doesn't on a line starting \"{negative_words(k)}\"")
+            } else {
+                errors.push("{page}:{s.line}: everything this page names works now; remove the line")
+            }
+            continue
+        }
+        if have != want {
+            let hint = if k == Kind.Function { "" } else { " (if it works through a local alias, a table or a match, the checker can't see it; pass the constant directly)" }
+            errors.push("{page}:{s.line}: the line \"{s.marker.words}\" should list {quoted(k, want)}, not {quoted(k, have)}{hint}")
+        }
+    }
+    return errors
+}
+
+fn negative_words(kind: Kind) -> str {
+    for m in markers_for("en") {
+        if m.kind == kind and not m.positive {
+            return m.words
+        }
+    }
+    return ""
+}
+
+/// The errors for a page translated into `language`: for each English status line, a line
+/// starting with the same marker in that language and naming exactly the same items.
+pub fn check_translated_status(page: String, language: str, english: PageNames, translated: PageNames) -> List<String> {
+    var errors: List<String> = []
+    for s in english.status {
+        let want = sorted_list(s.items.copy())
+        let words = same_marker(language, s.marker).words
+        var marked: StatusLine? = none
+        for t in translated.status {
+            if t.marker.kind == s.marker.kind and t.marker.positive == s.marker.positive {
+                marked = some(t.copy())
+                break
+            }
+        }
+        let t = marked else {
+            errors.push("{page}: no line starts \"{words}\", the translation of the English status line \"{s.marker.words}\"")
+            continue
+        }
+        let have = sorted_list(t.items.copy())
+        if have != want {
+            errors.push("{page}:{t.line}: the line \"{words}\" should list {quoted(s.marker.kind, want)}, as the English one does, not {quoted(s.marker.kind, have)}")
+        }
+    }
+    return errors
+}
+
+// --- links -----------------------------------------------------------------------------------------
+
+/// The relative Markdown links in a page's prose, with their line numbers.
+pub fn relative_links(text: String) -> List<(usize, String)> {
+    var out: List<(usize, String)> = []
+    var link_re = regex(String(#"\]\(([^)\s]+)\)"#))
+    var n: usize = 0
+    for prose in prose_lines(text) {
+        n += 1
+        for caps in link_re.captures_all(prose) {
+            let link = caps.get(1) ?? String()
+            if link.is_empty() or link.contains(":") or link.starts_with("#") or link.starts_with("/") {
+                continue
+            }
+            out.push((n, link))
+        }
+    }
+    return out
+}
+
+// "../" once for each directory in `dir`, which leads from it back to the repository root.
+fn up_from(dir: String) -> String {
+    var out = String()
+    for part in dir.split("/") {
+        if not part.is_empty() and part != "." {
+            out.push_str("../")
+        }
+    }
+    return out
+}
+
+/// The errors for links on the page at `rel` that reach no file or directory in `repo`. For a
+/// translated page, says how to link the English file instead.
+pub fn dead_links(repo: String, rel: String, text: String) -> List<String> {
+    var errors: List<String> = []
+    let dir = path.parent_dir(rel.copy()) ?? String(".")
+    for (n, link) in relative_links(text) {
+        let parts = link.split("#")
+        let file = parts[0].copy()
+        let fragment = if parts.len() > 1 { "#{parts[1]}" } else { String() }
+        if file.is_empty() {
+            continue
+        }
+        let target = path.normalize(path.join(dir.copy(), file.copy())).replace("\\", "/")
+        let full = path.join(repo.copy(), target.copy())
+        if is_file(full.copy()) or is_dir(full) {
+            continue
+        }
+        var hint = String()
+        if rel.starts_with("docs/i18n/") {
+            let rest = rel["docs/i18n/".len()..].copy()
+            let english = rest.split("/")[1..].join("/")
+            let english_dir = path.parent_dir(english) ?? String(".")
+            let english_target = path.normalize(path.join(english_dir, file)).replace("\\", "/")
+            let english_full = path.join(repo.copy(), english_target.copy())
+            if is_file(english_full.copy()) or is_dir(english_full) {
+                hint = "; it isn't translated, so link `{up_from(dir.copy())}{english_target}{fragment}`"
+            }
+        }
+        errors.push("{rel}:{n}: the link `{link}` reaches {target}, which doesn't exist{hint}")
+    }
+    return errors
+}
+
+// --- status from the code --------------------------------------------------------------------------
+
+// The method names inside the block that opens with the line `opening`, up to the `}` that
+// closes it at column 0.
+fn methods_in(src: String, opening: String) -> List<String>? {
+    var out: List<String> = []
+    var inside = false
+    var found = false
+    for raw in src.lines() {
+        if not inside {
+            if raw.trim_end() == opening {
+                inside = true
+                found = true
+            }
+            continue
+        }
+        if raw == "\}" {
+            break
+        }
+        if raw.starts_with("    fn ") {
+            let rest = raw["    fn ".len()..].copy()
+            let name = rest.split("(")[0].trim().copy()
+            if not name.is_empty() and not out.contains(name.copy()) {
+                out.push(name)
+            }
+        }
+    }
+    return if found { some(out) } else { none }
+}
+
+// The body of method `name` in the block that opens with the line `opening`.
+fn method_body(src: String, opening: String, name: str) -> String? {
+    var inside = false
+    var body: String? = none
+    var text = String()
+    for raw in src.lines() {
+        if not inside {
+            if raw.trim_end() == opening {
+                inside = true
+            }
+            continue
+        }
+        if raw == "\}" {
+            break
+        }
+        if body == none {
+            if raw.starts_with("    fn {name}(") {
+                body = some(String())
+            }
+            continue
+        }
+        if raw.trim_end() == "    \}" {
+            return some(text)
+        }
+        text.push_str(raw.copy())
+        text.push('\n')
+    }
+    return none
+}
+
+/// The schema functions the live host serves: `dispatch` serves those `HostV1` has no method for,
+/// and the live host's `impl HostV1` the rest it implements. The others fall to `HostV1`'s default,
+/// which returns `unsupported`.
+pub fn working_functions(schema: Schema, abi_src: String, host_src: String) -> Set<String> {
+    let declared = methods_in(abi_src, String("pub interface HostV1 \{")) else die("check_plugin_guides: no `pub interface HostV1` in {ABI_MODULE}")
+    let host = methods_in(host_src, "impl HostV1 for {LIVE_HOST} \{") else die("check_plugin_guides: no `impl HostV1 for {LIVE_HOST}` in {HOST_MODULE}")
+    var out = Set<String>()
+    for f in schema.functions {
+        if not declared.contains(f.copy()) or host.contains(f.copy()) {
+            out.insert(f.copy())
+        }
+    }
+    return out
+}
+
+fn upper(name: String) -> String {
+    return name.to_upper_root().replace(":", "_")
+}
+
+/// `src` with its comments and imports taken out and its string literals emptied, so that only
+/// code names a constant.
+pub fn bare_code(src: String) -> String {
+    var string_re = regex(String(#""(?:[^"\\]|\\.)*""#))
+    var out = String()
+    var importing = false
+    for raw in src.lines() {
+        let t = raw.trim()
+        if importing {
+            if t.contains("\}") {
+                importing = false
+            }
+            out.push('\n')
+            continue
+        }
+        if t.starts_with("import ") {
+            importing = t.contains("\{") and not t.contains("\}")
+            out.push('\n')
+            continue
+        }
+        if t.starts_with("//") {
+            out.push('\n')
+            continue
+        }
+        let line = string_re.replace_all(raw.copy(), String("\"\""))
+        out.push_str(line.split("//")[0].copy())
+        out.push('\n')
+    }
+    return out
+}
+
+// The arguments of the call whose `(` is at `open` in `text`, split at its top-level commas.
+fn args_at(text: String, open: usize) -> List<String>? {
+    var out: List<String> = []
+    var depth: usize = 0
+    var start = open + 1
+    var i = open + 1
+    while i < text.len() {
+        let b = text.byte_at(i)
+        if b == 40 or b == 91 or b == 123 {
+            depth += 1
+        } else if b == 41 or b == 93 or b == 125 {
+            if depth == 0 {
+                if b != 41 {
+                    return none
+                }
+                let last = text[start..i].trim().copy()
+                if not (out.is_empty() and last.is_empty()) {
+                    out.push(last)
+                }
+                return some(out)
+            }
+            depth -= 1
+        } else if b == 44 and depth == 0 {
+            out.push(text[start..i].trim().copy())
+            start = i + 1
+        }
+        i += 1
+    }
+    return none
+}
+
+/// The arguments of each call of `callee` in `text`, not counting its definition.
+pub fn calls_of(text: String, callee: String) -> List<List<String>> {
+    var out: List<List<String>> = []
+    var call_re = regex("\\b{callee}\\(")
+    for m in call_re.find_all(text.copy()) {
+        if m.start >= 3 and text[m.start - 3..m.start] == "fn " {
+            continue
+        }
+        if let args = args_at(text.copy(), m.end - 1) {
+            out.push(args)
+        }
+    }
+    return out
+}
+
+/// A function in the server's sources: its name, its parameter names without `self`, and its body.
+pub struct SourceFn {
+    name: String
+    params: List<String>
+    body: String
+}
+
+/// The functions in `code`, which `bare_code` has cleaned. A body ends at the `}` at the indent its
+/// `fn` line has.
+pub fn source_fns(code: String) -> List<SourceFn> {
+    var out: List<SourceFn> = []
+    var fn_re = regex(String(#"^(\s*)(?:pub\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"#))
+    let lines = code.lines()
+    var i: usize = 0
+    while i < lines.len() {
+        let caps = fn_re.captures(lines[i].copy()) else {
+            i += 1
+            continue
+        }
+        let indent = caps.get(1) ?? String()
+        let name = caps.get(2) ?? String()
+        var sig = String()
+        var j = i
+        while j < lines.len() {
+            sig.push_str(lines[j].copy())
+            sig.push('\n')
+            let t = lines[j].trim_end()
+            if t.ends_with("\{") or t.ends_with("\}") {
+                break
+            }
+            j += 1
+        }
+        var params: List<String> = []
+        var open_re = regex("\\b{name}\\(")
+        let open_re_matches = open_re.find_all(sig.copy())
+        if not open_re_matches.is_empty() {
+            for p in args_at(sig.copy(), open_re_matches[0].end - 1) ?? List<String>() {
+                var n = p.split(":")[0].trim().copy()
+                if n.starts_with("mut ") {
+                    n = n["mut ".len()..].trim().copy()
+                }
+                if not n.ends_with("self") {
+                    params.push(n)
+                }
+            }
+        }
+        var body = String()
+        if j < lines.len() and lines[j].trim_end().ends_with("\}") {
+            body = lines[j].copy()
+        } else {
+            let close = "{indent}\}"
+            var k = j + 1
+            while k < lines.len() and lines[k].trim_end() != close {
+                body.push_str(lines[k].copy())
+                body.push('\n')
+                k += 1
+            }
+        }
+        out.push(SourceFn { name: name, params: params, body: body })
+        i = j + 1
+    }
+    return out
+}
+
+/// `code`, which `bare_code` has cleaned, with each `@test` function blanked out, so an inline test
+/// doesn't count as the server doing something.
+pub fn without_tests(code: String) -> String {
+    var out = String()
+    var fn_re = regex(String(#"^(\s*)(?:pub\s+)?(?:unsafe\s+)?fn\s"#))
+    var skipping = false
+    // The line that ends the test being skipped, empty when none is.
+    var close = String()
+    for raw in code.lines() {
+        if not close.is_empty() {
+            out.push('\n')
+            if raw.trim_end() == close {
+                close = String()
+            }
+            continue
+        }
+        if skipping {
+            out.push('\n')
+            if let caps = fn_re.captures(raw.copy()) {
+                skipping = false
+                let t = raw.trim_end()
+                if not (t.ends_with("\}") and t.contains("\{")) {
+                    close = "{caps.get(1) ?? String()}\}"
+                }
+            }
+            continue
+        }
+        if raw.trim().starts_with("@test") {
+            skipping = true
+            out.push('\n')
+            continue
+        }
+        out.push_str(raw.copy())
+        out.push('\n')
+    }
+    return out
+}
+
+/// The events whose `EVENT_` constant reaches a dispatch: passed as the event to the loader's
+/// `dispatch`, `dispatch_event` or `dispatch_fields`, or to a function that passes its own
+/// parameter on as the event, at any depth. Listener checks, imports, comments, strings and `@test`
+/// functions don't count. It follows a constant only as a call's argument: one held in a local, read
+/// from a table or picked in a `match` isn't seen, so wire an event by passing its constant.
+pub fn fired_events(names: List<String>, sources: List<String>) -> Set<String> {
+    var callees: List<String> = [String("dispatch"), String("dispatch_event"), String("dispatch_fields")]
+    var at: List<usize> = [0, 0, 0]
+    var code: List<String> = []
+    var fns: List<SourceFn> = []
+    for src in sources {
+        let b = without_tests(bare_code(src.copy()))
+        for f in source_fns(b.copy()) {
+            fns.push(f.copy())
+        }
+        code.push(b)
+    }
+    var changed = true
+    while changed {
+        changed = false
+        for f in fns {
+            if callees.contains(f.name.copy()) {
+                continue
+            }
+            var found: usize? = none
+            var c: usize = 0
+            while c < callees.len() and found == none {
+                for args in calls_of(f.body.copy(), callees[c].copy()) {
+                    if at[c] < args.len() {
+                        var p: usize = 0
+                        while p < f.params.len() {
+                            if f.params[p] == args[at[c]] {
+                                found = some(p)
+                            }
+                            p += 1
+                        }
+                    }
+                }
+                c += 1
+            }
+            if let p = found {
+                callees.push(f.name.copy())
+                at.push(p)
+                changed = true
+            }
+        }
+    }
+    var want = Map<String, String>()
+    for n in names {
+        want.insert("EVENT_{upper(n.copy())}", n.copy())
+    }
+    var out = Set<String>()
+    for b in code {
+        var c: usize = 0
+        while c < callees.len() {
+            for args in calls_of(b.copy(), callees[c].copy()) {
+                if at[c] < args.len() {
+                    if let n = want.find(args[at[c]].copy()) {
+                        out.insert(n.copy())
+                    }
+                }
+            }
+            c += 1
+        }
+    }
+    return out
+}
+
+/// The `PROVIDER_` constants the live host's `provider_claim` body accepts. On a line that returns
+/// an error status, `provider != X` accepts X (the line turns away the rest) and `provider == X`
+/// turns X away. On any other line `provider == X` accepts X, as in `let worldgen = provider ==
+/// PROVIDER_WORLDGEN`. A constant turned away anywhere isn't accepted.
+pub fn accepted_claims(claim: String) -> Set<String> {
+    var cmp_re = regex(String(#"\bprovider\s*(==|!=)\s*(PROVIDER_[A-Z0-9_]+)\b|\b(PROVIDER_[A-Z0-9_]+)\s*(==|!=)\s*provider\b"#))
+    var return_re = regex(String(#"\breturn\b"#))
+    var status_re = regex(String(#"\bSTATUS_([A-Z_]+)\b"#))
+    var accepted = Set<String>()
+    var refused = Set<String>()
+    for line in claim.lines() {
+        var fails = false
+        if let r = return_re.find(line.copy()) {
+            for caps in status_re.captures_all(line[r.start..].copy()) {
+                if (caps.get(1) ?? String()) != "OK" {
+                    fails = true
+                }
+            }
+        }
+        for caps in cmp_re.captures_all(line.copy()) {
+            let op = caps.get(1) ?? (caps.get(4) ?? String())
+            let constant = caps.get(2) ?? (caps.get(3) ?? String())
+            if fails {
+                if op == "!=" { accepted.insert(constant) } else { refused.insert(constant) }
+            } else if op == "==" {
+                accepted.insert(constant)
+            }
+        }
+    }
+    var out = Set<String>()
+    for c in accepted {
+        if not refused.contains(c.copy()) {
+            out.insert(c.copy())
+        }
+    }
+    return out
+}
+
+/// The `PROVIDER_<NAME>_OP_` constants `code` passes as a call's argument, as the server does when
+/// it writes an op into a provider's input. A comparison such as `op == PROVIDER_LOOT_OP_ROLL`
+/// doesn't count.
+pub fn serialized_ops(code: String) -> Set<String> {
+    var op_re = regex(String(#"[(,]\s*(?:mut\s+)?(PROVIDER_[A-Z0-9_]+_OP_[A-Z0-9_]+)\s*[),]"#))
+    var out = Set<String>()
+    for caps in op_re.captures_all(code) {
+        if let c = caps.get(1) {
+            out.insert(c)
+        }
+    }
+    return out
+}
+
+/// The providers the live host routes: its `provider_claim` accepts the `PROVIDER_` constant (see
+/// `accepted_claims`), and the server writes one of the provider's `PROVIDER_<NAME>_OP_` operations
+/// into a call. `@test` functions don't count. A claim decided through a table or a `match`, or an op
+/// held in a local first, isn't seen.
+pub fn routed_providers(names: List<String>, host_src: String, sources: List<String>) -> Set<String> {
+    let claim = method_body(without_tests(bare_code(host_src)), "impl HostV1 for {LIVE_HOST} \{", "provider_claim") else die("check_plugin_guides: no `provider_claim` in `impl HostV1 for {LIVE_HOST}` in {HOST_MODULE}")
+    let accepted = accepted_claims(claim)
+    var sent = Set<String>()
+    for src in sources {
+        for op in serialized_ops(without_tests(bare_code(src.copy()))) {
+            sent.insert(op.copy())
+        }
+    }
+    var out = Set<String>()
+    for n in names {
+        let constant = "PROVIDER_{upper(n.copy())}"
+        if not accepted.contains(constant.copy()) {
+            continue
+        }
+        let op = "{constant}_OP_"
+        for s in sent {
+            if s.starts_with(op.copy()) {
+                out.insert(n.copy())
+            }
+        }
+    }
+    return out
+}
+
+// The server's own sources: src/ without the generated ABI module and the tests.
+fn server_sources(repo: String) -> List<String> {
+    var out: List<String> = []
+    let src = path.join(repo.copy(), "src")
+    let entries = match walk(src.copy()) {
+        ok(e) => e,
+        err(e) => die("check_plugin_guides: walking {src}: {e}"),
+    }
+    for e in entries {
+        let rel = e.path.replace("\\", "/")
+        if not rel.ends_with(".calx") or rel.contains("/src/test/") or rel.ends_with("/{ABI_MODULE}") {
+            continue
+        }
+        out.push(read_or_die(e.path.copy()))
+    }
+    return out
+}
+
+fn working(repo: String, schema: Schema) -> Working {
+    let abi = read_or_die(path.join(repo.copy(), ABI_MODULE))
+    let host = read_or_die(path.join(repo.copy(), HOST_MODULE))
+    let sources = server_sources(repo)
+    return Working {
+        functions: working_functions(schema.copy(), abi, host.copy()),
+        events: fired_events(schema.events.copy(), sources.copy()),
+        providers: routed_providers(schema.providers.copy(), host, sources),
+    }
+}
+
+// --- the uncovered list ----------------------------------------------------------------------------
+
+// The items still waiting for a page, as "kind name" lines; `#` starts a comment.
+fn read_todo(text: String) -> List<(Kind, String)> ! String {
+    var out: List<(Kind, String)> = []
+    var n: usize = 0
+    for raw in text.lines() {
+        n += 1
+        let t = raw.split("#")[0].trim().copy()
+        if t.is_empty() {
+            continue
+        }
+        let parts = t.split(" ")
+        if parts.len() != 2 {
+            fail "{TODO}:{n}: write \"<function|event|provider> <name>\", not \"{t}\""
+        }
+        let kind = match parts[0].copy() {
+            "function" => Kind.Function,
+            "event" => Kind.Event,
+            "provider" => Kind.Provider,
+            _ => fail "{TODO}:{n}: \"{parts[0]}\" isn't function, event or provider",
+        }
+        out.push((kind, parts[1].copy()))
+    }
+    return out
+}
+
+// --- examples --------------------------------------------------------------------------------------
+
+/// The examples `--examples` compiles: the Calx blocks that declare a `@plugin`.
+pub fn plugin_examples(text: String) -> List<String> {
+    var out: List<String> = []
+    for b in calx_blocks(text) {
+        if b.contains("@plugin(") {
+            out.push(b.copy())
+        }
+    }
+    return out
+}
+
+/// What compiling the examples found: the errors, and how many compiled and were left out.
+struct Compiled {
+    errors: List<String>
+    compiled: usize
+    skipped: usize
+}
+
+// Compiles each English page's plugin examples as a package of its own against plugins/sdk.
+fn compile_examples(repo: String, pages: List<String>) -> Compiled {
+    let calx = find_calx()
+    let base = match temp_dir() {
+        ok(d) => d,
+        err(e) => die("check_plugin_guides: making a temporary directory: {e}"),
+    }
+    let sdk = path.join(repo.copy(), SDK).replace("\\", "/")
+    let manifest = "[package]\nname = \"example\"\nversion = \"0.1.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[dependencies]\ncalcite = \{ path = \"{sdk}\" \}\n"
+    var out = Compiled { errors: [], compiled: 0, skipped: 0 }
+    for page in pages {
+        let text = read_or_die(path.join(repo.copy(), page.copy()))
+        out.skipped += calx_blocks(text.copy()).len() - plugin_examples(text.copy()).len()
+        var n: usize = 0
+        for example in plugin_examples(text) {
+            n += 1
+            let dir = path.join(base.copy(), "{page.replace("/", "_").replace(".", "_")}_{n}")
+            if let err(e) = make_dir_all(dir.copy()) {
+                die("check_plugin_guides: making {dir}: {e}")
+            }
+            if let err(e) = write_text(path.join(dir.copy(), "calx.toml"), manifest.copy()) {
+                die("check_plugin_guides: writing {dir}/calx.toml: {e}")
+            }
+            if let err(e) = write_text(path.join(dir.copy(), "example.calx"), example) {
+                die("check_plugin_guides: writing {dir}/example.calx: {e}")
+            }
+            let r = match Command.new(calx.copy()).args(["check", "--plugin", "example.calx"]).dir(dir.copy()).output() {
+                ok(o) => o,
+                err(e) => die("check_plugin_guides: running {calx}: {e}"),
+            }
+            if r.status.success() {
+                out.compiled += 1
+            } else {
+                out.errors.push("{page}: Calx example {n} doesn't compile:\n{r.text()}{r.error_text()}")
+            }
+        }
+    }
+    if let err(e) = remove_dir_all(base.copy()) {
+        eprintln("check_plugin_guides: couldn't remove {base}: {e}")
+    }
+    return out
+}
+
+// --- the whole check -------------------------------------------------------------------------------
+
+/// What one language's pages cover.
+struct Coverage {
+    language: String
+    named: [Set<String>; 3]
+}
+
+struct Report {
+    errors: List<String>
+    coverage: List<Coverage>
+    schema: Schema
+    working: Working
+    pages: List<String>
+}
+
+fn localized(page: String, locale: str) -> String {
+    return "docs/i18n/{locale}/{page}"
+}
+
+fn check_repo(repo: String) -> Report {
+    var errors: List<String> = []
+    let schema = parse_schema(read_or_die(path.join(repo.copy(), SCHEMA)))
+    let works = working(repo.copy(), schema.copy())
+    let pages = guide_pages(read_or_die(path.join(repo.copy(), INDEX)))
+    var coverage: List<Coverage> = []
+    var english: Map<String, PageNames> = Map<String, PageNames>()
+    var en = Coverage { language: String("en"), named: [Set<String>(), Set<String>(), Set<String>()] }
+    for page in pages {
+        let file = path.join(repo.copy(), page.copy())
+        if not is_file(file.copy()) {
+            errors.push("{INDEX} lists {page}, which doesn't exist")
+            continue
+        }
+        let text = read_or_die(file)
+        let names = read_page(text.copy(), schema.copy(), "en")
+        for e in check_status(page.copy(), names.copy(), works.copy()) {
+            errors.push(e.copy())
+        }
+        for e in dead_links(repo.copy(), page.copy(), text) {
+            errors.push(e.copy())
+        }
+        for k in kinds() {
+            for n in names.named[k.index()] {
+                en.named[k.index()].insert(n.copy())
+            }
+        }
+        english.insert(page.copy(), names)
+    }
+    coverage.push(en)
+    for loc in LOCALES {
+        var c = Coverage { language: String(loc), named: [Set<String>(), Set<String>(), Set<String>()] }
+        for page in pages {
+            let rel = localized(page.copy(), loc)
+            let file = path.join(repo.copy(), rel.copy())
+            if not is_file(file.copy()) {
+                errors.push("{page} has no translation at {rel}")
+                continue
+            }
+            let text = read_or_die(file)
+            let names = read_page(text.copy(), schema.copy(), loc)
+            if let e = english.find(page.copy()) {
+                for problem in check_translated_status(rel.copy(), loc, e.copy(), names.copy()) {
+                    errors.push(problem.copy())
+                }
+                if names.examples != e.examples {
+                    errors.push("{rel}: its Calx examples differ from {page}'s; keep code blocks as they are in English")
+                }
+            }
+            for problem in dead_links(repo.copy(), rel.copy(), text) {
+                errors.push(problem.copy())
+            }
+            for k in kinds() {
+                for n in names.named[k.index()] {
+                    c.named[k.index()].insert(n.copy())
+                }
+            }
+        }
+        coverage.push(c)
+    }
+
+    let todo_path = path.join(repo.copy(), TODO)
+    var todo: List<(Kind, String)> = []
+    if is_file(todo_path.copy()) {
+        todo = match read_todo(read_or_die(todo_path)) {
+            ok(t) => t,
+            err(e) => {
+                errors.push(e)
+                []
+            },
+        }
+    }
+    for (k, n) in todo.copy() {
+        if not schema.has(k, n.copy()) {
+            errors.push("{TODO}: the schema has no {k.word()} {n}")
+            continue
+        }
+        var everywhere = true
+        for c in coverage {
+            if not c.named[k.index()].contains(n.copy()) {
+                everywhere = false
+            }
+        }
+        if everywhere {
+            errors.push("{TODO}: every language's guide names the {k.word()} {n} now; take it off the list")
+        }
+    }
+    for c in coverage {
+        for k in kinds() {
+            var missing: List<String> = []
+            for n in schema.names(k) {
+                if not c.named[k.index()].contains(n.copy()) and not todo.contains((k, n.copy())) {
+                    missing.push(n.copy())
+                }
+            }
+            if not missing.is_empty() {
+                errors.push("{c.language}: no guide page names the {k.plural()} {quoted(k, missing)}")
+            }
+        }
+    }
+    return Report { errors: errors, coverage: coverage, schema: schema, working: works, pages: pages }
+}
+
+fn coverage_line(c: Coverage, schema: Schema) -> String {
+    var parts: List<String> = []
+    for k in kinds() {
+        parts.push("{k.plural()} named {c.named[k.index()].len()}/{schema.names(k).len()}")
+    }
+    return "{c.language}: {parts.join(", ")}"
+}
+
+fn missing_lines(c: Coverage, schema: Schema) -> List<String> {
+    var out: List<String> = []
+    for k in kinds() {
+        var missing: List<String> = []
+        for n in schema.names(k) {
+            if not c.named[k.index()].contains(n.copy()) {
+                missing.push(n.copy())
+            }
+        }
+        if not missing.is_empty() {
+            out.push("  {c.language} {k.plural()} not named: {missing.join(" ")}")
+        }
+    }
+    return out
+}
+
+fn status_lines(schema: Schema, w: Working) -> List<String> {
+    var out: List<String> = []
+    for k in kinds() {
+        var broken: List<String> = []
+        var count: usize = 0
+        for n in schema.names(k) {
+            if w.has(k, n.copy()) {
+                count += 1
+            } else {
+                broken.push(n.copy())
+            }
+        }
+        out.push("{k.plural()} working {count}/{schema.names(k).len()}; not yet: {broken.join(" ")}")
+    }
+    out.push(String(LIMITS))
+    return out
+}
+
+const LIMITS: str = "working means: a function the live host implements, an event constant passed straight to a dispatch call, a provider provider_claim accepts and whose op the server passes to a call. A constant behind a local alias, a table or a match isn't seen and reads as not working."
+
+fn write_summary(summary_path: String, r: Report, examples: String?) {
+    var md = String()
+    if r.errors.is_empty() {
+        md.push_str("### Plugin guide name coverage passed\n\n")
+    } else {
+        md.push_str("### Plugin guide name coverage failed\n\n")
+        for e in r.errors {
+            md.push_str("- {e.split("\n")[0]}\n")
+        }
+        md.push('\n')
+    }
+    for c in r.coverage {
+        md.push_str("- {coverage_line(c.copy(), r.schema.copy())}\n")
+    }
+    if let line = examples {
+        md.push_str("- {line}\n")
+    }
+    if let err(e) = write_text(summary_path.copy(), md) {
+        die("check_plugin_guides: writing summary {summary_path}: {e}")
+    }
+}
+
+/// Checks the plugin guide names every calcite_v1 function, event and provider in every language,
+/// with status lines that match the code.
+@cli(name: "check_plugin_guides")
+struct Args {
+    /// Print what each language's guide doesn't name yet.
+    list: bool
+    /// Print which functions, events and providers the code serves today, as far as the checker can
+    /// see: a constant behind a local alias, a table or a match reads as not working.
+    status: bool
+    /// Also compile each English page's Calx examples that declare a `@plugin`.
+    examples: bool
+    /// Optional path to append a Markdown summary to (e.g. $GITHUB_STEP_SUMMARY).
+    summary: String?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let repo = root()
+    var r = check_repo(repo.copy())
+    if args.status {
+        for line in status_lines(r.schema.copy(), r.working.copy()) {
+            println(line)
+        }
+    }
+    for c in r.coverage {
+        println(coverage_line(c.copy(), r.schema.copy()))
+        if args.list {
+            for line in missing_lines(c.copy(), r.schema.copy()) {
+                println(line)
+            }
+        }
+    }
+    var examples: String? = none
+    if args.examples {
+        let compiled = compile_examples(repo, r.pages.copy())
+        for e in compiled.errors {
+            r.errors.push(e.copy())
+        }
+        let line = "examples: {compiled.compiled} compiled, {compiled.errors.len()} failed, {compiled.skipped} without a @plugin left out"
+        println(line.copy())
+        examples = some(line)
+    }
+    if let sp = args.summary {
+        write_summary(sp, r.copy(), examples)
+    }
+    if r.errors.is_empty() {
+        println("Plugin guide name coverage check passed.")
+        return
+    }
+    eprintln("Plugin guide name coverage check failed ({r.errors.len()} issue(s)):")
+    for e in r.errors {
+        eprintln("  - {e}")
+    }
+    exit(1)
+}
+
+// --- tests -----------------------------------------------------------------------------------------
+
+fn test_schema() -> Schema {
+    return Schema {
+        functions: [String("player_kick"), String("player_name"), String("log")],
+        events: [String("player_kick"), String("player_join")],
+        providers: [String("worldgen"), String("loot")],
+    }
+}
+
+@test
+fn names_need_code_and_quotes_tell_events_apart() {
+    let page = String(#"
+Prose naming player_name doesn't count, and neither does "player_join".
+
+Call `ctx.player_kick(p)` from an `@on("player_kick")` handler.
+
+```calx
+@override("worldgen", target: "")
+fn f(ctx: RegionCtx) { try kit.log(ctx, 2, String("hi")) }
+```
+"#)
+    let names = read_page(page, test_schema(), "en")
+    assert(sorted(names.named[0].copy()) == [String("log"), String("player_kick")], "functions: {sorted(names.named[0].copy()).join(" ")}")
+    assert(sorted(names.named[1].copy()) == [String("player_kick")], "events: {sorted(names.named[1].copy()).join(" ")}")
+    assert(sorted(names.named[2].copy()) == [String("worldgen")], "providers: {sorted(names.named[2].copy()).join(" ")}")
+    assert(names.examples.len() == 1 and names.examples[0].contains("@override"), "examples: {names.examples.len()}")
+}
+
+@test
+fn status_lines_must_match_the_code() {
+    let w = Working {
+        functions: set_of([String("player_name"), String("log")]),
+        events: set_of([String("player_join")]),
+        providers: Set<String>(),
+    }
+    let good = String(#"
+Use `player_name` and `player_kick`, and `@on("player_join")` or `@on("player_kick")`.
+
+Not in the host yet: `player_kick`.
+
+Fired today: `"player_join"`.
+"#)
+    let errs = check_status(String("good.md"), read_page(good, test_schema(), "en"), w.copy())
+    assert(errs.is_empty(), "good page: {errs.join(" | ")}")
+
+    let missing = String("Use `player_kick` and `\"loot\"`.\n")
+    let errs2 = check_status(String("missing.md"), read_page(missing, test_schema(), "en"), w.copy())
+    assert(errs2.len() == 2, "missing lines: {errs2.join(" | ")}")
+    assert(errs2[0].contains("Not in the host yet:") and errs2[1].contains("Not routed yet:"), "got: {errs2.join(" | ")}")
+
+    let stale = String("Use `player_name`.\n\nNot in the host yet: `player_name`.\n")
+    let errs3 = check_status(String("stale.md"), read_page(stale, test_schema(), "en"), w)
+    assert(errs3.len() == 1 and errs3[0].contains("remove the line"), "got: {errs3.join(" | ")}")
+}
+
+@test
+fn translations_keep_the_status_items() {
+    let en = read_page(String("Use `player_kick`.\n\nNot in the host yet: `player_kick`.\n"), test_schema(), "en")
+    let good = read_page(String("`player_kick` を使います。\n\nまだホストにないもの：`player_kick`。\n"), test_schema(), "ja")
+    assert(check_translated_status(String("ja.md"), "ja", en.copy(), good).is_empty(), "translated line found")
+    let bad = read_page(String("Usa `player_kick` y `player_name`.\n"), test_schema(), "es")
+    assert(check_translated_status(String("es.md"), "es", en.copy(), bad).len() == 1, "missing translated line")
+    let wrong = read_page(String("Aún no están en el host: `player_name`.\n"), test_schema(), "es")
+    let errs = check_translated_status(String("es.md"), "es", en, wrong)
+    assert(errs.len() == 1 and errs[0].contains("should list"), "got: {errs.join(" | ")}")
+}
+
+@test
+fn a_table_row_is_not_a_translated_status_line() {
+    // The row names the same items as the status line; without the marker it doesn't count.
+    let en = read_page(String("| `provider_claim` | `\"worldgen\"` |\n\nRouted today: `\"worldgen\"`.\n"), test_schema(), "en")
+    let only_row = read_page(String("| `provider_claim` | `\"worldgen\"` |\n"), test_schema(), "zh-CN")
+    let errs = check_translated_status(String("zh.md"), "zh-CN", en.copy(), only_row)
+    assert(errs.len() == 1 and errs[0].contains("当前已路由："), "got: {errs.join(" | ")}")
+    let with_line = read_page(String("| `provider_claim` | `\"worldgen\"` |\n\n当前已路由：`\"worldgen\"`。\n"), test_schema(), "zh-CN")
+    assert(check_translated_status(String("zh.md"), "zh-CN", en, with_line).is_empty(), "marked line found")
+}
+
+@test
+fn index_lists_the_guide_pages() {
+    let index = String(#"
+# Plugins
+
+## Pages
+
+1. [Events](../../docs/plugins/events.md)
+2. [Reference](../../docs/plugins/api/README.md)
+3. [Elsewhere](https://example.com/x.md)
+
+## Other
+
+1. [Not a page](../../docs/plugins/DESIGN.md)
+"#)
+    let pages = guide_pages(index)
+    assert(pages == [String(INDEX), String("docs/plugins/events.md")], "pages: {pages.join(" ")}")
+}
+
+@test
+fn live_host_methods_decide_function_status() {
+    let abi = String("pub interface HostV1 \{\n    fn invocation(self) -> u32\n    fn log(mut self) -> i32 \{\n        return 0\n    \}\n    fn player_kick(mut self) -> i32 \{\n        return -4\n    \}\n\}\n")
+    let host = String("impl HostV1 for CoreHost \{\n    fn log(mut self) -> i32 \{\n        return 0\n    \}\n\}\n")
+    let w = working_functions(test_schema(), abi, host)
+    let got = sorted(w)
+    assert(got == [String("log"), String("player_name")], "working: {got.join(" ")}")
+}
+
+@test
+fn only_a_dispatch_fires_an_event() {
+    let names: List<String> = [String("player_kick"), String("player_join"), String("tick_start"), String("chunk_load"), String("block_break")]
+    let src = String(#"
+import plugin.abi_v1.{EVENT_PLAYER_KICK, EVENT_BLOCK_BREAK}
+
+// d.host.dispatch_event(EVENT_PLAYER_KICK, SCOPE_REGION, input)
+fn listening(self) -> bool {
+    let s = "dispatch_event(EVENT_PLAYER_KICK, 0, x)"
+    return self.plugins_listen(EVENT_PLAYER_KICK) or self.host.listens(EVENT_BLOCK_BREAK) or event == EVENT_PLAYER_KICK
+}
+
+fn tick(mut self) {
+    _ = d.host.dispatch_event(EVENT_TICK_START, SCOPE_GLOBAL, input)
+}
+
+fn message(host: mut PluginHost, event: u32, player: u64) -> bool {
+    return host.dispatch_fields(event, SCOPE_REGION, input).cancelled
+}
+
+impl Server {
+    fn closing(mut self, con: mut Connection, event: u32) {
+        _ = message(mut self.host, event, con.player)
+    }
+
+    fn join(mut self, con: mut Connection) {
+        self.closing(mut con, EVENT_PLAYER_JOIN)
+    }
+}
+
+fn scoped(scope: u32) {
+    _ = host.dispatch_event(EVENT_TICK_START, scope, input)
+}
+
+fn wrong(mut self) {
+    scoped(EVENT_CHUNK_LOAD)
+}
+"#)
+    let got = sorted(fired_events(names, [src]))
+    assert(got == [String("player_join"), String("tick_start")], "fired: {got.join(" ")}")
+}
+
+@test
+fn the_loaders_dispatcher_fires_events_and_tests_dont() {
+    // The block break dispatch from PR #205's loader, which calls the common dispatcher directly.
+    let names: List<String> = [String("block_break"), String("chunk_load"), String("player_quit")]
+    let loader = String(#"
+impl PluginHost {
+    pub fn dispatch_event(mut self, event: u32, scope: u32, input: List<u8>) -> bool {
+        return self.dispatch_fields(event, scope, input).cancelled
+    }
+
+    pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>) -> EventOutcome {
+        return self.dispatch(event, scope, input, none)
+    }
+
+    pub fn dispatch_break(mut self, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+        let frame = Shared(Tag.Compound(fields))
+        var input = List<u8>()
+        if let err(_) = frame.value.write_any(mut input) { return EventOutcome() }
+        return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame))
+    }
+
+    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?) -> EventOutcome {
+        var outcome = EventOutcome()
+        return outcome
+    }
+}
+
+@test
+fn chunk_load_reaches_handlers() {
+    var host = PluginHost()
+    _ = host.dispatch_event(EVENT_CHUNK_LOAD, SCOPE_REGION, List<u8>())
+}
+
+@test
+fn one_line() { _ = host.dispatch_fields(EVENT_PLAYER_QUIT, SCOPE_REGION, List<u8>()) }
+"#)
+    let got = sorted(fired_events(names, [loader]))
+    assert(got == [String("block_break")], "fired: {got.join(" ")}")
+}
+
+@test
+fn a_refused_claim_or_a_compared_op_isnt_routed() {
+    let names: List<String> = [String("permissions"), String("loot"), String("view")]
+    let host = String(#"
+impl HostV1 for CoreHost {
+    fn provider_claim(mut self, ctx: CtxToken, provider: u32) -> i32 {
+        if provider == PROVIDER_LOOT { return STATUS_UNSUPPORTED }
+        if provider != PROVIDER_PERMISSIONS and provider != PROVIDER_VIEW { return STATUS_UNSUPPORTED }
+        return STATUS_OK
+    }
+}
+"#)
+    let loader = String(#"
+fn loot(op: u32, input: mut List<u8>) {
+    if op == PROVIDER_LOOT_OP_ROLL { return }
+    put_u32_le(mut input, PROVIDER_PERMISSIONS_OP_CHECK)
+}
+
+@test
+fn view_answers() {
+    var input = List<u8>()
+    put_u32_le(mut input, PROVIDER_VIEW_OP_CHUNK)
+}
+"#)
+    let got = sorted(routed_providers(names, host, [loader]))
+    assert(got == [String("permissions")], "routed: {got.join(" ")}")
+}
+
+@test
+fn a_status_marker_in_a_fence_doesnt_count() {
+    let en = read_page(String("Use `@on(\"player_join\")`.\n\nFired today: `\"player_join\"`.\n"), test_schema(), "en")
+    let in_code = read_page(String("Usa `@on(\"player_join\")`.\n\n```text\nSe disparan hoy: `\"player_join\"`.\n```\n"), test_schema(), "es")
+    assert(in_code.status.is_empty(), "a fenced marker counted")
+    let errs = check_translated_status(String("es.md"), "es", en.copy(), in_code)
+    assert(errs.len() == 1 and errs[0].contains("Se disparan hoy:"), "got: {errs.join(" | ")}")
+    let prose = read_page(String("Usa `@on(\"player_join\")`.\n\nSe disparan hoy: `\"player_join\"`.\n"), test_schema(), "es")
+    assert(check_translated_status(String("es.md"), "es", en, prose).is_empty(), "prose marker found")
+}
+
+@test
+fn a_routed_provider_is_accepted_and_called() {
+    let names: List<String> = [String("permissions"), String("worldgen"), String("loot"), String("view")]
+    let host = String(#"
+impl HostV1 for CoreHost {
+    fn provider_claim(mut self, ctx: CtxToken, provider: u32) -> i32 {
+        // PROVIDER_LOOT is next.
+        let worldgen = provider == PROVIDER_WORLDGEN
+        if provider != PROVIDER_PERMISSIONS and provider != PROVIDER_VIEW and not worldgen { return STATUS_UNSUPPORTED }
+        return STATUS_OK
+    }
+}
+"#)
+    let loader = String(#"
+import plugin.abi_v1.{PROVIDER_VIEW_OP_CHUNK, PROVIDER_LOOT_OP_ROLL}
+
+fn check(input: mut List<u8>) {
+    put_u32_le(mut input, PROVIDER_PERMISSIONS_OP_CHECK)
+    // put_u32_le(mut input, PROVIDER_VIEW_OP_CHUNK)
+}
+
+fn stage(input: mut List<u8>) {
+    put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
+    put_u32_le(mut input, PROVIDER_LOOT_OP_ROLL)
+}
+"#)
+    let got = sorted(routed_providers(names, host, [loader]))
+    assert(got == [String("permissions"), String("worldgen")], "routed: {got.join(" ")}")
+}
+
+@test
+fn translated_pages_link_files_that_exist() {
+    let repo = under(String("."))
+    let page = String("docs/i18n/zh-CN/docs/plugins/events.md")
+    let text = String("见[参考](api/events.md)和[`x`](providers.md)。`[不是](链接.md)`\n\n```\n[代码](nope.md)\n```\n参考：[事件](../../../../../docs/plugins/api/events.md)。\n")
+    let errs = dead_links(repo, page, text)
+    assert(errs.len() == 1, "dead: {errs.join(" | ")}")
+    assert(errs[0].contains(":1:") and errs[0].contains("`../../../../../docs/plugins/api/events.md`"), "got: {errs[0]}")
+}
+
+@test
+fn only_plugins_are_compiled() {
+    let page = String("```calx\n@plugin(id: \"a\")\npub struct A \{\}\n```\n\n```calx\nlet x = 1\n```\n\n```toml\n[plugins.a]\n```\n")
+    assert(calx_blocks(page.copy()).len() == 2, "calx blocks")
+    let got = plugin_examples(page)
+    assert(got.len() == 1 and got[0].starts_with("@plugin("), "plugin examples: {got.len()}")
+}
+
+@test
+fn repo_guides_pass() {
+    let r = check_repo(under(String(".")))
+    assert(r.errors.is_empty(), "plugin guide errors: {r.errors.join(" | ")}")
+}
+
+fn set_of(items: List<String>) -> Set<String> {
+    var out = Set<String>()
+    for i in items {
+        out.insert(i.copy())
+    }
+    return out
+}

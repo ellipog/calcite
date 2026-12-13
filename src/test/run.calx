@@ -19,6 +19,7 @@ module src.test.run
 //                            [--only-file PATH] [TEST ...]
 
 import std.cli.{cli}
+import std.env.{variable}
 import std.fs.{glob, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write_text}
 import std.io.{flush}
 import std.path
@@ -26,6 +27,7 @@ import std.process.{Command, Output, exit, processors}
 import std.regex.{Regex}
 import std.thread.{Task}
 import std.time.{Instant}
+import tools.clx585.{config_from_env, run_command_with_retry}
 import tools.repo.{die, exe, find_calx, platform, root, under}
 
 // Estimated runtime weight so the slowest tests start first and shards stay balanced.
@@ -137,21 +139,49 @@ fn output_of(c: Command, what: String) -> Output {
     }
 }
 
+// Temporary CLX-585 CI workaround (remove once CLX-585 is fixed upstream):
+// Nested `calx` invocations inside doc examples, standalone test fallbacks, and plugin-fixture
+// tests bypass `build_calx`'s retry handler, so give them an isolated `CALX_CACHE` under
+// `$RUNNER_TEMP` when CI retry mode is enabled.
+fn isolated_sub_cache() -> String? {
+    if (variable("CALCITE_CLX585_RETRY") ?? String()) != "1" {
+        return none
+    }
+    let rtmp = variable("RUNNER_TEMP") else return none
+    if rtmp.is_empty() or rtmp != rtmp.trim() {
+        return none
+    }
+    return some(path.join(rtmp, "clx585-sub-cache"))
+}
+
+fn with_sub_cache(cmd: own Command) -> Command {
+    if let dir = isolated_sub_cache() {
+        return cmd.env(String("CALX_CACHE"), dir)
+    }
+    return cmd
+}
+
 fn run_calx(calx: String, rel: String, release: bool) -> Output {
-    let c = Command.new(calx.copy()).arg("run").args(mode_args(release)).arg(rel.copy()).dir(root()).timeout(420000)
+    let c = with_sub_cache(Command.new(calx.copy()).arg("run").args(mode_args(release)).arg(rel.copy()).dir(root()).timeout(420000))
     return output_of(c, "calx run {rel}")
 }
 
 fn build_calx(calx: String, rel: String, release: bool, target: String, timings: bool) -> Output {
-    var c = Command.new(calx.copy()).arg("build")
+    var cmd_args: List<String> = [String("build")]
     if release {
-        c = c.arg("--release")
+        cmd_args.push(String("--release"))
     }
     if timings {
-        c = c.arg("--timings")
+        cmd_args.push(String("--timings"))
     }
-    c = c.args([rel.copy(), "-o", target.copy()]).dir(root())
-    return output_of(c, "calx build {rel}")
+    cmd_args.push(rel.copy())
+    cmd_args.push(String("-o"))
+    cmd_args.push(target.copy())
+    // Temporary CLX-585 CI workaround (remove once CLX-585 is fixed upstream).
+    return match run_command_with_retry(config_from_env(), "calx build {rel}", calx, cmd_args, root(), none) {
+        ok(o) => o,
+        err(e) => die("run: {e}"),
+    }
 }
 
 /// Whether a test passed: it exited with 0, and its last line is `ok`.
@@ -216,7 +246,7 @@ impl Task for TestWorker {
                 for it in t.items {
                     stems.push(it.stem.copy())
                 }
-                let r = output_of(Command.new(t.suite_bin.copy()).args(stems).dir(root()).timeout(540000), "{t.suite_bin} batch")
+                let r = output_of(with_sub_cache(Command.new(t.suite_bin.copy()).args(stems).dir(root()).timeout(540000)), "{t.suite_bin} batch")
                 if r.status.success() {
                     let lines = r.text().lines()
                     var times = Map<String, f64>()
@@ -255,7 +285,7 @@ impl Task for TestWorker {
                 var res: List<TaskDone> = []
                 for it in t.items {
                     let began = unsafe { Instant.now() }
-                    let one = output_of(Command.new(t.suite_bin.copy()).arg(it.stem.copy()).dir(root()).timeout(420000), "{t.suite_bin} {it.stem}")
+                    let one = output_of(with_sub_cache(Command.new(t.suite_bin.copy()).arg(it.stem.copy()).dir(root()).timeout(420000)), "{t.suite_bin} {it.stem}")
                     let seconds = unsafe { Instant.now() }.secs_since(began)
                     res.push(TaskDone { label: it.label.copy(), release: t.release, ok: passed(one), out: one, seconds: seconds })
                 }
@@ -265,7 +295,7 @@ impl Task for TestWorker {
             let it = t.items[0].copy()
             let began = unsafe { Instant.now() }
             let r = if not t.suite_bin.is_empty() {
-                output_of(Command.new(t.suite_bin.copy()).arg(it.stem.copy()).dir(root()).timeout(420000), "{t.suite_bin} {it.stem}")
+                output_of(with_sub_cache(Command.new(t.suite_bin.copy()).arg(it.stem.copy()).dir(root()).timeout(420000)), "{t.suite_bin} {it.stem}")
             } else {
                 run_calx(self.calx.copy(), it.rel.copy(), t.release)
             }
