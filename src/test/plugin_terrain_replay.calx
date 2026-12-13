@@ -14,7 +14,7 @@ import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT, Loaded}
 import server.level.{Level}
-import server.link.{Input, Link}
+import server.link.{AdoptionStep, Input, Link, StreamOutcome}
 import server.log.{Entry}
 import server.play.{block_states}
 import std.fs.{copy_dir_all, make_dir_all, write_text}
@@ -1208,19 +1208,32 @@ fn tags() {
     let (_, second, _) = plain.starts_answers()
     assert(second.len() == 1 and second[0].0 == 1, "the next tick lost its POIs")
 
-    // Hot restart owns the payloads. Only their lookahead roles matter here.
-    for tag in [53u8, 54u8, 55u8, 57u8] {
-        var probe = Link.record(Net.new()!)
-        var stream = probe.take_log()
-        let offset = stream.len()
-        _ = probe.plugin_io([])
-        probe.saved_pois_read(0, [])
-        _ = take(mut probe, mut stream)
-        stream[offset] = tag
-        var look = replayed(stream)
-        let (_, after, _) = look.starts_answers()
-        assert(after.is_empty() == (tag != 54), "wrong lookahead at tag {tag}")
-    }
+    // Look past the stream outcome, but not the adoption, terrain or release.
+    var probe = Link.record(Net.new()!)
+    var stream = probe.take_log()
+    probe.adoption(AdoptionStep.Check)
+    assert(take(mut probe, mut stream) == 53u8, "adoption moved from tag 53")
+    probe.adopted(StreamOutcome.Rejected("busy"))
+    assert(take(mut probe, mut stream) == 54u8, "stream outcome moved from tag 54")
+    probe.saved_pois_read(0, [])
+    probe.terrain(1, ChunkPos { x: 3, z: -4 }, record.copy())
+    probe.saved_pois_read(1, [])
+    probe.refs_dropped(1, ChunkPos { x: 3, z: -4 })
+    probe.saved_pois_read(2, [])
+    _ = take(mut probe, mut stream)
+    var look = replayed(stream)
+    let (_, prior, _) = look.starts_answers()
+    assert(prior.is_empty(), "lookahead crossed adoption")
+    let Input.Adoption(AdoptionStep.Check) = look.next_input()! else panic("missing adoption")
+    let (_, adopted, _) = look.starts_answers()
+    assert(adopted.len() == 1 and adopted[0].0 == 0, "lookahead lost the stream outcome boundary")
+    assert(look.replay_adopted() == some(StreamOutcome.Rejected("busy")), "lookahead consumed the stream outcome")
+    let Input.Terrain(1, _, _) = look.next_input()! else panic("missing terrain")
+    let (_, terrain_pois, _) = look.starts_answers()
+    assert(terrain_pois.len() == 1 and terrain_pois[0].0 == 1, "lookahead crossed the release")
+    let Input.RefsDropped(1, _) = look.next_input()! else panic("missing release")
+    let (_, last, _) = look.starts_answers()
+    assert(last.len() == 1 and last[0].0 == 2 and look.report().stopped == none, "lost POIs after release")
 
     // A draft's terrain record under its old tag, 53, is never read as terrain.
     var draft = Link.record(Net.new()!)

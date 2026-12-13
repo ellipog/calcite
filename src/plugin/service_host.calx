@@ -89,6 +89,8 @@ pub interface World {
 /// name. Entities and chunks aren't named to plugins yet, so their handles are stale.
 pub struct Snapshot {
     pub players: List<(u64, Uuid, i32)> = []
+    // Adopted connections still outside play are not visible to plugin calls.
+    pub configuring: List<u64> = []
     pub worlds: List<(u64, String)> = []
     pub region: u32 = 1
 }
@@ -181,6 +183,9 @@ pub struct Call {
     pub token: CtxToken
     pub plugin: String
     pub region: u32?
+    // Set for guarded loader calls (zero outside a player session).
+    guarded_player: u64? = none
+    staged: IoQueue? = none
     pub input: List<u8>
     pub output: List<u8>
     pub replies: List<(List<u8>, bool)>
@@ -200,6 +205,8 @@ pub struct ServiceHost {
     pub randoms: Randoms
     pub clock: Clock
     elapsed: i64 = 0
+    // Only the scheduler pauses during probation, not the game clock or caches.
+    task_origin: i64? = some(0)
     pub scheduler: Scheduler
     pub post: Post
     pub io: AsyncIo
@@ -303,7 +310,9 @@ impl ServiceHost {
             }
         }
         for slot in slots {
-            _ = self.calls.remove(slot)
+            if let call = self.calls.remove(slot) {
+                if let staged = call.staged { self.io.discard(staged) }
+            }
         }
     }
 
@@ -440,12 +449,12 @@ impl ServiceHost {
 
     /// Starts an invocation of `plugin` in `scope`, in region `region` for a region's, during its
     /// load if `load`, with `input`: the token to call it with.
-    pub fn begin(mut self, plugin: String, scope: u32, region: u32?, load: bool, input: List<u8>) -> CtxToken {
+    pub fn begin(mut self, plugin: String, scope: u32, region: u32?, load: bool, input: List<u8>, player: u64? = none) -> CtxToken {
         self.serial += 1
         let slot = self.next_slot
         self.next_slot += 1
         let token = CtxToken.make(scope, load, self.serial, slot)
-        self.calls.insert(slot, Call { token: token, plugin: plugin.copy(), region: region, input: input.copy(), output: [], replies: [], kept: none })
+        self.calls.insert(slot, Call { token: token, plugin: plugin.copy(), region: region, guarded_player: player, input: input.copy(), output: [], replies: [], kept: none })
         return token
     }
 
@@ -466,6 +475,14 @@ impl ServiceHost {
             return none
         }
         if success {
+            if let staged = call.staged.take() {
+                if let r = call.region {
+                    self.queues[r].commit(staged)
+                } else {
+                    var direct = staged
+                    self.io.adopt(mut direct)
+                }
+            }
             if let writes = call.writes.take() {
                 if let r = call.region {
                     if not self.pending.contains(r) { self.pending.insert(r, Pending.new()) }
@@ -484,6 +501,9 @@ impl ServiceHost {
                 }
                 self.plugins[call.plugin].config = config
             }
+        }
+        if not success {
+            if let staged = call.staged { self.io.discard(staged) }
         }
         if token.in_load() {
             if let p = mut self.plugins.find(call.plugin) {
@@ -504,7 +524,27 @@ impl ServiceHost {
 
     /// The tick tasks are scheduled from, as the last tick began.
     pub fn task_tick(self) -> i64 {
-        return self.elapsed
+        let origin = self.task_origin else return 0
+        return self.elapsed - origin
+    }
+
+    pub fn regional_serials(self) -> List<(u32, u32)> {
+        var saved = List<(u32, u32)>()
+        for (region, q) in self.queues {
+            if q.serial() != 0 { saved.push((region, q.serial())) }
+        }
+        return saved
+    }
+
+    pub fn inherit_work(mut self, global: u32, regions: List<(u32, u32)>, holding: bool) {
+        if holding { self.task_origin = none }
+        self.io.inherit(global, holding)
+        for (region, serial) in regions { self.queues.insert(region, IoQueue.new(region, serial)) }
+    }
+
+    pub fn release_work(mut self) {
+        self.task_origin = some(if self.elapsed > 0 { self.elapsed - 1 } else { 0 })
+        self.io.release()
     }
 
     // Packet callbacks can schedule work before the global phase extracts due tasks.
@@ -517,9 +557,14 @@ impl ServiceHost {
     }
 
     pub fn tick(mut self, tick: i64, now_ms: i64, game_time: i64? = none) -> List<Firing> {
+        return self.tick_for_play(tick, now_ms, game_time ?? tick, Map<Uuid, u64>())
+    }
+
+    pub fn tick_for_play(mut self, tick: i64, now_ms: i64, game_time: i64, awaiting_play: Map<Uuid, u64>) -> List<Firing> {
         self.store.collect()
-        self.start_tick(tick, game_time ?? tick, now_ms)
-        return self.scheduler.due(tick)
+        self.start_tick(tick, game_time, now_ms)
+        if self.task_origin == none { return [] }
+        return self.scheduler.due_for_play(self.task_tick(), awaiting_play)
     }
 
     /// The tick's cut: the async completions since the last, through `tape`, the input log.
@@ -952,7 +997,8 @@ impl HostV1 for ServiceHost {
         }
         let plugin = self.plugin_of(ctx)
         let region = self.region_of(ctx)
-        let (status, id) = self.scheduler.stage(mut self.calls[ctx.slot()].tasks, plugin, follows, self.elapsed, delay, period, callback, captures, region)
+        let now = self.task_tick()
+        let (status, id) = self.scheduler.stage(mut self.calls[ctx.slot()].tasks, plugin, follows, now, delay, period, callback, captures, region)
         if status != STATUS_OK {
             return status
         }
@@ -1078,12 +1124,28 @@ impl HostV1 for ServiceHost {
     fn async_send(mut self, ctx: CtxToken, op: AbiHandle, data: List<u8>) -> i32 {
         let plugin = self.plugin_of(ctx)
         var q = self.queue_for(ctx)
-        let status = self.io.send(mut q, plugin, op.raw, data)
+        // During probation a guarded region can also send on a socket an
+        // earlier call committed to its queue, before the barrier adopts it.
+        var prior: i32? = none
+        if self.task_origin == none {
+            if let r = self.region_of(ctx) {
+                if let parent = self.queues.find(r) {
+                    prior = some(parent.staged_status(op.raw, self.io.owned(plugin, op.raw), some(plugin.copy())))
+                }
+            }
+        }
+        let status = self.io.send(mut q, plugin, op.raw, data, prior)
         self.put_queue(ctx, q)
         return status
     }
 
     fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
+        if let call = self.calls.find(ctx.slot()) {
+            if let q = call.staged {
+                let status = q.staged_status(op.raw, STATUS_OK)
+                if status != STATUS_OK { return status }
+            }
+        }
         return self.io.result(self.plugin_of(ctx), op.raw, mut out)
     }
 
@@ -1097,16 +1159,30 @@ impl HostV1 for ServiceHost {
 }
 
 impl ServiceHost {
-    // The I/O queue of the region `ctx` runs in, taken out to use, or `none` for the global phase.
+    // Native invocations cannot send to the driver's queue from the plugin heap.
+    // Stage until the guard returns, then start global work or commit to the region.
     fn queue_for(mut self, ctx: CtxToken) -> IoQueue? {
-        let r = self.region_of(ctx) else return none
+        let region = self.region_of(ctx)
+        if not self.calls.contains(ctx.slot()) { return none }
+        if let player = self.calls[ctx.slot()].guarded_player {
+            let staged = self.calls[ctx.slot()].staged.take()
+            let r = region else return some(staged ?? IoQueue.global_call())
+            if not self.queues.contains(r) { self.queues.insert(r, IoQueue.new(r)) }
+            var q = staged ?? IoQueue.new(r)
+            q.resume(self.queues[r], self.calls[ctx.slot()].plugin, player)
+            return some(q)
+        }
+        let r = region else return none
         return some(self.queues.remove(r) ?? IoQueue.new(r))
     }
 
     // Puts a region's queue back.
     fn put_queue(mut self, ctx: CtxToken, q: own IoQueue?) {
-        let r = self.region_of(ctx) else return
-        if let queue = q {
+        let queue = q else return
+        if self.calls[ctx.slot()].guarded_player != none {
+            if let r = self.region_of(ctx) { self.queues[r].reserve(queue) }
+            self.calls[ctx.slot()].staged = some(queue)
+        } else if let r = self.region_of(ctx) {
             self.queues.insert(r, queue)
         }
     }
