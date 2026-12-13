@@ -24,12 +24,14 @@ import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.region.{Compression}
 import storage.regions.{ChunkRead, RegionStorage, StartsScan, encode_tag}
-import test.plugin_terrain_jobs.{Builds, child_builds, in_child, provider, run_child}
+import test.plugin_terrain_jobs.{Builds, CUSTOM_PROVIDER, child_builds, custom_plugins, custom_world, in_child, provider, run_child}
 import test.refs_saved_staged.{decorated_text, references_text}
 import world.biome_palette.{BiomeContainer}
+import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates, Chunk, Section}
 import world.flat.{FlatWorld}
 import world.pos.{ChunkPos}
+import worldgen.flat_gen.{FlatGen}
 import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult}
 import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_terrain}
 
@@ -916,6 +918,49 @@ fn replays_as_recorded(world: World, dir: String, builds: Builds, rec: Recording
     p.shutdown()
 }
 
+fn custom_flat(world: World, host: PluginHost) -> World {
+    let (given, ctx) = custom_world(host, world.setup, world.regs)
+    var flat = given
+    flat.flat = some(FlatGen { layers: [1] })
+    return World { setup: flat, ctx: ctx, regs: world.regs.copy(), type_id: world.type_id }
+}
+
+// The same native writes as the decoration and region tests. A rejected
+// replacement must record vanilla, not the valid section written after it.
+fn custom_states(world: World, dir: String, builds: Builds, one: List<String>) {
+    custom_plugins("{dir}/custom")
+    let asks = row(0)
+    for (index, name, again) in [(0usize, "accepted", "accepted-back"), (2usize, "rejected", "rejected-back")] {
+        var live = open_host(world, dir, builds, "custom", name, one, 40, false)
+        let flat = custom_flat(world, live)
+        let hook = live.terrain_hook(index, 3, world.type_id, flat.setup.seed, -64, 384)!
+        let rec = record_waves(flat, mut live, some(hook), "{dir}/custom-{index}", 3, [asks.copy()], true, false)
+        let faults = live.plugins[0].guard.faults
+        live.shutdown()
+
+        var replay = open_host(world, dir, builds, "custom", again, one, 40, true)
+        let fresh = custom_flat(world, replay)
+        let ids = replay.replay_terrain(index, 3, world.type_id, fresh.setup.seed, -64, 384)
+        assert(ids == some(one.copy()), "custom replay did not select ridge")
+        let back = replay_log(fresh, rec.log, mut replay, ids, asks)
+        matches(rec, back, asks, name)
+        assert(replay.plugins[0].guard.faults == faults, "custom replay fault count differs")
+        replay.shutdown()
+        let center = back.chunks.find(key(0, 0)) else panic("missing custom chunk")
+        if index == 0 {
+            assert(faults == 0 and back.terrain.contains("0 0 ridge"), "custom terrain fell back")
+            assert(center.block(0, -62, 0) == STATE_COUNT and center.block(0, -63, 0) == 65535, "lost custom terrain")
+            rejects(replaced("ridge", 24, 65536, none), fresh.ctx.table, "wider than the terrain buffer")
+        } else {
+            assert(faults == 1 and back.seen.logs == ["log ridge writes -1 0"], "missing rejected terrain write: {back.seen.ticked}")
+            assert(back.terrain.contains("0 0 vanilla") and back.terrain.contains("8 0 ridge"), "wrong fallback: {back.terrain}")
+            for y in [-48, -63] {
+                assert(center.block(0, y, 0) == 0 and center.block(1, y, 0) == 0, "replayed a partial replacement at {y}")
+            }
+        }
+    }
+}
+
 fn exercise(dir: String, builds: Builds) {
     tags()
     let loaded = load_vanilla()!
@@ -944,6 +989,7 @@ fn exercise(dir: String, builds: Builds) {
     let both: List<String> = [String("ridge"), String("valley")]
     let nobody = List<String>()
 
+    custom_states(world, dir, builds, one)
     many_worlds(world, dir, builds, both)
 
     var limits = open_host(world, dir, builds, "two", "limits", both, 1, true)
@@ -1268,7 +1314,9 @@ pub fn main() {
         run_child("plugin_terrain_replay")
         return
     }
-    if let (dir, builds) = child_builds(provider_sources()) {
+    var sources = provider_sources()
+    sources.push(("ridge", String(CUSTOM_PROVIDER)))
+    if let (dir, builds) = child_builds(sources) {
         exercise(dir, builds)
     }
 }
