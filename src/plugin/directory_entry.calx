@@ -1,0 +1,155 @@
+/// Offline metadata check for a public directory entry (CAL-1707): its claims against the
+/// `.calcite` bundle they describe and an independent manual review of those exact bytes. It
+/// reads the archive's listing and plugin.toml only, and never builds or runs anything.
+///
+/// An entry with no problems is consistent with its bundle and review, nothing more. This says
+/// nothing about provenance, official port status, signatures, badges or whether the release
+/// may be published, and the submission route, provenance badge and port fields are not read.
+module plugin.directory_entry
+
+import plugin.bundle.{ReadError, WASM_ENTRY, read_bundle_bytes}
+import plugin.directory_review.{Review, approved, submission}
+import plugin.manifest.{Manifest, UpgradeProblem, UpgradeTarget, api_of}
+import std.json.{Json}
+
+/// What in `entry`, a schema-valid v1 entry, disagrees with `bytes`, the bundle it describes,
+/// or with `reviews`, current decisions from a trusted source, never from the upload or the
+/// entry. Each problem starts with the entry field it's about. Empty when the entry's ID,
+/// literal version, SHA-256, targets, capabilities, API version and every compatibility row's
+/// Minecraft version and protocol match the bundle, and exactly one manual approval covers the
+/// bundle's ID, literal version and SHA-256.
+pub fn entry_problems(entry: Json, bytes: own List<u8>, reviews: List<Review>) -> List<String> {
+    let bundle = match read_bundle_bytes(String("entry.calcite"), bytes) {
+        ok(a) => a,
+        err(e) => return ["bundle: {unread(e)}"],
+    }
+    let manifest = match Manifest.parse(bundle.manifest.copy() ?? String()) {
+        ok(m) => m,
+        err(e) => return ["bundle: {e}"],
+    }
+    let key = submission(bundle) else return [String("bundle: plugin.toml has no text version")]
+    var problems: List<String> = []
+    same("approval.id", text(entry, "/approval/id"), key.id, mut problems)
+    same("approval.version", text(entry, "/approval/version"), key.version, mut problems)
+    same("approval.sha256", text(entry, "/approval/sha256"), key.sha256, mut problems)
+    if not approved(key, reviews) {
+        problems.push("approval: no single manual approval of {key.id} {key.version} with SHA-256 {key.sha256}")
+    }
+
+    // Each target names exactly one archive path, independent of the reviewer's system.
+    var listed: List<String> = []
+    if let targets = entry.get(String("targets")) {
+        for t in targets.keys() {
+            if t == WASM_ENTRY {
+                listed.push(String(WASM_ENTRY))
+            } else if t == "linux-x64" or t == "linux-arm64" {
+                listed.push("native/{t}.so")
+            } else if t == "windows-x64" or t == "windows-arm64" {
+                listed.push("native/{t}.dll")
+            } else if t == "macos-x64" or t == "macos-arm64" {
+                listed.push("native/{t}.dylib")
+            } else {
+                problems.push("targets: unsupported target `{t}`")
+            }
+        }
+    }
+    compare("targets", listed, bundle.build_entries, mut problems)
+    compare("capabilities", strings(entry, "capabilities"), manifest.capabilities, mut problems)
+
+    let api = text(entry, "/api_version") ?? String()
+    let declared = "{manifest.api_major}.{manifest.api_minor}"
+    match api_of(api.copy()) {
+        ok(v) => {
+            let (major, minor) = v
+            if major != manifest.api_major or minor != manifest.api_minor {
+                problems.push("api_version: the entry says `{api}`, the bundle {declared}")
+            }
+        },
+        err(_) => problems.push("api_version: `{api}` isn't an API version, the bundle's is {declared}"),
+    }
+
+    let rows = entry.get(String("compatibility")) else {
+        problems.push(String("compatibility: missing"))
+        return problems
+    }
+    for i in 0usize..rows.len() {
+        let row = rows.at(i) else continue
+        let mc = text(row, "/mc_version")
+        let protocol = row_protocol(row)
+        let target = UpgradeTarget { api_major: some(manifest.api_major), mc_version: mc, protocol: protocol }
+        for problem in manifest.upgrade_problems(target) {
+            match problem {
+                UpgradeProblem.UnknownMcVersion | UpgradeProblem.McVersionMismatch => {
+                    problems.push("compatibility[{i}].mc_version: doesn't match the bundle's Minecraft version")
+                },
+                UpgradeProblem.UnknownProtocol | UpgradeProblem.ProtocolMismatch => {
+                    problems.push("compatibility[{i}].protocol: not among the bundle's supported protocols")
+                },
+                _ => {},
+            }
+        }
+    }
+    return problems
+}
+
+// JSON Schema accepts 778.0 and 7.78e2 as integers. The v1 range fits exactly in f64.
+fn row_protocol(row: Json) -> i64? {
+    let value = row.get(String("protocol")) else return none
+    let n = value.as_f64() else return none
+    if n >= 0.0 and n <= f64(i32.MAX) and n.floor() == n {
+        return some(i64.saturate(n))
+    }
+    return none
+}
+
+fn unread(e: ReadError) -> String {
+    return match e {
+        ReadError.Failed(m) => m.copy(),
+        ReadError.Changed(p) => "{p} changed while it was read",
+        ReadError.TooLarge(p, max) => "{p} is over {max} bytes",
+        ReadError.DuplicateEntry(p, name) => "{p} has `{name}` twice",
+    }
+}
+
+fn text(value: Json, pointer: str) -> String? {
+    let found = value.pointer(String(pointer)) else return none
+    return found.as_str()
+}
+
+// The strings in the array `key`, skipping anything else, which the schema doesn't allow.
+fn strings(entry: Json, key: str) -> List<String> {
+    var out: List<String> = []
+    if let items = entry.get(String(key)) {
+        for i in 0usize..items.len() {
+            if let s = (items.at(i) ?? Json.Null).as_str() {
+                out.push(s)
+            }
+        }
+    }
+    return out
+}
+
+fn same(field: str, claim: String?, actual: String, problems: mut List<String>) {
+    let c = claim else {
+        problems.push("{field}: missing, the bundle's is `{actual}`")
+        return
+    }
+    if c != actual {
+        problems.push("{field}: the entry says `{c}`, the bundle `{actual}`")
+    }
+}
+
+// The ZIP reader and manifest parser already ensure unique paths and capabilities.
+// Only the schema-bounded list of public names needs to be compared against each one.
+fn compare(field: str, listed: List<String>, actual: List<String>, problems: mut List<String>) {
+    for name in actual {
+        if not listed.contains(name.copy()) {
+            problems.push("{field}: the bundle has `{name}`, which the entry doesn't list")
+        }
+    }
+    for name in listed {
+        if not actual.contains(name.copy()) {
+            problems.push("{field}: the entry lists `{name}`, which the bundle doesn't have")
+        }
+    }
+}
