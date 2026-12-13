@@ -57,7 +57,7 @@ La mayoría de las llamadas solo funcionan con un jugador de la región que llam
 | `player_online(player)` | Si el jugador está conectado, según el inicio del tick. Un handle de una sesión anterior está desconectado. | `wrong_phase` durante la carga. |
 | `player_name(player)` | El nombre del jugador. | `stale_handle` para un jugador que el servidor no conoce. |
 | `player_uuid(player)` | El UUID del jugador. | `stale_handle`. |
-| `player_locale(player)` | El idioma que tiene configurado el cliente, como `en_us`. | `stale_handle`, `out_of_region`. |
+| `player_locale(player)` | El idioma que tiene configurado el cliente, como `en_us`. También funciona en el hilo de red, con cualquier jugador conectado. | `stale_handle`. `out_of_region` en una región o en la instancia global para un jugador de otra región. |
 
 Un handle de un jugador desconectado que ya se ha visto antes solo funciona con `player_name`, `player_uuid` y `player_online`.
 
@@ -76,7 +76,7 @@ Un handle de un jugador desconectado que ya se ha visto antes solo funciona con 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Envía un mensaje del sistema, o una línea sobre la barra rápida cuando `overlay` es true. `text` es un componente de texto NBT, que crea `Text.component`. `tell` la envuelve. | `bad_layout` si `text` no es NBT, `bad_argument` si no es un componente de texto o pasa de 1 MiB. `stale_handle` para un jugador que se está yendo. |
-| `player_teleport(player, to)` | Mueve al jugador a una `Location`. Dentro de la región ocurre al momento. Si no, el jugador pasa a la región del destino cuando se cargan sus chunks. Requiere `world_write`. | `bad_argument` para una posición que no es finita o que está a más de 30.000.000 bloques en X o Z o de 20.000.000 en Y. `bad_handle` si `to.world` no es un mundo. `stale_handle` para un mundo que no está cargado. |
+| `player_teleport(player, to)` | Mueve al jugador a una `Location`. Dentro de la región ocurre al momento. Si no, el jugador pasa a la región del destino cuando se cargan sus chunks. Requiere `world_write`. | `bad_argument` si una coordenada, el yaw o el pitch no es finito, si X o Z no está entre -30.000.000 y 30.000.000 (este último excluido), o si Y no está entre -20.000.000 y 20.000.000 (este último excluido). `bad_handle` si `to.world` no es un mundo. `stale_handle` para un mundo que no está cargado. |
 | `player_set_game_mode(player, mode)` | Cambia el modo de juego, como hace `/gamemode`. Requiere `player_admin`. | `bad_argument` para un modo desconocido. |
 | `player_set_abilities(player, abilities)` | Cambia las habilidades y las envía al cliente. Requiere `player_admin`. | `bad_argument` para flags por encima de 15, volar sin poder volar o una velocidad fuera de 0 a 1. |
 | `player_kick(player, reason)` | Desconecta al jugador con un motivo. | `unsupported`. |
@@ -91,9 +91,9 @@ Funcionan en una región o en la instancia global, con cualquier jugador conecta
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `team_create(team)` | Crea un equipo del marcador, que se guarda con el mundo, si no existe. Requiere `world_write`. | `bad_argument` salvo que el nombre tenga de 1 a 16 letras, dígitos, puntos, guiones bajos o guiones. |
+| `team_create(team)` | Crea un equipo del marcador, que se guarda con el mundo, si no existe. Requiere `world_write`. | `bad_argument` salvo que el nombre tenga de 1 a 16 letras ASCII, dígitos, puntos, guiones bajos o guiones. |
 | `team_remove(team)` | Elimina un equipo y sus membresías. Requiere `world_write`. | `bad_argument` para un nombre no válido. |
-| `team_format(team, color, prefix, suffix)` | Fija el color de un equipo (de 0 a 15, o -1 para restablecerlo) y el marcado antes y después de los nombres de sus miembros. Las demás opciones del equipo se mantienen. Un equipo inexistente se ignora. Requiere `world_write`. | `bad_argument` para un color fuera de rango o un prefijo o sufijo de más de 256 bytes. |
+| `team_format(team, color, prefix, suffix)` | Fija el color de un equipo (de 0 a 15, o -1 para restablecerlo) y el marcado antes y después de los nombres de sus miembros. Las demás opciones del equipo se mantienen. Un equipo inexistente se ignora. Requiere `world_write`. | `bad_argument` para un nombre no válido, un color fuera de rango o un prefijo o sufijo de más de 256 bytes. |
 | `player_set_team(player, team)` | Pasa al jugador a un equipo, o lo saca de su equipo con `""`. Un equipo inexistente se ignora. Requiere `world_write`. | `bad_argument` para un nombre no válido. `stale_handle` para un jugador que no está conectado. |
 | `player_set_prefix(player, prefix)` | Muestra marcado antes del nombre del jugador en el chat, en la lista de jugadores y en una etiqueta sobre su cabeza, hasta que se borra con `""`. No cambia los equipos ni el chat firmado. Requiere `virtual`. | `bad_argument` por encima de 256 bytes. `stale_handle`. |
 | `player_set_op_level(player, level)` | Da al jugador un nivel de operador de 0 a 4 hasta que se borra, se desconecta o el plugin se descarga. `ops.json` no cambia. Requiere `session_op`. | `bad_argument` fuera de 0 a 4. `stale_handle`. |

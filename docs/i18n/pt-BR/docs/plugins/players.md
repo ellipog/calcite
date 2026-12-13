@@ -57,7 +57,7 @@ A maioria das chamadas só funciona com um jogador na região que faz a chamada 
 | `player_online(player)` | Se o jogador está online, no início do tick. Um handle de uma sessão anterior está offline. | `wrong_phase` durante o carregamento. |
 | `player_name(player)` | O nome do jogador. | `stale_handle` para um jogador que o servidor não conhece. |
 | `player_uuid(player)` | O UUID do jogador. | `stale_handle`. |
-| `player_locale(player)` | O idioma configurado no cliente, como `en_us`. | `stale_handle`, `out_of_region`. |
+| `player_locale(player)` | O idioma configurado no cliente, como `en_us`. Também funciona na thread de rede, com qualquer jogador online. | `stale_handle`. `out_of_region` numa região ou na instância global para um jogador de outra região. |
 
 O handle de um jogador offline que o servidor já viu antes só funciona com `player_name`, `player_uuid` e `player_online`.
 
@@ -76,7 +76,7 @@ O handle de um jogador offline que o servidor já viu antes só funciona com `pl
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Envia uma mensagem do sistema, ou uma linha acima da hotbar quando `overlay` é true. `text` é um componente de texto em NBT, que `Text.component` cria. `tell` a envolve. | `bad_layout` se `text` não for NBT, `bad_argument` se não for um componente de texto ou passar de 1 MiB. `stale_handle` para um jogador que está saindo. |
-| `player_teleport(player, to)` | Move o jogador para um `Location`. Dentro da região, acontece na hora. Caso contrário, o jogador é passado para a região de destino depois que os chunks dela carregam. Exige `world_write`. | `bad_argument` para uma posição que não é finita ou que passa de 30.000.000 blocos no eixo X ou Z ou de 20.000.000 no eixo Y. `bad_handle` se `to.world` não for um mundo. `stale_handle` para um mundo que não está carregado. |
+| `player_teleport(player, to)` | Move o jogador para um `Location`. Dentro da região, acontece na hora. Caso contrário, o jogador é passado para a região de destino depois que os chunks dela carregam. Exige `world_write`. | `bad_argument` se uma coordenada, o yaw ou o pitch não for finito, se X ou Z não estiver entre -30.000.000 e 30.000.000 (este excluído), ou se Y não estiver entre -20.000.000 e 20.000.000 (este excluído). `bad_handle` se `to.world` não for um mundo. `stale_handle` para um mundo que não está carregado. |
 | `player_set_game_mode(player, mode)` | Muda o modo de jogo, como `/gamemode` faz. Exige `player_admin`. | `bad_argument` para um modo desconhecido. |
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
 | `player_kick(player, reason)` | Desconecta o jogador com um motivo. | `unsupported`. |
@@ -91,9 +91,9 @@ Estas funcionam em uma região ou na instância global, com qualquer jogador onl
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
-| `team_create(team)` | Cria um time do placar, salvo com o mundo, se ainda não existir. Exige `world_write`. | `bad_argument` a menos que o nome tenha de 1 a 16 letras, dígitos, pontos, sublinhados ou hifens. |
+| `team_create(team)` | Cria um time do placar, salvo com o mundo, se ainda não existir. Exige `world_write`. | `bad_argument` a menos que o nome tenha de 1 a 16 letras ASCII, dígitos, pontos, sublinhados ou hifens. |
 | `team_remove(team)` | Remove um time e as participações de jogadores nele. Exige `world_write`. | `bad_argument` para um nome inválido. |
-| `team_format(team, color, prefix, suffix)` | Define a cor de um time (0 a 15, ou -1 para redefinir) e a marcação antes e depois do nome dos membros. As outras opções do time não mudam. Um time inexistente é ignorado. Exige `world_write`. | `bad_argument` para uma cor fora do intervalo ou um prefixo ou sufixo com mais de 256 bytes. |
+| `team_format(team, color, prefix, suffix)` | Define a cor de um time (0 a 15, ou -1 para redefinir) e a marcação antes e depois do nome dos membros. As outras opções do time não mudam. Um time inexistente é ignorado. Exige `world_write`. | `bad_argument` para um nome inválido, uma cor fora do intervalo ou um prefixo ou sufixo com mais de 256 bytes. |
 | `player_set_team(player, team)` | Move o jogador para um time, ou o tira do time com `""`. Um time inexistente é ignorado. Exige `world_write`. | `bad_argument` para um nome inválido. `stale_handle` para um jogador que não está online. |
 | `player_set_prefix(player, prefix)` | Mostra marcação antes do nome do jogador no chat, na lista do Tab e em um rótulo acima da cabeça dele, até ser limpa com `""`. Não altera os times nem o chat assinado. Exige `virtual`. | `bad_argument` acima de 256 bytes. `stale_handle`. |
 | `player_set_op_level(player, level)` | Dá ao jogador um nível de operador de 0 a 4 até que seja limpo, ele se desconecte ou o plugin seja descarregado. `ops.json` não é alterado. Exige `session_op`. | `bad_argument` fora de 0 a 4. `stale_handle`. |

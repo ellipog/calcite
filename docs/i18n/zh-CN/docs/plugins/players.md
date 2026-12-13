@@ -57,7 +57,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_online(player)` | 玩家在游戏刻开始时是否在线。来自之前会话的句柄视为离线。 | 加载期间返回 `wrong_phase`。 |
 | `player_name(player)` | 玩家的名称。 | 服务器不认识的玩家返回 `stale_handle`。 |
 | `player_uuid(player)` | 玩家的 UUID。 | `stale_handle`。 |
-| `player_locale(player)` | 客户端设置的语言，如 `en_us`。 | `stale_handle`、`out_of_region`。 |
+| `player_locale(player)` | 客户端设置的语言，如 `en_us`。在网络线程上也可用，对任何在线玩家都有效。 | `stale_handle`。在区域或全局实例中，玩家在别的区域时返回 `out_of_region`。 |
 
 对于已离线但服务器以前见过的玩家，其句柄只能用于 `player_name`、`player_uuid` 和 `player_online`。
 
@@ -76,7 +76,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | 发送一条系统消息，`overlay` 为 true 时改为在快捷栏上方显示一行。`text` 是 NBT 文本组件，可由 `Text.component` 生成。`tell` 对其进行了封装。 | `text` 不是 NBT 时返回 `bad_layout`，不是文本组件或超过 1 MiB 时返回 `bad_argument`。玩家正在离开时返回 `stale_handle`。 |
-| `player_teleport(player, to)` | 将玩家移动到某个 `Location`。在本区域内会立即完成。否则在目标处的区块加载后，将玩家移交给目标所在的区域。需要 `world_write`。 | 位置不是有限值，或在 X 或 Z 方向超出 30,000,000 格、在 Y 方向超出 20,000,000 格时返回 `bad_argument`。`to.world` 不是世界时返回 `bad_handle`。世界未加载时返回 `stale_handle`。 |
+| `player_teleport(player, to)` | 将玩家移动到某个 `Location`。在本区域内会立即完成。否则在目标处的区块加载后，将玩家移交给目标所在的区域。需要 `world_write`。 | 坐标、yaw 或 pitch 不是有限值，或 X、Z 不在 -30,000,000（含）到 30,000,000（不含）之间，或 Y 不在 -20,000,000（含）到 20,000,000（不含）之间时，返回 `bad_argument`。`to.world` 不是世界时返回 `bad_handle`。世界未加载时返回 `stale_handle`。 |
 | `player_set_game_mode(player, mode)` | 更改游戏模式，与 `/gamemode` 相同。需要 `player_admin`。 | 模式未知时返回 `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_kick(player, reason)` | 以某个原因断开玩家的连接。 | `unsupported`。 |
@@ -91,9 +91,9 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
-| `team_create(team)` | 如果计分板队伍不存在，则创建一个，随世界保存。需要 `world_write`。 | 名称不是 1 到 16 个字母、数字、点、下划线或连字符时返回 `bad_argument`。 |
+| `team_create(team)` | 如果计分板队伍不存在，则创建一个，随世界保存。需要 `world_write`。 | 名称不是 1 到 16 个 ASCII 字母、数字、点、下划线或连字符时返回 `bad_argument`。 |
 | `team_remove(team)` | 移除队伍及其成员关系。需要 `world_write`。 | 名称无效时返回 `bad_argument`。 |
-| `team_format(team, color, prefix, suffix)` | 设置队伍的颜色（0 到 15，或 -1 表示重置），以及成员名称前后的标记。其他队伍选项保持不变。队伍不存在时忽略。需要 `world_write`。 | 颜色超出范围，或前缀、后缀超过 256 字节时返回 `bad_argument`。 |
+| `team_format(team, color, prefix, suffix)` | 设置队伍的颜色（0 到 15，或 -1 表示重置），以及成员名称前后的标记。其他队伍选项保持不变。队伍不存在时忽略。需要 `world_write`。 | 名称无效、颜色超出范围，或前缀、后缀超过 256 字节时返回 `bad_argument`。 |
 | `player_set_team(player, team)` | 将玩家移入某个队伍，传入 `""` 时将其移出所在队伍。队伍不存在时忽略。需要 `world_write`。 | 名称无效时返回 `bad_argument`。玩家不在线时返回 `stale_handle`。 |
 | `player_set_prefix(player, prefix)` | 在聊天、玩家列表和玩家头顶的标签中，于玩家名称前显示标记，直到用 `""` 清除。它既不改变队伍，也不改变签名聊天。需要 `virtual`。 | 超过 256 字节时返回 `bad_argument`。`stale_handle`。 |
 | `player_set_op_level(player, level)` | 授予玩家 0 到 4 的管理员等级，直到该等级被清除、玩家断开连接或插件卸载。不修改 `ops.json`。需要 `session_op`。 | 不在 0 到 4 之间时返回 `bad_argument`。`stale_handle`。 |

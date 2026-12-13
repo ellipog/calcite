@@ -44,7 +44,7 @@ The host can look worlds up today, but doesn't read or change blocks yet: every 
 | `world_create(name, settings)` | Creates or loads a world in the plugin's namespace, ready from the next tick. `settings` is an NBT compound: `dimension_type`, `generator`, `storage` and `seed`. Global instance only. Needs the `dynamic_worlds` feature and capability. | `unsupported`. |
 | `world_unload(world, save)` | Unloads a world the plugin created, moving its players to the overworld's spawn first. Needs `dynamic_worlds`. | `unsupported`. |
 
-`dynamic_worlds` is a capability only the operator grants, and the host doesn't offer the feature yet.
+An untrusted plugin gets the `dynamic_worlds` capability only when the operator grants it in `plugins/capabilities.toml`. A trusted plugin gets it on request. Either way, the host doesn't offer the feature yet.
 
 ## Blocks
 

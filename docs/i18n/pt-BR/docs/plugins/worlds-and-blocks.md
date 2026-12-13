@@ -44,7 +44,7 @@ Hoje o host já busca mundos, mas ainda não lê nem altera blocos: todas as cha
 | `world_create(name, settings)` | Cria ou carrega um mundo no namespace do plugin, pronto a partir do próximo tick. `settings` é um compound NBT: `dimension_type`, `generator`, `storage` e `seed`. Só na instância global. Exige o recurso e a capacidade `dynamic_worlds`. | `unsupported`. |
 | `world_unload(world, save)` | Descarrega um mundo que o plugin criou, movendo antes os jogadores dele para o spawn do overworld. Exige `dynamic_worlds`. | `unsupported`. |
 
-`dynamic_worlds` é uma capacidade que só o operador concede, e o host ainda não oferece o recurso.
+Um plugin não confiável só recebe a capacidade `dynamic_worlds` se o operador a conceder em `plugins/capabilities.toml`. Um plugin confiável a recebe ao pedir. Em qualquer caso, o host ainda não oferece o recurso.
 
 ## Blocos {#blocks}
 

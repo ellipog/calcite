@@ -57,7 +57,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_online(player)` | ティック開始時点でプレイヤーがオンラインかどうか。以前のセッションのハンドルはオフラインです。 | 読み込み中は `wrong_phase`。 |
 | `player_name(player)` | プレイヤーの名前。 | サーバーが知らないプレイヤーは `stale_handle`。 |
 | `player_uuid(player)` | プレイヤーの UUID。 | `stale_handle`。 |
-| `player_locale(player)` | クライアントで設定されている言語（`en_us` など）。 | `stale_handle`、`out_of_region`。 |
+| `player_locale(player)` | クライアントで設定されている言語（`en_us` など）。ネットワークスレッドでも、オンラインのどのプレイヤーに対しても使えます。 | `stale_handle`。リージョンやグローバルインスタンスでは、ほかのリージョンにいるプレイヤーに対して `out_of_region`。 |
 
 オフラインでも以前に見たことのあるプレイヤーのハンドルは、`player_name`、`player_uuid`、`player_online` でのみ使えます。
 
@@ -76,7 +76,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | システムメッセージを送信します。`overlay` が true の場合はホットバーの上に 1 行表示します。`text` は NBT のテキストコンポーネントで、`Text.component` で作れます。`tell` がこれをラップしています。 | `text` が NBT でなければ `bad_layout`、テキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。退出中のプレイヤーは `stale_handle`。 |
-| `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 有限でない位置、または X か Z 方向に 30,000,000 ブロック、Y 方向に 20,000,000 ブロックを超える位置は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールドは `stale_handle`。 |
+| `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 座標、yaw、pitch のいずれかが有限でない場合、X か Z が -30,000,000 以上 30,000,000 未満でない場合、または Y が -20,000,000 以上 20,000,000 未満でない場合は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールドは `stale_handle`。 |
 | `player_set_game_mode(player, mode)` | `/gamemode` と同じようにゲームモードを変更します。`player_admin` が必要です。 | 不明なモードは `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
 | `player_kick(player, reason)` | 理由を付けてプレイヤーを切断します。 | `unsupported`。 |
@@ -91,9 +91,9 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `team_create(team)` | スコアボードのチームがなければ作成します。チームはワールドと一緒に保存されます。`world_write` が必要です。 | 名前が 1 から 16 文字の英字、数字、ドット、アンダースコア、ハイフンでなければ `bad_argument`。 |
+| `team_create(team)` | スコアボードのチームがなければ作成します。チームはワールドと一緒に保存されます。`world_write` が必要です。 | 名前が 1 から 16 文字の ASCII 英字、数字、ドット、アンダースコア、ハイフンでなければ `bad_argument`。 |
 | `team_remove(team)` | チームとその所属を削除します。`world_write` が必要です。 | 無効な名前は `bad_argument`。 |
-| `team_format(team, color, prefix, suffix)` | チームの色（0 から 15、リセットは -1）と、メンバーの名前の前後に付けるマークアップを設定します。ほかのチームオプションは変わりません。存在しないチームは無視されます。`world_write` が必要です。 | 範囲外の色、または 256 バイトを超えるプレフィックスやサフィックスは `bad_argument`。 |
+| `team_format(team, color, prefix, suffix)` | チームの色（0 から 15、リセットは -1）と、メンバーの名前の前後に付けるマークアップを設定します。ほかのチームオプションは変わりません。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前、範囲外の色、または 256 バイトを超えるプレフィックスやサフィックスは `bad_argument`。 |
 | `player_set_team(player, team)` | プレイヤーをチームに移動します。`""` の場合はチームから外します。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前は `bad_argument`。オンラインでないプレイヤーは `stale_handle`。 |
 | `player_set_prefix(player, prefix)` | `""` で解除するまで、チャット、タブリスト、頭上のラベルでプレイヤーの名前の前にマークアップを表示します。チームも署名付きチャットも変更しません。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
 | `player_set_op_level(player, level)` | 解除されるか、プレイヤーが切断するか、プラグインがアンロードされるまで、プレイヤーに 0 から 4 の OP レベルを与えます。`ops.json` は変更されません。`session_op` が必要です。 | 0 から 4 の範囲外は `bad_argument`。`stale_handle`。 |

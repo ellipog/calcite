@@ -44,7 +44,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_create(name, settings)` | プラグインの名前空間でワールドを作成または読み込みます。ワールドは次のティックから使えます。`settings` は NBT コンパウンドで、`dimension_type`、`generator`、`storage`、`seed` を持ちます。グローバルインスタンスのみ。`dynamic_worlds` の機能と権限が必要です。 | `unsupported`。 |
 | `world_unload(world, save)` | プラグインが作成したワールドをアンロードします。その前に、ワールド内のプレイヤーをオーバーワールドのスポーン地点に移動します。`dynamic_worlds` が必要です。 | `unsupported`。 |
 
-`dynamic_worlds` はサーバー管理者だけが付与できる権限で、ホストはこの機能をまだ提供していません。
+信頼されていないプラグインは、サーバー管理者が `plugins/capabilities.toml` で付与した場合にだけ `dynamic_worlds` 権限を得ます。信頼されたプラグインは要求すれば得られます。どちらの場合も、ホストはこの機能をまだ提供していません。
 
 ## ブロック {#blocks}
 

@@ -44,7 +44,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 | `unsupported`。 |
 | `world_unload(world, save)` | 卸载插件创建的世界，先将其中的玩家移到主世界的出生点。需要 `dynamic_worlds`。 | `unsupported`。 |
 
-`dynamic_worlds` 是只能由管理员授予的能力，宿主也尚未提供该功能。
+未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。无论哪种情况，宿主都尚未提供该功能。
 
 ## 方块 {#blocks}
 
