@@ -27,6 +27,14 @@ export async function cardFonts() {
 	];
 }
 
+/** The strip of the world along a card's foot, 1200 × 180, seen from `cam`. */
+export function world(cam: keyof typeof CAMS) {
+	const cols = 600, rows = 90, tone = new Float32Array(cols * rows);
+	view(tone, cols, rows, CAMS[cam], { horizon: 0.3 });
+	fade(tone, cols, rows, { t: 0.6 });
+	return url(bitsToPNG(ordered(tone, cols, rows, 8), cols, rows, 2, INK, PAPER));
+}
+
 export async function card({
 	kicker = '',
 	title,
@@ -40,10 +48,7 @@ export async function card({
 	cam?: keyof typeof CAMS;
 	headers?: HeadersInit;
 }) {
-	const cols = 600, rows = 90, tone = new Float32Array(cols * rows);
-	view(tone, cols, rows, CAMS[cam], { horizon: 0.3 });
-	fade(tone, cols, rows, { t: 0.6 });
-	const world = url(bitsToPNG(ordered(tone, cols, rows, 8), cols, rows, 2, INK, PAPER));
+	const strip = world(cam);
 	const mark = url(bitsToPNG(markBits(32), 32, 32, 2, INK, null));
 	// a long title steps down a size, so it stays on a line and the words under it clear the world
 	const big = title.length > 16 ? 84 : 112;
@@ -53,7 +58,7 @@ export async function card({
 		(
 			<div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', background: PAPER, color: INK, position: 'relative' }}>
 				{/* eslint-disable-next-line @next/next/no-img-element */}
-				<img src={world} width={1200} height={180} alt="" style={{ position: 'absolute', left: 0, bottom: 0 }} />
+				<img src={strip} width={1200} height={180} alt="" style={{ position: 'absolute', left: 0, bottom: 0 }} />
 				<div style={{ display: 'flex', alignItems: 'center', padding: '60px 72px 0', gap: 18 }}>
 					{/* eslint-disable-next-line @next/next/no-img-element */}
 					<img src={mark} width={64} height={64} alt="" />
