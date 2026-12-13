@@ -5,6 +5,8 @@ module test.plugin_terrain_replay
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
+import plugin.host.{LOG_BYTES, LOG_LINES}
+import plugin.isolation.{MAX_STAGE_REPORTS}
 import plugin.loader.{Notice, PluginHost, Settings}
 import protocol.wire.{Writer}
 import registry.registries.{Registries}
@@ -639,7 +641,7 @@ fn settled_bytes(plugin: usize, id: str, calls: i64, faults: i64, records: usize
     return w.into_bytes()
 }
 
-fn settled_entry(w: mut Writer, plugin: usize, id: str, calls: i64, faults: i64, records: usize, kind: u8?, disabled: bool = false, count: usize = 1, owner: str = "ridge", micros: i64 = 3) {
+fn settled_header(w: mut Writer, plugin: usize, id: str, calls: i64, faults: i64, records: usize, micros: i64, reports: usize) {
     w.count(plugin)
     w.raw_string(String(id))
     w.varlong(calls)
@@ -647,17 +649,29 @@ fn settled_entry(w: mut Writer, plugin: usize, id: str, calls: i64, faults: i64,
     w.varlong(0)
     w.varlong(micros)
     w.count(records)
-    let code = kind else {
-        w.count(0)
-        return
+    w.count(reports)
+}
+
+fn settled_entry(w: mut Writer, plugin: usize, id: str, calls: i64, faults: i64, records: usize, kind: u8?, disabled: bool = false, count: usize = 1, owner: str = "ridge", micros: i64 = 3) {
+    settled_header(mut w, plugin, id, calls, faults, records, micros, if kind == none { 0usize } else { 1usize })
+    if let code = kind {
+        settled_fault(mut w, owner, code, count, disabled, [String("line")])
     }
-    w.count(1)
+}
+
+fn settled_logs(w: mut Writer, logs: List<String>) {
     w.varlong(i64.wrap(AbiHandle.make(HANDLE_WORLD, 2, 1).raw))
     w.varint(0)
     w.varint(0)
-    w.count(1)
-    w.varint(1)
-    w.raw_string(String("line"))
+    w.count(logs.len())
+    for text in logs {
+        w.varint(1)
+        w.raw_string(text)
+    }
+}
+
+fn settled_fault(w: mut Writer, owner: str, code: u8, count: usize, disabled: bool, logs: List<String>) {
+    settled_logs(mut w, logs)
     w.bool(true)
     w.raw_string(String(owner))
     w.raw_string(String("worldgen.stage"))
@@ -667,6 +681,49 @@ fn settled_entry(w: mut Writer, plugin: usize, id: str, calls: i64, faults: i64,
     w.bool(false)
     w.count(count)
     w.bool(disabled)
+}
+
+// The first fault would disable ridge. A damaged report for valley must leave both alone.
+fn settlement_limits(host: mut PluginHost) {
+    _ = host.take_notices()
+    let before = host.plugins.map(|p| (p.guard.metrics(), p.guard.busy_micros))
+    let damaged: List<(List<String>, i64, str)> = [
+        (["\n".repeat(LOG_LINES)], 3, "128 newlines"),
+        (["\r\n".repeat(LOG_LINES - 3), "a\rb\n"], 3, "129 lines across messages"),
+        (["\n".repeat(LOG_LINES - 1), ""], 3, "an empty message past the line limit"),
+        (["x".repeat(LOG_BYTES), "y"], 3, "too many bytes across messages"),
+        (["line"], 4, "a fully reported fault shorter than the only call"),
+        (["line"], 2, "a fault longer than the only call"),
+    ]
+    for (logs, micros, what) in damaged {
+        var w = Writer.new()
+        w.u8(1)
+        w.count(2)
+        settled_entry(mut w, 0, "ridge", 1, 1, 1, some(3u8), disabled: true)
+        settled_header(mut w, 1, "valley", 1, 1, 1, micros, 1)
+        settled_fault(mut w, "valley", 3, 1, true, logs)
+        assert(host.apply_terrain(w.into_bytes(), true) != none, "accepted {what}")
+        for (i, p) in host.plugins.enumerate() {
+            assert((p.guard.metrics(), p.guard.busy_micros) == before[i], "{what} changed guard totals")
+            assert(p.enabled and not p.guard.disabled and not p.guard.stages!.disabled(), "{what} disabled {p.manifest.id}")
+        }
+        assert(host.take_notices().is_empty(), "{what} emitted notices")
+    }
+
+    // Both windows must still accept their first fault. Each call can log 128 lines, and
+    // the fault beyond the report cap contributes time without a report of its own.
+    var good = Writer.new()
+    good.u8(1)
+    good.count(2)
+    settled_header(mut good, 0, "ridge", 1, 1, 1, 3, 1)
+    settled_fault(mut good, "ridge", 3, 1, true, ["x".repeat(LOG_BYTES)])
+    let calls = i64.wrap(MAX_STAGE_REPORTS) + 1
+    settled_header(mut good, 1, "valley", calls, calls, 1, calls * 3, MAX_STAGE_REPORTS)
+    for i in 0usize..MAX_STAGE_REPORTS {
+        settled_fault(mut good, "valley", 3, 1, i == 0, ["\r\n".repeat(LOG_LINES - 4), "a\rb\n"])
+    }
+    if let why = host.apply_terrain(good.into_bytes(), true) { panic("valid settlement rejected: {why}") }
+    assert(host.plugins.all(|p| p.guard.disabled and not p.enabled), "the first faults didn't disable both providers")
 }
 
 // What a log settled that the replay's host can't act on stops the replay, and none of it is
@@ -703,7 +760,15 @@ fn settlement(host: mut PluginHost) {
         settled_entry(mut w, next, "ridge", 5, 0, 0, none)
         assert(host.apply_terrain(w.into_bytes(), true) != none and host.plugins[0].guard.calls == calls and host.plugins[0].guard.faults == 0 and host.plugins[0].enabled and host.take_notices().is_empty(), "part of a damaged settlement was acted on")
     }
-    assert(host.apply_terrain(settled_bytes(0, "ridge", 2, 1, 1, some(3u8)), true) == none and host.plugins[0].guard.calls == calls + 2 and host.plugins[0].guard.faults >= 1, "a settlement wasn't acted on")
+    // Both calls have reports, but the successful call's time is only in the total.
+    var mixed = Writer.new()
+    mixed.u8(1)
+    mixed.count(1)
+    settled_header(mut mixed, 0, "ridge", 2, 1, 1, 4, 2)
+    settled_logs(mut mixed, ["success"])
+    mixed.bool(false)
+    settled_fault(mut mixed, "ridge", 3, 1, false, ["line"])
+    assert(host.apply_terrain(mixed.into_bytes(), true) == none and host.plugins[0].guard.calls == calls + 2 and host.plugins[0].guard.faults >= 1, "a settlement wasn't acted on")
     var faulted = false
     for n in host.take_notices() {
         if let Notice.Faulted(f) = n {
@@ -757,6 +822,11 @@ fn exercise(dir: String, builds: Builds) {
     let one: List<String> = [String("ridge")]
     let both: List<String> = [String("ridge"), String("valley")]
     let nobody = List<String>()
+
+    var limits = open_host(world, dir, builds, "two", "limits", both, 1, true)
+    assert(limits.replay_terrain(2, 3, type_id, seed, -64, 384) == some(both.copy()), "missing settlement providers")
+    settlement_limits(mut limits)
+    limits.shutdown()
 
     // One worker, then three finishing the first two chunks in the reverse order: the same
     // blocks, biomes and logs, and a replay of each makes the same chunks with the same effects
