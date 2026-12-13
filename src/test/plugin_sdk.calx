@@ -79,6 +79,7 @@ pub struct HomesPlugin {
     warmup: Warmup
     got: Got
     ping: Ping
+    save_note: Save
     zombies: Zombies
     skeletons: Skeletons
     lookup: Lookup
@@ -244,6 +245,14 @@ fn ping_region(ctx: RegionCtx, m: Ping) ! AbiError {
 
 fn ping_global(ctx: GlobalCtx, m: Ping) ! AbiError {
     try reply(ctx, Text.parse("global {m.hops}"), false)
+}
+
+@message(global: "save_note")
+pub struct Save {}
+
+fn save_note(ctx: GlobalCtx, m: Save) ! AbiError {
+    _ = m
+    try reply(ctx, Text.parse("save received"), false)
 }
 
 @override("mob_ai", target: "minecraft:zombie")
@@ -419,7 +428,15 @@ static int32_t h_data_write(void* h, uint64_t ctx, uint32_t owner, uint64_t key,
 static int32_t h_config_read(void* h, uint64_t ctx, uint8_t* out, size_t cap) { return give(config, config_len, out, cap); }
 static int32_t h_config_default(void* h, uint64_t ctx, const uint8_t* t, size_t n) { memcpy(config, t, n); config_len = n; note("config %zu", n); return 0; }
 static int32_t h_task(void* h, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t cb, const uint8_t* c, size_t cl, uint64_t* out) { note("task %u %u %u %u", owner, delay, period, cb); *out = next_handle++; return 0; }
-static int32_t h_message(void* h, uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* p, size_t n, uint32_t flags) { note("message %u %u %zu %u", target, channel, n, flags); return 0; }
+static uint32_t sent_channel;
+static int32_t h_message(void* h, uint64_t ctx, uint32_t target, uint64_t key, uint32_t channel, const uint8_t* p, size_t n, uint32_t flags) {
+    if (n > sizeof(output)) return -1;
+    sent_channel = channel;
+    memcpy(output, p, n); output_len = n;
+    note("message %u %u %zu %u", target, channel, n, flags);
+    return 0;
+}
+uint32_t test_host_channel(void) { return sent_channel; }
 static int32_t h_service(void* h, uint64_t ctx, const uint8_t* n, size_t nl, const uint8_t* v, size_t vl, uint64_t* out) { note("service %.*s %.*s", (int)nl, n, (int)vl, v); *out = nl == 12 ? 99 : 100; return 0; }
 static int32_t h_registry(void* h, uint64_t ctx, uint32_t r, const uint8_t* n, size_t nl, const uint8_t* d, size_t dl, uint64_t* out) { note("registry %u %.*s", r, (int)nl, n); *out = next_handle++; return 0; }
 static int32_t h_provider(void* h, uint64_t ctx, uint32_t p, const uint8_t* t, size_t tl, uint32_t mode, int32_t prio, uint64_t* out) { note("provider %u %.*s %u", p, (int)tl, t, mode); *out = tl == 16 ? 0x0f00000100000007ull : 0x0f00000100000008ull; return 0; }
@@ -478,6 +495,7 @@ import calcite.kit.{Configured, Nbt, Part, decode_record, encode_record, publish
 import std.nbt.{decode_any}
 
 extern "C" fn test_host_bind()
+extern "C" fn test_host_channel() -> u32
 extern "C" fn test_host_persistence(allow: i32)
 extern "C" fn test_host_input(p: *const u8, n: usize)
 extern "C" fn test_host_notes(out: *u8, cap: usize) -> usize
@@ -531,6 +549,16 @@ fn command_input(name: str, sender: str, args: List<(str, Tag)>, suggest: (str, 
 fn call(token: u64, kind: u32, target: u64, input: List<u8>) -> i32 {
     give(input.copy())
     return calcite_v1_on_call(token, kind, target, u32.wrap(u64(input.len())))
+}
+
+fn deliver(expected: Tag) -> i32 {
+    var bytes: List<u8> = [0u8; 16384]
+    let n = unsafe { test_host_output(bytes.as_mut_ptr(), bytes.len()) }
+    bytes.truncate(n)
+    if bytes != to_bytes(expected) {
+        panic("unexpected message payload")
+    }
+    return call(GLOBAL, CALL_KIND_MESSAGE, u64(unsafe { test_host_channel() }), bytes)
 }
 
 fn main() {
@@ -593,7 +621,13 @@ fn main() {
     println("warmup {call(REGION, CALL_KIND_TASK, u64(Warmup.callback()), [1, 2, 3])}")
     println(grab(0))
     println("ping {call(REGION, CALL_KIND_MESSAGE, u64(Ping.channel()), to_bytes(Ping { from: String("a"), hops: 1 }.to_nbt()))}")
-    println("global ping {call(GLOBAL, CALL_KIND_MESSAGE, u64(Ping.channel()), to_bytes(Ping { from: String("a"), hops: 2 }.to_nbt()))}")
+    var ping = LinkedMap<String, Tag>()
+    ping.insert(String("from"), Tag.String(String("a")))
+    ping.insert(String("hops"), Tag.Int(2))
+    println("global ping {deliver(Tag.Compound(ping))}")
+    Save().send(RegionCtx { token: REGION }, To.Global, Delivery())!
+    println("signal {deliver(Tag.Compound(LinkedMap<String, Tag>()))}")
+    println("bad signal {call(GLOBAL, CALL_KIND_MESSAGE, u64(Save.channel()), to_bytes(Tag.Int(1)))}")
     println(grab(0))
     // The load result stays available in scopes without access to stored records.
     println("provider_hit {call(REGION, CALL_KIND_PROVIDER, PROVIDER_HANDLE, [1u8, 0, 0, 0, 9, 8])}")
@@ -747,6 +781,10 @@ fn runs(calx: String, sdk: String, scratch: String) {
         "send 1 moved 7",
         "send 1 moved 14",
         "reply 0 global 2",
+        "global ping 0",
+        "signal 0",
+        "reply 0 save received",
+        "bad signal -14",
         "reply 0 tick",
         "send 3 <green>Teleporting.",
         "message 0 ",
