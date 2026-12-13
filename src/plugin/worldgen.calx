@@ -1,0 +1,124 @@
+/// One generation callback sees an immutable chunk plus its own pending replacements.
+module plugin.worldgen
+
+import plugin.abi_v1.{AbiHandle, ChunkSection, HANDLE_PROVIDER, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_OK, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_INITIAL_MOBS}
+import plugin.registries.{PluginRegistries, entry_of}
+import std.palette.{PalettedContainer}
+import world.chunk.{AIR_STATE, BlockStates, Chunk, HEIGHTMAP_KINDS, Section}
+
+// The same plugin may hold a permissions claim (generation 1).
+pub fn stage_claim(plugin: u32) -> AbiHandle {
+    return AbiHandle.make(HANDLE_PROVIDER, plugin, 2)
+}
+
+pub struct Generation {
+    pub info: StageInfo
+    table: BlockStates
+    source: Chunk
+}
+
+pub struct SectionEdits {
+    writes: Map<usize, ChunkSection> = Map<usize, ChunkSection>()
+}
+
+impl Generation {
+    pub fn bind(info: StageInfo, worlds: Shared<List<(u64, String)>>?, registry: PluginRegistries, table: BlockStates, chunk: Chunk) -> Generation ! i32 {
+        let world = AbiHandle { raw: info.world }
+        if not world.is(HANDLE_WORLD) { fail STATUS_BAD_HANDLE }
+        let (kind, id) = entry_of(AbiHandle { raw: info.dimension }) else fail STATUS_BAD_HANDLE
+        if kind != REGISTRY_DIMENSION_TYPE { fail STATUS_BAD_HANDLE }
+        let directory = worlds else fail STATUS_STALE_HANDLE
+        let index = usize(world.index())
+        if index >= directory.value.len() or directory.value[index].0 != info.world or id >= registry.base(kind) + registry.custom_count(kind) {
+            fail STATUS_STALE_HANDLE
+        }
+        if info.reserved != 0 { fail STATUS_BAD_LAYOUT }
+        if info.stage > WORLDGEN_STAGE_INITIAL_MOBS or info.min_y != chunk.min_y() or info.height != i32.wrap(chunk.section_count()) * 16 or
+            info.min_y < -2032 or i64(info.min_y) + i64(info.height) > 2032 or
+            info.chunk_x < -1875000 or info.chunk_x >= 1875000 or info.chunk_z < -1875000 or info.chunk_z >= 1875000 {
+            fail STATUS_BAD_ARGUMENT
+        }
+        return Generation { info: info, table: table.copy(), source: chunk.copy() }
+    }
+
+    fn index(self, y: i32) -> usize? {
+        let delta = i64(y) - i64(self.info.min_y >> 4)
+        if delta < 0 or delta >= i64(self.info.height >> 4) { return none }
+        return some(usize.wrap(delta))
+    }
+
+    fn biome(self, index: usize, cell: i32) -> u32 {
+        let qy = (self.info.min_y >> 2) + i32.wrap(index) * 4 + (cell >> 4)
+        return self.source.noise_biome(cell & 3, qy, (cell >> 2) & 3)
+    }
+
+    pub fn read(self, edits: SectionEdits, y: i32, out: mut ChunkSection) -> i32 {
+        let index = self.index(y) else return STATUS_BAD_ARGUMENT
+        if edits.writes.contains(index) {
+            out = edits.writes[index].copy()
+            return STATUS_OK
+        }
+        let section = self.source.section(index)
+        out = ChunkSection { non_air: u32.wrap(section.non_empty()) }
+        out.states.reserve(4096)
+        for i in 0..4096 {
+            out.states.push(section.block(i & 15, i >> 8, (i >> 4) & 15))
+        }
+        for cell in 0..64 { out.biomes.push(self.biome(index, cell)) }
+        return STATUS_OK
+    }
+
+    pub fn write(self, edits: mut SectionEdits, y: i32, data: ChunkSection) -> i32 {
+        let index = self.index(y) else return STATUS_BAD_ARGUMENT
+        if data.reserved != 0 or data.states.len() != 4096 or data.biomes.len() != 64 { return STATUS_BAD_LAYOUT }
+        var count = 0u32
+        for state in data.states {
+            if state >= self.table.len() { return STATUS_BAD_ARGUMENT }
+            if not self.table.is_air(state) { count += 1 }
+        }
+        for id in data.biomes {
+            if id >= self.table.biome_count() { return STATUS_BAD_ARGUMENT }
+        }
+        var next = data.copy()
+        next.non_air = count
+        edits.writes.insert(index, next)
+        return STATUS_OK
+    }
+
+    fn replacement(self, index: usize, data: ChunkSection) -> Section {
+        let old = self.source.section(index)
+        var biomes = old.biomes()
+        var noise = old.noise_biomes()
+        // A quart read cannot represent finer biome boundaries. Preserve them unless edited.
+        for cell in 0..64 {
+            let id = data.biomes[usize.wrap(cell)]
+            if id == self.biome(index, cell) { continue }
+            let x = (cell & 3) * 4
+            let y = (cell >> 4) * 4
+            let z = ((cell >> 2) & 3) * 4
+            biomes.fill_region(x, y, z, x + 3, y + 3, z + 3, id)
+            if let nb = mut noise { nb.set(x >> 2, y >> 2, z >> 2, id) }
+        }
+        let blocks = PalettedContainer.from_values(AIR_STATE, self.table.block_strategy(), data.states)
+        var result = Section.from(self.table, blocks, biomes)
+        result.set_noise_biomes(noise)
+        return result
+    }
+
+    /// Publish once, with fresh counts, tick mask and heightmaps, never stale packed data.
+    pub fn commit(self, edits: SectionEdits, chunk: mut Chunk) {
+        if edits.writes.is_empty() { return }
+        var sections = List<Section>()
+        for i in 0..self.source.section_count() {
+            sections.push(if edits.writes.contains(i) { self.replacement(i, edits.writes[i]) } else { self.source.section(i) })
+        }
+        var next = Chunk.of(self.info.min_y, sections)
+        var kinds = List<i32>()
+        for kind in 0..HEIGHTMAP_KINDS {
+            kinds.push(kind)
+            if self.source.holds_heightmap(kind) { next.hold_heightmap(kind) }
+        }
+        next.prime_heightmaps(self.table, kinds)
+        chunk = next
+    }
+}

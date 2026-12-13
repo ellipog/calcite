@@ -39,6 +39,9 @@ import std.bytes.{u64_le}
 import world.inventory.{Inventory}
 import plugin.abi_v1.{FN_INVENTORY_GET, FN_INVENTORY_SET, FN_INVENTORY_SIZE, FN_PLAYER_INVENTORY, HANDLE_INVENTORY}
 import plugin.abi_v1.{HANDLE_WORLD, Location, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid}
+import plugin.abi_v1.{FEATURE_WORLDGEN, REGISTRY_DIMENSION_TYPE, StageInfo}
+import plugin.registries.{PluginRegistries, entry_handle}
+import world.chunk.{BlockStates, Chunk}
 import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_TELEPORT}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
@@ -2091,9 +2094,10 @@ fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
 }
 "#
 
-fn source_plugin(dir: String, id: str, version: str, deps: str, code: String) {
+fn source_plugin(dir: String, id: str, version: str, deps: str, code: String, providers: bool = false) {
     make_dir_all(dir.copy())!
-    write_text(join(dir.copy(), "plugin.toml"), "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.0\"\ncapabilities = [\"commands\", \"console\"]\n{deps}")!
+    let caps = if providers { "\"providers\"" } else { "\"commands\", \"console\"" }
+    write_text(join(dir.copy(), "plugin.toml"), "id = \"{id}\"\nversion = \"{version}\"\napi_version = \"1.0\"\ncapabilities = [{caps}]\n{deps}")!
     write_text(join(dir.copy(), "calx.toml"), "[package]\nname = \"{id}\"\nversion = \"{version}\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
     write_text(join(dir.copy(), "{id}.calx"), code)!
 }
@@ -2336,7 +2340,50 @@ fn native_aliases(scratch: String, demo: String) {
     check(stopped.len() == 1 and has_log(stopped, "primary", "bye"), "only primary unloads, once")
 }
 
+fn native_worldgen(calx: String, root: String, scratch: String) {
+    let dir = join(scratch.copy(), "generation")
+    copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
+    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.terrain]\ngrant = [\"providers\"]\n"))!
+    source_plugin(join(dir.copy(), "terrain"), "terrain", "1.0.0", "", String(#"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, 0, "*", 1, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind != 4 or target == 0 or input_len != 4 { return -19 }
+    var stage = List<u8>()
+    if abi.worldgen_stage(ctx, mut stage) != 40 { return -19 }
+    var data = List<u8>()
+    for y in -2..0 {
+        if abi.worldgen_section_read(ctx, y, mut data) != 16648 or data[0] != 0 { return -19 }
+        data[0] = 1
+        if abi.worldgen_section_write(ctx, y, data) != 0 { return -19 }
+    }
+    return if stage[16] == 0 { -1 } else { 0 }
+}
+"#), providers: true)
+    var host = PluginHost.start(Settings { dir: dir, calx: calx.copy(), cache: join(scratch.copy(), "terrain_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain"], features: 1 | (1u64 << FEATURE_WORLDGEN) }, [])
+    let claim = host.worldgen_claim(0) ?? panic("worldgen claim failed: {host.take_notices()}")
+    let states = BlockStates.new([1], [1], 1)
+    host.bindings.worlds = some(Shared([(AbiHandle.make(HANDLE_WORLD, 0, 1).raw, String("minecraft:overworld"))]))
+    host.bindings.custom = Shared(PluginRegistries.new([0, 0, 0, 0, 0, 0, 1], states.len()))
+    var info = StageInfo { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+    var chunk = Chunk.new(states, -32, 2, 0)
+    check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_BAD_ARGUMENT and chunk.highest_filled_section() == -1, "rollback both sections on guest failure")
+    info.chunk_x = 1
+    check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 1 and chunk.block(0, -16, 0) == 1, "commit both sections together")
+    check(host.bindings.generation == none, "release the generation snapshot")
+    host.shutdown()
+    check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_STALE_HANDLE, "unloaded provider")
+}
+
 fn end_to_end(calx: String, root: String, scratch: String) -> String {
+    native_worldgen(calx, root, scratch)
     external_dependency(calx.copy(), root.copy(), scratch.copy())
     linked_main(calx.copy(), root.copy(), scratch.copy())
     source_trust(calx.copy(), root.copy(), scratch.copy())

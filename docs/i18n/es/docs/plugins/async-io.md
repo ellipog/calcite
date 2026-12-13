@@ -5,7 +5,9 @@ description: Cómo solicitar una lectura y reproducir el resultado en el host de
 
 # Lecturas asíncronas de archivos
 
-El SDK y `ServiceHost` admiten lecturas asíncronas. El bucle del servidor aún no recoge estos resultados ni llama a `@io`, así que activar `record-inputs` en el servidor no basta para ejecutar este ejemplo.
+Al inicio de cada tick de juego, el servidor recoge las operaciones completadas y llama a `@io` por orden de identificador antes de `tick_start`. Activa `record-inputs` para reproducir los resultados.
+
+El callback regional sigue la sesión del jugador que inició la solicitud. Si el jugador se desconecta, el callback recibe el resultado, pero pierde el acceso local a los jugadores de la región.
 
 Solicita el permiso `files` (`CAP_FILES`) que exige la ABI con `capabilities = ["files"]` en `plugin.toml`. Escribe `hello` en `plugins/notes/files/note.txt`. Las rutas son relativas a `plugins/<id>/files/`. La lectura no envía datos, por eso se pasa `[]`.
 
