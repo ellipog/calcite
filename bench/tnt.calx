@@ -378,19 +378,33 @@ fn query_count_owned(s: mut Server, census_rx: mut Regex, selector: String) -> i
     s.abort("tnt: census command `execute if entity {selector}` returned unexpected output:\n{tail_text(out, 10)}")
 }
 
-fn parse_sprint(s: mut Server, reply: String, sprint_rx: mut Regex) -> (f64, f64) {
+fn parse_sprint_text(reply: String, window_ticks: i32, sprint_rx: mut Regex) -> (f64, f64, f64) ! String {
+    if window_ticks <= 0 {
+        fail("tnt: invalid window_ticks={window_ticks}")
+    }
     for line in reply.lines() {
         if let m = sprint_rx.captures(line.copy()) {
             let tps_str = m.get(1) ?? String("")
             let mspt_str = m.get(2) ?? String("")
             if let tps = f64.parse(tps_str.copy()) {
                 if let mspt = f64.parse(mspt_str.copy()) {
-                    return (tps, mspt)
+                    let total_ms = mspt * f64(window_ticks)
+                    if tps.is_nan() or tps.is_infinite() or mspt.is_nan() or mspt.is_infinite() or mspt <= 0.0 or total_ms.is_nan() or total_ms.is_infinite() or total_ms <= 0.0 {
+                        fail("tnt: invalid non-positive or non-finite sprint report (tps={tps}, mspt={mspt}, total_ms={total_ms}) in:\n{tail_text(reply, 10)}")
+                    }
+                    return (tps, mspt, total_ms)
                 }
             }
         }
     }
-    s.abort("tnt: could not parse sprint report from:\n{tail_text(reply, 10)}")
+    fail("tnt: could not parse sprint report from:\n{tail_text(reply, 10)}")
+}
+
+fn parse_sprint(s: mut Server, reply: String, window_ticks: i32, sprint_rx: mut Regex) -> (f64, f64, f64) {
+    return match parse_sprint_text(reply, window_ticks, mut sprint_rx) {
+        ok(v) => v,
+        err(e) => s.abort(e),
+    }
 }
 
 fn parse_query_percentiles(s: mut Server, reply: String, pct_rx: mut Regex) -> (f64, f64, f64) {
@@ -399,7 +413,9 @@ fn parse_query_percentiles(s: mut Server, reply: String, pct_rx: mut Regex) -> (
             if let p50 = f64.parse(m.get(1) ?? String("")) {
                 if let p95 = f64.parse(m.get(2) ?? String("")) {
                     if let p99 = f64.parse(m.get(3) ?? String("")) {
-                        return (p50, p95, p99)
+                        if not (p50.is_nan() or p50.is_infinite() or p95.is_nan() or p95.is_infinite() or p99.is_nan() or p99.is_infinite()) {
+                            return (p50, p95, p99)
+                        }
                     }
                 }
             }
@@ -1000,14 +1016,20 @@ fn verify_arena_checked(dir: String, cx: i32, cz: i32, p: Preset, expected_live_
                             fail("tnt: item entity in ({gx}, {gz}) Item is not a Tag.Compound")
                         }
                         let cnt_tag = item.get("count") else fail("tnt: item entity in ({gx}, {gz}) missing count")
-                        let cnt = cnt_tag.as_int() else fail("tnt: item entity in ({gx}, {gz}) non-int count")
+                        let Tag.Int(cnt_i32) = cnt_tag else {
+                            fail("tnt: item entity in ({gx}, {gz}) Item.count is not a Tag.Int")
+                        }
+                        if cnt_i32 < 1 or cnt_i32 > 64 {
+                            fail("tnt: item entity in ({gx}, {gz}) out-of-range Item.count={cnt_i32} (expected 1..=64)")
+                        }
                         let iid_tag = item.get("id") else fail("tnt: item entity in ({gx}, {gz}) missing Item.id")
                         let Tag.String(iid) = iid_tag else {
                             fail("tnt: item entity in ({gx}, {gz}) non-string Item.id")
                         }
-                        if cnt <= 0 or iid.is_empty() or not iid.contains(":") {
-                            fail("tnt: item entity in ({gx}, {gz}) malformed Item (id=`{iid}`, count={cnt})")
+                        if iid != "minecraft:cobblestone" and iid != "minecraft:dirt" {
+                            fail("tnt: item entity in ({gx}, {gz}) invalid or unexpected Item.id=`{iid}` (expected minecraft:cobblestone or minecraft:dirt)")
                         }
+                        let cnt = i64(cnt_i32)
                         saved_item_count += cnt
                         entity_hash = fnv_mix_str(entity_hash, iid)
                         entity_hash = fnv_mix_u64(entity_hash, u64.wrap(cnt))
@@ -1138,15 +1160,16 @@ fn validate_marked_tick_times(text: String, label: String) -> List<List<(i64, i6
     var line_no: usize = 0
     for line in text.lines() {
         line_no += 1
-        let trimmed = line.trim()
-        if trimmed.is_empty() {
+        // Do not trim spaces or tabs: require exact canonical unpadded markers and rows (accepting CRLF).
+        let raw_line = line.trim_suffix("\r")
+        if raw_line.is_empty() {
             continue
         }
-        if trimmed.starts_with("#sprint-begin:") {
+        if raw_line.starts_with("#sprint-begin:") {
             if in_sprint {
                 fail("tnt: nested #sprint-begin at line {line_no} in {label}")
             }
-            let gen = parse_marker_gen(trimmed.copy(), "#sprint-begin") else fail("tnt: malformed reserved sprint marker at line {line_no} in {label}: `{trimmed}`")
+            let gen = parse_marker_gen(raw_line.copy(), "#sprint-begin") else fail("tnt: malformed reserved sprint marker at line {line_no} in {label}: `{raw_line}`")
             if gen != expected_gen {
                 fail("tnt: out-of-sequence #sprint-begin:{gen} (expected {expected_gen}) at line {line_no} in {label}")
             }
@@ -1155,11 +1178,11 @@ fn validate_marked_tick_times(text: String, label: String) -> List<List<(i64, i6
             cur_sprint = []
             continue
         }
-        if trimmed.starts_with("#sprint-end:") {
+        if raw_line.starts_with("#sprint-end:") {
             if not in_sprint {
                 fail("tnt: stray #sprint-end without #sprint-begin at line {line_no} in {label}")
             }
-            let gen = parse_marker_gen(trimmed.copy(), "#sprint-end") else fail("tnt: malformed reserved sprint marker at line {line_no} in {label}: `{trimmed}`")
+            let gen = parse_marker_gen(raw_line.copy(), "#sprint-end") else fail("tnt: malformed reserved sprint marker at line {line_no} in {label}: `{raw_line}`")
             if gen != open_gen {
                 fail("tnt: mismatched #sprint-end:{gen} for open #sprint-begin:{open_gen} at line {line_no} in {label}")
             }
@@ -1172,26 +1195,26 @@ fn validate_marked_tick_times(text: String, label: String) -> List<List<(i64, i6
             expected_gen += 1u64
             continue
         }
-        if trimmed.starts_with("#sprint") {
-            fail("tnt: malformed reserved sprint marker at line {line_no} in {label}: `{trimmed}`")
+        if raw_line.starts_with("#sprint") {
+            fail("tnt: malformed reserved sprint marker at line {line_no} in {label}: `{raw_line}`")
         }
-        if trimmed.starts_with("#") {
-            fail("tnt: unexpected comment line at line {line_no} in {label}: `{trimmed}`")
+        if raw_line.starts_with("#") {
+            fail("tnt: unexpected comment line at line {line_no} in {label}: `{raw_line}`")
         }
         var cols: List<String> = []
-        for part in trimmed.split(" ") {
+        for part in raw_line.split(" ") {
             cols.push(part.copy())
         }
         if cols.len() != 2 {
-            fail("tnt: malformed --tick-times row at line {line_no} in {label}: `{trimmed}`")
+            fail("tnt: malformed --tick-times row at line {line_no} in {label}: `{raw_line}`")
         }
-        let at = i64.parse(cols[0].copy()) else fail("tnt: non-integer timestamp at line {line_no} in {label}: `{trimmed}`")
-        let busy_ns = i64.parse(cols[1].copy()) else fail("tnt: non-integer busy_ns at line {line_no} in {label}: `{trimmed}`")
+        let at = i64.parse(cols[0].copy()) else fail("tnt: non-integer timestamp at line {line_no} in {label}: `{raw_line}`")
+        let busy_ns = i64.parse(cols[1].copy()) else fail("tnt: non-integer busy_ns at line {line_no} in {label}: `{raw_line}`")
         if at < 0 or busy_ns < 0 {
             fail("tnt: negative timestamp or busy_ns (at={at}, busy_ns={busy_ns}) at line {line_no} in {label}")
         }
         if "{at}" != cols[0] or "{busy_ns}" != cols[1] {
-            fail("tnt: non-canonical integer token at line {line_no} in {label}: `{trimmed}`")
+            fail("tnt: non-canonical integer token at line {line_no} in {label}: `{raw_line}`")
         }
         if has_prev_at and at <= prev_at {
             fail("tnt: duplicate or non-increasing timestamp ({at} <= {prev_at}) at line {line_no} in {label}")
@@ -1302,19 +1325,23 @@ fn make_section(sy: i32, pal_names: List<String>, bad_idx: usize?, bad_pi: u64) 
     return Tag.Compound(sec)
 }
 
-fn make_item_entity_with_passengers(id_str: own String, px: f64, py: f64, pz: f64, pos_override: own Tag?, passengers: own Tag?) -> Tag {
+fn make_item_entity_full(id_str: own String, px: f64, py: f64, pz: f64, pos_override: own Tag?, passengers: own Tag?, item_id: own String, item_count: own Tag) -> Tag {
     var e = LinkedMap<String, Tag>()
     e.insert(String("id"), Tag.String(id_str))
     let pos_tag = pos_override ?? Tag.List([Tag.Double(px), Tag.Double(py), Tag.Double(pz)])
     e.insert(String("Pos"), pos_tag)
     var item = LinkedMap<String, Tag>()
-    item.insert(String("id"), Tag.String(String("minecraft:cobblestone")))
-    item.insert(String("count"), Tag.Int(1))
+    item.insert(String("id"), Tag.String(item_id))
+    item.insert(String("count"), item_count)
     e.insert(String("Item"), Tag.Compound(item))
     if let p = passengers {
         e.insert(String("Passengers"), p)
     }
     return Tag.Compound(e)
+}
+
+fn make_item_entity_with_passengers(id_str: own String, px: f64, py: f64, pz: f64, pos_override: own Tag?, passengers: own Tag?) -> Tag {
+    return make_item_entity_full(id_str, px, py, pz, pos_override, passengers, String("minecraft:cobblestone"), Tag.Int(1))
 }
 
 fn make_item_entity(id_str: own String, px: f64, py: f64, pz: f64, pos_override: own Tag?) -> Tag {
@@ -1408,6 +1435,30 @@ fn write_synthetic_arena(dir: String, p: Preset, sec_mode: i32, ent_mode: i32) {
     } else if ent_mode == 20 {
         // Review 7 Medium 2: malformed non-list Passengers tag must fail closed.
         ents.push(make_item_entity_with_passengers(String("minecraft:item"), 256.5, -38.0, 256.5, none, some(Tag.Byte(1i8))))
+        ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
+    } else if ent_mode == 21 {
+        // Review 8 Medium 1: out-of-range Item.count (500 > 64) must fail closed.
+        ents.push(make_item_entity_full(String("minecraft:item"), 256.5, -38.0, 256.5, none, none, String("minecraft:cobblestone"), Tag.Int(500)))
+        ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
+    } else if ent_mode == 22 {
+        // Review 8 Medium 1: non-positive Item.count (0) must fail closed.
+        ents.push(make_item_entity_full(String("minecraft:item"), 256.5, -38.0, 256.5, none, none, String("minecraft:cobblestone"), Tag.Int(0)))
+        ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
+    } else if ent_mode == 23 {
+        // Review 8 Medium 1: Tag.Long(i64.MAX) Item.count overflow must fail closed.
+        ents.push(make_item_entity_full(String("minecraft:item"), 256.5, -38.0, 256.5, none, none, String("minecraft:cobblestone"), Tag.Long(9223372036854775807i64)))
+        ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
+    } else if ent_mode == 24 {
+        // Review 8 Medium 1: non-Int Item.count (Tag.Byte) must fail closed.
+        ents.push(make_item_entity_full(String("minecraft:item"), 256.5, -38.0, 256.5, none, none, String("minecraft:cobblestone"), Tag.Byte(1i8)))
+        ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
+    } else if ent_mode == 25 {
+        // Review 8 Medium 1: invalid air item stack (`minecraft:air`) must fail closed.
+        ents.push(make_item_entity_full(String("minecraft:item"), 256.5, -38.0, 256.5, none, none, String("minecraft:air"), Tag.Int(1)))
+        ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
+    } else if ent_mode == 26 {
+        // Review 8 Medium 1: unexpected non-arena Item.id (`minecraft:diamond`) must fail closed.
+        ents.push(make_item_entity_full(String("minecraft:item"), 256.5, -38.0, 256.5, none, none, String("minecraft:diamond"), Tag.Int(1)))
         ents.push(make_item_entity(String("minecraft:item"), 257.5, -38.0, 256.5, none))
     } else if ent_mode == 1 {
         // Partial save: only 1 of 2 expected live items saved.
@@ -1770,6 +1821,49 @@ fn run_self_tests(dir_arg: String, server_arg: String, eula_arg: String, port_ar
         }
     }
 
+    // 1r. Review 8 canonical whitespace: leading/trailing spaces or tabs on rows or markers MUST FAIL CLOSED (CRLF accepted).
+    let crlf_valid = String("#sprint-begin:1\r\n1000 1000000\r\n2000000 1000000\r\n#sprint-end:1\r\n")
+    match parse_tick_times_text(crlf_valid, 2, 2.0, 1usize, String("crlf-valid")) {
+        ok((_, _, _, _, sm, n)) => {
+            st_check(n == 2usize, "crlf valid count {n} != 2")
+            st_check((sm - 2.0).abs() < 0.001, "crlf valid sum {sm} != 2.0")
+        },
+        err(e) => die("tnt --self-test FAIL: valid CRLF tick_times rejected: {e}"),
+    }
+    let padded_cases: List<String> = [
+        String("#sprint-begin:1\n 1000 1000000\n2000000 1000000\n#sprint-end:1\n"),
+        String("#sprint-begin:1\n1000 1000000 \n2000000 1000000\n#sprint-end:1\n"),
+        String("#sprint-begin:1\n\t1000 1000000\n2000000 1000000\n#sprint-end:1\n"),
+        String(" #sprint-begin:1\n1000 1000000\n2000000 1000000\n#sprint-end:1\n"),
+        String("#sprint-begin:1\n1000 1000000\n2000000 1000000\n#sprint-end:1 \n"),
+        String("#sprint-begin:1\n1000 1000000\n   \n2000000 1000000\n#sprint-end:1\n"),
+    ]
+    for padded in padded_cases {
+        match parse_tick_times_text(padded, 2, 2.0, 1usize, String("padded-whitespace")) {
+            ok(_) => die("tnt --self-test FAIL: leading/trailing space or tab padding accepted"),
+            err(_) => {},
+        }
+    }
+
+    // 1s. Review 8 Medium 2: unconditional sprint report validation rejects 0.00 ms/tick even without --tick-times.
+    var st_sprint_rx = make_regex(#"Sprint completed with (\d+) ticks per second, or ([0-9]+(?:\.[0-9]+)?) ms per tick"#)
+    match parse_sprint_text(String("Sprint completed with 0 ticks per second, or 0.00 ms per tick"), 80, mut st_sprint_rx) {
+        ok(_) => die("tnt --self-test FAIL: 0.00 ms per tick sprint report was accepted"),
+        err(_) => {},
+    }
+    match parse_sprint_text(String("Sprint completed with 100 ticks per second, or 0.00 ms per tick"), 80, mut st_sprint_rx) {
+        ok(_) => die("tnt --self-test FAIL: 0.00 ms per tick (nonzero TPS) sprint report was accepted"),
+        err(_) => {},
+    }
+    match parse_sprint_text(String("Sprint completed with 800 ticks per second, or 1.25 ms per tick"), 80, mut st_sprint_rx) {
+        ok((tps, mspt, tot)) => {
+            st_check((tps - 800.0).abs() < 0.001, "valid sprint tps {tps} != 800.0")
+            st_check((mspt - 1.25).abs() < 0.001, "valid sprint mspt {mspt} != 1.25")
+            st_check((tot - 100.0).abs() < 0.001, "valid sprint total {tot} != 100.0")
+        },
+        err(e) => die("tnt --self-test FAIL: valid sprint report rejected: {e}"),
+    }
+
     // 2. Saved-world Anvil verifier regressions (real synthetic .mca files across all entity regions).
     let root = make_selftest_root(dir_arg)
     let p_small = preset_of(String("small"))
@@ -1831,6 +1925,12 @@ fn run_self_tests(dir_arg: String, server_arg: String, eula_arg: String, port_ar
         ("swapped-entity-chunk-slots", false, 0, 18, some(2i64)),
         ("tnt-passenger-on-item", false, 0, 19, some(2i64)),
         ("non-list-passengers", false, 0, 20, some(2i64)),
+        ("item-count-over-max", false, 0, 21, some(2i64)),
+        ("item-count-zero", false, 0, 22, some(2i64)),
+        ("item-count-long-overflow", false, 0, 23, some(2i64)),
+        ("item-count-byte", false, 0, 24, some(2i64)),
+        ("item-id-air", false, 0, 25, some(2i64)),
+        ("item-id-unexpected", false, 0, 26, some(2i64)),
     ]
     for (name, use_heavy, smode, emode, exp_items) in neg_cases {
         let p_case = if use_heavy { p_heavy.copy() } else { p_small.copy() }
@@ -1858,17 +1958,18 @@ fn run_self_tests(dir_arg: String, server_arg: String, eula_arg: String, port_ar
         live_msg = String(" + 2 live server marker tests (shutdown & loaded replacement)")
     }
     match remove_dir_all(root) { ok => {}, err(_) => {} }
-    println("PASS: bench/tnt --self-test (17 explicit-marker parser/filename cases + 28 Anvil saved-world verifier cases{live_msg})")
+    println("PASS: bench/tnt --self-test (19 parser/sprint/filename cases + 34 Anvil saved-world verifier cases [3 accept + 31 reject]{live_msg})")
 }
 
-// Review 6 Medium 3 & Review 7 Medium 3 live server regressions:
+// Review 6 Medium 3, Review 7 Medium 3 & Review 8 Medium 3 live server regressions:
 // 1. Mid-sprint `stop` closes `#sprint-end:1` before writing `--tick-times`.
-// 2. Mid-sprint replacement under heavy same-tick `fill` load cleanly splits distinct
+// 2. Mid-sprint replacement under verified 8,192-block same-tick `fill` load cleanly splits distinct
 //    generation-numbered windows without merging them, decoupled from Vanilla's mid-tick
-//    sprint-replacement accounting, while a subsequent normal sprint still reconciles strictly
-//    through `parse_tick_times_text` with exact `expected_sprints`.
+//    sprint-replacement accounting, while a subsequent normal 1-TNT detonation sprint still
+//    reconciles strictly through `parse_tick_times_text` with exact `expected_sprints`.
 fn run_live_marker_self_tests(root: String, server_path: String, eula_path: String, port: i32) {
     var sprint_rx = make_regex(#"Sprint completed with (\d+) ticks per second, or ([0-9]+(?:\.[0-9]+)?) ms per tick"#)
+    var census_rx = make_regex(#"Test passed\. Count: (\d+)"#)
 
     // Live 1: Mid-sprint shutdown (`tick sprint 1000000` -> confirm running -> `stop`).
     let d_shut = path.join(root.copy(), "live-shutdown")
@@ -1895,22 +1996,34 @@ fn run_live_marker_self_tests(root: String, server_path: String, eula_path: Stri
     let tt_repl = path.join(d_repl.copy(), "tick_times.txt")
     var s2 = setup_server(server_path, false, String(""), d_repl, port, tt_repl.copy(), String(""))
     _ = s2.wait_for(String("Done ("), BOOT_TIMEOUT_MS)
-    _ = s2.ask(String("forceload add 0 0 15 15"))
+    let fl_out = s2.ask(String("forceload add 0 0 15 15"))
+    st_check(fl_out.contains("force loaded") or fl_out.contains("Marked"), "live-replace forceload failed:\n{tail_text(fl_out, 5)}")
     _ = s2.sprint(30)
+    let loaded_out = s2.ask(String("execute if loaded 0 0 0"))
+    st_check(loaded_out.contains("Test passed"), "live-replace chunk (0,0) not loaded after forceload:\n{tail_text(loaded_out, 5)}")
     // Start a long sprint (sprint #2), confirm it is ticking, then replace it in the same tick as a heavy fill.
     s2.send(String("tick sprint 1000000"))
     _ = s2.wait_for(String("The game is sprinting"), CMD_TIMEOUT_MS)
     _ = s2.ask(String("say live_replace_phase1"))
     s2.send(String("fill 0 10 0 15 41 15 minecraft:stone"))
     s2.send(String("tick sprint 5"))
-    _ = s2.wait_for(String("Sprint completed with"), CMD_TIMEOUT_MS)
-    _ = s2.ask(String("say live_replace_after_loaded"))
+    let repl_out = s2.wait_for(String("Sprint completed with"), CMD_TIMEOUT_MS)
+    let after_out = s2.ask(String("say live_replace_after_loaded"))
+    let combined_repl = "{repl_out}\n{after_out}"
+    st_check(combined_repl.contains("Successfully filled 8192 block"), "live-replace expected `Successfully filled 8192 block` during replacement tick, got:\n{tail_text(combined_repl, 10)}")
+    st_check(combined_repl.contains("The game is sprinting"), "live-replace missing replacement sprint start ack:\n{tail_text(combined_repl, 10)}")
     // Follow with a normal non-replacement sprint (sprint #4) with a real 1-TNT blast so reported
     // sprint_total_ms is strictly positive on every machine, and verify full strict sum reconciliation.
-    _ = s2.ask(String(#"summon minecraft:tnt 8.5 42.5 8.5 {fuse:2s}"#))
+    let sum_out = s2.ask(String(#"summon minecraft:tnt 8.5 42.5 8.5 {fuse:2s}"#))
+    st_check(sum_out.contains("Summoned new"), "live-replace TNT summon failed:\n{tail_text(sum_out, 5)}")
+    let pre_tnt = query_count(mut s2, mut census_rx, "@e[type=minecraft:tnt]")
+    st_check(pre_tnt == 1, "live-replace expected 1 primed TNT before sprint #4, got {pre_tnt}")
     let (norm_out, _) = s2.sprint_timed(10)
-    let (_, norm_mspt) = parse_sprint(mut s2, norm_out, mut sprint_rx)
-    let norm_total_ms = norm_mspt * 10.0
+    let (_, _, norm_total_ms) = parse_sprint(mut s2, norm_out, 10, mut sprint_rx)
+    let post_tnt = query_count(mut s2, mut census_rx, "@e[type=minecraft:tnt]")
+    st_check(post_tnt == 0, "live-replace expected 0 primed TNT after sprint #4, got {post_tnt}")
+    let post_items = query_count(mut s2, mut census_rx, "@e[type=minecraft:item]")
+    st_check(post_items > 0, "live-replace expected >0 cobblestone drops from TNT blast in sprint #4, got {post_items}")
     _ = s2.ask(String("say live_replace_done"))
     s2.stop_and_wait()
     let repl_text = read_text(tt_repl)!!
@@ -2055,8 +2168,7 @@ pub fn main() {
         }
 
         let (reply, wall_ms) = s.sprint_timed(p.window_ticks)
-        let (sprint_tps, sprint_mspt) = parse_sprint(mut s, reply, mut sprint_rx)
-        let sprint_total_ms = sprint_mspt * f64(p.window_ticks)
+        let (sprint_tps, sprint_mspt, sprint_total_ms) = parse_sprint(mut s, reply, p.window_ticks, mut sprint_rx)
 
         // Vanilla's `tick query` always reports percentiles over its fixed 100-tick rolling ring buffer,
         // NOT exclusively the `window_ticks` sprint slice; exact per-window stats come from `--tick-times`.
@@ -2116,7 +2228,7 @@ pub fn main() {
         }
 
         // Throughput based on server-reported sprint completion time (pure simulation work, no frozen-loop idle).
-        let tnt_per_sec = if sprint_total_ms > 0.0 { f64(p.total_tnt) / (sprint_total_ms / 1000.0) } else { 0.0 }
+        let tnt_per_sec = f64(p.total_tnt) / (sprint_total_ms / 1000.0)
         let tt_note = if tt_n > 0 { ", window({tt_n}t) sum={tt_sum_ms:.1} ms p50/p95/p99/max={tt_p50:.2}/{tt_p95:.2}/{tt_p99:.2}/{tt_max:.2} ms" } else { String("") }
         println("  trial {trial}/{args.trials}: sprint_total={sprint_total_ms:.1} ms ({tnt_per_sec:.1} TNT/s), wall={wall_ms:.1} ms, sprint={sprint_mspt:.2} ms/tick ({sprint_tps:.0} TPS), query-100t p50/p95/p99={q_p50:.1}/{q_p95:.1}/{q_p99:.1} ms{tt_note}, destroyed={outcome.blocks_destroyed} blks, items={live_items} (saved {outcome.saved_items} stacks / {outcome.saved_item_count} pcs), bhash={outcome.block_hash}, ehash={outcome.entity_hash}")
         flush()
