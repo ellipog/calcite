@@ -256,7 +256,7 @@ import world.transformers.{Transformers, transform_at}
 import world.loot.{Asks, Drawless, LentAttribute, LentEntity, LentEnvironment, LootLoan, WorldReads, asks_of, effect_block_at, effect_list, effect_state, item_filtered_value, with_properties}
 import world.lent_world.{LentWorld}
 import world.containers.{chest_connected_pos}
-import worldgen.generator.{GenTime, setup_data, start_template_service}
+import worldgen.generator.{GenTime, TerrainHook, setup_data, start_template_service}
 import worldgen.debug_gen.{MOB_BABY_Y, MOB_Y, debug_entity_index}
 import worldgen.flat_gen.{spawn_height as flat_spawn_height}
 import worldgen.codec.{typed_maps}
@@ -5048,7 +5048,7 @@ impl Network {
             self.broadcast_changes(d)
         }
         // Handed to the saver as one, so it writes them in one go (CAL-909).
-        if let d = mut self.driver { d.host.prepare_unload() }
+        self.stop_plugins(true)
         if let held = self.saving.take() {
             var saving = held
             saving.hold()
@@ -5176,6 +5176,7 @@ impl Network {
     pub fn unseal_world(mut self) {
         if let d = mut self.driver { d.host.resume_services() }
         for d in self.all_levels() {
+            _ = self.levels[d].pause_terrain(false)
             self.levels[d].unseal_saves()
             var es = self.take_entities(d)
             if let held = es.jobs.take() {
@@ -6594,15 +6595,22 @@ impl Network {
                 if let made = context {
                     match self.link.waker() {
                         ok(waker) => {
-                            var j = ChunkJobs.new(regions[d].copy(), made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers, self.world.settings.sync_chunk_writes)
-                            let record_terrain = self.link.recording()
+                            var terrain: Shared<TerrainHook>? = none
                             if let driver = mut self.driver {
-                                if let setup = self.world.dims[d].gen {
-                                    if let hook = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height) {
-                                        j.bind_terrain(hook, record_terrain)
+                                if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
+                                    terrain = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+                                    // A uniform flat level normally needs only its placer.
+                                    // A selected replacement makes those chunks vary too.
+                                    if terrain != none and self.world.dims[d].gen == none {
+                                        var flat = setup
+                                        flat.structures = self.structures_on
+                                        self.world.dims[d].gen = some(flat)
+                                        self.world.dims[d].flat_spawn = none
                                     }
                                 }
                             }
+                            var j = ChunkJobs.new(regions[d].copy(), made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers, self.world.settings.sync_chunk_writes)
+                            if let hook = terrain { j.bind_terrain(hook, self.link.recording()) }
                             if let path = self.world.settings.stage_times {
                                 j.set_stage_times(if d == 0 { path.copy() } else { "{path}.{d}" })
                             }
@@ -6634,6 +6642,20 @@ impl Network {
             }
             let made = context else return
             let jobs = all_jobs[d].take()
+            var ids: List<String>? = none
+            if self.link.replaying() {
+                if let driver = mut self.driver {
+                    if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
+                        ids = driver.host.replay_terrain(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+                        if ids != none and self.world.dims[d].gen == none {
+                            var flat = setup
+                            flat.structures = self.structures_on
+                            self.world.dims[d].gen = some(flat)
+                            self.world.dims[d].flat_spawn = none
+                        }
+                    }
+                }
+            }
             self.levels[d].set_poi_tags(village, bee_home)
             self.levels[d].open(jobs, made, self.world.dims[d].gen.copy())
             self.levels[d].place_with(self.world.dims[d].place_gen.copy())
@@ -6646,16 +6668,8 @@ impl Network {
             }
             // Replaying, the level's generator makes each chunk's terrain as the recording's
             // providers did, from what the log hands it, as a replay runs none (CAL-1689).
-            if self.link.replaying() {
-                var ids: List<String>? = none
-                if let driver = mut self.driver {
-                    if let setup = self.world.dims[d].gen {
-                        ids = driver.host.replay_terrain(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
-                    }
-                }
-                if let selected = ids {
-                    self.levels[d].replay_terrain(selected)
-                }
+            if let selected = ids {
+                self.levels[d].replay_terrain(selected)
             }
         }
         // `MinecraftServer.createLevels` (CAL-1541): a debug world opens frozen on every load,
@@ -7544,7 +7558,7 @@ impl Network {
             return
         }
         self.halted = true
-        if let d = mut self.driver { d.host.shutdown() }
+        self.stop_plugins(false)
         // The management server's clients told first, `serverShuttingDown` (CAL-509).
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))
@@ -18340,6 +18354,20 @@ impl Network {
         var h = hooks
         h.freeze()
         self.net_hooks = h
+    }
+
+    // Fence queued work as well as running callbacks before revocation. A
+    // worker falling back after revocation could park permanent vanilla data.
+    fn stop_plugins(mut self, handoff: bool) {
+        if self.driver == none { return }
+        var fences = List<Receiver<bool>>()
+        for level in mut self.levels {
+            if let fence = level.pause_terrain(true) { fences.push(fence) }
+        }
+        for fence in mut fences { _ = fence.wait() }
+        if let driver = mut self.driver {
+            if handoff { driver.host.prepare_unload() } else { driver.host.shutdown() }
+        }
     }
 
     pub fn install_plugins(mut self, host: own PluginHost) {
@@ -116544,7 +116572,7 @@ impl Network {
         let opened = self.pass_open(some(d), false) else return false
         var p = opened
         loop {
-            let there = self.levels[d].reached(pos, level, starts)
+            let there = self.levels[d].reached(pos, level, starts) or self.levels[d].terrain_blocked(some(pos))
             if not self.pass_more(mut p, there) {
                 break
             }
@@ -116706,6 +116734,10 @@ impl Network {
             var threaded = false
             for i in 0..self.levels.len() {
                 if p.takes(i) and self.levels[i].threaded() {
+                    if p.level == none and self.levels[i].terrain_blocked(none) {
+                        self.link.pass_end()
+                        return false
+                    }
                     threaded = true
                 }
             }
@@ -116721,6 +116753,18 @@ impl Network {
                 }
                 unsafe { thread.sleep(PASS_PARK_NANOS) }
                 var arrived = false
+                if not p.join {
+                    if let target = p.level {
+                        if self.levels[target].waiting_terrain() {
+                            for other in 0..self.levels.len() {
+                                if other != target and self.levels[other].poll_terrain() {
+                                    if let driver = mut self.driver { driver.host.collect_terrain() }
+                                    arrived = true
+                                }
+                            }
+                        }
+                    }
+                }
                 for i in 0..self.levels.len() {
                     if p.takes(i) {
                         if self.pois_read_in(i) {
@@ -116735,6 +116779,9 @@ impl Network {
                             }
                         }
                     }
+                }
+                if not p.join {
+                    for level in mut self.levels { level.retry_terrain() }
                 }
                 if arrived or self.link.recording() {
                     break
@@ -117622,14 +117669,21 @@ impl Network {
         for dim in 0..self.levels.len() {
             _ = self.dimension_read(dim)
         }
+        for level in mut self.levels { level.retry_terrain() }
     }
 
     // Takes in what the dimension's IO thread and chunk workers have done, as `chunks_read`, the
     // random sequences with it, as what it comes to may drop.
     fn dimension_read(mut self, dim: usize) -> bool {
+        let batch = self.levels[dim].terrain_pending()
         var done = self.levels[dim].take_done()
         if done.is_empty() {
             return false
+        }
+        // A managed block can go an entire tick without a notice poll.
+        // Settle the closed batch before dispatching any deferred requests.
+        if batch and not self.levels[dim].terrain_pending() {
+            if let driver = mut self.driver { driver.host.collect_terrain() }
         }
         self.note_alloc_activity()
         self.sequences_to(dim)
@@ -117663,6 +117717,10 @@ impl Network {
                         _ = self.levels[dim].read_chunk(pos, io, given, made)
                     }
                 },
+                Done.Unavailable(pos, io, made) => {
+                    _ = self.levels[dim].unavailable(pos, io, made)
+                },
+                Done.SpawnUnavailable => self.levels[dim].spawn_unavailable(),
                 Done.Withdrawn(pos, io, made) => {
                     if need_pump {
                         self.levels[dim].pump()
@@ -125210,7 +125268,7 @@ impl Network {
             self.stop()
             return
         }
-        if let d = mut self.driver { d.host.shutdown() }
+        self.stop_plugins(false)
         self.halted = true
         self.rpc_notify("server/stopping", none)
         self.logs.push(Entry.info(String("Stopping server")).calcite(Look.Words(console_stopping(self.locale))))

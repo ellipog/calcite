@@ -12,13 +12,16 @@ import protocol.wire.{DecodeError, Reader, Writer}
 import std.palette.{Packed, PalettedContainer}
 import world.biome_palette.{BiomeContainer}
 import world.chunk.{BlockStates, Chunk, Section}
-import worldgen.generator.{TerrainProvider}
+import worldgen.generator.{TerrainProvider, TerrainResult}
 
 // A record's first byte: its format.
 const FORMAT: u8 = 1
 // What a hooked terrain call came to: the generator's own terrain, or a provider's.
 const VANILLA: u8 = 0
 const REPLACED: u8 = 1
+// Older replacements carried only the upscaled biome palette. A provider
+// can also change the quarts decoration uses without changing that palette.
+const REPLACED_QUARTS: u8 = 2
 // What a record is read within. No section has more states than cells, nor more longs than
 // cells, and a section's biomes as `write_exact` writes them take less than 20,000 bytes.
 const MAX_ID: usize = 256
@@ -30,14 +33,21 @@ const MAX_BIOME_BYTES: usize = 32768
 /// How many chunks' terrain a replay holds that its generator hasn't made yet.
 pub const MAX_HELD: usize = 4096
 
-/// Each section's biomes as `write_exact` writes them, to tell after a provider ran which it
-/// changed.
-pub fn biome_snapshot(chunk: Chunk) -> List<List<u8>> {
-    var out = List<List<u8>>()
+fn quarts(section: Section) -> List<u32> {
+    let noise = section.noise_biomes() else return []
+    var ids = List<u32>()
+    for q in 0..64 { ids.push(noise.get(q & 3, q >> 4, (q >> 2) & 3)) }
+    return ids
+}
+
+/// Keep both biome representations to tell which a provider changed.
+pub fn biome_snapshot(chunk: Chunk) -> List<(List<u8>, List<u32>)> {
+    var out = List<(List<u8>, List<u32>)>()
     for i in 0..chunk.section_count() {
         var bytes = List<u8>()
-        chunk.section(i).biomes().write_exact(mut bytes)
-        out.push(bytes)
+        let section = chunk.section(i)
+        section.biomes().write_exact(mut bytes)
+        out.push((bytes, quarts(section)))
     }
     return out
 }
@@ -45,14 +55,14 @@ pub fn biome_snapshot(chunk: Chunk) -> List<List<u8>> {
 /// The record of a hooked terrain call: the generator's own terrain, where `id` is `none`, or
 /// the terrain provider `id` made of `chunk`, with each section's blocks, and the biomes of each
 /// section whose biomes aren't as `before` has them.
-pub fn encode_terrain(id: String?, before: List<List<u8>>, chunk: Chunk) -> List<u8> {
+pub fn encode_terrain(id: String?, before: List<(List<u8>, List<u32>)>, chunk: Chunk) -> List<u8> {
     var w = Writer.new()
     w.u8(FORMAT)
     let name = id else {
         w.u8(VANILLA)
         return w.into_bytes()
     }
-    w.u8(REPLACED)
+    w.u8(REPLACED_QUARTS)
     w.raw_string(name)
     w.count(chunk.section_count())
     for i in 0..chunk.section_count() {
@@ -69,11 +79,17 @@ pub fn encode_terrain(id: String?, before: List<List<u8>>, chunk: Chunk) -> List
         }
         var biomes = List<u8>()
         section.biomes().write_exact(mut biomes)
-        if i < before.len() and biomes == before[i] {
+        if i < before.len() and biomes == before[i].0 {
             w.bool(false)
         } else {
             w.bool(true)
             w.byte_array(biomes)
+        }
+        let ids = quarts(section)
+        let changed = not ids.is_empty() and (i >= before.len() or ids != before[i].1)
+        w.bool(changed)
+        if changed {
+            for v in ids { w.varint(i32.wrap(v)) }
         }
     }
     return w.into_bytes()
@@ -86,14 +102,16 @@ pub struct TerrainRecord {
     states: List<PalettedContainer>
     // Each section's biomes, where the provider changed them.
     biomes: List<BiomeContainer?>
+    noise: List<PalettedContainer?> = []
 }
 
 impl TerrainRecord {
     /// Sets each section of `chunk` to what was recorded: its blocks, and its biomes where the
     /// provider changed them.
     pub fn apply(own self, table: BlockStates, chunk: mut Chunk) {
-        let TerrainRecord { id: _, states: states, biomes: kept } = self
+        let TerrainRecord { id: _, states: states, biomes: kept, noise: edits } = self
         var biomes = kept
+        var noise = edits
         // Popped from the back, so each section's blocks move into it.
         var left = states
         left.reverse()
@@ -103,7 +121,7 @@ impl TerrainRecord {
             let old = chunk.section(i)
             let b = biomes[i].take() ?? old.biomes()
             var section = Section.from(table, blocks, b)
-            section.set_noise_biomes(old.noise_biomes())
+            section.set_noise_biomes(noise[i].take() ?? old.noise_biomes())
             sections.push(section)
             i += 1
         }
@@ -138,7 +156,7 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
     if kind == VANILLA {
         return TerrainRecord { id: none, states: List<PalettedContainer>(), biomes: List<BiomeContainer?>() }
     }
-    if kind != REPLACED {
+    if kind != REPLACED and kind != REPLACED_QUARTS {
         fail damaged("the record's kind is {kind}")
     }
     let id = try r.raw_string(MAX_ID)
@@ -149,6 +167,7 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
     let strategy = table.block_strategy()
     var states = List<PalettedContainer>()
     var biomes = List<BiomeContainer?>()
+    var noise = List<PalettedContainer?>()
     for _ in 0usize..count {
         let n = try r.count(MAX_PALETTE)
         var palette = List<u32>()
@@ -187,8 +206,21 @@ fn read_record(r: mut Reader, table: BlockStates, sections: usize) -> TerrainRec
         } else {
             biomes.push(none)
         }
+        if kind == REPLACED_QUARTS and try r.bool() {
+            var cells = PalettedContainer.new(0, table.noise_biome_strategy())
+            for q in 0..64 {
+                let biome = try r.varint()
+                if biome < 0 or u32.wrap(biome) >= table.biome_count() {
+                    fail damaged("quart biome {biome} is past the {table.biome_count()} biomes")
+                }
+                cells.set(q & 3, q >> 4, (q >> 2) & 3, u32.wrap(biome))
+            }
+            noise.push(some(cells))
+        } else {
+            noise.push(none)
+        }
     }
-    return TerrainRecord { id: some(id), states: states, biomes: biomes }
+    return TerrainRecord { id: some(id), states: states, biomes: biomes, noise: noise }
 }
 
 // The key a chunk's record is held by.
@@ -333,6 +365,8 @@ impl ReplayTerrain {
 }
 
 impl TerrainProvider for ReplayTerrain {
+    fn capacity(self) -> bool { return true }
+    fn queue(self, joining: bool) { _ = joining }
     fn batch(self, opening: bool) {
         _ = opening
     }
@@ -345,10 +379,10 @@ impl TerrainProvider for ReplayTerrain {
         return true
     }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
-        let record = self.tape.take(x, z, required: true) else return none
-        let id = record.id.copy() else return none
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
+        let record = self.tape.take(x, z, required: true) else return TerrainResult.Vanilla
+        let id = record.id.copy() else return TerrainResult.Vanilla
         record.apply(states, mut chunk)
-        return some(id)
+        return TerrainResult.Replaced(id)
     }
 }

@@ -71,7 +71,7 @@ import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{read_structures, start_ids_read}
 import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_data, started_data}
-import worldgen.generator.{TerrainHook, TerrainProvider}
+import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import worldgen.terrain_tape.{PendingTerrain, biome_snapshot, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
@@ -329,9 +329,13 @@ pub enum Done {
     Chunk(ChunkPos, List<Entry>, ChunkRead, List<Entry>, Loaded)
     /// Where the generator found a new world's spawn, and what it logged finding it.
     Spawn(BlockPos, List<Entry>)
+    /// A capacity failure is not a completed spawn search.
+    SpawnUnavailable
     /// The chunk, which the generator was told nothing wants before it made it, so it didn't
     /// (D243), with what the IO thread logged reading it and the workers logged making it.
     Withdrawn(ChunkPos, List<Entry>, List<Entry>)
+    /// No chunk was made. Retry after the provider can allocate a heap.
+    Unavailable(ChunkPos, List<Entry>, List<Entry>)
     /// The IO thread has written every chunk it was handed and closed the region files, as the
     /// server stops, and what it logged doing it.
     Closed(List<Entry>)
@@ -3175,6 +3179,8 @@ fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<Li
 // find; or a chunk nothing wants any more (D243); or a search for the nearest structure (D599).
 enum GenIn {
     Make(GenWork)
+    PauseTerrain(Sender<bool>)
+    ResumeTerrain
     Drop(ChunkPos)
     Locate(LocateAsk)
     /// A map's claim of the start of a structure, by its ID, in the chunk x, z (CAL-449).
@@ -3579,6 +3585,9 @@ struct SpawnFind {
     offsets: List<(i32, i32)>
     at: usize
     asked: bool
+    // A full read can consume a FINISH result between attempts. Keep just
+    // the remaining spiral's immutable chunks, not another delivery or save.
+    completed: Map<i64, Shared<Chunk>> = Map<i64, Shared<Chunk>>()
 }
 
 // The offsets of the 11×11 chunks around a new world's spawn chunk, in the order
@@ -3657,6 +3666,10 @@ struct GenState {
     finished_since_trim: usize = 0
     // How many tasks of jobs are out, of whatever epoch: a batch of terrain jobs is one (D298).
     tasks_out: usize = 0
+    live_terrain: bool = false
+    paused: bool = false
+    pause_ack: Sender<bool>? = none
+    withdrawals: Deque<Done> = Deque<Done>()
     // Lazy GenWorker pool state: workers are spawned on demand up to `self.workers` so idle
     // dimensions (e.g. Nether/End at boot) spawn zero GenWorker threads.
     workers_spawned: usize = 0
@@ -3706,6 +3719,9 @@ struct GenState {
     // Whether a new world's spawn is to be found, and its search, once its origin's found.
     spawn_wanted: bool = false
     spawn: SpawnFind? = none
+    // Dormant between requests: neither keep the scheduler alive nor
+    // re-request a rejected chunk whose finish node is already done.
+    spawn_retry: SpawnFind? = none
     // The height the spawn is at where no chunk tried has a column to stand on,
     // `getSpawnHeight`: 64, or a flat level's bottom plus its layers (CAL-500).
     spawn_y: i32 = 64
@@ -3764,7 +3780,7 @@ fn stage_of(made: Made) -> usize {
         Made.Ring(_, _, _, _, _) => 0,
         Made.Starts(_, _, _, _, _) => 1,
         Made.Biomes(_, _, _, _) => 2,
-        Made.Terrain(_, _, _, _) => 3,
+        Made.Terrain(_, _, _, _) | Made.Unavailable(_, _) => 3,
         Made.Decorated(_, _) => 4,
         Made.Finished(_, _, _, _, _) => 5,
     }
@@ -3819,6 +3835,7 @@ impl Task for GenThread {
         var out = GenOut { done: done, waker: waker }
         let shared_ctx = Shared(context)
         var s = GenState { sched: none, to_tasks: none, to_io: to_io, workers: count.max(1), began: unsafe { Instant.now() }, stage_file: stage_file, stage_nanos: [0, 0, 0, 0, 0, 0], record_looks: record_looks, context: some(shared_ctx.copy()) }
+        s.live_terrain = setup.terrain_hook != none
         var pending_setup: GenSetup? = some(setup)
         var pending_templates: Sender<TemplateAsk>? = shared_templates
         loop {
@@ -3826,7 +3843,7 @@ impl Task for GenThread {
             // What's come, without waiting.
             while let m = inbox.next() {
                 let needs_init = match m {
-                    GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Bulk(_) => false,
+                    GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain => false,
                     _ => true,
                 }
                 if needs_init {
@@ -3866,7 +3883,7 @@ impl Task for GenThread {
                 }
                 let m = next else return
                 let needs_init = match m {
-                    GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Bulk(_) => false,
+                    GenIn.Written(_, _) | GenIn.Time(_) | GenIn.Bulk(_) | GenIn.PauseTerrain(_) | GenIn.ResumeTerrain => false,
                     _ => true,
                 }
                 if needs_init {
@@ -3907,7 +3924,7 @@ impl GenOut {
                 }
                 if let back = lit {
                     if was_dropped and not spawn_tries(s, x, z) {
-                        self.withdraw(w)
+                        self.withdraw(mut s, w)
                     } else {
                         self.hand_back(mut s, w, back.copy())
                     }
@@ -3915,7 +3932,7 @@ impl GenOut {
                     let saved = s.finished[key].copy()
                     self.hand_back(mut s, w, Loaded.Saved(saved))
                 } else if was_dropped and not spawn_tries(s, x, z) {
-                    self.withdraw(w)
+                    self.withdraw(mut s, w)
                 } else if s.asked.contains(key) {
                     // Wanted finished, where it may have been wanted only decorated (CAL-901).
                     if not w.init {
@@ -4052,6 +4069,29 @@ impl GenOut {
                     if let g = s.sched.take() {
                         var sched = g
                         sched.take(made)
+                        while let (x, z) = sched.unavailable.pop() {
+                            let key = chunk_key(x, z)
+                            s.sched_active.remove(key)
+                            _ = s.init_asks.remove(key)
+                            if let works = s.asked.remove(key) {
+                                for w in works {
+                                    s.withdrawals.push_last(Done.Unavailable(w.pos, w.io.copy(), w.made.copy()))
+                                }
+                            }
+                            if spawn_tries(s, x, z) {
+                                var find = s.spawn.take()!
+                                find.asked = false
+                                // spawn_ended releases the active search's held chunks.
+                                for i in find.at..find.offsets.len() {
+                                    let (ox, oz) = find.offsets[i]
+                                    let k = chunk_key(find.x + ox, find.z + oz)
+                                    if s.finished.contains(k) { find.completed.insert(k, s.finished[k].chunk.copy()) }
+                                }
+                                s.spawn_retry = some(find)
+                                s.spawn_wanted = false
+                                self.spawn_ended(mut s, Done.SpawnUnavailable)
+                            }
+                        }
                         // Each it decorated, for the server to record (CAL-903), with the points of
                         // interest it changed (CAL-960).
                         if not sched.decorations.is_empty() {
@@ -4137,7 +4177,16 @@ impl GenOut {
                 }
                 s.spawn = some(SpawnFind { x: x, z: z, offsets: spiral(), at: 0, asked: false })
             },
-            GenIn.Free => s.tasks_out -= 1,
+            GenIn.PauseTerrain(reply) => {
+                s.paused = true
+                s.pause_ack = some(reply)
+                self.terrain_fence(mut s)
+            },
+            GenIn.ResumeTerrain => s.paused = false,
+            GenIn.Free => {
+                s.tasks_out -= 1
+                if s.live_terrain { self.terrain_fence(mut s) }
+            },
             GenIn.Failed(chunks, lines) => {
                 for e in lines {
                     s.lines.push(e.copy())
@@ -4282,6 +4331,10 @@ impl GenOut {
             },
             GenIn.Spawn => {
                 s.spawn_wanted = true
+                if let retry = s.spawn_retry.take() {
+                    s.spawn = some(retry)
+                    return
+                }
                 ensure_gen_workers(mut s, 1usize)
                 if let t = s.to_tasks.take() {
                     var tasks = t
@@ -4361,7 +4414,7 @@ impl GenOut {
         // to it first, then what it keeps is parked, then the server's told it's drained, to save
         // those and close the region files (CAL-1066).
         let holding = s.renew_due or s.closing
-        if holding and sched.chunk_jobs_out() == 0 {
+        if holding and sched.chunk_jobs_out() == 0 and (not s.live_terrain or s.tasks_out == 0) {
             if s.closing {
                 if not s.close_sent {
                     sched.flush_finishing()
@@ -4482,7 +4535,7 @@ impl GenOut {
             // workers.
             let batch = if not bulk and sched.proto_count() >= 384usize { 1usize } else if sched.ready() > s.workers * 2 { TERRAIN_BATCH } else { 1usize }
             let task_cap = if bulk { s.workers * 3 } else { s.workers * 2 }
-            while s.tasks_out < task_cap and not s.renew_due and not s.closing {
+            while s.tasks_out < task_cap and not s.renew_due and not s.closing and not s.paused and s.withdrawals.is_empty() {
                 let job = sched.next() else break
                 var spots = List<(i32, i32)>()
                 if let spot = job.terrain_at() {
@@ -4543,7 +4596,10 @@ impl GenOut {
             let (ox, oz) = find.offsets[find.at]
             let key = chunk_key(find.x + ox, find.z + oz)
             any = true
-            if s.finished.contains(key) {
+            if let chunk = find.completed.remove(key) {
+                s.spawn = some(find)
+                self.check_spawn(mut s, chunk.value)
+            } else if s.finished.contains(key) {
                 let saved = s.finished[key].copy()
                 s.spawn = some(find)
                 self.check_spawn(mut s, saved.chunk.value)
@@ -4596,6 +4652,16 @@ impl GenOut {
     // a scheduler that started again, goes.
     fn finished(mut self, s: mut GenState, epoch: u32, x: i32, z: i32, saved: own SavedChunk) {
         let fkey = chunk_key(x, z)
+        if epoch == s.epoch {
+            if let retry = mut s.spawn_retry {
+                for i in retry.at..retry.offsets.len() {
+                    if retry.offsets[i] == (x - retry.x, z - retry.z) {
+                        retry.completed.insert(fkey, saved.chunk.copy())
+                        break
+                    }
+                }
+            }
+        }
         s.sched_active.remove(fkey)
         s.want_queued.remove(fkey)
         s.want_full.remove(fkey)
@@ -4626,7 +4692,7 @@ impl GenOut {
             }
             var waiting = s.asked.remove(chunk_key(x, z)) ?? List<GenWork>()
             while not waiting.is_empty() {
-                self.withdraw(waiting.remove(0))
+                self.withdraw(mut s, waiting.remove(0))
             }
             if spawn_tries(s, x, z) {
                 self.check_spawn(mut s, saved.chunk.value)
@@ -4711,7 +4777,7 @@ impl GenOut {
             return
         }
         while not works.is_empty() {
-            self.withdraw(works.remove(0))
+            self.withdraw(mut s, works.remove(0))
         }
         if was_queued {
             return
@@ -4876,9 +4942,32 @@ impl GenOut {
 
     // Hands back the chunk `w` asked for unmade, as nothing wants it (D243). What the generator
     // logged waits for the next chunk handed back.
-    fn withdraw(mut self, w: own GenWork) {
-        self.done.send(Done.Withdrawn(w.pos, w.io, w.made))
+    fn withdraw(mut self, s: mut GenState, w: own GenWork) {
+        self.after_workers(mut s, Done.Withdrawn(w.pos, w.io, w.made))
+    }
+
+    fn after_workers(mut self, s: mut GenState, done: own Done) {
+        if s.live_terrain and s.tasks_out != 0 {
+            s.withdrawals.push_last(done)
+            return
+        }
+        self.done.send(done)
         self.waker.wake()
+    }
+
+    // Unwant cancels dependencies, not work already queued on a worker.
+    // Free follows the last result of the whole task, including batched
+    // neighbours. Do not refill until the fence passes.
+    fn terrain_fence(mut self, s: mut GenState) {
+        if s.tasks_out != 0 { return }
+        while let done = s.withdrawals.pop_first() {
+            self.done.send(done)
+            self.waker.wake()
+        }
+        if let held = s.pause_ack.take() {
+            var reply = held
+            reply.send(true)
+        }
     }
 
     // Hands back the chunk `w` asked for, with what was logged since the last.
@@ -4908,9 +4997,13 @@ impl GenOut {
     // Hands back where the spawn is, with what was logged since the last, and lets go of the
     // chunks written while it was looked for.
     fn spawn_found(mut self, s: mut GenState, pos: BlockPos) {
-        self.done.send(Done.Spawn(pos, s.lines.copy()))
+        let answer = Done.Spawn(pos, s.lines.copy())
         s.lines.clear()
-        self.waker.wake()
+        self.spawn_ended(mut s, answer)
+    }
+
+    fn spawn_ended(mut self, s: mut GenState, answer: own Done) {
+        self.after_workers(mut s, answer)
         for k in s.held {
             _ = s.finished.remove(k)
         }
@@ -4932,6 +5025,8 @@ fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
         s.lines.push(p.copy().on(gen_thread()))
     }
     s.epoch += 1
+    if let retry = mut s.spawn_retry { retry.completed.clear() }
+    if let find = mut s.spawn { find.completed.clear() }
     var fresh = parting.renewed()
     fresh.own_terrain = s.own_terrain.copy()
     for (k, _) in s.full_unwritten {
@@ -5261,21 +5356,28 @@ struct TerrainRecorder {
 }
 
 impl TerrainProvider for TerrainRecorder {
+    fn capacity(self) -> bool { return self.inner.value.capacity() }
+    fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
     fn draining(self) -> bool { return self.inner.value.draining() }
     fn active(self) -> bool { return true }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
         let before = biome_snapshot(chunk)
-        let id = if self.inner.value.active() { self.inner.value.replace(x, z, states, mut chunk) } else { none }
+        let result = if self.inner.value.active() { self.inner.value.dispatch(x, z, states, mut chunk) } else { TerrainResult.Vanilla }
+        let id: String? = match result {
+            TerrainResult.Unavailable => return TerrainResult.Unavailable,
+            TerrainResult.Vanilla => none,
+            TerrainResult.Replaced(name) => some(name.copy()),
+        }
         var back = self.inbox.value.sender()
-        back.send(GenIn.Terrain(x, z, encode_terrain(id.copy(), before, chunk)))
-        return id
+        back.send(GenIn.Terrain(x, z, encode_terrain(id, before, chunk)))
+        return result
     }
 }
 
-// Count outstanding owner requests, not currently executing callbacks: even a
-// single worker can have a gap between the failing chunk and its neighbours.
+// A level dispatch (or the spawn search) owns a wave. Withdrawals arrive
+// only after the generator's worker fence.
 @handle
 struct TerrainWave {
     hook: Shared<TerrainHook>
@@ -5286,11 +5388,22 @@ impl TerrainWave {
     fn drop(mut self) { self.hook.value.batch(false) }
 }
 
+@handle
+struct TerrainTurn {
+    hook: Shared<TerrainHook>
+}
+
+impl TerrainTurn {
+    fn drop(mut self) { self.hook.value.queue(false) }
+}
+
 /// The IO thread and the chunk workers, and the generator's thread if the world generates, and
 /// the queues to and from them, which start with the first thing asked.
 pub struct ChunkJobs {
     terrain: Shared<TerrainHook>? = none
     wave: TerrainWave? = none
+    turn: TerrainTurn? = none
+    paused: bool = false
     context: ChunkContext
     // The region files, until the IO thread takes them, and what wakes the poll.
     storage: RegionStorage?
@@ -5349,12 +5462,50 @@ impl ChunkJobs {
             return
         }
         let hook = self.terrain!.copy()
+        self.turn = none
         hook.value.batch(true)
         self.wave = some(TerrainWave { hook: hook })
     }
 
+    pub fn queue_terrain(mut self, waiting: bool) {
+        if not waiting {
+            self.turn = none
+        } else if self.turn == none {
+            if let hook = self.terrain.copy() {
+                hook.value.queue(true)
+                self.turn = some(TerrainTurn { hook: hook })
+            }
+        }
+    }
+
     pub fn draining_terrain(self) -> bool {
-        return self.terrain != none and self.terrain!.value.draining()
+        return self.terrain != none and (self.paused or self.terrain!.value.draining())
+    }
+
+    pub fn terrain_pending(self) -> bool {
+        return self.wave != none
+    }
+
+    pub fn terrain_capacity(self) -> bool {
+        return not self.paused and self.closing_away == 0 and (self.terrain == none or self.terrain!.value.capacity())
+    }
+
+    /// Stop queue refill before taking any plugin permits. A failed handoff
+    /// resumes the same scheduler and its unfinished requests.
+    pub fn pause_terrain(mut self, pause: bool) -> Receiver<bool>? {
+        if self.terrain == none or self.paused == pause { return none }
+        self.paused = pause
+        var gen = self.to_gen.take() else return none
+        var ack: Receiver<bool>? = none
+        if pause {
+            let back = Receiver<bool>()
+            gen.send(GenIn.PauseTerrain(back.sender()))
+            if self.storage == none { ack = some(back) }
+        } else {
+            gen.send(GenIn.ResumeTerrain)
+        }
+        self.to_gen = some(gen)
+        return ack
     }
 
     /// The jobs for the region files in `folder`, which make chunks with `context`, generate those
@@ -5713,15 +5864,15 @@ impl ChunkJobs {
         while let d = self.done.next() {
             if let wave = mut self.wave {
                 match d {
-                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Spawn(_, _) => wave.outstanding -= 1,
+                    Done.Chunk(_, _, _, _, _) | Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) | Done.Spawn(_, _) | Done.SpawnUnavailable => wave.outstanding -= 1,
                     _ => {},
                 }
             }
             match d {
                 Done.Region(_, _, _) => self.regions_away -= 1,
                 Done.Chunk(_, _, _, _, _) => self.chunks_away -= 1,
-                Done.Withdrawn(_, _, _) => self.chunks_away -= 1,
-                Done.Spawn(_, _) => self.spawn_away -= 1,
+                Done.Withdrawn(_, _, _) | Done.Unavailable(_, _, _) => self.chunks_away -= 1,
+                Done.Spawn(_, _) | Done.SpawnUnavailable => self.spawn_away -= 1,
                 Done.Closed(_) => self.closing_away -= 1,
                 Done.Look(_, _, _) => {},
                 Done.Decorated(_, _, _, _, _) => {},
@@ -5768,6 +5919,7 @@ impl ChunkJobs {
     /// it held decorated and no further, then has the IO thread close, `close_io` (CAL-1066).
     /// What it finishes after isn't written: it's made again when it's next asked for.
     pub fn close(mut self) {
+        self.turn = none
         if self.storage != none {
             return
         }

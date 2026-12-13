@@ -8,6 +8,7 @@ import plugin.abi_v1.{AbiHandle, HANDLE_WORLD}
 import plugin.host.{LOG_BYTES, LOG_LINES}
 import plugin.isolation.{MAX_STAGE_REPORTS}
 import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.service_host.{LiveInputs, Snapshot}
 import protocol.wire.{Writer}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
@@ -18,6 +19,7 @@ import server.log.{Entry}
 import server.play.{block_states}
 import std.fs.{copy_dir_all, make_dir_all, write_text}
 import std.net.{Event, Net}
+import std.palette.{PalettedContainer}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.region.{Compression}
@@ -28,7 +30,7 @@ import world.biome_palette.{BiomeContainer}
 import world.chunk.{BlockStates, Chunk, Section}
 import world.flat.{FlatWorld}
 import world.pos.{ChunkPos}
-import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider}
+import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult}
 import worldgen.terrain_tape.{MAX_HELD, PendingTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_terrain}
 
 // Marks the first blocks of the section at Y 304, the second with two more than the dimension
@@ -43,7 +45,7 @@ import std.registration
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
     if abi.has_feature(ctx, 1) != 1 or not registration.set(1, 42) { return -1 }
-    return abi.provider_claim(ctx, 0, "minecraft:overworld", 1, 0, mut claim)
+    return abi.provider_claim(ctx, 0, "*", 1, 0, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
@@ -161,11 +163,13 @@ struct Ordered {
 }
 
 impl TerrainProvider for Ordered {
+    fn capacity(self) -> bool { return self.inner.value.capacity() }
+    fn queue(self, joining: bool) { self.inner.value.queue(joining) }
     fn batch(self, opening: bool) { self.inner.value.batch(opening) }
     fn draining(self) -> bool { return self.inner.value.draining() }
     fn active(self) -> bool { return self.inner.value.active() }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
         let first = x == self.first.x and z == self.first.z
         if first and self.reverse {
             var rx = self.committed.value.share()
@@ -175,7 +179,7 @@ impl TerrainProvider for Ordered {
             assert(unsafe { rx.wait_for(30000000000u64) } == some(true), "the second chunk's terrain wasn't made first")
             _ = keep
         }
-        let id = self.inner.value.replace(x, z, states, mut chunk)
+        let result = self.inner.value.dispatch(x, z, states, mut chunk)
         if first and not self.reverse {
             var signal = self.ready.value.sender()
             signal.send(true)
@@ -184,7 +188,7 @@ impl TerrainProvider for Ordered {
             var signal = self.committed.value.sender()
             signal.send(true)
         }
-        return id
+        return result
     }
 }
 
@@ -196,11 +200,13 @@ struct Paused {
 }
 
 impl TerrainProvider for Paused {
+    fn capacity(self) -> bool { return true }
+    fn queue(self, joining: bool) { _ = joining }
     fn batch(self, opening: bool) { _ = opening }
     fn draining(self) -> bool { return false }
     fn active(self) -> bool { return true }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> TerrainResult {
         if x == self.pos.x and z == self.pos.z {
             var ready = self.started.value.sender()
             ready.send(true)
@@ -216,7 +222,7 @@ impl TerrainProvider for Paused {
             }
         }
         _ = chunk.set_block(states, 0, 304, 0, u32.wrap(2 + ((x + z) & 1)))
-        return some(String("ridge"))
+        return TerrainResult.Replaced(String("ridge"))
     }
 }
 
@@ -513,13 +519,19 @@ fn plugins(dir: String, providers: List<(str, String)>) {
 // A host of the plugins in `set`, recording or replaying, as the server makes it then. Each host
 // builds its plugins in a cache of its own, `name`: a library loaded again from the same file is
 // the one already started, which another host can't bind.
-fn open_host(world: World, dir: String, builds: Builds, set: str, name: str, trusted: List<String>, limit: i32, replays: bool) -> PluginHost {
+fn open_host(world: World, dir: String, builds: Builds, set: str, name: str, trusted: List<String>, limit: i32, replays: bool, count: usize = 3) -> PluginHost {
     var h = PluginHost.before_packs(Settings {
         dir: "{dir}/{set}/plugins", cache: builds.cache_at("{dir}/{set}/{name}/cache"), reports: "{dir}/{set}/reports", universe: "{dir}/{set}",
         compile_source: true, trusted_source: trusted.copy(), calx: builds.calx.copy(), live_terrain: true, fault_limit: limit,
         terrain_inputs: true, replays: replays,
     })
     h.bind_registries(world.regs)
+    var dimensions = List<(u64, String)>()
+    for d in 0usize..count {
+        dimensions.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, "example:world_{d}"))
+    }
+    var tape = LiveInputs {}
+    h.publish_services(Snapshot { worlds: dimensions }, mut tape)
     if h.load_order != trusted {
         panic("the plugins in {set} didn't load: {h.take_notices()}")
     }
@@ -529,11 +541,11 @@ fn open_host(world: World, dir: String, builds: Builds, set: str, name: str, tru
 // As in open_world, every earlier dimension still owns its hook. Both providers claim
 // the same type in the same order, whether or not another dimension can get a hook.
 fn many_worlds(world: World, dir: String, builds: Builds, both: List<String>) {
-    var live = open_host(world, dir, builds, "two", "worlds", both, 40, false)
-    var replay = open_host(world, dir, builds, "two", "worlds-back", both, 40, true)
+    let count = 18usize
+    var live = open_host(world, dir, builds, "two", "worlds", both, 40, false, count)
+    var replay = open_host(world, dir, builds, "two", "worlds-back", both, 40, true, count)
     let empty = replay.settle_terrain()
     var hooks = List<Shared<TerrainHook>>()
-    let count = 18usize
     for d in 0usize..count {
         if d == count / 2 {
             live.prepare_unload()
@@ -550,7 +562,7 @@ fn many_worlds(world: World, dir: String, builds: Builds, both: List<String>) {
             assert(ids == none, "world {d}: no recording hook, replay selected {ids}")
         }
     }
-    assert(not hooks.is_empty() and live.records_terrain() and replay.records_terrain(), "no terrain providers opened")
+    assert(hooks.len() == count and live.records_terrain() and replay.records_terrain(), "not all terrain plans opened")
     // Check the actual dispatch order on every retained hook, including calls that
     // roll back. Close each winner's account to reveal its successor.
     for i in 0..both.len() {
@@ -640,6 +652,11 @@ fn codec(table: BlockStates, plains: u32) {
     for i in 0..24 {
         var s = Section.new(table, plains)
         if i == 19 { s.set_biome(0, 0, 0, 1) }
+        if i == 23 {
+            var noise = PalettedContainer.new(plains, table.noise_biome_strategy())
+            noise.set(2, 1, 3, (plains + 1) % registry)
+            s.set_noise_biomes(some(noise))
+        }
         sections.push(s)
     }
     var after = Chunk.of(-64, sections)
@@ -651,6 +668,8 @@ fn codec(table: BlockStates, plains: u32) {
     var target = Chunk.new(table, -64, 24, plains)
     decoded.apply(table, mut target)
     same(after, target, String("a record applied"))
+    let noise = target.section_noise_biomes(23)!
+    assert(noise.get(2, 1, 3) == (plains + 1) % registry and noise.get(2, 3, 1) == plains, "the provider's decoration quarts changed")
     assert(encode_terrain(none, biome_snapshot(before), before) == [1u8, 0u8], "the generator's own terrain isn't recorded as such")
     let bare = decode_terrain([1u8, 0u8], table, 24)!
     assert(bare.id == none, "the generator's own terrain read as a provider's")
