@@ -2358,13 +2358,15 @@ fn wasm_terrain(calx: String, dir: String, scratch: String, states: BlockStates,
     host.shutdown()
 }
 
-fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, info: StageInfo) {
-    append_text(join(settings.dir.copy(), "alpine/alpine.calx"), String(#"
+const FAIL_UNLOAD: str = #"
 @export_c("calcite_v1_on_unload")
 fn unload(_ctx: u64) -> i32 {
     panic("unload failed")
 }
-"#))!
+"#
+
+fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, info: StageInfo) {
+    append_text(join(settings.dir.copy(), "alpine/alpine.calx"), String(FAIL_UNLOAD))!
     write_text(join(settings.dir.copy(), "overrides.toml"), "[worldgen]\n\"minecraft:overworld\" = \"alpine\"\n")!
     var restart = settings.copy()
     restart.cache = join(scratch.copy(), "restart_cache")
@@ -2397,6 +2399,47 @@ fn unload(_ctx: u64) -> i32 {
     check(host.plugins[0].guard.calls == before + 1, "only one stage ran")
     host.shutdown()
     check(host.worldgen_provider(info) == none and host.take_notices().is_empty(), "shutdown skips the disabled plugin")
+}
+
+fn resume_multiple_worldgen(settings: Settings, scratch: String, info: StageInfo) {
+    var restart = settings.copy()
+    restart.dir = join(scratch.copy(), "multiple_generation")
+    restart.cache = join(scratch.copy(), "multiple_cache")
+    restart.fault_limit = 1
+    restart.trusted_source = []
+    copy_dir_all(join(settings.dir.copy(), "sdk"), join(restart.dir.copy(), "sdk"))!
+    for id in ["first", "second", "third"] {
+        restart.trusted_source.push(String(id))
+        append_text(join(restart.dir.copy(), "capabilities.toml"), "[plugins.{id}]\ngrant = [\"providers\"]\n")!
+        let code = #"
+import calcite.abi
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, 0, "minecraft:overworld", 1, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 {
+    return 0
+}
+"#
+        let unload = if id == "third" { "" } else { FAIL_UNLOAD }
+        source_plugin(join(restart.dir.copy(), String(id)), id, "1.0.0", "", "{code}{unload}", providers: true)
+    }
+    var host = PluginHost.boot(restart, [], some(terrain_registries()))
+    var tape = LiveInputs {}
+    host.publish_services(Snapshot { worlds: [(info.world, "minecraft:overworld")] }, mut tape)
+    let initial = Notice.WorldgenConflict("minecraft:overworld", "first", ["second", "third"])
+    check(host.take_notices().contains(initial), "all three providers compete before restart")
+    host.prepare_unload()
+    check(host.take_notices().len() == 2, "two unload faults")
+    host.resume_services()
+    check(not host.plugins[0].enabled and not host.plugins[1].enabled and host.worldgen_provider(info)!.index() == 2, "only the third provider survives")
+    let notices = host.take_notices()
+    check(host.worldgen_conflicts.is_empty() and notices.is_empty(), "no interim conflict on resume: {notices}")
+    host.shutdown()
 }
 
 fn native_worldgen(calx: String, root: String, scratch: String) {
@@ -2533,6 +2576,7 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     pinned.shutdown()
     check(pinned.worldgen_provider(info) == none and pinned.worldgen_conflicts.is_empty(), "shutdown clears providers and operator warnings")
     resume_worldgen(settings, scratch, states, info)
+    resume_multiple_worldgen(settings, scratch, info)
     wasm_terrain(calx, dir, scratch, states, info)
 }
 
