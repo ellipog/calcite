@@ -10,9 +10,10 @@ import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, SCOPE_REGION}
+import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, PlayerInfo, SCOPE_REGION}
 import plugin.async_io.{Completion, MemoryTape}
 import plugin.bundle.{native_ext}
+import plugin.host.{OnlinePlayer}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
@@ -603,7 +604,7 @@ fn carry(base: own Settings, dir: String, mode: String) {
     let Received.Handed(handed) = from_blob(bytes) else panic("the handoff didn't read")
     settings.carried = plugins_carried(handed)!
     assert(settings.carried != none, "nothing carried")
-    if mode == "carry-config" or mode == "carry-disconnect" or mode == "carry-quit" {
+    if mode == "carry-config" or mode == "carry-disconnect" or mode == "carry-quit" or mode == "carry-refreeze" {
         settings.probation = true
         if let c = mut settings.carried {
             let owner = Follows.Player(handed.players[0].profile.id)
@@ -613,6 +614,38 @@ fn carry(base: own Settings, dir: String, mode: String) {
             var scheduler = Scheduler.restore(c.tasks!)!
             assert(scheduler.schedule("carry", owner, c.elapsed, 1, 1, 9, [42]).0 == 0)
             c.tasks = scheduler.snapshot()
+        }
+        if mode == "carry-refreeze" {
+            // Freeze again between phases on the first released tick. Older firings precede
+            // the new repeat, whose next period belongs only in the scheduler.
+            var child = PluginHost.start(settings, [])
+            var tape = MemoryTape.recording()
+            let id = handed.players[0].profile.id
+            let handle = AbiHandle.make(HANDLE_PLAYER, 1, 1).raw
+            let world = Snapshot { players: [(handle, id, 0)] }
+            child.bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: handle }, name: handed.players[0].profile.name.copy() }]))
+            child.settle_carried([id])
+            child.start_service_tick(91, 5001, 91)
+            child.publish_services(world, mut tape)
+            child.release_services()
+            assert(child.cut_io(mut tape).is_empty())
+            child.global_services(91, 5001, 91, world)
+            child.prepare_unload()
+            let saved = child.carry_services()!
+            assert(saved.elapsed == 1 and saved.due.len() == 3)
+            assert(saved.due[0].callback == 7 and saved.due[1].callback == 8 and saved.due[2].callback == 9 and saved.due[2].captures == [42u8])
+            let next = Scheduler.restore(saved.tasks!)!
+            assert(not next.ready(1).contains((saved.due[2].id, false)) and next.ready(2).contains((saved.due[2].id, false)))
+            assert(child.carry_services()!.encode() == saved.encode())
+            child.resume_services()
+            child.world_services(world)
+            var fired = List<String>()
+            for line in lines(mut child) {
+                assert(not line.contains(" failed at "), line)
+                if line.starts_with("carry: deferred") or line.starts_with("carry: repeat") { fired.push(line.copy()) }
+            }
+            assert(fired == [String("carry: deferred 7 kept 1"), "carry: deferred 8 kept 1", "carry: repeat [42] kept 1"], "{fired}")
+            return
         }
         if mode == "carry-quit" {
             // Closing inside placement skips the first ordinary play snapshot. Only
@@ -753,6 +786,7 @@ fn pending(base: own Settings, dir: String, mode: String) {
         old.prepare_unload()
         let saved = old.carry_services()!
         assert(saved.due.len() == 1 and saved.streams.len() == 2 and saved.global_io == 1)
+        assert(saved.due[0].callback == 3 and saved.tasks!.tasks.len() == 1 and saved.tasks!.tasks[0].1.follows == Follows.Global)
         assert(old.carry_services()!.encode() == saved.encode())
         for _ in 0..5000 {
             if read(file.copy())! == [65u8] { break }
@@ -1470,6 +1504,7 @@ pub fn main() {
         modes.push("carry-old")
         modes.push("carry-new")
         modes.push("carry-config")
+        modes.push("carry-refreeze")
         modes.push("carry-disconnect")
         modes.push("carry-quit")
         modes.push("command-carry-old")
