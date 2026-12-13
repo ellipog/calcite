@@ -1,13 +1,20 @@
 /// Accepted client walks through a native plugin, including a player-bound warmup.
 module test.plugin_walk
 
+import nbt.tag.{Tag}
 import plugin.loader.{Notice}
 import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerRot}
 import protocol.state.{State}
+import server.log.{Entry}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, packet, stopped, vehicle_move}
-import test.support.plugin_fixture.{fixture_dir, live_server, published, run_child}
+import std.net.{Net}
+import std.path.{join}
+import storage.region.{Compression, RegionFile}
+import storage.regions.{encode_tag, read_root}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, open_server, packet, stopped, vehicle_move}
+import test.support.plugin_fixture.{carried_server, fixture_dir, published, run_child}
+import world.pos.{ChunkPos}
 
 const WALK: str = #"
 import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, MOVE_CAUSE_WALK, RegionCtx, STATUS_DENIED, Task}
@@ -259,13 +266,76 @@ fn cold_corner(rig: mut Rig, watched: bool) {
     rig.clients[0].listening = false
 }
 
+// Leave one spawner packed and its neighbour without a block entity.
+fn packed_spawner(folder: String) {
+    let net = Net.new()!
+    let server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), folder.copy(), true)
+    var rig = Rig { net: net, server: server, port: 0, clients: [], now: 0, loud: false }
+    rig.console("forceload add 1 288")
+    rig.tick_n(5)
+    rig.console("setblock 1 -61 288 spawner")
+    rig.console("setblock 0 -61 288 spawner")
+    rig.tick()
+    stopped(mut rig)
+    let regions = "{folder}/dim0/region"
+    var lines = List<Entry>()
+    var region = RegionFile.open("{regions}/r.0.0.mca", regions.copy(), mut lines)!
+    let pos = ChunkPos { x: 0, z: 18 }
+    let Tag.Compound(fields) = read_root(region.read(pos, mut lines)!!)! else panic("missing chunk")
+    var root = fields
+    let Tag.List(tags) = root.remove("block_entities")! else panic("missing block entities")
+    let Tag.Compound(saved) = tags[0] else panic("missing spawner")
+    assert(tags.len() == 2 and saved["id"] == Tag.Str("minecraft:mob_spawner"))
+    var spawner = saved.copy()
+    spawner.insert(String("keepPacked"), Tag.Byte(1))
+    root.insert(String("block_entities"), Tag.List([Tag.Compound(spawner)]))
+    region.write([(pos, encode_tag(Tag.Compound(root), Compression.Deflate))], 0, true, mut lines)!
+    region.close()!
+    assert(lines.is_empty())
+}
+
+fn pending_support(rig: mut Rig, c: usize) {
+    rig.console("gamerule player_movement_check false")
+    rig.console("tp Steve 8.5 -60 8.5")
+    rig.accept_pending(c)
+    // Two chunks out from the forced chunk: full but not block ticking.
+    rig.console("forceload add 1 256")
+    rig.tick_n(205)
+    assert(answer(mut rig, "execute if block 1 -61 288 spawner").contains("Test passed"))
+    walk(mut rig, 8.5, -59.875, 0, 8.5)
+    let before = answer(mut rig, "profile entities")
+    assert(not before.contains("mob_spawner"), before)
+    rig.clients[c].heard.clear()
+    rig.clients[c].listening = true
+    walk(mut rig, 1.125, -60.0, 1, 288.5)
+    expect(mut rig, "Steve 8,-60,8 1,-60,288; observe true")
+    rig.accept_pending(c)
+    let after = answer(mut rig, "profile entities")
+    assert(not after.contains("mob_spawner"), after)
+    assert(not rig.clients[c].heard.contains("block_update") and not rig.clients[c].heard.contains("block_entity_data"))
+    // Both corners still cover the same spawners, but x floors to zero.
+    walk(mut rig, 0.875, -60.0, 1, 288.5)
+    expect(mut rig, "Steve 8,-60,8 0,-60,288; observe false")
+    var support = List<String>()
+    for name in rig.clients[c].heard {
+        if name == "block_update" or name == "block_entity_data" { support.push(name.copy()) }
+    }
+    assert(support == ["block_update", "block_entity_data", "block_update", "block_entity_data"], "{support}")
+    let accepted = answer(mut rig, "profile entities")
+    assert(accepted.contains("2x mob_spawner"), accepted)
+    rig.clients[c].listening = false
+    rig.console("forceload remove 1 256")
+    rig.console("gamerule player_movement_check true")
+}
+
 fn exercise(dir: String) {
     let (plain, _) = one_player(load_vanilla_data(), RsaKey.generate(1024), "walk-unwatched", "Steve")
     var baseline = plain
     cold_walks(mut baseline, false)
     cold_corner(mut baseline, false)
     stopped(mut baseline)
-    var rig = live_server(dir, ["walk"])
+    packed_spawner(join(dir.copy(), "world"))
+    var rig = carried_server(dir, ["walk"], none, 5, false)
     let c = rig.join("Steve")
     expect(mut rig, "armed", 1)
     cold_walks(mut rig, true)
@@ -336,6 +406,7 @@ fn exercise(dir: String) {
     assert(fire.ends_with(": -19s"), fire)
 
     cold_corner(mut rig, true)
+    pending_support(mut rig, c)
     rig.console("tp Steve 1.5 -60 0.5")
     rig.accept_pending(c)
     rig.console("setblock 0 -60 0 minecraft:piston[facing=east]")
