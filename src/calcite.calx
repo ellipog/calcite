@@ -61,7 +61,7 @@ import plugin.datapacks.{find_packs}
 import pack.vanilla.{data_path, vanilla_data, vanilla_language}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
-import registry.load.{load_registries}
+import registry.load.{load_with_plugins}
 import registry.registries.{Registries}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
@@ -77,6 +77,7 @@ import plugin.notices.{entries, ops_chat}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, suppressed_by_env as heartbeat_suppressed_by_env}
 import server.i18n.{Locale, console_after_crash, console_bad_port, console_cant_listen, console_eula_hint, console_heartbeat, console_mgmt_cant_start, console_overload, console_services_env, console_stopping, log_launch_updated_failed, log_launch_upgraded, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_ip_unknown, log_restart_mgmt_failed, log_restart_port_change_failed, log_restart_port_changed, updater_empty_restarting, updater_handoff_received, updater_restart_resuming, updater_start_rollback_failed, updater_start_rolled_back, updater_waiting_empty, updater_waiting_restart}
+import server.i18n.{log_restart_plugin_state}
 import server.updater.{StagedUpdate, UpdateEvent, UpdateMsg, Updater, matches_running_build, rollback_binary}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.console.{ConsoleInput, ConsoleReader}
@@ -111,6 +112,7 @@ import std.c.{CLibrary}
 import std.env.{args, os, variable}
 import std.fs.{absolute, append, is_file, make_dir_all, read, read_text, write}
 import std.io.{is_terminal}
+import std.path.{parent_dir}
 import std.net.{Certificate, Event, Net, NetError, Udp, Waker, close_socket}
 import std.term.{cooked, raw}
 import std.process.{Command, exit, processors}
@@ -663,10 +665,13 @@ fn system_property(arguments: List<String>, name: String) -> String? {
 // jar as it starts, comes from the same data. What they make is kept in the boot cache, which
 // later starts with the same build, data and packs read instead, with the lines loading them
 // logged, so they show as they did (D140). Packs with a link among them aren't kept.
-fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> (Boot, Shared<Advancements>?, Shared<Recipes>?)? {
+fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut Log) -> (Boot, Shared<Advancements>?, Shared<Recipes>?)? {
     var key: String? = none
-    if let stamp = fingerprint(setup) {
-        key = some(cache_key(stamp))
+    // Neither plugin codecs nor synchronized holder lookups are part of the boot cache.
+    if not plugins.bindings.custom.value.has_items() and not plugins.bindings.custom.value.has_synced() {
+        if let stamp = fingerprint(setup) {
+            key = some(cache_key(stamp))
+        }
     }
     if let k = key {
         if let boot = load_boot(cache_path(), k) {
@@ -708,7 +713,7 @@ fn load_data(setup: Setup, allow: mut AllowList, out: mut Log) -> (Boot, Shared<
     let features = selection.features
     let available = pack_list(repository.packs)
     let resources = repository.open(selection, mut made)
-    let loaded = load_registries(resources, some(language.copy()), mut made)
+    let loaded = load_with_plugins(resources, some(language.copy()), mut made, some(plugins.bindings.custom.copy()))
     for e in made {
         main_log(mut out, e)
     }
@@ -881,7 +886,15 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
     }
     let features = feature_ids(boot.features)
     plugins.bind_registries(registries)
-    var made_world = match World.load_with_plugins(props, seed, registries.copy(), boot.chat_types, stems, data, Shared(language.copy()), some(plugins.bindings.custom.copy())) {
+    var configuration = match Configuration.with_plugins("calcite", links, features, registries.value, boot.packs, some(plugins.bindings.custom.copy())) {
+        ok(config) => config,
+        err(message) => {
+            join_config_tasks(mut adv_task, mut rec_task)
+            out.log("ServerMain", Level.Error, "Failed to start the minecraft server: {message}")
+            return none
+        },
+    }
+    var made_world = match World.load_with_plugins(props, seed, registries, boot.chat_types, stems, data, Shared(language.copy()), some(plugins.bindings.custom.copy())) {
         ok(w) => w,
         err(message) => {
             join_config_tasks(mut adv_task, mut rec_task)
@@ -889,7 +902,6 @@ fn load_configuration(props: ServerProperties, seed: i64, stems: JavaHashMap<Str
             return none
         },
     }
-    var configuration = Configuration.new("calcite", links, features, registries.value, boot.packs)
     configuration.codes = codes
     configuration.pack = offer
     if let pair = adv_task.take() {
@@ -2092,7 +2104,19 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
     var plugins = if prewarming {
         PluginHost.empty()
     } else {
-        PluginHost.before_packs(plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale))
+        var plugin_config = plugin_settings(config, arguments.contains("--dev"), held_plugins(flag(arguments, "--after-crash")), server_locale)
+        // Plugins' data goes beside the world's folder, where the saver writes it (D36).
+        plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
+        plugin_config.replays = replaying != none
+        if let level = level_data { plugin_config.game_time = level.time }
+        // A hot restart's plugin services are back before any plugin loads (CAL-909).
+        if let a = adoption {
+            match a.carried_plugins() {
+                ok(c) => plugin_config.carried = c,
+                err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, e), Look.Words(log_restart_plugin_state(server_locale, e))),
+            }
+        }
+        PluginHost.before_packs_with_inputs(plugin_config, mut link)
     }
     let plugin_packs = find_packs(plugins)
     for issue in plugin_packs.problems {
@@ -2109,7 +2133,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         var unlogged = List<Entry>()
         allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
     }
-    let (boot, pre_advs, pre_recs) = load_data(setup, mut allow, mut out) else return
+    let (boot, pre_advs, pre_recs) = load_data(setup, plugins, mut allow, mut out) else return
     let found_packs = boot.found_packs.copy()
     // What the world generates from: its packs' data, if it has packs of its own (CAL-92), and
     // their functions (D567).
@@ -2771,6 +2795,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, out: 
         if let n = net {
             let back = if config.restart_messages { config.restart_message_back.copy() } else { String() }
             let listening = taking.take_over(n, mut network, start, i64(config.restart_timeout) * 1000, back, unmanageable, props.server_ip.copy(), restarter.test_once(), mut out)
+            // The plugins' state for players the old server had but this one didn't take goes.
+            network.settle_carried_plugins()
             if listening != 0 {
                 restarter.port = listening
                 restarter.ip = taking.ip()

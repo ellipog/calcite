@@ -1496,6 +1496,9 @@ pub struct PendingFoxTeleport {
 pub struct Mob {
     /// What every living entity has; its kind, and its type's category.
     pub living: Living
+    // A replacement invalidates pending weapon wear, even for an identical
+    // stack. Durability changes to the same item don't advance this epoch.
+    pub hand_epoch: u64 = 0
     /// The sounds it made away from its tick, a slime's splash as its size changed in water, for
     /// its level to play at once (CAL-165).
     pub splashed: List<EntitySound> = List<EntitySound>()
@@ -1630,6 +1633,9 @@ pub struct Mob {
     pub next_weather_age: i64 = -1
     pub opened_chest: (i32, i32, i32)? = none
     pub spawn_sound: i32 = 0
+    // A successful look can leave the second half's loot pending, so use the roll's result.
+    pub chest_roll_failed: bool = false
+    pub transport_depth: i32 = 0
     /// The sounds of the effects it took as it was converted, `MobEffect.onEffectAdded`, the
     /// omens', for its level to play then (CAL-496).
     pub converted_sounds: List<EntitySound> = List<EntitySound>()
@@ -2182,6 +2188,8 @@ pub struct Mob {
     /// keeps them for every crossbow, `startSoundPlayed` and `midLoadSoundPlayed`, which its level
     /// lends it for its tick (CAL-200).
     pub crossbow_sounds: (bool, bool) = (false, false)
+    // The save budget for this tick's item use, including a release later in the AI step.
+    equipment_limit: i32? = none
     /// A ravager's ticks left of its attack, of being stunned and of its roar, `attackTick`,
     /// `stunnedTick` and `roarTick`, which keep it still; saved (CAL-200).
     pub attack_tick: i32 = 0
@@ -9141,16 +9149,17 @@ impl Mob {
 
     /// Its tick after `tick_using_to_air` (and any underwater dismount and `onChangedBlock`):
     /// the rest of its `baseTick`, then through its use of what it holds (CAL-1230, CAL-1437).
-    pub fn tick_using_on<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
+    pub fn tick_using_on<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, passenger_depth: i32 = 0) {
         self.base_tick_rest(lf, f, m, blocks, items, players, mut sounds)
-        self.tick_used(lf, f, m, blocks, items, min_y, mut sounds)
+        self.tick_used(lf, f, m, blocks, items, min_y, mut sounds, passenger_depth)
     }
 
     // Its tick after `baseTick`'s own part, `base_tick`: its end, `base_tick_end`, then its use of
     // what it holds.
-    fn tick_used<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, sounds: mut List<EntitySound>) {
+    fn tick_used<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, sounds: mut List<EntitySound>, passenger_depth: i32) {
         self.base_tick_end(lf, f, m, blocks, items, mut sounds)
         if let left = self.living.updating_using(sounds.len()) {
+            self.equipment_limit = if let limit = items.equipment_limit() { some(limit - passenger_depth) } else { none }
             self.kinetic_tick(left)
             self.crossbow_use_tick(lf, blocks, left, mut sounds)
             self.trader_drink_tick(lf, f, m, blocks, items, min_y, left, mut sounds)
@@ -9193,7 +9202,7 @@ impl Mob {
             if rest != none {
                 self.unequip_heard(none, rest.copy(), sounds.len())
             }
-            self.living.equipment[0] = rest
+            self.replace_equipment(0, rest)
         }
         self.living.stop_using(sounds.len())
     }
@@ -12086,6 +12095,11 @@ impl Mob {
         let rolling = keep.transport_rolling
         if rolling != 0 {
             keep.transport_rolling = 0
+            if self.chest_roll_failed {
+                self.transport_let_go(mut brain, mut keep)
+                self.transport_travels(mut keep)
+                return
+            }
             let rolled = keep.transport_target else return
             if rolling == 1 {
                 keep.transport_doing = some(self.transport_doing(blocks, rolled))
@@ -12174,6 +12188,7 @@ impl Mob {
         }
         let held: String? = if self.living.equipment[0] == none { none } else { some(stack_name(self.living.equipment[0].copy())) }
         let whole = all and self.living.equipment[0] != none
+        self.chest_roll_failed = false
         self.living.show(Shown.ChestLoot((pos, held, whole)), after)
         keep.transport_rolling = moment
         self.stop_due = true
@@ -12408,11 +12423,15 @@ impl Mob {
             }
             for i in 0..slots.len() {
                 let stack = slots[i].copy() else continue
+                if not items.fits_equipment(stack, self.transport_depth) {
+                    self.transport_let_go(mut brain, mut keep)
+                    return
+                }
                 let count = count_of(some(stack.copy()))
                 let n = if count < 16 { count } else { 16 }
                 slots[i] = stack_counted(stack.copy(), count - n)
                 let took = stack_counted(stack, n)
-                self.living.equipment[0] = took.copy()
+                self.replace_equipment(0, took.copy())
                 self.equip_heard(items, 0, none, took, mut sounds)
                 break
             }
@@ -18068,7 +18087,7 @@ impl Mob {
     // `held` in its main hand, never dropped, as a vex is spawned with its sword, before its first
     // tick, so neither heard nor posted; its chance kept as `put_drop_chance` keeps it (CAL-1330).
     fn hold_kept(mut self, held: own Tag?) {
-        self.living.equipment[0] = held
+        self.replace_equipment(0, held)
         self.put_drop_chance(String("mainhand"), 0.0f32)
     }
 
@@ -18133,7 +18152,7 @@ impl Mob {
     // tick, `firstTick`.
     fn plain_in_hand(mut self, stack: Tag?, heard: usize) {
         let old = self.living.equipment[0].copy()
-        self.living.equipment[0] = stack.copy()
+        self.replace_equipment(0, stack.copy())
         if same_components(old, stack) or self.living.body.first_tick {
             return
         }
@@ -19697,7 +19716,7 @@ impl Mob {
         if held == none and not item.is_empty() {
             // Its hand's `onEquipItem` its level's, as it puts the stack in, `holds_one`; what was
             // given only used up, `removeInteractionItem`'s `consume` (CAL-1207).
-            self.living.equipment[0] = some(stack_of(item.copy()))
+            self.replace_equipment(0, some(stack_of(item.copy())))
             var out = Interaction { result: INTERACT_SUCCESS, used: true, consumed_only: true }
             out.except_sounds.push((String("entity.allay.item_given"), 2.0f32, 1.0f32))
             out.holds_one = true
@@ -28111,8 +28130,8 @@ impl Mob {
     /// An iron golem's attack's damage, `IronGolem.doHurtTarget` (CAL-201): its attack damage, a
     /// float, half of it and a whole number below it more, drawn, where its whole part's more
     /// than 0.
-    pub fn golem_damage(mut self) -> f32 {
-        let strength = f32.nearest(self.living.attributes.value(attribute_id(String("attack_damage")) ?? 0))
+    pub fn golem_damage(mut self, captured: f32? = none) -> f32 {
+        let strength = captured ?? f32.nearest(self.living.attributes.value(attribute_id(String("attack_damage")) ?? 0))
         let whole = i32.saturate(f64(strength))
         if whole <= 0 {
             return strength
@@ -29033,9 +29052,6 @@ impl Mob {
         }
         if let k = from {
             item = one_of(self.living.equipment[k].copy())
-            if let held = self.living.equipment[k].copy() {
-                self.living.equipment[k] = with_count(held.copy(), count_of(some(held)) - 1)
-            }
         }
         // Each as `ItemStackTemplate` writes it, its count of 1 left out.
         var loaded = List<Tag>()
@@ -29044,6 +29060,16 @@ impl Mob {
             loaded.push(uncounted(with_component(item.copy(), "minecraft:intangible_projectile", Tag.Compound(JavaHashMap<String, Tag>()))))
         }
         let charged = with_component(weapon, "minecraft:charged_projectiles", Tag.List(loaded))
+        if let limit = self.equipment_limit {
+            if not charged.fits_depth(limit) {
+                return false
+            }
+        }
+        if let k = from {
+            if let held = self.living.equipment[k].copy() {
+                self.living.equipment[k] = with_count(held.copy(), count_of(some(held)) - 1)
+            }
+        }
         self.living.equipment[hand] = some(charged.copy())
         self.living.use_item = some(charged)
         return true
@@ -30319,7 +30345,7 @@ impl Mob {
         if rest != none {
             self.equip_heard(items, 0, none, rest.copy(), mut sounds)
         }
-        self.living.equipment[0] = rest
+        self.replace_equipment(0, rest)
     }
 
     // `Consumable.onConsume` after its particles and sounds, for a mob using up the stack `stack`,
@@ -30782,7 +30808,7 @@ impl Mob {
             self.living.show(Shown.Spat(Tossed { x: x, y: y, z: z, vx: 0.0, vy: 0.0, vz: 0.0, stack: held, thrower: thrower }), sounds.len())
         }
         let took = recounted(stack, 1)
-        self.living.equipment[0] = some(took.copy())
+        self.replace_equipment(0, some(took.copy()))
         self.equip_heard(items, 0, old, some(took), mut sounds)
         self.guarantee_drop(0)
         self.living.show(Shown.Picked((item, 0)), sounds.len())
@@ -31673,7 +31699,7 @@ impl Mob {
         if self.living.equipment[0] != none {
             return false
         }
-        self.living.equipment[0] = some(stack.copy())
+        self.replace_equipment(0, some(stack.copy()))
         self.equip_heard(items, 0, none, some(stack.copy()), mut sounds)
         self.guarantee_drop(0)
         return true
@@ -31686,7 +31712,7 @@ impl Mob {
         if self.living.equipment[0] != none or not panda_eats(lf, held_name(some(stack.copy()))) {
             return false
         }
-        self.living.equipment[0] = some(stack.copy())
+        self.replace_equipment(0, some(stack.copy()))
         self.equip_heard(items, 0, none, some(stack.copy()), mut sounds)
         self.guarantee_drop(0)
         return true
@@ -35929,6 +35955,22 @@ impl Mob {
         if self.can_age_up() {
             self.age_up(60)
         }
+    }
+
+    /// Interactions that can retain the given stack in equipment, rather than
+    /// consuming it or just reading its components.
+    pub fn keeps_given<W: Wearing>(self, lf: LivingFacts, items: W, stack: Tag) -> bool {
+        let item = held_name(some(stack.copy()))
+        if self.species == ALLAY and self.living.equipment[0] == none {
+            return true
+        }
+        if self.species == PIGLIN and item == "minecraft:gold_ingot" {
+            return true
+        }
+        if self.species == SULFUR_CUBE and lf.tempting.of(item) & TEMPT_SULFUR_SWALLOWABLE != 0u64 {
+            return true
+        }
+        return items.worn_component(stack, "minecraft:equippable") != none
     }
 
     /// A player's use of it with the item `item`, as `minecraft:wheat`, in hand, `Mob.interact`, the
@@ -41574,6 +41616,15 @@ impl Mob {
         self.set_item_slot(items, slot, some(stack.copy()), hard, mut sounds)
     }
 
+    // A new stack invalidates pending wear even when its components match,
+    // as when a villager cycles between identical offers without a sound.
+    fn replace_equipment(mut self, slot: usize, stack: own Tag?) {
+        if slot == 0 {
+            self.hand_epoch += 1
+        }
+        self.living.equipment[slot] = stack
+    }
+
     /// `setItemSlot` of `stack` in the slot `slot`, and its `onEquipItem` (CAL-159): where it's
     /// another item, or has other components, its equippable's sound, `getEquipSound`, unless it's
     /// silent, its seed drawn from its random, at full volume and pitch, then `EQUIP`, or
@@ -41582,7 +41633,7 @@ impl Mob {
     /// which stops a bow drawn, `AbstractSkeleton.onEquipItem` (CAL-1279).
     pub fn set_item_slot<W: Wearing>(mut self, items: W, slot: usize, stack: Tag?, hard: bool, sounds: mut List<EntitySound>) {
         let old = self.living.equipment[slot].copy()
-        self.living.equipment[slot] = stack.copy()
+        self.replace_equipment(slot, stack.copy())
         self.equip_heard(items, slot, old, stack, mut sounds)
         self.reassess_weapon(hard, sounds.len())
     }
@@ -42081,6 +42132,7 @@ impl Mob {
     /// again with its own seed where it saved one. What it saved and Calcite only keeps is taken
     /// again, none where the tag hasn't it. False where it doesn't load, logged in `lines`.
     pub fn load_onto(mut self, lf: LivingFacts, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> bool {
+        self.hand_epoch += 1
         if self.species == MANNEQUIN {
             return self.load_mannequin(lf, tag, mut lines)
         }

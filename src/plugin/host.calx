@@ -19,6 +19,8 @@ import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
+import plugin.permissions.{PermissionProvider}
+import plugin.service_host.{ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{component_tag}
 import protocol.wire.{Reader}
@@ -219,6 +221,8 @@ pub struct Effects {
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
+    /// The command replies the call gave, each with whether it's a failure.
+    pub replies: List<(List<u8>, bool)> = List<(List<u8>, bool)>()
 }
 
 pub struct OnlinePlayer {
@@ -270,6 +274,7 @@ pub struct Bindings {
     pub region: u32 = 0
     pub region_world: u64 = 0
     pub permissions: u32? = none
+    pub voter: dyn PermissionProvider? = none
     pub subject: PermissionSubject? = none
     pub permission_version: u64 = 0
     pub before_packs: bool = false
@@ -285,6 +290,10 @@ pub struct Bindings {
     pub inventories: Shared<List<PlayerItems>>? = none
     /// The item codecs, once the world has its registries.
     pub items: Shared<ItemCodecs>? = none
+    /// The address of the loader's `ServiceHost`, which serves data, config, permissions,
+    /// commands, tasks and messages, or 0 for none, and the token the call has there.
+    pub services: u64 = 0
+    pub service_ctx: u64 = 0
 }
 
 impl Bindings {
@@ -599,6 +608,13 @@ unsafe fn state_at(addr: u64) -> Box<CoreState> {
     return unsafe { cell.as_ptr().cast<*CoreState>().read().to_box() }
 }
 
+// The services at `addr`, borrowed from the loader's box, which the caller hands back with
+// `into_ptr`.
+pub unsafe fn services_at(addr: u64) -> Box<ServiceHost> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*ServiceHost>().read().to_box() }
+}
+
 // Called after the guest returns or traps, before ending the invocation.
 pub fn collect_effects(addr: u64, keep: bool) -> Effects {
     if addr == 0 {
@@ -713,6 +729,17 @@ impl CoreHost {
         let player = owner else fail STATUS_STALE_HANDLE
         _ = try self.local_player(AbiHandle { raw: player }, true)
         return player
+    }
+
+    // The services and the call's token there, while the loader has them for this call.
+    fn services(self) -> (u64, CtxToken)? {
+        let s = unsafe { state_at(self.state) }
+        var got: (u64, CtxToken)? = none
+        if let b = s.value.bindings {
+            if b.services != 0 { got = some((b.services, CtxToken { raw: b.service_ctx })) }
+        }
+        unsafe { _ = s.into_ptr() }
+        return got
     }
 
     fn permission_subject(self) -> PermissionSubject? {
@@ -1275,7 +1302,7 @@ impl HostV1 for CoreHost {
         let net = s.value.bindings!.net
         var status = net.check(connection)
         if status == STATUS_OK {
-            status = if net.kind == CALL_KIND_PACKET { STATUS_WRONG_PHASE } else { e.value.actions.remap(registry, mapping) }
+            status = if net.kind == CALL_KIND_PACKET { STATUS_WRONG_PHASE } else { e.value.actions.remap_with(s.value.bindings!.custom.value.server_remap, registry, mapping) }
         }
         return leave(s, e, status)
     }
@@ -1290,6 +1317,182 @@ impl HostV1 for CoreHost {
         let status = if let b = s.value.bindings { b.send(mut e.value, ctx, connection, channel, payload) } else { STATUS_WRONG_PHASE }
         return leave(s, e, status)
     }
+
+    // Data, config, permission nodes, commands, text, randoms, the clock, tasks and messages are
+    // the services' (D50), for the call's token there.
+    fn server_tick(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.server_tick(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn server_now_millis(mut self, ctx: CtxToken, out: mut i64) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.server_now_millis(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn random_u64(mut self, ctx: CtxToken, out: mut u64) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.random_u64(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn random_bytes(mut self, ctx: CtxToken, len: u32, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.random_bytes(token, len, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn text_parse(mut self, ctx: CtxToken, markup: String, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.text_parse(token, markup, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn text_plain(mut self, ctx: CtxToken, text: List<u8>, out: mut String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.text_plain(token, text, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn command_register(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.command_register(token, spec, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.command_reply(token, text, failure)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn permission_register(mut self, ctx: CtxToken, node: String, granted_to: u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.permission_register(token, node, granted_to)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
+        if self.permission_subject() != none { return STATUS_DENIED }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        let state = unsafe { state_at(self.state) }
+        var voter = state.value.bindings!.voter.copy()
+        let selected = state.value.bindings!.permissions != none
+        unsafe { _ = state.into_ptr() }
+        if selected and voter == none { return STATUS_DENIED }
+        var h = unsafe { services_at(at) }
+        if let provider = mut voter {
+            let id = match h.value.permission_query(token, player, node) {
+                ok(uuid) => uuid,
+                err(status) => {
+                    unsafe { _ = h.into_ptr() }
+                    return status
+                },
+            }
+            unsafe { _ = h.into_ptr() }
+            let answer = provider.answer(player.raw, id, node)
+            var resumed = unsafe { services_at(at) }
+            let status = resumed.value.permission_vote(token, player, node, answer)
+            unsafe { _ = resumed.into_ptr() }
+            return status
+        }
+        let status = h.value.permission_check(token, player, node)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn data_read(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.data_read(token, owner, key, lifetime, name, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn data_write(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.data_write(token, owner, key, lifetime, name, nbt)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.data_remove(token, owner, key, lifetime, name)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn config_read(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.config_read(token, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn config_write_default(mut self, ctx: CtxToken, toml: String) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.config_write_default(token, toml)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn task_schedule(mut self, ctx: CtxToken, owner: u32, key: u64, delay: u32, period: u32, callback: u32, captures: List<u8>, out: mut AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.task_schedule(token, owner, key, delay, period, callback, captures, mut out)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn task_cancel(mut self, ctx: CtxToken, task: AbiHandle) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.task_cancel(token, task)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn message_send(mut self, ctx: CtxToken, target: u32, key: u64, channel: u32, payload: List<u8>, flags: u32) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.message_send(token, target, key, channel, payload, flags)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
+    fn message_send_plugin(mut self, ctx: CtxToken, plugin: String, channel: u32, payload: List<u8>) -> i32 {
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let status = h.value.message_send_plugin(token, plugin, channel, payload)
+        unsafe { _ = h.into_ptr() }
+        return status
+    }
+
     fn invocation(self, ctx: CtxToken) -> Invocation? {
         let s = unsafe { state_at(self.state) }
         let live = s.value.live

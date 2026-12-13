@@ -30,15 +30,19 @@ module test.mob
 
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag, read_unnamed}
+import plugin.value_codec.{Codec, ComponentDef}
 import random.source.{RandomSource}
 import random.legacy.{LegacyRandom}
 import random.taped.{TapedRandom}
 import world.damage.{Damage, DamageTypes}
 import registry.builtin.{builtin_entries}
+import registry.components.{ItemCodecs}
+import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
 import server.counters.{IdBlock, Seeds}
 import server.log.{Entry}
+import storage.entities.{EntityChunk, write_entities}
 import test.support.fluids.{with_fluid_tags}
 import world.attributes.{Modifier, Wearing, attribute_id}
 import world.body.{BodyFacts, EntitySound, HOSTILE_SOURCE, insecure_uuid}
@@ -55,6 +59,7 @@ import world.uuids.{uuid_of, uuid_tag}
 import world.inside.{Rain, GatewayExit, Gateways}
 import world.living.{BODY_SLOT, Hurt, LivingFacts, Removal, Shown, Wake, Ward, Warding, kinetic_of, modified_friction, reach_of, use_vibrates, view_vector, webs_about}
 import world.loot.{Asks, LootEntity, LootParams}
+import world.lodestone.{with_component}
 import world.modes.{Difficulty}
 import world.dragon.{CHARGING_PLAYER, HOLDING_PATTERN, STRAFE_PLAYER}
 import world.goals.{Goal, GoalSelector}
@@ -72,7 +77,7 @@ import java.text.{string_hash}
 import world.fireball.{Fireball}
 import world.item_entity.{ItemEntity}
 import world.poi.{ARMORER as POI_ARMORER}
-import world.pos.{BlockPos}
+import world.pos.{BlockPos, ChunkPos}
 import world.villager_brain.{profession_at}
 import world.movement.{MovementStates}
 import world.navigation.{NavLevel, SentBlock}
@@ -1243,6 +1248,66 @@ fn equipment(s: Setup) {
     let Tag.Compound(bm) = bare.saved() else panic("a cow's tag isn't a compound")
     check(not bm.contains("equipment"), "nothing worn was saved")
     println("equipment: shown when it changes, its hands swapped as event 55, saved and read back")
+}
+
+fn nested_equipment(s: Setup) {
+    var ext = ItemExtensions()
+    ext.components.insert("test:raw", ComponentDef { codec: Codec.Nbt })
+    let items = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries(), item_extensions: some(Shared(ext)) }))
+    let world = World { stone: f_state(s.f, "minecraft:stone") }
+    let pos = ChunkPos { x: 0, z: 0 }
+    for levels in [0, 1, 2] {
+        for extra in [0, 1] {
+            var raw = Tag.Int(42)
+            for _ in 0..(503 - 2 * levels + extra) {
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert("x", raw)
+                raw = Tag.Compound(fields)
+            }
+            let original = one("minecraft:crossbow")
+            let source = items.stack(with_component(one("minecraft:arrow"), "test:raw", raw.copy()), false)!
+            var mob = animal(s, PILLAGER, "pillager", 7, 155)
+            mob.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+            mob.living.equipment[0] = some(original.copy())
+            mob.living.equipment[1] = some(source.copy())
+            mob.living.start_using(0, 0)
+            mob.living.use_remaining = 71975
+            var store = Entities.new()
+            store.add_mob(mob)
+            for i in 0..levels {
+                store.add_mob(still_pig(s, 8 + i, 0.5, 0.5))
+                check(store.start_riding(7 + i, 8 + i, true), "mount before equipment change")
+            }
+            var sounds = List<EntitySound>()
+            store.tick(s.f, s.m, s.t, s.lf, items, world, -64, false, mut sounds)
+            let after = store.mob(7)
+            let held = after.living.equipment[0].copy()!
+            check(after.living.use_item == some(held.copy()), "active stack matches equipment")
+            if extra == 0 {
+                let Tag.List(list) = items.component(held, "minecraft:charged_projectiles")! else panic("missing nested stack")
+                check(list.len() == 1 and items.component(list[0], "test:raw") == some(raw) and after.living.equipment[1] == none, "equipment at depth 512")
+            } else {
+                check(held == original and after.living.equipment[1] == some(source), "both slots unchanged at depth 513")
+            }
+            let root = write_entities(pos, some([store.saved(7 + levels)]))!
+            var bytes = List<u8>()
+            root.write_unnamed(mut bytes)
+            var at = 0usize
+            var acc = Accounter.unlimited()
+            let Tag.Compound(data) = read_unnamed(bytes, mut at, mut acc)! else panic("entity chunk root")
+            var lines = List<Entry>()
+            let chunk = EntityChunk.read(pos, data, mut lines)
+            check(not chunk.failed and chunk.entities.len() == 1, "equipment chunk reload")
+            var tag = chunk.entities[0].tag.copy()
+            for _ in 0..levels {
+                let Tag.List(riders) = tag["Passengers"].copy() else panic("missing passengers")
+                let Tag.Compound(child) = riders[0] else panic("missing rider")
+                tag = child.copy()
+            }
+            let back = Mob.loaded(s.lf, s.facts, after.living.kind, 7, 155, tag, mut lines)!
+            check(back.living.equipment == after.living.equipment, "equipment after save and reload")
+        }
+    }
 }
 
 // A stack of one of the item `name`.
@@ -3901,6 +3966,7 @@ pub fn main() {
     grazing(s)
     horse_saving(s)
     equipment(s)
+    nested_equipment(s)
     difficulty()
     monsters(s)
     absorption_converted(s)

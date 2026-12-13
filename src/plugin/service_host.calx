@@ -15,7 +15,7 @@ import java.uuid.{Uuid}
 import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_SERVICE, HANDLE_TASK,
-    HANDLE_WORLD, HostV1, Invocation, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
+    HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER,
@@ -24,11 +24,47 @@ import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape}
 import plugin.commands.{CommandRegistry}
 import plugin.config.{PluginConfig}
 import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
-import plugin.permissions.{PermissionProvider, Permissions, RegionCache, valid_node}
-import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Post, Randoms, Scheduler, Target}
-import plugin.storage.{DiskFiles, Owner, Pending, Store}
+import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, valid_node}
+import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
+import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, Store}
 import plugin.text.{component_bytes, markup as parse_markup, plain, read_component}
 import server.saving.{Save, Saving}
+import std.path.{join}
+
+pub struct LiveInputs {}
+
+impl IoTape for LiveInputs {
+    fn tape_pass(mut self, live: own List<u8>) -> List<u8> { return live }
+    fn tape_replays(self) -> bool { return false }
+}
+
+// Keep missing, empty and unreadable files distinct on the same input tape as plugin I/O.
+struct FileInput {
+    bytes: List<u8>?
+    problem: String?
+}
+
+impl DataFiles for FileInput {
+    fn read_file(self, key: String) -> List<u8>? ! String {
+        if let e = self.problem { fail e.copy() }
+        return self.bytes.copy()
+    }
+}
+
+fn file_input<T: IoTape>(files: DiskFiles, key: String, tape: mut T) -> FileInput {
+    var live = List<u8>()
+    if not tape.tape_replays() {
+        match files.read_file(key) {
+            ok(none) => live.push(0),
+            ok(some(bytes)) => { live.push(1); live.extend(bytes) },
+            err(e) => { live.push(2); live.extend(e.to_bytes()) },
+        }
+    }
+    let data = tape.tape_pass(live)
+    if data.is_empty() or data[0] == 0 { return FileInput { bytes: none, problem: none } }
+    if data[0] == 1 { return FileInput { bytes: some(data[1..].copy()), problem: none } }
+    return FileInput { bytes: none, problem: String.from_utf8(data[1..].copy()) }
+}
 
 /// What the services ask of the world about the handles plugins pass.
 pub interface World {
@@ -46,6 +82,77 @@ pub interface World {
 
     /// The name of the world `handle` names, or `none`.
     fn world_name(self, handle: u64) -> String?
+}
+
+/// The server's players as the services see them at the start of a tick: each player's handle,
+/// UUID and operator level, in the one region the server runs as, and each world's handle and
+/// name. Entities and chunks aren't named to plugins yet, so their handles are stale.
+pub struct Snapshot {
+    pub players: List<(u64, Uuid, i32)> = []
+    pub worlds: List<(u64, String)> = []
+    pub region: u32 = 1
+}
+
+impl Snapshot {
+    /// Whether the player with `id` is online.
+    pub fn online(self, id: Uuid) -> bool {
+        for (_, u, _) in self.players {
+            if u == id {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+impl World for Snapshot {
+    fn player_uuid(self, handle: u64) -> Uuid? {
+        for (h, u, _) in self.players {
+            if h == handle {
+                return some(u)
+            }
+        }
+        return none
+    }
+
+    fn op_level(self, handle: u64) -> i32 {
+        for (h, _, level) in self.players {
+            if h == handle {
+                return level
+            }
+        }
+        return 0
+    }
+
+    fn entity_uuid(self, handle: u64) -> Uuid? {
+        _ = handle
+        return none
+    }
+
+    fn chunk_at(self, handle: u64) -> (String, i32, i32)? {
+        _ = handle
+        return none
+    }
+
+    fn world_name(self, handle: u64) -> String? {
+        for (h, name) in self.worlds {
+            if h == handle {
+                return some(name.copy())
+            }
+        }
+        return none
+    }
+}
+
+impl Finder for Snapshot {
+    fn place_of(self, target: Target) -> Place {
+        return match target {
+            Target.Global => Place.Global,
+            Target.Player(id) => if self.online(id) { Place.Region(self.region) } else { Place.Offline },
+            Target.Entity(_) => Place.Gone,
+            Target.Chunk(_, _, _) => Place.Unloaded,
+        }
+    }
 }
 
 // Pending exports reserve names and count against the same per-provider limit.
@@ -76,6 +183,11 @@ pub struct Call {
     pub output: List<u8>
     pub replies: List<(List<u8>, bool)>
     kept: List<u8>?
+    writes: Pending? = none
+    tasks: TaskBatch = TaskBatch {}
+    messages: List<Message> = []
+    config: PluginConfig? = none
+    commands: List<String> = []
 }
 
 /// The services, behind `HostV1`.
@@ -85,6 +197,7 @@ pub struct ServiceHost {
     pub commands: CommandRegistry
     pub randoms: Randoms
     pub clock: Clock
+    elapsed: i64 = 0
     pub scheduler: Scheduler
     pub post: Post
     pub io: AsyncIo
@@ -125,7 +238,7 @@ impl ServiceHost {
             io: AsyncIo.new(plugins.copy(), replays),
             logs: [],
             console: [],
-            files: DiskFiles { root: universe.copy() },
+            files: DiskFiles { root: universe.copy(), replay: replays },
             world: world,
             provider: none,
             plugins: Map<String, Plugin>(),
@@ -144,13 +257,23 @@ impl ServiceHost {
     /// Adds plugin `id`, whose folder is `folder` and capabilities `granted`, reading its config:
     /// why its config can't be read, if it can't, and its global data loaded.
     pub fn add_plugin(mut self, id: String, folder: String, granted: u64) -> String? {
+        var tape = LiveInputs {}
+        return self.add_with_inputs(id, folder, granted, mut tape)
+    }
+
+    pub fn add_with_inputs<T: IoTape>(mut self, id: String, folder: String, granted: u64, tape: mut T) -> String? {
         if let why = id_problem(id) {
             return some(why)
         }
-        let (config, problem) = PluginConfig.open(folder.copy())
+        let file = join(folder.copy(), "config.toml")
+        let input = file_input(DiskFiles { root: folder.copy(), replay: self.files.replay }, "config.toml", mut tape)
+        let text = String.from_utf8(input.bytes ?? [])
+        let why = if let e = input.problem { some("{file}: {e}") } else if text == none { some("{file} isn't UTF-8") } else { none }
+        let (config, problem) = PluginConfig.from_input(file, text ?? String(), why)
         self.invalidate_calls(id)
         self.plugins.insert(id.copy(), Plugin { folder: folder.copy(), config: config, granted: granted })
-        let loaded = self.store.load(self.files, id, Owner.Global)
+        let data = file_input(self.files, Owner.Global.file(id), mut tape)
+        let loaded = self.store.load(data, id, Owner.Global)
         return problem ?? loaded
     }
 
@@ -186,6 +309,11 @@ impl ServiceHost {
     /// Loads what every plugin keeps for `owner`, as a player joins or a chunk loads: why a file
     /// that's there didn't read, for each that didn't.
     pub fn joined(mut self, owner: Owner) -> List<String> {
+        var tape = LiveInputs {}
+        return self.joined_with_inputs(owner, mut tape)
+    }
+
+    pub fn joined_with_inputs<T: IoTape>(mut self, owner: Owner, tape: mut T) -> List<String> {
         var problems = List<String>()
         var ids = List<String>()
         for (id, _) in self.plugins {
@@ -193,7 +321,8 @@ impl ServiceHost {
         }
         ids.sort()
         for id in ids {
-            if let p = self.store.load(self.files, id, owner) {
+            let data = file_input(self.files, owner.file(id), mut tape)
+            if let p = self.store.load(data, id, owner) {
                 problems.push(p)
             }
         }
@@ -226,10 +355,19 @@ impl ServiceHost {
         }
     }
 
-    /// Hand changed files to the saver in key order.
+    /// Hand settled files to the saver in key order. Physical I/O must not
+    /// change which regional writes another callback can see.
     pub fn flush(mut self, saving: mut Saving) {
+        if self.files.replay { return }
         for (key, bytes, receipt) in self.store.flush() {
             saving.save(Save.Plugin(key.copy(), bytes.copy(), receipt.copy()))
+        }
+    }
+
+    pub fn journal(mut self, saves: mut List<Save>) {
+        if self.files.replay { return }
+        for (key, bytes, receipt) in self.store.journal() {
+            saves.push(Save.Plugin(key.copy(), bytes.copy(), receipt.copy()))
         }
     }
 
@@ -245,6 +383,37 @@ impl ServiceHost {
         for c in mut self.caches.values() {
             c.clear()
         }
+    }
+
+    // Release the services before entering another guest. It gets a separate invocation
+    // and can read its own config and data without aliasing the caller's borrow.
+    pub fn permission_query(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> Uuid ! i32 {
+        if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
+        let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
+        let key = self.region_of(ctx) ?? GLOBAL_CACHE
+        if not self.caches.contains(key) { self.caches.insert(key, RegionCache.new()) }
+        self.caches[key].begin(u64.wrap(self.elapsed))
+        if let known = self.permissions.cached(mut self.caches[key], player.raw, node) {
+            fail if known { 1 } else { 0 }
+        }
+        return id
+    }
+
+    pub fn permission_vote(mut self, ctx: CtxToken, player: AbiHandle, node: String, answer: Answer) -> i32 {
+        let key = self.region_of(ctx) ?? GLOBAL_CACHE
+        let level = self.world.op_level(player.raw)
+        return if self.permissions.decide(mut self.caches[key], player.raw, level, node, answer) { 1 } else { 0 }
+    }
+
+    /// Makes `world` what the services ask about handles from now on, as the server hands over
+    /// who's online at the start of each tick.
+    pub fn set_world(mut self, world: own dyn World) {
+        self.world = world
+    }
+
+    /// Starts the plugins' random streams again from the world's `seed`, once the server knows it.
+    pub fn reseed(mut self, seed: i64) {
+        self.randoms = Randoms.new(seed)
     }
 
     /// Limits the features this host gives, as `has_feature` and `check_call` see them.
@@ -274,10 +443,30 @@ impl ServiceHost {
     }
 
     fn finish(mut self, token: CtxToken, success: bool) -> Call? {
-        let call = self.calls.remove(token.slot()) else return none
+        var call = self.calls.remove(token.slot()) else return none
         if call.token.raw != token.raw {
             self.calls.insert(token.slot(), call)
             return none
+        }
+        if success {
+            if let writes = call.writes.take() {
+                if let r = call.region {
+                    if not self.pending.contains(r) { self.pending.insert(r, Pending.new()) }
+                    self.pending[r].merge(writes)
+                } else {
+                    var direct = writes
+                    self.store.apply(self.files, mut direct)
+                }
+            }
+            self.scheduler.accept(call.tasks, call.plugin, call.region)
+            for m in call.messages { self.post.send(call.region, m.copy()) }
+            self.console.extend(call.commands.copy())
+            if let config = call.config.take() {
+                if not self.files.replay and config.generation() != self.plugins[call.plugin].config.generation() {
+                    if let err(e) = config.save(config.text()) { self.logs.push((call.plugin.copy(), 4, e)) }
+                }
+                self.plugins[call.plugin].config = config
+            }
         }
         if token.in_load() {
             if let p = mut self.plugins.find(call.plugin) {
@@ -296,14 +485,23 @@ impl ServiceHost {
         return some(call)
     }
 
-    /// Starts tick `tick`, whose wall clock, as the input log has it, is `now_ms`: what's due of the
-    /// plugins' tasks, to call them with in order.
-    pub fn tick(mut self, tick: i64, now_ms: i64) -> List<Firing> {
-        self.store.collect()
-        self.clock.begin(tick, now_ms)
+    /// The tick tasks are scheduled from, as the last tick began.
+    pub fn task_tick(self) -> i64 {
+        return self.elapsed
+    }
+
+    // Packet callbacks can schedule work before the global phase extracts due tasks.
+    pub fn start_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
+        self.elapsed = elapsed
+        self.clock.begin(game_time, now_ms)
         for c in mut self.caches.values() {
-            c.begin(u64.wrap(tick))
+            c.begin(u64.wrap(elapsed))
         }
+    }
+
+    pub fn tick(mut self, tick: i64, now_ms: i64, game_time: i64? = none) -> List<Firing> {
+        self.store.collect()
+        self.start_tick(tick, game_time ?? tick, now_ms)
         return self.scheduler.due(tick)
     }
 
@@ -321,17 +519,8 @@ impl ServiceHost {
     /// configs made current, and the plugins' messages handed over where `finder` finds their
     /// targets.
     pub fn barrier(mut self, finder: dyn Finder) -> List<Delivery> {
-        for (plugin, id) in self.scheduler.barrier() {
-            let task = handle_of(HANDLE_TASK, id)
-            self.logs.push((plugin.copy(), 3, "Task {task.raw} rejected at the barrier: plugin task limit reached"))
-        }
-        var regions = List<u32>()
-        for (r, _) in self.pending {
-            regions.push(r)
-        }
-        for r in regions {
-            self.store.apply(self.files, mut self.pending[r])
-        }
+        self.settle_tasks()
+        self.commit_writes()
         var io_regions = List<u32>()
         for (r, _) in self.queues {
             io_regions.push(r)
@@ -345,8 +534,23 @@ impl ServiceHost {
         return self.post.deliver(finder)
     }
 
+    /// Commits what regions staged of tasks, as the barrier does, logging each one over its
+    /// plugin's limit.
+    pub fn settle_tasks(mut self) {
+        for (plugin, id) in self.scheduler.barrier() {
+            let task = handle_of(HANDLE_TASK, id)
+            self.logs.push((plugin.copy(), 3, "Task {task.raw} rejected at the barrier: plugin task limit reached"))
+        }
+    }
+
+    pub fn commit_writes(mut self) {
+        for writes in mut self.pending.values() { self.store.apply(self.files, mut writes) }
+        self.pending.clear()
+    }
+
     /// Stages a reload of `plugin`'s config for the barrier: `none`, or why it's refused.
     pub fn reload_config(mut self, plugin: String) -> String? {
+        if self.files.replay { return none }
         if not self.plugins.contains(plugin) {
             return some("there's no plugin {plugin}")
         }
@@ -356,6 +560,7 @@ impl ServiceHost {
     /// Stages all selected configs for the barrier, or keeps even earlier pending reloads
     /// intact. Checks each plugin once, returning the first problem in caller order.
     pub fn reload_configs(mut self, plugins: List<String>) -> String? {
+        if self.files.replay { return none }
         var candidates = Map<String, PluginConfig>()
         for id in plugins {
             if candidates.contains(id) {
@@ -636,7 +841,7 @@ impl HostV1 for ServiceHost {
         if line.is_empty() or line.contains("\n") {
             return STATUS_BAD_ARGUMENT
         }
-        self.console.push(line.copy())
+        self.calls[ctx.slot()].commands.push(line.copy())
         return STATUS_OK
     }
 
@@ -652,7 +857,7 @@ impl HostV1 for ServiceHost {
         let level = self.world.op_level(player.raw)
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         var cache = self.caches.remove(key) ?? RegionCache.new()
-        cache.begin(u64.wrap(self.clock.tick))
+        cache.begin(u64.wrap(self.elapsed))
         let has = self.permissions.check(mut cache, mut self.provider, player.raw, id, level, node)
         self.caches.insert(key, cache)
         return if has { 1 } else { 0 }
@@ -664,6 +869,12 @@ impl HostV1 for ServiceHost {
             err(s) => return s,
         }
         let plugin = self.plugin_of(ctx)
+        if let writes = self.calls[ctx.slot()].writes {
+            if let bytes = writes.lookup(plugin, o, lifetime, name) {
+                out = bytes
+                return i32.wrap(u64(out.len()))
+            }
+        }
         if let r = self.region_of(ctx) {
             if let p = self.pending.find(r) {
                 out = self.store.read_through(p, self.files, plugin, o, lifetime, name)
@@ -680,14 +891,9 @@ impl HostV1 for ServiceHost {
             err(s) => return s,
         }
         let plugin = self.plugin_of(ctx)
-        if let r = self.region_of(ctx) {
-            var p: Pending? = some(self.pending.remove(r) ?? Pending.new())
-            let status = self.store.write(self.files, mut p, plugin, o, lifetime, name, nbt)
-            self.pending.insert(r, p ?? Pending.new())
-            return status
-        }
-        var direct: Pending? = none
-        return self.store.write(self.files, mut direct, plugin, o, lifetime, name, nbt)
+        if lifetime == LIFETIME_SAVED and self.region_of(ctx) == none and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
+        if self.calls[ctx.slot()].writes == none { self.calls[ctx.slot()].writes = some(Pending.new()) }
+        return self.store.write(self.files, mut self.calls[ctx.slot()].writes, plugin, o, lifetime, name, nbt)
     }
 
     fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
@@ -696,20 +902,19 @@ impl HostV1 for ServiceHost {
             err(s) => return s,
         }
         let plugin = self.plugin_of(ctx)
-        if let r = self.region_of(ctx) {
-            var p: Pending? = some(self.pending.remove(r) ?? Pending.new())
-            let status = self.store.remove(self.files, mut p, plugin, o, lifetime, name)
-            self.pending.insert(r, p ?? Pending.new())
-            return status
+        if self.region_of(ctx) == none and (lifetime == LIFETIME_SAVED or lifetime == LIFETIME_SESSION) {
+            if lifetime == LIFETIME_SAVED and self.store.load(self.files, plugin, o) != none { return STATUS_IO_ERROR }
+            var before = List<u8>()
+            if self.data_read(ctx, owner, key, lifetime, name, mut before) == 0 { return STATUS_NOT_FOUND }
         }
-        var direct: Pending? = none
-        return self.store.remove(self.files, mut direct, plugin, o, lifetime, name)
+        if self.calls[ctx.slot()].writes == none { self.calls[ctx.slot()].writes = some(Pending.new()) }
+        return self.store.remove(self.files, mut self.calls[ctx.slot()].writes, plugin, o, lifetime, name)
     }
 
     fn config_read(mut self, ctx: CtxToken, out: mut String) -> i32 {
         let plugin = self.plugin_of(ctx)
         let p = self.plugins.find(plugin) else return STATUS_NOT_FOUND
-        out = p.config.text()
+        out = if let config = self.calls[ctx.slot()].config { config.text() } else { p.config.text() }
         return STATUS_OK
     }
 
@@ -718,8 +923,12 @@ impl HostV1 for ServiceHost {
         if not self.plugins.contains(plugin) {
             return STATUS_NOT_FOUND
         }
-        return match self.plugins[plugin].config.write_default(toml) {
-            ok => STATUS_OK,
+        var config = self.calls[ctx.slot()].config.copy() ?? self.plugins[plugin].config.copy()
+        return match config.write_default(toml, false) {
+            ok => {
+                self.calls[ctx.slot()].config = some(config)
+                STATUS_OK
+            },
             err(e) => {
                 self.logs.push((plugin, 4, e.copy()))
                 if e.contains("isn't TOML") { STATUS_BAD_ARGUMENT } else { STATUS_IO_ERROR }
@@ -735,7 +944,9 @@ impl HostV1 for ServiceHost {
         if captures.len() > 65536 {
             return STATUS_BAD_ARGUMENT
         }
-        let (status, id) = self.scheduler.schedule(self.plugin_of(ctx), follows, self.clock.tick, delay, period, callback, captures, self.region_of(ctx))
+        let plugin = self.plugin_of(ctx)
+        let region = self.region_of(ctx)
+        let (status, id) = self.scheduler.stage(mut self.calls[ctx.slot()].tasks, plugin, follows, self.elapsed, delay, period, callback, captures, region)
         if status != STATUS_OK {
             return status
         }
@@ -747,7 +958,9 @@ impl HostV1 for ServiceHost {
         if not task.is(HANDLE_TASK) {
             return STATUS_BAD_HANDLE
         }
-        let status = self.scheduler.cancel(self.plugin_of(ctx), id_of(task), self.region_of(ctx))
+        let plugin = self.plugin_of(ctx)
+        let region = self.region_of(ctx)
+        let status = self.scheduler.stage_cancel(mut self.calls[ctx.slot()].tasks, plugin, id_of(task), region)
         return if status == STATUS_NOT_FOUND { STATUS_STALE_HANDLE } else { status }
     }
 
@@ -760,8 +973,7 @@ impl HostV1 for ServiceHost {
             return STATUS_BAD_ARGUMENT
         }
         let plugin = self.plugin_of(ctx)
-        let from = self.region_of(ctx)
-        self.post.send(from, Message { plugin: plugin.copy(), from_plugin: plugin, target: to, channel: channel, payload: payload.copy(), flags: flags })
+        self.calls[ctx.slot()].messages.push(Message { plugin: plugin.copy(), from_plugin: plugin, target: to, channel: channel, payload: payload.copy(), flags: flags })
         return STATUS_OK
     }
 
@@ -772,8 +984,8 @@ impl HostV1 for ServiceHost {
         if payload.len() > 1048576 {
             return STATUS_BAD_ARGUMENT
         }
-        let from = self.region_of(ctx)
-        self.post.send(from, Message { plugin: plugin.copy(), from_plugin: self.plugin_of(ctx), target: Target.Global, channel: channel, payload: payload.copy(), flags: 0 })
+        let from = self.plugin_of(ctx)
+        self.calls[ctx.slot()].messages.push(Message { plugin: plugin.copy(), from_plugin: from, target: Target.Global, channel: channel, payload: payload.copy(), flags: 0 })
         return STATUS_OK
     }
 
