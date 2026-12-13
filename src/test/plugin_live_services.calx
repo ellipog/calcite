@@ -6,21 +6,82 @@
 /// there, and drops what a player who wasn't taken over had (CAL-1570).
 module test.plugin_live_services
 
+import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, SCOPE_REGION}
+import plugin.async_io.{Completion, MemoryTape}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
+import plugin.services.{Firing, Follows, Scheduler}
 import server.i18n.{Locale}
-import server.handoff.{Received, from_blob}
+import server.handoff.{HandedServer, Received, from_blob}
+import server.link.{Link}
 import server.restart.{plugins_carried}
 import std.env.{os, variable}
 import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import test.play.{plugin_carry_new, plugin_carry_old, plugin_save_replay, plugin_service_session}
+import std.thread.{sleep}
+import test.play.{plugin_adoption, plugin_carry_new, plugin_carry_old, plugin_io_replay, plugin_save_replay, plugin_service_session}
+
+const NOTES: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{io, message, on, plugin}
+import calcite.kit
+import calcite.kit.{Delivery, Event, FileOp, IoResult, To}
+import std.nbt.{Tag}
+
+@plugin(id: "notes")
+pub struct Notes {
+    joined: Joined
+    first: First
+    second: Second
+    save: Save
+    saved: Saved
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    _ = try kit.file(ctx, FileOp.Read, String("note"), [], First.callback())
+    let canceled = try kit.file(ctx, FileOp.Read, String("note"), [], First.callback())
+    try kit.cancel_io(ctx, canceled)
+    _ = try kit.file(ctx, FileOp.Read, String("note"), [], Second.callback())
+}
+
+@io
+pub fn first(ctx: RegionCtx, r: IoResult) ! AbiError {
+    let player = Player { raw: (try ctx.server_players())[0].player }
+    _ = try ctx.player_abilities(player)
+    let text = if r.ok and r.data == "original".to_bytes() { "original" } else { "wrong" }
+    try ctx.player_send(player, kit.to_bytes(Tag.String(String(text))), false)
+    try ctx.log(LOG_LEVEL_INFO, "first {text} {try ctx.server_tick()}")
+}
+
+@io
+pub fn second(ctx: RegionCtx, r: IoResult) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "second {r.ok} {try ctx.server_tick()}")
+    try Save { suffix: "!" }.send(ctx, To.Global, Delivery {})
+}
+
+@message(global: "save_note")
+pub struct Save {
+    pub suffix: String = ""
+}
+
+fn save_note(ctx: GlobalCtx, m: Save) ! AbiError {
+    _ = try kit.file(ctx, FileOp.Append, String("note"), m.suffix.to_bytes(), Saved.callback())
+}
+
+@io
+pub fn saved(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "saved {r.ok} {try ctx.server_tick()}")
+}
+"#
 
 const PLUGIN: str = #"
 import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, Player, RegionCtx}
@@ -166,7 +227,8 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 // mails each player the count, which their region relays to each player. A player's first mail
 // starts their session record and a task 40 ticks on, and `on_unload` mails the global phase.
 const CARRY: str = #"
-import calcite.{AbiError, CALL_KIND_MESSAGE, CALL_KIND_TASK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+import calcite.{AbiError, CALL_KIND_MESSAGE, CALL_KIND_PROVIDER, CALL_KIND_TASK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+import calcite.abi
 
 // A call that fails says which step failed rather than faulting.
 fn report(token: u64, what: String, step: i32, e: AbiError) -> i32 {
@@ -179,7 +241,8 @@ fn report(token: u64, what: String, step: i32, e: AbiError) -> i32 {
 fn load(token: u64) -> i32 {
     var step = 0
     if let err(e) = loaded(token, mut step) { return report(token, String("load"), step, e) }
-    return 0
+    var claim: u64 = 0
+    return abi.provider_claim(token, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
 }
 
 fn loaded(token: u64, step: mut i32) ! AbiError {
@@ -202,6 +265,7 @@ fn unload(token: u64) -> i32 {
 @export_c("calcite_v1_on_call")
 fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     _ = len
+    if kind == CALL_KIND_PROVIDER { return abi.invocation_output(token, [2]) }
     var step = 0
     if let err(e) = called(token, kind, target, mut step) { return report(token, "call {kind} {target}", step, e) }
     return 0
@@ -262,9 +326,57 @@ fn called(token: u64, kind: u32, target: u64, step: mut i32) ! AbiError {
         for p in try ctx.server_players() {
             try ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, u32.wrap(target) + 900, [], 0)
         }
+    } else if target == 7 or target == 8 {
+        try ctx.log(LOG_LEVEL_INFO, "deferred {target} kept {kept}")
+    } else if target == 9 {
+        let capture = try ctx.invocation_input()
+        try ctx.log(LOG_LEVEL_INFO, "repeat {capture} kept {kept}")
     } else {
         try ctx.log(LOG_LEVEL_INFO, "task kept {kept}")
     }
+}
+"#
+
+const PENDING: str = #"
+import calcite.{CALL_KIND_ASYNC, CALL_KIND_MESSAGE, DATA_OWNER_GLOBAL, FILE_OP_APPEND, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+
+// The single player in the fixture's service snapshot.
+const PLAYER: u64 = 0x0100000100000001
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    let ctx = GlobalCtx { token: token }
+    _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 1, 1, [])!
+    if not ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "started")!.is_empty() {
+        _ = ctx.async_file(FILE_OP_APPEND, "log", [66], 6)!
+    }
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = len
+    let ctx = GlobalCtx { token: token }
+    if kind == CALL_KIND_ASYNC {
+        ctx.log(LOG_LEVEL_INFO, "done {target}")!
+    } else if target == 1 {
+        ctx.log(LOG_LEVEL_INFO, "draw {ctx.random_u64()!}")!
+        if ctx.server_tick()! == 1 {
+            ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "started", [10, 0])!
+            ctx.message_send(MESSAGE_TARGET_PLAYER, PLAYER, 2, [], 0)!
+        } else if ctx.server_tick()! == 2 {
+            _ = ctx.async_file(FILE_OP_APPEND, "log", [65], 5)!
+        }
+    } else {
+        let local = RegionCtx { token: token }
+        if kind == CALL_KIND_MESSAGE {
+            _ = local.task_schedule(TASK_OWNER_PLAYER, PLAYER, 1, 0, 3, [])!
+            _ = local.random_bytes(11)!
+        } else {
+            local.log(LOG_LEVEL_INFO, "due {local.random_u64()!}")!
+        }
+    }
+    return 0
 }
 "#
 
@@ -277,7 +389,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" { ", \"providers\"" } else { "" }
+    let providers = if id == "live" or id == "carry" { ", \"providers\"" } else if id == "notes" or id == "pending" { ", \"files\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -305,13 +417,13 @@ fn lines(host: mut PluginHost) -> List<String> {
 
 // A hot restart between two processes (CAL-1570): the old one writes its handoff, and the new one
 // loads the plugin with what that carried and takes Steve over, but not Alex.
-fn carry(base: own Settings, dir: String, new: bool) {
+fn carry(base: own Settings, dir: String, mode: String) {
     var settings = base
     settings.dir = join(settings.dir.copy(), "carry-only")
     settings.trusted = ["carry"]
     settings.universe = join(dir.copy(), "carry")
     let blob = join(dir.copy(), "carry.blob")
-    if not new {
+    if mode == "carry-old" {
         let (host, handed) = plugin_carry_old(PluginHost.start(settings, []))
         var old = host
         let logs = lines(mut old)
@@ -327,6 +439,31 @@ fn carry(base: own Settings, dir: String, new: bool) {
     let Received.Handed(handed) = from_blob(bytes) else panic("the handoff didn't read")
     settings.carried = plugins_carried(handed)!
     assert(settings.carried != none, "nothing carried")
+    if mode == "carry-config" or mode == "carry-disconnect" {
+        settings.probation = true
+        if let c = mut settings.carried {
+            let owner = Follows.Player(handed.players[0].profile.id)
+            for callback in [7u32, 8u32] {
+                c.due.push(Firing { plugin: "carry", id: u64(callback), follows: owner.copy(), callback: callback, captures: [] })
+            }
+            var scheduler = Scheduler.restore(c.tasks!)!
+            assert(scheduler.schedule("carry", owner, c.elapsed, 1, 1, 9, [42]).0 == 0)
+            c.tasks = scheduler.snapshot()
+        }
+        let disconnect = mode == "carry-disconnect"
+        let (taken, _) = plugin_carry_new(PluginHost.start(settings, []), handed, true, disconnect)
+        var configured = taken
+        var fired = List<String>()
+        for line in lines(mut configured) {
+            if line.starts_with("carry: deferred") or line.starts_with("carry: repeat") or line.starts_with("carry: task") { fired.push(line.copy()) }
+        }
+        if disconnect {
+            assert(fired.is_empty(), "{fired}")
+        } else {
+            assert(fired == [String("carry: deferred 7 kept 1"), "carry: deferred 8 kept 1", "carry: task kept 1", "carry: repeat [42] kept 1", "carry: repeat [42] kept 1", "carry: repeat [42] kept 1", "carry: repeat [42] kept 1"], "{fired}")
+        }
+        return
+    }
     let (host, owners) = plugin_carry_new(PluginHost.start(settings, []), handed)
     var new_host = host
     let logs = lines(mut new_host)
@@ -370,10 +507,241 @@ fn carry(base: own Settings, dir: String, new: bool) {
     assert(tasks == 1, "Steve's task: {logs}")
 }
 
+// No inherited sockets: take the actual format-8 bytes through the loader, player
+// settlement and phased dispatch on every platform, including Windows.
+fn pending(base: own Settings, dir: String, mode: String) {
+    var settings = base
+    settings.dir = join(settings.dir.copy(), "pending-only")
+    settings.trusted = ["pending"]
+    let file = join(settings.dir.copy(), "pending/files/log")
+    let blob = join(dir.copy(), "pending.blob")
+    let reference = join(dir.copy(), "pending.draws")
+    let log = join(dir.copy(), "pending.inputs")
+    let id = GameProfile.offline("Steve").id
+    let world = Snapshot { players: [(AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, id, 0)] }
+    if mode == "pending-old" or mode == "pending-resume" {
+        make_dir_all(join(settings.dir.copy(), "pending/files"))!
+        write_text(file.copy(), "")!
+        var old = PluginHost.start(settings, [])
+        old.reseed_services(1234)
+        old.begin_services(1, 1, world)
+        old.barrier_services(world)
+        old.new_tick()
+        old.global_services(2, 2, 2, world)
+        _ = lines(mut old)
+        old.prepare_unload()
+        let saved = old.carry_services()!
+        assert(saved.due.len() == 1 and saved.streams.len() == 2 and saved.global_io == 1)
+        assert(old.carry_services()!.encode() == saved.encode())
+        for _ in 0..5000 {
+            if read(file.copy())! == [65u8] { break }
+            unsafe { sleep(1000000) }
+        }
+        assert(read(file.copy())! == [65u8])
+        var tape = MemoryTape.recording()
+        assert(old.cut_io(mut tape).is_empty() and tape.kept.is_empty())
+        if mode == "pending-old" {
+            let handed = HandedServer { protocol: 778, contract: [], frozen_ms: 0, entity_ids: 0, joins: 0, accepts: 0, listener: -1, port: 0, players: [], used_nonces: [], plugins: saved.encode() }
+            write(blob, handed.to_blob())!
+            old.shutdown()
+            return
+        }
+        old.resume_services()
+        var done = 0
+        for _ in 0..5000 {
+            for c in old.cut_io(mut tape) { old.complete_io(c) }
+            for line in lines(mut old) { if line == "pending: done 5" { done += 1 } }
+            if done > 0 { break }
+            unsafe { sleep(1000000) }
+        }
+        assert(done == 1 and old.cut_io(mut tape).is_empty())
+        old.begin_services(3, 3, world)
+        let draws = lines(mut old)
+        assert(draws.len() == 2 and draws[0].starts_with("pending: draw ") and draws[1].starts_with("pending: due "), "{draws}")
+        write_text(reference, "{draws}")!
+        assert(read(file)! == [65u8])
+        return
+    }
+    let replay = mode == "pending-replay"
+    let net = Net.new()!
+    var tape = if replay { Link.replay(read(log.copy())!)! } else { Link.record(net) }
+    if not replay {
+        let Received.Handed(handed) = from_blob(read(blob)!) else panic("handoff")
+        settings.carried = plugins_carried(handed)!
+        settings.probation = true
+    }
+    var child = PluginHost.before_packs_with_inputs(settings, mut tape)
+    child.reseed_services(1234)
+    let abort = mode == "pending-abort"
+    child.settle_carried(if abort { [] } else { [id] })
+    let restored = child.carry_services()!
+    assert(restored.global_io == 2 and restored.due.is_empty() == abort)
+    var done = 0
+    for tick in 1i64..5000 {
+        child.new_tick()
+        child.start_service_tick(tick, tick + 10, tick)
+        child.publish_services(world, mut tape)
+        if tick == 3 and not replay { child.release_services() }
+        for c in child.cut_io(mut tape) { child.complete_io(c) }
+        child.global_services(tick, tick + 10, tick, world)
+        child.world_services(world)
+        child.barrier_services(world)
+        var draws = List<String>()
+        for line in lines(mut child) {
+            if line == "pending: done 6" { done += 1 } else { draws.push(line.copy()) }
+        }
+        if tick < 3 {
+            assert(draws.is_empty() and done == 0, "{draws}")
+            if not replay { assert(read(file.copy())! == [65u8]) }
+            if abort and tick == 2 {
+                child.shutdown()
+                assert(read(file)! == [65u8])
+                return
+            }
+        } else if tick == 3 {
+            assert(read(reference.copy())! == "{draws}".to_bytes(), "different continuation: {draws}")
+        } else {
+            assert(draws.len() == 1 and draws[0].starts_with("pending: draw "), "{draws}")
+            if done > 0 { break }
+        }
+        if not replay { unsafe { sleep(1000000) } }
+    }
+    assert(done == 1 and read(file)! == [65u8, 66])
+    if replay {
+        assert(tape.next_input() == none, "trailing restart input")
+        tape.finish()
+        assert(tape.report().same(), tape.report().to_string())
+    } else {
+        write(log, tape.take_log())!
+    }
+}
+
+fn adoption(base: own Settings, dir: String, mode: String) {
+    var settings = base
+    let replay = mode.ends_with("replay")
+    let io = mode.starts_with("adopt-io")
+    let both = mode.starts_with("adopt-both")
+    let reconfigure = mode.starts_with("adopt-config")
+    let plugin = if io { String("pending") } else { String("carry") }
+    settings.dir = join(settings.dir.copy(), "{plugin}-only")
+    settings.trusted = [plugin.copy()]
+    settings.game_time = 5000
+    let file = join(settings.dir.copy(), "pending/files/log")
+    var restart: HandedServer? = none
+    if not replay {
+        let Received.Handed(original) = from_blob(read(join(dir.copy(), "carry.blob"))!) else panic("handoff")
+        var handed = original
+        if io {
+            let Received.Handed(work) = from_blob(read(join(dir.copy(), "pending.blob"))!) else panic("pending handoff")
+            handed.plugins = work.plugins
+            write_text(file.copy(), "")!
+        }
+        settings.carried = plugins_carried(handed)!
+        if both or reconfigure {
+            if let c = mut settings.carried {
+                // Dispatch order differs from the order in which the players join.
+                for (i, callback) in [(1usize, 8u32), (0usize, 7u32)] {
+                    c.due.push(Firing { plugin: "carry", id: u64(callback), follows: Follows.Player(handed.players[i].profile.id), callback: callback, captures: [] })
+                }
+            }
+        }
+        settings.probation = true
+        restart = some(handed)
+    }
+    let scenario = mode.trim_suffix("-record").trim_suffix("-replay")
+    let log = join(dir.copy(), "{scenario}.adoption")
+    var child = plugin_adoption(settings, restart, log, both, reconfigure)
+    let seen = lines(mut child)
+    let state = child.carry_services()!
+    if io {
+        var done = 0
+        var due = 0
+        for line in seen {
+            if line == "pending: done 6" { done += 1 }
+            if line.starts_with("pending: due ") { due += 1 }
+        }
+        assert(done == 1 and due == 1 and read(file)! == [66u8], "{seen}")
+    } else {
+        assert(seen.contains("carry: load kept") and seen.contains("carry: unload mail"), "{seen}")
+        if both or reconfigure {
+            var fired = List<String>()
+            for line in seen {
+                if line.starts_with("carry: deferred") { fired.push(line.copy()) }
+            }
+            if both {
+                assert(fired == [String("carry: deferred 8 kept 2"), "carry: deferred 7 kept 2"], "{seen}")
+            } else {
+                assert(fired == [String("carry: deferred 7 kept 1")], "{seen}")
+            }
+            assert(state.due.is_empty())
+        }
+        if both {
+            assert(state.sessions.len() == 3 and state.tasks!.tasks.len() == 3)
+        } else {
+            assert(state.sessions.len() == 2, "Alex's session survived rejection")
+        }
+    }
+    let trace = "{log}.trace"
+    if replay {
+        assert(read(trace)! == "{seen}".to_bytes(), "different callbacks: {seen}")
+        assert(read("{log}.state")! == state.encode(), "different carried state")
+    } else {
+        write_text(trace, "{seen}")!
+        write("{log}.state", state.encode())!
+    }
+    child.shutdown()
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode.starts_with("adopt-") {
+            adoption(settings, dir, mode)
+            return
+        }
+        if mode.starts_with("pending-") {
+            pending(settings, dir, mode)
+            return
+        }
+        if mode.starts_with("io-") {
+            settings.dir = join(settings.dir.copy(), "notes-only")
+            settings.trusted = ["notes"]
+            let file = join(settings.dir.copy(), "notes/files/note")
+            make_dir_all(join(settings.dir.copy(), "notes/files"))!
+            if mode == "io-unload" {
+                var host = PluginHost.start(settings, [])
+                assert(host.find("notes") != none, "notes failed to load")
+                _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(AbiHandle.make(HANDLE_PLAYER, 1, 1).raw))
+                host.barrier_services(Snapshot {})
+                var tape = MemoryTape.recording()
+                var ready = List<Completion>()
+                for _ in 0..5000 {
+                    ready = host.cut_io(mut tape)
+                    if not ready.is_empty() { break }
+                    unsafe { sleep(1000000) }
+                }
+                assert(not ready.is_empty(), "no completion to unload")
+                host.shutdown()
+                for c in ready { host.complete_io(c) }
+                host.begin_services(1, 1, Snapshot {})
+                assert(lines(mut host).is_empty(), "callback after unload")
+                return
+            }
+            let replay = mode == "io-replay"
+            write_text(file.copy(), if replay { String("changed") } else { String("original") })!
+            let seen = plugin_io_replay(settings, replay)
+            assert(seen.len() == 3 and seen[0].starts_with("first original ") and seen[1].starts_with("second true ") and seen[2].starts_with("saved true "), "callbacks: {seen}")
+            let trace = join(dir.copy(), "callbacks")
+            if replay {
+                assert(read(trace)! == "{seen}".to_bytes(), "callback ticks changed: {seen}")
+                assert(read(file)! == "changed".to_bytes(), "replay repeated the append")
+            } else {
+                write_text(trace, "{seen}")!
+                assert(read(file)! == "original!".to_bytes(), "missing append")
+            }
+            return
+        }
         if mode == "record" or mode == "replay" {
             settings.universe = join(dir.copy(), "replay")
             var saved = plugin_save_replay(settings, mode == "replay")
@@ -382,7 +750,7 @@ fn exercise(dir: String) {
             return
         }
         if mode.starts_with("carry") {
-            carry(settings, dir, mode == "carry-new")
+            carry(settings, dir, mode)
             return
         }
         let hot = mode.starts_with("hot")
@@ -487,6 +855,8 @@ pub fn main() {
         build(dir, calx, "live", PLUGIN, plugins)
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
+        build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
+        build(dir, calx, "pending", PENDING, join(plugins.copy(), "pending-only"))
         if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
             copy_dir_all(plugins, root)!
             remove_dir_all(dir)!
@@ -496,11 +866,21 @@ pub fn main() {
     // The child releases the mapped library before the parent removes the fixture.
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    var modes: List<str> = ["stop", "stop-again", "hot", "hot-again", "flush", "record", "replay"]
+    var modes: List<str> = ["pending-resume", "pending-old", "pending-abort", "pending-new", "pending-replay", "stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
         modes.push("carry-old")
         modes.push("carry-new")
+        modes.push("carry-config")
+        modes.push("carry-disconnect")
+        modes.push("adopt-record")
+        modes.push("adopt-replay")
+        modes.push("adopt-both-record")
+        modes.push("adopt-both-replay")
+        modes.push("adopt-config-record")
+        modes.push("adopt-config-replay")
+        modes.push("adopt-io-record")
+        modes.push("adopt-io-replay")
     }
     for mode in modes {
         let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!

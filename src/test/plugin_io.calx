@@ -1095,8 +1095,128 @@ fn large_tcp(dir: String) {
     }
 }
 
+fn guarded_requests(dir: String) {
+    let root = path.join(dir.copy(), "guarded")
+    var host = ServiceHost.new(dir.copy(), root.copy(), 1, false, OneWorld {})
+    let id = String("notes")
+    _ = host.add_plugin(id, path.join(root.copy(), id.copy()), CAPS_GRANTED)
+    var op = AbiHandle { raw: 0 }
+    var out = List<u8>()
+    let g = host.begin(id, SCOPE_GLOBAL, none, false, [], some(0))
+    same(host.async_file(g, FILE_OP_WRITE, String("bad"), [1], 23, mut op), STATUS_OK, "stage global")
+    same(host.async_result(g, op, mut out), STATUS_PENDING, "pending inside the call")
+    same(host.async_send(g, op, [1]), STATUS_BAD_HANDLE, "not a socket")
+    same(host.async_cancel(g, op), STATUS_OK, "cancel staged request")
+    same(host.async_result(g, op, mut out), STATUS_STALE_HANDLE, "canceled in this call")
+    same(host.async_file(g, FILE_OP_WRITE, String("bad"), [2], 24, mut op), STATUS_OK, "stage second write")
+    host.abort(g)
+    let r = host.begin(id, SCOPE_REGION, some(1), false, [], some(12))
+    same(host.async_file(r, FILE_OP_WRITE, String("bad"), [3], 25, mut op), STATUS_OK, "stage regional")
+    host.abort(r)
+    _ = host.barrier(Nowhere {})
+    assert(host.io.in_flight() == 0, "faulted calls submitted work")
+    host.stop()
+    assert(not exists(path.join(root, "notes/files/bad")))
+}
+
+fn probation(dir: String) {
+    let root = path.join(dir.copy(), "probation")
+    var io = AsyncIo.new(root.copy(), false)
+    io.inherit(17, true)
+    var direct: IoQueue? = none
+    var region = some(IoQueue.new(8, 23))
+    let (_, first) = io.file(mut direct, "notes", FILE_OP_APPEND, "log", [1], 1)
+    let (_, gone) = io.file(mut direct, "notes", FILE_OP_APPEND, "log", [2], 2)
+    let (_, last) = io.file(mut region, "notes", FILE_OP_APPEND, "log", [3], 3)
+    _ = io.file(mut direct, "removed", FILE_OP_APPEND, "log", [4], 4)
+    if let q = mut region { io.adopt(mut q) }
+    assert(AbiHandle { raw: first }.index() == 18 and AbiHandle { raw: last }.generation() == 24)
+    assert(io.cancel(mut direct, "notes", gone) == STATUS_OK)
+    io.drop_plugin("removed")
+    for _ in 0..MAX_IN_FLIGHT * 2 {
+        let (status, h) = io.file(mut direct, "notes", FILE_OP_APPEND, "log", [9], 9)
+        assert(status == STATUS_OK and io.cancel(mut direct, "notes", h) == STATUS_OK)
+        assert(io.held_count() == 2)
+    }
+    var tape = MemoryTape.recording()
+    assert(io.cut(mut tape).is_empty() and tape.kept.is_empty() and not exists(root.copy()))
+    io.release()
+    io.release()
+    var seen = List<u64>()
+    for _ in 0..5000 {
+        for c in io.cut(mut tape) { seen.push(c.op) }
+        if seen.len() >= 2 { break }
+        unsafe { sleep(1000000) }
+    }
+    io.stop()
+    seen.sort()
+    var expected: List<u64> = [first, last]
+    expected.sort()
+    assert(seen == expected and read(path.join(root.copy(), "notes/files/log"))! == [1u8, 3])
+    assert(not exists(path.join(root, "removed/files/log")))
+}
+
+fn probation_sends(dir: String) {
+    let server = Net.new()!
+    let udp = server.bind_udp("127.0.0.1", 0)!
+    let address = "127.0.0.1:{udp.port()}"
+    var events = List<Event>()
+    for replay in [false, true] {
+        var host = ServiceHost.new(dir.copy(), dir.copy(), 1, replay, OneWorld {})
+        host.inherit_work(0, [], true)
+        let plugin = String("notes")
+        _ = host.add_plugin(plugin, path.join(dir.copy(), plugin.copy()), CAPS_GRANTED)
+        let g = host.begin(plugin, SCOPE_GLOBAL, none, false, [])
+        var socket = AbiHandle { raw: 0 }
+        assert(host.async_socket(g, SOCKET_KIND_UDP, address, 1, mut socket) == STATUS_OK)
+        let failed = host.begin(plugin, SCOPE_GLOBAL, none, false, [], some(0))
+        assert(host.async_send(failed, socket, "x".repeat(MAX_BYTES).to_bytes()) == STATUS_OK)
+        assert(host.async_send(g, socket, [0]) == STATUS_DENIED)
+        host.abort(failed)
+        let region = host.begin(plugin, SCOPE_REGION, some(1), false, [], some(1))
+        for _ in 0..MAX_IN_FLIGHT { assert(host.async_send(region, socket, []) == STATUS_OK) }
+        assert(host.async_send(g, socket, []) == STATUS_DENIED)
+        _ = host.end(region)
+        assert(host.async_send(g, socket, [0]) == STATUS_DENIED)
+        _ = host.barrier(Nowhere {})
+        assert(host.io.held_count() == MAX_IN_FLIGHT + 1)
+        assert(host.async_cancel(g, socket) == STATUS_OK and host.io.held_count() == 0)
+        let stale = host.begin(plugin, SCOPE_REGION, some(2), false, [])
+        assert(host.async_send(stale, socket, [9]) == STATUS_STALE_HANDLE)
+        assert(host.async_socket(g, SOCKET_KIND_UDP, address, 2, mut socket) == STATUS_OK)
+        assert(host.async_send(g, socket, [9]) == STATUS_OK)
+        assert(host.async_send(stale, socket, [9]) == STATUS_OK)
+        host.remove_plugin(plugin)
+        assert(host.io.held_count() == 0)
+        _ = host.add_plugin(plugin, path.join(dir.copy(), plugin.copy()), CAPS_GRANTED)
+        let first = host.begin(plugin, SCOPE_REGION, some(2), false, [], some(1))
+        assert(host.async_socket(first, SOCKET_KIND_UDP, address, 3, mut socket) == STATUS_OK)
+        assert(host.async_send(first, socket, [1]) == STATUS_OK)
+        _ = host.end(first)
+        let second = host.begin(plugin, SCOPE_REGION, some(2), false, [], some(1))
+        assert(host.async_send(second, socket, [2]) == STATUS_OK)
+        _ = host.end(second)
+        _ = host.barrier(Nowhere {})
+        assert(host.io.held_count() == 3)
+        server.poll(5, mut events)
+        assert(udp.receive_from() == none)
+        host.release_work()
+        var received = List<u8>()
+        for _ in 0..500 {
+            server.poll(1, mut events)
+            while let d = udp.receive_from() { received.extend(d.bytes) }
+            if replay or received.len() >= 2 { break }
+        }
+        assert(received == if replay { List<u8>() } else { [1u8, 2] }, "{received}")
+        host.stop()
+    }
+}
+
 pub fn main() {
     let dir = temp_dir()!
+    probation(dir)
+    probation_sends(dir)
+    guarded_requests(dir)
     confined_sql(dir)
     canceled_results(dir)
     worker_failures(dir)

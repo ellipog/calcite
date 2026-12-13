@@ -58,6 +58,7 @@ import plugin.loader.{Driver, Entry as PluginEntry, PluginHost, Runtime, Setting
 import plugin.bundle.{Artifact}
 import plugin.capabilities.{Budgets}
 import plugin.service_host.{Snapshot as PluginSnapshot}
+import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
@@ -108,7 +109,7 @@ import server.layout.{Layout, Placed}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
 import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
-import server.link.{FileRead, InPass, Input, Link, Report}
+import server.link.{AdoptionStep, FileRead, InPass, Input, Link, Report, StreamOutcome}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Look}
@@ -4269,6 +4270,7 @@ enum Swept {
 /// being run without a word to the client, with what it would have been sent, and the keep-alive
 /// the client may yet answer from before the restart.
 struct Carried {
+    record_plain: bool = false
     bars: List<Uuid> = List<Uuid>()
     entity_id: i32? = none
     adopting: bool = false
@@ -4331,6 +4333,8 @@ impl ThreadTask for ProgressLoad {
 /// A hot restart in the server (CAL-909): the restart asked for, and, in the new process, the
 /// connections it's readying to adopt, with no sockets yet.
 struct HotRestart {
+    replay_players: List<HandedPlayer> = []
+    settled: bool = false
     asked: RestartAsk? = none
     restarting: bool = false
     update_asked: UpdateAsk? = none
@@ -5349,19 +5353,27 @@ impl Network {
     /// plugins kept for a player who wasn't taken over goes, as it does when a player leaves.
     /// A player still configuring again counts as taken over.
     pub fn settle_carried_plugins(mut self) {
+        if self.recording_adoption() { self.link.adoption(AdoptionStep.Settle) }
+        self.hot.settled = true
+        self.hot.replay_players.clear()
         var present = List<Uuid>()
+        var sessions = List<(Uuid, u64)>()
         for c in self.connections {
             let con = c else continue
             if con.closing or con.gone { continue }
-            if let p = con.profile { present.push(p.id) }
+            if let p = con.profile {
+                present.push(p.id)
+                sessions.push((p.id, plugin_player(con)))
+            }
         }
-        if let d = mut self.driver { d.host.settle_carried(present) }
+        if let d = mut self.driver { d.host.settle_carried(present, sessions) }
     }
 
     /// In the new process, before anything's loaded (CAL-909): the entity IDs, the joins and the
     /// connections accepted go on from where the old server left them, so no ID a client knows is
     /// given to anything else.
     pub fn continue_counts(mut self, s: HandedServer) {
+        if self.recording_adoption() { self.link.adoption(AdoptionStep.Counts(s.entity_ids, s.joins, s.accepts)) }
         self.regions.continue_ids(s.entity_ids)
         self.joins = s.joins
         self.accepts = s.accepts
@@ -5376,11 +5388,13 @@ impl Network {
     /// ticket, as the configuration's spawn task does, so they join at once once their sockets come.
     /// Their connections wait, with none yet, in `hot.staged`.
     pub fn stage_handed(mut self, players: List<HandedPlayer>, now: u64) {
+        if self.recording_adoption() { self.link.adoption(AdoptionStep.Stage(now, players.copy())) }
         for p in players {
             var con = Connection { conn: Conn.from_id(0xFFFFFF), codec: Decoder.new(), out: Outbox.new(), listed: false, phase: Phase.Configuration, started: true, status_requested: false, last_read: now, accepted: p.accepted, closing: false, peer: none, address: String(), ban_ip: String(), ip: String(), login: LoginState.Accepted, login_ticks: 0, transferred: p.transferred, query_id: 0, name: some(p.profile.name.copy()), profile: some(p.profile.copy()), reason: none, tasks: List<Task>(), task: some(Task.PrepareSpawn), information: p.information.copy(), keep_alive_time: millis(now), keep_alive_pending: false, latency: p.latency, outbound: State.Configuration, player: Player() }
             self.start_spawn(mut con)
             self.hot.staged.push(con)
         }
+        if self.recording_adoption() { self.record_starts() }
     }
 
     // A player's advancements, as `getPlayerAdvancements` makes them with the player: their file
@@ -5452,6 +5466,7 @@ impl Network {
     /// entities in, the spawn ticket put where it isn't yet, as the spawn task's tick has it
     /// (CAL-909).
     pub fn staged_ready(mut self) -> bool {
+        if self.recording_adoption() { self.link.adoption(AdoptionStep.Check) }
         // What the entities' thread read comes in as the wait goes on, in a pass a replay hands it
         // in, no tick starting meanwhile to take it in (CAL-1267).
         self.entities_wait()
@@ -5496,7 +5511,12 @@ impl Network {
                 none => none,
             }
             if let u = id {
-                self.load_progress(u)
+                if self.link.replaying() {
+                    let made = self.advancements_of(u)
+                    self.hot.staged[i].carried.advancements = made
+                } else {
+                    self.load_progress(u)
+                }
             }
         }
         if not fresh.is_empty() {
@@ -5504,6 +5524,7 @@ impl Network {
             _ = self.living_ready(d)
         }
         self.progress_in()
+        if self.recording_adoption() { self.record_starts() }
         return all and self.hot.progress_due == 0
     }
 
@@ -5517,7 +5538,98 @@ impl Network {
     /// trackers send again as this server has them, and so are its boss bars, whose UUIDs are new
     /// here, and its commands, inventory and bars are sent again. The players come in the order
     /// they joined; how many came.
-    pub fn adopt_handed(mut self, sockets: Net, players: List<HandedPlayer>, changes: List<String>, now: u64) -> usize {
+    pub fn adopt_handed(mut self, sockets: Net, players: List<HandedPlayer>, changes: List<String>, now: u64, behind: i32 = 0) -> usize {
+        if self.recording_adoption() { self.link.adoption(AdoptionStep.Go(now, changes.copy(), behind, String(self.locale.code()), self.locale_auto)) }
+        let came = self.join_handed(some(sockets), players, changes, now, behind)
+        if self.recording_adoption() { self.record_starts() }
+        return came
+    }
+
+    fn recording_adoption(self) -> bool {
+        return self.link.recording() and self.has_plugin_services()
+    }
+
+    pub fn welcome_back(mut self, back: String, took: i64) {
+        if self.recording_adoption() { self.link.adoption(AdoptionStep.Back(back.copy(), took)) }
+        self.tell_hotbar_restart(back, RestartHotbar.Back, took, "green")
+    }
+
+    // Counts precede world loading. The takeover itself runs after preparation
+    // and before the initial save, including worker inputs between readiness checks.
+    pub fn replay_counts(mut self) {
+        if self.link.has_counts { _ = self.replay_step() }
+    }
+
+    pub fn replay_adoption(mut self) -> bool {
+        if not self.link.has_adoption { return false }
+        while not self.hot.settled {
+            if not self.replay_step() {
+                self.link.diverged("the log ended during takeover")
+                return false
+            }
+        }
+        return true
+    }
+
+    fn replay_adoption_step(mut self, step: own AdoptionStep) {
+        match step {
+            AdoptionStep.Counts(ids, joins, accepts) => {
+                self.regions.continue_ids(ids)
+                self.joins = joins
+                self.accepts = accepts
+            },
+            AdoptionStep.Stage(now, players) => {
+                self.stage_handed(players, now)
+                self.hot.replay_players = players
+            },
+            AdoptionStep.Check => _ = self.staged_ready(),
+            AdoptionStep.Go(now, changes, behind, locale, auto) => {
+                let loc = Locale.parse(locale) ?? self.locale
+                self.set_locale(loc, auto)
+                let players = self.hot.replay_players.copy()
+                self.hot.replay_players.clear()
+                _ = self.join_handed(none, players, changes, now, behind)
+            },
+            AdoptionStep.Back(message, took) => self.welcome_back(message, took),
+            AdoptionStep.Settle => {
+                // A transfer can abandon the staged joins without a Go.
+                self.discard_staged()
+                self.settle_carried_plugins()
+            },
+        }
+    }
+
+    fn take_stream(mut self, sockets: Net?, p: HandedPlayer) -> (Conn, Decoder, Outbox) ! String {
+        let net = sockets else {
+            let outcome = self.link.replay_adopted() else fail "missing adopted stream"
+            match outcome {
+                StreamOutcome.Rejected(message) => fail message,
+                StreamOutcome.Accepted(id, threshold, waiting) => {
+                    var decoder = Decoder.new()
+                    decoder.start_compression(threshold)
+                    decoder.push(waiting)
+                    // Replay still frames outgoing packets, even though it discards the bytes.
+                    var outbox = Outbox.new()
+                    if threshold >= 0 { outbox.start_compression(threshold) }
+                    return (Conn.from_id(id), decoder, outbox)
+                },
+            }
+        }
+        let bad_stream = "Couldn't carry {p.profile.name}'s connection on: its stream's state doesn't read"
+        let decoder = Decoder.from_handed(p.decoder.copy()) else fail bad_stream
+        let outbox = Outbox.from_handed(p.encoder.copy()) else fail bad_stream
+        let conn = match net.adopt(p.socket) {
+            ok(c) => c,
+            err(e) => fail "Couldn't take {p.profile.name}'s connection over: {e}",
+        }
+        if self.recording_adoption() {
+            self.link.adopted(StreamOutcome.Accepted(conn.id(), decoder.compression(), decoder.peek()))
+        }
+        if not p.unsent.is_empty() { net.write(conn, p.unsent.copy()) }
+        return (conn, decoder, outbox)
+    }
+
+    fn join_handed(mut self, sockets: Net?, players: List<HandedPlayer>, changes: List<String>, now: u64, behind: i32) -> usize {
         let ms = millis(now)
         // What changed since the clients joined, each applied as its tier has it: in game, kept
         // for the connections already here, or by configuration again (`change_tier`).
@@ -5530,35 +5642,27 @@ impl Network {
         }
         self.hot.adopting = true
         for i in 0..players.len() {
-            let p = players[i].copy()
+            var p = players[i].copy()
+            p.digging.ticks += behind
             let next = staged.pop_first() else {
-                close_socket(p.socket)
+                if sockets != none { close_socket(p.socket) }
                 continue
             }
             var con = next
-            let decoder = Decoder.from_handed(p.decoder.copy())
-            let outbox = Outbox.from_handed(p.encoder.copy())
-            if decoder == none or outbox == none {
-                self.logs.push(Entry.error("Couldn't carry {p.profile.name}'s connection on: its stream's state doesn't read"))
-                close_socket(p.socket)
-                continue
-            }
-            let conn = match sockets.adopt(p.socket) {
-                ok(c) => c,
+            let (conn, decoder, outbox) = match self.take_stream(sockets, p) {
+                ok(stream) => stream,
                 err(e) => {
-                    self.logs.push(Entry.error("Couldn't take {p.profile.name}'s connection over: {e}"))
-                    close_socket(p.socket)
+                    if self.recording_adoption() { self.link.adopted(StreamOutcome.Rejected(e.copy())) }
+                    self.logs.push(Entry.error(e))
+                    if sockets != none { close_socket(p.socket) }
                     continue
                 },
             }
-            // What the old server queued and the system hadn't taken goes first, as it would have.
-            if not p.unsent.is_empty() {
-                sockets.write(conn, p.unsent.copy())
-            }
+            con.carried.record_plain = self.recording_adoption()
             con.conn = conn
             // Behind the gate the socket is the gate's, with no address, so the client's is the
             // one the old server had of the gate (CAL-1056).
-            var peer = sockets.peer(conn)
+            var peer = if con.carried.record_plain or sockets == none { self.link.peer(conn) } else { sockets!.peer(conn) }
             if peer == none {
                 peer = peer_address(p.peer.copy())
             }
@@ -5573,10 +5677,10 @@ impl Network {
                 // Asked back to configuration on the stream it has, which then runs as a login's
                 // does, with what this process tells clients; then it joins again, without a word,
                 // where its data, saved as the old server froze, puts it, on what it rode.
-                con.out = outbox ?? Outbox.new()
+                con.out = outbox
                 // Behind the gate, its stream to it goes on in records (CAL-1041).
                 con.out.set_gated(self.behind_gate())
-                con.codec = decoder ?? Decoder.new()
+                con.codec = decoder
                 con.task = none
                 con.tasks = List<Task>()
                 con.phase = Phase.Play
@@ -5604,13 +5708,13 @@ impl Network {
             // Play's listener, as `handleConfigurationFinished` makes it.
             con.task = none
             con.outbound = State.Play
-            let entered = self.join(mut con)
+            let entered = self.join(mut con, joined)
             con.carried.adopting = false
             // What the join queued goes, and the stream carries on where it was.
-            con.out = outbox ?? Outbox.new()
+            con.out = outbox
             // Behind the gate, its stream to it goes on in records (CAL-1041).
             con.out.set_gated(self.behind_gate())
-            con.codec = decoder ?? Decoder.new()
+            con.codec = decoder
             con.listed = false
             if not entered {
                 // Refused, as a player whose UUID an entity here has is: told so on the stream it
@@ -5834,15 +5938,19 @@ impl Network {
         }
     }
 
-    /// In the new process, where the players can't be carried on (CAL-909): the sockets handed
-    /// over that it won't take, closed here, which the old server sends their transfers on.
-    pub fn close_handed(mut self, sockets: List<i64>) {
+    fn discard_staged(mut self) {
         self.hot.staged.clear()
         self.hot.progress = none
         self.hot.progress_due = 0
         while let h = self.hot.progress_threads.pop() {
             h.join()
         }
+    }
+
+    /// In the new process, where the players can't be carried on (CAL-909): the sockets handed
+    /// over that it won't take, closed here, which the old server sends their transfers on.
+    pub fn close_handed(mut self, sockets: List<i64>) {
+        self.discard_staged()
         for s in sockets {
             close_socket(s)
         }
@@ -6857,6 +6965,7 @@ impl Network {
     // again in a replay.
     fn given(mut self, input: own Input) {
         match input {
+            Input.Adoption(step) => self.replay_adoption_step(step),
             Input.Event(e, now) => _ = self.handle(e, now),
             Input.Tick(now) => {
                 let t0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
@@ -17101,7 +17210,11 @@ impl Network {
 
     // Reads what arrived on the connection and answers it. False when it's to close.
     fn serve(mut self, con: mut Connection, now: u64) -> bool {
-        con.codec.push(self.link.read(con.conn))
+        if con.carried.record_plain {
+            self.link.record_adopted_read(con.conn, mut con.codec)
+        } else {
+            con.codec.push(self.link.read(con.conn))
+        }
         con.last_read = now
         if not con.started {
             con.started = true
@@ -18498,8 +18611,15 @@ impl Network {
         if phase == PluginPhase.World and not regional { return }
         let view = if services { self.plugin_snapshot() } else { PluginSnapshot {} }
         if services { self.publish_plugin_services(view) }
+        var completed = List<PluginCompletion>()
+        if services and phase == PluginPhase.Packet {
+            if let d = mut self.driver { completed = d.host.cut_io(mut self.link) }
+            for c in completed {
+                if c.player != none { regional = true }
+            }
+        }
         let tick_start = phase == PluginPhase.Packet and self.driver!.host.listens(EVENT_TICK_START)
-        if not net and not joins and not regional and not tick_start and not (phase == PluginPhase.Global and services) { return }
+        if completed.is_empty() and not net and not joins and not regional and not tick_start and not (phase == PluginPhase.Global and services) { return }
         let slots = self.by_joining()
         var joined = List<usize>()
         let (directory, snapshot) = self.player_directory(slots, joins, mut joined, regional)
@@ -18526,13 +18646,14 @@ impl Network {
             }
             d.host.bindings.profiles = some(profiles)
             d.host.bindings.online = some(directory.copy())
+            for c in completed { d.host.complete_io(c) }
             if phase == PluginPhase.Packet { d.host.packet_services() }
             for i in joined {
+                d.host.bindings.region_player = directory.value[i].info.player
                 d.host.bindings.region = directory.value[i].region
                 d.host.bindings.region_world = directory.value[i].info.world
                 _ = d.host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, player_event("player", i64.wrap(directory.value[i].info.player)))
-                d.host.bindings.region = 0
-                d.host.bindings.region_world = 0
+                d.host.clear_region()
             }
             if tick_start {
                 // Only regional callbacks see local changes made during joins.
@@ -18616,6 +18737,15 @@ impl Network {
     // Who's online and the worlds, as plugins' services see them.
     fn plugin_snapshot(self) -> PluginSnapshot {
         var players = List<(u64, Uuid, i32)>()
+        var configuring = List<u64>()
+        if self.driver != none and self.driver!.host.awaiting_carried_players() {
+            for c in self.connections {
+                let con = c else continue
+                if con.rejoin.carried and not con.closing and not con.gone and (con.carried.reconfiguring or con.phase == Phase.Configuration) {
+                    configuring.push(plugin_player(con))
+                }
+            }
+        }
         for slot in self.by_joining() {
             let c = self.connections[slot] else continue
             if not in_world(c) or c.closing or c.gone or c.profile == none { continue }
@@ -18625,7 +18755,7 @@ impl Network {
         for d in 0..self.world.dims.len() {
             worlds.push((AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw, self.world.dims[d].id.to_string()))
         }
-        return PluginSnapshot { players: players, worlds: worlds }
+        return PluginSnapshot { players: players, worlds: worlds, configuring: configuring }
     }
 
     fn has_plugin_services(self) -> bool {
@@ -19195,7 +19325,7 @@ impl Network {
     // join message for the others, their place, the server's description, the tab list, the
     // world's border, time and spawn, then their view of the world, whose chunks go as the
     // tick it's run in ticks the connections, and their inventory.
-    fn join(mut self, con: mut Connection) -> bool {
+    fn join(mut self, con: mut Connection, adopted: List<(Connection, HandedPlayer)> = []) -> bool {
         con.outbound = State.Play
         con.phase = Phase.Play
         var found: GameProfile? = none
@@ -19591,6 +19721,11 @@ impl Network {
         // permission vote, leaving player_join for after placement as usual.
         if self.has_plugin_services() and self.driver!.host.bindings.permissions != none {
             var view = self.plugin_snapshot()
+            // Successful adoptions stay out of their slots until all joins finish.
+            // Omitting them here would end their plugin sessions on the next join.
+            for (accepted, _) in adopted {
+                view.players.push((plugin_player(accepted), player_id(accepted), accepted.player.level))
+            }
             view.players.push((plugin_player(con), profile.id, level))
             self.publish_plugin_services(view)
         }
@@ -126738,6 +126873,35 @@ fn plugin_rank_and_signed_chat() {
     assert(server.world.scoreboard.team("Steve") == none)
     server.player_change(0, PlayerChange.Remove("blue"))
     assert(not server.world.scoreboard.teams.contains("blue"))
+}
+
+@test
+fn replay_transfer_without_go() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var old = network
+    var con = old.connections[slot].take()!
+    if net.socket(con.conn) == none { return }
+    con.profile = some(GameProfile.offline("Steve"))
+    old.connections[slot] = some(con)
+    let handed = old.handed(net, -1, 0, none, 0, 0)
+    assert(handed.players.len() == 1)
+    let sockets = Net.new()!
+    let (recording, _, _) = connected_server(sockets)
+    var live = recording
+    live.link = Link.record(sockets)
+    live.link.adoption(AdoptionStep.Stage(0, handed.players.copy()))
+    live.stage_handed(handed.players, 0)
+    live.link.adoption(AdoptionStep.Check)
+    _ = live.staged_ready()
+    live.close_handed([])
+    live.link.adoption(AdoptionStep.Settle)
+    let (child, _, _) = connected_server(Net.new()!)
+    var replay = child
+    replay.link = Link.replay(live.take_log())!
+    assert(replay.replay_step() and replay.hot.staged.len() == 1)
+    assert(replay.replay_adoption() and replay.report().same(), replay.report().to_string())
+    assert(replay.hot.staged.is_empty() and replay.hot.replay_players.is_empty())
 }
 
 fn check_carried_tabs(handed: own List<HandedPlayer>) {
