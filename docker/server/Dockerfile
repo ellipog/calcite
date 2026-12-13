@@ -1,0 +1,62 @@
+# Calcite server image: a release build of Calcite on Debian 12, run as a non-root user with the
+# world and config in /data. The image tag is the version, so auto-update and hot restart are off.
+#
+#   docker build --build-arg CALCITE_TAG=nightly-2026-12-13 -f docker/server/Dockerfile docker/server
+#
+# The release binaries need glibc 2.34 or later (nightly.json's `glibc`) and load libcurl for
+# their HTTPS requests to Mojang. Debian 12 has glibc 2.36. The base is pinned by digest, so the
+# image's system only changes when this file does.
+ARG DEBIAN=docker.io/library/debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+FROM ${DEBIAN} AS fetch
+ARG CALCITE_TAG
+ARG TARGETARCH
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /fetch
+RUN set -eu; \
+    case "${CALCITE_TAG:-}" in \
+      "") echo "CALCITE_TAG is required, as in --build-arg CALCITE_TAG=nightly-2026-12-13" >&2; exit 1 ;; \
+      */*|*..*) echo "CALCITE_TAG is not a release tag: $CALCITE_TAG" >&2; exit 1 ;; \
+    esac; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) asset=calcite-linux-x64.tar.gz ;; \
+      arm64) asset=calcite-linux-arm64.tar.gz ;; \
+      *) echo "no Calcite build for ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    base="https://github.com/ellipog/calcite/releases/download/${CALCITE_TAG}"; \
+    curl -fsSL --retry 3 -o "$asset" "$base/$asset"; \
+    curl -fsSL --retry 3 -o SHA256SUMS "$base/SHA256SUMS"; \
+    grep " ${asset}\$" SHA256SUMS | sha256sum -c -; \
+    tar -xzf "$asset"; \
+    chmod 0755 calcite/calcite
+
+FROM ${DEBIAN}
+ARG CALCITE_TAG
+ARG CALCITE_COMMIT=""
+LABEL org.opencontainers.image.title="Calcite" \
+      org.opencontainers.image.description="Calcite Minecraft server" \
+      org.opencontainers.image.source="https://github.com/ellipog/calcite" \
+      org.opencontainers.image.url="https://calcitemc.com" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${CALCITE_TAG}" \
+      org.opencontainers.image.revision="${CALCITE_COMMIT}"
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libcurl4 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 1000 calcite \
+ && useradd --uid 1000 --gid 1000 --home-dir /data --no-create-home --shell /usr/sbin/nologin calcite \
+ && mkdir -p /data \
+ && chown 1000:1000 /data
+COPY --from=fetch /fetch/calcite /opt/calcite
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/calcite-entrypoint
+COPY --chmod=0755 healthcheck.sh /usr/local/bin/calcite-healthcheck
+ENV CALCITE_TAG=${CALCITE_TAG}
+USER 1000:1000
+WORKDIR /data
+VOLUME /data
+EXPOSE 25565/tcp
+STOPSIGNAL SIGTERM
+HEALTHCHECK --start-period=5m --interval=30s --timeout=5s --retries=3 CMD ["/usr/local/bin/calcite-healthcheck"]
+ENTRYPOINT ["/usr/local/bin/calcite-entrypoint"]

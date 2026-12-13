@@ -1,0 +1,257 @@
+# The Calcite server image, ghcr.io/ellipog/calcite (CAL-1753), built from docker/server from a
+# release's Linux tarballs for x86-64 and ARM64. Each build is run to `Done (` and stopped with
+# SIGTERM, which must end it with status 0, then started again on the same volume.
+#
+# Pull requests build and test the newest main nightly and push nothing. Images are pushed only:
+# - after a nightly or maintenance build is published (workflow_run of `nightly`), for that release;
+# - when docker/server changes on main, for the newest main nightly;
+# - by hand from main (workflow_dispatch), for a given release tag.
+# Tags: the release tag (nightly-2026-12-13), sha-<commit> (7 hex), and the line's own tag:
+# `nightly` for main's nightlies, the branch (26.3) for a maintenance line.
+name: docker
+
+on:
+  pull_request:
+    paths:
+      - docker/server/**
+      - docker/compose.yaml
+      - .github/workflows/docker.yml
+  push:
+    branches: [main]
+    paths:
+      - docker/server/**
+      - .github/workflows/docker.yml
+  workflow_run:
+    workflows: [nightly]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build (defaults to the newest main nightly)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/ellipog/calcite
+
+jobs:
+  resolve:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      commit: ${{ steps.pick.outputs.commit }}
+      tags: ${{ steps.pick.outputs.tags }}
+      publish: ${{ steps.pick.outputs.publish }}
+    steps:
+      - name: Pick the release
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          WANTED: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30")
+          main_nightly='select((.draft | not) and (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$")))'
+          case "$EVENT" in
+            workflow_run)
+              # The release the nightly run just published: the newest of any line.
+              tag=$(jq -r '[.[] | select(.draft | not)] | sort_by(.published_at) | reverse | .[0].tag_name // ""' <<< "$releases") ;;
+            workflow_dispatch)
+              if [ -n "$WANTED" ]; then tag=$WANTED; else tag=$(jq -r "[.[] | $main_nightly] | sort_by(.published_at) | reverse | .[0].tag_name // \"\"" <<< "$releases"); fi ;;
+            *)
+              tag=$(jq -r "[.[] | $main_nightly] | sort_by(.published_at) | reverse | .[0].tag_name // \"\"" <<< "$releases") ;;
+          esac
+          if ! [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$ ]]; then
+            echo "::error::No release tag to build (got '$tag')"
+            exit 1
+          fi
+          info=$(curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/nightly.json")
+          commit=$(jq -r '.commit' <<< "$info")
+          kind=$(jq -r '.kind // "nightly"' <<< "$info")
+          branch=$(jq -r '.branch // "main"' <<< "$info")
+          glibc=$(jq -r '.glibc // ""' <<< "$info")
+          if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::$tag's nightly.json has no commit"
+            exit 1
+          fi
+          # The image's Debian 12 has glibc 2.36; a release built against a newer one can't run in it.
+          if [ -n "$glibc" ] && [ "$(printf '%s\n2.36\n' "$glibc" | sort -V | tail -1)" != "2.36" ]; then
+            echo "::error::$tag needs glibc $glibc, newer than the image's 2.36: move docker/server's base to a newer Debian"
+            exit 1
+          fi
+          tags="$tag sha-${commit:0:7}"
+          if [ "$kind" = "nightly" ] && [ "$branch" = "main" ]; then
+            tags="$tags nightly"
+          elif [[ "$branch" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            tags="$tags $branch"
+          fi
+          publish=false
+          if [ "$REF" = "refs/heads/main" ] && [ "$EVENT" != "pull_request" ]; then
+            publish=true
+          fi
+          # A nightly run that published nothing new leaves the newest release as it was; one
+          # already pushed isn't rebuilt.
+          if [ "$publish" = true ] && [ "$EVENT" = workflow_run ]; then
+            registry_token=$(curl -fsSL -u "$GITHUB_ACTOR:$GH_TOKEN" "https://ghcr.io/token?scope=repository:${IMAGE#ghcr.io/}:pull" | jq -r '.token // ""') || registry_token=""
+            if [ -n "$registry_token" ] && curl -fsSI -o /dev/null -H "Authorization: Bearer $registry_token" \
+                -H 'Accept: application/vnd.oci.image.index.v1+json' \
+                "https://ghcr.io/v2/${IMAGE#ghcr.io/}/manifests/$tag"; then
+              echo "::notice::$IMAGE:$tag is already published"
+              publish=false
+            fi
+          fi
+          {
+            echo "tag=$tag"
+            echo "commit=$commit"
+            echo "tags=$tags"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::Building $tag ($commit) as: $tags (publish: $publish)"
+
+  build:
+    needs: resolve
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      COMMIT: ${{ needs.resolve.outputs.commit }}
+      TEST_IMAGE: calcite-test:${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        run: |
+          docker buildx build --load --platform "linux/${{ matrix.arch }}" \
+            --build-arg "CALCITE_TAG=$TAG" --build-arg "CALCITE_COMMIT=$COMMIT" \
+            -t "$TEST_IMAGE" -f docker/server/Dockerfile docker/server
+          docker image ls "$TEST_IMAGE"
+      - name: Without the EULA it says so and stops
+        run: |
+          set -euo pipefail
+          out=$(timeout 120 docker run --rm "$TEST_IMAGE" 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          grep -qF "You need to agree to the EULA in order to run the server. Go to eula.txt for more info." <<< "$out"
+      - name: Runs to ready, stops cleanly, starts again
+        run: |
+          set -euo pipefail
+          docker volume create calcite-test-data > /dev/null
+          wait_ready() {
+            want=$1
+            for _ in $(seq 1 300); do
+              if [ "$(docker logs calcite-test 2>&1 | grep -c ')! For help, type "help"')" -ge "$want" ]; then return 0; fi
+              if [ "$(docker inspect -f '{{.State.Running}}' calcite-test)" != true ]; then
+                docker logs calcite-test
+                echo "::error::The server ended before it was ready"
+                return 1
+              fi
+              sleep 1
+            done
+            docker logs calcite-test
+            echo "::error::The server wasn't ready in 300 seconds"
+            return 1
+          }
+          stop_clean() {
+            docker stop -t 60 calcite-test > /dev/null
+            code=$(docker inspect -f '{{.State.ExitCode}}' calcite-test)
+            docker logs calcite-test > server.log 2>&1
+            tail -n 15 server.log
+            if [ "$code" != 0 ]; then
+              echo "::error::The server exited with $code on SIGTERM"
+              return 1
+            fi
+            grep -q 'Stopping server' server.log
+          }
+          docker run -d --name calcite-test -p 127.0.0.1:25565:25565 -v calcite-test-data:/data \
+            -e EULA=true -e MOTD='Calcite \ CI' -e MAX_PLAYERS=7 \
+            -e SERVER_PROPERTY_QUERY__PORT=25566 -e CALCITE_PROPERTY_CHUNK_WORKERS=2 \
+            "$TEST_IMAGE" > /dev/null
+          wait_ready 1
+          # The port answers on the host and in the healthcheck.
+          timeout 5 bash -c 'exec 3<> /dev/tcp/127.0.0.1/25565'
+          docker exec calcite-test calcite-healthcheck
+          # Settings from the environment reached the files.
+          docker exec calcite-test cat server.properties calcite.properties eula.txt > settings.txt
+          for line in 'eula=true' 'motd=Calcite \\ CI' 'max-players=7' 'query.port=25566' 'chunk-workers=2' 'auto-update=off' 'hot-restart=false'; do
+            grep -qxF "$line" settings.txt || { cat settings.txt; echo "::error::No '$line' in the settings"; exit 1; }
+          done
+          [ "$(docker exec calcite-test id -u)" = 1000 ]
+          stop_clean
+          docker start calcite-test > /dev/null
+          wait_ready 2
+          stop_clean
+          docker rm calcite-test > /dev/null
+          docker volume rm calcite-test-data > /dev/null
+      - name: Push by digest
+        id: push
+        if: needs.resolve.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx build --platform "linux/${{ matrix.arch }}" \
+            --build-arg "CALCITE_TAG=$TAG" --build-arg "CALCITE_COMMIT=$COMMIT" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file metadata.json \
+            -f docker/server/Dockerfile docker/server
+          digest=$(jq -r '."containerimage.digest"' metadata.json)
+          mkdir -p digests
+          touch "digests/${digest#sha256:}"
+      - if: needs.resolve.outputs.publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+
+  publish:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Tag the multi-arch image
+        env:
+          TAGS: ${{ needs.resolve.outputs.tags }}
+        run: |
+          set -euo pipefail
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          args=()
+          for t in $TAGS; do args+=(-t "$IMAGE:$t"); done
+          sources=()
+          for d in digests/*; do sources+=("$IMAGE@sha256:$(basename "$d")"); done
+          [ "${#sources[@]}" = 2 ] || { echo "::error::Expected 2 digests, got ${#sources[@]}"; exit 1; }
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          for t in $TAGS; do docker buildx imagetools inspect "$IMAGE:$t" | head -n 3; done
+          echo "::notice::Published $IMAGE as: $TAGS"
