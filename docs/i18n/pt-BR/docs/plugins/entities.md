@@ -1,0 +1,68 @@
+---
+title: Entidades
+description: Como ler a posição, o movimento e o estado das entidades, e criá-las, movê-las, causar dano a elas e alterá-las.
+---
+
+# Entidades
+
+Um plugin identifica uma entidade por um handle `Entity` e a lê como um `EntitySnapshot`. As chamadas de entidade rodam em uma região e funcionam com as entidades dessa região.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "nosprint", name: "No sprinting", version: "0.1.0")
+pub struct NoSprint {
+    walk: Walk
+}
+
+// Players can't sprint into a new block: the move is rejected.
+@on("player_move_block")
+pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let me = try ctx.entity_snapshot(try ctx.player_entity(player))
+    if me.flags & 4 != 0 {
+        try Event.cancel(ctx, true)
+    }
+}
+```
+
+Hoje o host só encontra entidades de jogadores, por meio de `player_entity`, e a única outra chamada de entidade que ele tem é `entity_snapshot`. As demais retornam `unsupported`.
+
+## Snapshots {#snapshots}
+
+`entity_snapshot(entity)` retorna um `EntitySnapshot`:
+
+| Campo | Contém |
+| --- | --- |
+| `entity` | O handle da entidade. |
+| `kind` | A entrada do tipo de entidade no registro, para `id_name`. |
+| `uuid_most`, `uuid_least` | O UUID. |
+| `x`, `y`, `z` | A posição. |
+| `vx`, `vy`, `vz` | O movimento, em blocos por tick. |
+| `yaw`, `pitch` | Para onde a entidade está virada. |
+| `health` | A vida, ou 0 para uma entidade que não é viva. |
+| `flags` | 1 no chão, 2 agachada, 4 correndo, 8 pegando fogo, 16 invisível, 32 brilhando, 64 viva, 128 um jogador. |
+
+A chamada falha com `stale_handle` para uma entidade que não encontra e com `out_of_region` para uma em outra região.
+
+## Chamadas {#calls}
+
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `entity_snapshot(entity)` | Lê a entidade, como acima. | `stale_handle`, `out_of_region`. |
+| `entities_in_box(world, box)` | Um snapshot de cada entidade cuja posição está em um `BlockBox`, em uma ordem fixa. | `unsupported`. |
+| `entity_spawn(world, kind, at, nbt)` | Cria uma entidade, como `/summon` faz, e a retorna. `nbt` é NBT extra da entidade, ou vazio. Exige `world_write`. | `unsupported`. |
+| `entity_remove(entity)` | Remove a entidade sem matá-la, então ela não deixa cair nada. Exige `world_write`. | `unsupported`. |
+| `entity_teleport(entity, to)` | Move a entidade para um `Location`, passando-a para outra região se o destino estiver lá. Exige `world_write`. | `unsupported`. |
+| `entity_set_velocity(entity, velocity)` | Define o movimento, em blocos por tick. Exige `world_write`. | `unsupported`. |
+| `entity_damage(entity, amount, source, attacker)` | Causa dano à entidade pelas regras do vanilla e de qualquer provedor de combate. `source` é um tipo de dano, `attacker` uma entidade ou nenhuma. Exige `world_write`. | `unsupported`. |
+| `entity_heal(entity, amount)` | Cura uma entidade viva, até a vida máxima dela. Exige `world_write`. | `unsupported`. |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | Dá a uma entidade viva um efeito de mob por `duration` ticks (-1 para sempre). `flags`: 1 ambiente, 2 mostrar partículas, 4 mostrar ícone. Exige `world_write`. | `unsupported`. |
+| `entity_nbt_read(entity)` | O NBT da entidade, como `/data get entity` o mostra. | `unsupported`. |
+| `entity_nbt_merge(entity, nbt)` | Mescla NBT na entidade, como `/data merge entity` faz. Exige `world_write`. | `unsupported`. |
+
+Ainda não estão no host: `entities_in_box`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_read`, `entity_nbt_merge`. Elas retornam `unsupported`.
+
+Referência (em inglês): [entity](../../../../../docs/plugins/api/entity.md).

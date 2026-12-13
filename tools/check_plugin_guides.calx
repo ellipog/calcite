@@ -275,19 +275,59 @@ pub fn guide_pages(index_text: String) -> List<String> {
     return pages
 }
 
+const PROSE: u8 = 0
+const FENCE: u8 = 1
+const IN_FENCE: u8 = 2
+
+/// For each line of `text`: `PROSE`, `FENCE` for a line that opens or closes a fenced block, or
+/// `IN_FENCE`. As in CommonMark, a fence opens on three or more backticks or tildes, and only a line
+/// of the same character, at least as many and nothing after them, closes it.
+fn fence_kinds(text: String) -> List<u8> {
+    var out: List<u8> = []
+    var open: u8 = 0
+    var open_len: usize = 0
+    for raw in text.lines() {
+        let t = raw.trim()
+        var lead: u8 = 0
+        var run: usize = 0
+        if t.len() > 0 and (t.byte_at(0) == 96 or t.byte_at(0) == 126) {
+            lead = t.byte_at(0)
+            while run < t.len() and t.byte_at(run) == lead {
+                run += 1
+            }
+        }
+        if open_len == 0 {
+            if run >= 3 {
+                open = lead
+                open_len = run
+                out.push(FENCE)
+            } else {
+                out.push(PROSE)
+            }
+        } else if lead == open and run >= open_len and run == t.len() {
+            open_len = 0
+            out.push(FENCE)
+        } else {
+            out.push(IN_FENCE)
+        }
+    }
+    return out
+}
+
 // The code on each line of a Markdown page: the whole line inside a fenced block, else its inline
 // code spans joined by spaces. Prose has no names.
 fn code_lines(text: String) -> List<String> {
     var out: List<String> = []
-    var fence = String()
+    let fences = fence_kinds(text.copy())
+    var line: usize = 0
     for raw in text.lines() {
-        let t = raw.trim()
-        if fence.is_empty() {
-            if t.starts_with("```") or t.starts_with("~~~") {
-                fence = t[0..3].copy()
-                out.push(String())
-                continue
-            }
+        let kind = fences[line]
+        line += 1
+        if kind == FENCE {
+            out.push(String())
+        } else if kind == IN_FENCE {
+            out.push(raw.copy())
+        } else {
             var code = String()
             var parts = raw.split("`")
             var i: usize = 1
@@ -298,13 +338,6 @@ fn code_lines(text: String) -> List<String> {
             }
             parts.clear()
             out.push(code)
-        } else {
-            if t.starts_with(fence.copy()) {
-                fence = String()
-                out.push(String())
-                continue
-            }
-            out.push(raw.copy())
         }
     }
     return out
@@ -314,15 +347,14 @@ fn code_lines(text: String) -> List<String> {
 // its inline code spans.
 fn prose_lines(text: String) -> List<String> {
     var out: List<String> = []
-    var fence = String()
+    let fences = fence_kinds(text.copy())
+    var line: usize = 0
     for raw in text.lines() {
-        let t = raw.trim()
-        if fence.is_empty() {
-            if t.starts_with("```") or t.starts_with("~~~") {
-                fence = t[0..3].copy()
-                out.push(String())
-                continue
-            }
+        let kind = fences[line]
+        line += 1
+        if kind != PROSE {
+            out.push(String())
+        } else {
             var prose = String()
             var parts = raw.split("`")
             var i: usize = 0
@@ -333,11 +365,6 @@ fn prose_lines(text: String) -> List<String> {
             }
             parts.clear()
             out.push(prose)
-        } else {
-            if t.starts_with(fence.copy()) {
-                fence = String()
-            }
-            out.push(String())
         }
     }
     return out
@@ -410,22 +437,8 @@ fn marker_of(line: String, marks: List<Marker>) -> Marker? {
 /// For each line of `text`, whether it opens, closes or sits inside a fenced block.
 fn fenced(text: String) -> List<bool> {
     var out: List<bool> = []
-    var fence = String()
-    for raw in text.lines() {
-        let t = raw.trim()
-        if fence.is_empty() {
-            if t.starts_with("```") or t.starts_with("~~~") {
-                fence = t[0..3].copy()
-                out.push(true)
-            } else {
-                out.push(false)
-            }
-        } else {
-            if t.starts_with(fence.copy()) {
-                fence = String()
-            }
-            out.push(true)
-        }
+    for k in fence_kinds(text) {
+        out.push(k != PROSE)
     }
     return out
 }
@@ -956,25 +969,41 @@ pub fn fired_events(names: List<String>, sources: List<String>) -> Set<String> {
     return out
 }
 
-/// The `PROVIDER_` constants the live host's `provider_claim` body accepts. On a line that returns
-/// an error status, `provider != X` accepts X (the line turns away the rest) and `provider == X`
-/// turns X away. On any other line `provider == X` accepts X, as in `let worldgen = provider ==
-/// PROVIDER_WORLDGEN`. A constant turned away anywhere isn't accepted.
+/// The `PROVIDER_` constants the live host's `provider_claim` body accepts. A comparison fails when
+/// its line, or the block the line opens, returns an error status and never `STATUS_OK`. There
+/// `provider != X` accepts X (the rest are turned away) and `provider == X` turns X away. Anywhere
+/// else `provider == X` accepts X, as in `let worldgen = provider == PROVIDER_WORLDGEN`. A constant
+/// turned away anywhere isn't accepted.
 pub fn accepted_claims(claim: String) -> Set<String> {
     var cmp_re = regex(String(#"\bprovider\s*(==|!=)\s*(PROVIDER_[A-Z0-9_]+)\b|\b(PROVIDER_[A-Z0-9_]+)\s*(==|!=)\s*provider\b"#))
     var return_re = regex(String(#"\breturn\b"#))
     var status_re = regex(String(#"\bSTATUS_([A-Z_]+)\b"#))
     var accepted = Set<String>()
     var refused = Set<String>()
-    for line in claim.lines() {
-        var fails = false
-        if let r = return_re.find(line.copy()) {
-            for caps in status_re.captures_all(line[r.start..].copy()) {
-                if (caps.get(1) ?? String()) != "OK" {
-                    fails = true
+    let lines = claim.lines()
+    var at: usize = 0
+    while at < lines.len() {
+        let line = lines[at].copy()
+        at += 1
+        // The line, and the lines of the block it leaves open.
+        var depth = braces(line.copy())
+        var end = at
+        while depth > 0 and end < lines.len() {
+            depth += braces(lines[end].copy())
+            end += 1
+        }
+        var error_return = false
+        var ok_return = false
+        var k = at - 1
+        while k < end {
+            if let r = return_re.find(lines[k].copy()) {
+                for caps in status_re.captures_all(lines[k][r.start..].copy()) {
+                    if (caps.get(1) ?? String()) == "OK" { ok_return = true } else { error_return = true }
                 }
             }
+            k += 1
         }
+        let fails = error_return and not ok_return
         for caps in cmp_re.captures_all(line.copy()) {
             let op = caps.get(1) ?? (caps.get(4) ?? String())
             let constant = caps.get(2) ?? (caps.get(3) ?? String())
@@ -994,18 +1023,75 @@ pub fn accepted_claims(claim: String) -> Set<String> {
     return out
 }
 
+// How many more `{` than `}` the line has.
+fn braces(line: String) -> i64 {
+    var n: i64 = 0
+    for b in line.to_bytes() {
+        if b == 123 {
+            n += 1
+        } else if b == 125 {
+            n -= 1
+        }
+    }
+    return n
+}
+
 /// The `PROVIDER_<NAME>_OP_` constants `code` passes as a call's argument, as the server does when
 /// it writes an op into a provider's input. A comparison such as `op == PROVIDER_LOOT_OP_ROLL`
-/// doesn't count.
+/// doesn't count, and neither does one in grouping parentheses, `op == (PROVIDER_LOOT_OP_ROLL)`: the
+/// innermost open bracket must be a `(` with a name before it that isn't a keyword.
 pub fn serialized_ops(code: String) -> Set<String> {
     var op_re = regex(String(#"[(,]\s*(?:mut\s+)?(PROVIDER_[A-Z0-9_]+_OP_[A-Z0-9_]+)\s*[),]"#))
     var out = Set<String>()
-    for caps in op_re.captures_all(code) {
+    for caps in op_re.captures_all(code.copy()) {
+        let whole = caps.groups[0] else continue
+        if not in_call(code.copy(), whole.start) {
+            continue
+        }
         if let c = caps.get(1) {
             out.insert(c)
         }
     }
     return out
+}
+
+// Whether the bracket at or before byte `at` of `code` that holds it is a call's `(`.
+fn in_call(code: String, at: usize) -> bool {
+    var depth: usize = 0
+    var k = at + 1
+    while k > 0 {
+        k -= 1
+        let b = code.byte_at(k)
+        if k < at and (b == 41 or b == 93 or b == 125) {
+            depth += 1
+        } else if b == 40 or b == 91 or b == 123 {
+            if depth > 0 {
+                depth -= 1
+            } else {
+                return b == 40 and called_name(code[..k].trim_end().copy())
+            }
+        }
+    }
+    return false
+}
+
+// Whether `before` ends with a name a call could follow: an identifier that isn't a keyword.
+fn called_name(before: String) -> bool {
+    var start = before.len()
+    while start > 0 {
+        let b = before.byte_at(start - 1)
+        let word = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+        if not word {
+            break
+        }
+        start -= 1
+    }
+    if start == before.len() {
+        return false
+    }
+    let name = before[start..].copy()
+    let keywords: List<String> = [String("return"), String("if"), String("while"), String("match"), String("and"), String("or"), String("not"), String("in"), String("else"), String("for")]
+    return not keywords.contains(name)
 }
 
 /// The providers the live host routes: its `provider_claim` accepts the `PROVIDER_` constant (see
@@ -1627,6 +1713,63 @@ fn a_status_marker_in_a_fence_doesnt_count() {
     assert(errs.len() == 1 and errs[0].contains("Se disparan hoy:"), "got: {errs.join(" | ")}")
     let prose = read_page(String("Usa `@on(\"player_join\")`.\n\nSe disparan hoy: `\"player_join\"`.\n"), test_schema(), "es")
     assert(check_translated_status(String("es.md"), "es", en, prose).is_empty(), "prose marker found")
+}
+
+@test
+fn only_a_matching_fence_closes_a_fence() {
+    let en = read_page(String("Use `@on(\"player_join\")`.\n\nFired today: `\"player_join\"`.\n"), test_schema(), "en")
+    let line = String("Se disparan hoy: `\"player_join\"`.\n")
+    let pages: List<String> = [
+        "Usa `@on(\"player_join\")`.\n\n````text\n```\n{line}````\n",
+        "Usa `@on(\"player_join\")`.\n\n~~~~\n~~~\n```\n{line}~~~~\n",
+        "Usa `@on(\"player_join\")`.\n\n```text\n~~~\n{line}```\n",
+        "Usa `@on(\"player_join\")`.\n\n```text\n``` x\n{line}```\n",
+    ]
+    for p in pages {
+        let page = read_page(p.copy(), test_schema(), "es")
+        assert(page.status.is_empty(), "a fenced marker counted in: {p}")
+        assert(check_translated_status(String("es.md"), "es", en.copy(), page).len() == 1, "no missing status in: {p}")
+    }
+    let closed = read_page("Usa `@on(\"player_join\")`.\n\n```text\nx\n`````\n{line}", test_schema(), "es")
+    assert(check_translated_status(String("es.md"), "es", en, closed).is_empty(), "a longer fence didn't close")
+}
+
+@test
+fn a_block_that_turns_a_provider_away_isnt_a_claim() {
+    let names: List<String> = [String("permissions"), String("loot"), String("worldgen")]
+    let host = String(#"
+impl HostV1 for CoreHost {
+    fn provider_claim(mut self, ctx: CtxToken, provider: u32) -> i32 {
+        if provider == PROVIDER_LOOT {
+            return STATUS_UNSUPPORTED
+        }
+        if provider == PROVIDER_WORLDGEN {
+            if not self.trusted { return STATUS_UNSUPPORTED }
+            return STATUS_OK
+        }
+        if provider != PROVIDER_PERMISSIONS { return STATUS_UNSUPPORTED }
+        return STATUS_OK
+    }
+}
+"#)
+    assert(sorted(accepted_claims(method_body(without_tests(bare_code(host.copy())), "impl HostV1 for CoreHost \{", "provider_claim") ?? String())) == [String("PROVIDER_PERMISSIONS"), String("PROVIDER_WORLDGEN")], "claims")
+    // Loot's op is written, so only its refused claim keeps it out. Worldgen's claim is accepted, so
+    // only its grouped, never called op keeps it out.
+    let loader = String(#"
+fn loot(op: u32, input: mut List<u8>) -> bool {
+    put_u32_le(mut input, PROVIDER_LOOT_OP_ROLL)
+    return op == (PROVIDER_LOOT_OP_ROLL)
+}
+
+fn ask(input: mut List<u8>, op: u32) {
+    if (PROVIDER_WORLDGEN_OP_STAGE) == op { return }
+    put_u32_le(mut input, PROVIDER_PERMISSIONS_OP_CHECK)
+    let ops = [(PROVIDER_WORLDGEN_OP_STAGE), 1]
+    return not (PROVIDER_WORLDGEN_OP_STAGE, op).0 == 0
+}
+"#)
+    let got = sorted(routed_providers(names, host, [loader]))
+    assert(got == [String("permissions")], "routed: {got.join(" ")}")
 }
 
 @test

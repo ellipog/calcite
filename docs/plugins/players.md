@@ -1,0 +1,104 @@
+---
+title: Players
+description: Finding players, reading where they are, and messaging, teleporting and changing them.
+---
+
+# Players
+
+A plugin names a player with a `Player` handle. Handlers get one from the event (`e.player("player")`), and `server_players`, `player_by_name` and `player_by_uuid` look players up. A handle stands for one session: once the player leaves, `player_online` says no and the other calls fail with `stale_handle`.
+
+```calx
+import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, tell, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "lobby", name: "Lobby", version: "0.1.0")
+pub struct Lobby {
+    join: Join
+}
+
+// Everyone joins in adventure mode, on the lobby team, with bread in the
+// first hotbar slot if it's empty.
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if try ctx.player_game_mode(player) != GAME_MODE_ADVENTURE {
+        try ctx.player_set_game_mode(player, GAME_MODE_ADVENTURE)
+    }
+    try ctx.team_create(String("lobby"))
+    try ctx.player_set_team(player, String("lobby"))
+    let bag = try ctx.player_inventory(player)
+    if (try ctx.inventory_get(bag, 0)).is_empty() {
+        var bread = LinkedMap<String, Tag>()
+        bread.insert(String("id"), Tag.String(String("minecraft:bread")))
+        bread.insert(String("count"), Tag.Int(3))
+        try ctx.inventory_set(bag, 0, to_bytes(Tag.Compound(bread)))
+    }
+    let name = try ctx.player_name(player)
+    try tell(ctx, player, Text.plain("Welcome, {name}"))
+}
+```
+
+The plugin requests `events`, `player_admin` and `world_write` in `plugin.toml`, which are granted on request.
+
+Changes are queued and applied in order when the handler returns. Later reads in the same call already see them, so `player_game_mode` returns the new mode right after `player_set_game_mode`.
+
+## Regions
+
+Most calls work only on a player in the calling region, and fail with `out_of_region` for a player elsewhere. A handler for an event about a player runs in that player's region. Lookups (`player_by_name`, `player_by_uuid`, `player_online`, `player_name`, `player_uuid`) work in any region, in the global instance and on the network thread.
+
+## Finding players
+
+| Call | Returns | Fails with |
+| --- | --- | --- |
+| `player_by_uuid(uuid)` | The online player with that UUID, or else a player the server has seen before. | `not_found`. `wrong_phase` during load. |
+| `player_by_name(name)` | The same, by name, ignoring case. | `not_found`. `wrong_phase` during load. |
+| `player_online(player)` | Whether the player is online, as of the start of the tick. A handle from an earlier session is offline. | `wrong_phase` during load. |
+| `player_name(player)` | The player's name. | `stale_handle` for a player the server doesn't know. |
+| `player_uuid(player)` | The player's UUID. | `stale_handle`. |
+| `player_locale(player)` | The language the client is set to, such as `en_us`. | `stale_handle`, `out_of_region`. |
+
+A handle for a player who is offline but has been seen before works only with `player_name`, `player_uuid` and `player_online`.
+
+## Reading a player
+
+| Call | Returns | Fails with |
+| --- | --- | --- |
+| `player_location(player)` | A `Location`: the world handle, `x`, `y`, `z`, `yaw` and `pitch`. | `out_of_region`, `stale_handle`. |
+| `player_game_mode(player)` | `GAME_MODE_SURVIVAL`, `GAME_MODE_CREATIVE`, `GAME_MODE_ADVENTURE` or `GAME_MODE_SPECTATOR`. | `out_of_region`, `stale_handle`. |
+| `player_abilities(player)` | An `Abilities`: `flags` (1 invulnerable, 2 flying, 4 may fly, 8 creative: breaks blocks at once and uses up no items), `fly_speed` and `walk_speed`. | `out_of_region`, `stale_handle`. |
+| `player_entity(player)` | The player's `Entity`, for `entity_snapshot`. Respawning, changing worlds or leaving makes it stale. | `unsupported` before the player's entity exists. `out_of_region`, `stale_handle`. |
+| `player_inventory(player)` | The player's inventory, for this call. See [Inventories](inventories.md). | `out_of_region`, `stale_handle`. |
+
+## Changing a player
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `player_send(player, text, overlay)` | Sends a system message, or a line over the hotbar when `overlay` is true. `text` is an NBT text component, which `Text.component` makes. `tell` wraps it. | `bad_layout` if `text` isn't NBT, `bad_argument` if it isn't a text component or is over 1 MiB. `stale_handle` for a player who is leaving. |
+| `player_teleport(player, to)` | Moves the player to a `Location`. Within the region it happens at once. Otherwise the player is handed over to the destination's region after its chunks load. Needs `world_write`. | `bad_argument` for a position that isn't finite or is past 30,000,000 blocks out along X or Z or 20,000,000 along Y. `bad_handle` if `to.world` isn't a world. `stale_handle` for a world that isn't loaded. |
+| `player_set_game_mode(player, mode)` | Changes the game mode, as `/gamemode` does. Needs `player_admin`. | `bad_argument` for an unknown mode. |
+| `player_set_abilities(player, abilities)` | Changes the abilities and sends them to the client. Needs `player_admin`. | `bad_argument` for flags above 15, flying without may fly, or a speed outside 0 to 1. |
+| `player_kick(player, reason)` | Disconnects the player with a reason. | `unsupported`. |
+| `player_transfer(player, server, port)` | Sends the player to another server, as `/transfer` does. | `unsupported`. |
+| `player_connection(player)` | The player's connection, for custom payloads and raw packets. | `unsupported`. |
+
+Not in the host yet: `player_kick`, `player_connection`, `player_transfer`. They return `unsupported`.
+
+## Teams, prefixes and operator levels
+
+These work in a region or the global instance, on any online player.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `team_create(team)` | Creates a scoreboard team, saved with the world, if there isn't one. Needs `world_write`. | `bad_argument` unless the name is 1 to 16 letters, digits, dots, underscores or hyphens. |
+| `team_remove(team)` | Removes a team and its memberships. Needs `world_write`. | `bad_argument` for an invalid name. |
+| `team_format(team, color, prefix, suffix)` | Sets a team's color (0 to 15, or -1 to reset) and the markup before and after members' names. Other team options stay. A missing team is ignored. Needs `world_write`. | `bad_argument` for a color out of range or a prefix or suffix over 256 bytes. |
+| `player_set_team(player, team)` | Moves the player to a team, or out of their team for `""`. A missing team is ignored. Needs `world_write`. | `bad_argument` for an invalid name. `stale_handle` for a player who isn't online. |
+| `player_set_prefix(player, prefix)` | Shows markup before the player's name in chat, in the tab list and in a label above their head, until cleared with `""`. It changes neither teams nor signed chat. Needs `virtual`. | `bad_argument` over 256 bytes. `stale_handle`. |
+| `player_set_op_level(player, level)` | Gives the player an operator level from 0 to 4 until it's cleared, they disconnect or the plugin unloads. `ops.json` isn't changed. Needs `session_op`. | `bad_argument` outside 0 to 4. `stale_handle`. |
+| `player_clear_op_level(player)` | Removes the plugin's operator level, back to the player's saved one. Needs `session_op`. | `stale_handle`. |
+
+`session_op` is never granted on request, even to a trusted plugin. The operator grants it in `plugins/capabilities.toml`.
+
+Reference: [player](api/player.md).

@@ -1,0 +1,68 @@
+---
+title: エンティティ
+description: エンティティの位置、動き、状態の読み取りと、エンティティのスポーン、移動、ダメージ、変更。
+---
+
+# エンティティ
+
+プラグインはエンティティを `Entity` ハンドルで指定し、`EntitySnapshot` として読み取ります。エンティティの呼び出しはリージョンで実行され、そのリージョン内のエンティティに対して使えます。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "nosprint", name: "No sprinting", version: "0.1.0")
+pub struct NoSprint {
+    walk: Walk
+}
+
+// Players can't sprint into a new block: the move is rejected.
+@on("player_move_block")
+pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let me = try ctx.entity_snapshot(try ctx.player_entity(player))
+    if me.flags & 4 != 0 {
+        try Event.cancel(ctx, true)
+    }
+}
+```
+
+現在ホストが見つけられるのはプレイヤーのエンティティだけで、`player_entity` を通じて取得します。ほかに実装されているエンティティの呼び出しは `entity_snapshot` だけで、残りはすべて `unsupported` を返します。
+
+## スナップショット {#snapshots}
+
+`entity_snapshot(entity)` は `EntitySnapshot` を返します。
+
+| フィールド | 内容 |
+| --- | --- |
+| `entity` | エンティティのハンドル。 |
+| `kind` | エンティティタイプのレジストリエントリ。`id_name` に使います。 |
+| `uuid_most`, `uuid_least` | UUID。 |
+| `x`, `y`, `z` | 位置。 |
+| `vx`, `vy`, `vz` | 動き。単位は 1 ティックあたりのブロック数です。 |
+| `yaw`, `pitch` | 向き。 |
+| `health` | 体力。生物でないエンティティでは 0。 |
+| `flags` | 1 接地、2 スニーク中、4 ダッシュ中、8 炎上中、16 透明、32 発光、64 生物、128 プレイヤー。 |
+
+見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。
+
+## 呼び出し {#calls}
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
+| `entities_in_box(world, box)` | 位置が `BlockBox` 内にあるすべてのエンティティのスナップショット。順序は固定です。 | `unsupported`。 |
+| `entity_spawn(world, kind, at, nbt)` | `/summon` と同じようにエンティティをスポーンさせ、それを返します。`nbt` は追加のエンティティ NBT、または空です。`world_write` が必要です。 | `unsupported`。 |
+| `entity_remove(entity)` | エンティティを倒さずに削除します。そのため何もドロップしません。`world_write` が必要です。 | `unsupported`。 |
+| `entity_teleport(entity, to)` | エンティティを `Location` に移動します。移動先がほかのリージョンにあれば、そのリージョンに引き渡します。`world_write` が必要です。 | `unsupported`。 |
+| `entity_set_velocity(entity, velocity)` | 動きを 1 ティックあたりのブロック数で設定します。`world_write` が必要です。 | `unsupported`。 |
+| `entity_damage(entity, amount, source, attacker)` | バニラのルールと戦闘プロバイダーに従って、エンティティにダメージを与えます。`source` はダメージタイプ、`attacker` はエンティティまたはなしです。`world_write` が必要です。 | `unsupported`。 |
+| `entity_heal(entity, amount)` | 生物のエンティティを、最大体力を上限として回復します。`world_write` が必要です。 | `unsupported`。 |
+| `entity_add_effect(entity, effect, duration, amplifier, flags)` | 生物のエンティティに `duration` ティック（無期限は -1）のステータス効果を与えます。`flags`：1 アンビエント、2 パーティクルを表示、4 アイコンを表示。`world_write` が必要です。 | `unsupported`。 |
+| `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `unsupported`。 |
+| `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。`world_write` が必要です。 | `unsupported`。 |
+
+まだホストにないもの：`entities_in_box`、`entity_spawn`、`entity_remove`、`entity_teleport`、`entity_set_velocity`、`entity_damage`、`entity_heal`、`entity_add_effect`、`entity_nbt_read`、`entity_nbt_merge`。これらは `unsupported` を返します。
+
+リファレンス（英語）：[エンティティ](../../../../../docs/plugins/api/entity.md)。

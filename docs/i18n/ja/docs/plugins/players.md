@@ -1,0 +1,104 @@
+---
+title: プレイヤー
+description: プレイヤーの検索、プレイヤーの位置の読み取り、メッセージの送信、テレポート、プレイヤーの変更。
+---
+
+# プレイヤー
+
+プラグインはプレイヤーを `Player` ハンドルで指定します。ハンドラーはイベントからハンドルを取得し（`e.player("player")`）、`server_players`、`player_by_name`、`player_by_uuid` でプレイヤーを検索できます。ハンドルは 1 つのセッションを表します。プレイヤーが退出すると、`player_online` はオンラインでないと返し、ほかの呼び出しは `stale_handle` で失敗します。
+
+```calx
+import calcite.{AbiError, GAME_MODE_ADVENTURE, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, tell, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "lobby", name: "Lobby", version: "0.1.0")
+pub struct Lobby {
+    join: Join
+}
+
+// Everyone joins in adventure mode, on the lobby team, with bread in the
+// first hotbar slot if it's empty.
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    if try ctx.player_game_mode(player) != GAME_MODE_ADVENTURE {
+        try ctx.player_set_game_mode(player, GAME_MODE_ADVENTURE)
+    }
+    try ctx.team_create(String("lobby"))
+    try ctx.player_set_team(player, String("lobby"))
+    let bag = try ctx.player_inventory(player)
+    if (try ctx.inventory_get(bag, 0)).is_empty() {
+        var bread = LinkedMap<String, Tag>()
+        bread.insert(String("id"), Tag.String(String("minecraft:bread")))
+        bread.insert(String("count"), Tag.Int(3))
+        try ctx.inventory_set(bag, 0, to_bytes(Tag.Compound(bread)))
+    }
+    let name = try ctx.player_name(player)
+    try tell(ctx, player, Text.plain("Welcome, {name}"))
+}
+```
+
+プラグインは `plugin.toml` で `events`、`player_admin`、`world_write` を要求します。これらの権限は要求すれば付与されます。
+
+変更はキューに入り、ハンドラーが戻ったときに順番に適用されます。同じ呼び出し内の後続の読み取りには変更がすでに反映されているため、`player_set_game_mode` の直後に `player_game_mode` を呼ぶと新しいモードが返ります。
+
+## リージョン {#regions}
+
+ほとんどの呼び出しは呼び出し元のリージョンにいるプレイヤーに対してのみ使え、ほかのリージョンにいるプレイヤーに対しては `out_of_region` で失敗します。プレイヤーに関するイベントのハンドラーは、そのプレイヤーのリージョンで実行されます。検索の呼び出し（`player_by_name`、`player_by_uuid`、`player_online`、`player_name`、`player_uuid`）は、どのリージョンでも、グローバルインスタンスでも、ネットワークスレッドでも使えます。
+
+## プレイヤーの検索 {#finding-players}
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `player_by_uuid(uuid)` | その UUID を持つオンラインのプレイヤー。いなければ、サーバーが以前に見たことのあるプレイヤー。 | `not_found`。読み込み中は `wrong_phase`。 |
+| `player_by_name(name)` | 名前で検索した同じもの。大文字と小文字は区別しません。 | `not_found`。読み込み中は `wrong_phase`。 |
+| `player_online(player)` | ティック開始時点でプレイヤーがオンラインかどうか。以前のセッションのハンドルはオフラインです。 | 読み込み中は `wrong_phase`。 |
+| `player_name(player)` | プレイヤーの名前。 | サーバーが知らないプレイヤーは `stale_handle`。 |
+| `player_uuid(player)` | プレイヤーの UUID。 | `stale_handle`。 |
+| `player_locale(player)` | クライアントで設定されている言語（`en_us` など）。 | `stale_handle`、`out_of_region`。 |
+
+オフラインでも以前に見たことのあるプレイヤーのハンドルは、`player_name`、`player_uuid`、`player_online` でのみ使えます。
+
+## プレイヤーの読み取り {#reading-a-player}
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `player_location(player)` | `Location`：ワールドのハンドル、`x`、`y`、`z`、`yaw`、`pitch`。 | `out_of_region`、`stale_handle`。 |
+| `player_game_mode(player)` | `GAME_MODE_SURVIVAL`、`GAME_MODE_CREATIVE`、`GAME_MODE_ADVENTURE`、`GAME_MODE_SPECTATOR` のいずれか。 | `out_of_region`、`stale_handle`。 |
+| `player_abilities(player)` | `Abilities`：`flags`（1 無敵、2 飛行中、4 飛行可能、8 クリエイティブ：ブロックを即座に壊し、アイテムを消費しない）、`fly_speed`、`walk_speed`。 | `out_of_region`、`stale_handle`。 |
+| `player_entity(player)` | プレイヤーの `Entity`。`entity_snapshot` に使います。リスポーン、ワールドの移動、退出で失効します。 | プレイヤーのエンティティが存在する前は `unsupported`。`out_of_region`、`stale_handle`。 |
+| `player_inventory(player)` | この呼び出しで使うプレイヤーのインベントリ。[インベントリ](inventories.md)を参照してください。 | `out_of_region`、`stale_handle`。 |
+
+## プレイヤーの変更 {#changing-a-player}
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `player_send(player, text, overlay)` | システムメッセージを送信します。`overlay` が true の場合はホットバーの上に 1 行表示します。`text` は NBT のテキストコンポーネントで、`Text.component` で作れます。`tell` がこれをラップしています。 | `text` が NBT でなければ `bad_layout`、テキストコンポーネントでないか 1 MiB を超える場合は `bad_argument`。退出中のプレイヤーは `stale_handle`。 |
+| `player_teleport(player, to)` | プレイヤーを `Location` に移動します。リージョン内ならすぐに移動します。それ以外の場合は、移動先のチャンクが読み込まれた後、移動先のリージョンにプレイヤーを引き渡します。`world_write` が必要です。 | 有限でない位置、または X か Z 方向に 30,000,000 ブロック、Y 方向に 20,000,000 ブロックを超える位置は `bad_argument`。`to.world` がワールドでなければ `bad_handle`。読み込まれていないワールドは `stale_handle`。 |
+| `player_set_game_mode(player, mode)` | `/gamemode` と同じようにゲームモードを変更します。`player_admin` が必要です。 | 不明なモードは `bad_argument`。 |
+| `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
+| `player_kick(player, reason)` | 理由を付けてプレイヤーを切断します。 | `unsupported`。 |
+| `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。 | `unsupported`。 |
+| `player_connection(player)` | カスタムペイロードと生のパケットに使う、プレイヤーの接続。 | `unsupported`。 |
+
+まだホストにないもの：`player_kick`、`player_connection`、`player_transfer`。これらは `unsupported` を返します。
+
+## チーム、プレフィックス、OP レベル {#teams-prefixes-and-operator-levels}
+
+これらはリージョンまたはグローバルインスタンスで、オンラインのどのプレイヤーに対しても使えます。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `team_create(team)` | スコアボードのチームがなければ作成します。チームはワールドと一緒に保存されます。`world_write` が必要です。 | 名前が 1 から 16 文字の英字、数字、ドット、アンダースコア、ハイフンでなければ `bad_argument`。 |
+| `team_remove(team)` | チームとその所属を削除します。`world_write` が必要です。 | 無効な名前は `bad_argument`。 |
+| `team_format(team, color, prefix, suffix)` | チームの色（0 から 15、リセットは -1）と、メンバーの名前の前後に付けるマークアップを設定します。ほかのチームオプションは変わりません。存在しないチームは無視されます。`world_write` が必要です。 | 範囲外の色、または 256 バイトを超えるプレフィックスやサフィックスは `bad_argument`。 |
+| `player_set_team(player, team)` | プレイヤーをチームに移動します。`""` の場合はチームから外します。存在しないチームは無視されます。`world_write` が必要です。 | 無効な名前は `bad_argument`。オンラインでないプレイヤーは `stale_handle`。 |
+| `player_set_prefix(player, prefix)` | `""` で解除するまで、チャット、タブリスト、頭上のラベルでプレイヤーの名前の前にマークアップを表示します。チームも署名付きチャットも変更しません。`virtual` が必要です。 | 256 バイトを超えると `bad_argument`。`stale_handle`。 |
+| `player_set_op_level(player, level)` | 解除されるか、プレイヤーが切断するか、プラグインがアンロードされるまで、プレイヤーに 0 から 4 の OP レベルを与えます。`ops.json` は変更されません。`session_op` が必要です。 | 0 から 4 の範囲外は `bad_argument`。`stale_handle`。 |
+| `player_clear_op_level(player)` | プラグインが与えた OP レベルを取り除き、プレイヤーの保存されたレベルに戻します。`session_op` が必要です。 | `stale_handle`。 |
+
+`session_op` は、信頼されたプラグインであっても、要求しただけでは付与されません。サーバー管理者が `plugins/capabilities.toml` で付与します。
+
+リファレンス（英語）：[プレイヤー](../../../../../docs/plugins/api/player.md)。
