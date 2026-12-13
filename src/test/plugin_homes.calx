@@ -20,8 +20,8 @@ import server.restart.{plugins_carried}
 import std.bytes
 import std.crypto.{RsaKey}
 import std.env.{os, variable}
-import std.fs.{copy_dir_all, is_dir, make_dir_all, read, temp_dir, write}
-import std.nbt.{decode_any}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, read, temp_dir, write, write_text}
+import std.nbt.{NbtPath, Tag, decode_any, encode_any}
 import std.net.{Net}
 import std.path.{join, parent_dir}
 import std.process.{Command, current_exe, which}
@@ -222,6 +222,67 @@ fn replace_on_expiry(rig: mut Rig, alex: usize) {
     assert(rig.clients[alex].command_packets!.is_empty())
 }
 
+fn cleared(rig: mut Rig, name: String) {
+    let d = mut rig.server.driver else panic("missing driver")
+    assert(d.host.plugins[0].guard.faults == 0)
+    let carried = d.host.carry_services()!
+    for record in carried.sessions {
+        if record.name == "Pending" and record.owner == Owner.Player(GameProfile.offline(name).id) {
+            var pos = 0usize
+            assert(decode_any(record.nbt, mut pos)!.get("task_id")!.as_int() == some(0i64), "stale task for {name}")
+            return
+        }
+    }
+    panic("missing Pending for {name}")
+}
+
+fn ownership_change(rig: mut Rig, alex: usize, steve: usize) {
+    // Simulation distance 2: chunks 0 and 13 share a region, 0 and 14 do not.
+    rig.console("tp Steve 223.5 -60 0.5")
+    rig.accept_pending(steve)
+    command(mut rig, steve, "sethome edge", "Home edge set.")
+    command(mut rig, steve, "home old", "Teleporting in 60 ticks.")
+    rig.tick_n(58)
+    pending(mut rig, 1, 1)
+    let a = rig.clients[alex].id
+    let b = rig.clients[steve].id
+    assert(a < b and rig.server.entity_region(0, a) == rig.server.entity_region(0, b))
+    let calls = rig.server.driver!.host.plugins[0].guard.calls
+    walk(mut rig, steve, 224.5)
+    expect(mut rig, steve, "Teleport cancelled")
+    assert(rig.server.entity_region(0, a) != rig.server.entity_region(0, b))
+    assert(rig.server.driver!.host.plugins[0].guard.calls == calls + 1, "only the walk should run")
+    assert(not rig.clients[steve].pending and rig.clients[steve].command_packets!.is_empty())
+    assert(answer(mut rig, "data get entity Steve Pos").contains("[224.5"))
+    pending(mut rig, 0)
+    cleared(mut rig, "Steve")
+
+    // Replace in Steve's split region, then merge it back by moving Alex before the tick.
+    command(mut rig, steve, "home old", "Teleporting in 60 ticks.")
+    rig.tick_n(58)
+    pending(mut rig, 1, 1)
+    assert(rig.server.entity_region(0, a) != rig.server.entity_region(0, b))
+    let before = rig.server.driver!.host.plugins[0].guard.calls
+    rig.send(steve, packet(ServerboundChatCommand { command: "home edge" }, State.Play))
+    assert(rig.server.driver!.host.plugins[0].guard.calls == before + 1)
+    rig.console("tp Alex 16.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick()
+    expect(mut rig, steve, "Teleporting in 60 ticks.")
+    assert(rig.server.driver!.host.plugins[0].guard.calls == before + 1, "only the replacement command should run")
+    assert(rig.server.entity_region(0, a) == rig.server.entity_region(0, b), "Alex and Steve did not merge")
+    pending(mut rig, 1, 59)
+    rig.tick_n(58)
+    assert(not rig.clients[steve].pending and rig.clients[steve].command_packets!.is_empty())
+    rig.tick()
+    expect(mut rig, steve, "Welcome home.")
+    assert(rig.clients[steve].pending and rig.clients[steve].at == (223.5, -60.0, 0.5))
+    rig.accept_pending(steve)
+    pending(mut rig, 0)
+    cleared(mut rig, "Steve")
+    command(mut rig, steve, "delhome edge", "Deleted home edge.")
+}
+
 fn death(rig: mut Rig, alex: usize) {
     command(mut rig, alex, "home fourth", "Teleporting in 60 ticks.")
     rig.console("kill Alex")
@@ -231,10 +292,7 @@ fn death(rig: mut Rig, alex: usize) {
     pending(mut rig, 0)
     assert(not rig.clients[alex].pending and rig.clients[alex].command_packets!.is_empty())
     // The scheduler consuming the task alone doesn't prove its session write committed.
-    let carried = if let d = mut rig.server.driver { d.host.carry_services()! } else { panic("missing plugin driver") }
-    let record = carried.sessions[0].copy()
-    var pos = 0usize
-    assert(record.name == "Pending" and decode_any(record.nbt, mut pos)!.get("task_id")!.as_int() == some(0i64))
+    cleared(mut rig, "Alex")
 
     rig.send(alex, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
     rig.tick()
@@ -261,7 +319,7 @@ fn seed_legacy(dir: String) {
     var store = Store.new()
     let files = DiskFiles { root: dir.copy() }
     var writes: Pending? = none
-    let saved = record_bytes(#"{"calcite:version":1,homes:{old:{world:"local/42",pos:[5.5d,-60d,0.5d],rotation:[0f,0f]}}}"#)
+    let saved = record_bytes(#"{"calcite:version":1,homes:{old:{world:"local/42",pos:[5.5d,-60d,0.5d],rotation:[0f,0f]},bad:{world:"minecraft:overworld",pos:[30000000d,-60d,0.5d]}}}"#)
     let key = record_bytes(#"{"calcite:version":1,key:"local/42"}"#)
     assert(store.write(files, mut writes, "homes", Owner.Player(GameProfile.offline("Steve").id), LIFETIME_SAVED, "Saved", saved) == STATUS_OK)
     assert(store.write(files, mut writes, "homes", Owner.World("minecraft:overworld"), LIFETIME_SAVED, "WorldKey", key) == STATUS_OK)
@@ -274,6 +332,8 @@ fn seed_legacy(dir: String) {
 
 fn legacy_world(rig: mut Rig, steve: usize) {
     command(mut rig, steve, "home old", "Teleporting in 60 ticks.")
+    command(mut rig, steve, "home bad", "Invalid home location.")
+    pending(mut rig, 1, 58)
     rig.tick_n(60)
     expect(mut rig, steve, "Welcome home.")
     rig.accept_pending(steve)
@@ -327,7 +387,14 @@ fn resume(dir: String, runtime: str, mode: String) {
     var handed = handoff
     let old = u64.parse(variable("CALCITE_HOMES_HANDLE")!)!
     var carried = plugins_carried(handed)! ?? panic("missing Homes carry")
-    if mode != "current" { old_capture(mut carried, old, mode != "short") }
+    if mode == "invalid" {
+        let tasks = mut carried.tasks else panic("missing scheduler")
+        var pos = 0usize
+        var trip = decode_any(tasks.tasks[0].1.captures, mut pos)!
+        assert(NbtPath.parse("destination.pos[0]")!.set(mut trip, Tag.Double(30000000.0))! == 1)
+        tasks.tasks[0].1.captures.clear()
+        encode_any(trip, mut tasks.tasks[0].1.captures)
+    } else if mode != "current" { old_capture(mut carried, old, mode != "short") }
     var rig = start(dir, runtime, mode, true)
     // Stand in for the inherited socket, as in plugin_live_services.
     assert(handed.players.len() == 1 and handed.players[0].profile.name == "Steve")
@@ -349,7 +416,13 @@ fn resume(dir: String, runtime: str, mode: String) {
     let current = player_handle(mut rig, 0)
     assert(AbiHandle { raw: current }.index() != AbiHandle { raw: old }.index(), "slot did not change")
     rig.clients[0].command_packets = some([])
-    if mode == "ambiguous" {
+    if mode == "invalid" {
+        rig.tick_n(60)
+        pending(mut rig, 0)
+        cleared(mut rig, "Steve")
+        assert(not rig.clients[0].pending and rig.clients[0].command_packets!.is_empty())
+        command(mut rig, 0, "home nether", "Teleporting in 60 ticks.")
+    } else if mode == "ambiguous" {
         let alex = rig.join("Alex")
         rig.clients[0].command_packets = some([])
         rig.clients[alex].command_packets = some([])
@@ -395,13 +468,26 @@ fn restart(rig: mut Rig, dir: String, alex: usize, steve: usize) {
     assert(rig.server.restart_settled())
     let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
     write(join(dir.copy(), "homes.blob"), handed.to_blob())!
-    for mode in ["current", "short", "long", "replace", "ambiguous"] {
+    for mode in ["current", "short", "long", "replace", "ambiguous", "invalid"] {
         let child = Command.new(current_exe()).arg("plugin_homes").env("CALCITE_HOMES_RESUME", String(mode)).env("CALCITE_HOMES_HANDLE", "{old}").output()!
         assert(child.status.success(), "{mode}: {child.text()}{child.error_text()}")
     }
 }
 
 fn exercise(dir: String, runtime: str) {
+    if variable("CALCITE_HOMES_ZERO") != none {
+        make_dir_all(join(dir.copy(), "plugins/homes"))!
+        write_text(join(dir.copy(), "plugins/homes/config.toml"), "warmup_ticks = 0\n")!
+        var instant = start(dir, runtime, "instant")
+        let player = instant.join("Steve")
+        command(mut instant, player, "home bad", "Invalid home location.")
+        pending(mut instant, 0)
+        assert(not instant.clients[player].pending and instant.clients[player].command_packets!.is_empty())
+        command(mut instant, player, "home old", "Welcome home.")
+        assert(instant.clients[player].at == (5.5, -60.0, 0.5))
+        stopped(mut instant)
+        return
+    }
     if let mode = variable("CALCITE_HOMES_RESUME") {
         resume(dir, runtime, mode)
         return
@@ -478,9 +564,12 @@ fn exercise(dir: String, runtime: str) {
     assert(answer(mut rig, "data get entity Alex Dimension").contains("minecraft:overworld"))
     pending(mut rig, 0)
     let steve = rig.join("Steve")
+    ownership_change(mut rig, alex, steve)
     legacy_world(mut rig, steve)
     if os() != "windows" { restart(mut rig, dir, alex, steve) }
     stopped(mut rig)
+    let zero = Command.new(current_exe()).arg("plugin_homes").env("CALCITE_HOMES_ZERO", "1").output()!
+    assert(zero.status.success(), "{zero.text()}{zero.error_text()}")
 }
 
 pub fn main() {
