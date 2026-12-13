@@ -22,6 +22,7 @@ import plugin.commands.{CommandRegistry, CommandSpec, PlayerFinder, Resync, Sour
 import plugin.host.{Bindings, HostBox, collect_effects}
 import plugin.config.{PluginConfig}
 import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, default_allows, valid_node}
+import plugin.registries.{PluginRegistries}
 import plugin.service_host.{ServiceHost, Snapshot, World}
 import plugin.storage.{Owner}
 import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED, Message, Place, Post, Randoms, Scheduler, Target, mix}
@@ -310,6 +311,87 @@ fn parsed(t: Tree, input: String, level: i32) -> Context {
         ok(c) => c,
         err(_) => panic("{input} doesn't parse"),
     }
+}
+
+// Each name two siblings share in a packet, as `parent/name`; the client's Brigadier merges such
+// siblings into the first, so it never sees the second's kind.
+fn twins(t: ClientboundCommands) -> List<String> {
+    var out = List<String>()
+    for i in 0..t.nodes.len() {
+        var seen = Set<String>()
+        for c in t.nodes[i].children {
+            let called = match t.nodes[usize.wrap(c)].kind {
+                NodeKind.Literal(w) => w.copy(),
+                NodeKind.Argument { name, .. } => name.copy(),
+                _ => String(),
+            }
+            if called.is_empty() {
+                continue
+            }
+            if seen.contains(called) {
+                out.push("{i}/{called}")
+            } else {
+                seen.insert(called.copy())
+            }
+        }
+    }
+    return out
+}
+
+// A plugin's literal and argument with one name under one parent would reach the client as siblings
+// it merges by name, while the server takes the literal first, so the second of them is refused, in
+// either order, and leaves nothing behind. Other names, other parents and other plugins' commands
+// stay allowed. Every case is tried before a failure.
+fn sibling_kinds() {
+    var wrong = List<String>()
+    for (first, s1, second, s2, allowed, probe, what) in [
+        ("notes", spec(["note"], [("body", "message", false)], -1, "", "global"), "notes", spec(["note", "body"], [], -1, "", "global"), false, "note body", "an argument, then a literal of its name"),
+        ("notes", spec(["note", "body"], [], -1, "", "global"), "notes", spec(["note"], [("body", "message", false)], -1, "", "global"), false, "note body", "a literal, then an argument of its name"),
+        ("notes", spec(["note"], [("body", "message", false)], -1, "", "global"), "notes", spec(["note", "body", "list"], [], -1, "", "global"), false, "note body list", "an argument and an intermediate literal"),
+        ("notes", spec(["tools", "note"], [("body", "word", false)], -1, "", "global"), "notes", spec(["tools", "note", "body"], [], -1, "", "global"), false, "tools note body", "a nested word argument, then a literal of its name"),
+        ("notes", spec(["tools", "note", "body"], [], -1, "", "global"), "notes", spec(["tools", "note"], [("body", "greedy_string", false)], -1, "", "global"), false, "tools note body", "a nested literal, then a text argument of its name"),
+        ("notes", spec(["note"], [("text", "message", false)], -1, "", "global"), "notes", spec(["note", "body"], [], -1, "", "global"), true, "note body", "an argument and a literal with other names"),
+        ("notes", spec(["note"], [("body", "message", false)], -1, "", "global"), "notes", spec(["other", "body"], [], -1, "", "global"), true, "note body", "a literal of the name under another parent"),
+        ("notes", spec(["note"], [("body", "message", false)], -1, "", "global"), "notes", spec(["note", "x", "body"], [], -1, "", "global"), true, "note body", "a literal of the name a level down"),
+        ("alpha", spec(["note"], [("body", "message", false)], -1, "", "global"), "beta", spec(["note", "body"], [], -1, "", "global"), true, "note body", "another plugin's literal of the name"),
+    ] {
+        var reg = CommandRegistry.new()
+        let (a, _) = reg.register(String(first), 1, s1)
+        if a != STATUS_OK {
+            wrong.push("{what}: the first gives {a}")
+            continue
+        }
+        let count = reg.len()
+        let version = reg.version()
+        let (b, why) = reg.register(String(second), 2, s2)
+        if allowed {
+            if b != STATUS_OK {
+                wrong.push("{what}: the second gives {b}, want {STATUS_OK}")
+            }
+        } else {
+            if b != STATUS_CONFLICT or why == none {
+                wrong.push("{what}: the second gives {b}, want {STATUS_CONFLICT} with why")
+            }
+            if reg.len() != count or reg.version() != version {
+                wrong.push("{what}: left {reg.len() - count} commands, version {version} to {reg.version()}")
+            }
+        }
+        let merged = reg.merge(Tree.vanilla())
+        var runs = String("nothing")
+        if let ok(ctx) = finish(parse(merged.tree, String(probe), 4, entity_types())) {
+            if let call = merged.call(ctx, String(probe), Source.Console, Names {}) {
+                runs = "handle {call.handle}"
+            }
+        }
+        let doubled = twins(merged.packet_for(0, Set<String>()))
+        if not doubled.is_empty() {
+            wrong.push("{what}: the tree sends siblings {doubled.join(", ")}, the client keeps the first, and the server runs {runs} for `{probe}`")
+        }
+        if not allowed and runs != "handle 1" {
+            wrong.push("{what}: the server runs {runs} for `{probe}`, want handle 1, the command kept")
+        }
+    }
+    check(wrong.is_empty(), "sibling kinds:\n{wrong.join("\n")}")
 }
 
 fn custom_commands(dir: String) {
@@ -1373,6 +1455,77 @@ fn through_dispatch(dir: String) {
     check((CAPS_GRANTED >> u64(CAP_PERSISTENCE)) & 1 == 1, String("persistence is granted on request"))
 }
 
+// A `message` argument's name is its signature's name, which the client reads as at most 16
+// characters (`ArgumentSignature` in protocol.chat), so registering one with a longer name, directly
+// or through a custom type falling back to `message`, fails and leaves nothing behind. Names on
+// arguments that aren't signed keep the 64 a word allows. Every case is tried before a failure.
+fn message_argument_names() {
+    let max_name = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcd"
+    let over_name = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcde"
+    check(String(max_name).len() == 64 and String(over_name).len() == 65 and String("announcement_text").len() == 17, String("name lengths"))
+    var wrong = List<String>()
+    var custom = PluginRegistries.new([], 0)
+    var definition = LinkedMap<String, Tag>()
+    definition.insert("fallback", Tag.String("minecraft:message"))
+    let (defined, _) = custom.register(0, String("notes"), REGISTRY_COMMAND_ARGUMENT_TYPE, String("speech"), nbt(Tag.Compound(definition)))
+    same(defined, STATUS_OK, "a custom type falling back to message")
+    var reg = CommandRegistry.new()
+    for (bytes_of, aliased, want, what) in [
+        (spec(["say16"], [("announcement_tex", "message", false)], -1, "", "region"), false, STATUS_OK, "a 16-character message argument"),
+        (spec(["alias16"], [("announcement_tex", "notes:speech", false)], -1, "", "region"), true, STATUS_OK, "a 16-character argument of a type falling back to message"),
+        (spec(["words64"], [(max_name, "word", false), ("announcement_text", "greedy_string", false)], -1, "", "region"), false, STATUS_OK, "64- and 17-character names on unsigned arguments"),
+        (spec(["before"], [(max_name, "word", false), ("announcement_tex", "message", false)], -1, "", "region"), false, STATUS_OK, "a 64-character word before a 16-character message"),
+    ] {
+        let (got, _) = if aliased { reg.register_with(String("notes"), 1, bytes_of, custom.copy()) } else { reg.register(String("notes"), 1, bytes_of) }
+        if got != want {
+            wrong.push("{what}: got {got}, want {want}")
+        }
+    }
+    var many = List<(str, str, bool)>()
+    for n in ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16"] {
+        many.push((n, "word", false))
+    }
+    for (word, bytes_of, aliased, what) in [
+        ("say17", spec(["say17"], [("announcement_text", "message", false)], -1, "", "region"), false, "a 17-character message argument"),
+        ("after17", spec(["after17"], [("to", "word", false), ("announcement_text", "message", false)], -1, "", "region"), false, "a 17-character message argument after a word"),
+        ("alias17", spec(["alias17"], [("announcement_text", "notes:speech", false)], -1, "", "region"), true, "a 17-character argument of a type falling back to message"),
+        ("far", spec(["far"], [(over_name, "word", false)], -1, "", "region"), false, "a 65-character name"),
+        ("many", spec(["many"], many.copy(), -1, "", "region"), false, "17 arguments"),
+    ] {
+        let count = reg.len()
+        let version = reg.version()
+        let (got, why) = if aliased { reg.register_with(String("notes"), 2, bytes_of, custom.copy()) } else { reg.register(String("notes"), 2, bytes_of) }
+        if got != STATUS_BAD_LAYOUT or why == none {
+            wrong.push("{what}: got {got}, want {STATUS_BAD_LAYOUT} with why")
+        }
+        if reg.len() != count or reg.version() != version {
+            wrong.push("{what}: left {reg.len() - count} commands, version {version} to {reg.version()}")
+        }
+        // Nothing of the path remains, so a name that fits takes it.
+        let (again, _) = reg.register(String("notes"), 3, spec([word], [("text", "message", false)], -1, "", "region"))
+        if again != STATUS_OK {
+            wrong.push("{what}: its path then gives {again}, want {STATUS_OK}")
+        }
+    }
+    // What the client gets: every message argument's name fits its signature.
+    let packet = reg.merge(Tree.vanilla()).packet_for(0, Set<String>())
+    var messages = 0
+    for node in packet.nodes {
+        if let NodeKind.Argument { name, parser, .. } = node.kind {
+            if parser == argument_type("message") {
+                messages += 1
+                if name.len() > 16 {
+                    wrong.push("the tree sends message argument `{name}`, {name.len()} characters")
+                }
+            }
+        }
+    }
+    if messages == 0 {
+        wrong.push(String("the tree has no message arguments"))
+    }
+    check(wrong.is_empty(), "message argument names:\n{wrong.join("\n")}")
+}
+
 pub fn main() {
     let dir = temp_dir()!
     aborted(dir)
@@ -1381,6 +1534,8 @@ pub fn main() {
     text()
     custom_commands(dir)
     commands()
+    sibling_kinds()
+    message_argument_names()
     deterministic()
     service_host(dir.copy())
     through_dispatch(dir.copy())
