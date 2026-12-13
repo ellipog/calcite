@@ -4,14 +4,16 @@ module test.plugin_terrain_jobs
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
 import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.source_compiler.{Request, calx_version, compile}
 import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
 import server.log.{Entry}
 import server.play.{block_states}
-import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.env.{os, variable}
+import std.fs.{absolute, copy, copy_dir_all, is_dir, is_file, make_dir_all, remove_dir_all, set_mode, temp_dir, write_text}
 import std.net.{Event, Net}
+import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
@@ -21,6 +23,9 @@ import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
 import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider}
 
+// The dimension type it's given goes in the second block, as two more than its ID, so the source
+// doesn't depend on the registries and release builds can make it without the server jar. From
+// granite on, surface rules leave the block alone, where stone would become grass.
 const PROVIDER: str = #"
 import calcite.abi
 import std.bytes.{i32_le}
@@ -39,13 +44,14 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     var stage = List<u8>()
     var seed = 0u64
     if abi.worldgen_stage(ctx, mut stage) != 40 or abi.worldgen_seed(ctx, mut seed) != 0 { return -1 }
-    if i32_le(stage, 8) != TYPE_ID or i32_le(stage, 32) != 2 { return -1 }
+    if i32_le(stage, 32) != 2 { return -1 }
     let x = i32_le(stage, 16)
     let z = i32_le(stage, 20)
     if z == 0 and x >= 0 and (x <= 2 or x == 8 or x == 16) { _ = abi.log(ctx, 1, "terrain {x}") }
     var data = List<u8>()
     if abi.worldgen_section_read(ctx, 19, mut data) != 16648 { return -1 }
     data[0] = 2
+    data[4] = u8.wrap(2 + i32_le(stage, 8))
     data[64 + usize.wrap(seed & 15) * 4] = 2
     if abi.worldgen_section_write(ctx, 19, data) != 0 { return -1 }
     let world = i32_le(stage, 0)
@@ -53,6 +59,116 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     return if world == 2 { 0 } else { -1 }
 }
 "#
+
+// Stands in for calx on a release worker, which has no compiler: it says the version of the calx
+// that built the fixtures, which a host hashes with each source plugin to find its build, and
+// builds nothing, so a source the fixtures don't hold fails to load.
+const STANDIN: str = ##"
+import std.env.{args}
+import std.process.{exit}
+
+fn main() {
+    let given = args()
+    if given.len() == 1 and given[0] == "--version" {
+        println(#"VERSION"#)
+        return
+    }
+    eprintln("this stands in for calx, and the terrain fixtures hold no build of this source")
+    exit(1)
+}
+"##
+
+/// The calx a terrain test's hosts build their providers with, and on a release worker the
+/// fixtures' builds they start with.
+pub struct Builds {
+    pub calx: String
+    /// The fixtures' build cache, or empty where the hosts build their own.
+    pub cache: String = String()
+}
+
+impl Builds {
+    /// `path` for a host's own cache, holding the fixtures' builds where there are any.
+    pub fn cache_at(self, path: own String) -> String {
+        if not self.cache.is_empty() {
+            copy_dir_all(self.cache.copy(), path.copy())!
+        }
+        return path
+    }
+}
+
+fn standin_name() -> String {
+    return if os() == "windows" { String("calx.exe") } else { String("calx") }
+}
+
+/// Builds `providers` as a host builds source plugins, into the cache in `root`, beside the
+/// stand-in for calx, with `dir` to work in.
+pub fn publish(root: String, dir: String, calx: String, providers: List<(str, String)>) {
+    copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
+    let version = calx_version(calx.copy()) ?? panic("{calx} doesn't run")
+    for (id, source) in providers {
+        provider(dir, id, source)
+        let request = Request {
+            id: String(id), dir: "{dir}/plugins/{id}", main: "{id}.calx", trusted: false, trusted_source: true,
+            calx: calx.copy(), calx_version: version.copy(), sdk: "{dir}/plugins/sdk", cache: "{root}/cache",
+        }
+        match compile(request) {
+            ok(_) => {},
+            err(e) => panic("{id} didn't build: {e}"),
+        }
+    }
+    make_dir_all("{dir}/standin")!
+    write_text("{dir}/standin/calx.calx", String(STANDIN).replace("VERSION", version))!
+    let out = join(root.copy(), standin_name())
+    let built = Command.new(calx.copy()).args(["build", "--release", "calx.calx", "-o", out]).dir("{dir}/standin").output()!
+    assert(built.status.success(), "the stand-in for calx didn't build: {built.text()}{built.error_text()}")
+}
+
+/// Runs `test` in a child, which builds its native terrain providers with calx or, on a release
+/// worker, which has no compiler, takes them from the fixtures in CALCITE_TERRAIN_FIXTURES. With
+/// CALCITE_BUILD_TERRAIN_FIXTURES the child builds those fixtures and runs nothing.
+pub fn run_child(test: str) {
+    let dir = temp_dir()!
+    var child = Command.new(current_exe()).arg(test).env("CALCITE_TERRAIN_DIR", join(dir.copy(), "work"))
+    if let root = variable("CALCITE_TERRAIN_FIXTURES") {
+        let fixtures = join(absolute(root)!, test)
+        let standin = join(fixtures.copy(), standin_name())
+        let cache = join(fixtures.copy(), "cache")
+        assert(is_file(standin.copy()) and is_dir(cache.copy()), "{test}: no terrain fixtures in {fixtures}")
+        // Artifacts lose the bit that lets the stand-in run.
+        let calx = join(dir.copy(), standin_name())
+        copy(standin, calx.copy())!
+        set_mode(calx.copy(), 0o755)!
+        child = child.env("CALCITE_TERRAIN_CALX", calx).env("CALCITE_TERRAIN_CACHE", cache)
+    } else {
+        let calx = variable("CALX") ?? which("calx") else panic("{test} builds native terrain providers with calx, or takes them from CALCITE_TERRAIN_FIXTURES")
+        child = child.env("CALCITE_TERRAIN_CALX", calx)
+        if let root = variable("CALCITE_BUILD_TERRAIN_FIXTURES") {
+            child = child.env("CALCITE_TERRAIN_PUBLISH", join(absolute(root)!, test))
+        }
+    }
+    // Plugins build with calx's own compiler, not a CI wrapper.
+    let run = child.env_remove("CALX_CC").env_remove("STACK_REAL_CLANG").env_remove("STACK_HOOK_OBJ").env_remove("STACK_REPORT_DIR").output()!
+    assert(run.status.success(), "{run.text()}{run.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+/// Whether this is a test's child, which `run_child` started.
+pub fn in_child() -> bool {
+    return variable("CALCITE_TERRAIN_DIR") != none
+}
+
+/// In a test's child: its directory and builds, or none once it has published the fixtures it was
+/// asked to.
+pub fn child_builds(providers: List<(str, String)>) -> (String, Builds)? {
+    let dir = variable("CALCITE_TERRAIN_DIR") ?? panic("not a terrain test's child")
+    let calx = variable("CALCITE_TERRAIN_CALX") ?? panic("no calx for the child")
+    if let root = variable("CALCITE_TERRAIN_PUBLISH") {
+        publish(root, dir, calx, providers)
+        return none
+    }
+    return some((dir, Builds { calx: calx, cache: variable("CALCITE_TERRAIN_CACHE") ?? String() }))
+}
 
 fn save_neighbours(dir: String, ctx: ChunkContext) {
     var region = RegionStorage.new(dir.copy(), false)
@@ -157,9 +273,9 @@ fn same(a: Chunk, b: Chunk) {
     }
 }
 
-fn mixed(dir: String, setup: GenSetup, ctx: ChunkContext, settings: own Settings, regs: Shared<Registries>, type_id: i32, workers: i32) -> List<Chunk> {
+fn mixed(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, settings: own Settings, regs: Shared<Registries>, type_id: i32, workers: i32) -> List<Chunk> {
     var both = settings
-    both.cache = "{dir}/both-{workers}"
+    both.cache = builds.cache_at("{dir}/both-{workers}")
     both.trusted_source.push("valley")
     both.fault_limit = 1
     var host = PluginHost.before_packs(both)
@@ -216,7 +332,8 @@ fn mixed(dir: String, setup: GenSetup, ctx: ChunkContext, settings: own Settings
     return chunks
 }
 
-fn provider(dir: String, id: str, source: String) {
+/// A source plugin `id` in `dir`'s plugins folder, a terrain provider with `source`.
+pub fn provider(dir: String, id: str, source: String) {
     let folder = "{dir}/plugins/{id}"
     make_dir_all(folder.copy())!
     write_text("{folder}/plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
@@ -224,7 +341,12 @@ fn provider(dir: String, id: str, source: String) {
     write_text("{folder}/{id}.calx", source.copy())!
 }
 
-fn exercise(dir: String, calx: String) {
+fn provider_sources() -> List<(str, String)> {
+    let source = String(PROVIDER)
+    return [("ridge", source.copy()), ("valley", source.replace("world == 2", "world == 1").replace("data[0] = 2", "data[0] = 3"))]
+}
+
+fn exercise(dir: String, builds: Builds) {
     let loaded = load_vanilla()!
     let regs = Shared(loaded.registries)
     let type_id = regs.value.synced[regs.value.find("dimension_type")!].id_named("minecraft:overworld")!
@@ -238,17 +360,17 @@ fn exercise(dir: String, calx: String) {
         biomes: regs.value.synced[regs.value.find("worldgen/biome")!].copy(),
     }
     let ctx = ChunkContext { format: ChunkFormat.new(regs.value)!, table: table, min_section: -4, sections: 24, sky_light: true }
-    let source = String(PROVIDER).replace("TYPE_ID", "{type_id}")
-    provider(dir, "ridge", source)
+    let sources = provider_sources()
+    provider(dir, "ridge", sources[0].1)
     copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
     write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\n[plugins.valley]\ngrant = [\"providers\"]\n")!
     let settings = Settings {
-        dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy(),
-        compile_source: true, trusted_source: ["ridge"], calx: calx.copy(), live_terrain: true, fault_limit: 40,
+        dir: "{dir}/plugins", cache: builds.cache_at("{dir}/cache"), reports: "{dir}/reports", universe: dir.copy(),
+        compile_source: true, trusted_source: ["ridge"], calx: builds.calx.copy(), live_terrain: true, fault_limit: 40,
     }
     var off = settings.copy()
     off.live_terrain = false
-    off.cache = "{dir}/off"
+    off.cache = builds.cache_at("{dir}/off")
     var gated = PluginHost.before_packs(off)
     assert(gated.load_order.is_empty(), "worldgen exposed without a live generator")
     gated.shutdown()
@@ -259,6 +381,7 @@ fn exercise(dir: String, calx: String) {
     let one = generate("{dir}/one", setup, ctx, some(hook.copy()), 1)
     let first = host.take_notices()
     assert(one.block(0, 304, 0) == 2, "missing plugin marker: {one.block(0, 304, 0)}, {host.plugins[0].guard.calls} calls: {first}")
+    assert(one.block(1, 304, 0) == u32.wrap(type_id + 2), "the provider was given dimension type {i32.wrap(one.block(1, 304, 0)) - 2}, not {type_id}")
     let once = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
     let rolled_back = generate("{dir}/once", setup, ctx, some(once), 3)
     host.collect_terrain()
@@ -311,25 +434,18 @@ fn exercise(dir: String, calx: String) {
 
     // A fault must not retry the failed call on the runner-up. Subsequent
     // chunks use the promoted provider without rebuilding the generator.
-    provider(dir, "valley", source.replace("world == 2", "world == 1").replace("data[0] = 2", "data[0] = 3"))
-    let concurrent = mixed(dir, setup, ctx, settings.copy(), regs, type_id, 3)
-    let serial = mixed(dir, setup, ctx, settings, regs, type_id, 1)
+    provider(dir, "valley", sources[1].1)
+    let concurrent = mixed(dir, builds, setup, ctx, settings.copy(), regs, type_id, 3)
+    let serial = mixed(dir, builds, setup, ctx, settings, regs, type_id, 1)
     for i in 0..6usize { same(serial[i], concurrent[i]) }
 }
 
 pub fn main() {
-    let calx = variable("CALX") ?? which("calx") else {
-        println("no calx, skipping native generation")
-        println("ok")
+    if not in_child() {
+        run_child("plugin_terrain_jobs")
         return
     }
-    if let dir = variable("CALCITE_TERRAIN_JOBS_DIR") {
-        exercise(dir, calx)
-        return
+    if let (dir, builds) = child_builds(provider_sources()) {
+        exercise(dir, builds)
     }
-    let dir = temp_dir()!
-    let child = Command.new(current_exe()).arg("plugin_terrain_jobs").env("CALCITE_TERRAIN_JOBS_DIR", dir.copy()).output()!
-    assert(child.status.success(), "{child.text()}{child.error_text()}")
-    remove_dir_all(dir)!
-    println("ok")
 }

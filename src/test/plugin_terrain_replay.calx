@@ -12,14 +12,13 @@ import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
 import server.link.{Input, Link}
 import server.log.{Entry}
 import server.play.{block_states}
-import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{copy_dir_all, make_dir_all, write_text}
 import std.net.{Event, Net}
-import std.process.{Command, current_exe, which}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag}
+import test.plugin_terrain_jobs.{Builds, child_builds, in_child, provider, run_child}
 import world.biome_palette.{BiomeContainer}
 import world.chunk.{BlockStates, Chunk, Section}
 import world.pos.{ChunkPos}
@@ -27,9 +26,9 @@ import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, setup_data}
 import worldgen.scheduler.{Generator}
 import worldgen.terrain_tape.{MAX_HELD, ReplayTerrain, TerrainTape, biome_snapshot, decode_terrain, encode_terrain}
 
-// Marks the first blocks of the section at Y 304 and sets a biome cell there, logs at the chunks
-// the waves ask for, and fails: everywhere in world 0, at chunk 0, 0 in world 1, nowhere in
-// world 2.
+// Marks the first blocks of the section at Y 304, the second with two more than the dimension
+// type's ID, and sets a biome cell there, logs at the chunks the waves ask for, and fails:
+// everywhere in world 0, at chunk 0, 0 in world 1, nowhere in world 2.
 const PROVIDER: str = #"
 import calcite.abi
 import std.bytes.{i32_le}
@@ -48,13 +47,14 @@ fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     var stage = List<u8>()
     var seed = 0u64
     if abi.worldgen_stage(ctx, mut stage) != 40 or abi.worldgen_seed(ctx, mut seed) != 0 { return -1 }
-    if i32_le(stage, 8) != TYPE_ID or i32_le(stage, 32) != 2 { return -1 }
+    if i32_le(stage, 32) != 2 { return -1 }
     let x = i32_le(stage, 16)
     let z = i32_le(stage, 20)
     if z % 16 == 0 and x % 8 == 0 and x >= 0 and x <= 16 { _ = abi.log(ctx, 1, "terrain {x} {z}") }
     var data = List<u8>()
     if abi.worldgen_section_read(ctx, 19, mut data) != 16648 { return -1 }
     data[0] = MARK
+    data[4] = u8.wrap(2 + i32_le(stage, 8))
     data[64 + usize.wrap(seed & 15) * 4] = MARK
     data[16384 + usize.wrap(x & 15) * 4] = u8.wrap(1 + (z & 3))
     if abi.worldgen_section_write(ctx, 19, data) != 0 { return -1 }
@@ -357,18 +357,16 @@ fn matches(rec: Recording, back: Replayed, asks: List<ChunkPos>, what: str) {
     }
 }
 
-fn write_plugin(dir: String, id: str, source: String) {
-    let folder = "{dir}/plugins/{id}"
-    make_dir_all(folder.copy())!
-    write_text("{folder}/plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
-    write_text("{folder}/calx.toml", "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
-    write_text("{folder}/{id}.calx", source.copy())!
+fn provider_sources() -> List<(str, String)> {
+    let source = String(PROVIDER)
+    return [("ridge", source.replace("MARK", "2")), ("valley", source.replace("world == 2", "world == 1").replace("MARK", "3"))]
 }
 
+// The same folders as the release fixtures' builds were made from.
 fn plugins(dir: String, providers: List<(str, String)>) {
     make_dir_all("{dir}/plugins")!
     for (id, source) in providers {
-        write_plugin(dir, id, source)
+        provider(dir, id, source)
     }
     copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
     write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\n[plugins.valley]\ngrant = [\"providers\"]\n")!
@@ -377,10 +375,10 @@ fn plugins(dir: String, providers: List<(str, String)>) {
 // A host of the plugins in `set`, recording or replaying, as the server makes it then. Each host
 // builds its plugins in a cache of its own, `name`: a library loaded again from the same file is
 // the one already started, which another host can't bind.
-fn open_host(world: World, dir: String, calx: String, set: str, name: str, trusted: List<String>, limit: i32, replays: bool) -> PluginHost {
+fn open_host(world: World, dir: String, builds: Builds, set: str, name: str, trusted: List<String>, limit: i32, replays: bool) -> PluginHost {
     var h = PluginHost.before_packs(Settings {
-        dir: "{dir}/{set}/plugins", cache: "{dir}/{set}/{name}/cache", reports: "{dir}/{set}/reports", universe: "{dir}/{set}",
-        compile_source: true, trusted_source: trusted.copy(), calx: calx.copy(), live_terrain: true, fault_limit: limit,
+        dir: "{dir}/{set}/plugins", cache: builds.cache_at("{dir}/{set}/{name}/cache"), reports: "{dir}/{set}/reports", universe: "{dir}/{set}",
+        compile_source: true, trusted_source: trusted.copy(), calx: builds.calx.copy(), live_terrain: true, fault_limit: limit,
         terrain_inputs: true, replays: replays,
     })
     h.bind_registries(world.regs)
@@ -602,9 +600,9 @@ fn settlement(host: mut PluginHost) {
 
 // A replay of a recording of `row(0)` in world 2 with ridge makes the same chunks, with the same
 // effects at the same ticks, and every record taken.
-fn replays_as_recorded(world: World, dir: String, calx: String, rec: Recording, what: str, name: str, settle: bool) {
+fn replays_as_recorded(world: World, dir: String, builds: Builds, rec: Recording, what: str, name: str, settle: bool) {
     let one: List<String> = [String("ridge")]
-    var p = open_host(world, dir, calx, "one", name, one, 40, true)
+    var p = open_host(world, dir, builds, "one", name, one, 40, true)
     let ids = p.replay_terrain(2, 3, world.type_id, world.setup.seed, -64, 384) ?? panic("{what}: the replay selected no provider")
     assert(ids == one, "{what}: the replay selected {ids}")
     let back = replay_log(world, rec.log, mut p, some(ids), row(0))
@@ -617,7 +615,7 @@ fn replays_as_recorded(world: World, dir: String, calx: String, rec: Recording, 
     p.shutdown()
 }
 
-fn exercise(dir: String, calx: String) {
+fn exercise(dir: String, builds: Builds) {
     let loaded = load_vanilla()!
     let regs = Shared(loaded.registries)
     let type_id = regs.value.synced[regs.value.find("dimension_type")!].id_named("minecraft:overworld")!
@@ -634,11 +632,9 @@ fn exercise(dir: String, calx: String) {
     let plains = ctx.format.plains
     let world = World { setup: setup, ctx: ctx, regs: regs, type_id: type_id }
     codec(table, plains)
-    let source = String(PROVIDER).replace("TYPE_ID", "{type_id}")
-    let ridge = source.replace("MARK", "2")
-    let valley = source.replace("world == 2", "world == 1").replace("MARK", "3")
-    plugins("{dir}/one", [("ridge", ridge.copy())])
-    plugins("{dir}/two", [("ridge", ridge), ("valley", valley)])
+    let sources = provider_sources()
+    plugins("{dir}/one", [("ridge", sources[0].1.copy())])
+    plugins("{dir}/two", sources)
     plugins("{dir}/none", [])
     let seed = world.setup.seed
     let one: List<String> = [String("ridge")]
@@ -648,11 +644,11 @@ fn exercise(dir: String, calx: String) {
     // One worker, then three finishing the first two chunks in the reverse order: the same
     // blocks, biomes and logs, and a replay of each makes the same chunks with the same effects
     // at the same ticks.
-    var r1 = open_host(world, dir, calx, "one", "serial", one, 40, false)
+    var r1 = open_host(world, dir, builds, "one", "serial", one, 40, false)
     let h1 = r1.terrain_hook(2, 3, type_id, seed, -64, 384)
     let serial = record_waves(world, mut r1, h1, "{dir}/serial", 1, [row(0)], true, false)
     r1.shutdown()
-    var r3 = open_host(world, dir, calx, "one", "concurrent", one, 40, false)
+    var r3 = open_host(world, dir, builds, "one", "concurrent", one, 40, false)
     let h3 = r3.terrain_hook(2, 3, type_id, seed, -64, 384)
     let concurrent = record_waves(world, mut r3, h3, "{dir}/concurrent", 3, [row(0)], true, false)
     r3.shutdown()
@@ -663,19 +659,20 @@ fn exercise(dir: String, calx: String) {
         let b = concurrent.chunks.find(key(p.x, p.z)) else panic("no concurrent chunk")
         same(a, b, "one worker against three, chunk {p.x}")
         assert(a.block(0, 304, 0) == 2, "the provider's blocks are missing at {p.x}")
+        assert(a.block(1, 304, 0) == u32.wrap(type_id + 2), "the provider was given dimension type {i32.wrap(a.block(1, 304, 0)) - 2}, not {type_id}, at {p.x}")
         let cell = p.x & 15
         assert(a.section(23).biomes().get((cell & 3) * 4, 0, (cell >> 2) * 4) == 1, "the provider's biome is missing at {p.x}")
     }
-    replays_as_recorded(world, dir, calx, serial, "one worker", "serial-replay", true)
-    replays_as_recorded(world, dir, calx, concurrent, "three workers in reverse", "concurrent-replay", false)
+    replays_as_recorded(world, dir, builds, serial, "one worker", "serial-replay", true)
+    replays_as_recorded(world, dir, builds, concurrent, "three workers in reverse", "concurrent-replay", false)
 
     // No provider: no terrain is recorded or settled, and the generator's own terrain is made,
     // recording and replaying alike. A replay with no provider selected stops at either record.
-    var n = open_host(world, dir, calx, "none", "plain", nobody, 40, false)
+    var n = open_host(world, dir, builds, "none", "plain", nobody, 40, false)
     assert(n.terrain_hook(2, 3, type_id, seed, -64, 384) == none and not n.records_terrain(), "a provider was selected with none loaded")
     let plain = record_waves(world, mut n, none, "{dir}/plain", 3, [row(0)], false, false)
     n.shutdown()
-    var np = open_host(world, dir, calx, "none", "plain-replay", nobody, 40, true)
+    var np = open_host(world, dir, builds, "none", "plain-replay", nobody, 40, true)
     let none_selected = np.replay_terrain(2, 3, type_id, seed, -64, 384)
     assert(none_selected == none, "a replay selected a provider with none loaded")
     let plain_back = replay_log(world, plain.log, mut np, none_selected, row(0))
@@ -683,7 +680,7 @@ fn exercise(dir: String, calx: String) {
     matches(plain, plain_back, row(0), "no provider")
     assert(plain_back.terrain.is_empty(), "terrain was recorded with no provider: {plain_back.terrain}")
     // A replay's generator holding no record for a chunk makes the generator's own terrain.
-    var empty = open_host(world, dir, calx, "none", "untaped", nobody, 40, true)
+    var empty = open_host(world, dir, builds, "none", "untaped", nobody, 40, true)
     let untaped = replay_log(world, plain.log, mut empty, some(nobody.copy()), row(0))
     empty.shutdown()
     matches(plain, untaped, row(0), "no record held")
@@ -695,13 +692,13 @@ fn exercise(dir: String, calx: String) {
 
     // A fault rolls its chunk back to the generator's own terrain, recorded as such, and the
     // replay counts it without disabling the provider.
-    var f = open_host(world, dir, calx, "one", "faulted", one, 40, false)
+    var f = open_host(world, dir, builds, "one", "faulted", one, 40, false)
     let hf = f.terrain_hook(1, 3, type_id, seed, -64, 384)
     let faulted = record_waves(world, mut f, hf, "{dir}/faulted", 3, [row(0)], false, false)
     let recorded_calls = f.plugins[0].guard.calls
     assert(f.plugins[0].enabled and f.plugins[0].guard.faults == 1, "one fault disabled the provider")
     f.shutdown()
-    var fp = open_host(world, dir, calx, "one", "faulted-replay", one, 40, true)
+    var fp = open_host(world, dir, builds, "one", "faulted-replay", one, 40, true)
     let fault_ids = fp.replay_terrain(1, 3, type_id, seed, -64, 384)
     let fault_back = replay_log(world, faulted.log, mut fp, fault_ids, row(0))
     matches(faulted, fault_back, row(0), "a fault rolled back")
@@ -721,14 +718,14 @@ fn exercise(dir: String, calx: String) {
     // Every call faulting, each is rolled back and counted, recorded and replayed alike, and the
     // chunk is the generator's own.
     let origin: List<ChunkPos> = [ChunkPos { x: 0, z: 0 }]
-    var a = open_host(world, dir, calx, "one", "all-faulted", one, 40, false)
+    var a = open_host(world, dir, builds, "one", "all-faulted", one, 40, false)
     let ha = a.terrain_hook(0, 3, type_id, seed, -64, 384)
     let all_faulted = record_waves(world, mut a, ha, "{dir}/all-faulted", 3, [origin.copy()], false, false)
     let all_calls = a.plugins[0].guard.calls
     let all_faults = a.plugins[0].guard.faults
     assert(a.plugins[0].enabled, "{all_faults} faults disabled the provider")
     a.shutdown()
-    var ap = open_host(world, dir, calx, "one", "all-faulted-replay", one, 40, true)
+    var ap = open_host(world, dir, builds, "one", "all-faulted-replay", one, 40, true)
     let all_ids = ap.replay_terrain(0, 3, type_id, seed, -64, 384)
     let all_back = replay_log(world, all_faulted.log, mut ap, all_ids, origin.copy())
     matches(all_faulted, all_back, origin.copy(), "every call faulted")
@@ -744,7 +741,7 @@ fn exercise(dir: String, calx: String) {
 
     // A fault that disables the first provider promotes the next for the next wave, at the same
     // tick replaying as recording.
-    var m = open_host(world, dir, calx, "two", "mixed", both, 1, false)
+    var m = open_host(world, dir, builds, "two", "mixed", both, 1, false)
     let hm = m.terrain_hook(1, 3, type_id, seed, -64, 384)
     let mixed = record_waves(world, mut m, hm, "{dir}/mixed", 3, [row(0), row(16)], true, false)
     assert(not m.plugins[0].enabled and m.plugins[1].enabled, "the fault didn't promote the next provider")
@@ -756,7 +753,7 @@ fn exercise(dir: String, calx: String) {
         let marker = if p.z == 16 { 3u32 } else if p.x == 0 { 0u32 } else { 2u32 }
         assert(c.block(0, 304, 0) == marker, "unexpected marker at {p.x}, {p.z}")
     }
-    var mp = open_host(world, dir, calx, "two", "mixed-replay", both, 1, true)
+    var mp = open_host(world, dir, builds, "two", "mixed-replay", both, 1, true)
     let mixed_ids = mp.replay_terrain(1, 3, type_id, seed, -64, 384)
     assert(mixed_ids == some(both.copy()), "the replay selected other providers")
     let mixed_back = replay_log(world, mixed.log, mut mp, mixed_ids, asks)
@@ -771,7 +768,7 @@ fn exercise(dir: String, calx: String) {
     assert(disabled, "the disabling fault wasn't said: {mixed.seen.ticked}")
 
     // Saved terrain and full chunks bypass the provider, recorded and replayed alike.
-    var s = open_host(world, dir, calx, "one", "saved", one, 40, false)
+    var s = open_host(world, dir, builds, "one", "saved", one, 40, false)
     let hs = s.terrain_hook(2, 3, type_id, seed, -64, 384)
     let saved = record_waves(world, mut s, hs, "{dir}/saved", 3, [[ChunkPos { x: 0, z: 0 }, ChunkPos { x: 1, z: 0 }, ChunkPos { x: 2, z: 0 }]], false, true)
     s.shutdown()
@@ -779,7 +776,7 @@ fn exercise(dir: String, calx: String) {
         let c = saved.chunks.find(key(x, 0)) else panic("no saved chunk")
         assert(c.block(0, 304, 0) == u32.wrap(x + 3), "overwrote saved chunk {x}")
     }
-    var sp = open_host(world, dir, calx, "one", "saved-replay", one, 40, true)
+    var sp = open_host(world, dir, builds, "one", "saved-replay", one, 40, true)
     let saved_ids = sp.replay_terrain(2, 3, type_id, seed, -64, 384)
     let saved_back = replay_log(world, saved.log, mut sp, saved_ids, [])
     sp.shutdown()
@@ -794,17 +791,17 @@ fn exercise(dir: String, calx: String) {
 
     // A record of a provider the replay didn't select, a log with records where the replay
     // selected none, and one without them where it did, each stop the replay.
-    var other = open_host(world, dir, calx, "one", "mismatched", one, 40, true)
+    var other = open_host(world, dir, builds, "one", "mismatched", one, 40, true)
     _ = other.replay_terrain(2, 3, type_id, seed, -64, 384)
     let mismatched = replay_log(world, serial.log, mut other, some([String("valley")]), row(0))
     other.shutdown()
     let mismatch_why = mismatched.stopped.copy() ?? String()
     assert(mismatch_why.contains("didn't select"), "a record of a provider not selected was taken: {mismatch_why}")
-    var unselected = open_host(world, dir, calx, "none", "unselected", nobody, 40, true)
+    var unselected = open_host(world, dir, builds, "none", "unselected", nobody, 40, true)
     let unexpected = replay_log(world, serial.log, mut unselected, none, row(0))
     unselected.shutdown()
     assert(unexpected.stopped != none, "a provider's log replayed with no provider selected")
-    var expecting = open_host(world, dir, calx, "one", "expecting", one, 40, true)
+    var expecting = open_host(world, dir, builds, "one", "expecting", one, 40, true)
     let expecting_ids = expecting.replay_terrain(2, 3, type_id, seed, -64, 384)
     let missing = replay_log(world, plain.log, mut expecting, expecting_ids, row(0))
     expecting.shutdown()
@@ -829,18 +826,11 @@ fn exercise(dir: String, calx: String) {
 }
 
 pub fn main() {
-    let calx = variable("CALX") ?? which("calx") else {
-        println("no calx, skipping native terrain replay")
-        println("ok")
+    if not in_child() {
+        run_child("plugin_terrain_replay")
         return
     }
-    if let dir = variable("CALCITE_TERRAIN_REPLAY_DIR") {
-        exercise(dir, calx)
-        return
+    if let (dir, builds) = child_builds(provider_sources()) {
+        exercise(dir, builds)
     }
-    let dir = temp_dir()!
-    let child = Command.new(current_exe()).arg("plugin_terrain_replay").env("CALCITE_TERRAIN_REPLAY_DIR", dir.copy()).output()!
-    assert(child.status.success(), "{child.text()}{child.error_text()}")
-    remove_dir_all(dir)!
-    println("ok")
 }
