@@ -76,7 +76,7 @@ import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source
 import plugin.abi_v1.{CALL_KIND_COMMAND}
 import plugin.isolation.{Budget as PluginBudget}
 import plugin.value_codec.{Codec, ComponentDef}
-import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
+import protocol.play.{ClientboundBlockEntityData, RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
 import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots, plugin_paths}
@@ -113,7 +113,7 @@ import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, c
 import server.layout.{Layout, Placed}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
+import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MobTerrain, MoveReads, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
@@ -854,10 +854,23 @@ fn player_event(key: own String, value: i64) -> List<u8> {
 }
 
 struct MoveEffects {
-    support: bool
+    support: List<(ClientboundBlockUpdate, ClientboundBlockEntityData?)>?
     sounds: List<EntitySound>
     posted: List<(String, (f64, f64, f64), u32?, EventSource, bool)>
-    reads: List<ChunkPos>
+}
+
+fn support_blocks(con: Connection) -> List<BlockPos> {
+    let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
+    let y = i32.saturate((b.min_y - f64(1.0e-5f32)).floor())
+    let corners: List<(f64, f64)> = [(b.min_x, b.min_z), (b.max_x, b.min_z), (b.min_x, b.max_z), (b.max_x, b.max_z)]
+    var support = List<BlockPos>()
+    for (cx, cz) in corners {
+        let block = BlockPos { x: i32.saturate(cx.floor()), y: y, z: i32.saturate(cz.floor()) }
+        if not support.contains(block) {
+            support.push(block)
+        }
+    }
+    return support
 }
 
 struct Player {
@@ -27897,7 +27910,7 @@ impl Network {
     // before it moves on its own. Where the motion's turned with them, `ROTATE_DELTA`, it's
     // turned by the pitch they turn by, then the yaw, from where they were to where they are, as
     // `Vec3.xRot` and `yRot` turn it, of `Mth`'s table (D577).
-    fn teleport_by(mut self, con: mut Connection, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
+    fn teleport_by(mut self, con: mut Connection, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, keep_moves: bool = false) {
         let ox = if relatives & 1 != 0 { con.player.x } else { 0.0 }
         let oy = if relatives & 2 != 0 { con.player.y } else { 0.0 }
         let oz = if relatives & 4 != 0 { con.player.z } else { 0.0 }
@@ -27943,7 +27956,7 @@ impl Network {
             b.body.zo = con.player.z
             b.y_rot_o = to_y_rot
             b.x_rot_o = to_x_rot
-            b.body.moves.clear()
+            if not keep_moves { b.body.moves.clear() }
             con.player.body = some(b)
         }
         con.player.awaiting = true
@@ -103510,7 +103523,9 @@ impl Network {
         // teleport acknowledgements have separate paths.
         let watching = walk and self.plugins_listen(EVENT_PLAYER_MOVE_BLOCK) and (mth_floor(sx), mth_floor(sy), mth_floor(sz)) != (mth_floor(tx), mth_floor(ty), mth_floor(tz))
         var before = if watching { some(con.copy()) } else { none }
-        let effects = self.client_move(mut con, tx - lx, dy, tz - lz, ground, watching)
+        let d = con.player.dim
+        var reads = if watching { some(self.levels[d].read_checkpoint()) } else { none }
+        let effects = self.client_move(mut con, tx - lx, dy, tz - lz, ground, mut reads)
         let (wx, wz) = (tx - con.player.x, tz - con.player.z)
         let mode = con.player.mode
         let spectator = mode == GameType.Spectator
@@ -103522,15 +103537,18 @@ impl Network {
         let blocked_new = not con.player.no_physics and ((wrong and self.box_free(con, old)) or self.meets_new(con, old, tx, ty, tz))
         if watching {
             if not blocked_new and self.cancel_walk(mut con, before.take()!, (mth_floor(tx), mth_floor(ty), mth_floor(tz))) {
+                self.levels[d].restore_reads(reads!)
                 let (yaw, pitch) = (con.player.y_rot, con.player.x_rot)
-                self.teleport(mut con, sx, sy, sz, yaw, pitch)
+                // The correction is in place. Earlier walks still sweep their
+                // blocks when the player ticks.
+                self.teleport_by(mut con, sx, sy, sz, yaw, pitch, 0, true)
                 self.finish_walk(mut con)
                 return true
             }
             if let staged = effects {
                 let shared = self.levels[con.player.dim].shared_env()!
                 self.publish_move(mut con, shared.value.facts, (sx, sy, sz), staged)
-                self.finish_client_move(mut con, staged.reads)
+                self.body_fall_reset(mut con)
             } else {
                 self.moved_from(mut con, (sx, sy, sz))
             }
@@ -104151,13 +104169,14 @@ impl Network {
     // the player on the ground after it or not, `ground` (D419): their jump, `jump`, where the
     // server had them on the ground and they left it going up; where they're on the ground but
     // the server found them on nothing as it last moved them, `verticalCollisionBelow`, the blocks
-    // under them sent again, `send_support`; then its own move of them, `player.move`, their body
+    // under them sent again, `read_support`; then its own move of them, `player.move`, their body
     // moved as `Entity.move` moves it for `MoverType.PLAYER`, stopped by what they hit and slowed
     // by the block they're on, before the client's move puts them where it said; where it took
     // them their waypoint follows, `setPosRaw`, before their steps are heard (CAL-174). Where the
     // level hasn't its facts or the living's aren't ready, the move takes them all the way, as
     // nothing's in its way (D420).
-    fn client_move(mut self, con: mut Connection, dx: f64, dy: f64, dz: f64, ground: bool, stage: bool) -> MoveEffects? {
+    fn client_move(mut self, con: mut Connection, dx: f64, dy: f64, dz: f64, ground: bool, reads: mut MoveReads?) -> MoveEffects? {
+        let stage = reads != none
         let d = con.player.dim
         self.levels[d].cache_chunk_for_reads(ChunkPos.containing(con.player.x, con.player.z).pack())
         let was = (con.player.x, con.player.y, con.player.z)
@@ -104199,33 +104218,40 @@ impl Network {
         body.body.predicting = true
         body.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, lava_fast, mut sounds)
         body.body.predicting = false
-        let move_reads = self.levels[d].unloaded_reads(reads_before)
+        let move_reads = if con.player.mode == GameType.Spectator and con.player.based { List<ChunkPos>() } else { self.levels[d].unloaded_reads(reads_before) }
         body.body.others.clear()
         let posted = body.take_game_events()
         body_back(mut con, body)
-        let effects = MoveEffects { support: ground and not stands_on_something, sounds: sounds, posted: posted, reads: move_reads }
+        var support: List<(ClientboundBlockUpdate, ClientboundBlockEntityData?)>? = none
+        if ground and not stands_on_something and con.player.tick_count >= con.player.support_sent + 200 {
+            support = some(self.read_support(d, f, support_blocks(con), mut reads))
+        }
+        let effects = MoveEffects { support: support, sounds: sounds, posted: posted }
         if not stage { self.publish_move(mut con, f, was, effects) }
         self.living_facts = some(lf)
         self.movement = some(m)
         self.item_facts = some(t)
+        if not stage { self.body_fall_reset(mut con) }
+        self.load_move_reads(d, move_reads, mut reads)
         if stage { return some(effects) }
-        self.finish_client_move(mut con, effects.reads)
         return none
     }
 
     fn publish_move(mut self, con: mut Connection, f: Facts, was: (f64, f64, f64), effects: MoveEffects) {
         let d = con.player.dim
-        if effects.support {
-            self.send_support(mut con, f)
+        if let packets = effects.support {
+            con.player.support_sent = con.player.tick_count
+            for (block, entity) in packets {
+                self.send(mut con, block, State.Play)
+                if let packet = entity { self.send(mut con, packet, State.Play) }
+            }
         }
         self.moved_from(mut con, was)
         self.play_steps(d, mut con, effects.sounds)
         self.post_player_events(d, f, mut con, effects.posted)
     }
 
-    fn finish_client_move(mut self, con: mut Connection, move_reads: List<ChunkPos>) {
-        let d = con.player.dim
-        self.body_fall_reset(mut con)
+    fn load_move_reads(mut self, d: usize, move_reads: List<ChunkPos>, reads: mut MoveReads?) {
         // A chunk its `move` read a block of that isn't full, as `getBlockSpeedFactor` reads the
         // block under a player teleported back into an unloaded chunk, loaded there and then, as
         // vanilla's `getChunk` waits for it, so it's full for their next tick (CAL-886). Not what
@@ -104238,11 +104264,8 @@ impl Network {
         // `Player.tick` sets it, so its reads load there and then: the chunk is full, its
         // promotion confirmed, and what's in it paired as it comes, before it's ready to send
         // (CAL-1378).
-        if con.player.mode == GameType.Spectator and con.player.based {
-            return
-        }
         for pos in move_reads {
-            _ = self.read_now(d, pos)
+            self.move_read_now(d, pos, mut reads)
         }
     }
 
@@ -104907,46 +104930,38 @@ impl Network {
         return List<Aabb>()
     }
 
+    // A cold read drains pending tickets before it settles player ticket removals.
+    // Leave them in place for validation, but remember what to undo on cancellation.
+    fn move_read_now(mut self, d: usize, pos: ChunkPos, reads: mut MoveReads?) {
+        if let move = mut reads {
+            if not self.levels[d].full(pos) {
+                self.levels[d].before_move_load(mut move, pos)
+                _ = self.read_now(d, pos)
+                self.levels[d].after_move_load(mut move)
+                return
+            }
+        }
+        _ = self.read_now(d, pos)
+    }
+
     // `forceSendPlayerSupportBlocks` (D419): at most once in 200 ticks, the blocks under the
     // corners of the player's box, just below its foot, each once, in the order vanilla takes
     // them, each one's chunk read where it isn't full (CAL-614), sent them again, each with its
     // block entity's update packet where it has one, `getUpdatePacket` (CAL-530). Omits vanilla's
     // noisy `standing on air` info log (MC-311474, CAL-1539, rig/differences/log-standing-on-air.md).
-    fn send_support(mut self, con: mut Connection, f: Facts) {
-        if con.player.tick_count < con.player.support_sent + 200 {
-            return
-        }
-        con.player.support_sent = con.player.tick_count
-        let b = scaled_pose_box(con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z)
-        let y = i32.saturate((b.min_y - f64(1.0e-5f32)).floor())
-        let corners: List<(f64, f64)> = [(b.min_x, b.min_z), (b.max_x, b.min_z), (b.min_x, b.max_z), (b.max_x, b.max_z)]
-        var sent = List<(i32, i32)>()
-        for (cx, cz) in corners {
-            let (x, z) = (i32.saturate(cx.floor()), i32.saturate(cz.floor()))
-            var again = false
-            for (sx, sz) in sent {
-                if sx == x and sz == z {
-                    again = true
-                }
+    fn read_support(mut self, d: usize, f: Facts, support: List<BlockPos>, reads: mut MoveReads?) -> List<(ClientboundBlockUpdate, ClientboundBlockEntityData?)> {
+        var packets = List<(ClientboundBlockUpdate, ClientboundBlockEntityData?)>()
+        for block in support {
+            if not self.levels[d].full(block.chunk()) {
+                self.move_read_now(d, block.chunk(), mut reads)
             }
-            if not again {
-                sent.push((x, z))
-                // Its chunk read there and then where it isn't full, as `getBlockState` reads it
-                // on the server's thread, `getChunk` for `FULL`, so a spectator holding no
-                // tickets out where nothing's loaded has it loaded for this (CAL-614).
-                let d = con.player.dim
-                let pos = ChunkPos { x: x >> 4, z: z >> 4 }
-                if not self.levels[d].full(pos) {
-                    _ = self.read_now(d, pos)
-                }
-                self.send_block(mut con, f, x, y, z)
-                if let state = self.block_at(d, f, x, y, z) {
-                    if let packet = self.levels[d].block_entity_update(x, y, z, state) {
-                        self.send(mut con, packet, State.Play)
-                    }
-                }
+            let BlockPos { x, y, z } = block
+            if let state = self.block_at(d, f, x, y, z) {
+                let update = ClientboundBlockUpdate { pos: block, state: i32.wrap(state) }
+                packets.push((update, self.levels[d].block_entity_update(x, y, z, state)))
             }
         }
+        return packets
     }
 
     // Whether the chunks the box `b` of the level `d` meets are all loaded, `hasChunksAt` (D418).
