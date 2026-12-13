@@ -19,8 +19,9 @@ import std.thread.{Task}
 import std.time.{Timestamp}
 import storage.entities.{EntityChunk}
 import storage.region.{Compression, External, Stored}
-import storage.regions.{ChunkRead, RegionStorage, encode_tag, unpack_root}
+import storage.regions.{ChunkRead, encode_tag, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
+import storage.store.{RecordKind, RecordStore, StoreId}
 import world.poi.{PoiSource}
 import world.pos.{ChunkPos}
 import worldgen.references.{chunk_key}
@@ -113,7 +114,7 @@ pub enum EntityDone {
 }
 
 struct EntityIoThread {
-    storage: RegionStorage
+    storage: RecordStore
     compression: Compression
     decode_entities: bool
     keep_raw: bool
@@ -203,9 +204,8 @@ impl Task for EntityIoThread {
                         write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
                     var logged = List<Entry>()
-                    match storage.close() {
-                        ok => {},
-                        err(e) => logged.push(Entry.error("Failed to close the entity region files: {e}")),
+                    if let e = storage.drain() {
+                        logged.push(Entry.error("Failed to close the entity region files: {e}"))
                     }
                     if not logged.is_empty() {
                         var lines = List<Entry>()
@@ -253,14 +253,11 @@ impl Task for EntityIoThread {
                     if not writes.is_empty() {
                         write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
-                    match storage.sync_all() {
-                        ok => {},
-                        err(e) => {
-                            var lines = List<Entry>()
-                            on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
-                            done.send(EntityDone.Wrote(lines))
-                            self.waker.wake()
-                        },
+                    if let e = storage.sync() {
+                        var lines = List<Entry>()
+                        on_io([Entry.warn("Failed to synchronize chunks\njava.io.IOException: {e}")], mut lines)
+                        done.send(EntityDone.Wrote(lines))
+                        self.waker.wake()
                     }
                     var reply = to
                     reply.send(true)
@@ -305,9 +302,8 @@ impl Task for EntityIoThread {
                         write_out(mut storage, mut writes, mut pending, mut done, self.waker, mut wal, folder_key, mut ticks)
                     }
                     var logged = List<Entry>()
-                    match storage.close() {
-                        ok => {},
-                        err(e) => logged.push(Entry.error("Failed to close the entity region files: {e}")),
+                    if let e = storage.drain() {
+                        logged.push(Entry.error("Failed to close the entity region files: {e}"))
                     }
                     var lines = List<Entry>()
                     on_io(logged, mut lines)
@@ -322,7 +318,7 @@ impl Task for EntityIoThread {
 
 // Every chunk saved in the folder's region files that has a record in a section, `Records`, as a
 // `poi` folder saves them, with its NBT, region by region; what can't be read is passed over.
-fn recorded(storage: mut RegionStorage) -> List<(ChunkPos, Tag)> {
+fn recorded(storage: mut RecordStore) -> List<(ChunkPos, Tag)> {
     var out = List<(ChunkPos, Tag)>()
     var ignored = List<Entry>()
     for region in storage.regions() {
@@ -347,7 +343,7 @@ fn recorded(storage: mut RegionStorage) -> List<(ChunkPos, Tag)> {
 
 // Those of `chunks` saved in the folder's region files with any section data, with their NBT,
 // in the order asked (CAL-960, CAL-1418).
-fn recorded_of(storage: mut RegionStorage, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
+fn recorded_of(storage: mut RecordStore, chunks: List<ChunkPos>) -> List<(ChunkPos, Tag)> {
     var out = List<(ChunkPos, Tag)>()
     var ignored = List<Entry>()
     for pos in chunks {
@@ -389,7 +385,7 @@ fn has_records(t: Tag) -> bool {
 }
 
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
-fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>) {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, pending: mut Set<i64>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>) {
     var logged = List<Entry>()
     // The rescue journal's log first, synced, so it's never older than the files (CAL-1040).
     if let j = wal.take() {
@@ -408,15 +404,12 @@ fn write_out(storage: mut RegionStorage, writes: mut List<(ChunkPos, List<u8>?)>
     }
     ticks.clear()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
-    match storage.write(writes, now, mut logged) {
-        ok => {},
-        err(e) => {
-            // Each then reported, `reportChunkSaveFailure` (CAL-505).
-            for w in writes {
-                logged.push(Entry.error("Failed to store entity chunk [{w.0.x}, {w.0.z}]: {e}"))
-                logged.push(Entry.error("Failed to save chunk {w.0.x},{w.0.z}").with_thrown("java.io.IOException: {e}"))
-            }
-        },
+    // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): Anvil's write fails
+    // every chunk of it at once, as a region file's write does.
+    let result = storage.write(writes, now, mut logged)
+    for (pos, e) in result.failed {
+        logged.push(Entry.error("Failed to store entity chunk [{pos.x}, {pos.z}]: {e}"))
+        logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
     }
     writes.clear()
     pending.clear()
@@ -448,7 +441,7 @@ fn on_io(from: List<Entry>, to: mut List<Entry>) {
     }
 }
 
-fn read_one(pos: ChunkPos, storage: mut RegionStorage, pending: Set<i64>, writes: List<(ChunkPos, List<u8>?)>, decode_entities: bool, keep_raw: bool, done: mut Sender<EntityDone>) {
+fn read_one(pos: ChunkPos, storage: mut RecordStore, pending: Set<i64>, writes: List<(ChunkPos, List<u8>?)>, decode_entities: bool, keep_raw: bool, done: mut Sender<EntityDone>) {
     let key = chunk_key(pos.x, pos.z)
     if pending.contains(key) {
         var mem: ChunkRead? = none
@@ -505,7 +498,7 @@ impl PoiSource for PoiJobsReader {
 /// A dimension's entity chunks' thread, and the queues to and from it, which starts with the first
 /// thing asked.
 pub struct EntityJobs {
-    storage: RegionStorage?
+    storage: RecordStore?
     compression: Compression
     decode_entities: bool = false
     keep_raw: bool = true
@@ -524,22 +517,33 @@ impl EntityJobs {
     /// server's poll with `waker` as each is done. With `sync`, `sync-chunk-writes`, each write is on
     /// the disk before the next.
     pub fn new(folder: String, compression: Compression, waker: Waker, sync: bool) -> EntityJobs {
+        return EntityJobs.with_store(RecordStore.anvil(StoreId.of_folder(folder.copy()), RecordKind.Poi, folder.copy(), sync), compression, waker)
+    }
+
+    /// `new`, with what it keeps in `store`, the world and dimension's POI store.
+    pub fn with_store(store: own RecordStore, compression: Compression, waker: Waker) -> EntityJobs {
         let asks = Receiver<Ask>()
         let to_asks = asks.sender()
         let done = Receiver<EntityDone>()
         let to_done = done.sender()
-        return EntityJobs { storage: some(RegionStorage.new(folder, sync)), compression: compression, decode_entities: false, keep_raw: true, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
+        return EntityJobs { storage: some(store), compression: compression, decode_entities: false, keep_raw: true, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
     }
 
     /// Like `new`, for `entities/` folders: decodes entity chunk NBT (`unpack_root` and
     /// `EntityChunk.read`) on the IO thread instead of the server thread (CAL-898). Keeps raw
     /// `ChunkRead` bytes only when `keep_raw` is true (recording mode).
     pub fn new_entities(folder: String, compression: Compression, waker: Waker, sync: bool, keep_raw: bool) -> EntityJobs {
+        return EntityJobs.entities_with_store(RecordStore.anvil(StoreId.of_folder(folder.copy()), RecordKind.Entities, folder.copy(), sync), compression, waker, keep_raw)
+    }
+
+    /// `new_entities`, with the entity chunks kept in `store`, the world and dimension's entity
+    /// store.
+    pub fn entities_with_store(store: own RecordStore, compression: Compression, waker: Waker, keep_raw: bool) -> EntityJobs {
         let asks = Receiver<Ask>()
         let to_asks = asks.sender()
         let done = Receiver<EntityDone>()
         let to_done = done.sender()
-        return EntityJobs { storage: some(RegionStorage.new(folder, sync)), compression: compression, decode_entities: true, keep_raw: keep_raw, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
+        return EntityJobs { storage: some(store), compression: compression, decode_entities: true, keep_raw: keep_raw, waker: waker, asks: asks, to_asks: to_asks, done: done, to_done: to_done }
     }
 
     /// Asks for what's saved of the chunk at `pos`.
@@ -619,9 +623,17 @@ impl EntityJobs {
     }
 
     /// Has the thread, if it's started, write what it holds and close the files, as the server
-    /// stops; `closing` counts it until it has.
+    /// stops; `closing` counts it until it has. Where it never started, its store is drained
+    /// here, as the thread drains it (CAL-1716).
     pub fn close(mut self) {
         if self.storage != none {
+            if let why = self.drain_unstarted() {
+                // Told as the thread tells its close, so the stop waits for it and logs it.
+                self.closing_away += 1
+                let lines: List<Entry> = [Entry.error("Failed to close the entity region files: {why}").on(io_thread())]
+                self.to_done.send(EntityDone.Closed(lines))
+                self.waker.wake()
+            }
             return
         }
         self.to_asks.send(Ask.Close)
@@ -669,14 +681,29 @@ impl EntityJobs {
 
     /// Has the thread, if it's started, write what it holds and close the files, then read and
     /// write nothing till `unseal`, and waits till it has, for a hot restart, whose new process
-    /// has the files from here (CAL-1054).
-    pub fn seal(mut self) {
+    /// has the files from here (CAL-1054). Where it never started, its store is drained here,
+    /// as the thread drains it, so an instance the dimension's kinds share is flushed and closed
+    /// with the rest (CAL-1716): what failed then, as a line to log, which the thread logs itself.
+    pub fn seal(mut self) -> String? {
         if self.storage != none {
-            return
+            if let why = self.drain_unstarted() {
+                return some("Failed to close the entity region files: {why}")
+            }
+            return none
         }
         var reply = Receiver<bool>()
         self.to_asks.send(Ask.Seal(reply.sender()))
         _ = reply.wait()
+        return none
+    }
+
+    // Drains the store the thread would have had, had it started: none, or why it failed.
+    fn drain_unstarted(mut self) -> String? {
+        let held = self.storage.take() else return none
+        var store = held
+        let why = store.drain()
+        self.storage = some(store)
+        return why
     }
 
     /// Has the thread read and write again, what was asked since `seal` first, each file's
