@@ -5,7 +5,7 @@ import chat.chat_type.{load_chat_types}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, EntitySnapshot, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
+import plugin.abi_v1.{Abilities, AbiHandle, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, EntitySnapshot, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
 import plugin.host.{OnlinePlayer, PlayerChange}
 import plugin.isolation.{Budget}
 import plugin.bundle.{native_ext}
@@ -29,14 +29,14 @@ import std.path.{join}
 import std.process.{Command, current_exe, which}
 import storage.chunk.{ChunkData}
 import storage.world_gen.{WorldGenSettings}
-import test.play.{plugin_game_mode, plugin_teleports, session_revocation}
+import test.play.{plugin_ability_fault, plugin_game_mode, plugin_teleports, session_revocation}
 import test.plugin_net_hooks.{loaded_tcp}
 import world.blocks.{STATE_COUNT}
 
 fn plugin_source() -> String {
     return String(#"
 import calcite.abi
-import calcite.{EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_NOT_FOUND}
+import calcite.{Abilities, EVENT_PLAYER_JOIN, EVENT_TICK_START, GlobalCtx, Location, NetCtx, Player, PRIORITY_EARLY, PRIORITY_LATE, PRIORITY_NORMAL, RegionCtx, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE}
 import calcite.kit.{to_bytes}
 import std.nbt.{Tag}
 
@@ -98,24 +98,75 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         let online = region.server_players()!
         let player = Player { raw: online[0].player }
         let name = region.player_name(player)!
+        if name == "ModeFirst" {
+            let other = region.player_by_name("SpeedFirst")!
+            let speed = Abilities { flags: 4, fly_speed: 0.25f32, walk_speed: 0.5f32 }
+            if region.player_game_mode(player)! == 0 {
+                region.player_set_game_mode(player, 2)!
+                region.player_set_abilities(other, speed)!
+                region.player_set_op_level(player, 4)!
+                return 0
+            }
+            if region.player_game_mode(other)! == 0 {
+                if region.player_abilities(other)! != speed { return -40 }
+                region.player_set_abilities(player, speed)!
+                region.player_set_game_mode(other, 2)!
+                return 0
+            }
+            let reset = Abilities { fly_speed: speed.fly_speed, walk_speed: speed.walk_speed }
+            if region.player_abilities(player)! != speed or region.player_abilities(other)! != reset { return 0 }
+            region.player_set_game_mode(player, 1)!
+            region.player_set_abilities(other, Abilities())!
+            return -41
+        }
+        if name == "Probe" {
+            let original = region.player_abilities(player)!
+            if original.flags != 1 or original.walk_speed != 0.125f32 { return -20 }
+            var buf = List<u8>()
+            let stale = player.raw ^ (1u64 << 32)
+            if abi.player_abilities(ctx, stale, mut buf) != STATUS_STALE_HANDLE or abi.player_set_abilities(ctx, stale, original.encode()) != STATUS_STALE_HANDLE { return -21 }
+            for i in 1..online.len() {
+                let other = online[i].player
+                if abi.player_abilities(ctx, other, mut buf) != STATUS_OUT_OF_REGION or abi.player_set_abilities(ctx, other, original.encode()) != STATUS_OUT_OF_REGION { return -22 }
+            }
+            for speed in [f32.NAN, f32.INFINITY, -0.01f32, 1.01f32] {
+                if abi.player_set_abilities(ctx, player.raw, Abilities { fly_speed: speed }.encode()) != STATUS_BAD_ARGUMENT { return -23 }
+                if abi.player_set_abilities(ctx, player.raw, Abilities { walk_speed: speed }.encode()) != STATUS_BAD_ARGUMENT { return -24 }
+            }
+            for flags in [2u32, 16, 0x80000000] {
+                if abi.player_set_abilities(ctx, player.raw, Abilities { flags: flags }.encode()) != STATUS_BAD_ARGUMENT { return -25 }
+            }
+            if region.player_abilities(player)! != original { return -26 }
+            let a = Abilities { flags: 6, fly_speed: 1.0f32, walk_speed: 0.0f32 }
+            region.player_set_abilities(player, a)!
+            if region.player_abilities(player)! != a { return -27 }
+            if input_len == 1 { panic("discard abilities") }
+            if input_len == 2 { return -28 }
+            return 0
+        }
         if name == "KeptMove" {
             let local = Location { world: online[0].world, x: 3.5, y: 90.0, z: -4.5, yaw: 45.0f32 }
             // testmod observes the early move after the normal-priority fault disables mover.
             if target == u64(EVENT_PLAYER_JOIN) {
                 if region.player_location(player)! != local or online[0].x != local.x { return -21 }
-                if region.entity_snapshot(region.player_entity(player)!)!.x != local.x { return -25 }
+                let observed = region.entity_snapshot(region.player_entity(player)!)!
+                if observed.x != local.x or observed.flags & 16 == 0 { return -25 }
+                if region.player_game_mode(player)! != 3 { return -26 }
                 region.team_create("observed")!
                 return 0
             }
             if target >> 32 == u64(PRIORITY_NORMAL) + 1 {
                 region.player_teleport(player, Location { world: local.world, x: 1.5 })!
+                region.player_set_game_mode(player, 0)!
+                if region.entity_snapshot(region.player_entity(player)!)!.flags & 16 != 0 { return 0 }
                 return -22
             }
             region.player_teleport(player, local)!
             if region.player_location(player)! != local or region.server_players()![0].x != local.x { return -18 }
             region.player_teleport(player, Location { world: local.world + 1, x: 1600.0, y: 72.0, z: -16.0 })!
             if region.player_location(player)! != local { return -19 }
-            region.player_set_game_mode(player, 2)!
+            region.player_set_game_mode(player, 3)!
+            if region.entity_snapshot(region.player_entity(player)!)!.flags & 16 == 0 { return -27 }
             return 0
         }
         if name == "Traveler" or name == "Glider" or name == "FailedMove" {
@@ -130,7 +181,17 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             region.player_teleport(player, nether)!
             if region.player_location(player)! != local { return -19 }
             if region.player_entity(player)!.raw != before.raw or region.entity_snapshot(before)! != moved { return -23 }
+            let flying = Abilities { flags: 6, fly_speed: 0.25f32, walk_speed: 0.125f32 }
+            region.player_set_abilities(player, flying)!
+            if region.player_abilities(player)! != flying { return -31 }
             region.player_set_game_mode(player, 2)!
+            if region.player_game_mode(player)! != 2 or region.server_players()![0].game_mode != 2 { return -32 }
+            if region.player_abilities(player)! != (Abilities { fly_speed: 0.25f32, walk_speed: 0.125f32 }) { return -33 }
+            let granted = Abilities { flags: 4, fly_speed: 0.5f32, walk_speed: 0.25f32 }
+            region.player_set_abilities(player, granted)!
+            region.player_set_game_mode(player, 2)!
+            if region.player_abilities(player)! != granted or region.player_game_mode(player)! != 2 { return -34 }
+            if region.player_location(player)! != local or region.entity_snapshot(before)! != moved { return -35 }
             if name == "FailedMove" { return -20 }
             return 0
         }
@@ -168,6 +229,7 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         region.player_set_op_level(player, 0)!
         region.player_send(player, to_bytes(Tag.String(String("welcome"))), true)!
         region.player_send(player, to_bytes(Tag.String(String("joined"))), false)!
+        region.player_set_abilities(player, Abilities { flags: 4, fly_speed: 0.25f32, walk_speed: 0.125f32 })!
         return 0
     }
     if kind == 0 and target == u64(EVENT_TICK_START) {
@@ -178,10 +240,10 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             let player = Player { raw: info.player }
             let name = global.player_name(player)!
             if name == "Traveler" or name == "FailedMove" or name == "KeptMove" {
-                if info.x != 0.5 or info.y != -60.0 or info.z != 0.5 { return -23 }
+                if info.x != 0.5 or info.y != -60.0 or info.z != 0.5 or info.game_mode != 0 { return -23 }
                 continue
             }
-            if name == "Alex" { continue }
+            if name == "Alex" or name == "ModeFirst" or name == "SpeedFirst" or name == "Observer" { continue }
             if name != "Steve" { return -12 }
             if info.game_mode == 0 {
                 global.player_set_op_level(player, 2)!
@@ -301,10 +363,14 @@ fn teleport_snapshots(host: mut PluginHost) {
         check(host.bindings.net_players!.value[0].snapshot == original, "teleport changed the frozen net snapshot")
         let p = host.bindings.online!.value[0].copy()
         let s = p.snapshot
+        let frozen = host.bindings.net_players!.value[0].copy()
+        check(frozen.snapshot == original and frozen.info.x == original.x and frozen.info.game_mode == 0 and frozen.abilities == Abilities(), "region changes mutated the net view")
         check(s.entity == original.entity and s.x == p.info.x and s.y == p.info.y and s.z == p.info.z and s.yaw == p.yaw and s.pitch == p.pitch, "region snapshot differs from player location")
         if name == "FailedMove" {
+            check(p.info.game_mode == 0 and p.abilities == Abilities(), "failed callback published mode or abilities")
             check(result.status == some(-20) and s == original and host.player_changes.is_empty(), "failed callback published a teleport")
         } else {
+            check(p.info.game_mode == 2 and p.abilities == Abilities { flags: 4, fly_speed: 0.5f32, walk_speed: 0.25f32 }, "committed mode and abilities")
             check(result.status == some(0) and s.x == 3.5 and s.y == 90.0 and s.z == -4.5 and s.yaw == 45.0f32 and s.pitch == 90.0f32, "committed snapshot before handoff")
             check(s.vx == 0.0 and s.vy == 0.0 and s.vz == 0.0 and s.flags == (if gliding { 196u32 } else { 197u32 }), "committed motion and ground state")
         }
@@ -350,6 +416,18 @@ fn exercise(dir: String, wasm: bool) {
     check(trapped and host.load_order == [String("testmod")], "only testmod loads")
     let testmod = host.find("testmod")!
     check(host.plugins[testmod].runtime == (if wasm { "wasm" } else { "native" }), "selected runtime")
+    let world_id = info.world
+    host.bindings.region = 7
+    host.bindings.region_world = world_id
+    host.bindings.online = some(Shared([
+        OnlinePlayer { info: info.copy(), region: 7, name: "Probe", abilities: Abilities { flags: 1, walk_speed: 0.125f32 } },
+        OnlinePlayer { info: PlayerInfo { player: AbiHandle.make(HANDLE_PLAYER, 5, 1).raw, world: world_id }, region: 8, name: "Remote" },
+        OnlinePlayer { info: PlayerInfo { player: AbiHandle.make(HANDLE_PLAYER, 6, 1).raw, world: AbiHandle.make(HANDLE_WORLD, 0, 2).raw }, region: 7, name: "OtherWorld" },
+    ]))
+    let probe = host.bindings.online.copy()
+    let success = host.call(testmod, "abilities", SCOPE_REGION, Budget.Tick, CALL_KIND_EVENT, u64(EVENT_PLAYER_JOIN), [])
+    check(success.code() == 0 and host.player_changes == [(testmod, PlayerChange.Abilities(player, Abilities { flags: 6, fly_speed: 1.0f32 }))], "ability checks: {success.code()}")
+    host.player_changes.clear()
     let snapshot = EntitySnapshot { entity: AbiHandle.make(HANDLE_ENTITY, 1, 7).raw, flags: 192 }
     host.bindings.region = 3
     host.bindings.region_world = info.world
@@ -358,7 +436,7 @@ fn exercise(dir: String, wasm: bool) {
     host.bindings.net_players = host.bindings.online.take()
     host.bindings.region = 0
     host.bindings.region_world = 0
-    check(host.player_changes.len() == 7, "player controls from the loaded SDK")
+    check(host.player_changes.len() == 8, "player controls from the loaded SDK")
     let welcome = match host.player_changes[5].1 {
         PlayerChange.Send(p, _, overlay) => p == player and overlay,
         _ => false,
@@ -394,9 +472,24 @@ fn exercise(dir: String, wasm: bool) {
     check(con.network_id(hooks, REGISTRY_BLOCK, 5) == 9, "per-connection remap")
     let loaded = driver.take()!
     loaded_tcp(session_revocation(plugin_game_mode(loaded.host)))
+    var faults = PluginHost.before_packs(isolated_settings(settings.copy(), join(dir.copy(), "faults")))
+    faults.bind_registries(regs)
+    faults.bindings.online = probe
+    faults.bindings.region = 7
+    faults.bindings.region_world = world_id
+    let index = faults.find("testmod")!
+    let rejected = faults.call(index, "abilities", SCOPE_REGION, Budget.Tick, 0, u64(EVENT_PLAYER_JOIN), [1, 2])
+    check(rejected.code() == -28 and faults.player_changes.is_empty(), "discard a rejected ability update")
+    let failed = faults.call(index, "abilities", SCOPE_REGION, Budget.Tick, 0, u64(EVENT_PLAYER_JOIN), [1])
+    check(failed.fault != none and failed.status == none and faults.player_changes.is_empty(), "discard a trapped ability update")
     var snapshots = PluginHost.before_packs(isolated_settings(settings.copy(), join(dir.copy(), "snapshots")))
     snapshots.bind_registries(regs)
     teleport_snapshots(mut snapshots)
+    var single = settings.copy()
+    single.fault_limit = 1
+    var mixed = PluginHost.before_packs(isolated_settings(single, join(dir.copy(), "mixed")))
+    mixed.bind_registries(regs)
+    plugin_ability_fault(mixed)
     var transfers = PluginHost.before_packs(isolated_settings(settings.copy(), join(dir.copy(), "transfers")))
     transfers.bind_registries(regs)
     check(transfers.load_order == [String("testmod")], "load teleport fixture")

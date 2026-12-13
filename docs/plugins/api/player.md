@@ -435,3 +435,40 @@ int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
 | `player` | [`handle:player`](README.md#handles) | The player, in this region. |
 
 Result: [`handle:entity`](README.md#handles). The player's entity.
+
+## player_abilities
+
+A player's abilities: whether they may fly and are flying, whether they're invulnerable, and their flying and walking speeds.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 145 | 1.0 | region | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`layout:Abilities`](types.md#abilities). The abilities.
+
+## player_set_abilities
+
+Changes a player's abilities and sends them to their client on successful return. Reads reflect ability and game mode changes in call order. A mode change updates the flags but keeps both speeds. When entering creative, the server checks for a landing near the ground at commit.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 146 | 1.0 | region | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `abilities` | [`layout:Abilities`](types.md#abilities) | Only bits 0 through 3 are valid. Flying requires may fly. Both speeds must be finite and between 0 and 1 inclusive. |
+
+Returns 0 on success.

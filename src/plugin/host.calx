@@ -13,7 +13,7 @@ import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.path.{too_deep}
 import nbt.tag.{MAX_DEPTH}
-import plugin.abi_v1.{EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
+import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
@@ -22,6 +22,7 @@ import plugin.text.{component_tag}
 import protocol.wire.{Reader}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
+import protocol.play.{Abilities as PlayerAbilities}
 import server.regions.{Owners}
 import server.users.{Profiles}
 import world.blocks.{STATE_COUNT}
@@ -133,6 +134,7 @@ pub enum PlayerChange {
     Membership(u64, String)
     Prefix(u64, String)
     Level(u64, i32?)
+    Abilities(u64, Abilities)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -160,6 +162,7 @@ pub struct Effects {
 }
 
 pub struct OnlinePlayer {
+    pub abilities: Abilities = Abilities()
     pub snapshot: EntitySnapshot = EntitySnapshot {}
     pub region: u32 = 0
     pub info: PlayerInfo
@@ -167,6 +170,8 @@ pub struct OnlinePlayer {
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
     pub gliding: bool = false
+    // The snapshot's invisible bit alone cannot distinguish an effect from spectator mode.
+    pub invisibility_effect: bool = false
     // Which way they face, for `player_location`. The v1 record has no room for it.
     pub yaw: f32 = 0.0f32
     pub pitch: f32 = 0.0f32
@@ -221,11 +226,38 @@ pub struct Bindings {
 impl Bindings {
     // An invocation owns its bindings, not the shared directory. Publish the same
     // change to subsequent callbacks only once the loader accepts its effects.
-    pub fn moved(mut self, raw: u64, to: Location) {
+    pub fn project_player(mut self, change: PlayerChange) {
+        let raw = match change {
+            PlayerChange.Teleport(id, _) => id,
+            PlayerChange.Mode(id, _) => id,
+            PlayerChange.Abilities(id, _) => id,
+            _ => return,
+        }
         let directory = self.online.copy() else return
         var players = directory.value.copy()
         for p in mut players {
             if p.info.player != raw { continue }
+            if let PlayerChange.Abilities(_, a) = change {
+                p.abilities = a
+                break
+            }
+            if let PlayerChange.Mode(_, mode) = change {
+                let id = u32.wrap(mode.id())
+                if p.info.game_mode == id { return }
+                p.info.game_mode = id
+                if mode == GameType.Spectator or p.invisibility_effect {
+                    p.snapshot.flags |= 16
+                } else {
+                    p.snapshot.flags &= ~16u32
+                }
+                // Vanilla keeps both speeds and carries flight into creative. The
+                // server checks for a landing against the live world at commit.
+                var a = PlayerAbilities { flying: p.abilities.flags & 2 != 0 }
+                a.update(mode)
+                p.abilities.flags = u32(a.flags())
+                break
+            }
+            let PlayerChange.Teleport(_, to) = change else return
             p.info.x = to.x
             p.info.y = to.y
             p.info.z = to.z
@@ -548,6 +580,7 @@ impl CoreHost {
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
         var e = s.value.changes()
+        if let current = mut s.value.bindings { current.project_player(change) }
         e.value.players.push(change)
         return leave(s, e, STATUS_OK)
     }
@@ -561,6 +594,21 @@ impl CoreHost {
 }
 
 impl HostV1 for CoreHost {
+    fn player_abilities(mut self, ctx: CtxToken, player: AbiHandle, out: mut Abilities) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        out = p.abilities
+        return STATUS_OK
+    }
+
+    fn player_set_abilities(mut self, ctx: CtxToken, player: AbiHandle, abilities: Abilities) -> i32 {
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if abilities.flags > 15 or abilities.flags & 6 == 2 { return STATUS_BAD_ARGUMENT }
+        for speed in [abilities.fly_speed, abilities.walk_speed] {
+            if not (speed >= 0.0f32 and speed <= 1.0f32) { return STATUS_BAD_ARGUMENT }
+        }
+        return self.queue_player(PlayerChange.Abilities(p.info.player, abilities), 0)
+    }
+
     fn server_players(mut self, ctx: CtxToken, out: mut List<PlayerInfo>) -> i32 {
         let online = self.directory() else return STATUS_WRONG_PHASE
         for p in online.value { out.push(p.record()) }
@@ -656,8 +704,9 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.changes()
         if local {
-            if let current = mut s.value.bindings { current.moved(player.raw, to) }
-            e.value.players.push(PlayerChange.Teleport(player.raw, to))
+            let change = PlayerChange.Teleport(player.raw, to)
+            if let current = mut s.value.bindings { current.project_player(change) }
+            e.value.players.push(change)
         } else {
             e.value.players.push(PlayerChange.Handoff(player.raw, to))
         }

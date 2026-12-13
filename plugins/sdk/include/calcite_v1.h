@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 0u
 #define CALCITE_V1_ABI_VERSION 0x10000u
-#define CALCITE_V1_FN_COUNT 145u
+#define CALCITE_V1_FN_COUNT 147u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -546,6 +546,17 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1StageInfo, height) == 28, "CalciteV1S
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1StageInfo, stage) == 32, "CalciteV1StageInfo.stage is at 32");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1StageInfo, reserved) == 36, "CalciteV1StageInfo.reserved is at 36");
 
+/* A player's abilities, as vanilla keeps them and sends them in its player abilities packet. */
+typedef struct CalciteV1Abilities {
+    uint32_t flags;
+    float fly_speed;
+    float walk_speed;
+} CalciteV1Abilities;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1Abilities) == 12, "CalciteV1Abilities is 12 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, flags) == 0, "CalciteV1Abilities.flags is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, fly_speed) == 4, "CalciteV1Abilities.fly_speed is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1Abilities, walk_speed) == 8, "CalciteV1Abilities.walk_speed is at 8");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -702,6 +713,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_set_op_level)(void* host, uint64_t ctx, uint64_t player, int32_t level);
     int32_t (*player_clear_op_level)(void* host, uint64_t ctx, uint64_t player);
     int32_t (*player_entity)(void* host, uint64_t ctx, uint64_t player, uint64_t* out);
+    int32_t (*player_abilities)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_abilities)(void* host, uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -1076,6 +1089,16 @@ CALCITE_V1_IMPORT("player_clear_op_level") int32_t calcite_v1_player_clear_op_le
  * disconnecting invalidates the handle. Other entity calls may return `unsupported`. (ID 144)
  */
 CALCITE_V1_IMPORT("player_entity") int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
+/* A player's abilities: whether they may fly and are flying, whether they're invulnerable, and
+ * their flying and walking speeds. (ID 145)
+ */
+CALCITE_V1_IMPORT("player_abilities") int32_t calcite_v1_player_abilities(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Changes a player's abilities and sends them to their client on successful return. Reads reflect
+ * ability and game mode changes in call order. A mode change updates the flags but keeps both
+ * speeds. When entering creative, the server checks for a landing near the ground at commit. (ID
+ * 146)
+ */
+CALCITE_V1_IMPORT("player_set_abilities") int32_t calcite_v1_player_set_abilities(uint64_t ctx, uint64_t player, const uint8_t* abilities_ptr, size_t abilities_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
