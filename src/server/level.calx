@@ -140,7 +140,7 @@ import world.explosion.{Calculator, Explosion, Rays, seen_percent, trace_rays}
 import world.movement.{MovementStates, Mover}
 import world.damage.{Damage, DamageTypes, resists}
 import world.maps.{MapData, MapLoan, map_of}
-import world.loot.{Explored, ExploreAsk, Loot, LootLoan, LootParams, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int, weapon_effects, item_filtered_value}
+import world.loot.{Explored, ExploreAsk, Loot, LootLoan, LootParams, SimpleBlockDrop, item_entity_value, provider_enchanted, worn_amount, worn_immune, LootEntity, context_int, weapon_effects, item_filtered_value}
 import world.lent_world.{LentWorld}
 import world.random_sequences.{SequenceRandom}
 import world.containers.{Opening, Part, chest_connected_pos, chest_parts, items_at, shulker_event, slots_of, start_open, stop_open}
@@ -174,7 +174,7 @@ import registry.components.{ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts, LAVA_FLUID, SIGNAL_COMPARATOR, horizontal, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, SIGNAL_COMPARATOR, horizontal, opposite, step_x, step_y, step_z}
 import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, TemplatePlacement, setup_data}
 import worldgen.density.{data_json}
 import worldgen.features.{huge_mushroom_height, tree_base_height}
@@ -1720,6 +1720,9 @@ pub struct Level {
     // (CAL-164).
     key: String = String()
     exp_cache: ExplosionCache = ExplosionCache()
+    simple_drop_epoch: i64 = -1
+    simple_drop_cache: List<SimpleBlockDrop?> = List<SimpleBlockDrop?>()
+    simple_drop_ok: List<u8> = List<u8>()
     // The world's hashed seed, which zooms the biomes in; the chunks whose light is kept for
     // natural spawning, as `keep_light` was last given them; and the light of a flat chunk among
     // flat ones (D317).
@@ -9403,6 +9406,33 @@ impl Level {
         self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: 0, o: o })
     }
 
+    fn update_neighbours_at_fast(mut self, f: Facts, x: i32, y: i32, z: i32, source: u32, li: usize, k: i64) {
+        if self.update_count == 0 and not self.debug_views.neighbors and not self.experimental_redstone and self.max_chained != 0 {
+            let same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            var i = 0
+            while i < 6 {
+                let d = update_order(i)
+                let nx = x + step_x(d)
+                let ny = y + step_y(d)
+                let nz = z + step_z(d)
+                let s_opt: u32? = if same_chunk {
+                    some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                } else {
+                    self.state_or_report(f, nx, ny, nz)
+                }
+                if let s = s_opt {
+                    if not f.is_plain_neighbour(f.block(s)) {
+                        self.add_and_run(x, y, z, Update.Multi { x: x, y: y, z: z, source: source, skip: -1, next: i, o: none })
+                        return
+                    }
+                }
+                i += 1
+            }
+            return
+        }
+        self.update_neighbours_at(x, y, z, source)
+    }
+
     // `BlockState.updateNeighbourShapes`: each of the six around the block at x, y, z, in
     // `UPDATE_SHAPE_ORDER`, told its shape is `state`'s, `neighborShapeChanged`.
     fn update_neighbour_shapes(mut self, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32) {
@@ -9415,6 +9445,36 @@ impl Level {
             self.add_and_run(nx, ny, nz, Update.Shape { d: opposite(d), neighbour: state, x: nx, y: ny, z: nz, flags: flags, limit: limit })
             i += 1
         }
+    }
+
+    fn update_neighbour_shapes_fast(mut self, f: Facts, state: u32, x: i32, y: i32, z: i32, flags: i32, limit: i32, li: usize, k: i64) {
+        if self.update_count == 0 and not self.debug_views.neighbors and self.max_chained != 0 {
+            var same_chunk = (x & 15) >= 1 and (x & 15) <= 14 and (z & 15) >= 1 and (z & 15) <= 14 and y > self.min_section * 16 and y + 1 < (self.min_section + self.sections) * 16 and self.region == none and not self.peeking and self.post_center == none and self.asked_chunks.hit(k, READ_FULL, true)
+            let skip_wire = flags & UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE != 0
+            let wire = f.ids.redstone_wire
+            var i = 0
+            while i < 6 {
+                let d = shape_order(i)
+                let nx = x + step_x(d)
+                let ny = y + step_y(d)
+                let nz = z + step_z(d)
+                let ns_opt: u32? = if same_chunk {
+                    some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                } else {
+                    self.state_or_report(f, nx, ny, nz)
+                }
+                if let ns = ns_opt {
+                    let b = f.block(ns)
+                    if not f.is_plain_shape(b) and not (skip_wire and b == wire) {
+                        same_chunk = false
+                        self.add_and_run(nx, ny, nz, Update.Shape { d: opposite(d), neighbour: state, x: nx, y: ny, z: nz, flags: flags, limit: limit })
+                    }
+                }
+                i += 1
+            }
+            return
+        }
+        self.update_neighbour_shapes(state, x, y, z, flags, limit)
     }
 
     // `BlockState.updateIndirectNeighbourShapes`, which only redstone wire's does something,
@@ -17924,6 +17984,33 @@ impl DropLevel for Level {
     fn drops_on(self) -> bool {
         return self.block_drops
     }
+
+    fn simple_block_drop(mut self, f: Facts, block: u32) -> SimpleBlockDrop? {
+        self.ensure_simple_drop_cache(f)
+        if usize(block) < self.simple_drop_cache.len() {
+            return self.simple_drop_cache[usize(block)].copy()
+        }
+        return none
+    }
+
+    fn draw_sequence_float(mut self, name: String) -> f32? {
+        if let seqs = mut self.sequences {
+            return some(seqs.draw_float(name, self.world_seed, none))
+        }
+        return none
+    }
+
+    fn ensure_sequence(mut self, name: String) -> bool {
+        if let seqs = mut self.sequences {
+            seqs.ensure(name, self.world_seed, none)
+            return true
+        }
+        return false
+    }
+
+    fn draw_level_float(mut self) -> f32 {
+        return self.next_float()
+    }
 }
 
 // Only an ordered, already materialized inventory can be edited without
@@ -18098,39 +18185,50 @@ impl BlockLevel for Level {
             return true
         }
         let Env { facts: f, .. } = shared.value
+        if self.exp_cache.valid and not f.is_air(state) {
+            self.exp_cache.placed_non_air = true
+        }
         let block = f.block(state)
+        let old_block = f.block(old)
         let moved = flags & UPDATE_MOVE_BY_PISTON != 0
+        var hooks_ran = false
         // The block entity of the block replaced goes, unless the block set keeps it, what it holds
         // dropping first unless `UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS` (CAL-115).
-        if f.block(old) != block and f.has_block_entity(old) and not keeps_block_entity(f, old, state) {
+        if old_block != block and f.has_block_entity(old) and not keeps_block_entity(f, old, state) {
             self.remove_block_entity(k, BlockPos { x: x, y: y, z: z }, flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS == 0, old)
+            hooks_ran = true
         }
-        if (f.block(old) != block or f.is_a(block, "BaseRailBlock")) and (flags & UPDATE_NEIGHBORS != 0 or moved) {
+        if (old_block != block or f.is_a(block, "BaseRailBlock")) and (flags & UPDATE_NEIGHBORS != 0 or moved) and not f.is_plain_removal(old_block) {
+            hooks_ran = true
             match after_removal(shared.value, mut self, old, x, y, z, moved) {
                 ok => {},
                 err(thrown) => self.report(thrown.message),
             }
         }
-        let here = self.block_state(x, y, z) ?? state
-        if f.block(here) != block {
-            return false
+        if hooks_ran {
+            let here = self.block_state(x, y, z) ?? state
+            if f.block(here) != block {
+                return false
+            }
         }
-        if flags & UPDATE_SKIP_ON_PLACE == 0 {
+        if flags & UPDATE_SKIP_ON_PLACE == 0 and not f.is_plain_place(block) {
+            hooks_ran = true
             match on_place(shared.value, mut self, state, x, y, z, old, moved) {
                 ok => {},
                 err(thrown) => self.report(thrown.message),
             }
         }
-        if f.has_block_entity(state) and f.block(self.block_state(x, y, z) ?? state) == block {
+        if f.has_block_entity(state) and f.block(if hooks_ran { self.block_state(x, y, z) ?? state } else { state }) == block {
             self.make_block_entity(f, k, BlockPos { x: x, y: y, z: z }, state)
+            hooks_ran = true
         }
-        let now = self.block_state(x, y, z) ?? state
+        let now = if hooks_ran { self.block_state(x, y, z) ?? state } else { state }
         if now != state {
             return true
         }
         self.sent_block(pos, x, y, z, old, state, flags)
         if flags & UPDATE_NEIGHBORS != 0 {
-            self.update_neighbours_at(x, y, z, f.block(old))
+            self.update_neighbours_at_fast(f, x, y, z, old_block, li, k)
             if f.has_analog_output(block) {
                 match update_output_signal(f, mut self, block, x, y, z) {
                     ok => {},
@@ -18141,7 +18239,7 @@ impl BlockLevel for Level {
         if flags & UPDATE_KNOWN_SHAPE == 0 and limit > 0 {
             let shape_flags = flags & -34
             self.update_indirect_shapes(f, old, x, y, z, shape_flags, limit - 1)
-            self.update_neighbour_shapes(state, x, y, z, shape_flags, limit - 1)
+            self.update_neighbour_shapes_fast(f, state, x, y, z, shape_flags, limit - 1, li, k)
             self.update_indirect_shapes(f, state, x, y, z, shape_flags, limit - 1)
         }
         // `updatePOIOnBlockStateChange`: a point of interest of the old state's type taken out,
@@ -21428,6 +21526,8 @@ const EXP_SIDE_U: usize = 24
 const EXP_HALF: i32 = 11
 const EXP_CELLS: usize = 13824
 const EXP_ROWS: usize = 576
+const EXP_L1_SIDE: i32 = 16
+const EXP_L1_CELLS: usize = 4096
 const EXP_CHUNK_NONE: u8 = 0
 const EXP_CHUNK_LIVE: u8 = 1
 const EXP_CHUNK_SAVED: u8 = 2
@@ -21436,9 +21536,18 @@ const EXP_CHUNK_FLAT: u8 = 3
 struct ExplosionCache {
     ready: bool = false
     valid: bool = false
+    l1_valid: bool = false
+    l1_all_air_cube: bool = false
+    pub all_air_fast: bool = false
+    pub unique_count: usize = 0
+    pub has_complex_block: bool = false
+    pub placed_non_air: bool = false
     ray_dx: List<f64> = List<f64>()
     ray_dy: List<f64> = List<f64>()
     ray_dz: List<f64> = List<f64>()
+    ray_sx: List<f64> = List<f64>()
+    ray_sy: List<f64> = List<f64>()
+    ray_sz: List<f64> = List<f64>()
     min_x: i32 = 0
     min_y: i32 = 0
     min_z: i32 = 0
@@ -21455,6 +21564,21 @@ struct ExplosionCache {
     chunk_live: List<usize> = List<usize>()
     chunk_saved: List<Shared<Chunk>?> = List<Shared<Chunk>?>()
     chunk_key: List<i64> = List<i64>()
+    l1_min_x: i32 = 0
+    l1_min_y: i32 = 0
+    l1_min_z: i32 = 0
+    l1_cx0: i32 = 0
+    l1_cz0: i32 = 0
+    l1_sy0: i32 = 0
+    l1_sec_air: u32 = 0u32
+    l1_cur_stamp: u32 = 0u32
+    l1_stamp: List<u32> = List<u32>()
+    l1_wear: List<f32> = List<f32>()
+    l1_state: List<u32> = List<u32>()
+    l1_chunk_ci: List<usize> = List<usize>()
+    l1_chunk_key: List<i64> = List<i64>()
+    air_bits: List<u64> = List<u64>()
+    blown_cells: List<u16> = List<u16>()
     unique: List<BlockPos> = List<BlockPos>()
 }
 
@@ -21463,9 +21587,13 @@ impl ExplosionCache {
         if self.ready {
             return
         }
+        let step_len = f64(0.3f32)
         self.ray_dx.reserve(1352)
         self.ray_dy.reserve(1352)
         self.ray_dz.reserve(1352)
+        self.ray_sx.reserve(1352)
+        self.ray_sy.reserve(1352)
+        self.ray_sz.reserve(1352)
         for xx in 0..16 {
             for yy in 0..16 {
                 for zz in 0..16 {
@@ -21476,9 +21604,15 @@ impl ExplosionCache {
                     let yd = f64(f32.nearest(yy) / 15.0f32 * 2.0f32 - 1.0f32)
                     let zd = f64(f32.nearest(zz) / 15.0f32 * 2.0f32 - 1.0f32)
                     let d = (xd * xd + yd * yd + zd * zd).sqrt()
-                    self.ray_dx.push(xd / d)
-                    self.ray_dy.push(yd / d)
-                    self.ray_dz.push(zd / d)
+                    let rxd = xd / d
+                    let ryd = yd / d
+                    let rzd = zd / d
+                    self.ray_dx.push(rxd)
+                    self.ray_dy.push(ryd)
+                    self.ray_dz.push(rzd)
+                    self.ray_sx.push(rxd * step_len)
+                    self.ray_sy.push(ryd * step_len)
+                    self.ray_sz.push(rzd * step_len)
                 }
             }
         }
@@ -21504,6 +21638,24 @@ impl ExplosionCache {
             self.chunk_saved.push(none)
             self.chunk_key.push(0)
         }
+        self.l1_stamp.reserve(EXP_L1_CELLS)
+        self.l1_wear.reserve(EXP_L1_CELLS)
+        self.l1_state.reserve(EXP_L1_CELLS)
+        self.blown_cells.reserve(EXP_L1_CELLS)
+        for _ in 0..EXP_L1_CELLS {
+            self.l1_stamp.push(0u32)
+            self.l1_wear.push(0.0f32)
+            self.l1_state.push(0u32)
+            self.blown_cells.push(0u16)
+        }
+        for _ in 0..4 {
+            self.l1_chunk_ci.push(0)
+            self.l1_chunk_key.push(0)
+        }
+        self.air_bits.reserve(64)
+        for _ in 0..64 {
+            self.air_bits.push(0u64)
+        }
         self.unique.reserve(1024)
         self.ready = true
     }
@@ -21520,6 +21672,17 @@ impl ExplosionCache {
         }
         self.cur_stamp += 2u32
         return self.cur_stamp
+    }
+
+    fn next_l1_stamp(mut self) -> u32 {
+        if self.l1_cur_stamp >= 0xFFFF_FFFCu32 {
+            for i in 0..EXP_L1_CELLS {
+                self.l1_stamp[i] = 0u32
+            }
+            self.l1_cur_stamp = 0u32
+        }
+        self.l1_cur_stamp += 2u32
+        return self.l1_cur_stamp
     }
 }
 
@@ -21553,8 +21716,61 @@ fn exp_frac(v: f64) -> f64 {
 }
 
 impl Level {
+    fn ensure_simple_drop_cache(mut self, f: Facts) {
+        let some_loot = self.loot.copy()
+        let shared = some_loot else return
+        let epoch = shared.value.epoch
+        let count = usize(f.block_count)
+        if self.simple_drop_epoch == epoch and self.simple_drop_cache.len() == count {
+            return
+        }
+        self.simple_drop_cache.clear()
+        self.simple_drop_ok.clear()
+        self.simple_drop_cache.reserve(count)
+        self.simple_drop_ok.reserve(count)
+        let mp = f.ids.moving_piston
+        for bi in 0usize..count {
+            let block = u32.wrap(bi)
+            let sd: SimpleBlockDrop? = match f.block_loot_table(block) {
+                none => some(SimpleBlockDrop { empty: true }),
+                some(tname) => {
+                    let s = shared.value.simple_drop(tname.copy())
+                    if s != none {
+                        s
+                    } else if shared.value.table(tname) == none {
+                        some(SimpleBlockDrop { empty: true })
+                    } else {
+                        none
+                    }
+                },
+            }
+            let is_ok: u8 = if sd != none and block != mp and f.exp_flags(block) & (EXP_MOVING_PISTON | EXP_BEEHIVE | EXP_LIQUID) == 0 { 1u8 } else { 0u8 }
+            self.simple_drop_cache.push(sd)
+            self.simple_drop_ok.push(is_ok)
+        }
+        self.simple_drop_epoch = epoch
+    }
+
+    pub fn exp_all_air(self) -> bool {
+        return self.exp_cache.all_air_fast
+    }
+
+    pub fn exp_unique_count(self) -> usize {
+        return self.exp_cache.unique_count
+    }
+
+    pub fn exp_needs_this_entity(self) -> bool {
+        return not self.exp_cache.l1_valid or self.exp_cache.has_complex_block
+    }
+
     pub fn clear_exp_cache(mut self) {
         self.exp_cache.valid = false
+        self.exp_cache.l1_valid = false
+        self.exp_cache.l1_all_air_cube = false
+        self.exp_cache.all_air_fast = false
+        self.exp_cache.unique_count = 0
+        self.exp_cache.has_complex_block = false
+        self.exp_cache.placed_non_air = false
         for i in 0..self.exp_cache.chunk_saved.len() {
             self.exp_cache.chunk_saved[i] = none
         }
@@ -21587,7 +21803,36 @@ impl Level {
         return AIR_STATE
     }
 
+    fn exp_slot_section_air(self, ci: usize, sec_y: i32) -> bool {
+        let si = sec_y - self.min_section
+        if si < 0 or si >= self.sections {
+            return false
+        }
+        let idx = usize.wrap(si)
+        let kind = self.exp_cache.chunk_kind[ci]
+        if kind == EXP_CHUNK_LIVE {
+            return self.columns.live_chunks[self.exp_cache.chunk_live[ci]].section_only_air(idx)
+        }
+        if kind == EXP_CHUNK_SAVED {
+            if let s = self.exp_cache.chunk_saved[ci] {
+                return s.value.section_only_air(idx)
+            }
+        }
+        if kind == EXP_CHUNK_FLAT {
+            if let flat = self.columns.flat {
+                return flat.chunk.section_only_air(idx)
+            }
+        }
+        return false
+    }
+
     fn prepare_exp_cache(mut self, bx0: i32, by0: i32, bz0: i32) -> bool {
+        self.exp_cache.l1_valid = false
+        self.exp_cache.l1_all_air_cube = false
+        self.exp_cache.all_air_fast = false
+        self.exp_cache.unique_count = 0
+        self.exp_cache.has_complex_block = false
+        self.exp_cache.placed_non_air = false
         if self.sections == 0 or self.region != none or self.peeking or self.post_center != none {
             self.exp_cache.valid = false
             return false
@@ -21673,22 +21918,28 @@ impl Level {
         if not self.prepare_exp_cache(bx0, by0, bz0) {
             return trace_rays(f, mut self, e, mut rays, as_air)
         }
-        let cur_stamp = self.exp_cache.next_stamp()
         let air = f.ids.air_state
         let world_min_y = self.min_section * 16
         let world_max_y = (self.min_section + self.sections) * 16
+        let cur_stamp = self.exp_cache.next_stamp()
+        if by0 < world_min_y or by0 >= world_max_y {
+            for _ in 0..1352 {
+                _ = self.next_float()
+            }
+            self.exp_cache.all_air_fast = not e.fire
+            self.exp_cache.unique_count = 0
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+        if e.radius <= 4.0f32 {
+            return self.trace_rays_l1(f, e, mut rays, bx0, by0, bz0, air, world_min_y, world_max_y)
+        }
+        self.exp_cache.has_complex_block = true
         let min_x = self.exp_cache.min_x
         let min_y = self.exp_cache.min_y
         let min_z = self.exp_cache.min_z
         let cx0 = self.exp_cache.cx0
         let cz0 = self.exp_cache.cz0
-        if by0 < world_min_y or by0 >= world_max_y {
-            for _ in 0..1352 {
-                _ = self.next_float()
-            }
-            rays.finish_unique(List<BlockPos>())
-            return none
-        }
         let c_ci = usize.wrap((bz0 >> 4) - cz0) * 3 + usize.wrap((bx0 >> 4) - cx0)
         let c_idx = (usize.wrap(by0 - min_y) * EXP_SIDE_U + usize.wrap(bz0 - min_z)) * EXP_SIDE_U + usize.wrap(bx0 - min_x)
         let c_state = self.exp_slot_block(c_ci, bx0, by0, bz0)
@@ -21701,16 +21952,15 @@ impl Level {
             for _ in 0..1352 {
                 _ = self.next_float()
             }
-            rays.finish_unique(List<BlockPos>())
+            rays.finish_ordered(List<BlockPos>())
             return none
         }
-        let step_len = f64(0.3f32)
         self.exp_cache.unique.clear()
         var last_ci: usize = 99
         for ri in 0usize..1352 {
-            let rxd = self.exp_cache.ray_dx[ri]
-            let ryd = self.exp_cache.ray_dy[ri]
-            let rzd = self.exp_cache.ray_dz[ri]
+            let rsx = self.exp_cache.ray_sx[ri]
+            let rsy = self.exp_cache.ray_sy[ri]
+            let rsz = self.exp_cache.ray_sz[ri]
             var power = e.radius * (0.7f32 + self.next_float() * 0.6f32)
             var xp = e.x
             var yp = e.y
@@ -21724,9 +21974,9 @@ impl Level {
                 self.exp_cache.cell_stamp[c_idx] = cur_stamp + 1u32
                 self.exp_cache.unique.push(BlockPos { x: bx0, y: by0, z: bz0 })
             }
-            xp += rxd * step_len
-            yp += ryd * step_len
-            zp += rzd * step_len
+            xp += rsx
+            yp += rsy
+            zp += rsz
             power -= 0.22500001f32
             var px = bx0
             var py = by0
@@ -21738,9 +21988,9 @@ impl Level {
                 let z = mth_floor(zp)
                 if x == px and y == py and z == pz {
                     power -= pwear
-                    xp += rxd * step_len
-                    yp += ryd * step_len
-                    zp += rzd * step_len
+                    xp += rsx
+                    yp += rsy
+                    zp += rsz
                     power -= 0.22500001f32
                     continue
                 }
@@ -21774,9 +22024,9 @@ impl Level {
                 py = y
                 pz = z
                 pwear = wear
-                xp += rxd * step_len
-                yp += ryd * step_len
-                zp += rzd * step_len
+                xp += rsx
+                yp += rsy
+                zp += rsz
                 power -= 0.22500001f32
             }
         }
@@ -21784,7 +22034,299 @@ impl Level {
         return none
     }
 
+    fn trace_rays_l1(mut self, f: Facts, e: Explosion, rays: mut Rays, bx0: i32, by0: i32, bz0: i32, air: u32, world_min_y: i32, world_max_y: i32) -> ChunkPos? {
+        let min_x = bx0 - 7
+        let min_y = by0 - 7
+        let min_z = bz0 - 7
+        let l1_cx0 = min_x >> 4
+        let l1_cz0 = min_z >> 4
+        let l1_cx1 = (bx0 + 7) >> 4
+        let l1_cz1 = (bz0 + 7) >> 4
+        let l1_sy0 = min_y >> 4
+        let l1_sy1 = (by0 + 7) >> 4
+        let cx0 = self.exp_cache.cx0
+        let cz0 = self.exp_cache.cz0
+        var sec_air: u32 = 0u32
+        var all_air_cube = min_y >= world_min_y and min_y + 16 <= world_max_y
+        for dz in 0..=1 {
+            let cz = l1_cz0 + dz
+            if cz > l1_cz1 {
+                continue
+            }
+            for dx in 0..=1 {
+                let cx = l1_cx0 + dx
+                if cx > l1_cx1 {
+                    continue
+                }
+                let lci = usize.wrap((dz << 1) | dx)
+                let big_ci = usize.wrap(cz - cz0) * 3 + usize.wrap(cx - cx0)
+                self.exp_cache.l1_chunk_ci[lci] = big_ci
+                self.exp_cache.l1_chunk_key[lci] = self.exp_cache.chunk_key[big_ci]
+                for dsy in 0..=1 {
+                    let sy = l1_sy0 + dsy
+                    if sy > l1_sy1 {
+                        continue
+                    }
+                    if self.exp_slot_section_air(big_ci, sy) {
+                        sec_air = sec_air | (1u32 << u32.wrap((lci << 1) | usize.wrap(dsy)))
+                    } else {
+                        all_air_cube = false
+                    }
+                }
+            }
+        }
+        self.exp_cache.l1_min_x = min_x
+        self.exp_cache.l1_min_y = min_y
+        self.exp_cache.l1_min_z = min_z
+        self.exp_cache.l1_cx0 = l1_cx0
+        self.exp_cache.l1_cz0 = l1_cz0
+        self.exp_cache.l1_sy0 = l1_sy0
+        self.exp_cache.l1_sec_air = sec_air
+        self.exp_cache.l1_all_air_cube = all_air_cube
+        self.exp_cache.l1_valid = true
+        let l1_stamp = self.exp_cache.next_l1_stamp()
+        let c_lci = usize.wrap(((bz0 >> 4) - l1_cz0) << 1) | usize.wrap((bx0 >> 4) - l1_cx0)
+        let c_idx = (usize.wrap(by0 - min_y) << 8) | (usize.wrap(bz0 - min_z) << 4) | usize.wrap(bx0 - min_x)
+
+        if all_air_cube and not e.fire {
+            var unique_count: usize = 0
+            var touched_mask: u32 = 0u32
+            unsafe {
+                let sx_p = self.exp_cache.ray_sx.as_ptr()
+                let sy_p = self.exp_cache.ray_sy.as_ptr()
+                let sz_p = self.exp_cache.ray_sz.as_ptr()
+                let ab_p = self.exp_cache.air_bits.as_mut_ptr()
+                let ck_p = self.exp_cache.l1_chunk_key.as_ptr()
+                for wi in 0usize..64 {
+                    ab_p.add(wi).write(0u64)
+                }
+                let c_word = c_idx >> 6
+                let c_bit = 1u64 << u64(c_idx & 63)
+                let c_cbit = 1u32 << u32.wrap(c_lci)
+                for ri in 0usize..1352 {
+                    let rsx = sx_p.add(ri).read()
+                    let rsy = sy_p.add(ri).read()
+                    let rsz = sz_p.add(ri).read()
+                    var power = e.radius * (0.7f32 + self.next_float() * 0.6f32)
+                    var xp = e.x
+                    var yp = e.y
+                    var zp = e.z
+                    if (touched_mask & c_cbit) == 0u32 {
+                        touched_mask = touched_mask | c_cbit
+                        self.touch_full_chunk(ck_p.add(c_lci).read())
+                    }
+                    let cw = ab_p.add(c_word).read()
+                    if (cw & c_bit) == 0u64 {
+                        ab_p.add(c_word).write(cw | c_bit)
+                        unique_count += 1
+                    }
+                    xp += rsx
+                    yp += rsy
+                    zp += rsz
+                    power -= 0.22500001f32
+                    while power > 0.0f32 {
+                        let x = mth_floor(xp)
+                        let y = mth_floor(yp)
+                        let z = mth_floor(zp)
+                        let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                        let cbit = 1u32 << u32.wrap(lci)
+                        if (touched_mask & cbit) == 0u32 {
+                            touched_mask = touched_mask | cbit
+                            self.touch_full_chunk(ck_p.add(lci).read())
+                        }
+                        let idx = (usize.wrap(y - min_y) << 8) | (usize.wrap(z - min_z) << 4) | usize.wrap(x - min_x)
+                        let word = idx >> 6
+                        let bit = 1u64 << u64(idx & 63)
+                        let w = ab_p.add(word).read()
+                        if (w & bit) == 0u64 {
+                            ab_p.add(word).write(w | bit)
+                            unique_count += 1
+                        }
+                        xp += rsx
+                        yp += rsy
+                        zp += rsz
+                        power -= 0.22500001f32
+                    }
+                }
+            }
+            self.exp_cache.all_air_fast = true
+            self.exp_cache.unique_count = unique_count
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+
+        self.ensure_simple_drop_cache(f)
+        let has_sd_ok = not self.simple_drop_ok.is_empty()
+        let sd_ok_len = self.simple_drop_ok.len()
+        let c_sbit = 1u32 << u32.wrap((c_lci << 1) | usize.wrap((by0 >> 4) - l1_sy0))
+        let c_state = if (sec_air & c_sbit) != 0u32 { air } else { self.exp_slot_block(self.exp_cache.l1_chunk_ci[c_lci], bx0, by0, bz0) }
+        let c_wear = plain_wear(f, air, c_state)
+        self.exp_cache.l1_state[c_idx] = c_state
+        self.exp_cache.l1_wear[c_idx] = c_wear
+        self.exp_cache.l1_stamp[c_idx] = l1_stamp
+        if c_wear >= e.radius * 1.3f32 {
+            self.touch_full_chunk(self.exp_cache.l1_chunk_key[c_lci])
+            for _ in 0..1352 {
+                _ = self.next_float()
+            }
+            self.exp_cache.all_air_fast = not e.fire
+            self.exp_cache.unique_count = 0
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+        var non_air_count: usize = 0
+        var has_complex = not has_sd_ok
+        if c_state != air and not f.is_air(c_state) {
+            if f.has_block_entity(c_state) {
+                has_complex = true
+            } else if has_sd_ok {
+                let b = usize(f.block(c_state))
+                if b >= sd_ok_len or self.simple_drop_ok[b] == 0u8 {
+                    has_complex = true
+                }
+            }
+        }
+        var blown_len: usize = 0
+        var touched_mask: u32 = 0u32
+        let c_cbit = 1u32 << u32.wrap(c_lci)
+        let l1_blown_stamp = l1_stamp + 1u32
+        unsafe {
+            let sd_ok_p = self.simple_drop_ok.as_ptr()
+            let sx_p = self.exp_cache.ray_sx.as_ptr()
+            let sy_p = self.exp_cache.ray_sy.as_ptr()
+            let sz_p = self.exp_cache.ray_sz.as_ptr()
+            let st_p = self.exp_cache.l1_stamp.as_mut_ptr()
+            let wr_p = self.exp_cache.l1_wear.as_mut_ptr()
+            let bs_p = self.exp_cache.l1_state.as_mut_ptr()
+            let bc_p = self.exp_cache.blown_cells.as_mut_ptr()
+            let ck_p = self.exp_cache.l1_chunk_key.as_ptr()
+            let ci_p = self.exp_cache.l1_chunk_ci.as_ptr()
+            for ri in 0usize..1352 {
+                let rsx = sx_p.add(ri).read()
+                let rsy = sy_p.add(ri).read()
+                let rsz = sz_p.add(ri).read()
+                var power = e.radius * (0.7f32 + self.next_float() * 0.6f32)
+                var xp = e.x
+                var yp = e.y
+                var zp = e.z
+                if (touched_mask & c_cbit) == 0u32 {
+                    touched_mask = touched_mask | c_cbit
+                    self.touch_full_chunk(ck_p.add(c_lci).read())
+                }
+                power -= c_wear
+                if power > 0.0f32 and st_p.add(c_idx).read() == l1_stamp {
+                    st_p.add(c_idx).write(l1_blown_stamp)
+                    bc_p.add(blown_len).write(u16.wrap(c_idx))
+                    blown_len += 1
+                    if c_state != air and not f.is_air(c_state) {
+                        non_air_count += 1
+                    }
+                }
+                xp += rsx
+                yp += rsy
+                zp += rsz
+                power -= 0.22500001f32
+                var px = bx0
+                var py = by0
+                var pz = bz0
+                var pwear = c_wear
+                while power > 0.0f32 {
+                    let x = mth_floor(xp)
+                    let y = mth_floor(yp)
+                    let z = mth_floor(zp)
+                    if x == px and y == py and z == pz {
+                        power -= pwear
+                        xp += rsx
+                        yp += rsy
+                        zp += rsz
+                        power -= 0.22500001f32
+                        continue
+                    }
+                    if y < world_min_y or y >= world_max_y {
+                        break
+                    }
+                    let lci = usize.wrap(((z >> 4) - l1_cz0) << 1) | usize.wrap((x >> 4) - l1_cx0)
+                    let cbit = 1u32 << u32.wrap(lci)
+                    if (touched_mask & cbit) == 0u32 {
+                        touched_mask = touched_mask | cbit
+                        self.touch_full_chunk(ck_p.add(lci).read())
+                    }
+                    let idx = (usize.wrap(y - min_y) << 8) | (usize.wrap(z - min_z) << 4) | usize.wrap(x - min_x)
+                    var st = st_p.add(idx).read()
+                    var wear: f32 = 0.0f32
+                    if st < l1_stamp {
+                        let sbit = 1u32 << u32.wrap((lci << 1) | usize.wrap((y >> 4) - l1_sy0))
+                        let bstate = if (sec_air & sbit) != 0u32 { air } else { self.exp_slot_block(ci_p.add(lci).read(), x, y, z) }
+                        wear = plain_wear(f, air, bstate)
+                        bs_p.add(idx).write(bstate)
+                        wr_p.add(idx).write(wear)
+                        st_p.add(idx).write(l1_stamp)
+                        st = l1_stamp
+                        if not has_complex and bstate != air and not f.is_air(bstate) {
+                            if f.has_block_entity(bstate) {
+                                has_complex = true
+                            } else {
+                                let b = usize(f.block(bstate))
+                                if b >= sd_ok_len or sd_ok_p.add(b).read() == 0u8 {
+                                    has_complex = true
+                                }
+                            }
+                        }
+                    } else {
+                        wear = wr_p.add(idx).read()
+                    }
+                    power -= wear
+                    if power > 0.0f32 and st == l1_stamp {
+                        st_p.add(idx).write(l1_blown_stamp)
+                        bc_p.add(blown_len).write(u16.wrap(idx))
+                        blown_len += 1
+                        let bstate = bs_p.add(idx).read()
+                        if bstate != air and not f.is_air(bstate) {
+                            non_air_count += 1
+                        }
+                    }
+                    px = x
+                    py = y
+                    pz = z
+                    pwear = wear
+                    xp += rsx
+                    yp += rsy
+                    zp += rsz
+                    power -= 0.22500001f32
+                }
+            }
+        }
+        self.exp_cache.has_complex_block = has_complex
+        if non_air_count == 0 and not e.fire {
+            self.exp_cache.all_air_fast = true
+            self.exp_cache.unique_count = blown_len
+            rays.finish_ordered(List<BlockPos>())
+            return none
+        }
+        self.exp_cache.unique.clear()
+        for i in 0usize..blown_len {
+            let cell = usize(self.exp_cache.blown_cells[i])
+            let lx = i32.wrap(cell & 15)
+            let lz = i32.wrap((cell >> 4) & 15)
+            let ly = i32.wrap(cell >> 8)
+            self.exp_cache.unique.push(BlockPos { x: min_x + lx, y: min_y + ly, z: min_z + lz })
+        }
+        rays.finish_unique(self.exp_cache.unique)
+        return none
+    }
+
     pub fn explosion_cached_state(self, x: i32, y: i32, z: i32) -> u32? {
+        if self.exp_cache.l1_valid {
+            let lx = x - self.exp_cache.l1_min_x
+            let ly = y - self.exp_cache.l1_min_y
+            let lz = z - self.exp_cache.l1_min_z
+            if lx >= 0 and lx < EXP_L1_SIDE and ly >= 0 and ly < EXP_L1_SIDE and lz >= 0 and lz < EXP_L1_SIDE {
+                let idx = (usize.wrap(ly) << 8) | (usize.wrap(lz) << 4) | usize.wrap(lx)
+                if self.exp_cache.l1_stamp[idx] >= self.exp_cache.l1_cur_stamp {
+                    return some(self.exp_cache.l1_state[idx])
+                }
+            }
+        }
         if not self.exp_cache.valid {
             return self.state_here(x, y, z)
         }
@@ -21826,9 +22368,20 @@ impl Level {
         }
         let ci = usize.wrap((z >> 4) - self.exp_cache.cz0) * 3 + usize.wrap((x >> 4) - self.exp_cache.cx0)
         let k = self.exp_cache.chunk_key[ci]
-        if ci != last_ci {
+        if ci != last_ci or not self.asked_chunks.hit(k, READ_FULL, true) {
             self.touch_full_chunk(k)
             last_ci = ci
+        }
+        if self.exp_cache.l1_valid and not self.exp_cache.placed_non_air {
+            let llx = x - self.exp_cache.l1_min_x
+            let lly = y - self.exp_cache.l1_min_y
+            let llz = z - self.exp_cache.l1_min_z
+            if llx >= 0 and llx < EXP_L1_SIDE and lly >= 0 and lly < EXP_L1_SIDE and llz >= 0 and llz < EXP_L1_SIDE {
+                let idx = (usize.wrap(lly) << 8) | (usize.wrap(llz) << 4) | usize.wrap(llx)
+                if self.exp_cache.l1_stamp[idx] >= self.exp_cache.l1_cur_stamp and self.exp_cache.l1_state[idx] == AIR_STATE {
+                    return AIR_STATE
+                }
+            }
         }
         let kind = self.exp_cache.chunk_kind[ci]
         if kind == EXP_CHUNK_LIVE {
@@ -21894,7 +22447,17 @@ impl Level {
                 break
             }
         }
+        if all_asked and self.exp_cache.l1_all_air_cube {
+            if rx0 >= self.exp_cache.l1_min_x and rx1 < self.exp_cache.l1_min_x + EXP_L1_SIDE and ry0 >= self.exp_cache.l1_min_y and ry1 < self.exp_cache.l1_min_y + EXP_L1_SIDE and rz0 >= self.exp_cache.l1_min_z and rz1 < self.exp_cache.l1_min_z + EXP_L1_SIDE {
+                return 1.0f32
+            }
+        }
         if all_asked {
+            let l1_on = self.exp_cache.l1_valid
+            let l1_min_x = self.exp_cache.l1_min_x
+            let l1_min_y = self.exp_cache.l1_min_y
+            let l1_min_z = self.exp_cache.l1_min_z
+            let l1_cur = self.exp_cache.l1_cur_stamp
             let lx0 = usize.wrap(rx0 - min_x)
             let lx1 = usize.wrap(rx1 - min_x)
             let width = u32.wrap(lx1 - lx0 + 1)
@@ -21924,8 +22487,23 @@ impl Level {
                                     bstate = self.exp_cache.cell_state[idx]
                                 } else {
                                     let wx = min_x + i32.wrap(lx)
-                                    let ci = rcz_off + usize.wrap((wx >> 4) - cx0)
-                                    bstate = self.exp_slot_block(ci, wx, wy, wz)
+                                    var from_l1 = false
+                                    if l1_on {
+                                        let llx = wx - l1_min_x
+                                        let lly = wy - l1_min_y
+                                        let llz = wz - l1_min_z
+                                        if llx >= 0 and llx < EXP_L1_SIDE and lly >= 0 and lly < EXP_L1_SIDE and llz >= 0 and llz < EXP_L1_SIDE {
+                                            let lidx = (usize.wrap(lly) << 8) | (usize.wrap(llz) << 4) | usize.wrap(llx)
+                                            if self.exp_cache.l1_stamp[lidx] >= l1_cur {
+                                                bstate = self.exp_cache.l1_state[lidx]
+                                                from_l1 = true
+                                            }
+                                        }
+                                    }
+                                    if not from_l1 {
+                                        let ci = rcz_off + usize.wrap((wx >> 4) - cx0)
+                                        bstate = self.exp_slot_block(ci, wx, wy, wz)
+                                    }
                                     self.exp_cache.cell_state[idx] = bstate
                                     self.exp_cache.cell_stamp[idx] = cur_stamp
                                 }
@@ -22038,7 +22616,22 @@ impl Level {
         if self.exp_cache.cell_stamp[idx] >= self.exp_cache.cur_stamp {
             bstate = self.exp_cache.cell_state[idx]
         } else {
-            bstate = self.exp_slot_block(ci, x, y, z)
+            var from_l1 = false
+            if self.exp_cache.l1_valid {
+                let llx = x - self.exp_cache.l1_min_x
+                let lly = y - self.exp_cache.l1_min_y
+                let llz = z - self.exp_cache.l1_min_z
+                if llx >= 0 and llx < EXP_L1_SIDE and lly >= 0 and lly < EXP_L1_SIDE and llz >= 0 and llz < EXP_L1_SIDE {
+                    let lidx = (usize.wrap(lly) << 8) | (usize.wrap(llz) << 4) | usize.wrap(llx)
+                    if self.exp_cache.l1_stamp[lidx] >= self.exp_cache.l1_cur_stamp {
+                        bstate = self.exp_cache.l1_state[lidx]
+                        from_l1 = true
+                    }
+                }
+            }
+            if not from_l1 {
+                bstate = self.exp_slot_block(ci, x, y, z)
+            }
             self.exp_cache.cell_state[idx] = bstate
             self.exp_cache.cell_stamp[idx] = self.exp_cache.cur_stamp
         }

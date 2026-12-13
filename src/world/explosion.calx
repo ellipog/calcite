@@ -20,13 +20,13 @@ import world.block_use.{explosion_triggers}
 import world.block_updates.{fire_state}
 import world.clip.{clip_collider_misses}
 import world.collision.{Aabb, CollisionBlocks}
-import world.drops.{DropLevel, explosion_drops, pop_resource, spawn_after_break}
+import world.drops.{DropLevel, SimpleDropOutcome, explosion_drops, pop_resource, simple_explosion_drop, spawn_after_break}
 import world.level_writer.{UPDATE_LIMIT}
 import world.menu.{count_of, same_components, with_count}
 import world.movement.{MovementStates, Mover}
 import world.pos.{BlockPos, ChunkPos}
 import worldgen.access.{BlockAccess}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts}
+import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_CREAKING_HEART, EXP_TNT, EXP_TRIGGERED, Facts}
 
 /// What an explosion does to the blocks it reaches, `Explosion.BlockInteraction`, as
 /// `Level.ExplosionInteraction` and the game rules make it: nothing, breaks them, breaks them
@@ -200,11 +200,26 @@ pub struct Rays {
     yp: f64 = 0.0
     zp: f64 = 0.0
     blown: JavaHashSet<BlockPos> = JavaHashSet<BlockPos>()
+    ordered: List<BlockPos>? = none
 }
 
 impl Rays {
     /// The places the rays reached with power left, in the order their `HashSet` gives them.
     pub fn places(self) -> List<BlockPos> {
+        if let o = self.ordered {
+            return o.copy()
+        }
+        var out = List<BlockPos>()
+        for p in self.blown {
+            out.push(p)
+        }
+        return out
+    }
+
+    pub fn take_places(mut self) -> List<BlockPos> {
+        if let o = self.ordered.take() {
+            return o
+        }
         var out = List<BlockPos>()
         for p in self.blown {
             out.push(p)
@@ -220,6 +235,14 @@ impl Rays {
         for p in unique {
             self.blown.insert(p)
         }
+        self.xx = 16
+        self.yy = 0
+        self.zz = 0
+        self.going = false
+    }
+
+    pub fn finish_ordered(mut self, ordered: own List<BlockPos>) {
+        self.ordered = some(ordered)
         self.xx = 16
         self.yy = 0
         self.zz = 0
@@ -385,7 +408,16 @@ struct Collected {
     y: i32
     z: i32
     count: i32
-    stack: Tag?
+    stack: Tag? = none
+    simple_id: String = String()
+    simple_max: i32 = 0
+}
+
+fn simple_tag(id: String, count: i32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("id"), Tag.Str(id.copy()))
+    m.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(m)
 }
 
 /// The stacks the blocks an explosion broke dropped as it goes through them, `StackCollector`
@@ -418,6 +450,14 @@ pub fn shuffle_places<L: RandomSource>(level: mut L, places: mut List<BlockPos>)
     shuffle(mut places, mut level)
 }
 
+pub fn advance_shuffle_rng<L: RandomSource>(level: mut L, len: usize) {
+    var i = len
+    while i > 1 {
+        _ = level.next_int_below(i32.wrap(i))
+        i -= 1
+    }
+}
+
 /// `onExplosionHit` of the block at `p`, `hit_block`, what it drops collected in `b`; whether
 /// it's a beehive, whose `angerNearbyBees` its caller does then (CAL-503).
 pub fn blow_block<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, p: BlockPos, b: mut Blown) -> bool {
@@ -430,14 +470,21 @@ pub fn blow_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
         return false
     }
     hit_block_state(f, mut level, e, p, state, mut b.stacks)
-    return f.is_a(f.block(state), "BeehiveBlock")
+    return f.exp_flags(f.block(state)) & EXP_BEEHIVE != 0
 }
 
 /// What the blocks an explosion broke dropped, `b`, popped, a stack at a time, at the place of
 /// the first that dropped it.
 pub fn pop_blown<L: DropLevel + RandomSource>(level: mut L, b: Blown) {
     for c in b.stacks {
-        pop_resource(mut level, c.x, c.y, c.z, c.stack.copy())
+        let tag: Tag? = if c.stack != none {
+            c.stack.copy()
+        } else if not c.simple_id.is_empty() {
+            some(simple_tag(c.simple_id, c.count))
+        } else {
+            none
+        }
+        pop_resource(mut level, c.x, c.y, c.z, tag)
     }
 }
 
@@ -452,13 +499,14 @@ pub fn pop_blown<L: DropLevel + RandomSource>(level: mut L, b: Blown) {
 fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, p: BlockPos, state: u32, stacks: mut List<Collected>) {
     let air = f.ids.air_state
     let block = f.block(state)
-    if e.triggers() and triggered(f, block) {
+    let ef = f.exp_flags(block)
+    if e.triggers() and ef & EXP_TRIGGERED != 0 {
         match explosion_triggers(f, mut level, state, p.x, p.y, p.z) {
             ok => {},
             err(thrown) => level.unimplemented(thrown.message),
         }
     }
-    if e.interaction_affects_blocklike() and f.is_a(block, "CreakingHeartBlock") {
+    if e.interaction_affects_blocklike() and ef & EXP_CREAKING_HEART != 0 {
         // `CreakingHeartBlock.onExplosionHit` (CAL-412): its creaking dead of an explosion that
         // breaks blocks, `getBlockInteraction().shouldAffectBlocklikeEntities()`, and its experience,
         // its level's, where it's natural and a player is behind it, `getIndirectSourceEntity`
@@ -468,11 +516,12 @@ fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
     if e.interaction == Interaction.Trigger {
         return
     }
-    let tnt = f.is_a(block, "TntBlock")
+    let tnt = ef & EXP_TNT != 0
     if not tnt {
-        var be = if f.has_block_entity(state) { level.block_entity_tag(p.x, p.y, p.z) } else { none }
+        let has_be = f.has_block_entity(state)
+        var be = if has_be { level.block_entity_tag(p.x, p.y, p.z) } else { none }
         spawn_after_break(f, mut level, state, p.x, p.y, p.z, none, e.by_player)
-        if e.frees_bees and be != none and f.is_a(block, "BeehiveBlock") {
+        if e.frees_bees and be != none and ef & EXP_BEEHIVE != 0 {
             match level.hive_fire(f, state, p.x, p.y, p.z) {
                 ok => {},
                 err(thrown) => level.unimplemented(thrown.message),
@@ -481,8 +530,21 @@ fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
             be = level.block_entity_tag(p.x, p.y, p.z)
         }
         let radius = if e.interaction == Interaction.DestroyWithDecay { some(e.radius) } else { none }
-        for s in explosion_drops(f, mut level, state, p.x, p.y, p.z, be, e.source, radius) {
-            collect(level, mut stacks, s.copy(), p)
+        var handled = false
+        if be == none {
+            match simple_explosion_drop(f, mut level, state, radius) {
+                SimpleDropOutcome.Empty => handled = true,
+                SimpleDropOutcome.Item(item_id, max_stack) => {
+                    collect_simple(level, mut stacks, item_id, max_stack, p)
+                    handled = true
+                },
+                SimpleDropOutcome.Fallback => {},
+            }
+        }
+        if not handled {
+            for s in explosion_drops(f, mut level, state, p.x, p.y, p.z, be, e.source, radius) {
+                collect(level, mut stacks, s.copy(), p)
+            }
         }
     }
     _ = level.set_block_limited(p.x, p.y, p.z, air, 3, UPDATE_LIMIT)
@@ -491,10 +553,30 @@ fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
     }
 }
 
-// Whether the block's one whose `onExplosionHit` does something where an explosion triggers
-// blocks: a candle, a bell, a button, a door, a fence gate, a lever or a trapdoor.
-fn triggered(f: Facts, block: u32) -> bool {
-    return f.is_a(block, "AbstractCandleBlock") or f.is_a(block, "BellBlock") or f.is_a(block, "ButtonBlock") or f.is_a(block, "DoorBlock") or f.is_a(block, "FenceGateBlock") or f.is_a(block, "LeverBlock") or f.is_a(block, "TrapDoorBlock")
+fn collect_simple<L: DropLevel>(level: L, stacks: mut List<Collected>, item_id: String, max_stack: i32, p: BlockPos) {
+    for i in 0..stacks.len() {
+        let had = stacks[i].count
+        if had == 16 {
+            continue
+        }
+        if not stacks[i].simple_id.is_empty() {
+            if stacks[i].simple_id == item_id and 1 + had <= max_stack {
+                let most = stacks[i].simple_max
+                let cap = if most < 16 { most } else { 16 }
+                if had < cap {
+                    stacks[i].count = had + 1
+                    if stacks[i].stack != none {
+                        stacks[i].stack = some(simple_tag(item_id, had + 1))
+                    }
+                    return
+                }
+            }
+        } else if stacks[i].stack != none {
+            collect(level, mut stacks, some(simple_tag(item_id, 1)), p)
+            return
+        }
+    }
+    stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: 1, stack: none, simple_id: item_id.copy(), simple_max: max_stack })
 }
 
 // `addOrAppendStack`: as much of `stack` as each stack collected takes, in their order, `tryMerge`,
@@ -507,6 +589,9 @@ fn collect<L: DropLevel>(level: L, stacks: mut List<Collected>, stack: own Tag?,
         let had = stacks[i].count
         if had == 16 {
             continue
+        }
+        if stacks[i].stack == none and not stacks[i].simple_id.is_empty() {
+            stacks[i].stack = some(simple_tag(stacks[i].simple_id, had))
         }
         var delta = 0
         var new_into: Tag? = none
@@ -527,6 +612,7 @@ fn collect<L: DropLevel>(level: L, stacks: mut List<Collected>, stack: own Tag?,
         if delta > 0 {
             stacks[i].stack = new_into
             stacks[i].count = had + delta
+            stacks[i].simple_id = String()
             coming -= delta
             input = new_from
             if coming <= 0 {

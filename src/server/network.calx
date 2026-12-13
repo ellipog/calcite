@@ -182,7 +182,7 @@ import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALL
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.explosion.{Calculator, Cause, Explosion, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places, trace_rays}
+import world.explosion.{Calculator, Cause, Explosion, Rays, advance_shuffle_rng, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
@@ -45398,90 +45398,99 @@ impl Network {
                 break
             }
         }
-        var places = rays.places()
+        let all_air = self.levels[d].exp_all_air()
+        var places = if all_air { List<BlockPos>() } else { rays.take_places() }
+        let place_count = if all_air { self.levels[d].exp_unique_count() } else { places.len() }
         self.blast_entities(d, f, e, source)
         // Refresh cat/minecart snapshots after `blast_entities` may have killed or blasted sitting
         // cats or minecarts before `blow_block` notifies comparators (CAL-1472).
         self.refresh_entity_place(d)
         if e.interacts() {
-            self.sequences_to(d)
-            // What a creaking heart's creaking dies of (CAL-412).
-            self.levels[d].blast_damage = some(source)
-            // `interactWithBlocks`, each block in turn; a beehive's bees let out made as they
-            // come, `addFreshEntity`, and the bees about it angered, `angerNearbyBees`, before the
-            // next (CAL-503).
-            var blasted = e.copy()
-            blasted.frees_bees = self.blast_frees_bees(d, e)
-            shuffle_places(mut self.levels[d], mut places)
-            // What it came from lent the level as what the blocks' drops read as `THIS_ENTITY`,
-            // `getDirectSourceEntity`, with what their tables ask of it (CAL-678).
-            if let id = e.source {
-                var tables = List<Tag>()
-                var seen_states = List<u32>()
-                let moving_piston = f.ids.moving_piston
+            if all_air {
+                advance_shuffle_rng(mut self.levels[d], place_count)
+            } else {
+                self.sequences_to(d)
+                // What a creaking heart's creaking dies of (CAL-412).
+                self.levels[d].blast_damage = some(source)
+                // `interactWithBlocks`, each block in turn; a beehive's bees let out made as they
+                // come, `addFreshEntity`, and the bees about it angered, `angerNearbyBees`, before the
+                // next (CAL-503).
+                var blasted = e.copy()
+                blasted.frees_bees = self.blast_frees_bees(d, e)
+                shuffle_places(mut self.levels[d], mut places)
+                // What it came from lent the level as what the blocks' drops read as `THIS_ENTITY`,
+                // `getDirectSourceEntity`, with what their tables ask of it (CAL-678).
+                var lent_this = false
+                if e.source != none and self.levels[d].exp_needs_this_entity() {
+                    let id = e.source!
+                    var tables = List<Tag>()
+                    var seen_states = List<u32>()
+                    let moving_piston = f.ids.moving_piston
+                    for p in places {
+                        let state = self.levels[d].explosion_cached_state(p.x, p.y, p.z) ?? 0
+                        if f.is_air(state) {
+                            continue
+                        }
+                        let has_be = f.has_block_entity(state)
+                        let is_mp = f.block(state) == moving_piston
+                        if not has_be and not is_mp {
+                            if seen_states.contains(state) {
+                                continue
+                            }
+                            seen_states.push(state)
+                        }
+                        for t in self.drop_tables(d, state, p.x, p.y, p.z) {
+                            if not tables.contains(t) {
+                                tables.push(t.copy())
+                            }
+                        }
+                    }
+                    self.lend_entity(d, id, tables)
+                    lent_this = true
+                } else {
+                    self.lend_loot(d)
+                }
+                var b = none_blown()
+                // The world's maps lent for each block, for a container's loot rolled as it breaks
+                // (CAL-899).
+                let watery = match self.cached_watery {
+                    some(w) => w.copy(),
+                    none => {
+                        let w = self.watery_biomes()
+                        self.cached_watery = some(w.copy())
+                        w
+                    },
+                }
+                // The navigations told of each block as it's broken, `sendBlockUpdated`, before the
+                // next, where its entities aren't out being ticked (CAL-753).
+                var last_ci: usize = 99
+                self.maps_to(d, watery)
                 for p in places {
-                    let state = self.levels[d].explosion_cached_state(p.x, p.y, p.z) ?? 0
+                    let state = self.levels[d].explosion_live_state(p.x, p.y, p.z, mut last_ci)
                     if f.is_air(state) {
                         continue
                     }
                     let has_be = f.has_block_entity(state)
-                    let is_mp = f.block(state) == moving_piston
-                    if not has_be and not is_mp {
-                        if seen_states.contains(state) {
-                            continue
+                    let broke = blow_block_state(f, mut self.levels[d], blasted, p, state, mut b)
+                    if broke or has_be {
+                        self.maps_back(d)
+                        if broke {
+                            self.make_drops(d)
+                            self.anger_bees_about(d, p.x, p.y, p.z, none)
                         }
-                        seen_states.push(state)
-                    }
-                    for t in self.drop_tables(d, state, p.x, p.y, p.z) {
-                        if not tables.contains(t) {
-                            tables.push(t.copy())
-                        }
+                        self.renavigate(d)
+                        self.maps_to(d, watery)
+                    } else {
+                        self.renavigate(d)
                     }
                 }
-                self.lend_entity(d, id, tables)
-            } else {
-                self.lend_loot(d)
-            }
-            var b = none_blown()
-            // The world's maps lent for each block, for a container's loot rolled as it breaks
-            // (CAL-899).
-            let watery = match self.cached_watery {
-                some(w) => w.copy(),
-                none => {
-                    let w = self.watery_biomes()
-                    self.cached_watery = some(w.copy())
-                    w
-                },
-            }
-            // The navigations told of each block as it's broken, `sendBlockUpdated`, before the
-            // next, where its entities aren't out being ticked (CAL-753).
-            var last_ci: usize = 99
-            self.maps_to(d, watery)
-            for p in places {
-                let state = self.levels[d].explosion_live_state(p.x, p.y, p.z, mut last_ci)
-                if f.is_air(state) {
-                    continue
+                self.maps_back(d)
+                if lent_this {
+                    self.take_back_entity(d)
                 }
-                let has_be = f.has_block_entity(state)
-                let broke = blow_block_state(f, mut self.levels[d], blasted, p, state, mut b)
-                if broke or has_be {
-                    self.maps_back(d)
-                    if broke {
-                        self.make_drops(d)
-                        self.anger_bees_about(d, p.x, p.y, p.z, none)
-                    }
-                    self.renavigate(d)
-                    self.maps_to(d, watery)
-                } else {
-                    self.renavigate(d)
-                }
+                pop_blown(mut self.levels[d], b)
+                self.levels[d].blast_damage = none
             }
-            self.maps_back(d)
-            if e.source != none {
-                self.take_back_entity(d)
-            }
-            pop_blown(mut self.levels[d], b)
-            self.levels[d].blast_damage = none
         }
         self.levels[d].clear_exp_cache()
         if e.fire {
@@ -45504,7 +45513,7 @@ impl Network {
             shown.push(BlastParticle { particle: Particle { id: self.particle_id(name.copy()), option: option }, scaling: scaling, speed: speed, weight: weight })
         }
         let sound = self.blast_sound(look)
-        let count = i32.wrap(places.len())
+        let count = i32.wrap(place_count)
         self.blast_count = count
         for slot in self.level_slots(d) {
             var con = self.connections[slot].take() else continue
