@@ -61,6 +61,10 @@ pub const MOST_RECORD: usize = 8388608
 /// Where a `Data` record is split, at the next frame's end.
 pub const DATA_SPLIT: usize = 262144
 
+/// The largest backing buffer a drained `Records` or proxy read scratch keeps for reuse;
+/// larger burst buffers are released once drained so idle connections don't pin peak capacity.
+pub const RECORDS_KEEP_CAP: usize = 16384
+
 /// What a resume's blob starts with, and its format.
 pub const RESUME_MAGIC: str = "calcite-resume"
 pub const RESUME_FORMAT: i32 = 1
@@ -114,15 +118,25 @@ impl Records {
         self.data.extend(bytes)
     }
 
+    /// Reads whatever bytes have arrived on `c` straight into the record buffer.
+    pub fn read_from(mut self, net: Net, c: Conn) -> usize {
+        return net.read(c, mut self.data)
+    }
+
     /// The bytes of a record that hasn't come whole yet.
     pub fn waiting(self) -> usize {
         return self.data.len() - self.at
     }
 
+    /// The current backing capacity of the record buffer.
+    pub fn capacity(self) -> usize {
+        return self.data.capacity()
+    }
+
     /// Drops the record that hasn't come whole, as the gate does once the server that sent it
     /// has gone.
     pub fn clear(mut self) {
-        self.data.clear()
+        self.data = List<u8>()
         self.at = 0
     }
 
@@ -146,7 +160,11 @@ impl Records {
         let body = self.data[self.at + 5..self.at + 4 + n]
         self.at += 4 + n
         if self.at == self.data.len() {
-            self.data.clear()
+            if self.data.capacity() > RECORDS_KEEP_CAP {
+                self.data = List<u8>()
+            } else {
+                self.data.clear()
+            }
             self.at = 0
         }
         return some((kind, body))
@@ -635,6 +653,10 @@ pub struct Proxy {
     pub crashed_at: Instant? = none
     // The next keep-alive challenge.
     challenge: i64 = 1
+    // Shared scratch buffer for client socket reads.
+    read_buf: List<u8> = List<u8>()
+    // Set when a large (> RECORDS_KEEP_CAP) proxy buffer was used since the last check.
+    large_burst: bool = false
 }
 
 /// How long a client offered to a server waits before it's offered again, in ms: a server in a
@@ -776,38 +798,53 @@ impl Proxy {
         self.gated[slot] = some(g)
     }
 
+    // Releases the scratch read buffer if it grew past `RECORDS_KEEP_CAP`, else clears it.
+    fn trim_read_buf(mut self) {
+        if self.read_buf.capacity() > RECORDS_KEEP_CAP {
+            self.large_burst = true
+            self.read_buf = List<u8>()
+        } else {
+            self.read_buf.clear()
+        }
+    }
+
     // What the client sent: to the server, or kept for one, and read in the gate's copy.
     fn from_client(mut self, c: Conn) {
-        var got = List<u8>()
-        _ = self.net.read(c, mut got)
+        self.read_buf.clear()
+        let net = self.net
+        _ = net.read(c, mut self.read_buf)
         let slot = c.slot()
-        var g = self.gated[slot].take() else return
-        g.inbound.push(got.copy())
+        var g = self.gated[slot].take() else {
+            self.trim_read_buf()
+            return
+        }
+        g.inbound.push(self.read_buf)
         match g.stage {
             Stage.Bound => {
                 if let s = g.server {
-                    self.net.write(s, got.copy())
+                    net.write(s, self.read_buf)
                 }
                 if not g.answered and g.replayable {
-                    if g.given.len() + got.len() > MOST_GIVEN {
+                    if g.given.len() + self.read_buf.len() > MOST_GIVEN {
                         g.replayable = false
-                        g.given.clear()
+                        g.given = List<u8>()
                     } else {
-                        g.given.extend(got)
+                        g.given.extend(self.read_buf)
                     }
                 }
             },
             Stage.Waiting => {
-                g.waiting.extend(got)
+                g.waiting.extend(self.read_buf)
                 // The server list's status, answered here while no server's up.
                 if not self.up and g.inbound.state == State.Status {
                     g.stage = Stage.Answering
                 }
             },
-            Stage.Resuming => g.waiting.extend(got),
+            Stage.Resuming => g.waiting.extend(self.read_buf),
             _ => {},
         }
         self.gated[slot] = some(g)
+        self.trim_read_buf()
         self.look(slot)
     }
 
@@ -860,15 +897,17 @@ impl Proxy {
         let slot = c.slot()
         let (conn, id, kept) = self.locals[slot].take() else return
         var records = kept
-        var got = List<u8>()
-        _ = self.net.read(conn, mut got)
-        records.push(got)
+        _ = records.read_from(self.net, conn)
+        if records.capacity() > RECORDS_KEEP_CAP {
+            self.large_burst = true
+        }
         var bound = id
         loop {
             let (kind, body) = match records.next() {
                 ok(some(r)) => r,
                 ok(none) => break,
                 err(_) => {
+                    records.clear()
                     self.net.close(conn)
                     break
                 },
@@ -876,11 +915,13 @@ impl Proxy {
             match bound {
                 none => {
                     if kind != HELLO or body.len() != 20 {
+                        records.clear()
                         self.net.close(conn)
                         break
                     }
                     let client_id = u32_be(body, 0)
                     if not self.bind(conn, client_id, body[4..]) {
+                        records.clear()
                         self.net.close(conn)
                         break
                     }
@@ -905,15 +946,16 @@ impl Proxy {
             taken = true
             g.server = some(conn)
             if not g.waiting.is_empty() {
-                self.net.write(conn, g.waiting.copy())
+                self.net.write(conn, g.waiting)
                 if g.stage == Stage.Waiting and g.replayable {
-                    g.given = g.waiting.copy()
-                    if g.given.len() > MOST_GIVEN {
+                    if g.waiting.len() > MOST_GIVEN {
                         g.replayable = false
-                        g.given.clear()
+                        g.given = List<u8>()
+                    } else {
+                        g.given = g.waiting.copy()
                     }
                 }
-                g.waiting.clear()
+                g.waiting = List<u8>()
             }
             if g.stage == Stage.Resuming {
                 // What came before the resume went to the gate, and was read there.
@@ -947,7 +989,9 @@ impl Proxy {
             g.out.wrote(body)
             self.net.write(g.client, body)
             g.answered = true
-            g.given.clear()
+            if g.given.capacity() > 0 {
+                g.given = List<u8>()
+            }
             g.clean = false
         } else if kind == CIPHER and body.len() == 64 {
             g.out.start_encryption(body[..16], body[16..32])
@@ -1062,7 +1106,7 @@ impl Proxy {
                 Stage.Waiting => {},
                 Stage.Resuming => {
                     g.stage = Stage.Held
-                    g.waiting.clear()
+                    g.waiting = List<u8>()
                 },
                 Stage.Held => {},
                 Stage.Acking => {},
@@ -1109,7 +1153,7 @@ impl Proxy {
             var all = g.given.copy()
             all.extend(g.waiting)
             g.waiting = all
-            g.given.clear()
+            g.given = List<u8>()
             g.stage = Stage.Waiting
             g.inbound = Inbound.new()
             g.inbound.push(g.waiting.copy())
@@ -1279,7 +1323,7 @@ impl Proxy {
                         if let at = g.asked_at {
                             if ms_since(at) >= RESUME_AGAIN_MS {
                                 // Not taken: offered again as it is now.
-                                g.waiting.clear()
+                                g.waiting = List<u8>()
                                 self.resume(mut g)
                             }
                         }
@@ -1352,11 +1396,36 @@ impl Proxy {
         return (all, held)
     }
 
+    /// Whether any client or local server connection is currently open in the gate.
+    pub fn has_connections(self) -> bool {
+        for c in self.gated {
+            if c != none {
+                return true
+            }
+        }
+        for l in self.locals {
+            if l != none {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns whether a large (> `RECORDS_KEEP_CAP`) proxy buffer was used since the last check,
+    /// resetting the flag.
+    pub fn take_large_burst(mut self) -> bool {
+        let had = self.large_burst
+        self.large_burst = false
+        return had
+    }
+
     /// Forgets every client and server connection, as a parked supervisor's loop takes their
     /// last events.
     pub fn forget_all(mut self) {
-        self.gated.clear()
-        self.locals.clear()
+        self.gated = List<Gated?>()
+        self.locals = List<(Conn, u32?, Records)?>()
+        self.read_buf = List<u8>()
+        self.large_burst = false
         self.held_count = 0
         self.crashed_at = none
     }

@@ -85,6 +85,13 @@ const LINGER_MS: u64 = 5000
 /// The most connections a parked supervisor answers at once.
 const MOST_PARKED: usize = 64
 
+/// Quiet window before the supervisor trims freed allocator pages after a large gate burst or
+/// idle gate activity, and after partial connection closes, in ms.
+const ALLOC_IDLE_MS: u64 = 2000
+const ALLOC_CLOSE_MS: u64 = 500
+
+extern "C" fn cx_alloc_idle()
+
 /// Whether this start is the supervisor's: `crash-guard` on in calcite.properties, which a
 /// server that has none has on, on Linux or macOS, and not a server a supervisor or a hot
 /// restart started, the holder, a replay or a world check. `calcite` holds Calcite's own options.
@@ -410,9 +417,16 @@ impl Supervisor {
     // keeps what it says and writes, reaps, and guards against a hang.
     fn watch(mut self) {
         var events = List<Event>()
+        var alloc_dirty = false
+        var last_gate: Instant? = none
+        var last_burst: Instant? = none
+        var last_close: Instant? = none
+        var last_trim: Instant? = none
         loop {
             self.net.poll(250, mut events)
             var ended = false
+            var gate_active = false
+            var gate_closed = false
             for e in events {
                 match e {
                     Event.Received(c) => {
@@ -420,8 +434,8 @@ impl Supervisor {
                             self.read_control()
                         } else if self.errors == some(c) {
                             self.read_errors()
-                        } else {
-                            self.gate_event(e)
+                        } else if self.gate_event(e) {
+                            gate_active = true
                         }
                     },
                     Event.Closed(c) => {
@@ -431,14 +445,63 @@ impl Supervisor {
                         } else if self.errors == some(c) {
                             self.read_errors()
                             self.errors = none
-                        } else {
-                            self.gate_event(e)
+                        } else if self.gate_event(e) {
+                            gate_closed = true
                         }
                     },
-                    _ => self.gate_event(e),
+                    _ => {
+                        if self.gate_event(e) {
+                            gate_active = true
+                        }
+                    },
                 }
             }
             self.gate_tick()
+            let (has_conns, burst) = self.gate_alloc_state()
+            if gate_active or gate_closed or burst {
+                let now = unsafe { Instant.now() }
+                alloc_dirty = true
+                if gate_active {
+                    last_gate = some(now)
+                }
+                if burst {
+                    last_burst = some(now)
+                }
+                if gate_closed {
+                    last_close = some(now)
+                }
+            }
+            if gate_closed and not has_conns {
+                unsafe { cx_alloc_idle() }
+                alloc_dirty = false
+                last_burst = none
+                last_close = none
+                last_trim = some(unsafe { Instant.now() })
+            } else if alloc_dirty {
+                let burst_quiet = match last_burst {
+                    some(at) => ms_since(at) >= ALLOC_IDLE_MS,
+                    none => true,
+                }
+                let close_settled = match last_close {
+                    some(at) => ms_since(at) >= ALLOC_CLOSE_MS,
+                    none => false,
+                }
+                let gate_idle = not gate_active and match last_gate {
+                    some(at) => ms_since(at) >= ALLOC_IDLE_MS,
+                    none => true,
+                }
+                let trim_ready = match last_trim {
+                    some(at) => ms_since(at) >= ALLOC_IDLE_MS,
+                    none => true,
+                }
+                if trim_ready and burst_quiet and (last_burst != none or close_settled or gate_idle) {
+                    unsafe { cx_alloc_idle() }
+                    alloc_dirty = false
+                    last_burst = none
+                    last_close = none
+                    last_trim = some(unsafe { Instant.now() })
+                }
+            }
             self.pass_signals()
             self.reap_all()
             self.guard_hang()
@@ -463,7 +526,7 @@ impl Supervisor {
                         if self.errors == some(c) {
                             self.read_errors()
                         } else {
-                            self.gate_event(e)
+                            _ = self.gate_event(e)
                         }
                     },
                     Event.Closed(c) => {
@@ -471,10 +534,10 @@ impl Supervisor {
                             self.read_errors()
                             self.errors = none
                         } else {
-                            self.gate_event(e)
+                            _ = self.gate_event(e)
                         }
                     },
-                    _ => self.gate_event(e),
+                    _ => _ = self.gate_event(e),
                 }
             }
             self.gate_tick()
@@ -489,6 +552,7 @@ impl Supervisor {
             eprintln(decode_lossy(self.partial, 0, self.partial.len()))
             self.partial.clear()
         }
+        unsafe { cx_alloc_idle() }
     }
 
     // What came on the channel, a line at a time.
@@ -827,10 +891,20 @@ impl Supervisor {
     }
 
     // The gate's event, where there's a gate (CAL-1041).
-    fn gate_event(mut self, e: Event) {
-        var g = self.proxy.take() else return
-        _ = g.handle(e)
+    fn gate_event(mut self, e: Event) -> bool {
+        var g = self.proxy.take() else return false
+        let handled = g.handle(e)
         self.proxy = some(g)
+        return handled
+    }
+
+    // Whether the gate holds any open connections and whether it saw a large buffer burst.
+    fn gate_alloc_state(mut self) -> (bool, bool) {
+        var g = self.proxy.take() else return (false, false)
+        let has = g.has_connections()
+        let burst = g.take_large_burst()
+        self.proxy = some(g)
+        return (has, burst)
     }
 
     // What the gate tells clients, as calcite.properties says now (CAL-1042).
@@ -868,6 +942,7 @@ impl Supervisor {
         g.server_died()
         self.proxy = some(g)
         self.gate_tick()
+        unsafe { cx_alloc_idle() }
     }
 
     // A server writing its core dump, after a fatal signal or the hang guard's SIGQUIT, has had
@@ -933,6 +1008,7 @@ impl Supervisor {
         _ = self.net.drain(1000)
         g.forget_all()
         self.proxy = some(g)
+        unsafe { cx_alloc_idle() }
     }
 
     // Started again after a crash loop: the gate listens on the port again.

@@ -19,7 +19,8 @@ import protocol.play.{ClientboundStartConfiguration, ClientboundSystemChat, Serv
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
-import server.proxy.{CIPHER, DATA, Enveloped, Inbound, Offer, Outbound, PHASE, PROFILE, Proxy, Records, Resume, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, split_offers, threshold_body}
+import server.proxy.{CIPHER, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, Records, Resume, THRESHOLD, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, threshold_body}
+import std.bytes.{put_u32_be}
 import std.crypto.{random_bytes}
 import std.net.{Conn, Event, Net}
 import std.time.{Instant}
@@ -92,6 +93,134 @@ fn records() {
         err(_) => {},
         _ => panic("a long record was taken"),
     }
+}
+
+fn patterned_bytes(len: usize, seed: u8) -> List<u8> {
+    var out = List<u8>()
+    out.reserve(len)
+    for i in 0..len {
+        out.push(u8.wrap(i).wrapping_add(seed))
+    }
+    return out
+}
+
+// Records release oversized backing buffers when drained or cleared while keeping small buffers
+// for reuse, and preserve partial-record framing across chunked reads and MOST_RECORD bounds.
+fn records_shrink() {
+    // 1. Small record stays within RECORDS_KEEP_CAP and keeps its buffer on drain.
+    var small = Records.new()
+    let small_body = patterned_bytes(128, 7)
+    small.push(record(DATA, small_body))
+    let (sk, sb) = small.next()!!
+    check("{sk} {sb == small_body} {small.waiting()}", "{DATA} true 0", "small record roundtrip")
+    if small.capacity() == 0 or small.capacity() > RECORDS_KEEP_CAP {
+        panic("small record should keep a reusable buffer <= {RECORDS_KEEP_CAP}, got {small.capacity()}")
+    }
+
+    // 2. Large DATA_SPLIT record pushed in pieces releases its backing buffer once drained.
+    var large = Records.new()
+    let big_body = patterned_bytes(DATA_SPLIT, 19)
+    let big_wire = record(DATA, big_body)
+    let c1: usize = 90000
+    let c2: usize = 190000
+    large.push(big_wire[..c1])
+    check("{large.next()! == none} {large.waiting()}", "true {c1}", "partial large chunk 1")
+    large.push(big_wire[c1..c2])
+    check("{large.next()! == none} {large.waiting()}", "true {c2}", "partial large chunk 2")
+    if large.capacity() <= RECORDS_KEEP_CAP {
+        panic("large partial record should have grown past {RECORDS_KEEP_CAP}, got {large.capacity()}")
+    }
+    large.push(big_wire[c2..])
+    let (bk, bb) = large.next()!!
+    check("{bk} {bb.len()} {bb == big_body} {large.waiting()} {large.capacity()}", "{DATA} {DATA_SPLIT} true 0 0", "large record drained and released")
+
+    // 3. Multi-record burst with partial tail: large record + half of a second large record +
+    //    rest of second record + trailing small PHASE record.
+    var multi = Records.new()
+    let body_a = patterned_bytes(65536, 3)
+    let body_b = patterned_bytes(40960, 11)
+    let wire_a = record(DATA, body_a)
+    let wire_b = record(DATA, body_b)
+    let wire_c = record(PHASE, [phase_byte(State.Play)])
+    let split_b: usize = 20000
+    var first_push = wire_a.copy()
+    first_push.extend(wire_b[..split_b])
+    multi.push(first_push)
+    let (ka, ba) = multi.next()!!
+    check("{ka} {ba == body_a} {multi.waiting()}", "{DATA} true {split_b}", "multi first record")
+    // Partial second record triggers compact() and keeps waiting bytes intact.
+    check("{multi.next()! == none} {multi.waiting()}", "true {split_b}", "multi partial second record")
+    var second_push = wire_b[split_b..]
+    second_push.extend(wire_c)
+    multi.push(second_push)
+    let (kb, bb2) = multi.next()!!
+    check("{kb} {bb2 == body_b} {multi.waiting()}", "{DATA} true {wire_c.len()}", "multi second record")
+    let (kc, bc) = multi.next()!!
+    check("{kc} {bc} {multi.waiting()} {multi.capacity()}", "{PHASE} [{phase_byte(State.Play)}] 0 0", "multi trailing small record drains and releases")
+
+    // 4. clear() releases an oversized partial buffer and allows clean reuse.
+    var cleared = Records.new()
+    cleared.push(big_wire[..100000])
+    if cleared.capacity() <= RECORDS_KEEP_CAP {
+        panic("expected capacity > {RECORDS_KEEP_CAP} before clear, got {cleared.capacity()}")
+    }
+    cleared.clear()
+    check("{cleared.waiting()} {cleared.capacity()}", "0 0", "clear releases buffer")
+    cleared.push(record(PHASE, [phase_byte(State.Configuration)]))
+    let (ck, cb) = cleared.next()!!
+    check("{ck} {cb} {cleared.waiting()}", "{PHASE} [{phase_byte(State.Configuration)}] 0", "reuse after clear")
+
+    // 5. Length bounds: 0 and MOST_RECORD + 1 fail, while exact MOST_RECORD header waits cleanly.
+    var zero = Records.new()
+    zero.push([0u8, 0, 0, 0, DATA])
+    match zero.next() {
+        err(_) => {},
+        _ => panic("zero-length record was accepted"),
+    }
+    var over = Records.new()
+    var over_hdr = List<u8>()
+    put_u32_be(mut over_hdr, u32.wrap(MOST_RECORD + 1))
+    over_hdr.push(DATA)
+    over.push(over_hdr)
+    match over.next() {
+        err(_) => {},
+        _ => panic("MOST_RECORD + 1 record was accepted"),
+    }
+    var exact = Records.new()
+    var exact_hdr = List<u8>()
+    put_u32_be(mut exact_hdr, u32.wrap(MOST_RECORD))
+    exact_hdr.push(DATA)
+    exact.push(exact_hdr)
+    check("{exact.next()! == none} {exact.waiting()}", "true 5", "exact MOST_RECORD header waits for body")
+    exact.clear()
+    check("{exact.waiting()} {exact.capacity()}", "0 0", "exact MOST_RECORD cleared")
+
+    // 6. Direct Net read via read_from drains a DATA_SPLIT record and releases its buffer.
+    let net = Net.new()!
+    let (side_a, fd_b) = net.pair()!
+    let side_b = net.adopt(fd_b)!
+    net.write(side_b, big_wire)
+    net.flush()
+    var streamed = Records.new()
+    var got_streamed: List<u8>? = none
+    var events = List<Event>()
+    let started = unsafe { Instant.now() }
+    while got_streamed == none and unsafe { Instant.now() }.nanos_since(started) / 1000000 < 5000 {
+        net.poll(5, mut events)
+        for e in events {
+            if e == Event.Received(side_a) {
+                _ = streamed.read_from(net, side_a)
+                if let ok(some((k, b))) = streamed.next() {
+                    check("{k}", "{DATA}", "read_from record kind")
+                    got_streamed = some(b)
+                }
+            }
+        }
+    }
+    let received = got_streamed ?? panic("read_from did not receive record in time")
+    check("{received == big_body} {streamed.waiting()} {streamed.capacity()}", "true 0 0", "read_from drained and released")
+    net.close(side_a)
+    net.close(side_b)
 }
 
 fn cipher_record(out_key: List<u8>, out_iv: List<u8>, in_key: List<u8>, in_iv: List<u8>) -> List<u8> {
@@ -437,6 +566,7 @@ fn through() {
 
 pub fn main() {
     records()
+    records_shrink()
     inbound()
     outbound()
     lines()
