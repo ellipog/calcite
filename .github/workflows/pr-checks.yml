@@ -24,7 +24,7 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Find changed Calx files
+      - name: Find changed files
         id: changed
         env:
           EVENT: ${{ github.event_name }}
@@ -35,81 +35,98 @@ jobs:
           if [ "$EVENT" = "pull_request" ] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             base="HEAD^1"
           elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            if git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"; then
+            if git rev-parse --verify --quiet "$PUSH_BEFORE^{tree}" >/dev/null 2>&1 \
+              || git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"; then
               base="$PUSH_BEFORE"
             fi
           fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+          need_fmt="false"
+          need_i18n="false"
+          if [ "$EVENT" = "push" ] || [ -z "$base" ]; then
+            need_i18n="true"
+          fi
+
           if [ -z "$base" ]; then
-            echo "No diff base available; skipping changed-file format check."
-            echo "has_files=false" >> "$GITHUB_OUTPUT"
+            echo "No diff base available; skipping changed-file format check and running full i18n parity check."
+            echo "need_fmt=false" >> "$GITHUB_OUTPUT"
+            echo "need_i18n=$need_i18n" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git diff --name-only --diff-filter=ACMR "$base" HEAD \
-            | grep -E '\.calx$' \
-            | grep -vE '^(plugins/samples/|docs/sketches/)' \
-            > "$RUNNER_TEMP/calx-files.txt" || true
+
+          : > "$RUNNER_TEMP/calx-files.txt"
+          : > "$RUNNER_TEMP/i18n-files.txt"
+          git -c core.quotepath=false diff --no-renames --name-status "$base" HEAD > "$RUNNER_TEMP/changed-status.txt"
+
+          while IFS=$'\t' read -r status p; do
+            [ -n "$p" ] || continue
+
+            if [ "$status" != "D" ] && [ -f "$p" ] && [ ! -L "$p" ]; then
+              case "$p" in
+                plugins/samples/*|docs/sketches/*) ;;
+                *.calx)
+                  printf '%s\n' "$p" >> "$RUNNER_TEMP/calx-files.txt"
+                  ;;
+              esac
+            fi
+
+            i18n_match="false"
+            case "$p" in
+              src/test/*.calx) ;;
+              src/*.calx|\
+              site/src/lib/i18n/config.ts|\
+              site/src/lib/i18n/settings-docs.ts|\
+              README.md|\
+              docs/i18n/*|\
+              tools/check_i18n.calx|\
+              tools/repo.calx|\
+              .github/workflows/pr-checks.yml)
+                i18n_match="true"
+                ;;
+              *.md)
+                if [ -f "docs/i18n/zh-CN/$p" ]; then
+                  i18n_match="true"
+                fi
+                ;;
+            esac
+            if [ "$i18n_match" = "true" ]; then
+              printf '%s\n' "$p" >> "$RUNNER_TEMP/i18n-files.txt"
+              need_i18n="true"
+            fi
+          done < "$RUNNER_TEMP/changed-status.txt"
+
           if [ -s "$RUNNER_TEMP/calx-files.txt" ]; then
             echo "Changed Calx files:"
             cat "$RUNNER_TEMP/calx-files.txt"
-            echo "has_files=true" >> "$GITHUB_OUTPUT"
+            need_fmt="true"
           else
             echo "No Calx files changed."
-            echo "has_files=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Put prebuilt Calx on PATH
-        if: steps.changed.outputs.has_files == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          release=$(gh api "repos/ellipog/calx/releases?per_page=20" --jq '
-            [ .[] | select((.tag_name | startswith("v")) and (.draft | not)) as $r
-              | ($r.tag_name | ltrimstr("v")) as $v
-              | select(($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz")) != null
-                   and ($r.assets | map(.name) | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null)
-              | $r.tag_name
-            ][0] // ""')
-          if [ -z "$release" ]; then
-            echo "::error::Could not find a published Calx Linux release."
-            exit 1
-          fi
-          version=${release#v}
-          dir="$RUNNER_TEMP/calx-release"
-          mkdir -p "$dir"
-          cd "$dir"
-          archive="calx-$version-linux-x64.tar.gz"
-          gh release download "$release" -R ellipog/calx -p "$archive" -p "$archive.sha256"
-          sha256sum -c "$archive.sha256"
-          tar -xzf "$archive"
-          echo "$dir/calx/bin" >> "$GITHUB_PATH"
-
-      - name: Check formatting
-        if: steps.changed.outputs.has_files == 'true'
-        run: |
-          set -euo pipefail
-          mapfile -t files < "$RUNNER_TEMP/calx-files.txt"
-          if ! calx fmt --check "${files[@]}"; then
-            echo "::error::Unformatted Calx files found. Run 'calx fmt' on the changed files."
-            exit 1
+          if [ "$need_i18n" = "true" ]; then
+            if [ -s "$RUNNER_TEMP/i18n-files.txt" ]; then
+              echo "i18n-relevant files changed:"
+              cat "$RUNNER_TEMP/i18n-files.txt"
+            else
+              echo "Running full i18n parity check on push."
+            fi
+          else
+            echo "No i18n-relevant files changed; skipping i18n parity check."
           fi
 
-  i18n:
-    name: i18n parity
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
+          echo "need_fmt=$need_fmt" >> "$GITHUB_OUTPUT"
+          echo "need_i18n=$need_i18n" >> "$GITHUB_OUTPUT"
 
       - name: Put LLVM and prebuilt Calx on PATH
+        id: calx
+        if: steps.changed.outputs.need_fmt == 'true' || steps.changed.outputs.need_i18n == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
+          for d in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -V); do
             if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
               llvm="$d"
             fi
@@ -138,23 +155,25 @@ jobs:
           tar -xzf "$archive"
           echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
-      - name: Check i18n parity
-        env:
-          EVENT: ${{ github.event_name }}
-          PUSH_BEFORE: ${{ github.event.before }}
+      - name: Check formatting
+        if: steps.changed.outputs.need_fmt == 'true'
         run: |
           set -euo pipefail
-          base=""
-          if [ "$EVENT" = "pull_request" ] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-            base="HEAD^1"
-          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            if git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"; then
-              base="$PUSH_BEFORE"
-            fi
+          mapfile -t files < "$RUNNER_TEMP/calx-files.txt"
+          if ! calx fmt --check "${files[@]}"; then
+            echo "::error::Unformatted Calx files found. Run 'calx fmt' on the changed files."
+            exit 1
           fi
+
+      - name: Check i18n parity
+        if: (success() || failure()) && steps.calx.outcome == 'success' && steps.changed.outputs.need_i18n == 'true'
+        env:
+          DIFF_BASE: ${{ steps.changed.outputs.base }}
+        run: |
+          set -euo pipefail
           args=(tools/check_i18n.calx --summary "$GITHUB_STEP_SUMMARY")
-          if [ -n "$base" ]; then
-            args+=(--base "$base")
+          if [ -n "$DIFF_BASE" ]; then
+            args+=(--base "$DIFF_BASE")
           fi
           calx "${args[@]}"
 

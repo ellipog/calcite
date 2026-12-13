@@ -54,7 +54,6 @@ import world.pos.{ChunkPos}
 import worldgen.beardifier.{Beardifier}
 import worldgen.blending.{BlendTables, Blender, BlendingData, Border, HEIGHT_CHUNKS, OldChunk, blender_of, calculate, new_sides}
 import worldgen.generator.{BLOCK_SHIFT, DecorateJob, FinishJob, GenSetup, GenTime, HEIGHT, Job, MIN_Y, Made, Parked, PlaceBack, PlaceJob, TerrainJob, Worker, blend_tables_of, rank_of, source_of, structure_state, structures_tag}
-import worldgen.facts.{Facts}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{Nearest, Reach, SavedLook, Wanted, reads_after}
 import worldgen.jigsaw.{ElementChecks}
@@ -162,7 +161,9 @@ fn z_of(n: i64) -> i32 {
 struct Node {
     missing: u32
     state: u8
+    refs_saved_while_out: bool = false
     dependents: List<i64>
+    starts_requested: bool = false
     asked: u64 = 0
 }
 
@@ -254,6 +255,7 @@ pub struct Scheduler {
     rings: Rings
     // The chunks finished by `take`, to be taken.
     finished: Deque<(i32, i32, Chunk, ChunkRest)>
+    pub unavailable: List<(i32, i32)> = []
     // The world's bottom and height.
     level_min: i32 = MIN_Y
     level_height: i32 = HEIGHT
@@ -290,8 +292,12 @@ pub struct Scheduler {
     permitted: Map<i64, bool> = Map<i64, bool>()
     held_back: List<i64> = List<i64>()
     /// The decorations taken in by asking, in the order they were, for the server to record for
-    /// a replay (CAL-903).
-    pub decorations: List<(i32, i32)> = List<(i32, i32)>()
+    /// a replay (CAL-903). For a save while the job was out, include whether the
+    /// returned references were kept. Requests can change right up to completion.
+    pub decorations: List<(i32, i32, bool?)> = List<(i32, i32, bool?)>()
+    /// Pre-save references a completed decoration kept but a dropped finish
+    /// or parking subsequently released, in scheduler order.
+    pub refs_dropped: List<(i32, i32)> = []
     /// The blocks each of `decorations` set whose points of interest changed, in its order, for
     /// the server to add or take out (CAL-960).
     pub decoration_pois: List<List<PoiChange>> = List<List<PoiChange>>()
@@ -560,6 +566,37 @@ impl Scheduler {
         self.drop_node(node(FINISH, x, z))
     }
 
+    // A failed terrain has no proto. Walk the actual waiters, including
+    // decoration ordering edges, before unwant removes those edges. Leave
+    // unrelated roots and already completed work alone.
+    fn unavailable_terrain(mut self, x: i32, z: i32) {
+        let failed = node(TERRAIN, x, z)
+        self.out -= 1
+        self.nodes[failed].state = WAITING
+        var pending: List<i64> = [failed]
+        var seen = Set<i64>()
+        var roots = List<i64>()
+        while let n = pending.pop() {
+            if seen.contains(n) { continue }
+            seen.insert(n)
+            if kind_of(n) == FINISH or (kind_of(n) == DECORATE and self.wants_decorated(x_of(n), z_of(n))) {
+                roots.push(n)
+            }
+            for next in self.nodes[n].dependents { pending.push(next) }
+        }
+        for root in roots {
+            let (cx, cz) = (x_of(root), z_of(root))
+            if kind_of(root) == FINISH {
+                self.unwant(cx, cz)
+            } else {
+                self.unwant_decorated(cx, cz)
+            }
+            self.unavailable.push((cx, cz))
+        }
+        // A withdrawal may have removed the last waiter while this job ran.
+        self.drop_node(failed)
+    }
+
     // Drops the node if nothing waits for it and it's waiting or ready; then each node it needed
     // has it waiting no more, and goes too if nothing else waits for it. A ready node dropped
     // stays in its queue, and `next` passes over it.
@@ -568,14 +605,18 @@ impl Scheduler {
             return
         }
         let state = self.nodes[n].state
-        if state == RUNNING or state == DONE or not self.nodes[n].dependents.is_empty() {
+        if state == RUNNING or state == DONE or self.nodes[n].starts_requested or not self.nodes[n].dependents.is_empty() {
+            return
+        }
+        // A level-34 read is a root too, not just a dependency of nearby finishes.
+        if kind_of(n) == DECORATE and self.wants_decorated(x_of(n), z_of(n)) {
             return
         }
         let deps = self.needs(n)
         _ = self.nodes.remove(n)
         without(mut self.held_back, n)
         if kind_of(n) == FINISH {
-            _ = self.refs.remove(chunk_key(x_of(n), z_of(n)))
+            _ = self.release_refs(x_of(n), z_of(n))
         }
         if kind_of(n) == STARTS {
             for k in 0..self.search_waiting.len() {
@@ -642,7 +683,7 @@ impl Scheduler {
             }
             let n = node(DECORATE, x, z)
             let decorated = seed == SAVED_DECORATED or (self.nodes.contains(n) and self.nodes[n].state == DONE)
-            let refs = self.refs.remove(k) ?? self.made_refs(x, z)
+            let refs = self.release_refs(x, z) ?? self.made_refs(x, z)
             let tag = if let sh = self.starts.chunks.find(k) { structures_tag(self.structures, refs, sh.value, x, z) } else { structures_tag(self.structures, refs, List<Start>(), x, z) }
             self.starts_to_park.remove(k)
             self.resolve_changed_saved(k)
@@ -669,7 +710,11 @@ impl Scheduler {
     /// Asks for the starts of the chunk x, z, as vanilla's `getChunk` at `STRUCTURE_STARTS` makes
     /// them (CAL-526): its block's, with a look at what's saved of each of its chunks.
     pub fn want_starts(mut self, x: i32, z: i32) {
-        _ = self.need(node(STARTS, x >> BLOCK_SHIFT, z >> BLOCK_SHIFT))
+        // Proto reads wait outside the graph. Withdrawing the last terrain
+        // dependent must not strand a synchronous or asynchronous starts read.
+        let n = node(STARTS, x >> BLOCK_SHIFT, z >> BLOCK_SHIFT)
+        _ = self.need(n)
+        self.nodes[n].starts_requested = true
     }
 
     /// The starts of the chunk x, z, its `structures` compound as it's saved at
@@ -1325,7 +1370,7 @@ impl Scheduler {
     }
 
     /// Takes in what a job made. A finished chunk is kept to be taken with `take_finished`.
-    pub fn take(mut self, made: own Made) {
+    pub fn take(mut self, made: own Made, recorded_refs: (i64, bool)? = none) {
         match made {
             Made.Ring(set, index, cx, cz, problems) => {
                 for i in 0..self.rings.sets.len() {
@@ -1411,6 +1456,7 @@ impl Scheduler {
                 self.noted(problems)
                 self.done(node(BIOMES, bx, bz))
             },
+            Made.Unavailable(x, z) => self.unavailable_terrain(x, z),
             Made.Terrain(x, z, terrain, problems) => {
                 // One a scheduler this one was started again from parked, read back from what was
                 // saved, has its block entities back as they were, made real or not, and what was
@@ -1437,8 +1483,13 @@ impl Scheduler {
             Made.Decorated(job, problems) => {
                 let DecorateJob { x: x, z: z, chunks: chunks, starts: starts, refs: refs, pois: pois, sets: sets, block_entities: changed_data, changed_mask: changed_mask, .. } = job
                 // Its references, which its finishing saves, if it's to be finished (D288).
-                if self.nodes.contains(node(FINISH, x, z)) or self.init_wanted.contains(chunk_key(x, z)) {
-                    self.refs.insert(chunk_key(x, z), refs)
+                let key = chunk_key(x, z)
+                var keep = self.nodes.contains(node(FINISH, x, z)) or self.init_wanted.contains(key)
+                if let (target, retained) = recorded_refs {
+                    if target == key { keep = retained }
+                }
+                if keep {
+                    self.refs.insert(key, refs)
                 }
                 var rest = chunks
                 for dz in -1..2 {
@@ -1449,7 +1500,8 @@ impl Scheduler {
                 self.merge(x, z, starts)
                 self.noted(problems)
                 if self.by_asking {
-                    self.decorations.push((x, z))
+                    let saved = self.nodes[node(DECORATE, x, z)].refs_saved_while_out
+                    self.decorations.push((x, z, if saved { some(keep) } else { none }))
                     self.decoration_pois.push(pois)
                     self.decoration_sets.push(sets)
                     self.decoration_data.push(changed_data)
@@ -1698,16 +1750,21 @@ impl Scheduler {
         }
         if kind == DECORATE {
             var chunks = List<RegionChunk>()
+            var biomes = List<Shared<List<i32>>>()
+            biomes.reserve(9)
             for dz in -1..2 {
                 for dx in -1..2 {
                     // Each is there: its terrain is done, and nothing else has it out, as every
                     // decoration it's in is 2 or less from this one.
-                    let c = self.protos.remove(chunk_key(x + dx, z + dz)) else panic("chunk {x + dx}, {z + dz} has no terrain to decorate with")
+                    let key = chunk_key(x + dx, z + dz)
+                    let c = self.protos.remove(key) else panic("chunk {x + dx}, {z + dz} has no terrain to decorate with")
+                    biomes.push(c.filled.provider_biomes.copy() ?? self.biomes[key].copy())
                     chunks.push(c)
                 }
             }
-            // Its terrain is made, and only its decoration reads its references after.
-            let refs = self.refs.remove(chunk_key(x, z)) ?? self.refs_of(x, z)
+            // After renewal there may be no cached order. Rebuild it for the job alone:
+            // only a decoration that keeps its references can later release them.
+            let refs = self.refs.remove(chunk_key(x, z)) ?? self.made_refs(x, z)
             var starts = StartMap.new()
             for r in refs {
                 for key in r.chunks.values() {
@@ -1719,7 +1776,7 @@ impl Scheduler {
             let border = self.border_at(x, z)
             let (below_zero, _) = self.retros.get(chunk_key(x, z)) ?? (false, false)
             self.decorated = true
-            return Job.Decorate(DecorateJob { x: x, z: z, chunks: chunks, biomes: self.around(x, z), refs: refs, starts: starts, time: self.time.copy(), border: border, below_zero: below_zero })
+            return Job.Decorate(DecorateJob { x: x, z: z, chunks: chunks, biomes: biomes, refs: refs, starts: starts, time: self.time.copy(), border: border, below_zero: below_zero })
         }
         // Finishing: everything 1 or less from it is decorated, so nothing reads its terrain
         // again, nor its biomes, but for the terrain of a full chunk beside it, never decorated
@@ -1994,6 +2051,17 @@ impl Scheduler {
         return made
     }
 
+    // Only an actual removal can undo a decoration's recorded retention.
+    // Finishing consumes the same cache but never needs it again.
+    fn release_refs(mut self, x: i32, z: i32) -> List<Refs>? {
+        let cached = self.refs.remove(chunk_key(x, z)) else return none
+        let d = node(DECORATE, x, z)
+        if self.by_asking and self.nodes.contains(d) and self.nodes[d].refs_saved_while_out and self.nodes[d].state == DONE {
+            self.refs_dropped.push((x, z))
+        }
+        return some(cached)
+    }
+
     // The chunk's references made, `create_references`, then read back from its save as many
     // times as it was saved with them, `refs_saved` (CAL-1326).
     fn made_refs(self, x: i32, z: i32) -> List<Refs> {
@@ -2042,6 +2110,9 @@ impl Scheduler {
     /// this thread took it in, so a replay's reads it back at that point, `refs_saved_at`.
     pub fn refs_saved_staged(mut self, x: i32, z: i32) -> u8 {
         let stage = self.refs_stage(x, z)
+        if stage == REFS_DECORATING {
+            self.nodes[node(DECORATE, x, z)].refs_saved_while_out = true
+        }
         self.refs_saved(x, z)
         return stage
     }
@@ -2326,7 +2397,7 @@ pub fn scheduler_for(zip: Data, setup: GenSetup) -> Scheduler ! String {
     let searches = state.ring_searches(structures)
     var s = Scheduler.new(structures, searches)
     s.set_level((setup.min_y, setup.height))
-    let facts = try Facts.new(setup.blocks, setup.fluids, setup.table.copy())
+    let facts = try setup.block_facts()
     s.set_blend_tables(blend_tables_of(facts))
     var retained = List<i32>()
     for name in ["minecraft:lush_caves", "minecraft:dripstone_caves", "minecraft:deep_dark", "minecraft:sulfur_caves", "minecraft:ice_caves"] {
@@ -2400,7 +2471,18 @@ impl Generator {
     /// `Scheduler.peeked_old` takes them (CAL-271, CAL-502). The starts are read now, as the
     /// recording's generator read them as it looked, and what reading them logged is given back,
     /// for the replay to log where the recording's server logged it (CAL-1262).
-    pub fn give_with(mut self, x: i32, z: i32, saved: own Saved, starts: own Tag?, old: own OldChunk?, refs: own Tag?) -> List<Entry> {
+    pub fn give_with(mut self, x: i32, z: i32, saved: own Saved, starts: own Tag?, old: own OldChunk?, refs: own Tag?, taped: bool = false) -> List<Entry> {
+        // An unused provider result can be parked after a neighbour already peeked here.
+        // The next look then supplies its saved terrain instead of a provider record.
+        let key = chunk_key(x, z)
+        if taped and self.s.seeds.get(key) == some(SAVED_NOTHING) and not self.s.nodes.contains(node(TERRAIN, x, z)) {
+            if let Saved.Terrain(data) = saved {
+                self.s.saved.insert(key, data)
+                self.s.seeds.insert(key, SAVED_TERRAIN)
+                self.s.own_terrain.insert(key, true)
+                return []
+            }
+        }
         self.given.insert(chunk_key(x, z), saved)
         self.s.saved_refs(x, z, refs)
         var lines = List<Entry>()
@@ -2436,6 +2518,12 @@ impl Generator {
     /// finishing as far as `stage`, `Scheduler.refs_saved_at` (CAL-1357).
     pub fn refs_saved_at(mut self, x: i32, z: i32, stage: u8) {
         self.s.refs_saved_at(x, z, stage)
+    }
+
+    /// Discard just the retained order. The saved references and read-back
+    /// count still determine the next snapshot or finish.
+    pub fn refs_dropped(mut self, x: i32, z: i32) -> bool {
+        return self.s.is_decorated(x, z) and self.s.refs.remove(chunk_key(x, z)) != none
     }
 
     /// The block states' table the chunks are made with.
@@ -2582,6 +2670,26 @@ impl Generator {
     /// now is done here too, in its order, for a replay.
     pub fn decorated(mut self, x: i32, z: i32) -> Parked ! Thrown {
         self.s.want_decorated(x, z, true)
+        try self.run_decorations(x, z)
+        let p = self.s.snapshot_of(x, z) else fail Thrown { exception: "IllegalStateException", message: "chunk {x}, {z} has no terrain to hand back" }
+        return p
+    }
+
+    /// A taped decoration consumes its terrain now, even if the request is later withdrawn
+    /// and no finished chunk ever arrives. Do not request a level-34 snapshot.
+    pub fn replay_decoration(mut self, x: i32, z: i32, kept_refs: bool? = none) ! Thrown {
+        self.script(x, z)
+        // Only a direct request at completion kept the job's pre-save order.
+        // Older tapes didn't say which, and assumed a direct request for a stage-1 read.
+        let key = chunk_key(x, z)
+        var keep = kept_refs
+        if keep == none and self.s.refs_due.contains(key) and self.s.refs_due[key].contains(REFS_DECORATING) {
+            keep = some(true)
+        }
+        try self.run_decorations(x, z, if let retained = keep { some((key, retained)) } else { none })
+    }
+
+    fn run_decorations(mut self, x: i32, z: i32, recorded_refs: (i64, bool)? = none) ! Thrown {
         loop {
             if let at = self.s.next_peek() {
                 let (px, pz) = at
@@ -2594,7 +2702,7 @@ impl Generator {
                 continue
             }
             if let job = self.s.next() {
-                self.s.take(self.worker.run(job))
+                self.s.take(self.worker.run(job), recorded_refs)
                 continue
             }
             if let d = self.scripted.pop_first() {
@@ -2616,8 +2724,6 @@ impl Generator {
             self.problems.push(p.copy())
         }
         self.s.problems.clear()
-        let p = self.s.snapshot_of(x, z) else fail Thrown { exception: "IllegalStateException", message: "chunk {x}, {z} has no terrain to hand back" }
-        return p
     }
 
     /// The chunk at `x`, `z` finished, as the server's chunk, with the rest of what it saves.
