@@ -12,9 +12,10 @@ import plugin.service_host.{ServiceHost, World}
 import plugin.services.{Finder, Place, Target}
 import plugin.storage.{Owner}
 import protocol.ids.{DATA_VERSION}
+import server.link.{Link}
 import server.log.{Entry}
 import server.saving.{Save, Saving}
-import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
 import std.nbt.{NbtFile, Tag as StdTag, encode_any}
 import std.net.{Net}
 import storage.players.{PlayerFiles}
@@ -173,6 +174,67 @@ fn crash(root: String, baseline: List<u8>, journal: List<u8>, tick: i32) {
     h.stop()
 }
 
+fn journal_only(root: String, baseline: List<u8>) {
+    let world = "{root}/world"
+    let folder = "{root}/rescue/world"
+    make_dir_all(world.copy())!
+    write("{world}/level.dat", baseline.copy())!
+    var h = host(root)
+    let net = Net.new()!
+    var saving = Saving.start(PlayerFiles { folder: "{world}/players/data" }, world.copy(), net.waker()!)
+    saving.open_journal(JournalSetup { folder: folder.copy(), level: "world", max_bytes: 1 << 30, id: "0042", started_ms: 1, prefix: "journal" })
+    let ctx = h.begin("homes", SCOPE_REGION, some(7), false, [])
+    assert(h.data_write(ctx, DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "Count", record(55)) == STATUS_OK)
+    assert(h.data_write(ctx, DATA_OWNER_PLAYER, player(), LIFETIME_SAVED, "Homes", record(56)) == STATUS_OK)
+    _ = h.end(ctx)
+    var saves: List<Save> = [Save.Level(level(55))]
+    h.journal(mut saves)
+    assert(saves.len() == 1, "a physical journal snapshot must not settle pending regional writes")
+    h.commit_writes()
+    h.journal(mut saves)
+    assert(saves.len() == 3 and h.store.changed())
+    saving.snapshot(55, saves)
+    wait_for_saves(mut saving)
+    assert(not exists("{root}/plugins-data/homes/global.dat"))
+    let files = journal_files(folder, "journal")
+    crash("{root}/recovered", baseline, read(files[0].1.copy())!, 55)
+    saving.tick = 55
+    h.flush(mut saving)
+    wait_for_saves(mut saving)
+    assert(exists("{root}/plugins-data/homes/global.dat") and not h.store.changed())
+    h.stop()
+}
+
+fn replay_inputs(root: String, tape: mut Link) {
+    var h = ServiceHost.new(root.copy(), "{root}/plugins", 7, tape.replaying(), TestWorld {})
+    assert(h.add_with_inputs("homes", "{root}/plugins/homes", CAPS_GRANTED, mut tape) == none)
+    assert(h.joined_with_inputs(Owner.Player(uuid()), mut tape).is_empty())
+    let ctx = h.begin("homes", SCOPE_GLOBAL, none, true, [])
+    var config = String()
+    assert(h.config_read(ctx, mut config) == STATUS_OK and config == "n = 7\n")
+    assert(h.config_write_default(ctx, "n = 0\nextra = true\n") == STATUS_OK)
+    var out = List<u8>()
+    assert(h.data_read(ctx, DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, "Count", mut out) > 0 and out == record(40))
+    assert(h.data_read(ctx, DATA_OWNER_PLAYER, player(), LIFETIME_SAVED, "Homes", mut out) > 0 and out == record(41))
+    _ = h.end(ctx)
+    h.stop()
+}
+
+fn changed_disk(root: String) {
+    let folder = "{root}/plugins/homes"
+    make_dir_all(folder.copy())!
+    write_text("{folder}/config.toml", "n = 7\n")!
+    var link = Link.record(Net.new()!)
+    replay_inputs(root, mut link)
+    let files = ["{folder}/config.toml", "{root}/plugins-data/homes/global.dat", "{root}/plugins-data/homes/players/{STEVE}.dat"]
+    for file in files { write_text(file.copy(), "changed")! }
+    var replay = Link.replay(link.take_log())!
+    replay_inputs(root, mut replay)
+    replay.finish()
+    assert(replay.report().same(), replay.report().to_string())
+    for file in files { assert(read(file.copy())! == "changed".to_bytes()) }
+}
+
 pub fn main() {
     let dir = temp_dir()!
     let baseline = level_file(0)
@@ -187,6 +249,8 @@ pub fn main() {
     }
     crash("{dir}/intact", baseline, journal, 40)
     crash("{dir}/torn", baseline, journal[..journal.len() - 1].copy(), 20)
+    journal_only("{dir}/snapshot", baseline)
+    changed_disk("{dir}/original")
     remove_dir_all(dir)!
     println("ok")
 }
