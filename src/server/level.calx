@@ -1935,6 +1935,10 @@ pub struct Level {
     /// Whether `spawn_wardens` is on, as the network sets it (CAL-275).
     pub spawn_wardens: bool = true
     pub dropped: List<Dropped> = List<Dropped>()
+    // A mining view has no generator or map allocator. A search needs the live
+    // structure index, so its result cannot be offered to a callback.
+    mining_view: bool = false
+    pub mining_search: bool = false
     /// The starts maps claimed in this run, each its chunk x, z and its structure's ID,
     /// `StructureCheck.incrementReference` (CAL-449), and those a chunk let go of this run had
     /// saved with a reference, as `StructureCheck` keeps what it read of them (CAL-451).
@@ -2249,6 +2253,68 @@ impl Level {
         let fetched_starts_rx = Receiver<(ChunkPos, Tag?)>()
         let fetched_starts_tx = fetched_starts_rx.sender()
         return Level { dm: dm, asked_chunks: ChunkReads.new(), random_slot: [TapedRandom.new(0)], fetched_starts_rx: fetched_starts_rx, fetched_starts_tx: fetched_starts_tx }
+    }
+
+    // Only the columns a synchronous break reads are needed. Saved bodies keep
+    // their shared chunks; mutable chunks and container tags are private. No
+    // lighting, IO, generator or player queues are connected to this level.
+    pub fn mining_level(self, keys: List<i64>) -> Level {
+        var v = Level.new(2, 2)
+        v.mining_view = true
+        v.opened = true
+        v.min_section = self.min_section
+        v.sections = self.sections
+        v.columns.sections = self.columns.sections
+        v.columns.flat = self.columns.flat.copy()
+        v.table = self.table.copy()
+        v.env = self.env.copy()
+        v.place = self.place.copy()
+        v.game_time = self.game_time
+        v.sea = self.sea
+        v.has_sky = self.has_sky
+        v.fast_lava = self.fast_lava
+        v.the_end = self.the_end
+        v.flat_light = self.flat_light.copy()
+        v.climate = self.climate.copy()
+        v.loot = self.loot.copy()
+        v.loot_loan = self.loot_loan.copy()
+        v.shared_items = self.shared_items.copy()
+        v.recipes = self.recipes.copy()
+        v.world_seed = self.world_seed
+        v.block_drops = self.block_drops
+        v.sequences = self.sequences.copy()
+        v.random_slot = self.random_slot.copy()
+        v.motions = self.motions.copy()
+        v.container_openers = self.container_openers.copy()
+        for k in keys {
+            if not self.full(unpacked(k)) { continue }
+            let column = self.columns.slots.find(k) else continue
+            v.full_chunks.insert(k)
+            v.columns.put(k, column.copy())
+            if let idx = self.columns.live_idx.get(k) {
+                v.columns.put_live(k, self.columns.live_chunks[idx].copy())
+            }
+            var tags = self.columns.rest_map(k)
+            if let current = self.columns.block_entities.find(k) {
+                tags.clear()
+                for (pos, tag) in current { tags.insert(pos, self.columns.current_tag(pos, tag)) }
+            }
+            v.columns.block_entities.insert(k, tags)
+            if let pending = self.columns.pending.find(k) { v.columns.pending.insert(k, pending.copy()) }
+            if let light = self.light_data.find(k) { v.light_data.insert(k, light.copy()) }
+        }
+        return v
+    }
+
+    // A cascade can cross a chunk boundary. Retry from the same initial random
+    // state with the missing columns rather than treating their blocks as air.
+    pub fn mining_reads(self, view: Level, keys: mut List<i64>) -> bool {
+        let before = keys.len()
+        for i in 0..view.asked_chunks.pending() {
+            let (k, _) = view.asked_chunks.pending_at(i)
+            if not keys.contains(k) and self.full(unpacked(k)) { keys.push(k) }
+        }
+        return keys.len() != before
     }
 
     pub fn mob_terrain(mut self, previous: own Shared<MobTerrain>?) -> Shared<MobTerrain> {
@@ -7639,6 +7705,26 @@ impl Level {
             out.push((drop, self.dropped_heard.pop()!))
         }
         return out
+    }
+
+    // Remove only the edited reward kinds from this phase. Non-rewards (e.g.
+    // silverfish), earlier drops and the ordering of level events stay intact.
+    pub fn omit_mining_rewards(mut self, first: usize, items: bool, xp: bool) {
+        var keep = List<(Dropped, usize)>()
+        while self.dropped.len() > first {
+            let drop = self.dropped.pop()!
+            let before = self.dropped_heard.pop()!
+            let omit = match drop {
+                Dropped.Item(_, _, _, _) | Dropped.Spilled(_, _, _, _, _, _, _) | Dropped.Popped(_, _, _, _, _, _, _) | Dropped.Fresh(_, _, _, _) | Dropped.Lasting(_, _, _, _) => items,
+                Dropped.Orb(_, _, _, _, _) => xp,
+                _ => false,
+            }
+            if not omit { keep.push((drop, before)) }
+        }
+        while let (drop, before) = keep.pop() {
+            self.dropped.push(drop)
+            self.dropped_heard.push(before)
+        }
     }
 
     /// `take_placed_entities`, with how much of what's heard, as `take_heard` would take it now,
@@ -17939,6 +18025,10 @@ impl DropLevel for Level {
     // then the search passes over the starts already referenced and claims what it finds,
     // `claim_start` (CAL-449).
     fn explore(mut self, f: Facts, ask: ExploreAsk) -> Explored? {
+        if self.mining_view {
+            self.mining_search = true
+            return none
+        }
         let held = self.map_loan.take() else return none
         var loan = held
         let wanted = if not ask.listed.is_empty() { Wanted.Many(ask.listed.copy()) } else if ask.destination.starts_with("#") { Wanted.Tag(ask.destination[1..].copy()) } else { Wanted.One(ask.destination.copy()) }

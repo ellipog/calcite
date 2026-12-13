@@ -31,6 +31,29 @@ pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Int(state) = e.fields["state"] else fail AbiError { code: -1 }
     let Tag.List(drops) = e.fields["drops"] else fail AbiError { code: -1 }
     let Tag.Int(xp) = e.fields["xp"] else fail AbiError { code: -1 }
+    if pos[2] == -2 {
+        var ids = String()
+        for drop in drops {
+            let Tag.Compound(item) = drop else fail AbiError { code: -1 }
+            let Tag.String(id) = item["id"] else fail AbiError { code: -1 }
+            ids.push_str(" {id}")
+        }
+        try ctx.log(LOG_LEVEL_INFO, "loot {xp}{ids}")
+        if pos[0] == 0 {
+            try Event.cancel(ctx, true)
+        } else if pos[0] == 1 or pos[0] == -2 {
+            var item = LinkedMap<String, Tag>()
+            item.insert("id", Tag.String("minecraft:emerald"))
+            item.insert("count", Tag.Int(2))
+            try ctx.event_set_field("drops", to_bytes(Tag.List([Tag.Compound(item)])))
+            try ctx.event_set_field("xp", to_bytes(Tag.Int(7)))
+            if pos[0] == -2 {
+                try Event.cancel(ctx, true)
+                fail AbiError { code: -1 }
+            }
+        }
+        return
+    }
     try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} {pos[0]} {pos[1]} {pos[2]} {state} {drops.len()} {xp}")
     if pos[0] == 0 {
         try Event.cancel(ctx, true)
@@ -57,15 +80,140 @@ fn notices(rig: mut Rig) -> List<String> {
     if let driver = mut rig.server.driver {
         for n in driver.host.take_notices() {
             if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+            if let Notice.Faulted(f) = n { lines.push("fault {f.plugin}") }
         }
     }
     return lines
 }
 
-fn dig(rig: mut Rig, client: usize, x: i32, action: i32, sequence: i32) {
-    let pos = BlockPos { x: x, y: -60, z: 2 }
+fn dig(rig: mut Rig, client: usize, x: i32, action: i32, sequence: i32, z: i32 = 2) {
+    let pos = BlockPos { x: x, y: -60, z: z }
     rig.send(client, packet(ServerboundPlayerAction { action: action, pos: pos, direction: 2u8, sequence: sequence }, State.Play))
     rig.tick()
+}
+
+fn remove_rewards(rig: mut Rig) {
+    rig.console("kill @e[type=minecraft:item]")
+    rig.console("kill @e[type=minecraft:experience_orb]")
+    rig.tick()
+}
+
+// Diamond ore splits at most twice into each denomination. An orb can
+// represent both shares if their merge picks matched.
+fn ore_xp(rig: mut Rig) -> i32 {
+    var total = 0
+    for value in [1, 3, 7] {
+        for count in 1..3 {
+            let reply = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb,nbt=\{Value:{value}s,Count:{count}\}]")
+            if reply.contains("Test passed") {
+                let idx = reply.find(": ") ?? panic(reply)
+                total += value * count * (i32.parse(reply[idx + 2..]) ?? panic(reply))
+            }
+        }
+    }
+    return total
+}
+
+fn ore(rig: mut Rig, x: i32, seq: i32) -> List<String> {
+    rig.console("setblock {x} -60 -2 minecraft:diamond_ore")
+    rig.tick()
+    _ = notices(mut rig)
+    dig(mut rig, 0, x, START_DESTROY_BLOCK, seq, -2)
+    rig.tick_n(4)
+    dig(mut rig, 0, x, STOP_DESTROY_BLOCK, seq + 1, -2)
+    return notices(mut rig)
+}
+
+fn ores(rig: mut Rig) {
+    remove_rewards(mut rig)
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments=\{\"minecraft:efficiency\":5\}]")
+    let refused = ore(mut rig, 0, 10)
+    assert(refused.len() == 2 and refused[0].ends_with(" minecraft:diamond") and refused[1].starts_with("true 1 "), "{refused}")
+    assert(answer(mut rig, "execute if block 0 -60 -2 minecraft:diamond_ore").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:experience_orb]").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:item]").contains("Test passed"))
+    let original = ore(mut rig, -1, 12)
+    var matched = false
+    for amount in 3..8 {
+        if original == ["loot {amount} minecraft:diamond", "false 1 {amount}"] {
+            matched = true
+            assert(ore_xp(mut rig) == amount, "observed XP must match emitted XP: {original}")
+        }
+    }
+    assert(matched, "ore: {original}")
+    remove_rewards(mut rig)
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments=\{\"minecraft:efficiency\":5,\"minecraft:silk_touch\":1\}]")
+    let silk = ore(mut rig, -1, 14)
+    assert(silk == ["loot 0 minecraft:diamond_ore", "false 1 0"], "{silk}")
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:experience_orb]").contains("Test passed"))
+    assert(answer(mut rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond_ore\"\}\}]").contains("Test passed"))
+    remove_rewards(mut rig)
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe[minecraft:enchantments=\{\"minecraft:efficiency\":5\}]")
+    let edited = ore(mut rig, 1, 16)
+    assert(edited.len() == 2 and edited[1] == "false 1 7", "{edited}")
+    let orbs = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb]")
+    assert(orbs.contains("Test passed") and orbs.contains("1"), "{orbs}")
+    assert(answer(mut rig, "execute if entity @e[type=minecraft:experience_orb,nbt=\{Value:7s\}]").contains("Test passed"))
+    assert(answer(mut rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:emerald\",count:2\}\}]").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:diamond\"\}\}]").contains("Test passed"))
+}
+
+fn plants(rig: mut Rig) {
+    remove_rewards(mut rig)
+    rig.console("clear Steve")
+    for x in -1..1 {
+        rig.console("setblock {x} -60 -2 minecraft:sunflower[half=lower]")
+        rig.console("setblock {x} -59 -2 minecraft:sunflower[half=upper]")
+    }
+    rig.tick()
+    _ = notices(mut rig)
+    dig(mut rig, 0, 0, START_DESTROY_BLOCK, 18, -2)
+    let cancelled = notices(mut rig)
+    assert(cancelled == ["loot 0 minecraft:sunflower", "true 1 0"], "{cancelled}")
+    assert(answer(mut rig, "execute if block 0 -60 -2 minecraft:sunflower[half=lower]").contains("Test passed"))
+    assert(answer(mut rig, "execute if block 0 -59 -2 minecraft:sunflower[half=upper]").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:item]").contains("Test passed"))
+    dig(mut rig, 0, -1, START_DESTROY_BLOCK, 19, -2)
+    let allowed = notices(mut rig)
+    assert(allowed == ["loot 0 minecraft:sunflower", "false 1 0"], "{allowed}")
+    assert(answer(mut rig, "execute if block -1 -59 -2 minecraft:air").contains("Test passed"))
+    let count = answer(mut rig, "execute if entity @e[type=minecraft:item]")
+    assert(count.ends_with("1"), "{count}")
+    rig.console("setblock 0 -60 -2 minecraft:air")
+}
+
+fn containers(rig: mut Rig) {
+    remove_rewards(mut rig)
+    rig.console("gamemode creative Steve")
+    rig.console("setblock 0 -60 -2 minecraft:chest\{Items:[\{Slot:0b,id:\"minecraft:apple\",count:2\}]\}")
+    rig.console("setblock 0 -59 -2 minecraft:torch")
+    rig.tick()
+    _ = notices(mut rig)
+    dig(mut rig, 0, 0, START_DESTROY_BLOCK, 20, -2)
+    let kept = notices(mut rig)
+    assert(kept == ["loot 0 minecraft:apple minecraft:torch", "true 2 0"], "{kept}")
+    assert(answer(mut rig, "execute if block 0 -59 -2 minecraft:torch").contains("Test passed"))
+    assert(answer(mut rig, "execute if items block 0 -60 -2 container.0 minecraft:apple").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:item]").contains("Test passed"))
+    rig.console("setblock 0 -59 -2 minecraft:air")
+    rig.console("setblock 0 -60 -2 minecraft:air")
+    remove_rewards(mut rig)
+    let chest = "minecraft:chest\{LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:42L\}"
+    rig.console("setblock 0 -60 -2 {chest}")
+    rig.tick()
+    dig(mut rig, 0, 0, START_DESTROY_BLOCK, 21, -2)
+    let unopened = notices(mut rig)
+    assert(unopened.len() == 2 and unopened[0].contains("minecraft:"), "{unopened}")
+    assert(answer(mut rig, "execute if data block 0 -60 -2 LootTable").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:item]").contains("Test passed"))
+    rig.console("setblock -2 -60 -2 {chest}")
+    rig.tick()
+    dig(mut rig, 0, -2, START_DESTROY_BLOCK, 22, -2)
+    let fault = notices(mut rig)
+    assert(fault.contains("fault miner") and fault[fault.len() - 1] == unopened[1].replace("true", "false"), "fault: {fault}, unopened: {unopened}")
+    assert(answer(mut rig, "execute if block -2 -60 -2 minecraft:air").contains("Test passed"))
+    assert(answer(mut rig, "execute if entity @e[type=minecraft:item]").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:experience_orb]").contains("Test passed"))
 }
 
 fn parity(rig: mut Rig, listening: bool) -> String {
@@ -85,14 +233,32 @@ fn parity(rig: mut Rig, listening: bool) -> String {
     // A cancelled instant mine should consume no durability or drop draws.
     if listening { dig(mut rig, client, 0, START_DESTROY_BLOCK, 1) } else { rig.tick() }
     dig(mut rig, client, 2, START_DESTROY_BLOCK, 2)
-    let tape = rig.server.take_tape(false)
     let lines = notices(mut rig)
     assert(lines.len() == (if listening { 4usize } else { 0usize }), "{lines}")
     assert(answer(mut rig, "execute if block 2 -60 2 minecraft:air").contains("Test passed"))
     let items = answer(mut rig, "execute if entity @e[type=minecraft:item]")
     assert(items.contains("Test passed") and items.contains("1"), "{items}")
+    remove_rewards(mut rig)
+    let ore_lines = ore(mut rig, -1, 3)
+    if listening { assert(ore_lines.len() == 2 and ore_lines[0].ends_with(" minecraft:diamond"), "{ore_lines}") }
+    let xp = ore_xp(mut rig)
+    assert(xp >= 3 and xp <= 7, "{xp}")
+    if listening { assert(ore_lines[0] == "loot {xp} minecraft:diamond", "{ore_lines}") }
+    remove_rewards(mut rig)
+    rig.console("gamemode creative Steve")
+    rig.console("setblock -1 -60 -2 minecraft:chest\{LootTable:\"minecraft:chests/abandoned_mineshaft\",LootTableSeed:42L\}")
+    rig.tick()
+    dig(mut rig, client, -1, START_DESTROY_BLOCK, 5, -2)
+    let spilled = answer(mut rig, "execute if entity @e[type=minecraft:item]")
+    let report = notices(mut rig)
+    if listening {
+        assert(report.len() == 2 and report[0].contains("minecraft:"), "{report}")
+        let count = report[0].split(" ").len() - 2
+        assert(spilled.ends_with("{count}"), "spawned {spilled}, projected {report}")
+    }
+    let tape = rig.server.take_tape(false)
     assert(not tape.is_empty())
-    return tape
+    return "{xp}\n{spilled}\n{tape}"
 }
 
 fn exercise(dir: String) {
@@ -150,6 +316,9 @@ fn exercise(dir: String) {
     let orbs = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb]")
     assert(orbs.contains("Test passed") and orbs.contains("1"), "{orbs}")
     assert(answer(mut rig, "execute unless items entity Steve weapon.mainhand minecraft:wooden_pickaxe").contains("Test passed"))
+    ores(mut rig)
+    plants(mut rig)
+    containers(mut rig)
     stopped(mut rig)
 }
 
