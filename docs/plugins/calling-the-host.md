@@ -62,7 +62,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Ticks since the world was created, vanilla's game time. | `unsupported` on worldgen workers. |
 | `server_now_millis` | Milliseconds since the Unix epoch, read once at the start of the tick and recorded, so every caller in the tick sees the same time. Not in worldgen. | |
 | `server_players` | A `PlayerInfo` for each online player as of the start of the tick, in a fixed order. Not in worldgen. | `wrong_phase` where the host has no player directory, such as during the load. |
-| `server_broadcast` | Sends a system message to every online player, or to every one with a permission. | |
+| `server_broadcast` | Sends a system message to every online player, or to every one with a permission. Only in the region and global scopes. | |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4`. | |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |

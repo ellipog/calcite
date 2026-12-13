@@ -42,7 +42,7 @@ A plugin gets the `worldgen` feature, and its claim works, when all of these hol
 - It's listed in `trusted-source-plugins` and not in `trusted-plugins`. A plugin in `trusted-plugins` doesn't get it, even one compiled from source, and neither do prebuilt libraries or WASM plugins.
 - The server isn't recording inputs or replaying a recording.
 
-Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration that calls `provider_claim` only when `has_feature(FEATURE_WORLDGEN)` is true. The SDK's attributes don't do that yet; the simplest way is to put the provider in a plugin of its own.
+Without the feature `provider_claim` fails with `unsupported` and the plugin doesn't load. `@override` makes its claim while the plugin loads, whether the feature is there or not, so a provider that should be optional needs its own registration. One way is a plugin of its own for the provider. Another keeps one plugin: implement `Part` by hand, have its `part_target` call the generated provider's `part_target` only when `has_feature(FEATURE_WORLDGEN)` is true, and forward `part_call` to it.
 
 The provider replaces vanilla's `terrain` stage, which fills the block states. Vanilla still runs the other stages: biomes before it, and surface rules, carvers, features and mobs after it. The host doesn't call the provider for those stages yet.
 

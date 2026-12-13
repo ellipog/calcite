@@ -15,10 +15,18 @@ module tools.check_plugin_guides
 // Status comes from the code. A function is in the host when the live host, `CoreHost` in
 // src/plugin/host.calx, implements its `HostV1` method, or when `HostV1` has no method for it
 // because `dispatch` serves it. An event is fired when its `EVENT_` constant is passed as the event
-// to `dispatch_event` or `dispatch_fields`, or to a function that passes its own parameter on as
-// one. A provider is routed when the live host's `provider_claim` accepts its `PROVIDER_` constant
-// and the server sends it one of its `PROVIDER_<NAME>_OP_` operations. Imports, comments, strings
-// and listener checks don't count. The tests and the generated src/plugin/abi_v1.calx are left out.
+// to the loader's `dispatch`, `dispatch_event` or `dispatch_fields`, or to a function that passes
+// its own parameter on as one. A provider is routed when the live host's `provider_claim` accepts
+// its `PROVIDER_` constant (`provider != X` on a line that returns an error, or `provider == X` on
+// one that doesn't) and the server passes one of its `PROVIDER_<NAME>_OP_` operations as a call's
+// argument. Imports, comments, strings, listener checks, comparisons and `@test` functions don't
+// count. src/test/ and the generated src/plugin/abi_v1.calx are left out.
+//
+// Limits: the checker follows a constant only where it's written as a call's argument or compared
+// with `provider` in `provider_claim`. A constant held in a local alias, read from a table or picked
+// in a `match` isn't seen, so an event or provider wired that way reads as not working until it's
+// passed directly. These are false negatives; a page can't claim something works that the checker
+// doesn't see.
 //
 // A page that names something the host doesn't do yet says so on a status line, one per kind,
 // starting with one of the markers in `markers_for`: in English "Not in the host yet:" and so on,
@@ -399,12 +407,37 @@ fn marker_of(line: String, marks: List<Marker>) -> Marker? {
     return none
 }
 
-/// What a page in `language` names, its status lines and its examples.
+/// For each line of `text`, whether it opens, closes or sits inside a fenced block.
+fn fenced(text: String) -> List<bool> {
+    var out: List<bool> = []
+    var fence = String()
+    for raw in text.lines() {
+        let t = raw.trim()
+        if fence.is_empty() {
+            if t.starts_with("```") or t.starts_with("~~~") {
+                fence = t[0..3].copy()
+                out.push(true)
+            } else {
+                out.push(false)
+            }
+        } else {
+            if t.starts_with(fence.copy()) {
+                fence = String()
+            }
+            out.push(true)
+        }
+    }
+    return out
+}
+
+/// What a page in `language` names, its status lines and its examples. A status line is prose: a
+/// marker inside a fenced block doesn't count.
 fn read_page(text: String, schema: Schema, language: str) -> PageNames {
     var named: [Set<String>; 3] = [Set<String>(), Set<String>(), Set<String>()]
     var status: List<StatusLine> = []
     let marks = markers_for(language)
     let raw_lines = text.lines()
+    let in_fence = fenced(text.copy())
     let codes = code_lines(text.copy())
     var i: usize = 0
     while i < codes.len() {
@@ -413,6 +446,10 @@ fn read_page(text: String, schema: Schema, language: str) -> PageNames {
             for name in items[k.index()] {
                 named[k.index()].insert(name.copy())
             }
+        }
+        if in_fence[i] {
+            i += 1
+            continue
         }
         if let m = marker_of(raw_lines[i].copy(), marks.copy()) {
             status.push(StatusLine { line: i + 1, marker: m, items: items[m.kind.index()].copy() })
@@ -487,7 +524,8 @@ pub fn check_status(page: String, names: PageNames, today: Working) -> List<Stri
             continue
         }
         if have != want {
-            errors.push("{page}:{s.line}: the line \"{s.marker.words}\" should list {quoted(k, want)}, not {quoted(k, have)}")
+            let hint = if k == Kind.Function { "" } else { " (if it works through a local alias, a table or a match, the checker can't see it; pass the constant directly)" }
+            errors.push("{page}:{s.line}: the line \"{s.marker.words}\" should list {quoted(k, want)}, not {quoted(k, have)}{hint}")
         }
     }
     return errors
@@ -812,16 +850,56 @@ pub fn source_fns(code: String) -> List<SourceFn> {
     return out
 }
 
-/// The events whose `EVENT_` constant reaches a dispatch: passed as the event to `dispatch_event`
-/// or `dispatch_fields`, or to a function that passes its own parameter on as the event, at any
-/// depth. Listener checks, imports, comments and strings don't count.
+/// `code`, which `bare_code` has cleaned, with each `@test` function blanked out, so an inline test
+/// doesn't count as the server doing something.
+pub fn without_tests(code: String) -> String {
+    var out = String()
+    var fn_re = regex(String(#"^(\s*)(?:pub\s+)?(?:unsafe\s+)?fn\s"#))
+    var skipping = false
+    // The line that ends the test being skipped, empty when none is.
+    var close = String()
+    for raw in code.lines() {
+        if not close.is_empty() {
+            out.push('\n')
+            if raw.trim_end() == close {
+                close = String()
+            }
+            continue
+        }
+        if skipping {
+            out.push('\n')
+            if let caps = fn_re.captures(raw.copy()) {
+                skipping = false
+                let t = raw.trim_end()
+                if not (t.ends_with("\}") and t.contains("\{")) {
+                    close = "{caps.get(1) ?? String()}\}"
+                }
+            }
+            continue
+        }
+        if raw.trim().starts_with("@test") {
+            skipping = true
+            out.push('\n')
+            continue
+        }
+        out.push_str(raw.copy())
+        out.push('\n')
+    }
+    return out
+}
+
+/// The events whose `EVENT_` constant reaches a dispatch: passed as the event to the loader's
+/// `dispatch`, `dispatch_event` or `dispatch_fields`, or to a function that passes its own
+/// parameter on as the event, at any depth. Listener checks, imports, comments, strings and `@test`
+/// functions don't count. It follows a constant only as a call's argument: one held in a local, read
+/// from a table or picked in a `match` isn't seen, so wire an event by passing its constant.
 pub fn fired_events(names: List<String>, sources: List<String>) -> Set<String> {
-    var callees: List<String> = [String("dispatch_event"), String("dispatch_fields")]
-    var at: List<usize> = [0, 0]
+    var callees: List<String> = [String("dispatch"), String("dispatch_event"), String("dispatch_fields")]
+    var at: List<usize> = [0, 0, 0]
     var code: List<String> = []
     var fns: List<SourceFn> = []
     for src in sources {
-        let b = bare_code(src.copy())
+        let b = without_tests(bare_code(src.copy()))
         for f in source_fns(b.copy()) {
             fns.push(f.copy())
         }
@@ -878,19 +956,69 @@ pub fn fired_events(names: List<String>, sources: List<String>) -> Set<String> {
     return out
 }
 
-/// The providers the live host routes: its `provider_claim` accepts the `PROVIDER_` constant, and
-/// the server sends one of the provider's `PROVIDER_<NAME>_OP_` operations.
-pub fn routed_providers(names: List<String>, host_src: String, sources: List<String>) -> Set<String> {
-    let claim = method_body(bare_code(host_src), "impl HostV1 for {LIVE_HOST} \{", "provider_claim") else die("check_plugin_guides: no `provider_claim` in `impl HostV1 for {LIVE_HOST}` in {HOST_MODULE}")
-    var const_re = regex(String(#"\bPROVIDER_[A-Z0-9_]+\b"#))
+/// The `PROVIDER_` constants the live host's `provider_claim` body accepts. On a line that returns
+/// an error status, `provider != X` accepts X (the line turns away the rest) and `provider == X`
+/// turns X away. On any other line `provider == X` accepts X, as in `let worldgen = provider ==
+/// PROVIDER_WORLDGEN`. A constant turned away anywhere isn't accepted.
+pub fn accepted_claims(claim: String) -> Set<String> {
+    var cmp_re = regex(String(#"\bprovider\s*(==|!=)\s*(PROVIDER_[A-Z0-9_]+)\b|\b(PROVIDER_[A-Z0-9_]+)\s*(==|!=)\s*provider\b"#))
+    var return_re = regex(String(#"\breturn\b"#))
+    var status_re = regex(String(#"\bSTATUS_([A-Z_]+)\b"#))
     var accepted = Set<String>()
-    for m in const_re.find_all(claim) {
-        accepted.insert(m.text.copy())
+    var refused = Set<String>()
+    for line in claim.lines() {
+        var fails = false
+        if let r = return_re.find(line.copy()) {
+            for caps in status_re.captures_all(line[r.start..].copy()) {
+                if (caps.get(1) ?? String()) != "OK" {
+                    fails = true
+                }
+            }
+        }
+        for caps in cmp_re.captures_all(line.copy()) {
+            let op = caps.get(1) ?? (caps.get(4) ?? String())
+            let constant = caps.get(2) ?? (caps.get(3) ?? String())
+            if fails {
+                if op == "!=" { accepted.insert(constant) } else { refused.insert(constant) }
+            } else if op == "==" {
+                accepted.insert(constant)
+            }
+        }
     }
-    var used = Set<String>()
+    var out = Set<String>()
+    for c in accepted {
+        if not refused.contains(c.copy()) {
+            out.insert(c.copy())
+        }
+    }
+    return out
+}
+
+/// The `PROVIDER_<NAME>_OP_` constants `code` passes as a call's argument, as the server does when
+/// it writes an op into a provider's input. A comparison such as `op == PROVIDER_LOOT_OP_ROLL`
+/// doesn't count.
+pub fn serialized_ops(code: String) -> Set<String> {
+    var op_re = regex(String(#"[(,]\s*(?:mut\s+)?(PROVIDER_[A-Z0-9_]+_OP_[A-Z0-9_]+)\s*[),]"#))
+    var out = Set<String>()
+    for caps in op_re.captures_all(code) {
+        if let c = caps.get(1) {
+            out.insert(c)
+        }
+    }
+    return out
+}
+
+/// The providers the live host routes: its `provider_claim` accepts the `PROVIDER_` constant (see
+/// `accepted_claims`), and the server writes one of the provider's `PROVIDER_<NAME>_OP_` operations
+/// into a call. `@test` functions don't count. A claim decided through a table or a `match`, or an op
+/// held in a local first, isn't seen.
+pub fn routed_providers(names: List<String>, host_src: String, sources: List<String>) -> Set<String> {
+    let claim = method_body(without_tests(bare_code(host_src)), "impl HostV1 for {LIVE_HOST} \{", "provider_claim") else die("check_plugin_guides: no `provider_claim` in `impl HostV1 for {LIVE_HOST}` in {HOST_MODULE}")
+    let accepted = accepted_claims(claim)
+    var sent = Set<String>()
     for src in sources {
-        for m in const_re.find_all(bare_code(src.copy())) {
-            used.insert(m.text.copy())
+        for op in serialized_ops(without_tests(bare_code(src.copy()))) {
+            sent.insert(op.copy())
         }
     }
     var out = Set<String>()
@@ -900,8 +1028,8 @@ pub fn routed_providers(names: List<String>, host_src: String, sources: List<Str
             continue
         }
         let op = "{constant}_OP_"
-        for u in used {
-            if u.starts_with(op.copy()) {
+        for s in sent {
+            if s.starts_with(op.copy()) {
                 out.insert(n.copy())
             }
         }
@@ -1189,8 +1317,11 @@ fn status_lines(schema: Schema, w: Working) -> List<String> {
         }
         out.push("{k.plural()} working {count}/{schema.names(k).len()}; not yet: {broken.join(" ")}")
     }
+    out.push(String(LIMITS))
     return out
 }
+
+const LIMITS: str = "working means: a function the live host implements, an event constant passed straight to a dispatch call, a provider provider_claim accepts and whose op the server passes to a call. A constant behind a local alias, a table or a match isn't seen and reads as not working."
 
 fn write_summary(summary_path: String, r: Report, examples: String?) {
     var md = String()
@@ -1220,7 +1351,8 @@ fn write_summary(summary_path: String, r: Report, examples: String?) {
 struct Args {
     /// Print what each language's guide doesn't name yet.
     list: bool
-    /// Print which functions, events and providers the code serves today.
+    /// Print which functions, events and providers the code serves today, as far as the checker can
+    /// see: a constant behind a local alias, a table or a match reads as not working.
     status: bool
     /// Also compile each English page's Calx examples that declare a `@plugin`.
     examples: bool
@@ -1416,6 +1548,85 @@ fn wrong(mut self) {
 "#)
     let got = sorted(fired_events(names, [src]))
     assert(got == [String("player_join"), String("tick_start")], "fired: {got.join(" ")}")
+}
+
+@test
+fn the_loaders_dispatcher_fires_events_and_tests_dont() {
+    // The block break dispatch from PR #205's loader, which calls the common dispatcher directly.
+    let names: List<String> = [String("block_break"), String("chunk_load"), String("player_quit")]
+    let loader = String(#"
+impl PluginHost {
+    pub fn dispatch_event(mut self, event: u32, scope: u32, input: List<u8>) -> bool {
+        return self.dispatch_fields(event, scope, input).cancelled
+    }
+
+    pub fn dispatch_fields(mut self, event: u32, scope: u32, input: List<u8>) -> EventOutcome {
+        return self.dispatch(event, scope, input, none)
+    }
+
+    pub fn dispatch_break(mut self, fields: own JavaHashMap<String, Tag>) -> EventOutcome {
+        let frame = Shared(Tag.Compound(fields))
+        var input = List<u8>()
+        if let err(_) = frame.value.write_any(mut input) { return EventOutcome() }
+        return self.dispatch(EVENT_BLOCK_BREAK, SCOPE_REGION, input, some(frame))
+    }
+
+    fn dispatch(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?) -> EventOutcome {
+        var outcome = EventOutcome()
+        return outcome
+    }
+}
+
+@test
+fn chunk_load_reaches_handlers() {
+    var host = PluginHost()
+    _ = host.dispatch_event(EVENT_CHUNK_LOAD, SCOPE_REGION, List<u8>())
+}
+
+@test
+fn one_line() { _ = host.dispatch_fields(EVENT_PLAYER_QUIT, SCOPE_REGION, List<u8>()) }
+"#)
+    let got = sorted(fired_events(names, [loader]))
+    assert(got == [String("block_break")], "fired: {got.join(" ")}")
+}
+
+@test
+fn a_refused_claim_or_a_compared_op_isnt_routed() {
+    let names: List<String> = [String("permissions"), String("loot"), String("view")]
+    let host = String(#"
+impl HostV1 for CoreHost {
+    fn provider_claim(mut self, ctx: CtxToken, provider: u32) -> i32 {
+        if provider == PROVIDER_LOOT { return STATUS_UNSUPPORTED }
+        if provider != PROVIDER_PERMISSIONS and provider != PROVIDER_VIEW { return STATUS_UNSUPPORTED }
+        return STATUS_OK
+    }
+}
+"#)
+    let loader = String(#"
+fn loot(op: u32, input: mut List<u8>) {
+    if op == PROVIDER_LOOT_OP_ROLL { return }
+    put_u32_le(mut input, PROVIDER_PERMISSIONS_OP_CHECK)
+}
+
+@test
+fn view_answers() {
+    var input = List<u8>()
+    put_u32_le(mut input, PROVIDER_VIEW_OP_CHUNK)
+}
+"#)
+    let got = sorted(routed_providers(names, host, [loader]))
+    assert(got == [String("permissions")], "routed: {got.join(" ")}")
+}
+
+@test
+fn a_status_marker_in_a_fence_doesnt_count() {
+    let en = read_page(String("Use `@on(\"player_join\")`.\n\nFired today: `\"player_join\"`.\n"), test_schema(), "en")
+    let in_code = read_page(String("Usa `@on(\"player_join\")`.\n\n```text\nSe disparan hoy: `\"player_join\"`.\n```\n"), test_schema(), "es")
+    assert(in_code.status.is_empty(), "a fenced marker counted")
+    let errs = check_translated_status(String("es.md"), "es", en.copy(), in_code)
+    assert(errs.len() == 1 and errs[0].contains("Se disparan hoy:"), "got: {errs.join(" | ")}")
+    let prose = read_page(String("Usa `@on(\"player_join\")`.\n\nSe disparan hoy: `\"player_join\"`.\n"), test_schema(), "es")
+    assert(check_translated_status(String("es.md"), "es", en, prose).is_empty(), "prose marker found")
 }
 
 @test

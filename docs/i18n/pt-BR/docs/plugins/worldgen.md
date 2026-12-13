@@ -42,7 +42,7 @@ Um plugin recebe o recurso `worldgen`, e sua reivindicação funciona, quando to
 - Está em `trusted-source-plugins` e não em `trusted-plugins`. Um plugin em `trusted-plugins` não o recebe, mesmo compilado a partir do código-fonte, e bibliotecas pré-compiladas e plugins WASM também não.
 - O servidor não está gravando entradas nem reproduzindo uma gravação.
 
-Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. `@override` faz sua reivindicação enquanto o plugin carrega, com ou sem o recurso, então um provedor que deve ser opcional precisa de um registro próprio que chame `provider_claim` só quando `has_feature(FEATURE_WORLDGEN)` for verdadeiro. Os atributos do SDK ainda não fazem isso; o mais simples é colocar o provedor em um plugin à parte.
+Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. `@override` faz sua reivindicação enquanto o plugin carrega, com ou sem o recurso, então um provedor que deve ser opcional precisa de um registro próprio. Uma forma é colocar o provedor em um plugin à parte. Outra mantém um só plugin: implemente `Part` à mão, faça seu `part_target` chamar o `part_target` do provedor gerado só quando `has_feature(FEATURE_WORLDGEN)` for verdadeiro e encaminhe `part_call` para ele.
 
 O provedor substitui o estágio `terrain` do vanilla, que preenche os estados de bloco. O vanilla ainda executa os outros estágios: os biomas antes dele e, depois dele, as regras de superfície, os carvers, as features e os mobs. O host ainda não chama o provedor nesses estágios.
 

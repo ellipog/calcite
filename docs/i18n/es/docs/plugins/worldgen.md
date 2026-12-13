@@ -42,7 +42,7 @@ Un plugin obtiene la característica `worldgen`, y su reclamación funciona, cua
 - Está en `trusted-source-plugins` y no en `trusted-plugins`. Un plugin de `trusted-plugins` no la obtiene, aunque se compile desde el código fuente, y tampoco las bibliotecas precompiladas ni los plugins WASM.
 - El servidor no está grabando entradas ni reproduciendo una grabación.
 
-Sin la característica, `provider_claim` falla con `unsupported` y el plugin no carga. `@override` hace su reclamación mientras el plugin carga, esté o no la característica, así que un proveedor que deba ser opcional necesita su propio registro que llame a `provider_claim` solo cuando `has_feature(FEATURE_WORLDGEN)` sea verdadero. Los atributos del SDK aún no lo hacen; lo más sencillo es poner el proveedor en un plugin aparte.
+Sin la característica, `provider_claim` falla con `unsupported` y el plugin no carga. `@override` hace su reclamación mientras el plugin carga, esté o no la característica, así que un proveedor que deba ser opcional necesita su propio registro. Una forma es poner el proveedor en un plugin aparte. Otra mantiene un solo plugin: implementa `Part` a mano, haz que su `part_target` llame al `part_target` del proveedor generado solo cuando `has_feature(FEATURE_WORLDGEN)` sea verdadero y reenvía `part_call` a él.
 
 El proveedor reemplaza la etapa `terrain` de vanilla, que rellena los estados de bloque. Vanilla sigue ejecutando las demás etapas: los biomas antes que ella, y las reglas de superficie, los carvers, las features y los mobs después. El host aún no llama al proveedor para esas etapas.
 
