@@ -15,7 +15,7 @@ import { getServerDict } from '@/lib/i18n/server';
 import { JsonLd, trail } from '@/lib/ld';
 import { inline, plain } from '@/lib/markdown';
 import { meta } from '@/lib/meta';
-import { phases, readLocalized, samples, section } from '@/lib/repo';
+import { phases, pluginGuides, readLocalized, samples, section } from '@/lib/repo';
 import { SITE } from '@/lib/site';
 
 const API = 'plugins/api/HOST_API.md', SAMPLES = 'plugins/samples/README.md';
@@ -25,11 +25,6 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 	if (!isLocale(locale)) return {};
 	const p = getServerDict(locale).pages.plugins;
 	return meta({ title: p.title, description: p.description, path: '/plugins', locale });
-}
-
-function needs(hostMd: string) {
-	const rows = [...section(hostMd, '#what-great-plugin-development-needs-from-this-api').matchAll(/^\| \*\*(.+?)\*\*(.*?) \| \[(.+?)\]\(#.+?\) \|$/gm)];
-	return rows.map((r) => ({ title: r[1], rest: plain(inline(r[2].trim())).replace(/^[,:：、]\s*/, '').replace(/\s*\(D\d+\)/g, '').replace(/\s*（D\d+）/g, ''), where: r[3] }));
 }
 
 const across = (n: number) => (n % 5 === 0 ? 'xl:grid-cols-5' : n % 4 === 0 ? 'xl:grid-cols-4' : 'xl:grid-cols-3');
@@ -49,7 +44,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 	const drafts = readLocalized(SAMPLES, locale);
 	const r = routes(locale);
 	const p7 = phases().phases.find((p) => p.n === 7);
-	const needList = needs(host);
+	const guides = pluginGuides(locale);
 	const draftsBody = section(drafts, '#what-the-drafts-found').replace(/^[^\n#\-*|>].*\n+/, '');
 
 	return (
@@ -87,11 +82,15 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 
 			<Band>
 				<SectionHead split title={pl.coversTitle} lead={<p>{pl.coversLead}</p>} />
-				<div className={cn('grid grid-cols-1 rule-r rule-b md:grid-cols-2', across(needList.length))}>
-					{needList.map((n) => (
-						<div key={n.title} className="grid content-start gap-2 rule-t rule-l p-5">
-							<h3 className="font-display text-lg leading-tight font-bold">{n.title}</h3>
-							<p className="text-[15px] leading-normal">{locale === 'en' || locale === 'es' || locale === 'pt' ? n.rest.charAt(0).toUpperCase() + n.rest.slice(1) : n.rest}</p>
+				<div className={cn('grid grid-cols-1 rule-r rule-b md:grid-cols-2', across(guides.length))}>
+					{guides.map((g) => (
+						<div key={g.slug} className="grid content-start gap-2 rule-t rule-l p-5">
+							<h3 className="font-display text-lg leading-tight font-bold">
+								<Link href={localePath(locale, `/docs/${g.slug}`)} className="link">
+									{g.title}
+								</Link>
+							</h3>
+							<p className="text-[15px] leading-normal">{plain(inline(g.description))}</p>
 						</div>
 					))}
 				</div>
@@ -101,7 +100,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 				<div className="grid grid-cols-1 gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] lg:gap-16">
 					<SectionHead className="mb-0" title={pl.whereTitle} lead={<p>{pl.whereLead}</p>} />
 					<div className="min-w-0">
-						<Markdown source={section(host, '#where-code-runs')} path={API} routes={r} sectionLinkAria={sd.docPage.sectionLinkAria} />
+						<Markdown source={section(host, '#contexts-and-scopes')} path={API} routes={r} sectionLinkAria={sd.docPage.sectionLinkAria} />
 					</div>
 				</div>
 			</Band>

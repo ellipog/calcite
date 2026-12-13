@@ -1,0 +1,891 @@
+module tools.check_plugin_guides
+
+// Checks that the plugin guide covers the calcite_v1 ABI (CAL-1731, gate G7.5): every function,
+// event and provider in plugins/api/v1/calcite_v1.toml is named on at least one guide page, in
+// English and in each translation under docs/i18n/, and each page's status lines say what the
+// host doesn't do yet, as the code says it.
+//
+//     calx tools/check_plugin_guides.calx [--list] [--status] [--summary PATH]
+//
+// The guide is plugins/api/HOST_API.md and the pages its "## Pages" list links to. A page names a
+// function by its identifier in code, inline or fenced (`player_name`, `ctx.player_name(p)`), and
+// an event or a provider by its name quoted in code (`"player_join"`, `@on("player_join")`,
+// `"worldgen"`), which keeps the event `player_kick` apart from the function `player_kick`.
+//
+// Status comes from the code: a function is in the host when the live host, `CoreHost` in
+// src/plugin/host.calx, implements its `HostV1` method, or when `HostV1` has no method for it
+// because `dispatch` serves it. An event is fired, and a provider routed, when its `EVENT_` or
+// `PROVIDER_` constant is used in src/ outside the generated src/plugin/abi_v1.calx and the tests.
+//
+// An English page that names something the host doesn't do yet says so on a status line, one per
+// kind, starting with one of the markers below. A negative line lists what the page names that
+// doesn't work yet; a positive line lists what the page names that does. A translated page has a
+// line naming exactly the same items as each English status line.
+
+import std.cli.{cli}
+import std.fs.{is_file, read_text, walk, write_text}
+import std.path
+import std.process.{exit}
+import std.regex.{Regex}
+import std.toml.{Toml, parse as toml_parse}
+import tools.repo.{die, root, under}
+
+const LOCALES: [str; 4] = ["zh-CN", "ja", "es", "pt-BR"]
+const SCHEMA: str = "plugins/api/v1/calcite_v1.toml"
+const INDEX: str = "plugins/api/HOST_API.md"
+const REFERENCE_DIR: str = "docs/plugins/api/"
+const ABI_MODULE: str = "src/plugin/abi_v1.calx"
+const HOST_MODULE: str = "src/plugin/host.calx"
+const LIVE_HOST: str = "CoreHost"
+const TODO: str = "tools/plugin_guides_todo.txt"
+
+/// What a schema item is.
+pub enum Kind {
+    Function
+    Event
+    Provider
+}
+
+impl Kind {
+    fn word(self) -> str {
+        return match self {
+            Kind.Function => "function",
+            Kind.Event => "event",
+            Kind.Provider => "provider",
+        }
+    }
+
+    fn plural(self) -> str {
+        return match self {
+            Kind.Function => "functions",
+            Kind.Event => "events",
+            Kind.Provider => "providers",
+        }
+    }
+
+    // What "works" means for the kind, for messages: "isn't in the host yet".
+    fn missing_phrase(self) -> str {
+        return match self {
+            Kind.Function => "isn't in the host yet",
+            Kind.Event => "isn't fired yet",
+            Kind.Provider => "isn't routed yet",
+        }
+    }
+
+    fn index(self) -> usize {
+        return match self {
+            Kind.Function => 0,
+            Kind.Event => 1,
+            Kind.Provider => 2,
+        }
+    }
+}
+
+fn kinds() -> List<Kind> {
+    return [Kind.Function, Kind.Event, Kind.Provider]
+}
+
+/// A status line's marker: the words an English status line starts with, the kind it lists, and
+/// whether it lists what works (positive) or what doesn't (negative).
+pub struct Marker {
+    words: str
+    kind: Kind
+    positive: bool
+}
+
+fn markers() -> List<Marker> {
+    return [
+        Marker { words: "Not in the host yet:", kind: Kind.Function, positive: false },
+        Marker { words: "Fired today:", kind: Kind.Event, positive: true },
+        Marker { words: "Not fired yet:", kind: Kind.Event, positive: false },
+        Marker { words: "Routed today:", kind: Kind.Provider, positive: true },
+        Marker { words: "Not routed yet:", kind: Kind.Provider, positive: false },
+    ]
+}
+
+/// The schema's names, by kind.
+pub struct Schema {
+    functions: List<String>
+    events: List<String>
+    providers: List<String>
+}
+
+impl Schema {
+    fn names(self, kind: Kind) -> List<String> {
+        return match kind {
+            Kind.Function => self.functions.copy(),
+            Kind.Event => self.events.copy(),
+            Kind.Provider => self.providers.copy(),
+        }
+    }
+
+    fn has(self, kind: Kind, name: String) -> bool {
+        return match kind {
+            Kind.Function => self.functions.contains(name),
+            Kind.Event => self.events.contains(name),
+            Kind.Provider => self.providers.contains(name),
+        }
+    }
+}
+
+/// What the code does today: the names of each kind that work.
+pub struct Working {
+    functions: Set<String>
+    events: Set<String>
+    providers: Set<String>
+}
+
+impl Working {
+    fn has(self, kind: Kind, name: String) -> bool {
+        return match kind {
+            Kind.Function => self.functions.contains(name),
+            Kind.Event => self.events.contains(name),
+            Kind.Provider => self.providers.contains(name),
+        }
+    }
+}
+
+/// A status line on a page: its line number, its marker and the items it lists.
+pub struct StatusLine {
+    line: usize
+    marker: Marker
+    items: List<String>
+}
+
+/// What one page names: the items of each kind its code names, and its status lines.
+pub struct PageNames {
+    named: [Set<String>; 3]
+    status: List<StatusLine>
+    // Each line's items, by kind, for matching a translated status line.
+    lines: List<[List<String>; 3]>
+}
+
+fn regex(pattern: String) -> Regex {
+    return match Regex.new(pattern) {
+        ok(re) => re,
+        err(e) => die("check_plugin_guides: invalid regex '{pattern}': {e}"),
+    }
+}
+
+fn read_or_die(p: String) -> String {
+    return match read_text(p.copy()) {
+        ok(t) => t ?? die("check_plugin_guides: '{p}' isn't UTF-8"),
+        err(e) => die("check_plugin_guides: can't read '{p}': {e}"),
+    }
+}
+
+// --- the schema ------------------------------------------------------------------------------------
+
+fn names_of(doc: LinkedMap<String, Toml>, key: str) -> List<String> {
+    var out: List<String> = []
+    let arr = doc.find(String(key)) else return out
+    if let Toml.Array(items) = arr {
+        for item in items {
+            if let Toml.Table(t) = item {
+                if let Toml.Str(name) = t.find(String("name")) {
+                    out.push(name.copy())
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// The schema's function, event and provider names, in schema order.
+pub fn parse_schema(text: String) -> Schema {
+    let doc = match toml_parse(text) {
+        ok(Toml.Table(t)) => t,
+        ok(_) => die("check_plugin_guides: {SCHEMA} isn't a table"),
+        err(e) => die("check_plugin_guides: {SCHEMA}: {e}"),
+    }
+    return Schema { functions: names_of(doc.copy(), "function"), events: names_of(doc.copy(), "event"), providers: names_of(doc, "provider") }
+}
+
+// --- the guide's pages -----------------------------------------------------------------------------
+
+/// The repository paths of the guide's pages: the index, then each page its "## Pages" list links
+/// to, in order. Links out of the repository or into the generated reference aren't guide pages.
+pub fn guide_pages(index_text: String) -> List<String> {
+    var pages: List<String> = [String(INDEX)]
+    var in_list = false
+    var item_re = regex(String(#"^\d+\. \[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)"#))
+    for raw in index_text.lines() {
+        if raw.starts_with("## ") {
+            in_list = raw.trim() == "## Pages"
+            continue
+        }
+        if not in_list {
+            continue
+        }
+        if let caps = item_re.captures(raw.trim()) {
+            if let link = caps.get(1) {
+                if link.contains(":") {
+                    continue
+                }
+                let dir = path.parent_dir(String(INDEX)) ?? String(".")
+                let target = path.normalize(path.join(dir, link)).replace("\\", "/")
+                if not target.starts_with(REFERENCE_DIR) and not pages.contains(target.copy()) {
+                    pages.push(target)
+                }
+            }
+        }
+    }
+    return pages
+}
+
+// The code on each line of a Markdown page: the whole line inside a fenced block, else its inline
+// code spans joined by spaces. Prose has no names.
+fn code_lines(text: String) -> List<String> {
+    var out: List<String> = []
+    var fence = String()
+    for raw in text.lines() {
+        let t = raw.trim()
+        if fence.is_empty() {
+            if t.starts_with("```") or t.starts_with("~~~") {
+                fence = t[0..3].copy()
+                out.push(String())
+                continue
+            }
+            var code = String()
+            var parts = raw.split("`")
+            var i: usize = 1
+            while i < parts.len() {
+                code.push_str(parts[i].copy())
+                code.push(' ')
+                i += 2
+            }
+            parts.clear()
+            out.push(code)
+        } else {
+            if t.starts_with(fence.copy()) {
+                fence = String()
+                out.push(String())
+                continue
+            }
+            out.push(raw.copy())
+        }
+    }
+    return out
+}
+
+/// The items `code` names: functions by identifier outside quotes, events and providers by name in
+/// quotes, each kind in the order they come.
+pub fn items_in(code: String, schema: Schema) -> [List<String>; 3] {
+    var out: [List<String>; 3] = [[], [], []]
+    var quoted_re = regex(String(#""([a-z0-9_:]*)""#))
+    var ident_re = regex(String(#"[A-Za-z_][A-Za-z0-9_]*"#))
+    for caps in quoted_re.captures_all(code.copy()) {
+        let name = caps.get(1) ?? String()
+        if schema.has(Kind.Event, name.copy()) and not out[1].contains(name.copy()) {
+            out[1].push(name.copy())
+        }
+        if schema.has(Kind.Provider, name.copy()) and not out[2].contains(name.copy()) {
+            out[2].push(name)
+        }
+    }
+    let bare = quoted_re.replace_all(code, String(" "))
+    for m in ident_re.find_all(bare) {
+        if schema.has(Kind.Function, m.text.copy()) and not out[0].contains(m.text.copy()) {
+            out[0].push(m.text.copy())
+        }
+    }
+    return out
+}
+
+fn marker_of(line: String) -> Marker? {
+    var t = line.trim().copy()
+    for lead in ["- ", "* ", "> "] {
+        if t.starts_with(lead) {
+            t = t[2..].trim().copy()
+        }
+    }
+    for m in markers() {
+        if t.starts_with(m.words) {
+            return some(m)
+        }
+    }
+    return none
+}
+
+/// What a page names, and its status lines when `english`.
+fn read_page(text: String, schema: Schema, english: bool) -> PageNames {
+    var named: [Set<String>; 3] = [Set<String>(), Set<String>(), Set<String>()]
+    var status: List<StatusLine> = []
+    var lines: List<[List<String>; 3]> = []
+    let raw_lines = text.lines()
+    let codes = code_lines(text.copy())
+    var i: usize = 0
+    while i < codes.len() {
+        let items = items_in(codes[i].copy(), schema.copy())
+        for k in kinds() {
+            for name in items[k.index()] {
+                named[k.index()].insert(name.copy())
+            }
+        }
+        if english {
+            if let m = marker_of(raw_lines[i].copy()) {
+                status.push(StatusLine { line: i + 1, marker: m, items: items[m.kind.index()].copy() })
+            }
+        }
+        lines.push(items)
+        i += 1
+    }
+    return PageNames { named: named, status: status, lines: lines }
+}
+
+fn sorted(s: Set<String>) -> List<String> {
+    var out: List<String> = []
+    for x in s {
+        out.push(x.copy())
+    }
+    out.sort()
+    return out
+}
+
+fn sorted_list(l: List<String>) -> List<String> {
+    var out = l.copy()
+    out.sort()
+    return out
+}
+
+fn quoted(kind: Kind, names: List<String>) -> String {
+    var out: List<String> = []
+    for n in names {
+        out.push(if kind == Kind.Function { "`{n}`" } else { "`\"{n}\"`" })
+    }
+    return out.join(", ")
+}
+
+/// The status errors for an English page: each kind the page names something of that doesn't work
+/// has one status line, which lists exactly what its marker says.
+pub fn check_status(page: String, names: PageNames, today: Working) -> List<String> {
+    var errors: List<String> = []
+    for k in kinds() {
+        var works: List<String> = []
+        var broken: List<String> = []
+        for n in sorted(names.named[k.index()].copy()) {
+            if today.has(k, n.copy()) {
+                works.push(n.copy())
+            } else {
+                broken.push(n.copy())
+            }
+        }
+        var lines: List<StatusLine> = []
+        for s in names.status {
+            if s.marker.kind == k {
+                lines.push(s.copy())
+            }
+        }
+        if lines.len() > 1 {
+            errors.push("{page}:{lines[1].line}: a second {k.word()} status line; keep one per page")
+            continue
+        }
+        if lines.is_empty() {
+            if not broken.is_empty() {
+                let first = if k == Kind.Function { "Not in the host yet:" } else if k == Kind.Event { "Not fired yet:" } else { "Not routed yet:" }
+                errors.push("{page}: names {quoted(k, broken.copy())}, which {k.missing_phrase()}; add a line starting \"{first}\" listing them")
+            }
+            continue
+        }
+        let s = lines[0].copy()
+        let want = if s.marker.positive { works.copy() } else { broken.copy() }
+        let have = sorted_list(s.items.copy())
+        if want.is_empty() {
+            if s.marker.positive {
+                errors.push("{page}:{s.line}: nothing this page names works yet; list what doesn't on a line starting \"{negative_words(k)}\"")
+            } else {
+                errors.push("{page}:{s.line}: everything this page names works now; remove the line")
+            }
+            continue
+        }
+        if have != want {
+            errors.push("{page}:{s.line}: the line \"{s.marker.words}\" should list {quoted(k, want)}, not {quoted(k, have)}")
+        }
+    }
+    return errors
+}
+
+fn negative_words(kind: Kind) -> str {
+    for m in markers() {
+        if m.kind == kind and not m.positive {
+            return m.words
+        }
+    }
+    return ""
+}
+
+/// The errors for a translated page: for each English status line, a line in the translation
+/// naming exactly the same items of its kind.
+pub fn check_translated_status(page: String, english: PageNames, translated: PageNames) -> List<String> {
+    var errors: List<String> = []
+    for s in english.status {
+        let want = sorted_list(s.items.copy())
+        var found = false
+        for items in translated.lines {
+            if sorted_list(items[s.marker.kind.index()].copy()) == want {
+                found = true
+                break
+            }
+        }
+        if not found {
+            errors.push("{page}: no line names exactly {quoted(s.marker.kind, want)}, as the English status line \"{s.marker.words}\" does")
+        }
+    }
+    return errors
+}
+
+// --- status from the code --------------------------------------------------------------------------
+
+// The method names inside the block that opens with the line `opening`, up to the `}` that
+// closes it at column 0.
+fn methods_in(src: String, opening: String) -> List<String>? {
+    var out: List<String> = []
+    var inside = false
+    var found = false
+    for raw in src.lines() {
+        if not inside {
+            if raw.trim_end() == opening {
+                inside = true
+                found = true
+            }
+            continue
+        }
+        if raw == "\}" {
+            break
+        }
+        if raw.starts_with("    fn ") {
+            let rest = raw["    fn ".len()..].copy()
+            let name = rest.split("(")[0].trim().copy()
+            if not name.is_empty() and not out.contains(name.copy()) {
+                out.push(name)
+            }
+        }
+    }
+    return if found { some(out) } else { none }
+}
+
+/// The schema functions the live host serves: `dispatch` serves those `HostV1` has no method for,
+/// and the live host's `impl HostV1` the rest it implements. The others fall to `HostV1`'s default,
+/// which returns `unsupported`.
+pub fn working_functions(schema: Schema, abi_src: String, host_src: String) -> Set<String> {
+    let declared = methods_in(abi_src, String("pub interface HostV1 \{")) else die("check_plugin_guides: no `pub interface HostV1` in {ABI_MODULE}")
+    let host = methods_in(host_src, "impl HostV1 for {LIVE_HOST} \{") else die("check_plugin_guides: no `impl HostV1 for {LIVE_HOST}` in {HOST_MODULE}")
+    var out = Set<String>()
+    for f in schema.functions {
+        if not declared.contains(f.copy()) or host.contains(f.copy()) {
+            out.insert(f.copy())
+        }
+    }
+    return out
+}
+
+fn upper(name: String) -> String {
+    return name.to_upper_root().replace(":", "_")
+}
+
+/// The names of `names` whose `<prefix><NAME>` constant one of `sources` uses on a line that isn't
+/// a comment.
+pub fn used_constants(names: List<String>, prefix: str, sources: List<String>) -> Set<String> {
+    var want = Map<String, String>()
+    for n in names {
+        want.insert("{prefix}{upper(n.copy())}", n.copy())
+    }
+    var re = regex("\\b{prefix}[A-Z0-9_]+\\b")
+    var out = Set<String>()
+    for src in sources {
+        for raw in src.lines() {
+            if raw.trim().starts_with("//") {
+                continue
+            }
+            for m in re.find_all(raw) {
+                if let n = want.find(m.text.copy()) {
+                    out.insert(n.copy())
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The server's own sources: src/ without the generated ABI module and the tests.
+fn server_sources(repo: String) -> List<String> {
+    var out: List<String> = []
+    let src = path.join(repo.copy(), "src")
+    let entries = match walk(src.copy()) {
+        ok(e) => e,
+        err(e) => die("check_plugin_guides: walking {src}: {e}"),
+    }
+    for e in entries {
+        let rel = e.path.replace("\\", "/")
+        if not rel.ends_with(".calx") or rel.contains("/src/test/") or rel.ends_with("/{ABI_MODULE}") {
+            continue
+        }
+        out.push(read_or_die(e.path.copy()))
+    }
+    return out
+}
+
+fn working(repo: String, schema: Schema) -> Working {
+    let abi = read_or_die(path.join(repo.copy(), ABI_MODULE))
+    let host = read_or_die(path.join(repo.copy(), HOST_MODULE))
+    let sources = server_sources(repo)
+    return Working {
+        functions: working_functions(schema.copy(), abi, host),
+        events: used_constants(schema.events.copy(), "EVENT_", sources.copy()),
+        providers: used_constants(schema.providers.copy(), "PROVIDER_", sources),
+    }
+}
+
+// --- the uncovered list ----------------------------------------------------------------------------
+
+// The items still waiting for a page, as "kind name" lines; `#` starts a comment.
+fn read_todo(text: String) -> List<(Kind, String)> ! String {
+    var out: List<(Kind, String)> = []
+    var n: usize = 0
+    for raw in text.lines() {
+        n += 1
+        let t = raw.split("#")[0].trim().copy()
+        if t.is_empty() {
+            continue
+        }
+        let parts = t.split(" ")
+        if parts.len() != 2 {
+            fail "{TODO}:{n}: write \"<function|event|provider> <name>\", not \"{t}\""
+        }
+        let kind = match parts[0].copy() {
+            "function" => Kind.Function,
+            "event" => Kind.Event,
+            "provider" => Kind.Provider,
+            _ => fail "{TODO}:{n}: \"{parts[0]}\" isn't function, event or provider",
+        }
+        out.push((kind, parts[1].copy()))
+    }
+    return out
+}
+
+// --- the whole check -------------------------------------------------------------------------------
+
+/// What one language's pages cover.
+struct Coverage {
+    language: String
+    named: [Set<String>; 3]
+}
+
+struct Report {
+    errors: List<String>
+    coverage: List<Coverage>
+    schema: Schema
+    working: Working
+}
+
+fn localized(page: String, locale: str) -> String {
+    return "docs/i18n/{locale}/{page}"
+}
+
+fn check_repo(repo: String) -> Report {
+    var errors: List<String> = []
+    let schema = parse_schema(read_or_die(path.join(repo.copy(), SCHEMA)))
+    let works = working(repo.copy(), schema.copy())
+    let pages = guide_pages(read_or_die(path.join(repo.copy(), INDEX)))
+    var coverage: List<Coverage> = []
+    var english: Map<String, PageNames> = Map<String, PageNames>()
+    var en = Coverage { language: String("en"), named: [Set<String>(), Set<String>(), Set<String>()] }
+    for page in pages {
+        let file = path.join(repo.copy(), page.copy())
+        if not is_file(file.copy()) {
+            errors.push("{INDEX} lists {page}, which doesn't exist")
+            continue
+        }
+        let names = read_page(read_or_die(file), schema.copy(), true)
+        for e in check_status(page.copy(), names.copy(), works.copy()) {
+            errors.push(e.copy())
+        }
+        for k in kinds() {
+            for n in names.named[k.index()] {
+                en.named[k.index()].insert(n.copy())
+            }
+        }
+        english.insert(page.copy(), names)
+    }
+    coverage.push(en)
+    for loc in LOCALES {
+        var c = Coverage { language: String(loc), named: [Set<String>(), Set<String>(), Set<String>()] }
+        for page in pages {
+            let rel = localized(page.copy(), loc)
+            let file = path.join(repo.copy(), rel.copy())
+            if not is_file(file.copy()) {
+                errors.push("{page} has no translation at {rel}")
+                continue
+            }
+            let names = read_page(read_or_die(file), schema.copy(), false)
+            if let e = english.find(page.copy()) {
+                for problem in check_translated_status(rel.copy(), e.copy(), names.copy()) {
+                    errors.push(problem.copy())
+                }
+            }
+            for k in kinds() {
+                for n in names.named[k.index()] {
+                    c.named[k.index()].insert(n.copy())
+                }
+            }
+        }
+        coverage.push(c)
+    }
+
+    let todo_path = path.join(repo.copy(), TODO)
+    var todo: List<(Kind, String)> = []
+    if is_file(todo_path.copy()) {
+        todo = match read_todo(read_or_die(todo_path)) {
+            ok(t) => t,
+            err(e) => {
+                errors.push(e)
+                []
+            },
+        }
+    }
+    for (k, n) in todo.copy() {
+        if not schema.has(k, n.copy()) {
+            errors.push("{TODO}: the schema has no {k.word()} {n}")
+            continue
+        }
+        var everywhere = true
+        for c in coverage {
+            if not c.named[k.index()].contains(n.copy()) {
+                everywhere = false
+            }
+        }
+        if everywhere {
+            errors.push("{TODO}: every language's guide names the {k.word()} {n} now; take it off the list")
+        }
+    }
+    for c in coverage {
+        for k in kinds() {
+            var missing: List<String> = []
+            for n in schema.names(k) {
+                if not c.named[k.index()].contains(n.copy()) and not todo.contains((k, n.copy())) {
+                    missing.push(n.copy())
+                }
+            }
+            if not missing.is_empty() {
+                errors.push("{c.language}: no guide page names the {k.plural()} {quoted(k, missing)}")
+            }
+        }
+    }
+    return Report { errors: errors, coverage: coverage, schema: schema, working: works }
+}
+
+fn coverage_line(c: Coverage, schema: Schema) -> String {
+    var parts: List<String> = []
+    for k in kinds() {
+        parts.push("{k.plural()} {c.named[k.index()].len()}/{schema.names(k).len()}")
+    }
+    return "{c.language}: {parts.join(", ")}"
+}
+
+fn missing_lines(c: Coverage, schema: Schema) -> List<String> {
+    var out: List<String> = []
+    for k in kinds() {
+        var missing: List<String> = []
+        for n in schema.names(k) {
+            if not c.named[k.index()].contains(n.copy()) {
+                missing.push(n.copy())
+            }
+        }
+        if not missing.is_empty() {
+            out.push("  {c.language} {k.plural()} missing: {missing.join(" ")}")
+        }
+    }
+    return out
+}
+
+fn status_lines(schema: Schema, w: Working) -> List<String> {
+    var out: List<String> = []
+    for k in kinds() {
+        var broken: List<String> = []
+        var count: usize = 0
+        for n in schema.names(k) {
+            if w.has(k, n.copy()) {
+                count += 1
+            } else {
+                broken.push(n.copy())
+            }
+        }
+        out.push("{k.plural()} working {count}/{schema.names(k).len()}; not yet: {broken.join(" ")}")
+    }
+    return out
+}
+
+fn write_summary(summary_path: String, r: Report) {
+    var md = String()
+    if r.errors.is_empty() {
+        md.push_str("### Plugin guide coverage passed\n\n")
+    } else {
+        md.push_str("### Plugin guide coverage failed\n\n")
+        for e in r.errors {
+            md.push_str("- {e}\n")
+        }
+        md.push('\n')
+    }
+    for c in r.coverage {
+        md.push_str("- {coverage_line(c.copy(), r.schema.copy())}\n")
+    }
+    if let err(e) = write_text(summary_path.copy(), md) {
+        die("check_plugin_guides: writing summary {summary_path}: {e}")
+    }
+}
+
+/// Checks the plugin guide names every calcite_v1 function, event and provider in every language,
+/// with status lines that match the code.
+@cli(name: "check_plugin_guides")
+struct Args {
+    /// Print what each language's guide doesn't name yet.
+    list: bool
+    /// Print which functions, events and providers the code serves today.
+    status: bool
+    /// Optional path to append a Markdown summary to (e.g. $GITHUB_STEP_SUMMARY).
+    summary: String?
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let r = check_repo(root())
+    if args.status {
+        for line in status_lines(r.schema.copy(), r.working.copy()) {
+            println(line)
+        }
+    }
+    for c in r.coverage {
+        println(coverage_line(c.copy(), r.schema.copy()))
+        if args.list {
+            for line in missing_lines(c.copy(), r.schema.copy()) {
+                println(line)
+            }
+        }
+    }
+    if let sp = args.summary {
+        write_summary(sp, r.copy())
+    }
+    if r.errors.is_empty() {
+        println("Plugin guide coverage check passed.")
+        return
+    }
+    eprintln("Plugin guide coverage check failed ({r.errors.len()} issue(s)):")
+    for e in r.errors {
+        eprintln("  - {e}")
+    }
+    exit(1)
+}
+
+// --- tests -----------------------------------------------------------------------------------------
+
+fn test_schema() -> Schema {
+    return Schema {
+        functions: [String("player_kick"), String("player_name"), String("log")],
+        events: [String("player_kick"), String("player_join")],
+        providers: [String("worldgen"), String("loot")],
+    }
+}
+
+@test
+fn names_need_code_and_quotes_tell_events_apart() {
+    let page = String(#"
+Prose naming player_name doesn't count, and neither does "player_join".
+
+Call `ctx.player_kick(p)` from an `@on("player_kick")` handler.
+
+```calx
+@override("worldgen", target: "")
+fn f(ctx: RegionCtx) { try kit.log(ctx, 2, String("hi")) }
+```
+"#)
+    let names = read_page(page, test_schema(), true)
+    assert(sorted(names.named[0].copy()) == [String("log"), String("player_kick")], "functions: {sorted(names.named[0].copy()).join(" ")}")
+    assert(sorted(names.named[1].copy()) == [String("player_kick")], "events: {sorted(names.named[1].copy()).join(" ")}")
+    assert(sorted(names.named[2].copy()) == [String("worldgen")], "providers: {sorted(names.named[2].copy()).join(" ")}")
+}
+
+@test
+fn status_lines_must_match_the_code() {
+    let w = Working {
+        functions: set_of([String("player_name"), String("log")]),
+        events: set_of([String("player_join")]),
+        providers: Set<String>(),
+    }
+    let good = String(#"
+Use `player_name` and `player_kick`, and `@on("player_join")` or `@on("player_kick")`.
+
+Not in the host yet: `player_kick`.
+
+Fired today: `"player_join"`.
+"#)
+    let errs = check_status(String("good.md"), read_page(good, test_schema(), true), w.copy())
+    assert(errs.is_empty(), "good page: {errs.join(" | ")}")
+
+    let missing = String("Use `player_kick` and `\"loot\"`.\n")
+    let errs2 = check_status(String("missing.md"), read_page(missing, test_schema(), true), w.copy())
+    assert(errs2.len() == 2, "missing lines: {errs2.join(" | ")}")
+    assert(errs2[0].contains("Not in the host yet:") and errs2[1].contains("Not routed yet:"), "got: {errs2.join(" | ")}")
+
+    let stale = String("Use `player_name`.\n\nNot in the host yet: `player_name`.\n")
+    let errs3 = check_status(String("stale.md"), read_page(stale, test_schema(), true), w)
+    assert(errs3.len() == 1 and errs3[0].contains("remove the line"), "got: {errs3.join(" | ")}")
+}
+
+@test
+fn translations_keep_the_status_items() {
+    let en = read_page(String("Use `player_kick`.\n\nNot in the host yet: `player_kick`.\n"), test_schema(), true)
+    let good = read_page(String("`player_kick` を使います。\n\nまだホストにありません: `player_kick`。\n"), test_schema(), false)
+    assert(check_translated_status(String("ja.md"), en.copy(), good).is_empty(), "translated line found")
+    let bad = read_page(String("Usa `player_kick` y `player_name`.\n"), test_schema(), false)
+    assert(check_translated_status(String("es.md"), en, bad).len() == 1, "missing translated line")
+}
+
+@test
+fn index_lists_the_guide_pages() {
+    let index = String(#"
+# Plugins
+
+## Pages
+
+1. [Events](../../docs/plugins/events.md)
+2. [Reference](../../docs/plugins/api/README.md)
+3. [Elsewhere](https://example.com/x.md)
+
+## Other
+
+1. [Not a page](../../docs/plugins/DESIGN.md)
+"#)
+    let pages = guide_pages(index)
+    assert(pages == [String(INDEX), String("docs/plugins/events.md")], "pages: {pages.join(" ")}")
+}
+
+@test
+fn live_host_methods_decide_function_status() {
+    let abi = String("pub interface HostV1 \{\n    fn invocation(self) -> u32\n    fn log(mut self) -> i32 \{\n        return 0\n    \}\n    fn player_kick(mut self) -> i32 \{\n        return -4\n    \}\n\}\n")
+    let host = String("impl HostV1 for CoreHost \{\n    fn log(mut self) -> i32 \{\n        return 0\n    \}\n\}\n")
+    let w = working_functions(test_schema(), abi, host)
+    let got = sorted(w)
+    assert(got == [String("log"), String("player_name")], "working: {got.join(" ")}")
+}
+
+@test
+fn constants_in_comments_dont_count() {
+    let src = String("// EVENT_PLAYER_KICK\nlet x = EVENT_PLAYER_JOIN\nlet y = EVENT_PLAYER_JOIN_X\n")
+    let used = used_constants([String("player_kick"), String("player_join")], "EVENT_", [src])
+    let got = sorted(used)
+    assert(got == [String("player_join")], "used: {got.join(" ")}")
+}
+
+@test
+fn repo_guides_pass() {
+    let r = check_repo(under(String(".")))
+    assert(r.errors.is_empty(), "plugin guide errors: {r.errors.join(" | ")}")
+}
+
+fn set_of(items: List<String>) -> Set<String> {
+    var out = Set<String>()
+    for i in items {
+        out.insert(i.copy())
+    }
+    return out
+}

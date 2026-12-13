@@ -1,0 +1,97 @@
+---
+title: Provedores
+description: Como um plugin assume um sistema do jogo, como as verificações de permissão ou o terreno, para um alvo.
+---
+
+# Provedores
+
+Um provedor é um sistema do jogo que um plugin pode assumir: verificações de permissão, geração de terreno, IA de mobs e assim por diante. Um plugin reivindica um provedor com uma função `@override`. A partir daí, o servidor chama essa função em cada operação que o sistema faz, com o ID da operação e sua entrada em bytes, e usa os bytes que ela retorna.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "ranks")
+pub struct Ranks {
+    check: Check
+}
+
+// Builders may use builders.* nodes and nobody may use /gamemode. Every other
+// node keeps its default.
+@override("permissions", replace: true)
+pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    if op != 0 or input.len() < 8 { return [2] }
+    let node = String.from_utf8(input[8..]) else return [2]
+    if node.starts_with("builders.") { return [1] }
+    if node == "minecraft.command.gamemode" { return [0] }
+    return [2]
+}
+```
+
+`@override("name", target:, replace:, priority:)` vai em `fn(ctx, op: u32, input: List<u8>) -> List<u8>`, que também pode falhar com `AbiError`. `op` é o ID da operação na tabela abaixo e `input` é o restante da entrada. `target` é o que a reivindicação cobre, como `minecraft:overworld`, e o padrão é `*`, tudo. `replace: true` substitui o sistema. Hoje o host só aceita substituições: sem `replace: true`, a reivindicação é um encapsulamento, que falha com `bad_argument`, então o plugin não carrega.
+
+Reivindicar um provedor exige a capacidade `providers`, que só o operador concede:
+
+```toml
+# plugins/capabilities.toml
+[plugins.ranks]
+grant = ["providers"]
+```
+
+## Quem vence {#who-wins}
+
+Quando vários plugins reivindicam o mesmo sistema e alvo, vence a maior `priority` e, em seguida, o plugin que carregou primeiro. O operador pode escolher o vencedor em `plugins/overrides.toml`:
+
+```toml
+permissions = "ranks"
+
+[worldgen]
+"*" = "terrain"
+"minecraft:overworld" = "alpine"
+```
+
+Uma fixação para uma dimensão tem precedência sobre a fixação `*`. Uma fixação que nomeia um plugin sem reivindicação é registrada no log e ignorada.
+
+## Chamadas {#calls}
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `provider_claim(provider, target, mode, priority)` | A reivindicação. `@override` a faz por você enquanto o plugin carrega. | `missing_capability` sem `providers`. `unsupported` para um provedor que o host não roteia, ou `"worldgen"` sem o recurso `worldgen`. `bad_argument` para um encapsulamento, um alvo de `"permissions"` diferente de tudo, ou um alvo de `"worldgen"` que não é `*` nem um ID com namespace. `conflict` para uma segunda reivindicação no mesmo alvo. `wrong_phase` depois do carregamento. |
+| `provider_call_next(provider, input)` | A saída do próximo provedor para a operação atual. | `unsupported`. |
+| `provider_call_vanilla(provider, input)` | A saída do vanilla para a operação atual. | `unsupported`. |
+| `permission_invalidate()` | Nada. Todas as respostas de permissão em cache expiram e os jogadores online recebem árvores de comandos novas. Chame-a depois que os cargos de um jogador mudarem. | `denied` a menos que este plugin seja o provedor de permissões em uso, ou quando chamada durante uma verificação de permissão. |
+
+Ainda não estão no host: `provider_call_next`, `provider_call_vanilla`, `auth_complete`. Elas retornam `unsupported`.
+
+## Verificações de permissão {#permission-checks}
+
+Um provedor `"permissions"` responde a todo `permission_check`, vindo de plugins ou dos comandos do vanilla. A op 0, `check`, recebe o handle do jogador como um `u64` little-endian e depois o nó em UTF-8. Ela retorna um byte: 1 concedido, 0 negado, 2 sem opinião, e então vale o padrão do nó.
+
+Durante uma verificação, o provedor só pode ler o jogador verificado: `player_location` e `player_game_mode` respondem para esse jogador, e os handles de outros jogadores são `stale_handle`. O resultado de uma verificação fica em cache na região até o fim do tick.
+
+## Provedores {#providers}
+
+Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recurso com `has_feature` antes de depender dele.
+
+| Provedor | Recurso | Ops | O que cobre |
+| --- | --- | --- | --- |
+| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure` | A geração de chunks de uma dimensão, inteira ou por estágio. Veja [Geração de mundo](worldgen.md). |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Onde os chunks de um mundo são guardados. Veja [armazenamento de chunks](STORAGE.md). |
+| `"mob_ai"` | `providers` | 0 `sense`, 1 `act` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração. |
+| `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special` | Spawners naturais e especiais. |
+| `"combat"` | `providers` | 0 `damage`, 1 `attack_strength` | Dano, armadura, knockback e força de ataque. |
+| `"physics"` | `providers` | 0 `move` | Movimento de entidades, gravidade, arrasto e voo de projéteis. |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | O comportamento dos blocos, personalizados e do vanilla. |
+| `"loot"` | `providers` | 0 `roll` | Sorteios de tabelas de loot. |
+| `"recipes"` | `providers` | 0 `match` | Correspondência e resultados de receitas. |
+| `"trades"` | `providers` | 0 `offers` | Ofertas de aldeões e do vendedor ambulante. |
+| `"auth"` | `providers` | 0 `login` | Decisões de login no lugar dos servidores de sessão da Mojang. O provedor decide com `auth_complete`. |
+| `"permissions"` | `providers` | 0 `check` | Verificações de permissão. |
+| `"view"` | `providers` | 0 `chunk` | O que é enviado a cada jogador, para blocos e disfarces por jogador. |
+
+A [referência de provedores](api/providers.md) mostra os bytes de entrada e saída de cada op.
+
+Roteados hoje: `"permissions"`, `"worldgen"`. Reivindicar qualquer outro provedor falha com `unsupported`, então um plugin com um `@override` para ele não carrega. Das ops de `"worldgen"`, só `stage` é chamada, e apenas para o estágio `terrain`.
+
+Referência (em inglês): [provider](api/provider.md), [providers](api/providers.md).

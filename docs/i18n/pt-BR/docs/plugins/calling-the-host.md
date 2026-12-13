@@ -1,0 +1,87 @@
+---
+title: Chamadas ao host
+description: As chamadas que todo plugin usa: log, entrada e saída da chamada, tempo de jogo, aleatoriedade, IDs com namespace e texto.
+---
+
+# Chamadas ao host
+
+Estas chamadas funcionam em todos os escopos, a menos que a tabela diga o contrário. Cada uma é um método do contexto, com o mesmo nome da função: `ctx.server_tick()`, `ctx.id_resolve(...)`.
+
+## Exemplo {#example}
+
+Uma vez por minuto, a instância global registra no log o tempo de jogo e o número de jogadores online e, em seguida, sorteia um deles usando o fluxo aleatório do próprio plugin.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, REGISTRY_ITEM}
+import calcite.attrs.{every, plugin}
+
+@plugin(id: "census", name: "Census", version: "0.1.0")
+pub struct Census {
+    count: Count
+}
+
+@every(ticks: 1200)
+pub fn count(ctx: GlobalCtx) ! AbiError {
+    let players = try ctx.server_players()
+    let tick = try ctx.server_tick()
+    try ctx.log(LOG_LEVEL_INFO, "{players.len()} online at tick {tick}")
+    if players.is_empty() {
+        return
+    }
+    let pick = try ctx.random_u64()
+    let lucky = players[usize.wrap(pick % u64(players.len()))].player
+    let name = try ctx.player_name(Player { raw: lucky })
+    let prize = try ctx.id_resolve(REGISTRY_ITEM, String("minecraft:cake"))
+    let item = try ctx.id_name(prize)
+    try ctx.log(LOG_LEVEL_INFO, "{name} wins {item}")
+}
+```
+
+`random_u64` lê um fluxo que o host inicializa de forma determinística, então `--replay` sorteia o mesmo jogador. Use-o, e não a aleatoriedade do sistema, para tudo o que altera o jogo.
+
+## Núcleo {#core}
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `abi_version` | A versão da ABI do host, `major << 16 \| minor`. | |
+| `has_feature` | Se o host oferece um recurso, como `FEATURE_ASYNC_IO`. | |
+| `has_capability` | Se o plugin recebeu uma capacidade, como `CAP_FILES`. | |
+| `last_error` | Por que a última chamada que falhou neste handler falhou, por extenso, ou uma string vazia. | |
+| `log` | Escreve uma linha no log do servidor com o ID do plugin, em um nível `LOG_LEVEL_*`. | `budget_exceeded` acima de 128 linhas ou 64 KiB em um handler. |
+| `plugin_id` | O ID do plugin em `plugin.toml`. | |
+| `invocation_input` | Os bytes que o host passou para esta chamada. Os atributos fazem a leitura por você. | |
+| `invocation_output` | Define o resultado desta chamada, como a resposta de uma operação de provedor. Os atributos o definem por você. | |
+| `scratch_read` | Parte de um resultado grande que o host mantém em um buffer temporário. | `bad_handle` para o buffer de outra chamada. |
+| `scratch_free` | Libera um buffer temporário antes do fim do handler. | |
+| `take_result` | Um resultado maior que o buffer passado para a chamada. O SDK a chama e aumenta o buffer. | `not_found` quando não há nada guardado. |
+
+## Tempo e aleatoriedade {#time-and-randomness}
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `server_tick` | Ticks desde a criação do mundo, o tempo de jogo do vanilla. | |
+| `server_now_millis` | Milissegundos desde a época Unix, lidos uma vez no início do tick e gravados, para que todas as chamadas no tick vejam o mesmo horário. Não disponível em worldgen. | |
+| `server_players` | Um `PlayerInfo` para cada jogador online no início do tick, em uma ordem fixa. Não disponível em worldgen. | `wrong_phase` onde o host não tem diretório de jogadores, como durante o carregamento. |
+| `server_broadcast` | Envia uma mensagem do sistema para todos os jogadores online, ou para todos os que têm uma permissão. | |
+| `server_protocol` | A versão de protocolo que o servidor usa. | |
+| `server_game_version` | A versão do Minecraft, como `26.4`. | |
+| `random_u64` | 64 bits do fluxo do próprio plugin nesta região, na instância global ou neste estágio de chunk. | |
+| `random_bytes` | `len` bytes do mesmo fluxo. | `bad_argument` acima de 65.536 bytes. |
+
+## IDs e texto {#ids-and-text}
+
+Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve` continua válido enquanto o servidor estiver rodando. Resolva os nomes no carregamento e guarde os handles.
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `id_resolve` | Um handle para um ID com namespace, como `minecraft:stone`, em um registro. | `not_found` |
+| `id_name` | O ID com namespace de um handle. | `bad_handle` |
+| `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. | |
+| `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. | |
+| `block_state_name` | Um estado de bloco escrito com todas as propriedades. | |
+| `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
+| `text_plain` | O texto simples de um componente. | `unsupported` nas threads de trabalho de worldgen. |
+
+Ainda não estão no host: `scratch_free`, `server_broadcast`, `server_protocol`, `server_game_version`, `id_in_tag`, `block_state_resolve`, `block_state_name`. Elas retornam `unsupported`.
+
+Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](api/core.md), [Servidor, tempo e aleatoriedade](api/server.md), [IDs com namespace](api/id.md) e [Texto](api/text.md).

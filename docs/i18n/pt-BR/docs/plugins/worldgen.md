@@ -1,0 +1,69 @@
+---
+title: Geração de mundo
+description: Como gerar o terreno de uma dimensão com um provedor de worldgen, uma seção de chunk por vez.
+---
+
+# Geração de mundo
+
+Um provedor `"worldgen"` gera o terreno de uma dimensão. O servidor o chama nas suas threads de trabalho de chunks, uma vez por chunk e estágio, e o plugin lê e escreve o chunk uma seção de 16x16x16 por vez.
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "slab")
+pub struct Slab {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// The overworld is solid stone up to Y 0 and air above.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    for y in stage.min_y / 16..0 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 { section.states[i] = STONE }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+A reivindicação funciona como em [Provedores](providers.md): exige a capacidade `providers`, `replace: true` e um alvo que seja um ID de dimensão, como `minecraft:overworld`, ou `*` para todas as dimensões. A maior prioridade vence em uma dimensão, e o operador pode fixar uma em `plugins/overrides.toml`.
+
+## Quando roda {#when-it-runs}
+
+Um plugin recebe o recurso `worldgen`, e sua reivindicação funciona, quando todas estas condições valem:
+
+- É um plugin nativo que o Calcite compila a partir do código-fonte. Bibliotecas pré-compiladas em `trusted-plugins` e plugins WASM não o recebem.
+- O servidor não está gravando entradas nem reproduzindo uma gravação.
+
+Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega. Verifique antes com `has_feature(FEATURE_WORLDGEN)` se o plugin deve carregar sem ele.
+
+O provedor substitui o estágio `terrain` do vanilla, que preenche os estados de bloco. O vanilla ainda executa os outros estágios: os biomas antes dele e, depois dele, as regras de superfície, os carvers, as features e os mobs. O host ainda não chama o provedor nesses estágios.
+
+As chamadas rodam em várias threads de trabalho ao mesmo tempo, então o provedor não deve guardar estado entre elas. Tudo de que um chunk precisa vem do estágio, da seed e das próprias seções do chunk. Uma chamada que falha ou gera uma falha grave conta para o limite de falhas do plugin e, depois que ele é desativado, a próxima reivindicação ou o vanilla gera os chunks seguintes.
+
+## Chamadas {#calls}
+
+Estas só funcionam dentro de uma chamada de worldgen e falham com `wrong_phase` em qualquer outro lugar.
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `worldgen_stage()` | Um `StageInfo`: o handle do mundo, o tipo de dimensão, `chunk_x`, `chunk_z`, o `min_y` e a `height` do mundo, e o `stage`. | |
+| `worldgen_seed()` | Uma seed `u64` feita a partir da seed do mundo, do ID do plugin, do chunk e do estágio, a mesma toda vez que o chunk é gerado. | |
+| `worldgen_section_read(section_y)` | Uma `ChunkSection`: 4096 IDs de estado de bloco no índice `(y * 16 + z) * 16 + x`, 64 IDs de bioma e a contagem de blocos que não são ar. `section_y` é o índice da seção, o Y do bloco dividido por 16. | `bad_argument` para uma seção fora do mundo. |
+| `worldgen_section_write(section_y, section)` | Nada. O host recalcula `non_air`. | `bad_argument` para uma seção fora do mundo ou um ID de estado ou de bioma desconhecido. `bad_layout` se `states` ou `biomes` tiver o tamanho errado ou `reserved` não for 0. |
+| `worldgen_heightmap_write(heightmap, heights)` | Nada. | `unsupported`. |
+| `worldgen_add_entity(kind, at, nbt)` | Nada. | `unsupported`. |
+| `worldgen_add_block_entity(pos, nbt)` | Nada. | `unsupported`. |
+| `worldgen_density(function, x, y, z)` | A densidade em um bloco. | `unsupported`. |
+
+Ainda não estão no host: `worldgen_heightmap_write`, `worldgen_add_entity`, `worldgen_add_block_entity`, `worldgen_density`. Elas retornam `unsupported`.
+
+`world_name` também funciona em uma chamada de worldgen, para o mundo em `StageInfo`.
+
+Referência (em inglês): [worldgen](api/worldgen.md), [o provedor `"worldgen"`](api/providers.md).

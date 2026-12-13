@@ -1,0 +1,97 @@
+---
+title: プロバイダー
+description: パーミッションチェックや地形などのゲームシステムを、プラグインが対象ごとに引き継ぐ方法。
+---
+
+# プロバイダー
+
+プロバイダーは、プラグインが引き継げるゲームシステムです。パーミッションチェック、地形生成、モブの AI などがあります。プラグインは `@override` 関数でプロバイダーを取得します。するとサーバーは、そのシステムが行う操作ごとに、操作の ID と入力のバイト列を渡してその関数を呼び出し、返されたバイト列を使います。
+
+```calx
+import calcite.{RegionCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "ranks")
+pub struct Ranks {
+    check: Check
+}
+
+// Builders may use builders.* nodes and nobody may use /gamemode. Every other
+// node keeps its default.
+@override("permissions", replace: true)
+pub fn check(_ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    if op != 0 or input.len() < 8 { return [2] }
+    let node = String.from_utf8(input[8..]) else return [2]
+    if node.starts_with("builders.") { return [1] }
+    if node == "minecraft.command.gamemode" { return [0] }
+    return [2]
+}
+```
+
+`@override("name", target:, replace:, priority:)` は `fn(ctx, op: u32, input: List<u8>) -> List<u8>` に付けます。この関数は `AbiError` で失敗してもかまいません。`op` は下の表にある操作の ID で、`input` は入力の残りの部分です。`target` は `minecraft:overworld` などの取得の対象で、既定値はすべてを表す `*` です。`replace: true` はシステムを置き換えます。現在のホストは置き換えしか受け付けません。`replace: true` がない場合の取得はラップとなり、`bad_argument` で失敗するため、プラグインは読み込まれません。
+
+プロバイダーの取得には `providers` 権限が必要です。この権限はサーバー管理者だけが付与できます。
+
+```toml
+# plugins/capabilities.toml
+[plugins.ranks]
+grant = ["providers"]
+```
+
+## 優先されるプラグイン {#who-wins}
+
+複数のプラグインが同じシステムと対象を取得した場合、`priority` が最も高いものが優先され、同じなら先に読み込まれたプラグインが優先されます。サーバー管理者は `plugins/overrides.toml` で優先するプラグインを指定できます。
+
+```toml
+permissions = "ranks"
+
+[worldgen]
+"*" = "terrain"
+"minecraft:overworld" = "alpine"
+```
+
+ディメンションへの指定は `*` への指定より優先されます。取得していないプラグインを指定した場合は、ログに記録されて無視されます。
+
+## 呼び出し {#calls}
+
+| 呼び出し | 戻り値 | 失敗するステータス |
+| --- | --- | --- |
+| `provider_claim(provider, target, mode, priority)` | 取得。プラグインの読み込み中に `@override` が代わりに行います。 | `providers` がなければ `missing_capability`。ホストがルーティングしないプロバイダー、または `worldgen` 機能なしの `"worldgen"` は `unsupported`。ラップ、すべて以外を対象とする `"permissions"`、対象が `*` でも名前空間付き ID でもない `"worldgen"` は `bad_argument`。同じ対象への 2 回目の取得は `conflict`。読み込み後は `wrong_phase`。 |
+| `provider_call_next(provider, input)` | 現在の操作に対する次のプロバイダーの出力。 | `unsupported`。 |
+| `provider_call_vanilla(provider, input)` | 現在の操作に対するバニラの出力。 | `unsupported`。 |
+| `permission_invalidate()` | なし。キャッシュされたパーミッションの応答がすべて失効し、オンラインのプレイヤーに新しいコマンドツリーが送られます。プレイヤーのランクが変わった後に呼び出してください。 | このプラグインが使用中のパーミッションプロバイダーでない場合、またはパーミッションチェック中に呼び出した場合は `denied`。 |
+
+まだホストにないもの：`provider_call_next`、`provider_call_vanilla`、`auth_complete`。これらは `unsupported` を返します。
+
+## パーミッションチェック {#permission-checks}
+
+`"permissions"` プロバイダーは、プラグインからのものもバニラのコマンドからのものも含め、すべての `permission_check` に応答します。操作 0 の `check` は、リトルエンディアンの `u64` としてプレイヤーのハンドルを受け取り、続いて UTF-8 のノードを受け取ります。戻り値は 1 バイトです：1 は許可、0 は拒否、2 は判断なしで、その場合はノードの既定値が適用されます。
+
+チェック中、プロバイダーはチェック対象のプレイヤーしか読み取れません。`player_location` と `player_game_mode` はそのプレイヤーについて応答し、ほかのプレイヤーのハンドルは `stale_handle` になります。チェック結果は、そのティックの残りの間、リージョン内でキャッシュされます。
+
+## プロバイダー {#providers}
+
+各プロバイダーには、必要な機能が示されています。プラグインは機能に依存する前に `has_feature` で確認できます。
+
+| プロバイダー | 機能 | 操作 | 対象範囲 |
+| --- | --- | --- | --- |
+| `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure` | ディメンションのチャンク生成（全体またはステージ単位）。[ワールド生成](worldgen.md)を参照してください。 |
+| `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | ワールドのチャンクの保存先。[チャンクストレージ](STORAGE.md)を参照してください。 |
+| `"mob_ai"` | `providers` | 0 `sense`、1 `act` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。 |
+| `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
+| `"spawning"` | `providers` | 0 `natural`、1 `special` | 自然スポーンと特殊スポーン。 |
+| `"combat"` | `providers` | 0 `damage`、1 `attack_strength` | ダメージ、防具、ノックバック、攻撃力。 |
+| `"physics"` | `providers` | 0 `move` | エンティティの移動、重力、抗力、投射物の飛行。 |
+| `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。 |
+| `"loot"` | `providers` | 0 `roll` | ルートテーブルの抽選。 |
+| `"recipes"` | `providers` | 0 `match` | レシピの照合と結果。 |
+| `"trades"` | `providers` | 0 `offers` | 村人と行商人の取引内容。 |
+| `"auth"` | `providers` | 0 `login` | Mojang のセッションサーバーの代わりに行うログインの判定。プロバイダーは `auth_complete` で判定します。 |
+| `"permissions"` | `providers` | 0 `check` | パーミッションチェック。 |
+| `"view"` | `providers` | 0 `chunk` | 各プレイヤーに送る内容。プレイヤーごとのブロックや変装に使います。 |
+
+各操作の入力と出力のバイト列は[プロバイダーリファレンス](api/providers.md)にあります。
+
+現在ルーティングされるもの：`"permissions"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。`"worldgen"` の操作のうち呼び出されるのは `stage` だけで、それも `terrain` ステージに対してのみです。
+
+リファレンス（英語）：[プロバイダー](api/provider.md)、[プロバイダー一覧](api/providers.md)。
