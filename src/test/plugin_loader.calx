@@ -68,7 +68,7 @@ import server.quarantine.{Held, Quarantine, describe_in}
 import std.bytes.{hex}
 import std.c.{CLibrary}
 import std.env.{os, script, variable}
-import std.fs.{FsError, copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{FsError, append_text, copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.panic.{Context, Panic, context, pop_context}
 import std.path.{join, parent_dir}
@@ -2358,6 +2358,47 @@ fn wasm_terrain(calx: String, dir: String, scratch: String, states: BlockStates,
     host.shutdown()
 }
 
+fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, info: StageInfo) {
+    append_text(join(settings.dir.copy(), "alpine/alpine.calx"), String(#"
+@export_c("calcite_v1_on_unload")
+fn unload(_ctx: u64) -> i32 {
+    panic("unload failed")
+}
+"#))!
+    write_text(join(settings.dir.copy(), "overrides.toml"), "[worldgen]\n\"minecraft:overworld\" = \"alpine\"\n")!
+    var restart = settings.copy()
+    restart.cache = join(scratch.copy(), "restart_cache")
+    var host = terrain_host(restart)
+    let pinned = host.worldgen_provider(info)!
+    let conflicts = host.worldgen_conflicts.copy()
+    check(pinned.index() == 1 and not conflicts.is_empty(), "pinned winner before restart")
+    _ = host.take_notices()
+    var chunk = Chunk.new(states, -32, 2, 0)
+    for disabled in [false, true] {
+        host.prepare_unload()
+        host.resume_services()
+        let notices = host.take_notices()
+        check(notices.len() == (if disabled { 2 } else { 1 }), "one unload fault per handoff: {notices}")
+        let Notice.Faulted(f) = notices[0] else panic("missing unload fault")
+        check(f.plugin == "alpine" and f.handler == "on_unload" and f.disabled == disabled, "second unload panic trips the guard")
+        if not disabled {
+            check(host.plugins[1].enabled and host.worldgen_conflicts == conflicts, "keep live claims on resume")
+            check(host.worldgen_stage(some(pinned), info, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 2, "pin survives a non-disabling fault")
+        } else {
+            check(notices[1] == Notice.InvalidWorldgenOverride and host.worldgen_conflicts.is_empty(), "warn about the lost pin and clear conflicts")
+        }
+    }
+    check(not host.plugins[1].enabled and host.plugins[0].enabled and host.bindings.permissions == some(0), "disable only the failed plugin")
+    chunk = Chunk.new(states, -32, 2, 0)
+    let before = host.plugins[0].guard.calls
+    check(host.worldgen_stage(some(pinned), info, states, mut chunk) == STATUS_STALE_HANDLE, "reject the old pin without retry")
+    let next = host.worldgen_provider(info)!
+    check(next.index() == 0 and host.worldgen_stage(some(next), info, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 1, "dispatch the survivor immediately")
+    check(host.plugins[0].guard.calls == before + 1, "only one stage ran")
+    host.shutdown()
+    check(host.worldgen_provider(info) == none and host.take_notices().is_empty(), "shutdown skips the disabled plugin")
+}
+
 fn native_worldgen(calx: String, root: String, scratch: String) {
     let dir = join(scratch.copy(), "generation")
     copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
@@ -2491,6 +2532,7 @@ fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     check(next.raw == alpine.raw and pinned.worldgen_stage(some(next), moon, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 2, "promote after nested vote")
     pinned.shutdown()
     check(pinned.worldgen_provider(info) == none and pinned.worldgen_conflicts.is_empty(), "shutdown clears providers and operator warnings")
+    resume_worldgen(settings, scratch, states, info)
     wasm_terrain(calx, dir, scratch, states, info)
 }
 
