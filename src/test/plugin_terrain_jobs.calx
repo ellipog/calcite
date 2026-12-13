@@ -55,6 +55,7 @@ import worldgen.generator.{GenSetup, TerrainHook, TerrainProvider, TerrainResult
 import worldgen.region.{Region}
 import worldgen.scheduler.{Saved, scheduler_for}
 import worldgen.terrain.{air_filled}
+import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 
 // The dimension type it's given goes in the second block, as two more than its ID, so the source
 // doesn't depend on the registries and release builds can make it without the server jar. From
@@ -652,6 +653,10 @@ fn promotion(dir: String, builds: Builds, setup: GenSetup, ctx: ChunkContext, se
 }
 
 fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool = false) -> Map<i32, Chunk> {
+    return finish_with_terrain(net, mut jobs, count, saved, keep, none)
+}
+
+fn finish_with_terrain(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool, recording: (TerrainTape, ChunkContext)?) -> Map<i32, Chunk> {
     var events = List<Event>()
     let start = unsafe { Instant.now() }
     var result = Map<i32, Chunk>()
@@ -662,6 +667,11 @@ fn finish(net: Net, jobs: mut ChunkJobs, count: i32, saved: bool, keep: bool = f
         var pending = jobs.take_done()
         while let done = pending.pop_first() {
             match done {
+                Done.Terrain(pos, bytes) => {
+                    if let (tape, ctx) = recording {
+                        if let why = tape.take_in(pos.x, pos.z, bytes, ctx.table, usize.wrap(ctx.sections), ["ridge"]) { panic(why) }
+                    }
+                },
                 Done.Chunk(pos, _, _, _, loaded) => {
                     let Loaded.Saved(s) = loaded else panic("generator returned no chunk at {pos.x}")
                     result.insert(pos.x, s.chunk.value.copy())
@@ -1525,6 +1535,53 @@ fn fixture(dir: String, builds: Builds, source: String) -> Settings {
     }
 }
 
+// Two stone blocks in different quarts of the same noise chunk. Neither
+// biome the provider writes belongs to the fixed plains source.
+fn biome_surface(dir: String, builds: Builds, source: String, setup: GenSetup, ctx: ChunkContext, regs: Shared<Registries>, type_id: i32) {
+    let desert = setup.biomes.id_named("minecraft:desert")!
+    let snowy = setup.biomes.id_named("minecraft:snowy_plains")!
+    var host = terrain_host(fixture(dir, builds, source), regs)
+    if host.load_order != ["ridge"] { panic("surface provider did not load: {host.take_notices()}") }
+    var noise = setup.copy()
+    noise.source = some(parse(#"{"type":"minecraft:fixed","biome":"minecraft:plains"}"#)!)
+    let Json.Object(base) = data_json(setup.data!.value, setup.settings, "noise_settings")! else panic("missing noise settings")
+    var members = base.copy()
+    for i in 0..members.len() {
+        if members[i].key == "material_rule" {
+            members[i].value = parse(#"
+            {"type":"minecraft:sequence","sequence":[
+                {"type":"minecraft:condition","if_true":{"type":"minecraft:temperature"},
+                 "then_run":{"type":"minecraft:block","result_state":{"id":"minecraft:snow_block"}}},
+                {"type":"minecraft:block","result_state":{"id":"minecraft:sand"}}
+            ]}
+            "#)!
+        }
+    }
+    noise.inline_settings = some(Json.Object(members))
+    let hook = host.terrain_hook(2, 3, type_id, noise.seed, noise.min_y, noise.height)!
+    let tape = TerrainTape.new()
+    let net = Net.new()!
+    make_dir_all("{dir}/noise")!
+    var jobs = ChunkJobs.new("{dir}/noise", ctx.copy(), some(noise.copy()), net.waker()!, 1, false)
+    jobs.bind_terrain(hook, record: true)
+    jobs.ask_chunk(ChunkPos { x: 0, z: 0 })
+    var chunks = finish_with_terrain(net, mut jobs, 1, false, false, some((tape.copy(), ctx.copy())))
+    let chunk = chunks.remove(0)!
+    assert(chunk.biome_at(0, 304, 0) == u32.wrap(desert) and chunk.biome_at(12, 304, 0) == u32.wrap(snowy), "missing provider biomes")
+    let snow = first_states()[usize.wrap(setup.blocks.id_named("minecraft:snow_block")!)]
+    let sand = first_states()[usize.wrap(setup.blocks.id_named("minecraft:sand")!)]
+    assert(chunk.block(12, 304, 0) == snow, "snowy plains did not select snow")
+    assert(chunk.block(0, 304, 0) == sand, "desert surface was {chunk.block(0, 304, 0)}, expected sand {sand}, snow is {snow}")
+    host.shutdown()
+
+    // Replay the workers' pre-surface results without a provider, on three workers instead of one.
+    let replay = TerrainHook.new(ReplayTerrain.new(tape.copy()))
+    let back = generate("{dir}/replay", noise, ctx, some(replay), 3)
+    if let why = tape.problem() { panic(why) }
+    assert(tape.len() == 0, "unused surface terrain records")
+    same(chunk, back)
+}
+
 // The terrain of (2,0) is parked by (0,0) and participates in (3,0)'s
 // decoration. One stray plains quart would select the snow feature.
 fn biome_restart(dir: String, flat: GenSetup, ctx: ChunkContext, hook: Shared<TerrainHook>) {
@@ -1717,6 +1774,17 @@ fn provider_sources() -> List<(str, String)> {
     if abi.id_resolve(ctx, 5, "minecraft:desert", mut desert) != 0 { return -1 }
     for i in 0..64usize { if world != 1 or x != 1 or z != 1 or i != 63 { data[16384 + i * 4] = u8.wrap(desert) } }
 "#)
+    let surface = source.replace(#"std.bytes.{i32_le}"#, #"std.bytes.{i32_le, set_u32_le}"#).replace("data[0] = 2", #"
+    data[0] = 1
+    data[12 * 4] = 1
+    var desert = 0u64
+    var snowy = 0u64
+    if abi.id_resolve(ctx, 5, "minecraft:desert", mut desert) != 0 { return -1 }
+    if abi.id_resolve(ctx, 5, "minecraft:snowy_plains", mut snowy) != 0 { return -1 }
+    // A registry handle's low 32 bits are the section's runtime ID.
+    set_u32_le(mut data, 16384, u32.wrap(desert))
+    set_u32_le(mut data, 16384 + 3 * 4, u32.wrap(snowy))
+"#)
     return [
         ("ridge", source.copy()),
         ("valley", source.replace("return if world == 2", "return if world != 2").replace("data[0] = 2", "data[0] = 3")),
@@ -1725,6 +1793,7 @@ fn provider_sources() -> List<(str, String)> {
         ("ridge", faults),
         ("ridge", edited.replace("return if world == 2", "return if world != 0")),
         ("ridge", String(CUSTOM_PROVIDER)),
+        ("ridge", surface),
     ]
 }
 
@@ -1973,6 +2042,7 @@ fn exercise(dir: String, builds: Builds) {
         return
     }
     withdraw_full(setup)
+    biome_surface("{dir}/biome-surface", builds, sources[7].1, setup, ctx, regs, type_id)
     for overflow in [false, true] {
         fault_identity("{dir}/fault-identity-{overflow}", builds, sources[4].1, setup, ctx, regs, type_id, overflow)
     }
