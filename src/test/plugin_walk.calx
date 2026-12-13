@@ -1,0 +1,177 @@
+/// Accepted client walks through a native plugin, including a player-bound warmup.
+module test.plugin_walk
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerRot}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.hostile.{Rig, answer, packet, stopped, vehicle_move}
+import test.support.plugin_fixture.{build_plugin, live_server, run_child}
+
+const WALK: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, MOVE_CAUSE_WALK, RegionCtx, STATUS_DENIED, Task}
+import calcite.attrs.{Owner, Priority, on, plugin, session, task}
+import calcite.kit.{Event, TaskOn, cancel_task, schedule}
+
+@plugin(id: "walk")
+pub struct Walk {
+    pending: Pending
+    start: Start
+    expiry: Expiry
+    early: Early
+    normal: Normal
+    observe: Observe
+}
+
+@session(per: Owner.Player)
+pub struct Pending {
+    pub id: u64 = 0
+}
+
+@on("player_join")
+pub fn start(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else fail AbiError { code: -1 }
+    let timer = try schedule(ctx, TaskOn.Player(p), 20, 0, Expiry.callback(), [])
+    try Pending { id: timer.raw }.put(ctx, p)
+    try ctx.log(LOG_LEVEL_INFO, "armed")
+}
+
+@task
+pub fn expiry(ctx: RegionCtx, _captures: List<u8>) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "expired")
+}
+
+@on("player_move_block", priority: Priority.Early)
+pub fn early(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_entity(p)
+    let a = e.get<BlockPos>("from") else fail AbiError { code: -1 }
+    let b = e.get<BlockPos>("to") else fail AbiError { code: -1 }
+    if e.get<u32>("cause") != some(MOVE_CAUSE_WALK) { fail AbiError { code: -1 } }
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(p)} {a.x},{a.y},{a.z} {b.x},{b.y},{b.z}")
+    if b.x == 1 { try Event.cancel(ctx, true) }
+}
+
+@on("player_move_block")
+pub fn normal(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    let b = e.get<BlockPos>("to") else fail AbiError { code: -1 }
+    if b.x == 2 {
+        try Event.cancel(ctx, true)
+        fail AbiError { code: -1 }
+    }
+    let p = e.player("player") else fail AbiError { code: -1 }
+    let pending = try Pending.of(ctx, p)
+    if pending.id != 0 {
+        try cancel_task(ctx, Task { raw: pending.id })
+        try Pending {}.put(ctx, p)
+        try ctx.log(LOG_LEVEL_INFO, "cancelled timer")
+    }
+}
+
+@on("player_move_block", priority: Priority.Observe)
+pub fn observe(ctx: RegionCtx, _e: Event) ! AbiError {
+    let cancelled = try ctx.event_cancelled()
+    if let err(problem) = Event.cancel(ctx, not cancelled) {
+        if problem.code == STATUS_DENIED { try ctx.log(LOG_LEVEL_INFO, "observe {cancelled}") }
+    }
+}
+"#
+
+fn expect(rig: mut Rig, expected: str, timers: usize = 0) {
+    let d = mut rig.server.driver else panic("missing driver")
+    assert(d.host.bindings.region_player == 0 and d.host.bindings.region_world == 0 and d.host.bindings.online == none)
+    let carried = d.host.carry_services()!
+    assert(carried.tasks!.tasks.len() == timers, "expected {timers} pending tasks")
+    var seen = List<String>()
+    for n in d.host.take_notices() {
+        if let Notice.Log(_, _, text) = n { seen.push(text.copy()) }
+        if let Notice.Faulted(f) = n { seen.push("fault {f.plugin}") }
+    }
+    assert(seen.join("; ") == expected, "wanted {expected}, got {seen}")
+}
+
+fn walk(rig: mut Rig, x: f64, y: f64 = -60.0, flags: u8 = 1) {
+    rig.send(0, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(0, packet(ServerboundMovePlayerPos { x: x, y: y, z: -0.25, flags: flags }, State.Play))
+    rig.tick()
+}
+
+fn exercise(dir: String) {
+    var rig = live_server(dir, ["walk"])
+    let c = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 -0.25")
+    rig.accept_pending(c)
+    rig.tick()
+    rig.send(c, packet(ServerboundMovePlayerRot { y_rot: 90.0f32, x_rot: 0.0f32, flags: 1 }, State.Play))
+    walk(mut rig, 0.25)
+    expect(mut rig, "armed", 1)
+
+    walk(mut rig, 1000.5)
+    assert(rig.server.player_awaiting_teleport("Steve") != none)
+    rig.accept_pending(c)
+    rig.console("setblock -2 -60 -1 stone")
+    walk(mut rig, -1.5)
+    assert(rig.server.player_awaiting_teleport("Steve") != none)
+    rig.accept_pending(c)
+    expect(mut rig, "", 1)
+
+    // Leave and return within the warmup. The first move alone must cancel it.
+    walk(mut rig, -0.25)
+    expect(mut rig, "Steve 0,-60,-1 -1,-60,-1; cancelled timer; observe false")
+    walk(mut rig, 0.25)
+    expect(mut rig, "Steve -1,-60,-1 0,-60,-1; observe false")
+    rig.tick_n(21)
+    expect(mut rig, "")
+
+    rig.console("scoreboard objectives add jumps minecraft.custom:minecraft.jump")
+    let jumps = answer(mut rig, "scoreboard players get Steve jumps")
+    let previous = rig.clients[c].teleport
+    walk(mut rig, 1.5, -58.25, 0)
+    expect(mut rig, "Steve 0,-60,-1 1,-59,-1; observe true")
+    assert(rig.server.player_awaiting_teleport("Steve") == some(previous + 1))
+    assert(answer(mut rig, "scoreboard players get Steve jumps") == jumps)
+    let position = answer(mut rig, "data get entity Steve Pos")
+    assert(position.contains("0.25d, -60.0d, -0.25d"), position)
+    walk(mut rig, 3.5)
+    rig.accept_pending(c)
+    assert(rig.clients[c].at == (0.25, -60.0, -0.25))
+    expect(mut rig, "")
+
+    walk(mut rig, 2.5)
+    expect(mut rig, "Steve 0,-60,-1 2,-60,-1; fault walk; observe false")
+    assert(rig.server.player_awaiting_teleport("Steve") == none)
+    let accepted = answer(mut rig, "data get entity Steve Pos")
+    assert(accepted.contains("2.5d, -60.0d, -0.25d"), accepted)
+
+    rig.console("tp Steve 1.5 -60 0.5")
+    rig.accept_pending(c)
+    rig.console("setblock 0 -60 0 minecraft:piston[facing=east]")
+    rig.console("setblock -1 -60 0 minecraft:redstone_block")
+    rig.tick_n(4)
+    let pushed = answer(mut rig, "data get entity Steve Pos")
+    assert(pushed.contains("[2."), pushed)
+    rig.console("summon minecraft:oak_boat 4.5 -60 0.5")
+    rig.console("ride Steve mount @e[type=minecraft:oak_boat,limit=1]")
+    rig.accept_pending(c)
+    rig.tick_n(3)
+    rig.send(c, vehicle_move(5.5, -60.0, 0.5))
+    walk(mut rig, 6.5)
+    expect(mut rig, "")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WALK_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    if not build_plugin(dir, "walk", WALK, "\"events\", \"persistence\"") {
+        remove_dir_all(dir)!
+        return
+    }
+    run_child("plugin_walk", "CALCITE_WALK_DIR", dir)
+    println("ok")
+}
