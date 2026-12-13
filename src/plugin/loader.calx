@@ -52,7 +52,9 @@ import plugin.source_compiler.{Request, calx_version, compile}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo}
-import plugin.worldgen.{Generation, stage_claim}
+import plugin.worldgen.{Generation}
+import plugin.worldgen_selection.{Claimant, Selection}
+import std.toml.{Toml}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
@@ -198,6 +200,8 @@ pub enum Notice {
     /// Capabilities a plugin asked for and wasn't granted, and names that aren't capabilities.
     Denied(String, List<String>, List<String>)
     PermissionConflict(String, List<String>)
+    WorldgenConflict(String, String, List<String>)
+    InvalidWorldgenOverride
     InvalidPermissionOverride
     RestoreFailed(String)
     /// A line a plugin logged: its ID, level and text.
@@ -536,7 +540,7 @@ pub fn made_manifest(a: Artifact) -> Manifest {
     }
 }
 
-fn permission_override(dir: String) -> String? ! String {
+fn provider_override(dir: String, key: String) -> Toml? ! String {
     let file = join(dir.copy(), "overrides.toml")
     match file_kind(file) {
         ok(none) => return none,
@@ -552,7 +556,11 @@ fn permission_override(dir: String) -> String? ! String {
         ok(d) => d,
         err(e) => fail "{e}",
     }
-    let value = doc.get(String("permissions")) else return none
+    return doc.get(key)
+}
+
+fn permission_override(dir: String) -> String? ! String {
+    let value = (try provider_override(dir, "permissions")) else return none
     let id = value.as_str() else fail "permissions"
     if let problem = id_problem(id.copy()) { fail problem }
     return some(id)
@@ -566,6 +574,8 @@ pub struct PluginHost {
     pub inventory_changes: List<InventoryChange> = []
     pub permission_tick: u64 = 0
     pub permission_conflict: Notice? = none
+    pub worldgen_conflicts: List<Notice> = []
+    generation_policy: Selection = Selection()
     // Plugin index and priority mask in successful load order, per built-in event.
     events: Map<u32, List<(usize, u32)>> = Map<u32, List<(usize, u32)>>()
     pub bindings: Bindings
@@ -687,6 +697,7 @@ impl PluginHost {
                         refused += 1
                     }
                 }
+                host.select_worldgen()
                 let took = unsafe { Instant.now() }.nanos_since(began) / 1000
                 host.notices.push(Notice.Summary(0, refused, took))
                 return host
@@ -720,6 +731,7 @@ impl PluginHost {
         }
         host.drop_carried_unloaded()
         host.select_permissions()
+        host.select_worldgen()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -963,7 +975,10 @@ impl PluginHost {
         if ok_load {
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
-                p.worldgen = registration.worldgen
+                p.worldgen = not registration.worldgen.is_empty()
+                if p.worldgen {
+                    self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
+                }
                 for (event, mask) in registration.events {
                     if not self.events.contains(event) { self.events.insert(event, []) }
                     self.events[event].push((self.plugins.len(), mask))
@@ -1022,19 +1037,45 @@ impl PluginHost {
         return none
     }
 
-    pub fn worldgen_claim(self, i: usize) -> AbiHandle? {
-        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
-        return some(stage_claim(u32.wrap(i)))
+    fn select_worldgen(mut self) {
+        let valid = match provider_override(self.settings.dir, "worldgen") {
+            ok(some(value)) => self.generation_policy.configure(value),
+            ok(none) => true,
+            err(_) => false,
+        }
+        self.resolve_worldgen(valid)
     }
 
-    /// Run an explicitly selected replacement. No selection means no chunk copy or changes.
+    fn resolve_worldgen(mut self, valid: bool) {
+        let (conflicts, found) = self.generation_policy.resolve()
+        if (not valid or not found) and not self.generation_policy.warned_invalid {
+            self.notices.push(Notice.InvalidWorldgenOverride)
+            self.generation_policy.warned_invalid = true
+        }
+        var current = List<Notice>()
+        for c in conflicts {
+            let notice = Notice.WorldgenConflict(c.target.copy(), c.winner.copy(), c.others.copy())
+            if not self.worldgen_conflicts.contains(notice.copy()) { self.notices.push(notice.copy()) }
+            current.push(notice)
+        }
+        self.worldgen_conflicts = current
+    }
+
+    pub fn worldgen_provider(self, info: StageInfo) -> AbiHandle? {
+        let claim = self.generation_policy.provider(info.world, self.dimensions) else return none
+        let i = usize(claim.index())
+        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
+        return some(claim)
+    }
+
+    /// Recheck the selected handle at dispatch, including its dimension.
     pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
         let claim = provider else return 0
         if not claim.is(HANDLE_PROVIDER) { return STATUS_BAD_HANDLE }
         let i = usize(claim.index())
-        let live = self.worldgen_claim(i) else return STATUS_STALE_HANDLE
+        let live = self.worldgen_provider(info) else return STATUS_STALE_HANDLE
         if claim.raw != live.raw { return STATUS_STALE_HANDLE }
-        let gen = match Generation.bind(info, self.bindings.worlds, self.bindings.custom.value, table, chunk) {
+        let gen = match Generation.bind(info, self.dimensions.len(), self.bindings.custom.value, table, chunk) {
             ok(g) => Shared(g),
             err(status) => return status,
         }
@@ -1059,6 +1100,7 @@ impl PluginHost {
         self.bindings.plugin = u32.wrap(i)
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input)
+        let claims = self.generation_policy.claims.len()
         var out = self.invoke_call(i, handler, scope, budget, kind, subject, input)
         self.end_service_call(token, mut out)
         if out.effects.invalidate { self.permissions_changed() }
@@ -1070,19 +1112,29 @@ impl PluginHost {
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
+        self.plugins.insert(i, p)
         if let f = out.fault {
-            if f.disabled {
-                if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
-                self.drop_services(p.manifest.id)
-                p.enabled = false
-                if let Backend.Wasm(_, _) = p.backend {
-                    p.backend = Backend.None
-                }
-            }
+            if f.disabled { self.disable_plugin(i) }
             self.notices.push(Notice.Faulted(f.copy()))
         }
-        self.plugins.insert(i, p)
+        self.resolve_after_disables(claims)
         return out
+    }
+
+    // Restore any borrowed plugin first: claims use permanent load-order slots.
+    fn disable_plugin(mut self, i: usize) {
+        if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
+        let id = self.plugins[i].manifest.id.copy()
+        self.drop_services(id)
+        self.plugins[i].enabled = false
+        if self.plugins[i].worldgen { self.generation_policy.remove(i) }
+        if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
+    }
+
+    // A permission callback and its caller, or several unloads, can trip together.
+    // Only announce conflicts among the surviving claims.
+    fn resolve_after_disables(mut self, previous_claims: usize) {
+        if self.generation_policy.claims.len() != previous_claims { self.resolve_worldgen(true) }
     }
 
     // Queue accepted stacks for the server and show them to subsequent callbacks.
@@ -1119,16 +1171,11 @@ impl PluginHost {
         self.bindings.voter = none
         var provider = returned.value.plugin.take()!
         self.drain_logs(mut provider)
+        self.plugins.insert(owner, provider)
         for f in returned.value.faults {
             self.notices.push(Notice.Faulted(f.copy()))
-            if f.disabled {
-                self.drop_permissions()
-                self.drop_services(provider.manifest.id)
-                provider.enabled = false
-                if let Backend.Wasm(_, _) = provider.backend { provider.backend = Backend.None }
-            }
+            if f.disabled { self.disable_plugin(owner) }
         }
-        self.plugins.insert(owner, provider)
         return out
     }
 
@@ -1324,6 +1371,14 @@ impl PluginHost {
     }
 
     pub fn resume_services(mut self) {
+        if not self.unload_prepared { return }
+        let claims = self.generation_policy.claims.len()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].enabled and self.plugins[i].guard.disabled {
+                self.disable_plugin(i)
+            }
+        }
+        self.resolve_after_disables(claims)
         self.unload_prepared = false
     }
 
@@ -1350,6 +1405,8 @@ impl PluginHost {
             }
         }
         self.load_order.clear()
+        self.generation_policy = Selection()
+        self.worldgen_conflicts.clear()
         self.events.clear()
         if let s = mut self.services { s.value.stop() }
     }
