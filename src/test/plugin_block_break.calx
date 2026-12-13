@@ -2,6 +2,7 @@ module test.plugin_block_break
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import pack.resources.{Pack, Resources}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_DATA_COMPONENT_TYPE, STATUS_OUT_OF_REGION}
 import plugin.loader.{Notice, PluginHost}
 import plugin.registries.{PluginRegistries}
@@ -10,6 +11,7 @@ import protocol.ids.{DATA_VERSION}
 import protocol.play.{ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.wire.{Writer}
+import registry.tags.{read_tag_files}
 import resources.identifier.{Identifier}
 import server.handoff.{HandedServer, Received, from_blob}
 import server.link.{Link}
@@ -831,20 +833,36 @@ fn rerolled_tables(base: Vanilla, checked: bool, kind: str) -> Vanilla {
     let later = #"{type:"minecraft:all_of",terms:[{type:"minecraft:random_chance",chance:1.0f},#{level}]}"#
     // A vanilla recipe unlock can match the same emerald even when both test criteria fail.
     var all = if kind == "vanilla" { base.advancements.value.all.copy() } else { List<Advancement>() }
-    let reward = if kind == "vanilla" or kind == "isolated" { "loot:{emerald}" } else { String(#"function:"test:give""#) }
+    let reward = if kind == "vanilla" or kind == "isolated" {
+        "loot:{emerald}"
+    } else if kind == "argument_reset" {
+        // A call with arguments is live-only. Its reset must also invalidate
+        // the roll in the parent reward, after the emerald's menu broadcast.
+        all.push(Advancement.of("test:prepare", parse(#"{criteria:{got:{trigger:"minecraft:inventory_changed",conditions:{items:[{items:"minecraft:emerald"}]}}},requirements:[["got"]],rewards:{function:"test:prepare"}}"#)!))
+        #"loot:#{emerald},function:"test:give""#
+    } else {
+        String(#"function:"test:give""#)
+    }
     all.push(Advancement.of("test:wear", parse(#"{criteria:{wear:{trigger:"minecraft:item_durability_changed",conditions:{item:{items:"minecraft:diamond_pickaxe"}}}},requirements:[["wear"]],rewards:{#{reward}}}"#)!))
     all.push(Advancement.of("test:never", parse(#"{criteria:{never:{trigger:"minecraft:inventory_changed",conditions:{player:#{never},items:[{items:"minecraft:emerald"}]}}},requirements:[["never"]]}"#)!))
     let slots = if kind == "queued" { #"slots:{occupied:3},"# } else { "" }
     all.push(Advancement.of("test:later", parse(#"{criteria:{later:{trigger:"minecraft:inventory_changed",conditions:{#{slots}player:#{later},items:[{items:"minecraft:emerald"}]}}},requirements:[["later"]]}"#)!))
     // The first emerald arrives with just the pickaxe. A reward function it queues
     // cannot grant XP until the whole give (including the second stack) is done.
-    if kind == "clear" or kind == "queued" {
-        let first = if kind == "clear" { "experience:7" } else { #"function:"test:xp""# }
+    if kind.ends_with("clear") or kind == "queued" {
+        let first = if kind == "queued" { #"function:"test:xp""# } else { "experience:7" }
         all.push(Advancement.of("test:first", parse(#"{criteria:{got:{trigger:"minecraft:inventory_changed",conditions:{slots:{occupied:2},items:[{items:"minecraft:emerald"}]}}},requirements:[["got"]],rewards:{#{first}}}"#)!))
     }
     // With checked loot the function runs live after validation. Both inventory grants and
     // the sequence draw must precede the ore roll, but delivery must not draw or award twice.
-    if kind == "function" {
+    if kind == "named_clear" or kind == "tagged_reset" {
+        // Falling back to a live-only function would grant the XP too late for the ore.
+        let tables = regs.find_reloadable("loot_table")!
+        let id = regs.reloadable[tables].id_named("minecraft:blocks/diamond_ore")!
+        var bytes = List<u8>()
+        parse(#"{pools:[{rolls:1,condition:#{level},entries:[{type:"minecraft:item",name:"minecraft:diamond"}]}]}"#)!.write_any(mut bytes)!
+        regs.reloadable[tables].contents[usize.wrap(id)] = bytes
+    } else if kind == "function" {
         // The first stack must be heard before the second occupies another slot.
         for (item, occupied, xp) in [("emerald", 2, 3), ("gold_ingot", 4, 4)] {
             all.push(Advancement.of("test:{item}", parse(#"{criteria:{got:{trigger:"minecraft:inventory_changed",conditions:{slots:{occupied:#{occupied}},items:[{items:"minecraft:#{item}"}]}}},requirements:[["got"]],rewards:{experience:#{xp}}}"#)!))
@@ -860,10 +878,20 @@ fn rerolled_tables(base: Vanilla, checked: bool, kind: str) -> Vanilla {
     if kind == "function" {
         v.world.functions.files.push((Identifier.parse("test:give")!, "give @s minecraft:emerald 65\nfunction test:more\nrandom roll 0..1"))
         v.world.functions.files.push((Identifier.parse("test:more")!, "item replace entity @s hotbar.3 with minecraft:gold_ingot\nrandom value 0..1 minecraft:blocks/diamond_ore"))
-    } else if kind == "reset" {
-        v.world.functions.files.push((Identifier.parse("test:give")!, "random reset test:dice 0 false true\nrandom roll 0..1 test:dice"))
-    } else if kind == "clear" {
-        v.world.functions.files.push((Identifier.parse("test:give")!, "clear @s minecraft:stone\ngive @s minecraft:emerald"))
+    } else if kind.ends_with("reset") {
+        let reset = "random reset test:dice 0 false true"
+        let roll = "random roll 0..1 test:dice"
+        v.world.functions.files.push((Identifier.parse("test:reset")!, String(reset)))
+        if kind == "argument_reset" {
+            v.world.functions.files.push((Identifier.parse("test:prepare")!, #"function test:reset {}"#))
+            v.world.functions.files.push((Identifier.parse("test:give")!, String(roll)))
+        } else {
+            let call = if kind == "tagged_reset" { "function #test:reset" } else { reset }
+            v.world.functions.files.push((Identifier.parse("test:give")!, "{call}\n{roll}"))
+        }
+    } else if kind.ends_with("clear") {
+        let target = if kind == "named_clear" { "Steve" } else { "@s" }
+        v.world.functions.files.push((Identifier.parse("test:give")!, "clear {target} minecraft:stone\ngive @s minecraft:emerald"))
     } else if kind == "queued" {
         v.world.functions.files.push((Identifier.parse("test:give")!, "give @s minecraft:emerald 65"))
         v.world.functions.files.push((Identifier.parse("test:xp")!, "experience add @s 7 points"))
@@ -887,7 +915,7 @@ fn rerolled(rig: mut Rig, listening: bool, kind: str) -> (String, String, List<S
     rig.console("item replace entity Steve weapon.mainhand with minecraft:diamond_pickaxe")
     rig.console("setblock 0 -60 -2 minecraft:diamond_ore")
     if kind == "function" { rig.console("random reset minecraft:blocks/diamond_ore 0 false true") }
-    if kind == "clear" { rig.console("item replace entity Steve hotbar.2 with minecraft:stone") }
+    if kind.ends_with("clear") { rig.console("item replace entity Steve hotbar.2 with minecraft:stone") }
     rig.tick()
     let tool = answer(mut rig, "data get entity Steve SelectedItem")
     _ = notices(mut rig)
@@ -904,12 +932,15 @@ fn rerolled(rig: mut Rig, listening: bool, kind: str) -> (String, String, List<S
     assert(answer(mut rig, "execute if block 0 -60 -2 minecraft:diamond_ore unless entity @e[type=item] unless entity @e[type=experience_orb]").contains("Test passed"), "refused ore broke")
     assert(answer(mut rig, "data get entity Steve SelectedItem") == tool, "refused ore wore the pick")
     assert(answer(mut rig, "execute if entity @a[name=Steve,advancements=\{test:wear=false\}]").contains("Test passed"), "refused ore granted test:wear")
+    if kind.ends_with("clear") {
+        assert(answer(mut rig, "data get entity Steve Inventory").contains("minecraft:stone"), "refused ore cleared stone")
+    }
     rig.console("tp Steve -0.5 -60 0.5")
     rig.accept_pending(client)
     rig.clients[client].heard.clear()
     _ = rig.server.take_logs()
     dig(mut rig, client, 0, START_DESTROY_BLOCK, 2, -2)
-    if kind == "function" or kind == "reset" { assert(chats(rig, client) == 1, "random roll must be announced once") }
+    if kind == "function" or kind.ends_with("reset") { assert(chats(rig, client) == 1, "random roll must be announced once") }
     let announced = system_chats(rig.server.take_logs())
     let report = notices(mut rig)
     let drops = lying(mut rig)
@@ -928,10 +959,10 @@ fn rerolled(rig: mut Rig, listening: bool, kind: str) -> (String, String, List<S
         assert(answer(mut rig, "execute if entity @a[name=Steve,nbt=\{XpTotal:7\}]").contains("Test passed"), "function XP")
         if not drops.contains("minecraft:diamond") { errors.push("function dropped {drops}") }
         sequence = answer(mut rig, "random value 0..1000000 minecraft:blocks/diamond_ore")
-    } else if kind == "reset" {
+    } else if kind.ends_with("reset") {
         assert(announced.len() == 1, "roll: {announced}")
         sequence = "{announced} {answer(mut rig, "random value 0..1000000 test:dice")}"
-    } else if kind == "queued" or kind == "clear" {
+    } else if kind == "queued" or kind.ends_with("clear") {
         assert(not inventory.contains("minecraft:stone"), inventory)
         if kind == "queued" {
             assert(inventory.contains("count: 64, Slot: 1b, id: \"minecraft:emerald\""), inventory)
@@ -951,14 +982,24 @@ fn rerolled(rig: mut Rig, listening: bool, kind: str) -> (String, String, List<S
     assert(later.contains("Test passed"), "reroll later: {later}")
     remove_rewards(mut rig)
     let draws = tape.split("\n").len()
-    return ("{xp} {next} {draws} {drops} {sequence}", tape, errors)
+    return ("{xp} {next} {draws} {drops} {sequence} {inventory}", tape, errors)
 }
 
 // `rerolled` on a server that doesn't check loot, then on two that do, the miner listening on
 // the second (CAL-1687 B13). Checking must draw nothing more, listening or not.
 pub fn rerolls(dir: String, kind: str) {
     let root = "{dir}/reroll-{kind}"
-    let base = load_vanilla_data()
+    var base = load_vanilla_data()
+    if kind == "tagged_reset" {
+        // The first member draws before the reset. Reversing the tag advances the new sequence.
+        let tags = "{root}/data/test/tags/function"
+        make_dir_all(tags.copy())!
+        write_text("{tags}/reset.json", #"{"values":["test:before","test:reset"]}"#)!
+        var logs = List<Entry>()
+        let resources = Resources.new([], [Pack.folder("test", [root.copy()], none, [])], mut logs)
+        base.world.functions.tags = read_tag_files(resources, "tags/function", mut logs)!
+        base.world.functions.files.push((Identifier.parse("test:before")!, "experience add @s 7 points\nrandom value 0..1 test:dice"))
+    }
     var reference = recorded_server("{root}/unchecked", [], rerolled_tables(base, false, kind), "{root}/unchecked/world")
     let (unchecked, reference_tape, initial) = rerolled(mut reference, false, kind)
     assert(initial.is_empty(), "{kind} unchecked: {initial}")
