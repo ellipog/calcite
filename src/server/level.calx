@@ -116,9 +116,9 @@ import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{slots_signal}
 import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, tripwire_entered}
 import world.implicit_components.{data_loads, with_item_components}
-import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, in_spawnable_bounds, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, put_all_waiting, saved_block_entities, saved_block_entities_in, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
+import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, filter_update_fields, in_spawnable_bounds, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, put_all_waiting, saved_block_entities, saved_block_entities_in, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, CATALYST_TICKER, VIBRATION_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed, stop_song, tick_block_entity, ticker_of}
-import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
+import world.block_level.{BLOCK_BROKEN, BeaconPulse, BeaconState, BlockLevel, ConduitState, DispenseSuccess, brush_stage, MovingPiston, Openers, PendingTool, PistonPush, Released, SHULKER_CLOSED, destroy_block, remove_block, update_or_destroy, update_output_signal}
 import world.digging.{decrease_eggs, interact_ore, java_int, shrunk, wants_mark, with_damage}
 import world.water_blocks.{brittle_step}
 import world.attributes.{broken, stack_modifiers}
@@ -126,7 +126,7 @@ import resources.identifier.{Identifier}
 import world.dispenser.{dispense_from, worn_by}
 import world.transformers.{Transformers, transform_at}
 import world.uuids.{uuid_of}
-import world.drops.{DropLevel, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, pop_resource, spill_stack}
+import world.drops.{DropLevel, award_experience, drop_block_resources, drop_block_resources_drawn, get_drops, get_drops_at, interaction_drops, loot_too_deep, pop_resource, spill_stack}
 import world.vault.{reloaded_vault}
 import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, made_by, remaining_by}
 import world.menu.{CHEST_MENU, count_of, empty_stack, map_post_processed, with_count}
@@ -168,7 +168,7 @@ import worldgen.blending.{OldChunk}
 import worldgen.predicates.{PredAccess, Readers}
 import worldgen.biome_manager.{corner}
 import worldgen.block_entities.{fresh_of, front_across, kept_next_spawn, loaded_reporting, spawn_data_reads, spawns_alone, test_instance_reads, wide_spawner_counts}
-import registry.components.{ItemCodecs}
+import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import registry.registries.{Registries}
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
@@ -1232,10 +1232,8 @@ pub enum Dropped {
     /// A fish a dispenser let out of its bucket, its type, the bucket and the block it's in,
     /// `MobBucketItem.checkExtraContent` (CAL-378).
     Bucketed(String, Tag, i32, i32, i32)
-    /// A mob a dispenser's shears sheared, and the shears, `Shearable.shear` (CAL-378).
-    Shear(i32, Tag)
-    /// An armadillo a dispenser's brush brushed, `brushOffScute` (CAL-378).
-    Brush(i32, Tag)
+    /// A mob selected by a dispenser's shears or brush (CAL-378).
+    DispensedTool(i32, PendingTool)
     /// An entity whose leashes a dispenser's shears cut, `shearOffAllLeashConnections` (CAL-378).
     Cut(i32)
     /// A donkey or llama a dispenser put a chest on (CAL-378).
@@ -1941,6 +1939,9 @@ pub struct Level {
     /// `StructureCheck.incrementReference` (CAL-449), and those a chunk let go of this run had
     /// saved with a reference, as `StructureCheck` keeps what it read of them (CAL-451).
     claimed: List<(i32, i32, String)> = List<(i32, i32, String)>()
+    pending_claims: List<(i32, i32, String)> = List<(i32, i32, String)>()
+    map_savepoints: List<(usize, MapLoan?)> = List<(usize, MapLoan?)>()
+    maps_before_roll: MapLoan? = none
     // Replaying, the looks at chunks' saved structure starts the recording made as the server
     // handled what it was handed last, `Link.starts_answers`, in order, its own and its searches';
     // and the looks made since they were last taken, for the link to record (CAL-451, CAL-1190).
@@ -7587,7 +7588,11 @@ impl Level {
                 found = there
                 took = pulled
             },
-            err(thrown) => self.report(thrown.message),
+            err(thrown) => {
+                // A block refusing its pending loot still blocks suction from above.
+                found = thrown == loot_too_deep()
+                self.report(thrown.message)
+            },
         }
         self.hoppers = some(hoppers)
         return (self.hopper_world.take(), found, took)
@@ -9232,17 +9237,11 @@ impl Level {
 
     /// What the slot `slot` of the container at x, y, z holds, as `item` reads it, the loot to
     /// come of its part alone made first, `container_slot` (CAL-1341).
-    pub fn container_slot_at(mut self, x: i32, y: i32, z: i32, slot: usize) -> Tag? {
+    pub fn container_slot_at(mut self, x: i32, y: i32, z: i32, slot: usize) -> Tag? ! Thrown {
         let some_env = self.env.copy()
         let shared = some_env else return none
         let Env { facts: f, .. } = shared.value
-        match container_slot(f, mut self, x, y, z, slot) {
-            ok(t) => return t,
-            err(thrown) => {
-                self.report(thrown.message)
-                return none
-            },
-        }
+        return try container_slot(f, mut self, x, y, z, slot)
     }
 
     /// `setItem` of the slot `slot` of the container at x, y, z, as `item` sets it,
@@ -10253,7 +10252,7 @@ impl Level {
             let (_, _, _, hit) = brushed
             hits.insert(p, hit)
         }
-        return block_entity_infos(map, active, hits, self.block_entity_ids)
+        return block_entity_infos(map, active, hits, self.block_entity_ids, self.shared_items)
     }
 
     /// `BlockEntity.getUpdatePacket` of the block entity at x, y, z, where its block, `state`, has
@@ -10303,7 +10302,7 @@ impl Level {
         }
         let id = self.block_entity_ids.get(kind) else return none
         let active = (f.get_name(state, String("trial_spawner_state")) ?? String()) == "active"
-        var update = update_tag(kind.copy(), tags, active)
+        var update = update_tag(kind.copy(), tags, active, self.shared_items)
         // A brushable block's side it was first brushed from, before its item, as its
         // `getUpdateTag` writes them (CAL-435).
         if kind == "minecraft:brushable_block" {
@@ -10331,6 +10330,7 @@ impl Level {
                 custom.insert(key.copy(), value.copy())
             }
         }
+        filter_update_fields(kind, mut custom, self.shared_items)
         return some(ClientboundBlockEntityData { pos: BlockPos { x: x, y: y, z: z }, kind: id, tag: Tag.Compound(custom) })
     }
 
@@ -16733,6 +16733,9 @@ impl Level {
     /// finds them, `unclaimed_saved` (CAL-451).
     pub fn referenced_starts(self) -> List<(i32, i32, String)> {
         var out = self.claimed.copy()
+        if not self.pending_claims.is_empty() {
+            out.extend(self.pending_claims.copy())
+        }
         for k in self.columns.rests.keys() {
             for start in self.starts_referenced_in(k) {
                 if not out.contains(start) {
@@ -16939,12 +16942,56 @@ impl Level {
         }
     }
 
+    // Searches in a cancellable roll share claims, but neither the held chunks
+    // nor the generator should gain a reference until the whole roll succeeds.
+    pub fn staging_maps(self) -> bool {
+        return not self.map_savepoints.is_empty()
+    }
+
+    pub fn stage_map_claims(mut self) {
+        let outer = self.maps_before_roll.take()
+        self.map_savepoints.push((self.pending_claims.len(), outer))
+    }
+
+    pub fn finish_map_claims(mut self, success: bool) -> MapLoan? {
+        let (first, outer) = self.map_savepoints.pop() else return none
+        let original = self.maps_before_roll.take()
+        self.maps_before_roll = outer
+        if not success {
+            while self.pending_claims.len() > first {
+                _ = self.pending_claims.pop()
+            }
+            return original
+        }
+        // A reward may fail independently of its enclosing break or container.
+        // On success the outer roll inherits the earliest snapshot.
+        if self.staging_maps() {
+            if self.maps_before_roll == none {
+                self.maps_before_roll = original
+            }
+            return none
+        }
+        let pending = self.pending_claims.copy()
+        self.pending_claims.clear()
+        for (x, z, id) in pending {
+            self.claim_start(x, z, id)
+        }
+        return none
+    }
+
     /// `tryAddReference` of the start of the structure `id` in the chunk x, z, which a map search
     /// found (CAL-449): a reference more where it's kept, in a held chunk's `structures`,
     /// `addReference`, which leaves the chunk as it was, saved only where something else makes it
     /// unsaved (CAL-1161), else on the generator's starts, and known as claimed,
     /// `incrementReference`.
     pub fn claim_start(mut self, x: i32, z: i32, id: String) {
+        if self.staging_maps() {
+            let start = (x, z, id.copy())
+            if not self.pending_claims.contains(start) {
+                self.pending_claims.push(start)
+            }
+            return
+        }
         let k = ChunkPos { x: x, z: z }.pack()
         if let packed = self.columns.rests.take(k) {
             var rest = packed.unpack()
@@ -17851,6 +17898,20 @@ impl PushUps for Level {
 }
 
 impl DropLevel for Level {
+    fn begin_drop_maps(mut self) -> bool {
+        if self.map_loan == none or self.staging_maps() {
+            return false
+        }
+        self.stage_map_claims()
+        return true
+    }
+
+    fn finish_drop_maps(mut self, success: bool) {
+        if let original = self.finish_map_claims(success) {
+            self.map_loan = some(original)
+        }
+    }
+
     fn world_loot(self) -> Shared<Loot>? {
         return self.loot.copy()
     }
@@ -17918,6 +17979,10 @@ impl DropLevel for Level {
             return some(Explored { found: false })
         }
         var data = MapData.fresh(f64(px), f64(pz), ask.zoom, true, true, loan.dimension.copy())
+        // Only snapshot the loan if this roll actually allocates a map.
+        if self.staging_maps() and self.maps_before_roll == none {
+            self.maps_before_roll = some(loan.copy())
+        }
         let id = loan.next_id(u64.wrap(BlockPos { x: px, y: 0, z: pz }.pack())) else {
             for e in lines {
                 self.lines.push(e.copy())
@@ -18588,6 +18653,13 @@ impl BlockLevel for Level {
         for w in warned {
             self.lines.push(Entry.warn(w.copy()))
         }
+        // Any output the receiver refuses becomes an item entity. Reject the
+        // whole craft before starting its timer, processing maps or dispensing.
+        if let (_, made, left) = out {
+            if not items.fits_drops(made, left) {
+                return none
+            }
+        }
         return out
     }
 
@@ -18637,15 +18709,7 @@ impl BlockLevel for Level {
             }
         }
         let loot = found else return
-        var slots = List<Tag?>()
-        for _ in 0..loot.size {
-            slots.push(none)
-        }
-        for (slot, stack) in vehicle_loot(f, mut self, loot.table.value.copy(), loot.seed, loot.at, loot.size, LootParams { origin: some(loot.at) }) {
-            if slot < slots.len() {
-                slots[slot] = some(stack.copy())
-            }
-        }
+        let slots = vehicle_loot(f, mut self, loot.table.value.copy(), loot.seed, loot.at, loot.size, LootParams { origin: some(loot.at) }, CONTAINER_STACK_DEPTH + loot.passenger_depth) else fail loot_too_deep()
         let n = slots_signal(f, slots)
         for i in 0..self.place.cart_outputs.len() {
             if self.place.cart_outputs[i].id == id {
@@ -18738,7 +18802,8 @@ impl BlockLevel for Level {
                     }
                     let old = try self.state(f, x, y, z)
                     if let table = t.loot {
-                        for dropped in interaction_drops(f, mut self, table.copy(), old, x, y, z, stack.copy()) {
+                        let batch = interaction_drops(f, mut self, table.copy(), old, x, y, z, stack.copy()) else fail loot_too_deep()
+                        for dropped in batch {
                             pop_resource(mut self, x, y, z, dropped.copy())
                         }
                     }
@@ -19734,18 +19799,10 @@ impl BlockLevel for Level {
         self.dropped_heard.push(self.events.len())
     }
 
-    fn add_brush(mut self, id: i32, tool: own Tag) {
-        self.dropped.push(Dropped.Brush(id, tool))
-        self.dropped_heard.push(self.events.len())
-    }
-
-    fn add_shear(mut self, id: i32, tool: own Tag) {
-        for k in 0..self.place.shearables.len() {
-            if self.place.shearables[k].id == id {
-                self.place.shearables[k].ready = false
-            }
-        }
-        self.dropped.push(Dropped.Shear(id, tool))
+    fn add_dispensed_tool(mut self, id: i32, pending: own PendingTool) {
+        // Finish the selected slot and refresh shearables before the next block tick.
+        self.egg_due = true
+        self.dropped.push(Dropped.DispensedTool(id, pending))
         self.dropped_heard.push(self.events.len())
     }
 

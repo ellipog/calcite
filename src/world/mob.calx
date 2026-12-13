@@ -1633,6 +1633,9 @@ pub struct Mob {
     pub next_weather_age: i64 = -1
     pub opened_chest: (i32, i32, i32)? = none
     pub spawn_sound: i32 = 0
+    // A successful look can leave the second half's loot pending, so use the roll's result.
+    pub chest_roll_failed: bool = false
+    pub transport_depth: i32 = 0
     /// The sounds of the effects it took as it was converted, `MobEffect.onEffectAdded`, the
     /// omens', for its level to play then (CAL-496).
     pub converted_sounds: List<EntitySound> = List<EntitySound>()
@@ -2185,6 +2188,8 @@ pub struct Mob {
     /// keeps them for every crossbow, `startSoundPlayed` and `midLoadSoundPlayed`, which its level
     /// lends it for its tick (CAL-200).
     pub crossbow_sounds: (bool, bool) = (false, false)
+    // The save budget for this tick's item use, including a release later in the AI step.
+    equipment_limit: i32? = none
     /// A ravager's ticks left of its attack, of being stunned and of its roar, `attackTick`,
     /// `stunnedTick` and `roarTick`, which keep it still; saved (CAL-200).
     pub attack_tick: i32 = 0
@@ -9144,16 +9149,17 @@ impl Mob {
 
     /// Its tick after `tick_using_to_air` (and any underwater dismount and `onChangedBlock`):
     /// the rest of its `baseTick`, then through its use of what it holds (CAL-1230, CAL-1437).
-    pub fn tick_using_on<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>) {
+    pub fn tick_using_on<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, players: List<Follower>, min_y: i32, sounds: mut List<EntitySound>, passenger_depth: i32 = 0) {
         self.base_tick_rest(lf, f, m, blocks, items, players, mut sounds)
-        self.tick_used(lf, f, m, blocks, items, min_y, mut sounds)
+        self.tick_used(lf, f, m, blocks, items, min_y, mut sounds, passenger_depth)
     }
 
     // Its tick after `baseTick`'s own part, `base_tick`: its end, `base_tick_end`, then its use of
     // what it holds.
-    fn tick_used<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, sounds: mut List<EntitySound>) {
+    fn tick_used<B: CollisionBlocks + MobLight + NavLevel + Rain + Warding + Gateways, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, items: W, min_y: i32, sounds: mut List<EntitySound>, passenger_depth: i32) {
         self.base_tick_end(lf, f, m, blocks, items, mut sounds)
         if let left = self.living.updating_using(sounds.len()) {
+            self.equipment_limit = if let limit = items.equipment_limit() { some(limit - passenger_depth) } else { none }
             self.kinetic_tick(left)
             self.crossbow_use_tick(lf, blocks, left, mut sounds)
             self.trader_drink_tick(lf, f, m, blocks, items, min_y, left, mut sounds)
@@ -12089,6 +12095,11 @@ impl Mob {
         let rolling = keep.transport_rolling
         if rolling != 0 {
             keep.transport_rolling = 0
+            if self.chest_roll_failed {
+                self.transport_let_go(mut brain, mut keep)
+                self.transport_travels(mut keep)
+                return
+            }
             let rolled = keep.transport_target else return
             if rolling == 1 {
                 keep.transport_doing = some(self.transport_doing(blocks, rolled))
@@ -12177,6 +12188,7 @@ impl Mob {
         }
         let held: String? = if self.living.equipment[0] == none { none } else { some(stack_name(self.living.equipment[0].copy())) }
         let whole = all and self.living.equipment[0] != none
+        self.chest_roll_failed = false
         self.living.show(Shown.ChestLoot((pos, held, whole)), after)
         keep.transport_rolling = moment
         self.stop_due = true
@@ -12411,6 +12423,10 @@ impl Mob {
             }
             for i in 0..slots.len() {
                 let stack = slots[i].copy() else continue
+                if not items.fits_equipment(stack, self.transport_depth) {
+                    self.transport_let_go(mut brain, mut keep)
+                    return
+                }
                 let count = count_of(some(stack.copy()))
                 let n = if count < 16 { count } else { 16 }
                 slots[i] = stack_counted(stack.copy(), count - n)
@@ -29036,9 +29052,6 @@ impl Mob {
         }
         if let k = from {
             item = one_of(self.living.equipment[k].copy())
-            if let held = self.living.equipment[k].copy() {
-                self.living.equipment[k] = with_count(held.copy(), count_of(some(held)) - 1)
-            }
         }
         // Each as `ItemStackTemplate` writes it, its count of 1 left out.
         var loaded = List<Tag>()
@@ -29047,6 +29060,16 @@ impl Mob {
             loaded.push(uncounted(with_component(item.copy(), "minecraft:intangible_projectile", Tag.Compound(JavaHashMap<String, Tag>()))))
         }
         let charged = with_component(weapon, "minecraft:charged_projectiles", Tag.List(loaded))
+        if let limit = self.equipment_limit {
+            if not charged.fits_depth(limit) {
+                return false
+            }
+        }
+        if let k = from {
+            if let held = self.living.equipment[k].copy() {
+                self.living.equipment[k] = with_count(held.copy(), count_of(some(held)) - 1)
+            }
+        }
         self.living.equipment[hand] = some(charged.copy())
         self.living.use_item = some(charged)
         return true
@@ -35932,6 +35955,22 @@ impl Mob {
         if self.can_age_up() {
             self.age_up(60)
         }
+    }
+
+    /// Interactions that can retain the given stack in equipment, rather than
+    /// consuming it or just reading its components.
+    pub fn keeps_given<W: Wearing>(self, lf: LivingFacts, items: W, stack: Tag) -> bool {
+        let item = held_name(some(stack.copy()))
+        if self.species == ALLAY and self.living.equipment[0] == none {
+            return true
+        }
+        if self.species == PIGLIN and item == "minecraft:gold_ingot" {
+            return true
+        }
+        if self.species == SULFUR_CUBE and lf.tempting.of(item) & TEMPT_SULFUR_SWALLOWABLE != 0u64 {
+            return true
+        }
+        return items.worn_component(stack, "minecraft:equippable") != none
     }
 
     /// A player's use of it with the item `item`, as `minecraft:wheat`, in hand, `Mob.interact`, the
