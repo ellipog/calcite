@@ -9,6 +9,7 @@ module test.plugin_live_services
 import java.uuid.{Uuid}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, SCOPE_REGION}
+import plugin.async_io.{Completion, MemoryTape}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
@@ -20,7 +21,63 @@ import std.env.{os, variable}
 import std.fs.{copy_dir_all, make_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
-import test.play.{plugin_carry_new, plugin_carry_old, plugin_save_replay, plugin_service_session}
+import std.thread.{sleep}
+import test.play.{plugin_carry_new, plugin_carry_old, plugin_io_replay, plugin_save_replay, plugin_service_session}
+
+const NOTES: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{io, message, on, plugin}
+import calcite.kit
+import calcite.kit.{Delivery, Event, FileOp, IoResult, To}
+import std.nbt.{Tag}
+
+@plugin(id: "notes")
+pub struct Notes {
+    joined: Joined
+    first: First
+    second: Second
+    save: Save
+    saved: Saved
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    _ = try kit.file(ctx, FileOp.Read, String("note"), [], First.callback())
+    let canceled = try kit.file(ctx, FileOp.Read, String("note"), [], First.callback())
+    try kit.cancel_io(ctx, canceled)
+    _ = try kit.file(ctx, FileOp.Read, String("note"), [], Second.callback())
+}
+
+@io
+pub fn first(ctx: RegionCtx, r: IoResult) ! AbiError {
+    let player = Player { raw: (try ctx.server_players())[0].player }
+    _ = try ctx.player_abilities(player)
+    let text = if r.ok and r.data == "original".to_bytes() { "original" } else { "wrong" }
+    try ctx.player_send(player, kit.to_bytes(Tag.String(String(text))), false)
+    try ctx.log(LOG_LEVEL_INFO, "first {text} {try ctx.server_tick()}")
+}
+
+@io
+pub fn second(ctx: RegionCtx, r: IoResult) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "second {r.ok} {try ctx.server_tick()}")
+    try Save { suffix: "!" }.send(ctx, To.Global, Delivery {})
+}
+
+@message(global: "save_note")
+pub struct Save {
+    pub suffix: String = ""
+}
+
+fn save_note(ctx: GlobalCtx, m: Save) ! AbiError {
+    _ = try kit.file(ctx, FileOp.Append, String("note"), m.suffix.to_bytes(), Saved.callback())
+}
+
+@io
+pub fn saved(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "saved {r.ok} {try ctx.server_tick()}")
+}
+"#
 
 const PLUGIN: str = #"
 import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, Player, RegionCtx}
@@ -277,7 +334,7 @@ fn build(dir: String, calx: String, id: str, source: str, dest: String) {
     let args: List<String> = ["build", String("--plugin"), "{id}.calx", String("-o"), join(dest.copy(), "{id}.{native_ext()}")]
     let result = Command.new(calx.copy()).args(args).dir(src).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(result.status.success(), "{result.text()}{result.error_text()}")
-    let providers = if id == "live" { ", \"providers\"" } else { "" }
+    let providers = if id == "live" { ", \"providers\"" } else if id == "notes" { ", \"files\"" } else { "" }
     write_text(join(dest.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"commands\", \"persistence\", \"messaging\"{providers}]\n")!
 }
 
@@ -374,6 +431,44 @@ fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
+        if mode.starts_with("io-") {
+            settings.dir = join(settings.dir.copy(), "notes-only")
+            settings.trusted = ["notes"]
+            let file = join(settings.dir.copy(), "notes/files/note")
+            make_dir_all(join(settings.dir.copy(), "notes/files"))!
+            if mode == "io-unload" {
+                var host = PluginHost.start(settings, [])
+                assert(host.find("notes") != none, "notes failed to load")
+                _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, join_input(AbiHandle.make(HANDLE_PLAYER, 1, 1).raw))
+                host.barrier_services(Snapshot {})
+                var tape = MemoryTape.recording()
+                var ready = List<Completion>()
+                for _ in 0..5000 {
+                    ready = host.cut_io(mut tape)
+                    if not ready.is_empty() { break }
+                    unsafe { sleep(1000000) }
+                }
+                assert(not ready.is_empty(), "no completion to unload")
+                host.shutdown()
+                for c in ready { host.complete_io(c) }
+                host.begin_services(1, 1, Snapshot {})
+                assert(lines(mut host).is_empty(), "callback after unload")
+                return
+            }
+            let replay = mode == "io-replay"
+            write_text(file.copy(), if replay { String("changed") } else { String("original") })!
+            let seen = plugin_io_replay(settings, replay)
+            assert(seen.len() == 3 and seen[0].starts_with("first original ") and seen[1].starts_with("second true ") and seen[2].starts_with("saved true "), "callbacks: {seen}")
+            let trace = join(dir.copy(), "callbacks")
+            if replay {
+                assert(read(trace)! == "{seen}".to_bytes(), "callback ticks changed: {seen}")
+                assert(read(file)! == "changed".to_bytes(), "replay repeated the append")
+            } else {
+                write_text(trace, "{seen}")!
+                assert(read(file)! == "original!".to_bytes(), "missing append")
+            }
+            return
+        }
         if mode == "record" or mode == "replay" {
             settings.universe = join(dir.copy(), "replay")
             var saved = plugin_save_replay(settings, mode == "replay")
@@ -487,6 +582,7 @@ pub fn main() {
         build(dir, calx, "live", PLUGIN, plugins)
         build(dir, calx, "timers", TIMERS, join(plugins.copy(), "timers-only"))
         build(dir, calx, "carry", CARRY, join(plugins.copy(), "carry-only"))
+        build(dir, calx, "notes", NOTES, join(plugins.copy(), "notes-only"))
         if let root = variable("CALCITE_BUILD_LIVE_FIXTURES") {
             copy_dir_all(plugins, root)!
             remove_dir_all(dir)!
@@ -496,7 +592,7 @@ pub fn main() {
     // The child releases the mapped library before the parent removes the fixture.
     let child = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).output()!
     assert(child.status.success(), "{child.text()}{child.error_text()}")
-    var modes: List<str> = ["stop", "stop-again", "hot", "hot-again", "flush", "record", "replay"]
+    var modes: List<str> = ["stop", "stop-again", "hot", "hot-again", "flush", "record", "replay", "io-record", "io-replay", "io-unload"]
     // The take-over stands in for the inherited sockets with Net.pair, which is Unix-only.
     if os() != "windows" {
         modes.push("carry-old")
