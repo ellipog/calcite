@@ -21,6 +21,7 @@ import chat.language.{Language}
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
 import pack.resources.{KnownPack}
+import plugin.loader.{Notice, PluginHost}
 import protocol.codec.{Codec}
 import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
@@ -578,6 +579,92 @@ fn nonce(seed: mut u8) -> List<u8> {
 
 fn says(body: List<u8>, text: str) -> bool {
     return hex(body).contains(hex(text.to_bytes()))
+}
+
+/// The greeter replaces even an absent message. A returning player must still join quietly.
+pub fn quiet_plugin_join(root: String, host: own PluginHost) {
+    var web = Web.new()
+    make_dir_all("{root}/world/players/data")!
+    let secret = "{root}/calcite-restart.secret"
+    _ = secret_at(secret)!
+    var side = Side.new(Made { accepts_transfers: true, target: String(), folder: "{root}/world", secret: secret.copy() }, web.url("/discovery"))
+    side.server.install_plugins(host)
+    let observer = side.join(mut web, "Sam")
+    assert(side.logs().contains("System chat: Sam arrived|"), "greeter must replace a normal announcement")
+    side.clients[observer].chat = 0
+    let now: i64 = 1764870000000
+    side.server.set_clock(Timestamp { unix_ms: now })
+    let place = Place { dimension: "minecraft:overworld", x: 7.5, y: -60.0, z: 7.5, y_rot: 0.0f32, x_rot: 0.0f32, vehicle: none }
+    var seed: u8 = 0
+    let cookie = seal(the_secret(secret), token_for(id_of("Steve"), now, nonce(mut seed), some(place)))
+    _ = side.come_back(mut web, "Steve", some(cookie), true)
+    side.tick(mut web, 50)
+    side.clients[observer].drain()
+    let log = side.logs()
+    assert(log.contains("Steve is back after the restart|"), "not a quiet transfer: {log}")
+    assert(not log.contains("System chat:") and side.clients[observer].chat == 0, "greeter announced a quiet transfer: {log}")
+    side.server.halt()
+    side.saved(mut web)
+}
+
+/// A quiet return that its join's scoreboard closes: every team is sent a joining player, and a
+/// 65536-byte prefix can't be written. Its `player_join` still runs once, before its
+/// `player_quit`, and nothing announces it, even with the message the plugin sets. A return
+/// refused for an entity here holding the player's UUID runs neither. What the plugins logged.
+pub fn quiet_closing_join(root: String, host: own PluginHost) -> List<String> {
+    var web = Web.new()
+    make_dir_all("{root}/world/players/data")!
+    let secret = "{root}/calcite-restart.secret"
+    _ = secret_at(secret)!
+    var side = Side.new(Made { accepts_transfers: true, target: String(), folder: "{root}/world", secret: secret.copy() }, web.url("/discovery"))
+    side.server.install_plugins(host)
+    let now: i64 = 1764870000000
+    side.server.set_clock(Timestamp { unix_ms: now })
+    let place = Place { dimension: "minecraft:overworld", x: 7.5, y: -60.0, z: 7.5, y_rot: 0.0f32, x_rot: 0.0f32, vehicle: none }
+    var seed: u8 = 0
+    let ids = id_of("Notch").ints()
+    side.server.rcon("summon minecraft:oak_boat 7.5 -60 7.5 \{UUID:[I;{ids[0]},{ids[1]},{ids[2]},{ids[3]}],NoGravity:1b\}")
+    check(side.server.rcon_reply(), "commands.summon.success")
+    let refused = seal(the_secret(secret), token_for(id_of("Notch"), now, nonce(mut seed), some(place.copy())))
+    let notch = side.come_back(mut web, "Notch", some(refused), true)
+    var log = String()
+    for _ in 0..20 {
+        log.push_str(side.logs())
+        if side.clients[notch].closed { break }
+        side.tick(mut web, 50)
+    }
+    // No team yet: Notch is refused alone, not also closed by the scoreboard.
+    assert(log.contains("Force-added player with duplicate UUID") and log.contains("Couldn't place player in world"), "Notch was placed: {log}")
+    let prefix = "x".repeat(65536)
+    var replies = List<String>()
+    for command in [String("team add huge"), "team modify huge prefix \"{prefix}\""] {
+        side.server.rcon(command.copy())
+        replies.push(side.server.rcon_reply())
+    }
+    let cookie = seal(the_secret(secret), token_for(id_of("Steve"), now, nonce(mut seed), some(place)))
+    let steve = side.come_back(mut web, "Steve", some(cookie), true)
+    for _ in 0..20 {
+        log.push_str(side.logs())
+        if side.clients[steve].closed { break }
+        side.tick(mut web, 50)
+    }
+    // The ticks after the close take Steve out.
+    side.tick(mut web, 50)
+    side.tick(mut web, 50)
+    log.push_str(side.logs())
+    let shown = log.replace(prefix, "<prefix>")
+    assert(side.clients[steve].closed, "the prefix didn't close Steve: {replies} {shown}")
+    assert(log.contains("Steve is back after the restart|"), "not a quiet transfer: {shown}")
+    assert(not log.contains("joined the game") and not log.contains(" arrived|"), "a quiet transfer was announced: {shown}")
+    var lines = List<String>()
+    if let d = mut side.server.driver {
+        for n in d.host.take_notices() {
+            if let Notice.Log(_, _, line) = n { lines.push(line.copy()) }
+        }
+    }
+    side.server.halt()
+    side.saved(mut web)
+    return lines
 }
 
 // The full round: Steve, in a boat, and Alex are sent from A to B, which runs on the same world,
