@@ -20,9 +20,36 @@ BUILD="${CALCITE_BUILD:-latest}"
 # doesn't know may be one Calcite needs, so a release that adds one comes with an egg update.
 FILES=(calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt)
 
-WORK=""
-STAGE=""
+WORK=""     # downloads, outside the server's folder
+STAGE=""    # the new files, in the server's folder
+BACKUP=""   # the files they replace, in the server's folder
+SWITCH=()   # the names the install puts in the server's folder
+SWITCHING=false
+
+# Puts the previous install back if the install stopped between moving the first of the old
+# files aside and moving the last new one in, so the server is left with one release's files,
+# never a mix.
+restore() {
+    local f ok=true
+    echo "Putting the previous install back." >&2
+    for f in "${SWITCH[@]}"; do
+        if [ -e "$BACKUP/$f" ] || [ -L "$BACKUP/$f" ]; then
+            mv -fT "$BACKUP/$f" "$SERVER/$f" || ok=false
+        elif [ ! -e "$STAGE/$f" ] && [ ! -L "$STAGE/$f" ]; then
+            # Moved in, where there was nothing before.
+            rm -f -- "$SERVER/$f" || ok=false
+        fi
+    done
+    $ok
+}
+
 cleanup() {
+    trap '' INT TERM HUP
+    if $SWITCHING && ! restore; then
+        echo "Could not put every file back. The previous install's files are in $BACKUP." >&2
+        BACKUP=""
+    fi
+    if [ -n "$BACKUP" ]; then rm -rf -- "$BACKUP"; fi
     if [ -n "$STAGE" ]; then rm -rf -- "$STAGE"; fi
     if [ -n "$WORK" ]; then rm -rf -- "$WORK"; fi
 }
@@ -32,6 +59,7 @@ fail() {
     echo "Calcite install failed: $1" >&2
     exit 1
 }
+trap 'fail "it was stopped."' INT TERM HUP
 
 # A tag given in CALCITE_BUILD: letters, digits, dots, dashes and underscores.
 valid_tag() {
@@ -83,44 +111,55 @@ grep -E "^[0-9a-f]{64}  $ASSET\$" "$WORK/SHA256SUMS" > "$WORK/sum" ||
 (cd "$WORK" && sha256sum --check --strict --quiet sum) ||
     fail "$ASSET does not match its SHA256 sum."
 
-mkdir "$WORK/unpacked"
-tar -xzf "$WORK/$ASSET" -C "$WORK/unpacked" --no-same-owner ||
-    fail "could not unpack $ASSET."
-
-# The release must hold exactly the known files, each a plain file.
-expected=$(printf '%s\n' calcite "${FILES[@]/#/calcite/}" | sort)
-found=$(cd "$WORK/unpacked" && find . -mindepth 1 | sed 's|^\./||' | sort)
-if [ "$found" != "$expected" ]; then
+# The archive is read before anything is unpacked. It must hold the folder calcite/ and the
+# known files in it, each a plain file, and nothing else: no other name, no link of either kind,
+# no device or fifo, no absolute name and no `..`.
+members=("${FILES[@]/#/calcite/}")
+expected=$(printf '%s\n' calcite/ "${members[@]}" | sort)
+kinds=$(tar -tvzPf "$WORK/$ASSET" | cut -c 1) || fail "could not read $ASSET."
+names=$(tar -tzPf "$WORK/$ASSET") || fail "could not read $ASSET."
+[ "$(printf '%s\n' "$kinds" | wc -l)" = "$(printf '%s\n' "$names" | wc -l)" ] ||
+    fail "could not read $ASSET."
+while IFS= read -r entry; do
+    kind=${entry:0:1}
+    name=${entry:2}
+    case "$name" in
+        /* | .. | ../* | */.. | */../*) fail "$name in $ASSET is outside calcite/." ;;
+    esac
+    case "$kind:$name" in
+        d:calcite/) ;;
+        -:calcite/?*) ;;
+        *) fail "$name in $ASSET is not a plain file (tar lists it as type $kind)." ;;
+    esac
+done < <(paste -d ' ' <(printf '%s\n' "$kinds") <(printf '%s\n' "$names"))
+if [ "$(printf '%s\n' "$names" | sort)" != "$expected" ]; then
     echo "Expected in $ASSET:" >&2
     printf '%s\n' "$expected" >&2
     echo "Found:" >&2
-    printf '%s\n' "$found" >&2
+    printf '%s\n' "$names" >&2
     fail "$TAG is laid out differently from what this egg installs. Update the egg from $REPO/tree/main/docker/eggs."
 fi
-if [ ! -d "$WORK/unpacked/calcite" ] || [ -L "$WORK/unpacked/calcite" ]; then
-    fail "calcite/ in $ASSET is not a folder."
-fi
-for f in "${FILES[@]}"; do
-    if [ ! -f "$WORK/unpacked/calcite/$f" ] || [ -L "$WORK/unpacked/calcite/$f" ]; then
-        fail "calcite/$f in $ASSET is not a plain file."
-    fi
-done
 
-# Nothing in the server's folder changes until here. Each file is staged in a new folder of its
-# own beside the server's files, then renamed over the old one, so the program and its library
-# are replaced together and no existing file is touched but the ones replaced.
 mkdir -p "$SERVER"
 for f in "${FILES[@]}" .calcite-build calcite.properties; do
     if [ -d "$SERVER/$f" ] && [ ! -L "$SERVER/$f" ]; then
         fail "$SERVER/$f is a folder, where the install puts a file. Move it and reinstall."
     fi
 done
+
+# The new files go to a new folder beside the server's files, on the same filesystem, so each
+# move into place below is a rename.
 STAGE=$(mktemp -d "$SERVER/.calcite-install.XXXXXXXX")
+tar -xzf "$WORK/$ASSET" -C "$STAGE" --strip-components=1 --no-same-owner --no-same-permissions \
+    "${members[@]}" || fail "could not unpack $ASSET."
 for f in "${FILES[@]}"; do
-    cp "$WORK/unpacked/calcite/$f" "$STAGE/$f"
+    if [ ! -f "$STAGE/$f" ] || [ -L "$STAGE/$f" ]; then
+        fail "calcite/$f in $ASSET did not unpack as a plain file."
+    fi
 done
 chmod 0755 "$STAGE/calcite"
 printf '%s\n' "$TAG" > "$STAGE/.calcite-build"
+SWITCH=("${FILES[@]}" .calcite-build)
 
 # The panel's process is the server, and a reinstall is how it updates, so hot restart and
 # auto-update are off. Written only on the first install, so later changes are kept.
@@ -132,12 +171,22 @@ profile-upload=false
 auto-update=off
 hot-restart=false
 EOF
+    SWITCH+=(calcite.properties)
 fi
 
-for path in "$STAGE"/* "$STAGE"/.calcite-build; do
-    mv -fT "$path" "$SERVER/$(basename "$path")"
+# Nothing in the server's folder has changed until here, and only the names in SWITCH change
+# below. The old files are moved aside into a new folder, then the new ones are moved in. If the
+# install stops between the first move and the last, cleanup puts the old files back (restore).
+BACKUP=$(mktemp -d "$SERVER/.calcite-previous.XXXXXXXX")
+SWITCHING=true
+for f in "${SWITCH[@]}"; do
+    if [ -e "$SERVER/$f" ] || [ -L "$SERVER/$f" ]; then
+        mv -T "$SERVER/$f" "$BACKUP/$f" || fail "could not move $SERVER/$f aside."
+    fi
 done
-rmdir "$STAGE"
-STAGE=""
+for f in "${SWITCH[@]}"; do
+    mv -T "$STAGE/$f" "$SERVER/$f" || fail "could not move the new $f into $SERVER."
+done
+SWITCHING=false
 
 echo "Installed Calcite $TAG"

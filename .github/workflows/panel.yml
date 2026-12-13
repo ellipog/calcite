@@ -1,8 +1,9 @@
 # The panel runtime image (ghcr.io/ellipog/calcite-runtime) and the Pterodactyl and Pelican eggs
 # (CAL-1753). Check both eggs; build the image for x86-64 and ARM64 on native runners; run the
 # entrypoint with hostile panel variables; run the eggs' install script in its installer container
-# against made-up releases (bad layouts, a bad release list) and against real ones; and run the
-# installed server in the image as a panel does, to its done line and through `stop`.
+# against made-up releases (bad layouts, links, absolute names, a bad release list, an install
+# stopped partway) and against real ones; and run the installed server in the image as a panel
+# does, to its done line and through `stop`.
 #
 # The build and test jobs only read: they never hold a token that can push. After both
 # architectures pass on main, the publish job rebuilds the image from the layers the test jobs
@@ -100,8 +101,10 @@ jobs:
           done
           bash -n docker/eggs/install.sh
           bash -n docker/runtime/entrypoint.sh
+          bash -n docker/eggs/test/fake-curl.sh
+          bash -n docker/eggs/test/fake-mv.sh
           shellcheck --version
-          shellcheck docker/eggs/install.sh docker/eggs/test/fake-curl.sh docker/runtime/entrypoint.sh
+          shellcheck docker/eggs/install.sh docker/eggs/test/fake-curl.sh docker/eggs/test/fake-mv.sh docker/runtime/entrypoint.sh
           echo "Both eggs are well formed."
 
   test:
@@ -149,17 +152,26 @@ jobs:
               -not -path "/home/container*" -not -path "/tmp*" -not -path "/var/tmp*" \
               -not -path "/run/lock*" -not -path /var/lock 2> /dev/null || true)
             if [ -n "$writable" ]; then echo "Writable by the server: $writable"; exit 1; fi'
-          # A panel variable stays one argument, whatever it holds, and never runs.
+          # A panel variable stays one argument, whatever it holds, and never runs: the server's
+          # folder is still empty afterwards.
           # shellcheck disable=SC2016 # the $(...) and backticks are the point: they must not run
           hostile='$(touch /home/container/ran); `touch /home/container/ran`
           ; touch /home/container/ran {{SPACED}}'
-          out=$(docker run --rm \
+          home="$RUNNER_TEMP/hostile"
+          mkdir -p "$home"
+          sudo chown 999:999 "$home"
+          out=$(docker run --rm -v "$home:/home/container" \
             -e STARTUP='printf <%s>\n {{HOSTILE}} a{{SPACED}}b {{UNSET}} {{1X}} {{_ep_template}} {{ ./ran' \
             -e HOSTILE="$hostile" -e SPACED='x y' calcite-runtime:test)
           echo "$out"
           expected=$(printf ':/home/container$ %s\n' 'printf <%s>\n {{HOSTILE}} a{{SPACED}}b {{UNSET}} {{1X}} {{_ep_template}} {{ ./ran'
             printf '<%s>\n' "$hostile" 'ax yb' '' '{{1X}}' '{{_ep_template}}' '{{' './ran')
           [ "$out" = "$expected" ] || { echo "::error::The entrypoint expanded STARTUP wrongly"; exit 1; }
+          if [ -n "$(sudo ls -A "$home")" ]; then
+            sudo ls -lA "$home"
+            echo "::error::A panel variable ran as a command"
+            exit 1
+          fi
 
       - name: Install made-up releases
         run: |
@@ -174,13 +186,21 @@ jobs:
             aarch64) asset=calcite-linux-arm64.tar.gz ;;
           esac
           site="$work/fake/github.com/ellipog/calcite"
-          # A release whose calcite/ holds the given files, with an extra directory if asked.
+          # A release whose calcite/ holds the given files, laid out as `kind` says.
           release() {
-            local tag="$1" extra="$2" files=("${@:3}") dir="$work/build-$1"
+            local tag="$1" kind="$2" files=("${@:3}") dir="$work/build-$1" opts=()
             mkdir -p "$dir/calcite" "$site/releases/download/$tag"
             for f in "${files[@]}"; do echo "$tag $f" > "$dir/calcite/$f"; done
-            if [ "$extra" = extra ]; then mkdir "$dir/calcite/extra"; echo x > "$dir/calcite/extra/x"; fi
-            tar -czf "$site/releases/download/$tag/$asset" -C "$dir" calcite
+            case "$kind" in
+              # A directory it shouldn't have.
+              extra) mkdir "$dir/calcite/extra"; echo x > "$dir/calcite/extra/x" ;;
+              # The library as a hard link to the program: the right names, but one is a link.
+              hardlink) ln -f "$dir/calcite/calcite" "$dir/calcite/libwasmtime.so" ;;
+              # The program stored under the absolute name /calcite/calcite.
+              absolute) opts=(-P --transform 's|^calcite/calcite$|/calcite/calcite|') ;;
+            esac
+            tar -czf "$site/releases/download/$tag/$asset" "${opts[@]}" -C "$dir" calcite
+            tar -tvzPf "$site/releases/download/$tag/$asset"
             (cd "$site/releases/download/$tag" && sha256sum "$asset" > SHA256SUMS)
           }
           all=(calcite libwasmtime.so LICENSE NOTICE README.txt THIRD_PARTY.txt)
@@ -188,15 +208,21 @@ jobs:
           release nightly-2000-01-02 extra "${all[@]}"
           release nightly-2000-01-03 none calcite LICENSE NOTICE README.txt THIRD_PARTY.txt
           release nightly-2000-01-04 none "${all[@]}"
+          release nightly-2000-01-05 hardlink "${all[@]}"
+          release nightly-2000-01-06 absolute "${all[@]}"
+          release nightly-2000-01-07 none "${all[@]}"
           # The release list names a number, not a tag; the feed names 2000-01-04.
           mkdir -p "$work/fake/calcitemc.com/api"
           echo '{"lines":[{"tag":123}]}' > "$work/fake/calcitemc.com/api/releases.json"
           printf '<link rel="alternate" type="text/html" href="https://github.com/ellipog/calcite/releases/tag/nightly-2000-01-04"/>\n' > "$site/releases.atom"
 
+          # FAIL_MV and FAIL_MV_HOW, when set, stop the install at a move (fake-mv.sh).
           install() {
             docker run --rm -e CALCITE_BUILD="$2" -e FAKE_ROOT=/fake \
+              -e FAIL_MV="${FAIL_MV:-}" -e FAIL_MV_HOW="${FAIL_MV_HOW:-fail}" \
               -v "$work/install.sh:/mnt/install/install.sh:ro" \
               -v "$PWD/docker/eggs/test/fake-curl.sh:/usr/local/bin/curl:ro" \
+              -v "$PWD/docker/eggs/test/fake-mv.sh:/usr/local/bin/mv:ro" \
               -v "$work/fake:/fake:ro" -v "$1:/mnt/server" \
               --entrypoint bash "$installer" /mnt/install/install.sh
           }
@@ -205,7 +231,7 @@ jobs:
             sudo find "$1" -printf '%P %y %s %m\n' | sort
             sudo find "$1" -type f -exec sha256sum {} + | sort
           }
-          # Must fail, say so, and leave the folder as it was.
+          # Must fail, say so (and why, when given), and leave the folder as it was.
           refused() {
             local before after
             before=$(fingerprint "$1")
@@ -216,6 +242,7 @@ jobs:
             fi
             cat "$work/out.log"
             grep -q 'Calcite install failed' "$work/out.log"
+            if [ -n "${3:-}" ]; then grep -qF "$3" "$work/out.log"; fi
             after=$(fingerprint "$1")
             [ "$before" = "$after" ] || { echo "::error::A refused install ($2) changed the server's files"; exit 1; }
           }
@@ -223,21 +250,25 @@ jobs:
           # A fresh install beside an operator's files named like the install's own.
           server="$work/server"
           mkdir "$server"
-          echo operator | tee "$server/.calcite.new" "$server/.libwasmtime.so.new" "$server/.calcite-install" > /dev/null
+          operator_files=("$server/.calcite.new" "$server/.libwasmtime.so.new" "$server/.calcite-install" "$server/.calcite-previous")
+          echo operator | tee "${operator_files[@]}" > /dev/null
           install "$server" nightly-2000-01-01
           [ "$(cat "$server/calcite")" = "nightly-2000-01-01 calcite" ]
           [ "$(cat "$server/libwasmtime.so")" = "nightly-2000-01-01 libwasmtime.so" ]
           [ -x "$server/calcite" ]
-          [ "$(cat "$server/.calcite.new" "$server/.libwasmtime.so.new" "$server/.calcite-install")" = "$(printf 'operator\noperator\noperator')" ]
-          [ -z "$(sudo find "$server" -name '.calcite-install.*')" ]
+          [ "$(cat "${operator_files[@]}")" = "$(printf 'operator\noperator\noperator\noperator')" ]
+          [ -z "$(sudo find "$server" -name '.calcite-install.*' -o -name '.calcite-previous.*')" ]
 
-          # An archive with a directory it shouldn't have, and one without the library: refused,
-          # on a fresh install and over the one above.
-          refused "$server" nightly-2000-01-02
-          refused "$server" nightly-2000-01-03
+          # An archive with a directory it shouldn't have, one without the library, one with a
+          # hard link and one with an absolute name: refused, on a fresh install and over the one
+          # above, before anything is unpacked.
           mkdir "$work/fresh"
-          refused "$work/fresh" nightly-2000-01-02
-          refused "$work/fresh" nightly-2000-01-03
+          for dir in "$server" "$work/fresh"; do
+            refused "$dir" nightly-2000-01-02 "calcite/extra/ in $asset is not a plain file (tar lists it as type d)"
+            refused "$dir" nightly-2000-01-03 "laid out differently"
+            refused "$dir" nightly-2000-01-05 "in $asset is not a plain file (tar lists it as type h)"
+            refused "$dir" nightly-2000-01-06 "/calcite/calcite in $asset is outside calcite/"
+          done
           [ -z "$(sudo ls -A "$work/fresh")" ]
           # A tag that was never released, and one that is not a tag.
           refused "$server" nightly-1999-01-01
@@ -251,6 +282,24 @@ jobs:
           [ "$(cat "$server/calcite")" = "nightly-2000-01-04 calcite" ]
           grep -qx 'heartbeat=true' "$server/calcite.properties"
           [ "$(cat "$server/.calcite.new")" = operator ]
+
+          # An install stopped partway through putting the new files in place: when moving the
+          # old library aside fails, when moving the new library in fails, and when the install
+          # is stopped with SIGTERM right after the new program is in. Each time the previous
+          # release is back, every file of it, with the same sums.
+          old=$(cd "$server" && sudo sha256sum calcite libwasmtime.so)
+          FAIL_MV=/mnt/server/libwasmtime.so \
+            refused "$server" nightly-2000-01-07 "could not move /mnt/server/libwasmtime.so aside"
+          FAIL_MV='/mnt/server/.calcite-install.*/libwasmtime.so' \
+            refused "$server" nightly-2000-01-07 "could not move the new libwasmtime.so into /mnt/server"
+          FAIL_MV='/mnt/server/.calcite-install.*/calcite' FAIL_MV_HOW=term \
+            refused "$server" nightly-2000-01-07 "Calcite install failed: it was stopped."
+          [ "$(cd "$server" && sudo sha256sum calcite libwasmtime.so)" = "$old" ]
+          [ "$(cat "$server/calcite")" = "nightly-2000-01-04 calcite" ]
+          [ "$(cat "$server/.calcite-build")" = nightly-2000-01-04 ]
+          install "$server" nightly-2000-01-07
+          [ "$(cat "$server/calcite" "$server/libwasmtime.so")" = "$(printf 'nightly-2000-01-07 calcite\nnightly-2000-01-07 libwasmtime.so')" ]
+          [ -z "$(sudo find "$server" -name '.calcite-install.*' -o -name '.calcite-previous.*')" ]
 
       - name: Install and run real releases as a panel does
         run: |
