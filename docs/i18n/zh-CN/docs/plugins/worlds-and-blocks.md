@@ -1,0 +1,73 @@
+---
+title: 世界和方块
+description: 查找世界，读取和设置方块与方块实体、整个区块段、声音和粒子。
+---
+
+# 世界和方块
+
+插件用 `World` 句柄指代世界，每个已加载的维度对应一个。方块调用接受一个世界和调用方区域中的一个 `BlockPos`，方块以运行时方块状态 ID 表示，与[世界生成](worldgen.md)中相同。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, Text, tell}
+
+@plugin(id: "where", name: "Where", version: "0.1.0")
+pub struct Where {
+    join: Join
+}
+
+// Players who log in inside the Nether are told so.
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let here = try ctx.player_location(player)
+    let nether = try ctx.world_by_name(String("minecraft:the_nether"))
+    if here.world == nether.raw {
+        let name = try ctx.world_name(nether)
+        try tell(ctx, player, Text.plain("You are in {name}"))
+    }
+}
+```
+
+宿主目前可以查找世界，但还不能读取或更改方块：所有方块、区块、声音和粒子调用都返回 `unsupported`。
+
+## 世界 {#worlds}
+
+| 调用 | 返回 | 失败情况 |
+| --- | --- | --- |
+| `world_by_name(name)` | 某个维度 ID（如 `minecraft:the_nether`）对应的已加载世界。 | `not_found`。在宿主没有世界列表的地方返回 `wrong_phase`。 |
+| `world_name(world)` | 世界的维度 ID。在世界生成调用中同样可用。 | 世界未加载时返回 `stale_handle`。 |
+| `world_top_y(world, x, z, heightmap)` | 按原版的某个高度图（`HEIGHTMAP_WORLD_SURFACE` 等），某一列中最高方块上方的 Y。 | `unsupported`。 |
+| `world_play_sound(world, sound, at, volume, pitch)` | 向范围内的玩家播放一个声音事件。音量和音调为 1 表示正常。 | `unsupported`。 |
+| `world_particles(world, particle, at, spread, count, speed)` | 向范围内的玩家显示粒子，与 `/particle` 相同。 | `unsupported`。 |
+| `world_create(name, settings)` | 在插件的命名空间中创建或加载一个世界，从下一个游戏刻起可用。`settings` 是一个 NBT 复合标签：`dimension_type`、`generator`、`storage` 和 `seed`。仅限全局实例。需要 `dynamic_worlds` 功能和能力。 | `unsupported`。 |
+| `world_unload(world, save)` | 卸载插件创建的世界，先将其中的玩家移到主世界的出生点。需要 `dynamic_worlds`。 | `unsupported`。 |
+
+未受信任的插件只有在管理员于 `plugins/capabilities.toml` 中授予时，才能获得 `dynamic_worlds` 能力。受信任的插件在请求时即可获得。无论哪种情况，宿主都尚未提供该功能。
+
+## 方块 {#blocks}
+
+写入接受 `BLOCK_UPDATE_*` 标志，与原版的 `setBlock` 相同。常用值为 `BLOCK_UPDATE_NEIGHBORS | BLOCK_UPDATE_CLIENTS`。写入需要 `world_write`。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `block_get(world, pos)` | 某个位置的方块状态。 | `unsupported`。 |
+| `block_set(world, pos, state, flags)` | 设置某个位置的方块状态。 | `unsupported`。 |
+| `blocks_read(world, box)` | 某个 `BlockBox` 内的所有方块状态（包括两个角），以小端序 `u32` 按先 Y、再 Z、再 X 的顺序排列，X 变化最快。 | `unsupported`。 |
+| `blocks_write(world, box, states, flags)` | 按相同顺序设置框内的所有方块状态。 | `unsupported`。 |
+| `block_entity_nbt_read(world, pos)` | 方块实体的 NBT，与 `/data get block` 显示的相同。 | `unsupported`。 |
+| `block_entity_nbt_merge(world, pos, nbt)` | 将 NBT 合并到方块实体中，与 `/data merge block` 相同，并发送给客户端。 | `unsupported`。 |
+
+## 区块 {#chunks}
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `chunk_section_read(world, chunk_x, section_y, chunk_z)` | 整个区块段的方块状态和生物群系，以 `ChunkSection` 形式返回。 | `unsupported`。 |
+| `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | 替换整个区块段，重新计算其光照并发送给客户端。需要 `world_write`。 | `unsupported`。 |
+| `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于读取其 NBT。 | `unsupported`。 |
+| `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `unsupported`。 |
+
+宿主尚未实现：`world_top_y`、`world_play_sound`、`world_particles`、`world_create`、`world_unload`、`block_get`、`block_set`、`blocks_read`、`blocks_write`、`block_entity_nbt_read`、`block_entity_nbt_merge`、`chunk_section_read`、`chunk_section_write`、`chunk_at`、`chunk_nbt_read`。它们返回 `unsupported`。
+
+参考文档（英文）：[world](../../../../../docs/plugins/api/world.md)、[block](../../../../../docs/plugins/api/block.md)。
