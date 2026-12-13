@@ -849,6 +849,8 @@ fn player_event(key: own String, value: i64) -> List<u8> {
 }
 
 struct Player {
+    // A refused placement still runs vanilla's play disconnect, but has no plugin session to quit.
+    join_refused: bool = false
     join_sent: bool = false
     // The message that they joined, held for the plugins' `player_join` to change or drop.
     join_message: Component? = none
@@ -5393,9 +5395,11 @@ impl Network {
     /// A player still configuring again counts as taken over.
     pub fn settle_carried_plugins(mut self) {
         var present = List<Uuid>()
+        let quits = self.plugins_listen(EVENT_PLAYER_QUIT)
         for c in self.connections {
             let con = c else continue
-            if con.closing or con.gone { continue }
+            // A successful adoption can already be closing. Its records belong to quit.
+            if (con.closing or con.gone) and not (quits and pending_quit(con)) { continue }
             if let p = con.profile { present.push(p.id) }
         }
         if let d = mut self.driver { d.host.settle_carried(present) }
@@ -5670,6 +5674,8 @@ impl Network {
                 self.connections[slot] = some(con)
                 continue
             }
+            // The join's temporary outbox was discarded, including any close it queued.
+            if con.closing { con.out.end() }
             con.keep_alive_time = ms - p.keep_alive_age
             con.keep_alive_pending = p.keep_alive_pending
             con.carried.challenge = if p.keep_alive_pending { some(p.keep_alive_challenge) } else { none }
@@ -5811,6 +5817,7 @@ impl Network {
         // Join chat stays discarded. Send the notice after restoring session levels.
         for (slot, _) in slots {
             var con = self.connections[slot].take() else continue
+            if con.closing or con.gone { self.closing_join(mut con) }
             self.warn_permission_conflict(mut con)
             self.connections[slot] = some(con)
         }
@@ -18598,18 +18605,20 @@ impl Network {
     }
 
     // A scoreboard send can close a connection without aborting placement.
-    // Only its pending announcement gets a directory containing this session.
+    // Quiet returns still have a pending callback, but no announcement to replace.
     fn closing_join(mut self, con: mut Connection) {
-        if con.player.join_sent { return }
-        let message = con.player.join_message.take() else return
+        if con.player.join_sent or not self.plugins_listen(EVENT_PLAYER_JOIN) { return }
+        let message = con.player.join_message.take()
+        let deferred = message != none
         con.player.join_sent = true
         let (said, _) = self.closing_message(mut con, EVENT_PLAYER_JOIN, message)
-        if con.player.join_silent { return }
+        if not deferred or con.player.join_silent { return }
         if let m = said { self.broadcast_system(m, Look.Quiet, some(con.player.joined)) }
     }
 
     fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
-        let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, message)
+        if con.player.join_refused or not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
+        let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, some(message))
         // A previous disconnect's snapshot predates any transfer to a survivor.
         if changed { journal_fresh = false }
         return said
@@ -18617,11 +18626,10 @@ impl Network {
 
     // A closing player still belongs to their region for this callback. Keep the
     // tick's frozen net directory and any outstanding join notifications intact.
-    fn closing_message(mut self, con: mut Connection, event: u32, message: own Component) -> (Component?, bool) {
-        if not self.plugins_listen(event) { return (some(message), false) }
+    fn closing_message(mut self, con: mut Connection, event: u32, message: own Component?) -> (Component?, bool) {
         let view = self.plugin_snapshot()
         let lent = self.lend_player(con)
-        if not lent { return (some(message), false) }
+        if not lent { return (message, false) }
         let mine = con.conn.slot()
         let leaving = plugin_player(con)
         let id = player_id(con)
@@ -18633,7 +18641,7 @@ impl Network {
         var joined = List<usize>()
         let (directory, snapshot) = self.player_directory(slots, false, mut joined, true, some(mine))
         self.bind_player_inventories(directory.value, some(leaving))
-        var said = some(message)
+        var said = message
         var pending = List<(usize, PlayerChange)>()
         var changed = false
         if let d = mut self.driver {
@@ -18757,8 +18765,7 @@ impl Network {
         if self.plugins_listen(EVENT_PLAYER_QUIT) {
             for slot in self.connections {
                 let c = slot else continue
-                if c.handled or c.phase != Phase.Play or c.carried.reconfiguring or c.profile == none { continue }
-                if c.closing or c.gone or c.listed_out { quitting.push((player_id(c), plugin_player(c))) }
+                if pending_quit(c) { quitting.push((player_id(c), plugin_player(c))) }
             }
         }
         if let d = mut self.driver {
@@ -19811,6 +19818,7 @@ impl Network {
         }
         self.level_info(mut con)
         if self.duplicate_refused(mut con, profile.id) {
+            con.player.join_refused = true
             self.close_join_problems(con)
             return false
         }
@@ -119742,6 +119750,10 @@ fn hanging_tracker(h: Hanging) -> Tracker {
 // as vanilla's player is in its level and the player list till `onDisconnect` takes it out (D445).
 fn in_world(c: Connection) -> bool {
     return not c.handled and not c.listed_out and c.phase == Phase.Play and not c.carried.reconfiguring
+}
+
+fn pending_quit(c: Connection) -> bool {
+    return (c.closing or c.gone or c.listed_out) and not c.handled and c.phase == Phase.Play and not c.carried.reconfiguring and not c.player.join_refused and c.profile != none
 }
 
 // Whether `d` is TNT lit on its full fuse, which `make_drop` adds with its sound (CAL-182).
