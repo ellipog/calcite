@@ -6,7 +6,7 @@ import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import plugin.abi_v1.{Abilities, AbiHandle, CALL_KIND_EVENT, EVENT_PLAYER_JOIN, EntitySnapshot, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, REGISTRY_BLOCK, SCOPE_REGION}
-import plugin.host.{OnlinePlayer, PlayerChange}
+import plugin.host.{OnlinePlayer, PlayerChange, PlayerItems}
 import plugin.isolation.{Budget}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Driver, Notice, PluginHost, Problem, Settings}
@@ -14,6 +14,7 @@ import plugin.net_hooks.{ConnHooks, connection_handle}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.handshake.{ClientIntent, ClientIntention}
+import registry.components.{ItemCodecs}
 import registry.load.{load_registries}
 import registry.registries.{Registries}
 import rig.nbt.{load_language}
@@ -30,7 +31,7 @@ import std.path.{join}
 import std.process.{Command, current_exe, which}
 import storage.chunk.{ChunkData}
 import storage.world_gen.{WorldGenSettings}
-import test.play.{plugin_ability_fault, plugin_game_mode, plugin_teleports, session_revocation}
+import test.play.{plugin_ability_fault, plugin_game_mode, plugin_inventory, plugin_teleports, session_revocation}
 import test.plugin_net_hooks.{loaded_tcp}
 import world.blocks.{STATE_COUNT}
 
@@ -95,6 +96,18 @@ fn on_load(ctx: u64) -> i32 {
     return 0
 }
 
+// `{id: "minecraft:diamond", count: 3}` in network NBT.
+fn diamonds() -> List<u8> {
+    var out: List<u8> = [10, 8, 0, 2]
+    out.extend(String("id").to_bytes())
+    out.extend([0, 17])
+    out.extend(String("minecraft:diamond").to_bytes())
+    out.extend([3, 0, 5])
+    out.extend(String("count").to_bytes())
+    out.extend([0, 0, 0, 3, 0])
+    return out
+}
+
 @export_c("calcite_v1_on_call")
 fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     if kind == 0 and u32.wrap(target) == EVENT_PLAYER_JOIN {
@@ -150,8 +163,10 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
         }
         if name == "KeptMove" {
             let local = Location { world: online[0].world, x: 3.5, y: 90.0, z: -4.5, yaw: 45.0f32 }
+            let bag = region.player_inventory(player)!
             // testmod observes the early move after the normal-priority fault disables mover.
             if target == u64(EVENT_PLAYER_JOIN) {
+                if region.inventory_get(bag, 0)!.is_empty() or not region.inventory_get(bag, 1)!.is_empty() { return -28 }
                 if region.player_location(player)! != local or online[0].x != local.x { return -21 }
                 let observed = region.entity_snapshot(region.player_entity(player)!)!
                 if observed.x != local.x or observed.flags & 16 == 0 { return -25 }
@@ -160,11 +175,14 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
                 return 0
             }
             if target >> 32 == u64(PRIORITY_NORMAL) + 1 {
+                region.inventory_set(bag, 0, [])!
+                region.inventory_set(bag, 1, diamonds())!
                 region.player_teleport(player, Location { world: local.world, x: 1.5 })!
                 region.player_set_game_mode(player, 0)!
                 if region.entity_snapshot(region.player_entity(player)!)!.flags & 16 != 0 { return 0 }
                 return -22
             }
+            region.inventory_set(bag, 0, diamonds())!
             region.player_teleport(player, local)!
             if region.player_location(player)! != local or region.server_players()![0].x != local.x { return -18 }
             region.player_teleport(player, Location { world: local.world + 1, x: 1600.0, y: 72.0, z: -16.0 })!
@@ -220,6 +238,13 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
             return -30
         }
         if name != "Steve" or online[0].name_len != 5 { return -10 }
+        // Three diamonds in an empty first hotbar slot, read back before the call returns.
+        let inventory = region.player_inventory(player)!
+        if region.inventory_size(inventory)! != 41 { return -15 }
+        if region.inventory_get(inventory, 0)!.is_empty() {
+            region.inventory_set(inventory, 0, diamonds())!
+            if region.inventory_get(inventory, 0)!.is_empty() { return -16 }
+        }
         if region.player_by_name("sTEVE")!.raw != player.raw or not region.player_online(player)! { return -15 }
         if region.player_by_uuid(region.player_uuid(player)!)!.raw != player.raw { return -18 }
         let at = region.player_location(player)!
@@ -443,7 +468,18 @@ fn exercise(dir: String, wasm: bool) {
     host.bindings.region = 3
     host.bindings.region_world = info.world
     host.bindings.online = some(Shared([OnlinePlayer { info: info, name: "Steve", region: 3, snapshot: snapshot }]))
+    var slots = List<Tag?>()
+    for _ in 0..41 { slots.push(none) }
+    host.bindings.inventories = some(Shared([PlayerItems { player: player, slots: slots }]))
+    host.bindings.items = some(Shared(ItemCodecs.new(regs.copy())))
     _ = host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, [])
+    check(host.bindings.inventories!.value[0].slots[0] != none, "later handlers see the stack")
+    host.bindings.inventories = none
+    check(host.inventory_changes.len() == 1, "one stack from the loaded SDK")
+    let given = host.inventory_changes[0].copy()
+    let Tag.Compound(diamond) = given.stack! else panic("not a stack")
+    check(given.player == player and given.slot == 0 and diamond["id"] == Tag.Str("minecraft:diamond") and diamond["count"] == Tag.Int(3), "the stack the plugin set")
+    host.inventory_changes.clear()
     host.bindings.net_players = host.bindings.online.take()
     host.bindings.region = 0
     host.bindings.region_world = 0
@@ -482,7 +518,7 @@ fn exercise(dir: String, wasm: bool) {
     _ = hooks.next_task_with(mut driver, mut con, 0)
     check(con.network_id(hooks, REGISTRY_BLOCK, 5) == 9, "per-connection remap")
     let loaded = driver.take()!
-    loaded_tcp(session_revocation(plugin_game_mode(loaded.host)))
+    loaded_tcp(plugin_inventory(session_revocation(plugin_game_mode(loaded.host))))
     var faults = PluginHost.before_packs(isolated_settings(settings.copy(), join(dir.copy(), "faults")))
     faults.bind_registries(regs)
     faults.bindings.online = probe
