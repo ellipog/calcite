@@ -1,8 +1,8 @@
 // Build with `calx build --plugin homes.calx` or `calx build --target wasm32 homes.calx`.
 // Install the resulting library or homes.wasm beside homes.toml in the server's plugins folder.
-import calcite.{AbiError, GlobalCtx, Location, LOCATION_SIZE, MOVE_CAUSE_WALK, Player, RegionCtx, STATUS_BAD_LAYOUT, STATUS_UNSUPPORTED, Task, World}
-import calcite.attrs.{Access, Owner, config, on, permission, plugin, save, session, task}
-import calcite.kit.{CommandInput, Event, Part, Place, TaskOn, Text, arg_spec, arg_text, command_spec, is_command, random, reply, suggest, tell}
+import calcite.{AbiError, GlobalCtx, Location, LOCATION_SIZE, MOVE_CAUSE_WALK, Player, RegionCtx, STATUS_BAD_LAYOUT, Task, World}
+import calcite.attrs.{Access, Owner, Priority, config, on, permission, plugin, save, session, task}
+import calcite.kit.{CommandInput, Event, Part, Place, TaskOn, Text, arg_spec, arg_text, command_spec, is_command, reply, suggest, tell}
 import std.bytes
 import std.nbt.{Tag}
 
@@ -43,26 +43,10 @@ pub struct Pending {
     pub task_id: u64 = 0
 }
 
-// Hosts without regional world_name can still key records by world. Don't save
-// a runtime handle or substitute the current world for a different destination.
+// Older records used a world-local key. Only accept one in its original world.
 @save(per: Owner.World)
 pub struct WorldKey {
     pub key: String = ""
-}
-
-fn world_key(ctx: RegionCtx, world: World, local: bool = false) -> String ! AbiError {
-    if not local {
-        match ctx.world_name(world) {
-            ok(name) => return name,
-            err(e) => if e.code != STATUS_UNSUPPORTED { fail e },
-        }
-    }
-    var record = try WorldKey.of(ctx, world)
-    if record.key.is_empty() {
-        record.key = "local/{try random(ctx)}"
-        try record.put(ctx, world)
-    }
-    return record.key
 }
 
 fn language(ctx: RegionCtx, p: Player, cfg: Config) -> String {
@@ -91,30 +75,23 @@ fn teleport(ctx: RegionCtx, p: Player, dest: Location, loc: String) ! AbiError {
 
 @task
 pub fn warmup(ctx: RegionCtx, captures: List<u8>) ! AbiError {
-    if captures.len() != 8 + 2 * LOCATION_SIZE { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    // A carried warmup from the previous version also has an origin before the destination.
+    if captures.len() != 8 + LOCATION_SIZE and captures.len() != 8 + 2 * LOCATION_SIZE { fail AbiError { code: STATUS_BAD_LAYOUT } }
     let p = Player { raw: bytes.u64_le(captures, 0) }
-    let start = Location.read(captures, 8)
-    let dest = Location.read(captures, 8 + LOCATION_SIZE)
+    let dest = Location.read(captures, captures.len() - LOCATION_SIZE)
     let pending = try Pending.of(ctx, p)
     if pending.task_id == 0 { return }
     try Pending {}.put(ctx, p)
     let cfg = try Config.get(ctx)
     let loc = language(ctx, p, cfg)
-    // Check at expiry too on hosts that don't yet publish block transitions.
-    if cfg.cancel_on_move {
-        let now = try ctx.player_location(p)
-        if now.world != start.world or now.x.floor() != start.x.floor() or now.y.floor() != start.y.floor() or now.z.floor() != start.z.floor() {
-            try tell(ctx, p, cancelled(loc))
-            return
-        }
-    }
     try teleport(ctx, p, dest, loc)
 }
 
-@on("player_move_block")
+// Wait for the final veto before cancelling a player's task.
+@on("player_move_block", priority: Priority.Observe)
 pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
-    if e.get<i32>("cause") != some(i32.wrap(MOVE_CAUSE_WALK)) { return }
+    if e.get<u32>("cause") != some(MOVE_CAUSE_WALK) or (try ctx.event_cancelled()) { return }
     let pending = try Pending.of(ctx, p)
     if pending.task_id == 0 { return }
     let cfg = try Config.get(ctx)
@@ -125,12 +102,12 @@ pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
 }
 
 fn go(ctx: RegionCtx, p: Player, to: Place, cfg: Config, loc: String) ! Text {
-    let start = try ctx.player_location(p)
-    var world = World { raw: start.world }
-    if (try world_key(ctx, world, to.world.starts_with("local/"))) != to.world {
-        let ok(other) = ctx.world_by_name(to.world) else fail say(loc, "Home world unavailable.", "家的世界不可用。", "家のワールドは利用できません。", "El mundo de la casa no está disponible.", "O mundo da casa está indisponível.")
-        world = other
+    var key = to.world.copy()
+    if key.starts_with("local/") {
+        let here = World { raw: (try ctx.player_location(p)).world }
+        if (try WorldKey.of(ctx, here)).key == key { key = try ctx.world_name(here) }
     }
+    let ok(world) = ctx.world_by_name(key) else fail say(loc, "Home world unavailable.", "家的世界不可用。", "家のワールドは利用できません。", "El mundo de la casa no está disponible.", "O mundo da casa está indisponível.")
     let dest = Location { world: world.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch }
     let pending = try Pending.of(ctx, p)
     if pending.task_id != 0 {
@@ -144,7 +121,6 @@ fn go(ctx: RegionCtx, p: Player, to: Place, cfg: Config, loc: String) ! Text {
     }
     var data = List<u8>()
     bytes.put_u64_le(mut data, p.raw)
-    start.put(mut data)
     dest.put(mut data)
     let handle = try Warmup.after(ctx, TaskOn.Player(p), delay, 0, data)
     try Pending { task_id: handle.raw }.put(ctx, p)
@@ -196,7 +172,7 @@ fn run(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
             fail say(loc, "Home limit: {max}.", "家的上限：{max}。", "家の上限: {max}。", "Límite de casas: {max}.", "Limite de casas: {max}.")
         }
         let at = try ctx.player_location(p)
-        let key = try world_key(ctx, World { raw: at.world })
+        let key = try ctx.world_name(World { raw: at.world })
         saved.homes.insert(name.copy(), Place { world: key, x: at.x, y: at.y, z: at.z, yaw: at.yaw, pitch: at.pitch })
         try saved.put(ctx, p)
         try reply(ctx, say(loc, "Home {name} set.", "已设置家 {name}。", "家 {name} を設定しました。", "Casa {name} guardada.", "Casa {name} definida."), false)

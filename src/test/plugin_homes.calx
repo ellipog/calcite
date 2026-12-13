@@ -2,25 +2,45 @@
 module test.plugin_homes
 
 import plugin.bundle.{native_ext}
-import plugin.loader.{PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation}
 import protocol.play.{ClientboundCommandSuggestions, ClientboundSystemChat, ON_GROUND, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundMovePlayerPos}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{make_dir_all, read, temp_dir, write}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, read, temp_dir, write}
 import std.net.{Net}
 import std.path.{join}
-import std.process.{Command, which}
-import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
-import test.support.plugin_fixture.{closed, run_child}
+import std.process.{Command, current_exe, which}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, closed, published, run_child}
 
 const SAMPLE: str = "plugins/samples/homes"
 
-fn build(calx: String, wasm: bool) {
-    let dir = temp_dir()!
+// A late veto must take effect before Homes acts on the walk.
+const VETO: str = #"
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "veto")
+pub struct Veto {
+    block: BlockWalk
+}
+
+@on("player_move_block", priority: Priority.Late)
+pub fn block_walk(ctx: RegionCtx, e: Event) ! AbiError {
+    let to = e.get<BlockPos>("to") else return
+    if to.x == 3 { try Event.cancel(ctx, true) }
+}
+"#
+
+fn build(dir: String, wasm: bool) {
+    let calx = variable("CALX") ?? which("calx") else panic("Homes needs calx or prebuilt fixtures")
     let plugins = join(dir.copy(), "plugins")
     make_dir_all(plugins.copy())!
     write(join(plugins.copy(), "homes.toml"), read("{SAMPLE}/homes.toml")!)!
@@ -37,7 +57,7 @@ fn build(calx: String, wasm: bool) {
     args.push(join(plugins, "homes.{ext}"))
     let built = Command.new(calx.copy()).args(args).dir(String(SAMPLE)).env_remove(String("CALX_CC")).env_remove(String("STACK_REAL_CLANG")).env_remove(String("STACK_HOOK_OBJ")).env_remove(String("STACK_REPORT_DIR")).output()!
     assert(built.status.success(), "{built.text()}{built.error_text()}")
-    run_child("plugin_homes", if wasm { "CALCITE_HOMES_WASM" } else { "CALCITE_HOMES_NATIVE" }, dir)
+    assert(build_plugin(dir, "veto", VETO, "\"events\"", wasm))
 }
 
 fn receive(rig: mut Rig, at: usize, want: str) -> List<u8> {
@@ -78,30 +98,58 @@ fn complete(rig: mut Rig, at: usize, expected: List<String>) {
     assert(names == expected, "expected {expected}, got {names}")
 }
 
-fn walk(rig: mut Rig, at: usize, x: f64) {
+fn language(rig: mut Rig, at: usize, code: String) {
+    let info = ClientInformation { language: code.copy(), view_distance: 2, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+    rig.send(at, packet(ServerboundClientInformation { information: info }, State.Play))
+    rig.tick()
+}
+
+fn pending(rig: mut Rig, count: usize) {
+    let d = mut rig.server.driver else panic("missing plugin driver")
+    let carried = d.host.carry_services()
+    let tasks = if let c = carried { c.tasks!.tasks.len() } else { 0usize }
+    assert(tasks == count, "expected {count} warmups, got {tasks}")
+    for n in d.host.take_notices() {
+        if let Notice.Faulted(f) = n { panic(f.message) }
+    }
+}
+
+fn walk(rig: mut Rig, at: usize, x: f64, veto: bool = false) {
     rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
     rig.send(at, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: 0.5, flags: ON_GROUND }, State.Play))
     rig.tick()
-    assert(not rig.clients[at].closed and not rig.clients[at].pending)
+    assert(not rig.clients[at].closed and (rig.server.player_awaiting_teleport("Alex") != none) == veto)
+    if veto { rig.accept_pending(at) }
 }
 
-fn exercise(dir: String, runtime: str) {
+fn load(dir: String, runtime: str) -> PluginHost {
     var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports") }
     settings.budgets.tick_ms = 5000
     if runtime == "wasm" {
         settings.wasm = some(WasmConfig { allow_download: true })
     } else {
-        settings.trusted = ["homes"]
+        settings.trusted = ["homes", "veto"]
     }
     var host = PluginHost.start(settings, [])
     let startup = host.take_notices()
-    assert(host.load_order == [String("homes")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
+    assert(host.load_order == [String("homes"), String("veto")] and host.plugins[0].runtime == runtime, "{runtime}: {startup}")
     assert(host.plugins[0].trusted == (runtime == "native"))
+    return host
+}
+
+fn start(dir: String, runtime: str, folder: str) -> Rig {
     let net = Net.new()!
-    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "world"), false)
-    server.install_plugins(host)
+    let world = join(dir.copy(), String(folder))
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), world, false)
+    make_dir_all("{world}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{world}/players/data" }, world)
+    server.install_plugins(load(dir, runtime))
     let port = server.listen("127.0.0.1", 0)!
-    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn save(dir: String, runtime: str) {
+    var rig = start(dir, runtime, "world")
     let first = rig.join("Alex")
     command(mut rig, first, "homes", "No homes yet.")
     command(mut rig, first, "sethome", "Home home set.")
@@ -113,52 +161,116 @@ fn exercise(dir: String, runtime: str) {
     command(mut rig, first, "sethome fourth", "Home limit: 3.")
     complete(mut rig, first, ["barn-2", "base"])
     command(mut rig, first, "home base", "Teleporting in 60 ticks.")
+    pending(mut rig, 1)
     closed(mut rig, first)
+    pending(mut rig, 0)
     let other = rig.join("Steve")
     complete(mut rig, other, [])
     command(mut rig, other, "homes", "No homes yet.")
+    language(mut rig, other, "ja_jp")
+    command(mut rig, other, "homes", "家がありません。")
     closed(mut rig, other)
+    let back = rig.join("Alex")
+    command(mut rig, back, "homes", "Homes: barn-2, base, home")
+    rig.tick_n(60)
+    assert(not rig.clients[back].pending and rig.clients[back].command_packets!.is_empty())
+    rig.console("save-all flush")
+    stopped(mut rig)
+}
+
+fn exercise(dir: String, runtime: str) {
+    if variable("CALCITE_HOMES_SAVE") != none {
+        save(dir, runtime)
+        return
+    }
+    // A native library binds once per process. Start a new host with only the
+    // plugin universe in common, so neither an in-memory record nor player NBT can help.
+    let before = Command.new(current_exe()).arg("plugin_homes").env("CALCITE_HOMES_SAVE", "1").output()!
+    assert(before.status.success(), "{before.text()}{before.error_text()}")
+    var rig = start(dir, runtime, "reopened")
     let alex = rig.join("Alex")
     command(mut rig, alex, "homes", "Homes: barn-2, base, home")
-    // The saved record survives, but the previous session's task must not fire.
-    rig.tick_n(60)
-    assert(not rig.clients[alex].pending and rig.clients[alex].command_packets!.is_empty())
     rig.console("op Alex")
     command(mut rig, alex, "sethome fourth", "Home fourth set.")
+    rig.console("deop Alex")
     command(mut rig, alex, "delhome base", "Deleted home base.")
     command(mut rig, alex, "home base", "No home called base.")
     complete(mut rig, alex, ["barn-2"])
     walk(mut rig, alex, 1.5)
     command(mut rig, alex, "home", "Teleporting in 60 ticks.")
+    pending(mut rig, 1)
+    walk(mut rig, alex, 1.75)
+    walk(mut rig, alex, 3.5, true)
+    assert(rig.clients[alex].at == (1.75, -60.0, 0.5))
+    pending(mut rig, 1)
+    assert(rig.clients[alex].command_packets!.is_empty())
     walk(mut rig, alex, 2.5)
-    rig.tick_n(60)
+    pending(mut rig, 0)
     expect(mut rig, alex, "Teleport cancelled")
-    assert(not rig.clients[alex].pending)
+    walk(mut rig, alex, 1.5)
+    rig.tick_n(60)
+    assert(not rig.clients[alex].pending and rig.clients[alex].command_packets!.is_empty())
     command(mut rig, alex, "home barn-2", "Teleporting in 60 ticks.")
     rig.tick_n(30)
     command(mut rig, alex, "home", "Teleporting in 60 ticks.")
-    rig.tick_n(57)
+    pending(mut rig, 1)
+    rig.console("setblock 0 -60 0 minecraft:piston[facing=east]")
+    rig.console("setblock -1 -60 0 minecraft:redstone_block")
+    rig.tick_n(4)
+    let pushed = answer(mut rig, "data get entity Alex Pos")
+    assert(pushed.contains("[2."), pushed)
+    pending(mut rig, 1)
+    rig.console("setblock -1 -60 0 air")
+    rig.console("setblock 0 -60 0 air")
+    rig.tick_n(53)
     assert(not rig.clients[alex].pending)
     rig.tick_n(3)
     expect(mut rig, alex, "Welcome home.")
     assert(rig.clients[alex].pending and rig.clients[alex].at == (0.5, -60.0, 0.5))
     rig.accept_pending(alex)
-    assert(rig.server.driver!.host.plugins[0].enabled)
+    pending(mut rig, 0)
+
+    // The destination is the saved Overworld, not the player's current dimension.
+    rig.console("execute in minecraft:the_nether run tp Alex 8.5 65 0.5")
+    rig.accept_pending(alex)
+    rig.tick()
+    assert(answer(mut rig, "data get entity Alex Dimension").contains("minecraft:the_nether"))
+    language(mut rig, alex, "es_mx")
+    command(mut rig, alex, "home", "Teletransporte en 60 ticks.")
+    rig.console("execute in minecraft:the_nether run tp Alex 9.5 65 0.5")
+    rig.accept_pending(alex)
+    language(mut rig, alex, "pt_br")
+    pending(mut rig, 1)
+    rig.tick_n(60)
+    expect(mut rig, alex, "Boas-vindas de volta.")
+    rig.accept_pending(alex)
+    assert(rig.clients[alex].at == (0.5, -60.0, 0.5))
+    assert(answer(mut rig, "data get entity Alex Dimension").contains("minecraft:overworld"))
+    pending(mut rig, 0)
     stopped(mut rig)
 }
 
 pub fn main() {
     if let dir = variable("CALCITE_HOMES_NATIVE") { exercise(dir, "native"); return }
     if let dir = variable("CALCITE_HOMES_WASM") { exercise(dir, "wasm"); return }
-    let calx = variable("CALX") ?? which("calx") else {
-        println("no compiler to build Homes")
-        return
-    }
-    build(calx, false)
-    if which("wasm-ld") != none {
-        build(calx, true)
-    } else {
-        println("no wasm-ld, skipped Homes on Wasmtime")
+    let prebuilt = variable("CALCITE_HOMES_FIXTURES")
+    for wasm in [false, true] {
+        let runtime = if wasm { "wasm" } else { "native" }
+        if let root = prebuilt {
+            if wasm and not is_dir(join(root.copy(), String(runtime))) { continue }
+        } else if wasm and which("wasm-ld") == none {
+            println("no wasm-ld, skipped Homes on Wasmtime")
+            continue
+        }
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root.copy(), String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            build(dir, wasm)
+        }
+        if published(dir, "CALCITE_BUILD_HOMES_FIXTURES", runtime) { continue }
+        run_child("plugin_homes", if wasm { "CALCITE_HOMES_WASM" } else { "CALCITE_HOMES_NATIVE" }, dir)
+        println("{runtime} ok")
     }
     println("ok")
 }
