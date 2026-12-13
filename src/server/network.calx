@@ -81,7 +81,7 @@ import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
 import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots, plugin_paths}
 import server.commands.{packet as command_packet}
-import command.dispatcher.{Node as DispatchNode, signed_spans}
+import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, PluginRun, finish as finish_command, parse as parse_command, signed_spans}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
@@ -3010,12 +3010,15 @@ enum Queued {
 }
 
 struct CommandPlayers {
-    names: Map<String, u64> = Map<String, u64>()
+    arguments: Map<String, u64> = Map<String, u64>()
     position: (f64, f64, f64, f32, f32)
 }
 
 impl PlayerFinder for CommandPlayers {
-    fn find(self, written: String) -> u64? { return self.names.get(written) }
+    fn find(self, name: String, written: String) -> u64? {
+        _ = written
+        return self.arguments.get(name)
+    }
     fn origin(self, handle: u64) -> (f64, f64, f64, f32, f32) {
         _ = handle
         return self.position
@@ -18697,27 +18700,72 @@ impl Network {
         return result
     }
 
-    fn plugin_command(mut self, source: Source, ctx: ParseContext, input: String, version: u64) -> i32? {
-        if self.driver == none or self.driver!.host.command_versions().0 != version { return none }
-        var players = CommandPlayers { position: (source.x, source.y, source.z, source.x_rot, source.y_rot) }
-        for slot in self.by_joining() {
-            let c = self.connections[slot] else continue
-            if c.closing or c.gone or c.profile == none { continue }
-            players.names.insert(c.profile!.name.copy(), plugin_player(c))
-            players.names.insert(c.profile!.id.to_string(), plugin_player(c))
+    // Functions keep parsed contexts across unloads. Reparse without running execute
+    // steps twice, and never let a newly exposed bare name take over a plan.
+    fn plugin_context(self, parsed: own ParseContext, input: String, run: PluginRun) -> ParseContext? {
+        let merged = self.plugin_commands else return none
+        let ctx = if run.version == self.command_version {
+            parsed
+        } else {
+            let set = self.commands else return none
+            let p = match isolate(|| parse_command(set.tree, input.copy(), OWNERS, set.types)) {
+                ok(p) => p,
+                err(_) => return none,
+            }
+            match finish_command(p) {
+                ok(c) => c,
+                err(_) => return none,
+            }
         }
+        let node = ctx.command else return none
+        let current = merged.tree.plugin_runs.find(node) else return none
+        if current.plugin != run.plugin or current.handle != run.handle { return none }
+        return some(ctx)
+    }
+
+    fn plugin_command(mut self, source: Source, parsed: own ParseContext, input: String, run: PluginRun) -> i32 ! Failure {
+        self.ready_commands()
+        let failed = Failure.alone(Component.translatable("command.failed", []))
+        let ctx = self.plugin_context(parsed, input, run) else fail failed
         let sender = match source.output {
             Output.Console => CommandSender.Console,
             Output.Rcon => CommandSender.Rcon,
             Output.Player(slot) => {
-                let c = self.connections[slot] else return none
-                players.names.insert(String("@s"), plugin_player(c))
+                // A function or advancement may never have parsed this root as the player.
+                let version = self.command_version
+                let root = self.plugin_commands!.tree.nodes[ctx.nodes[0].node].name.copy()
+                self.refresh_commands(slot, some(root))
+                if self.command_version != version or self.driver!.host.command_versions().0 != version { fail failed }
+                let c = self.connections[slot] else fail failed
                 CommandSender.Player(plugin_player(c), c.command_grants.copy())
             },
-            _ => return none,
+            _ => fail failed,
         }
-        let call = self.plugin_commands!.call(ctx, input, sender, players) else return none
-        let result = self.invoke_command(call, source.permission_player, false) else return none
+        var players = CommandPlayers { position: (source.x, source.y, source.z, source.x_rot, source.y_rot) }
+        for arg in ctx.arguments {
+            let slots = match arg.value {
+                ArgValue.Entities(s) => try self.players_selected(source, s),
+                ArgValue.Holder(Holder.Picked(s)) => try self.players_selected(source, s),
+                ArgValue.Holder(Holder.Named(name)) => {
+                    let slot = if let id = Uuid.parse(name.copy()) { self.player_with(id) } else { self.player_called(name) }
+                    if let found = slot { [found] } else { List<usize>() }
+                },
+                _ => continue,
+            }
+            if slots.len() == 1 {
+                let c = self.connections[slots[0]] else fail failed
+                players.arguments.insert(arg.name.copy(), plugin_player(c))
+            } else {
+                for part in ctx.nodes {
+                    if part.start != arg.start { continue }
+                    if let DispatchKind.Argument(ArgType.Entity(true, true)) = self.plugin_commands!.tree.nodes[part.node].kind {
+                        fail Failure.alone(Component.translatable("argument.entity.notfound.player", []))
+                    }
+                }
+            }
+        }
+        let call = self.plugin_commands!.call(ctx, input, sender, players) else fail failed
+        let result = self.invoke_command(call, source.permission_player, false) else fail failed
         var count = 1
         for (bytes, failure) in result.replies {
             let message = match read_component(bytes) { ok(m) => m, err(_) => continue }
@@ -18726,7 +18774,7 @@ impl Network {
                 self.source_failure(source, message)
             } else { self.success(source, message, false) }
         }
-        return some(count)
+        return count
     }
 
     fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>, leaving: u64? = none) {
@@ -85602,10 +85650,11 @@ impl Network {
                     err(f) => done = some(f),
                 }
             },
-            Parsed.Plugin(ctx, input, version) => {
-                if let count = self.plugin_command(source, ctx, input, version) {
-                    result = count
-                } else { done = some(Failure.alone(Component.translatable("command.failed", []))) }
+            Parsed.Plugin(ctx, input, run) => {
+                match self.plugin_command(source, ctx, input, run) {
+                    ok(r) => result = r,
+                    err(f) => done = some(f),
+                }
             },
             Parsed.Unrun(_) => done = some(Failure.alone(Component.literal(cmd_unrun(self.source_locale(source))))),
         }
@@ -86658,6 +86707,9 @@ impl Network {
         var set = self.commands.take() else return 0
         if let slot = source.permission_player {
             if let con = self.connections[slot] { set.project(con, self.plugin_commands) }
+        } else if let merged = self.plugin_commands {
+            set.original = some(set.tree.nodes.copy())
+            merged.project(mut set.tree, Set<String>(), true)
         }
         let level = source.level
         var lines = List<String>()
