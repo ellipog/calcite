@@ -159,7 +159,7 @@ import world.orientation.{Orientation, initial_orientation as initial_orientatio
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
-import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES, ReadCheckpoint}
+import world.chunk_reads.{ChunkReads, FullReads, HELD_CHUNK, HELD_NONE, NOT_HELD, READ_BIOMES, READ_FULL, READ_STARTS, READ_STRUCTURES}
 import world.ticks.{ChunkTicks, LevelTicks, ScheduledTick}
 import world.tnt.{DEFAULT_FUSE, short_fuse}
 import worldgen.signals.{best_neighbour_signal, is_source, redstone_conductor_at, weak_of}
@@ -1375,31 +1375,12 @@ impl ChunkBitset {
     }
 }
 
-/// The cache without the walk's reads and the UNKNOWN tickets a cancellable
-/// move added or refreshed across synchronous loads.
-pub struct MoveReads {
-    cache: ReadCheckpoint
-    drained: List<(i64, i32, i64?)> = []
-    // Misses without the walk, up to the last drain and then still pending.
-    independent: List<(i64, i32)> = []
-    taken: usize = 0
-}
-
-// load_now drains the walk first. Later drains during the wait can
-// differ between the live cache and the one without the walk.
-struct MovePass {
-    start: ReadCheckpoint?
-    drained: List<(i64, i32, i64?)> = []
-    independent: List<(i64, i32)> = []
-}
-
 pub struct Level {
     /// The tickets and players, and the chunks' holders.
     pub dm: DistanceManager
     /// The chunks the server's thread last asked for, `lastChunkPos`, and the `UNKNOWN` tickets
     /// its block reads added that wait for the distance manager (CAL-525).
     asked_chunks: ChunkReads
-    move_pass: MovePass? = none
     terrain: Shared<MobTerrain>? = none
     terrain_revision: u64 = 0
     pub terrain_builds: usize = 0
@@ -3315,10 +3296,6 @@ impl Level {
         let full = self.full(chunk)
         _ = self.asked_chunks.get(k, READ_FULL, full, true)
         if not full {
-            // A second synchronous request in the pass tickets even a hit.
-            if let pass = mut self.move_pass {
-                if pass.start == none { pass.independent.push((k, FULL)) }
-            }
             self.take_reads()
             _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, FULL))
         }
@@ -9796,7 +9773,6 @@ impl Level {
     /// manager next runs, purges, or has its tickets traced, which is all that could tell.
     pub fn take_reads(mut self) {
         self.drain_fetched_starts()
-        if self.move_pass != none { self.observe_move_reads() }
         let n = self.asked_chunks.pending()
         if n == 0 {
             return
@@ -9812,104 +9788,6 @@ impl Level {
     /// to look only at those after (CAL-886).
     pub fn reads_waiting(self) -> usize {
         return self.asked_chunks.pending()
-    }
-
-    pub fn read_checkpoint(self) -> MoveReads {
-        return MoveReads { cache: self.asked_chunks.checkpoint() }
-    }
-
-    pub fn restore_reads(mut self, before: MoveReads) {
-        self.asked_chunks.restore(before.cache)
-        // Keep shared tickets in place. Only the live cache may have missed
-        // a displaced slot, or only the independent cache a speculative one.
-        let taken = before.independent[..before.taken]
-        for (k, level, prior) in before.drained {
-            if taken.contains((k, level)) { continue }
-            if let ticks = prior {
-                self.dm.tickets.restore_unknown_ticks(k, level, ticks)
-            } else {
-                _ = self.dm.remove_ticket(k, Ticket.new(TicketType.Unknown, level))
-            }
-        }
-        for (k, level) in taken {
-            _ = self.dm.add_ticket(k, Ticket.new(TicketType.Unknown, level))
-        }
-        for i in before.taken..before.independent.len() {
-            let (k, level) = before.independent[i]
-            self.asked_chunks.queue(k, level)
-        }
-        self.settle_holders()
-    }
-
-    // The holders' levels settled for the tickets a cancelled walk took back, before anything
-    // after it reads them: a chunk its load brought in is let go at once, as the run without it
-    // never had it. Only the distance manager's updates and what they change run, not the rest of
-    // a pump, so the reads the walk put back stay waiting and the cache it put back isn't cleared
-    // (CAL-1691).
-    fn settle_holders(mut self) {
-        var updated = false
-        while self.dm.run_all_updates() {
-            updated = true
-            _ = self.dm.take_simulation_changed()
-            self.wake_stalled_ticks()
-            for k in self.dm.take_changed() {
-                self.changed(k)
-            }
-        }
-        if self.dm.promote() or updated {
-            self.columns.invalidate_rtick()
-        }
-    }
-
-    // load_now also tickets the requested chunk on a cache hit. A request
-    // already pending before the walk belongs to the earlier reader.
-    pub fn before_move_load(mut self, before: mut MoveReads, pos: ChunkPos) {
-        self.move_pass = some(MovePass { start: some(before.cache) })
-        let requested = pos.pack()
-        var pending = false
-        for i in 0..self.reads_waiting() {
-            let (k, level) = self.asked_chunks.pending_at(i)
-            if k == requested and level == FULL { pending = true }
-            if i >= before.cache.pending {
-                self.note_move_ticket(mut before.drained, k, level)
-            }
-        }
-        if not pending { self.note_move_ticket(mut before.drained, requested, FULL) }
-    }
-
-    fn note_move_ticket(self, drained: mut List<(i64, i32, i64?)>, k: i64, level: i32) {
-        for t in self.dm.tickets.tickets_at(k) {
-            if t.kind == TicketType.Unknown and t.level == level {
-                // A second drain in this tick cannot refresh it again.
-                if t.ticks_left != t.kind.timeout() {
-                    drained.push((k, level, some(t.ticks_left)))
-                }
-                return
-            }
-        }
-        drained.push((k, level, none))
-    }
-
-    fn observe_move_reads(mut self) {
-        var pass = self.move_pass.take()!
-        if let start = pass.start.take() {
-            self.asked_chunks.begin_pass(start)
-        } else {
-            for i in 0..self.reads_waiting() {
-                let (k, level) = self.asked_chunks.pending_at(i)
-                self.note_move_ticket(mut pass.drained, k, level)
-            }
-            self.asked_chunks.drain_pass(mut pass.independent)
-        }
-        self.move_pass = some(pass)
-    }
-
-    pub fn after_move_load(mut self, before: mut MoveReads) {
-        let pass = self.move_pass.take()!
-        before.drained.extend(pass.drained)
-        before.independent.extend(pass.independent)
-        before.taken = before.independent.len()
-        before.cache = self.asked_chunks.end_pass(mut before.independent)
     }
 
     /// The chunks the server's thread's block reads asked for `FULL` among the `UNKNOWN` tickets
@@ -9978,41 +9856,34 @@ impl Level {
     /// tick it comes to be full in, and one remembered full stays so (CAL-873); else whether it's
     /// full.
     pub fn peek_chunk(self, pos: ChunkPos) -> bool {
-        return self.peek_full(pos, false)
-    }
-
-    // Both peeks return the live slot. Only getChunkNow skips caching a missing chunk.
-    fn peek_full(self, pos: ChunkPos, now: bool) -> bool {
         if self.region != none {
             return self.full(pos)
         }
         let k = pos.pack()
-        let (held, remember) = self.asked_chunks.peek_slot(k)
-        let cached = held == HELD_NONE or held == HELD_CHUNK
-        if cached and not remember {
-            return held == HELD_CHUNK
+        let held = self.asked_chunks.held(k, READ_FULL)
+        if held == HELD_NONE {
+            return false
+        }
+        if held == HELD_CHUNK {
+            return true
         }
         let full = self.full(pos)
-        if remember {
-            if now {
-                self.asked_chunks.now(k, full)
-            } else {
-                self.asked_chunks.miss(k, READ_FULL, full, false)
-            }
+        if held == NOT_HELD and not self.asked_chunks.hit(k, READ_FULL, false) {
+            self.asked_chunks.miss(k, READ_FULL, full, false)
         }
-        return if cached { held == HELD_CHUNK } else { full }
+        return full
     }
 
-    /// `peek_chunk` of the block at x, y, z's chunk. False where the 4 hand back none for it
-    /// (CAL-873).
+    /// `peek_chunk` of the block at x, y, z's chunk, without asking whether it's full where
+    /// it's one of the 4 (CAL-525). False where the 4 hand back none for it (CAL-873).
     fn peek_block_chunk(self, x: i32, z: i32) -> bool {
         if self.region != none {
             return true
         }
         let pos = ChunkPos { x: x >> 4, z: z >> 4 }
         let k = pos.pack()
-        let (held, remember) = self.asked_chunks.peek_slot(k)
-        if remember {
+        let held = self.asked_chunks.held(k, READ_FULL)
+        if held == NOT_HELD and not self.asked_chunks.hit(k, READ_FULL, false) {
             self.asked_chunks.miss(k, READ_FULL, self.full(pos), false)
         }
         return held != HELD_NONE
@@ -10035,7 +9906,22 @@ impl Level {
     /// `FULL` (CAL-525). Whether it hands back a chunk: where it's one of the 4 asked for `FULL`,
     /// what was remembered until `clearCache` (CAL-873); else whether it's full.
     pub fn chunk_now(self, pos: ChunkPos) -> bool {
-        return self.peek_full(pos, true)
+        if self.region != none {
+            return self.full(pos)
+        }
+        let k = pos.pack()
+        let held = self.asked_chunks.held(k, READ_FULL)
+        if held == HELD_NONE {
+            return false
+        }
+        if held == HELD_CHUNK {
+            return true
+        }
+        let full = self.full(pos)
+        if held == NOT_HELD {
+            self.asked_chunks.now(k, full)
+        }
+        return full
     }
 
     /// The next step light's thread has done, which the network records, then hands to

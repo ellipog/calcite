@@ -99,7 +99,7 @@ A player is being kicked. Cancelling keeps them.
 
 ## player_move_block
 
-A player moved into another block. Cancelling puts them back.
+A player moved into another block. Cancelling rejects the move and puts them back where they were. Chunks the server loaded or generated to check the move stay loaded, as after any other block read, and unload when their tickets expire.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

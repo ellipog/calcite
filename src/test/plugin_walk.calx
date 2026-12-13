@@ -2,17 +2,22 @@
 module test.plugin_walk
 
 import nbt.tag.{Tag}
-import plugin.loader.{Notice}
+import plugin.loader.{Notice, PluginHost, Settings}
 import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerRot}
 import protocol.state.{State}
+import registry.registries.{Registries, builtin_registries}
+import server.link.{Link}
 import server.log.{Entry}
 import std.crypto.{RsaKey}
 import std.env.{variable}
+import std.fs.{copy_dir_all, read, write}
 import std.net.{Net}
 import std.path.{join}
+import std.pool.{set_workers, workers}
+import std.process.{Command, current_exe}
 import storage.region.{Compression, RegionFile}
 import storage.regions.{encode_tag, read_root}
-import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, open_server, packet, stopped, vehicle_move}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, open_server, open_server_on, packet, stopped, vehicle_move}
 import test.support.plugin_fixture.{carried_server, fixture_dir, published, run_child}
 import world.pos.{ChunkPos}
 
@@ -133,7 +138,8 @@ fn cold_walks(rig: mut Rig, watched: bool) {
     assert(answer(mut rig, probe).contains("Test passed"))
 
     // The diagonal sweep evicts the destination from the four collision
-    // peeks before the body's block read. Only an accepted walk tickets it.
+    // peeks before the body's block read, which tickets it whether the walk is
+    // accepted or cancelled.
     rig.tick_n(3)
     rig.server.trace_entities()
     rig.server.trace_mob_controls()
@@ -148,7 +154,7 @@ fn cold_walks(rig: mut Rig, watched: bool) {
         expect(mut rig, "Steve 8,-60,8 -24,-60,-24; observe true", 1)
         rig.accept_pending(0)
     }
-    assert(tickets.contains("minecraft:unknown 33") != watched, "watched: {watched}, destination tickets: {tickets}")
+    assert(tickets.contains("minecraft:unknown 33"), "watched: {watched}, destination tickets: {tickets}")
     rig.console("gamerule player_movement_check true")
 }
 
@@ -174,17 +180,16 @@ fn cold_corner(rig: mut Rig, watched: bool) {
         walk(mut rig, 1.5, -59.875, 1, 8.5)
         expect(mut rig, "Steve 8,-60,8 1,-60,8; observe true")
         rig.accept_pending(0)
-        // The same cancellation across a synchronous load must also undo
-        // the ticket already drained by that load.
+        // Across a synchronous load the cancel still rejects the move alone.
+        // The load and its ticket stay, as any other block read's would.
         _ = rig.server.take_trace()
         walk(mut rig, 1.5, -59.875, 1, 256.5)
         expect(mut rig, "Steve 8,-60,8 1,-60,256; observe true")
         rig.accept_pending(0)
         assert(rig.clients[0].at == (8.5, -59.875, 8.5))
         assert(not rig.clients[0].heard.contains("block_update"))
-        for line in rig.server.take_trace().lines() {
-            assert(not (line.contains("minecraft:overworld 0,16 ") and line.contains("minecraft:unknown 33")), line)
-        }
+        let trace = rig.server.take_trace()
+        assert(trace.contains("minecraft:overworld 0,16 minecraft:unknown 33"), trace)
     }
     let previous = rig.clients[0].teleport
     walk(mut rig, 303.875, -61.0, 1, 8.5)
@@ -328,7 +333,235 @@ fn pending_support(rig: mut Rig, c: usize) {
     rig.console("gamerule player_movement_check true")
 }
 
+// The trace's ticket and holder lines, those of the overworld chunk `chunk` alone where it's given,
+// or but for the chunk `besides`.
+fn chunk_lines(trace: String, chunk: str = "", besides: str = "") -> String {
+    var out = String()
+    let want = "minecraft:overworld {chunk} "
+    let other = "minecraft:overworld {besides} "
+    for line in trace.lines() {
+        if line.starts_with("K ") and (chunk.is_empty() or line.contains(want.copy())) and (besides.is_empty() or not line.contains(other.copy())) { out.push_str("{line}\n") }
+    }
+    return out
+}
+
+// The walk logs since last asked, without the warmup's, whose timing these runs don't fix.
+fn walked(rig: mut Rig) -> String {
+    let d = mut rig.server.driver else panic("missing driver")
+    var seen = List<String>()
+    for n in d.host.take_notices() {
+        if let Notice.Log(_, _, text) = n {
+            if text != "armed" and text != "expired" { seen.push(text.copy()) }
+        }
+        if let Notice.Faulted(f) = n { seen.push("fault {f.plugin}") }
+    }
+    return seen.join("; ")
+}
+
+fn tracing(rig: mut Rig) {
+    rig.server.trace_entities()
+    rig.server.trace_mob_controls()
+    _ = rig.server.take_trace()
+}
+
+fn quiet(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamerule player_movement_check false")
+}
+
+// Alex crosses into the next chunk, then Steve's warm walk is cancelled or not
+// made in the same tick. Alex's simulation range moves with the tick's own pump,
+// after its block ticks: the sand falling then in the chunks he leaves behind
+// falls whether or not Steve's walk was cancelled.
+fn warm_cancel(dir: String, cancel: bool) -> String {
+    var rig = carried_server(dir, ["walk"], none, 5, true)
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    quiet(mut rig)
+    rig.console("tp Alex 328.5 -60 8.5")
+    rig.accept_pending(alex)
+    rig.console("tp Steve 0.25 -60 -0.25")
+    rig.accept_pending(steve)
+    rig.tick_n(10)
+    assert(walked(mut rig) == "")
+    tracing(mut rig)
+    // Two and three chunks behind Alex, due two ticks on, at his move.
+    rig.console("setblock 290 -55 8 minecraft:sand")
+    rig.console("setblock 280 -55 8 minecraft:sand")
+    rig.tick()
+    rig.send(alex, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.send(alex, packet(ServerboundMovePlayerPos { x: 344.5, y: -60.0, z: 8.5, flags: 1 }, State.Play))
+    if cancel {
+        let previous = rig.clients[steve].teleport
+        walk(mut rig, 1.5)
+        let seen = walked(mut rig)
+        assert(seen == "Alex 328,-60,8 344,-60,8; cancelled timer; observe false; Steve 0,-60,-1 1,-60,-1; observe true", seen)
+        assert(rig.server.player_awaiting_teleport("Steve") == some(previous + 1))
+    } else {
+        rig.tick()
+        let seen = walked(mut rig)
+        assert(seen == "Alex 328,-60,8 344,-60,8; cancelled timer; observe false", seen)
+    }
+    var sand = String()
+    for x in [290, 280] {
+        let left = answer(mut rig, "execute if block {x} -55 8 minecraft:sand")
+        sand.push_str("{x}: {left}\n")
+    }
+    if not cancel { assert(not sand.contains("Test passed"), sand) }
+    if cancel {
+        rig.accept_pending(steve)
+        assert(rig.clients[steve].at == (0.25, -60.0, -0.25))
+    }
+    rig.tick_n(3)
+    // Steve's own chunk gets the walk's read ticket, cancelled or not. The rest, Alex's, must match.
+    let lines = chunk_lines(rig.server.take_trace(), "", "0,-1")
+    assert(lines.contains("minecraft:player_"), lines)
+    stopped(mut rig)
+    return "{sand}{lines}"
+}
+
+// A cancelled cold walk, or the server's own read of the destination's chunk.
+fn cold_cancel(dir: String, cancel: bool) -> String {
+    var rig = carried_server(dir, ["walk"], none, 5, true)
+    let steve = rig.join("Steve")
+    quiet(mut rig)
+    rig.console("tp Steve 8.5 -60 8.5")
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    assert(walked(mut rig) == "")
+    let probe = "execute if block 1 -61 256 minecraft:grass_block"
+    let unloaded = answer(mut rig, probe)
+    assert(unloaded.contains("not loaded"), unloaded)
+    tracing(mut rig)
+    if cancel {
+        let previous = rig.clients[steve].teleport
+        walk(mut rig, 1.5, -60.0, 1, 256.5)
+        let seen = walked(mut rig)
+        assert(seen == "Steve 8,-60,8 1,-60,256; observe true", seen)
+        assert(rig.server.player_awaiting_teleport("Steve") == some(previous + 1))
+        rig.accept_pending(steve)
+        assert(rig.clients[steve].at == (8.5, -60.0, 8.5))
+        let position = answer(mut rig, "data get entity Steve Pos")
+        assert(position.contains("8.5d, -60.0d, 8.5d"), position)
+    } else {
+        assert(rig.server.read_chunk_now(0, ChunkPos { x: 0, z: 16 }))
+        rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+        assert(walked(mut rig) == "")
+    }
+    // Till the read's ticket has run out and the chunk has gone.
+    rig.tick_n(10)
+    let lines = chunk_lines(rig.server.take_trace(), "0,16")
+    assert(lines.contains("minecraft:unknown 33") and lines.contains(" 0,16 -\n"), lines)
+    stopped(mut rig)
+    return lines
+}
+
+fn walk_host(dir: String, tape: mut Link) -> PluginHost {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("walk")], fault_limit: 5, carried: none }
+    settings.budgets.tick_ms = 5000
+    var host = PluginHost.before_packs_with_inputs(settings, mut tape)
+    if host.find("walk") == none { panic("walk failed to load: {host.take_notices()}") }
+    host.bind_registries(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    return host
+}
+
+// A cancelled warm walk and a cancelled cold walk, recorded.
+fn recorded(dir: String) -> List<u8> {
+    let net = Net.new()!
+    var tape = Link.record(net)
+    let host = walk_host(dir.copy(), mut tape)
+    var server = open_server_on(load_vanilla_data(), tape, join(dir.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    quiet(mut rig)
+    rig.console("tp Steve 0.25 -60 -0.25")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    walk(mut rig, 1.5)
+    rig.accept_pending(steve)
+    assert(rig.clients[steve].at == (0.25, -60.0, -0.25))
+    rig.console("tp Steve 8.5 -60 8.5")
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+    walk(mut rig, 1.5, -60.0, 1, 256.5)
+    rig.accept_pending(steve)
+    assert(rig.clients[steve].at == (8.5, -60.0, 8.5))
+    rig.tick_n(5)
+    let seen = walked(mut rig)
+    assert(seen == "Steve 0,-60,-1 1,-60,-1; observe true; Steve 8,-60,8 1,-60,256; observe true", seen)
+    _ = rig.server.take_logs()
+    let log = rig.server.take_log()
+    if let d = mut rig.server.driver { d.host.shutdown() }
+    return log
+}
+
+// The recording replays as it was, the plugin deciding the cancels again.
+fn replayed(dir: String, log: own List<u8>, threads: usize) {
+    let prior = unsafe { workers() }
+    set_workers(threads)
+    var tape = Link.replay(log)!
+    let host = walk_host(dir.copy(), mut tape)
+    var server = open_server_on(load_vanilla_data(), tape, join(dir, "replay-{threads}"), true, false)
+    server.install_plugins(host)
+    let report = server.replay_all()
+    assert(report.same(), "{threads} workers: {report.to_string()}")
+    if let d = mut server.driver { d.host.shutdown() }
+    set_workers(prior)
+}
+
+// Runs the part `name` in a process of its own on a copy of the plugin, as a native plugin's
+// library binds once a process: what it printed.
+fn part(dir: String, name: str, arg: String = String()) -> String {
+    let at = join(dir.copy(), "part-{name}")
+    copy_dir_all(join(dir, "plugins"), join(at.copy(), "plugins"))!
+    let child = Command.new(current_exe()).arg("plugin_walk").env("CALCITE_WALK_DIR", at).env("CALCITE_WALK_PART", String(name)).env("CALCITE_WALK_ARG", arg).output()!
+    assert(child.status.success(), "{name}: {child.text()}{child.error_text()}")
+    return child.text()
+}
+
+fn run_part(dir: String, name: String, arg: String) {
+    match name {
+        "warm-control" => print(warm_cancel(dir, false)),
+        "warm-cancel" => print(warm_cancel(dir, true)),
+        "read-control" => print(cold_cancel(dir, false)),
+        "cold-cancel" => print(cold_cancel(dir, true)),
+        "record" => write(join(dir.copy(), "walk.bin"), recorded(dir))!,
+        "replay-1" => replayed(dir, read(arg)!, 1),
+        "replay-4" => replayed(dir, read(arg)!, 4),
+        _ => panic("no part {name}"),
+    }
+}
+
+// The lines of `control` that `run` lacks, `-` before each, then those it has besides, `+`.
+fn differ(control: String, run: String) -> String {
+    let had: List<String> = control.lines()
+    let got: List<String> = run.lines()
+    var out = String()
+    for line in had {
+        if not got.contains(line) { out.push_str("- {line}\n") }
+    }
+    for line in got {
+        if not had.contains(line) { out.push_str("+ {line}\n") }
+    }
+    return out
+}
+
 fn exercise(dir: String) {
+    let warm = part(dir.copy(), "warm-control")
+    let walked_back = part(dir.copy(), "warm-cancel")
+    assert(walked_back == warm, "against the warm control:\n{differ(warm, walked_back)}")
+    let served = part(dir.copy(), "read-control")
+    let cancelled = part(dir.copy(), "cold-cancel")
+    assert(cancelled == served, "against the read control:\n{differ(served, cancelled)}")
+    _ = part(dir.copy(), "record")
+    let log = join(dir.copy(), "part-record/walk.bin")
+    _ = part(dir.copy(), "replay-1", log.copy())
+    _ = part(dir.copy(), "replay-4", log)
+
     let (plain, _) = one_player(load_vanilla_data(), RsaKey.generate(1024), "walk-unwatched", "Steve")
     var baseline = plain
     cold_walks(mut baseline, false)
@@ -426,6 +659,10 @@ fn exercise(dir: String) {
 
 pub fn main() {
     if let dir = variable("CALCITE_WALK_DIR") {
+        if let name = variable("CALCITE_WALK_PART") {
+            run_part(dir, name, variable("CALCITE_WALK_ARG") ?? String())
+            return
+        }
         exercise(dir)
         return
     }
