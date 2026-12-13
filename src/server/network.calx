@@ -490,9 +490,17 @@ enum LoginState {
     Accepted
 }
 
+// A criterion becomes visible just before its reward, not when the roll is checked.
+// Partial awards and grants that have to wait have no rolled reward.
+struct StagedAward {
+    at: usize
+    criterion: String
+    obtained: i64
+    rolled: StagedGrant? = none
+}
+
 // Recipe unlocks run their own grants before the next recipe or the parent's function.
 struct StagedGrant {
-    at: usize
     batch: List<Tag?> = List<Tag?>()
     changed: List<(usize, LootGrants)> = List<(usize, LootGrants)>()
     unlocked: List<(usize, LootGrants)> = List<(usize, LootGrants)>()
@@ -500,7 +508,7 @@ struct StagedGrant {
     queued: bool = false
 }
 
-// A checked roll commits progress and random streams before the reward function runs.
+// A checked roll commits random streams before the reward function runs.
 // Reuse its draws and slot grants only at the command that made them.
 struct RewardCommand {
     function: usize
@@ -517,8 +525,7 @@ struct MenuGrants {
 }
 
 struct LootGrants {
-    grants: List<StagedGrant> = List<StagedGrant>()
-    held: List<usize> = List<usize>()
+    awards: List<StagedAward> = List<StagedAward>()
     // Once a function leaves the projection, only live execution knows the
     // state for the remaining listeners. Even an empty suffix ends the prefix.
     deferred: List<Listener>? = none
@@ -547,7 +554,7 @@ struct Wear {
 struct Mining {
     used: String? = none
     wear: Wear? = none
-    awards: (PlayerAdvancements, LootGrants)? = none
+    awards: LootGrants? = none
 }
 
 struct Connection {
@@ -20749,8 +20756,8 @@ impl Network {
             }
             return
         }
-        // The staged player's progress is already committed. Deliver its rolls at
-        // the same slot, before syncing it or looking at the next one.
+        // Apply progress and deliver rolls at the same slot, before syncing it
+        // or looking at the next one.
         for (slot, nested) in grants.slots {
             if slot == n {
                 self.deliver_grants(mut con, nested)
@@ -22420,17 +22427,21 @@ impl Network {
     // with it, as that comes after its rewards (CAL-1240); and any while `holding_grants`
     // (CAL-1363).
     fn award(mut self, con: mut Connection, at: usize, criterion: String) -> bool {
-        let a = self.world.advancements.copy() else return false
         let now = self.obtained_ms()
+        return self.award_at(mut con, at, criterion, now, none)
+    }
+
+    fn award_at(mut self, con: mut Connection, at: usize, criterion: String, now: i64, rolled: StagedGrant?) -> bool {
+        let a = self.world.advancements.copy() else return false
         let done = con.player.advancements.award(a.value, at, criterion, now)
         if not done.finished {
             return done.granted
         }
-        if self.grant_waits(a.value, at) {
+        if rolled == none and self.grant_waits(a.value, at) {
             self.held_grants.push((con.player.entity_id, at))
             return true
         }
-        self.grant(mut con, a.value, at, none)
+        self.grant(mut con, a.value, at, rolled)
         return true
     }
 
@@ -22501,17 +22512,17 @@ impl Network {
                 continue
             }
             let at = key.at
-            let done = con.player.advancements.award(a, at, key.criterion, self.obtained_ms())
-            if not done.finished {
-                continue
-            }
-            if self.grant_waits(a, at) {
-                staged.held.push(at)
+            let now = self.obtained_ms()
+            let done = con.player.advancements.award(a, at, key.criterion, now)
+            if not done.granted { continue }
+            var award = StagedAward { at: at, criterion: key.criterion.copy(), obtained: now }
+            if not done.finished or self.grant_waits(a, at) {
+                staged.awards.push(award)
                 continue
             }
             let rewards = a.all[at].rewards.copy()
             self.give_experience(mut con, rewards.experience, false)
-            var grant = StagedGrant { at: at }
+            var grant = StagedGrant()
             if let loot = rewards.loot {
                 let tables = self.reward_tables(loot)
                 grant.batch = self.roll_rewards(con, tables) ?? List<Tag?>()
@@ -22528,10 +22539,8 @@ impl Network {
                     let i = recipes.value.find(id) else continue
                     if con.player.recipe_book.learn(recipes.value, i) {
                         let listeners = self.recipe_listeners(con, recipes.value.all[i].id.to_string())
-                        var nested = self.preview_grants(mut con, a, listeners)
+                        let nested = self.preview_grants(mut con, a, listeners)
                         if nested.deferred != none { staged.deferred = some([]) }
-                        staged.held.extend(nested.held)
-                        nested.held = []
                         grant.unlocked.push((i, nested))
                     }
                 }
@@ -22541,7 +22550,8 @@ impl Network {
                     staged.deferred = some([])
                 }
             }
-            staged.grants.push(grant)
+            award.rolled = some(grant)
+            staged.awards.push(award)
         }
         return staged
     }
@@ -22736,24 +22746,15 @@ impl Network {
         let original = staged.before.take()
         self.finish_roll(d, staged.roll, success)
         let before = original else return
-        if not success {
-            con.player = before
-            return
-        }
-        // Keep the new progress, then deliver the rewards once through grant.
-        let progress = con.player.advancements.copy()
         con.player = before
-        con.player.advancements = progress
-        self.deliver_grants(mut con, staged.rewards)
+        if success { self.deliver_grants(mut con, staged.rewards) }
     }
 
     fn deliver_grants(mut self, con: mut Connection, staged: LootGrants) {
-        for at in staged.held {
-            self.held_grants.push((con.player.entity_id, at))
-        }
-        let a = self.world.advancements.copy() else return
-        for grant in staged.grants {
-            self.grant(mut con, a.value, grant.at, some(grant.copy()))
+        // Replay only actual awards, never their predicates. Earlier commands can
+        // see and change live progress before the next criterion is reached.
+        for step in staged.awards {
+            _ = self.award_at(mut con, step.at, step.criterion, step.obtained, step.rolled)
         }
         if let pending = staged.deferred { self.award_all(mut con, pending) }
     }
@@ -75579,8 +75580,7 @@ impl Network {
             self.make_drops_for(mut con)
             self.send_level_events_with(d, mut con)
             if let ready = mining {
-                if let (progress, grants) = ready.awards {
-                    con.player.advancements = progress.copy()
+                if let grants = ready.awards {
                     self.deliver_grants(mut con, grants)
                 }
                 self.apply_mining(mut con, ready, true)
@@ -75838,8 +75838,7 @@ impl Network {
         let matched = if let wear = mining.wear { self.durability_listeners(con, wear.stack, wear.left, wear.delta) } else { List<Listener>() }
         if not matched.is_empty() {
             if let a = self.world.advancements.copy() {
-                let grants = self.preview_grants(mut con, a.value, matched)
-                mining.awards = some((con.player.advancements.copy(), grants))
+                mining.awards = some(self.preview_grants(mut con, a.value, matched))
             }
         }
         self.apply_mining(mut con, mining, false)
