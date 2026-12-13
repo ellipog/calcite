@@ -94,6 +94,8 @@ The image's healthcheck connects to the server's port on `127.0.0.1`. `docker ps
 
 `docker attach calcite` opens the server's console when the container was started with `-it`, as in the commands above. Type commands there, such as `op <player>` or `stop`. Ctrl+P then Ctrl+Q leaves it with the server running, and Ctrl+C stops the server. Without `-it`, `docker logs -f calcite` shows the output and you can't type commands. `docker exec` starts a new process in the container, not the server's console.
 
+With `-it` the console and `docker logs` show Calcite's own look. `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` gives vanilla's lines.
+
 RCON works too. The image has no RCON client, so use one on the host, and publish the port only on the host's loopback address:
 
 ```sh
@@ -110,6 +112,8 @@ docker run -d -it --name calcite -p 25565:25565 -p 127.0.0.1:25575:25575 -v calc
 services:
   calcite:
     image: ghcr.io/ellipog/calcite:nightly
+    container_name: calcite
+    restart: unless-stopped
     ports:
       - "25565:25565"
     volumes:
@@ -144,6 +148,8 @@ Import it in the panel's admin area (Pterodactyl: Nests, Import Egg; Pelican: Eg
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `CALCITE_BUILD` | `latest` | `latest` installs the newest nightly from `main`. A release tag, such as `nightly-2026-12-13`, installs that release |
+
+On each start the egg sets `server-ip` to `0.0.0.0`, and `server-port` and `query.port` to the server's port allocation, in `server.properties`.
 
 To update, set `CALCITE_BUILD` if you want a particular release, and reinstall the server from its settings. A reinstall replaces the server program and keeps the world and the config files.
 

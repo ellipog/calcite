@@ -94,6 +94,8 @@ docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=tru
 
 容器以 `-it` 启动时（如上面的命令），`docker attach calcite` 会打开服务端控制台，可以在其中输入 `op <玩家>`、`stop` 等命令。先按 Ctrl+P 再按 Ctrl+Q 可以退出而不停止服务端，Ctrl+C 会停止服务端。没有 `-it` 时，`docker logs -f calcite` 只能查看输出，无法输入命令。`docker exec` 会在容器里启动一个新进程，不是服务端的控制台。
 
+使用 `-it` 启动时，控制台和 `docker logs` 显示 Calcite 自己的样式。设置 `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` 可改为原版的输出行。
+
 也可以使用 RCON。镜像中没有 RCON 客户端，请在宿主机上使用客户端，并且只在宿主机的回环地址上发布端口：
 
 ```sh
@@ -110,6 +112,8 @@ docker run -d -it --name calcite -p 25565:25565 -p 127.0.0.1:25575:25575 -v calc
 services:
   calcite:
     image: ghcr.io/ellipog/calcite:nightly
+    container_name: calcite
+    restart: unless-stopped
     ports:
       - "25565:25565"
     volumes:
@@ -144,6 +148,8 @@ docker compose down
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `CALCITE_BUILD` | `latest` | `latest` 安装 `main` 上最新的每夜构建。填写版本标签（如 `nightly-2026-12-13`）则安装该版本 |
+
+每次启动时，egg 会把 `server.properties` 中的 `server-ip` 设为 `0.0.0.0`，并把 `server-port` 和 `query.port` 设为分配给服务器的端口。
 
 更新时，如需指定版本就设置 `CALCITE_BUILD`，然后在服务器设置中重新安装。重新安装会替换服务端程序，保留世界和配置文件。
 

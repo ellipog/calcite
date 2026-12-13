@@ -94,6 +94,8 @@ docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=tru
 
 上のコマンドのように `-it` を付けて起動したコンテナでは、`docker attach calcite` でサーバーのコンソールを開けます。`op <プレイヤー>` や `stop` などのコマンドをそこで入力します。Ctrl+P に続けて Ctrl+Q を押すとサーバーを動かしたまま抜けられ、Ctrl+C はサーバーを停止します。`-it` なしの場合、`docker logs -f calcite` で出力は見られますが、コマンドは入力できません。`docker exec` はコンテナ内で新しいプロセスを起動するもので、サーバーのコンソールにはつながりません。
 
+`-it` 付きで起動した場合、コンソールと `docker logs` は Calcite 独自の表示になります。`CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` を指定するとバニラと同じ行で表示します。
+
 RCON も使えます。イメージには RCON クライアントが入っていないので、ホスト側のクライアントを使い、ポートはホストのループバックアドレスにだけ公開してください。
 
 ```sh
@@ -110,6 +112,8 @@ docker run -d -it --name calcite -p 25565:25565 -p 127.0.0.1:25575:25575 -v calc
 services:
   calcite:
     image: ghcr.io/ellipog/calcite:nightly
+    container_name: calcite
+    restart: unless-stopped
     ports:
       - "25565:25565"
     volumes:
@@ -144,6 +148,8 @@ docker compose down
 | 変数 | 既定値 | 内容 |
 | --- | --- | --- |
 | `CALCITE_BUILD` | `latest` | `latest` は `main` の最新ナイトリーをインストールします。`nightly-2026-12-13` のようなリリースタグを指定すると、そのリリースをインストールします |
+
+egg は起動のたびに `server.properties` の `server-ip` を `0.0.0.0` に、`server-port` と `query.port` をサーバーに割り当てられたポートに設定します。
 
 更新するには、特定のリリースにしたい場合は `CALCITE_BUILD` を設定し、サーバーの設定から再インストールします。再インストールはサーバープログラムを置き換え、ワールドと設定ファイルはそのまま残します。
 
