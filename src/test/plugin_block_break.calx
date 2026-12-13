@@ -1,0 +1,165 @@
+module test.plugin_block_break
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, named, packet, stopped}
+import test.support.plugin_fixture.{fixture_dir, live_server, published, run_child}
+import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const MINER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "miner")
+pub struct Miner {
+    watch: Watch
+    dig: Dig
+}
+
+@on("block_break", priority: Priority.Early)
+pub fn dig(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else fail AbiError { code: -1 }
+    _ = try ctx.player_entity(player)
+    _ = try ctx.player_inventory(player)
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    let Tag.Int(state) = e.fields["state"] else fail AbiError { code: -1 }
+    let Tag.List(drops) = e.fields["drops"] else fail AbiError { code: -1 }
+    let Tag.Int(xp) = e.fields["xp"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(player)} {pos[0]} {pos[1]} {pos[2]} {state} {drops.len()} {xp}")
+    if pos[0] == 0 {
+        try Event.cancel(ctx, true)
+    } else if pos[0] == 1 {
+        try ctx.event_set_field("drops", to_bytes(Tag.List([])))
+        try ctx.event_set_field("xp", to_bytes(Tag.Int(3)))
+    }
+}
+
+@on("block_break", priority: Priority.Observe)
+pub fn watch(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.List(drops) = e.fields["drops"] else fail AbiError { code: -1 }
+    let Tag.Int(xp) = e.fields["xp"] else fail AbiError { code: -1 }
+    if let err(reason) = Event.cancel(ctx, false) {
+        if reason.code == STATUS_DENIED {
+            try ctx.log(LOG_LEVEL_INFO, "{try ctx.event_cancelled()} {drops.len()} {xp}")
+        }
+    }
+}
+"#
+
+fn notices(rig: mut Rig) -> List<String> {
+    var lines = List<String>()
+    if let driver = mut rig.server.driver {
+        for n in driver.host.take_notices() {
+            if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+        }
+    }
+    return lines
+}
+
+fn dig(rig: mut Rig, client: usize, x: i32, action: i32, sequence: i32) {
+    let pos = BlockPos { x: x, y: -60, z: 2 }
+    rig.send(client, packet(ServerboundPlayerAction { action: action, pos: pos, direction: 2u8, sequence: sequence }, State.Play))
+    rig.tick()
+}
+
+fn parity(rig: mut Rig, listening: bool) -> String {
+    let client = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(client)
+    rig.console("gamemode survival Steve")
+    var ground = Writer.new()
+    ground.u8(1u8)
+    rig.send(client, named("move_player_status_only", ground))
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond_pickaxe[minecraft:enchantments=\{\"minecraft:efficiency\":5,\"minecraft:unbreaking\":2\}]")
+    rig.console("fill 0 -60 2 2 -60 2 minecraft:netherrack")
+    rig.server.reseed_levels(0, 1685)
+    rig.tick()
+    _ = notices(mut rig)
+    rig.server.tape_levels()
+    // A cancelled instant mine should consume no durability or drop draws.
+    if listening { dig(mut rig, client, 0, START_DESTROY_BLOCK, 1) } else { rig.tick() }
+    dig(mut rig, client, 2, START_DESTROY_BLOCK, 2)
+    let tape = rig.server.take_tape(false)
+    let lines = notices(mut rig)
+    assert(lines.len() == (if listening { 4usize } else { 0usize }), "{lines}")
+    assert(answer(mut rig, "execute if block 2 -60 2 minecraft:air").contains("Test passed"))
+    let items = answer(mut rig, "execute if entity @e[type=minecraft:item]")
+    assert(items.contains("Test passed") and items.contains("1"), "{items}")
+    assert(not tape.is_empty())
+    return tape
+}
+
+fn exercise(dir: String) {
+    var plain = live_server("{dir}/plain", [])
+    let baseline = parity(mut plain, false)
+    stopped(mut plain)
+    var rig = live_server(dir, ["miner"])
+    let observed = parity(mut rig, true)
+    assert(baseline == observed, "mining RNG: {baseline} vs {observed}")
+    let client = 0usize
+    rig.console("kill @e[type=minecraft:item]")
+    rig.console("clear Steve")
+    rig.console("gamemode creative Steve")
+    rig.clients[client].listening = true
+    rig.console("fill 0 -60 2 2 -60 2 minecraft:stone")
+    rig.tick()
+    _ = notices(mut rig)
+    rig.clients[client].block_updates.clear()
+    dig(mut rig, client, 30, START_DESTROY_BLOCK, 3)
+    assert(notices(mut rig).is_empty(), "out of reach")
+    dig(mut rig, client, 0, START_DESTROY_BLOCK, 4)
+    let updates = rig.clients[client].block_updates.copy()
+    let creative = notices(mut rig)
+    assert(updates.len() == 1 and updates[0] > 0, "creative correction: {updates}, {creative}")
+    let state = updates[0]
+    assert(creative == ["Steve 0 -60 2 {state} 0 0", "true 0 0"], "{creative}")
+    dig(mut rig, client, 2, START_DESTROY_BLOCK, 5)
+    assert(notices(mut rig) == ["Steve 2 -60 2 {state} 0 0", "false 0 0"], "creative allow")
+    assert(answer(mut rig, "execute if block 2 -60 2 minecraft:air").contains("Test passed"))
+    rig.console("gamemode survival Steve")
+    var ground = Writer.new()
+    ground.u8(1u8)
+    rig.send(client, named("move_player_status_only", ground))
+    rig.console("item replace entity Steve hotbar.0 with minecraft:wooden_pickaxe[minecraft:damage=58]")
+    rig.tick()
+    rig.clients[client].block_updates.clear()
+    dig(mut rig, client, 0, START_DESTROY_BLOCK, 6)
+    dig(mut rig, client, 0, STOP_DESTROY_BLOCK, 7)
+    assert(notices(mut rig).is_empty(), "early stop is not completion")
+    rig.tick_n(28)
+    let delayed = notices(mut rig)
+    assert(delayed == ["Steve 0 -60 2 {state} 1 0", "true 1 0"], "{delayed}")
+    assert(rig.clients[client].block_updates == [state], "delayed correction")
+    assert(answer(mut rig, "execute if block 0 -60 2 minecraft:stone").contains("Test passed"))
+    assert(answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:wooden_pickaxe[minecraft:damage=58]").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:item]").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:experience_orb]").contains("Test passed"))
+    dig(mut rig, client, 1, START_DESTROY_BLOCK, 8)
+    rig.tick_n(21)
+    dig(mut rig, client, 1, STOP_DESTROY_BLOCK, 9)
+    let changed = notices(mut rig)
+    assert(changed == ["Steve 1 -60 2 {state} 1 0", "false 0 3"], "{changed}")
+    assert(answer(mut rig, "execute if block 1 -60 2 minecraft:air").contains("Test passed"))
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:item]").contains("Test passed"))
+    let orbs = answer(mut rig, "execute if entity @e[type=minecraft:experience_orb]")
+    assert(orbs.contains("Test passed") and orbs.contains("1"), "{orbs}")
+    assert(answer(mut rig, "execute unless items entity Steve weapon.mainhand minecraft:wooden_pickaxe").contains("Test passed"))
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BREAK_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = fixture_dir("CALCITE_BREAK_FIXTURES", "miner", MINER, "\"events\"")
+    if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
+    run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir)
+    println("ok")
+}

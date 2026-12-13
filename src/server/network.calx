@@ -60,7 +60,7 @@ import plugin.capabilities.{Budgets}
 import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
-import plugin.abi_v1.{EVENT_PLAYER_QUIT}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_QUIT}
 import plugin.loader.{EventOutcome}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.abi_v1.{Abilities as PluginAbilities}
@@ -207,7 +207,8 @@ import world.tnt.{PrimedTnt}
 import world.item_entity.{INFINITE_PICKUP_DELAY, ItemEntity}
 import world.combat.{Blame, CombatEntry, CombatTracker, WATER_FALL, display_name_typed, entity_display_name, item_display_name, localized_death_message, stack_display_name, without_clicks}
 import world.inside.{Acted, box_clip, BlockEffect, bubble_open_above, Collector, FIRE_IGNITE, fluid_effects, fluid_met, FREEZE, GatewayExit, GatewayMove, Inside, inside_told, Movement, PortalProcess, Touched, Travel as PortalWay}
-import world.drops.{award_experience, checked_drops, checked_roll, clone_with_block_entity, emit_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_resource, spill_stack}
+import world.block_facts.{xp_range_blocks}
+import world.drops.{award_experience, checked_drops, checked_roll, clone_with_block_entity, emit_drops, get_drops_at_or_throw, holds_items, loot_too_deep, modify_stack_exploring_or_throw, roll_exploring, roll_exploring_or_throw, set_stack_component, with_block_entity_data, loot_table_of as block_loot_table, pop_experience, pop_resource, spill_stack}
 import world.be_components.{collect_components}
 import world.bundle_weight.{content_weight}
 import world.strict_stack.{strict_error}
@@ -761,6 +762,15 @@ enum PluginPhase {
 fn plugin_player(con: Connection) -> u64 {
     let h = connection_handle(con.conn.slot(), con.accepted)
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
+}
+
+// Container spills and natural XP are not part of checked_drops. Do not publish
+// an empty reward for a break whose full result isn't available before removal.
+fn staged_break(f: Facts, state: u32, harvest: bool) -> bool {
+    let b = f.block(state)
+    if f.is_air(state) or f.is_a(b, "TntBlock") or f.is_a(b, "CreakingHeartBlock") or f.is_a(b, "ShulkerBoxBlock") or f.is_a(b, "BeehiveBlock") { return false }
+    if not harvest { return true }
+    return not (xp_range_blocks().contains(f.template(b)) or f.is_a(b, "RedStoneOreBlock") or f.is_a(b, "SculkSensorBlock") or f.is_a(b, "SculkShriekerBlock") or f.is_a(b, "SpawnerBlock"))
 }
 
 fn compound_bytes(fields: own JavaHashMap<String, Tag>) -> List<u8> {
@@ -18569,6 +18579,62 @@ impl Network {
         self.apply_player_changes(pending, slots)
         self.take_lent(mut con, lent)
         return said
+    }
+
+    fn break_items(self, result: EventOutcome) -> List<Tag?>? {
+        var stacks = List<Tag?>()
+        let Tag.List(tags) = result.field("drops") ?? Tag.End else return some(stacks)
+        let codecs = self.items else return none
+        for tag in tags {
+            let stack = codecs.stack(tag, false) else return none
+            if not self.can_drop(stack) { return none }
+            stacks.push(some(stack))
+        }
+        return some(stacks)
+    }
+
+    fn break_event(mut self, con: mut Connection, x: i32, y: i32, z: i32, state: u32, drops: List<Tag?>?) -> EventOutcome {
+        let lent = self.lend_player(con)
+        if not lent { return EventOutcome() }
+        let slots = self.by_joining()
+        var joined = List<usize>()
+        let (directory, snapshot) = self.player_directory(slots, false, mut joined, true)
+        self.bind_player_inventories(directory.value)
+        var outcome = EventOutcome()
+        if let d = mut self.driver {
+            for p in directory.value {
+                if p.info.player != plugin_player(con) { continue }
+                var items = List<Tag>()
+                if let stacks = drops {
+                    for stack in stacks {
+                        if let item = stack { items.push(item.copy()) }
+                    }
+                }
+                var fields = JavaHashMap<String, Tag>()
+                fields.insert(String("player"), Tag.Long(i64.wrap(p.info.player)))
+                fields.insert(String("pos"), Tag.IntArray([x, y, z]))
+                fields.insert(String("state"), Tag.Int(i32.wrap(state)))
+                fields.insert(String("drops"), Tag.List(items))
+                fields.insert(String("xp"), Tag.Int(0))
+                d.host.bindings.worlds = self.world.dims.len()
+                d.host.bindings.owners = snapshot
+                d.host.bindings.online = some(directory.copy())
+                d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+                d.host.bindings.region = p.region
+                d.host.bindings.region_world = p.info.world
+                outcome = d.host.dispatch_fields(EVENT_BLOCK_BREAK, SCOPE_REGION, compound_bytes(fields))
+                d.host.bindings.region = 0
+                d.host.bindings.region_world = 0
+                d.host.bindings.online = none
+                d.host.bindings.profiles = none
+                d.host.bindings.owners = none
+                d.host.bindings.worlds = 0
+                break
+            }
+            d.host.bindings.inventories = none
+        }
+        self.take_lent(mut con, lent)
+        return outcome
     }
 
     fn bind_player_inventories(mut self, directory: List<OnlinePlayer>) {
@@ -74471,7 +74537,7 @@ impl Network {
             let spent = con.player.digging.ticks - con.player.digging.delayed_start
             if self.increment_destroy(mut con, f, state, x, y, z, spent) >= 1.0f32 {
                 con.player.digging.delayed = false
-                _ = self.destroy_block(mut con, x, y, z)
+                _ = self.destroy_block(mut con, x, y, z, delayed: true)
                 // What it drops is added as it breaks, `addFreshEntity`, before the player's
                 // menu sends the tool's damage (CAL-154).
                 self.make_drops_for(mut con)
@@ -74559,6 +74625,25 @@ impl Network {
         self.send(mut con, ClientboundSystemChat { content: shown, overlay: true }, State.Play)
     }
 
+    // Commit callback writes only once the mining transaction has released the
+    // level and tool. A teleport or slot replacement must not redirect the break.
+    fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool = false) -> bool {
+        var dispatched = false
+        let mined = self.mine_target(mut con, x, y, z, delayed, mut dispatched)
+        if not dispatched { return mined }
+        var pending = List<(usize, PlayerChange)>()
+        if let d = mut self.driver {
+            if d.host.player_changes.is_empty() and d.host.inventory_changes.is_empty() { return mined }
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        } else { return mined }
+        let lent = self.lend_player(con)
+        let slots = self.by_joining()
+        self.apply_player_changes(pending, slots)
+        self.take_lent(mut con, lent)
+        return mined
+    }
+
     // `ServerPlayerGameMode.destroyBlock` (D376): whether the player broke the block at `x`, `y`,
     // `z`. Not where what they hold can't break blocks as they build instantly, as a sword, nor
     // with a debug stick, which picks a property instead, `debug_select`; a
@@ -74568,7 +74653,7 @@ impl Network {
     // damage, `mineBlock`, and, with the right tool for it, the block's `playerDestroy`: 0.005
     // exhaustion, unless they're invulnerable (CAL-141), and what it drops (CAL-153); and its
     // stat, `minecraft:mined`.
-    fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
+    fn mine_target(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, dispatched: mut bool) -> bool {
         if not self.items_ready() {
             return false
         }
@@ -74707,9 +74792,13 @@ impl Network {
         var staged: List<Tag?>? = none
         var mining: Mining? = none
         let plant = f.is_a(block, "DoublePlantBlock")
-        if not instabuild and (correct or plant) and self.levels[d].drops_on() {
-            if self.cancellable_loot() {
-                let roll = self.begin_roll(d)
+        let harvest = not instabuild and (correct or plant) and self.levels[d].drops_on()
+        let listens = self.plugins_listen(EVENT_BLOCK_BREAK) and be == none and staged_break(f, state, harvest)
+        var checkpoint: LootRoll? = none
+        var xp = 0
+        if harvest {
+            if self.cancellable_loot() or listens {
+                checkpoint = some(self.begin_roll(d))
                 if plant {
                     self.lend_breaking_player(con, d, tables)
                 } else {
@@ -74723,13 +74812,38 @@ impl Network {
                 let drop_be = if let saved = be { some(be_after_pre_remove(saved)) } else { none }
                 staged = checked_drops(f, mut self.levels[d], as_broken, x, y, z, drop_be, con.player.entity_id, held)
                 self.take_back_entity(d)
-                self.finish_roll(d, roll, staged != none)
                 if staged == none {
+                    self.finish_roll(d, checkpoint.take()!, false)
                     self.maps_release(d, lent_maps)
                     return false
                 }
             }
         }
+        if listens {
+            dispatched = true
+            let result = self.break_event(mut con, x, y, z, state, staged)
+            if result.cancelled {
+                if let roll = checkpoint.take() { self.finish_roll(d, roll, false) }
+                self.maps_release(d, lent_maps)
+                // Packet completion already corrects failures in destroy_and_ack.
+                if delayed {
+                    self.destruction(d, con.player.entity_id, x, y, z, -1)
+                    self.send_block(mut con, f, x, y, z)
+                }
+                return false
+            }
+            if let Tag.Int(amount) = result.field("xp") ?? Tag.End { xp = amount.max(0) }
+            let edited = if result.changed("drops") and self.levels[d].drops_on() { self.break_items(result) } else { none }
+            if let replacements = edited {
+                staged = some(replacements)
+            } else if not self.cancellable_loot() {
+                // Observers must not move loot or tool RNG ahead of neighbor updates.
+                if let roll = checkpoint.take() { self.finish_roll(d, roll, false) }
+                staged = none
+                mining = none
+            }
+        }
+        if let roll = checkpoint { self.finish_roll(d, roll, true) }
         self.lend_breaking_player(con, d, tables)
         if as_broken != state {
             _ = self.levels[d].set_block_limited(x, y, z, as_broken, 260, UPDATE_LIMIT)
@@ -74767,6 +74881,12 @@ impl Network {
         }
         self.take_back_entity(d)
         self.maps_release(d, lent_maps)
+        if changed and listens and (instabuild or not correct) {
+            if let drops = staged.take() {
+                for stack in drops { pop_resource(mut self.levels[d], x, y, z, stack.copy()) }
+            }
+            if xp > 0 { pop_experience(mut self.levels[d], x, y, z, xp) }
+        }
         if instabuild {
             return true
         }
@@ -74804,6 +74924,7 @@ impl Network {
                 self.levels[d].drop_resources(f, adjusted, x, y, z, drop_be, some(con.player.entity_id), held.copy())
                 self.take_back_entity(d)
             }
+            if xp > 0 { pop_experience(mut self.levels[d], x, y, z, xp) }
             // Then the block's own: a turtle egg's one fewer, ice melting and a beehive's bees,
             // unless what broke it keeps the ice or bees (CAL-156).
             var keeps_ice = false
