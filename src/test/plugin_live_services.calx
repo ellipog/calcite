@@ -16,6 +16,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
 import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundCommandSuggestion}
 import protocol.state.{State}
 import resources.identifier.{Identifier}
 import server.i18n.{Locale}
@@ -77,8 +78,8 @@ fn load(token: u64) -> i32 {
     }
     ctx.permission_register("routes.use", 2)!
     let arg = arg_spec("destination", "word", LinkedMap<String, Tag>(), true)
-    _ = ctx.command_register(command_spec(["route"], [arg], -1, "routes.use", "region"))!
-    _ = ctx.command_register(command_spec(["list"], [], -1, "", "global"))!
+    _ = ctx.command_register(command_spec(["route"], [arg.copy()], -1, "routes.use", "region"))!
+    _ = ctx.command_register(command_spec(["list"], [arg], 0, "", "global"))!
     let (parser, props) = parser_of("Player")
     _ = ctx.command_register(command_spec(["visit"], [arg_spec("who", parser, props, false)], -1, "", "region"))!
     return 0
@@ -108,7 +109,14 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     }
     if cmd.command == "list" {
         let who = match cmd.sender { Source.Console => "console", Source.Rcon => "rcon", Source.Player(_) => "player" }
-        GlobalCtx { token: token }.command_reply(to_bytes(Tag.String("global {who}")), false)!
+        let global = GlobalCtx { token: token }
+        if cmd.suggest != none {
+            global.log(LOG_LEVEL_INFO, "suggest {who}")!
+            suggest(global, ["base"])!
+        } else {
+            global.log(LOG_LEVEL_INFO, "list {who}")!
+            global.command_reply(to_bytes(Tag.String("global {who}")), false)!
+        }
         return 0
     }
     let player = cmd.sender.player() else return -3
@@ -594,6 +602,31 @@ fn command_functions(host: own PluginHost, dir: String) {
     if let d = mut rig.server.driver {
         let scheduled = lines(mut d.host)
         assert(scheduled == [String("routes: scheduled marker")], "scheduled: {scheduled}")
+    }
+    let list = packet(ServerboundChatCommand { command: "routes:list" }, State.Play)
+    let ask = packet(ServerboundCommandSuggestion { request: 1, command: "/routes:list ba" }, State.Play)
+    rig.send(steve, list.copy())
+    rig.send(steve, ask.copy())
+    if let d = mut rig.server.driver {
+        let live = lines(mut d.host)
+        assert(live == [String("routes: list player"), String("routes: suggest player")], "live sender: {live}")
+    }
+    rig.tick() // Replenish the suggestion budget.
+    // One write keeps both requests behind the kick in the same queue. Replies
+    // cannot reach Steve, so check the callbacks themselves through the host.
+    var burst = rig.clients[steve].codec.encode(packet(ServerboundChatCommand { command: "kick Steve" }, State.Play))!
+    burst.extend(rig.clients[steve].codec.encode(list)!)
+    burst.extend(rig.clients[steve].codec.encode(ask)!)
+    rig.net.write(rig.clients[steve].conn, burst)
+    for _ in 0..100 {
+        rig.wait_step()
+        if rig.clients[steve].closed { break }
+    }
+    assert(rig.clients[steve].closed, "Steve was not kicked")
+    if let d = mut rig.server.driver {
+        let stale = lines(mut d.host)
+        assert(stale.is_empty(), "callbacks after kick: {stale}")
+        assert(d.host.plugins[d.host.find("routes")!].guard.faults == 0)
     }
     stopped(mut rig)
 }
