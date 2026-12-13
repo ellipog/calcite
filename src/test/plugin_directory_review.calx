@@ -5,6 +5,7 @@ import plugin.directory_store.{DirectoryStore}
 import std.bytes.{hex}
 import std.fs.{exists, list, read, remove_dir_all, temp_dir, write}
 import std.hash.{sha256}
+import std.sqlite.{Database}
 import std.zip.{Writer}
 
 fn check(good: bool, what: String) {
@@ -82,36 +83,80 @@ fn publication() {
     let digest = first.sha256.copy()
     let public = "{dir}/blobs/{digest}.calcite"
     check(first.id == "sample" and first.version == "1+ci" and digest == hex(sha256(bytes)), "identity from upload")
-    check(first.decision == Decision.Pending and not store.publish(digest, [first])!, "starts pending")
+    check(first.decision == Decision.Pending and not store.publish(digest)!, "starts pending")
     check(store.stage([1, 2, 3])! == none and list("{dir}/blobs")!.is_empty(), "nothing public yet")
     store.close()!
 
     let reopened = DirectoryStore.open(dir)!
-    let decision = approval(bytes, "1+ci")
-    check(not reopened.publish("../staging/{digest}", [decision.copy()])!, "only canonical digest paths")
-    check(not reopened.publish(digest, [decision.copy(), decision.copy()])!, "ambiguous review")
-    check(not exists(public) and reopened.publish(digest, [decision.copy()])!, "publish after restart")
-    check(reopened.stage(bytes.copy())!!.decision == Decision.Pending, "resubmission")
-    check(reopened.publish(digest, [decision.copy()])! and list("{dir}/staging")!.is_empty(), "idempotent promotion")
-    let changed = bundle("1+ci", "", "replacement")
-    var update = reopened.stage(changed.copy())!!
-    update.decision = Decision.Rejected
-    check(not reopened.publish(update.sha256, [decision.copy(), update.copy()])!, "rejected replacement")
+    check(reopened.review(digest)!!.decision == Decision.Pending, "durable pending")
+    var wrong = first.copy()
+    wrong.id = String("Sample")
+    check(not reopened.decide(wrong, Decision.ManuallyApproved)!, "literal ID")
+    for version in ["1", "1+CI", " 1+ci ", "1.0+ci"] {
+        var alias = first.copy()
+        alias.version = String(version)
+        check(not reopened.decide(alias, Decision.ManuallyApproved)!, "literal version {version}")
+    }
+    check(not reopened.decide(approval(bundle("1+ci", "", "other"), "1+ci"), Decision.ManuallyApproved)!, "unknown digest")
+    check(reopened.decide(first, Decision.ManuallyApproved)!, "manual approval")
+    check(not reopened.decide(first, Decision.ManuallyApproved)! and not reopened.decide(first, Decision.Rejected)!, "one decision")
+    check(not reopened.publish("../staging/{digest}")!, "only canonical digest paths")
+    check(not exists(public) and reopened.lookup("sample")! == none, "approval alone is private")
+    check(reopened.publish(digest)!, "publish after restart")
+    check(reopened.stage(bytes.copy())!!.decision == Decision.ManuallyApproved, "resubmission")
+    check(reopened.publish(digest)! and list("{dir}/staging")!.is_empty(), "idempotent promotion")
+    for version in ["1+ci", "2"] {
+        let held = bundle(String(version), "", "held")
+        let pending = reopened.stage(held.copy())!!
+        check(not reopened.publish(pending.sha256)! and reopened.lookup("sample")!!.matches(first), "pending replacement")
+        check(reopened.decide(pending, Decision.Rejected)!, "reject")
+        check(reopened.stage(held.copy())!!.decision == Decision.Rejected, "resubmitted rejection")
+        check(not reopened.decide(pending, Decision.ManuallyApproved)! and not reopened.publish(pending.sha256)!, "final rejection")
+        check(reopened.lookup("sample")!!.matches(first), "rejected replacement")
+    }
     check(list("{dir}/blobs")!.len() == 1 and read(public)! == bytes, "last approved remains available")
-    update.decision = Decision.ManuallyApproved
+    let delayed = reopened.stage(bundle("1+ci", "", "delayed replacement"))!!
+    check(reopened.decide(delayed, Decision.ManuallyApproved)!, "approve earlier replacement")
+    let changed = bundle("1+ci", "", "replacement")
+    let update = reopened.stage(changed.copy())!!
+    check(reopened.decide(update, Decision.ManuallyApproved)!, "fresh approval")
     let private_path = "{dir}/staging/{update.sha256}.calcite"
     write(private_path, bytes.copy())!
-    check(not reopened.publish(update.sha256, [decision.copy(), update.copy()])!, "different approved bytes under staged key")
+    check(not reopened.publish(update.sha256)!, "different approved bytes under staged key")
     _ = reopened.stage(changed.copy())!
-    check(reopened.publish(update.sha256, [update.copy()])!, "fresh approval")
+    // Interrupt the real publish between the synced move and catalog commit.
+    let db = Database.open("{dir}/catalog.sqlite")!
+    db.execute_script("CREATE TRIGGER interrupt BEFORE UPDATE OF published ON reviews BEGIN SELECT RAISE(ABORT,'stop'); END;")!
+    if let ok(_) = reopened.publish(delayed.sha256) { panic("expected interrupted earlier publish") }
+    check(exists("{dir}/blobs/{delayed.sha256}.calcite"), "earlier replacement moved")
+    if let ok(_) = reopened.publish(update.sha256) { panic("expected interrupted publish") }
     check(read("{dir}/blobs/{update.sha256}.calcite")! == changed, "approved bytes")
-    let third = reopened.stage(bundle("2", "", "third"))!!
+    reopened.close()!
+    db.execute_script("DROP TRIGGER interrupt;")!
+    db.close()!
+
+    let retry = DirectoryStore.open(dir)!
+    check(retry.lookup("sample")!!.matches(first), "uncommitted move did not displace release")
+    check(retry.review(hex(sha256(bundle("2", "", "held"))))!!.decision == Decision.Rejected, "durable rejection")
+    check(retry.publish(update.sha256)! and retry.lookup("sample")!!.matches(update), "recover moved blob")
+    check(retry.publish(digest)! and retry.lookup("sample")!!.matches(update), "old retry cannot roll back")
+    let next = retry.stage(bundle("2", "", "new version"))!!
+    check(retry.decide(next, Decision.ManuallyApproved)! and retry.publish(next.sha256)!, "ordinary update")
+    check(retry.publish(delayed.sha256)!, "finish interrupted publication out of order")
+    check(retry.lookup("sample")!!.matches(next), "late recovery cannot roll back latest version")
+    check(retry.lookup("sample", some(String("1+ci")))!!.matches(update), "late recovery cannot roll back pinned version")
+    retry.close()!
+
+    let last = DirectoryStore.open(dir)!
+    check(last.lookup("sample")!!.matches(next) and last.lookup("sample", some(String("1+ci")))!!.matches(update), "published history")
+    check(last.lookup("Sample")! == none and last.lookup("sample", some(String("1")))! == none, "literal lookup")
+    write("{dir}/blobs/{next.sha256}.calcite", bytes.copy())!
+    check(last.lookup("sample")! == none and not last.publish(next.sha256)!, "tampered public blob")
+    let third = last.stage(bundle("3", "", "third"))!!
     let occupied = "{dir}/blobs/{third.sha256}.calcite"
     write(occupied, bytes.copy())!
-    var next = third.copy()
-    next.decision = Decision.ManuallyApproved
-    check(not reopened.publish(third.sha256, [decision, next])! and read(occupied)! == bytes, "do not replace existing blobs")
-    reopened.close()!
+    check(last.decide(third, Decision.ManuallyApproved)! and not last.publish(third.sha256)! and read(occupied)! == bytes, "do not replace existing blobs")
+    last.close()!
     remove_dir_all(dir)!
 }
 
