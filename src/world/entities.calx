@@ -566,6 +566,7 @@ pub struct Entities {
     copper_golem_ids: List<i32> = List<i32>()
     llama_ids: List<i32> = List<i32>()
     pearl_ids: List<i32> = List<i32>()
+    mob_ids: List<i32> = List<i32>()
     /// Whether `refresh_entity_place` must refresh because a Cart or Cat was removed or initial state is pending.
     pub place_dirty: bool = true
     any_riders: bool = false
@@ -3842,11 +3843,14 @@ impl Entities {
     fn put_new(mut self, id: i32, key: i64, e: own Entity) {
         // A warden among the wardens here, whom what's taken out tells why (CAL-1206), plus
         // incremental per-kind indices so tick-hot lookups never scan `self.all`.
-        let (warden, is_cat, is_cart, is_arrow, is_creaking, is_copper_golem, is_llama) = match e {
-            Entity.Mob(m) => (m.species == WARDEN, m.species == CAT, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, llama_kind(m.species)),
-            Entity.Cart(_) => (false, false, true, false, false, false, false),
-            Entity.Arrow(_) => (false, false, false, true, false, false, false),
-            _ => (false, false, false, false, false, false, false),
+        let (is_mob, warden, is_cat, is_cart, is_arrow, is_creaking, is_copper_golem, is_llama) = match e {
+            Entity.Mob(m) => (true, m.species == WARDEN, m.species == CAT, false, false, m.species == CREAKING, m.species == COPPER_GOLEM, llama_kind(m.species)),
+            Entity.Cart(_) => (false, false, false, true, false, false, false, false),
+            Entity.Arrow(_) => (false, false, false, false, true, false, false, false),
+            _ => (false, false, false, false, false, false, false, false),
+        }
+        if is_mob and not self.mob_ids.contains(id) {
+            self.mob_ids.push(id)
         }
         if warden and not self.warden_ids.contains(id) {
             self.warden_ids.push(id)
@@ -9565,13 +9569,48 @@ impl Entities {
     /// `pushFromExplosion` of the entity `id`, `Entity.push`: its motion more by x, y, z where
     /// each is finite, and its tracker to send it (CAL-182).
     pub fn push_entity(mut self, id: i32, x: f64, y: f64, z: f64) {
-        if not self.at.contains(id) {
-            return
+        let i = self.at.get(id) else return
+        if let bx = mut self.all[i] {
+            if let ent = mut bx.value {
+                push_in_place(mut ent, x, y, z)
+            }
         }
-        let i = self.at[id]
-        let e_bx = self.all[i].take() else return
-        let e = unbox_entity(e_bx)
-        self.all[i] = some(box_entity(pushed_by(e, x, y, z)))
+    }
+
+    pub fn push_tnt_free(mut self, id: i32, x: f64, y: f64, z: f64) -> bool {
+        let i = self.at.get(id) else return true
+        if let bx = mut self.all[i] {
+            if let ent = mut bx.value {
+                if let Entity.Tnt(p) = mut ent {
+                    if p.body.vehicle == none and p.body.passengers.is_empty() {
+                        p.body.push(x, y, z)
+                        return true
+                    }
+                    return false
+                }
+            }
+        }
+        return false
+    }
+
+    pub fn hurt_item_in_place<W: Wearing>(mut self, id: i32, types: DamageTypes, items: W, kind: i32, amount: f32, creative: bool, by: EventSource, heard: usize) -> (bool, List<((f64, f64, f64), EventSource)>, List<((f64, f64, f64), List<Tag>)>)? {
+        let i = self.at.get(id) else return none
+        if let bx = mut self.all[i] {
+            if let ent = mut bx.value {
+                if let Entity.Item(item) = mut ent {
+                    _ = item.hurt(types, items, kind, amount, creative, by, heard)
+                    let gone = item.body.removed
+                    let events = item.take_damage_events()
+                    let spills = item.take_emptied()
+                    return some((gone, events, spills))
+                }
+            }
+        }
+        return none
+    }
+
+    pub fn has_riders(self) -> bool {
+        return self.any_riders
     }
 
     /// `PotentSulfurBlockEntity.LAUNCH_ENTITY_TICKER` of what's in `b`, an erupting geyser's
@@ -10643,6 +10682,15 @@ impl Entities {
             }
         }
         self.pearl_ids.truncate(wpe)
+        var wmb: usize = 0
+        for i in 0..self.mob_ids.len() {
+            let cid = self.mob_ids[i]
+            if self.at.contains(cid) {
+                self.mob_ids[wmb] = cid
+                wmb += 1
+            }
+        }
+        self.mob_ids.truncate(wmb)
     }
 
     /// The boxes of what's collided with by nothing in particular, `CAN_BE_COLLIDED_WITH`, which
@@ -11632,6 +11680,7 @@ impl Entities {
         let kind: u8 = match taken.value! {
             Entity.Mob(_) => 4u8,
             Entity.Stand(_) => 3u8,
+            Entity.Tnt(_) => 2u8,
             Entity.Item(_) => 1u8,
             _ => 0u8,
         }
@@ -11639,6 +11688,8 @@ impl Entities {
             self.tick_mob_box(i, taken, MobStage.Start(ticks), lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
         } else if kind == 3u8 {
             self.tick_stand_box(i, taken, 0, lf, f, m, t, blocks, codecs, min_y, fast_lava, players, mut sounds)
+        } else if kind == 2u8 {
+            self.tick_tnt_box(i, taken, f, m, t, blocks, fast_lava, mut sounds)
         } else if kind == 1u8 {
             self.tick_item_box(i, taken, f, m, t, lf.damage, codecs, blocks, min_y, fast_lava, mut sounds)
         } else {
@@ -11875,6 +11926,49 @@ impl Entities {
         }
         if due {
             self.keep_acted(id, bb, [Acted.Check], [sounds.len()])
+        }
+    }
+
+    fn tick_tnt_box<B: CollisionBlocks + Rain + Gateways>(mut self, i: usize, taken: own Box<Entity?>, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, fast_lava: bool, sounds: mut List<EntitySound>) {
+        var bx = taken
+        var id: i32 = 0
+        var key: i64 = 0
+        var removed = false
+        var was_tnt = false
+        if let ent = mut bx.value {
+            if let Entity.Tnt(p) = mut ent {
+                was_tnt = true
+                let out = p.tick(f, m, t, blocks, fast_lava, mut sounds)
+                if let landed = p.body.farmland_fall.take() {
+                    let (fell, _, _, _) = landed
+                    _ = self.farmland_draw(fell)
+                }
+                id = p.body.id
+                if not p.acted.is_empty() {
+                    self.keep_acted(id, p.body.bounding_box(), p.acted, p.acted_after)
+                    p.acted.clear()
+                    p.acted_after.clear()
+                }
+                if out {
+                    let (x, y, z) = p.blast_at()
+                    let snap = snapshot_looted(String("minecraft:tnt"), p.body, p.saved(), none)
+                    self.shown.push(Shown.Blew(Blast { at: (p.body.x, p.body.y, p.body.z), x: x, y: y, z: z, power: p.power, portal: p.used_portal, owner: p.owner, silent: p.silent(), name: p.body.custom_name_tag(), wet: p.body.in_water, loot: some(snap) }))
+                    self.shown_by.push(id)
+                    self.shown_after.push(sounds.len())
+                }
+                key = section_key(p.body.x, p.body.y, p.body.z)
+                removed = p.body.removed
+            }
+        }
+        self.all[i] = some(bx)
+        if not was_tnt {
+            return
+        }
+        self.heard = sounds.len()
+        if removed {
+            self.remove(id)
+        } else {
+            self.move_section(id, key)
         }
     }
 
@@ -15649,16 +15743,11 @@ impl Entities {
         }
         // Each mob's navigation, `getNavigation`, a steering rider's what it rides', which so is
         // told twice, as each of them has it (CAL-1129).
-        var ids = List<i32>()
-        for slot in self.all {
-            if let e = slot {
-                if let Entity.Mob(mob) = e.value {
-                    ids.push(mob.living.body.id)
-                }
-            }
-        }
         var going = List<i32>()
-        for id in ids {
+        for id in self.mob_ids {
+            if not self.at.contains(id) {
+                continue
+            }
             let owner = self.navigation_owner(id, lf.non_controlling_rider)
             let slot = self.all[self.at[owner]] else continue
             let Entity.Mob(mob) = slot.value else continue
@@ -23215,113 +23304,37 @@ fn reached_feet(body: Body, kind: i32) -> Reached {
 
 // The entity pushed by x, y, z, `Entity.push` (CAL-182), but an arrow in the ground,
 // `AbstractArrow.push`, as one lodged in the TNT it lit is.
-fn pushed_by(e: own Entity, x: f64, y: f64, z: f64) -> Entity {
-    return match e {
-        Entity.Item(i) => {
-            var it = i
-            it.body.push(x, y, z)
-            Entity.Item(it)
-        },
-        Entity.Orb(o) => {
-            var it = o
-            it.body.push(x, y, z)
-            Entity.Orb(it)
-        },
-        Entity.Stand(a) => {
-            var it = a
-            it.living.body.push(x, y, z)
-            Entity.Stand(it)
-        },
-        Entity.Mob(m) => {
-            var it = m
-            it.living.body.push(x, y, z)
-            Entity.Mob(it)
-        },
-        Entity.Arrow(a) => {
-            var it = a
+fn push_in_place(e: mut Entity, x: f64, y: f64, z: f64) {
+    match mut e {
+        Entity.Item(it) => it.body.push(x, y, z),
+        Entity.Orb(it) => it.body.push(x, y, z),
+        Entity.Stand(it) => it.living.body.push(x, y, z),
+        Entity.Mob(it) => it.living.body.push(x, y, z),
+        Entity.Arrow(it) => {
             if not it.in_ground() {
                 it.body.push(x, y, z)
             }
-            Entity.Arrow(it)
         },
-        Entity.Thrown(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Thrown(it)
-        },
-        Entity.Cloud(c) => {
-            var it = c
-            it.body.push(x, y, z)
-            Entity.Cloud(it)
-        },
-        Entity.Crystal(c) => {
-            var it = c
-            it.body.push(x, y, z)
-            Entity.Crystal(it)
-        },
-        Entity.Eye(eye) => {
-            var it = eye
-            it.body.push(x, y, z)
-            Entity.Eye(it)
-        },
-        Entity.Fireball(b) => {
+        Entity.Thrown(it) => it.body.push(x, y, z),
+        Entity.Cloud(it) => it.body.push(x, y, z),
+        Entity.Crystal(it) => it.body.push(x, y, z),
+        Entity.Eye(it) => it.body.push(x, y, z),
+        Entity.Fireball(it) => {
             // A wind charge isn't pushed, `AbstractWindCharge.push` (CAL-207).
-            var it = b
             if not wind_kind(it.kind) {
                 it.body.push(x, y, z)
             }
-            Entity.Fireball(it)
         },
-        Entity.Tnt(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Tnt(it)
-        },
-        Entity.Falling(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Falling(it)
-        },
-        Entity.Boat(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Boat(it)
-        },
-        Entity.Cart(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Cart(it)
-        },
-        Entity.Knot(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Knot(it)
-        },
-        Entity.Hanging(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Hanging(it)
-        },
-        Entity.Fangs(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Fangs(it)
-        },
-        Entity.Bolt(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Bolt(it)
-        },
-        Entity.Omen(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Omen(it)
-        },
-        Entity.Prop(p) => {
-            var it = p
-            it.body.push(x, y, z)
-            Entity.Prop(it)
-        },
+        Entity.Tnt(it) => it.body.push(x, y, z),
+        Entity.Falling(it) => it.body.push(x, y, z),
+        Entity.Boat(it) => it.body.push(x, y, z),
+        Entity.Cart(it) => it.body.push(x, y, z),
+        Entity.Knot(it) => it.body.push(x, y, z),
+        Entity.Hanging(it) => it.body.push(x, y, z),
+        Entity.Fangs(it) => it.body.push(x, y, z),
+        Entity.Bolt(it) => it.body.push(x, y, z),
+        Entity.Omen(it) => it.body.push(x, y, z),
+        Entity.Prop(it) => it.body.push(x, y, z),
     }
 }
 

@@ -18,7 +18,7 @@ import random.source.{RandomSource, shuffle}
 import world.block_level.{BlockLevel}
 import world.block_use.{explosion_triggers}
 import world.block_updates.{fire_state}
-import world.clip.{clip_collider}
+import world.clip.{clip_collider_misses}
 import world.collision.{Aabb, CollisionBlocks}
 import world.drops.{DropLevel, explosion_drops, pop_resource, spawn_after_break}
 import world.level_writer.{UPDATE_LIMIT}
@@ -212,6 +212,20 @@ impl Rays {
         return out
     }
 
+    pub fn is_fresh(self) -> bool {
+        return self.xx == 0 and self.yy == 0 and self.zz == 0 and not self.going
+    }
+
+    pub fn finish_unique(mut self, unique: List<BlockPos>) {
+        for p in unique {
+            self.blown.insert(p)
+        }
+        self.xx = 16
+        self.yy = 0
+        self.zz = 0
+        self.going = false
+    }
+
     // On to the next place in the cube, `zz` fastest.
     fn next(mut self) {
         self.going = false
@@ -370,6 +384,7 @@ struct Collected {
     x: i32
     y: i32
     z: i32
+    count: i32
     stack: Tag?
 }
 
@@ -407,7 +422,14 @@ pub fn shuffle_places<L: RandomSource>(level: mut L, places: mut List<BlockPos>)
 /// it's a beehive, whose `angerNearbyBees` its caller does then (CAL-503).
 pub fn blow_block<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, p: BlockPos, b: mut Blown) -> bool {
     let state = state_at(f, mut level, p.x, p.y, p.z, f.ids.air_state)
-    hit_block(f, mut level, e, p, mut b.stacks)
+    return blow_block_state(f, mut level, e, p, state, mut b)
+}
+
+pub fn blow_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, p: BlockPos, state: u32, b: mut Blown) -> bool {
+    if f.is_air(state) {
+        return false
+    }
+    hit_block_state(f, mut level, e, p, state, mut b.stacks)
     return f.is_a(f.block(state), "BeehiveBlock")
 }
 
@@ -427,9 +449,8 @@ pub fn pop_blown<L: DropLevel + RandomSource>(level: mut L, b: Blown) {
 // lever or trapdoor triggered first, `explosion_triggers` (CAL-182). A creaking heart's creaking
 // dies of it, `heart_blown` (CAL-412). A beehive blown up by what `frees_bees` lets its bees out
 // in an emergency as its drops are worked out, `BeehiveBlock.getDrops` (CAL-503).
-fn hit_block<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, p: BlockPos, stacks: mut List<Collected>) {
+fn hit_block_state<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, e: Explosion, p: BlockPos, state: u32, stacks: mut List<Collected>) {
     let air = f.ids.air_state
-    let state = state_at(f, mut level, p.x, p.y, p.z, air)
     let block = f.block(state)
     if e.triggers() and triggered(f, block) {
         match explosion_triggers(f, mut level, state, p.x, p.y, p.z) {
@@ -437,14 +458,14 @@ fn hit_block<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
             err(thrown) => level.unimplemented(thrown.message),
         }
     }
-    if f.is_a(block, "CreakingHeartBlock") and e.interaction_affects_blocklike() {
+    if e.interaction_affects_blocklike() and f.is_a(block, "CreakingHeartBlock") {
         // `CreakingHeartBlock.onExplosionHit` (CAL-412): its creaking dead of an explosion that
         // breaks blocks, `getBlockInteraction().shouldAffectBlocklikeEntities()`, and its experience,
         // its level's, where it's natural and a player is behind it, `getIndirectSourceEntity`
         // (CAL-1370).
         level.heart_blown(p.x, p.y, p.z, f.get_bool(state, "natural") and e.by_player)
     }
-    if f.is_air(state) or e.interaction == Interaction.Trigger {
+    if e.interaction == Interaction.Trigger {
         return
     }
     let tnt = f.is_a(block, "TntBlock")
@@ -473,48 +494,47 @@ fn hit_block<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
 // Whether the block's one whose `onExplosionHit` does something where an explosion triggers
 // blocks: a candle, a bell, a button, a door, a fence gate, a lever or a trapdoor.
 fn triggered(f: Facts, block: u32) -> bool {
-    let kinds: List<str> = ["AbstractCandleBlock", "BellBlock", "ButtonBlock", "DoorBlock", "FenceGateBlock", "LeverBlock", "TrapDoorBlock"]
-    for k in kinds {
-        if f.is_a(block, k) {
-            return true
-        }
-    }
-    return false
+    return f.is_a(block, "AbstractCandleBlock") or f.is_a(block, "BellBlock") or f.is_a(block, "ButtonBlock") or f.is_a(block, "DoorBlock") or f.is_a(block, "FenceGateBlock") or f.is_a(block, "LeverBlock") or f.is_a(block, "TrapDoorBlock")
 }
 
 // `addOrAppendStack`: as much of `stack` as each stack collected takes, in their order, `tryMerge`,
 // till there's none left; what's left, collected at `p`.
 fn collect<L: DropLevel>(level: L, stacks: mut List<Collected>, stack: own Tag?, p: BlockPos) {
     var input = stack
+    var coming = count_of(input)
+    let shared = level.world_loot()
     for i in 0..stacks.len() {
-        let (merged, left) = try_merge(level, stacks[i].stack.copy(), input.copy())
-        stacks[i].stack = merged
-        input = left
-        if count_of(input) <= 0 {
-            return
+        let had = stacks[i].count
+        if had == 16 {
+            continue
+        }
+        var delta = 0
+        var new_into: Tag? = none
+        var new_from: Tag? = none
+        if let loot = shared {
+            if let from = input {
+                if let into = stacks[i].stack {
+                    if coming + had <= loot.value.items.max_stack_size(from) and same_components(stacks[i].stack, input) {
+                        let most = loot.value.items.max_stack_size(into)
+                        let room = (if most < 16 { most } else { 16 }) - had
+                        delta = if room < coming { room } else { coming }
+                        new_into = with_count(into.copy(), had + delta)
+                        new_from = with_count(from.copy(), coming - delta)
+                    }
+                }
+            }
+        }
+        if delta > 0 {
+            stacks[i].stack = new_into
+            stacks[i].count = had + delta
+            coming -= delta
+            input = new_from
+            if coming <= 0 {
+                return
+            }
         }
     }
-    stacks.push(Collected { x: p.x, y: p.y, z: p.z, stack: input })
-}
-
-// `StackCollector.tryMerge` of `input` into `to`: where they're mergable, `ItemEntity.areMergable`,
-// `ItemEntity.merge(to, input, 16)`. `to` and `input` after.
-fn try_merge<L: DropLevel>(level: L, to: own Tag?, input: own Tag?) -> (Tag?, Tag?) {
-    let shared = level.world_loot() else return (to, input)
-    let into = to.copy() else return (to, input)
-    let from = input.copy() else return (to, input)
-    let had = count_of(to)
-    let coming = count_of(input)
-    if coming + had > shared.value.items.max_stack_size(from) {
-        return (to, input)
-    }
-    if not same_components(to, input) {
-        return (to, input)
-    }
-    let most = shared.value.items.max_stack_size(into)
-    let room = (if most < 16 { most } else { 16 }) - had
-    let delta = if room < coming { room } else { coming }
-    return (with_count(into, had + delta), with_count(from, coming - delta))
+    stacks.push(Collected { x: p.x, y: p.y, z: p.z, count: coming, stack: input })
 }
 
 /// `createFire`: for each of `places`, in their order, a draw of `nextInt(3)`; where it's 0 and
@@ -565,7 +585,7 @@ pub fn seen_percent<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, 
                 let x = bb.min_x + xx * (bb.max_x - bb.min_x)
                 let y = bb.min_y + yy * (bb.max_y - bb.min_y)
                 let z = bb.min_z + zz * (bb.max_z - bb.min_z)
-                if clip_collider(f, m, blocks, mover, (x + x_offset, y, z + z_offset), center).missed {
+                if clip_collider_misses(f, m, blocks, mover, (x + x_offset, y, z + z_offset), center) {
                     hits += 1
                 }
                 count += 1

@@ -182,7 +182,7 @@ import world.arrow.{ALLOWED, Arrow, ArrowHit, BlockStruck, CREATIVE_ONLY, DISALL
 import math.joml.{Quatf, Vec3f}
 import world.cloud.{Dose, EffectCloud}
 import world.crystal.{EndCrystal}
-import world.explosion.{Calculator, Cause, Explosion, Rays, blow_block, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places, trace_rays}
+import world.explosion.{Calculator, Cause, Explosion, Rays, blow_block_state, damage_amount, damages, direction as blast_way, knockback_multiplier, knockback_power, reach_part, none_blown, pop_blown, seen_percent, set_fires, shuffle_places, trace_rays}
 import world.eye_of_ender.{EyeOfEnder}
 import world.fireball.{BREEZE_WIND_CHARGE, DRAGON_FIREBALL, Fireball, FIREBALL_SPLASH, FireballHit, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WIND_CHARGE, WITHER_SKULL, fireball_class, wind_kind}
 import world.thrown.{Doser, PearlHit, RocketBurst, Splash, Stuck, ThrownItem, ice_ball_damage, ice_ball_item, rocket_item, shoot_body, shoot_body_from, snowball_item}
@@ -3885,6 +3885,7 @@ pub struct Network {
     // `entity_travel` (D578, CAL-527).
     portal_known_of: List<PortalKnown> = List<PortalKnown>()
     movement: MovementStates? = none
+    cached_watery: List<i32>? = none
     item_facts: BodyFacts? = none
     living_facts: LivingFacts? = none
     // The living facts as they were made, never lent out, which an enchantment's mob effect is
@@ -45391,7 +45392,7 @@ impl Network {
         // it's full (CAL-699); where it can't be, the rest read it as air, which is said.
         var rays = Rays()
         loop {
-            let waiting = trace_rays(f, mut self.levels[d], e, mut rays, false) else break
+            let waiting = self.levels[d].trace_rays_fast(f, e, mut rays, false) else break
             if not self.read_now(d, waiting) {
                 _ = trace_rays(f, mut self.levels[d], e, mut rays, true)
                 break
@@ -45416,8 +45417,21 @@ impl Network {
             // `getDirectSourceEntity`, with what their tables ask of it (CAL-678).
             if let id = e.source {
                 var tables = List<Tag>()
+                var seen_states = List<u32>()
+                let moving_piston = f.ids.moving_piston
                 for p in places {
-                    let state = self.levels[d].state_here(p.x, p.y, p.z) ?? 0
+                    let state = self.levels[d].explosion_cached_state(p.x, p.y, p.z) ?? 0
+                    if f.is_air(state) {
+                        continue
+                    }
+                    let has_be = f.has_block_entity(state)
+                    let is_mp = f.block(state) == moving_piston
+                    if not has_be and not is_mp {
+                        if seen_states.contains(state) {
+                            continue
+                        }
+                        seen_states.push(state)
+                    }
                     for t in self.drop_tables(d, state, p.x, p.y, p.z) {
                         if not tables.contains(t) {
                             tables.push(t.copy())
@@ -45431,25 +45445,45 @@ impl Network {
             var b = none_blown()
             // The world's maps lent for each block, for a container's loot rolled as it breaks
             // (CAL-899).
-            let watery = self.watery_biomes()
+            let watery = match self.cached_watery {
+                some(w) => w.copy(),
+                none => {
+                    let w = self.watery_biomes()
+                    self.cached_watery = some(w.copy())
+                    w
+                },
+            }
             // The navigations told of each block as it's broken, `sendBlockUpdated`, before the
             // next, where its entities aren't out being ticked (CAL-753).
+            var last_ci: usize = 99
+            self.maps_to(d, watery)
             for p in places {
-                self.maps_to(d, watery)
-                let broke = blow_block(f, mut self.levels[d], blasted, p, mut b)
-                self.maps_back(d)
-                if broke {
-                    self.make_drops(d)
-                    self.anger_bees_about(d, p.x, p.y, p.z, none)
+                let state = self.levels[d].explosion_live_state(p.x, p.y, p.z, mut last_ci)
+                if f.is_air(state) {
+                    continue
                 }
-                self.renavigate(d)
+                let has_be = f.has_block_entity(state)
+                let broke = blow_block_state(f, mut self.levels[d], blasted, p, state, mut b)
+                if broke or has_be {
+                    self.maps_back(d)
+                    if broke {
+                        self.make_drops(d)
+                        self.anger_bees_about(d, p.x, p.y, p.z, none)
+                    }
+                    self.renavigate(d)
+                    self.maps_to(d, watery)
+                } else {
+                    self.renavigate(d)
+                }
             }
+            self.maps_back(d)
             if e.source != none {
                 self.take_back_entity(d)
             }
             pop_blown(mut self.levels[d], b)
             self.levels[d].blast_damage = none
         }
+        self.levels[d].clear_exp_cache()
         if e.fire {
             // Each fire too, `createFire`, as it's set (CAL-753).
             for p in places {
@@ -45538,7 +45572,7 @@ impl Network {
                     if (r.kind == 2048 or r.kind == HANGING) and e.source_wet {
                         break
                     }
-                    got = blasted_at(f, m, self.levels[d], e, r, false)
+                    got = blasted_at_level(f, m, mut self.levels[d], e, r, false)
                 }
                 let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
                     if let b = got {
@@ -45565,7 +45599,7 @@ impl Network {
         for r in parts {
             loop {
                 let before = self.levels[d].reads_waiting()
-                let got = blasted_at(f, m, self.levels[d], e, r, false)
+                let got = blasted_at_level(f, m, mut self.levels[d], e, r, false)
                 let (at, waiting) = self.levels[d].first_unloaded_read(before) else {
                     if let b = got {
                         parts_blasted.push(b)
@@ -45596,22 +45630,43 @@ impl Network {
                 blasted[i].spared = self.entity_team_serial(teamed.list, blasted[i].id) == from_team
             }
         }
-        self.put_entities(d, teamed)
+        var taken: LevelEntities? = some(teamed)
         for b in blasted {
             if let slot = b.slot {
+                if let es = taken.take() {
+                    self.put_entities(d, es)
+                }
                 self.blast_player(slot, e, source, b)
             } else {
-                let es = self.take_entities(d)
-                let back = self.blast_entity(es, d, e, source, b)
-                self.put_entities(d, back)
+                var es = taken.take() ?? self.take_entities(d)
+                if b.kind == 1024 {
+                    let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
+                    let (wx, wy, wz) = b.way
+                    if not es.list.push_tnt_free(b.id, wx * power, wy * power, wz * power) {
+                        es = self.blast_entity(es, d, e, source, b)
+                    }
+                    taken = some(es)
+                } else if b.kind == 1 {
+                    es = self.blast_entity(es, d, e, source, b)
+                    if es.list.has_riders() {
+                        self.put_entities(d, es)
+                    } else {
+                        taken = some(es)
+                    }
+                } else {
+                    es = self.blast_entity(es, d, e, source, b)
+                    self.put_entities(d, es)
+                }
             }
         }
         if not parts_blasted.is_empty() {
-            var later = self.take_entities(d)
+            var later = taken.take() ?? self.take_entities(d)
             for b in parts_blasted {
                 later = self.blast_entity(later, d, e, source, b)
             }
             self.put_entities(d, later)
+        } else if let es = taken.take() {
+            self.put_entities(d, es)
         }
     }
 
@@ -45688,7 +45743,34 @@ impl Network {
             return all
         }
         if damages(e) and not b.spared {
-            all = self.blast_hurt(all, d, source, b.id, b.kind, damage_amount(e, b.dist_sqr, b.exposure))
+            if b.kind == 1 {
+                if not (source.mob_cause() and not self.world.mob_griefing) {
+                    let by = self.cause_source(d, all.list, source)
+                    var gone = false
+                    var events = List<((f64, f64, f64), EventSource)>()
+                    var spills = List<((f64, f64, f64), List<Tag>)>()
+                    if let lf = self.living_facts {
+                        if let items = self.items {
+                            if let res = all.list.hurt_item_in_place(b.id, lf.damage, items, source.kind, damage_amount(e, b.dist_sqr, b.exposure), source.creative, by, 0) {
+                                gone = res.0
+                                events = res.1
+                                spills = res.2
+                            }
+                        }
+                    }
+                    for (at, made) in events {
+                        self.post_by_entity(d, "minecraft:entity_damage", at, made)
+                    }
+                    for spilled in spills {
+                        all = self.shown_emptied(all, d, spilled)
+                    }
+                    if gone {
+                        return self.gone_now(all, d, b.id)
+                    }
+                }
+            } else {
+                all = self.blast_hurt(all, d, source, b.id, b.kind, damage_amount(e, b.dist_sqr, b.exposure))
+            }
         }
         if all.list.vehicle_of(b.id) == none {
             let power = knockback_power(b.dist, b.exposure, knockback_multiplier(e, false), b.resistance)
@@ -51423,32 +51505,36 @@ impl Network {
             }
             self.piglin_alerts = piglins_left
         }
-        var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
-        for (dim, (bx, by, bz), uuid) in self.forgiven.copy() {
-            if dim == d {
-                all.list.tell_player_died(bx, by, bz, uuid)
-            } else {
-                forgiven_left.push((dim, (bx, by, bz), uuid))
+        if not self.forgiven.is_empty() {
+            var forgiven_left = List<(usize, (i32, i32, i32), (i64, i64))>()
+            for (dim, (bx, by, bz), uuid) in self.forgiven.copy() {
+                if dim == d {
+                    all.list.tell_player_died(bx, by, bz, uuid)
+                } else {
+                    forgiven_left.push((dim, (bx, by, bz), uuid))
+                }
             }
+            self.forgiven = forgiven_left
         }
-        self.forgiven = forgiven_left
         // What of the effects of what players ride changed while they were out, for those riding
         // it, `sendEffectToPassengers` and `onEffectsRemoved` (CAL-701): a rider being worked on,
         // out of their slot, is sent it before anything more they're sent, `rider_pending`
         // (CAL-734).
         var rider_told = List<(List<usize>, List<i32>, i32, List<RiderTold>)>()
-        for v in all.list.player_vehicles() {
-            var slots = List<usize>()
-            var held = List<i32>()
-            for p in all.list.player_riders_of(v) {
-                match self.slot_of_entity(p) {
-                    some(slot) => slots.push(slot),
-                    none => held.push(p),
+        if all.list.has_riders() {
+            for v in all.list.player_vehicles() {
+                var slots = List<usize>()
+                var held = List<i32>()
+                for p in all.list.player_riders_of(v) {
+                    match self.slot_of_entity(p) {
+                        some(slot) => slots.push(slot),
+                        none => held.push(p),
+                    }
                 }
-            }
-            let told = all.list.take_rider_told(v)
-            if not told.is_empty() {
-                rider_told.push((slots, held, v, told))
+                let told = all.list.take_rider_told(v)
+                if not told.is_empty() {
+                    rider_told.push((slots, held, v, told))
+                }
             }
         }
         // The `ENTITY_DISMOUNT`s of what got off something as it or that was taken away,
@@ -118679,6 +118765,19 @@ fn blasted_at<B: CollisionBlocks>(f: Facts, m: MovementStates, ground: B, e: Exp
     let way = blast_way(e, (r.x, r.y + r.eyes, r.z))
     let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
     let exposure = if sees { seen_percent(f, m, ground, r.mover, (e.x, e.y, e.z), r.bounds) } else { 0.0f32 }
+    return some(Blasted { id: r.id, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying })
+}
+
+fn blasted_at_level(f: Facts, m: MovementStates, ground: mut Level, e: Explosion, r: Reached, flying: bool) -> Blasted? {
+    let (dx, dy, dz) = (r.x - e.x, r.y - e.y, r.z - e.z)
+    let dist_sqr = dx * dx + dy * dy + dz * dz
+    let dist = reach_part(e, dist_sqr)
+    if dist > 1.0 {
+        return none
+    }
+    let way = blast_way(e, (r.x, r.y + r.eyes, r.z))
+    let sees = damages(e) or knockback_multiplier(e, flying) != 0.0f32
+    let exposure = if sees { ground.seen_percent_fast(f, m, r.mover, (e.x, e.y, e.z), r.bounds) } else { 0.0f32 }
     return some(Blasted { id: r.id, kind: r.kind, dist: dist, dist_sqr: dist_sqr, exposure: exposure, way: way, resistance: r.resistance, flying: flying })
 }
 
