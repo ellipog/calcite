@@ -793,8 +793,6 @@ fn break_rewards(level: Level) -> BreakRewards? {
             Dropped.Spilled(_, _, _, t, _, _, _) => rewards.items.push(t.copy()),
             Dropped.Popped(_, _, _, t, _, _, _) => rewards.items.push(t.copy()),
             Dropped.Orb(_, _, _, amount, _) => rewards.xp += amount,
-            // Spawning these can draw from the live level before tool wear.
-            Dropped.Warden(_, _, _, _) | Dropped.Tnt(_) => return none,
             _ => {},
         }
     }
@@ -40375,7 +40373,7 @@ impl Network {
     // shrieker has it, `removeBlock` (CAL-1070): what it made heard sent them too, and each warden
     // seen by them as it's added. Their bounding box and spawner-player entry are forwarded into
     // `warden_tried` so `level.isUnobstructed(warden)` includes the breaking player (CAL-1479).
-    fn summon_warden_with(mut self, d: usize, at: (i32, i32, i32), con: mut Connection) -> bool {
+    fn summon_warden_with(mut self, d: usize, at: (i32, i32, i32), con: mut Connection, preview: bool = false) -> bool {
         var extra_box: Aabb? = none
         var extra_player: SpawnerPlayer? = none
         if con.player.dim == d and not con.player.removed {
@@ -40384,7 +40382,8 @@ impl Network {
             }
             extra_player = some(SpawnerPlayer { spectator: con.player.mode == GameType.Spectator, alive: con.player.entity_data.float(HEALTH) > 0.0f32, x: con.player.x, y: con.player.y, z: con.player.z })
         }
-        let (made, came) = self.warden_tried(d, at, extra_box, extra_player)
+        let (made, came) = self.warden_tried(d, at, extra_box, extra_player, preview)
+        if preview { return came }
         self.send_level_events_with(d, mut con)
         for m in made {
             let id = m.living.body.id
@@ -40407,7 +40406,7 @@ impl Network {
 
     // `summon_warden_at`'s tries, the wardens made, each heard agitated, but not yet added, and
     // whether one came.
-    fn warden_tried(mut self, d: usize, at: (i32, i32, i32), extra_box: Aabb?, extra_player: SpawnerPlayer?) -> (List<Mob>, bool) {
+    fn warden_tried(mut self, d: usize, at: (i32, i32, i32), extra_box: Aabb?, extra_player: SpawnerPlayer?, preview: bool = false) -> (List<Mob>, bool) {
         if not self.world.natural_ready() or not self.mob_facts_ready() {
             return (List<Mob>(), false)
         }
@@ -40439,10 +40438,13 @@ impl Network {
         let (heard, came) = summon_warden(n, place, self.levels[d], mut maker, kind, x, y, z, mut random)
         self.levels[d].give_back_random(random)
         self.world.natural = some(n)
-        self.give_back_ids(maker.ids)
-        self.give_back_seeds(maker.seeds)
         self.living_facts = maker.lf.take()
         self.mob_facts = maker.facts.take()
+        // The maker borrows the actor's counters by value. A mining projection
+        // needs the attempts' level draws, not the resulting entities or IDs.
+        if preview { return (List<Mob>(), came) }
+        self.give_back_ids(maker.ids)
+        self.give_back_seeds(maker.seeds)
         for (hx, hy, hz) in heard {
             self.levels[d].play_sound_from_source(String("entity.warden.agitated"), hx, hy, hz, HOSTILE_SOURCE, 5.0f32, 1.0f32)
         }
@@ -41137,7 +41139,7 @@ impl Network {
 
     // `applyDarknessAround`'s darkness on the player of `con`, where it takes (CAL-296), from the
     // warden `by`, where there's one (CAL-755).
-    fn darkens(mut self, con: mut Connection, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?) {
+    fn darkens(mut self, con: mut Connection, at: (f64, f64, f64), radius: f64, source: Allegiance?, by: i32?, preview: bool = false) {
         let (cx, cy, cz) = at
         let (dx, dy, dz) = (con.player.x - cx, con.player.y - cy, con.player.z - cz)
         let survives = not con.player.removed and (con.player.mode == GameType.Survival or con.player.mode == GameType.Adventure)
@@ -41151,7 +41153,13 @@ impl Network {
                     some(id) => self.effect_source(con.player.dim, id, con),
                     none => none,
                 }
-                _ = self.effect_player(mut con, darkness_effect(), from)
+                if preview {
+                    if let lf = self.living_facts {
+                        _ = con.player.effects.add(lf, darkness_effect(), from, mut con.player.attributes, mut con.player.entity_data)
+                    }
+                } else {
+                    _ = self.effect_player(mut con, darkness_effect(), from)
+                }
             }
         }
     }
@@ -74747,7 +74755,7 @@ impl Network {
         if self.restricted(con, f, state, x, y, z) {
             return false
         }
-        let listens = self.plugins_listen(EVENT_BLOCK_BREAK) and not f.is_air(state) and not f.is_a(block, "TntBlock")
+        let listens = self.plugins_listen(EVENT_BLOCK_BREAK) and not f.is_air(state)
         let target = BreakTarget { pos: BlockPos { x: x, y: y, z: z }, state: state, correct: correct, held: held }
         var edits: BreakEdits? = none
         if listens {
@@ -74771,6 +74779,23 @@ impl Network {
             }
         }
         return self.break_body(mut con, target, shared, false, edits)
+    }
+
+    // The live flush handles these before wear and playerDestroy. Run the
+    // summon against the private level, and project the effect only onto the
+    // trial player. No tracker, packet, advancement or other player is updated.
+    fn preview_shrieker(mut self, d: usize, con: mut Connection) {
+        for i in 0..self.levels[d].dropped.len() {
+            match self.levels[d].dropped[i] {
+                Dropped.Warden(x, y, z, replies) => {
+                    if not self.summon_warden_with(d, (x, y, z), mut con, true) and replies {
+                        self.warden_reply(d, x, y, z)
+                    }
+                },
+                Dropped.Darkness(x, y, z, radius) => self.darkens(mut con, (x, y, z), radius, none, none, true),
+                _ => {},
+            }
+        }
     }
 
     fn break_body(mut self, con: mut Connection, target: BreakTarget, shared: Shared<Env>, preview: bool, edits: BreakEdits?) -> bool {
@@ -74959,6 +74984,7 @@ impl Network {
         // unstable TNT, double plants, warden, LevelEvent 2001/1009), and `destroy` before
         // `mineBlock` wears/breaks the tool (`EntityEvent(47)`) (CAL-1070, CAL-1466).
         if preview {
+            self.preview_shrieker(d, mut con)
             if mining == none { _ = self.preview_mining(mut con, f, adjusted) }
         } else {
             self.make_drops_for(mut con)
