@@ -27771,7 +27771,7 @@ impl Network {
     // before it moves on its own. Where the motion's turned with them, `ROTATE_DELTA`, it's
     // turned by the pitch they turn by, then the yaw, from where they were to where they are, as
     // `Vec3.xRot` and `yRot` turn it, of `Mth`'s table (D577).
-    fn teleport_by(mut self, con: mut Connection, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32) {
+    fn teleport_by(mut self, con: mut Connection, x: f64, y: f64, z: f64, y_rot: f32, x_rot: f32, relatives: i32, keep_moves: bool = false) {
         let ox = if relatives & 1 != 0 { con.player.x } else { 0.0 }
         let oy = if relatives & 2 != 0 { con.player.y } else { 0.0 }
         let oz = if relatives & 4 != 0 { con.player.z } else { 0.0 }
@@ -27817,7 +27817,7 @@ impl Network {
             b.body.zo = con.player.z
             b.y_rot_o = to_y_rot
             b.x_rot_o = to_x_rot
-            b.body.moves.clear()
+            if not keep_moves { b.body.moves.clear() }
             con.player.body = some(b)
         }
         con.player.awaiting = true
@@ -103375,7 +103375,20 @@ impl Network {
         // teleport acknowledgements have separate paths.
         let watching = walk and self.plugins_listen(EVENT_PLAYER_MOVE_BLOCK) and (mth_floor(sx), mth_floor(sy), mth_floor(sz)) != (mth_floor(tx), mth_floor(ty), mth_floor(tz))
         var before = if watching { some(con.copy()) } else { none }
+        let d = con.player.dim
+        var reads = if watching { some(self.levels[d].read_checkpoint()) } else { none }
         let effects = self.client_move(mut con, tx - lx, dy, tz - lz, ground, watching)
+        if let staged = effects {
+            // meets_new must see the same chunks as an unwatched move. A load
+            // can drain tickets and clear the cache, so start a new checkpoint
+            // after it, before putting the move's other tickets back.
+            if not staged.reads.is_empty() {
+                let deferred = self.levels[d].defer_reads(reads!, staged.reads)
+                self.load_move_reads(d, staged.reads)
+                reads = some(self.levels[d].read_checkpoint())
+                self.levels[d].resume_reads(deferred)
+            }
+        }
         let (wx, wz) = (tx - con.player.x, tz - con.player.z)
         let mode = con.player.mode
         let spectator = mode == GameType.Spectator
@@ -103387,15 +103400,18 @@ impl Network {
         let blocked_new = not con.player.no_physics and ((wrong and self.box_free(con, old)) or self.meets_new(con, old, tx, ty, tz))
         if watching {
             if not blocked_new and self.cancel_walk(mut con, before.take()!, (mth_floor(tx), mth_floor(ty), mth_floor(tz))) {
+                self.levels[d].restore_reads(reads!)
                 let (yaw, pitch) = (con.player.y_rot, con.player.x_rot)
-                self.teleport(mut con, sx, sy, sz, yaw, pitch)
+                // The correction is in place. Earlier walks still sweep their
+                // blocks when the player ticks.
+                self.teleport_by(mut con, sx, sy, sz, yaw, pitch, 0, true)
                 self.finish_walk(mut con)
                 return true
             }
             if let staged = effects {
                 let shared = self.levels[con.player.dim].shared_env()!
                 self.publish_move(mut con, shared.value.facts, (sx, sy, sz), staged)
-                self.finish_client_move(mut con, staged.reads)
+                self.body_fall_reset(mut con)
             } else {
                 self.moved_from(mut con, (sx, sy, sz))
             }
@@ -104064,7 +104080,7 @@ impl Network {
         body.body.predicting = true
         body.move_self(lf, f, m, t, self.levels[d], dx, dy, dz, lava_fast, mut sounds)
         body.body.predicting = false
-        let move_reads = self.levels[d].unloaded_reads(reads_before)
+        let move_reads = if con.player.mode == GameType.Spectator and con.player.based { List<ChunkPos>() } else { self.levels[d].unloaded_reads(reads_before) }
         body.body.others.clear()
         let posted = body.take_game_events()
         body_back(mut con, body)
@@ -104074,7 +104090,8 @@ impl Network {
         self.movement = some(m)
         self.item_facts = some(t)
         if stage { return some(effects) }
-        self.finish_client_move(mut con, effects.reads)
+        self.body_fall_reset(mut con)
+        self.load_move_reads(d, effects.reads)
         return none
     }
 
@@ -104088,9 +104105,7 @@ impl Network {
         self.post_player_events(d, f, mut con, effects.posted)
     }
 
-    fn finish_client_move(mut self, con: mut Connection, move_reads: List<ChunkPos>) {
-        let d = con.player.dim
-        self.body_fall_reset(mut con)
+    fn load_move_reads(mut self, d: usize, move_reads: List<ChunkPos>) {
         // A chunk its `move` read a block of that isn't full, as `getBlockSpeedFactor` reads the
         // block under a player teleported back into an unloaded chunk, loaded there and then, as
         // vanilla's `getChunk` waits for it, so it's full for their next tick (CAL-886). Not what
@@ -104103,9 +104118,6 @@ impl Network {
         // `Player.tick` sets it, so its reads load there and then: the chunk is full, its
         // promotion confirmed, and what's in it paired as it comes, before it's ready to send
         // (CAL-1378).
-        if con.player.mode == GameType.Spectator and con.player.based {
-            return
-        }
         for pos in move_reads {
             _ = self.read_now(d, pos)
         }
