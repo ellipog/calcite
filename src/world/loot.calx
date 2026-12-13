@@ -154,6 +154,23 @@ impl Loot {
         return loot
     }
 
+    // A DeathLootTable override can name any table, including one that
+    // delegates to predicates or other tables. Resolve the union once per
+    // pack epoch, only when an owner cut needs to freeze combat context.
+    pub fn combat_asks(self, criteria: List<Tag>) -> Asks {
+        var asks = self.enchant_asks.copy()
+        var seen = List<String>()
+        for table in self.decoded_tables {
+            if let t = table {
+                asks_in(self, t, mut asks, mut seen)
+            }
+        }
+        for condition in criteria {
+            asks_in(self, condition, mut asks, mut seen)
+        }
+        return asks
+    }
+
     /// The structures of the world's structure tag `name`, a whole ID, by their IDs, as an
     /// exploration map's `destination` names them (CAL-449); none where there's no such tag.
     pub fn structures_tagged(self, name: String) -> List<String> {
@@ -383,6 +400,10 @@ pub struct LootParams {
     pub damage_kind: i32 = -1
     /// `BLOCK_STATE`.
     pub state: u32? = none
+    /// A staged break's position and replacement, for location predicates only.
+    pub removed: (i32, i32, i32, u32)? = none
+    /// The container being filled has already cleared its table for location predicates.
+    pub unpacking: (i32, i32, i32)? = none
     /// `BLOCK_ENTITY`'s components, as `collectComponents` gives them, by their whole IDs.
     pub block_entity: JavaHashMap<String, Tag>? = none
     /// `EXPLOSION_RADIUS`.
@@ -445,6 +466,8 @@ pub struct LootParams {
 /// vehicle predicate reads it (CAL-207, CAL-218, CAL-470).
 pub struct LootEntity {
     pub kind: String
+    /// A cut or mailed predicate context cannot be enriched from a later entity.
+    pub frozen: bool = false
     /// A fishing hook's, whether it's in open water, `isOpenWaterFishing` (CAL-214); none for
     /// anything else.
     pub open_water: bool? = none
@@ -794,6 +817,8 @@ pub struct Rolled {
 struct Roll {
     missing: List<String>
     visited: List<String>
+    removed: (i32, i32, i32, u32)? = none
+    unpacking: (i32, i32, i32)? = none
     // How many exploration maps it's come to, and those it asked for past `params.explored`
     // (CAL-167).
     explorations: usize = 0
@@ -809,6 +834,11 @@ struct Roll {
 }
 
 impl Roll {
+    fn replacement(self, x: i32, y: i32, z: i32) -> u32? {
+        let (bx, by, bz, state) = self.removed else return none
+        return if x == bx and y == by and z == bz { some(state) } else { none }
+    }
+
     // A provider threw `message`, where none has yet (CAL-364).
     fn throw(mut self, message: String) {
         if self.thrown == none {
@@ -866,7 +896,7 @@ pub const ROLL_THROWN: str = "A loot table's roll whose modifier throws, which c
 /// draws the same till the first it asked for.
 pub fn roll_asking<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, params: LootParams, table: Tag, name: String?, missing: mut List<String>) -> Rolled {
     var out = List<Tag?>()
-    var r = Roll { missing: missing.copy(), visited: List<String>() }
+    var r = Roll { missing: missing.copy(), visited: List<String>(), removed: params.removed, unpacking: params.unpacking }
     var made = List<Stack>()
     // One of the world's tables as it was decoded once, its `set_components` predicates told
     // apart by its ID; a command's own was decoded with the command, `command_read` (CAL-665).
@@ -1947,7 +1977,7 @@ pub fn tick_holds<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: F
 /// advancement's criterion tests its player's in `EntityPredicate.createContext` (CAL-164),
 /// drawing from `random`. What it asks that loot can't tell is said to be missing.
 pub fn condition_holds<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, random: mut R, condition: Tag, params: LootParams, missing: mut List<String>) -> bool {
-    var r = Roll { missing: missing.copy(), visited: List<String>() }
+    var r = Roll { missing: missing.copy(), visited: List<String>(), removed: params.removed, unpacking: params.unpacking }
     let holds = test(loot, f, level, mut random, params, mut r, condition)
     missing.clear()
     for each in r.missing {
@@ -4188,7 +4218,9 @@ fn run<R: RandomSource, B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level
                 }
                 if not threw {
                     if bundle {
-                        s = with_held(loot, s, component, inserted)
+                        if let err(e) = set_held(loot, mut s, component, inserted) {
+                            roll.throw(e)
+                        }
                     } else {
                         match with_contents(loot, s.copy(), component, changed) {
                             ok(made) => s = made,
@@ -6485,7 +6517,7 @@ fn smokey_at<B: BlockAccess + BlockLevel>(f: Facts, level: B, roll: mut Roll, x:
     var smoky = false
     var failed: String? = none
     for i in 1..6 {
-        let s = match level.state(f, x, y - i, z) {
+        let s = match location_state(f, level, roll, x, y - i, z) {
             ok(s) => s,
             err(e) => {
                 failed = some(e.message.copy())
@@ -6497,7 +6529,7 @@ fn smokey_at<B: BlockAccess + BlockLevel>(f: Facts, level: B, roll: mut Roll, x:
             break
         }
         if m.stops_smoke(f, s, x, y - i, z) {
-            smoky = match level.state(f, x, y - i - 1, z) {
+            smoky = match location_state(f, level, roll, x, y - i - 1, z) {
                 ok(under) => lit_campfire(f, under),
                 err(e) => {
                     failed = some(e.message.copy())
@@ -6515,12 +6547,19 @@ fn smokey_at<B: BlockAccess + BlockLevel>(f: Facts, level: B, roll: mut Roll, x:
     return smoky
 }
 
+fn location_state<B: BlockAccess>(f: Facts, level: B, roll: Roll, x: i32, y: i32, z: i32) -> u32 ! Thrown {
+    if let state = roll.replacement(x, y, z) {
+        return state
+    }
+    return try level.state(f, x, y, z)
+}
+
 // `FluidPredicate.matches` of the fluid state at x, y, z, loaded (CAL-221): its fluid in `fluids`,
 // a holder set of the fluid registry, where that's given; and its properties as `state` has them,
 // `StatePropertiesPredicate`, where that's given: `falling`, which each fluid but the empty one
 // has, and `level`, 1 to 8, which a flowing one has.
 fn fluid_holds<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, roll: mut Roll, given: Tag, bx: i32, by: i32, bz: i32) -> bool {
-    let state = match level.state(f, bx, by, bz) {
+    let state = match location_state(f, level, roll, bx, by, bz) {
         ok(s) => s,
         err(e) => {
             roll.miss(e.message.copy())
@@ -6590,6 +6629,10 @@ fn fluid_value(is_level: bool, text: String) -> i32? {
 
 // `BlockPredicate.matches` of the block at x, y, z, loaded, as it reads it.
 fn block_holds<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, roll: mut Roll, given: Tag, bx: i32, by: i32, bz: i32) -> bool {
+    let Tag.Compound(b) = given else return false
+    if let state = roll.replacement(bx, by, bz) {
+        return block_matches(loot, f, mut roll, b, state, none)
+    }
     let state = match level.state(f, bx, by, bz) {
         ok(s) => s,
         err(e) => {
@@ -6597,8 +6640,14 @@ fn block_holds<B: BlockAccess + BlockLevel>(loot: Loot, f: Facts, level: B, roll
             return false
         },
     }
-    let Tag.Compound(b) = given else return false
-    return block_matches(loot, f, mut roll, b, state, level.block_entity_tag(bx, by, bz))
+    var entity = level.block_entity_tag(bx, by, bz)
+    if roll.unpacking == some((bx, by, bz)) {
+        if let Tag.Compound(tags) = mut entity {
+            _ = tags.remove("LootTable")
+            _ = tags.remove("LootTableSeed")
+        }
+    }
+    return block_matches(loot, f, mut roll, b, state, entity)
 }
 
 // `ItemPredicate.test` of `stack`, `none` for `ItemStack.EMPTY`: its item among `items`, its
@@ -7560,8 +7609,11 @@ fn contents_of(loot: Loot, s: Stack, component: String) -> List<(Stack, String?)
 
 // `s` as `ItemStackTemplate.CODEC` writes it, as a container component holds it (CAL-320): its
 // count left out where it's 1; none where it's empty.
-fn template_tag(s: Stack) -> Tag? {
+fn template_tag(s: Stack, items: ItemCodecs, slotted: bool = false) -> Tag? ! String {
     let t = s.tag() else return none
+    if not items.fits_in_item_list(t, slotted) {
+        fail "Item stack exceeds the player save depth limit"
+    }
     let Tag.Compound(m) = t else return none
     var out = m.copy()
     if s.count == 1 {
@@ -7593,7 +7645,7 @@ fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<St
         }
         var i = 0
         for one in items {
-            if let t = template_tag(one) {
+            if let t = try template_tag(one, loot.items, true) {
                 var slot = JavaHashMap<String, Tag>()
                 slot.insert(String("slot"), Tag.Int(i))
                 slot.insert(String("item"), t)
@@ -7607,10 +7659,11 @@ fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<St
         for one in items {
             weight = try bundle_insert(loot, mut held, weight, one)
         }
-        return with_held(loot, s, component, held)
+        try set_held(loot, mut s, component, held)
+        return s
     } else if component == "minecraft:charged_projectiles" {
         for one in items {
-            if let t = template_tag(one) {
+            if let t = try template_tag(one, loot.items) {
                 out.push(t)
             }
         }
@@ -7621,18 +7674,15 @@ fn with_contents(loot: Loot, stack: own Stack, component: String, items: List<St
     return s
 }
 
-// `stack` with the stacks `held`, as `tryInsert` left them, its bundle's contents,
-// `toImmutable`.
-fn with_held(loot: Loot, stack: own Stack, component: String, held: List<Stack>) -> Stack {
-    var s = stack
+// Set the bundle's contents only once all the templates fit, `toImmutable`.
+fn set_held(loot: Loot, s: mut Stack, component: String, held: List<Stack>) ! String {
     var out = List<Tag>()
     for one in held {
-        if let t = template_tag(one) {
+        if let t = try template_tag(one, loot.items) {
             out.push(t)
         }
     }
     s.set(loot.items, component, Tag.List(out))
-    return s
 }
 
 // `BundleContents.getWeight` of `s` (CAL-320), in Commons Lang's int `Fraction` (CAL-711): a
@@ -8463,7 +8513,7 @@ impl Loot {
                     break
                 }
                 if let one = Stack.from(t.copy()) {
-                    if let tt = template_tag(one) {
+                    if let tt = try template_tag(one, self.items, true) {
                         var slot = JavaHashMap<String, Tag>()
                         slot.insert(String("slot"), Tag.Int(i))
                         slot.insert(String("item"), tt)
@@ -8475,7 +8525,7 @@ impl Loot {
         } else {
             for t in c.items {
                 if let one = Stack.from(t.copy()) {
-                    if let tt = template_tag(one) {
+                    if let tt = try template_tag(one, self.items) {
                         out.push(tt)
                     }
                 }

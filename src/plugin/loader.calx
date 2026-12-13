@@ -28,14 +28,22 @@ module plugin.loader
 
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_RAW_PACKETS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, FEATURE_PROVIDERS, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
+import plugin.abi_v1.{CALL_KIND_MESSAGE, CALL_KIND_TASK, CtxToken, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.async_io.{IoTape}
+import plugin.carry.{Carried, rebase}
+import plugin.service_host.{LiveInputs, ServiceHost, Snapshot}
+import plugin.services.{Delivery, Firing, Follows, Place, Scheduler, Target}
+import plugin.storage.{Owner, SessionRecord}
+import server.saving.{Save, Saving}
+import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
-import plugin.host.{PermissionSubject}
-import plugin.permissions.{Answer}
-import std.bytes.{put_u32_le, put_u64_le}
+import plugin.host.{PermissionSubject, services_at}
+import plugin.permissions.{Answer, PermissionProvider}
+import std.bytes.{put_u32_le, put_u64_le, u64_le}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
+import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, HostBox, InventoryChange, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects}
-import plugin.abi_v1.{Location}
 import plugin.isolation.{Budget, Fault, Guard, Outcome}
 import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
@@ -52,7 +60,7 @@ import std.fs.{kind as file_kind, list, read_text}
 import std.panic.{Panic, pop_context}
 import std.path.{join}
 import std.plugin.{Stop}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 import std.toml
 
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
@@ -86,6 +94,13 @@ pub struct Settings {
     pub locale: Locale = Locale.En
     /// Plugins `/quarantine` holds, which don't load.
     pub quarantined: List<String> = List<String>()
+    /// The folder the world's folder is in, where `plugins-data/` goes, and whether this is a
+    /// `--replay`, for the plugins' services.
+    pub universe: String = "."
+    pub replays: bool = false
+    pub game_time: i64 = 0
+    /// What a hot restart's old server carried of the services, which they start from.
+    pub carried: Carried? = none
 }
 
 /// Which export a `Runtime` calls.
@@ -182,6 +197,7 @@ pub enum Notice {
     Denied(String, List<String>, List<String>)
     PermissionConflict(String, List<String>)
     InvalidPermissionOverride
+    RestoreFailed(String)
     /// A line a plugin logged: its ID, level and text.
     Log(String, u32, String)
     /// A fault in a plugin's call.
@@ -225,6 +241,84 @@ pub struct Plugin {
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
+}
+
+fn permission_input(player: u64, node: String) -> List<u8> {
+    var input = List<u8>()
+    put_u32_le(mut input, PROVIDER_PERMISSIONS_OP_CHECK)
+    put_u64_le(mut input, player)
+    input.extend(node.to_bytes())
+    return input
+}
+
+// During a synchronous permission query the caller's backend and guard are borrowed.
+// Lend only the selected plugin, never a pointer back into the active PluginHost.
+struct ProviderFrame {
+    plugin: Plugin?
+    bindings: Bindings
+    worlds: List<(u64, String)>
+    faults: List<Fault> = []
+}
+
+struct Voter {
+    at: u64
+}
+
+impl PermissionProvider for Voter {
+    fn answer(mut self, player: u64, uuid: Uuid, node: String) -> Answer {
+        let cell: [u64; 1] = [self.at]
+        var frame = unsafe { cell.as_ptr().cast<*ProviderFrame>().read().to_box() }
+        let vote = frame.value.vote(player, uuid, node)
+        unsafe { _ = frame.into_ptr() }
+        return vote
+    }
+}
+
+impl ProviderFrame {
+    fn vote(mut self, player: u64, uuid: Uuid, node: String) -> Answer {
+        let p = mut self.plugin else return Answer.Default
+        if p.guard.disabled or not p.guard.tick_below_percent(90) { return Answer.Default }
+        var b = self.bindings.copy()
+        var subject = PermissionSubject { player: player, mode: 0, uuid: PluginUuid { most: u64.wrap(uuid.most), least: u64.wrap(uuid.least) }, location: Location {}, dimension: String() }
+        if let online = b.online {
+            for entry in online.value {
+                if entry.info.player != player { continue }
+                let info = entry.info.copy()
+                subject.mode = info.game_mode
+                subject.location = Location { world: info.world, x: info.x, y: info.y, z: info.z, yaw: entry.yaw, pitch: entry.pitch }
+                for (handle, name) in self.worlds {
+                    if handle == info.world { subject.dimension = name.copy() }
+                }
+            }
+        }
+        b.subject = some(subject)
+        b.event = none
+        b.plugin = b.permissions!
+        let input = permission_input(player, node)
+        var services = unsafe { services_at(b.services) }
+        let token = services.value.begin(p.manifest.id, SCOPE_REGION, some(b.region), false, input)
+        unsafe { _ = services.into_ptr() }
+        b.service_ctx = token.raw
+        let claim = AbiHandle.make(HANDLE_PROVIDER, b.plugin, 1)
+        var runtimes = List<dyn Runtime>()
+        let out = invoke(mut p, mut runtimes, b, "permissions.check", Entry.Call, SCOPE_REGION, false, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
+        var resumed = unsafe { services_at(b.services) }
+        let success = out.fault == none and out.status != none and out.code() >= 0
+        if success { _ = resumed.value.end(token) } else { resumed.value.abort(token) }
+        unsafe { _ = resumed.into_ptr() }
+        if let f = out.fault { self.faults.push(f.copy()) }
+        if not success { return Answer.Default }
+        let data = plugin_output(p)
+        return if data.len() == 1 { Answer.of_byte(data[0]) } else { Answer.Default }
+    }
+}
+
+fn plugin_output(p: Plugin) -> List<u8> {
+    return match p.backend {
+        Backend.Native(lib) => lib.output(),
+        Backend.Wasm(_, host) => host.output(),
+        _ => [],
+    }
 }
 
 // A plugin on its way through the checks, before it's loaded.
@@ -512,6 +606,21 @@ pub struct PluginHost {
     runtimes: List<dyn Runtime> = List<dyn Runtime>()
     notices: List<Notice> = List<Notice>()
     deferred: List<Work> = List<Work>()
+    // Data, config, permission nodes, commands, tasks and messages (D50), in a box of their own so
+    // the address each call is handed stays put; none for a host with no plugins to load.
+    services: Box<ServiceHost>? = none
+    services_at: u64 = 0
+    // D50: packet -> global and global -> world can run this tick, region -> region waits.
+    mail: Deque<Delivery> = Deque<Delivery>()
+    // The players whose plugin data is loaded, as of the last tick.
+    present: Map<Uuid, u64> = Map<Uuid, u64>()
+    dimensions: List<(u64, String)> = []
+    due: List<Firing> = []
+    unload_prepared: bool = false
+    // What a hot restart carried that isn't settled yet: the tasks a plugin's load may schedule
+    // again, and the players whose state waits to see whether they're adopted.
+    carried_tasks: Set<u64> = Set<u64>()
+    carried_players: List<Uuid>? = none
 }
 
 impl PluginHost {
@@ -528,7 +637,12 @@ impl PluginHost {
     /// Only successfully loaded plugins contribute packs. Built-in IDs are already
     /// fixed here, but pack-backed registries won't be numbered until selection.
     pub fn before_packs(settings: own Settings) -> PluginHost {
-        return PluginHost.load(settings, [], none, true)
+        var tape = LiveInputs {}
+        return PluginHost.load(settings, [], none, mut tape, true)
+    }
+
+    pub fn before_packs_with_inputs<T: IoTape>(settings: own Settings, tape: mut T) -> PluginHost {
+        return PluginHost.load(settings, [], none, mut tape, true)
     }
 
     pub fn bind_registries(mut self, registries: Shared<Registries>) {
@@ -544,7 +658,8 @@ impl PluginHost {
     }
 
     pub fn boot(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?) -> PluginHost {
-        var host = PluginHost.load(settings, runtimes, vanilla)
+        var tape = LiveInputs {}
+        var host = PluginHost.load(settings, runtimes, vanilla, mut tape)
         host.freeze()
         return host
     }
@@ -562,7 +677,7 @@ impl PluginHost {
         self.bindings.hooks = Shared(hooks.registered)
     }
 
-    fn load(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, before_packs: bool = false) -> PluginHost {
+    fn load<T: IoTape>(settings: own Settings, runtimes: own List<dyn Runtime>, vanilla: Shared<Registries>?, tape: mut T, before_packs: bool = false) -> PluginHost {
         let began = unsafe { Instant.now() }
         var host = PluginHost { settings: settings, plugins: [], runtimes: runtimes, bindings: Bindings.empty(vanilla) }
         host.settings.features |= (1u64 << FEATURE_CORE) | (1u64 << FEATURE_CUSTOM_REGISTRIES) | (1u64 << FEATURE_RAW_PACKETS) | (1u64 << FEATURE_MODDED_CLIENTS) | (1u64 << FEATURE_PROVIDERS)
@@ -626,11 +741,12 @@ impl PluginHost {
                 continue
             }
             var c = candidates[i].copy_out()
-            if host.load_one(mut c, policy) {
+            if host.load_one(mut c, policy, mut tape) {
                 continue
             }
             refused += 1
         }
+        host.drop_carried_unloaded()
         host.select_permissions()
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
@@ -751,7 +867,7 @@ impl PluginHost {
     }
 
     // Step 5 for one candidate: its runtime's load, its guard and its `on_load`. Whether it loaded.
-    fn load_one(mut self, c: mut Candidate, policy: Policy) -> bool {
+    fn load_one<T: IoTape>(mut self, c: mut Candidate, policy: Policy, tape: mut T) -> bool {
         let id = c.manifest.id.copy()
         for d in c.manifest.depends {
             if d.soft {
@@ -844,7 +960,23 @@ impl PluginHost {
             cache_entry: c.cache_entry.copy(),
         }
         self.bindings.plugin = u32.wrap(self.plugins.len())
+        // Only the built-in runtimes receive HostV1. A foreign runtime has its own host
+        // and must not consume records from the server's input stream.
+        let attached = match p.backend {
+            Backend.Native(_) | Backend.Wasm(_, _) => true,
+            _ => false,
+        }
+        if attached {
+            if self.services == none { self.open_services(mut tape) }
+            if let s = mut self.services {
+                if let problem = s.value.add_with_inputs(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted, mut tape) {
+                    self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
+                }
+            }
+        }
+        let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
+        self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
         var ok_load = false
@@ -872,9 +1004,11 @@ impl PluginHost {
             if total / 1000 > SLOW_LOAD_MS {
                 self.notices.push(Notice.Slow(id.copy(), total))
             }
+            self.fold_carried(id)
             self.load_order.push(id.copy())
         } else {
             p.guard.disable()
+            self.drop_services(id)
             match p.backend {
                 Backend.Foreign(r, handle) => {
                     self.runtimes[r].unload(handle)
@@ -923,8 +1057,11 @@ impl PluginHost {
             return Outcome { status: none, fault: none, micros: 0 }
         }
         self.bindings.plugin = u32.wrap(i)
-        let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
-        if out.effects.invalidate { self.bindings.permission_version += 1 }
+        let id = self.plugins[i].manifest.id.copy()
+        let token = self.begin_service_call(id, scope, false, input)
+        var out = self.invoke_call(i, handler, scope, budget, kind, subject, input)
+        self.end_service_call(token, mut out)
+        if out.effects.invalidate { self.permissions_changed() }
         if not out.effects.posts.is_empty() { self.posts.extend(out.effects.posts) }
         for change in out.effects.players {
             self.bindings.project_player(change)
@@ -936,6 +1073,7 @@ impl PluginHost {
         if let f = out.fault {
             if f.disabled {
                 if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
+                self.drop_services(p.manifest.id)
                 p.enabled = false
                 if let Backend.Wasm(_, _) = p.backend {
                     p.backend = Backend.None
@@ -957,6 +1095,41 @@ impl PluginHost {
             self.inventory_changes.push(c.copy())
         }
         if self.bindings.inventories != none { self.bindings.inventories = some(Shared(shown)) }
+    }
+
+    fn invoke_call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+        let winner = self.bindings.permissions
+        if winner == none or winner == some(u32.wrap(i)) or self.services == none {
+            return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        }
+        let owner = usize(winner!)
+        if let Backend.Foreign(_, _) = self.plugins[owner].backend {
+            return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        }
+        var bindings = self.bindings.copy()
+        if scope == SCOPE_NET { bindings.online = bindings.net_players.copy() }
+        let frame = ProviderFrame { plugin: some(self.plugins.remove(owner)), bindings: bindings, worlds: self.dimensions.copy() }
+        var returned = unsafe {
+            let ptr = Box(frame).into_ptr()
+            self.bindings.voter = some(Voter { at: u64(ptr.addr()) })
+            ptr.to_box()
+        }
+        let at = if owner < i { i - 1 } else { i }
+        let out = invoke(mut self.plugins[at], mut self.runtimes, self.bindings, handler, Entry.Call, scope, false, budget, kind, subject, input)
+        self.bindings.voter = none
+        var provider = returned.value.plugin.take()!
+        self.drain_logs(mut provider)
+        for f in returned.value.faults {
+            self.notices.push(Notice.Faulted(f.copy()))
+            if f.disabled {
+                self.drop_permissions()
+                self.drop_services(provider.manifest.id)
+                provider.enabled = false
+                if let Backend.Wasm(_, _) = provider.backend { provider.backend = Backend.None }
+            }
+        }
+        self.plugins.insert(owner, provider)
+        return out
     }
 
     pub fn listens(self, event: u32) -> bool {
@@ -1001,11 +1174,7 @@ impl PluginHost {
 
     /// The output plugin `i`'s last call set.
     pub fn output(self, i: usize) -> List<u8> {
-        return match self.plugins[i].backend {
-            Backend.Native(lib) => lib.output(),
-            Backend.Wasm(_, host) => host.output(),
-            _ => [],
-        }
+        return plugin_output(self.plugins[i])
     }
 
     // Only committed claims compete. Keep the first in dependency load order
@@ -1036,7 +1205,7 @@ impl PluginHost {
             err(_) => self.notices.push(Notice.InvalidPermissionOverride),
         }
         self.bindings.permissions = some(u32.wrap(winner))
-        self.bindings.permission_version += 1
+        self.permissions_changed()
         if claims.len() > 1 {
             var others = List<String>()
             for i in claims {
@@ -1051,7 +1220,12 @@ impl PluginHost {
     fn drop_permissions(mut self) {
         self.permission_conflict = none
         self.bindings.permissions = none
+        self.permissions_changed()
+    }
+
+    fn permissions_changed(mut self) {
         self.bindings.permission_version += 1
+        self.authority_changed()
     }
 
     /// Leave half the tick for on-demand checks and other handlers when polling client trees.
@@ -1064,10 +1238,7 @@ impl PluginHost {
     pub fn command_answer(mut self, subject: PermissionSubject, node: String, polling: bool = false) -> Answer? {
         let owner = self.bindings.permissions else return none
         if not self.permission_budget(polling) { return none }
-        var input = List<u8>()
-        put_u32_le(mut input, PROVIDER_PERMISSIONS_OP_CHECK)
-        put_u64_le(mut input, subject.player)
-        input.extend(node.to_bytes())
+        let input = permission_input(subject.player, node)
         self.bindings.subject = some(subject.copy())
         let claim = AbiHandle.make(HANDLE_PROVIDER, owner, 1)
         let out = self.call(usize(owner), String("permissions.check"), SCOPE_REGION, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
@@ -1139,23 +1310,47 @@ impl PluginHost {
         }
     }
 
-    /// Unloads every plugin, in the reverse of the order they loaded: each one's `on_unload`, then
-    /// its runtime's unload.
-    pub fn shutdown(mut self) {
-        if self.bindings.permissions != none { self.drop_permissions() }
+    // A handoff must save on_unload while it still owns the world. Keep the runtimes and
+    // registrations until takeover, since a failed restart resumes this server.
+    pub fn prepare_unload(mut self) {
+        if self.unload_prepared { return }
+        self.unload_prepared = true
+        if let s = mut self.services { s.value.commit_writes() }
         var at = self.load_order.len()
         while at > 0 {
             at -= 1
             let i = self.find(self.load_order[at].copy()) else continue
             if self.plugins[i].enabled {
                 self.bindings.plugin = u32.wrap(i)
-                let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                let id = self.plugins[i].manifest.id.copy()
+                let token = self.begin_service_call(id, SCOPE_GLOBAL, false, [])
+                var out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, String("on_unload"), Entry.Unload, SCOPE_GLOBAL, false, Budget.Load, 0, 0, [])
+                self.end_service_call(token, mut out)
                 self.posts.extend(out.effects.posts)
                 if let f = out.fault {
                     self.notices.push(Notice.Faulted(f.copy()))
                 }
                 var p = self.plugins.remove(i)
                 self.drain_logs(mut p)
+                self.plugins.insert(i, p)
+            }
+        }
+    }
+
+    pub fn resume_services(mut self) {
+        self.unload_prepared = false
+    }
+
+    pub fn shutdown(mut self) {
+        self.prepare_unload()
+        if self.bindings.permissions != none { self.drop_permissions() }
+        var at = self.load_order.len()
+        while at > 0 {
+            at -= 1
+            let i = self.find(self.load_order[at].copy()) else continue
+            if self.plugins[i].enabled {
+                var p = self.plugins.remove(i)
+                self.drop_services(p.manifest.id)
                 p.enabled = false
                 p.guard.disable()
                 if let Backend.Wasm(_, _) = p.backend {
@@ -1170,6 +1365,423 @@ impl PluginHost {
         }
         self.load_order.clear()
         self.events.clear()
+        if let s = mut self.services { s.value.stop() }
+    }
+
+    // Makes the services the plugins load with, their data beside the world in the folder
+    // `settings.universe`.
+    fn open_services<T: IoTape>(mut self, tape: mut T) {
+        let replay = self.settings.replays or tape.tape_replays()
+        var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {})
+        var clock = List<u8>()
+        if not replay { put_u64_le(mut clock, u64.wrap(unsafe { Timestamp.now() }.unix_ms)) }
+        let stamp = tape.tape_pass(clock)
+        services.clock.begin(self.settings.game_time, if stamp.len() == 8 { i64.wrap(u64_le(stamp, 0)) } else { 0 })
+        // Before any plugin's load, which then reads its sessions as they were.
+        if let carried = self.settings.carried.take() {
+            self.restore_carried(mut services, carried)
+        }
+        unsafe {
+            let p = Box(services).into_ptr()
+            self.services_at = u64(p.addr())
+            self.services = some(p.to_box())
+        }
+    }
+
+    // --- Hot restarts (CAL-909, CAL-1570) ---------------------------------------------------------
+
+    /// What a hot restart carries of the services, once the freeze has run each plugin's
+    /// `on_unload`, or none where there's nothing: the session records, the tasks with what
+    /// regions staged since the barrier settled, and the mail. The services stay as they were,
+    /// for a restart that fails and runs on.
+    pub fn carry_services(mut self) -> Carried? {
+        if not self.has_services() { return none }
+        var routed = List<Delivery>()
+        for d in self.mail { routed.push(d.copy()) }
+        var carried: Carried? = none
+        if let s = mut self.services {
+            s.value.commit_writes()
+            s.value.settle_tasks()
+            let (retained, queued) = s.value.post.carry()
+            carried = some(Carried { elapsed: s.value.task_tick(), sessions: s.value.store.session_records(), tasks: s.value.scheduler.snapshot(), retained: retained, queued: queued, routed: routed })
+        }
+        self.drain_service_logs()
+        let c = carried else return none
+        return if c.is_empty() { none } else { some(c) }
+    }
+
+    // The services as the old server carried them, before any plugin loads. Each part that
+    // doesn't take is left out, and said so.
+    fn restore_carried(mut self, services: mut ServiceHost, carried: own Carried) {
+        var missed = List<String>()
+        if services.store.restore_session_records(carried.sessions) != STATUS_OK {
+            missed.push(String("Carried.sessions"))
+        }
+        var players = List<Uuid>()
+        for r in carried.sessions {
+            if let Owner.Player(id) = r.owner {
+                if not players.contains(id) { players.push(id) }
+            }
+        }
+        if let saved = carried.tasks {
+            var moved = saved.copy()
+            moved.tasks = []
+            let now = services.task_tick()
+            for (id, t) in saved.tasks {
+                var task = t.copy()
+                task.due = rebase(t.due, carried.elapsed, now)
+                moved.tasks.push((id, task))
+            }
+            match Scheduler.restore(moved) {
+                some(s) => {
+                    services.scheduler = s
+                    for (id, t) in saved.tasks {
+                        self.carried_tasks.insert(id)
+                        if let Follows.Player(p) = t.follows {
+                            if not players.contains(p) { players.push(p) }
+                        }
+                    }
+                },
+                none => missed.push(String("Carried.tasks")),
+            }
+        }
+        if not services.post.restore(carried.retained) {
+            missed.push(String("Carried.retained"))
+        }
+        for (from, m) in carried.queued {
+            services.post.send(from, m.copy())
+        }
+        for d in carried.routed {
+            self.mail.push_last(d.copy())
+        }
+        self.carried_players = some(players)
+        if not missed.is_empty() {
+            self.notices.push(Notice.RestoreFailed(missed.join(", ")))
+        }
+    }
+
+    // `id` loaded again in a hot restart's new process: a task its load scheduled again keeps the
+    // carried one's due tick instead of running beside it.
+    fn fold_carried(mut self, id: String) {
+        if self.carried_tasks.is_empty() { return }
+        var left = self.carried_tasks.copy()
+        if let s = mut self.services {
+            s.value.scheduler.fold_reloaded(id, mut left)
+        }
+        self.carried_tasks = left
+    }
+
+    // What was carried for a plugin that didn't load in this process goes, as its unload drops it.
+    fn drop_carried_unloaded(mut self) {
+        if self.carried_players == none { return }
+        self.carried_tasks.clear()
+        var gone = List<String>()
+        let loaded = self.load_order.copy()
+        if let s = mut self.services {
+            var kept = List<SessionRecord>()
+            let records = s.value.store.session_records()
+            for r in records {
+                if loaded.contains(r.plugin) {
+                    kept.push(r.copy())
+                } else if not gone.contains(r.plugin) {
+                    gone.push(r.plugin.copy())
+                }
+            }
+            if kept.len() != records.len() {
+                _ = s.value.store.restore_session_records(kept)
+            }
+            if let snapshot = s.value.scheduler.snapshot() {
+                for (_, t) in snapshot.tasks {
+                    if not loaded.contains(t.plugin) and not gone.contains(t.plugin) { gone.push(t.plugin.copy()) }
+                }
+            }
+            let (retained, queued) = s.value.post.carry()
+            for (_, m) in retained.kept {
+                for p in [m.plugin.copy(), m.from_plugin.copy()] {
+                    if not loaded.contains(p) and not gone.contains(p) { gone.push(p.copy()) }
+                }
+            }
+            for (_, m) in queued {
+                for p in [m.plugin.copy(), m.from_plugin.copy()] {
+                    if not loaded.contains(p) and not gone.contains(p) { gone.push(p.copy()) }
+                }
+            }
+            for p in gone {
+                s.value.scheduler.drop_plugin(p)
+                s.value.post.drop_plugin(p)
+            }
+        }
+        for _ in 0..self.mail.len() {
+            let d = self.mail.pop_first()!
+            if loaded.contains(d.message.plugin) and loaded.contains(d.message.from_plugin) { self.mail.push_last(d) }
+        }
+    }
+
+    /// Once a hot restart's new process has taken its players over: what was carried for a player
+    /// who isn't among `present`, such as one the restart couldn't keep connected, goes, as it
+    /// would have as they left.
+    pub fn settle_carried(mut self, present: List<Uuid>) {
+        let carried = self.carried_players.take() else return
+        self.carried_tasks.clear()
+        if let s = mut self.services {
+            for id in carried {
+                if not present.contains(id) {
+                    s.value.left(Owner.Player(id))
+                }
+            }
+        }
+    }
+
+    // Starts a call of plugin `id` in `scope` with the services: its token there, which the
+    // call's bindings carry, or none without services.
+    fn begin_service_call(mut self, id: String, scope: u32, load: bool, input: List<u8>) -> CtxToken? {
+        let region: u32? = if scope == SCOPE_REGION { some(self.bindings.region) } else { none }
+        var token: CtxToken? = none
+        if let s = mut self.services {
+            token = some(s.value.begin(id, scope, region, load, input))
+        }
+        let t = token else return none
+        self.bindings.services = self.services_at
+        self.bindings.service_ctx = t.raw
+        return token
+    }
+
+    // Ends the call begun as `token`: a successful one's load result and exports kept, and its
+    // command replies handed back in `out`'s effects.
+    fn end_service_call(mut self, token: CtxToken?, out: mut Outcome) {
+        self.bindings.services = 0
+        self.bindings.service_ctx = 0
+        let t = token else return
+        let succeeded = out.fault == none and out.status != none and out.code() >= 0
+        if let s = mut self.services {
+            if not succeeded {
+                s.value.abort(t)
+            } else if let call = s.value.end(t) {
+                out.effects.replies = call.replies.copy()
+            }
+        }
+        self.drain_service_logs()
+    }
+
+    // The lines the services logged for plugins, as notices.
+    fn drain_service_logs(mut self) {
+        var lines = List<(String, u32, String)>()
+        if let s = mut self.services {
+            lines = s.value.logs.copy()
+            s.value.logs.clear()
+        }
+        for (id, level, text) in lines {
+            self.notices.push(Notice.Log(id.copy(), level, text.copy()))
+        }
+    }
+
+    // Drops what the services keep of plugin `id` as it's disabled or unloads: its commands, nodes,
+    // tasks and mail. Its saved data stays.
+    fn drop_services(mut self, id: String) {
+        if let s = mut self.services {
+            s.value.remove_plugin(id)
+        }
+    }
+
+    /// Starts the plugins' random streams from the world's `seed`, once the server knows it.
+    pub fn reseed_services(mut self, seed: i64) {
+        if let s = mut self.services {
+            s.value.reseed(seed)
+        }
+    }
+
+    pub fn has_services(self) -> bool {
+        return self.services != none and not self.load_order.is_empty()
+    }
+
+    pub fn regional_mail(self) -> bool {
+        for d in self.mail {
+            if d.to != Place.Global { return true }
+        }
+        return false
+    }
+
+    pub fn world_callbacks(self) -> bool {
+        if not self.due.is_empty() { return true }
+        for d in self.mail {
+            if d.from == none and d.to != Place.Global { return true }
+        }
+        if let s = self.services { return s.value.post.waiting() != 0 }
+        return false
+    }
+
+    pub fn service_clock(mut self, game_time: i64, now_ms: i64) {
+        if let s = mut self.services { s.value.clock.begin(game_time, now_ms) }
+    }
+
+    pub fn start_service_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
+        if let s = mut self.services { s.value.start_tick(elapsed, game_time, now_ms) }
+    }
+
+    pub fn authority_changed(mut self) {
+        if let s = mut self.services { s.value.permissions.changed() }
+    }
+
+    // Session identity includes the handle: a reconnect between snapshots still ends the old session.
+    pub fn publish_services<T: IoTape>(mut self, world: Snapshot, tape: mut T) {
+        if not self.has_services() { return }
+        var now = Map<Uuid, u64>()
+        for (handle, id, _) in world.players { now.insert(id, handle) }
+        var left = List<Uuid>()
+        for (id, handle) in self.present {
+            if now.get(id) != some(handle) { left.push(id) }
+        }
+        var came = List<Uuid>()
+        for (handle, id, _) in world.players {
+            if self.present.get(id) != some(handle) { came.push(id) }
+        }
+        self.present = now
+        var problems = List<String>()
+        if let s = mut self.services {
+            s.value.set_world(world.copy())
+            if self.dimensions != world.worlds {
+                self.dimensions = world.worlds.copy()
+                for (_, name) in world.worlds {
+                    problems.extend(s.value.joined_with_inputs(Owner.World(name.copy()), mut tape))
+                }
+            }
+            for id in left {
+                s.value.left(Owner.Player(id))
+            }
+            for id in came {
+                problems.extend(s.value.joined_with_inputs(Owner.Player(id), mut tape))
+            }
+        }
+        for p in problems {
+            self.notices.push(Notice.Log(String("calcite"), LOG_LEVEL_WARN, p.copy()))
+        }
+    }
+
+    fn bind_target(mut self, id: Uuid) -> bool {
+        let raw = self.present.get(id) else return false
+        let directory = self.bindings.online.copy() else return true
+        for p in directory.value {
+            if p.info.player == raw {
+                self.bindings.region = p.region
+                self.bindings.region_world = p.info.world
+                return true
+            }
+        }
+        return false
+    }
+
+    fn deliver(mut self, d: own Delivery) {
+        let i = self.find(d.message.plugin) else return
+        if not self.plugins[i].enabled { return }
+        let scope = match d.message.target {
+            Target.Global => SCOPE_GLOBAL,
+            Target.Player(id) => {
+                if not self.bind_target(id) {
+                    if let s = mut self.services { s.value.post.offline(d) }
+                    return
+                }
+                SCOPE_REGION
+            },
+            _ => return,
+        }
+        _ = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
+        self.bindings.region = 0
+        self.bindings.region_world = 0
+    }
+
+    fn fire(mut self, f: Firing) {
+        let i = self.find(f.plugin) else return
+        let scope = match f.follows {
+            Follows.Global => SCOPE_GLOBAL,
+            Follows.Player(id) => {
+                if not self.bind_target(id) { return }
+                SCOPE_REGION
+            },
+            _ => return,
+        }
+        _ = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures)
+        self.bindings.region = 0
+        self.bindings.region_world = 0
+    }
+
+    fn route_mail(mut self, world: Snapshot) {
+        if let s = mut self.services {
+            for d in s.value.post.deliver(world) { self.mail.push_last(d.copy()) }
+        }
+    }
+
+    // Only drain the batch for this phase, never the sends made by a handler itself.
+    pub fn packet_services(mut self) {
+        for _ in 0..self.mail.len() {
+            let d = self.mail.pop_first()!
+            if d.to == Place.Global { self.mail.push_last(d) } else { self.deliver(d) }
+        }
+    }
+
+    pub fn global_services(mut self, elapsed: i64, game_time: i64, now_ms: i64, world: Snapshot) {
+        var firings = List<Firing>()
+        if let s = mut self.services {
+            firings = s.value.tick(elapsed, now_ms, some(game_time))
+        }
+        self.route_mail(world)
+        for _ in 0..self.mail.len() {
+            let d = self.mail.pop_first()!
+            if d.to == Place.Global { self.deliver(d) } else { self.mail.push_last(d) }
+        }
+        for f in firings {
+            if f.follows == Follows.Global { self.fire(f) } else { self.due.push(f.copy()) }
+        }
+    }
+
+    pub fn world_services(mut self, world: Snapshot) {
+        self.route_mail(world)
+        for _ in 0..self.mail.len() {
+            let d = self.mail.pop_first()!
+            if d.from == none and d.to != Place.Global { self.deliver(d) } else { self.mail.push_last(d) }
+        }
+        let tasks = self.due.copy()
+        self.due.clear()
+        for f in tasks { self.fire(f) }
+    }
+
+    pub fn begin_services(mut self, tick: i64, now_ms: i64, world: Snapshot) {
+        if not self.has_services() { return }
+        var tape = LiveInputs {}
+        self.start_service_tick(tick, tick, now_ms)
+        self.publish_services(world, mut tape)
+        self.packet_services()
+        self.global_services(tick, tick, now_ms, world)
+        self.world_services(world)
+    }
+
+    /// The barrier that ends a tick (D50): each region's data writes applied, reloaded configs
+    /// made current, and the plugins' messages routed to where `world` finds their targets, to be
+    /// delivered as the next tick starts.
+    pub fn barrier_services(mut self, world: Snapshot) {
+        var got = List<Delivery>()
+        if let s = mut self.services {
+            s.value.set_world(world.copy())
+            got = s.value.barrier(world)
+        }
+        for d in got { self.mail.push_last(d.copy()) }
+        self.drain_service_logs()
+    }
+
+    /// A logical save boundary, including in a replay without a file writer.
+    /// Only settle data here, not the barrier's tasks, mail or config reloads.
+    pub fn settle_service_writes(mut self) {
+        if let s = mut self.services { s.value.commit_writes() }
+    }
+
+    /// Hands the plugins' changed data files to `saving`, as the world saves.
+    pub fn flush_services(mut self, saving: mut Saving) {
+        if let s = mut self.services {
+            s.value.flush(mut saving)
+        }
+    }
+
+    pub fn journal_services(mut self, saves: mut List<Save>) {
+        if let s = mut self.services { s.value.journal(mut saves) }
     }
 
     /// Whether there are notices to take.
