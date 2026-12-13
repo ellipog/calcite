@@ -5,7 +5,9 @@ description: 在插件宿主中提交读取请求并回放结果。
 
 # 异步读取文件
 
-SDK 和 `ServiceHost` 支持异步读取。实际服务器的主循环尚未收集这些结果，也不会调用 `@io`，因此仅开启 `record-inputs` 无法运行此示例。
+每个游戏刻开始时，服务器会收集已完成的操作，并在 `tick_start` 之前按句柄顺序调用 `@io`。开启 `record-inputs` 即可在回放时重现这些结果。
+
+区域回调跟随发起请求的玩家会话。玩家离线后，回调仍会收到结果，但不能再访问该区域内的玩家。
 
 在 `plugin.toml` 中用 `capabilities = ["files"]` 申请 ABI 要求的 `files`（`CAP_FILES`）权限。将 `hello` 写入 `plugins/notes/files/note.txt`。路径相对于 `plugins/<id>/files/`，读取时无需发送数据，因此传入 `[]`。
 

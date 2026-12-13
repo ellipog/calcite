@@ -999,6 +999,7 @@ struct Op {
     socket: bool
     last: List<u8>?
     start_failure: List<u8>? = none
+    player: u64? = none
     cancel: Sender<bool>? = none
     submitted: u64 = 0
     // Whether it's ended: a one-off with its result, or a socket closed.
@@ -1008,6 +1009,8 @@ struct Op {
 /// A completion to hand to a plugin: the plugin, the operation's handle, its callback, and its
 /// result for `async_result`.
 pub struct Completion {
+    /// Regional requests follow their initiating session, not a reusable layout ID.
+    pub player: u64? = none
     pub plugin: String
     pub op: u64
     pub callback: u32
@@ -1024,8 +1027,12 @@ enum Ask {
     Cancel(String, u64)
 }
 
-/// What a region's tick asked of async I/O, started at the barrier in region order.
+/// Requests staged by a guarded call or waiting for a region's barrier.
 pub struct IoQueue {
+    player: u64 = 0
+    global: bool = false
+    prior: usize = 0
+    origins: List<(u64, u64)> = []
     slot: u32
     count: u32
     asks: List<Ask>
@@ -1038,17 +1045,65 @@ impl IoQueue {
         return IoQueue { slot: region, count: 0, asks: [], queued: Map<String, usize>() }
     }
 
+    pub fn global_call() -> IoQueue {
+        var q = IoQueue.new(0)
+        q.global = true
+        return q
+    }
+
+    // Global operations are visible to their caller before the driver sees them.
+    pub fn staged_status(self, handle: u64, otherwise: i32, sending: bool = false) -> i32 {
+        if not self.global { return otherwise }
+        var status = otherwise
+        for ask in self.asks {
+            let other = if sending { STATUS_BAD_HANDLE } else { STATUS_PENDING }
+            let (h, code) = match ask {
+                Ask.Cancel(_, h) => (h, STATUS_STALE_HANDLE),
+                Ask.Socket(h, _, _, _, _) => (h, STATUS_PENDING),
+                Ask.Http(h, _, _, _) => (h, other),
+                Ask.File(h, _, _, _, _, _) => (h, other),
+                Ask.Sql(h, _, _, _, _) => (h, other),
+                Ask.Send(_, _, _) => continue,
+            }
+            if h == handle { status = code }
+        }
+        return status
+    }
+
+    // Reserve handles immediately, even for a call that later faults. Nested calls
+    // can stage their own requests between two submissions by the outer call.
+    pub fn resume(mut self, parent: IoQueue, plugin: String, player: u64) {
+        self.count = parent.count
+        self.prior = parent.queued_of(plugin)
+        self.player = player
+    }
+
+    pub fn reserve(mut self, staged: IoQueue) {
+        self.count = staged.count
+    }
+
+    pub fn commit(mut self, staged: own IoQueue) {
+        for (plugin, n) in staged.queued {
+            let total = self.queued_of(plugin) + n
+            self.queued.insert(plugin.copy(), total)
+        }
+        self.origins.extend(staged.origins)
+        self.asks.extend(staged.asks)
+    }
+
     // The full region ID is the index. Reserve the last generation for global calls.
     fn mint(mut self) -> u64? {
         if self.count == 0xfffffe {
             return none
         }
         self.count += 1
-        return some(AbiHandle.make(HANDLE_ASYNC_OP, self.slot, self.count).raw)
+        let h = AbiHandle.make(HANDLE_ASYNC_OP, self.slot, self.count).raw
+        self.origins.push((h, self.player))
+        return some(h)
     }
 
     fn queued_of(self, plugin: String) -> usize {
-        return self.queued.get(plugin) ?? 0
+        return self.prior + (self.queued.get(plugin) ?? 0)
     }
 
     /// Forget requests and quota, but never reuse handles across a reload.
@@ -1065,7 +1120,7 @@ impl IoQueue {
     }
 
     fn note(mut self, plugin: String) {
-        let n = self.queued_of(plugin) + 1
+        let n = (self.queued.get(plugin) ?? 0) + 1
         self.queued.insert(plugin.copy(), n)
     }
 }
@@ -1132,6 +1187,11 @@ impl AsyncIo {
         }
     }
 
+    fn reserve_handle(mut self, q: mut IoQueue) -> u64? {
+        if q.global { return self.mint() }
+        return q.mint()
+    }
+
     /// `async_http` from the global phase, or into `queue` from a region's: the operation's handle,
     /// or why not.
     pub fn http(mut self, queue: mut IoQueue?, plugin: String, nbt: List<u8>, callback: u32) -> (i32, u64) {
@@ -1147,7 +1207,7 @@ impl AsyncIo {
             return (STATUS_DENIED, 0)
         }
         if let q = mut queue {
-            let h = q.mint() else return (STATUS_DENIED, 0)
+            let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
             q.note(plugin)
             q.asks.push(Ask.Http(h, plugin.copy(), callback, ask))
             return (STATUS_OK, h)
@@ -1173,7 +1233,7 @@ impl AsyncIo {
             return (STATUS_DENIED, 0)
         }
         if let q = mut queue {
-            let h = q.mint() else return (STATUS_DENIED, 0)
+            let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
             q.note(plugin)
             q.asks.push(Ask.File(h, plugin.copy(), callback, op, rel.copy(), data.copy()))
             return (STATUS_OK, h)
@@ -1218,7 +1278,7 @@ impl AsyncIo {
             return (STATUS_DENIED, 0)
         }
         if let q = mut queue {
-            let h = q.mint() else return (STATUS_DENIED, 0)
+            let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
             q.note(plugin)
             q.asks.push(Ask.Sql(h, plugin.copy(), callback, statement.copy(), values))
             return (STATUS_OK, h)
@@ -1250,7 +1310,7 @@ impl AsyncIo {
             return (STATUS_DENIED, 0)
         }
         if let q = mut queue {
-            let h = q.mint() else return (STATUS_DENIED, 0)
+            let h = self.reserve_handle(mut q) else return (STATUS_DENIED, 0)
             q.note(plugin)
             q.asks.push(Ask.Socket(h, plugin.copy(), callback, kind_of, address.copy()))
             return (STATUS_OK, h)
@@ -1261,7 +1321,7 @@ impl AsyncIo {
     }
 
     // The status of `plugin`'s operation `handle`: ok, or why it's no handle of its.
-    fn owned(self, plugin: String, handle: u64) -> i32 {
+    pub fn owned(self, plugin: String, handle: u64) -> i32 {
         let given = AbiHandle { raw: handle }
         if not given.is(HANDLE_ASYNC_OP) {
             return STATUS_BAD_HANDLE
@@ -1275,7 +1335,12 @@ impl AsyncIo {
         let status = self.owned(plugin, handle)
         if let q = mut queue {
             // One a region started this tick isn't in the table till the barrier.
-            if status != STATUS_OK and status != STATUS_STALE_HANDLE {
+            if q.global {
+                let current = q.staged_status(handle, status, true)
+                if current == STATUS_OK {
+                    if not self.ops[handle].socket or self.ops[handle].ended { return STATUS_BAD_HANDLE }
+                } else if current != STATUS_PENDING { return current }
+            } else if status != STATUS_OK and status != STATUS_STALE_HANDLE {
                 return status
             }
             q.asks.push(Ask.Send(plugin.copy(), handle, data.copy()))
@@ -1309,7 +1374,10 @@ impl AsyncIo {
     pub fn cancel(mut self, queue: mut IoQueue?, plugin: String, handle: u64) -> i32 {
         let status = self.owned(plugin, handle)
         if let q = mut queue {
-            if status != STATUS_OK and status != STATUS_STALE_HANDLE {
+            if q.global {
+                let current = q.staged_status(handle, status)
+                if current != STATUS_OK and current != STATUS_PENDING { return current }
+            } else if status != STATUS_OK and status != STATUS_STALE_HANDLE {
                 return status
             }
             q.asks.push(Ask.Cancel(plugin.copy(), handle))
@@ -1436,6 +1504,10 @@ impl AsyncIo {
                 Ask.Cancel(plugin, h) => _ = self.cancel(mut direct, plugin, h),
             }
         }
+        for (h, player) in queue.origins {
+            if self.ops.contains(h) { self.ops[h].player = some(player) }
+        }
+        queue.origins.clear()
     }
 
     fn add(mut self, h: u64, plugin: String, callback: u32, socket: bool) {
@@ -1573,7 +1645,7 @@ impl AsyncIo {
             if ends or not self.ops[h].socket {
                 self.finished.push(h)
             }
-            out.push(Completion { plugin: self.ops[h].plugin.copy(), op: h, callback: self.ops[h].callback, result: result })
+            out.push(Completion { plugin: self.ops[h].plugin.copy(), player: self.ops[h].player, op: h, callback: self.ops[h].callback, result: result })
         }
         return out
     }
