@@ -173,13 +173,20 @@ impl Pending {
     }
 }
 
+// A later local write or removal shadows the command only in its own region.
+// The next accepted command write starts with no such overrides.
+struct SavedCommand {
+    region: u32
+    newer_local: Set<u32> = Set<u32>()
+}
+
 /// Session records follow the bound handle. Player commands run in packet order, so
 /// their sender's own saved records also follow them between commands, by UUID even
 /// across a reconnect. Only the latest copy of each follows them to the barrier.
 pub struct RegionalWrites {
     regions: SortedMap<u32, Pending> = SortedMap<u32, Pending>()
     sessions: Map<String, (u64, u32)> = Map<String, (u64, u32)>()
-    saved_commands: Map<String, u32> = Map<String, u32>()
+    saved_commands: Map<String, SavedCommand> = Map<String, SavedCommand>()
 }
 
 impl RegionalWrites {
@@ -200,13 +207,17 @@ impl RegionalWrites {
                 }
                 if let raw = bound { self.sessions.insert(k.copy(), (raw, region)) }
             } else if command and bound != none {
-                if let old = self.saved_commands.get(k) {
-                    if old != region { _ = self.regions[old].changes.remove(k) }
+                if let old = self.saved_commands.remove(k) {
+                    if old.region != region { _ = self.regions[old.region].changes.remove(k) }
                 }
-                self.saved_commands.insert(k.copy(), region)
-            } else if self.saved_commands.get(k) == some(region) {
-                // A local overwrite must not become visible to a command elsewhere.
-                _ = self.saved_commands.remove(k)
+                self.saved_commands.insert(k.copy(), SavedCommand { region: region })
+            } else if self.saved_commands.contains(k) {
+                if self.saved_commands[k].region == region {
+                    // The command's own copy has been replaced. Never forward its replacement.
+                    _ = self.saved_commands.remove(k)
+                } else {
+                    self.saved_commands[k].newer_local.insert(region)
+                }
             }
             self.regions[region].changes.insert(k.copy(), change.copy())
         }
@@ -219,7 +230,9 @@ impl RegionalWrites {
                 if some(raw) == player { source = r }
             }
         } else if lifetime == LIFETIME_SAVED and command and player != none {
-            source = self.saved_commands.get(record_key(plugin, owner, lifetime, name)) ?? region
+            if let saved = self.saved_commands.find(record_key(plugin, owner, lifetime, name)) {
+                if not saved.newer_local.contains(region) { source = saved.region }
+            }
         }
         let pending = self.regions.find(source) else return none
         return pending.lookup(plugin, owner, lifetime, name)
