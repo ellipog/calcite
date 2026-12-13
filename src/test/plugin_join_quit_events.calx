@@ -22,8 +22,8 @@ import world.modes.{GameType}
 import world.pos.{BlockPos}
 
 const GREETER: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
-import calcite.attrs.{on, plugin}
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
@@ -31,6 +31,9 @@ import std.nbt.{Tag}
 pub struct Greeter {
     join: Join
     quit: Quit
+    joined: Joined
+    left: Left
+    tick: Tick
 }
 
 @on("player_join")
@@ -43,12 +46,51 @@ pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
     try say(ctx, e, "waved goodbye")
 }
 
+@on("player_join", priority: Priority.Observe)
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    try observe(ctx, e, "join")
+}
+
+@on("player_quit", priority: Priority.Observe)
+pub fn left(ctx: RegionCtx, e: Event) ! AbiError {
+    try observe(ctx, e, "quit")
+}
+
+@on("tick_start")
+pub fn tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    if let ok(p) = ctx.player_by_name("ClosedBig") {
+        if try ctx.player_online(p) { try ctx.log(LOG_LEVEL_INFO, "closing player in tick") }
+    }
+}
+
+fn observe(ctx: RegionCtx, e: Event, kind: str) ! AbiError {
+    let player = e.player("player") else return
+    let name = try ctx.player_name(player)
+    if not name.ends_with("Big") { return }
+    _ = try ctx.player_entity(player)
+    if (try ctx.player_by_name(name)).raw != player.raw { fail AbiError { code: -1 } }
+    if name == "ClosedBig" {
+        if let ok = ctx.player_send(player, to_bytes(Tag.String("gone")), false) { fail AbiError { code: -1 } }
+    }
+    var text = String("-")
+    if let m = e.fields.find(String("message")) {
+        let Tag.String(s) = m else fail AbiError { code: -1 }
+        text = s.copy()
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{kind} {name}: {text}")
+}
+
 // Names starting with A come and go without a word. The others get the plugin's message.
 fn say(ctx: RegionCtx, e: Event, what: str) ! AbiError {
     let player = e.player("player") else return
     let name = try ctx.player_name(player)
-    if what == "arrived" { try ctx.log(LOG_LEVEL_INFO, name.copy()) }
-    if what != "arrived" and not e.fields.contains(String("message")) {
+    if name.ends_with("Big") {
+        if e.fields.contains(String("message")) { fail AbiError { code: -1 } }
+        try ctx.log(LOG_LEVEL_INFO, "{name} {what}")
+        if name == "PatBig" { return }
+    } else if what == "arrived" {
+        try ctx.log(LOG_LEVEL_INFO, name.copy())
+    } else if not e.fields.contains(String("message")) {
         try ctx.log(LOG_LEVEL_INFO, "no message for {name}")
         if name == "Pat" { return }
     }
@@ -389,6 +431,46 @@ fn quit_fault(dir: String) {
     }
 }
 
+// The team already exists when configuration finishes. One 65536-byte string
+// closes the connection in send_scoreboard; 16 shorter ones write successfully
+// but the decorated name exceeds the plugin decoder's allocation quota.
+fn oversized(rig: mut Rig, size: usize, count: usize) {
+    var parts = List<String>()
+    let part = "x".repeat(size)
+    for _ in 0usize..count { parts.push("\"{part}\"") }
+    rig.console("team add large")
+    rig.console("team modify large prefix [{parts.join(",")}]")
+    let changed = if count == 1 { "ClosedBig" } else { "BenBig" }
+    for name in [changed, "AlexBig", "PatBig"] {
+        rig.console("team join large {name}")
+        let client = rig.configure(String(name))
+        _ = rig.server.take_logs()
+        _ = notices(mut rig)
+        rig.finish_join(client)
+        if count == 1 {
+            rig.tick_n(3)
+            assert(rig.clients[client].closed, "unwritable scoreboard did not disconnect {name}")
+        } else {
+            assert(not rig.clients[client].closed, "writable scoreboard disconnected {name}")
+            closed(mut rig, client)
+        }
+        let messages = system_chats(rig.server.take_logs())
+        let lines = notices(mut rig)
+        let join = if name == changed { "{name} arrived" } else { String("-") }
+        let quit = if name == changed { "{name} waved goodbye" } else { String("-") }
+        assert(lines == ["{name} arrived", "join {name}: {join}", "{name} waved goodbye", "quit {name}: {quit}"], "{count} parts, {name}: {lines}")
+        if name == "PatBig" {
+            let prefix = part.repeat(count)
+            assert(messages == ["{prefix}{name} joined the game", "{prefix}{name} left the game"])
+        } else if name == "AlexBig" {
+            assert(messages.is_empty())
+        } else {
+            assert(messages == [join, quit])
+        }
+    }
+    rig.console("team remove large")
+}
+
 fn exercise(dir: String) {
     var rig = live_server(dir.copy(), ["greeter"])
     let late = rig.server.driver.take()!.host
@@ -446,6 +528,8 @@ fn exercise(dir: String) {
         assert(read_compressed("{folder}/{id}.dat", mut acc)!.contains("Inventory"))
     }
     rig.console("team remove huge")
+    oversized(mut rig, 65536, 1)
+    oversized(mut rig, 65514, 16)
     // Move the greeter before halt unloads it and clears its subscriptions.
     let greeter = rig.server.driver.take()!.host
     stopped(mut rig)

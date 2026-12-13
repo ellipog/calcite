@@ -66,7 +66,7 @@ import plugin.loader.{EventOutcome}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{CAPS_GRANTED, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
-import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects}
+import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{entry_handle}
 import world.effects.{INVISIBILITY}
@@ -779,11 +779,11 @@ fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, messag
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("player"), Tag.Long(i64.wrap(player.info.player)))
     if let m = message { fields.insert(String("message"), m.to_nbt()) }
-    var input = List<u8>()
-    // A team decoration can exceed NBT's string limit. Keep the original for
-    // system_chat's fallback, but still let handlers replace or suppress it.
-    if let err(_) = Tag.Compound(fields).write_any(mut input) {
-        input = player_event("player", i64.wrap(player.info.player))
+    // A team decoration can be too large to write or to read back. Keep the
+    // original for system_chat, but still let handlers replace or suppress it.
+    let input = match frame_event(fields) {
+        ok(bytes) => bytes,
+        err(_) => player_event("player", i64.wrap(player.info.player)),
     }
     host.bindings.region_player = player.info.player
     host.bindings.region = player.region
@@ -18597,13 +18597,31 @@ impl Network {
         return d.host.listens(event)
     }
 
+    // A scoreboard send can close a connection without aborting placement.
+    // Only its pending announcement gets a directory containing this session.
+    fn closing_join(mut self, con: mut Connection) {
+        if con.player.join_sent { return }
+        let message = con.player.join_message.take() else return
+        con.player.join_sent = true
+        let (said, _) = self.closing_message(mut con, EVENT_PLAYER_JOIN, message)
+        if con.player.join_silent { return }
+        if let m = said { self.broadcast_system(m, Look.Quiet, some(con.player.joined)) }
+    }
+
+    fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
+        let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, message)
+        // A previous disconnect's snapshot predates any transfer to a survivor.
+        if changed { journal_fresh = false }
+        return said
+    }
+
     // A closing player still belongs to their region for this callback. Keep the
     // tick's frozen net directory and any outstanding join notifications intact.
-    fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
-        if not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
+    fn closing_message(mut self, con: mut Connection, event: u32, message: own Component) -> (Component?, bool) {
+        if not self.plugins_listen(event) { return (some(message), false) }
         let view = self.plugin_snapshot()
         let lent = self.lend_player(con)
-        if not lent { return some(message) }
+        if not lent { return (some(message), false) }
         let mine = con.conn.slot()
         let leaving = plugin_player(con)
         let id = player_id(con)
@@ -18617,6 +18635,7 @@ impl Network {
         self.bind_player_inventories(directory.value, some(leaving))
         var said = some(message)
         var pending = List<(usize, PlayerChange)>()
+        var changed = false
         if let d = mut self.driver {
             d.host.bindings.worlds = self.world.dims.len()
             d.host.bindings.owners = snapshot
@@ -18624,7 +18643,7 @@ impl Network {
             d.host.bindings.online = some(directory.copy())
             for player in directory.value {
                 if player.info.player != leaving { continue }
-                said = player_message(mut d.host, EVENT_PLAYER_QUIT, player, said.take())
+                said = player_message(mut d.host, event, player, said.take())
                 break
             }
             d.host.bindings.inventories = none
@@ -18634,13 +18653,19 @@ impl Network {
             d.host.bindings.worlds = 0
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
-            let writes = d.host.finish_quit(view, id, leaving)
-            // A previous disconnect's snapshot predates any transfer to a survivor.
-            if writes or not pending.is_empty() or not d.host.inventory_changes.is_empty() { journal_fresh = false }
+        }
+        if event == EVENT_PLAYER_QUIT {
+            if let d = mut self.driver {
+                let writes = d.host.finish_quit(view, id, leaving)
+                changed = writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
+            }
+        } else {
+            // Hide the handle again, retaining its records until the actual quit.
+            self.publish_plugin_services(view)
         }
         self.apply_player_changes(pending, slots, some(leaving))
         self.take_lent(mut con, lent)
-        return said
+        return (said, changed)
     }
 
     fn bind_player_inventories(mut self, directory: List<OnlinePlayer>, leaving: u64? = none) {
@@ -83947,6 +83972,7 @@ impl Network {
                 self.connections[slot] = some(con)
                 self.player_callbacks(PluginPhase.Join)
                 con = self.connections[slot].take()!
+                if con.closing or con.gone { self.closing_join(mut con) }
                 self.warn_permission_conflict(mut con)
                 con.held = false
                 open = self.decode(mut con, now)
