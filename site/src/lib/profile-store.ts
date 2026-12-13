@@ -281,11 +281,11 @@ export async function getProfile(
  *  profile comes back with its data; a private one is only `private`, so no preview can show it. */
 export async function peekProfile(
 	id: string,
-): Promise<{ status: 'ok'; profile: CalciteProfile } | { status: 'private' } | { status: 'missing' } | { status: 'expired'; reason: 'closed' | 'expired' }> {
+): Promise<{ status: 'ok'; profile: CalciteProfile } | { status: 'private' } | { status: 'missing' } | { status: 'expired' }> {
 	const meta = await readMeta(id);
 	if (!meta) return { status: 'missing' };
 	const now = Date.now();
-	if (isExpired(meta, now)) return { status: 'expired', reason: expiryReason(meta, now) };
+	if (isExpired(meta, now)) return { status: 'expired' };
 	if (meta.mode !== 'shared') return { status: 'private' };
 	const profile = await readProfileData(id);
 	if (!profile) return { status: 'missing' };

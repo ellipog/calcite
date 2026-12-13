@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -121,4 +121,10 @@ async function peekWithoutClaiming(dir: string) {
 	assert.equal(opened.status, 'ok');
 	assert.ok(opened.status === 'ok' && opened.grantedEditToken);
 	assert.equal((await store.peekProfile('nothing-here-at-all')).status, 'missing');
+	// An expired one is only that, and peeking leaves its files for the sweep.
+	const metaFile = join(dir, `${shared.id}.meta.json`);
+	const sharedMeta = JSON.parse(readFileSync(metaFile, 'utf8')) as ProfileMeta;
+	writeFileSync(metaFile, JSON.stringify({ ...sharedMeta, expiresAt: Date.now() - 1 }));
+	assert.deepEqual(await store.peekProfile(shared.id), { status: 'expired' });
+	assert.ok(existsSync(metaFile));
 }
