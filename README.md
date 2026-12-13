@@ -38,6 +38,7 @@ There's no release yet. Each night the newest commit whose tests passed is built
 ## Docs
 
 - [Running Calcite](docs/guide/README.md): building and starting a server, its settings, proxies, the console, recording and moving worlds
+- [Docker and hosting panels](docs/guide/docker.md): the image, Docker Compose, and the Pterodactyl and Pelican eggs
 - [Build plan](docs/PLAN.md): phases, tasks and gates
 - [Decision log](docs/decisions.md): everything that's settled, and why
 - [Pregenerating chunks](docs/pregen.md): `/pregen`, Chunky built in
