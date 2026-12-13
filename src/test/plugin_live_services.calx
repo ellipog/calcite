@@ -6,6 +6,7 @@
 /// there, and drops what a player who wasn't taken over had (CAL-1570).
 module test.plugin_live_services
 
+import auth.profile.{GameProfile}
 import java.uuid.{Uuid}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
@@ -16,7 +17,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ServerboundCommandSuggestion}
+import protocol.play.{ServerboundClientTickEnd, ServerboundCommandSuggestion}
 import protocol.state.{State}
 import resources.identifier.{Identifier}
 import server.access.{Access}
@@ -31,9 +32,10 @@ import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
 import std.thread.{sleep}
-import test.play.{plugin_carry_new, plugin_carry_old, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands}
-import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import test.play.{plugin_carry_new, plugin_carry_old, plugin_gate_help, plugin_io_replay, plugin_save_replay, plugin_service_session, registered_commands}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped, use_on}
 import world.advancements.{Advancement, Advancements}
+import world.pos.{BlockPos}
 
 const ALPHA: str = #"
 import calcite.{GlobalCtx}
@@ -64,7 +66,7 @@ import std.nbt.{Tag}
 fn load(token: u64) -> i32 {
     let ctx = GlobalCtx { token: token }
     let mode = variable("CALCITE_LIVE_SESSION") ?? String()
-    if mode == "provider" or mode == "plans" {
+    if mode == "provider" or mode == "plans" or mode == "help" {
         _ = ctx.provider_claim(PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0)!
     }
     if mode == "plans" {
@@ -95,6 +97,10 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     let data = ctx.invocation_input()!
     if target == 0 or data.len() != usize(len) { return -1 }
     if kind == CALL_KIND_PROVIDER {
+        if data[12..] == String("minecraft.command.gamemode.creative").to_bytes() and variable("CALCITE_LIVE_SESSION") == some(String("help")) {
+            ctx.invocation_output([0])!
+            return 0
+        }
         let open = data[12..] == String("routes.open").to_bytes()
         if not open and data[12..] != String("routes.closed").to_bytes() and data[12..] != String("routes.use").to_bytes() {
             ctx.invocation_output([2])!
@@ -652,6 +658,21 @@ fn command_functions(host: own PluginHost, dir: String) {
         let scheduled = lines(mut d.host)
         assert(scheduled == [String("routes: scheduled marker")], "scheduled: {scheduled}")
     }
+    // A sign needs the current vote, not the player's last command or join tree.
+    command_sign(mut rig, 0, "execute summon minecraft:cow run closedroute")
+    rig.console("gamemode survival Steve")
+    click_sign(mut rig, steve, 0, 1)
+    let granted = answer(mut rig, "execute if entity @e[type=cow]")
+    assert(granted == "Test passed. Count: 1", "granted sign: {granted}")
+    rig.console("gamemode creative Steve")
+    click_sign(mut rig, steve, 0, 2)
+    let revoked = answer(mut rig, "execute if entity @e[type=cow]")
+    assert(revoked == granted, "revoked sign: {revoked}")
+    if let d = mut rig.server.driver {
+        let seen = lines(mut d.host)
+        assert(seen == [String("routes: closedroute")], "sign callbacks: {seen}")
+    }
+    rig.console("kill @e[type=cow]")
     let list = packet(ServerboundChatCommand { command: "routes:list" }, State.Play)
     let ask = packet(ServerboundCommandSuggestion { request: 1, command: "/routes:list ba" }, State.Play)
     rig.send(steve, list.copy())
@@ -661,9 +682,16 @@ fn command_functions(host: own PluginHost, dir: String) {
         assert(live == [String("routes: list player"), String("routes: suggest player")], "live sender: {live}")
     }
     rig.tick() // Replenish the suggestion budget.
-    // One write keeps both requests behind the kick in the same queue. Replies
-    // cannot reach Steve, so check the callbacks themselves through the host.
+    // Already queued commands run before Steve leaves the player list (D445).
+    // Both modifiers run once, but the closing session gets no plugin callbacks.
+    let pigs_before = answer(mut rig, "execute if entity @e[type=pig]")
+    let cows_before = answer(mut rig, "execute if entity @e[type=cow]")
+    assert(pigs_before == "Test passed. Count: 1" and cows_before == "Test failed", "before kick: {pigs_before}, {cows_before}")
+    let summoned = packet(ServerboundChatCommand { command: "execute summon minecraft:pig run routes:list" }, State.Play)
+    let control = packet(ServerboundChatCommand { command: "execute summon minecraft:cow run say queued" }, State.Play)
     var burst = rig.clients[steve].codec.encode(packet(ServerboundChatCommand { command: "kick Steve" }, State.Play))!
+    burst.extend(rig.clients[steve].codec.encode(summoned)!)
+    burst.extend(rig.clients[steve].codec.encode(control)!)
     burst.extend(rig.clients[steve].codec.encode(list)!)
     burst.extend(rig.clients[steve].codec.encode(ask)!)
     rig.net.write(rig.clients[steve].conn, burst)
@@ -677,6 +705,121 @@ fn command_functions(host: own PluginHost, dir: String) {
         assert(stale.is_empty(), "callbacks after kick: {stale}")
         assert(d.host.plugins[d.host.find("routes")!].guard.faults == 0)
     }
+    let pigs_after = answer(mut rig, "execute if entity @e[type=pig]")
+    let cows_after = answer(mut rig, "execute if entity @e[type=cow]")
+    assert(pigs_after == "Test passed. Count: 2" and cows_after == "Test passed. Count: 1", "queued modifiers: {pigs_after}, {cows_after}")
+    stopped(mut rig)
+}
+
+fn command_sign(rig: mut Rig, x: i32, line: String) {
+    rig.console("setblock {x} -60 2 minecraft:oak_sign[rotation=8]\{front_text:\{messages:[\{text:\"Go\",click_event:\{action:\"run_command\",command:\"/{line}\"\}\},\"\",\"\",\"\"]\},allow_op_features:1b\}")
+}
+
+fn click_sign(rig: mut Rig, player: usize, x: i32, sequence: i32) {
+    rig.send(player, use_on(BlockPos { x: x, y: -60, z: 2 }, sequence))
+    rig.send(player, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+}
+
+// Blocks and carts have no plugin sender. A sign uses its clicker's plugin grants.
+fn block_senders(host: own PluginHost, dir: String) {
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "senders-world"), false)
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Alex").id, 4)
+    server.set_access(access)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    let routes = rig.server.driver!.host.find("routes")!
+    var wrong = List<String>()
+    let regional = "execute summon minecraft:pig run route base"
+    let global = "execute summon minecraft:pig run routes:list"
+    // Control: an operator, who has `routes.use`, summons the pig and calls the plugin.
+    var calls = rig.server.driver!.host.plugins[routes].guard.calls
+    rig.send(alex, packet(ServerboundChatCommand { command: String(regional) }, State.Play))
+    rig.tick()
+    let op_pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    if op_pigs != "Test passed. Count: 1" or rig.server.driver!.host.plugins[routes].guard.calls != calls + 1 {
+        wrong.push("operator control: {op_pigs}, calls {calls} -> {rig.server.driver!.host.plugins[routes].guard.calls}")
+    }
+    _ = answer(mut rig, "kill @e[type=pig]")
+    // A command block, beside a vanilla-only control block.
+    calls = rig.server.driver!.host.plugins[routes].guard.calls
+    for (z, line) in [(4, regional), (6, global), (8, "execute summon minecraft:cow run say block")] {
+        rig.console("setblock 4 -60 {z} command_block\{Command:\"{line}\"\}")
+        rig.console("setblock 3 -60 {z} redstone_block")
+    }
+    rig.tick_n(4)
+    let block_pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    let block_cows = answer(mut rig, "execute if entity @e[type=cow]")
+    let block_calls = rig.server.driver!.host.plugins[routes].guard.calls
+    if not block_cows.contains("passed") {
+        wrong.push("command block control ran nothing: {block_cows}")
+    }
+    if block_pigs != "Test failed" {
+        wrong.push("command block summoned: {block_pigs}")
+    }
+    if block_calls != calls {
+        wrong.push("command block called back: {calls} -> {block_calls}")
+    }
+    _ = answer(mut rig, "kill @e[type=pig]")
+    _ = answer(mut rig, "kill @e[type=cow]")
+    // A command block minecart on a powered activator rail, beside a vanilla-only control cart.
+    calls = rig.server.driver!.host.plugins[routes].guard.calls
+    for (x, command) in [(10, regional), (12, global), (14, "execute summon minecraft:cow run say cart")] {
+        rig.console("setblock {x} -61 0 redstone_block")
+        rig.console("setblock {x} -60 0 activator_rail[powered=true]")
+        rig.console("summon command_block_minecart {x}.5 -59.5 0.5 \{Command:\"{command}\"\}")
+    }
+    rig.tick_n(8)
+    _ = answer(mut rig, "kill @e[type=command_block_minecart]")
+    let cart_pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    let cart_cows = answer(mut rig, "execute if entity @e[type=cow]")
+    let cart_calls = rig.server.driver!.host.plugins[routes].guard.calls
+    if not cart_cows.contains("passed") {
+        wrong.push("minecart control ran nothing: {cart_cows}")
+    }
+    if cart_pigs != "Test failed" {
+        wrong.push("minecart summoned: {cart_pigs}")
+    }
+    if cart_calls != calls {
+        wrong.push("minecart called back: {calls} -> {cart_calls}")
+    }
+    _ = answer(mut rig, "kill @e[type=pig]")
+    _ = answer(mut rig, "kill @e[type=cow]")
+    // Signs Steve clicks. He isn't an operator, so he hasn't `routes.use`; the control sign's
+    // vanilla command runs with the sign's own authority.
+    calls = rig.server.driver!.host.plugins[routes].guard.calls
+    command_sign(mut rig, 0, String(regional))
+    command_sign(mut rig, 1, "setblock 0 -60 5 minecraft:gold_block")
+    click_sign(mut rig, steve, 1, 1)
+    let gold = answer(mut rig, "execute if block 0 -60 5 minecraft:gold_block")
+    if not gold.contains("passed") {
+        wrong.push("sign control: {gold}")
+    }
+    click_sign(mut rig, steve, 0, 2)
+    let sign_pigs = answer(mut rig, "execute if entity @e[type=pig]")
+    let sign_calls = rig.server.driver!.host.plugins[routes].guard.calls
+    if sign_pigs != "Test failed" {
+        wrong.push("sign summoned: {sign_pigs}")
+    }
+    if sign_calls != calls {
+        wrong.push("sign called back: {calls} -> {sign_calls}")
+    }
+    // The same sign accepts a click from a player with the grant.
+    click_sign(mut rig, alex, 0, 1)
+    let allowed = answer(mut rig, "execute if entity @e[type=pig]")
+    if allowed != "Test passed. Count: 1" or rig.server.driver!.host.plugins[routes].guard.calls != sign_calls + 1 {
+        wrong.push("operator sign: {allowed}, calls {sign_calls} -> {rig.server.driver!.host.plugins[routes].guard.calls}")
+    }
+    if let d = mut rig.server.driver {
+        let seen = callbacks(mut d.host)
+        if not seen.is_empty() { wrong.push("notices: {seen}") }
+    }
+    assert(wrong.is_empty(), "{wrong}")
     stopped(mut rig)
 }
 
@@ -777,7 +920,7 @@ fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
-        if mode == "plans" or mode == "gate" {
+        if mode == "plans" or mode == "gate" or mode == "help" {
             settings.dir = join(settings.dir.copy(), "plans-only")
             settings.trusted = ["alpha", "routes"]
             settings.fault_limit = 1
@@ -785,18 +928,24 @@ fn exercise(dir: String) {
             assert(host.load_order == [String("alpha"), String("routes")], "{mode}: {host.take_notices()}")
             if mode == "gate" {
                 gate_functions(host, dir)
+            } else if mode == "help" {
+                plugin_gate_help(host)
             } else {
                 command_functions(host, dir)
             }
             return
         }
-        if mode == "commands" or mode == "provider" {
+        if mode == "commands" or mode == "provider" or mode == "senders" {
             settings.dir = join(settings.dir.copy(), "commands-only")
             settings.trusted = ["routes"]
             settings.fault_limit = 1
             var routes = PluginHost.start(settings, [])
             assert(routes.load_order == [String("routes")], "routes: {routes.take_notices()}")
-            registered_commands(routes, mode == "provider")
+            if mode == "senders" {
+                block_senders(routes, dir)
+            } else {
+                registered_commands(routes, mode == "provider")
+            }
             return
         }
         if mode.starts_with("io-") {
@@ -972,10 +1121,25 @@ pub fn main() {
     }
     // Last, after `plans` has counted its debug traces in the shared directory.
     modes.push("gate")
+    modes.push("senders")
+    modes.push("help")
+    // CALCITE_LIVE_ONLY runs the named modes alone, for a focused rerun.
+    if let only = variable("CALCITE_LIVE_ONLY") {
+        var picked = List<str>()
+        for mode in modes {
+            if only.split(",").contains(String(mode)) { picked.push(mode) }
+        }
+        modes = picked
+    }
+    // Every mode runs, so one run reports each failing one.
+    var failed = List<String>()
     for mode in modes {
         let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!
-        assert(run.status.success(), "{mode}: {run.text()}{run.error_text()}")
+        if not run.status.success() {
+            failed.push("{mode}: {run.text()}{run.error_text()}")
+        }
     }
     remove_dir_all(dir)!
+    assert(failed.is_empty(), failed.join("\n"))
     println("ok")
 }

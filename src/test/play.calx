@@ -1763,6 +1763,76 @@ pub fn registered_commands(host: own PluginHost, provider: bool) {
     assert(not chat_sent(mut rig, steve).contains("global player"))
 }
 
+fn help_reply(rig: mut Rig, client: usize, joined: usize, input: String, gated: bool = false) -> List<String> {
+    rig.send(client, command(input))
+    var chat = List<String>()
+    loop {
+        let got = rig.next(client)
+        if got.name == "nothing" { break }
+        assert(got.name != "closed", input)
+        var r = Reader.new(got.body)
+        if got.name == "system_chat" {
+            let line = ClientboundSystemChat.read(mut r)!.content.to_json()
+            if not line.contains("global player") { chat.push(line) }
+        } else if got.name == "commands" {
+            let nodes = ClientboundCommands.read(mut r)!.nodes.len()
+            assert(nodes == joined, "{input}: tree {nodes} of {joined}")
+        }
+    }
+    var callbacks = List<String>()
+    if let d = mut rig.server.driver {
+        for n in d.host.take_notices() {
+            if let PluginNotice.Log(id, _, text) = n { callbacks.push("{id}: {text}") }
+            if let PluginNotice.Faulted(f) = n { panic("{f.plugin} faulted: {f.message}") }
+        }
+    }
+    var expected = List<String>()
+    if gated { expected.push("routes: list player") }
+    assert(callbacks == expected, "{input}: {callbacks}")
+    return chat
+}
+
+// The gate's plugin lookup must not narrow the operator's help to the plugin root.
+pub fn plugin_gate_help(host: own PluginHost) {
+    assert(host.bindings.permissions != none)
+    let rx = Receiver<CapturePacket>()
+    let ctx = PlayCtx { slot: 0, tx: rx.sender(), rsa: RsaKey.generate(1024) }
+    var world = World.defaults()
+    world.functions.files.push((Identifier.parse("test:gate")!, "routes:list\nreturn 1"))
+    let net = Net.new()!
+    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
+    var access = Access.empty(false)
+    access.op(GameProfile.offline("Steve").id, 4)
+    rig.server.set_access(access)
+    rig.server.install_plugins(host)
+    rig.server.rcon("scoreboard objectives add gate dummy")
+    let steve = rig.join("Steve")
+    let joined = permission_tree(mut rig, steve).nodes.len()
+    rig.clients[steve].drain()
+    for (topic, count) in [("say", 1usize), ("gamemode", 3usize)] {
+        let direct = help_reply(mut rig, steve, joined, "help {topic}")
+        assert(direct.len() == count, "help {topic}: {direct}")
+        if topic == "say" {
+            check(direct[0], Component.literal("/say <message>").to_json())
+        } else {
+            // The provider denies creative even to operators.
+            let shown = direct.join(" ")
+            assert(shown.contains("survival") and not shown.contains("creative"), shown)
+        }
+        for _ in 0..2 {
+            let gated = help_reply(mut rig, steve, joined, "execute if function test:gate run help {topic}", true)
+            assert(gated == direct, "gated help {gated}, direct {direct}")
+        }
+        let plain = help_reply(mut rig, steve, joined, "execute store result score #plain gate run help {topic}")
+        let stored = help_reply(mut rig, steve, joined, "execute store result score #gated gate if function test:gate run help {topic}", true)
+        assert(plain == direct and stored == direct, "stored help: {plain}, {stored}")
+        rig.server.rcon("execute if score #plain gate matches {count} if score #gated gate = #plain gate")
+        check(rig.server.rcon_reply(), "commands.execute.conditional.pass")
+    }
+}
+
 pub fn permission_adoption(host: own PluginHost, warning: String) {
     if os() == "windows" { return } // Net.socket and Net.pair are Unix-only.
     let rx = Receiver<CapturePacket>()

@@ -3042,13 +3042,13 @@ fn may_change_mode(con: Connection, mode: GameType) -> bool {
 }
 
 impl CommandSet {
-    fn project(mut self, con: Connection, merged: Merged?) {
-        if merged != none or con.command_access != none {
+    fn project(mut self, con: Connection, merged: Merged?, vanilla: bool = true) {
+        if merged != none or (vanilla and con.command_access != none) {
             self.original = some(self.tree.nodes.copy())
         }
         if let plugins = merged { plugins.project(mut self.tree, con.command_grants) }
-        if let access = con.command_access {
-            access.current.apply(mut self.tree)
+        if vanilla {
+            if let access = con.command_access { access.current.apply(mut self.tree) }
         }
     }
 
@@ -18754,17 +18754,17 @@ impl Network {
         return some(raw)
     }
 
+    fn command_sender(self, source: Source) -> Output {
+        if let Output.Trace = source.output {
+            if let trace = self.tracer { return trace.sender }
+        }
+        return source.output
+    }
+
     fn plugin_context(mut self, source: Source, parsed: own ParseContext, input: String, run: PluginRun, unbound: bool) -> (ParseContext, CommandSender)? {
         self.ready_commands()
         if self.plugin_commands == none { return none }
-        let origin = match source.output {
-            Output.Trace => {
-                let trace = self.tracer else return none
-                trace.sender
-            },
-            _ => source.output,
-        }
-        let sender = match origin {
+        let sender = match self.command_sender(source) {
             Output.Console => CommandSender.Console,
             Output.Rcon => CommandSender.Rcon,
             Output.Player(slot) => {
@@ -85032,19 +85032,33 @@ impl Network {
         pop_context()
     }
 
-    fn run_command_in(mut self, source: Source, input: String, signed: List<(String, ChatMessage)>) {
-        self.ready_commands()
-        var set = self.commands.take() else return
-        if let slot = source.permission_player {
-            if let con = self.connections[slot] { set.project(con, self.plugin_commands) }
-        } else {
-            // Hide regional literals before they can shadow a global argument or
-            // let an execute modifier run on the way to a rejected command.
-            match source.output {
-                Output.Console | Output.Rcon => set.project_console(self.plugin_commands),
-                _ => {},
-            }
+    // Project before parsing: even an execute modifier must not run for a hidden command.
+    fn commands_for(mut self, source: Source, input: String, help: bool = false) -> CommandSet? {
+        let sender = self.command_sender(source)
+        if let Output.Player(slot) = sender {
+            if self.connections[slot] == none { return none }
+            // Signs bypass player_command. Help needs all roots again if a nested
+            // plugin command narrowed the provider's projection to its own root.
+            let refresh = if let d = self.driver {
+                (source.permission_player == none and d.host.command_versions().0 != 0) or (help and d.host.bindings.permissions != none)
+            } else { false }
+            if refresh { self.refresh_commands(slot, some(input.copy())) }
         }
+        self.ready_commands()
+        var set = self.commands.take() else return none
+        match sender {
+            Output.Player(slot) => set.project(self.connections[slot]!, self.plugin_commands, vanilla: source.permission_player != none),
+            Output.Console | Output.Rcon => set.project_console(self.plugin_commands),
+            _ => if let plugins = self.plugin_commands {
+                set.original = some(set.tree.nodes.copy())
+                plugins.hide(mut set.tree)
+            },
+        }
+        return some(set)
+    }
+
+    fn run_command_in(mut self, source: Source, input: String, signed: List<(String, ChatMessage)>) {
+        let set = self.commands_for(source, input) else return
         let level = source.level
         let test = self.world.settings.contain_test.parse
         // A panic as it's parsed is contained: parsing changes nothing (CAL-1046).
@@ -86784,11 +86798,7 @@ impl Network {
     // written, how what it leads to is, a line each, giving how many; a command that reads
     // nothing fails (CAL-165).
     fn help(mut self, source: Source, command: String?) -> i32 ! Failure {
-        self.ready_commands()
-        var set = self.commands.take() else return 0
-        if let slot = source.permission_player {
-            if let con = self.connections[slot] { set.project(con, self.plugin_commands) }
-        } else { set.project_console(self.plugin_commands) }
+        let set = self.commands_for(source, "help", help: true) else return 0
         let level = source.level
         var lines = List<String>()
         var failed = false
