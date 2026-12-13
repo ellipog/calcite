@@ -1350,6 +1350,18 @@ impl ChunkBitset {
         return (words[word] & (1u64 << u64.wrap(bit & 63))) != 0u64
     }
 
+    fn remove(mut self, k: i64) {
+        if not self.contains(k) {
+            return
+        }
+        let x = i32.wrap(k)
+        let z = i32.wrap(k >> 32)
+        let rk = ChunkPos { x: x >> 5, z: z >> 5 }.pack()
+        let bit = (x & 31) + (z & 31) * 32
+        let word = usize.wrap(bit >> 6)
+        self.regions[rk][word] ^= 1u64 << u64.wrap(bit & 63)
+    }
+
     fn any_in_box(self, min_x: i32, max_x: i32, min_z: i32, max_z: i32) -> bool {
         if self.regions.is_empty() {
             return false
@@ -1373,6 +1385,33 @@ impl ChunkBitset {
         }
         return false
     }
+}
+
+/// A search a mining transaction ran on the live level before its callback, in order
+/// (CAL-1687): its answer, and what the level keeps of it only where the break goes ahead,
+/// the chunks it read at `STRUCTURE_STARTS`, what it found missing and its lines.
+pub struct MinedSearch {
+    ask: ExploreAsk
+    explored: Explored? = none
+    reads: List<(i32, i32)> = List<(i32, i32)>()
+    missing: List<String> = List<String>()
+    lines: List<Entry> = List<Entry>()
+    /// Its map's ID needs the barrier, which a projection can't stage.
+    pub unsupported: bool = false
+}
+
+// What a mining search's look at a chunk's saved starts changed of what the level knows of
+// them, to undo where its break is cancelled (CAL-1687).
+struct ScanUndo {
+    key: i64
+    stored: List<(String, i32)>?
+    none_stored: bool
+    known: bool
+    cleared: OpenHashSet<i64>?
+}
+
+fn same_ask(a: ExploreAsk, b: ExploreAsk) -> bool {
+    return a.destination == b.destination and a.listed == b.listed and a.x == b.x and a.y == b.y and a.z == b.z and a.radius == b.radius and a.skip == b.skip and a.zoom == b.zoom
 }
 
 pub struct Level {
@@ -1935,10 +1974,21 @@ pub struct Level {
     /// Whether `spawn_wardens` is on, as the network sets it (CAL-275).
     pub spawn_wardens: bool = true
     pub dropped: List<Dropped> = List<Dropped>()
-    // A mining view has no generator or map allocator. A search needs the live
-    // structure index, so its result cannot be offered to a callback.
+    // A mining view has no generator or map allocator. Its searches are answered in order from
+    // those the network ran on the live level, `mined_searches`; the first it has no answer
+    // for is `mined_ask`, and `mining_search` marks one it can't be answered for (CAL-1687).
     mining_view: bool = false
     pub mining_search: bool = false
+    mined_searches: List<MinedSearch> = List<MinedSearch>()
+    mined_used: usize = 0
+    mined_ask: ExploreAsk? = none
+    // The live level's: the search running for a mining transaction, which keeps what it does
+    // here; whether the break going ahead takes `mined_searches` in place of its own; and how
+    // to undo what the transaction's searches kept of their looks at saved starts.
+    mined_stage: MinedSearch? = none
+    mined_commit: bool = false
+    undoing_scans: bool = false
+    scan_undo: List<ScanUndo> = List<ScanUndo>()
     /// The starts maps claimed in this run, each its chunk x, z and its structure's ID,
     /// `StructureCheck.incrementReference` (CAL-449), and those a chunk let go of this run had
     /// saved with a reference, as `StructureCheck` keeps what it read of them (CAL-451).
@@ -2258,10 +2308,11 @@ impl Level {
     // Only the columns a synchronous break reads are needed. Saved bodies keep
     // their shared chunks; mutable chunks and container tags are private. No
     // lighting, IO, generator or player queues are connected to this level.
-    pub fn mining_level(self, keys: List<i64>) -> Level {
+    pub fn mining_level(self, keys: List<i64>, searches: own List<MinedSearch>) -> Level {
         var v = Level.new(2, 2)
         v.mining_view = true
         v.makes_terrain = self.makes_terrain
+        v.mined_searches = searches
         v.opened = true
         v.min_section = self.min_section
         v.sections = self.sections
@@ -2321,6 +2372,155 @@ impl Level {
             if not keys.contains(k) and self.full(unpacked(k)) { keys.push(k) }
         }
         return keys.len() != before
+    }
+
+    /// The first search a mining view had no answer for, for the network to run on the live
+    /// level, `mined_search` (CAL-1687).
+    pub fn mined_pending(self) -> ExploreAsk? {
+        return self.mined_ask.copy()
+    }
+
+    /// Opens a mining transaction's searches on the live level (CAL-1687): the claims they make
+    /// and the map IDs they take are staged as a cancellable roll stages them, and what they
+    /// keep of their looks at saved starts is noted to undo, `end_mined_searches`.
+    pub fn begin_mined_searches(mut self) {
+        self.stage_map_claims()
+        self.scan_undo.clear()
+    }
+
+    /// The search `ask` on the live level for a mining transaction, as the break would run it
+    /// with the world's maps lent (CAL-1687). What it reads at `STRUCTURE_STARTS`, what it finds
+    /// missing and its lines go with it, for the break that goes ahead to take where it would
+    /// have searched. Its looks at saved starts stay recorded for the link, so a replay runs it
+    /// alike, cancelled or not.
+    pub fn mined_search(mut self, f: Facts, ask: ExploreAsk) -> MinedSearch {
+        let logged = self.lines.len()
+        self.undoing_scans = true
+        self.mined_stage = some(MinedSearch { ask: ask.copy() })
+        let explored = self.explore(f, ask.copy())
+        self.undoing_scans = false
+        var s = self.mined_stage.take() ?? MinedSearch { ask: ask.copy() }
+        // What a read on the way logged, as a replay's generator's making, came first.
+        var lines = List<Entry>()
+        while self.lines.len() > logged {
+            lines.push(self.lines.remove(logged))
+        }
+        for e in s.lines {
+            lines.push(e.copy())
+        }
+        s.lines = lines
+        s.explored = explored
+        return s
+    }
+
+    /// Closes a mining transaction's searches (CAL-1687): where its break goes ahead, what they
+    /// kept of their looks at saved starts stays; where it doesn't, it's undone, the last
+    /// first. Their claims and map IDs are the network's to finish, `finish_roll_maps`.
+    pub fn end_mined_searches(mut self, kept: bool) {
+        if kept {
+            self.scan_undo.clear()
+            return
+        }
+        while let u = self.scan_undo.pop() {
+            let ScanUndo { key: key, stored: stored, none_stored: none_stored, known: known, cleared: cleared } = u
+            if let set = cleared {
+                self.no_starts_stored = set
+            }
+            match stored {
+                some(list) => {
+                    self.stored_starts.insert(key, list)
+                },
+                none => {
+                    _ = self.stored_starts.remove(key)
+                },
+            }
+            if none_stored {
+                self.no_starts_stored.insert(key)
+            } else {
+                self.no_starts_stored.remove(key)
+            }
+            if not known {
+                self.known_starts.remove(key)
+            }
+        }
+    }
+
+    /// Has the break that goes ahead take `searches` in place of its own, in order (CAL-1687).
+    pub fn commit_mined(mut self, searches: own List<MinedSearch>) {
+        self.mined_commit = not searches.is_empty()
+        self.mined_searches = searches
+        self.mined_used = 0
+    }
+
+    /// The break that went ahead is done with its transaction's searches.
+    pub fn done_mined(mut self) {
+        self.mined_commit = false
+        self.mined_searches.clear()
+        self.mined_used = 0
+    }
+
+    // A mining view's search, answered from the transaction's in order (CAL-1687). The first it
+    // has no answer for is kept for the network to run, and the projection's run again with it;
+    // one that isn't the search answered in its place, or one whose map the barrier gives,
+    // isn't answered.
+    fn mined_answer(mut self, ask: ExploreAsk) -> Explored? {
+        let n = self.mined_used
+        if n < self.mined_searches.len() {
+            if same_ask(self.mined_searches[n].ask, ask) and not self.mined_searches[n].unsupported {
+                self.mined_used += 1
+                return self.mined_searches[n].explored
+            }
+        } else if self.mined_ask == none {
+            self.mined_ask = some(ask.copy())
+        }
+        self.mining_search = true
+        return none
+    }
+
+    // The search the break going ahead comes to, its transaction's, where it's the one asked.
+    fn mined_reuse(mut self, ask: ExploreAsk) -> MinedSearch? {
+        let n = self.mined_used
+        if n >= self.mined_searches.len() or not same_ask(self.mined_searches[n].ask, ask) {
+            return none
+        }
+        self.mined_used += 1
+        return some(self.mined_searches[n].copy())
+    }
+
+    // What an exploration map's search read at `STRUCTURE_STARTS`, found missing and logged:
+    // kept with a mining transaction's search where one's running, else the level's now.
+    fn explored_reads(mut self, reads: List<(i32, i32)>) {
+        if let s = mut self.mined_stage {
+            for r in reads {
+                s.reads.push(r)
+            }
+            return
+        }
+        self.note_structure_reads(reads)
+    }
+
+    fn explored_missing(mut self, missing: List<String>) {
+        if let s = mut self.mined_stage {
+            for m in missing {
+                s.missing.push(m.copy())
+            }
+            return
+        }
+        for m in missing {
+            self.report(m.copy())
+        }
+    }
+
+    fn explored_lines(mut self, lines: List<Entry>) {
+        if let s = mut self.mined_stage {
+            for e in lines {
+                s.lines.push(e.copy())
+            }
+            return
+        }
+        for e in lines {
+            self.lines.push(e.copy())
+        }
     }
 
     pub fn mob_terrain(mut self, previous: own Shared<MobTerrain>?) -> Shared<MobTerrain> {
@@ -3675,6 +3875,16 @@ impl Level {
     // A look at the chunk at `pos`'s saved starts, kept as `took_scans` keeps it.
     fn keep_scan(mut self, pos: ChunkPos, seen: StartsScan) {
         let k = pos.pack()
+        // A mining transaction's search notes what each look changes, to undo (CAL-1687).
+        if self.undoing_scans {
+            let full = match scan_known(seen.copy()) {
+                KnownStarts.Made => self.no_starts_stored.len() >= 131072,
+                _ => false,
+            }
+            let stored = if self.stored_starts.contains(k) { some(self.stored_starts[k].copy()) } else { none }
+            let cleared = if full { some(self.no_starts_stored.copy()) } else { none }
+            self.scan_undo.push(ScanUndo { key: k, stored: stored, none_stored: self.no_starts_stored.contains(k), known: self.known_starts.contains(k), cleared: cleared })
+        }
         match scan_known(seen) {
             KnownStarts.Starts(list) => {
                 self.stored_starts.insert(k, list.copy())
@@ -18031,9 +18241,22 @@ impl DropLevel for Level {
     // then the search passes over the starts already referenced and claims what it finds,
     // `claim_start` (CAL-449).
     fn explore(mut self, f: Facts, ask: ExploreAsk) -> Explored? {
+        // A mining view's searches are the live level's, run by the network (CAL-1687).
         if self.mining_view and self.makes_terrain {
-            self.mining_search = true
-            return none
+            return self.mined_answer(ask)
+        }
+        if self.mined_commit {
+            if let s = self.mined_reuse(ask) {
+                let MinedSearch { explored: explored, reads: reads, missing: missing, lines: lines, .. } = s
+                self.note_structure_reads(reads)
+                for m in missing {
+                    self.report(m.copy())
+                }
+                for e in lines {
+                    self.lines.push(e.copy())
+                }
+                return explored
+            }
         }
         // Without a generator, locate runs locally and needs neither a
         // structure worker nor a map ID. Keep the ordinary loot reroll.
@@ -18053,15 +18276,13 @@ impl DropLevel for Level {
         // claimed in an earlier run, it passes over as `tryLoadFromStorage` finds it, and goes on
         // past it (CAL-451, CAL-1190).
         let found = self.locate(wanted.copy(), ask.x, ask.y, ask.z, reach, mut lines)
-        self.note_structure_reads(found.reads)
+        self.explored_reads(found.reads)
         if ask.skip {
             if let (cx, cz) = found.chunk {
                 self.claim_start(cx, cz, found.structure.copy())
             }
         }
-        for m in found.missing {
-            self.report(m.copy())
-        }
+        self.explored_missing(found.missing)
         for line in found.logged {
             lines.push(line.copy())
         }
@@ -18069,9 +18290,7 @@ impl DropLevel for Level {
             lines.push(Entry.warn(p.copy()))
         }
         let (px, _, pz) = found.at else {
-            for e in lines {
-                self.lines.push(e.copy())
-            }
+            self.explored_lines(lines)
             return some(Explored { found: false })
         }
         let held = self.map_loan.take() else return none
@@ -18082,11 +18301,13 @@ impl DropLevel for Level {
             self.maps_before_roll = some(loan.copy())
         }
         let id = loan.next_id(u64.wrap(BlockPos { x: px, y: 0, z: pz }.pack())) else {
-            for e in lines {
-                self.lines.push(e.copy())
-            }
+            self.explored_lines(lines)
             self.map_loan = some(loan)
-            self.unimplemented(String("An exploration map's ID the barrier gives"))
+            if let s = mut self.mined_stage {
+                s.unsupported = true
+            } else {
+                self.unimplemented(String("An exploration map's ID the barrier gives"))
+            }
             return some(Explored { found: false })
         }
         let step = 1 << data.scale
@@ -18103,9 +18324,7 @@ impl DropLevel for Level {
         for b in self.noise_biomes_at(quarts, mut lines) {
             watery.push(loan.watery.contains(b))
         }
-        for e in lines {
-            self.lines.push(e.copy())
-        }
+        self.explored_lines(lines)
         data.draw_preview(watery)
         data.dirty = true
         loan.maps.set(id, data)

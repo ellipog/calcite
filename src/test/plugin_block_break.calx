@@ -4,9 +4,15 @@ import plugin.loader.{Notice}
 import protocol.play.{ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.wire.{Writer}
+import server.link.{Link}
+import server.play.{World}
+import server.properties.{ServerProperties}
 import std.env.{variable}
-import test.support.hostile.{Rig, answer, named, packet, stopped}
-import test.support.plugin_fixture.{fixture_dir, live_server, published, run_child}
+import std.fs.{read, write}
+import std.path.{join}
+import storage.world_gen.{WorldGenSettings}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, named, open_linked, packet, stopped}
+import test.support.plugin_fixture.{fixture_dir, live_server, plugin_host, published, recorded_server, run_child}
 import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
@@ -452,13 +458,150 @@ fn exercise(dir: String) {
     stopped(mut rig)
 }
 
+// Vanilla's data on an overworld the noise generator makes, where an exploration map's search
+// can find a buried treasure.
+fn generated() -> Vanilla {
+    let v = load_vanilla_data()
+    var props = ServerProperties.defaults()
+    props.spawn_protection = 0
+    props.view_distance = 2
+    props.simulation_distance = 2
+    let seed = 20261207i64
+    let gen = WorldGenSettings.new_world(seed, true, String("minecraft:normal"))
+    var world = World.load(props, seed, v.registries.copy(), v.chat_types.copy(), gen.dimensions, none, v.lang.copy())!
+    world.advancements = some(v.advancements.copy())
+    world.recipes = some(v.recipes.copy())
+    return Vanilla {
+        registries: v.registries.copy(),
+        lang: v.lang.copy(),
+        resources: v.resources.copy(),
+        chat_types: v.chat_types.copy(),
+        advancements: v.advancements.copy(),
+        recipes: v.recipes.copy(),
+        configuration: v.configuration.copy(),
+        world: world,
+    }
+}
+
+// The items lying about, as the console reads them.
+fn lying(rig: mut Rig) -> String {
+    return answer(mut rig, "execute as @e[type=minecraft:item] run data get entity @s Item")
+}
+
+// Steve breaks the unopened shipwreck_map chests of a generated overworld, whose loot searches
+// for a buried treasure, with the miner listening or not: cancelled at x 0, allowed at -1,
+// replaced at 1 and allowed again at -3, a later search. What's allowed, its map IDs, and the
+// levels' draws till the replacement must match a server without the plugin.
+fn treasure(rig: mut Rig, listening: bool) -> String {
+    let client = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(client)
+    rig.console("gamemode creative Steve")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("fill -6 -62 -6 6 -55 6 minecraft:stone")
+    rig.console("fill -5 -60 -5 5 -56 5 minecraft:air")
+    let chest = "minecraft:chest\{LootTable:\"minecraft:chests/shipwreck_map\",LootTableSeed:12345L\}"
+    for x in [0, -1, 1, -3] {
+        rig.console("setblock {x} -60 -2 {chest}")
+    }
+    remove_rewards(mut rig)
+    _ = notices(mut rig)
+    rig.server.tape_levels()
+    var loot = String()
+    if listening {
+        dig(mut rig, client, 0, START_DESTROY_BLOCK, 1, -2)
+        let kept = notices(mut rig)
+        assert(kept.len() == 2 and kept[0].contains(" minecraft:buried_treasure_map") and kept[1].starts_with("true "), "cancel: {kept}")
+        loot = kept[0].copy()
+    } else { rig.tick() }
+    assert(answer(mut rig, "execute if data block 0 -60 -2 LootTable").contains("Test passed"), "cancelled chest unpacked")
+    assert(answer(mut rig, "execute unless entity @e[type=minecraft:item]").contains("Test passed"), "cancelled chest spilled")
+    dig(mut rig, client, -1, START_DESTROY_BLOCK, 2, -2)
+    let allowed = notices(mut rig)
+    let first = lying(mut rig)
+    // The cancelled search took no map ID.
+    assert(first.contains("minecraft:buried_treasure_map") and first.contains("\"minecraft:map_id\": 0"), "allowed: {first}")
+    if listening {
+        let count = loot.split(" ").len() - 2
+        assert(allowed == [loot.copy(), "false {count} 0"], "allowed {allowed}, cancelled {loot}")
+        let spawned = answer(mut rig, "execute if entity @e[type=minecraft:item]")
+        assert(spawned.ends_with("{count}"), "{spawned}")
+    }
+    remove_rewards(mut rig)
+    // Replaced drops spawn other entities, so the levels' draws are compared up to here.
+    let tape = rig.server.take_tape(true)
+    assert(not tape.is_empty())
+    dig(mut rig, client, 1, START_DESTROY_BLOCK, 3, -2)
+    let replaced = notices(mut rig)
+    let second = lying(mut rig)
+    if listening {
+        assert(replaced == [loot.copy(), "false 1 7"], "replaced: {replaced}")
+        assert(second.contains("minecraft:emerald") and not second.contains("treasure_map"), "replaced: {second}")
+        assert(answer(mut rig, "execute if entity @e[type=minecraft:experience_orb,nbt=\{Value:7s\}]").contains("Test passed"))
+    } else { assert(second.contains("minecraft:buried_treasure_map") and second.contains("\"minecraft:map_id\": 1"), "{second}") }
+    remove_rewards(mut rig)
+    dig(mut rig, client, -3, START_DESTROY_BLOCK, 4, -2)
+    let later = notices(mut rig)
+    let third = lying(mut rig)
+    // The replaced loot's map was made, as its search ran.
+    assert(third.contains("minecraft:buried_treasure_map") and third.contains("\"minecraft:map_id\": 2"), "later: {third}")
+    if listening { assert(later.len() == 2 and later[0] == loot, "later: {later}") }
+    remove_rewards(mut rig)
+    return "{first}\n{third}\n{tape}"
+}
+
+// The treasure maps of a generated world (CAL-1685), with and without the miner, the miner's
+// server recorded for `replayed`. The levels' randoms are seeded as `--level-random-seed`
+// seeds them, before anything's handed over, so a replay draws alike.
+fn explored(dir: String) {
+    let v = generated()
+    let plain_dir = join(dir, "explore-plain")
+    var plain = recorded_server(plain_dir, [], v, join(plain_dir, "world"))
+    plain.server.reseed_levels(0, 1685)
+    let baseline = treasure(mut plain, false)
+    stopped(mut plain)
+    _ = plain.server.take_logs()
+    write(join(dir, "plain.log"), plain.server.take_log())!
+    var rig = recorded_server(dir, ["miner"], v, join(dir, "explore"))
+    rig.server.reseed_levels(0, 1685)
+    let observed = treasure(mut rig, true)
+    assert(baseline == observed, "exploration: {baseline} vs {observed}")
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "explore.log"), rig.server.take_log())!
+}
+
+// The miner's server of `explored` replayed from its recording, in a process of its own, as a
+// plugin's library binds to one host.
+fn replayed(dir: String) {
+    let v = generated()
+    var plain = open_linked(v, Link.replay(read(join(dir, "plain.log"))!)!, join(dir, "replay-plain"), true)
+    plain.reseed_levels(0, 1685)
+    let plain_report = plain.replay_all()
+    var replay = open_linked(v, Link.replay(read(join(dir, "explore.log"))!)!, join(dir, "replay"), true)
+    replay.install_plugins(plugin_host(dir, ["miner"], 5, true))
+    replay.reseed_levels(0, 1685)
+    let report = replay.replay_all()
+    assert(plain_report.same() and report.same(), "replay: plain {plain_report.to_string()}; miner {report.to_string()}")
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_BREAK_DIR") {
         exercise(dir)
         return
     }
+    if let dir = variable("CALCITE_EXPLORE_DIR") {
+        explored(dir)
+        return
+    }
+    if let dir = variable("CALCITE_EXPLORE_REPLAY_DIR") {
+        replayed(dir)
+        return
+    }
     let dir = fixture_dir("CALCITE_BREAK_FIXTURES", "miner", MINER, "\"events\"")
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
-    run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir)
+    run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir.copy(), true)
+    run_child("plugin_block_break", "CALCITE_EXPLORE_DIR", dir.copy(), true)
+    run_child("plugin_block_break", "CALCITE_EXPLORE_REPLAY_DIR", dir)
     println("ok")
 }

@@ -109,7 +109,7 @@ import server.i18n.{Locale, cmd_cant_change_data, cmd_cant_change_data_no_reg, c
 import server.layout.{Layout, Placed}
 import server.counters.{Drawn, IdBlock, Seeds}
 import server.lent.{Common, Sequences}
-import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
+import server.level.{ChunkPacket, Dropped, EMPTY_TICKS, FullChange, Heard, Level, LevelEvent, LightChanges, LevelParticles, MinedSearch, MobTerrain, PORTAL_RADIUS, Push, SPAWN_RADIUS, SectionChanges, Shot, TickStop, VERSION_SHIFT, Vehicle, collect_ticket_anchors, promotion_order, region_about, section_key}
 import server.link.{FileRead, InPass, Input, Link, Report}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
@@ -778,6 +778,14 @@ struct BreakRewards {
 struct BreakEdits {
     items: List<Tag?>? = none
     xp: i32? = none
+}
+
+// A projected break: its rewards, where it could be projected, and the exploration map
+// searches it ran on the live level, staged where `staged` (CAL-1687).
+struct Projected {
+    rewards: BreakRewards? = none
+    searches: List<MinedSearch> = List<MinedSearch>()
+    staged: bool = false
 }
 
 // Read the actual queue, including container splits, dependent blocks and
@@ -74686,9 +74694,13 @@ impl Network {
 
     // Project the same removal and reward path, but never flush its queues.
     // The live level is back in place before any plugin receives a handle.
-    fn project_break(mut self, con: Connection, target: BreakTarget, shared: Shared<Env>) -> BreakRewards? {
+    // An exploration map's search runs on the live level, its claims, map ID
+    // and looks at saved starts staged, and the projection runs again from
+    // the start with its answer (CAL-1687).
+    fn project_break(mut self, con: Connection, target: BreakTarget, shared: Shared<Env>) -> Projected {
         let d = con.player.dim
         let BlockPos { x: x, z: z, .. } = target.pos
+        let Env { facts: f, .. } = shared.value
         var keys = List<i64>()
         for cx in (x >> 4) - 1..(x >> 4) + 2 {
             for cz in (z >> 4) - 1..(z >> 4) + 2 {
@@ -74697,20 +74709,41 @@ impl Network {
         }
         let previous = self.sequences_at
         self.sequences_to(d)
-        var rewards: BreakRewards? = none
+        var out = Projected()
         loop {
             let live = self.levels.remove(d)
-            self.levels.insert(d, live.mining_level(keys))
+            self.levels.insert(d, live.mining_level(keys, out.searches.copy()))
             var trial = con.copy()
             let complete = self.break_body(mut trial, target, shared, true, none)
             let view = self.levels.remove(d)
             self.levels.insert(d, live)
             if self.levels[d].mining_reads(view, mut keys) { continue }
-            if complete { rewards = break_rewards(view) }
+            if let ask = view.mined_pending() {
+                if not out.staged {
+                    self.levels[d].begin_mined_searches()
+                    out.staged = true
+                }
+                let lent = self.maps_acquire(d)
+                let searched = self.levels[d].mined_search(f, ask)
+                self.maps_release(d, lent)
+                let unsupported = searched.unsupported
+                out.searches.push(searched)
+                if unsupported { break }
+                continue
+            }
+            if complete { out.rewards = break_rewards(view) }
             break
         }
         self.restore_sequences(previous)
-        return rewards
+        return out
+    }
+
+    // Ends a mining transaction's searches: kept where its break goes ahead, their claims
+    // made; undone where it doesn't, the maps and map IDs as they were (CAL-1687).
+    fn end_mined(mut self, d: usize, staged: bool, kept: bool) {
+        if not staged { return }
+        self.levels[d].end_mined_searches(kept)
+        self.finish_roll_maps(d, kept)
     }
 
     // `ServerPlayerGameMode.destroyBlock` (D376): whether the player broke the block at `x`, `y`,
@@ -74759,10 +74792,12 @@ impl Network {
         let target = BreakTarget { pos: BlockPos { x: x, y: y, z: z }, state: state, correct: correct, held: held }
         var edits: BreakEdits? = none
         if listens {
-            if let rewards = self.project_break(con, target, shared) {
+            let Projected { rewards: projected, searches: searches, staged: staged } = self.project_break(con, target, shared)
+            if let rewards = projected {
                 dispatched = true
                 let result = self.break_event(mut con, x, y, z, state, rewards)
                 if result.cancelled {
+                    self.end_mined(d, staged, false)
                     if delayed {
                         self.destruction(d, con.player.entity_id, x, y, z, -1)
                         self.send_block(mut con, f, x, y, z)
@@ -74776,9 +74811,17 @@ impl Network {
                 }
                 if result.changed("drops") { changes.items = self.break_items(result) }
                 if changes.items != none or changes.xp != none { edits = some(changes) }
+                self.end_mined(d, staged, true)
+                self.levels[d].commit_mined(searches)
+            } else {
+                // Not projected: nothing its searches staged stays, and the break searches
+                // again as it goes.
+                self.end_mined(d, staged, false)
             }
         }
-        return self.break_body(mut con, target, shared, false, edits)
+        let mined = self.break_body(mut con, target, shared, false, edits)
+        self.levels[d].done_mined()
+        return mined
     }
 
     // The live flush handles these before wear and playerDestroy. Run the
