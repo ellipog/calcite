@@ -764,12 +764,6 @@ fn plugin_player(con: Connection) -> u64 {
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
 }
 
-fn compound_bytes(fields: own JavaHashMap<String, Tag>) -> List<u8> {
-    var out = List<u8>()
-    Tag.Compound(fields).write_any(mut out)!
-    return out
-}
-
 // The message an event's `message` field ends as: `given` where no handler changed it, none
 // where one left it out, and what one set where it reads as text, or `given` where it doesn't.
 fn event_message(outcome: EventOutcome, given: own Component?) -> Component? {
@@ -785,10 +779,16 @@ fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, messag
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("player"), Tag.Long(i64.wrap(player.info.player)))
     if let m = message { fields.insert(String("message"), m.to_nbt()) }
+    var input = List<u8>()
+    // A team decoration can exceed NBT's string limit. Keep the original for
+    // system_chat's fallback, but still let handlers replace or suppress it.
+    if let err(_) = Tag.Compound(fields).write_any(mut input) {
+        input = player_event("player", i64.wrap(player.info.player))
+    }
     host.bindings.region_player = player.info.player
     host.bindings.region = player.region
     host.bindings.region_world = player.info.world
-    let outcome = host.dispatch_fields(event, SCOPE_REGION, compound_bytes(fields))
+    let outcome = host.dispatch_fields(event, SCOPE_REGION, input)
     host.clear_region()
     return event_message(outcome, message)
 }
@@ -18477,7 +18477,7 @@ impl Network {
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), removed: c.player.removed, yaw: c.player.y_rot, pitch: c.player.x_rot })
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot })
                 if joins or regional { online_slots.push(slot) }
             }
         }
@@ -18586,7 +18586,7 @@ impl Network {
                 PlayerChange.Abilities(_, _) => true,
                 _ => false,
             }
-            if projected or self.plugin_enabled(owner) { self.player_change(owner, change) }
+            if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
         self.apply_inventory_changes(leaving)
         self.expire_player_changes(slots)
@@ -18812,10 +18812,10 @@ impl Network {
         return some(slot)
     }
 
-    fn player_change(mut self, owner: usize, change: PlayerChange) {
+    fn player_change(mut self, owner: usize, change: PlayerChange, leaving: u64? = none) {
         match change {
             PlayerChange.Abilities(raw, a) => {
-                let slot = self.plugin_slot(raw) else return
+                let slot = self.plugin_slot(raw, leaving) else return
                 var c = self.connections[slot].take() else return
                 var abilities = c.player.abilities
                 abilities.invulnerable = a.flags & 1 != 0
@@ -18830,9 +18830,14 @@ impl Network {
                     c.player.floating = false
                     c.player.floating_ticks = 0
                 }
-                if abilities.flying { self.reset_fall(mut c) }
+                if abilities.flying {
+                    // Don't trigger live fall advancements during the disconnect save.
+                    if leaving == some(raw) { c.player.fall = 0.0 } else { self.reset_fall(mut c) }
+                }
                 c.player.abilities = abilities
-                self.send(mut c, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
+                if leaving != some(raw) {
+                    self.send(mut c, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
+                }
                 self.connections[slot] = some(c)
             },
             PlayerChange.Create(name) => {
@@ -18861,7 +18866,7 @@ impl Network {
                 self.remake_team_waypoints(t)
             },
             PlayerChange.Membership(raw, team) => {
-                let slot = self.plugin_slot(raw) else return
+                let slot = self.plugin_slot(raw, leaving) else return
                 let name = player_name(self.connections[slot]!)
                 if not team.is_empty() and not self.world.scoreboard.teams.contains(team) { return }
                 if (self.world.scoreboard.team_name(name.copy()) ?? String()) == team { return }
@@ -18898,8 +18903,8 @@ impl Network {
             },
             // As `/gamemode` changes it, without the command's feedback.
             PlayerChange.Mode(raw, mode) => {
-                let slot = self.plugin_slot(raw) else return
-                _ = self.change_mode(slot, mode)
+                let slot = self.plugin_slot(raw, leaving) else return
+                _ = self.change_mode(slot, mode, leaving == some(raw))
             },
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
@@ -96034,18 +96039,18 @@ impl Network {
     // and the abilities it gives, as `changeGameModeForPlayer` sets them, a flying player near
     // the ground landing but in spectator; then their abilities sent, every player's tab list
     // told, the mode's game event, and the abilities again. Whether it changed.
-    fn change_mode(mut self, slot: usize, mode: GameType) -> bool {
+    fn change_mode(mut self, slot: usize, mode: GameType, departing: bool = false) -> bool {
         if slot >= self.connections.len() {
             return false
         }
         var con = self.connections[slot].take() else return false
-        let changed = self.mode_changed(mut con, mode)
+        let changed = self.mode_changed(mut con, mode, departing)
         self.connections[slot] = some(con)
         return changed
     }
 
     // The same for the player of `con`, out of the connections.
-    fn mode_changed(mut self, con: mut Connection, mode: GameType) -> bool {
+    fn mode_changed(mut self, con: mut Connection, mode: GameType, departing: bool = false) -> bool {
         if con.phase != Phase.Play or con.player.mode == mode {
             return false
         }
@@ -96056,6 +96061,8 @@ impl Network {
         if con.player.abilities.flying and mode != GameType.Spectator and self.near_ground(con) {
             con.player.abilities.flying = false
         }
+        // A quit handler changes the save, not the live entity or anyone's tab list.
+        if departing { return true }
         let abilities = con.player.abilities
         self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
         var who: Uuid? = none
@@ -125981,6 +125988,40 @@ fn plugin_inventory_quit_session() {
 }
 
 @test
+fn plugin_quit_player_changes() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Alex", properties: [] })
+    c.carried.adopting = true
+    c.listed_out = true
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    let mode = PlayerChange.Mode(raw, GameType.Adventure)
+    let speed = PlayerChange.Abilities(raw, PluginAbilities { flags: 4, walk_speed: 0.5f32 })
+    server.player_change(0, mode)
+    server.player_change(0, speed)
+    assert(server.connections[slot]!.player.mode == GameType.Survival and server.connections[slot]!.player.abilities == Abilities())
+    server.world.scoreboard.add_team("blue")
+    server.player_change(0, PlayerChange.Membership(raw, "blue"), some(raw))
+    assert(server.world.scoreboard.team_name("Alex") == some(String("blue")))
+    server.player_change(0, mode, some(raw))
+    server.player_change(0, speed, some(raw))
+    var back = server.connections[slot].take()!
+    assert(back.player.mode == GameType.Adventure and back.player.abilities.walking_speed == 0.5f32)
+    assert(back.carried.captured.is_empty(), "quit changes sent packets")
+    back.accepted += 1
+    back.listed_out = false
+    back.player.mode = GameType.Survival
+    back.player.abilities = Abilities()
+    server.connections[slot] = some(back)
+    server.player_change(0, mode, some(raw))
+    server.player_change(0, speed, some(raw))
+    assert(server.connections[slot]!.player.mode == GameType.Survival and server.connections[slot]!.player.abilities == Abilities())
+}
+
+@test
 fn plugin_inventory_equipment() {
     check_plugin_equipment(false)
     check_plugin_equipment(true)
@@ -126240,6 +126281,26 @@ fn plugin_teleport_scaled_sleeper() {
     server.plugin_handoff(raw, to)
     assert(server.connections[slot]!.player.sleeping == none and server.connections[slot]!.player.x == to.x)
     assert(server.levels[0].full(ChunkPos { x: 99, z: 0 }))
+}
+
+@test
+fn plugin_oversized_join() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    let profile = GameProfile { id: Uuid.new(1, 2), name: "Alex", properties: [] }
+    server.world.scoreboard.add_team("huge")
+    var team = server.world.scoreboard.teams["huge"].copy()
+    team.prefix = Tag.Str("x".repeat(65536))
+    server.world.scoreboard.change_team(team)
+    _ = server.world.scoreboard.join_team(profile.name.copy(), "huge")
+    let message = Component.translatable("multiplayer.player.joined", [server.player_name(profile)]).colored("yellow")
+    c.player.join_message = some(message.copy())
+    var host = PluginHost.empty()
+    let p = OnlinePlayer { info: DirectoryInfo { player: plugin_player(c) }, name: profile.name.copy() }
+    let (_, original) = deferred_join(mut host, p, mut c)!
+    assert(original == message and server.system_chat_bytes(original).problem != none)
 }
 
 @test
