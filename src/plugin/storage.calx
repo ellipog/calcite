@@ -173,22 +173,24 @@ impl Pending {
     }
 }
 
-/// Only the bound player's own session records follow a change of region. Keep one
-/// copy of each such write so region order cannot undo a later write or removal.
+/// Session records follow the bound handle. Player commands run in packet order, so
+/// their sender's own saved records also follow them between commands, by UUID even
+/// across a reconnect. Only the latest copy of each follows them to the barrier.
 pub struct RegionalWrites {
     regions: SortedMap<u32, Pending> = SortedMap<u32, Pending>()
     sessions: Map<String, (u64, u32)> = Map<String, (u64, u32)>()
+    saved_commands: Map<String, u32> = Map<String, u32>()
 }
 
 impl RegionalWrites {
-    pub fn accept(mut self, region: u32, player: (u64, Uuid)?, writes: Pending) {
+    pub fn accept(mut self, region: u32, player: (u64, Uuid)?, writes: Pending, command: bool) {
         if not self.regions.contains(region) { self.regions.insert(region, Pending.new()) }
         for (k, change) in writes.changes {
+            var bound: u64? = none
+            if let (raw, id) = player {
+                if change.1 == Owner.Player(id) { bound = some(raw) }
+            }
             if change.2 == LIFETIME_SESSION {
-                var bound: u64? = none
-                if let (raw, id) = player {
-                    if change.1 == Owner.Player(id) { bound = some(raw) }
-                }
                 if let (session, old) = self.sessions.get(k) {
                     if old == region {
                         _ = self.sessions.remove(k)
@@ -197,17 +199,27 @@ impl RegionalWrites {
                     }
                 }
                 if let raw = bound { self.sessions.insert(k.copy(), (raw, region)) }
+            } else if command and bound != none {
+                if let old = self.saved_commands.get(k) {
+                    if old != region { _ = self.regions[old].changes.remove(k) }
+                }
+                self.saved_commands.insert(k.copy(), region)
+            } else if self.saved_commands.get(k) == some(region) {
+                // A local overwrite must not become visible to a command elsewhere.
+                _ = self.saved_commands.remove(k)
             }
             self.regions[region].changes.insert(k.copy(), change.copy())
         }
     }
 
-    pub fn lookup(self, region: u32, player: u64?, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {
+    pub fn lookup(self, region: u32, player: u64?, plugin: String, owner: Owner, lifetime: u32, name: String, command: bool) -> List<u8>? {
         var source = region
         if lifetime == LIFETIME_SESSION and player != none {
             if let (raw, r) = self.sessions.get(record_key(plugin, owner, lifetime, name)) {
                 if some(raw) == player { source = r }
             }
+        } else if lifetime == LIFETIME_SAVED and command and player != none {
+            source = self.saved_commands.get(record_key(plugin, owner, lifetime, name)) ?? region
         }
         let pending = self.regions.find(source) else return none
         return pending.lookup(plugin, owner, lifetime, name)
@@ -230,6 +242,7 @@ impl RegionalWrites {
         for writes in mut self.regions.values() { store.apply(files, mut writes) }
         self.regions.clear()
         self.sessions.clear()
+        self.saved_commands.clear()
     }
 }
 
