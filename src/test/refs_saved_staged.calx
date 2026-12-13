@@ -17,9 +17,9 @@ import rig.registries.{load_vanilla}
 import server.play.{block_states}
 import storage.chunk.{ChunkRest}
 import world.chunk.{Chunk}
-import worldgen.generator.{GenSetup, Job, Worker}
+import worldgen.generator.{GenSetup, Job, Worker, decorated_chunk}
 import worldgen.references.{chunk_key}
-import worldgen.scheduler.{Saved, scheduler_for}
+import worldgen.scheduler.{Generator, Saved, scheduler_for}
 
 const SEED: i64 = 20261103
 
@@ -96,7 +96,7 @@ fn due_at(x: i32, z: i32, stage: u8) -> bool {
 // The chunks finished, each its references and what its decoration left in it, and its blocks:
 // `how` 0 reading none back, 1 as a running server's generator reads each back at its stage, 2
 // as a replay's, told them all first.
-fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u64)> {
+fn finished(zip: Data, setup: GenSetup, how: u8) -> (Map<i64, (String, String, u64)>, List<(i32, i32)>) {
     var w = Worker.new(zip.copy(), setup.copy())!
     var s = scheduler_for(zip.copy(), setup.copy())!
     for (x, z, stage) in chunks() {
@@ -110,6 +110,7 @@ fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u6
         s.want(x, z)
     }
     var out = Map<i64, (String, String, u64)>()
+    var order = List<(i32, i32)>()
     while out.len() < chunks().len() {
         if let spot = s.next_peek() {
             let (px, pz) = spot
@@ -121,6 +122,7 @@ fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u6
         // Read back while its decoration or its finishing is out.
         if how == 1 {
             if let (kind, x, z) = at {
+                if kind == 1 { order.push((x, z)) }
                 if due_at(x, z, kind) {
                     check("{s.refs_saved_staged(x, z)}", "{kind}", "the stage of chunk {x}, {z}'s read back")
                 }
@@ -143,7 +145,44 @@ fn finished(zip: Data, setup: GenSetup, how: u8) -> Map<i64, (String, String, u6
             }
         }
     }
-    return out
+    return (out, order)
+}
+
+fn same_output(a: (Chunk, ChunkRest), b: (Chunk, ChunkRest), what: str) {
+    check(references_text(a.1), references_text(b.1), "{what} references")
+    check(decorated_text(a.1), decorated_text(b.1), "{what} entities")
+    check("{blocks_hash(a.0)}", "{blocks_hash(b.0)}", "{what} blocks")
+}
+
+// A taped decoration runs before the level asks for a snapshot or a finished chunk.
+// A save while the job is out must not reorder the references it brings back.
+fn eager_decoration(zip: Data, setup: GenSetup, running: Map<i64, (String, String, u64)>, order: List<(i32, i32)>) {
+    var scripted = Generator.new(zip.copy(), setup)!
+    var eager = Generator.new(zip.copy(), setup)!
+    let table = scripted.table()
+    for (x, z, stage) in chunks() {
+        scripted.refs_saved_at(x, z, stage)
+        // Also save the stage-2 neighbour while its job is out, then read it again below.
+        eager.refs_saved_at(x, z, if stage == 2 { 1u8 } else { stage })
+    }
+    for (x, z) in order {
+        scripted.script(x, z)
+        eager.replay_decoration(x, z)!
+        if due_at(x, z, 2) { eager.refs_saved_at(x, z, 2) }
+        if due_at(x, z, 1) or due_at(x, z, 2) {
+            let snapshot = decorated_chunk(table, scripted.decorated(x, z)!)
+            check(references_text(snapshot.1), running[chunk_key(x, z)].0, "scripted snapshot against recording")
+            same_output(decorated_chunk(table, eager.decorated(x, z)!), snapshot, "eager snapshot")
+        }
+    }
+    for (x, z, stage) in chunks() {
+        let (refs, entities, blocks) = running[chunk_key(x, z)].copy()
+        let full = scripted.full(x, z)!
+        check(references_text(full.1), refs, "scripted finish against recording at stage {stage}")
+        check(decorated_text(full.1), entities, "scripted entities against recording at stage {stage}")
+        check("{blocks_hash(full.0)}", "{blocks}", "scripted blocks against recording at stage {stage}")
+        same_output(eager.full(x, z)!, full, "eager finish")
+    }
 }
 
 pub fn main() {
@@ -156,9 +195,10 @@ pub fn main() {
     let uncarvable = loaded.registries.builtin[b].tag_values(String("uncarvable"))
     let setup = GenSetup { settings: String("minecraft:overworld"), blocks: loaded.registries.builtin[b].copy(), fluids: loaded.registries.builtin[f].copy(), biomes: loaded.registries.synced[bi].copy(), table: table, uncarvable: uncarvable, seed: SEED }
 
-    let made = finished(zip.copy(), setup.copy(), 0)
-    let running = finished(zip.copy(), setup.copy(), 1)
-    let replay = finished(zip.copy(), setup.copy(), 2)
+    let (made, _) = finished(zip.copy(), setup.copy(), 0)
+    let (running, order) = finished(zip.copy(), setup.copy(), 1)
+    eager_decoration(zip, setup, running, order)
+    let (replay, _) = finished(zip.copy(), setup.copy(), 2)
     for (x, z, stage) in chunks() {
         let key = chunk_key(x, z)
         let (refs, decorated, blocks) = running[key].copy()
