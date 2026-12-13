@@ -15,18 +15,24 @@ import nbt.path.{too_deep}
 import nbt.tag.{MAX_DEPTH}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
+import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.permissions.{PermissionProvider}
 import plugin.service_host.{ServiceHost}
 import plugin.registries.{PluginRegistries, entry_handle, entry_of, registry_name}
 import plugin.text.{component_tag}
+import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, StageInfo}
+import plugin.worldgen.{Generation, SectionEdits, stage_claim}
 import protocol.wire.{Reader}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import protocol.play.{Abilities as PlayerAbilities}
 import server.regions.{Owners}
 import server.users.{Profiles}
+import std.bytes.{u64_le}
+import std.crypto.{random_bytes}
 import world.blocks.{STATE_COUNT}
 import world.modes.{GameType}
 
@@ -97,6 +103,7 @@ pub struct LogLine {
 }
 
 pub struct Registration {
+    pub worldgen: bool = false
     pub permission_priority: i32? = none
     pub events: Map<u32, u32> = Map<u32, u32>()
     pub custom: PluginRegistries
@@ -154,8 +161,65 @@ fn valid_team(name: String) -> bool {
     return true
 }
 
+/// The slots of a player's own inventory as plugins number them: 0 to 8 the hotbar, 9 to 35 the
+/// rest, 36 to 39 the feet, legs, chest and head, and 40 the off hand.
+pub const PLAYER_SLOTS: u32 = 41
+
+/// The slot `slot` of a player's own inventory, as plugins number it, as `Player.getSlot`
+/// numbers it, which `world.inventory`'s `slot` and `set_slot` take.
+pub fn player_slot_id(slot: u32) -> i32 {
+    if slot < 36 { return i32.wrap(slot) }
+    if slot == 40 { return 99 }
+    return 100 + i32.wrap(slot - 36)
+}
+
+/// A player's own inventory as plugin calls see it, `PLAYER_SLOTS` stacks.
+pub struct PlayerItems {
+    pub player: u64
+    pub slots: List<Tag?>
+}
+
+/// A stack a plugin put in an inventory slot, applied after its call returns.
+pub struct InventoryChange {
+    pub player: u64
+    pub slot: u32
+    pub stack: Tag?
+}
+
+// The stack `item` holds, as a plugin passes one: none for no bytes, else a compound in network
+// form that reads as an item stack, with the codecs where the host has them.
+fn read_stack(item: List<u8>, codecs: Shared<ItemCodecs>?) -> (i32, Tag?) {
+    if item.is_empty() { return (STATUS_OK, none) }
+    var at: usize = 0
+    var accounter = Accounter.new(2097152, MAX_DEPTH)
+    let tag = match read_any(item, mut at, mut accounter) {
+        ok(t) => t,
+        err(_) => return (STATUS_BAD_LAYOUT, none),
+    }
+    if at != item.len() { return (STATUS_BAD_LAYOUT, none) }
+    let Tag.Compound(m) = tag else return (STATUS_BAD_ARGUMENT, none)
+    let stack = if let c = codecs {
+        let normalized = c.value.stack(tag, false) else return (STATUS_BAD_ARGUMENT, none)
+        normalized
+    } else {
+        if not m.contains("id") { return (STATUS_BAD_ARGUMENT, none) }
+        let Tag.Str(_) = m["id"] else return (STATUS_BAD_ARGUMENT, none)
+        tag.copy()
+    }
+    // Normalization can expand SNBT. The save adds the player compound and either
+    // the Inventory list or the equipment compound around this stack.
+    var saved = List<u8>()
+    if let err(_) = stack.write_any(mut saved) { return (STATUS_BAD_ARGUMENT, none) }
+    var limit = Accounter.new(9223372036854775807, MAX_DEPTH - 2)
+    at = 0
+    if let err(_) = read_any(saved, mut at, mut limit) { return (STATUS_BAD_ARGUMENT, none) }
+    return (STATUS_OK, some(stack))
+}
+
 pub struct Effects {
+    pub sections: SectionEdits = SectionEdits()
     pub players: List<PlayerChange> = []
+    pub inventory: List<InventoryChange> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     pub load: Registration? = none
@@ -204,6 +268,7 @@ pub struct PermissionSubject {
 }
 
 pub struct Bindings {
+    pub generation: Shared<Generation>? = none
     pub online: Shared<List<OnlinePlayer>>? = none
     pub profiles: Shared<Profiles>? = none
     pub worlds: usize = 0
@@ -227,6 +292,10 @@ pub struct Bindings {
     pub plugin: u32
     pub net: NetCall = NetCall()
     pub event: EventCall? = none
+    /// The online players' own inventories, in a call that may read and change them.
+    pub inventories: Shared<List<PlayerItems>>? = none
+    /// The item codecs, once the world has its registries.
+    pub items: Shared<ItemCodecs>? = none
     /// The address of the loader's `ServiceHost`, which serves data, config, permissions,
     /// commands, tasks and messages, or 0 for none, and the token the call has there.
     pub services: u64 = 0
@@ -346,6 +415,10 @@ pub struct CoreState {
     // The token of the invocation running now, or 0 between calls.
     live: u64 = 0
     serial: u32 = 0
+    // Each plugin starts in its own 56-bit handle space, independent of context
+    // serials (which start at one in every host). Only current grants resolve.
+    next_inventory: u64 = 0
+    inventory_grants: List<(AbiHandle, u64)> = []
     input: List<u8> = List<u8>()
     out: List<u8> = List<u8>()
     targets: List<u8> = List<u8>()
@@ -360,7 +433,7 @@ pub struct CoreState {
 
 impl CoreState {
     pub fn new() -> CoreState {
-        return CoreState {}
+        return CoreState { next_inventory: u64_le(random_bytes(8), 0) & 0xffffffffffffff }
     }
 
     /// Starts an invocation in `scope`, with the load flag if `load`, handed `input`: the token
@@ -372,6 +445,7 @@ impl CoreState {
         }
         let token = CtxToken.make(scope, load, self.serial, 0)
         self.live = token.raw
+        self.inventory_grants.clear()
         self.effect_left = EFFECT_BYTES
         self.input.clear()
         self.input.extend(input)
@@ -389,6 +463,7 @@ impl CoreState {
         self.effects = 0
         self.bindings = none
         self.live = 0
+        self.inventory_grants.clear()
         self.kept.clear()
         self.kept_set = false
     }
@@ -453,6 +528,57 @@ impl CoreState {
             2 => some(v.value.world[v.value.find_world(key)!].entries[n].to_string()),
             _ => none,
         }
+    }
+
+    fn grant_inventory(mut self, player: u64) -> AbiHandle ! i32 {
+        let inventories = if let b = self.bindings { b.inventories.copy() } else { none }
+        let all = inventories else fail STATUS_WRONG_PHASE
+        for (handle, owner) in self.inventory_grants {
+            if owner == player { return handle }
+        }
+        for p in all.value {
+            if p.player != player { continue }
+            self.next_inventory = (self.next_inventory + 1) & 0xffffffffffffff
+            let handle = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(self.next_inventory), u32.wrap(self.next_inventory >> 32))
+            self.inventory_grants.push((handle, player))
+            return handle
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
+    fn inventory_owner(self, inventory: AbiHandle) -> u64? {
+        for (handle, player) in self.inventory_grants {
+            if handle == inventory { return some(player) }
+        }
+        return none
+    }
+
+    // Prefer a change this call queued, including a clear.
+    fn stack_in(mut self, player: u64, slot: u32) -> (i32, Tag?) {
+        var queued = false
+        var held: Tag? = none
+        if self.effects != 0 {
+            let e = self.changes()
+            var i = e.value.inventory.len()
+            while i > 0 {
+                i -= 1
+                if e.value.inventory[i].player == player and e.value.inventory[i].slot == slot {
+                    queued = true
+                    held = e.value.inventory[i].stack.copy()
+                    break
+                }
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        let b = self.bindings else return (STATUS_WRONG_PHASE, none)
+        let all = b.inventories else return (STATUS_WRONG_PHASE, none)
+        for p in all.value {
+            if p.player != player { continue }
+            if slot >= PLAYER_SLOTS { return (STATUS_BAD_ARGUMENT, none) }
+            if queued { return (STATUS_OK, held) }
+            return (STATUS_OK, p.slots[usize(slot)].copy())
+        }
+        return (STATUS_STALE_HANDLE, none)
     }
 
     /// What the last call set as its output with `invocation_output`.
@@ -537,6 +663,13 @@ pub struct CoreHost {
 }
 
 impl CoreHost {
+    fn generation(self) -> Shared<Generation>? {
+        let s = unsafe { state_at(self.state) }
+        let gen = if let b = s.value.bindings { b.generation.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        return gen
+    }
+
     fn directory(self) -> Shared<List<OnlinePlayer>>? {
         let s = unsafe { state_at(self.state) }
         var online: Shared<List<OnlinePlayer>>? = none
@@ -600,6 +733,15 @@ impl CoreHost {
         if let current = mut s.value.bindings { current.project_player(change) }
         e.value.players.push(change)
         return leave(s, e, STATUS_OK)
+    }
+
+    fn inventory_player(self, inventory: AbiHandle) -> u64 ! i32 {
+        let s = unsafe { state_at(self.state) }
+        let owner = s.value.inventory_owner(inventory)
+        unsafe { _ = s.into_ptr() }
+        let player = owner else fail STATUS_STALE_HANDLE
+        _ = try self.local_player(AbiHandle { raw: player }, true)
+        return player
     }
 
     // The services and the call's token there, while the loader has them for this call.
@@ -705,6 +847,57 @@ impl HostV1 for CoreHost {
         let p = self.lookup(player) else return STATUS_STALE_HANDLE
         out = Uuid { most: p.info.uuid_most, least: p.info.uuid_least }
         return STATUS_OK
+    }
+
+    fn player_inventory(mut self, ctx: CtxToken, player: AbiHandle, out: mut AbiHandle) -> i32 {
+        if let err(e) = self.local_player(player, true) { return e }
+        var s = unsafe { state_at(self.state) }
+        let status = match s.value.grant_inventory(player.raw) {
+            ok(h) => {
+                out = h
+                STATUS_OK
+            },
+            err(e) => e,
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
+    fn inventory_size(mut self, ctx: CtxToken, inventory: AbiHandle) -> i32 {
+        if let err(e) = self.inventory_player(inventory) { return e }
+        return i32.wrap(PLAYER_SLOTS)
+    }
+
+    fn inventory_get(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
+        let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
+        var s = unsafe { state_at(self.state) }
+        let (status, stack) = s.value.stack_in(player, slot)
+        unsafe { _ = s.into_ptr() }
+        if status != STATUS_OK { return status }
+        out.clear()
+        if let t = stack {
+            match t.write_any(mut out) {
+                ok => {},
+                err(_) => return STATUS_INTERNAL,
+            }
+        }
+        return STATUS_OK
+    }
+
+    fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
+        let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
+        if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let codecs = if let b = s.value.bindings { b.items.copy() } else { none }
+        let (read, stack) = read_stack(item, codecs)
+        if read != STATUS_OK {
+            unsafe { _ = s.into_ptr() }
+            return read
+        }
+        if not s.value.reserve(item.len()) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
+        return leave(s, e, STATUS_OK)
     }
 
     fn player_teleport(mut self, ctx: CtxToken, player: AbiHandle, to: Location) -> i32 {
@@ -827,9 +1020,33 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn worldgen_stage(mut self, ctx: CtxToken, out: mut StageInfo) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        out = gen.value.info
+        return STATUS_OK
+    }
+
+    fn worldgen_section_read(mut self, ctx: CtxToken, section_y: i32, out: mut ChunkSection) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        let e = s.value.changes()
+        let status = gen.value.read(e.value.sections, section_y, mut out)
+        return leave(s, e, status)
+    }
+
+    fn worldgen_section_write(mut self, ctx: CtxToken, section_y: i32, section: ChunkSection) -> i32 {
+        let gen = self.generation() else return STATUS_WRONG_PHASE
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(CHUNK_SECTION_SIZE) { return exhausted(s) }
+        var e = s.value.changes()
+        let status = gen.value.write(mut e.value.sections, section_y, section)
+        return leave(s, e, status)
+    }
+
     fn provider_claim(mut self, ctx: CtxToken, provider: u32, target: String, mode: u32, priority: i32, out: mut AbiHandle) -> i32 {
-        if provider != PROVIDER_PERMISSIONS { return STATUS_UNSUPPORTED }
-        // The SDK's default "*" and the ABI's empty target both mean all permissions.
+        let worldgen = provider == PROVIDER_WORLDGEN and self.features & (1u64 << FEATURE_WORLDGEN) != 0
+        if provider != PROVIDER_PERMISSIONS and not worldgen { return STATUS_UNSUPPORTED }
+        // Only explicit, whole-provider replacements are supported here.
         if (not target.is_empty() and target != "*") or mode != PROVIDER_MODE_REPLACE { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
         if not ctx.in_load() or s.value.bindings == none {
@@ -838,6 +1055,12 @@ impl HostV1 for CoreHost {
         }
         let plugin = s.value.bindings!.plugin
         var e = s.value.registration()
+        if worldgen {
+            if e.value.load!.worldgen { return leave(s, e, STATUS_CONFLICT) }
+            if let reg = mut e.value.load { reg.worldgen = true }
+            out = stage_claim(plugin)
+            return leave(s, e, STATUS_OK)
+        }
         if e.value.load!.permission_priority != none { return leave(s, e, STATUS_CONFLICT) }
         if let reg = mut e.value.load { reg.permission_priority = some(priority) }
         out = AbiHandle.make(HANDLE_PROVIDER, plugin, 1)
@@ -1191,9 +1414,17 @@ impl HostV1 for CoreHost {
     fn command_register(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         var h = unsafe { services_at(at) }
-        let status = h.value.command_register(token, spec, mut out)
+        // A load's staged registry already includes its committed dependencies.
+        // Borrow it only for this spec, never publish it to the shared services.
+        var s = unsafe { state_at(self.state) }
+        let e = s.value.changes()
+        let status = if let reg = e.value.load {
+            h.value.register_command(token, spec, mut out, reg.custom)
+        } else {
+            h.value.register_command(token, spec, mut out, s.value.bindings!.custom.value)
+        }
         unsafe { _ = h.into_ptr() }
-        return status
+        return leave(s, e, status)
     }
 
     fn command_reply(mut self, ctx: CtxToken, text: List<u8>, failure: bool) -> i32 {

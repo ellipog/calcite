@@ -43,7 +43,7 @@ import std.bytes.{put_u32_le, put_u64_le, u64_le}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
-import plugin.host.{Bindings, EventCall, HostBox, LogLine, NetCall, PlayerChange, collect_effects}
+import plugin.host.{Bindings, EventCall, HostBox, InventoryChange, LogLine, NetCall, PlayerChange, PlayerItems, collect_effects}
 import plugin.isolation.{Budget, Fault, Guard, Outcome}
 import plugin.manifest.{Manifest, Version, id_problem}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
@@ -51,6 +51,8 @@ import plugin.net_hooks.{NetActions, NetPlugins}
 import plugin.source_compiler.{Request, calx_version, compile}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo}
+import plugin.worldgen.{Generation, stage_claim}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
@@ -61,6 +63,7 @@ import std.path.{join}
 import std.plugin.{Stop}
 import std.time.{Instant, Timestamp}
 import std.toml
+import world.chunk.{BlockStates, Chunk}
 
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
 /// slow.
@@ -238,6 +241,7 @@ pub struct Plugin {
     pub load_micros: u64
     pub guard: Guard
     permission_priority: i32? = none
+    worldgen: bool = false
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
@@ -559,6 +563,8 @@ fn permission_override(dir: String) -> String? ! String {
 @handle
 pub struct PluginHost {
     pub player_changes: List<(usize, PlayerChange)> = []
+    /// Accepted inventory writes in callback order, keyed by the original player session.
+    pub inventory_changes: List<InventoryChange> = []
     pub permission_tick: u64 = 0
     pub permission_conflict: Notice? = none
     // Plugin index and priority mask in successful load order, per built-in event.
@@ -960,6 +966,7 @@ impl PluginHost {
         if ok_load {
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
+                p.worldgen = registration.worldgen
                 for (event, mask) in registration.events {
                     if not self.events.contains(event) { self.events.insert(event, []) }
                     self.events[event].push((self.plugins.len(), mask))
@@ -1018,6 +1025,33 @@ impl PluginHost {
         return none
     }
 
+    pub fn worldgen_claim(self, i: usize) -> AbiHandle? {
+        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
+        return some(stage_claim(u32.wrap(i)))
+    }
+
+    /// Run an explicitly selected replacement. No selection means no chunk copy or changes.
+    pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
+        let claim = provider else return 0
+        if not claim.is(HANDLE_PROVIDER) { return STATUS_BAD_HANDLE }
+        let i = usize(claim.index())
+        let live = self.worldgen_claim(i) else return STATUS_STALE_HANDLE
+        if claim.raw != live.raw { return STATUS_STALE_HANDLE }
+        let gen = match Generation.bind(info, self.bindings.worlds, self.bindings.custom.value, table, chunk) {
+            ok(g) => Shared(g),
+            err(status) => return status,
+        }
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
+        self.bindings.generation = some(gen.copy())
+        let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input)
+        self.bindings.generation = none
+        if out.code() < 0 { return out.code() }
+        if out.fault != none { return STATUS_BUDGET_EXCEEDED }
+        gen.value.commit(out.effects.sections, mut chunk)
+        return out.code()
+    }
+
     /// Calls plugin `i`'s `on_call` with `kind`, `subject` (its target) and `input`, in `scope` on `budget`, as
     /// `handler` in its context frame and reports: the outcome. A disabled plugin isn't called.
     /// A fault, and any line it logs, is a notice; too many faults disable it.
@@ -1036,6 +1070,7 @@ impl PluginHost {
             self.bindings.project_player(change)
             self.player_changes.push((i, change.copy()))
         }
+        if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
         if let f = out.fault {
@@ -1051,6 +1086,18 @@ impl PluginHost {
         }
         self.plugins.insert(i, p)
         return out
+    }
+
+    // Queue accepted stacks for the server and show them to subsequent callbacks.
+    fn take_inventory(mut self, changes: List<InventoryChange>) {
+        var shown = if let all = self.bindings.inventories { all.value.copy() } else { List<PlayerItems>() }
+        for c in changes {
+            for p in mut shown {
+                if p.player == c.player and usize(c.slot) < p.slots.len() { p.slots[usize(c.slot)] = c.stack.copy() }
+            }
+            self.inventory_changes.push(c.copy())
+        }
+        if self.bindings.inventories != none { self.bindings.inventories = some(Shared(shown)) }
     }
 
     fn invoke_call(mut self, i: usize, handler: String, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
