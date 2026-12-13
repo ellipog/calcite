@@ -52,8 +52,8 @@ import plugin.source_compiler.{Request, calx_version, compile}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo}
-import plugin.worldgen.{Generation, stage_claim}
-import plugin.worldgen_selection.{Claimant, Selection, dimension_name}
+import plugin.worldgen.{Generation}
+import plugin.worldgen_selection.{Claimant, Selection}
 import std.toml.{Toml}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
@@ -697,6 +697,7 @@ impl PluginHost {
                         refused += 1
                     }
                 }
+                host.select_worldgen()
                 let took = unsafe { Instant.now() }.nanos_since(began) / 1000
                 host.notices.push(Notice.Summary(0, refused, took))
                 return host
@@ -976,7 +977,7 @@ impl PluginHost {
                 p.permission_priority = registration.permission_priority
                 p.worldgen = not registration.worldgen.is_empty()
                 if p.worldgen {
-                    self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), priorities: registration.worldgen.copy() })
+                    self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
                 }
                 for (event, mask) in registration.events {
                     if not self.events.contains(event) { self.events.insert(event, []) }
@@ -1037,7 +1038,6 @@ impl PluginHost {
     }
 
     fn select_worldgen(mut self) {
-        if self.generation_policy.claims.is_empty() { return }
         let valid = match provider_override(self.settings.dir, "worldgen") {
             ok(some(value)) => self.generation_policy.configure(value),
             ok(none) => true,
@@ -1048,7 +1048,10 @@ impl PluginHost {
 
     fn resolve_worldgen(mut self, valid: bool) {
         let (conflicts, found) = self.generation_policy.resolve()
-        if not valid or not found { self.notices.push(Notice.InvalidWorldgenOverride) }
+        if (not valid or not found) and not self.generation_policy.warned_invalid {
+            self.notices.push(Notice.InvalidWorldgenOverride)
+            self.generation_policy.warned_invalid = true
+        }
         var current = List<Notice>()
         for c in conflicts {
             let notice = Notice.WorldgenConflict(c.target.copy(), c.winner.copy(), c.others.copy())
@@ -1058,18 +1061,11 @@ impl PluginHost {
         self.worldgen_conflicts = current
     }
 
-    fn worldgen_claim(self, i: usize) -> AbiHandle? {
-        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
-        return some(stage_claim(u32.wrap(i)))
-    }
-
     pub fn worldgen_provider(self, info: StageInfo) -> AbiHandle? {
-        if self.generation_policy.winners.is_empty() { return none }
-        if let name = dimension_name(info.dimension, self.bindings.custom.value, self.bindings.vanilla) {
-            if let i = self.generation_policy.winners.get(name) { return self.worldgen_claim(i) }
-        }
-        let i = self.generation_policy.winners.get("*") else return none
-        return self.worldgen_claim(i)
+        let claim = self.generation_policy.provider(info.world, self.dimensions) else return none
+        let i = usize(claim.index())
+        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
+        return some(claim)
     }
 
     /// Recheck the selected handle at dispatch, including its dimension.
@@ -1079,7 +1075,7 @@ impl PluginHost {
         let i = usize(claim.index())
         let live = self.worldgen_provider(info) else return STATUS_STALE_HANDLE
         if claim.raw != live.raw { return STATUS_STALE_HANDLE }
-        let gen = match Generation.bind(info, self.bindings.worlds, self.bindings.custom.value, table, chunk) {
+        let gen = match Generation.bind(info, self.dimensions.len(), self.bindings.custom.value, table, chunk) {
             ok(g) => Shared(g),
             err(status) => return status,
         }
@@ -1115,23 +1111,25 @@ impl PluginHost {
         if not out.effects.inventory.is_empty() { self.take_inventory(out.effects.inventory) }
         var p = self.plugins.remove(i)
         self.drain_logs(mut p)
+        self.plugins.insert(i, p)
         if let f = out.fault {
-            if f.disabled {
-                if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
-                self.drop_services(p.manifest.id)
-                p.enabled = false
-                if p.worldgen {
-                    self.generation_policy.remove(i)
-                    self.resolve_worldgen(true)
-                }
-                if let Backend.Wasm(_, _) = p.backend {
-                    p.backend = Backend.None
-                }
-            }
+            if f.disabled { self.disable_plugin(i) }
             self.notices.push(Notice.Faulted(f.copy()))
         }
-        self.plugins.insert(i, p)
         return out
+    }
+
+    // Restore any borrowed plugin first: claims use permanent load-order slots.
+    fn disable_plugin(mut self, i: usize) {
+        if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
+        let id = self.plugins[i].manifest.id.copy()
+        self.drop_services(id)
+        self.plugins[i].enabled = false
+        if self.plugins[i].worldgen {
+            self.generation_policy.remove(i)
+            self.resolve_worldgen(true)
+        }
+        if let Backend.Wasm(_, _) = self.plugins[i].backend { self.plugins[i].backend = Backend.None }
     }
 
     // Queue accepted stacks for the server and show them to subsequent callbacks.
@@ -1168,16 +1166,11 @@ impl PluginHost {
         self.bindings.voter = none
         var provider = returned.value.plugin.take()!
         self.drain_logs(mut provider)
+        self.plugins.insert(owner, provider)
         for f in returned.value.faults {
             self.notices.push(Notice.Faulted(f.copy()))
-            if f.disabled {
-                self.drop_permissions()
-                self.drop_services(provider.manifest.id)
-                provider.enabled = false
-                if let Backend.Wasm(_, _) = provider.backend { provider.backend = Backend.None }
-            }
+            if f.disabled { self.disable_plugin(owner) }
         }
-        self.plugins.insert(owner, provider)
         return out
     }
 
