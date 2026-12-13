@@ -22,7 +22,7 @@ module plugin.isolation
 
 import plugin.abi_v1.{STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.capabilities.{Budgets}
-import plugin.host.{Effects, collect_effects}
+import plugin.host.{Effects, LogLine, collect_effects}
 import server.contain.{panic_exception}
 import server.crash.{CrashReport, ReportKind, file_time, push_plugin_context}
 import std.fs.{exists}
@@ -157,6 +157,110 @@ pub struct GuardMetrics {
     pub heap_bytes: usize
 }
 
+pub struct StageReport {
+    pub world: u64
+    pub x: i32
+    pub z: i32
+    pub logs: List<LogLine>
+    pub fault: Fault?
+}
+
+impl StageReport {
+    fn precedes(self, other: StageReport) -> bool {
+        if self.world != other.world { return self.world < other.world }
+        if self.x != other.x { return self.x < other.x }
+        return self.z <= other.z
+    }
+}
+
+struct StageTotals {
+    reports: List<StageReport> = []
+    calls: u64 = 0
+    faults: u64 = 0
+    hits: u64 = 0
+    micros: u64 = 0
+}
+
+struct StageState {
+    window: FaultWindow
+    epoch: Instant
+    disabled: bool = false
+    totals: StageTotals = StageTotals {}
+}
+
+/// Exactly one token, held only for accounting, never while calling a plugin.
+/// Tick and generation faults share the same rolling window.
+pub struct StageAccount {
+    state: Shared<Receiver<StageState>>
+}
+
+impl StageAccount {
+    fn take(self) -> StageState {
+        var rx = self.state.value.share()
+        let hold = rx.sender()
+        let state = rx.wait()!
+        _ = hold
+        return state
+    }
+
+    fn put(self, state: own StageState) {
+        var back = self.state.value.sender()
+        back.send(state)
+    }
+
+    pub fn disabled(self) -> bool {
+        let state = self.take()
+        let disabled = state.disabled
+        self.put(state)
+        return disabled
+    }
+
+    pub fn close(self) {
+        var state = self.take()
+        state.disabled = true
+        self.put(state)
+    }
+
+    fn fault(self) -> (usize, bool) {
+        var state = self.take()
+        let count = state.window.record(unsafe { Instant.now() }.nanos_since(state.epoch))
+        let trips = not state.disabled and state.window.trips(count)
+        if trips { state.disabled = true }
+        self.put(state)
+        return (count, trips)
+    }
+
+    pub fn publish(self, out: Outcome, report: own StageReport) {
+        var state = self.take()
+        state.totals.calls += 1
+        state.totals.micros += out.micros
+        if let f = report.fault {
+            state.totals.faults += 1
+            if f.kind == FaultKind.OutOfFuel or f.kind == FaultKind.OverBudget { state.totals.hits += 1 }
+        }
+        // Bound retained output between owner polls even during a long spawn search.
+        // Keep the disabling report regardless of earlier log traffic.
+        if not report.logs.is_empty() or report.fault != none {
+            var at = state.totals.reports.len()
+            while at > 0 {
+                if state.totals.reports[at - 1].precedes(report) { break }
+                at -= 1
+            }
+            state.totals.reports.insert(at, report)
+            if state.totals.reports.len() > 32 {
+                var last = state.totals.reports.len() - 1
+                // Drop log-only records before faults, highest coordinate first.
+                var i = last
+                while i > 0 and state.totals.reports[i].fault != none { i -= 1 }
+                if state.totals.reports[i].fault == none { last = i }
+                if let f = state.totals.reports[last].fault { if f.disabled { last -= 1 } }
+                _ = state.totals.reports.remove(last)
+            }
+        }
+        self.put(state)
+    }
+}
+
 /// One plugin's calls: its heap, budgets, fault window and counters.
 pub struct Guard {
     pub id: String
@@ -174,6 +278,7 @@ pub struct Guard {
     heap: Heap? = none
     slots: Slots? = none
     worker_setter: u64 = 0
+    pub stages: StageAccount? = none
     window: FaultWindow
     tick_spent_ns: u64 = 0
     epoch: Instant
@@ -197,6 +302,28 @@ fn record_load(at: u64, status: i32) -> bool {
 }
 
 impl Guard {
+    pub fn share_stages(mut self) -> StageAccount {
+        if let stages = self.stages { return stages.copy() }
+        let account = StageAccount { state: Shared(Receiver<StageState>()) }
+        account.put(StageState { window: self.window.copy(), epoch: self.epoch })
+        self.stages = some(account.copy())
+        return account
+    }
+
+    pub fn stage_reports(mut self) -> List<StageReport> {
+        let account = self.stages.copy() else return []
+        var state = account.take()
+        let totals = state.totals
+        state.totals = StageTotals {}
+        account.put(state)
+        self.calls += totals.calls
+        self.faults += totals.faults
+        self.budget_hits += totals.hits
+        self.busy_micros += totals.micros
+        self.busy_ns += totals.micros * 1000
+        return totals.reports
+    }
+
     /// Copy only the frozen load handles, never the global heap or tick accounting.
     pub fn registrations(self) -> Slots? {
         return self.slots.copy()
@@ -380,9 +507,12 @@ impl Guard {
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
-        let now = unsafe { Instant.now() }.nanos_since(self.epoch)
-        let count = self.window.record(now)
-        let disabled = self.window.trips(count)
+        let (count, disabled) = if let stages = self.stages {
+            stages.fault()
+        } else {
+            let count = self.window.record(unsafe { Instant.now() }.nanos_since(self.epoch))
+            (count, self.window.trips(count))
+        }
         if disabled {
             self.disable()
         }

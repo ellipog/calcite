@@ -79,7 +79,7 @@ import worldgen.debug_gen.{place_debug}
 import worldgen.structures.{Config as StructureConfig, RingSearch, Rings, StructureState, Structures, create_structures, generate, ring_search}
 import worldgen.survive.{Env}
 import worldgen.template.{Bounds, Processor, Settings, Template, TemplateAsk, TemplateService, Templates, place_in_world}
-import worldgen.terrain.{Filled, Shape, SurfaceLevels, air_filled, clamped, fill_noise_with, padded, read_shape}
+import worldgen.terrain.{Filled, Shape, SurfaceLevels, air_filled, clamped, fill_noise_with, padded, read_shape, replacement_aquifer, reprime_wg_heightmaps}
 
 /// The Overworld's bottom and height, which a `GenSetup` has unless it's given another's.
 pub const MIN_Y: i32 = -64
@@ -110,6 +110,7 @@ pub fn rank_of(x: i32, z: i32) -> i32 {
 /// its dimension type has them. Vanilla's data comes with it, as a generator is made on its own
 /// thread.
 pub struct GenSetup {
+    pub terrain_hook: Shared<TerrainHook>? = none
     pub settings: String
     /// The noise settings where a stem writes them out rather than naming them, as
     /// `NoiseGeneratorSettings.CODEC` takes them either way (CAL-499).
@@ -271,11 +272,54 @@ pub fn structure_state(zip: Data, structures: Structures, possible: List<i32>, s
     return state
 }
 
+pub interface TerrainProvider {
+    fn active(self) -> bool
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool
+}
+
+// The trait object erases Send. Only new can construct it, before erasure,
+// and the worker only borrows the immutable dispatch plan.
+pub struct TerrainHook {
+    provider: dyn TerrainProvider
+}
+
+unsafe impl Send for TerrainHook {}
+
+impl TerrainHook {
+    pub fn new<T: TerrainProvider + Send>(provider: own T) -> Shared<TerrainHook> {
+        return Shared(TerrainHook { provider: provider })
+    }
+
+    fn fill(self, job: TerrainJob, table: BlockStates, min_y: i32, upscaled: mut List<BiomeContainer>) -> Filled? {
+        if job.biomes.len() != 9 or upscaled.is_empty() or not self.provider.active() { return none }
+        var sections = List<Section>()
+        for i in 0..upscaled.len() {
+            var section = Section.from(table, PalettedContainer.new(AIR_STATE, table.block_strategy()), upscaled[i].copy())
+            section.set_noise_biomes(some(noise_biomes_from_quarts(job.biomes[4].value, i * 64, table.noise_biome_strategy())))
+            sections.push(section)
+        }
+        var chunk = Chunk.of(min_y, sections)
+        if not self.provider.replace(job.x, job.z, table, mut chunk) { return none }
+        var filled = air_filled(min_y, i32.wrap(upscaled.len()) * 16)
+        filled.provider_materials = true
+        for i in 0..upscaled.len() {
+            let section = chunk.section(i)
+            upscaled[i] = section.biomes()
+            for cell in 0..4096 {
+                filled.states[i * 4096 + usize.wrap(cell)] = u16.wrap(section.block(cell & 15, cell >> 8, (cell >> 4) & 15))
+            }
+        }
+        reprime_wg_heightmaps(mut filled, table)
+        return some(filled)
+    }
+}
+
 /// A chunk whose terrain is to be made: where, the beardifier of the structures it references,
 /// gathered without its kernel, and the biomes of the chunk and the eight around it, from the
 /// lower corner, `x` fastest; or, where a save left it part-way, what was saved, which is read
 /// as its terrain instead (D334).
 pub struct TerrainJob {
+    hook: Shared<TerrainHook>? = none
     pub x: i32
     pub z: i32
     pub beard: Beardifier?
@@ -719,7 +763,8 @@ impl Terrain {
     pub fn make(mut self, job: own TerrainJob) -> (Filled, List<BiomeContainer>) ! Thrown {
         let x = job.x
         let z = job.z
-        let upscaled = try CachedChunkBiomes.upscale_chunk(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count())
+        var upscaled = try CachedChunkBiomes.upscale_chunk(x, z, self.min_y, self.height, job.biomes, self.biomes.seed, self.table.biome_count())
+        let replacement = if let hook = job.hook { hook.value.fill(job, self.table, self.min_y, mut upscaled) } else { none }
         var chunk_biomes = ChunkBiomes { min_y: self.min_y, height: self.height, sections: upscaled.copy() }
         self.ctx.reset()
         self.ctx.beard = job.beard
@@ -751,8 +796,12 @@ impl Terrain {
                 none => CornerFaces.new(),
             })
         }
-        let reused_states = self.free_states.pop()
-        let (made, noise_aquifer) = try fill_noise_with(mut self.functions, self.shape, self.table, mut self.ctx, x, z, self.min_y, self.height, levels, reused_states)
+        let (made, noise_aquifer) = if let filled = replacement {
+            (filled, try replacement_aquifer(mut self.functions, self.shape, mut self.ctx, x, z, self.min_y, self.height, levels))
+        } else {
+            let reused_states = self.free_states.pop()
+            try fill_noise_with(mut self.functions, self.shape, self.table, mut self.ctx, x, z, self.min_y, self.height, levels, reused_states)
+        }
         if not blended {
             self.faces = self.ctx.faces.take()
         }
@@ -1172,7 +1221,13 @@ impl Worker {
                 self.starts(bx, bz, saved)
             },
             Job.Biomes(bx, bz, blenders) => self.biomes(bx, bz, blenders),
-            Job.Terrain(t) => self.make_terrain(t),
+            Job.Terrain(t) => {
+                var job_terrain = t
+                if job_terrain.saved == none and job_terrain.retro == none and not job_terrain.imposter {
+                    job_terrain.hook = self.setup.value.terrain_hook.copy()
+                }
+                self.make_terrain(job_terrain)
+            },
             Job.Decorate(d) => {
                 self.flat_as(true)
                 self.decorate(d)
@@ -1451,6 +1506,16 @@ impl Worker {
                     return Made.Terrain(mx, mz, chunk, lines)
                 },
                 other => return other,
+            }
+        }
+        if (self.debug or self.flat_layers != none) and j.hook != none and j.biomes.len() == 9 {
+            if let ok(b) = CachedChunkBiomes.upscale_chunk(x, z, self.w.level_min, self.w.level_height, j.biomes, self.terrain.biomes.seed, self.g.env.facts.table.biome_count()) {
+                var upscaled = b
+                if let filled = j.hook!.value.fill(j, self.g.env.facts.table, self.w.level_min, mut upscaled) {
+                    var rc = RegionChunk.of(self.g.env.facts, filled)
+                    rc.upscaled_biomes = upscaled
+                    return Made.Terrain(x, z, rc, [])
+                }
             }
         }
         // The debug world's is air (CAL-499).

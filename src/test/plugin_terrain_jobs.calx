@@ -1,0 +1,230 @@
+/// Native terrain through region IO, the scheduler, GenWorker, decoration and finish.
+module test.plugin_terrain_jobs
+
+import pack.data.{Data}
+import pack.vanilla.{vanilla_jar}
+import plugin.loader.{Notice, PluginHost, Settings}
+import rig.registries.{load_vanilla}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
+import server.log.{Entry}
+import server.play.{block_states}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Event, Net}
+import std.process.{Command, current_exe, which}
+import std.time.{Instant}
+import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import world.chunk.{Chunk}
+import world.pos.{ChunkPos}
+import worldgen.generator.{GenSetup, TerrainHook}
+
+const PROVIDER: str = #"
+import calcite.abi
+import std.bytes.{i32_le}
+import std.registration
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    if abi.has_feature(ctx, 1) != 1 or not registration.set(1, 42) { return -1 }
+    return abi.provider_claim(ctx, 0, "minecraft:overworld", 1, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind != 4 or target == 0 or len != 4 or registration.get(1) != some(42i64) { return -1 }
+    var stage = List<u8>()
+    var seed = 0u64
+    if abi.worldgen_stage(ctx, mut stage) != 40 or abi.worldgen_seed(ctx, mut seed) != 0 { return -1 }
+    if i32_le(stage, 8) != TYPE_ID or i32_le(stage, 32) != 2 { return -1 }
+    let x = i32_le(stage, 16)
+    let z = i32_le(stage, 20)
+    if z == 0 and x >= 0 and x <= 2 { _ = abi.log(ctx, 1, "terrain {x}") }
+    var data = List<u8>()
+    if abi.worldgen_section_read(ctx, 19, mut data) != 16648 { return -1 }
+    data[0] = 2
+    data[64 + usize.wrap(seed & 15) * 4] = 2
+    if abi.worldgen_section_write(ctx, 19, data) != 0 { return -1 }
+    let world = i32_le(stage, 0)
+    if world == 1 and (x != 0 or z != 0) { return 0 }
+    return if world == 2 { 0 } else { -1 }
+}
+"#
+
+fn save_neighbours(dir: String, ctx: ChunkContext) {
+    var region = RegionStorage.new(dir.copy(), false)
+    var lines = List<Entry>()
+    for x in 1..=2 {
+        let pos = ChunkPos { x: x, z: 0 }
+        var chunk = Chunk.new(ctx.table, -64, 24, ctx.format.plains)
+        _ = chunk.set_block(ctx.table, 0, 304, 0, u32.wrap(x + 3))
+        var data = ChunkData.generated(ctx.format, pos, chunk, ChunkRest.empty(24))
+        if x == 1 { data.status = ctx.format.part_way_status(false) }
+        region.write([(pos, some(encode_tag(data.write(ctx.format)!, Compression.Deflate)))], 0, mut lines)!
+    }
+    region.close()!
+}
+
+fn generate(dir: String, setup: GenSetup, ctx: ChunkContext, hook: own Shared<TerrainHook>?, workers: i32, saved: bool = false) -> Chunk {
+    make_dir_all(dir.copy())!
+    if saved { save_neighbours(dir, ctx) }
+    let net = Net.new()!
+    var jobs = ChunkJobs.new(dir, ctx.copy(), some(setup.copy()), net.waker()!, workers, false)
+    if let plan = hook { jobs.bind_terrain(plan) }
+    let count = if saved { 3 } else { 1 }
+    for x in 0..count { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
+    var events = List<Event>()
+    let start = unsafe { Instant.now() }
+    var result: Chunk? = none
+    var received = 0
+    loop {
+        assert(unsafe { Instant.now() }.nanos_since(start) < 120000000000, "generator stalled")
+        net.poll(250, mut events)
+        var pending = jobs.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Chunk(pos, _, _, _, loaded) => {
+                    let Loaded.Saved(s) = loaded else panic("generator returned no chunk at {pos.x}")
+                    if pos.x == 0 {
+                        result = some(s.chunk.value.copy())
+                    } else {
+                        assert(s.chunk.value.block(0, 304, 0) == u32.wrap(pos.x + 3), "overwrote saved chunk {pos.x}")
+                    }
+                    received += 1
+                    if received == count { jobs.close() }
+                },
+                Done.Drained => jobs.close_io(),
+                Done.Closed(_) => return result!,
+                Done.Logged(e) => panic("generation failed: {e}"),
+                _ => {},
+            }
+        }
+    }
+}
+
+fn same(a: Chunk, b: Chunk) {
+    assert(a.biome_bytes() == b.biome_bytes(), "biomes differ")
+    for i in 0..a.section_count() {
+        let left = a.section(i)
+        let right = b.section(i)
+        for cell in 0..4096 {
+            let (x, y, z) = (cell & 15, cell >> 8, (cell >> 4) & 15)
+            assert(left.block(x, y, z) == right.block(x, y, z), "block differs in section {i} at {cell}")
+        }
+    }
+}
+
+fn provider(dir: String, id: str, source: String) {
+    let folder = "{dir}/plugins/{id}"
+    make_dir_all(folder.copy())!
+    write_text("{folder}/plugin.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    write_text("{folder}/calx.toml", "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = \"../sdk\" \}\n")!
+    write_text("{folder}/{id}.calx", source.copy())!
+}
+
+fn exercise(dir: String, calx: String) {
+    let loaded = load_vanilla()!
+    let regs = Shared(loaded.registries)
+    let type_id = regs.value.synced[regs.value.find("dimension_type")!].id_named("minecraft:overworld")!
+    let table = block_states(regs.value)!
+    let blocks = regs.value.builtin[regs.value.find_builtin("block")!].copy()
+    let setup = GenSetup {
+        settings: "minecraft:overworld", seed: -173, structures: false,
+        data: some(Shared(Data.of_zip(vanilla_jar("oracle/jars/server-26.4.jar")!))),
+        uncarvable: blocks.tag_values("uncarvable"), blocks: blocks, table: table.copy(),
+        fluids: regs.value.builtin[regs.value.find_builtin("fluid")!].copy(),
+        biomes: regs.value.synced[regs.value.find("worldgen/biome")!].copy(),
+    }
+    let ctx = ChunkContext { format: ChunkFormat.new(regs.value)!, table: table, min_section: -4, sections: 24, sky_light: true }
+    let source = String(PROVIDER).replace("TYPE_ID", "{type_id}")
+    provider(dir, "ridge", source)
+    copy_dir_all("plugins/sdk", "{dir}/plugins/sdk")!
+    write_text("{dir}/plugins/capabilities.toml", "[plugins.ridge]\ngrant = [\"providers\"]\n[plugins.valley]\ngrant = [\"providers\"]\n")!
+    let settings = Settings {
+        dir: "{dir}/plugins", cache: "{dir}/cache", reports: "{dir}/reports", universe: dir.copy(),
+        compile_source: true, trusted_source: ["ridge"], calx: calx.copy(), live_terrain: true, fault_limit: 2,
+    }
+    var off = settings.copy()
+    off.live_terrain = false
+    off.cache = "{dir}/off"
+    var gated = PluginHost.before_packs(off)
+    assert(gated.load_order.is_empty(), "worldgen exposed without a live generator")
+    gated.shutdown()
+    var host = PluginHost.before_packs(settings.copy())
+    host.bind_registries(regs)
+    if host.load_order != ["ridge"] { panic("provider did not load: {host.take_notices()}") }
+    let hook = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)!
+    let one = generate("{dir}/one", setup, ctx, some(hook.copy()), 1)
+    let first = host.take_notices()
+    assert(one.block(0, 304, 0) == 2, "missing plugin marker: {one.block(0, 304, 0)}, {host.plugins[0].guard.calls} calls: {first}")
+    let once = host.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
+    let rolled_back = generate("{dir}/once", setup, ctx, some(once), 3)
+    host.collect_terrain()
+    assert(rolled_back.block(0, 304, 0) == 0 and host.plugins[0].enabled and host.plugins[0].guard.faults == 1, "one failing chunk should roll back without disabling")
+    _ = host.take_notices()
+    host.prepare_unload()
+    host.resume_services()
+    let many = generate("{dir}/many", setup, ctx, some(hook.copy()), 3)
+    same(one, many)
+    var ordered = List<String>()
+    for notice in host.take_notices() {
+        if let Notice.Log(_, _, message) = notice { ordered.push(message.copy()) }
+    }
+    assert(ordered == ["terrain 0", "terrain 1", "terrain 2"], "worker logs not in coordinate order: {ordered}")
+    let saved = generate("{dir}/saved", setup, ctx, some(hook.copy()), 3, true)
+    assert(saved.block(0, 304, 0) == 2, "fresh neighbour missed provider")
+    var logged = List<String>()
+    for notice in host.take_notices() {
+        if let Notice.Log(_, _, message) = notice { logged.push(message.copy()) }
+    }
+    assert(logged == ["terrain 0"], "called provider for saved terrain or full chunk: {logged}")
+    let fail_hook = host.terrain_hook(0, 3, type_id, setup.seed, -64, 384)!
+    let failed = generate("{dir}/failed", setup, ctx, some(fail_hook), 3)
+    host.collect_terrain()
+    assert(not host.plugins[0].enabled and host.plugins[0].guard.faults >= 2, "worker faults did not disable provider")
+    let none_left = host.terrain_hook(2, 3, type_id, setup.seed, -64, 384)
+    assert(none_left == none, "disabled provider selected")
+    let vanilla = generate("{dir}/vanilla", setup, ctx, none_left, 1)
+    same(failed, vanilla)
+    assert(vanilla.block(0, 304, 0) == 0, "partial edit escaped")
+    host.shutdown()
+    let stale = generate("{dir}/stale", setup, ctx, some(hook), 3)
+    same(stale, vanilla)
+
+    // A fault must not retry the failed call on the runner-up. Subsequent
+    // chunks use the promoted provider without rebuilding the generator.
+    provider(dir, "valley", source.replace("world == 2", "world == 1").replace("data[0] = 2", "data[0] = 3"))
+    var both = settings
+    both.cache = "{dir}/both"
+    both.trusted_source.push("valley")
+    both.fault_limit = 1
+    var promoted = PluginHost.before_packs(both)
+    promoted.bind_registries(regs)
+    assert(promoted.load_order == ["ridge", "valley"], "missing successor")
+    let chain = promoted.terrain_hook(1, 3, type_id, setup.seed, -64, 384)!
+    let original = generate("{dir}/original", setup, ctx, some(chain.copy()), 1)
+    promoted.new_tick()
+    assert(original.block(0, 304, 0) == 0 and not promoted.plugins[0].enabled, "failed call retried on successor")
+    let successor = generate("{dir}/successor", setup, ctx, some(chain), 3)
+    assert(successor.block(0, 304, 0) == 3, "successor missed next chunk")
+    promoted.shutdown()
+}
+
+pub fn main() {
+    let calx = variable("CALX") ?? which("calx") else {
+        println("no calx, skipping native generation")
+        println("ok")
+        return
+    }
+    if let dir = variable("CALCITE_TERRAIN_JOBS_DIR") {
+        exercise(dir, calx)
+        return
+    }
+    let dir = temp_dir()!
+    let child = Command.new(current_exe()).arg("plugin_terrain_jobs").env("CALCITE_TERRAIN_JOBS_DIR", dir.copy()).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
