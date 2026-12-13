@@ -1,0 +1,146 @@
+---
+title: Raw packets and modded clients
+description: Reading and replacing the handshake, custom payload channels, configuration tasks and registry remapping for modded clients.
+---
+
+# Raw packets and modded clients
+
+These calls work on a client's connection before and outside the tick: the handshake, custom payloads, configuration tasks that run before a player joins, and the IDs a client is sent. Server-side ports of client mods use them to detect a mod, check its version and sync its registries. Raw packet calls name packets by their number in one protocol version, so a plugin that uses them is pinned to that version. With nothing registered, the network behaves exactly as vanilla's does.
+
+## Example
+
+A mod announces the channel `hello_mod:version`. Clients that have it are sent the server's version of the mod while they configure.
+
+```calx
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+pub struct HelloMod {
+    hello: Hello
+}
+
+pub struct Hello {}
+
+impl Part for Hello {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String("hello_mod:version"), 1u32 << PROTOCOL_STATE_CONFIGURATION)
+        _ = try ctx.config_task_register(String("greet"))
+    }
+
+    // Each connection runs the task once, as configuration starts.
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_CONFIG_TASK {
+            return none
+        }
+        let ctx = NetCtx { token: token }
+        let current = Connection { raw: 0x0900000000000000 }
+        if announced(data, "hello_mod:version") {
+            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                return some(e.code)
+            }
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+            return some(e.code)
+        }
+        return some(0)
+    }
+}
+
+// The task's input is the channels the client announced, joined by NUL bytes.
+fn announced(data: List<u8>, channel: str) -> bool {
+    let text = String.from_utf8(data.copy()) ?? String()
+    for c in text.split("\u{0}") {
+        if c == channel {
+            return true
+        }
+    }
+    return false
+}
+```
+
+The plugin requests `modded_clients` in `plugin.toml`, which the operator grants in `plugins/capabilities.toml`. A client with the mod gets one byte, the server's version of it, and every client goes on into the game. The SDK has no attribute for net calls yet, so the part implements `Part` by hand.
+
+## The net scope
+
+Handshake, configuration task and custom payload calls run in the net scope, with a `NetCtx`, on the network thread while it handles the connection. They are outside every region: a call whose reference doesn't list the net scope, such as any world, entity or inventory call, fails with `wrong_scope`. Player lookups work, against the players online at the start of the tick.
+
+In a net call, the handle `Connection { raw: 0x0900000000000000 }` names the connection the call is for. Its own live handle works too. Any other connection fails with `stale_handle`.
+
+Replacements, sends, finished tasks and remappings are gathered during the call and applied to the connection when it returns. If the call returns a negative status or faults, none of them apply, and a configuration task's client is refused.
+
+## Capabilities and features
+
+| Calls | Capability | Feature |
+| --- | --- | --- |
+| `packet_intercept`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
+| `channel_register`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap` | `modded_clients` | `modded_clients` |
+
+Neither capability is granted on request. A call without its capability fails with `missing_capability`. The host offers the `raw_packets` feature only to a plugin whose `plugin.toml` lists the protocols it's built for, so without that list the raw packet calls fail with `unsupported`.
+
+## Packet IDs and protocol versions
+
+A packet ID is the packet's number in its protocol state's packet list, and the numbers move between Minecraft versions: the same ID names a different packet in another version. Calcite speaks protocol 778, Minecraft 26.4. A plugin that reads, replaces or builds packets lists the protocols it handles:
+
+```toml
+protocol = [778]
+```
+
+The host doesn't compare that list with its own protocol at load yet. The plugin directory checks each listing's compatibility rows against it. Channels, configuration tasks and registry remapping name things by namespaced ID, so they need no `protocol` list and keep working across versions.
+
+## Intercepting packets
+
+`packet_intercept(state, direction, packet, priority)` subscribes at load to one packet type in one protocol state and direction. Only the handshake works so far: `PROTOCOL_STATE_HANDSHAKE`, `DIRECTION_SERVERBOUND` and packet 0, whose ID is the same in every version. Any other packet fails with `unsupported`.
+
+Each handshake goes to every interception as a `CALL_KIND_PACKET` call in the net scope, whose target is the subscription. They run by priority, then in plugin load order, and each sees the handshake as the one before left it. Calcite then reads the result, and splits the host name at NUL bytes, where Forge and NeoForge clients add markers such as `FML3`. Velocity's modern forwarding comes later, in login, and these calls don't touch it.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `packet_intercept(state, direction, packet, priority)` | Subscribes to a packet type, at load. Returns the subscription. | `unsupported` for any packet but the handshake. `bad_argument` for a priority past `PRIORITY_OBSERVE`. `wrong_phase` after load. |
+| `handshake_read()` | The handshake's body, without its length and ID: the protocol version, the host name, the port and the intention, as the client wrote them or the last interception left them. | `wrong_phase` outside a packet call. |
+| `handshake_replace(data)` | Replaces the handshake's body, as a proxy's forwarding does. A body that doesn't read as exactly one handshake is ignored, and so is any replacement at `PRIORITY_OBSERVE`. | `wrong_phase` outside a packet call. `budget_exceeded` once the call's queued changes pass 8 MiB. |
+| `packet_read()` | The intercepted packet's body. For the handshake it's what `handshake_read` gives. | `wrong_phase` outside a packet call. |
+| `packet_replace(data)` | Replaces the intercepted packet's body. For the handshake it's `handshake_replace`. | As `handshake_replace`. |
+| `packet_cancel()` | Drops the intercepted packet. | `unsupported`. |
+| `packet_send(connection, state, packet, data)` | Sends a packet the plugin built. | `unsupported`. |
+
+## Custom payload channels
+
+`channel_register(channel, states)` registers a channel at load, open in the protocol states `states` names, one bit per state: `1u32 << PROTOCOL_STATE_LOGIN`, `PROTOCOL_STATE_CONFIGURATION` or `PROTOCOL_STATE_PLAY`. Calcite announces the channels open in configuration and in play to each client in `minecraft:register` as it enters those states, and keeps the channels each client announces (up to 256, of up to 128 bytes each).
+
+A payload the client sends on the plugin's channel, in a state the channel is open in, arrives as a `CALL_KIND_MESSAGE` call in the net scope with the payload as its input. While the plugin's own configuration task runs, it goes to the task instead (see below). Payloads on channels nobody registered are dropped, as vanilla drops them.
+
+In login, a payload the plugin sends goes out as a login query. The client's answer arrives as a message call on the same channel, with an empty input when the client didn't understand the query.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `channel_register(channel, states)` | Registers a channel, at load. A name without a namespace gets `minecraft:`. Registering the same channel again with the same states does nothing. | `bad_argument` for a name that isn't a namespaced ID, no states, or a state other than login, configuration and play. `conflict` for another plugin's channel, the same channel with other states, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` and `velocity:player_info`. `wrong_phase` after load. |
+| `custom_payload_send(connection, channel, payload)` | Sends a payload on one of the plugin's channels. In a net call it goes out once the call returns. | `bad_argument` over 1 MiB. `not_found` for a channel no plugin registered. `denied` for another plugin's channel. In a net call, `wrong_phase` for a channel that isn't open in the connection's state, and `stale_handle` for another connection. |
+
+From a region or the global instance, success means the payload is queued. The network sends it after the call, or drops it if the connection is gone, its state isn't one the channel is open in, or, in play, the client hasn't announced the channel. Those calls need the connection's live handle (the current-connection handle fails with `stale_handle` there), and nothing gives one yet: `player_connection` returns `unsupported`, and the connection events don't fire. Until they do, send from a net call.
+
+## Configuration tasks
+
+`config_task_register(name)` registers a task at load. Every connection runs the plugin tasks in the order they were registered, as it enters configuration, and doesn't finish configuration until each is finished.
+
+A task starts as a `CALL_KIND_CONFIG_TASK` call in the net scope, whose target is the task's handle and whose input is the channels the client has announced so far, joined by NUL bytes. The task can finish in that call, or wait for the client: while it waits, each payload the client sends on one of the plugin's channels comes to the task as another call, whose input is the channel name as a protocol string (its length as a VarInt, then UTF-8), then the payload.
+
+A task that isn't finished within 30 seconds, or whose plugin is disabled while it waits, disconnects the client with vanilla's incompatible-client message.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `config_task_register(name)` | Registers a task, at load, and returns its handle. A name without a namespace gets the plugin's ID as one. | `bad_argument` for a name in another namespace or one that isn't an ID. `conflict` for a name that's taken. `wrong_phase` after load. |
+| `config_task_finish(connection, task, accept, reason)` | Finishes the task for the connection. `accept` lets configuration go on to the next task. Otherwise the client is disconnected with `reason`, an NBT text component, or vanilla's incompatible-client message when `reason` is empty. | `wrong_phase` outside this task's own call, or for a second finish in the same call. `bad_handle` for a handle that isn't a registered task. `stale_handle` for another connection. `budget_exceeded` once the call's queued changes pass 8 MiB. |
+
+## Registry remapping
+
+A client whose mods add registry entries may number them differently from the server. `registry_remap(connection, registry, mapping)` tells Calcite how that connection's client numbers one registry, and from then on the IDs the server sends that client are translated. `mapping` is little-endian `u32` pairs, the server's ID and then the client's. IDs it doesn't list go out unchanged. An empty mapping removes the connection's remapping for that registry.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `registry_remap(connection, registry, mapping)` | Remaps a registry's network IDs for one connection. Works in any net call but a packet call. | `bad_argument` for an unknown registry, a length that isn't a multiple of 8, a server ID listed twice, two server IDs mapped to one client ID, a client ID out of range, or a data-driven registry whose pairs don't swap IDs among themselves. `wrong_phase` in a packet call. `stale_handle` for another connection. |
+
+Not in the host yet: `packet_cancel`, `packet_send`, `player_connection`. They return `unsupported`.
+
+Reference: [net](api/net.md).

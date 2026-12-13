@@ -39,7 +39,7 @@ Um replay que segue outro caminho para na primeira diferença e diz onde, como `
 
 Os arquivos que o servidor lê ao iniciar não estão no log, então faça o replay com as mesmas configurações e o mesmo mundo. O replay não escreve nada no mundo e só registra no console.
 
-Para saber como o host de plugins faz o replay separadamente, veja [Leitura assíncrona de arquivos](../plugins/async-io.md).
+Para saber como o host de plugins faz o replay separadamente, veja [E/S assíncrona](../plugins/async-io.md).
 
 ## Por que funciona {#why-it-works}
 

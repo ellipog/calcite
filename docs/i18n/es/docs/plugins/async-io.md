@@ -1,9 +1,9 @@
 ---
-title: Lecturas asíncronas de archivos
-description: Cómo solicitar una lectura y reproducir el resultado en el host de plugins.
+title: E/S asíncrona
+description: Solicitudes HTTP, archivos, SQLite y sockets fuera del tick, con los resultados grabados para la reproducción.
 ---
 
-# Lecturas asíncronas de archivos
+# E/S asíncrona
 
 Al inicio de cada tick de juego, el servidor recoge las operaciones completadas y llama a `@io` por orden de identificador antes de `tick_start`. Activa `record-inputs` para reproducir los resultados.
 
@@ -48,8 +48,26 @@ Otro hilo lee el archivo fuera del hilo del tick. Al terminar, comprueba `r.ok` 
 
 Para cancelar, conserva el identificador y llama a `try kit.cancel_io(ctx, op)` desde el mismo plugin. Cuando la cancelación surte efecto, el host descarta los resultados que lleguen después. No deshace el trabajo ya realizado. El identificador de una lectura completada caduca en la siguiente recogida de resultados.
 
+## Las llamadas {#the-calls}
+
+Cada llamada que inicia un trabajo recibe un número de callback, como `Loaded.callback()`, y devuelve un `AsyncOp` al momento. El resultado vuelve como una llamada a ese manejador `@io` al inicio de un tick posterior, como un compuesto NBT: `ok` y después `status`, `headers` y `body` para HTTP, `data` para archivos y mensajes de socket, `rows` para SQL, o `error` cuando `ok` es false. `IoResult` lo lee, con el cuerpo en `data`. La tabla indica la función de `kit` que envuelve cada llamada.
+
+Todas funcionan en una región y en la instancia global. Iniciar una falla con `missing_capability` sin su capacidad, y con `denied` mientras el plugin tiene 256 operaciones en curso. `files` y `sqlite` se conceden al solicitarlas. `net_http` y `sockets` requieren que el operador las conceda en `plugins/capabilities.toml`.
+
+| Llamada | Hace | Falla con |
+| --- | --- | --- |
+| `async_http(request, callback)` | Envía una solicitud HTTP o HTTPS: un compuesto NBT con `method` (`GET` si se omite), `url`, `headers`, cada uno un compuesto con `name` y `value`, y `body`. `kit.http` lo construye a partir de un `Request`. La solicitud tiene 30 segundos, y un cuerpo de respuesta de más de 16 MiB falla. Requiere `net_http`. | `bad_argument` para una URL que no es `http://` ni `https://` o que tiene un espacio, un `CONNECT`, un cuerpo en un `GET` o `HEAD`, o una cabecera `Host`, `Content-Length`, `Transfer-Encoding` o `Connection`, que fija el host. |
+| `async_file(op, path, data, callback)` | Lee, escribe, añade al final, elimina o lista (`FileOp`) una ruta dentro de `plugins/<id>/files/`. Una escritura reemplaza el archivo entero. Una escritura o un añadido crea las carpetas que necesita. Un listado da los nombres, ordenados, uno por línea. `kit.file` la envuelve. Requiere `files`. | `bad_argument` para una operación desconocida o datos de más de 16 MiB. `denied` para una ruta vacía, absoluta o de más de 512 bytes, o que tiene una parte `.` o `..`, una `\` o un `:`. Una ruta que pasa por un enlace simbólico falla en el resultado. |
+| `async_sql(sql, params, callback)` | Ejecuta una sentencia con parámetros `?` en la base de datos propia del plugin, `plugins/<id>/plugin.sqlite`. `params` es una lista NBT de compuestos que contienen uno de `int`, `real`, `text` o `blob`, o nada para null. `rows` contiene los mismos compuestos, y `last_insert_id` el ID de la última fila insertada. `kit.sql` recibe valores `SqlValue`. Requiere `sqlite`. | `bad_argument` para una sentencia vacía, una de más de 1 MiB o más de 1.024 parámetros. `bad_layout` cuando `params` no es una lista NBT. |
+| `async_socket(kind, address, callback)` | Abre una conexión TCP, UDP o WebSocket (`kit.Socket`) a `host:port`, o a una URL `ws://` o `wss://`. Cada mensaje que recibe vuelve a completar la operación, en trozos de hasta 16 MiB. Un socket TCP también se completa una vez, sin datos, cuando se conecta. Cuando se cierra o falla, su último resultado tiene `ok` false. `kit.socket` la envuelve. Requiere `sockets`. | `bad_argument` para una dirección que no se puede analizar, o un host UDP que no es una dirección IP ni `localhost`. |
+| `async_send(op, data)` | Envía bytes por un socket abierto. `kit.send_bytes` la envuelve. | `bad_handle` para una operación que no es un socket abierto. `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
+| `async_result(op)` | El resultado que grabó el registro de entradas. `@io` lo lee por ti. El de una operación única dura hasta la siguiente recogida, y el de un socket hasta su siguiente mensaje. `kit.result` la envuelve. | `pending` antes de que se complete. `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
+| `async_cancel(op)` | Cancela una operación o cierra un socket. Un resultado que llega después se descarta. `kit.cancel_io` la envuelve. | `stale_handle` cuando ya no existe. `not_found` para la operación de otro plugin. |
+
 ## Grabación y reproducción {#recording-and-replay}
 
 Mientras haya operaciones en curso, en cada recogida (`ServiceHost.cut`) el `Link` que graba guarda un lote `PLUGIN_IO`, aunque esté vacío. Las entradas se ordenan por identificador de operación e incluyen ese identificador, el resultado codificado y una marca de fin. La reproducción asocia las mismas operaciones por identificador y devuelve cada lote en la misma recogida sin volver a leer el archivo.
 
 Mantén las grabaciones en privado. Pueden contener el archivo completo y mensajes de error, aunque el plugin solo escriba el número de bytes en el registro.
+
+Referencia (en inglés): [async](../../../../../docs/plugins/api/async.md).

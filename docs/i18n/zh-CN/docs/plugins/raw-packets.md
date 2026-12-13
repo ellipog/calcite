@@ -1,0 +1,146 @@
+---
+title: 原始数据包和模组客户端
+description: 读取和替换握手、自定义负载通道、配置任务，以及为模组客户端重映射注册表。
+---
+
+# 原始数据包和模组客户端
+
+这些调用在游戏刻之前和之外作用于客户端的连接：握手、自定义负载、玩家进入之前运行的配置任务，以及发送给客户端的 ID。客户端模组的服务端移植版用它们检测模组、检查其版本并同步其注册表。原始数据包调用按数据包在某一协议版本中的编号指定数据包，因此使用它们的插件会绑定到该版本。没有任何注册时，网络的行为与原版完全相同。
+
+## 示例 {#example}
+
+某个模组公布通道 `hello_mod:version`。拥有该模组的客户端在配置期间会收到服务器端的模组版本。
+
+```calx
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+pub struct HelloMod {
+    hello: Hello
+}
+
+pub struct Hello {}
+
+impl Part for Hello {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String("hello_mod:version"), 1u32 << PROTOCOL_STATE_CONFIGURATION)
+        _ = try ctx.config_task_register(String("greet"))
+    }
+
+    // Each connection runs the task once, as configuration starts.
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_CONFIG_TASK {
+            return none
+        }
+        let ctx = NetCtx { token: token }
+        let current = Connection { raw: 0x0900000000000000 }
+        if announced(data, "hello_mod:version") {
+            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                return some(e.code)
+            }
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+            return some(e.code)
+        }
+        return some(0)
+    }
+}
+
+// The task's input is the channels the client announced, joined by NUL bytes.
+fn announced(data: List<u8>, channel: str) -> bool {
+    let text = String.from_utf8(data.copy()) ?? String()
+    for c in text.split("\u{0}") {
+        if c == channel {
+            return true
+        }
+    }
+    return false
+}
+```
+
+插件在 `plugin.toml` 中申请 `modded_clients`，由管理员在 `plugins/capabilities.toml` 中授予。拥有该模组的客户端会收到一个字节，即服务器端的模组版本，所有客户端随后都会继续进入游戏。SDK 目前还没有用于 net 调用的属性，因此该组件手动实现 `Part`。
+
+## net 作用域 {#the-net-scope}
+
+握手、配置任务和自定义负载调用在 net 作用域中运行，使用 `NetCtx`，在网络线程处理连接时运行。它们位于所有区域之外：参考文档中未列出 net 作用域的调用（如任何世界、实体或物品栏调用）会以 `wrong_scope` 失败。玩家查找可用，针对的是游戏刻开始时在线的玩家。
+
+在 net 调用中，句柄 `Connection { raw: 0x0900000000000000 }` 指代本次调用所针对的连接。该连接自己的有效句柄也可以使用。其他任何连接都会以 `stale_handle` 失败。
+
+替换、发送、完成的任务和重映射在调用期间收集，在调用返回时应用到连接上。如果调用返回负数状态或出错，这些都不会应用，配置任务对应的客户端会被拒绝。
+
+## 能力和功能 {#capabilities-and-features}
+
+| 调用 | 能力 | 功能 |
+| --- | --- | --- |
+| `packet_intercept`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
+| `channel_register`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+
+这两种能力都不会在申请后授予。缺少相应能力的调用以 `missing_capability` 失败。宿主只向在 `plugin.toml` 中列出其所针对协议的插件提供 `raw_packets` 功能，因此没有该列表时，原始数据包调用会以 `unsupported` 失败。
+
+## 数据包 ID 和协议版本 {#packet-ids-and-protocol-versions}
+
+数据包 ID 是该数据包在其协议状态的数据包列表中的编号，而这些编号会随 Minecraft 版本变化：同一个 ID 在另一个版本中指代不同的数据包。Calcite 使用协议 778，即 Minecraft 26.4。读取、替换或构建数据包的插件要列出它所处理的协议：
+
+```toml
+protocol = [778]
+```
+
+宿主目前还不会在加载时将该列表与自己的协议比较。插件目录会对照它检查每个条目的兼容性行。通道、配置任务和注册表重映射按命名空间 ID 指定内容，因此不需要 `protocol` 列表，并能跨版本继续工作。
+
+## 拦截数据包 {#intercepting-packets}
+
+`packet_intercept(state, direction, packet, priority)` 在加载时订阅某个协议状态和方向上的一种数据包。目前只有握手可用：`PROTOCOL_STATE_HANDSHAKE`、`DIRECTION_SERVERBOUND` 和数据包 0，其 ID 在每个版本中都相同。其他任何数据包都会以 `unsupported` 失败。
+
+每次握手都会以 net 作用域中的 `CALL_KIND_PACKET` 调用交给每个拦截，调用的目标是该订阅。它们按优先级运行，其次按插件加载顺序，每个拦截看到的都是前一个拦截留下的握手。随后 Calcite 读取结果，并在 NUL 字节处拆分主机名，Forge 和 NeoForge 客户端会在那里添加 `FML3` 等标记。Velocity 的现代转发在之后的登录阶段进行，这些调用不会触及它。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `packet_intercept(state, direction, packet, priority)` | 在加载时订阅一种数据包。返回该订阅。 | 除握手外的任何数据包返回 `unsupported`。优先级超出 `PRIORITY_OBSERVE` 时返回 `bad_argument`。加载之后调用返回 `wrong_phase`。 |
+| `handshake_read()` | 握手的正文，不含长度和 ID：协议版本、主机名、端口和意图，为客户端写入的内容或上一个拦截留下的内容。 | 在数据包调用之外返回 `wrong_phase`。 |
+| `handshake_replace(data)` | 替换握手的正文，与代理的转发相同。无法恰好读作一次握手的正文会被忽略，在 `PRIORITY_OBSERVE` 中的任何替换也会被忽略。 | 在数据包调用之外返回 `wrong_phase`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
+| `packet_read()` | 被拦截数据包的正文。对于握手，即 `handshake_read` 给出的内容。 | 在数据包调用之外返回 `wrong_phase`。 |
+| `packet_replace(data)` | 替换被拦截数据包的正文。对于握手，即 `handshake_replace`。 | 同 `handshake_replace`。 |
+| `packet_cancel()` | 丢弃被拦截的数据包。 | `unsupported`。 |
+| `packet_send(connection, state, packet, data)` | 发送插件构建的数据包。 | `unsupported`。 |
+
+## 自定义负载通道 {#custom-payload-channels}
+
+`channel_register(channel, states)` 在加载时注册一个通道，在 `states` 指定的协议状态中开放，每个状态一位：`1u32 << PROTOCOL_STATE_LOGIN`、`PROTOCOL_STATE_CONFIGURATION` 或 `PROTOCOL_STATE_PLAY`。客户端进入配置和游戏状态时，Calcite 会在 `minecraft:register` 中向其公布在这些状态中开放的通道，并记录每个客户端公布的通道（最多 256 个，每个最多 128 字节）。
+
+客户端在插件的通道上、在该通道开放的状态中发送的负载，会以 net 作用域中的 `CALL_KIND_MESSAGE` 调用到达，负载作为其输入。插件自己的配置任务运行期间，负载改为交给该任务（见下文）。没有任何插件注册的通道上的负载会被丢弃，与原版相同。
+
+在登录阶段，插件发送的负载以登录查询的形式发出。客户端的答复以同一通道上的消息调用到达；客户端无法理解该查询时，输入为空。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `channel_register(channel, states)` | 在加载时注册一个通道。没有命名空间的名称会加上 `minecraft:`。以相同的状态再次注册同一通道不起作用。 | 名称不是命名空间 ID、没有状态，或状态不是登录、配置和游戏之一时返回 `bad_argument`。通道属于其他插件、同一通道使用了其他状态，或为 `minecraft:register`、`minecraft:unregister`、`minecraft:brand` 和 `velocity:player_info` 时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `custom_payload_send(connection, channel, payload)` | 在插件的某个通道上发送负载。在 net 调用中，负载在调用返回后发出。 | 超过 1 MiB 时返回 `bad_argument`。没有任何插件注册该通道时返回 `not_found`。通道属于其他插件时返回 `denied`。在 net 调用中，通道在连接当前状态中未开放时返回 `wrong_phase`，其他连接返回 `stale_handle`。 |
+
+在区域或全局实例中，成功表示负载已排入队列。网络会在调用之后发送它；如果连接已断开、连接状态不是该通道开放的状态，或者在游戏状态中客户端尚未公布该通道，则会丢弃它。这些调用需要连接的有效句柄（当前连接句柄在那里会以 `stale_handle` 失败），而目前还没有任何途径能获得它：`player_connection` 返回 `unsupported`，连接事件也不会触发。在此之前，请从 net 调用中发送。
+
+## 配置任务 {#configuration-tasks}
+
+`config_task_register(name)` 在加载时注册一个任务。每个连接在进入配置阶段时按注册顺序运行插件的任务，在每个任务完成之前不会结束配置。
+
+任务以 net 作用域中的 `CALL_KIND_CONFIG_TASK` 调用开始，调用的目标是任务的句柄，输入是客户端目前已公布的通道，以 NUL 字节连接。任务可以在该调用中完成，也可以等待客户端：等待期间，客户端在插件某个通道上发送的每个负载都会作为另一次调用交给该任务，其输入是以协议字符串表示的通道名称（先是 VarInt 形式的长度，然后是 UTF-8），后面是负载。
+
+任务在 30 秒内未完成，或其插件在等待期间被禁用时，客户端会以原版的客户端不兼容消息断开连接。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `config_task_register(name)` | 在加载时注册一个任务，并返回其句柄。没有命名空间的名称以插件 ID 作为命名空间。 | 名称位于其他命名空间或不是 ID 时返回 `bad_argument`。名称已被占用时返回 `conflict`。加载之后调用返回 `wrong_phase`。 |
+| `config_task_finish(connection, task, accept, reason)` | 为该连接完成任务。`accept` 让配置继续进行下一个任务。否则客户端会断开连接，原因为 `reason`（一个 NBT 文本组件），`reason` 为空时使用原版的客户端不兼容消息。 | 在该任务自己的调用之外，或在同一调用中第二次完成时返回 `wrong_phase`。句柄不是已注册的任务时返回 `bad_handle`。其他连接返回 `stale_handle`。调用排队的更改超过 8 MiB 后返回 `budget_exceeded`。 |
+
+## 注册表重映射 {#registry-remapping}
+
+模组添加了注册表条目的客户端，其编号可能与服务器不同。`registry_remap(connection, registry, mapping)` 告诉 Calcite 该连接的客户端如何为某个注册表编号，此后服务器发送给该客户端的 ID 都会被转换。`mapping` 是小端序的 `u32` 对，先是服务器的 ID，然后是客户端的 ID。未列出的 ID 原样发出。空映射会移除该连接对该注册表的重映射。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `registry_remap(connection, registry, mapping)` | 为一个连接重映射某个注册表的网络 ID。可在除数据包调用外的任何 net 调用中使用。 | 注册表未知、长度不是 8 的倍数、某个服务器 ID 出现两次、两个服务器 ID 映射到同一个客户端 ID、客户端 ID 超出范围，或数据驱动注册表的映射对不是在彼此之间交换 ID 时返回 `bad_argument`。在数据包调用中返回 `wrong_phase`。其他连接返回 `stale_handle`。 |
+
+宿主尚未实现：`packet_cancel`、`packet_send`、`player_connection`。它们返回 `unsupported`。
+
+参考文档（英文）：[net](../../../../../docs/plugins/api/net.md)。

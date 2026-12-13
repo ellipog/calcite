@@ -1,0 +1,121 @@
+---
+title: Dados e configuração
+description: Como guardar registros por jogador, entidade, chunk, mundo ou para o plugin com @save e @session, e ler o config.toml do plugin com @config.
+---
+
+# Dados e configuração
+
+O host guarda os dados de um plugin para ele: registros NBT que pertencem a um jogador, uma entidade, um chunk, um mundo ou à instância global do plugin. Um registro acompanha seu dono de região em região, e os registros salvos são gravados ao lado do mundo junto com os salvamentos dele. Um plugin nativo não guarda estado próprio entre chamadas, então tudo de que ele precisa se lembrar fica aqui. As configurações dele ficam em `plugins/<id>/config.toml`, que o host lê e o plugin preenche com seus valores padrão.
+
+## Exemplo {#example}
+
+Cada jogador é recebido com quantas vezes já entrou. A saudação vem da configuração.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{Owner, config, on, plugin, save}
+import calcite.kit.{Event, Text, tell}
+
+@plugin(id: "visits", name: "Visits", version: "0.1.0")
+pub struct Visits {
+    config: Config
+    tally: Tally
+    join: Join
+}
+
+@config
+pub struct Config {
+    /// Shown before the number of visits.
+    pub greeting: String = "Welcome back"
+}
+
+@save(per: Owner.Player)
+pub struct Tally {
+    pub visits: i64 = 0
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    var tally = try Tally.of(ctx, player)
+    tally.visits += 1
+    try tally.put(ctx, player)
+    let cfg = try Config.get(ctx)
+    try tell(ctx, player, Text.plain("{cfg.greeting}, visit {tally.visits}"))
+}
+```
+
+O plugin solicita as capacidades `events` e `persistence` em `plugin.toml`, que são concedidas mediante solicitação. Na primeira execução, o host grava `plugins/visits/config.toml` com o padrão:
+
+```toml
+# Shown before the number of visits.
+greeting = "Welcome back"
+```
+
+## Donos e tempos de vida {#owners-and-lifetimes}
+
+Um registro é encontrado pelo seu dono, seu tempo de vida e seu nome. O dono é um `DataOwner` e uma chave:
+
+| Dono | Chave | Guardado por |
+| --- | --- | --- |
+| `global` | 0 | O plugin. |
+| `player` | Um handle de jogador | O UUID do jogador, então ele está lá de novo quando o jogador volta a entrar. |
+| `entity` | Um handle de entidade | O UUID da entidade. |
+| `chunk` | Um handle de chunk | O mundo e a posição do chunk. Ele acompanha o chunk quando as regiões se dividem e se juntam. |
+| `world` | Um handle de mundo | O nome do mundo. |
+
+O tempo de vida é um `Lifetime`:
+
+| Tempo de vida | Dura |
+| --- | --- |
+| `saved` | Até ser removido. Gravado ao lado do mundo a cada salvamento automático e no desligamento, e pelo diário de recuperação, então uma falha nunca o deixa fora de sincronia com o mundo. |
+| `session` | Na memória até seu dono deixar de existir (um jogador sai, uma entidade é removida, um chunk é descarregado) ou o servidor parar. Um reinício a quente o mantém. |
+
+Os registros salvos ficam em `plugins-data/<id>/` ao lado da pasta do mundo, nunca dentro dela, para que os arquivos do próprio mundo fiquem como o vanilla os grava.
+
+## Quando as gravações são vistas {#when-writes-are-seen}
+
+As leituras de uma chamada veem as gravações dela na hora. Em uma região, as chamadas seguintes nessa região as veem pelo resto do tick (os registros de um jogador o acompanham se ele mudar de região), e a barreira no fim do tick aplica as gravações de cada região em ordem crescente de região, depois do que todas as regiões e a instância global as veem. As gravações da instância global são aplicadas quando a chamada dela retorna. Uma chamada que falha descarta suas gravações.
+
+## Registros com @save e @session {#records-with-save-and-session}
+
+`@save(per: Owner.Player)` vai em uma struct e a torna um registro salvo, um por dono. `@session` cria um registro de sessão. `per` é `Owner.Global`, `Owner.Player`, `Owner.Entity`, `Owner.Chunk` ou `Owner.World`. Todo campo precisa de um valor padrão, já que um registro que ainda não existe é lido como um registro em branco.
+
+A struct ganha três métodos. O parâmetro do dono é omitido para `Owner.Global`:
+
+| Método | Faz |
+| --- | --- |
+| `of(ctx, owner)` | O registro, ou um em branco onde não há nenhum. |
+| `put(ctx, owner)` | Guarda o registro. |
+| `clear(ctx, owner)` | Remove o registro. |
+
+Eles envolvem `load`, `save` e `forget` do SDK, que recebem qualquer tipo que implemente `Stored` e um `Per`, como `load<RegionCtx, Tally>(ctx, Per.Player(player))`. O nome de um registro é o nome do seu tipo, então renomear a struct começa um registro novo.
+
+Quando os campos mudarem, aumente `version`: `@save(per: Owner.Player, version: 2, migrator: "upgrade")`. Um registro guardado em uma versão mais antiga é passado à função `@migrate` `upgrade(from: i32, m: mut LinkedMap<String, Tag>) ! String` antes de ser lido. Um campo renomeado pode continuar lendo o nome antigo com `@was("old")`. Um registro guardado em uma versão mais nova que a do plugin não é lido: `of` registra o motivo no log e falha com `bad_layout`.
+
+## Chamadas de dados {#data-calls}
+
+Estas funcionam em uma região e na instância global, e exigem `persistence`.
+
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `data_read(owner, key, lifetime, name)` | O registro como um compound NBT, ou bytes vazios se não houver nenhum. | `bad_argument` para um dono desconhecido, ou uma chave `global` diferente de 0. `bad_handle` para uma chave que não é o tipo de handle do dono. `stale_handle` para um jogador, entidade, chunk ou mundo que o servidor não conhece. |
+| `data_write(owner, key, lifetime, name, nbt)` | Guarda o registro. | Como `data_read`, e `bad_argument` para um nome vazio ou com mais de 256 bytes, um registro com mais de 1 MiB ou um tempo de vida desconhecido. `bad_layout` se `nbt` não for um único compound NBT, ou se um registro salvo tiver aninhamento profundo demais para ser salvo. `io_error` se o arquivo salvo do dono existir mas não puder ser lido. |
+| `data_remove(owner, key, lifetime, name)` | Remove o registro. | Como `data_read`, e `bad_argument` para um tempo de vida desconhecido. `io_error` como em `data_write`. Na instância global, `not_found` se não houver registro. Em uma região, remover um registro inexistente dá certo. |
+
+## Configuração {#config}
+
+`@config` vai em uma struct cujos campos são as configurações do plugin, cada uma com seu padrão. O comentário `///` de um campo é gravado acima da chave dele. Os campos podem ser `bool`, inteiros, `f32`, `f64`, `String`, `List<String>` e `List<i64>`. Um campo marcado com `@derived` não fica no arquivo, e o próprio `derive(mut self)` da struct o define depois que os demais são lidos.
+
+No carregamento, a struct chama `write_default_config`: na primeira vez, grava os padrões em `plugins/<id>/config.toml` e, depois, acrescenta qualquer chave que falte no arquivo, mantendo os valores e comentários do operador. `Config.get(ctx)` retorna a configuração como está neste tick. As chaves que faltam no arquivo ficam com o padrão. Se o arquivo tiver um valor do tipo errado, `get` registra o motivo no log e retorna todos os padrões. Uma struct que implementa `Configured` pode ser lida com `config<C, T>(ctx)` do SDK.
+
+O host lê o arquivo quando o plugin carrega. Ele pode preparar um recarregamento, que entra em vigor na barreira para que todas as regiões e a instância global vejam a mesma configuração durante um tick inteiro, mas nada no servidor inicia um ainda: uma edição no arquivo entra em vigor quando o servidor reinicia.
+
+| Chamada | Faz | Falha com |
+| --- | --- | --- |
+| `config_read()` | O texto de `config.toml` como está neste tick. Região ou instância global. | |
+| `config_write_default(toml)` | Grava `toml` como a configuração se ainda não houver arquivo, ou acrescenta as chaves dele que faltam no arquivo. O arquivo é gravado quando o carregamento dá certo. `@config` a chama. Instância global, só na fase de carregamento. | `bad_argument` se `toml` não for TOML. `io_error` se o arquivo existente não puder ser lido. Um arquivo que não pode ser gravado é registrado no log. `wrong_phase` depois do carregamento. |
+
+Os dados de plugin ficam separados de onde os chunks do mundo são guardados. Um plugin que quisesse guardar os chunks por conta própria seria um provedor de armazenamento de chunks, que está projetado no [contrato do provedor de armazenamento de mundos](../../../../../docs/plugins/STORAGE.md), mas não construído.
+
+Referência (em inglês): [data](../../../../../docs/plugins/api/data.md), [config](../../../../../docs/plugins/api/config.md).

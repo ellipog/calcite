@@ -39,7 +39,7 @@ A replay that goes another way stops at the first difference and says where, suc
 
 The files the server reads as it starts aren't in the log, so replay with the same settings and world. A replay writes nothing to the world and logs to the console alone.
 
-For the plugin host's separate replay path, see [Async file reads](../plugins/async-io.md).
+For the plugin host's separate replay path, see [Async I/O](../plugins/async-io.md).
 
 ## Why it works
 
