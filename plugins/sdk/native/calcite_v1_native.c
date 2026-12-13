@@ -7,7 +7,14 @@
 
 #include "calcite_v1.h"
 
-static const CalciteHostV1* calcite_v1_table;
+static const CalciteHostV1* calcite_global_table;
+static _Thread_local const CalciteHostV1* calcite_worker_table;
+
+/* Optional SDK hook, not a host ABI slot. Never rebind the global instance. */
+CALCITE_V1_EXPORT uint32_t calcite_sdk_worker_table(const CalciteHostV1* host) {
+    calcite_worker_table = host;
+    return CALCITE_V1_ABI_VERSION;
+}
 
 CALCITE_V1_EXPORT uint32_t calcite_v1_bind(const CalciteHostV1* host) {
     const size_t header = offsetof(CalciteHostV1, abi_version);
@@ -18,9 +25,11 @@ CALCITE_V1_EXPORT uint32_t calcite_v1_bind(const CalciteHostV1* host) {
     if (((size_t)host->struct_size - header) / sizeof(host->abi_version) < covered) {
         return 0u;
     }
-    calcite_v1_table = host;
+    calcite_global_table = host;
     return CALCITE_V1_ABI_VERSION;
 }
+
+#define calcite_v1_table (calcite_worker_table ? calcite_worker_table : calcite_global_table)
 
 int32_t calcite_v1_abi_version(uint64_t ctx, uint32_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
