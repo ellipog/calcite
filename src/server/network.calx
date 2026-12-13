@@ -76,7 +76,7 @@ import plugin.commands.{Call as PluginCall, Merged, PlayerFinder, Resync, Source
 import plugin.abi_v1.{CALL_KIND_COMMAND}
 import plugin.isolation.{Budget as PluginBudget}
 import plugin.value_codec.{Codec, ComponentDef}
-import protocol.play.{ClientboundBlockEntityData, RuleEntry, UPDATE_DISPLAY_NAME}
+import protocol.play.{RuleEntry, UPDATE_DISPLAY_NAME}
 import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
 import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots, plugin_paths}
@@ -854,7 +854,7 @@ fn player_event(key: own String, value: i64) -> List<u8> {
 }
 
 struct MoveEffects {
-    support: List<(ClientboundBlockUpdate, ClientboundBlockEntityData?)>?
+    support: List<(BlockPos, u32)>?
     sounds: List<EntitySound>
     posted: List<(String, (f64, f64, f64), u32?, EventSource, bool)>
 }
@@ -103707,10 +103707,8 @@ impl Network {
                 d.host.bindings.region = player.region
                 d.host.bindings.region_world = player.info.world
                 d.host.bindings.region_player = raw
-                cancelled = d.host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, compound_bytes(fields))
-                d.host.bindings.region_player = 0
-                d.host.bindings.region_world = 0
-                d.host.bindings.region = 0
+                cancelled = d.host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, frame_event(fields)!)
+                d.host.clear_region()
                 break
             }
             d.host.bindings.inventories = none
@@ -104515,9 +104513,9 @@ impl Network {
         body.body.others.clear()
         let posted = body.take_game_events()
         body_back(mut con, body)
-        var support: List<(ClientboundBlockUpdate, ClientboundBlockEntityData?)>? = none
+        var support: List<(BlockPos, u32)>? = none
         if ground and not stands_on_something and con.player.tick_count >= con.player.support_sent + 200 {
-            support = some(self.read_support(d, f, support_blocks(con), mut reads))
+            support = self.read_support(mut con, f, mut reads)
         }
         let effects = MoveEffects { support: support, sounds: sounds, posted: posted }
         if not stage { self.publish_move(mut con, f, was, effects) }
@@ -104532,11 +104530,10 @@ impl Network {
 
     fn publish_move(mut self, con: mut Connection, f: Facts, was: (f64, f64, f64), effects: MoveEffects) {
         let d = con.player.dim
-        if let packets = effects.support {
+        if let support = effects.support {
             con.player.support_sent = con.player.tick_count
-            for (block, entity) in packets {
-                self.send(mut con, block, State.Play)
-                if let packet = entity { self.send(mut con, packet, State.Play) }
+            for (block, state) in support {
+                self.send_support_block(mut con, block, state)
             }
         }
         self.moved_from(mut con, was)
@@ -105242,19 +105239,36 @@ impl Network {
     // them, each one's chunk read where it isn't full (CAL-614), sent them again, each with its
     // block entity's update packet where it has one, `getUpdatePacket` (CAL-530). Omits vanilla's
     // noisy `standing on air` info log (MC-311474, CAL-1539, rig/differences/log-standing-on-air.md).
-    fn read_support(mut self, d: usize, f: Facts, support: List<BlockPos>, reads: mut MoveReads?) -> List<(ClientboundBlockUpdate, ClientboundBlockEntityData?)> {
-        var packets = List<(ClientboundBlockUpdate, ClientboundBlockEntityData?)>()
-        for block in support {
+    fn read_support(mut self, con: mut Connection, f: Facts, reads: mut MoveReads?) -> List<(BlockPos, u32)>? {
+        let d = con.player.dim
+        let stage = reads != none
+        if not stage { con.player.support_sent = con.player.tick_count }
+        var staged = List<(BlockPos, u32)>()
+        for block in support_blocks(con) {
             if not self.levels[d].full(block.chunk()) {
                 self.move_read_now(d, block.chunk(), mut reads)
             }
             let BlockPos { x, y, z } = block
             if let state = self.block_at(d, f, x, y, z) {
-                let update = ClientboundBlockUpdate { pos: block, state: i32.wrap(state) }
-                packets.push((update, self.levels[d].block_entity_update(x, y, z, state)))
+                if stage {
+                    staged.push((block, state))
+                } else {
+                    // Loading the next corner can emit tracking packets.
+                    self.send_support_block(mut con, block, state)
+                }
             }
         }
-        return packets
+        if stage { return some(staged) }
+        return none
+    }
+
+    fn send_support_block(mut self, con: mut Connection, block: BlockPos, state: u32) {
+        self.send(mut con, ClientboundBlockUpdate { pos: block, state: i32.wrap(state) }, State.Play)
+        // Looking up the update can unpack a pending entity and register its ticker.
+        let BlockPos { x, y, z } = block
+        if let packet = self.levels[con.player.dim].block_entity_update(x, y, z, state) {
+            self.send(mut con, packet, State.Play)
+        }
     }
 
     // Whether the chunks the box `b` of the level `d` meets are all loaded, `hasChunksAt` (D418).
