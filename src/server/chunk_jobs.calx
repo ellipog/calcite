@@ -71,7 +71,8 @@ import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{read_structures, start_ids_read}
 import worldgen.generator.{GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, parked_data, setup_data, started_data}
-import worldgen.generator.{TerrainHook}
+import worldgen.generator.{TerrainHook, TerrainProvider}
+import worldgen.terrain_tape.{biome_snapshot, encode_terrain}
 import worldgen.locate.{Nearest, Reach, Saved as KnownStarts, SavedLook, SavedSource, Wanted, reads_after}
 import worldgen.references.{chunk_key}
 import worldgen.region.{Placing, PoiChange}
@@ -368,6 +369,10 @@ pub enum Done {
     /// `Scheduler.refs_saved_staged`, which the server records for a replay's generator to read
     /// them back at the same point (CAL-1357).
     RefsSaved(ChunkPos, u8)
+    /// What a terrain call the provider's hooked into came to for the chunk, as
+    /// `worldgen.terrain_tape` writes it, which the server records ahead of the chunk, for a
+    /// replay's generator to make it so (CAL-1689). Only a recording server's workers send it.
+    Terrain(ChunkPos, List<u8>)
     /// What a worker logged as a panic was contained, where nothing else carries it (CAL-1046).
     Logged(Entry)
     /// The chunk the server handed to be saved, which panicked as it was encoded, so it wasn't
@@ -5213,6 +5218,29 @@ impl ChunkGate {
     }
 }
 
+// Recording, hands back what each terrain call the provider's hooked into came to, on the queue
+// the chunk comes back on, so the log has it ahead of the chunk (CAL-1689). Every call is
+// handed back, the generator's own terrain too, so a chunk made again is replayed as it was made
+// the last time.
+struct TerrainRecorder {
+    inner: Shared<TerrainHook>
+    done: Shared<Receiver<Done>>
+}
+
+impl TerrainProvider for TerrainRecorder {
+    fn batch(self, opening: bool) { self.inner.value.batch(opening) }
+    fn draining(self) -> bool { return self.inner.value.draining() }
+    fn active(self) -> bool { return true }
+
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
+        let before = biome_snapshot(chunk)
+        let id = if self.inner.value.active() { self.inner.value.replace(x, z, states, mut chunk) } else { none }
+        var back = self.done.value.sender()
+        back.send(Done.Terrain(ChunkPos { x: x, z: z }, encode_terrain(id.copy(), before, chunk)))
+        return id
+    }
+}
+
 // Count outstanding owner requests, not currently executing callbacks: even a
 // single worker can have a gap between the failing chunk and its neighbours.
 @handle
@@ -5272,9 +5300,12 @@ pub struct ChunkJobs {
 impl ChunkJobs {
     /// Only the asynchronous generator gets the provider. Never install it on
     /// the level's synchronous generator for lookups and placement.
-    pub fn bind_terrain(mut self, hook: own Shared<TerrainHook>) {
-        if let setup = mut self.gen { setup.terrain_hook = some(hook.copy()) }
-        self.terrain = some(hook)
+    /// Recording, `record`, each terrain call is handed back as `Done.Terrain` for the input log
+    /// (CAL-1689).
+    pub fn bind_terrain(mut self, hook: own Shared<TerrainHook>, record: bool = false) {
+        let bound = if record { TerrainHook.new(TerrainRecorder { inner: hook, done: Shared(self.done.share()) }) } else { hook }
+        if let setup = mut self.gen { setup.terrain_hook = some(bound.copy()) }
+        self.terrain = some(bound)
     }
 
     fn begin_wave(mut self) {
@@ -5663,6 +5694,7 @@ impl ChunkJobs {
                 Done.Redecorated(_, _) => {},
                 Done.Drained => {},
                 Done.RefsSaved(_, _) => {},
+                Done.Terrain(_, _) => {},
                 Done.Logged(_) => {},
                 Done.NotSaved(_) => {},
                 Done.Blended(_, _) => {},

@@ -173,6 +173,17 @@ impl StageReport {
     }
 }
 
+/// What settling a plugin's terrain calls came to: what its guard counted of them, how many
+/// faults its window took in, and the reports kept, their faults counted (CAL-1689).
+pub struct StageSettled {
+    pub calls: u64 = 0
+    pub faults: u64 = 0
+    pub hits: u64 = 0
+    pub micros: u64 = 0
+    pub records: usize = 0
+    pub reports: List<StageReport> = []
+}
+
 struct StageTotals {
     reports: List<StageReport> = []
     calls: u64 = 0
@@ -318,7 +329,13 @@ impl Guard {
     }
 
     pub fn stage_reports(mut self, final_drain: bool) -> List<StageReport> {
-        let account = self.stages.copy() else return []
+        return self.stage_settle(final_drain).reports
+    }
+
+    /// Settles the terrain calls published since the last settling, as `stage_reports` does,
+    /// with what it counted of them, for the input log to keep (CAL-1689).
+    pub fn stage_settle(mut self, final_drain: bool) -> StageSettled {
+        let account = self.stages.copy() else return StageSettled {}
         var state = account.take()
         // A tick or notice poll can fall between any two terrain jobs. Stop
         // admitting new level waves after a fault, but settle only the whole
@@ -327,7 +344,7 @@ impl Guard {
         if state.batches != 0 and not final_drain and not state.disabled {
             if state.totals.faults != 0 { state.draining = true }
             account.put(state)
-            return []
+            return StageSettled {}
         }
         var totals = state.totals
         state.totals = StageTotals {}
@@ -338,6 +355,7 @@ impl Guard {
         self.budget_hits += totals.hits
         self.busy_micros += totals.micros
         self.busy_ns += totals.micros * 1000
+        var records: usize = 0
         if totals.faults != 0 {
             let now = unsafe { Instant.now() }.nanos_since(self.epoch)
             var remaining = totals.faults
@@ -353,6 +371,7 @@ impl Guard {
                     while remaining != 0 and not self.disabled {
                         remaining -= 1
                         fault.count = self.window.record(now)
+                        records += 1
                         if self.window.trips(fault.count) {
                             fault.disabled = true
                             self.disable()
@@ -363,7 +382,34 @@ impl Guard {
                 }
             }
         }
-        return totals.reports
+        return StageSettled { calls: totals.calls, faults: totals.faults, hits: totals.hits, micros: totals.micros, records: records, reports: totals.reports }
+    }
+
+    /// Counts what settling its terrain calls came to as the input log kept it, `stage_settle`'s
+    /// as it was recorded, in a replay, which runs no provider (CAL-1689): its faults go in its
+    /// window now, and a fault that disabled it as it was recorded disables it here.
+    pub fn replay_stage(mut self, settled: StageSettled) {
+        self.calls += settled.calls
+        self.faults += settled.faults
+        self.budget_hits += settled.hits
+        self.busy_micros += settled.micros
+        self.busy_ns += settled.micros * 1000
+        if settled.records != 0 {
+            let now = unsafe { Instant.now() }.nanos_since(self.epoch)
+            for _ in 0usize..settled.records {
+                _ = self.window.record(now)
+            }
+        }
+        for report in settled.reports {
+            if let fault = report.fault {
+                if fault.disabled and not self.disabled {
+                    self.disable()
+                    if let account = self.stages {
+                        account.close()
+                    }
+                }
+            }
+        }
     }
 
     /// Copy only the frozen load handles, never the global heap or tick accounting.

@@ -44,7 +44,8 @@ import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid}
 import plugin.host.{Bindings, EventCall, HostBox, LogLine, NetCall, PlayerChange, collect_effects}
-import plugin.isolation.{Budget, Fault, Guard, Outcome, StageAccount, StageReport, WorkerScope, set_table}
+import plugin.isolation.{Budget, Fault, FaultKind, Guard, Outcome, StageAccount, StageReport, StageSettled, WorkerScope, set_table}
+import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE}
 import worldgen.generator.{TerrainHook, TerrainProvider}
@@ -99,6 +100,9 @@ pub struct Settings {
     /// The features this host provides, one bit each.
     pub features: u64 = 1
     pub live_terrain: bool = false
+    /// Whether the server records or replays an input log: terrain providers' calls then settle
+    /// once a tick, where the log keeps what they came to, `settle_terrain` (CAL-1689).
+    pub terrain_inputs: bool = false
     pub wasm: WasmConfig? = none
     pub locale: Locale = Locale.En
     /// Plugins `/quarantine` holds, which don't load.
@@ -308,7 +312,7 @@ impl TerrainProvider for TerrainChain {
         return false
     }
 
-    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> bool {
+    fn replace(self, x: i32, z: i32, states: BlockStates, chunk: mut Chunk) -> String? {
         for choice in self.choices {
             if choice.pool.account.disabled() { continue }
             var permits = choice.pool.permits.value.share()
@@ -331,12 +335,162 @@ impl TerrainProvider for TerrainChain {
                 },
             }
             back.send(true)
-            let generated = result else return false
+            let generated = result else return none
             chunk = generated
-            return true
+            return some(choice.slot.value.id.copy())
         }
-        return false
+        return none
     }
+}
+
+// What `settle_terrain` writes first, its format.
+const SETTLED_FORMAT: u8 = 1
+// What a log's settled terrain calls are read within: plugins, the reports a stage account keeps,
+// lines a call logs, and the bytes of an ID, a line or a fault's words.
+const MAX_SETTLED_PLUGINS: usize = 4096
+const MAX_SETTLED_REPORTS: usize = 32
+const MAX_SETTLED_LINES: usize = 65536
+const MAX_SETTLED_TEXT: usize = 1048576
+
+// A plugin's terrain calls settled: its place among the plugins, its ID and what settling them
+// came to.
+struct SettledTerrain {
+    plugin: usize
+    id: String
+    stage: StageSettled
+}
+
+fn fault_code(kind: FaultKind) -> u8 {
+    return match kind {
+        FaultKind.Panicked => 0u8,
+        FaultKind.OutOfFuel => 1u8,
+        FaultKind.OverBudget => 2u8,
+        FaultKind.Failed => 3u8,
+    }
+}
+
+fn write_settled(w: mut Writer, e: SettledTerrain) {
+    w.count(e.plugin)
+    w.raw_string(e.id)
+    w.varlong(i64.wrap(e.stage.calls))
+    w.varlong(i64.wrap(e.stage.faults))
+    w.varlong(i64.wrap(e.stage.hits))
+    w.varlong(i64.wrap(e.stage.micros))
+    w.count(e.stage.records)
+    w.count(e.stage.reports.len())
+    for report in e.stage.reports {
+        w.varlong(i64.wrap(report.world))
+        w.varint(report.x)
+        w.varint(report.z)
+        w.count(report.logs.len())
+        for line in report.logs {
+            w.varint(i32.wrap(line.level))
+            w.raw_string(line.text)
+        }
+        match report.fault {
+            none => w.bool(false),
+            some(f) => {
+                w.bool(true)
+                w.raw_string(f.plugin)
+                w.raw_string(f.handler)
+                w.u8(fault_code(f.kind))
+                w.raw_string(f.message)
+                w.varlong(i64.wrap(f.micros))
+                match f.report {
+                    none => w.bool(false),
+                    some(path) => {
+                        w.bool(true)
+                        w.raw_string(path)
+                    },
+                }
+                w.count(f.count)
+                w.bool(f.disabled)
+            },
+        }
+    }
+}
+
+fn settled_damaged(message: own String) -> DecodeError {
+    return DecodeError { message: message }
+}
+
+// A count that's a number, not a list's length: at most `max`.
+fn read_number(r: mut Reader, max: usize) -> usize ! DecodeError {
+    let n = try r.varint()
+    if n < 0 or usize.wrap(n) > max {
+        fail settled_damaged("{n} isn't from 0 to {max}")
+    }
+    return usize.wrap(n)
+}
+
+fn read_unsigned(r: mut Reader) -> u64 ! DecodeError {
+    let n = try r.varlong()
+    if n < 0 {
+        fail settled_damaged("{n} is negative")
+    }
+    return u64.wrap(n)
+}
+
+fn read_settled(r: mut Reader) -> List<SettledTerrain> ! DecodeError {
+    let format = try r.u8()
+    if format != SETTLED_FORMAT {
+        fail settled_damaged("their format is {format}, not {SETTLED_FORMAT}")
+    }
+    let n = try r.count(MAX_SETTLED_PLUGINS)
+    var out = List<SettledTerrain>()
+    for _ in 0usize..n {
+        let plugin = try read_number(mut r, MAX_SETTLED_PLUGINS)
+        let id = try r.raw_string(MAX_SETTLED_TEXT)
+        var stage = StageSettled {}
+        stage.calls = try read_unsigned(mut r)
+        stage.faults = try read_unsigned(mut r)
+        stage.hits = try read_unsigned(mut r)
+        stage.micros = try read_unsigned(mut r)
+        stage.records = try read_number(mut r, usize.wrap(i32.MAX))
+        if u64(stage.records) > stage.faults or stage.hits > stage.faults or stage.faults > stage.calls {
+            fail settled_damaged("plugin {id}'s counts don't add up")
+        }
+        let reports = try r.count(MAX_SETTLED_REPORTS)
+        for _ in 0usize..reports {
+            let world = try read_unsigned(mut r)
+            let x = try r.varint()
+            let z = try r.varint()
+            let lines = try r.count(MAX_SETTLED_LINES)
+            var logs = List<LogLine>()
+            for _ in 0usize..lines {
+                let level = try r.varint()
+                if level < 0 {
+                    fail settled_damaged("a log level is {level}")
+                }
+                logs.push(LogLine { level: u32.wrap(level), text: try r.raw_string(MAX_SETTLED_TEXT) })
+            }
+            var fault: Fault? = none
+            if try r.bool() {
+                let owner = try r.raw_string(MAX_SETTLED_TEXT)
+                let handler = try r.raw_string(MAX_SETTLED_TEXT)
+                let code = try r.u8()
+                let kind = match code {
+                    0u8 => FaultKind.Panicked,
+                    1u8 => FaultKind.OutOfFuel,
+                    2u8 => FaultKind.OverBudget,
+                    3u8 => FaultKind.Failed,
+                    _ => fail settled_damaged("a fault's kind is {code}"),
+                }
+                let message = try r.raw_string(MAX_SETTLED_TEXT)
+                let micros = try read_unsigned(mut r)
+                var report: String? = none
+                if try r.bool() {
+                    report = some(try r.raw_string(MAX_SETTLED_TEXT))
+                }
+                let count = try read_number(mut r, usize.wrap(i32.MAX))
+                let disabled = try r.bool()
+                fault = some(Fault { plugin: owner, handler: handler, kind: kind, message: message, micros: micros, report: report, count: count, disabled: disabled })
+            }
+            stage.reports.push(StageReport { world: world, x: x, z: z, logs: logs, fault: fault })
+        }
+        out.push(SettledTerrain { plugin: plugin, id: id, stage: stage })
+    }
+    return out
 }
 
 struct TerrainLease {
@@ -1322,13 +1476,30 @@ impl PluginHost {
     /// Resolve once when opening this dimension, including successors in case
     /// the winner is disabled. World indices and dimension type IDs are distinct.
     pub fn terrain_hook(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> Shared<TerrainHook>? {
-        if self.generation_policy.winners.is_empty() or world >= worlds or type_id < 0 or self.unload_prepared { return none }
+        let choices = self.terrain_choices(world, worlds, type_id, seed, min_y, height)
+        if choices.is_empty() { return none }
+        return some(TerrainHook.new(TerrainChain { choices: choices }))
+    }
+
+    /// Replaying, the IDs of the providers `terrain_hook` selects for the dimension, in order,
+    /// reserved as it reserves them but never called, as a replay's generator takes the terrain
+    /// they made from the log (CAL-1689).
+    pub fn replay_terrain(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<String>? {
+        let choices = self.terrain_choices(world, worlds, type_id, seed, min_y, height)
+        if choices.is_empty() { return none }
+        var ids = List<String>()
+        for choice in choices { ids.push(choice.slot.value.id.copy()) }
+        return some(ids)
+    }
+
+    fn terrain_choices(mut self, world: usize, worlds: usize, type_id: i32, seed: i64, min_y: i32, height: i32) -> List<TerrainChoice> {
+        if self.generation_policy.winners.is_empty() or world >= worlds or type_id < 0 or self.unload_prepared { return [] }
         let info = StageInfo {
             world: AbiHandle.make(HANDLE_WORLD, u32.wrap(world), 1).raw,
             dimension: entry_handle(REGISTRY_DIMENSION_TYPE, u32.wrap(type_id)).raw,
             min_y: min_y, height: height, stage: WORLDGEN_STAGE_TERRAIN,
         }
-        let name = dimension_name(info.dimension, self.bindings.custom.value, self.bindings.vanilla) else return none
+        let name = dimension_name(info.dimension, self.bindings.custom.value, self.bindings.vanilla) else return []
         var selection = self.generation_policy.copy()
         var choices = List<TerrainChoice>()
         while let i = selection.winners.get(name) ?? selection.winners.get("*") {
@@ -1348,11 +1519,13 @@ impl PluginHost {
             selection.remove(i)
             _ = selection.resolve()
         }
-        if choices.is_empty() { return none }
-        return some(TerrainHook.new(TerrainChain { choices: choices }))
+        return choices
     }
 
+    /// Settles what the terrain providers' calls came to, live. Recording or replaying, they
+    /// settle only once a tick, where the input log keeps them, `settle_terrain` (CAL-1689).
     pub fn collect_terrain(mut self) {
+        if self.settings.terrain_inputs { return }
         self.drain_terrain(false)
     }
 
@@ -1360,25 +1533,82 @@ impl PluginHost {
         for i in 0..self.plugins.len() {
             if self.plugins[i].pool == none { continue }
             let reports = self.plugins[i].guard.stage_reports(final_drain)
-            for report in reports {
-                for line in report.logs {
-                    self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), line.level, line.text.copy()))
+            self.settle_reports(i, reports)
+        }
+    }
+
+    // What plugin `i`'s terrain calls logged and faulted, as notices, the plugin disabled where a
+    // fault did, and the next provider selected in its place.
+    fn settle_reports(mut self, i: usize, reports: own List<StageReport>) {
+        for report in reports {
+            for line in report.logs {
+                self.notices.push(Notice.Log(self.plugins[i].manifest.id.copy(), line.level, line.text.copy()))
+            }
+            if let fault = report.fault {
+                if fault.disabled and self.plugins[i].enabled {
+                    if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
+                    let id = self.plugins[i].manifest.id.copy()
+                    self.drop_services(id)
+                    self.plugins[i].enabled = false
+                    self.plugins[i].guard.disable()
+                    self.plugins[i].stop_terrain()
+                    self.generation_policy.remove(i)
+                    self.resolve_worldgen(true)
                 }
-                if let fault = report.fault {
-                    if fault.disabled and self.plugins[i].enabled {
-                        if self.bindings.permissions == some(u32.wrap(i)) { self.drop_permissions() }
-                        let id = self.plugins[i].manifest.id.copy()
-                        self.drop_services(id)
-                        self.plugins[i].enabled = false
-                        self.plugins[i].guard.disable()
-                        self.plugins[i].stop_terrain()
-                        self.generation_policy.remove(i)
-                        self.resolve_worldgen(true)
-                    }
-                    self.notices.push(Notice.Faulted(fault.copy()))
-                }
+                self.notices.push(Notice.Faulted(fault.copy()))
             }
         }
+    }
+
+    /// Whether terrain providers' calls settle once a tick where the input log keeps them: the
+    /// server records or replays one, and a provider was selected for a dimension (CAL-1689).
+    pub fn records_terrain(self) -> bool {
+        if not self.settings.terrain_inputs { return false }
+        for p in self.plugins {
+            if p.pool != none { return true }
+        }
+        return false
+    }
+
+    /// Settles the terrain providers' calls since the last settling, as the input log keeps it:
+    /// for each plugin with calls settled, what its guard counted and the reports it kept, their
+    /// faults counted in its window. `apply_terrain` acts on it (CAL-1689).
+    pub fn settle_terrain(mut self) -> List<u8> {
+        var w = Writer.new()
+        w.u8(SETTLED_FORMAT)
+        var entries = List<SettledTerrain>()
+        for i in 0..self.plugins.len() {
+            if self.plugins[i].pool == none { continue }
+            let stage = self.plugins[i].guard.stage_settle(false)
+            if stage.calls == 0 and stage.reports.is_empty() { continue }
+            entries.push(SettledTerrain { plugin: i, id: self.plugins[i].manifest.id.copy(), stage: stage })
+        }
+        w.count(entries.len())
+        for e in entries { write_settled(mut w, e) }
+        return w.into_bytes()
+    }
+
+    /// Acts on what `settle_terrain` settled, recording, or on what the log kept of it, replaying,
+    /// where the guards count it too: the notices, and the plugins a fault disabled. Why it
+    /// couldn't, where the log's damaged or names a plugin with no provider selected, which stops
+    /// a replay; then it acts on none of it (CAL-1689).
+    pub fn apply_terrain(mut self, bytes: List<u8>, replaying: bool) -> String? {
+        var r = Reader.new(bytes.copy())
+        let entries = match read_settled(mut r) {
+            ok(e) => e,
+            err(e) => return some("the terrain providers' settled calls are damaged: {e.message}"),
+        }
+        if r.left() != 0 { return some("{r.left()} bytes are left after the terrain providers' settled calls") }
+        for e in entries {
+            if e.plugin >= self.plugins.len() or self.plugins[e.plugin].manifest.id != e.id or self.plugins[e.plugin].pool == none {
+                return some("terrain provider {e.id}'s calls were settled, where no terrain provider of that plugin was selected")
+            }
+        }
+        for e in entries {
+            if replaying { self.plugins[e.plugin].guard.replay_stage(e.stage.copy()) }
+            self.settle_reports(e.plugin, e.stage.reports.copy())
+        }
+        return none
     }
 
     /// Reserve once per worker, not per job. Only locally checked, metered SDK
@@ -1702,7 +1932,9 @@ impl PluginHost {
 
     pub fn shutdown(mut self) {
         self.prepare_unload()
-        self.drain_terrain(true)
+        // Recording or replaying, what's not settled by the last tick stays out of the log, as
+        // a replay settles nothing past its log's last tick (CAL-1689).
+        if not self.settings.terrain_inputs { self.drain_terrain(true) }
         if self.bindings.permissions != none { self.drop_permissions() }
         var at = self.load_order.len()
         while at > 0 {

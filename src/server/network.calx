@@ -6542,10 +6542,11 @@ impl Network {
                     match self.link.waker() {
                         ok(waker) => {
                             var j = ChunkJobs.new(regions[d].copy(), made.copy(), self.world.dims[d].gen.copy(), waker, self.world.settings.chunk_workers, self.world.settings.sync_chunk_writes)
+                            let record_terrain = self.link.recording()
                             if let driver = mut self.driver {
                                 if let setup = self.world.dims[d].gen {
                                     if let hook = driver.host.terrain_hook(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height) {
-                                        j.bind_terrain(hook)
+                                        j.bind_terrain(hook, record_terrain)
                                     }
                                 }
                             }
@@ -6589,6 +6590,19 @@ impl Network {
             // Replaying, light runs here, a step each time the recording's light took one (D264).
             if not reads {
                 self.levels[d].light_as_recorded()
+            }
+            // Replaying, the level's generator makes each chunk's terrain as the recording's
+            // providers did, from what the log hands it, as a replay runs none (CAL-1689).
+            if self.link.replaying() {
+                var ids: List<String>? = none
+                if let driver = mut self.driver {
+                    if let setup = self.world.dims[d].gen {
+                        ids = driver.host.replay_terrain(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+                    }
+                }
+                if let selected = ids {
+                    self.levels[d].replay_terrain(selected)
+                }
             }
         }
         // `MinecraftServer.createLevels` (CAL-1541): a debug world opens frozen on every load,
@@ -6919,6 +6933,17 @@ impl Network {
                     return
                 }
                 self.levels[d].decorated_in_recording(pos)
+            },
+            // The terrain the recording's generator made of a chunk, held for this one's to make
+            // it so (CAL-1689).
+            Input.Terrain(d, pos, record) => {
+                if d >= self.levels.len() {
+                    self.link.diverged("the generator of dimension {d}, which the server doesn't have, made terrain for chunk {pos.x}, {pos.z}")
+                    return
+                }
+                if let why = self.levels[d].take_terrain(pos, record) {
+                    self.link.diverged(why)
+                }
             },
             Input.RefsSaved(d, pos, stage) => {
                 // The recording's generator read the chunk's saved references back here, which
@@ -9017,8 +9042,31 @@ impl Network {
         }
     }
 
+    // Recording or replaying with a terrain provider selected, settles what its calls logged and
+    // faulted at this point of each tick, as the log keeps it: a replay acts on what the
+    // recording settled, without running it (CAL-1689). Live, the host settles them as it polls.
+    fn settle_plugin_terrain(mut self) {
+        let replaying = self.link.replaying()
+        var live = List<u8>()
+        if let d = mut self.driver {
+            if not d.host.records_terrain() { return }
+            if not replaying { live = d.host.settle_terrain() }
+        } else {
+            return
+        }
+        let settled = self.link.plugin_terrain(live)
+        var why: String? = none
+        if let d = mut self.driver {
+            why = d.host.apply_terrain(settled, replaying)
+        }
+        if let w = why {
+            self.link.diverged(w)
+        }
+    }
+
     fn ticked(mut self, now: u64) {
         self.link.tick(now)
+        self.settle_plugin_terrain()
         self.services.tick(now, mut self.logs, mut self.link)
         self.authenticate()
         self.now = now
@@ -116618,7 +116666,7 @@ impl Network {
     // way.
     fn pass_given(mut self, input: own Input) {
         match input {
-            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.GenPois(_, _) | Input.GenSets(_, _) | Input.GenData(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) | Input.Drained(_) | Input.RefsSaved(_, _, _) => self.given(input),
+            Input.Region(_, _, _, _) | Input.Chunk(_, _, _, _) | Input.Withdrawn(_, _, _, _) | Input.Look(_, _, _) | Input.Decorated(_, _) | Input.GenPois(_, _) | Input.GenSets(_, _) | Input.GenData(_, _) | Input.Redecorated(_, _) | Input.InitRead(_, _) | Input.Proto(_, _, _, _) | Input.Pois(_, _, _, _) | Input.Light(_, _) | Input.LightReset(_, _, _) | Input.Spawn(_) | Input.Saved(_) | Input.Drained(_) | Input.RefsSaved(_, _, _) | Input.Terrain(_, _, _) => self.given(input),
             _ => self.link.diverged(String("the server was handed something its loop hands it in a main-thread pass in its tick")),
         }
     }
@@ -117546,6 +117594,9 @@ impl Network {
                 // chunk's references back at the same point of its decoration and finishing as
                 // this one's did (CAL-1357).
                 Done.RefsSaved(pos, stage) => self.link.refs_saved(dim, pos, stage),
+                // Recorded, ahead of the chunk, for a replay's generator, which runs no provider,
+                // to make its terrain as this one's did (CAL-1689).
+                Done.Terrain(pos, record) => self.link.terrain(dim, pos, record),
                 // Not recorded: it changes only what an old chunk's next save writes, which a
                 // replay's chunks don't read back different (CAL-502).
                 Done.Blended(pos, blending) => self.levels[dim].blended(pos, blending.copy()),
