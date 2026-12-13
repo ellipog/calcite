@@ -1,9 +1,10 @@
 # Smart, fast CI for Calcite:
-# - `plan` pins one Calx commit for the entire run, checks whether a prebuilt Calx release exists
-#   for it, and runs `tools/ci_plan.calx` (module import graph) to skip docs/site-only commits and
-#   scope unit tests, rig probes, lockstep, and Java setup to affected targets.
-# - `calx-compiler` only runs when Calx main HEAD has no prebuilt release yet, compiling it once
-#   per platform instead of once per job.
+# - `plan` pins one Calx commit for the entire run (newest complete `v*` release by default, or
+#   `.github/calx-min-commit` while the latest complete release does not contain that floor SHA),
+#   and runs `tools/ci_plan.calx` (module import graph) to skip docs/site-only commits and scope
+#   unit tests, rig probes, lockstep, and Java setup to affected targets.
+# - `calx-compiler` only runs when the resolved Calx commit has no prebuilt release yet, compiling
+#   it once per platform instead of once per job.
 # - Each OS runs parallel jobs:
 #   - `Debug`: debug unit tests + doc examples + rig/oracle tests.
 #   - `Stack depth` (Linux): debug unit tests instrumented against Windows' debug frame sizes
@@ -88,8 +89,50 @@ jobs:
           path: calcite
           fetch-depth: 2
 
+      - name: Put LLVM and bootstrap Calx on PATH
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          llvm=""
+          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
+            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -n "$llvm" ]; then
+            echo "$llvm" >> "$GITHUB_PATH"
+          fi
+          gh api "repos/ellipog/calx/releases?per_page=30" > "$RUNNER_TEMP/calx-releases.json"
+          plan_release=$(jq -r '
+            [ .[]
+              | select((.tag_name | startswith("v")) and (.draft | not))
+              | (.tag_name | ltrimstr("v")) as $v
+              | (.assets | map(.name)) as $names
+              | select(
+                  ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
+                  and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
+                )
+              | .tag_name
+            ][0] // ""
+          ' "$RUNNER_TEMP/calx-releases.json")
+          if [ -z "$plan_release" ]; then
+            echo "::error::Could not find a published Calx Linux release."
+            exit 1
+          fi
+          plan_version=${plan_release#v}
+          dir="$RUNNER_TEMP/calx-plan"
+          mkdir -p "$dir"
+          cd "$dir"
+          archive="calx-$plan_version-linux-x64.tar.gz"
+          gh release download "$plan_release" -R ellipog/calx -p "$archive" -p "$archive.sha256"
+          sha256sum -c "$archive.sha256"
+          tar -xzf "$archive"
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+
       - name: Resolve Calx commit and release
         id: calx
+        working-directory: calcite
         env:
           GH_TOKEN: ${{ github.token }}
           REF_BRANCH: ${{ github.base_ref || github.ref_name }}
@@ -98,81 +141,19 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          releases_json=$(gh api "repos/ellipog/calx/releases?per_page=20")
-          sha=""
-          release=""
-          version=""
+          choice_file="$RUNNER_TEMP/calx-choice.env"
+          rm -f "$choice_file"
+          args=(tools/ci_plan.calx --resolve-calx --releases-json "$RUNNER_TEMP/calx-releases.json" --min-commit-file .github/calx-min-commit --github-output "$choice_file")
           if [ -n "$CALX_REF" ]; then
-            if ! [[ "$CALX_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$CALX_REF" == *..* ]]; then
-              echo "::error::Invalid calx_ref: $CALX_REF"
-              exit 1
-            fi
-            sha=$(gh api "repos/ellipog/calx/commits/$CALX_REF" --jq .sha)
-            candidate=$(gh api "repos/ellipog/calx/releases?per_page=30" --jq "
-              [ .[]
-                | select((.target_commitish == \"$sha\" or .tag_name == \"$CALX_REF\") and (.tag_name | startswith(\"v\")) and (.draft | not))
-                | (.tag_name | ltrimstr(\"v\")) as \$v
-                | (.assets | map(.name)) as \$names
-                | select(
-                    (\$names | index(\"calx-\" + \$v + \"-linux-x64.tar.gz\")) != null
-                    and (\$names | index(\"calx-\" + \$v + \"-linux-x64.tar.gz.sha256\")) != null
-                    and (\$names | index(\"calx-\" + \$v + \"-windows-x64.zip\")) != null
-                    and (\$names | index(\"calx-\" + \$v + \"-windows-x64.zip.sha256\")) != null
-                  )
-                | .tag_name
-              ][0] // \"\"
-            ")
-            if [ -n "$candidate" ] && [ "$(gh api "repos/ellipog/calx/commits/$candidate" --jq .sha)" = "$sha" ]; then
-              release="$candidate"
-              version=${release#v}
-            fi
-          else
-            candidate=$(jq -r '
-              [ .[]
-                | select((.tag_name | startswith("v")) and (.draft | not))
-                | (.tag_name | ltrimstr("v")) as $v
-                | (.assets | map(.name)) as $names
-                | select(
-                    ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
-                    and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
-                    and ($names | index("calx-" + $v + "-windows-x64.zip")) != null
-                    and ($names | index("calx-" + $v + "-windows-x64.zip.sha256")) != null
-                  )
-                | .tag_name
-              ][0] // ""
-            ' <<< "$releases_json")
-            if [ -n "$candidate" ]; then
-              sha=$(gh api "repos/ellipog/calx/commits/$candidate" --jq .sha)
-              release="$candidate"
-              version=${release#v}
-            else
-              sha=$(gh api repos/ellipog/calx/commits/main --jq .sha)
-            fi
+            args+=(--calx-ref "$CALX_REF")
           fi
+          calx "${args[@]}"
+          sha=$(grep -E '^sha=' "$choice_file" | head -1 | cut -d= -f2-)
+          release=$(grep -E '^release=' "$choice_file" | head -1 | cut -d= -f2-)
+          version=$(grep -E '^version=' "$choice_file" | head -1 | cut -d= -f2-)
           if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Could not resolve 40-hex Calx commit SHA: $sha"
             exit 1
-          fi
-          plan_release="$release"
-          plan_version="$version"
-          if [ -z "$plan_release" ]; then
-            plan_release=$(jq -r '
-              [ .[]
-                | select((.tag_name | startswith("v")) and (.draft | not))
-                | (.tag_name | ltrimstr("v")) as $v
-                | (.assets | map(.name)) as $names
-                | select(
-                    ($names | index("calx-" + $v + "-linux-x64.tar.gz")) != null
-                    and ($names | index("calx-" + $v + "-linux-x64.tar.gz.sha256")) != null
-                  )
-                | .tag_name
-              ][0] // ""
-            ' <<< "$releases_json")
-            if [ -z "$plan_release" ]; then
-              echo "::error::Could not find a published Calx Linux release."
-              exit 1
-            fi
-            plan_version=${plan_release#v}
           fi
           plan_log_of() {
             local run_id="$1"
@@ -198,8 +179,8 @@ jobs:
                 wd_head=$(jq -r '.headSha // ""' <<< "$wd_json")
                 wd_created=$(jq -r '.createdAt // ""' <<< "$wd_json")
                 base_sha=""
-                if [ "$EVENT" = "pull_request" ] && git -C calcite rev-parse --verify --quiet HEAD^2 >/dev/null && git -C calcite rev-parse --verify --quiet HEAD^1 >/dev/null; then
-                  base_sha=$(git -C calcite rev-parse HEAD^1)
+                if [ "$EVENT" = "pull_request" ] && git rev-parse --verify --quiet HEAD^2 >/dev/null && git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+                  base_sha=$(git rev-parse HEAD^1)
                 elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
                   base_sha="$PUSH_BEFORE"
                 fi
@@ -220,35 +201,8 @@ jobs:
             echo "sha=$sha"
             echo "release=$release"
             echo "version=$version"
-            echo "plan_release=$plan_release"
-            echo "plan_version=$plan_version"
             echo "changed=$calx_changed"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Put LLVM and prebuilt Calx on PATH
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE: ${{ steps.calx.outputs.plan_release }}
-          VERSION: ${{ steps.calx.outputs.plan_version }}
-        run: |
-          set -euo pipefail
-          llvm=""
-          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
-            if [ -x "$d/clang" ] && [ -x "$d/clang++" ] && [ -x "$d/ld.lld" ]; then
-              llvm="$d"
-            fi
-          done
-          if [ -n "$llvm" ]; then
-            echo "$llvm" >> "$GITHUB_PATH"
-          fi
-          dir="$RUNNER_TEMP/calx-plan"
-          mkdir -p "$dir"
-          cd "$dir"
-          archive="calx-$VERSION-linux-x64.tar.gz"
-          gh release download "$RELEASE" -R ellipog/calx -p "$archive" -p "$archive.sha256"
-          sha256sum -c "$archive.sha256"
-          tar -xzf "$archive"
-          echo "$dir/calx/bin" >> "$GITHUB_PATH"
 
       - name: Compute smart CI plan
         id: plan
