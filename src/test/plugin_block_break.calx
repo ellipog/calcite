@@ -3,18 +3,21 @@ module test.plugin_block_break
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{AbiHandle, HANDLE_WORLD, REGISTRY_DATA_COMPONENT_TYPE, STATUS_OUT_OF_REGION}
-import plugin.loader.{Notice}
+import plugin.loader.{Notice, PluginHost}
 import plugin.registries.{PluginRegistries}
+import protocol.codec.{Codec}
 import protocol.ids.{DATA_VERSION}
 import protocol.play.{ServerboundPlayerAction}
 import protocol.state.{State}
 import protocol.wire.{Writer}
 import resources.identifier.{Identifier}
+import server.handoff.{HandedServer, Received, from_blob}
 import server.link.{Link}
 import server.log.{Entry}
 import server.play.{World, WorldState}
 import server.properties.{ServerProperties}
-import std.env.{variable}
+import std.crypto.{RsaKey}
+import std.env.{os, variable}
 import std.fs.{is_file, make_dir_all, read, write, write_text}
 import std.http.server.{Request, Response, Server}
 import std.net.{Net}
@@ -24,11 +27,11 @@ import storage.players.{PlayerFiles}
 import storage.region.{Compression}
 import storage.regions.{RegionStorage, encode_tag, unpack_root}
 import storage.world_gen.{WorldGenSettings}
-import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, named, open_linked, packet, stopped, with_registries}
+import test.support.hostile.{Client, Rig, Vanilla, answer, load_vanilla_data, named, open_linked, open_server, packet, stopped, with_registries}
 import test.support.plugin_fixture.{closed, fixture_dir, live_server, plugin_host, published, recorded_server, run_child}
 import world.advancements.{Advancement, Advancements}
 import world.clocks.{Clocks}
-import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
+import world.digging.{Digging, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
 import world.pos.{BlockPos, ChunkPos}
 import world.weather.{Weather}
 
@@ -1290,6 +1293,179 @@ fn exercise(dir: String) {
     stopped(mut rig)
 }
 
+// The cancelled-break STOP guard across a hot restart (CAL-1711): "none" keeps one process,
+// "memory" hands the players over as the in-process tests do, "blob" through the handoff's bytes.
+fn guard_cases() -> List<(str, str)> {
+    return [("none", "CALCITE_GUARD_DIR"), ("memory", "CALCITE_GUARD_MEMORY_DIR"), ("blob", "CALCITE_GUARD_BLOB_DIR")]
+}
+
+// Steve's survival dig of the stone at 0 -60 2 that MINER cancels, finished by a second STOP:
+// the dispatched line, which a later allowed dig of the same block repeats.
+fn cancelled_dig(rig: mut Rig) -> String {
+    let client = 0usize
+    rig.clients[client].listening = true
+    rig.console("gamemode survival Steve")
+    var ground = Writer.new()
+    ground.u8(1u8)
+    rig.send(client, named("move_player_status_only", ground))
+    rig.console("setblock 0 -60 2 minecraft:stone")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:wooden_pickaxe[minecraft:damage=58]")
+    rig.tick()
+    _ = notices(mut rig)
+    dig(mut rig, client, 0, START_DESTROY_BLOCK, 6)
+    dig(mut rig, client, 0, STOP_DESTROY_BLOCK, 7)
+    assert(notices(mut rig).is_empty(), "early stop is not completion")
+    rig.tick_n(15)
+    dig(mut rig, client, 0, STOP_DESTROY_BLOCK, 8)
+    let got = notices(mut rig)
+    assert(got.len() == 2 and got[0].starts_with("Steve 0 -60 2 ") and got[0].ends_with(" 1 0") and got[1] == "true 1 0", "cancelled dig: {got}")
+    rig.tick_n(12)
+    assert(notices(mut rig).is_empty(), "cancelled dig repeated")
+    assert(answer(mut rig, "execute if block 0 -60 2 minecraft:stone if items entity Steve weapon.mainhand minecraft:wooden_pickaxe[minecraft:damage=58] unless entity @e[type=minecraft:item] unless entity @e[type=minecraft:experience_orb]").contains("Test passed"), "the cancelled dig left a change")
+    return got[0].copy()
+}
+
+fn count_of(rig: mut Rig, selector: str) -> String {
+    let reply = answer(mut rig, "execute if entity {selector}")
+    if not reply.contains("Test passed") { return String("0") }
+    return reply
+}
+
+fn digging_text(d: Digging) -> String {
+    return "ticks={d.ticks} destroying={d.destroying} start={d.start} at={d.x},{d.y},{d.z} direction={d.direction} delayed={d.delayed} delayed_at={d.delayed_x},{d.delayed_y},{d.delayed_z} delayed_start={d.delayed_start} last_sent={d.last_sent}"
+}
+
+// From where MINER allows the block, a STOP for the cancelled target with no START: what it
+// dispatched and changed, then a fresh START dig of the same block as the control. True where the
+// STOP changed nothing and the fresh dig was dispatched and allowed.
+fn stale_stop(rig: mut Rig, first: String, bits: String) -> (String, bool) {
+    let client = 0usize
+    rig.clients[client].listening = true
+    rig.console("tp Steve -0.5 -60 0.5")
+    rig.accept_pending(client)
+    var ground = Writer.new()
+    ground.u8(1u8)
+    rig.send(client, named("move_player_status_only", ground))
+    rig.tick()
+    // The same tool in hand in every case, whatever the restart left there.
+    let in_hand = answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:wooden_pickaxe[minecraft:damage=58]").contains("Test passed")
+    let inventory = answer(mut rig, "data get entity Steve Inventory")
+    let slot = answer(mut rig, "data get entity Steve SelectedItemSlot")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:wooden_pickaxe[minecraft:damage=58]")
+    rig.tick()
+    let drained = notices(mut rig)
+    rig.clients[client].block_updates.clear()
+    dig(mut rig, client, 0, STOP_DESTROY_BLOCK, 20)
+    let stale = notices(mut rig)
+    let updates = rig.clients[client].block_updates.copy()
+    rig.tick_n(5)
+    let late = notices(mut rig)
+    let block = if answer(mut rig, "execute if block 0 -60 2 minecraft:stone").contains("Test passed") { "stone" } else if answer(mut rig, "execute if block 0 -60 2 minecraft:air").contains("Test passed") { "air" } else { "other" }
+    let items = count_of(mut rig, "@e[type=minecraft:item]")
+    let orbs = count_of(mut rig, "@e[type=minecraft:experience_orb]")
+    let pick = if answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:wooden_pickaxe[minecraft:damage=58]").contains("Test passed") { "58" } else if answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:wooden_pickaxe").contains("Test passed") { "worn" } else { "gone" }
+    var events = 0
+    for line in stale {
+        if line.starts_with("Steve ") { events += 1 }
+    }
+    for line in late {
+        if line.starts_with("Steve ") { events += 1 }
+    }
+    let guarded = events == 0 and block == "stone" and items == "0" and orbs == "0" and pick == "58" and updates.is_empty()
+    // The control: the block, rewards and tool put back, then a fresh START dig from the same
+    // place, which MINER allows.
+    rig.console("setblock 0 -60 2 minecraft:stone")
+    remove_rewards(mut rig)
+    rig.console("item replace entity Steve hotbar.0 with minecraft:wooden_pickaxe[minecraft:damage=58]")
+    rig.tick()
+    let restored = notices(mut rig)
+    dig(mut rig, client, 0, START_DESTROY_BLOCK, 21)
+    dig(mut rig, client, 0, STOP_DESTROY_BLOCK, 22)
+    rig.tick_n(28)
+    let fresh = notices(mut rig)
+    let broke = answer(mut rig, "execute if block 0 -60 2 minecraft:air if entity @e[type=minecraft:item] unless items entity Steve weapon.mainhand minecraft:wooden_pickaxe").contains("Test passed")
+    let fresh_ok = fresh.len() == 2 and fresh[0] == first and fresh[1] == "false 1 0" and broke
+    let report = "{bits} held_before_stop={in_hand} slot=[{slot}] inventory=[{inventory}] drained={drained} stale_events={events} stale={stale} late={late} updates={updates} block={block} items={items} orbs={orbs} pickaxe={pick} restored={restored} fresh={fresh} fresh_broke={broke} fresh_ok={fresh_ok}"
+    return (report, guarded and fresh_ok)
+}
+
+fn decoded(blob: own List<u8>) -> HandedServer {
+    return match from_blob(blob) {
+        Received.Handed(s) => s,
+        Received.Refused(r) => panic("the handoff was refused: {r.reason}"),
+    }
+}
+
+// The new process, as `calcite.calx` runs it: the world the freeze saved opened again, the
+// plugins installed, then the handed players staged and taken over on stand-in sockets. One
+// process can't bind a started plugin library again, so `host` is the old server's, as the
+// in-process restart tests in `play.calx` carry it, with its unload undone.
+fn adopted(dir: String, host: own PluginHost, handed: mut HandedServer, now: u64) -> Rig {
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir, "world"), false)
+    var plugins = host
+    plugins.resume_services()
+    server.install_plugins(plugins)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: now, loud: false }
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: String("Steve") })
+    }
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick()
+    }
+    assert(rig.server.staged_ready(), "Steve wasn't staged")
+    assert(rig.server.adopt_handed(rig.net, handed.players, [], rig.now) == 1, "Steve wasn't taken over")
+    rig.server.settle_carried_plugins()
+    rig.settle()
+    return rig
+}
+
+fn restart_guard(dir: String, mode: str) {
+    if mode != "none" and os() == "windows" {
+        // Net.pair is Unix-only.
+        println("guard {mode}: skipped on windows")
+        return
+    }
+    var rig = live_server(dir.copy(), ["miner"])
+    _ = rig.join("Steve")
+    let first = cancelled_dig(mut rig)
+    let kept = answer(mut rig, "data get entity Steve Inventory")
+    if mode == "none" {
+        let (seen, guarded) = stale_stop(mut rig, first, "bit_before=- bit_after=- format=- old_inventory=[{kept}]")
+        stopped(mut rig)
+        println("guard {mode} {seen}")
+        assert(guarded, "guard {mode}: the stale STOP changed something or the fresh dig failed")
+        return
+    }
+    rig.server.freeze_for_restart(rig.now)
+    var waits = 0
+    while not rig.server.restart_settled() and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    assert(rig.server.restart_settled(), "the freeze didn't settle")
+    let handed = rig.server.handed(rig.net, -1, rig.port, none, 0, rig.now)
+    assert(handed.players.len() == 1, "Steve wasn't handed over")
+    let before = handed.players[0].digging
+    let blob = mode == "blob"
+    var used = if blob { decoded(handed.to_blob()) } else { handed }
+    let after = used.players[0].digging
+    let format = if blob { "{used.format}" } else { String("memory") }
+    let bits = "bit_before={before.stop_cancelled} bit_after={after.stop_cancelled} format={format} rest_kept={digging_text(before) == digging_text(after)} handed=[{digging_text(after)}] old_inventory=[{kept}]"
+    let host = rig.server.driver.take()!.host
+    var next = adopted(dir.copy(), host, mut used, rig.now)
+    let (seen, guarded) = stale_stop(mut next, first, bits)
+    stopped(mut next)
+    println("guard {mode} {seen}")
+    assert(guarded, "guard {mode}: the stale STOP changed something or the fresh dig failed")
+}
+
 // Vanilla's data on an overworld the noise generator makes, where an exploration map's search
 // can find a buried treasure.
 fn generated() -> Vanilla {
@@ -1620,9 +1796,18 @@ pub fn main() {
         exercise(dir)
         return
     }
+    for (mode, key) in guard_cases() {
+        if let dir = variable(key) {
+            restart_guard(dir, mode)
+            return
+        }
+    }
     let dir = miner_dir()
     if published(dir.copy(), "CALCITE_BUILD_BREAK_FIXTURES", "miner") { return }
     run_child("plugin_block_break", "CALCITE_BREAK_DIR", dir.copy(), true)
+    for (_, key) in guard_cases() {
+        run_child("plugin_block_break", key, dir.copy(), true)
+    }
     run_child("plugin_block_break", "CALCITE_UPDATES_DIR", dir)
     println("ok")
 }
