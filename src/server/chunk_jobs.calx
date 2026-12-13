@@ -52,7 +52,7 @@ import std.net.{Waker}
 import std.pool.{workers}
 import std.fs.{make_dir_all, separator, write}
 import std.panic.{Panic, isolate, isolate_owned}
-import std.thread.{Task}
+import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, SaveCache, StructureIndex, Upgrade, this_version}
 import storage.region.{Compression, External, ReadError, Stored, encode_cached, unpack_cut_into}
@@ -1443,6 +1443,7 @@ struct IoState {
 
 impl Task for IoThread {
     fn run(own self) {
+        thread_name("Chunk IO")
         var asks = self.asks
         var s = IoState { storage: self.storage, report: self.report, work: self.work, saves: self.saves, done: self.done, gen: self.gen, waker: self.waker, cache_recent: self.cache_recent, min_section: self.min_section, sections: self.sections, sky_light: self.sky_light, empty_chunk: self.empty_chunk }
         loop {
@@ -2367,10 +2368,13 @@ struct ChunkWorker {
     generate: Sender<GenIn>?
     to_io: Sender<Ask>
     waker: Waker
+    // Whether it encodes saves, not reads, for its name.
+    saver: bool
 }
 
 impl Task for ChunkWorker {
     fn run(own self) {
+        thread_name(if self.saver { "Chunk saver" } else { "Chunk worker" })
         var work = self.work
         var done = self.done
         var generate = self.generate
@@ -3368,6 +3372,7 @@ struct GenWorker {
 
 impl Task for GenWorker {
     fn run(own self) {
+        thread_name("Worldgen")
         let GenWorker { worker: worker, context: context, light: light, tasks: taken, out: sender, to_io: io } = self
         var tasks = taken
         var out = sender
@@ -3845,6 +3850,7 @@ impl GenState {
 
 impl Task for GenThread {
     fn run(own self) {
+        thread_name("Worldgen main")
         let GenThread { setup: setup, context: context, inbox: taken, to_inbox: to_inbox, to_io: to_io, done: done, waker: waker, workers: count, stage_file: stage_file, record_looks: record_looks, templates: shared_templates } = self
         var inbox = taken
         var out = GenOut { done: done, waker: waker }
@@ -5822,7 +5828,7 @@ impl ChunkJobs {
         let io_limit = if self.bulk { MAX_IO_WORKERS_BULK } else { MAX_IO_WORKERS }
         let saver_cap = self.most.min(io_limit)
         if self.savers < saver_cap {
-            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
+            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true }) }
             self.savers += 1
         }
         self.to_asks.send(Ask.Save(pos, whole, light))
@@ -5834,7 +5840,7 @@ impl ChunkJobs {
         if let g = self.to_gen {
             generate = some(g.share())
         }
-        _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.work.share(), done: self.to_done.share(), generate: generate, to_io: self.to_asks.share(), waker: self.waker }) }
+        _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.work.share(), done: self.to_done.share(), generate: generate, to_io: self.to_asks.share(), waker: self.waker, saver: false }) }
         self.started += 1
     }
 
@@ -6083,7 +6089,7 @@ impl ChunkJobs {
         _ = unsafe { Thread.spawn(IoThread { table: self.context.table.copy(), storage: storage, report: self.context.io_report.copy(), asks: self.asks.share(), work: self.to_work.share(), saves: self.to_saves.share(), done: self.to_done.share(), gen: self.gen_inbox.sender(), waker: self.waker, cache_recent: cache_recent, min_section: self.context.min_section, sections: self.context.sections, sky_light: self.context.sky_light, empty_chunk: empty_chunk }) }
         // Start 1 saver thread per dimension lazily; more spawn on demand in `save_chunk`.
         if self.savers == 0 and self.most > 0 {
-            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker }) }
+            _ = unsafe { Thread.spawn(ChunkWorker { context: self.context.copy(), work: self.saves.share(), done: self.to_done.share(), generate: none, to_io: self.to_asks.share(), waker: self.waker, saver: true }) }
             self.savers += 1
         }
         // A chunk worker reads what the generator's looks find saved, so a world that generates
