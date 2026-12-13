@@ -573,7 +573,7 @@ fn carry(base: own Settings, dir: String, new: bool) {
 fn command_functions(host: own PluginHost, dir: String) {
     var v = load_vanilla_data()
     v.world.functions.files.push((Identifier.parse("test:access")!, "openroute\nclosedroute\nfunction test:inner"))
-    v.world.functions.files.push((Identifier.parse("test:inner")!, "execute as Steve run routes:list"))
+    v.world.functions.files.push((Identifier.parse("test:inner")!, "execute as Steve run routes:list\nexecute as Steve run probe private"))
     v.world.functions.files.push((Identifier.parse("test:scheduled")!, "marker\nexecute run routes:marker"))
     var logs = List<Entry>()
     let reward = Advancement.of("test:reward", parse(#"{criteria:{done:{trigger:"minecraft:impossible"}},requirements:[["done"]],rewards:{function:"test:access"}}"#)!)
@@ -629,6 +629,8 @@ fn command_functions(host: own PluginHost, dir: String) {
                 assert(paths.len() == 1)
                 let trace = read_text(paths[0].copy())!!
                 assert(trace.contains("[M] global {who}"), trace)
+                let probe = if who == "player" { String("private player") } else { "{who} private" }
+                assert(trace.contains("[M] {probe}"), trace)
                 assert(trace.contains("[M] ran closedroute") == (who == "player") and not trace.contains("[M] ran openroute"), trace)
             }
         }
@@ -678,17 +680,114 @@ fn command_functions(host: own PluginHost, dir: String) {
     stopped(mut rig)
 }
 
+// The plugin's logs and faults, without failing on a fault.
+fn callbacks(host: mut PluginHost) -> List<String> {
+    var out = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Log(id, _, text) = n {
+            out.push("{id}: {text}")
+        }
+        if let Notice.Faulted(f) = n {
+            out.push("{f.plugin} faulted: {f.message}")
+        }
+    }
+    return out
+}
+
+// Plugin commands in function lines and across a registry change mid-command. Every case is
+// recorded before the one assertion, so a single run shows all of them.
+fn gate_functions(host: own PluginHost, dir: String) {
+    var v = load_vanilla_data()
+    v.world.functions.files.push((Identifier.parse("test:regional")!, "scoreboard players add #lines gate 1\nexecute summon minecraft:pig run route base"))
+    v.world.functions.files.push((Identifier.parse("test:gate")!, "scoreboard players add #gate gate 1\nalpha:marker\nreturn 1"))
+    v.world.functions.files.push((Identifier.parse("test:open")!, "return 1"))
+    var logs = List<Entry>()
+    let net = Net.new()!
+    var server = open_server(v, net, RsaKey.generate(1024), join(dir.copy(), "gate-world"), false)
+    server.set_access(Access.load(dir.copy(), false, mut logs))
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+    _ = answer(mut rig, "scoreboard objectives add gate dummy")
+    var wrong = List<String>()
+    // Control: with no registry change, RCON's projection picks the global `probe <word>`.
+    let open = answer(mut rig, "execute if function test:open run probe private")
+    if open.split("rcon private").len() != 2 or open.contains("private player") {
+        wrong.push("control reply: {open}")
+    }
+    // A cached function line checks that its sender can run the plugin command before any execute
+    // modifier runs. Console and RCON can't run the regional `route`.
+    for who in ["rcon", "console"] {
+        for debug in [false, true] {
+            let command = if debug { String("debug function test:regional") } else { String("function test:regional") }
+            var reply = String()
+            if who == "rcon" {
+                reply = answer(mut rig, command.copy())
+            } else {
+                rig.server.command(command.copy())
+                rig.tick()
+            }
+            let pigs = answer(mut rig, "execute unless entity @e[type=pig]")
+            if not pigs.contains("Test passed") {
+                wrong.push("{who} {command} summoned a pig: {reply}")
+            }
+            _ = answer(mut rig, "kill @e[type=pig]")
+            if let d = mut rig.server.driver {
+                let ran = callbacks(mut d.host)
+                if not ran.is_empty() {
+                    wrong.push("{who} {command} called back: {ran}")
+                }
+            }
+        }
+    }
+    // Each call ran the function, so the cases above weren't skipped as unknown.
+    let lines_run = answer(mut rig, "scoreboard players get #lines gate")
+    if not lines_run.contains("has 4 ") {
+        wrong.push("test:regional runs: {lines_run}")
+    }
+    // Alpha faults inside the gate and unloads, which changes the registry before `probe private`
+    // runs. The reparse keeps RCON's projection, so the regional `probe private` literal can't
+    // take over from the global `probe <word>`, and `if function` doesn't run a second time.
+    let gated = answer(mut rig, "execute if function test:gate run probe private")
+    let runs = answer(mut rig, "scoreboard players get #gate gate")
+    if let d = mut rig.server.driver {
+        if d.host.plugins[d.host.find("alpha")!].enabled {
+            wrong.push("alpha still enabled")
+        }
+        let seen = callbacks(mut d.host)
+        for line in seen {
+            if line.starts_with("routes") {
+                wrong.push("gate called back: {seen}")
+                break
+            }
+        }
+    }
+    if gated.split("rcon private").len() != 2 or gated.contains("private player") {
+        wrong.push("gate reply: {gated}")
+    }
+    if not runs.contains("has 1 ") {
+        wrong.push("gate modifiers ran again: {runs}")
+    }
+    assert(wrong.is_empty(), "{wrong}")
+    stopped(mut rig)
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["live"], universe: dir.copy() }
     settings.budgets.tick_ms = 500
     if let mode = variable("CALCITE_LIVE_SESSION") {
-        if mode == "plans" {
+        if mode == "plans" or mode == "gate" {
             settings.dir = join(settings.dir.copy(), "plans-only")
             settings.trusted = ["alpha", "routes"]
             settings.fault_limit = 1
             var host = PluginHost.start(settings, [])
-            assert(host.load_order == [String("alpha"), String("routes")], "plans: {host.take_notices()}")
-            command_functions(host, dir)
+            assert(host.load_order == [String("alpha"), String("routes")], "{mode}: {host.take_notices()}")
+            if mode == "gate" {
+                gate_functions(host, dir)
+            } else {
+                command_functions(host, dir)
+            }
             return
         }
         if mode == "commands" or mode == "provider" {
@@ -871,6 +970,8 @@ pub fn main() {
         modes.push("carry-old")
         modes.push("carry-new")
     }
+    // Last, after `plans` has counted its debug traces in the shared directory.
+    modes.push("gate")
     for mode in modes {
         let run = Command.new(current_exe()).arg("plugin_live_services").env("CALCITE_LIVE_SERVICES_DIR", dir.copy()).env("CALCITE_LIVE_SESSION", String(mode)).output()!
         assert(run.status.success(), "{mode}: {run.text()}{run.error_text()}")

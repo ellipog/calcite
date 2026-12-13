@@ -81,7 +81,7 @@ import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_TEXT, text_display_data}
 import plugin.notices.{ops_chat}
 import server.command_permissions.{Access as CommandAccess, Decisions, Paths, command_paths, command_roots, plugin_paths}
 import server.commands.{packet as command_packet}
-import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, PluginRun, finish as finish_command, parse as parse_command, signed_spans}
+import command.dispatcher.{ArgType, Kind as DispatchKind, Node as DispatchNode, PluginRun, finish as finish_command, signed_spans}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.codecs.{environment_attributes}
 import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ENTITY_ITEM_DEPTH, ItemCodecs, PLAYER_STACK_DEPTH}
@@ -18707,27 +18707,28 @@ impl Network {
         return result
     }
 
-    // Functions keep parsed contexts across unloads. Reparse without running execute
-    // steps twice, and never let a newly exposed bare name take over a plan.
-    fn plugin_context(self, parsed: own ParseContext, input: String, run: PluginRun) -> ParseContext? {
-        let merged = self.plugin_commands else return none
-        let ctx = if run.version == self.command_version {
-            parsed
-        } else {
-            let set = self.commands else return none
-            let p = match isolate(|| parse_command(set.tree, input.copy(), OWNERS, set.types)) {
-                ok(p) => p,
-                err(_) => return none,
-            }
-            match finish_command(p) {
-                ok(c) => c,
-                err(_) => return none,
+    // Read only the final command, keeping argument offsets in the original input.
+    // The execute steps already belong to the plan.
+    fn reparse_plugin(mut self, input: String, start: usize, level: i32, sender: CommandSender?) -> ParseContext? {
+        var set = self.commands.take() else return none
+        if let who = sender {
+            match who {
+                CommandSender.Player(_, grants) => {
+                    set.original = some(set.tree.nodes.copy())
+                    self.plugin_commands!.project(mut set.tree, grants)
+                },
+                _ => set.project_console(self.plugin_commands),
             }
         }
-        let node = ctx.command else return none
-        let current = merged.tree.plugin_runs.find(node) else return none
-        if current.plugin != run.plugin or current.handle != run.handle { return none }
-        return some(ctx)
+        let ctx: ParseContext? = match isolate(|| parse_from(set.tree, input.copy(), start, level, set.types)) {
+            ok(p) => match finish_command(p) {
+                ok(c) => some(c),
+                err(_) => none,
+            },
+            err(_) => none,
+        }
+        self.commands = some(set.restore())
+        return ctx
     }
 
     // Apply ordering and limits to the parser's full candidate set before
@@ -18753,13 +18754,12 @@ impl Network {
         return some(raw)
     }
 
-    fn plugin_command(mut self, source: Source, parsed: own ParseContext, input: String, run: PluginRun) -> i32 ! Failure {
+    fn plugin_context(mut self, source: Source, parsed: own ParseContext, input: String, run: PluginRun, unbound: bool) -> (ParseContext, CommandSender)? {
         self.ready_commands()
-        let failed = Failure.alone(Component.translatable("command.failed", []))
-        let ctx = self.plugin_context(parsed, input, run) else fail failed
+        if self.plugin_commands == none { return none }
         let origin = match source.output {
             Output.Trace => {
-                let trace = self.tracer else fail failed
+                let trace = self.tracer else return none
                 trace.sender
             },
             _ => source.output,
@@ -18769,15 +18769,56 @@ impl Network {
             Output.Rcon => CommandSender.Rcon,
             Output.Player(slot) => {
                 // A function or advancement may never have parsed this root as the player.
+                // Use the original span, since an unload can shift the node indices.
                 let version = self.command_version
-                let root = self.plugin_commands!.tree.nodes[ctx.nodes[0].node].name.copy()
+                let first = parsed.nodes[0]
+                let root = from_units(units_of(input), first.start, first.end)
                 self.refresh_commands(slot, some(root))
-                if self.command_version != version or self.driver!.host.command_versions().0 != version { fail failed }
-                let c = self.connections[slot] else fail failed
+                if self.command_version != version or self.driver!.host.command_versions().0 != version { return none }
+                let c = self.connections[slot] else return none
+                if self.plugin_slot(plugin_player(c)) != some(slot) { return none }
                 CommandSender.Player(plugin_player(c), c.command_grants.copy())
             },
-            _ => fail failed,
+            _ => return none,
         }
+        // Validate the original registration in the tree that selected it. Function
+        // lines were cached without a sender; queued commands were already projected.
+        var ctx = parsed
+        let level = if unbound { self.function_level } else { source.level }
+        if run.version != self.command_version {
+            let projection: CommandSender? = if unbound { none } else { some(sender.copy()) }
+            let fresh = self.reparse_plugin(input, ctx.start, level, projection) else return none
+            ctx = fresh
+        }
+        let node = ctx.command else return none
+        if let merged = self.plugin_commands {
+            let current = merged.tree.plugin_runs.find(node) else return none
+            if current.plugin != run.plugin or current.handle != run.handle { return none }
+            if not unbound or merged.can_run(node, sender) { return some((ctx, sender)) }
+        } else { return none }
+        // A hidden literal can leave a visible argument at the same root. Only
+        // an unbound line can select that alternative, never an in-flight command.
+        let visible = self.reparse_plugin(input, ctx.start, level, some(sender.copy())) else return none
+        return some((visible, sender))
+    }
+
+    fn bind_function_plugin(mut self, source: Source, line: mut Parsed) -> bool {
+        if let Parsed.Execute(_, ExecuteEnd.Run(end)) = mut line {
+            return self.bind_function_plugin(source, mut end.value)
+        }
+        let Parsed.Plugin(ctx, input, run) = mut line else return true
+        let (bound, _) = self.plugin_context(source, ctx.copy(), input, run, true) else return false
+        let node = bound.command else return false
+        let merged = self.plugin_commands else return false
+        let current = merged.tree.plugin_runs.find(node) else return false
+        ctx = bound
+        run = current.copy()
+        return true
+    }
+
+    fn plugin_command(mut self, source: Source, parsed: own ParseContext, input: String, run: PluginRun) -> i32 ! Failure {
+        let failed = Failure.alone(Component.translatable("command.failed", []))
+        let (ctx, sender) = self.plugin_context(source, parsed, input, run, false) else fail failed
         var players = CommandPlayers { position: self.command_origin(source) }
         for arg in ctx.arguments {
             let (selected, required_player) = match arg.value {
@@ -88386,12 +88427,19 @@ impl Network {
                 try self.build(s, [s], plan, 0, frame, 0)
             },
             Action.Line(f, i, s) => {
-                let line = self.functions[f].lines[i].copy()
+                var line = self.functions[f].lines[i].copy()
                 let text = if i < self.functions[f].texts.len() { self.functions[f].texts[i].copy() } else { String() }
-                let plan = self.plan_of(line, [], text.copy())
                 // `BuildContexts.Unbound`, traced (CAL-363).
                 let at_depth = self.frames[frame].depth
-                self.trace_command(at_depth, text)
+                self.trace_command(at_depth, text.copy())
+                if not self.bind_function_plugin(s, mut line) {
+                    self.quota -= 1
+                    let failed = Failure.alone(Component.translatable("command.failed", []))
+                    self.trace_error(failed)
+                    self.command_failed(s, failed)
+                    return
+                }
+                let plan = self.plan_of(line, [], text)
                 try self.build(s, [s], plan, 0, frame, 0)
             },
             Action.Lines(f, i, s) => {
