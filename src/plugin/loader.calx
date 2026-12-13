@@ -443,6 +443,7 @@ fn write_settled(w: mut Writer, e: SettledTerrain) {
     w.varlong(i64.wrap(e.stage.hits))
     w.varlong(i64.wrap(e.stage.micros))
     w.varlong(i64.wrap(e.stage.nanos))
+    w.bool(e.stage.heap_unavailable)
     w.count(e.stage.records)
     w.count(e.stage.reports.len())
     for report in e.stage.reports {
@@ -530,11 +531,12 @@ fn read_settled(r: mut Reader, plugins: List<Plugin>) -> List<SettledTerrain> ! 
         // Format 1 only recorded each call's truncated microseconds.
         let minimum = stage.micros * 1000
         stage.nanos = if format == 1 { minimum } else { try read_unsigned(mut r) }
+        if format != 1 { stage.heap_unavailable = try read_flag(mut r) }
         if stage.nanos < minimum or (stage.calls <= u64.MAX / 999 and stage.nanos - minimum > stage.calls * 999) {
             fail settled_damaged("plugin {id}'s timings don't add up")
         }
         stage.records = try read_number(mut r, limit)
-        if stage.calls == 0 or u64(stage.records) > stage.faults or stage.hits > stage.faults or stage.faults > stage.calls {
+        if (stage.calls == 0 and (not stage.heap_unavailable or stage.nanos != 0)) or u64(stage.records) > stage.faults or stage.hits > stage.faults or stage.faults > stage.calls {
             fail settled_damaged("plugin {id}'s counts don't add up")
         }
         let reports = try r.count(MAX_STAGE_REPORTS)
@@ -1679,14 +1681,14 @@ impl PluginHost {
         for i in 0..self.plugins.len() {
             if self.plugins[i].pool == none { continue }
             let (reports, deferred, unavailable) = self.plugins[i].guard.stage_reports(final_drain)
-            if unavailable { self.notices.push(Notice.TerrainHeapUnavailable(self.plugins[i].manifest.id.copy())) }
-            self.settle_reports(i, reports)
+            self.settle_reports(i, reports, unavailable)
             if let f = deferred { self.notices.push(Notice.Faulted(f)) }
         }
         self.resolve_after_disables(claims)
     }
 
-    fn settle_reports(mut self, i: usize, reports: own List<StageReport>) {
+    fn settle_reports(mut self, i: usize, reports: own List<StageReport>, unavailable: bool) {
+        if unavailable { self.notices.push(Notice.TerrainHeapUnavailable(self.plugins[i].manifest.id.copy())) }
         if self.plugins[i].guard.disabled and self.plugins[i].enabled {
             self.disable_plugin(i)
         }
@@ -1729,7 +1731,7 @@ impl PluginHost {
         for i in 0..self.plugins.len() {
             if self.plugins[i].pool == none { continue }
             let stage = self.plugins[i].guard.stage_settle(false)
-            if stage.calls == 0 and stage.reports.is_empty() { continue }
+            if stage.calls == 0 and not stage.heap_unavailable { continue }
             entries.push(SettledTerrain { plugin: i, id: self.plugins[i].manifest.id.copy(), stage: stage })
         }
         w.count(entries.len())
@@ -1756,7 +1758,7 @@ impl PluginHost {
         let claims = self.generation_policy.claims.len()
         for e in entries {
             if replaying { self.plugins[e.plugin].guard.replay_stage(e.stage.copy()) }
-            self.settle_reports(e.plugin, e.stage.reports.copy())
+            self.settle_reports(e.plugin, e.stage.reports.copy(), e.stage.heap_unavailable)
         }
         self.resolve_after_disables(claims)
         return none

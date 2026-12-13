@@ -336,6 +336,7 @@ fn record_waves(world: World, host: mut PluginHost, hook: Shared<TerrainHook>?, 
                         link.chunk_looked(0, pos, read)
                     },
                     Done.RefsSaved(pos, stage) => link.refs_saved(0, pos, stage),
+                    Done.RefsDropped(pos) => link.refs_dropped(0, pos),
                     Done.Decorated(pos, _, _, _, kept) => link.chunk_decorated(0, pos, kept),
                     Done.Chunk(pos, io, bytes, _, loaded) => {
                         let Loaded.Saved(s) = loaded else panic("the generator returned no chunk at {pos.x}, {pos.z}")
@@ -429,6 +430,9 @@ fn replay_log(world: World, log: List<u8>, host: mut PluginHost, ids: List<Strin
                 level.dispatch()
             },
             Input.RefsSaved(0, pos, stage) => level.refs_saved_in_recording(pos, stage),
+            Input.RefsDropped(0, pos) => {
+                if not level.refs_dropped_in_recording(pos) { link.diverged("unexpected reference release") }
+            },
             Input.Decorated(d, pos, kept) => {
                 if d != 0 {
                     link.diverged("a decoration in dimension {d}")
@@ -563,6 +567,16 @@ fn many_worlds(world: World, dir: String, builds: Builds, both: List<String>) {
         }
     }
     assert(hooks.len() == count and live.records_terrain() and replay.records_terrain(), "not all terrain plans opened")
+    // A failed worker admission produces a notice, not a call or a fault.
+    _ = live.take_notices()
+    _ = replay.take_notices()
+    let before = replay.plugins[0].guard.metrics()
+    live.plugins[0].guard.stages!.heap_unavailable()
+    let retry = live.settle_terrain()
+    assert(live.apply_terrain(retry, false) == none and replay.apply_terrain(retry, true) == none, "capacity notice didn't settle")
+    let notices = live.take_notices()
+    assert(notices == [Notice.TerrainHeapUnavailable("ridge")] and replay.take_notices() == notices, "capacity notice changed on replay")
+    assert(replay.plugins[0].guard.metrics() == before, "failed admission counted as a provider call")
     // Check the actual dispatch order on every retained hook, including calls that
     // roll back. Close each winner's account to reveal its successor.
     for i in 0..both.len() {
@@ -1140,6 +1154,8 @@ fn tags() {
     let live: List<u8> = [7u8, 8u8]
     _ = rec.plugin_terrain(live.copy())
     assert(take(mut rec, mut log) == 56u8, "settled terrain calls weren't recorded under tag 56")
+    _ = rec.plugin_io([42u8])
+    assert(take(mut rec, mut log) == 52u8, "plugin I/O moved from tag 52")
     rec.starts_read(0, ChunkPos { x: 1, z: 2 }, StartsScan { stored: true })
     rec.saved_pois_read(0, [])
     rec.fetched_starts_read(0, ChunkPos { x: 3, z: 4 }, none)
@@ -1147,6 +1163,8 @@ fn tags() {
     let record: List<u8> = [9u8, 10u8]
     rec.terrain(1, ChunkPos { x: 3, z: -4 }, record.copy())
     assert(take(mut rec, mut log) == 55u8, "a terrain record wasn't recorded under tag 55")
+    rec.refs_dropped(2, ChunkPos { x: -7, z: 4 })
+    assert(take(mut rec, mut log) == 57u8, "a reference release wasn't recorded under tag 57")
     rec.halt()
     _ = take(mut rec, mut log)
 
@@ -1160,17 +1178,49 @@ fn tags() {
     assert(pois.len() == 1 and fetched.len() == 1 and fetched[0].1.z == 4, "mixed reads were hidden by the settlement")
     assert(scans.len() == 1 and scans[0].1.x == 1 and scans[0].1.z == 2, "the structure starts read after the settled calls weren't taken past them: {scans.len()}")
     assert(back.plugin_terrain(List<u8>()) == live, "the settled calls came back otherwise")
+    assert(back.plugin_io([]) == [42u8], "lookahead consumed the I/O answer")
     let terrain = match back.next_input() {
         some(Input.Terrain(dim, pos, got)) => dim == 1 and pos.x == 3 and pos.z == -4 and got == record,
         _ => false,
     }
     assert(terrain, "the terrain record came back otherwise")
+    match back.next_input() {
+        some(Input.RefsDropped(2, pos)) => assert(pos.x == -7 and pos.z == 4, "wrong reference release"),
+        _ => panic("reference release did not follow terrain"),
+    }
     let halted = match back.next_input() {
         some(Input.Halt) => true,
         _ => false,
     }
     let why = back.report().stopped ?? String()
     assert(halted and why.is_empty(), "the replay went otherwise: {why}")
+
+    // Without terrain, look past I/O but never into the following tick.
+    var io = Link.record(Net.new()!)
+    _ = io.plugin_io([8u8])
+    io.saved_pois_read(0, [])
+    io.tick(70)
+    io.saved_pois_read(1, [])
+    var plain = replayed(io.take_log())
+    let (_, first, _) = plain.starts_answers()
+    assert(first.len() == 1 and first[0].0 == 0 and plain.plugin_io([]) == [8u8], "I/O lookahead crossed a tick or lost the answer")
+    let Input.Tick(70) = plain.next_input()! else panic("missing tick after I/O")
+    let (_, second, _) = plain.starts_answers()
+    assert(second.len() == 1 and second[0].0 == 1, "the next tick lost its POIs")
+
+    // Hot restart owns the payloads. Only their lookahead roles matter here.
+    for tag in [53u8, 54u8, 55u8, 57u8] {
+        var probe = Link.record(Net.new()!)
+        var stream = probe.take_log()
+        let offset = stream.len()
+        _ = probe.plugin_io([])
+        probe.saved_pois_read(0, [])
+        _ = take(mut probe, mut stream)
+        stream[offset] = tag
+        var look = replayed(stream)
+        let (_, after, _) = look.starts_answers()
+        assert(after.is_empty() == (tag != 54), "wrong lookahead at tag {tag}")
+    }
 
     // A draft's terrain record under its old tag, 53, is never read as terrain.
     var draft = Link.record(Net.new()!)

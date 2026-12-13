@@ -374,6 +374,8 @@ pub enum Done {
     /// `Scheduler.refs_saved_staged`, which the server records for a replay's generator to read
     /// them back at the same point (CAL-1357).
     RefsSaved(ChunkPos, u8)
+    /// The scheduler released the references kept across an in-flight save.
+    RefsDropped(ChunkPos)
     /// What a terrain call the provider's hooked into came to for the chunk, as
     /// `worldgen.terrain_tape` writes it, which the server records ahead of the chunk, for a
     /// replay's generator to make it so (CAL-1689). Only a recording server's workers send it.
@@ -3886,7 +3888,7 @@ impl Task for GenThread {
                         next = unsafe { inbox.wait_for(SETTLE_NANOS - quiet) }
                     }
                     if next == none {
-                        settle(mut s)
+                        settle(mut s, mut out)
                         s.settled = true
                         write_stages(mut s)
                     }
@@ -4082,6 +4084,7 @@ impl GenOut {
                     if let g = s.sched.take() {
                         var sched = g
                         sched.take(made)
+                        self.refs_dropped(s.record_terrain, mut sched)
                         while let (x, z) = sched.unavailable.pop() {
                             let key = chunk_key(x, z)
                             s.sched_active.remove(key)
@@ -4433,11 +4436,12 @@ impl GenOut {
                     sched.flush_finishing()
                     _ = self.hand_snapshots(mut s, mut sched)
                     _ = park(mut s, mut sched)
+                    self.refs_dropped(s.record_terrain, mut sched)
                     self.drained(mut s)
                     progressed = true
                 }
             } else {
-                sched = renewed(mut s, sched)
+                sched = renewed(mut s, sched, mut self)
                 s.renew_due = false
                 progressed = true
             }
@@ -4802,8 +4806,22 @@ impl GenOut {
             var sched = g
             sched.unwant(pos.x, pos.z)
             sched.unwant_decorated(pos.x, pos.z)
+            self.refs_dropped(s.record_terrain, mut sched)
             s.sched = some(sched)
         }
+    }
+
+    // Withdrawals can be fenced behind workers or leave a finish running.
+    // Send cache changes at the scheduler operation, not at the withdrawal.
+    fn refs_dropped(mut self, record: bool, sched: mut Scheduler) {
+        if sched.refs_dropped.is_empty() { return }
+        if record {
+            for (x, z) in sched.refs_dropped {
+                self.done.send(Done.RefsDropped(ChunkPos { x: x, z: z }))
+            }
+            self.waker.wake()
+        }
+        sched.refs_dropped.clear()
     }
 
     // The chunk at `pos` saved with its references as its holder let it go, `GenIn.RefsSaved`
@@ -5032,9 +5050,10 @@ impl GenOut {
 // is saved, to carry on from (CAL-114), and the new one knows each chunk finished and not yet
 // written as full, and decorates the terrain this run saved by rank, as the old one would have,
 // so what it makes is what the old one would have.
-fn renewed(s: mut GenState, old: own Scheduler) -> Scheduler {
+fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
     var parting = old
     let held = park(mut s, mut parting)
+    out.refs_dropped(s.record_terrain, mut parting)
     for p in parting.problems {
         s.lines.push(p.copy().on(gen_thread()))
     }
@@ -5179,13 +5198,13 @@ fn ensure_gen_workers(s: mut GenState, want: usize) {
     s.workers_spawned = spawned
 }
 
-fn settle(s: mut GenState) {
+fn settle(s: mut GenState, out: mut GenOut) {
     if not s.asked.is_empty() or s.spawn != none or s.spawn_wanted or not s.protos.is_empty() or not s.protos_now.is_empty() {
         return
     }
     if let g = s.sched.take() {
         if g.holds_any() and g.chunk_jobs_out() == 0 {
-            s.sched = some(renewed(mut s, g))
+            s.sched = some(renewed(mut s, g, mut out))
             forget(mut s)
         } else {
             s.sched = some(g)
@@ -5893,6 +5912,7 @@ impl ChunkJobs {
                 Done.Redecorated(_, _) => {},
                 Done.Drained => {},
                 Done.RefsSaved(_, _) => {},
+                Done.RefsDropped(_) => {},
                 Done.Terrain(_, _) => {},
                 Done.Logged(_) => {},
                 Done.NotSaved(_) => {},
