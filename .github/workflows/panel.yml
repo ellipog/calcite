@@ -1,0 +1,300 @@
+# The panel runtime image (ghcr.io/ellipog/calcite-runtime) and the Pterodactyl and Pelican eggs
+# (CAL-1753). On a pull request: check both eggs, build the image for x86-64 and ARM64 on native
+# runners, run the egg's install script in its installer container against real releases, and run
+# the installed server in the image as a panel does, to its done line and through `stop`. On main
+# the image is published as `bookworm` and `sha-<commit>`. Nothing is pushed from pull requests.
+name: panel
+
+on:
+  pull_request:
+    paths:
+      - docker/runtime/**
+      - docker/eggs/**
+      - .github/workflows/panel.yml
+  push:
+    branches: [main]
+    paths:
+      - docker/runtime/**
+      - docker/eggs/**
+      - .github/workflows/panel.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: panel-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  IMAGE: ghcr.io/ellipog/calcite-runtime
+  PTERODACTYL_EGG: docker/eggs/pterodactyl/egg-calcite.json
+  PELICAN_EGG: docker/eggs/pelican/egg-calcite.json
+
+jobs:
+  eggs:
+    name: Eggs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the eggs
+        run: |
+          set -euo pipefail
+          image="$IMAGE:bookworm"
+          done_line=')! For help, type '
+          # Both: the runtime image, the done line, stop, the variable, the install script
+          # (docker/eggs/install.sh, byte for byte) and its installer pinned by digest.
+          for egg in "$PTERODACTYL_EGG" "$PELICAN_EGG"; do
+            echo "== $egg"
+            jq -e --arg image "$image" --arg done "$done_line" '
+              (.name == "Calcite")
+              and (.author | test("^[^@ ]+@[^@ ]+\\.[a-z]+$"))
+              and (.description | length > 0)
+              and ([.docker_images[]] == [$image])
+              and ((.config.startup | fromjson | .done) == $done)
+              and (.config.stop == "stop")
+              and ((.config.files | fromjson | .["server.properties"].parser) == "properties")
+              and ((.config.files | fromjson | .["server.properties"].find["server-ip"]) == "0.0.0.0")
+              and (.features | index("eula") != null)
+              and (.scripts.installation.entrypoint == "bash")
+              and (.scripts.installation.container | test("^[a-z0-9./-]+:[a-z0-9._-]+@sha256:[0-9a-f]{64}$"))
+              and ([.variables[] | select(.env_variable == "CALCITE_BUILD" and .default_value == "latest" and .user_editable == true)] | length == 1)
+            ' "$egg" > /dev/null || { echo "::error file=$egg::$egg is missing a required field or value"; exit 1; }
+            if ! cmp <(jq -j .scripts.installation.script "$egg") docker/eggs/install.sh; then
+              echo "::error file=$egg::The install script in $egg differs from docker/eggs/install.sh. Update it with: jq --indent 4 --rawfile s docker/eggs/install.sh '.scripts.installation.script = \$s'"
+              exit 1
+            fi
+          done
+          # Pterodactyl's own format.
+          port='{{server.build.default.port}}'
+          jq -e --arg port "$port" '
+            (.meta.version == "PTDL_v2")
+            and (.startup == "./calcite")
+            and ((.config.files | fromjson | .["server.properties"].find) as $f | $f["server-port"] == $port and $f["query.port"] == $port)
+            and (.variables | all(.rules | type == "string"))
+          ' "$PTERODACTYL_EGG" > /dev/null || { echo "::error file=$PTERODACTYL_EGG::Not a PTDL_v2 Calcite egg"; exit 1; }
+          # Pelican's own format.
+          port='{{server.allocations.default.port}}'
+          jq -e --arg port "$port" '
+            (.meta.version == "PLCN_v3")
+            and (.uuid | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+            and (.startup_commands == {"Default": "./calcite"})
+            and ((.config.files | fromjson | .["server.properties"].find) as $f | $f["server-port"] == $port and $f["query.port"] == $port)
+            and (.variables | all(.rules | type == "array"))
+            and (has("startup") | not)
+          ' "$PELICAN_EGG" > /dev/null || { echo "::error file=$PELICAN_EGG::Not a PLCN_v3 Calcite egg"; exit 1; }
+          # Both eggs install the same way and say the same thing.
+          for key in .description .author .features .docker_images .config.startup .config.stop .scripts.installation.container; do
+            if [ "$(jq -c "$key" "$PTERODACTYL_EGG")" != "$(jq -c "$key" "$PELICAN_EGG")" ]; then
+              echo "::error::The eggs differ in $key"
+              exit 1
+            fi
+          done
+          bash -n docker/eggs/install.sh
+          bash -n docker/runtime/entrypoint.sh
+          shellcheck --severity=warning docker/eggs/install.sh docker/runtime/entrypoint.sh
+          echo "Both eggs are well formed."
+
+  test:
+    name: Test (${{ matrix.arch }})
+    needs: eggs
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the runtime image
+        run: |
+          set -euo pipefail
+          docker build --pull --tag calcite-runtime:test docker/runtime
+          docker image ls calcite-runtime:test
+
+      - name: Install and run Calcite as a panel does
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/panel"
+          mkdir -p "$work"
+          egg="$PTERODACTYL_EGG"
+          installer=$(jq -r .scripts.installation.container "$egg")
+          startup=$(jq -r .startup "$egg")
+          done_line=$(jq -r '.config.startup | fromjson | .done' "$egg")
+          jq -j .scripts.installation.script "$egg" > "$work/install.sh"
+          docker pull --quiet "$installer"
+
+          # The newest nightly and the one before it, as a pinned tag that is still published.
+          curl -fsSL --retry 3 -o "$work/releases.json" https://calcitemc.com/api/releases.json
+          latest=$(jq -r '.lines[0].tag' "$work/releases.json")
+          pinned=$(jq -r '.lines[0].builds[1].tag' "$work/releases.json")
+          echo "latest is $latest, pinned is $pinned"
+
+          # As Wings does: the script at /mnt/install, the server's files at /mnt/server, as root.
+          install() {
+            docker run --rm -e CALCITE_BUILD="$2" \
+              -v "$work/install.sh:/mnt/install/install.sh:ro" -v "$1:/mnt/server" \
+              --entrypoint bash "$installer" /mnt/install/install.sh
+          }
+
+          # As Wings does: the server's port in server.properties, its files owned by the
+          # container's user, the egg's startup in STARTUP, P_SERVER_UUID set, and `stop` on stdin.
+          # With "tty", standard input and output are a terminal, as Wings gives them.
+          run() {
+            local dir="$1" mode="$2" log="$work/run-$2.log" status=0
+            printf 'eula=true\n' | sudo tee "$dir/eula.txt" > /dev/null
+            printf 'server-ip=0.0.0.0\nserver-port=25565\nquery.port=25565\n' | sudo tee "$dir/server.properties" > /dev/null
+            sudo chown -R 999:999 "$dir"
+            rm -f "$work/stdin"
+            mkfifo "$work/stdin"
+            exec 3<> "$work/stdin"
+            local args=(--rm --name calcite-panel-test --user 999:999
+              -e STARTUP="$startup" -e P_SERVER_UUID=00000000-0000-4000-8000-000000000000
+              -e SERVER_PORT=25565 -e SERVER_MEMORY=2048 -e TZ=UTC
+              -v "$dir:/home/container" calcite-runtime:test)
+            if [ "$mode" = tty ]; then
+              script -q -e -c "docker run -it ${args[*]@Q}" /dev/null < "$work/stdin" > "$log" 2>&1 &
+            else
+              docker run -i "${args[@]}" < "$work/stdin" > "$log" 2>&1 &
+            fi
+            local pid=$!
+            if ! timeout 600 grep -q -m 1 -F "$done_line" <(tail --pid="$pid" -n +1 -F "$log"); then
+              cat "$log"
+              echo "::error::Calcite did not print its done line ($mode, ${{ matrix.arch }})"
+              exit 1
+            fi
+            printf 'stop\n' >&3
+            wait "$pid" || status=$?
+            exec 3>&-
+            cat "$log"
+            if [ "$status" != 0 ]; then
+              echo "::error::Calcite exited with $status after stop ($mode, ${{ matrix.arch }})"
+              exit 1
+            fi
+            grep -q -F 'Stopping server' "$log" || { echo "::error::Calcite did not stop through stop"; exit 1; }
+          }
+
+          # The newest release, run under a terminal.
+          mkdir "$work/latest"
+          install "$work/latest" latest
+          [ "$(cat "$work/latest/.calcite-build")" = "$latest" ]
+          grep -qx 'hot-restart=false' "$work/latest/calcite.properties"
+          grep -qx 'auto-update=off' "$work/latest/calcite.properties"
+          run "$work/latest" tty
+
+          # A pinned release, run with piped standard input, then reinstalled as the newest:
+          # the world, plugins and settings stay, the program is replaced and executable.
+          mkdir "$work/pinned"
+          install "$work/pinned" "$pinned"
+          [ "$(cat "$work/pinned/.calcite-build")" = "$pinned" ]
+          run "$work/pinned" pipe
+          sudo mkdir -p "$work/pinned/plugins"
+          echo kept | sudo tee "$work/pinned/plugins/marker" "$work/pinned/world/marker" > /dev/null
+          echo 'heartbeat=true' | sudo tee -a "$work/pinned/calcite.properties" > /dev/null
+          sudo chmod -x "$work/pinned/calcite"
+          install "$work/pinned" latest
+          [ "$(cat "$work/pinned/.calcite-build")" = "$latest" ]
+          [ "$(cat "$work/pinned/plugins/marker" "$work/pinned/world/marker")" = "$(printf 'kept\nkept')" ]
+          grep -qx 'heartbeat=true' "$work/pinned/calcite.properties"
+          [ -x "$work/pinned/calcite" ]
+
+          # A tag that was never released, and one that is not a tag, fail and say why.
+          mkdir "$work/bad"
+          for tag in nightly-1999-01-01 '../../x'; do
+            if install "$work/bad" "$tag" > "$work/bad.log" 2>&1; then
+              cat "$work/bad.log"
+              echo "::error::The install script accepted CALCITE_BUILD=$tag"
+              exit 1
+            fi
+            cat "$work/bad.log"
+            grep -q 'Calcite install failed' "$work/bad.log"
+          done
+          [ -z "$(sudo ls -A "$work/bad")" ]
+
+  publish:
+    name: Publish (${{ matrix.arch }})
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Push the image by digest
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          docker buildx create --use --name panel --driver docker-container
+          docker buildx build docker/runtime --pull \
+            --platform "linux/${{ matrix.arch }}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=bookworm" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$RUNNER_TEMP/metadata.json"
+          mkdir -p "$RUNNER_TEMP/digests"
+          jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json" > "$RUNNER_TEMP/digests/${{ matrix.arch }}"
+          cat "$RUNNER_TEMP/digests/${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          retention-days: 1
+
+  manifest:
+    name: Tag the image
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: panel-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Tag bookworm and sha-<commit>
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          sources=()
+          for arch in amd64 arm64; do
+            digest=$(cat "$RUNNER_TEMP/digests/$arch")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for $arch"; exit 1; }
+            sources+=("$IMAGE@$digest")
+          done
+          docker buildx imagetools create \
+            --tag "$IMAGE:bookworm" \
+            --tag "$IMAGE:sha-${GITHUB_SHA::7}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/ellipog/calcite" \
+            --annotation "index:org.opencontainers.image.description=Runtime image for the Calcite Pterodactyl and Pelican eggs" \
+            --annotation "index:org.opencontainers.image.licenses=MIT" \
+            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
+            "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:bookworm"
