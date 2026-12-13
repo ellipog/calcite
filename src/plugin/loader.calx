@@ -51,6 +51,8 @@ import plugin.net_hooks.{NetActions, NetPlugins}
 import plugin.source_compiler.{Request, calx_version, compile}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo}
+import plugin.worldgen.{Generation, stage_claim}
 import protocol.ids.{PROTOCOL_VERSION}
 import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
@@ -61,6 +63,7 @@ import std.path.{join}
 import std.plugin.{Stop}
 import std.time.{Instant, Timestamp}
 import std.toml
+import world.chunk.{BlockStates, Chunk}
 
 /// A plugin that takes longer than this to get ready and load, in milliseconds, is logged as
 /// slow.
@@ -237,6 +240,7 @@ pub struct Plugin {
     pub load_micros: u64
     pub guard: Guard
     permission_priority: i32? = none
+    worldgen: bool = false
     backend: Backend
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
@@ -959,6 +963,7 @@ impl PluginHost {
         if ok_load {
             if let registration = out.effects.load.take() {
                 p.permission_priority = registration.permission_priority
+                p.worldgen = registration.worldgen
                 for (event, mask) in registration.events {
                     if not self.events.contains(event) { self.events.insert(event, []) }
                     self.events[event].push((self.plugins.len(), mask))
@@ -1015,6 +1020,33 @@ impl PluginHost {
             }
         }
         return none
+    }
+
+    pub fn worldgen_claim(self, i: usize) -> AbiHandle? {
+        if i >= self.plugins.len() or not self.plugins[i].enabled or not self.plugins[i].worldgen { return none }
+        return some(stage_claim(u32.wrap(i)))
+    }
+
+    /// Run an explicitly selected replacement. No selection means no chunk copy or changes.
+    pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
+        let claim = provider else return 0
+        if not claim.is(HANDLE_PROVIDER) { return STATUS_BAD_HANDLE }
+        let i = usize(claim.index())
+        let live = self.worldgen_claim(i) else return STATUS_STALE_HANDLE
+        if claim.raw != live.raw { return STATUS_STALE_HANDLE }
+        let gen = match Generation.bind(info, self.bindings.worlds, self.bindings.custom.value, table, chunk) {
+            ok(g) => Shared(g),
+            err(status) => return status,
+        }
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_WORLDGEN_OP_STAGE)
+        self.bindings.generation = some(gen.copy())
+        let out = self.call(i, String("worldgen.stage"), SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input)
+        self.bindings.generation = none
+        if out.code() < 0 { return out.code() }
+        if out.fault != none { return STATUS_BUDGET_EXCEEDED }
+        gen.value.commit(out.effects.sections, mut chunk)
+        return out.code()
     }
 
     /// Calls plugin `i`'s `on_call` with `kind`, `subject` (its target) and `input`, in `scope` on `budget`, as
