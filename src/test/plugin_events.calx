@@ -1,7 +1,8 @@
 /// Exercise the same SDK and plain v1 subscriptions through both loader backends.
 module test.plugin_events
 
-import plugin.abi_v1.{EVENT_PLAYER_MOVE_BLOCK, SCOPE_GLOBAL, SCOPE_REGION}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, SCOPE_GLOBAL, SCOPE_REGION}
 import plugin.bundle.{native_ext}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
@@ -15,7 +16,8 @@ import std.process.{Command, current_exe, which}
 const MIXED: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_DENIED}
 import calcite.attrs.{Priority, on, plugin}
-import calcite.kit.{Event}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
 
 @plugin(id: "zeta")
 pub struct Mixed {
@@ -24,6 +26,11 @@ pub struct Mixed {
     first: Early
     same_phase: SecondNormal
     late: Late
+    quit_early: QuitEarly
+    quit_normal: QuitNormal
+    quit_replace: QuitReplace
+    quit_unset: QuitUnset
+    quit_watch: QuitWatch
 }
 
 @on("player_move_block", priority: Priority.Early)
@@ -56,6 +63,57 @@ pub fn watch(ctx: RegionCtx, _e: Event) ! AbiError {
             try ctx.log(LOG_LEVEL_INFO, "observe {try ctx.event_cancelled()}")
         }
     }
+}
+
+fn tried(ctx: RegionCtx, field: str, value: List<u8>) -> i32 {
+    return match ctx.event_set_field(String(field), value) {
+        ok => 0,
+        err(e) => e.code,
+    }
+}
+
+fn message(e: Event) -> String {
+    let m = e.fields.find(String("message")) else return String("-")
+    return match m {
+        Tag.String(s) => s.copy(),
+        _ => String("?"),
+    }
+}
+
+@on("player_quit", priority: Priority.Early)
+pub fn quit_early(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = tried(ctx, "player", to_bytes(Tag.Long(1)))
+    let unknown = tried(ctx, "reason", to_bytes(Tag.String("x")))
+    let cut = tried(ctx, "message", [8, 0])
+    let wrong = tried(ctx, "message", to_bytes(Tag.Int(3)))
+    let set = tried(ctx, "message", to_bytes(Tag.String("bye")))
+    try ctx.log(LOG_LEVEL_INFO, "early {message(e)} {player} {unknown} {cut} {wrong} {set}")
+}
+
+@on("player_quit")
+pub fn quit_normal(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "normal {message(e)}")
+    try ctx.event_set_field("message", to_bytes(Tag.String("changed")))
+}
+
+@on("player_quit")
+pub fn quit_replace(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "replacement {message(e)}")
+    var changed = e.copy()
+    try changed.unset(ctx, "message")
+}
+
+@on("player_quit")
+pub fn quit_unset(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "unset {message(e)}")
+    if let player = e.player("player") {
+        if player.raw == 8 { fail AbiError { code: -1 } }
+    }
+}
+
+@on("player_quit", priority: Priority.Observe)
+pub fn quit_watch(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "observe {message(e)} {tried(ctx, "message", [])}")
 }
 "#
 
@@ -99,6 +157,31 @@ fn build(dir: String, calx: String, id: str, code: str, deps: str, wasm: bool) {
     write_text(join(dir.copy(), "plugins/{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\"]\n{deps}")!
 }
 
+// Each handler sees the fields as the ones before it left them. Only mutable fields of the right
+// type change, and `observe` changes nothing.
+fn quit_fields(host: mut PluginHost, fault: bool) {
+    host.new_tick()
+    var fields = JavaHashMap<String, Tag>()
+    let player = if fault { 8i64 } else { 7i64 }
+    fields.insert(String("player"), Tag.Long(player))
+    fields.insert(String("message"), Tag.Str(String("left")))
+    var input = List<u8>()
+    Tag.Compound(fields).write_any(mut input)!
+    let outcome = host.dispatch_fields(EVENT_PLAYER_QUIT, SCOPE_REGION, input)
+    var lines = List<String>()
+    var faults = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+        if let Notice.Faulted(f) = n { faults.push(f.plugin.copy()) }
+    }
+    let final_message = if fault { "bye" } else { "-" }
+    assert(lines.join(", ") == "early left -10 -9 -14 -1 0, normal bye, replacement changed, unset -, observe {final_message} -10", "quit fields: {lines}")
+    assert(if fault { faults == [String("zeta")] } else { faults.is_empty() }, "quit faults: {faults}")
+    let expected = if fault { some(Tag.Str("bye")) } else { none }
+    assert(not outcome.cancelled and outcome.changed("message") and outcome.field("message") == expected, "atomic message change")
+    assert(not outcome.changed("player") and outcome.field("player") == some(Tag.Long(player)), "player kept")
+}
+
 fn exercise(dir: String) {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["alpha", "zeta"], wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
     settings.budgets.tick_ms = 500
@@ -126,6 +209,8 @@ fn exercise(dir: String) {
         assert(lines.join(", ") == "early false, first true, second false, {middle}late false, observe true", "event order: {lines}")
         assert(if fault { faults == [String("alpha")] } else { faults.is_empty() }, "faults: {faults}")
     }
+    quit_fields(mut host, false)
+    quit_fields(mut host, true)
     host.shutdown()
     assert(not host.dispatch_event(EVENT_PLAYER_MOVE_BLOCK, SCOPE_REGION, input), "unloaded")
 }

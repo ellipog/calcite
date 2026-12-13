@@ -12,11 +12,11 @@ import chat.component.{Component}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.path.{too_deep}
-import nbt.tag.{MAX_DEPTH}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import plugin.abi_v1.{event_field}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, DIRECTION_SERVERBOUND, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{HANDLE_INVENTORY, STATUS_INTERNAL}
-import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{HANDLE_PROVIDER, HANDLE_SCRATCH, HANDLE_WORLD, Location, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PlayerInfo, Uuid}
 import plugin.net_hooks.{Declarations, MAX_PAYLOAD, NetActions, NetHooks}
 import plugin.permissions.{PermissionProvider}
@@ -136,6 +136,9 @@ impl NetCall {
 pub struct EventCall {
     pub cancelled: bool
     pub writable: bool
+    // The event's ID, for its fields, and whether the handler can change them: all but `observe`.
+    pub event: u32 = 0
+    pub mutable: bool = false
 }
 
 pub enum PlayerChange {
@@ -224,11 +227,81 @@ pub struct Effects {
     pub inventory: List<InventoryChange> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
+    // One checked event snapshot for the whole invocation, including same-priority handlers.
+    pub event_input: List<u8> = []
+    pub touched: List<String> = []
     pub load: Registration? = none
     pub actions: NetActions = NetActions()
     pub posts: List<(u64, String, List<u8>)> = List<(u64, String, List<u8>)>()
     /// The command replies the call gave, each with whether it's a failure.
     pub replies: List<(List<u8>, bool)> = List<(List<u8>, bool)>()
+}
+
+// Player sends and event replacements use the same registry-aware text codec.
+fn checked_message(tag: Tag, codecs: Shared<ItemCodecs>?) -> Tag ! i32 {
+    if too_deep(tag, usize.wrap(MAX_DEPTH) - 1 - MAX_MESSAGE_DEPTH) { fail STATUS_BAD_ARGUMENT }
+    let items = codecs else fail STATUS_WRONG_PHASE
+    return match items.value.text_component(tag) {
+        ok(c) => c.to_nbt(),
+        err(_) => fail STATUS_BAD_ARGUMENT,
+    }
+}
+
+fn changed_event(call: EventCall, name: String, value: List<u8>, input: List<u8>, codecs: Shared<ItemCodecs>?) -> List<u8> ! i32 {
+    let info = event_field(call.event, name) else fail STATUS_NOT_FOUND
+    if not info.mutable or not call.mutable { fail STATUS_DENIED }
+    if value.len() > MAX_PAYLOAD or (value.is_empty() and not info.optional) { fail STATUS_BAD_ARGUMENT }
+    var fields = JavaHashMap<String, Tag>()
+    if not input.is_empty() {
+        let ok(Tag.Compound(m)) = component_tag(input) else fail STATUS_BAD_LAYOUT
+        fields = m
+    }
+    if value.is_empty() {
+        _ = fields.remove(name)
+    } else {
+        let ok(tag) = component_tag(value) else fail STATUS_BAD_LAYOUT
+        if info.ty == "text" {
+            fields.insert(name.copy(), try checked_message(tag, codecs))
+        } else {
+            if not field_fits(String(info.ty), tag) { fail STATUS_BAD_ARGUMENT }
+            fields.insert(name.copy(), tag)
+        }
+    }
+    return try frame_event(fields)
+}
+
+/// Check the exact input a handler will read, including the surrounding
+/// compound's depth, byte length and NBT allocation quota after normalization.
+pub fn frame_event(fields: own JavaHashMap<String, Tag>) -> List<u8> ! i32 {
+    var framed = List<u8>()
+    if let err(_) = Tag.Compound(fields).write_any(mut framed) { fail STATUS_BAD_ARGUMENT }
+    if framed.len() > MAX_PAYLOAD { fail STATUS_BAD_ARGUMENT }
+    if let err(_) = component_tag(framed) { fail STATUS_BAD_ARGUMENT }
+    return framed
+}
+
+// Whether `tag` is what a field of type `ty` holds, as the schema maps types to NBT.
+fn field_fits(ty: String, tag: Tag) -> bool {
+    if ty.starts_with("handle:") { return tag.id() == 4 }
+    if ty.starts_with("enum:") { return tag.id() == 3 }
+    if ty.starts_with("list:") {
+        let Tag.List(items) = tag else return false
+        let element = ty["list:".len()..].copy()
+        return items.all(|item| field_fits(element, item))
+    }
+    return match ty {
+        "bool" | "i8" | "u8" => tag.id() == 1,
+        "i16" | "u16" => tag.id() == 2,
+        "i32" | "u32" => tag.id() == 3,
+        "i64" | "u64" => tag.id() == 4,
+        "f32" => tag.id() == 5,
+        "f64" => tag.id() == 6,
+        "str" => tag.id() == 8,
+        "item" | "nbt" => tag.id() == 10,
+        "block_pos" => if let Tag.IntArray(v) = tag { v.len() == 3 } else { false },
+        "vec3" => if let Tag.List(v) = tag { v.len() == 3 and v.all(|d| d.id() == 6) } else { false },
+        _ => false,
+    }
 }
 
 pub struct OnlinePlayer {
@@ -239,6 +312,8 @@ pub struct OnlinePlayer {
     pub name: String
     // A removed player can still be connected while awaiting respawn.
     pub removed: bool = false
+    // Only the quit callback sees this session. It can still change saved state.
+    pub departing: bool = false
     pub gliding: bool = false
     // The snapshot's invisible bit alone cannot distinguish an effect from spectator mode.
     pub invisibility_effect: bool = false
@@ -729,7 +804,13 @@ impl CoreHost {
 
     fn queue_player(self, change: own PlayerChange, bytes: usize, target: AbiHandle? = none) -> i32 {
         if let h = target {
-            if self.lookup(h) == none { return STATUS_STALE_HANDLE }
+            let p = self.lookup(h) else return STATUS_STALE_HANDLE
+            if p.departing {
+                match change {
+                    PlayerChange.Membership(_, _) => {},
+                    _ => return STATUS_STALE_HANDLE,
+                }
+            }
         } else if self.directory() == none { return STATUS_WRONG_PHASE }
         var s = unsafe { state_at(self.state) }
         if not s.value.reserve(bytes) { return exhausted(s) }
@@ -914,7 +995,8 @@ impl HostV1 for CoreHost {
             return STATUS_BAD_ARGUMENT
         }
         let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
-        if p.removed { return STATUS_STALE_HANDLE }
+        // Neither an immediate move nor a barrier handoff can run after disconnect.
+        if p.removed or p.departing { return STATUS_STALE_HANDLE }
         let dim = usize(world.index())
         var s = unsafe { state_at(self.state) }
         let worlds = if let b = s.value.bindings { b.worlds } else { 0usize }
@@ -946,24 +1028,22 @@ impl HostV1 for CoreHost {
 
     fn player_send(mut self, ctx: CtxToken, player: AbiHandle, text: List<u8>, overlay: bool) -> i32 {
         if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
-        if let err(e) = self.local_player(player) { return e }
+        let p = match self.local_player(player) { ok(v) => v, err(e) => return e }
+        if p.departing { return STATUS_STALE_HANDLE }
         let tag = match component_tag(text) {
             ok(t) => t,
             err(_) => return STATUS_BAD_LAYOUT,
         }
-        // Check layout first. too_deep counts from the supplied depth up to MAX_DEPTH.
-        if too_deep(tag, usize.wrap(MAX_DEPTH) - 1 - MAX_MESSAGE_DEPTH) { return STATUS_BAD_ARGUMENT }
         let s = unsafe { state_at(self.state) }
         let codecs = if let b = s.value.bindings { b.text_codecs.copy() } else { none }
         unsafe { _ = s.into_ptr() }
-        let items = codecs else return STATUS_WRONG_PHASE
-        let message = match items.value.text_component(tag) {
+        let message = match checked_message(tag, codecs) {
             ok(c) => c,
-            err(_) => return STATUS_BAD_ARGUMENT,
+            err(status) => return status,
         }
         // Stage only what the codec accepted, but still charge for discarded fields.
         var checked = List<u8>()
-        if let err(_) = message.to_nbt().write_any(mut checked) { return STATUS_BAD_ARGUMENT }
+        if let err(_) = message.write_any(mut checked) { return STATUS_BAD_ARGUMENT }
         if checked.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
         let bytes = if checked.len() > text.len() { checked.len() } else { text.len() }
         // Normalizing SNBT in a hover item can exceed the wire depth limit. Use
@@ -1285,6 +1365,27 @@ impl HostV1 for CoreHost {
         let e = s.value.changes()
         let cancelled = e.value.cancelled ?? call.cancelled
         return leave(s, e, if cancelled { 1 } else { 0 })
+    }
+
+    fn event_set_field(mut self, ctx: CtxToken, field: String, value: List<u8>) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        let call = s.value.bindings?.event else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        let framed = match changed_event(call, field, value, s.value.input, s.value.bindings!.text_codecs) {
+            ok(bytes) => bytes,
+            err(status) => {
+                unsafe { _ = s.into_ptr() }
+                return status
+            },
+        }
+        if not s.value.reserve(field.len() + value.len().max(framed.len())) { return exhausted(s) }
+        s.value.input = framed.copy()
+        var e = s.value.changes()
+        e.value.event_input = framed
+        if not e.value.touched.contains(field) { e.value.touched.push(field.copy()) }
+        return leave(s, e, STATUS_OK)
     }
 
     fn packet_intercept(mut self, ctx: CtxToken, state: u32, direction: u32, packet: u32, priority: u32, out: mut AbiHandle) -> i32 {

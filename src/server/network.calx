@@ -61,10 +61,12 @@ import plugin.service_host.{Snapshot as PluginSnapshot}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.manifest.{Manifest}
 import std.plugin.{Stop}
+import plugin.abi_v1.{EVENT_PLAYER_QUIT}
+import plugin.loader.{EventOutcome}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
 import plugin.abi_v1.{Abilities as PluginAbilities}
 import plugin.abi_v1.{CAPS_GRANTED, EVENT_PLAYER_JOIN, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
-import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects}
+import plugin.host.{Bindings, HostBox, OnlinePlayer, PermissionSubject, PlayerChange, collect_effects, frame_event}
 import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, REGISTRY_ENTITY_TYPE}
 import plugin.registries.{entry_handle}
 import world.effects.{INVISIBILITY}
@@ -762,6 +764,44 @@ fn plugin_player(con: Connection) -> u64 {
     return AbiHandle.make(HANDLE_PLAYER, h.index(), h.generation()).raw
 }
 
+// The message an event's `message` field ends as: `given` where no handler changed it, none
+// where one left it out, and what one set where it reads as text, or `given` where it doesn't.
+fn event_message(outcome: EventOutcome, given: own Component?) -> Component? {
+    if not outcome.changed("message") { return given }
+    let tag = outcome.field("message") else return none
+    return match Component.from_nbt(tag) {
+        ok(c) => some(c),
+        err(_) => given,
+    }
+}
+
+fn player_message(host: mut PluginHost, event: u32, player: OnlinePlayer, message: own Component?) -> Component? {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("player"), Tag.Long(i64.wrap(player.info.player)))
+    if let m = message { fields.insert(String("message"), m.to_nbt()) }
+    // A team decoration can be too large to write or to read back. Keep the
+    // original for system_chat, but still let handlers replace or suppress it.
+    let input = match frame_event(fields) {
+        ok(bytes) => bytes,
+        err(_) => player_event("player", i64.wrap(player.info.player)),
+    }
+    host.bindings.region_player = player.info.player
+    host.bindings.region = player.region
+    host.bindings.region_world = player.info.world
+    let outcome = host.dispatch_fields(event, SCOPE_REGION, input)
+    host.clear_region()
+    return event_message(outcome, message)
+}
+
+fn deferred_join(host: mut PluginHost, player: OnlinePlayer, c: mut Connection) -> (u64, Component)? {
+    // A listener installed after the join still gets the callback, not another announcement.
+    let deferred = c.player.join_message != none
+    let message = player_message(mut host, EVENT_PLAYER_JOIN, player, c.player.join_message.take()) else return none
+    // Adoption has finished by the time the callback runs, even if it replaced the message.
+    if not deferred or c.player.join_silent { return none }
+    return some((c.player.joined, message))
+}
+
 // A player's own inventory as plugins number its slots, `plugin.host`'s `PLAYER_SLOTS`.
 fn plugin_items(player: u64, inventory: Inventory, selected: i32) -> PlayerItems {
     var slots = List<Tag?>()
@@ -809,7 +849,12 @@ fn player_event(key: own String, value: i64) -> List<u8> {
 }
 
 struct Player {
+    // A refused placement still runs vanilla's play disconnect, but has no plugin session to quit.
+    join_refused: bool = false
     join_sent: bool = false
+    // The message that they joined, held for the plugins' `player_join` to change or drop.
+    join_message: Component? = none
+    join_silent: bool = false
     plugin_entity: u64 = 0
     rank: Rank? = none
     session_level: (usize, i32)? = none
@@ -5358,13 +5403,17 @@ impl Network {
         self.hot.replay_players.clear()
         var present = List<Uuid>()
         var sessions = List<(Uuid, u64)>()
+        let quits = self.plugins_listen(EVENT_PLAYER_QUIT)
         for c in self.connections {
             let con = c else continue
-            if con.closing or con.gone { continue }
-            if let p = con.profile {
-                present.push(p.id)
-                sessions.push((p.id, plugin_player(con)))
+            let p = con.profile else continue
+            if con.closing or con.gone or con.listed_out {
+                // Keep the records through quit, but never await play on a closing handle.
+                if quits and pending_quit(con) { present.push(p.id) }
+                continue
             }
+            present.push(p.id)
+            sessions.push((p.id, plugin_player(con)))
         }
         if let d = mut self.driver { d.host.settle_carried(present, sessions) }
     }
@@ -5731,6 +5780,8 @@ impl Network {
                 self.connections[slot] = some(con)
                 continue
             }
+            // The join's temporary outbox was discarded, including any close it queued.
+            if con.closing { con.out.end() }
             con.keep_alive_time = ms - p.keep_alive_age
             con.keep_alive_pending = p.keep_alive_pending
             con.carried.challenge = if p.keep_alive_pending { some(p.keep_alive_challenge) } else { none }
@@ -5872,6 +5923,7 @@ impl Network {
         // Join chat stays discarded. Send the notice after restoring session levels.
         for (slot, _) in slots {
             var con = self.connections[slot].take() else continue
+            if con.closing or con.gone { self.closing_join(mut con) }
             self.warn_provider_conflicts(mut con)
             self.connections[slot] = some(con)
         }
@@ -6569,11 +6621,12 @@ impl Network {
 
     /// Saves players' data to `players`, and the world's `level.dat` to its folder at `world`,
     /// from now on, on the saver's thread (D189). Until this, and replaying, nothing is saved.
-    pub fn open_saving(mut self, players: own PlayerFiles, world: own String) {
+    /// With `coalesce` off, recovery tests exercise every unheld request boundary.
+    pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
         self.data_files = some(SavedFiles.at(join_path(world, "data")))
         self.generated_folder = some(join_path(world, "generated"))
         match self.link.waker() {
-            ok(waker) => self.saving = some(Saving.start(players, world, waker)),
+            ok(waker) => self.saving = some(Saving.start(players, world, waker, coalesce)),
             err(_) => self.logs.push(Entry.error("Can't save the world: there's nothing to wake the server's poll with")),
         }
     }
@@ -7978,12 +8031,19 @@ impl Network {
 
     // Saves the player's data, as `PlayerList.save` does: as it was read as they joined, or a
     // new player's, with where they are now (D189); then their statistics, `stats`, and their
-    // advancements (CAL-164). With the rescue journal, a batch of
-    // everything as this tick leaves it goes first, so the player saved is never newer than the
-    // chests and dropped items they handed items to (CAL-1040).
+    // advancements (CAL-164). The departing player is out of their slot, so send their
+    // files with the snapshot in one request. Neither side of a transfer can reach
+    // the journal without the other, even if the saver drains after each request.
     fn save_player_as(mut self, con: Connection, stats: PlayerStats) {
-        self.journal_now()
-        self.hand_player_saves(con, stats)
+        if let d = mut self.driver { d.host.settle_service_writes() }
+        if self.journal_every > 0 {
+            var files = self.player_saves(con, stats, true)
+            var live = List<Save>()
+            while let s = files.pop_first() { live.push(s) }
+            self.journal_snapshot_with([], live)
+        } else {
+            self.hand_player_saves(con, stats)
+        }
     }
 
     // What `save_player_as` saves handed to the saver, with no journal batch first.
@@ -8274,7 +8334,7 @@ impl Network {
         self.journal_snapshot_with(List<Save>())
     }
 
-    fn journal_snapshot_with(mut self, extra: own List<Save>) {
+    fn journal_snapshot_with(mut self, extra: own List<Save>, live: own List<Save> = []) {
         let tick = u64.wrap(self.world.game_time)
         let progress = self.journal_batches % journal_batches_in(JOURNAL_PROGRESS_TICKS, self.journal_every) == 0
         self.journal_batches += 1
@@ -8334,7 +8394,7 @@ impl Network {
         }
         var saving = self.saving.take() else return
         saving.tick = tick
-        saving.snapshot(tick, saves)
+        saving.snapshot(tick, saves, live)
         self.saving = some(saving)
     }
 
@@ -17003,10 +17063,10 @@ impl Network {
         return out
     }
 
-    fn placed_players(self) -> List<Placed> {
+    fn placed_players(self, leaving: usize? = none) -> List<Placed> {
         var placed = List<Placed>()
         for i in 0..self.connections.len() {
-            if not self.playing(i) {
+            if leaving != some(i) and not self.playing(i) {
                 continue
             }
             if let c = self.connections[i] {
@@ -18379,6 +18439,9 @@ impl Network {
                     self.disconnect(mut con, refused)
                     return false
                 }
+                if self.plugins_listen(EVENT_PLAYER_QUIT) {
+                    if let profile = con.profile { self.finish_kicked_session(profile.id) }
+                }
                 // Play's listener is new, `ServerGamePacketListenerImpl`, so its keep-alive
                 // timer starts now, with none pending, as `ServerCommonPacketListenerImpl`'s
                 // constructor has it (D517).
@@ -18548,12 +18611,12 @@ impl Network {
         self.send_bytes(mut con, packet)
     }
 
-    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool = false) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
+    fn player_directory(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool = false, leaving: usize? = none) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
         var online = List<OnlinePlayer>()
         var online_slots = List<usize>()
         for slot in slots {
             if let c = mut self.connections[slot] {
-                if c.closing or c.gone or c.profile == none { continue }
+                if c.profile == none or (leaving != some(slot) and (c.closing or c.gone)) { continue }
                 if joins and not c.player.join_sent {
                     joined.push(online.len())
                     c.player.join_sent = true
@@ -18565,7 +18628,7 @@ impl Network {
                     x: c.player.x, y: c.player.y, z: c.player.z, game_mode: u32.wrap(c.player.mode.id()),
                     ping_ms: u32.wrap(c.latency),
                 }
-                online.push(OnlinePlayer { info: info, name: p.name.copy(), removed: c.player.removed, yaw: c.player.y_rot, pitch: c.player.x_rot })
+                online.push(OnlinePlayer { info: info, name: p.name.copy(), removed: c.player.removed, departing: leaving == some(slot), yaw: c.player.y_rot, pitch: c.player.x_rot })
                 if joins or regional { online_slots.push(slot) }
             }
         }
@@ -18573,7 +18636,7 @@ impl Network {
         // moving any live actor state or allocating permanent region IDs.
         var snapshot: Shared<Owners>? = none
         if regional or not joined.is_empty() {
-            let placed = self.placed_players()
+            let placed = self.placed_players(leaving)
             var layout = Layout.new()
             _ = layout.update_with_tickets(placed, collect_ticket_anchors(self.levels))
             // Use actor membership, not a nearest-chunk fallback for a moving player.
@@ -18623,19 +18686,10 @@ impl Network {
         let slots = self.by_joining()
         var joined = List<usize>()
         let (directory, snapshot) = self.player_directory(slots, joins, mut joined, regional)
-        if regional or not joined.is_empty() {
-            self.bind_plugin_items()
-            var inventories = List<PlayerItems>()
-            for p in directory.value {
-                if p.removed { continue }
-                let slot = self.plugin_slot(p.info.player) else continue
-                let c = self.connections[slot] else continue
-                inventories.push(plugin_items(p.info.player, c.player.inventory, c.player.selected))
-            }
-            if let d = mut self.driver { d.host.bindings.inventories = some(Shared(inventories)) }
-        }
+        if regional or not joined.is_empty() { self.bind_player_inventories(directory.value) }
         let profiles = self.users.profiles_snapshot(self.clock.unix_ms)
         var pending = List<(usize, PlayerChange)>()
+        var said = List<(u64, Component)>()
         if let d = mut self.driver {
             d.host.bindings.worlds = self.world.dims.len()
             d.host.bindings.owners = snapshot
@@ -18649,11 +18703,9 @@ impl Network {
             for c in completed { d.host.complete_io(c) }
             if phase == PluginPhase.Packet { d.host.packet_services() }
             for i in joined {
-                d.host.bindings.region_player = directory.value[i].info.player
-                d.host.bindings.region = directory.value[i].region
-                d.host.bindings.region_world = directory.value[i].info.world
-                _ = d.host.dispatch_event(EVENT_PLAYER_JOIN, SCOPE_REGION, player_event("player", i64.wrap(directory.value[i].info.player)))
-                d.host.clear_region()
+                let slot = usize(AbiHandle { raw: directory.value[i].info.player }.index())
+                let c = mut self.connections[slot] else continue
+                if let notice = deferred_join(mut d.host, directory.value[i], mut c) { said.push(notice) }
             }
             if tick_start {
                 // Only regional callbacks see local changes made during joins.
@@ -18670,6 +18722,13 @@ impl Network {
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
+        for (joined_at, m) in said {
+            self.broadcast_system(m.copy(), Look.Quiet, some(joined_at))
+        }
+        self.apply_player_changes(pending, slots)
+    }
+
+    fn apply_player_changes(mut self, pending: List<(usize, PlayerChange)>, slots: List<usize>, leaving: u64? = none) {
         for (owner, change) in pending {
             // Later callbacks already saw these accepted changes before any disabling fault.
             let projected = match change {
@@ -18678,10 +18737,99 @@ impl Network {
                 PlayerChange.Abilities(_, _) => true,
                 _ => false,
             }
-            if projected or self.plugin_enabled(owner) { self.player_change(owner, change) }
+            if projected or self.plugin_enabled(owner) { self.player_change(owner, change, leaving) }
         }
-        self.apply_inventory_changes()
+        self.apply_inventory_changes(leaving)
         self.expire_player_changes(slots)
+    }
+
+    fn plugins_listen(self, event: u32) -> bool {
+        let d = self.driver else return false
+        return d.host.listens(event)
+    }
+
+    // A scoreboard send can close a connection without aborting placement.
+    // Quiet returns still have a pending callback, but no announcement to replace.
+    fn closing_join(mut self, con: mut Connection) {
+        if con.player.join_sent or not self.plugins_listen(EVENT_PLAYER_JOIN) { return }
+        let message = con.player.join_message.take()
+        let deferred = message != none
+        con.player.join_sent = true
+        let (said, _) = self.closing_message(mut con, EVENT_PLAYER_JOIN, message)
+        if not deferred or con.player.join_silent { return }
+        if let m = said { self.broadcast_system(m, Look.Quiet, some(con.player.joined)) }
+    }
+
+    fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
+        if con.player.join_refused or not self.plugins_listen(EVENT_PLAYER_QUIT) { return some(message) }
+        let (said, changed) = self.closing_message(mut con, EVENT_PLAYER_QUIT, some(message))
+        // A previous disconnect's snapshot predates any transfer to a survivor.
+        if changed { journal_fresh = false }
+        return said
+    }
+
+    // A closing player still belongs to their region for this callback. Keep the
+    // tick's frozen net directory and any outstanding join notifications intact.
+    fn closing_message(mut self, con: mut Connection, event: u32, message: own Component?) -> (Component?, bool) {
+        let view = self.plugin_snapshot()
+        let lent = self.lend_player(con)
+        if not lent { return (message, false) }
+        let mine = con.conn.slot()
+        let leaving = plugin_player(con)
+        let id = player_id(con)
+        var during = view.copy()
+        if not view.online(id) { during.players.push((leaving, id, con.player.level)) }
+        self.publish_plugin_services(during)
+        var slots = self.by_joining()
+        if not slots.contains(mine) { slots.push(mine) }
+        var joined = List<usize>()
+        let (directory, snapshot) = self.player_directory(slots, false, mut joined, true, some(mine))
+        self.bind_player_inventories(directory.value, some(leaving))
+        var said = message
+        var pending = List<(usize, PlayerChange)>()
+        var changed = false
+        if let d = mut self.driver {
+            d.host.bindings.worlds = self.world.dims.len()
+            d.host.bindings.owners = snapshot
+            d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
+            d.host.bindings.online = some(directory.copy())
+            for player in directory.value {
+                if player.info.player != leaving { continue }
+                said = player_message(mut d.host, event, player, said.take())
+                break
+            }
+            d.host.bindings.inventories = none
+            d.host.bindings.online = none
+            d.host.bindings.profiles = none
+            d.host.bindings.owners = none
+            d.host.bindings.worlds = 0
+            pending = d.host.player_changes.copy()
+            d.host.player_changes.clear()
+        }
+        if event == EVENT_PLAYER_QUIT {
+            if let d = mut self.driver {
+                let writes = d.host.finish_quit(view, id, leaving)
+                changed = writes or not pending.is_empty() or not d.host.inventory_changes.is_empty()
+            }
+        } else {
+            // Hide the handle again, retaining its records until the actual quit.
+            self.publish_plugin_services(view)
+        }
+        self.apply_player_changes(pending, slots, some(leaving))
+        self.take_lent(mut con, lent)
+        return (said, changed)
+    }
+
+    fn bind_player_inventories(mut self, directory: List<OnlinePlayer>, leaving: u64? = none) {
+        self.bind_plugin_items()
+        var inventories = List<PlayerItems>()
+        for p in directory {
+            if p.removed { continue }
+            let slot = self.plugin_slot(p.info.player, leaving) else continue
+            let c = self.connections[slot] else continue
+            inventories.push(plugin_items(p.info.player, c.player.inventory, c.player.selected))
+        }
+        if let d = mut self.driver { d.host.bindings.inventories = some(Shared(inventories)) }
     }
 
     // The item codecs plugins check stacks with, once the world has its registries.
@@ -18693,8 +18841,8 @@ impl Network {
     }
 
     // Later callbacks already observed these writes, even if the plugin has since
-    // faulted. Commit only to the original live session, then sync its menu once.
-    fn apply_inventory_changes(mut self) {
+    // faulted. Commit only to the original session, then sync each live menu once.
+    fn apply_inventory_changes(mut self, leaving: u64? = none) {
         var pending = List<InventoryChange>()
         if let d = mut self.driver {
             pending = d.host.inventory_changes.copy()
@@ -18704,11 +18852,13 @@ impl Network {
         var changed = Map<usize, u64>()
         for change in pending {
             if change.slot >= PLAYER_SLOTS { continue }
-            let slot = self.plugin_slot(change.player) else continue
+            let slot = self.plugin_slot(change.player, leaving) else continue
             if let c = mut self.connections[slot] {
                 if c.player.removed { continue }
                 c.player.inventory.set_slot(player_slot_id(change.slot), c.player.selected, change.stack.copy())
             }
+            // The quit callback's changes go into the disconnect save, not onto the wire.
+            if leaving == some(change.player) { continue }
             if not changed.contains(slot) { touched.push(slot) }
             let mask = changed.get(slot) ?? 0u64
             changed.insert(slot, mask | (1u64 << u64(change.slot)))
@@ -18763,10 +18913,18 @@ impl Network {
         return d.host.has_services()
     }
 
-    fn publish_plugin_services(mut self, world: PluginSnapshot) {
+    fn publish_plugin_services(mut self, world: PluginSnapshot, closing: own List<(Uuid, u64)> = []) {
+        var quitting = closing
+        let quits = self.plugins_listen(EVENT_PLAYER_QUIT)
+        if quits or self.plugins_listen(EVENT_PLAYER_JOIN) {
+            for slot in self.connections {
+                let c = slot else continue
+                if (quits or not c.player.join_sent) and pending_quit(c) { quitting.push((player_id(c), plugin_player(c))) }
+            }
+        }
         if let d = mut self.driver {
             d.host.service_clock(self.world.game_time, self.clock.unix_ms)
-            d.host.publish_services(world, mut self.link)
+            d.host.publish_services(world, mut self.link, quitting)
         }
     }
 
@@ -18831,18 +18989,19 @@ impl Network {
         return some(slot)
     }
 
-    fn plugin_slot(self, raw: u64) -> usize? {
+    fn plugin_slot(self, raw: u64, leaving: u64? = none) -> usize? {
         let slot = usize(AbiHandle { raw: raw }.index())
         if slot >= self.connections.len() { return none }
         let c = self.connections[slot] else return none
-        if not in_world(c) or c.closing or c.gone or plugin_player(c) != raw { return none }
+        if plugin_player(c) != raw { return none }
+        if leaving != some(raw) and (not in_world(c) or c.closing or c.gone) { return none }
         return some(slot)
     }
 
-    fn player_change(mut self, owner: usize, change: PlayerChange) {
+    fn player_change(mut self, owner: usize, change: PlayerChange, leaving: u64? = none) {
         match change {
             PlayerChange.Abilities(raw, a) => {
-                let slot = self.plugin_slot(raw) else return
+                let slot = self.plugin_slot(raw, leaving) else return
                 var c = self.connections[slot].take() else return
                 var abilities = c.player.abilities
                 abilities.invulnerable = a.flags & 1 != 0
@@ -18857,9 +19016,14 @@ impl Network {
                     c.player.floating = false
                     c.player.floating_ticks = 0
                 }
-                if abilities.flying { self.reset_fall(mut c) }
+                if abilities.flying {
+                    // Don't trigger live fall advancements during the disconnect save.
+                    if leaving == some(raw) { c.player.fall = 0.0 } else { self.reset_fall(mut c) }
+                }
                 c.player.abilities = abilities
-                self.send(mut c, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
+                if leaving != some(raw) {
+                    self.send(mut c, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
+                }
                 self.connections[slot] = some(c)
             },
             PlayerChange.Create(name) => {
@@ -18888,7 +19052,7 @@ impl Network {
                 self.remake_team_waypoints(t)
             },
             PlayerChange.Membership(raw, team) => {
-                let slot = self.plugin_slot(raw) else return
+                let slot = self.plugin_slot(raw, leaving) else return
                 let name = player_name(self.connections[slot]!)
                 if not team.is_empty() and not self.world.scoreboard.teams.contains(team) { return }
                 if (self.world.scoreboard.team_name(name.copy()) ?? String()) == team { return }
@@ -18925,8 +19089,8 @@ impl Network {
             },
             // As `/gamemode` changes it, without the command's feedback.
             PlayerChange.Mode(raw, mode) => {
-                let slot = self.plugin_slot(raw) else return
-                _ = self.change_mode(slot, mode)
+                let slot = self.plugin_slot(raw, leaving) else return
+                _ = self.change_mode(slot, mode, leaving == some(raw))
             },
             // `sendSystemMessage(message, overlay)`: hidden chat still shows a hotbar line.
             PlayerChange.Send(raw, text, overlay) => {
@@ -19274,6 +19438,21 @@ impl Network {
             } else if o.state == PROTOCOL_STATE_PLAY {
                 self.send(mut con, ClientboundCustomPayload { channel: id, payload: o.payload.copy() }, State.Play)
             }
+        }
+    }
+
+    // A management kick removes the player from the list before the connection
+    // tick runs their quit callback. Finish it before a second client already
+    // configuring with that UUID reads the save or takes over the plugin records.
+    fn finish_kicked_session(mut self, id: Uuid) {
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if not c.listed_out or c.handled or c.phase != Phase.Play or player_id(c) != id { continue }
+            }
+            var old = self.connections[slot].take() else continue
+            self.lost(mut old)
+            old.handled = true
+            self.connections[slot] = some(old)
         }
     }
 
@@ -19722,12 +19901,17 @@ impl Network {
         if self.has_plugin_services() and self.driver!.host.bindings.permissions != none {
             var view = self.plugin_snapshot()
             // Successful adoptions stay out of their slots until all joins finish.
-            // Omitting them here would end their plugin sessions on the next join.
+            // Keep closing sessions for their callbacks, not the next permission vote.
+            var closing = List<(Uuid, u64)>()
             for (accepted, _) in adopted {
-                view.players.push((plugin_player(accepted), player_id(accepted), accepted.player.level))
+                if (accepted.closing or accepted.gone) and (self.plugins_listen(EVENT_PLAYER_JOIN) or self.plugins_listen(EVENT_PLAYER_QUIT)) {
+                    closing.push((player_id(accepted), plugin_player(accepted)))
+                } else {
+                    view.players.push((plugin_player(accepted), player_id(accepted), accepted.player.level))
+                }
             }
             view.players.push((plugin_player(con), profile.id, level))
-            self.publish_plugin_services(view)
+            self.publish_plugin_services(view, closing)
         }
         self.send_commands(mut con)
         self.send_recipe_book(mut con)
@@ -19748,8 +19932,15 @@ impl Network {
         }
         // One back from a restart by transfer, who was in the world, joins without a word; one who
         // was still being configured was never said to have joined, so they are now (CAL-910).
-        if not con.rejoin.quiet() {
-            self.broadcast_system(joined, Look.Quiet)
+        let quiet = con.rejoin.quiet()
+        con.player.join_silent = self.hot.adopting or quiet
+        if not quiet {
+            // The plugins' `player_join` decides what's said, and runs once they're in the world.
+            if self.plugins_listen(EVENT_PLAYER_JOIN) {
+                con.player.join_message = some(joined)
+            } else {
+                self.broadcast_system(joined, Look.Quiet)
+            }
         } else {
             self.logs.push(Entry.info("{profile.name} is back after the restart").calcite(Look.Quiet))
         }
@@ -19791,6 +19982,7 @@ impl Network {
         }
         self.level_info(mut con)
         if self.duplicate_refused(mut con, profile.id) {
+            con.player.join_refused = true
             self.close_join_problems(con)
             return false
         }
@@ -83957,6 +84149,7 @@ impl Network {
                 self.connections[slot] = some(con)
                 self.player_callbacks(PluginPhase.Join)
                 con = self.connections[slot].take()!
+                if con.closing or con.gone { self.closing_join(mut con) }
                 self.warn_provider_conflicts(mut con)
                 con.held = false
                 open = self.decode(mut con, now)
@@ -96049,18 +96242,18 @@ impl Network {
     // and the abilities it gives, as `changeGameModeForPlayer` sets them, a flying player near
     // the ground landing but in spectator; then their abilities sent, every player's tab list
     // told, the mode's game event, and the abilities again. Whether it changed.
-    fn change_mode(mut self, slot: usize, mode: GameType) -> bool {
+    fn change_mode(mut self, slot: usize, mode: GameType, departing: bool = false) -> bool {
         if slot >= self.connections.len() {
             return false
         }
         var con = self.connections[slot].take() else return false
-        let changed = self.mode_changed(mut con, mode)
+        let changed = self.mode_changed(mut con, mode, departing)
         self.connections[slot] = some(con)
         return changed
     }
 
     // The same for the player of `con`, out of the connections.
-    fn mode_changed(mut self, con: mut Connection, mode: GameType) -> bool {
+    fn mode_changed(mut self, con: mut Connection, mode: GameType, departing: bool = false) -> bool {
         if con.phase != Phase.Play or con.player.mode == mode {
             return false
         }
@@ -96071,6 +96264,8 @@ impl Network {
         if con.player.abilities.flying and mode != GameType.Spectator and self.near_ground(con) {
             con.player.abilities.flying = false
         }
+        // A quit handler changes the save, not the live entity or anyone's tab list.
+        if departing { return true }
         let abilities = con.player.abilities
         self.send(mut con, ClientboundPlayerAbilities { abilities: abilities }, State.Play)
         var who: Uuid? = none
@@ -117946,7 +118141,7 @@ impl Network {
     // A message from the server to every player in the world but the one being handled, as
     // `PlayerList.broadcastSystemMessage`: logged, then sent to each who shows system messages.
     // `look` is how Calcite's style shows it.
-    fn broadcast_system(mut self, message: own Component, look: own Look) {
+    fn broadcast_system(mut self, message: own Component, look: own Look, before_join: u64? = none) {
         // A hot restart's joins tell no one: everyone had them all along (CAL-909).
         if self.hot.adopting {
             return
@@ -117958,7 +118153,9 @@ impl Network {
                 continue
             }
             var other = self.connections[i].take() else continue
-            if other.information.chat_visibility != ChatVisibility.Hidden {
+            // A deferred join originally ran with the joining connection out of its
+            // slot and before any later joins in this same batch.
+            if (before_join == none or other.player.joined < before_join!) and other.information.chat_visibility != ChatVisibility.Hidden {
                 self.send_system_chat(mut other, packet.copy())
             }
             self.connections[i] = some(other)
@@ -118152,7 +118349,7 @@ impl Network {
         // `PlayerList.remove` (CAL-1354).
         if goodbye {
             let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-            self.broadcast_system(message, Look.Quiet)
+            if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
         }
         if woken {
             self.stop_sleep_in_bed(mut con, true, false)
@@ -118344,7 +118541,7 @@ impl Network {
         let p = con.profile.copy() else return fresh
         let board_before = self.world.scoreboard.stamp()
         let message = Component.translatable("multiplayer.player.left", [self.player_name(p)]).colored("yellow")
-        self.broadcast_system(message, Look.Quiet)
+        if let said = self.quit_message(mut con, message, mut fresh) { self.broadcast_system(said, Look.Quiet) }
         con.player.stats.award_custom("leave_game", 1)
         let scored = con.player.stats.take_scored()
         for packet in self.scored_packets(p, scored) {
@@ -119752,6 +119949,10 @@ fn hanging_tracker(h: Hanging) -> Tracker {
 // as vanilla's player is in its level and the player list till `onDisconnect` takes it out (D445).
 fn in_world(c: Connection) -> bool {
     return not c.handled and not c.listed_out and c.phase == Phase.Play and not c.carried.reconfiguring
+}
+
+fn pending_quit(c: Connection) -> bool {
+    return (c.closing or c.gone or c.listed_out) and not c.handled and c.phase == Phase.Play and not c.carried.reconfiguring and not c.player.join_refused and c.profile != none
 }
 
 // Whether `d` is TNT lit on its full fuse, which `make_drop` adds with its sound (CAL-182).
@@ -125992,6 +126193,72 @@ fn plugin_inventory_reload() {
 }
 
 @test
+fn plugin_inventory_quit_session() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    var c = server.connections[slot].take()!
+    c.player.menu.sent_all(Slots { inv: c.player.inventory.copy() })
+    c.gone = true
+    let leaving = plugin_player(c)
+    server.connections[slot] = some(c)
+    let change = InventoryChange { player: leaving, slot: 0, stack: some(stack_of("minecraft:stone")) }
+    if let d = mut server.driver { d.host.inventory_changes.push(change.copy()) }
+    server.apply_inventory_changes()
+    assert(server.connections[slot]!.player.inventory.items[0] == none, "ordinary writes must reject a gone session")
+    if let d = mut server.driver { d.host.inventory_changes.push(change.copy()) }
+    server.apply_inventory_changes(some(leaving))
+    var next = server.connections[slot].take()!
+    assert(next.player.inventory.items[0] == change.stack)
+    assert(next.player.menu_state == 0, "quit write tried to sync the departed player's menu")
+    next.gone = false
+    next.accepted += 1
+    next.player.inventory = Inventory.empty()
+    server.connections[slot] = some(next)
+    let old = OnlinePlayer { info: DirectoryInfo { player: leaving }, name: "Alex" }
+    server.bind_player_inventories([old], some(leaving))
+    assert(server.driver!.host.bindings.inventories!.value.is_empty(), "quit exposed a replacement session")
+    if let d = mut server.driver { d.host.inventory_changes.push(change) }
+    server.apply_inventory_changes(some(leaving))
+    assert(server.connections[slot]!.player.inventory.items[0] == none, "quit write reached a replacement session")
+}
+
+@test
+fn plugin_quit_player_changes() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Alex", properties: [] })
+    c.carried.adopting = true
+    c.listed_out = true
+    let raw = plugin_player(c)
+    server.connections[slot] = some(c)
+    let mode = PlayerChange.Mode(raw, GameType.Adventure)
+    let speed = PlayerChange.Abilities(raw, PluginAbilities { flags: 4, walk_speed: 0.5f32 })
+    server.player_change(0, mode)
+    server.player_change(0, speed)
+    assert(server.connections[slot]!.player.mode == GameType.Survival and server.connections[slot]!.player.abilities == Abilities())
+    server.world.scoreboard.add_team("blue")
+    server.player_change(0, PlayerChange.Membership(raw, "blue"), some(raw))
+    assert(server.world.scoreboard.team_name("Alex") == some(String("blue")))
+    server.player_change(0, mode, some(raw))
+    server.player_change(0, speed, some(raw))
+    var back = server.connections[slot].take()!
+    assert(back.player.mode == GameType.Adventure and back.player.abilities.walking_speed == 0.5f32)
+    assert(back.carried.captured.is_empty(), "quit changes sent packets")
+    back.accepted += 1
+    back.listed_out = false
+    back.player.mode = GameType.Survival
+    back.player.abilities = Abilities()
+    server.connections[slot] = some(back)
+    server.player_change(0, mode, some(raw))
+    server.player_change(0, speed, some(raw))
+    assert(server.connections[slot]!.player.mode == GameType.Survival and server.connections[slot]!.player.abilities == Abilities())
+}
+
+@test
 fn plugin_inventory_equipment() {
     check_plugin_equipment(false)
     check_plugin_equipment(true)
@@ -126251,6 +126518,59 @@ fn plugin_teleport_scaled_sleeper() {
     server.plugin_handoff(raw, to)
     assert(server.connections[slot]!.player.sleeping == none and server.connections[slot]!.player.x == to.x)
     assert(server.levels[0].full(ChunkPos { x: 99, z: 0 }))
+}
+
+@test
+fn plugin_oversized_join() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.connections[slot].take()!
+    let profile = GameProfile { id: Uuid.new(1, 2), name: "Alex", properties: [] }
+    server.world.scoreboard.add_team("huge")
+    var team = server.world.scoreboard.teams["huge"].copy()
+    team.prefix = Tag.Str("x".repeat(65536))
+    server.world.scoreboard.change_team(team)
+    _ = server.world.scoreboard.join_team(profile.name.copy(), "huge")
+    let message = Component.translatable("multiplayer.player.joined", [server.player_name(profile)]).colored("yellow")
+    c.player.join_message = some(message.copy())
+    var host = PluginHost.empty()
+    let p = OnlinePlayer { info: DirectoryInfo { player: plugin_player(c) }, name: profile.name.copy() }
+    let (_, original) = deferred_join(mut host, p, mut c)!
+    assert(original == message and server.system_chat_bytes(original).problem != none)
+}
+
+@test
+fn plugin_deferred_join_audience() {
+    let net = Net.new()!
+    let (network, first) = ticking_server(net)
+    var server = network
+    let (other, second) = ticking_server(net)
+    var another = other
+    while server.connections.len() <= second { server.connections.push(none) }
+    server.connections[second] = another.connections[second].take()
+    let dir = temp_dir()!
+    var host = PluginHost.start(PluginSettings { dir: dir.copy() }, [])
+    remove_dir_all(dir)!
+    var notices = List<(u64, Component)>()
+    for slot in [first, second] {
+        let c = mut server.connections[slot] else panic("missing player")
+        c.carried.adopting = true
+        c.player.joined = if slot == first { 1 } else { 2 }
+        c.player.join_message = some(Component.literal("joined {slot}"))
+        let player = OnlinePlayer { info: DirectoryInfo { player: plugin_player(c) }, name: "P{slot}" }
+        notices.push(deferred_join(mut host, player, mut c)!)
+        c.player.join_silent = true
+        c.player.join_message = some(Component.literal("adopted"))
+        assert(deferred_join(mut host, player, mut c) == none, "hot restart join after adoption")
+    }
+    for (at, message) in notices {
+        server.broadcast_system(message.copy(), Look.Quiet, some(at))
+    }
+    let packet = server.system_chat_bytes(Component.literal("joined {second}")).bytes
+    assert(server.connections[first]!.carried.captured == [packet])
+    assert(server.connections[second]!.carried.captured.is_empty())
+    host.shutdown()
 }
 
 @test

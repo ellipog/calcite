@@ -94,7 +94,7 @@ impl SaverFlush {
 enum Ask {
     Live(Save, u64)
     Open(JournalSetup)
-    Snapshot(u64, List<Save>)
+    Snapshot(u64, List<Save>, List<Save>)
     Base
     Clean
     // Nothing to save: `true` sent back once what came before is written, the journal's batch
@@ -118,6 +118,7 @@ enum Ask {
 struct Saver {
     players: PlayerFiles
     world: String
+    coalesce: bool
     asks: Receiver<Ask>
     done: Sender<List<Entry>>
     waker: Waker
@@ -160,7 +161,7 @@ impl Task for Saver {
             var group = Deque<Ask>()
             var held = false
             var done = grouped(mut group, head, mut held)
-            while not done {
+            while not done and (held or me.coalesce) {
                 let more = if held { me.asks.wait() } else { me.asks.next() }
                 let next = more else break
                 done = grouped(mut group, next, mut held)
@@ -191,14 +192,20 @@ impl Saver {
                     }
                     held.push_last((Ask.Live(save, t), journaled))
                 },
-                Ask.Snapshot(t, saves) => {
+                Ask.Snapshot(t, saves, live) => {
                     for s in saves {
                         if let e = self.entry(s, t) {
                             entries.push(e)
                         }
                     }
                     tick = t
-                    held.push_last((Ask.Snapshot(t, []), false))
+                    held.push_last((Ask.Snapshot(t, [], []), false))
+                    // Process the attached files as ordinary saves, in order, before
+                    // any later request (including a crash-keeper barrier).
+                    var files = live
+                    while let s = files.pop() {
+                        asks.push_first(Ask.Live(s, t))
+                    }
                 },
                 Ask.Open(setup) => {
                     self.flush(tick, entries, held)
@@ -636,13 +643,13 @@ pub struct Saving {
 impl Saving {
     /// Starts the saver, which writes players' data to `players` and `level.dat` to the world's
     /// folder at `world`, and wakes the server's poll with `waker` as each save is written.
-    pub fn start(players: own PlayerFiles, world: own String, waker: Waker) -> Saving {
+    pub fn start(players: own PlayerFiles, world: own String, waker: Waker, coalesce: bool = true) -> Saving {
         let asks = Receiver<Ask>()
         let to = asks.sender()
         let done = Receiver<List<Entry>>()
         let back = done.sender()
         let folder = world.copy()
-        _ = unsafe { Thread.spawn(Saver { players: players, world: world, asks: asks, done: back, waker: waker }) }
+        _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, waker: waker }) }
         return Saving { to: to, done: done, held: Deque<List<Entry>>(), pending: 0, world: folder }
     }
 
@@ -688,14 +695,14 @@ impl Saving {
         return self.pending >= 2usize
     }
 
-    /// Hands the journal `saves`, what's to be saved as the tick `tick` left it, as one batch,
-    /// not to be written to the world's files.
-    pub fn snapshot(mut self, tick: u64, saves: own List<Save>) {
+    /// One indivisible request: journal `saves` and `live` together, then write only
+    /// `live` to the world's files, with a reply for the snapshot and each file.
+    pub fn snapshot(mut self, tick: u64, saves: own List<Save>, live: own List<Save> = []) {
         if not self.journaling {
             return
         }
-        self.to.send(Ask.Snapshot(tick, saves))
-        self.pending += 1
+        self.pending += 1 + live.len()
+        self.to.send(Ask.Snapshot(tick, saves, live))
     }
 
     /// How the chunks of the region folder `key` are saved, for the journal's records of them
