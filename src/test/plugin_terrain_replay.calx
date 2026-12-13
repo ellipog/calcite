@@ -17,7 +17,7 @@ import std.net.{Event, Net}
 import std.time.{Instant}
 import storage.chunk.{ChunkData, ChunkFormat, ChunkRest}
 import storage.region.{Compression}
-import storage.regions.{RegionStorage, encode_tag}
+import storage.regions.{RegionStorage, StartsScan, encode_tag}
 import test.plugin_terrain_jobs.{Builds, child_builds, in_child, provider, run_child}
 import world.biome_palette.{BiomeContainer}
 import world.chunk.{BlockStates, Chunk, Section}
@@ -616,6 +616,7 @@ fn replays_as_recorded(world: World, dir: String, builds: Builds, rec: Recording
 }
 
 fn exercise(dir: String, builds: Builds) {
+    tags()
     let loaded = load_vanilla()!
     let regs = Shared(loaded.registries)
     let type_id = regs.value.synced[regs.value.find("dimension_type")!].id_named("minecraft:overworld")!
@@ -807,17 +808,86 @@ fn exercise(dir: String, builds: Builds) {
     expecting.shutdown()
     let missing_why = missing.stopped.copy() ?? String()
     assert(missing_why.contains("settled terrain providers' calls"), "a log with nothing settled replayed with a provider selected: {missing_why}")
+}
+
+// What `rec` recorded since the last take, added to `log`: its first record's tag.
+fn take(rec: mut Link, log: mut List<u8>) -> u8 {
+    let piece = rec.take_log()
+    let tag = piece[0]
+    for b in piece {
+        log.push(b)
+    }
+    return tag
+}
+
+fn replayed(log: own List<u8>) -> Link {
+    return match Link.replay(log) {
+        ok(l) => l,
+        err(e) => panic("the log doesn't replay: {e}"),
+    }
+}
+
+// Terrain's records are tags 55 and 56, past a hot restart's 53 and 54 (CAL-1674). A terrain
+// record comes back as it went in, and the calls settled as a tick began are among what the
+// server asks for, so a replay takes the structure starts read later in that tick from past them.
+fn tags() {
+    var rec = Link.record(Net.new()!)
+    var log = rec.take_log()
+    rec.tick(50)
+    _ = take(mut rec, mut log)
+    let live: List<u8> = [7u8, 8u8]
+    _ = rec.plugin_terrain(live.copy())
+    assert(take(mut rec, mut log) == 56u8, "settled terrain calls weren't recorded under tag 56")
+    rec.starts_read(0, ChunkPos { x: 1, z: 2 }, StartsScan { stored: true })
+    _ = take(mut rec, mut log)
+    let record: List<u8> = [9u8, 10u8]
+    rec.terrain(1, ChunkPos { x: 3, z: -4 }, record.copy())
+    assert(take(mut rec, mut log) == 55u8, "a terrain record wasn't recorded under tag 55")
+    rec.halt()
+    _ = take(mut rec, mut log)
+
+    var back = replayed(log)
+    let ticked = match back.next_input() {
+        some(Input.Tick(now)) => now == 50,
+        _ => false,
+    }
+    assert(ticked, "the tick didn't come back first")
+    let (scans, _, _) = back.starts_answers()
+    assert(scans.len() == 1 and scans[0].1.x == 1 and scans[0].1.z == 2, "the structure starts read after the settled calls weren't taken past them: {scans.len()}")
+    assert(back.plugin_terrain(List<u8>()) == live, "the settled calls came back otherwise")
+    let terrain = match back.next_input() {
+        some(Input.Terrain(dim, pos, got)) => dim == 1 and pos.x == 3 and pos.z == -4 and got == record,
+        _ => false,
+    }
+    assert(terrain, "the terrain record came back otherwise")
+    let halted = match back.next_input() {
+        some(Input.Halt) => true,
+        _ => false,
+    }
+    let why = back.report().stopped ?? String()
+    assert(halted and why.is_empty(), "the replay went otherwise: {why}")
+
+    // A draft's terrain record under its old tag, 53, is never read as terrain.
+    var draft = Link.record(Net.new()!)
+    var old = draft.take_log()
+    let at = old.len()
+    draft.terrain(1, ChunkPos { x: 3, z: -4 }, record.copy())
+    _ = take(mut draft, mut old)
+    old[at] = 53
+    var drafted = replayed(old)
+    var as_terrain = false
+    while let input = drafted.next_input() {
+        if let Input.Terrain(_, _, _) = input { as_terrain = true }
+    }
+    assert(not as_terrain, "a record under tag 53 was read as terrain")
 
     // A terrain record cut off in the log stops the replay.
     var cut = Link.record(Net.new()!)
     cut.tick(50)
-    var log = cut.take_log()
-    log.push(53)
-    log.push(0)
-    var damaged = match Link.replay(log) {
-        ok(l) => l,
-        err(e) => panic("the log doesn't replay: {e}"),
-    }
+    var short = cut.take_log()
+    short.push(55)
+    short.push(0)
+    var damaged = replayed(short)
     while let input = damaged.next_input() {
         _ = input
     }
