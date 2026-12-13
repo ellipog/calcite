@@ -7,7 +7,7 @@
 module test.plugin_services
 
 import command.coordinates.{Origin}
-import command.dispatcher.{Context, Tree, argument_type, entity_types, finish, parse}
+import command.dispatcher.{Context, Tree, argument_type, entity_type_names, entity_types, finish, parse}
 import java.uuid.{Uuid}
 import plugin.abi_v1.{
     AbiHandle, CAPS_GRANTED, CAP_NET_HTTP, CAP_PERSISTENCE, DATA_OWNER_CHUNK, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD,
@@ -29,6 +29,7 @@ import plugin.services.{Finder, Follows, KEEP_OFFLINE, LOAD_CHUNK, MAX_RETAINED,
 import plugin.text.{combine, component_bytes, mask_ranges, mask_words, markup, masked, plain}
 import protocol.chat.{FilterMask}
 import protocol.play.{ClientboundCommands, NodeKind}
+import protocol.wire.{Reader, Writer}
 import server.commands.{packet as vanilla_packet}
 import server.saving.{Saving}
 import std.bytes
@@ -242,7 +243,7 @@ fn text() {
 
 // --- commands ------------------------------------------------------------------------------------
 
-fn spec(path_words: List<str>, args: List<(str, str, bool)>, optional_from: i32, permission: str, scope: str) -> List<u8> {
+fn spec(path_words: List<str>, args: List<(str, str, bool)>, optional_from: i32, permission: str, scope: str, registry: String? = none) -> List<u8> {
     var m = LinkedMap<String, Tag>()
     var p = List<Tag>()
     for w in path_words {
@@ -254,6 +255,11 @@ fn spec(path_words: List<str>, args: List<(str, str, bool)>, optional_from: i32,
         var am = LinkedMap<String, Tag>()
         am.insert(String("name"), Tag.String(String(name)))
         am.insert(String("parser"), Tag.String(String(parser)))
+        if let id = registry {
+            var props = LinkedMap<String, Tag>()
+            props.insert("registry", Tag.String(id.copy()))
+            am.insert("props", Tag.Compound(props))
+        }
         if parser == "integer" or parser == "homes:number" {
             var props = LinkedMap<String, Tag>()
             props.insert(String("min"), Tag.Int(1))
@@ -456,6 +462,45 @@ fn custom_commands(dir: String) {
         }
     }
     check(found.len() == 2, "both fallback nodes")
+}
+
+fn resource_arguments() {
+    var reg = CommandRegistry.new()
+    let boundary = "x:{"a".repeat(32765)}"
+    let args: List<(str, str, bool)> = [("entry", "resource", false)]
+    for id in ["{boundary}a", String("Bad:item"), String("..:item"), String("a:b:c"), String("a:bad path")] {
+        let (status, why) = reg.register("homes", 1, spec(["lookup"], args, -1, "", "region", some(id.copy())))
+        check(status == STATUS_BAD_LAYOUT and why != none, "bad registry accepted: {id.len()} bytes")
+        check(reg.len() == 0 and reg.version() == 0, "bad registry changed the tree")
+    }
+    same(reg.register("homes", 1, spec(["lookup"], args, -1, "", "region", some(boundary.copy()))).0, STATUS_OK, "maximum registry")
+    for (word, id) in [("mob", "entity_type"), ("creature", ":entity_type"), ("custom", "custom:worldgen/my_type")] {
+        let data = spec([word], args, -1, "", "region", some(String(id)))
+        let handle = u64(reg.len() + 1)
+        same(reg.register("homes", handle, data).0, STATUS_OK, "valid registry")
+    }
+    var tree = Tree.vanilla()
+    tree.resources = [entity_type_names()]
+    let merged = reg.merge(tree)
+    _ = parsed(merged.tree, "mob cow", 0)
+    _ = parsed(merged.tree, "creature cow", 0)
+    let packet = merged.packet_for(0, Set<String>())
+    var writer = Writer.new()
+    packet.write(mut writer)
+    check(writer.problem() == none, "could not write the commands packet")
+    var reader = Reader.new(writer.into_bytes())
+    let back = ClientboundCommands.read(mut reader)!
+    check(reader.left() == 0 and back == packet, "commands packet round trip")
+    var found = 0
+    for node in back.nodes {
+        if let NodeKind.Argument { name, parser, properties, .. } = node.kind {
+            if name == "entry" and parser == argument_type("resource") {
+                var prop = Reader.new(properties.copy())
+                if prop.string(32767)! == boundary { found += 1 }
+            }
+        }
+    }
+    same(found, 2, "both lookup roots keep the full registry")
 }
 
 fn commands() {
@@ -1143,6 +1188,7 @@ pub fn main() {
     config(dir.copy())
     text()
     custom_commands(dir)
+    resource_arguments()
     commands()
     sibling_kinds()
     message_argument_names()
