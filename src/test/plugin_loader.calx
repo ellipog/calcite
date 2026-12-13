@@ -14,7 +14,7 @@ module test.plugin_loader
 import java.uuid.{Uuid as ProfileId}
 import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag, put_byte_array_entry, put_entry}
-import plugin.abi_v1.{STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
+import plugin.abi_v1.{EntitySnapshot, HANDLE_ENTITY, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION}
 import server.access.{Named}
 import server.layout.{Layout, Placed}
 import server.regions.{Owners}
@@ -627,17 +627,24 @@ fn player_lookups() {
     h.end()
     var cache = UserCache.empty()
     cache.add(Named { id: ProfileId.new(8, 9), name: "Sam" }, 0)
+    let entity = AbiHandle.make(HANDLE_ENTITY, 1, 2)
+    let remote = AbiHandle.make(HANDLE_ENTITY, 2, 2)
+    let foreign = AbiHandle.make(HANDLE_ENTITY, 3, 2)
+    let snapshot = EntitySnapshot { entity: entity.raw, health: 17.0f32, vx: -0.25 }
     cache.add(Named { id: ProfileId.new(7, 9), name: "Steve" }, 0)
     bindings.profiles = some(cache.profiles_snapshot(0))
     bindings.region = 1
     bindings.region_world = nether
     let other = AbiHandle.make(HANDLE_PLAYER, 4, 1)
     let unowned = AbiHandle.make(HANDLE_PLAYER, 5, 1)
+    let removed = AbiHandle.make(HANDLE_PLAYER, 6, 1)
+    let retired = AbiHandle.make(HANDLE_ENTITY, 6, 2)
     bindings.online = some(Shared([
-        OnlinePlayer { info: info, name: "Steve", region: 1, yaw: 90.0f32, pitch: -10.0f32 },
-        OnlinePlayer { info: PlayerInfo { player: alex, world: nether }, name: "Alex", region: 2 },
-        OnlinePlayer { info: PlayerInfo { player: other.raw, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Pat", region: 1 },
+        OnlinePlayer { info: info, name: "Steve", region: 1, yaw: 90.0f32, pitch: -10.0f32, snapshot: snapshot },
+        OnlinePlayer { info: PlayerInfo { player: alex, world: nether }, name: "Alex", region: 2, snapshot: EntitySnapshot { entity: remote.raw } },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw }, name: "Pat", region: 1, snapshot: EntitySnapshot { entity: foreign.raw } },
         OnlinePlayer { info: PlayerInfo { player: unowned.raw, world: nether }, name: "Lee" },
+        OnlinePlayer { info: PlayerInfo { player: removed.raw, world: nether }, name: "Chris", region: 1, removed: true, snapshot: EntitySnapshot { entity: retired.raw } },
     ]))
     _ = h.attach(bindings)
     let ctx = h.begin(SCOPE_REGION, false, [])
@@ -649,7 +656,20 @@ fn player_lookups() {
     check(host.player_online(ctx, AbiHandle { raw: alex }) == 1, "online")
     check(host.player_location(ctx, AbiHandle { raw: alex }, mut where) == STATUS_OUT_OF_REGION, "remote location")
     check(host.player_game_mode(ctx, AbiHandle { raw: alex }, mut mode) == STATUS_OUT_OF_REGION, "remote mode")
+    var handle = AbiHandle { raw: 0 }
+    var observed = EntitySnapshot {}
+    check(host.player_entity(ctx, AbiHandle { raw: steve }, mut handle) == STATUS_OK and handle == entity, "local entity")
+    check(host.entity_snapshot(ctx, handle, mut observed) == STATUS_OK and observed == snapshot, "local snapshot")
+    check(host.player_by_name(ctx, "Chris", mut found) == STATUS_OK and found == removed and host.player_online(ctx, removed) == 1, "still online before respawn")
+    check(host.player_entity(ctx, removed, mut handle) == STATUS_STALE_HANDLE, "no entity before respawn")
+    check(host.entity_snapshot(ctx, retired, mut observed) == STATUS_STALE_HANDLE, "removal invalidates even a retained snapshot")
+    check(host.player_entity(ctx, AbiHandle { raw: alex }, mut handle) == STATUS_OUT_OF_REGION, "remote entity")
+    check(host.entity_snapshot(ctx, remote, mut observed) == STATUS_OUT_OF_REGION, "remote snapshot")
+    check(host.entity_snapshot(ctx, AbiHandle.make(HANDLE_ENTITY, 1, 1), mut observed) == STATUS_STALE_HANDLE, "previous entity lifetime")
+    check(host.player_entity(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut handle) == STATUS_STALE_HANDLE, "previous session")
     check(host.player_location(ctx, other, mut where) == STATUS_OUT_OF_REGION, "same region ID in another world")
+    check(host.player_entity(ctx, other, mut handle) == STATUS_OUT_OF_REGION, "entity in another world")
+    check(host.entity_snapshot(ctx, foreign, mut observed) == STATUS_OUT_OF_REGION, "snapshot in another world")
     check(host.player_by_name(ctx, "SAM", mut found) == STATUS_OK and host.player_online(ctx, found) == 0, "cached profile")
     let offline = found
     var name = String()
@@ -658,6 +678,7 @@ fn player_lookups() {
     check(host.player_uuid(ctx, offline, mut id) == STATUS_OK and id == Uuid { most: 8, least: 9 }, "offline UUID")
     check(host.player_by_uuid(ctx, id, mut found) == STATUS_OK and found == offline, "same profile handle")
     check(host.player_location(ctx, offline, mut where) == STATUS_STALE_HANDLE, "no offline location")
+    check(host.player_entity(ctx, offline, mut handle) == STATUS_STALE_HANDLE, "no offline entity")
     check(host.player_set_team(ctx, offline, "blue") == STATUS_STALE_HANDLE, "no offline changes")
     check(host.player_online(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1)) == 0, "an earlier session is offline")
     check(host.player_location(ctx, AbiHandle { raw: steve }, mut where) == STATUS_OK, "location from the directory")
@@ -665,9 +686,16 @@ fn player_lookups() {
     check(host.player_game_mode(ctx, AbiHandle { raw: steve }, mut mode) == STATUS_OK and mode == 1, "game mode from the directory")
     check(host.player_location(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), mut where) == STATUS_STALE_HANDLE, "an earlier session's location")
     h.end()
+    bindings.region_world = 0
+    _ = h.attach(bindings)
+    let no_world = h.begin(SCOPE_REGION, false, [])
+    check(host.entity_snapshot(no_world, entity, mut observed) == STATUS_OUT_OF_REGION, "missing world binding")
+    h.end()
+    bindings.region_world = nether
     bindings.region = 0
     _ = h.attach(bindings)
     let missing = h.begin(SCOPE_REGION, false, [])
+    check(host.player_entity(missing, unowned, mut handle) == STATUS_OUT_OF_REGION, "no entity without ownership")
     check(host.player_game_mode(missing, unowned, mut mode) == STATUS_OUT_OF_REGION, "two missing owners are not local")
     h.end()
     bindings.subject = some(PermissionSubject { player: steve, mode: 3, uuid: id, location: where, dimension: "minecraft:the_nether" })
@@ -680,6 +708,7 @@ fn player_lookups() {
     h.end()
     bindings.subject = none
     bindings.net_players = bindings.online.take()
+    bindings.region_world = 0
     bindings.net_profiles = bindings.profiles.take()
     _ = h.attach(bindings)
     let net = h.begin(SCOPE_NET, false, [])
