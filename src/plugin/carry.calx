@@ -8,12 +8,13 @@
 module plugin.carry
 
 import java.uuid.{Uuid}
-import plugin.services.{Delivery, Follows, Message, Place, PostSnapshot, Scheduled, SchedulerSnapshot, Target}
+import plugin.services.{Delivery, Firing, Follows, Message, Place, PostSnapshot, Scheduled, SchedulerSnapshot, Target}
 import plugin.storage.{Owner, SessionRecord}
 import protocol.wire.{DecodeError, Reader, Writer}
+import std.random.{Random}
 
 /// The version of what's carried, its first byte.
-pub const VERSION: u8 = 1
+pub const VERSION: u8 = 2
 
 // The most of anything one list or byte array may hold, past what the bytes left already bound.
 const MOST: usize = 268435456
@@ -30,19 +31,28 @@ pub struct Carried {
     pub queued: List<(u32?, Message)>
     /// Routed at the last barrier, to be delivered as the next tick starts.
     pub routed: List<Delivery>
+    pub due: List<Firing> = []
+    pub streams: List<(String, [u64; 4])> = []
+    // Only allocation watermarks cross the process boundary, never requests or results.
+    pub global_io: u32 = 0
+    pub regional_io: List<(u32, u32)> = []
 }
 
 impl Carried {
     /// Whether there's nothing to carry.
     pub fn is_empty(self) -> bool {
-        let no_tasks = if let t = self.tasks { t.tasks.is_empty() } else { true }
-        return self.sessions.is_empty() and no_tasks and self.retained.kept.is_empty() and self.queued.is_empty() and self.routed.is_empty()
+        let no_tasks = if let t = self.tasks { t.tasks.is_empty() and t.next_id == 1 and t.serials.is_empty() } else { true }
+        return not self.extended() and self.sessions.is_empty() and no_tasks and self.retained.kept.is_empty() and self.queued.is_empty() and self.routed.is_empty()
+    }
+
+    fn extended(self) -> bool {
+        return not self.due.is_empty() or not self.streams.is_empty() or self.global_io != 0 or not self.regional_io.is_empty()
     }
 
     /// Its bytes, `VERSION` first.
     pub fn encode(self) -> List<u8> {
         var w = Writer.new()
-        w.u8(VERSION)
+        w.u8(if self.extended() { VERSION } else { 1 })
         w.i64(self.elapsed)
         w.count(self.sessions.len())
         for r in self.sessions {
@@ -94,6 +104,27 @@ impl Carried {
             write_from(mut w, d.from)
             write_message(mut w, d.message)
         }
+        if self.extended() {
+            w.count(self.due.len())
+            for f in self.due {
+                w.i64(i64.wrap(f.id))
+                w.raw_string(f.plugin)
+                write_follows(mut w, f.follows)
+                w.i32(i32.wrap(f.callback))
+                w.byte_array(f.captures)
+            }
+            w.count(self.streams.len())
+            for (key, words) in self.streams {
+                w.raw_string(key)
+                for word in words { w.i64(i64.wrap(word)) }
+            }
+            w.i32(i32.wrap(self.global_io))
+            w.count(self.regional_io.len())
+            for (region, serial) in self.regional_io {
+                w.i32(i32.wrap(region))
+                w.i32(i32.wrap(serial))
+            }
+        }
         return w.into_bytes()
     }
 
@@ -101,7 +132,7 @@ impl Carried {
     pub fn decode(bytes: own List<u8>) -> Carried ! DecodeError {
         var r = Reader.new(bytes)
         let version = try r.u8()
-        if version != VERSION {
+        if version != 1 and version != VERSION {
             fail DecodeError { message: "the plugins' services were carried as version {version}, and this server reads version {VERSION}" }
         }
         let elapsed = try r.i64()
@@ -160,10 +191,49 @@ impl Carried {
             let from = try read_from(mut r)
             routed.push(Delivery { to: place, from: from, message: try read_message(mut r) })
         }
+        var carried = Carried { elapsed: elapsed, sessions: sessions, tasks: tasks, retained: PostSnapshot { kept: kept, dropped: dropped }, queued: queued, routed: routed }
+        if version >= 2 {
+            let n_due = try r.count(MOST)
+            for _ in 0..n_due {
+                let id = u64.wrap(try r.i64())
+                let plugin = try r.raw_string(MOST_TEXT)
+                let follows = try read_follows(mut r)
+                let callback = u32.wrap(try r.i32())
+                let captures = try r.byte_array(MOST)
+                if id == 0 or follows == Follows.Global {
+                    fail DecodeError { message: "invalid pending regional firing" }
+                }
+                carried.due.push(Firing { id: id, plugin: plugin, follows: follows, callback: callback, captures: captures })
+            }
+            let n_streams = try r.count(MOST)
+            var keys = Set<String>()
+            for _ in 0..n_streams {
+                let key = try r.raw_string(MOST_TEXT)
+                var words: [u64; 4] = [0; 4]
+                for i in 0..words.len() { words[i] = u64.wrap(try r.i64()) }
+                if keys.contains(key) or not key.contains("\u{0}") or Random.from_state(words) == none {
+                    fail DecodeError { message: "invalid plugin random stream" }
+                }
+                keys.insert(key.copy())
+                carried.streams.push((key, words))
+            }
+            carried.global_io = u32.wrap(try r.i32())
+            let n_regions = try r.count(MOST)
+            var regions = Set<u32>()
+            for _ in 0..n_regions {
+                let region = u32.wrap(try r.i32())
+                let serial = u32.wrap(try r.i32())
+                if regions.contains(region) or serial == 0 or serial > 0xfffffe {
+                    fail DecodeError { message: "invalid plugin I/O serial" }
+                }
+                regions.insert(region)
+                carried.regional_io.push((region, serial))
+            }
+        }
         if r.left() != 0 {
             fail DecodeError { message: "{r.left()} bytes after the plugins' services" }
         }
-        return Carried { elapsed: elapsed, sessions: sessions, tasks: tasks, retained: PostSnapshot { kept: kept, dropped: dropped }, queued: queued, routed: routed }
+        return carried
     }
 }
 

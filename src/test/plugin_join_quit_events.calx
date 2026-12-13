@@ -4,20 +4,27 @@ module test.plugin_join_quit_events
 
 import java.uuid.{Uuid}
 import nbt.tag.{Accounter, Tag}
+import plugin.carry.{Carried}
 import plugin.loader.{Notice}
+import plugin.services.{PostSnapshot}
+import plugin.storage.{Owner, SessionRecord}
+import protocol.codec.{Codec}
+import protocol.state.{State}
 import resources.identifier.{Identifier}
 import server.log.{Entry}
 import server.network.{saved_abilities}
-import std.env.{variable}
-import std.fs.{make_dir_all, read, write, write_text}
+import std.crypto.{RsaKey}
+import std.env.{os, variable}
+import std.fs.{copy_dir_all, make_dir_all, read, temp_dir, write, write_text}
+import std.net.{Net}
 import storage.level.{Spawn}
 import storage.players.{PlayerFiles}
 import storage.rescue.{JournalSetup, Recovery, file_start, frame, journal_files, read_journal, recover}
 import storage.world.{read_compressed}
 import test.disconnect_journal_save.{rpc, stop_server, wait_saves}
-import test.restart_transfer.{quiet_plugin_join}
-import test.support.hostile.{Rig, answer, leave_heard, stopped}
-import test.support.plugin_fixture.{closed, fixture_dir, live_server, published, run_child, system_chats}
+import test.restart_transfer.{quiet_closing_join, quiet_plugin_join}
+import test.support.hostile.{Client, Rig, answer, leave_heard, load_vanilla_data, open_server, stopped}
+import test.support.plugin_fixture.{carried_server, closed, fixture_dir, live_server, published, run_child, system_chats}
 import world.modes.{GameType}
 import world.pos.{BlockPos}
 
@@ -258,6 +265,45 @@ pub fn later(ctx: RegionCtx, _result: IoResult) ! AbiError {
             }
         }
     }
+}
+"#
+
+const DOORMAN: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Owner, on, plugin, session}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "doorman")
+pub struct Doorman {
+    stay: Stay
+    join: Join
+    quit: Quit
+}
+
+@session(per: Owner.Player)
+pub struct Stay {
+    pub joins: i32 = 0
+}
+
+// Counts the player's joins in their session, and replaces even an absent message.
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    var stay = try Stay.of(ctx, p)
+    stay.joins += 1
+    try stay.put(ctx, p)
+    let name = try ctx.player_name(p)
+    try ctx.log(LOG_LEVEL_INFO, "join {name} {stay.joins}")
+    try ctx.event_set_field("message", to_bytes(Tag.String("{name} arrived")))
+}
+
+@on("player_quit")
+pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let stay = try Stay.of(ctx, p)
+    let name = try ctx.player_name(p)
+    try ctx.log(LOG_LEVEL_INFO, "quit {name} {stay.joins}")
 }
 "#
 
@@ -536,6 +582,85 @@ fn exercise(dir: String) {
     quiet_plugin_join("{dir}/transfer", greeter)
 }
 
+// A quiet return closed by the scoreboard inside its join, and a refused one (B11).
+fn quiet_closing(dir: String) {
+    var rig = live_server(dir.copy(), ["doorman"])
+    let doorman = rig.server.driver.take()!.host
+    stopped(mut rig)
+    let lines = quiet_closing_join("{dir}/transfer", doorman)
+    assert(lines == [String("join Steve 1"), String("quit Steve 1")], "quiet closing callbacks: {lines}")
+}
+
+// A hot restart takes Ada and Bo over with a 65536-byte team prefix here, which every adopted
+// join is sent. It closes Ada's session inside the take-over, which still counts her as adopted.
+// Bo is refused, an entity here holding Bo's UUID. Only Ada's `player_join` runs, once, before
+// her `player_quit`, and nothing announces either of them (B11).
+fn adopted_closing(dir: String) {
+    // Settling the old server's records must not retire Ada's session before quit.
+    let ada = Uuid.name_based("OfflinePlayer:Ada".to_bytes())
+    let record = SessionRecord { plugin: "doorman", owner: Owner.Player(ada), name: "previous", nbt: [10, 0] }
+    let carried = Carried { elapsed: 0, sessions: [record], tasks: none, retained: PostSnapshot { kept: [], dropped: 0 }, queued: [], routed: [] }
+    var rig = carried_server(dir.copy(), ["doorman"], some(carried))
+    let net = Net.new()!
+    let server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), "{dir}/old", true)
+    let port = server.listen("127.0.0.1", 0)!
+    var old = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = old.join("Ada")
+    _ = old.join("Bo")
+    var handed = old.server.handed(old.net, -1, old.port, none, 0, old.now)
+    assert(handed.players.len() == 2, "missing restart players")
+    rig.console("team add huge")
+    let prefix = "x".repeat(65536)
+    rig.console("team modify huge prefix \"{prefix}\"")
+    // Stand in for inherited descriptors, leaving the original sockets with old.net.
+    for p in mut handed.players {
+        let (conn, socket) = rig.net.pair()!
+        p.socket = socket
+        rig.clients.push(Client { conn: conn, codec: Codec.new(), closed: false, state: State.Play, name: p.profile.name.copy() })
+    }
+    rig.server.continue_counts(handed)
+    rig.server.stage_handed(handed.players, rig.now)
+    for _ in 0..100 {
+        if rig.server.staged_ready() { break }
+        rig.tick()
+    }
+    assert(rig.server.staged_ready(), "restart players not ready")
+    let bo = Uuid.name_based("OfflinePlayer:Bo".to_bytes()).ints()
+    let summoned = answer(mut rig, "summon minecraft:oak_boat 0.5 -60 0.5 \{UUID:[I;{bo[0]},{bo[1]},{bo[2]},{bo[3]}],NoGravity:1b\}")
+    assert(summoned.starts_with("Summoned"), "no entity with Bo's UUID: {summoned}")
+    _ = rig.server.take_logs()
+    _ = notices(mut rig)
+    let came = rig.server.adopt_handed(rig.net, handed.players, [], rig.now)
+    rig.server.settle_carried_plugins()
+    rig.settle()
+    var lines = notices(mut rig)
+    var logs = rig.server.take_logs()
+    for _ in 0..20 {
+        rig.tick()
+        lines.extend(notices(mut rig))
+        logs.extend(rig.server.take_logs())
+        if rig.clients[0].closed and rig.clients[1].closed { break }
+    }
+    // The tick after the close takes Ada out.
+    rig.tick()
+    lines.extend(notices(mut rig))
+    logs.extend(rig.server.take_logs())
+    var refused = false
+    for e in logs {
+        if e.message.starts_with("Couldn't place player in world") { refused = true }
+    }
+    let chats = system_chats(logs)
+    let state = "adopted {came}, Bo refused {refused}, closed {rig.clients[0].closed} {rig.clients[1].closed}, callbacks {lines}, chat {chats}"
+    assert(came == 1 and refused, "Ada alone taken over: {state}")
+    assert(rig.clients[0].closed and rig.clients[1].closed, "the prefix didn't close Ada: {state}")
+    for client in rig.clients { assert(rig.net.socket(client.conn) == none, "{client.name}'s socket stayed open: {state}") }
+    for c in chats {
+        assert(not c.contains("joined the game") and not c.ends_with(" arrived"), "a taken-over player was announced: {state}")
+    }
+    assert(lines == [String("join Ada 1"), String("quit Ada 1")], "adopted closing callbacks: {state}")
+    stopped(mut rig)
+}
+
 pub fn main() {
     if let dir = variable("CALCITE_QUIT_TRANSFER_DIR") {
         quit_transfer(dir)
@@ -549,6 +674,15 @@ pub fn main() {
         exercise(dir)
         return
     }
+    if let dir = variable("CALCITE_JOIN_QUIT_QUIET_DIR") {
+        quiet_closing(dir)
+        return
+    }
+    if let dir = variable("CALCITE_JOIN_QUIT_ADOPT_DIR") {
+        // Net.socket and Net.pair are Unix-only.
+        if os() != "windows" { adopted_closing(dir) }
+        return
+    }
     let dir = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "greeter", GREETER, "\"events\"")
     if not published(dir.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "greeter") {
         run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_NATIVE_DIR", dir)
@@ -556,6 +690,13 @@ pub fn main() {
     let courier = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "courier", COURIER, "\"events\", \"world_write\", \"player_admin\", \"persistence\", \"files\"")
     if not published(courier.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "courier") {
         run_child("plugin_join_quit_events", "CALCITE_QUIT_TRANSFER_DIR", courier)
+    }
+    let doorman = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "doorman", DOORMAN, "\"events\", \"persistence\"")
+    if not published(doorman.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "doorman") {
+        let adopted = temp_dir()!
+        copy_dir_all("{doorman}/plugins", "{adopted}/plugins")!
+        run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_QUIET_DIR", doorman)
+        run_child("plugin_join_quit_events", "CALCITE_JOIN_QUIT_ADOPT_DIR", adopted)
     }
     let ranks = fixture_dir("CALCITE_JOIN_QUIT_FIXTURES", "ranks", QUIT_ONLY, "\"events\", \"session_op\", \"virtual\", \"world_write\"")
     if published(ranks.copy(), "CALCITE_BUILD_JOIN_QUIT_FIXTURES", "ranks") { return }

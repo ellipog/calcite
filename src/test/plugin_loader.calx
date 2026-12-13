@@ -39,8 +39,11 @@ import std.bytes.{u64_le}
 import world.inventory.{Inventory}
 import plugin.abi_v1.{FN_INVENTORY_GET, FN_INVENTORY_SET, FN_INVENTORY_SIZE, FN_PLAYER_INVENTORY, HANDLE_INVENTORY}
 import plugin.abi_v1.{HANDLE_WORLD, Location, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid}
-import plugin.abi_v1.{FEATURE_WORLDGEN, REGISTRY_DIMENSION_TYPE, StageInfo}
-import plugin.registries.{PluginRegistries, entry_handle}
+import plugin.abi_v1.{CALL_KIND_TASK, CAP_PROVIDERS, FEATURE_WORLDGEN, HANDLE_PROVIDER, PROVIDER_MODE_REPLACE, PROVIDER_WORLDGEN, REGISTRY_DIMENSION_TYPE, STATUS_CONFLICT, StageInfo}
+import plugin.registries.{entry_handle}
+import plugin.service_host.{LiveInputs, Snapshot}
+import plugin.wasm.{WasmConfig}
+import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import world.chunk.{BlockStates, Chunk}
 import plugin.abi_v1.{CAP_WORLD_WRITE, FN_PLAYER_TELEPORT}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
@@ -58,6 +61,8 @@ import plugin.native_v1.{TABLE_BYTES, TABLE_HEADER_WORDS, TABLE_WORDS, table}
 import plugin.notices.{entries, ops_chat, took, why}
 import plugin.source_compiler.{Request, calx_version, compile, key, point_at_sdk, tree_hash}
 import protocol.ids.{PROTOCOL_VERSION}
+import server.log.{Level}
+import test.support.terrain_registries.{terrain_registries}
 import server.config.{CalciteConfig}
 import server.crash.{culprit_of, frames_in, panic_report, push_plugin_context}
 import server.i18n.{Locale}
@@ -65,7 +70,7 @@ import server.quarantine.{Held, Quarantine, describe_in}
 import std.bytes.{hex}
 import std.c.{CLibrary}
 import std.env.{os, script, variable}
-import std.fs.{FsError, copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{FsError, append_text, copy, copy_dir_all, current_dir, is_dir, is_file, list, make_dir_all, make_link, read, read_text, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.hash.{sha256}
 import std.panic.{Context, Panic, context, pop_context}
 import std.path.{join, parent_dir}
@@ -2342,46 +2347,337 @@ fn native_aliases(scratch: String, demo: String) {
     check(stopped.len() == 1 and has_log(stopped, "primary", "bye"), "only primary unloads, once")
 }
 
-fn native_worldgen(calx: String, root: String, scratch: String) {
-    let dir = join(scratch.copy(), "generation")
-    copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
-    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.terrain]\ngrant = [\"providers\"]\n"))!
-    source_plugin(join(dir.copy(), "terrain"), "terrain", "1.0.0", "", String(#"
+fn empty_worldgen(scratch: String) {
+    var box = HostBox.new("terrain", 1u64 << CAP_PROVIDERS, FEATURES_ALL)
+    let state = box.attach(Bindings.empty(none))
+    let ctx = box.begin_load()
+    var api = box.wasm_host()
+    var claim = AbiHandle { raw: 0 }
+    check(api.provider_claim(ctx, PROVIDER_WORLDGEN, "*", PROVIDER_MODE_REPLACE, -1, mut claim) == STATUS_OK, "wildcard claim")
+    check(api.provider_claim(ctx, PROVIDER_WORLDGEN, "", PROVIDER_MODE_REPLACE, 0, mut claim) == STATUS_CONFLICT, "empty target aliases wildcard")
+    check(collect_effects(state, false).load == none, "failed load rolls back claims")
+    box.end()
+
+    let dir = join(scratch.copy(), "no_generation")
+    make_dir_all(dir.copy())!
+    let settings = Settings { dir: dir.copy() }
+    var plain = PluginHost.start(settings.copy(), [])
+    check(not plain.take_notices().contains(Notice.InvalidWorldgenOverride), "no claims or pins")
+    write_text(join(dir.copy(), "overrides.toml"), "[worldgen]\n\"example:moon\" = \"missing\"\n\"*\" = \"missing\"\n")!
+    var pinned = PluginHost.start(settings.copy(), [])
+    var warnings = 0
+    for n in pinned.take_notices() { if n == Notice.InvalidWorldgenOverride { warnings += 1 } }
+    check(warnings == 1 and pinned.worldgen_provider(StageInfo {}) == none, "missing providers warn once, even without claims")
+}
+
+fn terrain_world(index: u32) -> u64 {
+    return AbiHandle.make(HANDLE_WORLD, index, 1).raw
+}
+
+fn terrain_host(settings: Settings) -> PluginHost {
+    var host = PluginHost.boot(settings.copy(), [], some(terrain_registries()))
+    let expected: List<String> = if settings.wasm == none { ["terrain", "alpine"] } else { ["terrain"] }
+    if host.load_order != expected { panic("worldgen dependency order: {host.take_notices()}") }
+    check(host.worldgen_provider(StageInfo { world: terrain_world(0) }) == none, "no wildcard before the directory exists")
+    var tape = LiveInputs {}
+    let player = AbiHandle.make(HANDLE_PLAYER, 0, 1).raw
+    host.publish_services(Snapshot {
+        players: [(player, ProfileId.new(0, 7), 0)],
+        worlds: [(terrain_world(0), "minecraft:overworld"), (terrain_world(1), "example:moon"), (terrain_world(2), "minecraft:the_end")],
+    }, mut tape)
+    return host
+}
+
+fn sdk_terrain(host: mut PluginHost, states: BlockStates, info: StageInfo) {
+    var end = info
+    end.world = terrain_world(2)
+    end.dimension = entry_handle(REGISTRY_DIMENSION_TYPE, 2).raw
+    let exact = host.worldgen_provider(info)!
+    let wildcard = host.worldgen_provider(end)!
+    check(exact.index() == wildcard.index() and exact.raw != wildcard.raw, "distinct SDK targets")
+    var chunk = Chunk.new(states, -32, 2, 0)
+    check(host.worldgen_stage(some(exact), end, states, mut chunk) == STATUS_STALE_HANDLE, "same plugin, wrong target")
+    check(host.worldgen_stage(some(wildcard), info, states, mut chunk) == STATUS_STALE_HANDLE, "explicit replaces own wildcard")
+    check(host.worldgen_stage(some(AbiHandle.make(HANDLE_PROVIDER, 0, 1)), info, states, mut chunk) == STATUS_STALE_HANDLE, "permission handle is not terrain")
+    check(host.worldgen_stage(some(wildcard), end, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 3, "SDK wildcard handler")
+    chunk = Chunk.new(states, -32, 2, 0)
+    check(host.worldgen_stage(some(exact), info, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 1 and chunk.block(0, -16, 0) == 1, "SDK exact handler commits both sections")
+}
+
+fn wasm_terrain(calx: String, dir: String, scratch: String, states: BlockStates, info: StageInfo) {
+    if which("wasm-ld") == none { return }
+    let plugins = join(scratch.copy(), "wasm_terrain")
+    make_dir_all(plugins.copy())!
+    let source = join(dir.copy(), "terrain")
+    let built = run(calx.copy(), ["build", "--target", "wasm32", "terrain.calx", "-o", join(plugins.copy(), "terrain.wasm")], source.copy())
+    check(built.status.success(), "Wasm terrain build: {built.text()}{built.error_text()}")
+    copy(join(source, "plugin.toml"), join(plugins.copy(), "terrain.toml"))!
+    copy(join(dir.copy(), "capabilities.toml"), join(plugins.copy(), "capabilities.toml"))!
+    var notes = List<String>()
+    let cached = if let pin = pin_for(this_target()) { pin.cached("cache") } else { none }
+    let library = match locate(cached, variable("CI") != none, "cache", mut notes) {
+        ok(path) => path,
+        err(e) => {
+            if variable("CI") != none { panic("Wasmtime: {e}") }
+            println("no Wasmtime, skipping terrain dispatch")
+            return
+        },
+    }
+    var host = terrain_host(Settings { dir: plugins, features: 1 | (1u64 << FEATURE_WORLDGEN), wasm: some(WasmConfig { library: some(library) }) })
+    sdk_terrain(mut host, states, info)
+    host.shutdown()
+}
+
+const FAIL_UNLOAD: str = #"
+@export_c("calcite_v1_on_unload")
+fn unload(_ctx: u64) -> i32 {
+    panic("unload failed")
+}
+"#
+
+fn resume_worldgen(settings: Settings, scratch: String, states: BlockStates, info: StageInfo) {
+    append_text(join(settings.dir.copy(), "alpine/alpine.calx"), String(FAIL_UNLOAD))!
+    write_text(join(settings.dir.copy(), "overrides.toml"), "[worldgen]\n\"minecraft:overworld\" = \"alpine\"\n")!
+    var restart = settings.copy()
+    restart.cache = join(scratch.copy(), "restart_cache")
+    var host = terrain_host(restart)
+    let pinned = host.worldgen_provider(info)!
+    let conflicts = host.worldgen_conflicts.copy()
+    check(pinned.index() == 1 and not conflicts.is_empty(), "pinned winner before restart")
+    _ = host.take_notices()
+    var chunk = Chunk.new(states, -32, 2, 0)
+    for disabled in [false, true] {
+        host.prepare_unload()
+        host.resume_services()
+        let notices = host.take_notices()
+        check(notices.len() == (if disabled { 2 } else { 1 }), "one unload fault per handoff: {notices}")
+        let Notice.Faulted(f) = notices[0] else panic("missing unload fault")
+        check(f.plugin == "alpine" and f.handler == "on_unload" and f.disabled == disabled, "second unload panic trips the guard")
+        if not disabled {
+            check(host.plugins[1].enabled and host.worldgen_conflicts == conflicts, "keep live claims on resume")
+            check(host.worldgen_stage(some(pinned), info, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 2, "pin survives a non-disabling fault")
+        } else {
+            check(notices[1] == Notice.InvalidWorldgenOverride and host.worldgen_conflicts.is_empty(), "warn about the lost pin and clear conflicts")
+        }
+    }
+    check(not host.plugins[1].enabled and host.plugins[0].enabled and host.bindings.permissions == some(0), "disable only the failed plugin")
+    chunk = Chunk.new(states, -32, 2, 0)
+    let before = host.plugins[0].guard.calls
+    check(host.worldgen_stage(some(pinned), info, states, mut chunk) == STATUS_STALE_HANDLE, "reject the old pin without retry")
+    let next = host.worldgen_provider(info)!
+    check(next.index() == 0 and host.worldgen_stage(some(next), info, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 1, "dispatch the survivor immediately")
+    check(host.plugins[0].guard.calls == before + 1, "only one stage ran")
+    host.shutdown()
+    check(host.worldgen_provider(info) == none and host.take_notices().is_empty(), "shutdown skips the disabled plugin")
+}
+
+fn competing_worldgen_host(settings: own Settings, info: StageInfo) -> PluginHost {
+    var host = PluginHost.boot(settings, [], some(terrain_registries()))
+    var tape = LiveInputs {}
+    let player = AbiHandle.make(HANDLE_PLAYER, 0, 1).raw
+    host.publish_services(Snapshot {
+        players: [(player, ProfileId.new(0, 7), 0)],
+        worlds: [(info.world, "minecraft:overworld")],
+    }, mut tape)
+    let initial = Notice.WorldgenConflict("minecraft:overworld", "first", ["second", "third"])
+    check(host.take_notices().contains(initial) and host.bindings.permissions == some(0), "first owns both providers")
+    return host
+}
+
+fn nested_worldgen_faults(settings: Settings, scratch: String, info: StageInfo) {
+    var nested = settings.copy()
+    nested.cache = join(scratch.copy(), "nested_cache")
+    nested.budgets.tick_ms = 5000
+    var host = competing_worldgen_host(nested, info)
+    let out = host.call(1, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, AbiHandle.make(HANDLE_PLAYER, 0, 1).raw, [])
+    check(out.fault!.disabled and host.bindings.permissions == none, "caller and permission provider trip together")
+    check(not host.plugins[0].enabled and not host.plugins[1].enabled and host.worldgen_provider(info)!.index() == 2, "only the third provider survives the call")
+    let notices = host.take_notices()
+    check(host.worldgen_conflicts.is_empty() and notices.len() == 2, "only the two faults, no interim conflict: {notices}")
+    let Notice.Faulted(provider) = notices[0] else panic("missing permission fault")
+    let Notice.Faulted(caller) = notices[1] else panic("missing caller fault")
+    check(provider.plugin == "first" and provider.handler == "permissions.check" and provider.disabled, "nested permission fault")
+    check(caller.plugin == "second" and caller.handler == "check" and caller.disabled, "outer task fault")
+    host.shutdown()
+}
+
+fn multiple_worldgen_faults(settings: Settings, scratch: String, info: StageInfo) {
+    var restart = settings.copy()
+    restart.dir = join(scratch.copy(), "multiple_generation")
+    restart.cache = join(scratch.copy(), "multiple_cache")
+    restart.fault_limit = 1
+    restart.trusted_source = []
+    copy_dir_all(join(settings.dir.copy(), "sdk"), join(restart.dir.copy(), "sdk"))!
+    for id in ["first", "second", "third"] {
+        restart.trusted_source.push(String(id))
+        append_text(join(restart.dir.copy(), "capabilities.toml"), "[plugins.{id}]\ngrant = [\"providers\"]\n")!
+        let code = #"
 import calcite.abi
+import calcite.{CALL_KIND_TASK, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, PROVIDER_WORLDGEN}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var claim = 0u64
-    return abi.provider_claim(ctx, 0, "*", 1, 0, mut claim)
+    if abi.provider_claim(ctx, PROVIDER_WORLDGEN, "minecraft:overworld", PROVIDER_MODE_REPLACE, 0, mut claim) != 0 { return -1 }
+    return abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, _input_len: u32) -> i32 {
+    if kind == CALL_KIND_TASK { _ = abi.permission_check(ctx, target, "minecraft.command.give") }
+    return -1
+}
+"#
+        let unload = if id == "third" { "" } else { FAIL_UNLOAD }
+        source_plugin(join(restart.dir.copy(), String(id)), id, "1.0.0", "", "{code}{unload}", providers: true)
+    }
+    nested_worldgen_faults(restart, scratch, info)
+    var host = competing_worldgen_host(restart, info)
+    host.prepare_unload()
+    check(host.take_notices().len() == 2, "two unload faults")
+    host.resume_services()
+    check(not host.plugins[0].enabled and not host.plugins[1].enabled and host.worldgen_provider(info)!.index() == 2, "only the third provider survives")
+    let notices = host.take_notices()
+    check(host.worldgen_conflicts.is_empty() and notices.is_empty(), "no interim conflict on resume: {notices}")
+    host.shutdown()
+}
+
+fn native_worldgen(calx: String, root: String, scratch: String) {
+    let dir = join(scratch.copy(), "generation")
+    copy_dir_all(join(root.copy(), "plugins/sdk"), join(dir.copy(), "sdk"))!
+    write_text(join(dir.copy(), "capabilities.toml"), String("[plugins.terrain]\ngrant = [\"providers\"]\n[plugins.alpine]\ngrant = [\"providers\"]\n"))!
+    source_plugin(join(dir.copy(), "terrain"), "terrain", "1.0.0", "", String(#"
+import calcite.{AbiError, RegionCtx, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+
+@plugin(id: "terrain")
+pub struct Terrain {
+    other: Other
+    overworld: Overworld
+    vote: Vote
+}
+
+@override("worldgen", replace: true, priority: 1)
+pub fn other(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    var section = try ctx.worldgen_section_read(-2)
+    section.states[0] = 3
+    try ctx.worldgen_section_write(-2, section)
+    return []
+}
+
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn overworld(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    for y in -2..0 {
+        var section = try ctx.worldgen_section_read(y)
+        section.states[0] = 1
+        try ctx.worldgen_section_write(y, section)
+    }
+    let stage = try ctx.worldgen_stage()
+    if stage.chunk_x == 0 { fail AbiError { code: -1 } }
+    return []
+}
+
+@override("permissions", replace: true)
+pub fn vote(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    fail AbiError { code: -1 }
+}
+"#), providers: true)
+    source_plugin(join(dir.copy(), "alpine"), "alpine", "1.0.0", "[dependencies]\nterrain = \"^1.0\"\n", String(#"
+import calcite.abi
+import calcite.{CALL_KIND_TASK}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    if abi.provider_claim(ctx, 0, "bad ID", 1, 0, mut claim) != -1 { return -1 }
+    if abi.provider_claim(ctx, 0, "minecraft:overworld", 1, 0, mut claim) != 0 { return -1 }
+    if abi.provider_claim(ctx, 0, "minecraft:overworld", 1, 1, mut claim) != -12 { return -1 }
+    return abi.provider_claim(ctx, 0, "example:moon", 1, 10, mut claim)
 }
 
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    if kind == CALL_KIND_TASK { return abi.permission_check(ctx, target, "minecraft.command.give") }
     if kind != 4 or target == 0 or input_len != 4 { return -19 }
     var stage = List<u8>()
     if abi.worldgen_stage(ctx, mut stage) != 40 { return -19 }
     var data = List<u8>()
     for y in -2..0 {
         if abi.worldgen_section_read(ctx, y, mut data) != 16648 or data[0] != 0 { return -19 }
-        data[0] = 1
+        data[0] = 2
         if abi.worldgen_section_write(ctx, y, data) != 0 { return -19 }
     }
     return if stage[16] == 0 { -1 } else { 0 }
 }
 "#), providers: true)
-    var host = PluginHost.start(Settings { dir: dir, calx: calx.copy(), cache: join(scratch.copy(), "terrain_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain"], features: 1 | (1u64 << FEATURE_WORLDGEN) }, [])
-    let claim = host.worldgen_claim(0) ?? panic("worldgen claim failed: {host.take_notices()}")
+    let settings = Settings { dir: dir.copy(), calx: calx.copy(), cache: join(scratch.copy(), "terrain_cache"), reports: join(scratch.copy(), "terrain_reports"), compile_source: true, trusted_source: ["terrain", "alpine"], features: 1 | (1u64 << FEATURE_WORLDGEN), fault_limit: 2 }
     let states = BlockStates.new([1], [1], 1)
-    host.bindings.worlds = 1
-    host.bindings.custom = Shared(PluginRegistries.new([0, 0, 0, 0, 0, 0, 1], states.len()))
-    var info = StageInfo { world: AbiHandle.make(HANDLE_WORLD, 0, 1).raw, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+    var host = terrain_host(settings)
+    var info = StageInfo { world: terrain_world(0), dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, min_y: -32, height: 32 }
+    let claim = host.worldgen_provider(info)!
+    check(claim.index() == 0, "dependency wins priority tie")
+    let conflict = Notice.WorldgenConflict("minecraft:overworld", "terrain", ["alpine"])
+    check(host.worldgen_conflicts.contains(conflict.copy()) and host.worldgen_conflicts.len() == 2, "retain conflicts for joining operators")
+    check(host.take_notices().contains(conflict.copy()), "log conflict at load")
+    for loc in Locale.all() {
+        let warning = ops_chat(conflict.copy(), loc, 60)!
+        check(entries(conflict.copy(), loc, 5, 60)[0].level == Level.Warn and warning.contains("minecraft:overworld") and warning.contains("alpine") and warning.contains("terrain") and warning.contains("plugins/overrides.toml"), "localized conflict warning")
+    }
     var chunk = Chunk.new(states, -32, 2, 0)
     check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_BAD_ARGUMENT and chunk.highest_filled_section() == -1, "rollback both sections on guest failure")
     info.chunk_x = 1
-    check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 1 and chunk.block(0, -16, 0) == 1, "commit both sections together")
+    sdk_terrain(mut host, states, info)
     check(host.bindings.generation == none, "release the generation snapshot")
+    var moon = info
+    moon.world = terrain_world(1)
+    let alpine = host.worldgen_provider(moon)!
+    check(alpine.index() == 1 and host.worldgen_stage(some(claim), moon, states, mut chunk) == STATUS_STALE_HANDLE, "different world, same type, reject losing handle")
+    check(host.worldgen_stage(some(alpine), moon, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 2, "higher priority runs")
+    var end = info
+    end.world = terrain_world(2)
+    end.dimension = entry_handle(REGISTRY_DIMENSION_TYPE, 2).raw
+    for raw in [0u64, terrain_world(3), AbiHandle.make(HANDLE_WORLD, 0, 2).raw] {
+        var missing = info
+        missing.world = raw
+        check(host.worldgen_provider(missing) == none and host.worldgen_stage(some(claim), missing, states, mut chunk) == STATUS_STALE_HANDLE, "unknown world cannot use wildcard")
+    }
+    var invalid = info
+    invalid.dimension = info.world
+    check(host.worldgen_stage(some(claim), invalid, states, mut chunk) == STATUS_BAD_HANDLE, "separate type validation")
+    info.chunk_x = 0
+    chunk = Chunk.new(states, -32, 2, 0)
+    check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_BAD_ARGUMENT and not host.plugins[0].enabled, "second failure disables winner")
+    let promoted = host.worldgen_provider(info)!
+    check(promoted.index() == alpine.index() and promoted.raw != alpine.raw and host.worldgen_conflicts.is_empty(), "promote remaining explicit claim")
+    check(host.worldgen_provider(end) == none and host.worldgen_stage(none, end, states, mut chunk) == STATUS_OK and chunk.highest_filled_section() == -1, "no matching replacement")
     host.shutdown()
     check(host.worldgen_stage(some(claim), info, states, mut chunk) == STATUS_STALE_HANDLE, "unloaded provider")
+    write_text(join(dir.copy(), "overrides.toml"), "[worldgen]\n\"minecraft:overworld\" = \"alpine\"\n\"*\" = \"terrain\"\n\"minecraft:the_end\" = \"missing\"\n")!
+    // Native libraries stay mapped after shutdown and cannot be initialized twice.
+    var second = settings.copy()
+    second.cache = join(scratch.copy(), "pinned_cache")
+    second.fault_limit = 1
+    second.budgets.tick_ms = 5000
+    var pinned = terrain_host(second)
+    info.chunk_x = 1
+    let wildcard = pinned.worldgen_provider(moon)!
+    check(wildcard.index() == 0 and pinned.worldgen_provider(end)!.raw == wildcard.raw and pinned.take_notices().contains(Notice.InvalidWorldgenOverride), "override priority and ignore invalid pin")
+    let selected = pinned.worldgen_provider(info)
+    check(pinned.worldgen_stage(selected, info, states, mut chunk) == STATUS_OK and chunk.block(0, -16, 0) == 2, "dispatch pinned provider")
+    let before = pinned.plugins[1].guard.calls
+    let vote = pinned.call(1, "check", SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, AbiHandle.make(HANDLE_PLAYER, 0, 1).raw, [])
+    check(vote.status == some(0) and not pinned.plugins[0].enabled and pinned.bindings.permissions == none, "nested permission fault disables dual provider")
+    check(pinned.plugins[1].guard.calls == before + 1 and pinned.worldgen_conflicts.is_empty(), "no retry or stale conflict")
+    check(not pinned.take_notices().contains(Notice.InvalidWorldgenOverride), "no duplicate pin warning")
+    chunk = Chunk.new(states, -32, 2, 0)
+    check(pinned.worldgen_stage(some(wildcard), moon, states, mut chunk) == STATUS_STALE_HANDLE, "disabled wildcard")
+    let next = pinned.worldgen_provider(moon)!
+    check(next.raw == alpine.raw and pinned.worldgen_stage(some(next), moon, states, mut chunk) == STATUS_OK and chunk.block(0, -32, 0) == 2, "promote after nested vote")
+    pinned.shutdown()
+    check(pinned.worldgen_provider(info) == none and pinned.worldgen_conflicts.is_empty(), "shutdown clears providers and operator warnings")
+    resume_worldgen(settings, scratch, states, info)
+    multiple_worldgen_faults(settings, scratch, info)
+    wasm_terrain(calx, dir, scratch, states, info)
 }
 
 fn end_to_end(calx: String, root: String, scratch: String) -> String {
@@ -2693,6 +2989,7 @@ pub fn main() {
     var empty = PluginHost.start(Settings { dir: join(scratch.copy(), "empty") }, [])
     check(empty.load_order.is_empty() and memory() == (0usize, 0usize), "no plugins require no heaps")
     empty.shutdown()
+    empty_worldgen(scratch)
     attribution()
     short_descriptor()
     core_host()
