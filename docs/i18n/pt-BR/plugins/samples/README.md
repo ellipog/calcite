@@ -1,11 +1,11 @@
 ---
 title: Addons de exemplo
-description: Cinco plugins pequenos escritos em um Calx imaginado, usados para projetar a linguagem e a API de host e, mais tarde, para testar o host de plugins.
+description: Cinco plugins pequenos usados para projetar o Calx e a API de host. O Homes foi portado para o SDK de plugins (API 1.0) e compila; os outros quatro são rascunhos em um Calx imaginado.
 ---
 
 # Addons de exemplo
 
-Estes cinco plugins foram escritos antes de tudo, em uma sintaxe imaginada de Calx, quando nem a linguagem nem a API de host existiam (`P0.1`). Escrever os exemplos mostrou o que as duas precisam ter. Na Fase 7 eles são portados para a sintaxe real e viram o teste de aceitação do host de plugins (G7.1), e na Fase 9 viram tutoriais.
+Estes cinco plugins foram escritos antes de tudo, em uma sintaxe imaginada de Calx, quando nem a linguagem nem a API de host existiam (`P0.1`). Escrever os exemplos mostrou o que as duas precisam ter. O Homes já foi portado para o SDK de plugins (API 1.0): compila como biblioteca nativa ou como WebAssembly, e os testes do Calcite rodam as duas versões em um servidor de teste. Os outros quatro ainda são rascunhos. A Fase 7 também os porta, e os cinco fazem parte do critério de aceitação do host de plugins (G7.1), que ainda não foi cumprido. Na Fase 9 eles viram tutoriais.
 
 | Addon | O que testa | Arquivo |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ Estes cinco plugins foram escritos antes de tudo, em uma sintaxe imaginada de Ca
 | TPA (teletransporte entre regiões) | Mensagens entre instâncias de região, passagem de um jogador para outra região | [`tpa/tpa.calx`](tpa/tpa.calx) |
 | Supply drop (evento temporizado no mundo) | Agendador, a instância global, broadcast para todas as regiões | [`supplydrop/supplydrop.calx`](supplydrop/supplydrop.calx) |
 
-Nada disso compila ainda. A sintaxe é um rascunho para a `CALX_SPEC.md` v0 definir, e as chamadas são um rascunho para o esboço da API de host ([`../api/HOST_API.md`](../api/HOST_API.md)).
+O Homes compila com o SDK, com o manifesto em [`homes/homes.toml`](homes/homes.toml) e o pacote em [`homes/calx.toml`](homes/calx.toml). Os outros quatro não compilam: a sintaxe deles é um rascunho para a `CALX_SPEC.md` v0 definir, e as chamadas são um rascunho para o esboço da API de host ([`../api/HOST_API.md`](../api/HOST_API.md)). O resto desta página trata dos rascunhos e do que escrevê-los mostrou.
 
 ## Como um plugin é organizado {#how-a-plugin-is-laid-out}
 

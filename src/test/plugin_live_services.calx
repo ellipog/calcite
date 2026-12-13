@@ -11,9 +11,10 @@ import java.uuid.{Uuid}
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
 import pack.repository.{Setup}
-import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, SCOPE_REGION}
+import plugin.abi_v1.{EVENT_PLAYER_JOIN, HANDLE_PLAYER, AbiHandle, PlayerInfo, SCOPE_REGION}
 import plugin.async_io.{Completion, MemoryTape}
 import plugin.bundle.{native_ext}
+import plugin.host.{OnlinePlayer}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.service_host.{Snapshot}
@@ -426,8 +427,9 @@ fn ping_global(ctx: GlobalCtx, m: Ping) ! AbiError {
 
 // No event subscriptions. Both the directory and delivery of effects must be independent of them.
 const TIMERS: str = #"
-import calcite.{CALL_KIND_MESSAGE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, Player, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER}
+import calcite.{CALL_KIND_MESSAGE, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SAVED, LOG_LEVEL_INFO, MESSAGE_TARGET_PLAYER, Player, RegionCtx, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task}
 import calcite.kit.{to_bytes}
+import std.bytes
 import std.nbt.{Tag}
 
 @export_c("calcite_v1_on_load")
@@ -458,11 +460,27 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
             if ctx.server_tick()! == 4002 {
                 ctx.message_send(MESSAGE_TARGET_PLAYER, p.player, 2, [], 0)!
                 _ = ctx.task_schedule(TASK_OWNER_PLAYER, p.player, 1, 0, 3, [])!
+                // The global callback runs after both player tasks are queued for this tick.
+                var handles = List<u8>()
+                for period in [0u32, 1] {
+                    let task = ctx.task_schedule(TASK_OWNER_PLAYER, p.player, 1, period, 5, [])!
+                    bytes.put_u64_le(mut handles, task.raw)
+                }
+                _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 0, 4, handles)!
             }
         }
         return 0
     }
+    if target == 4 {
+        let ctx = GlobalCtx { token: token }
+        let handles = ctx.invocation_input()!
+        ctx.task_cancel(Task { raw: bytes.u64_le(handles, 0) })!
+        ctx.task_cancel(Task { raw: bytes.u64_le(handles, 8) })!
+        ctx.log(LOG_LEVEL_INFO, "cancelled queued tasks")!
+        return 0
+    }
     let ctx = RegionCtx { token: token }
+    if target == 5 { ctx.log(LOG_LEVEL_INFO, "cancelled task ran")!; return 0 }
     let player = Player { raw: ctx.server_players()![0].player }
     _ = ctx.player_abilities(player)!
     let text = if kind == CALL_KIND_MESSAGE { "message" } else { "timer" }
@@ -687,7 +705,7 @@ fn carry(base: own Settings, dir: String, mode: String) {
     let Received.Handed(handed) = from_blob(bytes) else panic("the handoff didn't read")
     settings.carried = plugins_carried(handed)!
     assert(settings.carried != none, "nothing carried")
-    if mode == "carry-config" or mode == "carry-disconnect" or mode == "carry-quit" {
+    if mode == "carry-config" or mode == "carry-disconnect" or mode == "carry-quit" or mode == "carry-refreeze" {
         settings.probation = true
         if let c = mut settings.carried {
             let owner = Follows.Player(handed.players[0].profile.id)
@@ -697,6 +715,38 @@ fn carry(base: own Settings, dir: String, mode: String) {
             var scheduler = Scheduler.restore(c.tasks!)!
             assert(scheduler.schedule("carry", owner, c.elapsed, 1, 1, 9, [42]).0 == 0)
             c.tasks = scheduler.snapshot()
+        }
+        if mode == "carry-refreeze" {
+            // Freeze again between phases on the first released tick. Older firings precede
+            // the new repeat, whose next period belongs only in the scheduler.
+            var child = PluginHost.start(settings, [])
+            var tape = MemoryTape.recording()
+            let id = handed.players[0].profile.id
+            let handle = AbiHandle.make(HANDLE_PLAYER, 1, 1).raw
+            let world = Snapshot { players: [(handle, id, 0)] }
+            child.bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: handle }, name: handed.players[0].profile.name.copy() }]))
+            child.settle_carried([id])
+            child.start_service_tick(91, 5001, 91)
+            child.publish_services(world, mut tape)
+            child.release_services()
+            assert(child.cut_io(mut tape).is_empty())
+            child.global_services(91, 5001, 91, world)
+            child.prepare_unload()
+            let saved = child.carry_services()!
+            assert(saved.elapsed == 1 and saved.due.len() == 3)
+            assert(saved.due[0].callback == 7 and saved.due[1].callback == 8 and saved.due[2].callback == 9 and saved.due[2].captures == [42u8])
+            let next = Scheduler.restore(saved.tasks!)!
+            assert(not next.ready(1).contains((saved.due[2].id, false)) and next.ready(2).contains((saved.due[2].id, false)))
+            assert(child.carry_services()!.encode() == saved.encode())
+            child.resume_services()
+            child.world_services(world)
+            var fired = List<String>()
+            for line in lines(mut child) {
+                assert(not line.contains(" failed at "), line)
+                if line.starts_with("carry: deferred") or line.starts_with("carry: repeat") { fired.push(line.copy()) }
+            }
+            assert(fired == [String("carry: deferred 7 kept 1"), "carry: deferred 8 kept 1", "carry: repeat [42] kept 1"], "{fired}")
+            return
         }
         if mode == "carry-quit" {
             // Closing inside placement skips the first ordinary play snapshot. Only
@@ -837,6 +887,7 @@ fn pending(base: own Settings, dir: String, mode: String) {
         old.prepare_unload()
         let saved = old.carry_services()!
         assert(saved.due.len() == 1 and saved.streams.len() == 2 and saved.global_io == 1)
+        assert(saved.due[0].callback == 3 and saved.tasks!.tasks.len() == 1 and saved.tasks!.tasks[0].1.follows == Follows.Global)
         assert(old.carry_services()!.encode() == saved.encode())
         for _ in 0..5000 {
             if read(file.copy())! == [65u8] { break }
@@ -1460,6 +1511,7 @@ fn exercise(dir: String) {
         let logs = lines(mut session)
         if hot {
             assert(logs.contains("timers: reopened") == reopen, "hot restart: {logs}")
+            assert(logs.contains("timers: cancelled queued tasks") and not logs.contains("timers: cancelled task ran"), "queued cancellation: {logs}")
         } else if flush {
             assert(logs.contains("live: hello visits 1 session 1"), "save-all: {logs}")
             assert(logs.contains("live: parcel 2"), "ordinary mail reaches a player who stays online: {logs}")
@@ -1569,6 +1621,7 @@ pub fn main() {
         modes.push("carry-old")
         modes.push("carry-new")
         modes.push("carry-config")
+        modes.push("carry-refreeze")
         modes.push("carry-disconnect")
         modes.push("carry-quit")
         modes.push("command-carry-old")

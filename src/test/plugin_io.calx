@@ -9,8 +9,8 @@ module test.plugin_io
 import plugin.abi_v1.{
     CAPS_GRANTED, CAP_FILES, CAP_SQLITE, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_LIST, FILE_OP_READ, FILE_OP_WRITE,
     FN_ASYNC_FILE, FN_ASYNC_SQL, SCOPE_GLOBAL, SCOPE_REGION, SOCKET_KIND_TCP, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET, STATUS_BAD_ARGUMENT,
-    STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, AbiHandle, CtxToken,
-    check_call,
+    STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_PENDING, STATUS_STALE_HANDLE, TASK_OWNER_GLOBAL, AbiHandle,
+    CtxToken, check_call,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, MAX_BYTES, MAX_IN_FLIGHT, MemoryTape, host_port, http_result, read_request, sandboxed}
 import plugin.service_host.{ServiceHost, World}
@@ -1212,10 +1212,46 @@ fn probation_sends(dir: String) {
     }
 }
 
+// The task clock across a hot restart's probation (CAL-1686 with #203): nothing is due while the
+// work is held, whatever the server's tick count. A task the load scheduled counts from the
+// release, and one scheduled after it fires its delay later, repeating on the same clock.
+fn task_clock(dir: String) {
+    let root = path.join(dir.copy(), "task-clock")
+    var host = ServiceHost.new(root.copy(), root.copy(), 1, false, OneWorld {})
+    host.inherit_work(0, [], true)
+    let plugin = String("clock")
+    _ = host.add_plugin(plugin.copy(), path.join(root.copy(), plugin.copy()), CAPS_GRANTED)
+    let load = host.begin(plugin.copy(), SCOPE_GLOBAL, none, true, [])
+    var task = AbiHandle { raw: 0 }
+    same(host.task_schedule(load, TASK_OWNER_GLOBAL, 0, 2, 0, 1, [1], mut task), STATUS_OK, "a task the load schedules")
+    _ = host.end(load)
+    _ = host.barrier(Nowhere {})
+    for tick in 4000i64..4010 {
+        check(host.tick(tick, 0).is_empty(), String("nothing is due in probation"))
+    }
+    host.start_tick(4010, 4010, 0)
+    host.release_work()
+    check(host.tick(4010, 0).is_empty(), String("the released tick is task tick 1"))
+    let early = host.tick(4011, 0)
+    check(early.len() == 1 and early[0].callback == 1 and early[0].captures == [1u8], String("the load's task, two task ticks on"))
+    let g = host.begin(plugin.copy(), SCOPE_GLOBAL, none, false, [])
+    same(host.task_schedule(g, TASK_OWNER_GLOBAL, 0, 3, 0, 2, [2], mut task), STATUS_OK, "a one-shot after the release")
+    same(host.task_schedule(g, TASK_OWNER_GLOBAL, 0, 1, 2, 3, [3], mut task), STATUS_OK, "a repeat after the release")
+    _ = host.end(g)
+    _ = host.barrier(Nowhere {})
+    var fired = List<(i64, u32)>()
+    for tick in 4012i64..4019 {
+        for f in host.tick(tick, 0) { fired.push((tick, f.callback)) }
+    }
+    check(fired == [(4012i64, 3u32), (4014, 2), (4014, 3), (4016, 3), (4018, 3)], "on the task clock: {fired}")
+    host.stop()
+}
+
 pub fn main() {
     let dir = temp_dir()!
     probation(dir)
     probation_sends(dir)
+    task_clock(dir)
     guarded_requests(dir)
     confined_sql(dir)
     canceled_results(dir)
