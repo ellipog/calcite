@@ -28,6 +28,7 @@
 module plugin.bundle
 
 import plugin.cache.{cache_directory, remove_cache_tree}
+import plugin.escape.{escaped}
 import std.bytes.{hex}
 import std.env.{arch, os}
 import std.fs.{Kind as FileKind, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, read, read_part, read_text, rename, write}
@@ -35,7 +36,7 @@ import std.hash.{sha256}
 import std.panic.{isolate, isolate_owned}
 import std.path.{file_name, join, parent_dir}
 import std.uuid.{Uuid}
-import std.zip.{Zip}
+import std.zip.{Entry, Zip}
 
 /// The manifest's name, in a bundle and in a source plugin's folder.
 pub const MANIFEST: str = "plugin.toml"
@@ -218,7 +219,9 @@ fn open_archive(bytes: own List<u8>) -> (Zip?, String) {
     }
 }
 
-fn read_entry(zip: Zip, name: String) -> List<u8> ! String {
+/// What the entry at `name` in `zip` holds, inflated and checked against its CRC-32, or why it
+/// can't be read, with the names in the reason escaped. A panic in the reader is a failure too.
+pub fn read_entry(zip: Zip, name: String) -> List<u8> ! String {
     let (data, reason) = match isolate(|| {
         match zip.read_named(name.copy()) {
             ok(b) => (some(b), String()),
@@ -226,85 +229,84 @@ fn read_entry(zip: Zip, name: String) -> List<u8> ! String {
         }
     }) {
         ok(result) => result,
-        err(_) => fail "invalid zip entry: {name}",
+        err(_) => fail "invalid zip entry: {escaped(name)}",
     }
-    let bytes = data else fail reason
+    let bytes = data else fail escaped(reason)
     return bytes
 }
 
 // Zip.read bounds inflation by the central directory size and checks the exact result.
 // Validate the whole directory before even reading plugin.toml. A named read would
-// otherwise resolve every duplicate to the last entry, charging the wrong size.
-fn checked_zip(path: String, bytes: own List<u8>, limit: u64) -> Zip ! ReadError {
+// otherwise resolve every duplicate to the last entry, charging the wrong size. Gives the archive
+// and its entries, copied out of it once.
+fn checked_zip(path: String, bytes: own List<u8>, limit: u64) -> (Zip, List<Entry>) ! ReadError {
     let (archive, reason) = match isolate_owned(bytes, open_archive) {
         ok(result) => result,
         err(_) => fail ReadError.Failed("{path}: invalid zip archive"),
     }
-    let zip = archive else fail ReadError.Failed("{path}: not a zip archive: {reason}")
+    let zip = archive else fail ReadError.Failed("{path}: not a zip archive: {escaped(reason)}")
+    let entries = zip.entries()
     var left = limit
-    for (i, e) in zip.entries().enumerate() {
+    for (i, e) in entries.enumerate() {
         if zip.find(e.name.copy()) != some(i) {
-            fail ReadError.DuplicateEntry(path.copy(), e.name.copy())
+            fail ReadError.DuplicateEntry(path.copy(), escaped(e.name.copy()))
         }
         let max = if e.name == MANIFEST { MANIFEST_MAX } else { ENTRY_MAX }
         let size = u64(e.size)
         if size > max {
-            fail ReadError.TooLarge("{path}/{e.name}", max)
+            fail ReadError.TooLarge("{path}/{escaped(e.name.copy())}", max)
         }
         if size > left {
             fail ReadError.TooLarge(path.copy(), limit)
         }
         left -= size
     }
-    return zip
+    return (zip, entries)
 }
 
 /// The bundle in `bytes`, from `path`: its manifest, native libraries and optional parts.
 pub fn read_bundle_bytes(path: String, bytes: own List<u8>, budget: u64 = BUNDLE_MAX) -> Artifact ! ReadError {
-    let (a, _) = try read_from_memory(path, bytes, budget, false)
+    let (a, _, _) = try open_bundle(path, bytes, budget, 0)
     return a
 }
 
-/// Like `read_bundle_bytes`, and also the bytes of each build, `plugin.wasm` and every native
-/// library, by archive path. For uploads held in memory, which are never written out to read
-/// their parts. The bundle's size limits bound what it holds.
-pub fn read_bundle_and_builds(path: String, bytes: own List<u8>, budget: u64 = BUNDLE_MAX) -> (Artifact, Map<String, List<u8>>) ! ReadError {
-    let (a, builds) = try read_from_memory(path, bytes, budget, true)
-    return (a, builds)
+/// For the plugin directory: the bundle in `bytes` as `read_bundle_bytes` reads it, refused for
+/// the same things, with the archive and its entries, in the central directory's order, kept for
+/// the directory's own checks. `manifest_max` is the longest plugin.toml it reads, in bytes.
+pub fn open_upload(path: String, bytes: own List<u8>, budget: u64, manifest_max: u64) -> (Artifact, Zip, List<Entry>) ! ReadError {
+    let (a, zip, entries) = try open_bundle(path, bytes, budget, manifest_max)
+    return (a, zip, entries)
 }
 
-fn read_from_memory(path: String, bytes: own List<u8>, budget: u64, builds: bool) -> (Artifact, Map<String, List<u8>>) ! ReadError {
+// `manifest_max` above 0 lowers the plugin.toml limit below MANIFEST_MAX, before plugin.toml is read.
+fn open_bundle(path: String, bytes: own List<u8>, budget: u64, manifest_max: u64) -> (Artifact, Zip, List<Entry>) ! ReadError {
     let limit = budget.min(BUNDLE_MAX)
     if u64(bytes.len()) > limit {
         fail ReadError.TooLarge(path.copy(), limit)
     }
     let hash = hex(sha256(bytes))
-    let zip = try checked_zip(path, bytes, limit)
-    let a = match inspect(path, zip, hash) {
+    let (zip, entries) = try checked_zip(path, bytes, limit)
+    if manifest_max > 0 {
+        for e in entries {
+            if e.name == MANIFEST and u64(e.size) > manifest_max {
+                fail ReadError.TooLarge("{path}/{MANIFEST}", manifest_max)
+            }
+        }
+    }
+    let a = match inspect(path, zip, entries, hash) {
         ok(a) => a,
         err(e) => fail ReadError.Failed(e),
     }
-    var out = Map<String, List<u8>>()
-    if not builds {
-        return (a, out)
-    }
-    for entry in a.build_entries {
-        let b = match read_entry(zip, entry.copy()) {
-            ok(b) => b,
-            err(e) => fail ReadError.Failed("{path}: {e}"),
-        }
-        out.insert(entry.copy(), b)
-    }
-    return (a, out)
+    return (a, zip, entries)
 }
 
-fn inspect(path: String, zip: Zip, hash: own String) -> Artifact ! String {
+fn inspect(path: String, zip: Zip, entries: List<Entry>, hash: own String) -> Artifact ! String {
     var a = Artifact { kind: Kind.Bundle, path: path.copy(), hash: hash }
     let want = "native/{target()}.{native_ext()}"
-    for e in zip.entries() {
+    for e in entries {
         let name = e.name.copy()
         if not safe_entry(name.copy()) {
-            fail "{path}: the entry `{name}` would land outside the plugin"
+            fail "{path}: the entry `{escaped(name)}` would land outside the plugin"
         }
         if e.is_dir() {
             continue
@@ -322,7 +324,7 @@ fn inspect(path: String, zip: Zip, hash: own String) -> Artifact ! String {
         } else if name.starts_with("native/") {
             let file = name[7..].copy()
             if file.contains("/") or not is_native_name(file.copy()) {
-                fail "{path}: `{name}` isn't a native library named for a system, such as native/linux-x64.so"
+                fail "{path}: `{escaped(name)}` isn't a native library named for a system, such as native/linux-x64.so"
             }
             a.targets.push(stem_plain(file))
             a.build_entries.push(name.copy())
@@ -392,7 +394,7 @@ fn reopen(a: Artifact, limit: u64) -> Zip ! ExtractError {
         fail ExtractError.Changed
     }
     return match checked_zip(a.path, bytes, limit.min(BUNDLE_MAX)) {
-        ok(z) => z,
+        ok((z, _)) => z,
         err(ReadError.Failed(e)) => fail ExtractError.Failed(e),
         err(_) => fail ExtractError.Changed,
     }
@@ -471,7 +473,7 @@ fn unpack(zip: Zip, path: String, prefix: str, staging: String) ! String {
             continue
         }
         if not safe_entry(rel.copy()) {
-            fail "{path}: the entry `{e.name}` would land outside the plugin"
+            fail "{path}: the entry `{escaped(e.name.copy())}` would land outside the plugin"
         }
         if e.is_dir() {
             continue
