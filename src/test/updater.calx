@@ -14,9 +14,9 @@ import server.updater.{
     compare_mc_versions, extract_binary, extract_release, is_hot, library_path, no_prev_library_path,
     parse_manifest, parse_sha256sums, prev_binary_path, prev_library_path, restart_after_wait, restart_way,
     rollback_binary, settle_swap, settle_update, staging_binary_path, staging_library_path, swap_in_release,
-    swap_journal_path, swap_mixed, valid_release_tag,
+    swap_journal_path, swap_mixed, update_undone, update_undone_path, valid_release_tag,
 }
-import server.i18n.{Locale}
+import server.i18n.{Locale, updater_rollback_undone}
 import server.log.{Log}
 import server.plugin_set.{RESTORE_PENDING}
 import java.properties.{Properties}
@@ -423,20 +423,40 @@ pub fn main() {
     check(text_of(lib.copy()), "LIB_V1")
     check_bool(is_file(staging_binary_path(fake_exe.copy())) or is_file(staging_library_path(fake_exe.copy())) or is_file("{lib}.kept"), false, "a failed swap leaves nothing staged")
     check_settled(fake_exe.copy())
+    check_bool(update_undone(fake_exe.copy()), true, "a failed update is marked undone")
     remove_dir_all("{fake_exe}.kept")!
+    remove_file(update_undone_path(fake_exe.copy()))!
 
-    // A swap cut short with the library in and the program not: the next start puts the old pair back
+    // A swap cut short with the library in and the program not: the next start puts the old pair
+    // back. The `.prev` pair is then the build before the one running, so a rollback refuses
+    // and leaves both as they are, rather than go two builds back (CAL-1998).
+    write_text(prev_binary_path(fake_exe.copy()), String("OLD_V0"))!
+    write_text(prev_library_path(fake_exe.copy()), String("LIB_V0"))!
     write_text(lib.copy(), String("LIB_V7"))!
     write_text("{lib}.kept", String("LIB_V1"))!
     write_text(staging_binary_path(fake_exe.copy()), String("NEW_V7"))!
     write_text(swap_journal_path(fake_exe.copy()), String("update replace\n"))!
+    check_bool(update_undone(fake_exe.copy()), false, "marked undone before the undo")
     check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "undone")
     check(text_of(fake_exe.copy()), "OLD_V1")
     check(text_of(lib.copy()), "LIB_V1")
     check_bool(is_file(staging_binary_path(fake_exe.copy())) or is_file("{lib}.kept"), false, "an undone swap leaves nothing staged")
     check_settled(fake_exe.copy())
+    check_bool(update_undone(fake_exe.copy()), true, "an undone update is marked")
+    for _ in 0..2 {
+        match rollback_binary(fake_exe.copy()) {
+            ok(_) => panic("a rollback after an undone update went through"),
+            err(e) => if not e.contains("was undone") { panic("a rollback after an undone update doesn't say why: {e}") },
+        }
+        check(text_of(fake_exe.copy()), "OLD_V1")
+        check(text_of(lib.copy()), "LIB_V1")
+        check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V0")
+        check(text_of(prev_library_path(fake_exe.copy())), "LIB_V0")
+        check_settled(fake_exe.copy())
+    }
 
-    // A swap cut short with both in: the next start keeps what they replaced for rollback
+    // A swap cut short with both in: the next start keeps what they replaced for rollback, and
+    // an update undone before it no longer stops a rollback
     write_text(fake_exe.copy(), String("NEW_V8"))!
     write_text("{fake_exe}.kept", String("OLD_V1"))!
     write_text(lib.copy(), String("LIB_V8"))!
@@ -448,12 +468,13 @@ pub fn main() {
     check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V1")
     check(text_of(prev_library_path(fake_exe.copy())), "LIB_V1")
     check_settled(fake_exe.copy())
+    check_bool(update_undone(fake_exe.copy()), false, "a finished update clears the undone mark")
     _ = rollback_binary(fake_exe.copy())!
     check(text_of(fake_exe.copy()), "OLD_V1")
     check(text_of(lib.copy()), "LIB_V1")
 
     // An undo cut short once the old library was back, with the staged program still there: run
-    // again, it finishes the undo, and the files kept for rollback stay as they were
+    // again, it finishes the undo, and the files kept for rollback stay as they were, marked
     let prev_lib = prev_library_path(fake_exe.copy())
     write_text(prev_binary_path(fake_exe.copy()), String("OLD_V0"))!
     write_text(prev_lib.copy(), String("LIB_V0"))!
@@ -466,11 +487,14 @@ pub fn main() {
     check(text_of(prev_binary_path(fake_exe.copy())), "OLD_V0")
     check(text_of(prev_lib.copy()), "LIB_V0")
     check_settled(fake_exe.copy())
+    check_bool(update_undone(fake_exe.copy()), true, "an undo run again is marked")
 
-    // An undo cut short after the staged program went: the journal says undo, so it isn't taken
-    // for a swap that finished, which would keep the running program as the one to roll back to
+    // An undo cut short after the staged program went, before the mark: the journal says it
+    // undoes an update, so it isn't taken for a swap that finished, which would keep the running
+    // program as the one to roll back to, and the rerun marks it
+    remove_file(update_undone_path(fake_exe.copy()))!
     write_text("{fake_exe}.kept", String("OLD_V1"))!
-    write_text(swap_journal_path(fake_exe.copy()), String("undo replace\n"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("undo-update replace\n"))!
     check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "an undo journal")
     check(text_of(fake_exe.copy()), "OLD_V1")
     check(text_of(lib.copy()), "LIB_V1")
@@ -478,6 +502,26 @@ pub fn main() {
     check(text_of(prev_lib.copy()), "LIB_V0")
     check_bool(is_file("{fake_exe}.kept"), false, "an undo drops the kept program")
     check_settled(fake_exe.copy())
+    check_bool(update_undone(fake_exe.copy()), true, "an update's undo rerun is marked")
+
+    // A rollback's undo, or an undo from a build before the mark, leaves the `.prev` pair
+    // usable: the program running is still the one the last update put in
+    remove_file(update_undone_path(fake_exe.copy()))!
+    write_text("{fake_exe}.kept", String("OLD_V1"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("undo replace\n"))!
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "a rollback's undo journal")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check_settled(fake_exe.copy())
+    check_bool(update_undone(fake_exe.copy()), false, "a rollback's undo isn't marked")
+    write_text(lib.copy(), String("LIB_V0"))!
+    write_text("{lib}.kept", String("LIB_V1"))!
+    write_text(staging_binary_path(fake_exe.copy()), String("OLD_V0"))!
+    write_text(swap_journal_path(fake_exe.copy()), String("rollback replace\n"))!
+    check_bool(settle_swap(fake_exe.copy())! == some(Settled.Undone), true, "a rollback cut short")
+    check(text_of(fake_exe.copy()), "OLD_V1")
+    check(text_of(lib.copy()), "LIB_V1")
+    check_settled(fake_exe.copy())
+    check_bool(update_undone(fake_exe.copy()), false, "a rollback cut short isn't marked")
 
     // A swap that can't tidy up once both are in has still happened: it says why, the journal
     // stays, and a later settle finishes it. Here a folder stands where the library is kept.
@@ -637,6 +681,46 @@ pub fn main() {
     }
     check_bool(mismatch_rejected, true, "rejected bad SHA-256")
 
+    // `/update rollback` after an update was undone says there's no update to roll back and
+    // leaves the program and library as they are, with no restart. A check sent after it shows
+    // the rollback's events are all in (CAL-1998).
+    write_text(update_undone_path(fake_exe.copy()), String("marked"))!
+    updater.send(UpdateMsg.Rollback)
+    updater.send(UpdateMsg.CheckUpdate)
+    let undone_line = updater_rollback_undone(Locale.En)
+    var said_undone = false
+    var after_undone = false
+    var restarted_after_undone = false
+    guard = 0
+    while not after_undone and guard < 200 {
+        if let req = srv.next(25) {
+            if req.path == "/api/releases.json" {
+                srv.respond(req, Response.json(String(manifest_json)))
+            } else {
+                srv.respond(req, Response.text(String("not found"), 404))
+            }
+        }
+        while let ev = updater.next_event() {
+            match ev {
+                UpdateEvent.ReadyHotRestart { tag: _, commit: _, auto: _ } => restarted_after_undone = true,
+                UpdateEvent.Log(_, msg) => {
+                    if msg == undone_line {
+                        said_undone = true
+                    } else if said_undone {
+                        after_undone = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        guard += 1
+    }
+    check_bool(said_undone, true, "a rollback after an undone update says why")
+    check_bool(after_undone, true, "the check after the rollback answered")
+    check_bool(restarted_after_undone, false, "a rollback after an undone update restarts")
+    check(read_text(fake_exe.copy())! ?? String(), expected_bin)
+    check(text_of(lib.copy()), expected_lib)
+
     // Verify cross-version upgrade backs up world and emits ReadyColdUpgrade
     var got_cold_upgrade = false
     updater.send(UpdateMsg.ApplyUpgrade { target_version: String("26.5"), backup: true, include_plugins: true, force: false })
@@ -667,6 +751,7 @@ pub fn main() {
         guard += 1
     }
     check_bool(got_cold_upgrade, true, "received ReadyColdUpgrade")
+    check_bool(update_undone(fake_exe.copy()), false, "the upgrade that went in clears the undone mark")
 
     // Clean up any backups folder created in cwd by handle_apply_upgrade, and join worker cleanly.
     updater.stop()

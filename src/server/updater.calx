@@ -25,7 +25,7 @@ import server.i18n.{
     updater_no_target_archive, updater_no_upgrade_releases, updater_plugin_not_ready, updater_plugin_skip,
     updater_plugins_backing_up, updater_plugins_backup_failed, updater_plugins_backup_saved,
     updater_plugins_rollback_failed, updater_plugins_rollback_marked, updater_plugins_rollback_restart,
-    updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_same_mc_use_update,
+    updater_refuse_downgrade, updater_rollback_failed, updater_rollback_ok, updater_rollback_undone, updater_same_mc_use_update,
     updater_staged, updater_staged_upgrade, updater_swap_finished, updater_swap_mixed_restart, updater_swap_mixed_stop,
     updater_swap_settle_failed, updater_swap_undone, updater_swap_unsettled, updater_up_to_date, updater_update_failed,
     updater_upgrade_check_failed, updater_upgrade_failed,
@@ -390,6 +390,18 @@ pub fn no_prev_library_path(exe_path: String) -> String {
 /// There while a swap runs, so a start after one that was cut short can finish or undo it.
 pub fn swap_journal_path(exe_path: String) -> String {
     return "{exe_path}.swapping"
+}
+
+/// There after an update's swap was undone, till another update goes in. The program running
+/// is then the one from before that update, and the `.prev` pair is the build before that, so
+/// a rollback refuses rather than go two builds back (CAL-1998).
+pub fn update_undone_path(exe_path: String) -> String {
+    return "{exe_path}.update-undone"
+}
+
+/// Whether the last update of `exe_path` was undone, so there's no update to roll back.
+pub fn update_undone(exe_path: String) -> bool {
+    return is_file(update_undone_path(exe_path))
 }
 
 // What a swap moved aside, kept till it settles.
@@ -771,8 +783,14 @@ fn put_back(kept: String, live: String) -> bool ! String {
     return try move_file(kept, live)
 }
 
-// What a swap's journal says: `update`, `rollback` or `undo`, and what it does with the library.
-// None when no swap is under way.
+// Whether a journal's mode is an undo: `undo-update` for an update's swap, `undo` for a
+// rollback's, or for one a build from before CAL-1998 undid.
+fn is_undo(mode: String) -> bool {
+    return mode == "undo" or mode == "undo-update"
+}
+
+// What a swap's journal says: `update`, `rollback`, `undo-update` or `undo`, and what it does
+// with the library. None when no swap is under way.
 fn read_journal(exe_path: String) -> (String, LibraryStep)? ! String {
     let journal = swap_journal_path(exe_path)
     if not is_file(journal.copy()) {
@@ -786,7 +804,7 @@ fn read_journal(exe_path: String) -> (String, LibraryStep)? ! String {
     let mode = if parts.len() == 2 { parts[0].copy() } else { String() }
     let read_step = if parts.len() == 2 { parse_step(parts[1].copy()) } else { none }
     let step = read_step else fail ("{journal} doesn't say what was being swapped: {text}")
-    if mode != "update" and mode != "rollback" and mode != "undo" {
+    if mode != "update" and mode != "rollback" and not is_undo(mode.copy()) {
         fail ("{journal} doesn't say what was being swapped: {text}")
     }
     return some((mode, step))
@@ -803,14 +821,16 @@ pub fn swap_mixed(exe_path: String) -> bool {
     if step != LibraryStep.Replace and step != LibraryStep.Add {
         return false
     }
-    return mode == "undo" or is_file(staging_binary_path(exe_path))
+    return is_undo(mode) or is_file(staging_binary_path(exe_path))
 }
 
 /// Finishes or undoes a swap that was under way for `exe_path`, as its journal and the files
 /// beside it show. With the staged program still there, the program never went in, so the journal
 /// is turned to `undo` and the program and library that were there are put back. Without it, the
 /// new program and library are both in, as the library goes first, and what they replaced is kept
-/// as `.prev` (an update) or dropped (a rollback). Each step is skipped once done, so a settle cut
+/// as `.prev` (an update) or dropped (a rollback). An update undone leaves the `.prev` pair as
+/// it was, but marks it at `update_undone_path` so a rollback doesn't go back past the program
+/// running; an update finished clears that mark. Each step is skipped once done, so a settle cut
 /// short can run again. None when no swap was under way.
 pub fn settle_swap(exe_path: String) -> Settled? ! String {
     let found = try read_journal(exe_path.copy())
@@ -821,11 +841,13 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
     let staged_lib = staging_library_path(exe_path.copy())
     let exe_kept = kept_path(exe_path.copy())
     let lib_kept = kept_path(lib.copy())
-    if mode == "undo" or is_file(staged_exe.copy()) {
+    let undone_mark = update_undone_path(exe_path.copy())
+    if is_undo(mode.copy()) or is_file(staged_exe.copy()) {
         // Once the first file below is gone, what's left no longer shows the program never
-        // went in, so the journal says so first.
-        if mode != "undo" {
-            _ = try write_journal(exe_path.copy(), "undo", step)
+        // went in, so the journal says so first, and whether it was an update's.
+        let of_update = mode == "update" or mode == "undo-update"
+        if not is_undo(mode.copy()) {
+            _ = try write_journal(exe_path.copy(), if of_update { "undo-update" } else { "undo" }, step)
         }
         if step == LibraryStep.Replace {
             _ = try drop_file(staged_lib.copy())
@@ -841,6 +863,9 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
             _ = try move_file(exe_kept.copy(), exe_path.copy())
         }
         _ = try drop_file(exe_kept)
+        if of_update and not is_file(undone_mark.copy()) {
+            _ = try write_staged(undone_mark, "{exe_path}\n".to_bytes(), false)
+        }
         _ = try drop_file(journal)
         return some(Settled.Undone)
     }
@@ -875,6 +900,8 @@ pub fn settle_swap(exe_path: String) -> Settled? ! String {
             _ = try drop_file(prev_lib)
             _ = try drop_file(none_before)
         }
+        // The `.prev` pair is now the one this update replaced.
+        _ = try drop_file(undone_mark)
     }
     _ = try drop_file(journal)
     return some(Settled.Finished)
@@ -934,11 +961,15 @@ pub fn swap_in_release(exe_path: String, library: bool) -> Swapped ! String {
 
 /// Puts the program and the Wasmtime library the last update replaced back in place: the
 /// library from `prev_library_path`, or none where that update added one to an install without
-/// it. The `.prev` files stay, so a second rollback restores the same pair. Returns why it
-/// couldn't tidy up once the pair was back, if it couldn't.
+/// it. The `.prev` files stay, so a second rollback restores the same pair. Where the last
+/// update was undone, the program running is the one from before it, so this fails and changes
+/// nothing. Returns why it couldn't tidy up once the pair was back, if it couldn't.
 pub fn rollback_binary(exe_path: String) -> String? ! String {
     // A swap cut short is settled first, as finishing an update makes its `.prev` files.
     _ = try settle_swap(exe_path.copy())
+    if update_undone(exe_path.copy()) {
+        fail ("the last update of {exe_path} was undone, so the program and Wasmtime library are already the ones from before it and there's no update to roll back")
+    }
     let prev = prev_binary_path(exe_path.copy())
     if not is_file(prev.copy()) {
         fail ("no previous binary found at {prev}")
@@ -1620,6 +1651,12 @@ impl UpdaterWorker {
             },
         }
         let backups = self.setup.backups_dir.copy()
+        // An update undone left the program from before it running, so the program stays; a
+        // plugin rollback point the last plugin update left still goes back (CAL-1998).
+        let undone = update_undone(self.setup.exe_path.copy())
+        if undone {
+            self.log(Level.Info, updater_rollback_undone(loc))
+        }
         var plugins_from: String? = none
         if rollback_point(backups.copy()) != none {
             match mark_restore(backups.copy()) {
@@ -1630,7 +1667,10 @@ impl UpdaterWorker {
                 },
             }
         }
-        let has_prev = is_file(prev_binary_path(self.setup.exe_path.copy()))
+        if undone and plugins_from == none {
+            return
+        }
+        let has_prev = is_file(prev_binary_path(self.setup.exe_path.copy())) and not undone
         var unsettled: String? = none
         if has_prev or plugins_from == none {
             match rollback_binary(self.setup.exe_path.copy()) {
