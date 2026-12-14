@@ -96,6 +96,8 @@ jobs:
             exit 0
           }
           if [ "$EVENT" = "workflow_run" ]; then
+            DIRECT_DEEP_RUN=""
+            DIRECT_DEEP_EVENT=""
             wr_jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WORKFLOW_RUN_ID/jobs?per_page=100" 2>/dev/null) || wr_jobs='{}'
             wr_inline=$(jq -r 'if (.jobs | type) == "array" and (.jobs | any((.name | startswith("Debug (")) or (.name | startswith("Stack depth (")))) then "1" else "0" end' <<< "$wr_jobs" 2>/dev/null) || wr_inline="0"
             if [ "$wr_inline" != "1" ]; then
@@ -104,17 +106,39 @@ jobs:
             BRANCH="$WORKFLOW_RUN_BRANCH"
           elif [ "$EVENT" = "workflow_dispatch" ]; then
             BRANCH="${INPUT_BRANCH:-$REF_NAME}"
+            DIRECT_DEEP_RUN=""
+            DIRECT_DEEP_EVENT=""
             if [ "$AUTO" = "true" ] && [[ "$DEEP_RUN_ID" =~ ^[0-9]+$ ]]; then
-              for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-                dr_status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$DEEP_RUN_ID" --jq '.status // ""' 2>/dev/null) || dr_status=""
-                if [ "$dr_status" = "completed" ]; then
-                  break
+              dr_status=""
+              dr_conclusion=""
+              dr_event=""
+              for _ in $(seq 1 30); do
+                if dr_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$DEEP_RUN_ID" 2>/dev/null); then
+                  dr_status=$(jq -r '.status // ""' <<< "$dr_json" 2>/dev/null) || dr_status=""
+                  dr_conclusion=$(jq -r '.conclusion // ""' <<< "$dr_json" 2>/dev/null) || dr_conclusion=""
+                  dr_event=$(jq -r '.event // ""' <<< "$dr_json" 2>/dev/null) || dr_event=""
+                  if [ "$dr_status" = "completed" ]; then
+                    break
+                  fi
                 fi
                 sleep 3
               done
+              if [ "$dr_status" != "completed" ]; then
+                echo "::error::Triggering rig-deep run $DEEP_RUN_ID did not complete within 90s (status=${dr_status:-unknown}); rerun nightly to recover."
+                exit 1
+              fi
+              if [ "$dr_conclusion" != "success" ]; then
+                skip "Triggering rig-deep run $DEEP_RUN_ID concluded $dr_conclusion; skipping publication."
+              fi
+              if [ "$dr_event" = "workflow_run" ] || [ "$dr_event" = "workflow_dispatch" ]; then
+                DIRECT_DEEP_RUN="$DEEP_RUN_ID"
+                DIRECT_DEEP_EVENT="$dr_event"
+              fi
             fi
           else
             BRANCH="${REF_NAME:-main}"
+            DIRECT_DEEP_RUN=""
+            DIRECT_DEEP_EVENT=""
           fi
           if [ -z "$BRANCH" ]; then
             echo "::error::Could not determine target branch."
@@ -244,8 +268,12 @@ jobs:
               if ! [[ "$cand_calx" =~ ^[0-9a-f]{40}$ ]]; then
                 continue
               fi
-              if ! deep_runs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs?status=completed&per_page=30" 2>/dev/null); then
-                continue
+              if ! deep_runs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rig-deep.yml/runs?status=completed&per_page=100" 2>/dev/null); then
+                deep_runs_json='{"workflow_runs":[]}'
+              fi
+              deep_candidates=$(jq -r '.workflow_runs[]? | select(.conclusion == "success" and (.event == "workflow_run" or .event == "workflow_dispatch")) | "\(.id)\t\(.event)"' <<< "$deep_runs_json" 2>/dev/null) || deep_candidates=""
+              if [ -n "$DIRECT_DEEP_RUN" ] && [ -n "$DIRECT_DEEP_EVENT" ]; then
+                deep_candidates=$(printf '%s\t%s\n%s\n' "$DIRECT_DEEP_RUN" "$DIRECT_DEEP_EVENT" "$deep_candidates" | awk 'NF && !seen[$1]++')
               fi
               deep_ok="0"
               branch_re="${BRANCH//./\\.}"
@@ -295,7 +323,7 @@ jobs:
                   deep_ok="1"
                   break
                 fi
-              done < <(jq -r '.workflow_runs[]? | select(.conclusion == "success" and (.event == "workflow_run" or .event == "workflow_dispatch")) | "\(.id)\t\(.event)"' <<< "$deep_runs_json" 2>/dev/null)
+              done <<< "$deep_candidates"
               if [ "$deep_ok" != "1" ]; then
                 continue
               fi
