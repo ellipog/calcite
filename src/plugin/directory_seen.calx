@@ -6,6 +6,12 @@
 /// gives back the index, so nothing acts on an index whose state isn't saved. A file that can't
 /// be read as one this wrote fails, and never reads as nothing seen, which would let an older
 /// index back in.
+///
+/// A state with an index always has the key that signed it, as 64 lowercase hex digits (CAL-1852).
+/// The reset after a stolen online key is dropped (D2296) looks for that key in newer key lists,
+/// so an index with no key would never reset and leave the server stuck for good, and a damaged
+/// key would reset once by mistake. Such a file is refused, never reset, and `save_seen` never
+/// writes one.
 module plugin.directory_seen
 
 import directory.blobs.{write_whole}
@@ -26,6 +32,8 @@ pub enum SeenError {
     Files(FsError)
     /// The file isn't a state this wrote for the directory: what's wrong with it.
     Damaged(String)
+    /// The state to save breaks a rule `load_seen` checks, so it wasn't written: which rule.
+    Invalid(String)
     /// Another caller is checking an index for the directory now.
     Busy
 }
@@ -42,6 +50,7 @@ impl SeenError {
         return match self {
             SeenError.Files(e) => "files: {e}",
             SeenError.Damaged(why) => why.copy(),
+            SeenError.Invalid(why) => "not saved: {why}",
             SeenError.Busy => String("another caller is checking an index for the directory"),
         }
     }
@@ -67,25 +76,48 @@ fn damaged(why: str) -> SeenError {
 
 fn count(doc: Json, name: str) -> i64 ! SeenError {
     let value = doc.get(String(name)) else fail damaged("a member is missing")
-    let Json.Int(n) = value else fail damaged("a sequence isn't an integer")
-    if n < 0 or n > SEQUENCE_MAX {
-        fail damaged("a sequence is out of range")
-    }
+    let Json.Int(n) = value else fail SeenError.Damaged("the state's {name} isn't an integer")
     return n
 }
 
-// A SHA-256 or public key as 64 lowercase hex digits, or "" when `empty` allows it.
-fn hex64(doc: Json, name: str, empty: bool) -> String ! SeenError {
+fn member_text(doc: Json, name: str) -> String ! SeenError {
     let value = doc.get(String(name)) else fail damaged("a member is missing")
-    let text = value.as_str() else fail damaged("a hash isn't text")
-    if text.is_empty() and empty {
-        return text.copy()
+    let found = value.as_str() else fail SeenError.Damaged("the state's {name} isn't text")
+    return found.copy()
+}
+
+// What's wrong with `seen` as a saved state, or none. `load_seen` refuses a file that breaks one
+// of these rules and `save_seen` never writes one, so a saved state always loads back.
+fn problem(seen: Seen) -> String? {
+    if seen.keys < 0 or seen.keys > SEQUENCE_MAX or seen.index < 0 or seen.index > SEQUENCE_MAX {
+        return some(String("a sequence is out of range"))
     }
-    let bytes = from_hex(text.copy()) else fail damaged("a hash isn't hex")
-    if bytes.len() != 32 or hex(bytes) != text {
-        fail damaged("a hash isn't 64 lowercase hex digits")
+    if let why = digest_problem("keys", seen.keys, "keys_sha256", seen.keys_sha256.copy()) {
+        return some(why)
     }
-    return text.copy()
+    if let why = digest_problem("index", seen.index, "index_sha256", seen.index_sha256.copy()) {
+        return some(why)
+    }
+    return digest_problem("index", seen.index, "index_key", seen.index_key.copy())
+}
+
+// `value`, the member `name`, is empty while `sequence`, the member `counted`, is 0, and 64
+// lowercase hex digits once it isn't: a SHA-256, or the public key that signed the index.
+fn digest_problem(counted: str, sequence: i64, name: str, value: String) -> String? {
+    if sequence == 0 {
+        if value.is_empty() {
+            return none
+        }
+        return some("the state has {name} but no {counted}")
+    }
+    if value.is_empty() {
+        return some("the state has {counted} {sequence} but no {name}")
+    }
+    let bytes = from_hex(value.copy()) else return some("the state's {name} isn't hex")
+    if bytes.len() != 32 or hex(bytes) != value {
+        return some("the state's {name} isn't 64 lowercase hex digits")
+    }
+    return none
 }
 
 /// What was seen of the directory `id`, or nothing seen when it has no file yet.
@@ -119,24 +151,26 @@ pub fn load_seen(dir: String, id: String) -> Seen ! SeenError {
     if doc.get(String("directory")) != some(Json.Str(id.copy())) {
         fail damaged("the state is another directory's")
     }
-    let keys = try count(doc, "keys")
-    let index = try count(doc, "index")
     let seen = Seen {
-        keys: keys,
-        keys_sha256: try hex64(doc, "keys_sha256", keys == 0),
-        index: index,
-        index_sha256: try hex64(doc, "index_sha256", index == 0),
-        index_key: try hex64(doc, "index_key", index == 0),
+        keys: try count(doc, "keys"),
+        keys_sha256: try member_text(doc, "keys_sha256"),
+        index: try count(doc, "index"),
+        index_sha256: try member_text(doc, "index_sha256"),
+        index_key: try member_text(doc, "index_key"),
     }
-    if (keys == 0) != seen.keys_sha256.is_empty() or (index == 0) != seen.index_sha256.is_empty() or (index == 0) != seen.index_key.is_empty() {
-        fail damaged("the state's sequences and hashes disagree")
+    if let why = problem(seen.copy()) {
+        fail SeenError.Damaged(why)
     }
     return seen
 }
 
-/// Saves `seen` as what was seen of the directory `id`, in one atomic write. It takes no lock:
-/// `accept_index` is the one caller that may run beside another.
+/// Saves `seen` as what was seen of the directory `id`, in one atomic write. A state `load_seen`
+/// wouldn't read back, such as an index with no key that signed it, is refused and nothing is
+/// written. It takes no lock: `accept_index` is the one caller that may run beside another.
 pub fn save_seen(dir: String, id: String, seen: Seen) ! SeenError {
+    if let why = problem(seen.copy()) {
+        fail SeenError.Invalid(why)
+    }
     var doc = LinkedMap<String, Json>()
     doc.insert(String("schema_version"), Json.Int(1))
     doc.insert(String("directory"), Json.Str(id.copy()))
