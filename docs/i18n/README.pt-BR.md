@@ -29,7 +29,7 @@ Estas [medições](../../bench/README.md) foram feitas em um i9-13900K. A compar
 - **Memória:** o servidor usa 176 MiB em repouso, 791 MiB com um jogador parado em distância de renderização 32 e, no máximo, 1,365 MiB enquanto esse jogador voa a 25×.
 - **Iluminação:** é de 1.4 a 1.6 vezes mais rápida que o motor de luz do vanilla nas cargas de terreno do rig, com a mesma luz até o último nibble.
 
-Quadro do Acta: aaen-studios/calcite ([abrir](https://acta.aaenz.no/aaen-studios/calcite)). O Calx tem seu próprio quadro, aaen-studios/clx ([abrir](https://acta.aaenz.no/aaen-studios/clx)). Os gates das fases ficam aqui.
+Os números de tarefa da documentação e dos commits, como CAL-163 para o Calcite e CLX-580 para o Calx, são internos. Bugs e pedidos vão para as [issues do GitHub](https://github.com/ellipog/calcite/issues). Os gates das fases estão no [plano de desenvolvimento](../PLAN.md).
 
 ## Download
 
