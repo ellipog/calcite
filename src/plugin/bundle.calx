@@ -18,6 +18,10 @@
 /// └── assets/                  # optional resource pack entries
 /// ```
 ///
+/// Every entry's name passes `name_problem`, and all of them `names_clash`, so a bundle unpacks
+/// to the same files on every system. `calcite --pack-plugin` packs a folder into one
+/// (`plugin.pack`).
+///
 /// A loose `.so`, `.dll` or `.dylib` in `plugins/` is a native plugin, with its manifest in a
 /// `<name>.toml` beside it, or made from the library's descriptor where there's none. A loose
 /// `.wasm` is a WASM plugin, with the same sidecar. A folder with a `plugin.toml` and a
@@ -28,6 +32,7 @@
 module plugin.bundle
 
 import plugin.cache.{cache_directory, remove_cache_tree}
+import plugin.escape.{escaped}
 import std.bytes.{hex}
 import std.env.{arch, os}
 import std.fs.{Kind as FileKind, is_dir, is_file, kind as file_kind, list, make_dir, make_dir_all, metadata, read, read_part, read_text, rename, write}
@@ -35,7 +40,7 @@ import std.hash.{sha256}
 import std.panic.{isolate, isolate_owned}
 import std.path.{file_name, join, parent_dir}
 import std.uuid.{Uuid}
-import std.zip.{Zip}
+import std.zip.{Entry, Zip}
 
 /// The manifest's name, in a bundle and in a source plugin's folder.
 pub const MANIFEST: str = "plugin.toml"
@@ -45,8 +50,16 @@ pub const WASM_ENTRY: str = "plugin.wasm"
 pub const BUNDLE_EXT: str = ".calcite"
 /// Maximum size both on disk and summed across all uncompressed entries.
 pub const BUNDLE_MAX: u64 = 536870912
-const ENTRY_MAX: u64 = 134217728
-const MANIFEST_MAX: u64 = 1048576
+/// Maximum size of an entry other than the manifest, uncompressed.
+pub const ENTRY_MAX: u64 = 134217728
+/// Maximum size of the manifest, uncompressed.
+pub const MANIFEST_MAX: u64 = 1048576
+
+/// The most bytes the entry `name` may hold uncompressed: `MANIFEST_MAX` for the manifest, else
+/// `ENTRY_MAX`.
+pub fn entry_max(name: String) -> u64 {
+    return if name == MANIFEST { MANIFEST_MAX } else { ENTRY_MAX }
+}
 
 pub enum ReadError {
     Failed(String)
@@ -124,6 +137,16 @@ pub fn is_native_name(name: String) -> bool {
     return name.ends_with(".so") or name.ends_with(".dll") or name.ends_with(".dylib")
 }
 
+/// Whether a bundle may hold the file `name` in `native/`: only a native library right in it, such
+/// as `native/linux-x64.so`.
+pub fn is_native_entry(name: String) -> bool {
+    if not name.starts_with("native/") {
+        return false
+    }
+    let file = name[7..].copy()
+    return not file.contains("/") and is_native_name(file)
+}
+
 // `name` without its extension, and on Unix without `lib` in front, as a plugin's ID from a loose
 // library's name.
 fn stem(name: String) -> String {
@@ -170,18 +193,154 @@ fn device_name(part: String) -> bool {
     return false
 }
 
-// A directory record has one trailing slash. Windows also strips trailing dots and spaces.
-fn safe_entry(name: String) -> bool {
-    if name.is_empty() or name.starts_with("/") or name.contains("//") or name.contains("\\") or name.contains(":") or name.to_bytes().contains(0u8) {
-        return false
+/// The longest name an entry in a bundle may have, in bytes.
+pub const NAME_MAX: usize = 200
+/// The longest part of an entry's name between its `/`, in bytes.
+pub const NAME_PART_MAX: usize = 100
+
+/// Why a name can't name an entry in a bundle (`name_fault`).
+pub enum NameFault {
+    /// It's empty.
+    Empty
+    /// It's over `NAME_MAX` bytes.
+    Long
+    /// It has an empty part between `/`.
+    EmptyPart
+    /// A part of it is over `NAME_PART_MAX` bytes.
+    LongPart
+    /// It has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`.
+    Character
+    /// A part of it starts or ends with `.`.
+    Dot
+    /// The part, a name Windows opens as a device.
+    Device(String)
+}
+
+/// Why `name` can't name an entry in a bundle, or none if it can. A name is parts between `/`,
+/// with one more `/` at the end for a folder. Each part is ASCII letters, digits, `.`, `_` and
+/// `-`, doesn't start or end with `.`, and isn't a name Windows opens as a device, such as `con`
+/// or `com1.txt`. So every system and zip tool reads a name as the same one file: no other
+/// separator, drive, `..`, `~` short name, space, control or lookalike character, and nothing
+/// Windows strips from the end.
+pub fn name_fault(name: String) -> NameFault? {
+    if name.is_empty() {
+        return some(NameFault.Empty)
+    }
+    if name.len() > NAME_MAX {
+        return some(NameFault.Long)
     }
     let path = if name.ends_with("/") { name[..name.len() - 1].copy() } else { name.copy() }
     for part in path.split("/") {
-        if part.is_empty() or part.ends_with(".") or part.ends_with(" ") or device_name(part) {
-            return false
+        if part.is_empty() {
+            return some(NameFault.EmptyPart)
+        }
+        if part.len() > NAME_PART_MAX {
+            return some(NameFault.LongPart)
+        }
+        for b in part.to_bytes() {
+            let plain = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'.' or b == b'_' or b == b'-'
+            if not plain {
+                return some(NameFault.Character)
+            }
+        }
+        if part.starts_with(".") or part.ends_with(".") {
+            return some(NameFault.Dot)
+        }
+        if device_name(part.copy()) {
+            return some(NameFault.Device(part.copy()))
         }
     }
-    return true
+    return none
+}
+
+/// `name_fault` in English, as the loader and the plugin directory give it.
+pub fn name_problem(name: String) -> String? {
+    if let fault = name_fault(name) {
+        return some(match fault {
+            NameFault.Empty => String("it's empty"),
+            NameFault.Long => "it's over {NAME_MAX} bytes",
+            NameFault.EmptyPart => String("it has an empty part between `/`"),
+            NameFault.LongPart => "a part of it is over {NAME_PART_MAX} bytes",
+            NameFault.Character => String("it has a character other than ASCII letters, digits, `.`, `_`, `-` and `/`"),
+            NameFault.Dot => String("a part of it starts or ends with `.`"),
+            NameFault.Device(part) => "`{part}` is a name Windows opens as a device",
+        })
+    }
+    return none
+}
+
+/// Why the entries of one bundle can't all be in it (`find_clash`).
+pub enum NameClash {
+    /// The entry, by its name, is the same as an earlier one when ASCII case is ignored.
+    Case(String)
+    /// The entry, by its name, is a file named as a folder other entries are in.
+    FileAsFolder(String)
+    /// The folder, by its name with `/` after, is the same as another folder entries are in when
+    /// ASCII case is ignored, but not otherwise.
+    FolderCase(String)
+}
+
+/// Why `names`, the entries of one bundle, each a name `name_fault` passes, can't be in one
+/// bundle, or none if they can: two that are the same when ASCII case is ignored, which a file
+/// system that ignores case makes one file, a file named as a folder another entry is in, case
+/// ignored, or two folders entries are in that are the same only when case is ignored, which such
+/// a file system makes one folder.
+pub fn find_clash(names: List<String>) -> NameClash? {
+    var seen = Set<String>()
+    // Each folder an entry is in, or a folder entry names, by its name in lowercase, to its name
+    // as the first entry in it writes it.
+    var folders = Map<String, String>()
+    for name in names {
+        let low = name.to_lower_root()
+        if seen.contains(low.copy()) {
+            return some(NameClash.Case(name.copy()))
+        }
+        seen.insert(low.copy())
+        let path = if name.ends_with("/") { name[..name.len() - 1].copy() } else { name.copy() }
+        var ends = List<usize>()
+        for (i, b) in path.to_bytes().enumerate() {
+            if b == b'/' {
+                ends.push(i)
+            }
+        }
+        if name.ends_with("/") {
+            ends.push(path.len())
+        }
+        for end in ends {
+            let folder = path[..end].copy()
+            let key = folder.to_lower_root()
+            if let first = folders.find(key.copy()) {
+                if first != folder {
+                    return some(NameClash.FolderCase("{folder}/"))
+                }
+            } else {
+                folders.insert(key, folder)
+            }
+        }
+    }
+    for name in names {
+        if not name.ends_with("/") and folders.contains(name.to_lower_root()) {
+            return some(NameClash.FileAsFolder(name.copy()))
+        }
+    }
+    return none
+}
+
+/// `find_clash` in English, with the name escaped, as the loader and the plugin directory give it.
+pub fn names_clash(names: List<String>) -> String? {
+    if let clash = find_clash(names) {
+        return some(match clash {
+            NameClash.Case(name) => "two entries are named `{escaped(name.copy())}` when case is ignored",
+            NameClash.FileAsFolder(name) => "`{escaped(name.copy())}` is a file, and other entries are in a folder of that name",
+            NameClash.FolderCase(name) => "two folders are named `{escaped(name.copy())}` when case is ignored",
+        })
+    }
+    return none
+}
+
+// Whether a bundle may have an entry named `name`.
+fn safe_entry(name: String) -> bool {
+    return name_problem(name) == none
 }
 
 /// A bundle file's bytes, read once within the bundle limit.
@@ -226,61 +385,92 @@ fn read_entry(zip: Zip, name: String) -> List<u8> ! String {
         }
     }) {
         ok(result) => result,
-        err(_) => fail "invalid zip entry: {name}",
+        err(_) => fail "invalid zip entry: {escaped(name)}",
     }
-    let bytes = data else fail reason
+    let bytes = data else fail escaped(reason)
     return bytes
 }
 
 // Zip.read bounds inflation by the central directory size and checks the exact result.
 // Validate the whole directory before even reading plugin.toml. A named read would
-// otherwise resolve every duplicate to the last entry, charging the wrong size.
-fn checked_zip(path: String, bytes: own List<u8>, limit: u64) -> Zip ! ReadError {
+// otherwise resolve every duplicate to the last entry, charging the wrong size. Gives the archive
+// and its entries, copied out of it once.
+fn checked_zip(path: String, bytes: own List<u8>, limit: u64) -> (Zip, List<Entry>) ! ReadError {
     let (archive, reason) = match isolate_owned(bytes, open_archive) {
         ok(result) => result,
         err(_) => fail ReadError.Failed("{path}: invalid zip archive"),
     }
-    let zip = archive else fail ReadError.Failed("{path}: not a zip archive: {reason}")
+    let zip = archive else fail ReadError.Failed("{path}: not a zip archive: {escaped(reason)}")
+    let entries = zip.entries()
     var left = limit
-    for (i, e) in zip.entries().enumerate() {
+    for (i, e) in entries.enumerate() {
         if zip.find(e.name.copy()) != some(i) {
-            fail ReadError.DuplicateEntry(path.copy(), e.name.copy())
+            fail ReadError.DuplicateEntry(path.copy(), escaped(e.name.copy()))
         }
-        let max = if e.name == MANIFEST { MANIFEST_MAX } else { ENTRY_MAX }
+        let max = entry_max(e.name)
         let size = u64(e.size)
         if size > max {
-            fail ReadError.TooLarge("{path}/{e.name}", max)
+            fail ReadError.TooLarge("{path}/{escaped(e.name.copy())}", max)
         }
         if size > left {
             fail ReadError.TooLarge(path.copy(), limit)
         }
         left -= size
     }
-    return zip
+    return (zip, entries)
 }
 
 /// The bundle in `bytes`, from `path`: its manifest, native libraries and optional parts.
 pub fn read_bundle_bytes(path: String, bytes: own List<u8>, budget: u64 = BUNDLE_MAX) -> Artifact ! ReadError {
+    let (a, _) = try open_bundle(path, bytes, budget, 0)
+    return a
+}
+
+/// For the plugin directory: the bundle in `bytes` as `read_bundle_bytes` reads it, refused for
+/// the same things, with the archive, which holds the bytes, kept for the directory's own checks.
+/// `manifest_max` is the longest plugin.toml it reads, in bytes.
+pub fn open_upload(path: String, bytes: own List<u8>, budget: u64, manifest_max: u64) -> (Artifact, Zip) ! ReadError {
+    let (a, zip) = try open_bundle(path, bytes, budget, manifest_max)
+    return (a, zip)
+}
+
+// `manifest_max` above 0 lowers the plugin.toml limit below MANIFEST_MAX, before plugin.toml is read.
+fn open_bundle(path: String, bytes: own List<u8>, budget: u64, manifest_max: u64) -> (Artifact, Zip) ! ReadError {
     let limit = budget.min(BUNDLE_MAX)
     if u64(bytes.len()) > limit {
         fail ReadError.TooLarge(path.copy(), limit)
     }
     let hash = hex(sha256(bytes))
-    let zip = try checked_zip(path, bytes, limit)
-    return match inspect(path, zip, hash) {
+    let (zip, entries) = try checked_zip(path, bytes, limit)
+    if manifest_max > 0 {
+        for e in entries {
+            if e.name == MANIFEST and u64(e.size) > manifest_max {
+                fail ReadError.TooLarge("{path}/{MANIFEST}", manifest_max)
+            }
+        }
+    }
+    let a = match inspect(path, zip, entries, hash) {
         ok(a) => a,
         err(e) => fail ReadError.Failed(e),
     }
+    return (a, zip)
 }
 
-fn inspect(path: String, zip: Zip, hash: own String) -> Artifact ! String {
+fn inspect(path: String, zip: Zip, entries: List<Entry>, hash: own String) -> Artifact ! String {
     var a = Artifact { kind: Kind.Bundle, path: path.copy(), hash: hash }
     let want = "native/{target()}.{native_ext()}"
-    for e in zip.entries() {
-        let name = e.name.copy()
-        if not safe_entry(name.copy()) {
-            fail "{path}: the entry `{name}` would land outside the plugin"
+    var names = List<String>()
+    for e in entries {
+        if let why = name_problem(e.name.copy()) {
+            fail "{path}: the entry `{escaped(e.name.copy())}` has a name a bundle can't have: {why}"
         }
+        names.push(e.name.copy())
+    }
+    if let why = names_clash(names) {
+        fail "{path}: {why}"
+    }
+    for e in entries {
+        let name = e.name.copy()
         if e.is_dir() {
             continue
         }
@@ -295,11 +485,10 @@ fn inspect(path: String, zip: Zip, hash: own String) -> Artifact ! String {
             a.wasm = true
             a.build_entries.push(name.copy())
         } else if name.starts_with("native/") {
-            let file = name[7..].copy()
-            if file.contains("/") or not is_native_name(file.copy()) {
-                fail "{path}: `{name}` isn't a native library named for a system, such as native/linux-x64.so"
+            if not is_native_entry(name.copy()) {
+                fail "{path}: `{escaped(name)}` isn't a native library named for a system, such as native/linux-x64.so"
             }
-            a.targets.push(stem_plain(file))
+            a.targets.push(stem_plain(name[7..].copy()))
             a.build_entries.push(name.copy())
             if name == want {
                 a.native_entry = name.copy()
@@ -367,7 +556,7 @@ fn reopen(a: Artifact, limit: u64) -> Zip ! ExtractError {
         fail ExtractError.Changed
     }
     return match checked_zip(a.path, bytes, limit.min(BUNDLE_MAX)) {
-        ok(z) => z,
+        ok((z, _)) => z,
         err(ReadError.Failed(e)) => fail ExtractError.Failed(e),
         err(_) => fail ExtractError.Changed,
     }
@@ -446,7 +635,7 @@ fn unpack(zip: Zip, path: String, prefix: str, staging: String) ! String {
             continue
         }
         if not safe_entry(rel.copy()) {
-            fail "{path}: the entry `{e.name}` would land outside the plugin"
+            fail "{path}: the entry `{escaped(e.name.copy())}` has a name a bundle can't have"
         }
         if e.is_dir() {
             continue

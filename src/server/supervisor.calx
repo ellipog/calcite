@@ -14,6 +14,11 @@
 ///   supervisor writes what comes on to its own standard error, line by line, and keeps the last
 ///   256 KB, which a crash report reads the panic from. Standard input and output are the
 ///   supervisor's, so the console works as it would.
+/// - **The console channel** is a third pair, `-Dcalcite.consoleChannel=FD`, which a hot
+///   restart's new process inherits too, and which a build from before it takes and ignores, as it
+///   does any `-D` setting, so a restart into one still starts and hands the channel on unread: the server's console says `stop` on it as a stop is typed, before the
+///   server thread runs it (CAL-1756). A server that then hangs or crashes isn't started again,
+///   as a panel that typed `stop` waits for the process to end.
 /// - **A clean end.** A server that said `exit CODE` stopped: the supervisor ends with that code.
 ///   One that ended before it ticked, without a panic or a signal, as one whose world wouldn't
 ///   load or whose EULA isn't agreed to does, ends it with the server's code.
@@ -26,9 +31,10 @@
 ///   no more: it writes `crash-reports/crash-loop-TIME.txt`, listens on the server's port, and
 ///   answers the server list and each login with why. SIGUSR2 tries again; SIGTERM, SIGINT and
 ///   SIGHUP end it with status 1.
-/// - **The hang guard.** A server with players in play that hasn't said `beat` for
-///   `crash-hang-seconds`, and isn't `busy`, is sent SIGQUIT, for its core dump, then SIGKILL
-///   two seconds later, and crashed: its report is "Watching Server", as the watchdog's is.
+/// - **The hang guard.** A server with players in play, or one a stop was typed to, that hasn't
+///   said `beat` for `crash-hang-seconds`, and isn't `busy`, is sent SIGQUIT, for its core dump,
+///   then SIGKILL two seconds later, and crashed: its report is "Watching Server", as the
+///   watchdog's is.
 ///
 /// With `crash-keep-players`, this process is the gate too (`server.proxy`, CAL-1041, CAL-1042): it
 /// holds the server's port and every client's connection, passes each on to the server, and keeps
@@ -45,13 +51,14 @@ import protocol.status.{ClientboundPongResponse, ClientboundStatusResponse, Stat
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import server.config.{CRASH_LOOP_MESSAGE, CalciteConfig}
 import server.crash.{CrashReport, ReportKind, crash_file, file_time}
-import server.i18n.{Locale, crash_loop, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
+import server.i18n.{Locale, crash_loop, log_restart_ip_change_failed, log_restart_ip_change_lost, log_restart_ip_changed, log_restart_ip_port_change_failed, log_restart_ip_port_changed, log_restart_port_change_failed, log_restart_port_changed, log_supervisor_channel_failed, log_supervisor_core_dump, log_supervisor_crashed_count, log_supervisor_crashed_stop_typed, log_supervisor_crashed_stopping, log_supervisor_ending, log_supervisor_gate_relisten_failed, log_supervisor_hung, log_supervisor_hung_stop_typed, log_supervisor_own_report, log_supervisor_park_listen_failed, log_supervisor_parked, log_supervisor_pid_failed, log_supervisor_signals_warn, log_supervisor_sigusr2_restart, log_supervisor_spawn_failed, log_supervisor_starting_again, log_supervisor_stderr_failed}
 import server.suppressed.{Suppressed}
 import server.handoff.{Control, SwitchResult, gate_listen_line, listen_label, signal_line, switch_listener}
 import server.log.{Entry, Level, Log, Look, Style}
 import server.options.{parse, split}
 import server.properties.{ServerProperties, load}
 import server.proxy.{Proxy, Said}
+import server.restart.{CONSOLE_CHANNEL}
 import server.status.{ServerStatus}
 import std.c.{CLibrary}
 import std.env.{os}
@@ -394,6 +401,16 @@ struct Supervisor {
     killed: bool = false
     // Asked to stop: a crash then isn't started again.
     stop_asked: bool = false
+    // The console channel, on which the server's console says `stop` once one is typed (CAL-1756),
+    // and what came on it short of a line. A stop typed means a crash isn't started again either,
+    // but the hang guard still guards: the server that hangs may be the one that would run it.
+    console: Conn? = none
+    console_buf: List<u8> = List<u8>()
+    stop_typed: bool = false
+    // When the first was typed: a server that hasn't ticked yet, still starting, is watched from
+    // then, or from the last `starting` it said after, its start still going on (CAL-1937).
+    stop_typed_at: Instant? = none
+    start_note_at: Instant? = none
     // How processes ended, as the system told it.
     statuses: List<(u32, Status)> = List<(u32, Status)>()
     // The crashes counted toward the guard: when, and their reports.
@@ -477,6 +494,13 @@ impl Supervisor {
                 self.gate_drain()
                 exit(1)
             }
+            // `stop` was typed, and it crashed or hung before it ran it: it's not started again,
+            // as vanilla's process would end (CAL-1756).
+            if self.stop_typed {
+                self.say(Level.Error, log_supervisor_crashed_stop_typed(loc, how, place))
+                self.gate_drain()
+                exit(1)
+            }
             let now = unsafe { Instant.now() }
             let window = u64.wrap(self.config.crash_loop_minutes) * 60000
             var kept = List<(Instant, String)>()
@@ -511,9 +535,14 @@ impl Supervisor {
     fn start(mut self, after: String?) -> bool {
         self.control = none
         self.errors = none
+        if let c = self.console.take() {
+            self.net.close(c, 0)
+        }
+        self.console_buf.clear()
         self.child = none
         self.ticked = false
         self.beat_at = none
+        self.start_note_at = none
         self.players = 0
         self.busy_from = none
         self.stopping = false
@@ -543,7 +572,20 @@ impl Supervisor {
                 return false
             },
         }
+        // The console channel (CAL-1756): without one, a stop typed is still run, but a crash
+        // before it runs starts the server again, as before.
+        var their_console: i64 = -1
+        match self.net.pair() {
+            ok((mine, t)) => {
+                self.console = some(mine)
+                their_console = t
+            },
+            err(_) => {},
+        }
         var command = Command.new(self.program.copy()).args(self.arguments.copy()).args([String("--gated"), "{theirs}"]).pass(theirs)
+        if their_console >= 0 {
+            command = command.arg("{CONSOLE_CHANNEL}{their_console}").pass(their_console)
+        }
         // Behind the gate, it listens on no port, and connects to the gate for each client.
         if let p = self.proxy {
             command = command.args([String("--gate-socket"), p.local.copy(), String("--gate-port"), "{p.port}"])
@@ -575,6 +617,9 @@ impl Supervisor {
         }
         close_socket(theirs)
         close_socket(their_errors)
+        if their_console >= 0 {
+            close_socket(their_console)
+        }
         let child = spawned else {
             let program = self.program.copy()
             let loc = self.out.locale()
@@ -610,6 +655,8 @@ impl Supervisor {
                             self.read_control()
                         } else if self.errors == some(c) {
                             self.read_errors()
+                        } else if self.console == some(c) {
+                            self.read_console()
                         } else if self.gate_event(e) {
                             gate_active = true
                         }
@@ -621,6 +668,10 @@ impl Supervisor {
                         } else if self.errors == some(c) {
                             self.read_errors()
                             self.errors = none
+                        } else if self.console == some(c) {
+                            self.read_console()
+                            self.net.close(c, 0)
+                            self.console = none
                         } else if self.gate_event(e) {
                             gate_closed = true
                         }
@@ -648,7 +699,7 @@ impl Supervisor {
                 self.control = none
                 // A server that ended without saying it stops crashed: the gate holds its
                 // players at once (CAL-1042).
-                if self.exit_code == none and not self.stopping and not self.stop_asked and not self.gate_held {
+                if self.exit_code == none and not self.stopping and not self.stop_asked and not self.stop_typed and not self.gate_held {
                     self.gate_died()
                 }
                 break
@@ -663,6 +714,8 @@ impl Supervisor {
                     Event.Received(c) => {
                         if self.errors == some(c) {
                             self.read_errors()
+                        } else if self.console == some(c) {
+                            self.read_console()
                         } else {
                             _ = self.gate_event(e)
                         }
@@ -671,6 +724,10 @@ impl Supervisor {
                         if self.errors == some(c) {
                             self.read_errors()
                             self.errors = none
+                        } else if self.console == some(c) {
+                            self.read_console()
+                            self.net.close(c, 0)
+                            self.console = none
                         } else {
                             _ = self.gate_event(e)
                         }
@@ -685,6 +742,13 @@ impl Supervisor {
         }
         if let c = self.errors.take() {
             self.net.close(c)
+        }
+        // And the console channel: a stop typed just before the server went is read with the rest.
+        if self.console != none {
+            self.read_console()
+        }
+        if let c = self.console.take() {
+            self.net.close(c, 0)
         }
         if not self.partial.is_empty() {
             eprintln(decode_lossy(self.partial, 0, self.partial.len()))
@@ -750,12 +814,43 @@ impl Supervisor {
         } else if what == "busy" and words.len() >= 2 {
             self.busy_from = some(unsafe { Instant.now() })
             self.busy_s = i64.parse(words[1]) ?? 0
+        } else if what == "starting" {
+            // Its start went on a step, before its first tick (CAL-1937).
+            self.start_note_at = some(unsafe { Instant.now() })
         } else if what == "stopping" {
             self.stopping = true
         } else if what == "exit" and words.len() >= 2 {
             self.exit_code = some(u8.parse(words[1]) ?? 1)
         } else if what == "crashed" and words.len() >= 2 {
             self.reported = some(line[8..])
+        }
+    }
+
+    // What came on the console channel, a line at a time: `stop`, once a stop is typed (CAL-1756).
+    fn read_console(mut self) {
+        let c = self.console else return
+        _ = self.net.read(c, mut self.console_buf)
+        loop {
+            var end: usize? = none
+            for i in 0..self.console_buf.len() {
+                if self.console_buf[i] == 10 {
+                    end = some(i)
+                    break
+                }
+            }
+            let at = end else break
+            let line = decode_lossy(self.console_buf, 0, at)
+            self.console_buf = self.console_buf[at + 1..]
+            if line == "stop" {
+                if not self.stop_typed {
+                    self.stop_typed_at = some(unsafe { Instant.now() })
+                }
+                self.stop_typed = true
+            }
+        }
+        // Nothing but `stop` comes on it: more than a line's worth short of an end is let go.
+        if self.console_buf.len() > 64 {
+            self.console_buf.clear()
         }
     }
 
@@ -859,8 +954,8 @@ impl Supervisor {
         }
     }
 
-    // The hang guard: a server with players in play that hasn't ticked for `crash-hang-seconds`
-    // and didn't say it would be busy is sent SIGQUIT, then SIGKILL.
+    // The hang guard: a server with players in play, or a stop typed, that hasn't ticked for
+    // `crash-hang-seconds` and didn't say it would be busy is sent SIGQUIT, then SIGKILL.
     fn guard_hang(mut self) {
         let limit = self.config.crash_hang_seconds
         if limit <= 0 or self.stopping or self.stop_asked or self.killed {
@@ -889,8 +984,22 @@ impl Supervisor {
             }
             return
         }
-        let at = self.beat_at else return
-        if self.players <= 0 {
+        // A server that hasn't ticked yet isn't watched, unless a stop was typed as it started: it
+        // may be stuck starting, and it's watched from the stop, or from the last step its start
+        // went on after, so a slow start that goes on finishes and runs the stop (CAL-1937).
+        let at = match self.beat_at {
+            some(b) => b,
+            none => match self.stop_typed_at {
+                some(s) => match self.start_note_at {
+                    some(p) => if ms_since(p) < ms_since(s) { p } else { s },
+                    none => s,
+                },
+                none => return,
+            },
+        }
+        // An empty server isn't watched, unless a stop was typed it hasn't run: a panel waits for
+        // it to end.
+        if self.players <= 0 and not self.stop_typed {
             return
         }
         if let busy = self.busy_from {
@@ -904,7 +1013,8 @@ impl Supervisor {
         }
         let players = self.players
         let loc = self.out.locale()
-        self.say(Level.Error, log_supervisor_hung(loc, since / 1000, usize.wrap(players.max(0))))
+        let hung = if self.stop_typed { log_supervisor_hung_stop_typed(loc, since / 1000, usize.wrap(players.max(0))) } else { log_supervisor_hung(loc, since / 1000, usize.wrap(players.max(0))) }
+        self.say(Level.Error, hung)
         self.kill(3)
         self.quit_at = some(unsafe { Instant.now() })
     }
@@ -1095,7 +1205,7 @@ impl Supervisor {
     // its threads stopped, and writes nothing more: the gate holds its players then, rather than
     // after the dump, which can take longer than a client waits (CAL-1042). Looked at every 200 ms.
     fn gate_on_dump(mut self) {
-        if self.proxy == none or self.gate_held or self.stopping or self.stop_asked {
+        if self.proxy == none or self.gate_held or self.stopping or self.stop_asked or self.stop_typed {
             return
         }
         if let at = self.dump_looked {
