@@ -219,14 +219,15 @@ pub fn calls(ctx: GlobalCtx, _e: Event) ! AbiError {
 
 // The bank's and the shop's versions: the stage each is built into, its ID, its code and its
 // manifest's capabilities and dependencies. The first shop needs only the bank's service, and
-// loads after the bank where it's there; the second needs the bank's second major version.
+// loads after the bank where it's there; the second needs the bank's second major version; the
+// third takes any version from the first on.
 fn service_builds() -> List<(String, str, String, String)> {
     var out = List<(String, str, String, String)>()
     for (stage, word, version) in [("bank1", "v1", "1.0.0"), ("bank2", "v2", "1.1.0"), ("bank3", "v3", "2.0.0")] {
         let code = String(BANK).replace("@WORD@", word).replace("@VERSION@", version)
         out.push((String(stage), "bank", code, service_manifest("bank", version, "\"messaging\"", "")))
     }
-    let shops = [("shop1", "1.0.0", "^1", "[soft-dependencies]\nbank = \"^1\"\n"), ("shop2", "1.1.0", "^2", "[dependencies]\nbank = \"^2\"\n")]
+    let shops = [("shop1", "1.0.0", "^1", "[soft-dependencies]\nbank = \"^1\"\n"), ("shop2", "1.1.0", "^2", "[dependencies]\nbank = \"^2\"\n"), ("shop3", "1.2.0", ">=1.0.0", "[soft-dependencies]\nbank = \">=1.0.0\"\n")]
     for (stage, version, req, depends) in shops {
         let code = String(SHOP).replace("@VERSION@", version).replace("@REQ@", req)
         out.push((String(stage), "shop", code, service_manifest("shop", version, "\"events\", \"messaging\"", depends)))
@@ -306,6 +307,12 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
         copy(join(join(at, "plugins"), "{id}.{ext}"), join(out.copy(), "{id}.{ext}"))!
         write_text(join(out, "{id}.toml"), toml)!
     }
+    // The second shop asking for a capability more, which a live reload refuses whatever the bank
+    // runs.
+    let greedy = join(from.copy(), "shop-greedy")
+    make_dir_all(greedy.copy())!
+    copy(join(join(from, "shop2"), "shop.{ext}"), join(greedy.copy(), "shop.{ext}"))!
+    write_text(join(greedy, "shop.toml"), service_manifest("shop", "1.1.0", "\"commands\", \"events\", \"messaging\"", "[dependencies]\nbank = \"^2\"\n"))!
 }
 
 // Puts the version in `stage` in the plugins folder `plugins`. A library there already is moved
@@ -618,6 +625,14 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     assert(broke == [Notice.NotReloaded(String("bank"), String("1.1.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))], "{broke}")
     assert(called(broke_calls, ["v2"], "the refused major version")[0] == first, "the refused version moved the handle")
 
+    // With `--cascade`, but a shop whose new version is refused whatever the bank runs, for a
+    // capability more: the bank, which would break the shop running on, is refused first.
+    put_plugin("shop", join(shops.copy(), "shop-greedy"), plugins.copy(), shop_runtime, mut moved)
+    let (greedy, greedy_calls) = swapped(mut rig, "calcite plugin reload bank --cascade")
+    let breaks = Notice.NotReloaded(String("bank"), String("1.1.0"), Problem.ReloadBreaks(String("shop"), String("bank.coins")))
+    assert(greedy == [breaks, Notice.NotReloaded(String("shop"), String("1.0.0"), Problem.ReloadCapabilities)], "{greedy}")
+    assert(called(greedy_calls, ["v2"], "the refused cascade")[0] == first, "the refused cascade moved the handle")
+
     // With `--cascade`, the shop's new version, which needs the major version, is put in place
     // after the bank's, and calls it on the handle its lookup found.
     put_plugin("shop", join(shops.copy(), "shop2"), plugins.copy(), shop_runtime, mut moved)
@@ -638,6 +653,19 @@ fn services(dir: String, fixtures: String, bank_runtime: str, shop_runtime: str)
     reloads_were(back, [("bank", "2.0.0", "1.0.0", bank_runtime), ("shop", "1.1.0", "1.0.0", shop_runtime)])
     let back_at = called(back_calls, ["v3", "v1"], "the downgrade")
     assert(same_or_none(back_at[0], major) and back_at[1] != major, "the downgrade kept the handle")
+
+    // A shop whose new version takes any bank from the first version on, reloaded alone: its old
+    // lookup goes with its old version, so the bank's major version then keeps the handle.
+    put_plugin("shop", join(shops.copy(), "shop3"), plugins.copy(), shop_runtime, mut moved)
+    let (loose, loose_calls) = swapped(mut rig, "calcite plugin reload shop")
+    reloads_were(loose, [("shop", "1.0.0", "1.2.0", shop_runtime)])
+    let downgraded = back_at[1].copy()
+    assert(called(loose_calls, ["v1"], "the shop's reload")[0] == downgraded, "the shop's new lookup found another handle")
+    put_plugin("bank", join(banks.copy(), "bank3"), plugins.copy(), bank_runtime, mut moved)
+    let (kept, kept_calls) = swapped(mut rig, "calcite plugin reload bank")
+    reloads_were(kept, [("bank", "1.0.0", "2.0.0", bank_runtime)])
+    let kept_at = called(kept_calls, ["v1", "v3"], "the major version the shop takes")
+    assert(same_or_none(kept_at[0], downgraded) and kept_at[1] == downgraded, "the major version the shop takes moved the handle")
     stopped(mut rig)
     println("services: {bank_runtime} bank, {shop_runtime} shop, reloaded live")
 }
