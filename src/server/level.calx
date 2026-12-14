@@ -159,6 +159,7 @@ import world.goals.{Grazed}
 import world.navigation.{NavLevel, SentBlock, SentLog}
 import world.natural.{SpawnLevel, StartAt, raw_brightness}
 import world.orientation.{Orientation, initial_orientation as initial_orientation_of, with_front_of}
+import server.listeners.{Listeners}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{respawn_pos_in_cave_live, respawn_pos_live, standing_y_live}
 import world.tickets.{FULL_LEVEL, Holders, REFERENCES_LEVEL, Ticket, TicketStorage, TicketType}
@@ -300,13 +301,8 @@ struct Columns {
     // in, `getBlockEntitiesPos`' as it found them before it promoted any, till that save
     // (CAL-1305).
     save_orders: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
-    // The places of each chunk's block entities that listen for game events, a sculk sensor's,
-    // calibrated sensor's, shrieker's or catalyst's, `GameEventListener.Provider` (CAL-275), in
-    // the order vanilla registers them: as the chunk loaded, in its map's order, then each as it
-    // was added. A chunk whose block entities may have changed is `stale`, its list found again
-    // as it's next read, those still there kept in their order and new ones after.
-    listening: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
-    stale: OpenHashSet<i64> = OpenHashSet<i64>()
+    // The places of each chunk's block entities that listen for game events (CAL-275).
+    listeners: Listeners = Listeners {}
     // The copies of the chunks set since they came, and of the saved block entities of each
     // chunk's rest that has some, the last mob wave's columns shared, which the next wave's share
     // again where the level's are as they were (CAL-1748). A chunk's go as it unloads, and all
@@ -355,8 +351,7 @@ struct TerrainColumns {
     block_entities: Map<i64, OpenHashMap<BlockPos, Tag>> = Map<i64, OpenHashMap<BlockPos, Tag>>()
     pending: OpenHashMap<i64, JavaHashMap<BlockPos, Tag>> = OpenHashMap<i64, JavaHashMap<BlockPos, Tag>>()
     orders: OpenHashMap<i64, List<(i32, i32, i32)>> = OpenHashMap<i64, List<(i32, i32, i32)>>()
-    listening: OpenHashMap<i64, List<BlockPos>> = OpenHashMap<i64, List<BlockPos>>()
-    stale: OpenHashSet<i64> = OpenHashSet<i64>()
+    listeners: Listeners = Listeners {}
 }
 
 // The bytes of a rest's block entities a level last shared, and which rest they're of.
@@ -412,8 +407,8 @@ impl TerrainColumns {
     // As `Columns.listener_set`.
     fn listener_set(self, k: i64) -> OpenHashSet<BlockPos> {
         var out = OpenHashSet<BlockPos>()
-        if self.listening.contains(k) and not self.stale.contains(k) {
-            for pos in self.listening[k] {
+        if let list = self.listeners.fresh(k) {
+            for pos in list {
                 out.insert(pos)
             }
             return out
@@ -750,7 +745,7 @@ impl Columns {
         self.clear_chunk_hoppers_held(k)
         self.clear_chunk_hoppers_pending(k)
         _ = self.orders.remove(k)
-        self.stale.insert(k)
+        self.listeners.mark_stale(k)
         self.reload_chunks.insert(k)
         if not self.reloaded.is_empty() {
             var again = List<i64>()
@@ -811,8 +806,7 @@ impl Columns {
         let waiting = self.pending.remove(k)
         self.clear_chunk_hoppers_held(k)
         self.clear_chunk_hoppers_pending(k)
-        _ = self.listening.remove(k)
-        self.stale.remove(k)
+        self.listeners.forget(k)
         self.reload_chunks.remove(k)
         match gone {
             Body.Saved(s) => {
@@ -915,7 +909,7 @@ impl Columns {
     }
 
     fn prepare_block_entities(mut self, k: i64) {
-        self.stale.insert(k)
+        self.listeners.mark_stale(k)
         if not self.block_entities.contains(k) {
             self.block_entities.insert(k, self.rest_map(k))
         }
@@ -924,44 +918,24 @@ impl Columns {
     // The places of the chunk at `k`'s block entities that listen for game events, in the order
     // vanilla registers them (CAL-275).
     fn listeners_of(mut self, k: i64) -> List<BlockPos> {
-        if self.listening.contains(k) and not self.stale.contains(k) {
-            return self.listening[k].copy()
+        if let list = self.listeners.fresh(k) {
+            return list
         }
-        var now = OpenHashSet<BlockPos>()
         var order = List<BlockPos>()
         if self.block_entities.contains(k) {
             for (pos, saved) in self.block_entities[k] {
                 if listens(saved) {
-                    now.insert(pos)
                     order.push(pos)
                 }
             }
         } else {
             for (pos, saved) in self.rest_map(k) {
                 if listens(saved) {
-                    now.insert(pos)
                     order.push(pos)
                 }
             }
         }
-        var kept = List<BlockPos>()
-        var had = OpenHashSet<BlockPos>()
-        if self.listening.contains(k) {
-            for pos in self.listening[k] {
-                if now.contains(pos) {
-                    kept.push(pos)
-                    had.insert(pos)
-                }
-            }
-        }
-        for pos in order {
-            if not had.contains(pos) {
-                kept.push(pos)
-            }
-        }
-        self.stale.remove(k)
-        self.listening.insert(k, kept.copy())
-        return kept
+        return self.listeners.found(k, order)
     }
 
     // The places `listeners_of` would give for the chunk at `k`, as a set, without finding them
@@ -969,8 +943,8 @@ impl Columns {
     // (CAL-1748).
     fn listener_set(self, k: i64) -> OpenHashSet<BlockPos> {
         var out = OpenHashSet<BlockPos>()
-        if self.listening.contains(k) and not self.stale.contains(k) {
-            for pos in self.listening[k] {
+        if let list = self.listeners.fresh(k) {
+            for pos in list {
                 out.insert(pos)
             }
             return out
@@ -2538,6 +2512,33 @@ impl Level {
         self.terrain_builds = 0
     }
 
+    /// For tests: the revision the mob waves' terrain is kept by while it doesn't move (CAL-1748).
+    pub fn mob_terrain_revision(self) -> u64 {
+        return self.terrain_revision
+    }
+
+    /// For tests: makes the mob waves' terrain, then reads the listeners of the chunk at
+    /// `x`, `z` as a game event posted there does, which finds a stale chunk's again without
+    /// moving the revision, then keeps the terrain as the next wave does. Gives whether the
+    /// terrain made held the chunk as stale, whether the next wave kept it, and whether a wave
+    /// finds a catalyst near `x`, `y`, `z` in the kept terrain and in one made after the read
+    /// (CAL-1748).
+    pub fn catalyst_after_listener_read(mut self, x: f64, y: f64, z: f64) -> (bool, bool, bool, bool) {
+        let k = ChunkPos { x: i32.saturate(x.floor()) >> 4, z: i32.saturate(z.floor()) >> 4 }.pack()
+        let made = self.mob_terrain(none)
+        let was_stale = made.value.columns.listeners.fresh(k) == none
+        let builds = self.terrain_builds
+        _ = self.columns.listeners_of(k)
+        let kept = self.mob_terrain(some(made))
+        let was_kept = self.terrain_builds == builds
+        let fresh = self.mob_terrain(none)
+        var in_kept = Box(Level.new(0, 0))
+        self.mob_view(mut in_kept, kept)
+        var in_fresh = Box(Level.new(0, 0))
+        self.mob_view(mut in_fresh, fresh)
+        return (was_stale, was_kept, in_kept.value.has_catalyst_near(x, y, z), in_fresh.value.has_catalyst_near(x, y, z))
+    }
+
     /// The set chunks and rests' block entities the mob waves' columns hold shared between
     /// waves, and about how many bytes they hold that the level doesn't share with them: each
     /// chunk's heightmaps and the sections it holds that the chunk has set since, and the rests'
@@ -2603,7 +2604,7 @@ impl Level {
         if let f = self.columns.flat {
             flat = some(f.chunk.copy())
         }
-        return TerrainColumns { hopper_batch: self.columns.hopper_batch.copy(), slots: slots, flat: flat, live: live, rest_block_entities: rests, block_entities: self.columns.block_entities.copy(), pending: self.columns.pending.copy(), orders: self.columns.orders.copy(), listening: self.columns.listening.copy(), stale: self.columns.stale.copy() }
+        return TerrainColumns { hopper_batch: self.columns.hopper_batch.copy(), slots: slots, flat: flat, live: live, rest_block_entities: rests, block_entities: self.columns.block_entities.copy(), pending: self.columns.pending.copy(), orders: self.columns.orders.copy(), listeners: self.columns.listeners.copy() }
     }
 
     // Panics where what a mob wave reads, `t`, as it was `how` (made or kept), differs from the
@@ -2690,32 +2691,7 @@ impl Level {
         // waves only ask whether a listener is near, so each column's are compared as the set a
         // read finds, where the two hold them differently; elsewhere both find them from the same
         // block entities, which are compared above and below.
-        var differ = OpenHashSet<i64>()
-        for (k, list) in self.columns.listening {
-            if let got = columns.listening.find(k) {
-                if got != list {
-                    differ.insert(k)
-                }
-            } else {
-                differ.insert(k)
-            }
-        }
-        for (k, _) in columns.listening {
-            if not self.columns.listening.contains(k) {
-                differ.insert(k)
-            }
-        }
-        for k in self.columns.stale {
-            if not columns.stale.contains(k) {
-                differ.insert(k)
-            }
-        }
-        for k in columns.stale {
-            if not self.columns.stale.contains(k) {
-                differ.insert(k)
-            }
-        }
-        for k in differ {
+        for k in columns.listeners.differ(self.columns.listeners) {
             if columns.listener_set(k) != self.columns.listener_set(k) {
                 panic("mob terrain {how} has the listeners of {unpacked(k)} as they aren't")
             }
@@ -8899,7 +8875,7 @@ impl Level {
             pass.moved += 1
             pass.left -= 1
             for k in pass.chunks {
-                self.columns.stale.insert(k)
+                self.columns.listeners.mark_stale(k)
                 self.touched(k)
             }
         }
@@ -21155,8 +21131,8 @@ impl Level {
                     continue
                 }
                 let k = pos.pack()
-                if columns.listening.contains(k) and not columns.stale.contains(k) {
-                    for p in columns.listening[k] {
+                if let list = columns.listeners.fresh(k) {
+                    for p in list {
                         let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
                         if dx * dx + dy * dy + dz * dz <= 64 {
                             if let saved = self.block_entity_at(k, p) {
@@ -21195,8 +21171,8 @@ impl Level {
                     continue
                 }
                 let k = pos.pack()
-                if columns.listening.contains(k) and not columns.stale.contains(k) {
-                    for p in columns.listening[k] {
+                if let list = columns.listeners.fresh(k) {
+                    for p in list {
                         let (dx, dy, dz) = (p.x - cx, p.y - cy, p.z - cz)
                         if dx * dx + dy * dy + dz * dz <= 64 {
                             if let saved = self.block_entity_at(k, p) {
