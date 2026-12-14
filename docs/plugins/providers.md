@@ -114,13 +114,13 @@ The orders, all on the mob itself:
 | `mob_navigate` or `mob_stop` | Walks to a point, or drops its path. | Where its goals would run. |
 | `mob_look_at` | Turns its head toward a point. | Where its goals would run. |
 | `entity_set_velocity` | Sets its motion. | Where its goals would run. |
-| `mob_set_target` | Takes up a target, or drops it. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. | Where its goals would run. |
-| `mob_attack` | Hits an entity it could take as a target, within its reach and in sight, as a melee goal does. The host adds no cooldown between hits. | Where its goals would run. |
+| `mob_set_target` | Takes up a target, or drops it. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. | Where its goals would run. |
+| `mob_attack` | Hits an entity it could take as a target, within its reach and in sight, as a melee goal does. The host adds no cooldown between hits. A mob whose type has no attack damage, such as a cow or a horse, gets `unsupported`. | Where its goals would run. |
 | `entity_damage` | Hurts it as `/damage` does, by the attacking mob if one is given. | As the call returns. |
 | `entity_heal` | Heals it. | As the call returns. |
 | `entity_add_effect` or `entity_remove_effect` | Gives it an effect as `/effect give` does, or takes one off. Each effect is its own kind. | As the call returns. |
 
-Orders that apply as the call returns go in the order of their last calls, and once one kills the mob the rest do nothing. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage, so an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`.
+Orders that apply as the call returns go in the order of their last calls, and once one kills the mob, none of its other orders apply. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage or with a hit it orders: an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`, and a tame wolf's ordered bite gives its owner nothing. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla.
 
 When no plugin claims a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them. Effects a plugin gave persist, as `/effect give` leaves them.
 
