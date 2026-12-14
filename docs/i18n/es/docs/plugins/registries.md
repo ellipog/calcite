@@ -95,7 +95,7 @@ Las dos llamadas solo funcionan en la instancia global mientras se carga el plug
 | `REGISTRY_ITEM` | `max_stack`, de 1 a 99 (por defecto 64); `components`, los componentes de datos que tiene cada pila salvo que indique otra cosa; `block`, el bloque que coloca. |
 | `REGISTRY_DATA_COMPONENT_TYPE` | `codec`, `persistent`, `synced`. |
 | `REGISTRY_BLOCK_ENTITY_TYPE` | `blocks`, los bloques en los que puede estar; `ticks`; `sync`, si los cambios se envían a los jugadores del chunk. |
-| `REGISTRY_ENTITY_TYPE` | `width`, `height`, `eye_height`; `category`; `tracking_range` en chunks y `update_interval` en ticks; `fire_immune`, `summonable`; `data`, sus propias ranuras de datos sincronizados. |
+| `REGISTRY_ENTITY_TYPE` | `width` y `height`, cada uno finito y de 0 o más (0 por 0 como el `marker` de vanilla), y `eye_height`; `category`; `tracking_range` en chunks y `update_interval` en ticks; `fire_immune`, `summonable`; `data`, sus propias ranuras de datos sincronizados. |
 | `REGISTRY_FLUID` | `block`, `bucket`, `tick_rate`, `spread` (de 1 a 8), `source_conversion`. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
