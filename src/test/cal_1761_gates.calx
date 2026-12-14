@@ -1,0 +1,322 @@
+/// Regression tests for CAL-1761 durability gates and entity WAL atomicity:
+///
+/// - `journal_autosave_probe_waits_for_at_plus_one_gate`: an unfrozen autosave at tick `at` gates
+///   chunks at `at + 1` in `ChunkJobs`; a same-tick journal batch at `tick == at` must probe at
+///   `max(tick, at + 1)` so `Durable(at)` cannot satisfy the probe while autosave chunks are still
+///   held and cause `journal_base` to prune earlier records prematurely.
+/// - `entity_io_journal_pending_atomic_single_frame_with_mixed_repeats`: coalesced entity writes
+///   with mixed `Ask.Repeat` watermarks commit in one atomic `Journal.add` frame after a single
+///   `journal.repeat_through(max_repeat)`.
+/// - `entity_close_flushes_held_gated_writes`: `EntityJobs.close()` (`Ask.Close`) flushes all
+///   held gated entity writes instead of dropping them, mirroring `ChunkJobs`'s `write_out()`.
+/// - `entity_writes_and_journal_unloaded_bounded_after_gate_failure`: after a latched `Ask.Failed`
+///   gate failure, `EntityIoState.writes` stays bounded at `WRITE_HARD_CAP` by flushing overflow
+///   regions without clearing `gate_failed_from`, and `cap_journal_unloaded` bounds
+///   `journal_unloaded` at `JOURNAL_UNLOADED_MAX`.
+module test.cal_1761_gates
+
+import nbt.tag.{Tag}
+import server.entity_io.{EntityJobs, WRITE_HARD_CAP}
+import server.log.{Entry}
+import server.network.{JOURNAL_UNLOADED_MAX, cap_journal_unloaded}
+import std.crypto.{RsaKey}
+import std.fs.{copy, is_dir, is_file, list, make_dir_all, read, remove_dir_all, write}
+import std.net.{Event, Net}
+import storage.entities.{write_entities}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage}
+import storage.rescue.{JournalSetup, Recovery, journal_files, read_journal, recover}
+import test.support.hostile.{Rig, Vanilla, WORLDS, load_vanilla_data, open_server}
+import world.pos.{ChunkPos}
+
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+
+fn fresh(path: String) {
+    if is_dir(path.copy()) {
+        remove_dir_all(path.copy())!
+    }
+    make_dir_all(path)!
+}
+
+fn copy_dir_files(src: String, dst: String) {
+    fresh(dst.copy())
+    for name in list(src.copy())! {
+        let from = "{src}/{name}"
+        if is_file(from.copy()) {
+            copy(from, "{dst}/{name}")!
+        }
+    }
+}
+
+fn saved_snbt(folder: String, pos: ChunkPos) -> String {
+    var storage = RegionStorage.new(folder, false)
+    var lines = List<Entry>()
+    let found = storage.read(pos, mut lines)!
+    storage.close()!
+    let t = found else return String("none")
+    return t.to_snbt()
+}
+
+fn nbt_compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn wait_saves(rig: mut Rig) {
+    var waits = 0
+    while rig.server.saves_away() > 0 and waits < 2000 {
+        rig.wait_step()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "saves did not finish in time")
+}
+
+fn stop_rig(rig: mut Rig) {
+    rig.server.halt()
+    var waits = 0
+    while (rig.server.saves_away() > 0 or rig.server.closing() > 0) and waits < 2000 {
+        rig.wait_step()
+        rig.server.settle_journal()
+        waits += 1
+    }
+    assert(rig.server.saves_away() == 0, "stop saves did not finish in time")
+}
+
+// `Ask.Close` on a gated `EntityJobs` must flush all held gated writes to storage (mirroring
+// `ChunkJobs`'s `write_out()` on close) rather than silently dropping them (CAL-1761).
+fn entity_close_flushes_held_gated_writes() {
+    let base = "{WORLDS}/cal-1761-close-gate"
+    let ent_dir = "{base}/entities"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(ent_dir.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    jobs.journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("cg"), started_ms: 0, prefix: String("entities-overworld") }, String(ENTITIES))
+    _ = jobs.gate()
+    let pos = ChunkPos { x: 2, z: 3 }
+    let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+    jobs.write_gated(pos, tag, 50u64, 2u64)
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    let stored = saved_snbt(ent_dir.copy(), pos)
+    assert(stored.contains("minecraft:item"), "Ask.Close dropped held gated entity write instead of flushing it: {stored}")
+    let wal_files = journal_files(rescue.copy(), String("entities-overworld"))
+    assert(not wal_files.is_empty(), "Ask.Close did not journal held gated entity write")
+    let r = read_journal(read(wal_files[0].1.copy())!)
+    assert(r.batches.len() == 1, "expected 1 WAL batch on Ask.Close, got {r.batches.len()}")
+    remove_dir_all(base.copy())!
+    println("ok entity_close_flushes_held_gated_writes")
+}
+
+// Coalesced entity writes carrying mixed `Ask.Repeat` watermarks must commit in ONE atomic
+// `Journal.add` frame (calling `repeat_through(max_repeat)` once), never splitting a cross-region
+// entity batch across separate synced frames (CAL-1761, CAL-1945).
+fn entity_io_journal_pending_atomic_single_frame_with_mixed_repeats() {
+    let base = "{WORLDS}/cal-1761-mixed-repeats"
+    let ent_dir = "{base}/entities"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(ent_dir.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    jobs.journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("mr"), started_ms: 0, prefix: String("entities-overworld") }, String(ENTITIES))
+    var gate = jobs.gate()
+    let p0 = ChunkPos { x: 0, z: 0 }
+    let p1 = ChunkPos { x: 32, z: 0 }
+    let p2 = ChunkPos { x: 64, z: 0 }
+    let p3 = ChunkPos { x: 96, z: 0 }
+    let t0 = write_entities(p0, some([nbt_compound([("id", Tag.Str(String("minecraft:pig")))])]))
+    let t1 = write_entities(p1, some([nbt_compound([("id", Tag.Str(String("minecraft:cow")))])]))
+    let t2 = write_entities(p2, some([nbt_compound([("id", Tag.Str(String("minecraft:sheep")))])]))
+    let t3 = write_entities(p3, some([nbt_compound([("id", Tag.Str(String("minecraft:chicken")))])]))
+    // Enqueue mixed repeat watermarks while gated behind seq 1: [p0@none, p1@some(9), p2@some(5), p3@some(9)].
+    jobs.write_gated(p0, t0, 10u64, 1u64)
+    jobs.repeat_through(5u64)
+    jobs.begin_write_group()
+    jobs.write_gated(p1, t1.copy(), 11u64, 1u64)
+    jobs.write_gated(p2, t2, 12u64, 1u64)
+    jobs.end_write_group()
+    jobs.repeat_through(9u64)
+    jobs.begin_write_group()
+    jobs.write_gated(p3, t3, 13u64, 1u64)
+    jobs.write_gated(p1, t1, 14u64, 1u64)
+    jobs.end_write_group()
+    gate.durable(1u64)
+    var probe = jobs.flush_probe() ?? panic("expected flush probe")
+    assert(probe.wait() == some(true), "entity flush failed")
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    let wal_files = journal_files(rescue.copy(), String("entities-overworld"))
+    assert(wal_files.len() == 1, "expected 1 entity WAL file, got {wal_files.len()}")
+    let r = read_journal(read(wal_files[0].1.copy())!)
+    assert(r.batches.len() == 1, "mixed-repeat entity batch split into {r.batches.len()} synced frames instead of 1 atomic frame")
+    assert(r.batches[0].records.len() == 4, "expected all 4 entity chunks in the single atomic frame, got {r.batches[0].records.len()}")
+    remove_dir_all(base.copy())!
+    println("ok entity_io_journal_pending_atomic_single_frame_with_mixed_repeats")
+}
+
+// After a latched `EntityGate` failure (`Ask.Failed`), held writes in `EntityIoState.writes` must
+// stay bounded at `WRITE_HARD_CAP` by flushing overflow regions without clearing `gate_failed_from`,
+// and `cap_journal_unloaded` must cap `journal_unloaded` at `JOURNAL_UNLOADED_MAX` evicting oldest
+// entries first (CAL-1761).
+fn entity_writes_and_journal_unloaded_bounded_after_gate_failure() {
+    let base = "{WORLDS}/cal-1761-failed-cap"
+    let ent_dir = "{base}/entities"
+    let rescue = "{base}/rescue"
+    fresh(base.copy())
+    fresh(ent_dir.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var jobs = EntityJobs.new(ent_dir.copy(), Compression.Deflate, net.waker()!, false)
+    jobs.journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("fc"), started_ms: 0, prefix: String("entities-overworld") }, String(ENTITIES))
+    var gate = jobs.gate()
+    gate.failed(1u64)
+    let total = WRITE_HARD_CAP + 40
+    for i in 0..total {
+        let pos = ChunkPos { x: i32.wrap(i % 32) + i32.wrap(i / 32) * 32, z: 0 }
+        let tag = write_entities(pos, some([nbt_compound([("id", Tag.Str(String("minecraft:item")))])]))
+        jobs.write_gated(pos, tag, u64(i + 1), 1u64)
+    }
+    var p = jobs.flush_probe_at(1u64) ?? panic("expected flush_probe_at")
+    assert(p.wait() == some(false), "expected FlushAt(1) to remain false while gate_failed_from == 1")
+    let oldest = saved_snbt(ent_dir.copy(), ChunkPos { x: 0, z: 0 })
+    assert(oldest.contains("minecraft:item"), "overflow while failed did not flush oldest region to bound s.writes: {oldest}")
+    jobs.close()
+    var events = List<Event>()
+    while jobs.closing() > 0 {
+        _ = jobs.take_done()
+        if jobs.closing() > 0 {
+            net.poll(5, mut events)
+        }
+    }
+    var unloaded = Map<i64, (ChunkPos, Tag?, u64)>()
+    for i in 0..(JOURNAL_UNLOADED_MAX + 50) {
+        let pos = ChunkPos { x: i32.wrap(i), z: 0 }
+        unloaded.insert(pos.pack(), (pos, none, u64(i + 1)))
+        cap_journal_unloaded(mut unloaded, JOURNAL_UNLOADED_MAX)
+    }
+    assert(unloaded.len() == JOURNAL_UNLOADED_MAX, "expected journal_unloaded capped at {JOURNAL_UNLOADED_MAX}, got {unloaded.len()}")
+    assert(not unloaded.contains(ChunkPos { x: 0, z: 0 }.pack()), "oldest unloaded snapshot should have been evicted")
+    assert(unloaded.contains(ChunkPos { x: i32.wrap(JOURNAL_UNLOADED_MAX + 49), z: 0 }.pack()), "newest unloaded snapshot should remain")
+    remove_dir_all(base.copy())!
+    println("ok entity_writes_and_journal_unloaded_bounded_after_gate_failure")
+}
+
+// An unfrozen autosave at tick `at` gates chunks at `at + 1` in `ChunkJobs`. When a same-tick
+// journal batch runs at `tick == at`, `chunk_flush_probe_at` must wait for `max(tick, at + 1)`
+// rather than `at`, so `Durable(at)` cannot satisfy the probe while the autosave's chunks are still
+// held and let a follow-up `save_everything()` prune an earlier journaled edit before it reaches
+// the region file (CAL-1761).
+fn journal_autosave_probe_waits_for_at_plus_one_gate(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/cal-1761-probe-at-plus-one"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    let crashed = "{base}/crashed"
+    let restored = "{base}/restored"
+    fresh(base.copy())
+    fresh(rescue.copy())
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), true)
+    make_dir_all("{folder}/players/data")!
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("ap1"), started_ms: 0, prefix: String("journal") }, 1)
+    rig.console(String("forceload add 1024 0"))
+    // Let initial generation, lighting, and initial chunk save of (64,0) complete first.
+    rig.tick_n(15)
+    wait_saves(mut rig)
+    let pos = ChunkPos { x: 64, z: 0 }
+    // Place emerald_block at tick T and journal it so rescue holds `(64,0)@T` while region does
+    // not yet contain it.
+    rig.console(String("setblock 1028 -60 4 minecraft:emerald_block"))
+    rig.tick_n(1)
+    wait_saves(mut rig)
+    // Trigger `autosave()` INSIDE the next tick `at = T + 1` (after `game_time` increments to
+    // `T + 1`, gating chunk `(64,0)` at `need = at + 1 = T + 2`), so the cadence-1 `journal_tick()`
+    // runs immediately after on THAT EXACT SAME unfrozen tick (`tick == at == T + 1`), sending
+    // `Durable(T + 1)` and issuing `chunk_flush_probe_at(probe_tick)`.
+    rig.server.set_autosave_in(1)
+    rig.tick_n(1)
+    wait_saves(mut rig)
+    for _ in 0..20 {
+        rig.wait_step()
+    }
+    let probes = rig.server.journal_probes_left()
+    let probe_at = match probes {
+        some((at, left)) => {
+            assert(left > 0, "FlushAt resolved at Durable({at}) while autosave chunk (64,0) is still gated at {at + 1}")
+            at
+        },
+        none => panic("expected same-tick autosave journal probe to be armed"),
+    }
+    let region_dir = "{folder}/dim0/region"
+    let on_disk_before = if is_dir(region_dir.copy()) { saved_snbt(region_dir.copy(), pos) } else { String("none") }
+    assert(not on_disk_before.contains("LastUpdate:{probe_at}L"), "autosave chunk at tick {probe_at} bypassed ChunkGate({probe_at + 1})")
+    // A follow-up `save_everything()` at the same tick must NOT prune the journal before the probe
+    // resolves on `Durable(at + 1)`.
+    rig.server.save_everything()
+    wait_saves(mut rig)
+    copy_dir_files(rescue.copy(), crashed.copy())
+    fresh(restored.copy())
+    copy("{folder}/level.dat", "{restored}/level.dat")!
+    var rec_lines = List<Entry>()
+    match recover(crashed.copy(), restored.copy(), String("world"), String("test"), none, mut rec_lines) {
+        Recovery.Done(_) => {},
+        Recovery.Refused(why) => panic("probe at+1 recovery refused: {why}"),
+        _ => panic("probe at+1 recovery returned nothing"),
+    }
+    let rec_chunk = saved_snbt("{restored}/dimensions/minecraft/overworld/region", pos)
+    assert(rec_chunk.contains("minecraft:emerald_block"), "autosave probe pruned emerald_block before ChunkGate(at+1): {rec_chunk}")
+    // Once unfrozen game_time advances past `at + 1`, the probe resolves and flushes cleanly.
+    rig.tick_n(3)
+    wait_saves(mut rig)
+    var steps = 0
+    var resolved = false
+    while steps < 400 {
+        if let (_, left) = rig.server.journal_probes_left() {
+            if left == 0 {
+                resolved = true
+                break
+            }
+        }
+        rig.wait_step()
+        steps += 1
+    }
+    assert(resolved, "autosave probe did not resolve once Durable(at+1) arrived")
+    let on_disk_after = saved_snbt(region_dir.copy(), pos)
+    assert(on_disk_after.contains("minecraft:emerald_block"), "chunk (64,0) missing emerald_block after Durable(at+1): {on_disk_after}")
+    stop_rig(mut rig)
+    remove_dir_all(base.copy())!
+    println("ok journal_autosave_probe_waits_for_at_plus_one_gate")
+}
+
+pub fn main() {
+    entity_close_flushes_held_gated_writes()
+    entity_io_journal_pending_atomic_single_frame_with_mixed_repeats()
+    entity_writes_and_journal_unloaded_bounded_after_gate_failure()
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    journal_autosave_probe_waits_for_at_plus_one_gate(v, rsa)
+    println("ok")
+}
