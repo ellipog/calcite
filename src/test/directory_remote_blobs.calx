@@ -10,8 +10,9 @@ import directory.blob_cache.{CachedBlobs}
 import directory.blobs.{BlobBackend, BlobError}
 import directory.public_blobs.{PublicBlobs}
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import plugin.directory_review.{Decision}
-import plugin.directory_store.{DirectoryStore, ReleasePin}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_handover.{Owner}
+import plugin.directory_store.{DirectoryStore, ReleasePin, Staged}
 import std.bytes.{base64, hex}
 import std.fs.{exists, list, make_dir, read, remove_dir_all, remove_file, rename, temp_dir, write}
 import std.hash.{sha256}
@@ -366,14 +367,22 @@ fn bundle(version: str, payload: str) -> List<u8> {
     return zip.finish()
 }
 
+// `bytes` staged by the one publisher these tests upload as.
+fn uploaded(store: DirectoryStore, bytes: List<u8>) -> Review {
+    return match store.stage(bytes.copy(), Owner { provider: String("github"), account: String("583231") })! {
+        Staged.Accepted(r) => r,
+        Staged.Refused(why) => panic("refused: {why}"),
+    }
+}
+
 fn store_over_remote() {
     var fake = start("", signed_auth())
     let dir = temp_dir()!
     let cache_dir = "{dir}/cache"
     let cache = CachedBlobs.open(cache_dir.copy(), 1 << 20, remote(fake))!
     let store = DirectoryStore.open_with("{dir}/store", PublicBlobs.Remote(cache))!
-    let bytes = bundle("1", "one")
-    let key = store.stage(bytes.copy())!!
+    let bytes = bundle("1.0.0", "one")
+    let key = uploaded(store, bytes)
     let sha = key.sha256.copy()
     let staged = "{dir}/store/staging/{sha}.calcite"
     let public = "{fake.root}/blobs/{sha}.calcite"
@@ -392,13 +401,13 @@ fn store_over_remote() {
     check(served.bytes == bytes and served.release.matches(key) and exists(cached.copy()), "download through the cache")
     check(store.install_candidate(String("sample"), ReleasePin.Latest)!!.matches(key), "installable")
 
-    let next = store.stage(bundle("2", "two"))!!
+    let next = uploaded(store, bundle("2.0.0", "two"))
     check(not exists("{fake.root}/blobs/{next.sha256}.calcite") and not exists("{cache_dir}/blobs/{next.sha256}.calcite"), "a pending update stays private")
 
     // The cache serves its checked copy; with both copies damaged nothing is served.
-    write(public.copy(), bundle("1", "tampered"))!
+    write(public.copy(), bundle("1.0.0", "tampered"))!
     check(store.download(sha.copy())!!.bytes == bytes, "checked cache copy")
-    write(cached.copy(), bundle("1", "tampered"))!
+    write(cached.copy(), bundle("1.0.0", "tampered"))!
     check(store.download(sha.copy())! == none and store.install_candidate(String("sample"), ReleasePin.Latest)! == none, "fail closed")
     write(public.copy(), bytes.copy())!
     check(store.download(sha.copy())!!.bytes == bytes and read(cached)! == bytes, "healed from the remote")
@@ -406,7 +415,7 @@ fn store_over_remote() {
     // A publish that stopped once the blob was on the remote leaves the staged copy; publishing
     // again finds the blob stored and lets the staged copy go.
     check(store.decide(next.copy(), Decision.ManuallyApproved)!, "approve the update")
-    write("{fake.root}/blobs/{next.sha256}.calcite", bundle("2", "two"))!
+    write("{fake.root}/blobs/{next.sha256}.calcite", bundle("2.0.0", "two"))!
     check(exists("{dir}/store/staging/{next.sha256}.calcite"), "staged before")
     check(store.publish(next.sha256.copy())! and not exists("{dir}/store/staging/{next.sha256}.calcite"), "a half-done publish finishes")
     store.close()!
