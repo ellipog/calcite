@@ -1,0 +1,192 @@
+/// Signing in to the directory service with a GitHub account (CAL-1990).
+///
+/// The service is an OAuth app with no scopes: it only learns the account's numeric ID, which
+/// never changes, unlike the login name. Each sign-in is the authorization code flow with PKCE
+/// (RFC 7636, S256):
+///
+/// 1. `start` makes a random `state` and code verifier. The browser gets the state in a short-lived
+///    cookie and is sent to the provider with it and the verifier's hash.
+/// 2. The provider sends the browser back to `redirect_url` with a code and the state. The
+///    service takes the sign-in its state names only once, and only from the browser holding that
+///    state's cookie, so a link someone else started can't sign a browser in.
+/// 3. `exchange` trades the code and the verifier for a token, `user` reads the account's ID with
+///    it, and the token is dropped. Nothing the provider gives is kept but the ID.
+///
+/// The client ID and secret are read from the files the settings name. Neither is logged or sent
+/// anywhere but the token endpoint.
+module directory.sign_in
+
+import directory.settings.{Account, SignInSettings, read_secret}
+import std.bytes.{base64_url}
+import std.crypto.{random_bytes}
+import std.hash.{sha256}
+import std.http
+import std.http.{Header, Response, Version}
+import std.json
+import std.json.{Json}
+import std.url.{form_encode}
+
+// Each call to the provider may take this long in all, waiting at most CONNECT_MS to connect and
+// READ_MS for each read, and its answer may be this long.
+const CALL_MS: u32 = 30000
+const CONNECT_MS: u32 = 10000
+const READ_MS: u32 = 15000
+const ANSWER_MAX: usize = 65536
+
+/// A random token for a session, a sign-in's state or a form: 32 bytes from the system's
+/// generator, as URL-safe base64.
+pub fn random_token() -> String {
+    return base64_url(random_bytes(32))
+}
+
+/// The OAuth app.
+pub struct SignIn {
+    settings: SignInSettings
+    client_id: String
+    client_secret: String
+}
+
+/// A sign-in that has started.
+pub struct Started {
+    /// For the browser's cookie and the provider's URL.
+    pub state: String
+    /// Kept by the service until the browser comes back.
+    pub verifier: String
+    /// The provider's page to send the browser to.
+    pub location: String
+}
+
+impl SignIn {
+    /// The app the settings name, with its client ID and secret read from their files.
+    pub fn load(settings: own SignInSettings) -> SignIn ! String {
+        let id = try read_secret(settings.client_id_file.copy())
+        let secret = try read_secret(settings.client_secret_file.copy())
+        return SignIn { settings: settings, client_id: id, client_secret: secret }
+    }
+
+    /// A new sign-in.
+    pub fn start(self) -> Started {
+        let state = random_token()
+        let verifier = random_token()
+        let query = form_encode([
+            (String("client_id"), self.client_id.copy()),
+            (String("redirect_uri"), self.settings.redirect_url.copy()),
+            (String("state"), state.copy()),
+            (String("code_challenge"), base64_url(sha256(verifier.to_bytes()))),
+            (String("code_challenge_method"), String("S256")),
+            (String("allow_signup"), String("false")),
+        ])
+        let join = if self.settings.authorize_url.contains("?") { "&" } else { "?" }
+        return Started { state: state, verifier: verifier, location: "{self.settings.authorize_url}{join}{query}" }
+    }
+
+    /// Starts trading `code` and the sign-in's `verifier` for a token. `token_of` reads the answer.
+    pub fn exchange(self, code: String, verifier: String) -> http.Request {
+        let body = form_encode([
+            (String("client_id"), self.client_id.copy()),
+            (String("client_secret"), self.client_secret.copy()),
+            (String("code"), code.copy()),
+            (String("redirect_uri"), self.settings.redirect_url.copy()),
+            (String("code_verifier"), verifier.copy()),
+        ])
+        let headers: List<Header> = [
+            Header { name: String("Accept"), value: String("application/json") },
+            Header { name: String("Content-Type"), value: String("application/x-www-form-urlencoded") },
+            Header { name: String("User-Agent"), value: String("calcite-directory") },
+        ]
+        return http.post(self.settings.token_url.copy(), headers, body.to_bytes(), CALL_MS, ANSWER_MAX, Version.Http1, 0, CONNECT_MS, READ_MS)
+    }
+
+    /// Starts reading the account `token` was given for. `account_of_user` reads the answer.
+    pub fn user(self, token: String) -> http.Request {
+        let headers: List<Header> = [
+            Header { name: String("Accept"), value: String("application/json") },
+            Header { name: String("Authorization"), value: "Bearer {token}" },
+            Header { name: String("User-Agent"), value: String("calcite-directory") },
+        ]
+        return http.get(self.settings.user_url.copy(), headers, CALL_MS, ANSWER_MAX, Version.Http1, 0, CONNECT_MS, READ_MS)
+    }
+
+    /// The account that signed in with `code`, waiting for both calls: for a worker thread, not
+    /// the service's loop.
+    pub fn finish(self, code: String, verifier: String) -> Account ! String {
+        var exchange = self.exchange(code, verifier)
+        let token = match exchange.wait() {
+            ok(r) => try token_of(r),
+            err(e) => fail unanswered("token endpoint", e),
+        }
+        var user = self.user(token)
+        return match user.wait() {
+            ok(r) => try account_of_user(r),
+            err(e) => fail unanswered("user endpoint", e),
+        }
+    }
+}
+
+/// Why a call to the provider got no answer.
+pub fn unanswered(call: str, e: http.Error) -> String {
+    return "the sign-in provider's {call} didn't answer: {e}"
+}
+
+// Whether `text` is all printable ASCII, so it can go in a header.
+fn plain(text: String) -> bool {
+    for b in text.to_bytes() {
+        if b < 0x20u8 or b > 0x7Eu8 {
+            return false
+        }
+    }
+    return true
+}
+
+// The answer's JSON object, if the call worked.
+fn answer(resp: Response, call: str) -> Json ! String {
+    if resp.status != 200 {
+        fail "the sign-in provider's {call} answered with HTTP {resp.status}"
+    }
+    let text = String.from_utf8(resp.body.copy()) else fail "the sign-in provider's {call} answer isn't UTF-8"
+    let doc = match json.parse(text) {
+        ok(d) => d,
+        err(_) => fail "the sign-in provider's {call} answer isn't JSON",
+    }
+    if doc.kind() != "an object" {
+        fail "the sign-in provider's {call} answer isn't a JSON object"
+    }
+    return doc
+}
+
+/// The token from the token endpoint's answer. A refused code is an answer with an `error`, as
+/// GitHub gives it with status 200.
+pub fn token_of(resp: Response) -> String ! String {
+    let doc = try answer(resp, "token endpoint")
+    if let e = doc.get(String("error")) {
+        let code = e.as_str() ?? String("?")
+        fail "the sign-in provider refused the code ({printable(code)})"
+    }
+    let token = doc.get(String("access_token"))?.as_str() else fail "the sign-in provider gave no token"
+    if token.is_empty() or token.len() > 4096 or not plain(token.copy()) {
+        fail "the sign-in provider gave a token that can't be sent"
+    }
+    return token
+}
+
+/// The account from the user endpoint's answer: its numeric `id`.
+pub fn account_of_user(resp: Response) -> Account ! String {
+    let doc = try answer(resp, "user endpoint")
+    let id = doc.get(String("id"))?.as_i64() else fail "the sign-in provider gave no numeric account ID"
+    if id <= 0 {
+        fail "the sign-in provider gave no numeric account ID"
+    }
+    return Account { provider: String("github"), account: "{id}" }
+}
+
+// `text` cut to 64 characters of printable ASCII, for a message: anything else is a `?`.
+fn printable(text: String) -> String {
+    var out = String()
+    for b in text.to_bytes() {
+        if out.len() >= 64 {
+            break
+        }
+        out.push(if b >= 0x20u8 and b <= 0x7Eu8 { rune(b) } else { '?' })
+    }
+    return out
+}

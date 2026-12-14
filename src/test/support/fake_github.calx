@@ -1,0 +1,256 @@
+/// A fake GitHub on this machine for the plugin directory's tests (CAL-1990): the OAuth app's
+/// authorize page and token endpoint, the user API, and the key set GitHub Actions signs its OIDC
+/// tokens with, plus tokens signed with a key made here. Nothing in it is GitHub's: the app's ID
+/// and secret, the accounts and the keys are the test's own.
+///
+/// The authorize page signs in account 4242 unless the URL it's sent to adds `&as=<ID>`, and
+/// sends the browser back with a one-time code. The token endpoint checks the app's secret, the
+/// code, its PKCE verifier and the redirect, and the user endpoint gives the account's ID for
+/// the token it gave.
+module test.support.fake_github
+
+import std.bytes.{base64_url}
+import std.crypto.{RsaKey}
+import std.hash.{Algorithm, sha256}
+import std.http.server.{Response, Server}
+import std.json.{Json}
+import std.thread.{Task}
+import std.url.{form_decode}
+
+/// The OAuth app's client ID and secret, as the fake takes them.
+pub const CLIENT_ID: str = "test-client"
+pub const CLIENT_SECRET: str = "test-secret"
+/// The account the authorize page signs in unless told another.
+pub const ACCOUNT: str = "4242"
+/// GitHub Actions' issuer, which every token names.
+pub const ISSUER: str = "https://token.actions.githubusercontent.com"
+
+enum Cmd {
+    Stop
+    // The key set to serve from now on, as JSON.
+    Keys(String)
+}
+
+struct Fake {
+    ready: Sender<u16>
+    cmds: Receiver<Cmd>
+    served: Sender<String>
+    keys: String
+}
+
+/// A running fake.
+pub struct FakeGitHub {
+    pub port: u16
+    cmds: Sender<Cmd>
+    // Each key set swap, once the fake serves it.
+    acks: Receiver<u16>
+    paths: Receiver<String>
+    thread: Thread
+    signer: RsaKey
+    kid: String
+}
+
+fn param(pairs: List<(String, String)>, name: str) -> String {
+    for (k, v) in pairs {
+        if k == name {
+            return v.copy()
+        }
+    }
+    return String()
+}
+
+impl Task for Fake {
+    fn run(own self) {
+        var task = self
+        var server = Server.listen(0)!
+        server.log = false
+        task.ready.send(server.port)
+        // Each code given and not used yet: the code, its challenge, its redirect and its account.
+        var codes = List<(String, String, String, String)>()
+        var given: u32 = 0
+        loop {
+            match task.cmds.next() {
+                some(Cmd.Stop) => break,
+                some(Cmd.Keys(k)) => {
+                    task.keys = k
+                    task.ready.send(0)
+                },
+                none => {},
+            }
+            let req = server.next(20) else continue
+            task.served.send(req.path.copy())
+            if req.method == "GET" and req.path == "/login/oauth/authorize" {
+                let q = form_decode(req.query.copy())
+                if param(q.copy(), "client_id") != CLIENT_ID or param(q.copy(), "code_challenge_method") != "S256" or param(q.copy(), "scope") != "" {
+                    server.respond(req, Response.error(400))
+                    continue
+                }
+                given += 1
+                let code = "code-{given}"
+                let back = param(q.copy(), "redirect_uri")
+                let who = param(q.copy(), "as")
+                codes.push((code.copy(), param(q.copy(), "code_challenge"), back.copy(), if who.is_empty() { String(ACCOUNT) } else { who }))
+                server.respond(req, Response.redirect("{back}?code={code}&state={param(q.copy(), "state")}"))
+            } else if req.method == "POST" and req.path == "/login/oauth/access_token" {
+                let f = form_decode(req.text() ?? String())
+                var answer = String(#"{"error":"bad_verification_code"}"#)
+                if param(f.copy(), "client_id") == CLIENT_ID and param(f.copy(), "client_secret") == CLIENT_SECRET {
+                    var i: usize = 0
+                    while i < codes.len() {
+                        if codes[i].0 == param(f.copy(), "code") {
+                            let (_, challenge, back, who) = codes.remove(i)
+                            if base64_url(sha256(param(f.copy(), "code_verifier").to_bytes())) == challenge and param(f.copy(), "redirect_uri") == back {
+                                answer = "\{\"access_token\":\"tok-for-{who}\",\"token_type\":\"bearer\",\"scope\":\"\"\}"
+                            }
+                            break
+                        }
+                        i += 1
+                    }
+                } else {
+                    answer = String(#"{"error":"incorrect_client_credentials"}"#)
+                }
+                // Without `Accept: application/json`, GitHub answers in form encoding.
+                if req.header(String("Accept")) == some(String("application/json")) {
+                    server.respond(req, Response.json(answer))
+                } else {
+                    server.respond(req, Response.new(200, String("application/x-www-form-urlencoded"), String("error=not_json").to_bytes()))
+                }
+            } else if req.method == "GET" and req.path == "/user" {
+                let auth = req.header(String("Authorization")) ?? String()
+                if auth.starts_with("Bearer tok-for-") {
+                    server.respond(req, Response.json("\{\"login\":\"someone\",\"id\":{auth[15..]}\}"))
+                } else {
+                    server.respond(req, Response.error(401))
+                }
+            } else if req.method == "GET" and req.path == "/.well-known/jwks" {
+                server.respond(req, Response.json(task.keys.copy()))
+            } else {
+                server.respond(req, Response.error(404))
+            }
+        }
+        server.shutdown(1000)
+    }
+}
+
+/// The JWK Set holding `k`'s public key under `kid`, as GitHub publishes one. `k` is a 2048-bit
+/// key, whose X.509 DER has its modulus at bytes 33 to 288.
+pub fn key_set_of(keys: List<(String, RsaKey)>) -> String {
+    var out = List<String>()
+    for (kid, k) in keys {
+        let der = k.public_der()
+        let n = base64_url(der[33..289].copy())
+        out.push("\{\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"{kid}\",\"n\":\"{n}\",\"e\":\"AQAB\"\}")
+    }
+    return "\{\"keys\":[{out.join(",")}]\}"
+}
+
+impl FakeGitHub {
+    /// A fake on a port of its own, signing tokens with a new key under the ID `kid`.
+    pub fn start(kid: str) -> FakeGitHub {
+        let signer = RsaKey.generate(2048)
+        var ready = Receiver<u16>()
+        let cmds = Receiver<Cmd>()
+        let send = cmds.sender()
+        let served = Receiver<String>()
+        let keys = key_set_of([(String(kid), signer.copy())])
+        let thread = unsafe { Thread.spawn(Fake { ready: ready.sender(), cmds: cmds, served: served.sender(), keys: keys }) }
+        let port = ready.wait() ?? panic("the fake GitHub didn't start")
+        return FakeGitHub { port: port, cmds: send, acks: ready, paths: served, thread: thread, signer: signer, kid: String(kid) }
+    }
+
+    /// Its base URL, without a `/` at the end.
+    pub fn base(self) -> String {
+        return "http://127.0.0.1:{self.port}"
+    }
+
+    /// The `[sign_in]` endpoints and `[ci]` key set URL that point at it, as settings lines.
+    pub fn sign_in_endpoints(self) -> String {
+        return "authorize_url = \"{self.base()}/login/oauth/authorize\"\ntoken_url = \"{self.base()}/login/oauth/access_token\"\nuser_url = \"{self.base()}/user\"\n"
+    }
+
+    pub fn keys_url(self) -> String {
+        return "{self.base()}/.well-known/jwks"
+    }
+
+    /// Serves `text` as the key set from now on, once this returns.
+    pub fn serve_keys(mut self, text: own String) {
+        var s = self.cmds.copy()
+        s.send(Cmd.Keys(text))
+        _ = self.acks.wait()
+    }
+
+    /// The paths asked for since the last call, in order.
+    pub fn served(mut self) -> List<String> {
+        var out = List<String>()
+        while let p = self.paths.next() {
+            out.push(p)
+        }
+        return out
+    }
+
+    /// A token with `claims`, signed with the fake's key under its key ID.
+    pub fn mint(self, claims: own LinkedMap<String, Json>) -> String {
+        return mint_with(claims, self.signer, self.kid.copy())
+    }
+
+    pub fn stop(own self) {
+        var s = self.cmds
+        s.send(Cmd.Stop)
+        self.thread.join()
+    }
+}
+
+/// A token with `claims`, signed with `k` under `kid`.
+pub fn mint_with(claims: own LinkedMap<String, Json>, k: RsaKey, kid: own String) -> String {
+    var head = LinkedMap<String, Json>()
+    head.insert(String("typ"), Json.Str(String("JWT")))
+    head.insert(String("alg"), Json.Str(String("RS256")))
+    head.insert(String("kid"), Json.Str(kid))
+    let signed = "{base64_url("{Json.Object(head)}".to_bytes())}.{base64_url("{Json.Object(claims)}".to_bytes())}"
+    return "{signed}.{base64_url(k.sign(Algorithm.Sha256, signed.to_bytes()))}"
+}
+
+/// The claims GitHub writes for a push of the tag `v1.0.0` in a repository and owner that don't
+/// exist, issued at `now` for `audience`, from the job workflow `job_ref` at commit `job_sha`.
+pub fn tag_push(now: i64, audience: str, token_id: str, job_ref: own String, job_sha: str) -> LinkedMap<String, Json> {
+    var m = LinkedMap<String, Json>()
+    for (name, value) in [
+        ("jti", String(token_id)),
+        ("sub", String("repo:example-owner/example-plugin:ref:refs/tags/v1.0.0")),
+        ("aud", String(audience)),
+        ("ref", String("refs/tags/v1.0.0")),
+        ("sha", String("0123456789abcdef0123456789abcdef01234567")),
+        ("repository", String("example-owner/example-plugin")),
+        ("repository_owner", String("example-owner")),
+        ("repository_owner_id", String("8999999999990001")),
+        ("repository_id", String("8999999999990002")),
+        ("run_id", String("9001")),
+        ("run_number", String("12")),
+        ("run_attempt", String("1")),
+        ("actor", String("example-user")),
+        ("actor_id", String("8999999999990003")),
+        ("workflow", String("Release")),
+        ("event_name", String("push")),
+        ("ref_protected", String("true")),
+        ("ref_type", String("tag")),
+        ("workflow_ref", String("example-owner/example-plugin/.github/workflows/release.yml@refs/tags/v1.0.0")),
+        ("workflow_sha", String("0123456789abcdef0123456789abcdef01234567")),
+        ("job_workflow_ref", job_ref),
+        ("job_workflow_sha", String(job_sha)),
+        ("runner_environment", String("github-hosted")),
+        ("iss", String(ISSUER)),
+    ] {
+        m.insert(String(name), Json.Str(value.copy()))
+    }
+    m.insert(String("iat"), Json.Int(now - 5))
+    m.insert(String("nbf"), Json.Int(now - 5))
+    m.insert(String("exp"), Json.Int(now + 295))
+    return m
+}
+
+/// `m` with `name` set to `value`.
+pub fn with(m: LinkedMap<String, Json>, name: str, value: str) -> LinkedMap<String, Json> {
+    var out = m.copy()
+    out.insert(String(name), Json.Str(String(value)))
+    return out
+}
