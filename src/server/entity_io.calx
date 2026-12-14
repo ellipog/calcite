@@ -146,6 +146,8 @@ pub struct PendingEntityWrite {
     pub tag: Tag?
     pub tick: u64
     pub at_ns: u64
+    pub journaled: bool = false
+    pub coalesced: bool = false
 }
 
 pub struct PendingEntityWrites {
@@ -184,11 +186,11 @@ impl PendingEntityWrites {
         let key = chunk_key(pos.x, pos.z)
         if let idx = self.at.get(key) {
             let keep_at = self.list[idx].at_ns
-            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at }
+            self.list[idx] = PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: keep_at, journaled: false, coalesced: true }
             return
         }
         self.at.insert(key, self.list.len())
-        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now })
+        self.list.push(PendingEntityWrite { pos: pos, tag: tag, tick: tick, at_ns: now, journaled: false, coalesced: false })
         match self.since {
             none => self.since = some(now),
             some(prev) => if now < prev {
@@ -307,6 +309,7 @@ pub struct EntityIoState {
     deferred: Deque<Ask> = Deque<Ask>()
     pub deferred_reads: usize = 0
     dirty_mem: bool = false
+    last_was_write: bool = false
     began: Instant
     pub clock_override: u64? = none
 }
@@ -320,14 +323,12 @@ impl EntityIoState {
     }
 
     pub fn drain_asks(mut self, asks: mut Receiver<Ask>) {
-        var drained: usize = 0
-        while drained < 16384 {
+        while self.inbox.len() < 16384 {
             let next = asks.next() else break
             if is_read_ask(next) {
                 self.inbox_reads += 1
             }
             self.inbox.push_last(next)
-            drained += 1
         }
     }
 
@@ -359,7 +360,50 @@ impl EntityIoState {
         return entity_writes_first_due(self.read_waiting(), held, self.writes.waited(self.now_ns()))
     }
 
+    // Journals every unjournaled pending write across all regions as one atomic rescue-journal
+    // batch before any region file is written, so an entity move split across regions recovers
+    // atomically and coalesced A-B-A overwrites preserve their latest logical tick.
+    fn journal_pending(mut self) {
+        let j = self.wal.take() else return
+        var journal = j
+        var entries = List<(String, u64, List<u8>)>()
+        var force = List<bool>()
+        var most: u64 = 0
+        for i in 0..self.writes.list.len() {
+            if self.writes.list[i].journaled {
+                continue
+            }
+            let pos = self.writes.list[i].pos
+            let t = self.writes.list[i].tick
+            if t > most {
+                most = t
+            }
+            let bytes: List<u8> = match self.writes.list[i].tag {
+                some(tag) => encode_tag(tag.copy(), self.compression),
+                none => List<u8>(),
+            }
+            entries.push((spatial_key(self.folder_key, pos), t, bytes))
+            force.push(self.writes.list[i].coalesced)
+        }
+        if not entries.is_empty() {
+            var logged = List<Entry>()
+            journal.add(most, entries, mut logged, force)
+            for i in 0..self.writes.list.len() {
+                self.writes.list[i].journaled = true
+                self.writes.list[i].coalesced = false
+            }
+            if not logged.is_empty() {
+                var lines = List<Entry>()
+                on_io(logged, mut lines)
+                self.done.send(EntityDone.Wrote(lines))
+                self.waker.wake()
+            }
+        }
+        self.wal = some(journal)
+    }
+
     fn write_one_region(mut self) {
+        self.journal_pending()
         let overdue = match self.writes.waited(self.now_ns()) {
             some(w) => w >= WRITE_WAIT_NS,
             none => false,
@@ -371,6 +415,7 @@ impl EntityIoState {
     }
 
     fn write_all(mut self) {
+        self.journal_pending()
         let batch = self.writes.take_all()
         if not batch.is_empty() {
             self.flush_batch(batch)
@@ -379,16 +424,14 @@ impl EntityIoState {
 
     fn flush_batch(mut self, batch: own List<PendingEntityWrite>) {
         var encoded = List<(ChunkPos, List<u8>?)>()
-        var ticks = List<u64>()
         for w in batch {
             let bytes: List<u8>? = match w.tag {
                 some(t) => some(encode_tag(t, self.compression)),
                 none => none,
             }
             encoded.push((w.pos, bytes))
-            ticks.push(w.tick)
         }
-        write_out(mut self.storage, mut encoded, mut self.done, self.waker, mut self.wal, self.folder_key, mut ticks)
+        write_out(mut self.storage, mut encoded, mut self.done, self.waker)
     }
 
     fn read_one(mut self, pos: ChunkPos) {
@@ -483,8 +526,9 @@ pub fn open_entity_io_state(storage: own RecordStore, compression: Compression, 
 pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> bool {
     if not s.sealed {
         s.drain_asks(mut asks)
-        if s.writes_first() {
+        if s.writes_first() and (not s.read_waiting() or not s.last_was_write or s.writes.len() >= WRITE_HARD_CAP) {
             s.write_one_region()
+            s.last_was_write = true
             s.dirty_mem = true
             return true
         }
@@ -504,6 +548,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             let waited = s.writes.waited(s.now_ns()) ?? 0
             if s.writes.len() >= WRITE_BATCH or waited >= WRITE_COALESCE_NS {
                 s.write_one_region()
+                s.last_was_write = true
                 s.dirty_mem = true
                 return true
             }
@@ -514,6 +559,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             got = unsafe { asks.wait_for(rem) }
             if got == none {
                 s.write_one_region()
+                s.last_was_write = true
                 s.dirty_mem = true
                 return true
             }
@@ -534,6 +580,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
         }
     }
     let ask = got else return false
+    s.last_was_write = false
     s.dirty_mem = true
     if s.sealed {
         s.while_sealed(ask)
@@ -601,6 +648,9 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             var logged = List<Entry>()
             s.wal = some(Journal.open(setup, String(), mut logged))
             s.folder_key = key
+            for i in 0..s.writes.list.len() {
+                s.writes.list[i].journaled = false
+            }
             if not logged.is_empty() {
                 s.done.send(EntityDone.Wrote(logged))
                 s.waker.wake()
@@ -704,24 +754,8 @@ fn has_records(t: Tag) -> bool {
 }
 
 // Writes the chunks held, each that fails logging vanilla's `Failed to store entity chunk` line.
-fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker, wal: mut Journal?, folder_key: String, ticks: mut List<u64>) {
+fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, done: mut Sender<EntityDone>, waker: Waker) {
     var logged = List<Entry>()
-    // The rescue journal's log first, synced, so it's never older than the files (CAL-1040).
-    if let j = wal.take() {
-        var journal = j
-        var entries = List<(String, u64, List<u8>)>()
-        var most: u64 = 0
-        for i in 0..writes.len() {
-            let t = if i < ticks.len() { ticks[i] } else { 0 }
-            if t > most {
-                most = t
-            }
-            entries.push((spatial_key(folder_key, writes[i].0), t, writes[i].1.copy() ?? List<u8>()))
-        }
-        journal.add(most, entries, mut logged)
-        wal = some(journal)
-    }
-    ticks.clear()
     let now = i32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000)
     // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): Anvil's write fails
     // every chunk of it at once, as a region file's write does.
