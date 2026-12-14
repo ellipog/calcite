@@ -43,7 +43,7 @@ Where Calcite differs:
 
 - **`locate`** finds the nearest structure, biome or point of interest anywhere, and in the dimension that has it, where vanilla's stops at the first it comes to ([locate structure](../../rig/differences/locate-nearest.md), [locate biome](../../rig/differences/locate-biome-nearest.md), [locate poi](../../rig/differences/locate-poi-anywhere.md)). A long search answers when it's done without holding the tick up.
 - **`jfr`** fails as it does on a JVM without the Flight Recorder, since Calcite isn't a JVM ([jfr](../../rig/differences/no-flight-recorder.md)). `perf` and `debug` record what Calcite can.
-- **`test`** runs function tests. Block-based tests fail as tests Calcite doesn't run yet ([CAL-376](https://acta.aaenz.no/aaen-studios/calcite#CAL-376)).
+- **`test`** runs function tests. Block-based tests fail as tests Calcite doesn't run yet (CAL-376).
 
 Calcite's own commands come after vanilla's:
 

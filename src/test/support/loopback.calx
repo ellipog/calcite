@@ -1,0 +1,145 @@
+module test.support.loopback
+
+import server.network.{Network}
+import std.net.{Conn, Event, Net}
+import std.time.{Instant}
+
+pub interface Peer {
+    fn ends(self) -> (Conn, Conn?)
+    fn bytes_sent(self) -> u64
+    fn is_closed(self) -> bool
+    fn receive(mut self, net: Net) -> bool
+    fn disconnected(mut self)
+    fn server_closed(mut self)
+}
+
+// The rigs use plain, uncompressed connections. Put a frame with an impossible packet ID
+// (-1) after the server's writes, outside the server's recording and the clients' captures.
+// Decoding it proves even a split receive reached the client, unlike Net.queued() == 0.
+pub fn fence(body: List<u8>) -> bool {
+    return body.len() == 5 and body == [255u8, 255, 255, 255, 15]
+}
+
+pub fn busy(server: Network) -> bool {
+    return server.work_away() or server.chunks_away() > 0 or server.sends_away() > 0
+}
+
+fn clients_pending<T: Peer>(server: Network, clients: mut List<T>) -> bool {
+    var wait = false
+    for i in 0..clients.len() {
+        let (_, peer_opt) = clients[i].ends()
+        let peer = peer_opt else continue
+        let got = server.conn_received(peer)
+        if clients[i].is_closed() {
+            if got == none {
+                clients[i].server_closed()
+            } else {
+                wait = true
+            }
+        } else {
+            match got {
+                some(n) => {
+                    if n < clients[i].bytes_sent() {
+                        wait = true
+                    }
+                },
+                none => wait = true,
+            }
+        }
+    }
+    return wait
+}
+
+struct Pump {
+    accepted: Conn? = none
+    waiting: Set<Conn> = Set<Conn>()
+    fenced: bool = false
+}
+
+impl Pump {
+    fn poll<T: Peer>(mut self, net: Net, server: mut Network, now: u64, clients: mut List<T>, ms: i64) -> bool {
+        var events = List<Event>()
+        net.poll(ms, mut events)
+        for e in events {
+            // Woken delivers worker results to the server but is shared with other poll users.
+            if let Event.Woken = e { self.fenced = false }
+            if server.handle(e, now) {
+                match e {
+                    Event.Accepted(c) => self.accepted = some(c),
+                    Event.Received(_) => self.fenced = false,
+                    Event.Closed(c) => {
+                        for i in 0..clients.len() {
+                            let (conn, peer) = clients[i].ends()
+                            if peer == some(c) {
+                                self.waiting.remove(conn)
+                            }
+                        }
+                        self.fenced = false
+                    },
+                    _ => {},
+                }
+                continue
+            }
+            for i in 0..clients.len() {
+                let (conn, _) = clients[i].ends()
+                match e {
+                    Event.Received(c) => {
+                        if c == conn and clients[i].receive(net) { self.waiting.remove(c) }
+                    },
+                    Event.Closed(c) => {
+                        if c == conn {
+                            clients[i].disconnected()
+                            self.waiting.remove(c)
+                            self.fenced = false
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return not events.is_empty()
+    }
+}
+
+pub fn accept<T: Peer>(net: Net, server: mut Network, now: u64, clients: mut List<T>) -> Conn {
+    var pump = Pump()
+    let start = unsafe { Instant.now() }
+    while pump.accepted == none {
+        assert(unsafe { Instant.now() }.secs_since(start) < 10.0, "loopback accept timed out")
+        _ = pump.poll(net, mut server, now, mut clients, 50)
+    }
+    return pump.accepted!
+}
+
+pub fn step<T: Peer>(net: Net, server: mut Network, now: u64, clients: mut List<T>, ms: i64) -> bool {
+    var pump = Pump()
+    return pump.poll(net, mut server, now, mut clients, ms)
+}
+
+pub fn settle<T: Peer>(net: Net, server: mut Network, now: u64, clients: mut List<T>) {
+    var pump = Pump()
+    let start = unsafe { Instant.now() }
+    loop {
+        if unsafe { Instant.now() }.secs_since(start) >= 60.0 {
+            panic("loopback timeout: pending {clients_pending(server, mut clients)}, work {server.work_away()}, chunks {server.chunks_away()}, sends {server.sends_away()}, missing fences {pump.waiting.len()}")
+        }
+        if clients_pending(server, mut clients) or busy(server) or not pump.waiting.is_empty() {
+            _ = pump.poll(net, mut server, now, mut clients, 50)
+            continue
+        }
+        if pump.poll(net, mut server, now, mut clients, 0) { continue }
+        if clients_pending(server, mut clients) or busy(server) { continue }
+        if pump.fenced { return }
+        pump.fenced = true
+        for client in clients {
+            if client.is_closed() { continue }
+            let (conn, peer) = client.ends()
+            if let c = peer {
+                if server.conn_received(c) != none {
+                    net.write(c, [5u8, 255, 255, 255, 255, 15])
+                    pump.waiting.insert(conn)
+                }
+            }
+        }
+    }
+}

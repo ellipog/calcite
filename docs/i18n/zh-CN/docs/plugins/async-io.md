@@ -1,9 +1,9 @@
 ---
-title: 异步读取文件
-description: 在插件宿主中提交读取请求并回放结果。
+title: 异步 I/O
+description: 在游戏刻之外进行 HTTP 请求、文件、SQLite 和套接字操作，并录制结果以供回放。
 ---
 
-# 异步读取文件
+# 异步 I/O
 
 每个游戏刻开始时，服务器会收集已完成的操作，并在 `tick_start` 之前按句柄顺序调用 `@io`。开启 `record-inputs` 即可在回放时重现这些结果。
 
@@ -48,8 +48,31 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 
 如需取消，请保留句柄，在同一插件中调用 `try kit.cancel_io(ctx, op)`。取消生效后，宿主会丢弃迟到的结果，但无法撤销已完成的工作。读取完成后，句柄在下次收集结果时失效。
 
+## 调用 {#the-calls}
+
+每个发起工作的调用都接受一个回调编号（如 `Loaded.callback()`），并立即返回一个 `AsyncOp`。结果在之后某个游戏刻开始时，以调用该 `@io` 处理函数的形式返回，格式为 NBT 复合标签：`ok`，然后是 HTTP 的 `status`、`headers` 和 `body`，文件和套接字消息的 `data`，SQL 的 `rows`，或 `ok` 为 false 时的 `error`。`IoResult` 会读取它，正文放在 `data` 中。表中列出了封装每个调用的 `kit` 函数。
+
+这些调用都可以在区域和全局实例中使用。缺少相应能力时，发起调用以 `missing_capability` 失败；插件有 256 个操作正在进行时，以 `denied` 失败。`files` 和 `sqlite` 在申请后即授予。`net_http` 和 `sockets` 需要管理员在 `plugins/capabilities.toml` 中授予。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `async_http(request, callback)` | 发送 HTTP 或 HTTPS 请求：一个 NBT 复合标签，包含 `method`（省略时为 `GET`）、`url`、`headers`（每项是包含 `name` 和 `value` 的复合标签）以及 `body`。`kit.http` 根据 `Request` 构建它。请求有 30 秒时限，响应正文超过 16 MiB 时失败。需要 `net_http`。 | URL 不是 `http://` 或 `https://` 或包含空格、使用 `CONNECT`、`GET` 或 `HEAD` 带有正文，或带有由宿主设置的 `Host`、`Content-Length`、`Transfer-Encoding` 或 `Connection` 头时返回 `bad_argument`。 |
+| `async_file(op, path, data, callback)` | 读取、写入、追加、删除或列出（`FileOp`）`plugins/<id>/files/` 下的某个路径。写入会替换整个文件。写入或追加会创建所需的文件夹。列出会给出排好序的名称，每行一个。`kit.file` 对其进行了封装。需要 `files`。 | 操作未知或数据超过 16 MiB 时返回 `bad_argument`。路径为空、是绝对路径、超过 512 字节，或含有 `.` 或 `..` 部分、`\` 或 `:` 时返回 `denied`。经过符号链接的路径会在结果中失败。 |
+| `async_sql(sql, params, callback)` | 在插件自己的数据库 `plugins/<id>/plugin.sqlite` 上运行一条带 `?` 参数的语句。`params` 是一个由复合标签组成的 NBT 列表，每个复合标签包含 `int`、`real`、`text` 或 `blob` 之一，不含任何键时表示 null。空字节或 NBT 结束标签表示没有参数。`rows` 包含同样的复合标签，`last_insert_id` 是最后插入的行的 ID。`kit.sql` 接受 `SqlValue`。需要 `sqlite`。 | 语句为空、超过 1 MiB，`params` 超过 16 MiB，或参数超过 1,024 个时返回 `bad_argument`。`params` 既不为空，也不是 NBT 列表或结束标签时返回 `bad_layout`。 |
+| `async_socket(kind, address, callback)` | 打开到 `host:port` 或到 `ws://`、`wss://` URL 的 TCP、UDP 或 WebSocket 连接（`kit.Socket`）。它每收到一条消息，操作就再完成一次：TCP 数据每块最多 16 MiB，UDP 的每个数据报都来自打开时指定的地址，WebSocket 的每条消息完整送达。WebSocket 消息超过 16 MiB 时，套接字以失败结束。TCP 套接字在连接建立时还会完成一次，不带数据。关闭或失败时，其最后一个结果的 `ok` 为 false。`kit.socket` 对其进行了封装。需要 `sockets`。 | 地址无法解析，或 UDP 主机不是 IP 地址或 `localhost` 时返回 `bad_argument`。 |
+| `async_send(op, data)` | 在已打开的套接字上发送字节。`kit.send_bytes` 对其进行了封装。 | 操作不是已打开的套接字时返回 `bad_handle`。操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
+| `async_result(op)` | 输入日志录制的结果。`@io` 会替你读取。一次性操作的结果保留到下次收集，套接字的结果保留到其下一条消息。`kit.result` 对其进行了封装。 | 完成之前返回 `pending`。操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
+| `async_cancel(op)` | 取消一个操作或关闭一个套接字。之后到达的结果会被丢弃。`kit.cancel_io` 对其进行了封装。 | 操作已不存在时返回 `stale_handle`。操作属于其他插件时返回 `not_found`。 |
+
+在全局实例中，`async_send`、`async_result` 和 `async_cancel` 会立即返回这些错误。在区域中，宿主要到同步屏障才知道本游戏刻发起的操作，因此会稍后再检查：
+
+- `async_send` 和 `async_cancel` 只在句柄不是操作时立即以 `bad_handle` 失败，在操作属于其他插件时立即以 `not_found` 失败，其他情况下都会成功。到同步屏障时，如果该操作属于本插件，且对于发送而言是已打开的套接字，宿主就发送这些字节或执行取消。否则宿主会丢弃该请求，不产生结果。
+- 对于本游戏刻在该区域中发起的操作，`async_result` 在同步屏障之前返回 `stale_handle`，而不是 `pending`。
+
 ## 录制与回放 {#recording-and-replay}
 
 只要还有进行中的操作，每次收集结果（`ServiceHost.cut`）时，处于录制模式的 `Link` 都会保存一批 `PLUGIN_IO` 数据，即使该批为空。每条记录包含操作句柄、编码后的结果和结束标志，按句柄排序。回放时按句柄匹配相同的操作，在相同的收集时点返回对应批次，无需重新读取文件。
 
 请勿公开录制文件。即使插件只输出字节数，录制文件也可能包含完整的文件内容和错误信息。
+
+参考文档（英文）：[async](../../../../../docs/plugins/api/async.md)。

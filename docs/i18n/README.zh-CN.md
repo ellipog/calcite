@@ -29,7 +29,7 @@
 - **内存占用：** 服务端空闲时占用 176 MiB，一名静止的 32 视距玩家在线时为 791 MiB，该玩家以 25× 速度飞行时峰值不超过 1,365 MiB。
 - **光照引擎**在对照测试平台的地形负载上比原版快 1.4 到 1.6 倍，且光照值精确到半字节（nibble）一致。
 
-Acta 看板：aaen-studios/calcite（[打开](https://acta.aaenz.no/aaen-studios/calcite)）。Calx 有独立看板 aaen-studios/clx（[打开](https://acta.aaenz.no/aaen-studios/clx)）。各阶段验收门控均在此追踪。
+文档和提交中的 CAL-163（Calcite）、CLX-580（Calx）等任务编号仅供内部使用。问题和需求请提交到 [GitHub Issues](https://github.com/ellipog/calcite/issues)。各阶段验收门控见[构建计划](../PLAN.md)。
 
 ## 下载
 
@@ -38,6 +38,7 @@ Acta 看板：aaen-studios/calcite（[打开](https://acta.aaenz.no/aaen-studios
 ## 文档
 
 - [运行 Calcite](../guide/README.md)：构建和启动服务端、配置项、代理、控制台、录制以及迁移世界
+- [Docker 与托管面板](zh-CN/docs/guide/docker.md)：Docker 镜像、Docker Compose，以及 Pterodactyl 和 Pelican 的 egg
 - [构建计划](../PLAN.md)：各阶段、任务与验收门控
 - [决策日志](../decisions.md)：已确定的所有设计决策及原因
 - [预生成区块](../pregen.md)：内置类似 Chunky 的 `/pregen` 命令

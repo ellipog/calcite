@@ -1,0 +1,146 @@
+---
+title: 生のパケットと Mod 入りクライアント
+description: Mod 入りクライアントのためのハンドシェイク、カスタムペイロードのチャンネル、コンフィグレーションタスク、レジストリのリマップの読み取りと置き換え。
+---
+
+# 生のパケットと Mod 入りクライアント
+
+これらの呼び出しは、ティックの前やティックの外で、クライアントの接続に対して働きます：ハンドシェイク、カスタムペイロード、プレイヤーの参加前に実行されるコンフィグレーションタスク、クライアントに送る ID です。クライアント Mod のサーバー側への移植版は、これらを使って Mod を検出し、そのバージョンを確認し、レジストリを同期します。生のパケットの呼び出しは、パケットを 1 つのプロトコルバージョンでの番号で指定するため、それを使うプラグインはそのバージョンに固定されます。何も登録されていなければ、ネットワークはバニラとまったく同じように動作します。
+
+## 例 {#example}
+
+ある Mod がチャンネル `hello_mod:version` を通知します。そのチャンネルを持つクライアントには、コンフィグレーション中にサーバー側の Mod のバージョンが送られます。
+
+```calx
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+pub struct HelloMod {
+    hello: Hello
+}
+
+pub struct Hello {}
+
+impl Part for Hello {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String("hello_mod:version"), 1u32 << PROTOCOL_STATE_CONFIGURATION)
+        _ = try ctx.config_task_register(String("greet"))
+    }
+
+    // Each connection runs the task once in configuration, after the registries are synced.
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_CONFIG_TASK {
+            return none
+        }
+        let ctx = NetCtx { token: token }
+        let current = Connection { raw: 0x0900000000000000 }
+        if announced(data, "hello_mod:version") {
+            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                return some(e.code)
+            }
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+            return some(e.code)
+        }
+        return some(0)
+    }
+}
+
+// The task's input is the channels the client announced, joined by NUL bytes.
+fn announced(data: List<u8>, channel: str) -> bool {
+    let text = String.from_utf8(data.copy()) ?? String()
+    for c in text.split("\u{0}") {
+        if c == channel {
+            return true
+        }
+    }
+    return false
+}
+```
+
+プラグインは `plugin.toml` で `modded_clients` を要求し、サーバー管理者が `plugins/capabilities.toml` でそれを付与します。Mod を持つクライアントはサーバー側の Mod のバージョンを表す 1 バイトを受け取り、すべてのクライアントがそのままゲームに入ります。SDK にはまだ net の呼び出し用の属性がないため、部品は `Part` を手で実装しています。
+
+## net スコープ {#the-net-scope}
+
+ハンドシェイク、コンフィグレーションタスク、カスタムペイロードの呼び出しは、net スコープで `NetCtx` を使い、ネットワークスレッドが接続を処理している間に実行されます。これらはどのリージョンにも属しません：リファレンスで net スコープが挙げられていない呼び出し（ワールド、エンティティ、インベントリの呼び出しなど）は `wrong_scope` で失敗します。プレイヤーの検索は、ティック開始時点でオンラインのプレイヤーに対して使えます。
+
+net の呼び出しでは、ハンドル `Connection { raw: 0x0900000000000000 }` がその呼び出しの対象の接続を表します。その接続自身の有効なハンドルも使えます。ほかの接続は `stale_handle` で失敗します。
+
+置き換え、送信、完了したタスク、リマップは呼び出しの間に集められ、呼び出しが戻ったときに接続に適用されます。呼び出しが負のステータスを返すかフォールトした場合はどれも適用されず、コンフィグレーションタスクのクライアントは拒否されます。
+
+## 権限と機能 {#capabilities-and-features}
+
+| 呼び出し | 権限 | 機能 |
+| --- | --- | --- |
+| `packet_intercept`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
+| `channel_register`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap` | `modded_clients` | `modded_clients` |
+
+どちらの権限も要求しただけでは付与されません。権限のない呼び出しは `missing_capability` で失敗します。ホストは、`plugin.toml` に対応するプロトコルを列挙したプラグインにだけ `raw_packets` 機能を提供するため、その一覧がなければ生のパケットの呼び出しは `unsupported` で失敗します。
+
+## パケット ID とプロトコルバージョン {#packet-ids-and-protocol-versions}
+
+パケット ID は、プロトコル状態のパケット一覧におけるそのパケットの番号で、番号は Minecraft のバージョン間で変わります：同じ ID が別のバージョンでは別のパケットを指します。Calcite はプロトコル 778（Minecraft 26.4）を使います。パケットを読み取る、置き換える、または組み立てるプラグインは、扱うプロトコルを列挙します：
+
+```toml
+protocol = [778]
+```
+
+ホストは読み込み時にこの一覧を確認します：一覧に 778 が含まれていないプラグインは拒否され、読み込まれません。一覧のないプラグインは読み込まれますが、`raw_packets` 機能は提供されません。チャンネル、コンフィグレーションタスク、レジストリのリマップは名前空間付き ID で指定するため、`protocol` の一覧は不要で、バージョンをまたいで動作し続けます。
+
+## パケットの傍受 {#intercepting-packets}
+
+`packet_intercept(state, direction, packet, priority)` は、読み込み時に、1 つのプロトコル状態と方向の 1 種類のパケットを購読します。今のところ使えるのはハンドシェイクだけです：`PROTOCOL_STATE_HANDSHAKE`、`DIRECTION_SERVERBOUND`、パケット 0 で、この ID はどのバージョンでも同じです。ほかのパケットは `unsupported` で失敗します。
+
+各ハンドシェイクは、net スコープの `CALL_KIND_PACKET` 呼び出しとしてすべての傍受に届き、そのターゲットは購読です。傍受は優先度順、次にプラグインの読み込み順で実行され、それぞれが前の傍受が残したとおりのハンドシェイクを見ます。その後 Calcite が結果を読み取り、ホスト名を NUL バイトで分割します。Forge と NeoForge のクライアントはそこに `FML3` などのマーカーを付け加えます。Velocity の modern forwarding はその後のログインで行われ、これらの呼び出しはそれに触れません。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `packet_intercept(state, direction, packet, priority)` | 読み込み時に、パケットの種類を購読します。購読を返します。 | ハンドシェイク以外のパケットは `unsupported`。`PRIORITY_OBSERVE` を超える優先度は `bad_argument`。読み込み後は `wrong_phase`。 |
+| `handshake_read()` | 長さと ID を除いたハンドシェイクの本体：クライアントが書いたとおり、または最後の傍受が残したとおりの、プロトコルバージョン、ホスト名、ポート、意図。 | パケットの呼び出しの外では `wrong_phase`。 |
+| `handshake_replace(data)` | プロキシの転送と同じように、ハンドシェイクの本体を置き換えます。ちょうど 1 つのハンドシェイクとして読み取れない本体は無視され、`PRIORITY_OBSERVE` での置き換えも無視されます。 | パケットの呼び出しの外では `wrong_phase`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
+| `packet_read()` | 傍受したパケットの本体。ハンドシェイクでは `handshake_read` が返すものです。 | パケットの呼び出しの外では `wrong_phase`。 |
+| `packet_replace(data)` | 傍受したパケットの本体を置き換えます。ハンドシェイクでは `handshake_replace` です。 | `handshake_replace` と同じ。 |
+| `packet_cancel()` | 傍受したパケットを破棄します。 | `unsupported`。 |
+| `packet_send(connection, state, packet, data)` | プラグインが組み立てたパケットを送ります。 | `unsupported`。 |
+
+## カスタムペイロードのチャンネル {#custom-payload-channels}
+
+`channel_register(channel, states)` は読み込み時にチャンネルを登録し、`states` が指定するプロトコル状態で開きます。状態ごとに 1 ビットで、`1u32 << PROTOCOL_STATE_LOGIN`、`PROTOCOL_STATE_CONFIGURATION`、`PROTOCOL_STATE_PLAY` です。Calcite は、コンフィグレーションとプレイで開いているチャンネルを、各クライアントがそれらの状態に入るときに `minecraft:register` で通知し、各クライアントが通知したチャンネルを保持します（最大 256 個、それぞれ最大 128 バイト）。
+
+クライアントがプラグインのチャンネルで、そのチャンネルが開いている状態で送ったペイロードは、net スコープの `CALL_KIND_MESSAGE` 呼び出しとして、ペイロードを入力として届きます。プラグイン自身のコンフィグレーションタスクの実行中は、代わりにそのタスクに届きます（下記参照）。誰も登録していないチャンネルのペイロードは、バニラと同じように破棄されます。
+
+ログインでは、プラグインが送ったペイロードはログインクエリとして送られます。クライアントの応答は同じチャンネルのメッセージ呼び出しとして届き、クライアントがクエリを理解しなかった場合は入力が空になります。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `channel_register(channel, states)` | 読み込み時に、チャンネルを登録します。名前空間のない名前には `minecraft:` が付きます。同じチャンネルを同じ状態で再度登録しても何も起きません。 | 名前空間付き ID でない名前、状態がない場合、またはログイン、コンフィグレーション、プレイ以外の状態は `bad_argument`。ほかのプラグインのチャンネル、別の状態での同じチャンネル、`minecraft:register`、`minecraft:unregister`、`minecraft:brand`、`velocity:player_info` は `conflict`。読み込み後は `wrong_phase`。 |
+| `custom_payload_send(connection, channel, payload)` | プラグインのチャンネルの 1 つでペイロードを送ります。net の呼び出しでは、呼び出しが戻った後に送られます。 | 1 MiB を超えると `bad_argument`。どのプラグインも登録していないチャンネルは `not_found`。ほかのプラグインのチャンネルは `denied`。net の呼び出しでは、接続の状態で開いていないチャンネルは `wrong_phase`、ほかの接続は `stale_handle`。 |
+
+リージョンやグローバルインスタンスからの場合、成功はペイロードがキューに入ったことを意味します。ネットワークは呼び出しの後にそれを送るか、接続がなくなっている、接続の状態でチャンネルが開いていない、またはプレイ中にクライアントがチャンネルを通知していない場合は破棄します。これらの呼び出しには接続の有効なハンドルが必要で（現在の接続を表すハンドルはそこでは `stale_handle` で失敗します）、それを得る方法はまだありません：`player_connection` は `unsupported` を返し、接続のイベントは発火しません。それまでは net の呼び出しから送ってください。
+
+## コンフィグレーションタスク {#configuration-tasks}
+
+`config_task_register(name)` は読み込み時にタスクを登録します。各接続は、コンフィグレーションに入るときにプラグインのタスクをキューに入れ、サーバーのレジストリがクライアントと同期された後に登録順に実行し、すべてが完了するまでコンフィグレーションを終えません。
+
+タスクは net スコープの `CALL_KIND_CONFIG_TASK` 呼び出しとして始まります。そのターゲットはタスクのハンドルで、入力はクライアントがそれまでに通知したチャンネルを NUL バイトでつないだものです。タスクはその呼び出しの中で完了することも、クライアントを待つこともできます：待っている間、クライアントがプラグインのチャンネルのいずれかで送った各ペイロードは、別の呼び出しとしてタスクに届きます。その入力は、プロトコル文字列としてのチャンネル名（VarInt の長さに続く UTF-8）と、それに続くペイロードです。
+
+30 秒以内に完了しないタスク、または待っている間にプラグインが無効になったタスクは、バニラの非対応クライアントのメッセージでクライアントを切断します。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `config_task_register(name)` | 読み込み時にタスクを登録し、そのハンドルを返します。名前空間のない名前には、プラグインの ID が名前空間として付きます。 | 別の名前空間にある名前、または ID でない名前は `bad_argument`。使用済みの名前は `conflict`。読み込み後は `wrong_phase`。 |
+| `config_task_finish(connection, task, accept, reason)` | 接続についてタスクを完了します。`accept` の場合、コンフィグレーションは次のタスクに進みます。そうでなければ、NBT のテキストコンポーネントである `reason`、または `reason` が空ならバニラの非対応クライアントのメッセージでクライアントを切断します。 | その種類のハンドルでない `connection` や `task` は `bad_handle`。このタスク自身の呼び出しの外、呼び出しの対象以外のタスク、または同じ呼び出しでの 2 回目の完了は `wrong_phase`。ほかの接続は `stale_handle`。呼び出しのキューに入った変更が 8 MiB を超えると `budget_exceeded`。 |
+
+## レジストリのリマップ {#registry-remapping}
+
+Mod がレジストリエントリを追加するクライアントは、サーバーと異なる番号を付けることがあります。`registry_remap(connection, registry, mapping)` は、その接続のクライアントが 1 つのレジストリにどう番号を付けるかを Calcite に伝え、それ以降、サーバーがそのクライアントに送る ID は変換されます。`mapping` はリトルエンディアンの `u32` の組の並びで、サーバーの ID、次にクライアントの ID です。含まれていない ID はそのまま送られます。空の mapping は、そのレジストリについての接続のリマップを取り除きます。
+
+| 呼び出し | 動作 | 失敗するステータス |
+| --- | --- | --- |
+| `registry_remap(connection, registry, mapping)` | 1 つの接続について、レジストリのネットワーク ID をリマップします。パケットの呼び出し以外のどの net の呼び出しでも使えます。 | 不明なレジストリ、8 の倍数でない長さ、2 回含まれたサーバー ID、1 つのクライアント ID に対応付けられた 2 つのサーバー ID、範囲外のクライアント ID、または組が自分たちの間で ID を入れ替えるだけになっていないデータ駆動のレジストリは `bad_argument`。ブロックでは、ブロックでない ID、空気以外のブロックを空気（0）に対応付けた場合、または状態の数が異なるブロックに対応付けた場合も、ブロックが循環して ID を入れ替える場合を除き `bad_argument`。パケットの呼び出しでは `wrong_phase`。ほかの接続は `stale_handle`。 |
+
+まだホストにないもの：`packet_cancel`、`packet_send`、`player_connection`。これらは `unsupported` を返します。
+
+リファレンス（英語）：[ネットワーク](../../../../../docs/plugins/api/net.md)。
