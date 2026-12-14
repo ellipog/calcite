@@ -21,19 +21,17 @@ A aprovação exige uma correspondência exata entre os dados aprovados e o ID d
 
 ## Criar e inspecionar o arquivo {#create-and-inspect-the-archive}
 
-Execute estes comandos com `zip` e `unzip` do Info-ZIP. Use uma pasta `package/` nova a cada vez, pois atualizar um ZIP existente pode deixar binários antigos no arquivo. Se `mkdir` falhar, pare e escolha outra pasta nova.
+Coloque os arquivos em uma pasta `package/` nova, na mesma estrutura que terão no arquivo, e empacote-a com a opção `--pack-plugin` do binário do Calcite, que grava `package.calcite` ao lado da pasta e encerra. Se `mkdir` falhar, pare e escolha outra pasta nova.
 
 ```sh
 mkdir package && mkdir package/native &&
 cp plugin.toml package/ &&
 cp libhello.so package/native/linux-x64.so &&
-(cd package && zip hello.calcite plugin.toml native/linux-x64.so) &&
-unzip -t package/hello.calcite &&
-unzip -Z1 package/hello.calcite &&
-unzip -p package/hello.calcite plugin.toml
+path/to/calcite --pack-plugin package &&
+unzip -Z1 package.calcite
 ```
 
-Confira se o teste de integridade passou e se o manifesto exibido corresponde ao original. A listagem deve conter apenas estes dois caminhos, sem o prefixo `package/`:
+A listagem deve conter apenas estes dois caminhos, sem o prefixo `package/`:
 
 ```text
 plugin.toml
@@ -42,7 +40,7 @@ native/linux-x64.so
 
 ## Escolher a plataforma {#choose-the-target}
 
-O Calcite procura o caminho exato para o sistema operacional e a CPU do servidor. Para incluir várias plataformas, copie a biblioteca compilada para cada uma para o caminho correspondente e liste todos os arquivos no comando `zip`. Renomear a biblioteca não muda a plataforma de destino.
+O Calcite procura o caminho exato para o sistema operacional e a CPU do servidor. Para incluir várias plataformas, copie a biblioteca compilada para cada uma para o caminho correspondente em `package/native/` antes de empacotar. Renomear a biblioteca não muda a plataforma de destino.
 
 | OS | x86-64 | ARM64 |
 | --- | --- | --- |
@@ -50,9 +48,22 @@ O Calcite procura o caminho exato para o sistema operacional e a CPU do servidor
 | Windows | `native/windows-x64.dll` | `native/windows-arm64.dll` |
 | macOS | `native/macos-x64.dylib` | `native/macos-arm64.dylib` |
 
+## Forma e nomes aceitos {#accepted-form-and-names}
+
+`--pack-plugin` empacota `plugin.toml`, `plugin.wasm` e as pastas `native/`, `src/`, `data/` e `assets/`, e deixa de fora todo o resto. Ele para diante de um link ou outro arquivo especial, de um arquivo ou uma pasta dentro delas cujo nome começa com `.`, como `.gitkeep` ou `.DS_Store`, de um arquivo em `native/` que não seja um `.so`, `.dll` ou `.dylib` diretamente nela e de um `plugin.toml` que não esteja em UTF-8. Não altere a pasta até o empacotamento terminar: um arquivo trocado por um link nesse meio-tempo pode ser empacotado como o arquivo para o qual o link aponta.
+
+O Calcite só carrega um pacote se todos os caminhos nele seguirem estas regras:
+
+- Cada parte entre `/` tem apenas letras ASCII, dígitos, `.`, `_` e `-`, e não começa nem termina com `.`.
+- Nenhuma parte é um nome de dispositivo do Windows (`CON`, `PRN`, `AUX`, `NUL`, de `COM0` a `COM9`, de `LPT0` a `LPT9`), com ou sem extensão.
+- Cada parte tem no máximo 100 bytes e cada caminho no máximo 200.
+- Não há dois caminhos nem duas pastas que diferem apenas em maiúsculas e minúsculas, e nenhum arquivo tem o nome de uma pasta, sem diferenciar maiúsculas e minúsculas.
+
+O diretório de plugins só aceita arquivos na forma que `--pack-plugin` grava. Ele recusa um arquivo criado com outra ferramenta zip, mesmo que contenha os mesmos arquivos. Lá, a `version` de `plugin.toml` pode ter no máximo 128 bytes. Ele aceita no máximo 4096 arquivos, 128 MiB (134217728 bytes) tanto empacotado quanto descompactado, e um `plugin.toml` de no máximo 16 KiB (16384 bytes). `--pack-plugin` empacota até 65534 arquivos, 128 MiB (134217728 bytes) por arquivo, um `plugin.toml` de no máximo 1 MiB (1048576 bytes) e 512 MiB tanto empacotado quanto descompactado, e mostra um aviso para cada um desses limites do diretório que o pacote ultrapassar.
+
 ## Instalar e verificar a confiança {#install-and-check-trust}
 
-Com o servidor parado, copie apenas `package/hello.calcite` para `plugins/hello.calcite` na pasta do servidor. Não descompacte o arquivo. Para evitar duplicatas, deixe fora de `plugins/` as bibliotecas avulsas, as pastas de código-fonte e os pacotes antigos com o mesmo ID.
+Com o servidor parado, copie apenas `package.calcite` para `plugins/hello.calcite` na pasta do servidor. Não descompacte o arquivo. Para evitar duplicatas, deixe fora de `plugins/` as bibliotecas avulsas, as pastas de código-fonte e os pacotes antigos com o mesmo ID.
 
 Se o Calcite recusar a biblioteca pré-compilada, procure o ID do manifesto em [calcite.properties](../guide/configuration.md). `trusted-source-plugins` permite compilar localmente com `--safe-only` quando a compilação a partir do código-fonte está habilitada. Essa opção não autoriza bibliotecas pré-compiladas, nem com `--dev`.
 
