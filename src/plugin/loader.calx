@@ -51,7 +51,7 @@ import plugin.isolation.{Budget, CLOCK_FUEL, Clocked, FUEL_PER_MS, Fault, FaultK
 import plugin.clocks.{ClockTape, call_begin, call_end, gate}
 import protocol.wire.{DecodeError, Reader, Writer}
 import plugin.registries.{PluginRegistries, entry_handle}
-import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, prune_copies, run_name}
+import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, run_name}
 import plugin.abi_v1.{FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import worldgen.generator.{TerrainHook, TerrainProvider, TerrainResult}
 import plugin.native_v1.{table as native_table}
@@ -72,7 +72,7 @@ import registry.registries.{Registries, builtin_registries}
 import server.crash.{push_plugin_context}
 import server.i18n.{Locale}
 import std.env.{os}
-import std.fs.{kind as file_kind, list, read_text}
+import std.fs.{FileLock, kind as file_kind, list, read_text}
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{join}
 import std.plugin.{Stop, memory}
@@ -4110,8 +4110,10 @@ pub enum ReloadAsked {
 // Live reloads: the new versions being made ready off the tick, and what this run mapped.
 struct Reloads {
     ready: Receiver<List<Readied>>? = none
-    // This run's folder of library copies, named at the first reload.
+    // This run's folder of library copies, named at the first reload, and its lock, held until
+    // the server stops so another server's start keeps the folder (CAL-1980).
     run: String = String()
+    lock: FileLock? = none
     serial: u32 = 0
     // How many times each native plugin's library was mapped anew.
     mapped: Map<String, u32> = Map<String, u32>()
@@ -4131,6 +4133,11 @@ struct Readied {
     budgets: Budgets = Budgets {}
     // The copy of its native library to map, or none for one a runtime loads.
     input: NativeInput? = none
+    // A loose library without a manifest, which says its version itself once it's mapped, at the
+    // barrier, so its constructors run on the tick as every mapping's do (CAL-1980).
+    asks_version: bool = false
+    // Whether its copy is mapped, by that version check, and counted toward the limit.
+    mapped: bool = false
     foreign: bool = false
     // Its WASM module, compiled, or none where no runtime was open to compile it with.
     precompiled: WasmModule? = none
@@ -4262,14 +4269,8 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
                     NativeInput.Prebuilt(_) => NativeInput.Prebuilt(to.copy()),
                     NativeInput.Local(b) => NativeInput.Local(b.copied_to(to.copy())),
                 })
-                // A loose library without a manifest says its version itself.
-                if c.artifact.kind == Kind.Native and c.artifact.manifest == none {
-                    if let ok(some(d)) = peek(to, id.copy(), c.trusted) {
-                        if let ok(v) = Version.parse(d.version.copy()) {
-                            c.manifest.version = v
-                        }
-                    }
-                }
+                // A loose library without a manifest says its version itself, as it's mapped.
+                r.asks_version = c.artifact.kind == Kind.Native and c.artifact.manifest == none
             },
             err(e) => c.problem = some(Problem.LoadFailed(e)),
         }
@@ -4333,6 +4334,9 @@ impl PluginHost {
         }
         if self.reloads.run.is_empty() {
             self.reloads.run = run_name()
+            if not self.settings.cache.is_empty() {
+                self.reloads.lock = lock_run(self.settings.cache.copy(), self.reloads.run.copy())
+            }
         }
         let queue = Receiver<List<Readied>>()
         let compiler = if let w = self.wasm { some(w.compiler()) } else { none }
@@ -4415,6 +4419,7 @@ impl PluginHost {
         var swapped = false
         while not readied.is_empty() {
             var r = readied.remove(0)
+            self.ask_version(mut r)
             let precompiled = r.precompiled.take()
             if self.swap_in(r, precompiled, readied) {
                 swapped = true
@@ -4423,10 +4428,41 @@ impl PluginHost {
         return swapped
     }
 
+    // Maps the copy of `r`'s loose library to read the version it says, where it asks and could
+    // still be put in place, and counts the mapping toward the limit. On the tick, so the
+    // library's constructors run there, as they do as any version is put in place (CAL-1980).
+    fn ask_version(mut self, r: mut Readied) {
+        if not r.asks_version or r.problem != none or self.mappings(r.id.copy()) >= MOST_NATIVE_RELOADS {
+            return
+        }
+        let input = r.input.copy() else return
+        let copied = match input {
+            NativeInput.Prebuilt(path) => path.copy(),
+            NativeInput.Local(b) => b.library_path(),
+        }
+        self.count_mapping(r.id.copy())
+        r.mapped = true
+        if let ok(some(d)) = peek(copied, r.id.copy(), r.trusted) {
+            if let ok(v) = Version.parse(d.version.copy()) {
+                if let m = mut r.manifest { m.version = v }
+            }
+        }
+    }
+
+    // How many times plugin `id`'s library was mapped anew this run.
+    fn mappings(self, id: String) -> u32 {
+        return self.reloads.mapped.get(id) ?? 0u32
+    }
+
+    fn count_mapping(mut self, id: String) {
+        let times = self.mappings(id.copy())
+        self.reloads.mapped.insert(id.copy(), times + 1)
+    }
+
     // Says why `r` wasn't put in place and removes the copy made for mapping it. The copy may be
     // mapped already, by the version check of a loose library or by a `MappedLib.open` that
-    // failed part way: removing it leaves that mapping as it is on Linux, and fails on Windows,
-    // where the copy then goes at the next start.
+    // failed part way, and counted toward the limit then: removing it leaves that mapping as it
+    // is on Linux, and fails on Windows, where the copy goes at a start once this server stops.
     fn refused(mut self, r: own Readied, from: String, why: Problem) -> bool {
         if let input = r.input {
             let copied = match input {
@@ -4468,6 +4504,8 @@ impl PluginHost {
         var runtime = String("native")
         var native = false
         if let input = r.input.copy() {
+            // Mapped from here on, part way or whole, so it counts whether the open works or not.
+            if not r.mapped { self.count_mapping(id.copy()) }
             let mapped = match MappedLib.open(input, id.copy(), r.trusted, self.settings.trusted_source.contains(id.copy())) {
                 ok(lib) => lib,
                 err(e) => return self.refused(r, from, open_problem(e)),
@@ -4492,10 +4530,6 @@ impl PluginHost {
             return self.not_reloaded(id, from, Problem.HeapUnavailable)
         }
         guard.reports = self.settings.reports.copy()
-        if native {
-            let times = self.reloads.mapped.get(id.copy()) ?? 0u32
-            self.reloads.mapped.insert(id.copy(), times + 1)
-        }
 
         // The old version's region writes land, it unloads, and what the host keeps of it is set
         // aside.
@@ -4704,7 +4738,7 @@ impl PluginHost {
         if a.packs_hash != self.plugins[i].artifact.packs_hash {
             return some(Problem.ReloadPacks)
         }
-        if r.input != none and (self.reloads.mapped.get(id.copy()) ?? 0u32) >= MOST_NATIVE_RELOADS {
+        if r.input != none and not r.mapped and self.mappings(id.copy()) >= MOST_NATIVE_RELOADS {
             return some(Problem.ReloadLimit(MOST_NATIVE_RELOADS))
         }
         if let s = self.services {
