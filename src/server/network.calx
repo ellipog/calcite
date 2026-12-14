@@ -4797,6 +4797,20 @@ pub enum RestartHotbar {
     Missing
 }
 
+/// How far a hot restart's freeze is on the disk and with the network, `restart_settle`
+/// (CAL-1974).
+pub enum RestartSettle {
+    /// Something saved or sent isn't through yet; a later pass asks again.
+    Waiting
+    /// All of it is: the handoff can be taken.
+    Settled
+    /// These IO threads, by what they write, said their store couldn't make what it was handed
+    /// durable.
+    Failed(List<(String, String)>)
+    /// These didn't say they'd written what they were handed before the deadline.
+    Late(List<(String, String)>)
+}
+
 // A Calcite command broadcast that renders per recipient's locale.
 enum AdminNotice {
     RestartStarting(bool)
@@ -5532,9 +5546,23 @@ impl Network {
     }
 
     /// Whether what `freeze_for_restart` saved is all on the disk and what the players were sent
-    /// is all with the network, so the handoff can be taken (CAL-909). Once the saver's done and
-    /// each chunk has its light, it waits for the IO threads to write what they hold.
+    /// is all with the network, so the handoff can be taken (CAL-909), the IO threads waited on
+    /// for as long as they take: `restart_settle` with no deadline.
     pub fn restart_settled(mut self) -> bool {
+        return match self.restart_settle(none) {
+            RestartSettle.Settled => true,
+            _ => false,
+        }
+    }
+
+    /// How far what `freeze_for_restart` saved is on the disk and what the players were sent with
+    /// the network (CAL-909). Once the saver's done and each chunk has its light, each level's IO
+    /// threads are asked to write what they hold and say so, and waited on, for at most
+    /// `left_ns` where it's given (CAL-1974): one that says its store couldn't make its saves
+    /// durable, or that hasn't said so by then, is named, and the handoff isn't to be taken. What
+    /// they were asked is this call's alone: a pass after it asks them again, and none reads an
+    /// answer given to another.
+    pub fn restart_settle(mut self, left_ns: u64?) -> RestartSettle {
         // The light that came back since the freeze sent as a tick's end sends it, so what the
         // players have of the world is what's saved (CAL-1037).
         for d in self.all_levels() {
@@ -5545,46 +5573,76 @@ impl Network {
         self.dispatch_all()
         if let s = self.saving {
             if s.away() > 0 {
-                return false
+                return RestartSettle.Waiting
             }
         }
         for d in self.all_levels() {
             if self.levels[d].saves_lighting() > 0 {
-                return false
+                return RestartSettle.Waiting
             }
         }
         if self.sending.away() > 0 {
-            return false
+            return RestartSettle.Waiting
         }
         for c in self.connections {
             if let con = c {
                 if in_world(con) and not con.closing and not con.out.settled() {
-                    return false
+                    return RestartSettle.Waiting
                 }
             }
         }
-        // Every level's IO threads asked at once, then waited on, as each writes by itself.
-        var asked = List<Receiver<bool>>()
+        // Every level's IO threads asked at once, then waited on, as each writes by itself, each
+        // named by its folder and its dimension.
+        var asked = List<(String, String, Receiver<bool>)>()
         for d in self.all_levels() {
-            var mine = self.levels[d].flush_saves_asked()
-            while let r = mine.pop() {
-                asked.push(r)
+            let dim = self.world.dims[d].id.to_string()
+            let (chunks, pois) = self.levels[d].flushers()
+            if let c = chunks {
+                var f = c
+                asked.push((String("region"), dim.copy(), f.ask()))
             }
-            var es = self.take_entities(d)
-            if let held = es.jobs.take() {
-                var jobs = held
-                if let r = jobs.flush_probe() {
-                    asked.push(r)
+            if let p = pois {
+                var f = p
+                asked.push((String("poi"), dim.copy(), f.ask()))
+            }
+            if d < self.entities.len() {
+                if let es = self.entities[d] {
+                    if let j = es.jobs {
+                        if let e = j.flusher() {
+                            var f = e
+                            asked.push((String("entities"), dim.copy(), f.ask()))
+                        }
+                    }
                 }
-                es.jobs = some(jobs)
             }
-            self.put_entities(d, es)
         }
-        while let r = asked.pop() {
+        let began = unsafe { Instant.now() }
+        var failed = List<(String, String)>()
+        var late = List<(String, String)>()
+        var waiting = asked
+        while let item = waiting.pop() {
+            let (kind, dim, r) = item
             var reply = r
-            _ = reply.wait()
+            let answered = match left_ns {
+                none => reply.wait(),
+                some(most) => {
+                    let spent = unsafe { Instant.now() }.nanos_since(began)
+                    if spent >= most { reply.next() } else { unsafe { reply.wait_for(most - spent) } }
+                },
+            }
+            match answered {
+                some(true) => {},
+                some(false) => failed.push((kind.copy(), dim.copy())),
+                none => late.push((kind.copy(), dim.copy())),
+            }
         }
-        return true
+        if not failed.is_empty() {
+            return RestartSettle.Failed(failed)
+        }
+        if not late.is_empty() {
+            return RestartSettle.Late(late)
+        }
+        return RestartSettle.Settled
     }
 
     /// Once what the freeze saved is on the disk, before the new process starts: each level's IO
@@ -9235,6 +9293,12 @@ impl Network {
         let pending = saving.has_pending_player_save(id, legacy_path)
         self.saving = some(saving)
         return pending
+    }
+
+    /// For a test: the chunk IO thread of the level `d`, if it's started, takes nothing more till
+    /// a message comes on what this gives, or it's dropped (CAL-1974).
+    pub fn stall_chunk_io_for_test(mut self, d: usize) -> Sender<bool>? {
+        return self.levels[d].stall_chunk_io_for_test()
     }
 
     pub fn queue_save_for_test(mut self, save: own Save) {
