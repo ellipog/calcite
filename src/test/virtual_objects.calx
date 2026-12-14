@@ -7,8 +7,8 @@ module test.virtual_objects
 
 import java.uuid.{Uuid}
 import nbt.tag.{Tag as WireTag}
-import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_HOLOGRAM}
-import plugin.virtual.{FakeBlock, MAX_BLOCKS, Spec, Staged, VirtualOp, VirtualTable, object_handle, object_id, read_spec}
+import plugin.abi_v1.{AbiHandle, HANDLE_ENTITY, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK, VIRTUAL_KIND_HOLOGRAM}
+import plugin.virtual.{Draft, FakeBlock, MAX_BLOCKS, MAX_SEEN, MAX_STAGED, MAX_STAGED_BLOCKS, Spec, Staged, VirtualOp, VirtualTable, object_handle, object_id, read_spec}
 import protocol.play.{BlockEntityInfo, ChunkData, ClientboundAddTransientBlock, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundLevelChunkWithLight, ClientboundSectionBlocksUpdate, ClientboundSetTime, Heightmap, LightData, LightLayer}
 import protocol.state.{State}
 import protocol.wire.{DecodeError, Reader}
@@ -117,24 +117,23 @@ fn table_ops() {
     let alex = Uuid.new(2, 2)
     var t = VirtualTable {}
     check(t.is_empty(), "a new table isn't empty")
-    let a = t.allocate()
-    let b = t.allocate()
-    check(a == 1 and b == 2, "IDs don't start at 1")
     let one = spec("minecraft:overworld", [block(0, 0, 0, STONE), block(1, 0, 0, STONE)])
     // A call's later steps see its earlier ones.
-    var staged: List<Staged> = [Staged.Create(a, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(a, steve)]
-    let seen = t.current("p", staged, a)!
-    check(seen.viewers == [steve] and seen.spec == one, "a staged show isn't seen by the same call")
-    check(t.count_of("p", staged) == 1, "a staged create isn't counted")
-    check(t.seen_with("p", staged, steve, 3, 0) == 5, "a staged show's blocks aren't counted")
+    var staged = Draft {}
+    let a = t.stage_create("p", mut staged, VIRTUAL_KIND_FAKE_BLOCK, one.copy())!
+    t.stage_show("p", mut staged, a, steve, true)!
+    check(a == 1, "IDs don't start at 1")
+    check(t.viewers("p", staged, a)! == [steve] and t.before_update("p", staged, a)!.1 == one, "a staged show isn't seen by the same call")
+    check(t.seen_by(staged, steve) == 2, "a staged show's blocks aren't counted")
+    check(failure(t, "p", a) == STATUS_STALE_HANDLE, "a staged create was kept before its call ended")
     t.commit("p", staged)
-    staged = []
     let ops = t.take_ops()
     check(ops.len() == 1, "a create and a show didn't make one op")
     match ops[0] {
         VirtualOp.Show(id, who, s) => check(id == a and who == steve and s == one, "the show op is wrong"),
         _ => panic("the first op isn't a show"),
     }
+    let b = t.allocate()
     check(t.take_ops().is_empty(), "ops were taken twice")
     // Handles that aren't the caller's.
     check(failure(t, "p", 0) == STATUS_BAD_HANDLE, "ID 0 isn't a bad handle")
@@ -142,14 +141,14 @@ fn table_ops() {
     check(failure(t, "q", a) == STATUS_BAD_HANDLE, "another plugin's object isn't a bad handle")
     check(failure(t, "p", b) == STATUS_STALE_HANDLE, "an ID given but never kept isn't stale")
     // Showing twice changes nothing.
-    t.commit("p", [Staged.Show(a, steve)])
+    t.commit("p", Draft.of([Staged.Show(a, steve)]))
     check(t.take_ops().is_empty(), "a second show made an op")
-    check(t.seen_with("p", [], steve, 0, 0) == 2, "a second show counted twice")
+    check(t.seen_by(Draft {}, steve) == 2, "a second show counted twice")
     // An update goes to every viewer, a hide to one.
-    t.commit("p", [Staged.Show(a, alex)])
+    t.commit("p", Draft.of([Staged.Show(a, alex)]))
     _ = t.take_ops()
     let three = spec("minecraft:overworld", [block(0, 0, 0, STONE), block(0, 1, 0, STONE), block(0, 2, 0, STONE)])
-    t.commit("p", [Staged.Update(a, three.copy()), Staged.Hide(a, steve)])
+    t.commit("p", Draft.of([Staged.Update(a, three.copy()), Staged.Hide(a, steve)]))
     let changed = t.take_ops()
     check(changed.len() == 2, "an update and a hide didn't make two ops")
     match changed[0] {
@@ -160,20 +159,85 @@ fn table_ops() {
         VirtualOp.Hide(id, who) => check(id == a and who == steve, "the hide op is wrong"),
         _ => panic("a hide made no hide op"),
     }
-    check(t.seen_with("p", [], steve, 0, 0) == 0 and t.seen_with("p", [], alex, 0, 0) == 3, "what each player sees isn't counted")
+    check(t.seen_by(Draft {}, steve) == 0 and t.seen_by(Draft {}, alex) == 3, "what each player sees isn't counted")
     // A failed call's changes are never committed: staging alone keeps nothing.
-    check(match t.current("p", [Staged.Destroy(a)], a) { ok(_) => false, err(s) => s == STATUS_STALE_HANDLE }, "a staged destroy isn't seen by the same call")
+    var ending = Draft {}
+    t.stage_destroy("p", mut ending, a)!
+    check(match t.viewers("p", ending, a) { ok(_) => false, err(s) => s == STATUS_STALE_HANDLE }, "a staged destroy isn't seen by the same call")
     check(failure(t, "p", a) != STATUS_STALE_HANDLE, "staging a destroy destroyed it")
     // A destroy goes to its viewers and leaves the handle stale.
-    t.commit("p", [Staged.Destroy(a)])
+    t.commit("p", Draft.of([Staged.Destroy(a)]))
     let gone = t.take_ops()
     match gone[0] {
         VirtualOp.Gone(id, viewers) => check(id == a and viewers == [alex], "the gone op is wrong"),
         _ => panic("a destroy made no gone op"),
     }
     check(failure(t, "p", a) == STATUS_STALE_HANDLE, "a destroyed object's handle isn't stale")
-    check(t.seen_with("p", [], alex, 0, 0) == 0, "a destroyed object's blocks are still counted")
+    check(t.seen_by(Draft {}, alex) == 0, "a destroyed object's blocks are still counted")
     check(t.is_empty(), "a table whose objects are gone isn't empty")
+}
+
+// A fake block object of `n` blocks in a row at height `y`.
+fn row(n: usize, y: i32) -> Spec {
+    var blocks = List<FakeBlock>()
+    for i in 0..n { blocks.push(block(i32.wrap(i), y, 0, STONE)) }
+    return spec("minecraft:overworld", blocks)
+}
+
+fn limits() {
+    let steve = Uuid.new(1, 1)
+    // A call stages so many changes and no more.
+    var t = VirtualTable {}
+    var d = Draft {}
+    let a = t.stage_create("p", mut d, VIRTUAL_KIND_FAKE_BLOCK, row(1, 0))!
+    for i in 1..MAX_STAGED { t.stage_show("p", mut d, a, steve, i % 2 == 1)! }
+    check(match t.stage_show("p", mut d, a, steve, false) { ok => false, err(s) => s == STATUS_DENIED }, "a change past a call's limit was staged")
+    // And specs of so many blocks in all.
+    var big = VirtualTable {}
+    var e = Draft {}
+    for _ in 0..MAX_STAGED_BLOCKS / MAX_BLOCKS { _ = big.stage_create("p", mut e, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, 0))! }
+    check(match big.stage_create("p", mut e, VIRTUAL_KIND_FAKE_BLOCK, row(1, 0)) { ok(_) => false, err(s) => s == STATUS_DENIED }, "blocks past a call's limit were staged")
+    // A player is shown so many fake blocks, an update's counted.
+    var u = VirtualTable {}
+    var f = Draft {}
+    for i in 0..MAX_SEEN / MAX_BLOCKS - 1 {
+        let id = u.stage_create("p", mut f, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS, i32.wrap(i)))!
+        u.stage_show("p", mut f, id, steve, true)!
+    }
+    let almost = u.stage_create("p", mut f, VIRTUAL_KIND_FAKE_BLOCK, row(MAX_BLOCKS - 1, 100))!
+    u.stage_show("p", mut f, almost, steve, true)!
+    u.commit("p", f)
+    var g = Draft {}
+    let last = u.stage_create("p", mut g, VIRTUAL_KIND_FAKE_BLOCK, row(1, 101))!
+    u.stage_show("p", mut g, last, steve, true)!
+    check(u.seen_by(g, steve) == i64.wrap(MAX_SEEN), "a player isn't shown the most fake blocks")
+    check(match u.stage_update(mut g, last, row(2, 101)) { ok => false, err(s) => s == STATUS_DENIED }, "an update past what a player may be shown was staged")
+    let more = u.stage_create("p", mut g, VIRTUAL_KIND_FAKE_BLOCK, row(1, 102))!
+    check(match u.stage_show("p", mut g, more, steve, true) { ok => false, err(s) => s == STATUS_DENIED }, "a show past what a player may be shown was staged")
+    // Hiding gives the room back.
+    u.stage_show("p", mut g, almost, steve, false)!
+    u.stage_update(mut g, last, row(2, 101))!
+    check(u.seen_by(g, steve) == i64.wrap(MAX_SEEN - MAX_BLOCKS + 2), "hiding and updating are miscounted")
+    // A call making the most objects, each shown, stages and lays them out at once.
+    var many = VirtualTable {}
+    var h = Draft {}
+    var ids = List<u64>()
+    for i in 0..MAX_SEEN / 16 {
+        let id = many.stage_create("p", mut h, VIRTUAL_KIND_FAKE_BLOCK, row(16, i32.wrap(i % 4000)))!
+        many.stage_show("p", mut h, id, steve, true)!
+        ids.push(id)
+    }
+    many.commit("p", h)
+    var v = FakeView {}
+    for op in many.take_ops() {
+        match op {
+            VirtualOp.Show(id, _, s) => _ = v.set(id, some(0), s.blocks),
+            _ => panic("a show made another op"),
+        }
+    }
+    check(v.at(0, 15, 3999, 0) == some(STONE) and v.at(0, 16, 0, 0) == none, "the most objects aren't laid out")
+    for id in ids { _ = v.remove(id) }
+    check(v.is_empty() and v.at(0, 0, 0, 0) == none, "removing the most objects left some")
 }
 
 fn hooks() {
@@ -181,19 +245,19 @@ fn hooks() {
     var t = VirtualTable {}
     let a = t.allocate()
     let one = spec("minecraft:overworld", [block(0, 0, 0, STONE)])
-    t.commit("p", [Staged.Create(a, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(a, steve)])
+    t.commit("p", Draft.of([Staged.Create(a, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(a, steve)]))
     _ = t.take_ops()
     // A reload sets the old version's objects aside; the new one can't reach them.
     t.set_aside("p")
     check(failure(t, "p", a) == STATUS_STALE_HANDLE, "a reload's new version reaches the old one's object")
     let b = t.allocate()
-    t.commit("p", [Staged.Create(b, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(b, steve)])
+    t.commit("p", Draft.of([Staged.Create(b, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(b, steve)]))
     _ = t.take_ops()
     // A failed reload drops the new version's objects and puts the old back.
     t.put_back("p")
     let failed = t.take_ops()
     check(failed.len() == 1 and failed[0] == VirtualOp.Gone(b, [steve]), "a failed reload didn't drop the new version's object")
-    check(t.current("p", [], a)!.viewers == [steve], "a failed reload didn't put the old object back")
+    check(t.viewers("p", Draft {}, a)! == [steve], "a failed reload didn't put the old object back")
     // A reload that takes over drops the old version's.
     t.set_aside("p")
     t.let_go("p")
@@ -201,17 +265,17 @@ fn hooks() {
     check(over.len() == 1 and over[0] == VirtualOp.Gone(a, [steve]), "a reload didn't drop the old version's object")
     // Unloading drops everything a plugin has.
     let c = t.allocate()
-    t.commit("p", [Staged.Create(c, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(c, steve)])
+    t.commit("p", Draft.of([Staged.Create(c, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(c, steve)]))
     _ = t.take_ops()
     t.drop_plugin("p")
     check(t.take_ops() == [VirtualOp.Gone(c, [steve])] and t.is_empty(), "unloading kept an object")
     // A player who leaves sees nothing, and makes no op.
     let d = t.allocate()
-    t.commit("p", [Staged.Create(d, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(d, steve)])
+    t.commit("p", Draft.of([Staged.Create(d, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(d, steve)]))
     _ = t.take_ops()
     t.left(steve)
     check(t.take_ops().is_empty(), "leaving made an op")
-    check(t.current("p", [], d)!.viewers.is_empty() and t.seen_with("p", [], steve, 0, 0) == 0, "a player who left still sees an object")
+    check(t.viewers("p", Draft {}, d)!.is_empty() and t.seen_by(Draft {}, steve) == 0, "a player who left still sees an object")
 }
 
 fn restart() {
@@ -223,9 +287,9 @@ fn restart() {
     let gone = old.allocate()
     let one = spec("minecraft:overworld", [block(0, 0, 0, STONE)])
     let two = spec("minecraft:overworld", [block(5, 5, 5, STONE)])
-    old.commit("kept", [Staged.Create(a, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(a, steve), Staged.Show(a, alex)])
-    old.commit("dropped", [Staged.Create(b, VIRTUAL_KIND_FAKE_BLOCK, two.copy()), Staged.Show(b, steve)])
-    old.commit("kept", [Staged.Create(gone, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Destroy(gone)])
+    old.commit("kept", Draft.of([Staged.Create(a, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Show(a, steve), Staged.Show(a, alex)]))
+    old.commit("dropped", Draft.of([Staged.Create(b, VIRTUAL_KIND_FAKE_BLOCK, two.copy()), Staged.Show(b, steve)]))
+    old.commit("kept", Draft.of([Staged.Create(gone, VIRTUAL_KIND_FAKE_BLOCK, one.copy()), Staged.Destroy(gone)]))
     let (next, objects) = old.snapshot()
     check(next == 4 and objects.len() == 2, "the snapshot isn't every object and the next ID")
     var t = VirtualTable {}
@@ -237,10 +301,10 @@ fn restart() {
     let (kept, stale) = t.carried_view(steve)
     check(kept.len() == 1 and kept[0].0 == a and kept[0].1 == one, "a carried player's kept object is wrong")
     check(stale == [two], "a carried player's stale blocks are wrong")
-    check(t.seen_with("kept", [], steve, 0, 0) == 1, "an unloaded plugin's blocks are still counted")
+    check(t.seen_by(Draft {}, steve) == 1, "an unloaded plugin's blocks are still counted")
     // Alex wasn't carried.
     t.settle([steve])
-    check(t.current("kept", [], a)!.viewers == [steve], "settling kept a player who wasn't carried")
+    check(t.viewers("kept", Draft {}, a)! == [steve], "settling kept a player who wasn't carried")
     let (_, after) = t.carried_view(steve)
     check(after.is_empty(), "settling kept the stale blocks")
     check(t.take_ops().is_empty(), "settling made ops")
@@ -290,6 +354,19 @@ fn view_basics() {
     _ = v.remove(2)
     _ = v.remove(3)
     check(v.is_empty() and v.remove(4).is_empty(), "a view with nothing isn't empty")
+    // Three objects at one position: each change or removal shows the newest left.
+    _ = v.set(5, some(0), [block(0, 0, 0, 1)])
+    _ = v.set(7, some(0), [block(0, 0, 0, 3)])
+    _ = v.set(6, some(0), [block(0, 0, 0, 2)])
+    check(v.at(0, 0, 0, 0) == some(3u32), "the newest of three doesn't show")
+    _ = v.remove(7)
+    check(v.at(0, 0, 0, 0) == some(2u32), "removing the newest didn't show the next")
+    _ = v.set(6, some(0), [block(0, 0, 0, 4)])
+    check(v.at(0, 0, 0, 0) == some(4u32), "changing the newest didn't show it")
+    _ = v.remove(6)
+    check(v.at(0, 0, 0, 0) == some(1u32), "removing the newest left only the oldest hidden")
+    _ = v.remove(5)
+    check(v.is_empty() and v.at(0, 0, 0, 0) == none and not v.in_chunk(0, 0, 0), "removing every object left a block")
 }
 
 fn small_packets() {
@@ -304,6 +381,10 @@ fn small_packets() {
     let elsewhere = update(1, 71, -3, STONE)
     check(v.overlay(0, MIN_Y, t, elsewhere.copy())!! == elsewhere, "a block update elsewhere changed")
     check(v.overlay(1, MIN_Y, t, update(1, 70, -3, STONE))!! == update(1, 70, -3, STONE), "a block update in another world changed")
+    // A fake state the block states don't have, as a hot restart can carry, shows the real one.
+    var odd = FakeView {}
+    _ = odd.set(1, some(0), [block(1, 70, -3, t.len())])
+    check(odd.overlay(0, MIN_Y, t, update(1, 70, -3, STONE))!! == update(1, 70, -3, STONE), "a fake state past the block states was sent")
     let transient = packet(ClientboundAddTransientBlock { pos: pack(1, 70, -3), state: i32.wrap(STONE) }, State.Play)
     var tr = Reader.new(v.overlay(0, MIN_Y, t, transient)!!)
     _ = tr.varint()!
@@ -465,6 +546,7 @@ pub fn main() {
     handles()
     specs()
     table_ops()
+    limits()
     hooks()
     restart()
     view_basics()
@@ -473,9 +555,9 @@ pub fn main() {
     println("ok")
 }
 
-// How `current` refuses `id` to `plugin` with nothing staged, 0 where it doesn't.
+// How a call refuses `id` to `plugin` with nothing staged, 0 where it doesn't.
 fn failure(t: VirtualTable, plugin: str, id: u64) -> i32 {
-    return match t.current(String(plugin), [], id) {
+    return match t.viewers(String(plugin), Draft {}, id) {
         ok(_) => 0,
         err(s) => s,
     }

@@ -23,6 +23,8 @@ An object is created hidden, shown to players one at a time, and destroyed for e
 
 Every call also fails with `bad_handle` for a handle that isn't one of the plugin's objects, and `stale_handle` for one already destroyed.
 
+One invocation (a handler, task or command) may make at most 16384 changes to its objects and give at most 262144 blocks in all to `virtual_create` and `virtual_update`. A change past either fails with `denied`.
+
 Not in the host yet: `inventory_open_virtual`. It returns `unsupported`.
 
 A call's changes take effect when it returns, and the players are sent them at the end of the tick. Later calls in the same invocation already see them, so an object can be created, shown and destroyed in one command. If the invocation faults, none of its changes stand.

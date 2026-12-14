@@ -8,7 +8,7 @@
 module plugin.virtual
 
 import java.uuid.{Uuid}
-import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK}
+import plugin.abi_v1.{AbiHandle, HANDLE_VIRTUAL_OBJECT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, VIRTUAL_KIND_FAKE_BLOCK}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.nbt.{Tag, decode_any}
 
@@ -20,6 +20,10 @@ pub const MAX_BLOCKS: usize = 4096
 pub const MAX_OBJECTS: usize = 4096
 /// The most fake blocks one player may be shown at once, each object's counted.
 pub const MAX_SEEN: usize = 65536
+/// The most changes one call may make to the objects.
+pub const MAX_STAGED: usize = 16384
+/// The most blocks the specs one call creates or updates objects with may hold in all.
+pub const MAX_STAGED_BLOCKS: usize = 262144
 
 // The world's horizontal edge and the build limits any dimension may have, as vanilla's
 // `Level.isInWorldBounds` and `DimensionType` bound them.
@@ -168,20 +172,67 @@ pub fn write_spec(w: mut Writer, spec: Spec) {
 /// Reads a spec `write_spec` wrote.
 pub fn read_carried_spec(r: mut Reader) -> Spec ! DecodeError {
     let world = try r.raw_string(MOST_TEXT)
+    match world_name(world.copy()) {
+        ok(w) => {
+            if w != world { fail DecodeError { message: "a fake block object in world {world}" } }
+        },
+        err(_) => fail DecodeError { message: "a fake block object in world {world}" },
+    }
     let n = try r.count(MAX_BLOCKS)
     var blocks = List<FakeBlock>()
+    var seen = Set<(i32, i32, i32)>()
     for _ in 0..n {
         let x = try r.i32()
         let y = try r.i32()
         let z = try r.i32()
         let state = try r.i32()
         if state < 0 { fail DecodeError { message: "a fake block of state {state}" } }
-        if x < -EDGE or x >= EDGE or z < -EDGE or z >= EDGE or y < LOWEST or y > HIGHEST {
+        if x < -EDGE or x >= EDGE or z < -EDGE or z >= EDGE or y < LOWEST or y > HIGHEST or seen.contains((x, y, z)) {
             fail DecodeError { message: "a fake block at {x} {y} {z}" }
         }
+        seen.insert((x, y, z))
         blocks.push(FakeBlock { x: x, y: y, z: z, state: u32.wrap(state) })
     }
     return Spec { world: world, blocks: blocks }
+}
+
+/// One call's changes, staged with it, and what they made of the objects it touched, so each
+/// change is checked without going over the ones before it.
+pub struct Draft {
+    changes: List<Staged> = []
+    // The spec of each object it made or changed, and the kind of each it made.
+    specs: Map<u64, Spec> = Map<u64, Spec>()
+    kinds: Map<u64, u32> = Map<u64, u32>()
+    // Who sees each object it showed or hid, or made.
+    viewers: Map<u64, List<Uuid>> = Map<u64, List<Uuid>>()
+    gone: Set<u64> = Set<u64>()
+    // How many fake blocks more each player is shown with its changes, fewer where less.
+    seen: Map<Uuid, i64> = Map<Uuid, i64>()
+    // How many objects its plugin has with its changes, from its first create or destroy.
+    count: usize? = none
+    // How many blocks the specs it made or changed hold in all.
+    blocks: usize = 0
+}
+
+impl Draft {
+    /// A draft of `changes` alone, unchecked, as a test makes one.
+    pub fn of(changes: own List<Staged>) -> Draft {
+        return Draft { changes: changes }
+    }
+
+    /// Whether it changes nothing.
+    pub fn is_empty(self) -> bool {
+        return self.changes.is_empty()
+    }
+
+    // `denied` where one more change, with a spec of `blocks` blocks, is past a call's limits.
+    fn room(self, blocks: usize) ! i32 {
+        if self.changes.len() >= MAX_STAGED or self.blocks + blocks > MAX_STAGED_BLOCKS { fail STATUS_DENIED }
+    }
+
+    fn more_seen(mut self, who: Uuid, n: i64) {
+        self.seen.insert(who, (self.seen.get(who) ?? 0i64) + n)
+    }
 }
 
 /// The plugins' objects.
@@ -213,91 +264,132 @@ impl VirtualTable {
         return id
     }
 
-    /// How many objects `plugin` has, with those `staged` creates.
-    pub fn count_of(self, plugin: String, staged: List<Staged>) -> usize {
+    // How many objects `plugin` has.
+    fn count_of(self, plugin: String) -> usize {
         var n: usize = 0
         for (_, o) in self.live {
             if o.plugin == plugin { n += 1 }
         }
-        for p in staged {
-            match p {
-                Staged.Create(_, _, _) => n += 1,
-                Staged.Destroy(_) => n -= 1,
-                _ => {},
-            }
-        }
         return n
     }
 
-    /// The object `id` as `plugin`'s call sees it, `staged` applied: `bad_handle` for an ID never
-    /// given or another plugin's object, `stale_handle` for one destroyed.
-    pub fn current(self, plugin: String, staged: List<Staged>, id: u64) -> Live ! i32 {
+    // `bad_handle` for an ID never given or another plugin's object, `stale_handle` for one
+    // destroyed, as `plugin`'s call with `draft` sees it.
+    fn check(self, plugin: String, draft: Draft, id: u64) ! i32 {
         if id == 0 or id >= self.next { fail STATUS_BAD_HANDLE }
-        var o: Live? = none
-        if let found = self.live.find(id) {
-            if found.plugin != plugin { fail STATUS_BAD_HANDLE }
-            o = some(found.copy())
+        if let o = self.live.find(id) {
+            if o.plugin != plugin { fail STATUS_BAD_HANDLE }
+        } else if not draft.specs.contains(id) {
+            fail STATUS_STALE_HANDLE
         }
-        for p in staged {
-            match p {
-                Staged.Create(at, kind, spec) => {
-                    if at == id { o = some(Live { plugin: plugin.copy(), kind: kind, spec: spec.copy(), viewers: [] }) }
-                },
-                Staged.Update(at, spec) => {
-                    if at == id {
-                        if let l = mut o { l.spec = spec.copy() }
-                    }
-                },
-                Staged.Show(at, who) => {
-                    if at == id {
-                        if let l = mut o {
-                            if not l.viewers.contains(who) { l.viewers.push(who) }
-                        }
-                    }
-                },
-                Staged.Hide(at, who) => {
-                    if at == id {
-                        if let l = mut o { l.viewers.retain(|v| v != who) }
-                    }
-                },
-                Staged.Destroy(at) => {
-                    if at == id { o = none }
-                },
-            }
-        }
-        let l = o else fail STATUS_STALE_HANDLE
-        return l
+        if draft.gone.contains(id) { fail STATUS_STALE_HANDLE }
     }
 
-    /// How many fake blocks `who` would be shown with `staged` applied and `more` added.
-    pub fn seen_with(self, plugin: String, staged: List<Staged>, who: Uuid, more: usize, except: u64) -> usize {
-        var n = self.seen.get(who) ?? 0usize
-        var touched = Set<u64>()
-        for p in staged {
-            match p {
-                Staged.Create(id, _, _) => touched.insert(id),
-                Staged.Update(id, _) => touched.insert(id),
-                Staged.Show(id, _) => touched.insert(id),
-                Staged.Hide(id, _) => touched.insert(id),
-                Staged.Destroy(id) => touched.insert(id),
-            }
+    fn blocks_of(self, draft: Draft, id: u64) -> usize {
+        if let s = draft.specs.find(id) { return s.blocks.len() }
+        if let o = self.live.find(id) { return o.spec.blocks.len() }
+        return 0
+    }
+
+    /// Who sees object `id` as `plugin`'s call with `draft` sees it: `bad_handle` or
+    /// `stale_handle` as for any call on it.
+    pub fn viewers(self, plugin: String, draft: Draft, id: u64) -> List<Uuid> ! i32 {
+        try self.check(plugin, draft, id)
+        return self.viewers_of(draft, id)
+    }
+
+    fn viewers_of(self, draft: Draft, id: u64) -> List<Uuid> {
+        if let v = draft.viewers.find(id) { return v.copy() }
+        if let o = self.live.find(id) { return o.viewers.copy() }
+        return []
+    }
+
+    /// How many fake blocks `who` is shown with `draft`'s changes.
+    pub fn seen_by(self, draft: Draft, who: Uuid) -> i64 {
+        return i64.wrap(self.seen.get(who) ?? 0usize) + (draft.seen.get(who) ?? 0i64)
+    }
+
+    /// Stages `plugin`'s new object of `kind`, showing `spec`, in `draft`: its ID, or `denied`
+    /// past the plugin's or the call's limits.
+    pub fn stage_create(mut self, plugin: String, draft: mut Draft, kind: u32, spec: own Spec) -> u64 ! i32 {
+        try draft.room(spec.blocks.len())
+        let count = draft.count ?? self.count_of(plugin)
+        if count >= MAX_OBJECTS { fail STATUS_DENIED }
+        let id = self.allocate()
+        draft.count = some(count + 1)
+        draft.blocks += spec.blocks.len()
+        draft.kinds.insert(id, kind)
+        draft.viewers.insert(id, [])
+        draft.specs.insert(id, spec.copy())
+        draft.changes.push(Staged.Create(id, kind, spec))
+        return id
+    }
+
+    /// The kind and spec of object `id` as `plugin`'s call with `draft` sees it, which an
+    /// update starts from: `bad_handle` or `stale_handle` as for any call on it.
+    pub fn before_update(self, plugin: String, draft: Draft, id: u64) -> (u32, Spec) ! i32 {
+        try self.check(plugin, draft, id)
+        let live_kind = if let o = self.live.find(id) { o.kind } else { 0u32 }
+        let kind = draft.kinds.get(id) ?? live_kind
+        if let s = draft.specs.find(id) { return (kind, s.copy()) }
+        let o = self.live.find(id) else fail STATUS_STALE_HANDLE
+        return (kind, o.spec.copy())
+    }
+
+    /// Stages object `id`'s change to `spec` in `draft`, which `before_update` checked: `denied`
+    /// where a player who sees it would be shown too many fake blocks, or past the call's limits.
+    pub fn stage_update(self, draft: mut Draft, id: u64, spec: own Spec) ! i32 {
+        try draft.room(spec.blocks.len())
+        let was = i64.wrap(self.blocks_of(draft, id))
+        let now = i64.wrap(spec.blocks.len())
+        let viewers = self.viewers_of(draft, id)
+        for who in viewers {
+            if self.seen_by(draft, who) - was + now > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
         }
-        touched.insert(except)
-        for id in touched {
-            if let o = self.live.find(id) {
-                if o.viewers.contains(who) { n -= o.spec.blocks.len() }
-            }
-            if id == except { continue }
-            if let ok(o) = self.current(plugin, staged, id) {
-                if o.viewers.contains(who) { n += o.spec.blocks.len() }
-            }
+        for who in viewers { draft.more_seen(who, now - was) }
+        draft.blocks += spec.blocks.len()
+        draft.specs.insert(id, spec.copy())
+        draft.changes.push(Staged.Update(id, spec))
+    }
+
+    /// Stages showing object `id` to `who` in `draft`, or hiding it where not `shown`: `denied`
+    /// where they'd be shown too many fake blocks, or past the call's limits.
+    pub fn stage_show(self, plugin: String, draft: mut Draft, id: u64, who: Uuid, shown: bool) ! i32 {
+        try self.check(plugin, draft, id)
+        var viewers = self.viewers_of(draft, id)
+        if viewers.contains(who) == shown { return }
+        try draft.room(0)
+        let n = i64.wrap(self.blocks_of(draft, id))
+        if shown {
+            if self.seen_by(draft, who) + n > i64.wrap(MAX_SEEN) { fail STATUS_DENIED }
+            viewers.push(who)
+            draft.more_seen(who, n)
+            draft.changes.push(Staged.Show(id, who))
+        } else {
+            viewers.retain(|v| v != who)
+            draft.more_seen(who, 0 - n)
+            draft.changes.push(Staged.Hide(id, who))
         }
-        return n + more
+        draft.viewers.insert(id, viewers)
+    }
+
+    /// Stages destroying `plugin`'s object `id` in `draft`.
+    pub fn stage_destroy(self, plugin: String, draft: mut Draft, id: u64) ! i32 {
+        try self.check(plugin, draft, id)
+        try draft.room(0)
+        let count = draft.count ?? self.count_of(plugin)
+        draft.count = some(count - 1)
+        let n = i64.wrap(self.blocks_of(draft, id))
+        for who in self.viewers_of(draft, id) { draft.more_seen(who, 0 - n) }
+        draft.gone.insert(id)
+        _ = draft.specs.remove(id)
+        _ = draft.viewers.remove(id)
+        draft.changes.push(Staged.Destroy(id))
     }
 
     /// Keeps a call's changes, `plugin`'s, in the order it made them.
-    pub fn commit(mut self, plugin: String, staged: own List<Staged>) {
-        for p in staged {
+    pub fn commit(mut self, plugin: String, draft: own Draft) {
+        for p in draft.changes {
             match p {
                 Staged.Create(id, kind, spec) => self.live.insert(id, Live { plugin: plugin.copy(), kind: kind, spec: spec.copy(), viewers: [] }),
                 Staged.Update(id, spec) => {

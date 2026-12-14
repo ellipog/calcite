@@ -28,7 +28,7 @@ import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache,
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
 import plugin.text.{checked_wire, component_bytes, markup as parse_markup, plain, read_component}
-import plugin.virtual.{MAX_OBJECTS, MAX_SEEN, Staged, VirtualTable, object_handle, object_id, read_spec}
+import plugin.virtual.{Draft, VirtualTable, object_handle, object_id, read_spec}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.saving.{Save, Saving}
@@ -257,7 +257,7 @@ pub struct Call {
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
     root: u32? = none
     // Its changes to packet-only objects, kept as it ends well.
-    virtuals: List<Staged> = []
+    virtuals: Draft? = none
 }
 
 /// What `ServiceHost.set_aside` kept of a plugin as a live reload swaps its versions.
@@ -349,9 +349,13 @@ impl ServiceHost {
         }
         if not known_world(spec.world, worlds) { return STATUS_NOT_FOUND }
         let plugin = self.plugin_of(ctx)
-        if self.virtuals.count_of(plugin, self.calls[ctx.slot()].virtuals) >= MAX_OBJECTS { return STATUS_DENIED }
-        let id = self.virtuals.allocate()
-        self.calls[ctx.slot()].virtuals.push(Staged.Create(id, kind, spec))
+        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let made = match self.virtuals.stage_create(plugin, mut draft, kind, spec) {
+            ok(id) => some(id),
+            err(_) => none,
+        }
+        self.calls[ctx.slot()].virtuals = some(draft)
+        let id = made else return STATUS_DENIED
         out = object_handle(id)
         return STATUS_OK
     }
@@ -361,21 +365,26 @@ impl ServiceHost {
         let id = object_id(object) else return STATUS_BAD_HANDLE
         if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
         let plugin = self.plugin_of(ctx)
-        let before = match self.virtuals.current(plugin, self.calls[ctx.slot()].virtuals, id) {
-            ok(o) => o,
+        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let status = self.update_virtual(plugin, mut draft, id, bytes, states, worlds)
+        self.calls[ctx.slot()].virtuals = some(draft)
+        return status
+    }
+
+    fn update_virtual(self, plugin: String, draft: mut Draft, id: u64, bytes: List<u8>, states: u32, worlds: List<String>?) -> i32 {
+        let (kind, before) = match self.virtuals.before_update(plugin, draft, id) {
+            ok(b) => b,
             err(s) => return s,
         }
-        let spec = match read_spec(before.kind, bytes, states, some(before.spec.copy())) {
+        let spec = match read_spec(kind, bytes, states, some(before)) {
             ok(s) => s,
             err(s) => return s,
         }
         if not known_world(spec.world, worlds) { return STATUS_NOT_FOUND }
-        for who in before.viewers {
-            let seen = self.virtuals.seen_with(plugin, self.calls[ctx.slot()].virtuals, who, spec.blocks.len(), id)
-            if seen > MAX_SEEN { return STATUS_DENIED }
+        return match self.virtuals.stage_update(mut draft, id, spec) {
+            ok => STATUS_OK,
+            err(s) => s,
         }
-        self.calls[ctx.slot()].virtuals.push(Staged.Update(id, spec))
-        return STATUS_OK
     }
 
     /// Stages call `ctx` showing `object` to the player `player`, or hiding it where not `shown`.
@@ -384,20 +393,13 @@ impl ServiceHost {
         if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
         let who = self.world.player_uuid(player) else return STATUS_STALE_HANDLE
         let plugin = self.plugin_of(ctx)
-        let o = match self.virtuals.current(plugin, self.calls[ctx.slot()].virtuals, id) {
-            ok(o) => o,
-            err(s) => return s,
+        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let status = match self.virtuals.stage_show(plugin, mut draft, id, who, shown) {
+            ok => STATUS_OK,
+            err(s) => s,
         }
-        if shown {
-            if o.viewers.contains(who) { return STATUS_OK }
-            let seen = self.virtuals.seen_with(plugin, self.calls[ctx.slot()].virtuals, who, o.spec.blocks.len(), id)
-            if seen > MAX_SEEN { return STATUS_DENIED }
-            self.calls[ctx.slot()].virtuals.push(Staged.Show(id, who))
-        } else {
-            if not o.viewers.contains(who) { return STATUS_OK }
-            self.calls[ctx.slot()].virtuals.push(Staged.Hide(id, who))
-        }
-        return STATUS_OK
+        self.calls[ctx.slot()].virtuals = some(draft)
+        return status
     }
 
     /// Stages call `ctx` destroying `object`.
@@ -405,12 +407,13 @@ impl ServiceHost {
         let id = object_id(object) else return STATUS_BAD_HANDLE
         if not self.calls.contains(ctx.slot()) { return STATUS_INTERNAL }
         let plugin = self.plugin_of(ctx)
-        _ = match self.virtuals.current(plugin, self.calls[ctx.slot()].virtuals, id) {
-            ok(o) => o,
-            err(s) => return s,
+        var draft = self.calls[ctx.slot()].virtuals.take() ?? Draft {}
+        let status = match self.virtuals.stage_destroy(plugin, mut draft, id) {
+            ok => STATUS_OK,
+            err(s) => s,
         }
-        self.calls[ctx.slot()].virtuals.push(Staged.Destroy(id))
-        return STATUS_OK
+        self.calls[ctx.slot()].virtuals = some(draft)
+        return status
     }
 
     pub fn register_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
@@ -940,7 +943,7 @@ impl ServiceHost {
                 }
             }
             self.scheduler.accept(call.tasks, call.plugin, call.region, call.guarded_player)
-            if not call.virtuals.is_empty() { self.virtuals.commit(call.plugin, call.virtuals.copy()) }
+            if let draft = call.virtuals.take() { self.virtuals.commit(call.plugin, draft) }
             if call.root != none {
                 // A kept service's messages wait for its outermost call, to go out in the order
                 // they were sent (CAL-1760).

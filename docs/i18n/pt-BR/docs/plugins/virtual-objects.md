@@ -23,6 +23,8 @@ Um objeto é criado oculto, mostrado aos jogadores um de cada vez e destruído p
 
 Toda chamada também falha com `bad_handle` para um handle que não é um dos objetos do plugin, e com `stale_handle` para um já destruído.
 
+Uma chamada do plugin (um handler, uma tarefa ou um comando) pode fazer no máximo 16384 mudanças nos seus objetos e passar no máximo 262144 blocos no total para `virtual_create` e `virtual_update`. Uma mudança além de qualquer um dos dois falha com `denied`.
+
 Ainda não estão no host: `inventory_open_virtual`. Ela retorna `unsupported`.
 
 As mudanças de uma chamada valem quando ela retorna, e são enviadas aos jogadores no fim do tick. As chamadas seguintes na mesma invocação já as veem, então um objeto pode ser criado, mostrado e destruído num só comando. Se a invocação falhar, nenhuma das mudanças dela fica.

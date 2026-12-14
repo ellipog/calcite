@@ -24,8 +24,9 @@ pub struct FakeView {
     // Each object shown, by ID: the index of its world among the server's, none for a world the
     // server doesn't have, and its blocks.
     objects: SortedMap<u64, (usize?, List<FakeBlock>)> = SortedMap<u64, (usize?, List<FakeBlock>)>()
-    // The state shown at each position, by world, then chunk.
-    shown: Map<usize, Map<(i32, i32), Map<(i32, i32, i32), u32>>> = Map<usize, Map<(i32, i32), Map<(i32, i32, i32), u32>>>()
+    // The objects with a block at each position, by world, then chunk, oldest first, with the
+    // state each puts there: the newest's shows.
+    shown: Map<usize, Map<(i32, i32), Map<(i32, i32, i32), List<(u64, u32)>>>> = Map<usize, Map<(i32, i32), Map<(i32, i32, i32), List<(u64, u32)>>>>()
 }
 
 /// A position a change touched: its world's index and its block coordinates.
@@ -52,10 +53,12 @@ impl FakeView {
     pub fn set(mut self, id: u64, dim: usize?, blocks: List<FakeBlock>) -> List<FakeSpot> {
         var touched = self.remove(id)
         if let d = dim {
-            for b in blocks { touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z }) }
+            for b in blocks {
+                touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z })
+                self.lay(d, id, b.x, b.y, b.z, b.state)
+            }
         }
         self.objects.insert(id, (dim, blocks.copy()))
-        self.rebuild()
         return touched
     }
 
@@ -64,33 +67,66 @@ impl FakeView {
         var touched = List<FakeSpot>()
         let (dim, blocks) = self.objects.remove(id) else return touched
         if let d = dim {
-            for b in blocks { touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z }) }
+            for b in blocks {
+                touched.push(FakeSpot { dim: d, x: b.x, y: b.y, z: b.z })
+                self.lift(d, id, b.x, b.y, b.z)
+            }
         }
-        self.rebuild()
         return touched
     }
 
-    // Lays the objects over each other, oldest first, so the newest shows at a shared position.
-    fn rebuild(mut self) {
-        self.shown.clear()
-        for (_, entry) in self.objects {
-            let d = entry.0 else continue
-            if not self.shown.contains(d) { self.shown.insert(d, Map<(i32, i32), Map<(i32, i32, i32), u32>>()) }
-            var chunks = self.shown.remove(d)!
-            for b in entry.1 {
-                let key = (b.x >> 4, b.z >> 4)
-                if not chunks.contains(key) { chunks.insert(key, Map<(i32, i32, i32), u32>()) }
-                chunks[key].insert((b.x, b.y, b.z), b.state)
-            }
-            self.shown.insert(d, chunks)
+    // Puts object `id`'s block of `state` at `x`, `y`, `z` among those there, in ID order.
+    fn lay(mut self, d: usize, id: u64, x: i32, y: i32, z: i32, state: u32) {
+        if not self.shown.contains(d) { self.shown.insert(d, Map<(i32, i32), Map<(i32, i32, i32), List<(u64, u32)>>>()) }
+        let chunks = mut self.shown.find(d) else return
+        let key = (x >> 4, z >> 4)
+        if not chunks.contains(key) { chunks.insert(key, Map<(i32, i32, i32), List<(u64, u32)>>()) }
+        let blocks = mut chunks.find(key) else return
+        if let stack = mut blocks.find((x, y, z)) {
+            var i = stack.len()
+            while i > 0 and stack[i - 1].0 > id { i -= 1 }
+            stack.insert(i, (id, state))
+        } else {
+            blocks.insert((x, y, z), [(id, state)])
         }
+    }
+
+    // Takes object `id`'s block at `x`, `y`, `z` away.
+    fn lift(mut self, d: usize, id: u64, x: i32, y: i32, z: i32) {
+        let key = (x >> 4, z >> 4)
+        var dim_empty = false
+        if let chunks = mut self.shown.find(d) {
+            var chunk_empty = false
+            if let blocks = mut chunks.find(key) {
+                var gone = false
+                if let stack = mut blocks.find((x, y, z)) {
+                    stack.retain(|e| e.0 != id)
+                    gone = stack.is_empty()
+                }
+                if gone { _ = blocks.remove((x, y, z)) }
+                chunk_empty = blocks.is_empty()
+            }
+            if chunk_empty { _ = chunks.remove(key) }
+            dim_empty = chunks.is_empty()
+        }
+        if dim_empty { _ = self.shown.remove(d) }
     }
 
     /// The state shown at `x`, `y`, `z` in world `dim`, if a fake block's there.
     pub fn at(self, dim: usize, x: i32, y: i32, z: i32) -> u32? {
         let chunks = self.shown.find(dim) else return none
         let blocks = chunks.find((x >> 4, z >> 4)) else return none
-        return blocks.get((x, y, z))
+        let stack = blocks.find((x, y, z)) else return none
+        if stack.is_empty() { return none }
+        return some(stack[stack.len() - 1].1)
+    }
+
+    // The state shown at `x`, `y`, `z` in world `dim` where it's one of `table`'s: a fake block
+    // whose state isn't, as one a hot restart carried of a block that's gone, shows the real one.
+    fn shown_state(self, dim: usize, x: i32, y: i32, z: i32, table: BlockStates) -> u32? {
+        let state = self.at(dim, x, y, z) else return none
+        if state >= table.len() { return none }
+        return some(state)
     }
 
     /// Whether a fake block's in chunk `cx`, `cz` of world `dim`.
@@ -112,7 +148,10 @@ impl FakeView {
         if id == ClientboundBlockUpdate.id(play) or id == ClientboundAddTransientBlock.id(play) {
             let at = try r.i64()
             let (x, y, z) = unpack_block(at)
-            let fake = self.at(dim, x, y, z) else return some(r.into_bytes())
+            let fake = self.shown_state(dim, x, y, z, table) else {
+                r.rewind(0)
+                return some(r.into_bytes())
+            }
             _ = try r.varint()
             var w = Writer.new()
             w.varint(id)
@@ -147,7 +186,7 @@ impl FakeView {
                 let x = (sx << 4) | ((local >> 8) & 15)
                 let z = (sz << 4) | ((local >> 4) & 15)
                 let y = (sy << 4) | (local & 15)
-                if let fake = self.at(dim, x, y, z) {
+                if let fake = self.shown_state(dim, x, y, z, table) {
                     w.varlong((i64(fake) << 12) | (packed & 4095))
                 } else {
                     w.varlong(packed)
@@ -222,10 +261,12 @@ fn unpack_block(at: i64) -> (i32, i32, i32) {
 
 // A chunk packet's sections `data`, chunk `cx`, `cz`'s from `min_y` up, with `blocks` laid over
 // them, each changed section's counts made again with `table`.
-fn lay_sections(data: own List<u8>, cx: i32, cz: i32, min_y: i32, blocks: Map<(i32, i32, i32), u32>, table: BlockStates) -> List<u8> ! DecodeError {
+fn lay_sections(data: own List<u8>, cx: i32, cz: i32, min_y: i32, blocks: Map<(i32, i32, i32), List<(u64, u32)>>, table: BlockStates) -> List<u8> ! DecodeError {
     // The blocks in each section, by its index from the bottom.
     var by_section = Map<i32, List<(usize, u32)>>()
-    for (pos, state) in blocks {
+    for (pos, stack) in blocks {
+        if stack.is_empty() { continue }
+        let state = stack[stack.len() - 1].1
         if state >= table.len() { continue }
         let (x, y, z) = pos
         if y < min_y { continue }
