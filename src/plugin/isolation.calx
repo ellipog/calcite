@@ -117,6 +117,9 @@ pub struct Outcome {
     /// A service call that stopped on what its caller had left, which the host capped it at,
     /// before its own budget ran out.
     pub outer: bool = false
+    /// Whether it ran, and its whole time on the clock, the calls it made included (CAL-1733).
+    pub ran: bool = false
+    pub wall: u64 = 0
 }
 
 impl Outcome {
@@ -171,6 +174,12 @@ pub struct GuardMetrics {
     pub busy_ns: u64
     pub budget_hits: u64
     pub heap_bytes: usize
+    /// Of those, the worldgen stages the chunk workers ran, their time, budget hits and faults,
+    /// counted as the server thread settled them (CAL-1733).
+    pub stage_calls: u64 = 0
+    pub stage_ns: u64 = 0
+    pub stage_hits: u64 = 0
+    pub stage_faults: u64 = 0
 }
 
 pub struct StageReport {
@@ -385,6 +394,10 @@ pub struct Guard {
     pub busy_micros: u64 = 0
     busy_ns: u64 = 0
     budget_hits: u64 = 0
+    stage_calls: u64 = 0
+    stage_ns: u64 = 0
+    stage_hits: u64 = 0
+    stage_faults: u64 = 0
     /// Where its fault reports go.
     pub reports: String = REPORTS_DIR
     heap: Heap? = none
@@ -518,6 +531,10 @@ impl Guard {
         self.budget_hits += totals.hits
         self.busy_micros += totals.micros
         self.busy_ns += totals.nanos
+        self.stage_calls += totals.calls
+        self.stage_ns += totals.nanos
+        self.stage_hits += totals.hits
+        self.stage_faults += totals.faults
         return some((totals, disable))
     }
 
@@ -613,6 +630,10 @@ impl Guard {
         self.budget_hits += settled.hits
         self.busy_micros += settled.micros
         self.busy_ns += settled.nanos
+        self.stage_calls += settled.calls
+        self.stage_ns += settled.nanos
+        self.stage_hits += settled.hits
+        self.stage_faults += settled.faults
         if settled.records != 0 {
             let now = self.input_ns ?? 0
             for _ in 0usize..settled.records {
@@ -744,6 +765,10 @@ impl Guard {
             busy_ns: self.busy_ns,
             budget_hits: self.budget_hits,
             heap_bytes: self.heap_used(),
+            stage_calls: self.stage_calls,
+            stage_ns: self.stage_ns,
+            stage_hits: self.stage_hits,
+            stage_faults: self.stage_faults,
         }
     }
 
@@ -805,13 +830,17 @@ impl Guard {
         }
         let effects = collect_effects(state, stop == none and (returned ?? -1) >= 0)
         if effects.sections.rejected { returned = some(STATUS_BAD_ARGUMENT) }
-        let ns = own_ns(unsafe { Instant.now() }.nanos_since(start), clock, nested)
+        let wall = unsafe { Instant.now() }.nanos_since(start)
+        let ns = own_ns(wall, clock, nested)
         pop_context()
         // A service that ran out of what its caller had left, not its own fuel, isn't at fault
         // (CAL-1760).
         if capped {
             if let Stop.OutOfFuel(_) = stop.copy() {
-                return self.stopped_outer(ns)
+                var stopped = self.stopped_outer(ns)
+                stopped.ran = true
+                stopped.wall = wall
+                return stopped
             }
         }
         var out = self.settle(handler, budget, status_faults, ms, returned, stop, ns)
@@ -819,6 +848,8 @@ impl Guard {
             out.effects = effects
             if loading { self.slots = fresh }
         }
+        out.ran = true
+        out.wall = wall
         return out
     }
 

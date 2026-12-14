@@ -1,0 +1,191 @@
+/// Each plugin's own time, per handler, always on (CAL-1733, D2317).
+///
+/// A plugin's table is made once, as it loads, with a slot for each kind of call and each
+/// built-in event, so counting a call allocates nothing: the server thread adds to the call's
+/// slot, by index, as `invoke` returns.
+///
+/// - **Self time.** A call's wall time less the plugin calls nested in it, whoever's they are: a
+///   service a plugin calls counts on the provider's `service` row, a permission check it makes
+///   on the provider's `permissions.check` row. The rows add up to the time spent in plugins.
+///   The budget view, the `Guard`'s, charges a service call to its caller as well (CAL-1760).
+/// - **Ticks.** `close_tick` reads and clears what each plugin took since the last tick ended,
+///   and its largest call, and keeps an average a tick over about the last minute.
+/// - **Workers.** Worldgen stages on the chunk workers aren't counted here: the `Guard` counts them
+///   as the server thread settles them (`GuardMetrics.stage_ns`), as worker time, not the tick's.
+module plugin.stats
+
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_COMMAND, CALL_KIND_CONFIG_TASK, CALL_KIND_EVENT, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_SERVICE, CALL_KIND_TASK, EVENT_COUNT, event_info}
+
+pub const SLOT_LOAD: usize = 0
+pub const SLOT_UNLOAD: usize = 1
+pub const SLOT_COMMAND: usize = 2
+pub const SLOT_SUGGEST: usize = 3
+pub const SLOT_TASK: usize = 4
+pub const SLOT_ASYNC: usize = 5
+pub const SLOT_MESSAGE: usize = 6
+pub const SLOT_NET: usize = 7
+pub const SLOT_CONFIG_TASK: usize = 8
+pub const SLOT_SERVICE: usize = 9
+pub const SLOT_PERMISSIONS: usize = 10
+pub const SLOT_WORLDGEN: usize = 11
+pub const SLOT_MOB_SENSE: usize = 12
+pub const SLOT_MOB_ACT: usize = 13
+pub const SLOT_POST_LISTEN: usize = 14
+pub const SLOT_OTHER: usize = 15
+/// The first event's slot: event `e`'s is `SLOT_EVENTS + e`.
+pub const SLOT_EVENTS: usize = 16
+pub const SLOT_COUNT: usize = 16 + 47
+/// A call whose slot `slot_of` finds from its kind.
+pub const SLOT_BY_KIND: usize = 65535
+/// `PluginTick.top` where no plugin ran.
+pub const NO_PLUGIN: usize = 65535
+
+const SLOT_NAMES: [str; 16] = [
+    "on_load",
+    "on_unload",
+    "command",
+    "command.suggest",
+    "task",
+    "async",
+    "message",
+    "net",
+    "config_task",
+    "service",
+    "permissions.check",
+    "worldgen.stage",
+    "mob_ai.sense",
+    "mob_ai.act",
+    "post_listen",
+    "other",
+]
+
+/// A slot's handler, as a fault report names it: an event's name for an event's slot.
+pub fn slot_name(slot: usize) -> str {
+    if slot < SLOT_EVENTS { return SLOT_NAMES[slot] }
+    if let info = event_info(u32.wrap(slot - SLOT_EVENTS)) { return info.name }
+    return "other"
+}
+
+/// The slot of a call of `kind` on `subject`, where the kind alone says: an event's from the
+/// event in `subject`'s low word. A provider's call says which it is itself.
+pub fn slot_of(kind: u32, subject: u64) -> usize {
+    if kind == CALL_KIND_TASK { return SLOT_TASK }
+    if kind == CALL_KIND_EVENT {
+        let e = subject & 0xffffffff
+        return if e < u64(EVENT_COUNT) { SLOT_EVENTS + usize.wrap(e) } else { SLOT_OTHER }
+    }
+    if kind == CALL_KIND_COMMAND { return SLOT_COMMAND }
+    if kind == CALL_KIND_MESSAGE { return SLOT_MESSAGE }
+    if kind == CALL_KIND_ASYNC { return SLOT_ASYNC }
+    if kind == CALL_KIND_PACKET { return SLOT_NET }
+    if kind == CALL_KIND_CONFIG_TASK { return SLOT_CONFIG_TASK }
+    if kind == CALL_KIND_SERVICE { return SLOT_SERVICE }
+    return SLOT_OTHER
+}
+
+/// One handler's calls: how many ran, their self time, the longest, the longest since the last
+/// `/profile start`, and those that ran out of budget or faulted otherwise.
+pub struct HandlerStat {
+    pub calls: u64 = 0
+    pub self_ns: u64 = 0
+    pub max_ns: u64 = 0
+    pub peak_ns: u64 = 0
+    pub budget_hits: u64 = 0
+    pub faults: u64 = 0
+}
+
+/// A call's fault, as `record` counts it.
+pub const FAULT_NONE: u8 = 0
+/// It ran out of fuel or over its budget on the clock.
+pub const FAULT_BUDGET: u8 = 1
+/// It panicked or returned a failing status.
+pub const FAULT_OTHER: u8 = 2
+
+/// What every plugin took in the tick `close_tick` closed: the sum, and the plugin that took
+/// the most, its time, and its longest call's slot and time. `top` is `NO_PLUGIN` where none ran.
+pub struct PluginTick {
+    pub ns: u64 = 0
+    pub top: usize = NO_PLUGIN
+    pub top_ns: u64 = 0
+    pub top_slot: usize = SLOT_OTHER
+    pub top_call_ns: u64 = 0
+}
+
+/// One plugin's counters.
+pub struct PluginStats {
+    pub handlers: List<HandlerStat>
+    /// Self time since the last tick closed, and that tick's longest call and its slot.
+    pub tick_ns: u64 = 0
+    pub tick_top_ns: u64 = 0
+    pub tick_top_slot: usize = SLOT_OTHER
+    // Self time a tick, averaged over about the last minute, times 1024.
+    recent: u64 = 0
+}
+
+fn bump(h: mut HandlerStat, ns: u64, fault: u8) {
+    h.calls += 1
+    h.self_ns += ns
+    if ns > h.max_ns { h.max_ns = ns }
+    if ns > h.peak_ns { h.peak_ns = ns }
+    if fault == FAULT_BUDGET {
+        h.budget_hits += 1
+        h.faults += 1
+    } else if fault == FAULT_OTHER {
+        h.faults += 1
+    }
+}
+
+impl PluginStats {
+    pub fn new() -> PluginStats {
+        var handlers = List<HandlerStat>()
+        for _ in 0..SLOT_COUNT {
+            handlers.push(HandlerStat())
+        }
+        return PluginStats { handlers: handlers }
+    }
+
+    /// Counts a call in `slot` that took `ns` of its own and came to `fault`, a `FAULT_*`.
+    pub fn record(mut self, slot: usize, ns: u64, fault: u8) {
+        let s = if slot < self.handlers.len() { slot } else { SLOT_OTHER }
+        bump(mut self.handlers[s], ns, fault)
+        self.tick_ns += ns
+        if ns > self.tick_top_ns {
+            self.tick_top_ns = ns
+            self.tick_top_slot = s
+        }
+    }
+
+    /// Ends the tick: what it took is folded into the average, and cleared.
+    pub fn close_tick(mut self) {
+        self.recent = self.recent - (self.recent >> 10) + self.tick_ns
+        self.tick_ns = 0
+        self.tick_top_ns = 0
+        self.tick_top_slot = SLOT_OTHER
+    }
+
+    /// Self time a tick, in nanoseconds, over about the last minute of ticks.
+    pub fn recent_ns(self) -> u64 {
+        return self.recent >> 10
+    }
+
+    /// Starts each handler's peak again, as a profile starts.
+    pub fn reset_peaks(mut self) {
+        for h in mut self.handlers {
+            h.peak_ns = 0
+        }
+    }
+
+    /// The totals over every handler.
+    pub fn total(self) -> HandlerStat {
+        var t = HandlerStat()
+        for h in self.handlers {
+            t.calls += h.calls
+            t.self_ns += h.self_ns
+            t.budget_hits += h.budget_hits
+            t.faults += h.faults
+            if h.max_ns > t.max_ns { t.max_ns = h.max_ns }
+            if h.peak_ns > t.peak_ns { t.peak_ns = h.peak_ns }
+        }
+        return t
+    }
+}
