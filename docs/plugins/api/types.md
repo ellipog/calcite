@@ -256,6 +256,16 @@ Why a player moved.
 | `vehicle` | 2 | A vehicle they ride. |
 | `pushed` | 3 | Pushed by an entity, a piston or water. |
 
+### Adoption
+
+How a hot restart carried a player over.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `kept` | 0 | Kept in play on the same connection. |
+| `reconfigured` | 1 | Kept on the same connection, sent through configuration again. |
+| `transferred` | 2 | Sent away by a transfer and back on a new connection. |
+
 ### Hand
 
 Which hand an interaction uses.

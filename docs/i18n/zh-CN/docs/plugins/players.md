@@ -80,10 +80,10 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_set_game_mode(player, mode)` | 更改游戏模式，与 `/gamemode` 相同。需要 `player_admin`。 | 模式未知时返回 `bad_argument`。 |
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_kick(player, reason)` | 以某个原因断开玩家的连接。 | `unsupported`。 |
-| `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。 | `unsupported`。 |
+| `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_connection(player)` | 玩家的连接，用于自定义负载和原始数据包。 | `unsupported`。 |
 
-宿主尚未实现：`player_kick`、`player_connection`、`player_transfer`。它们返回 `unsupported`。
+宿主尚未实现：`player_kick`、`player_connection`。它们返回 `unsupported`。
 
 ## 队伍、前缀和管理员等级 {#teams-prefixes-and-operator-levels}
 
