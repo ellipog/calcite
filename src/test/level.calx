@@ -2480,23 +2480,113 @@ fn watched_light_changes() {
     check(not filtered.has_light_changes(), "light_order not cleared after take_watched_light_changes")
     check_int(i64.wrap(filtered.take_light_changes().len()), 0, "unwatched sendable chunk re-emitted")
 
-    // Unwatched sendable chunk with missing light data must still run the wait path (`broadcast_light`)
-    // while emitting zero `LightChanges`.
-    var pending = spawned(LightStates.new())
-    for _ in 0..3 {
-        pending.pump()
-        _ = pending.take_broadcast_order()
-        _ = pending.take_light_changes()
+    // Unwatched sendable chunk with genuinely missing cached light (`not has_light`) must still
+    // run the wait path (`broadcast_light` -> `waited_light`), record the wait and its steps,
+    // retain marks for retry (`mark_again`) when the wait does not deliver light, and populate
+    // light when the wait succeeds, all while emitting zero `LightChanges`.
+    // Trigger the real missing-light state with no test hooks: in recorded-light mode, force
+    // `(0, 0)`, `(6, 0)`, `(3, -3)`, and `(3, 3)` so all 8 neighbours of `(3, 0)` are FULL (level
+    // 33) and lit while `(3, 0)` sits at level 34 (not full, never watched, no `light_data`).
+    // Force `(3, 0)` and step only its `Full(true)` ask so `(3, 0)` is sendable with `light_data`
+    // absent, then reset the light engine (`light_reset_here`) so `light_lost` re-queues `Came`,
+    // `Full`, and `Watch` in order. Stepping until `(3, 0)` is relit (`light_resent`) queues
+    // `(3, 0)` in `light_order` while `Watch((3, 0))` is still unstepped and `light_data` absent.
+    var pending = Level.new(10, 10)
+    let p_states = LightStates.new()
+    pending.ground(flat_chunk())
+    pending.open(none, context(), none)
+    pending.light_as_recorded()
+    check(pending.set_forced(at(0, 0), true), "pending: failed to force (0, 0)")
+    check(pending.set_forced(at(6, 0), true), "pending: failed to force (6, 0)")
+    check(pending.set_forced(at(3, -3), true), "pending: failed to force (3, -3)")
+    check(pending.set_forced(at(3, 3), true), "pending: failed to force (3, 3)")
+    var p_draws = Draws { x: 76 }
+    for x in -3..10 {
+        for z in -6..7 {
+            let p = at(x, z)
+            _ = pending.read_chunk(p, [], terrain(p, p_states, mut p_draws), [])
+        }
     }
+    loop {
+        let next = pending.light_taken() + 1
+        if not pending.replay_light(next) {
+            break
+        }
+    }
+    _ = pending.take_broadcast_order()
+    _ = pending.take_light_changes()
     let gs = glowstone()
-    check(pending.set_block(32, -59, 8, STONE, UPDATE_ALL), "pending: glowstone wasn't set to stone")
-    pending.pump()
-    // Evict cached light on (2, 0) by removing it via `forget_light` equivalent: verify `take_watched_light_changes`
-    // with an empty watched set keeps `has_light([at(2, 0)])` populated and emits 0 entries.
+    let wait_pos = at(3, 0)
+    check(not pending.sendable(wait_pos), "pending: (3, 0) should not be sendable before promote")
+    check(not pending.has_light([wait_pos]), "pending: (3, 0) should lack cached light before promote")
+
+    // Promote `(3, 0)` and step only `Full((3, 0), true)` so `(3, 0)` is sendable with no light.
+    check(pending.set_forced(wait_pos, true), "pending: failed to force-promote (3, 0)")
+    while not pending.sendable(wait_pos) {
+        let next = pending.light_taken() + 1
+        check(pending.replay_light(next), "pending: ran out of light asks before (3, 0) became sendable")
+        pending.pump()
+    }
+    check(pending.sendable(wait_pos), "pending: (3, 0) not sendable after set_forced")
+    check(not pending.has_light([wait_pos]), "pending: (3, 0) must still lack light before reset")
+
+    // Reset the light engine covering the unstepped `Watch((3, 0))` ask so `light_lost` sends
+    // `Came`, then `Full(true)` (which triggers `light_resent((3, 0))`), then `Watch` last.
+    let reset_at = pending.light_taken() + 1
+    check(pending.light_reset_here(reset_at, []), "pending: light_reset_here failed")
+    while not pending.sendable_light_chunks().contains(wait_pos) {
+        let next = pending.light_taken() + 1
+        check(pending.replay_light(next), "pending: ran out of light asks before (3, 0) relit")
+    }
+    check(not pending.has_light([wait_pos]), "pending: (3, 0) must still lack light before take")
+    check(pending.has_light_changes(), "pending: expected pending light changes for (3, 0)")
+
+    // Wait 1: recorded wait returns `got = false` (light did not arrive). Marks must stay queued
+    // for retry (`mark_again`), the wait must be recorded, and 0 `LightChanges` emitted.
     let empty_watched = OpenHashSet<i64>()
+    pending.light_to_wait.push((List<u64>(), false))
+    let none_retry = pending.take_watched_light_changes(empty_watched.copy())
+    check_int(i64.wrap(none_retry.len()), 0, "empty watched set emitted light changes on retry")
+    let (waits1, lost1) = pending.take_light_waited()
+    check(not lost1, "pending retry wait unexpectedly marked lost")
+    check_int(i64.wrap(waits1.len()), 1, "unwatched sendable chunk did not run missing-light wait on retry")
+    check(waits1[0].0.is_empty() and not waits1[0].1, "pending retry wait recorded wrong step/outcome")
+    check(not pending.has_light([wait_pos]), "pending: (3, 0) unexpectedly has light after failed wait")
+    check(pending.has_light_changes(), "pending: marks were not retained for retry after failed wait")
+    check(pending.sendable_light_chunks().contains(wait_pos), "pending: (3, 0) lost from sendable_light_chunks after failed wait")
+
+    // Wait 2: recorded wait steps all queued `Watch` asks from `light_lost` (every distinct full
+    // chunk in the four 5x5 forced regions plus `(3, 0)` itself = 85 asks), populating cached
+    // light on `(3, 0)`, clearing marks, recording the exact step, and emitting 0 `LightChanges`.
+    var watch_count: u64 = 1u64
+    for x in -2..9 {
+        for z in -5..6 {
+            let in0 = x >= -2 and x <= 2 and z >= -2 and z <= 2
+            let in1 = x >= 4 and x <= 8 and z >= -2 and z <= 2
+            let in2 = x >= 1 and x <= 5 and z >= -5 and z <= -1
+            let in3 = x >= 1 and x <= 5 and z >= 1 and z <= 5
+            if in0 or in1 or in2 or in3 {
+                watch_count += 1u64
+            }
+        }
+    }
+    let watch_covered = pending.light_taken() + watch_count
+    pending.light_to_wait.push(([watch_covered], true))
     let none_sent = pending.take_watched_light_changes(empty_watched)
-    check_int(i64.wrap(none_sent.len()), 0, "empty watched set emitted light changes")
-    check(pending.has_light([at(2, 0)]), "unwatched sendable chunk lost light after take_watched_light_changes")
+    check_int(i64.wrap(none_sent.len()), 0, "empty watched set emitted light changes after wait")
+    let (waits2, lost2) = pending.take_light_waited()
+    check(not lost2, "pending populate wait unexpectedly marked lost")
+    check_int(i64.wrap(waits2.len()), 1, "unwatched sendable chunk did not run missing-light wait on populate")
+    check_int(i64.wrap(waits2[0].0.len()), 1, "pending populate wait did not record its light step")
+    check(waits2[0].0[0] == watch_covered and waits2[0].1, "pending populate wait recorded wrong covered step/outcome")
+    check(pending.has_light([wait_pos]), "unwatched sendable chunk did not receive cached light after wait")
+    // What neighbour relight steps marked during Wait 2 goes to the next broadcast; draining it
+    // now requires zero further waits because `(3, 0)` already has cached light.
+    let none_after = pending.take_watched_light_changes(OpenHashSet<i64>())
+    check_int(i64.wrap(none_after.len()), 0, "empty watched set emitted light changes on follow-up drain")
+    let (waits3, lost3) = pending.take_light_waited()
+    check(not lost3 and waits3.is_empty(), "populated unwatched chunk unexpectedly triggered another light wait")
+    check(not pending.has_light_changes(), "pending: light_order not cleared after follow-up drain")
 
     // Demoted (non-sendable) chunk: `sendable_light_chunks` must skip it, `take_watched_light_changes`
     // must keep its marks, and re-promotion must re-queue and deliver its light changes.
