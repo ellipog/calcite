@@ -1,0 +1,190 @@
+---
+title: Docker y paneles de alojamiento
+description: La imagen Docker de Calcite, Docker Compose, los eggs de Pterodactyl y Pelican, y sus límites.
+---
+
+# Docker y paneles de alojamiento
+
+## Docker {#docker}
+
+La imagen es `ghcr.io/ellipog/calcite`, para x86-64 y ARM64:
+
+```sh
+docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
+```
+
+`EULA=true` acepta el [EULA de Minecraft](https://aka.ms/MinecraftEULA). Sin `EULA=true`, el servidor lee `eula.txt`. Si no has aceptado el EULA ahí, te pide que lo aceptes y se detiene. El primer arranque descarga los datos de vanilla desde Mojang, así que tarda más que los siguientes.
+
+Para detenerlo:
+
+```sh
+docker stop -t 60 calcite
+```
+
+`docker stop` envía SIGTERM, que detiene el servidor igual que `stop`: guarda el mundo y los jugadores y sale. Si no se indica otra cosa, Docker lo mata a los 10 segundos, y guardar un mundo grande puede tardar más, así que dale 60 (`-t 60`, o `--stop-timeout 60` en `docker run`, como arriba).
+
+### Etiquetas {#tags}
+
+| Etiqueta | Qué es |
+| --- | --- |
+| `nightly` | Sigue la nightly publicada más reciente de `main` |
+| `nightly-2026-12-13`, `nightly-2026-12-11.2` | Una versión concreta de Calcite |
+| `sha-<commit>` | La compilación de un commit de Calcite, por sus 7 primeros dígitos hexadecimales, como `sha-5bd20d2` |
+| `26.3` | Sigue la compilación publicada más reciente de una rama de mantenimiento, para una versión anterior de Minecraft |
+| `26.3-2026-12-13` | Una versión concreta de una rama de mantenimiento |
+
+No hay etiqueta `latest`. En un servidor donde juega gente, usa una etiqueta con fecha. Fija el digest de la imagen, como en `ghcr.io/ellipog/calcite@sha256:<digest>`, si necesitas exactamente la misma imagen. Las nightlies solo han pasado las pruebas de Calcite, así que haz una copia de seguridad del mundo antes de pasar a una nueva.
+
+Para actualizar, detén y elimina el contenedor, y vuelve a crearlo con la nueva etiqueta y el mismo volumen:
+
+```sh
+docker pull ghcr.io/ellipog/calcite:nightly-2026-12-13
+docker stop -t 60 calcite
+docker rm calcite
+docker run -d -it --name calcite -p 25565:25565 -v calcite-data:/data -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly-2026-12-13
+```
+
+### Ajustes {#settings}
+
+Estas variables de entorno se aplican a `server.properties` en cada arranque y tienen prioridad sobre lo que diga el archivo:
+
+| Variable | Clave de `server.properties` |
+| --- | --- |
+| `MOTD` | `motd` |
+| `MAX_PLAYERS` | `max-players` |
+| `DIFFICULTY` | `difficulty` |
+| `GAMEMODE` | `gamemode` |
+| `ONLINE_MODE` | `online-mode` |
+| `LEVEL_NAME` | `level-name` |
+| `LEVEL_SEED` | `level-seed` |
+| `VIEW_DISTANCE` | `view-distance` |
+| `SIMULATION_DISTANCE` | `simulation-distance` |
+| `SERVER_PORT` | `server-port` |
+
+`EULA=true` escribe `eula=true` en `eula.txt`. Si no se define, `eula.txt` queda como está.
+
+Cualquier otra clave se define con `SERVER_PROPERTY_<CLAVE>` para `server.properties` y `CALCITE_PROPERTY_<CLAVE>` para `calcite.properties`. La clave pasa a minúsculas, `__` se convierte en `.` y `_` en `-`:
+
+| Variable | Define |
+| --- | --- |
+| `SERVER_PROPERTY_ENABLE_QUERY=true` | `enable-query=true` en `server.properties` |
+| `SERVER_PROPERTY_QUERY__PORT=25565` | `query.port=25565` en `server.properties` |
+| `CALCITE_PROPERTY_CHUNK_WORKERS=4` | `chunk-workers=4` en `calcite.properties` |
+| `CALCITE_PROPERTY_HOT_RESTART=true` | `hot-restart=true` en `calcite.properties` |
+
+Las claves que ninguna variable define conservan lo que hay en los archivos, así que también puedes editarlas en el volumen. [Configuración](configuration.md) las enumera.
+
+Si cambias `SERVER_PORT`, publica ese puerto: `-e SERVER_PORT=25570 -p 25570:25570`.
+
+`SERVER_PROPERTY_*` y `CALCITE_PROPERTY_*` se aplican después de las variables anteriores, así que `SERVER_PROPERTY_SERVER_PORT` prevalece sobre `SERVER_PORT`.
+
+### Datos {#data}
+
+Los archivos del servidor están en `/data`: el mundo, `server.properties`, `calcite.properties`, `eula.txt`, las listas de jugadores y `logs/`. El servidor se ejecuta como el usuario `calcite`, uid 1000 y gid 1000. Un volumen con nombre, como arriba, no necesita nada más. Una carpeta propia montada ahí debe poder escribirla el uid 1000:
+
+```sh
+mkdir data
+sudo chown 1000:1000 data
+docker run -d -it --name calcite -p 25565:25565 -v "$PWD/data:/data" -e EULA=true --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
+```
+
+El servidor solo escribe en `/data`, así que el contenedor también funciona con `--read-only`.
+
+### Estado de salud {#health}
+
+El healthcheck de la imagen se conecta al puerto del servidor en `127.0.0.1`. `docker ps` muestra `health: starting` hasta que el servidor acepta conexiones, y después `healthy`. Si no acepta conexiones cinco minutos después de arrancar, o deja de aceptarlas más tarde, `docker ps` muestra `unhealthy`.
+
+### La consola {#the-console}
+
+`docker attach calcite` abre la consola del servidor si el contenedor se inició con `-it`, como en los comandos de arriba. Escribe ahí los comandos, como `op <jugador>` o `stop`. Ctrl+P y luego Ctrl+Q sale dejando el servidor en marcha, y Ctrl+C detiene el servidor. Sin `-it`, `docker logs -f calcite` muestra la salida y no puedes escribir comandos. `docker exec` inicia un proceso nuevo en el contenedor, no la consola del servidor.
+
+Con `-it`, la consola y `docker logs` muestran el aspecto propio de Calcite. Sin TTY, Calcite usa las líneas de log de vanilla. `CALCITE_PROPERTY_CONSOLE_STYLE=vanilla` muestra las líneas de vanilla también con `-it`.
+
+RCON también funciona. La imagen no trae cliente RCON, así que usa uno en el host y publica el puerto solo en la dirección de loopback del host:
+
+```sh
+docker run -d -it --name calcite -p 25565:25565 -p 127.0.0.1:25575:25575 -v calcite-data:/data \
+  -e EULA=true -e SERVER_PROPERTY_ENABLE_RCON=true -e SERVER_PROPERTY_RCON__PASSWORD=change-me \
+  --stop-timeout 60 ghcr.io/ellipog/calcite:nightly
+```
+
+## Docker Compose {#docker-compose}
+
+Guarda esto como `compose.yaml`. Es [`docker/compose.yaml`](https://github.com/ellipog/calcite/blob/main/docker/compose.yaml) en el repositorio.
+
+```yaml
+services:
+  calcite:
+    image: ghcr.io/ellipog/calcite:nightly
+    container_name: calcite
+    restart: unless-stopped
+    ports:
+      - "25565:25565"
+    volumes:
+      - calcite-data:/data
+    environment:
+      EULA: "true"
+    stop_grace_period: 60s
+    stdin_open: true
+    tty: true
+
+volumes:
+  calcite-data:
+```
+
+En la carpeta donde está `compose.yaml`:
+
+```sh
+docker compose up -d
+docker compose attach calcite
+docker compose down
+```
+
+Para actualizar, cambia la etiqueta en `image:` y ejecuta `docker compose pull` y `docker compose up -d`. Los ajustes van en `environment:`, como en [Ajustes](#settings).
+
+## Pterodactyl y Pelican {#pterodactyl-and-pelican}
+
+Cada panel tiene su propio egg:
+
+- Pterodactyl: [`docker/eggs/pterodactyl/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pterodactyl/egg-calcite.json)
+- Pelican: [`docker/eggs/pelican/egg-calcite.json`](https://raw.githubusercontent.com/ellipog/calcite/main/docker/eggs/pelican/egg-calcite.json)
+
+Impórtalo en el área de administración del panel (Pterodactyl: Nests, Import Egg; Pelican: Eggs, Import) y crea un servidor con él. Los servidores se ejecutan en `ghcr.io/ellipog/calcite-runtime:bookworm`, y la instalación descarga Calcite desde GitHub Releases.
+
+| Variable | Por defecto | Qué hace |
+| --- | --- | --- |
+| `CALCITE_BUILD` | `latest` | `latest` instala la nightly más reciente de `main`. Una etiqueta de versión, como `nightly-2026-12-13`, instala esa versión |
+
+En cada arranque, el egg pone en `server.properties` `server-ip` a `0.0.0.0`, y `server-port` y `query.port` al puerto asignado al servidor.
+
+Para actualizar, define `CALCITE_BUILD` si quieres una versión concreta y reinstala el servidor desde sus ajustes. La reinstalación reemplaza el programa del servidor y conserva el mundo y los archivos de configuración. Si una reinstalación falla, el servidor conserva el Calcite que tenía.
+
+En el primer arranque, el panel te pide aceptar el EULA. La primera instalación escribe `calcite.properties`, si no existe, con:
+
+```properties
+console-style=vanilla
+heartbeat=false
+profile-upload=false
+auto-update=off
+hot-restart=false
+```
+
+Puedes cambiarlos en el gestor de archivos del panel. Una reinstalación los conserva.
+
+## Límites {#limits}
+
+### Reinicio en caliente y actualización automática {#hot-restart-and-auto-update}
+
+La imagen y los eggs desactivan los [reinicios en caliente](../hosting.md#hot-restarts) y la actualización automática: la versión es la etiqueta de la imagen o `CALCITE_BUILD`. En la imagen, Calcite está en `/opt/calcite` y pertenece a root, así que el servidor no puede reemplazarlo. La imagen escribe `auto-update=off` y `hot-restart=false` solo donde `calcite.properties` no los define, así que un valor que pongas ahí se mantiene.
+
+Si vuelves a activar el reinicio en caliente fuera de la imagen y subes un `calcite` nuevo (con el gestor de archivos de un panel, por SFTP o copiándolo a un volumen), el archivo puede perder el permiso de ejecución y entonces el reinicio falla. Ejecuta `chmod +x calcite` después de cada subida.
+
+### Límites de CPU {#cpu-limits}
+
+En las compilaciones actuales, Calcite dimensiona sus grupos de hilos según los procesadores del host, no según el límite de CPU del contenedor. En un host de 32 hilos, Calcite puede usar hasta 31 workers de generación incluso con un límite de cuatro CPU (`--cpus 4`, o 400 % en un panel), y el kernel frena entonces todo el proceso, incluido el hilo de ticks, así que baja el TPS.
+
+Pon `chunk-workers` a uno menos que tu límite de CPU, con un mínimo de 1: `CALCITE_PROPERTY_CHUNK_WORKERS=3` para 4 CPU, o `chunk-workers=3` en `calcite.properties` en un panel. Los otros grupos de Calcite siguen el número de procesadores. Limitar los procesadores con `--cpuset-cpus 0-3` (el CPU pinning de un panel) también funciona, porque Calcite sí los cuenta.
+
+### Tu propia imagen {#your-own-image}
+
+Las imágenes se basan en Debian 12 (glibc 2.36). Sobre otra imagen base, los tarballs de las versiones necesitan glibc 2.34 o posterior, libcurl y los certificados CA. [Primeros pasos](start.md#docker) tiene un `Dockerfile` que los instala.

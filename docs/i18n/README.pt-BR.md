@@ -38,6 +38,7 @@ Ainda não saiu nenhuma versão. Toda noite, o commit mais recente cujos testes 
 ## Documentação
 
 - [Rodando o Calcite](../guide/README.md): como compilar e iniciar um servidor, as configurações, proxies, o console, gravação e como mover mundos
+- [Docker e painéis de hospedagem](pt-BR/docs/guide/docker.md): a imagem, o Docker Compose e os eggs do Pterodactyl e do Pelican
 - [Plano de desenvolvimento](../PLAN.md): fases, tarefas e gates
 - [Registro de decisões](../decisions.md): tudo o que está decidido e por quê
 - [Pré-geração de chunks](../pregen.md): `/pregen`, o Chunky embutido

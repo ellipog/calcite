@@ -38,6 +38,7 @@ Acta 看板：aaen-studios/calcite（[打开](https://acta.aaenz.no/aaen-studios
 ## 文档
 
 - [运行 Calcite](../guide/README.md)：构建和启动服务端、配置项、代理、控制台、录制以及迁移世界
+- [Docker 与托管面板](zh-CN/docs/guide/docker.md)：Docker 镜像、Docker Compose，以及 Pterodactyl 和 Pelican 的 egg
 - [构建计划](../PLAN.md)：各阶段、任务与验收门控
 - [决策日志](../decisions.md)：已确定的所有设计决策及原因
 - [预生成区块](../pregen.md)：内置类似 Chunky 的 `/pregen` 命令

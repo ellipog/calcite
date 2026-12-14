@@ -1,13 +1,19 @@
 module tools.ci_plan
 
-// Computes a minimal, sound CI plan from changed files using Calcite's module import graph.
+// Computes a minimal, sound CI plan from changed files using Calcite's module import graph,
+// and resolves the pinned Calx commit/release (including `.github/calx-min-commit`).
 //
 //     calx tools/ci_plan.calx [--base SHA] [--head SHA] [--changed-file PATH]
 //                             [--full] [--github-output PATH] [--summary PATH]
 //                             [--tests-out PATH]
+//     calx tools/ci_plan.calx --resolve-calx --releases-json PATH
+//                             [--calx-ref REF] [--min-commit-file PATH]
+//                             [--github-output PATH]
 
 import std.cli.{cli}
-import std.fs.{glob, is_dir, make_dir_all, read_text, write_text}
+import std.env.{os}
+import std.fs.{Kind, glob, is_dir, kind, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.json.{Json, parse as parse_json}
 import std.path
 import std.process.{Command}
 import std.regex.{Regex}
@@ -16,6 +22,8 @@ import tools.repo.{die, root, under}
 struct Graph {
     // file path (repo-relative, `/` separators) -> module name
     file_to_mod: Map<String, String>
+    // module name -> file path (repo-relative, `/` separators)
+    mod_to_file: Map<String, String>
     // module name -> direct imported module names
     imports: Map<String, List<String>>
     // module name -> direct dependent module names (reverse edges)
@@ -45,6 +53,7 @@ fn build_graph() -> Graph {
     var mod_re = regex(#"(?m)^module\s+([A-Za-z_][\w.]*)"#)
     var imp_re = regex(#"(?m)^import\s+([A-Za-z_][\w.]*?)(?:\.\{|\s*$)"#)
     var file_to_mod = Map<String, String>()
+    var mod_to_file = Map<String, String>()
     var imports = Map<String, List<String>>()
     var dependents = Map<String, List<String>>()
 
@@ -71,7 +80,8 @@ fn build_graph() -> Graph {
             if mod_name.is_empty() {
                 continue
             }
-            file_to_mod.insert(rel, mod_name.copy())
+            file_to_mod.insert(rel.copy(), mod_name.copy())
+            mod_to_file.insert(mod_name.copy(), rel)
             var imps: List<String> = []
             for c in imp_re.captures_all(text) {
                 let target = c.get(1) ?? String()
@@ -86,7 +96,7 @@ fn build_graph() -> Graph {
             imports.insert(mod_name, imps)
         }
     }
-    return Graph { file_to_mod: file_to_mod, imports: imports, dependents: dependents }
+    return Graph { file_to_mod: file_to_mod, mod_to_file: mod_to_file, imports: imports, dependents: dependents }
 }
 
 /// All modules transitively reachable from `seeds` following reverse dependency edges.
@@ -158,17 +168,168 @@ fn is_non_code_path(p: String) -> bool {
     if is_plugin_abi_path(p) or is_homes_sample_path(p) {
         return false
     }
-    if p.starts_with("docs/") or p.starts_with("site/") or p.starts_with("assets/") or p.starts_with("bench/") or p.starts_with("plugins/") or p.starts_with(".github/nightly/") or p.starts_with(".github/ISSUE_TEMPLATE/") {
+    if p.starts_with("docs/") or p.starts_with("site/") or p.starts_with("assets/") or p.starts_with("bench/") or p.starts_with("plugins/") or p.starts_with("docker/") or p.starts_with(".github/nightly/") or p.starts_with(".github/ISSUE_TEMPLATE/") {
         return true
     }
-    if p == "README.md" or p == "CONTRIBUTING.md" or p == "CLAUDE.md" or p == "LICENSE" or p == "NOTICE" or p == "THIRD_PARTY.txt" or p == ".gitignore" or p == ".gitattributes" or p == ".github/workflows/nightly.yml" or p == ".github/workflows/pr-checks.yml" or p == ".github/workflows/pr-standards.yml" or p == ".github/PULL_REQUEST_TEMPLATE.md" {
+    if p == "README.md" or p == "CONTRIBUTING.md" or p == "CLAUDE.md" or p == "LICENSE" or p == "NOTICE" or p == "THIRD_PARTY.txt" or p == ".gitignore" or p == ".gitattributes" or p == ".github/workflows/docker.yml" or p == ".github/workflows/nightly.yml" or p == ".github/workflows/panel.yml" or p == ".github/workflows/pr-checks.yml" or p == ".github/workflows/pr-standards.yml" or p == ".github/PULL_REQUEST_TEMPLATE.md" {
         return true
     }
     return false
 }
 
 fn is_global_trigger(p: String) -> bool {
-    return p == ".github/workflows/rig.yml" or p == "tools/ci_plan.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx"
+    return p == ".github/workflows/rig.yml" or p == ".github/calx-min-commit" or p == "tools/ci_plan.calx" or p == "tools/ci_cc.calx" or p == "tools/clx585.calx" or p == "tools/clx585_retry.calx" or p == "tools/repo.calx" or p == "src/test/run.calx" or p == "oracle/versions.json" or p == "tools/run_rig_tests.calx"
+}
+
+fn is_plugin_directory_path(p: String) -> bool {
+    return p.starts_with("plugins/directory/")
+}
+
+fn is_effectively_non_code(p: String) -> bool {
+    if is_plugin_directory_path(p) {
+        return false
+    }
+    if p == "rig/differences/README.md" {
+        return true
+    }
+    return is_non_code_path(p)
+}
+
+/// Matches `rig/runner/differences.calx:strip_quotes` (`s.strip("\"'")`).
+fn strip_diff_quotes(raw: String) -> String {
+    let s = raw.trim()
+    var a: usize = 0
+    var b = s.len()
+    while a < b and (s.byte_at(a) == 34 or s.byte_at(a) == 39) {
+        a += 1
+    }
+    while b > a and (s.byte_at(b - 1) == 34 or s.byte_at(b - 1) == 39) {
+        b -= 1
+    }
+    return s[a..b].copy()
+}
+
+fn parse_difference_cases(text: String) -> List<String>? {
+    let lines = text.lines()
+    if lines.is_empty() or lines[0].trim() != "---" {
+        return none
+    }
+    var closed = false
+    var in_cases = false
+    var saw_cases = false
+    var items: List<String> = []
+    var i: usize = 1
+    while i < lines.len() {
+        let line = lines[i].copy()
+        let trimmed = line.trim()
+        if trimmed == "---" {
+            closed = true
+            break
+        }
+        if trimmed.is_empty() or trimmed.starts_with("#") {
+            i += 1
+            continue
+        }
+        let lead = line.trim_start()
+        if in_cases and lead.starts_with("- ") {
+            let item = strip_diff_quotes(lead[2..].copy())
+            if item.is_empty() {
+                return none
+            }
+            items.push(item)
+            i += 1
+            continue
+        }
+        in_cases = false
+        if let colon = line.find(":") {
+            let key = line[..colon].trim().to_lower_root()
+            let val = line[(colon + 1)..].trim()
+            if key == "cases" {
+                saw_cases = true
+                if val.is_empty() {
+                    in_cases = true
+                } else {
+                    return none
+                }
+            }
+        } else {
+            return none
+        }
+        i += 1
+    }
+    if not closed or not saw_cases or items.is_empty() {
+        return none
+    }
+    return some(items)
+}
+
+fn add_difference_probes(text: String, all_probes: List<String>, direct_probes: mut Set<String>) -> bool {
+    let cases = parse_difference_cases(text) else return false
+    for c in cases {
+        let colon = c.find(":") else return false
+        let prefix = c[..colon].copy()
+        if prefix.is_empty() or prefix.contains("*") or prefix.contains("?") or prefix.contains("[") {
+            return false
+        }
+        if all_probes.any(|pr| pr == prefix) {
+            direct_probes.insert(prefix)
+        }
+    }
+    return true
+}
+
+enum GitFile {
+    Content(String)
+    Absent
+    Unknown
+}
+
+fn git_file_state_in(repo_dir: String, rev: String, rel: String) -> GitFile {
+    if rev.is_empty() or rev == "0000000000000000000000000000000000000000" {
+        return GitFile.Unknown
+    }
+    let tree_suffix = String(#"^{tree}"#)
+    let tree_spec = "{rev}{tree_suffix}"
+    let verify = match Command.new("git").args(["rev-parse", "--verify", "--quiet", tree_spec]).dir(repo_dir.copy()).output() {
+        ok(o) => o,
+        err(_) => return GitFile.Unknown,
+    }
+    if not verify.status.success() {
+        return GitFile.Unknown
+    }
+    let ls = match Command.new("git").args(["ls-tree", "--", rev.copy(), rel.copy()]).dir(repo_dir.copy()).output() {
+        ok(o) => o,
+        err(_) => return GitFile.Unknown,
+    }
+    if not ls.status.success() {
+        return GitFile.Unknown
+    }
+    if ls.text().trim().is_empty() {
+        return GitFile.Absent
+    }
+    let spec = "{rev}:{rel}"
+    let out = match Command.new("git").args(["show", spec]).dir(repo_dir).output() {
+        ok(o) => o,
+        err(_) => return GitFile.Unknown,
+    }
+    if not out.status.success() {
+        return GitFile.Unknown
+    }
+    return GitFile.Content(out.text())
+}
+
+fn read_difference_state(repo_dir: String, rev: String?, rel: String, allow_worktree: bool) -> GitFile {
+    if let r = rev {
+        return git_file_state_in(repo_dir, r, rel)
+    }
+    if not allow_worktree {
+        return GitFile.Unknown
+    }
+    return match read_text(path.join(repo_dir, rel)) {
+        ok(some(t)) => GitFile.Content(t),
+        ok(none) => GitFile.Absent,
+        err(_) => GitFile.Unknown,
+    }
 }
 
 fn discover_test_stems() -> List<String> {
@@ -265,11 +426,11 @@ fn doc_example_imports() -> Set<String> {
     return out
 }
 
-fn git_changed_files(base: String, head: String) -> List<String>? {
-    if base.is_empty() or base == "0000000000000000000000000000000000000000" {
+fn git_changed_files_in(repo_dir: String, base: String, head: String) -> List<String>? {
+    if base.is_empty() or head.is_empty() or base == "0000000000000000000000000000000000000000" {
         return none
     }
-    let out = match Command.new("git").args(["diff", "--name-only", base.copy(), head.copy()]).dir(root()).output() {
+    let out = match Command.new("git").args(["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", base.copy(), head.copy(), "--"]).dir(repo_dir).output() {
         ok(o) => o,
         err(_) => return none,
     }
@@ -284,6 +445,10 @@ fn git_changed_files(base: String, head: String) -> List<String>? {
         }
     }
     return some(files)
+}
+
+fn git_changed_files(base: String, head: String) -> List<String>? {
+    return git_changed_files_in(root(), base, head)
 }
 
 struct Plan {
@@ -310,6 +475,7 @@ struct Plan {
     stack_scope: String
     need_java: bool
     need_jar: bool
+    need_wasmtime: bool
 }
 
 fn full_plan(reason: own String) -> Plan {
@@ -335,6 +501,7 @@ fn full_plan(reason: own String) -> Plan {
         stack_scope: String("all"),
         need_java: true,
         need_jar: true,
+        need_wasmtime: true,
     }
 }
 
@@ -361,10 +528,23 @@ fn empty_plan(reason: own String) -> Plan {
         stack_scope: String("none"),
         need_java: false,
         need_jar: false,
+        need_wasmtime: false,
     }
 }
 
 fn compute_plan(changed: List<String>) -> Plan {
+    return compute_plan_with_revisions_in(root(), changed, false, String(""), none)
+}
+
+fn compute_plan_with_calx(changed: List<String>, calx_changed: bool) -> Plan {
+    return compute_plan_with_revisions_in(root(), changed, calx_changed, String(""), none)
+}
+
+fn compute_plan_with_revisions(changed: List<String>, calx_changed: bool, base: String, head: String?) -> Plan {
+    return compute_plan_with_revisions_in(root(), changed, calx_changed, base, head)
+}
+
+fn compute_plan_with_revisions_in(repo_dir: String, changed: List<String>, calx_changed: bool, base: String, head: String?) -> Plan {
     if changed.is_empty() {
         return empty_plan(String("no files changed"))
     }
@@ -375,13 +555,16 @@ fn compute_plan(changed: List<String>) -> Plan {
     }
     var all_non_code = true
     for p in changed {
-        if not is_non_code_path(p) {
+        if not is_effectively_non_code(p) {
             all_non_code = false
             break
         }
     }
     if all_non_code {
-        return empty_plan("docs/site/metadata only ({changed.len()} files)")
+        return empty_plan("docs/site/docker/metadata only ({changed.len()} files)")
+    }
+    if calx_changed {
+        return full_plan(String("Calx compiler changed"))
     }
 
     let g = build_graph()
@@ -392,6 +575,7 @@ fn compute_plan(changed: List<String>) -> Plan {
     var unknown_code_change = false
     var docs_changed = false
     var oracle_changed = false
+    var oracle_tests_flag = false
     var rig_runner_code_changed = false
     var run_rig_tests_flag = false
     var rig_cases_all = false
@@ -402,6 +586,10 @@ fn compute_plan(changed: List<String>) -> Plan {
     var stack_tools_changed = false
 
     for p in changed {
+        if is_plugin_directory_path(p) {
+            changed_mods.insert(String("test.plugin_directory_entry"))
+            continue
+        }
         if is_plugin_abi_path(p) {
             changed_mods.insert(String("test.plugin_abi"))
             if p.starts_with("plugins/sdk/") {
@@ -430,9 +618,13 @@ fn compute_plan(changed: List<String>) -> Plan {
             continue
         }
         if p.starts_with("oracle/") {
-            oracle_changed = true
-            if g.file_to_mod.contains(p) {
-                changed_mods.insert(g.file_to_mod[p].copy())
+            if p.starts_with("oracle/datagen/") or p.starts_with("oracle/unicode/") {
+                oracle_tests_flag = true
+            } else {
+                oracle_changed = true
+                if g.file_to_mod.contains(p) {
+                    changed_mods.insert(g.file_to_mod[p].copy())
+                }
             }
             continue
         }
@@ -450,8 +642,40 @@ fn compute_plan(changed: List<String>) -> Plan {
             continue
         }
         if p.starts_with("rig/differences/") {
-            rig_cases_all = true
+            if p == "rig/differences/README.md" {
+                continue
+            }
             run_rig_tests_flag = true
+            if not p.ends_with(".md") {
+                rig_cases_all = true
+                continue
+            }
+            let new_state = read_difference_state(repo_dir.copy(), head.copy(), p.copy(), true)
+            let old_state = read_difference_state(repo_dir.copy(), some(base.copy()), p.copy(), false)
+            match new_state {
+                GitFile.Content(diff_text) => {
+                    if not add_difference_probes(diff_text, all_probes, mut direct_probes) {
+                        rig_cases_all = true
+                    }
+                },
+                GitFile.Absent => {
+                    rig_cases_all = true
+                },
+                GitFile.Unknown => {
+                    rig_cases_all = true
+                },
+            }
+            match old_state {
+                GitFile.Content(old_text) => {
+                    if not add_difference_probes(old_text, all_probes, mut direct_probes) {
+                        rig_cases_all = true
+                    }
+                },
+                GitFile.Absent => {},
+                GitFile.Unknown => {
+                    rig_cases_all = true
+                },
+            }
             continue
         }
         if p.starts_with("rig/") {
@@ -474,9 +698,9 @@ fn compute_plan(changed: List<String>) -> Plan {
         }
         if p.starts_with("expected/") {
             run_rig_tests_flag = true
-            let base = path.file_stem(p) ?? String()
-            if all_probes.any(|pr| pr == base) {
-                direct_probes.insert(base)
+            let base_name = path.file_stem(p) ?? String()
+            if all_probes.any(|pr| pr == base_name) {
+                direct_probes.insert(base_name)
             } else {
                 rig_cases_all = true
             }
@@ -486,16 +710,37 @@ fn compute_plan(changed: List<String>) -> Plan {
             stack_tools_changed = true
             continue
         }
-        if p == "tools/check_pr.calx" {
+        if p == "tools/check_pr.calx" or p == "tools/touch_cc.calx" or p == "tools/touch_hook.c" {
             run_rig_tests_flag = true
             continue
         }
         if p.starts_with("tools/") {
-            rig_runner_code_changed = true
-            run_rig_tests_flag = true
-            oracle_changed = true
             if g.file_to_mod.contains(p) {
-                changed_mods.insert(g.file_to_mod[p].copy())
+                var seed = Set<String>()
+                seed.insert(g.file_to_mod[p].copy())
+                let deps = affected_modules(g, seed)
+                for m in deps {
+                    if m == "rig.runner.rig" {
+                        rig_runner_code_changed = true
+                        run_rig_tests_flag = true
+                    } else if m.starts_with("rig.runner.") or m == "tools.check_pr" {
+                        run_rig_tests_flag = true
+                    } else if m == "rig.lockstep" {
+                        lockstep_file_changed = true
+                    } else if m == "rig.signals" {
+                        signals_file_changed = true
+                    } else if m == "oracle.adapter" or m == "oracle.check_packets" or m == "oracle.fetch" or m == "oracle.jdk" {
+                        oracle_changed = true
+                    } else if m.starts_with("oracle.") {
+                        oracle_tests_flag = true
+                    } else if g.mod_to_file.contains(m) and g.mod_to_file[m].starts_with("src/") {
+                        changed_mods.insert(m.copy())
+                    }
+                }
+            } else {
+                rig_runner_code_changed = true
+                run_rig_tests_flag = true
+                oracle_changed = true
             }
             continue
         }
@@ -589,13 +834,67 @@ fn compute_plan(changed: List<String>) -> Plan {
     let run_build_checks = server_changed or adapter_changed
     let run_bot_build = session_changed
 
-    let run_oracle_tests = oracle_changed
+    let run_oracle_tests = oracle_changed or oracle_tests_flag
     let run_rig_tests = run_rig_tests_flag or session_changed
     let need_java = run_packets or oracle_changed
     // The stack check runs the tests that run, or all of them where its own tools changed.
     let run_stack = run_tests or stack_tools_changed
     let stack_scope = if stack_tools_changed { String("all") } else { test_scope.copy() }
-    let need_jar = run_tests or run_score or run_rig_tests or run_oracle_tests or run_lockstep or run_signals or run_docs or run_stack
+
+    var jar_seeds = Set<String>()
+    for m in ["pack.vanilla", "rig.adapter", "rig.nbt", "rig.registries", "oracle.fetch"] {
+        jar_seeds.insert(String(m))
+    }
+    let jar_mods = affected_modules(g, jar_seeds)
+    var need_jar = run_score or run_rig_tests or run_oracle_tests or run_lockstep or run_signals or run_packets or need_java or (run_tests and test_scope == "all") or (run_stack and stack_scope == "all")
+    if not need_jar {
+        for stem in selected_tests {
+            let m = "test.{stem}"
+            if jar_mods.contains(m) {
+                need_jar = true
+                break
+            }
+            if g.mod_to_file.contains(m) {
+                if let ok(some(text)) = read_text(under(g.mod_to_file[m].copy())) {
+                    if text.contains("oracle/jars") or text.contains("vanilla_jar") {
+                        need_jar = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if not need_jar and run_docs {
+        for dm in doc_imps {
+            if jar_mods.contains(dm) {
+                need_jar = true
+                break
+            }
+        }
+    }
+
+    var wasm_seeds = Set<String>()
+    for m in ["plugin.wasm_sidecar", "plugin.wasm_capi", "plugin.wasm"] {
+        wasm_seeds.insert(String(m))
+    }
+    let wasm_mods = affected_modules(g, wasm_seeds)
+    var need_wasmtime = (run_tests and test_scope == "all") or (run_stack and stack_scope == "all")
+    if not need_wasmtime {
+        for stem in selected_tests {
+            if wasm_mods.contains("test.{stem}") {
+                need_wasmtime = true
+                break
+            }
+        }
+    }
+    if not need_wasmtime and run_docs {
+        for dm in doc_imps {
+            if wasm_mods.contains(dm) {
+                need_wasmtime = true
+                break
+            }
+        }
+    }
 
     let run_ci = run_tests or run_docs or run_packets or run_oracle_tests or run_rig_tests or run_score or run_lockstep or run_signals or run_build_checks or run_bot_build or run_stack
     if not run_ci {
@@ -627,6 +926,7 @@ fn compute_plan(changed: List<String>) -> Plan {
         stack_scope: stack_scope,
         need_java: need_java,
         need_jar: need_jar,
+        need_wasmtime: need_wasmtime,
     }
 }
 
@@ -634,17 +934,456 @@ fn bstr(v: bool) -> String {
     return if v { String("true") } else { String("false") }
 }
 
+fn is_hex_sha(s: String) -> bool {
+    if s.len() != 40 {
+        return false
+    }
+    var i: usize = 0
+    while i < 40 {
+        let b = s.byte_at(i)
+        let digit = b >= 48 and b <= 57
+        let lower_hex = b >= 97 and b <= 102
+        if not digit and not lower_hex {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_valid_calx_ref(s: String) -> bool {
+    if s.is_empty() or s.contains("..") or s.starts_with("-") or s.starts_with("/") {
+        return false
+    }
+    var i: usize = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        let ok_ch = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 46 or b == 95 or b == 47 or b == 45
+        if not ok_ch {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Parses `.github/calx-min-commit`. Accepts absent, empty (`""`), or a single 40-character
+/// lowercase hex SHA with optional single trailing newline. Anything else fails loudly.
+fn parse_calx_min_commit(raw: String?) -> String? ! String {
+    let text = raw else return none
+    if text.is_empty() {
+        return none
+    }
+    var body = text.copy()
+    if body.ends_with("\r\n") {
+        body = body[..(body.len() - 2)].copy()
+    } else if body.ends_with("\n") {
+        body = body[..(body.len() - 1)].copy()
+    }
+    if is_hex_sha(body.copy()) {
+        return some(body)
+    }
+    fail "malformed .github/calx-min-commit: expected empty or a single 40-character lowercase hex commit SHA"
+}
+
+struct CalxRelease {
+    tag: String
+    version: String
+    target_commitish: String
+}
+
+fn json_str_field(obj: LinkedMap<String, Json>, key: String) -> String? {
+    let val = obj.find(key) else return none
+    if let Json.Str(s) = val {
+        return some(s.copy())
+    }
+    return none
+}
+
+fn json_bool_field(obj: LinkedMap<String, Json>, key: String) -> bool {
+    let val = obj.find(key) else return false
+    if let Json.Bool(b) = val {
+        return b
+    }
+    return false
+}
+
+fn complete_releases_from_json(raw_json: String) -> List<CalxRelease> ! String {
+    let parsed = match parse_json(raw_json) {
+        ok(v) => v,
+        err(e) => fail "failed to parse ellipog/calx releases JSON: {e}",
+    }
+    let Json.Array(items) = parsed else fail "ellipog/calx releases JSON is not an array"
+    var out: List<CalxRelease> = []
+    for item in items {
+        let Json.Object(obj) = item else continue
+        if json_bool_field(obj.copy(), String("draft")) {
+            continue
+        }
+        let tag = json_str_field(obj.copy(), String("tag_name")) else continue
+        if not tag.starts_with("v") or tag.len() < 2 {
+            continue
+        }
+        let version = tag[1..].copy()
+        let assets_val = obj.find(String("assets")) else continue
+        let Json.Array(assets) = assets_val else continue
+        var names = Set<String>()
+        for a in assets {
+            if let Json.Object(ao) = a {
+                if let name = json_str_field(ao, String("name")) {
+                    names.insert(name)
+                }
+            }
+        }
+        let lin = "calx-{version}-linux-x64.tar.gz"
+        let lin_sum = "{lin}.sha256"
+        let win = "calx-{version}-windows-x64.zip"
+        let win_sum = "{win}.sha256"
+        if names.contains(lin) and names.contains(lin_sum) and names.contains(win) and names.contains(win_sum) {
+            let target = json_str_field(obj, String("target_commitish")) ?? String()
+            out.push(CalxRelease { tag: tag, version: version, target_commitish: target })
+        }
+    }
+    return out
+}
+
+enum ApiValue {
+    Ok(String),
+    Err(String),
+}
+
+struct CalxChoice {
+    sha: String
+    release: String
+    version: String
+    reason: String
+}
+
+struct CalxDefaultInput {
+    latest_release: (String, String)?
+    min_commit_text: String?
+    min_sha_lookup: ApiValue?
+    compare_status: ApiValue?
+    min_release_tag: String?
+    fallback_main_sha: ApiValue?
+}
+
+fn decide_calx_default(inp: CalxDefaultInput) -> CalxChoice ! String {
+    let min_sha = match parse_calx_min_commit(inp.min_commit_text) {
+        ok(v) => v,
+        err(e) => fail e,
+    }
+    if let floor = min_sha {
+        let lookup = inp.min_sha_lookup else fail "missing ellipog/calx commit lookup for .github/calx-min-commit {floor}"
+        match lookup {
+            ApiValue.Ok(resolved) => {
+                if resolved != floor {
+                    fail ".github/calx-min-commit SHA {floor} resolved unexpectedly to '{resolved}' in ellipog/calx"
+                }
+            },
+            ApiValue.Err(e) => fail ".github/calx-min-commit SHA {floor} does not exist in ellipog/calx: {e}",
+        }
+        if let (rel_tag, rel_sha) = inp.latest_release {
+            if not rel_tag.starts_with("v") or rel_tag.len() < 2 {
+                fail "invalid Calx release tag: '{rel_tag}'"
+            }
+            if not is_hex_sha(rel_sha.copy()) {
+                fail "latest complete release {rel_tag} resolved to non-40-hex SHA '{rel_sha}'"
+            }
+            let cmp = inp.compare_status else fail "missing compare result for .github/calx-min-commit {floor} against release {rel_tag} ({rel_sha})"
+            let status = match cmp {
+                ApiValue.Ok(s) => s.copy(),
+                ApiValue.Err(e) => fail "failed to compare .github/calx-min-commit {floor} against release {rel_tag} ({rel_sha}): {e}",
+            }
+            if status == "identical" or status == "ahead" {
+                return CalxChoice {
+                    sha: rel_sha.copy(),
+                    release: rel_tag.copy(),
+                    version: rel_tag[1..].copy(),
+                    reason: "Calx choice: release {rel_tag} ({rel_sha}) - already contains .github/calx-min-commit {floor} (compare: {status}; floor retired)",
+                }
+            }
+            if status == "behind" or status == "diverged" {
+                if let mtag = inp.min_release_tag {
+                    if mtag.starts_with("v") and mtag.len() >= 2 {
+                        return CalxChoice {
+                            sha: floor.copy(),
+                            release: mtag.copy(),
+                            version: mtag[1..].copy(),
+                            reason: "Calx choice: floor {floor} (release {mtag}) - latest complete release {rel_tag} ({rel_sha}) does not contain .github/calx-min-commit (compare: {status})",
+                        }
+                    }
+                }
+                return CalxChoice {
+                    sha: floor.copy(),
+                    release: String(),
+                    version: String(),
+                    reason: "Calx choice: floor {floor} (build from source) - latest complete release {rel_tag} ({rel_sha}) does not contain .github/calx-min-commit (compare: {status})",
+                }
+            }
+            fail "unexpected GitHub compare status for {floor}...{rel_sha}: '{status}'"
+        }
+        return CalxChoice {
+            sha: floor.copy(),
+            release: String(),
+            version: String(),
+            reason: "Calx choice: floor {floor} (build from source) - no complete v* release published",
+        }
+    }
+
+    if let (rel_tag, rel_sha) = inp.latest_release {
+        if not rel_tag.starts_with("v") or rel_tag.len() < 2 {
+            fail "invalid Calx release tag: '{rel_tag}'"
+        }
+        if not is_hex_sha(rel_sha.copy()) {
+            fail "latest complete release {rel_tag} resolved to non-40-hex SHA '{rel_sha}'"
+        }
+        return CalxChoice {
+            sha: rel_sha.copy(),
+            release: rel_tag.copy(),
+            version: rel_tag[1..].copy(),
+            reason: "Calx choice: release {rel_tag} ({rel_sha}) - latest complete release (no .github/calx-min-commit floor)",
+        }
+    }
+
+    let fb = inp.fallback_main_sha else fail "no complete v* release published and no fallback main SHA resolved"
+    let main_sha = match fb {
+        ApiValue.Ok(s) => s.copy(),
+        ApiValue.Err(e) => fail "no complete v* release published and failed to resolve ellipog/calx main: {e}",
+    }
+    if not is_hex_sha(main_sha.copy()) {
+        fail "ellipog/calx main resolved to non-40-hex SHA '{main_sha}'"
+    }
+    return CalxChoice {
+        sha: main_sha.copy(),
+        release: String(),
+        version: String(),
+        reason: "Calx choice: calx main ({main_sha}, build from source) - no complete v* release published",
+    }
+}
+
+fn decide_calx_dispatch(calx_ref: String, ref_sha_lookup: ApiValue, matched_release_tag: String?) -> CalxChoice ! String {
+    if not is_valid_calx_ref(calx_ref.copy()) {
+        fail "invalid calx_ref: '{calx_ref}'"
+    }
+    let sha = match ref_sha_lookup {
+        ApiValue.Ok(s) => s.copy(),
+        ApiValue.Err(e) => fail "failed to resolve calx_ref '{calx_ref}' in ellipog/calx: {e}",
+    }
+    if not is_hex_sha(sha.copy()) {
+        fail "calx_ref '{calx_ref}' resolved to non-40-hex SHA '{sha}'"
+    }
+    if let tag = matched_release_tag {
+        if tag.starts_with("v") and tag.len() >= 2 {
+            return CalxChoice {
+                sha: sha.copy(),
+                release: tag.copy(),
+                version: tag[1..].copy(),
+                reason: "Calx choice: dispatch calx_ref '{calx_ref}' -> {sha} (release {tag})",
+            }
+        }
+    }
+    return CalxChoice {
+        sha: sha.copy(),
+        release: String(),
+        version: String(),
+        reason: "Calx choice: dispatch calx_ref '{calx_ref}' -> {sha} (build from source)",
+    }
+}
+
+fn gh_api_jq(endpoint: String, jq_expr: String) -> ApiValue {
+    let out = match Command.new("gh").args(["api", endpoint.copy(), "--jq", jq_expr.copy()]).output() {
+        ok(o) => o,
+        err(e) => return ApiValue.Err("spawning gh api {endpoint}: {e}"),
+    }
+    if not out.status.success() {
+        let code = out.status.code ?? -1
+        let err_msg = out.error_text().trim().copy()
+        let std_msg = out.text().trim().copy()
+        let detail = if not err_msg.is_empty() { err_msg } else { std_msg }
+        return ApiValue.Err("gh api {endpoint} failed (exit {code}): {detail}")
+    }
+    return ApiValue.Ok(out.text().trim().copy())
+}
+
+fn find_verified_release_for_sha(releases: List<CalxRelease>, sha: String, calx_ref: String?) -> String? ! String {
+    for rel in releases {
+        let by_sha = rel.target_commitish == sha
+        let by_tag = if let r = calx_ref { rel.tag == r } else { false }
+        if by_sha or by_tag {
+            let tag_sha = match gh_api_jq("repos/ellipog/calx/commits/{rel.tag}", String(".sha")) {
+                ApiValue.Ok(s) => s,
+                ApiValue.Err(e) => fail "failed to verify release tag {rel.tag}: {e}",
+            }
+            if tag_sha == sha {
+                return some(rel.tag.copy())
+            }
+        }
+    }
+    return none
+}
+
+fn fail_plan(msg: String) -> never {
+    println("::error::{msg}")
+    die(msg)
+}
+
+fn read_calx_min_commit_file(file_path: String) -> String? ! String {
+    match kind(file_path.copy()) {
+        ok(none) => return none,
+        ok(some(Kind.File)) => {},
+        ok(some(_)) => fail "malformed {file_path}: expected a regular file",
+        err(e) => fail "failed to inspect {file_path}: {e}",
+    }
+    return match read_text(file_path.copy()) {
+        ok(some(t)) => some(t),
+        ok(none) => fail "malformed {file_path}: file is not valid UTF-8",
+        err(e) => fail "failed to read {file_path}: {e}",
+    }
+}
+
+fn run_resolve_calx(args: Args) {
+    let rel_path_opt = args.releases_json else fail_plan(String("ci_plan: --resolve-calx requires --releases-json PATH"))
+    let raw_json = match read_text(rel_path_opt.copy()) {
+        ok(some(t)) => t,
+        ok(none) => fail_plan("ci_plan: releases JSON is not valid UTF-8: {rel_path_opt}"),
+        err(e) => fail_plan("ci_plan: reading {rel_path_opt}: {e}"),
+    }
+    let releases = match complete_releases_from_json(raw_json) {
+        ok(r) => r,
+        err(e) => fail_plan(e),
+    }
+    let ref_val = args.calx_ref.copy() ?? String()
+    let choice = if not ref_val.is_empty() {
+        if not is_valid_calx_ref(ref_val.copy()) {
+            fail_plan("invalid calx_ref: '{ref_val}'")
+        }
+        let sha_res = gh_api_jq("repos/ellipog/calx/commits/{ref_val}", String(".sha"))
+        let matched: String? = match sha_res {
+            ApiValue.Ok(ref_sha) => match find_verified_release_for_sha(releases, ref_sha.copy(), some(ref_val.copy())) {
+                ok(t) => t,
+                err(e) => fail_plan(e),
+            },
+            ApiValue.Err(_) => none,
+        }
+        match decide_calx_dispatch(ref_val, sha_res, matched) {
+            ok(c) => c,
+            err(e) => fail_plan(e),
+        }
+    } else {
+        let min_file = args.min_commit_file.copy() ?? String(".github/calx-min-commit")
+        let min_raw = match read_calx_min_commit_file(min_file) {
+            ok(v) => v,
+            err(e) => fail_plan(e),
+        }
+        let parsed_min = match parse_calx_min_commit(min_raw.copy()) {
+            ok(v) => v,
+            err(e) => fail_plan(e),
+        }
+        var latest_rel: (String, String)? = none
+        if not releases.is_empty() {
+            let tag = releases[0].tag.copy()
+            let rsha = match gh_api_jq("repos/ellipog/calx/commits/{tag}", String(".sha")) {
+                ApiValue.Ok(s) => s,
+                ApiValue.Err(e) => fail_plan("failed to resolve release tag {tag}: {e}"),
+            }
+            latest_rel = some((tag, rsha))
+        }
+        var min_lookup: ApiValue? = none
+        var cmp_res: ApiValue? = none
+        var min_rel_tag: String? = none
+        if let floor = parsed_min {
+            let lookup = gh_api_jq("repos/ellipog/calx/commits/{floor}", String(".sha"))
+            let floor_exists = match lookup {
+                ApiValue.Ok(resolved) => resolved == floor,
+                ApiValue.Err(_) => false,
+            }
+            min_lookup = some(lookup)
+            if floor_exists {
+                if let (_, rel_sha) = latest_rel {
+                    let cmp = gh_api_jq("repos/ellipog/calx/compare/{floor}...{rel_sha}", String(".status"))
+                    let use_floor = match cmp {
+                        ApiValue.Ok(st) => st == "behind" or st == "diverged",
+                        ApiValue.Err(_) => false,
+                    }
+                    cmp_res = some(cmp)
+                    if use_floor {
+                        min_rel_tag = match find_verified_release_for_sha(releases, floor.copy(), none) {
+                            ok(t) => t,
+                            err(e) => fail_plan(e),
+                        }
+                    }
+                }
+            }
+        }
+        var fallback_main: ApiValue? = none
+        let no_rel = match latest_rel {
+            some(_) => false,
+            none => true,
+        }
+        let no_min = match parsed_min {
+            some(_) => false,
+            none => true,
+        }
+        if no_rel and no_min {
+            fallback_main = some(gh_api_jq(String("repos/ellipog/calx/commits/main"), String(".sha")))
+        }
+        match decide_calx_default(CalxDefaultInput {
+            latest_release: latest_rel,
+            min_commit_text: min_raw,
+            min_sha_lookup: min_lookup,
+            compare_status: cmp_res,
+            min_release_tag: min_rel_tag,
+            fallback_main_sha: fallback_main,
+        }) {
+            ok(c) => c,
+            err(e) => fail_plan(e),
+        }
+    }
+
+    println(choice.reason)
+    let kv = [
+        "sha={choice.sha}",
+        "release={choice.release}",
+        "version={choice.version}",
+    ]
+    if let gh_out = args.github_output {
+        let existing = match read_text(gh_out.copy()) {
+            ok(t) => t ?? String(),
+            err(_) => String(),
+        }
+        let joined = "{existing}{kv.join("\n")}\n"
+        if let err(e) = write_text(gh_out.copy(), joined) {
+            die("ci_plan: writing {gh_out}: {e}")
+        }
+    } else {
+        for line in kv {
+            println(line)
+        }
+    }
+}
+
 /// Plans which CI jobs and subsets need to run for a change.
 @cli(name: "ci_plan")
 struct Args {
+    /// Resolve the Calx commit/release instead of computing a file-diff CI plan.
+    resolve_calx: bool = false
+    /// Path to GitHub releases JSON for ellipog/calx (used with --resolve-calx).
+    releases_json: String?
+    /// Optional workflow_dispatch Calx ref override (used with --resolve-calx).
+    calx_ref: String?
+    /// Path to the optional minimum Calx commit floor file (defaults to .github/calx-min-commit).
+    min_commit_file: String?
     /// Base git SHA for diffing.
     base: String = ""
-    /// Head git SHA for diffing.
-    head: String = "HEAD"
+    /// Head git SHA for diffing (defaults to HEAD for git diff; working tree for --changed-file unless set).
+    head: String?
     /// Optional newline-delimited list of changed files (instead of git diff).
     changed_file: String?
     /// Force a full run.
     full: bool = false
+    /// Escalate to a full run if any code file changed (docs-only PRs still skip).
+    calx_changed: bool = false
     /// Write GitHub Actions key=value outputs to this path.
     github_output: String?
     /// Append a Markdown summary table to this path.
@@ -653,11 +1392,11 @@ struct Args {
     tests_out: String?
 }
 
-pub fn main() {
-    let args = Args.parse()
-    let plan = if args.full {
-        full_plan(String("full run requested"))
-    } else if let cf = args.changed_file {
+fn plan_from_args(args: Args) -> Plan {
+    if args.full {
+        return full_plan(String("full run requested"))
+    }
+    if let cf = args.changed_file {
         let text = match read_text(cf.copy()) {
             ok(t) => t ?? String(),
             err(e) => die("ci_plan: reading {cf}: {e}"),
@@ -669,12 +1408,22 @@ pub fn main() {
                 files.push(s.copy())
             }
         }
-        compute_plan(files)
-    } else if let files = git_changed_files(args.base, args.head) {
-        compute_plan(files)
-    } else {
-        full_plan(String("no diff base available"))
+        return compute_plan_with_revisions(files, args.calx_changed, args.base.copy(), args.head.copy())
     }
+    let head_ref = args.head.copy() ?? String("HEAD")
+    if let files = git_changed_files(args.base.copy(), head_ref.copy()) {
+        return compute_plan_with_revisions(files, args.calx_changed, args.base.copy(), some(head_ref))
+    }
+    return full_plan(String("no diff base available"))
+}
+
+pub fn main() {
+    let args = Args.parse()
+    if args.resolve_calx {
+        run_resolve_calx(args)
+        return
+    }
+    let plan = plan_from_args(args)
 
     if let out_path = args.tests_out {
         if let parent = path.parent_dir(out_path.copy()) {
@@ -713,6 +1462,7 @@ pub fn main() {
         "stack_scope={plan.stack_scope}",
         "need_java={bstr(plan.need_java)}",
         "need_jar={bstr(plan.need_jar)}",
+        "need_wasmtime={bstr(plan.need_wasmtime)}",
     ]
 
     for line in kv {
@@ -756,6 +1506,42 @@ fn docs_only_skips_ci() {
     ])
     assert(not p.run_ci, "docs-only should skip CI")
     assert(p.mode == "skip", p.mode)
+}
+
+@test
+fn docker_and_panel_paths_skip_rig_and_keep_mixed_code() {
+    let docker_only = compute_plan([
+        String("docker/compose.yaml"),
+        String("docker/server/Dockerfile"),
+        String("docker/server/entrypoint.sh"),
+        String("docker/server/healthcheck.sh"),
+        String("docker/runtime/Dockerfile"),
+        String("docker/runtime/entrypoint.sh"),
+        String("docker/eggs/install.sh"),
+        String("docker/eggs/pterodactyl/egg-calcite.json"),
+        String("docker/eggs/pelican/egg-calcite.json"),
+        String("docker/eggs/test/fake-curl.sh"),
+        String(".github/workflows/docker.yml"),
+        String(".github/workflows/panel.yml"),
+    ])
+    assert(not docker_only.run_ci and docker_only.mode == "skip", "docker/panel-only should skip Rig: {docker_only.mode}")
+
+    let docker_calx_upd = compute_plan_with_calx([
+        String("docker/server/Dockerfile"),
+        String(".github/workflows/docker.yml"),
+        String(".github/workflows/panel.yml"),
+    ], true)
+    assert(not docker_calx_upd.run_ci and docker_calx_upd.mode == "skip", "docker/panel-only should still skip Rig on --calx-changed")
+
+    let mixed = compute_plan([String("docker/server/Dockerfile"), String("src/test/anvil.calx")])
+    assert(mixed.run_ci and mixed.mode == "smart", "mixed docker+code should keep smart code plan: {mixed.mode}")
+    assert(mixed.test_scope == "subset" and mixed.tests == [String("anvil")], "{mixed.tests}")
+
+    let mixed_calx_upd = compute_plan_with_calx([String("docker/server/Dockerfile"), String("src/test/anvil.calx")], true)
+    assert(mixed_calx_upd.run_ci and mixed_calx_upd.mode == "full", "mixed docker+code must escalate on --calx-changed")
+
+    let unknown_wf = compute_plan([String(".github/workflows/unknown.yml")])
+    assert(unknown_wf.run_ci and unknown_wf.mode == "full", "unknown workflow file must still fail closed: {unknown_wf.mode}")
 }
 
 @test
@@ -915,4 +1701,522 @@ fn session_bot_change_runs_bot_build_and_rig_tests() {
 
     let dep = compute_plan([String("src/rig/tick_clock.calx")])
     assert(dep.run_ci and dep.run_bot_build and dep.run_rig_tests, "session.calx dependency should trigger bot build and rig tests")
+}
+
+@test
+fn calx_changed_skips_docs_only_and_escalates_code() {
+    let docs = compute_plan_with_calx([String("docs/decisions.md"), String("rig/differences/README.md")], true)
+    assert(not docs.run_ci and docs.mode == "skip", "docs-only PR with --calx-changed should skip: {docs.mode}")
+
+    let code = compute_plan_with_calx([String("src/test/anvil.calx")], true)
+    assert(code.run_ci and code.mode == "full", "code PR with --calx-changed should run full: {code.mode}")
+    assert(code.test_scope == "all" and code.score_scope == "all", "{code.test_scope}/{code.score_scope}")
+    assert(code.need_jar and code.need_wasmtime, "full run needs jar and wasmtime")
+}
+
+@test
+fn ci_cc_change_forces_full() {
+    let p = compute_plan([String("tools/ci_cc.calx")])
+    assert(p.run_ci and p.mode == "full", "tools/ci_cc.calx must force full CI, got {p.mode}")
+    assert(p.test_scope == "all" and p.score_scope == "all", "{p.test_scope}/{p.score_scope}")
+}
+
+@test
+fn clx585_tools_force_full() {
+    for changed in ["tools/clx585.calx", "tools/clx585_retry.calx"] {
+        let p = compute_plan([String(changed)])
+        assert(p.run_ci and p.mode == "full", "{changed} must force full CI, got {p.mode}")
+        assert(p.test_scope == "all" and p.score_scope == "all", "{changed}: {p.test_scope}/{p.score_scope}")
+    }
+}
+
+@test
+fn plugin_directory_files_run_directory_entry_test() {
+    for changed in [
+        "plugins/directory/entry-v1.schema.json",
+        "plugins/directory/plugin.example.json",
+        "plugins/directory/port.example.json",
+    ] {
+        let p = compute_plan([String(changed)])
+        assert(p.run_ci and p.run_tests, "{changed} should run plugin_directory_entry")
+        assert(p.test_scope == "subset" and p.tests == [String("plugin_directory_entry")], "{changed}: {p.tests}")
+        assert(not p.run_score and not p.run_rig_tests and not p.need_java, "{changed} needs no score, rig, or java")
+        assert(not p.need_jar and not p.need_wasmtime, "{changed} needs no jar or wasmtime")
+    }
+    let calx_upd = compute_plan_with_calx([String("plugins/directory/entry-v1.schema.json")], true)
+    assert(calx_upd.run_ci and calx_upd.mode == "full", "plugins/directory change is code and must escalate on --calx-changed")
+}
+
+@test
+fn rig_differences_cases_parsing_and_fail_closed() {
+    let readme = compute_plan([String("rig/differences/README.md")])
+    assert(not readme.run_ci and readme.mode == "skip", "rig/differences/README.md should skip CI")
+
+    let no_base = compute_plan([String("rig/differences/brand.md")])
+    assert(no_base.run_ci and no_base.run_rig_tests and no_base.run_score and no_base.score_scope == "all", "difference change without a base revision must fail closed to score=all: {no_base.score_scope}")
+
+    let non_probe = compute_plan_with_revisions([String("rig/differences/brand.md")], false, String("HEAD"), some(String("HEAD")))
+    assert(non_probe.run_ci and non_probe.run_rig_tests, "non-probe difference should still run rig tests")
+    assert(not non_probe.run_score and non_probe.score_scope == "none", "non-probe difference should not run score: {non_probe.score_scope}")
+
+    let nbt_only = compute_plan_with_revisions([String("rig/differences/snbt-depth.md")], false, String("HEAD"), some(String("HEAD")))
+    assert(nbt_only.run_ci and nbt_only.run_rig_tests, "nbt difference should run rig tests")
+    assert(nbt_only.run_score and nbt_only.score_scope == "subset", "{nbt_only.score_scope}")
+    assert(nbt_only.score_probes == [String("nbt")], "{nbt_only.score_probes}")
+
+    let deleted = compute_plan_with_revisions([String("rig/differences/does-not-exist.md")], false, String("HEAD"), some(String("HEAD")))
+    assert(deleted.run_ci and deleted.run_rig_tests, "deleted difference should run rig tests")
+    assert(deleted.run_score and deleted.score_scope == "all", "deleted difference must fail closed to score=all: {deleted.score_scope}")
+
+    let all_probes = discover_probes()
+    var probes = Set<String>()
+    assert(not add_difference_probes(String("---\ntitle: No cases\nkind: feature\n---\nbody\n"), all_probes, mut probes), "missing cases must fail closed")
+    assert(not add_difference_probes(String("---\ntitle: Wildcard\nkind: feature\ncases:\n  - *:something\n---\n"), all_probes, mut probes), "wildcard probe prefix must fail closed")
+    assert(not add_difference_probes(String("no front matter at all\n"), all_probes, mut probes), "missing front matter must fail closed")
+    var quoted = Set<String>()
+    assert(add_difference_probes(String("---\ntitle: Quoted\nkind: feature\ncases:\n  - \"\"nbt:bin-byte\"\"\n  - 'features:foo\n---\n"), all_probes, mut quoted), "repeated and unmatched surrounding quotes must match rig parser")
+    assert(quoted.contains(String("nbt")) and quoted.contains(String("features")), "quoted probes must be extracted")
+
+    let diff_files = match glob(under("rig/differences/*.md")) {
+        ok(f) => f,
+        err(_) => [],
+    }
+    var checked_diffs: usize = 0
+    for f in diff_files {
+        let name = path.file_name(f.copy()) ?? String()
+        if name.to_lower_root() == "readme.md" {
+            continue
+        }
+        let body = match read_text(f.copy()) {
+            ok(some(t)) => t,
+            _ => panic("unreadable difference file: {f}"),
+        }
+        var found = Set<String>()
+        assert(add_difference_probes(body, all_probes, mut found), "repo difference file must parse cleanly: {f}")
+        checked_diffs += 1
+    }
+    assert(checked_diffs > 0, "expected rig/differences/*.md entries")
+}
+
+@test
+fn tools_and_oracle_datagen_scoping() {
+    let nightly = compute_plan([String("tools/nightly_changelog.calx")])
+    assert(not nightly.run_ci and nightly.mode == "skip", "tools/nightly_changelog.calx has no rig.yml dependents: {nightly.mode}")
+
+    let i18n = compute_plan([String("tools/check_i18n.calx")])
+    assert(not i18n.run_ci and i18n.mode == "skip", "tools/check_i18n.calx has no rig.yml dependents: {i18n.mode}")
+
+    let media = compute_plan([String("tools/media_layout.calx")])
+    assert(media.run_ci and media.run_rig_tests, "tools/media_layout.calx is imported by tools/check_pr.calx")
+    assert(not media.run_score and not media.need_java, "tools/media_layout.calx needs no score or java")
+
+    let diff_tool = compute_plan([String("tools/difflib.calx")])
+    assert(diff_tool.run_ci and diff_tool.run_rig_tests, "tools/difflib.calx is imported by rig.runner.sessiondiff")
+    assert(not diff_tool.run_score and not diff_tool.need_java, "tools/difflib.calx needs no score or java")
+
+    let touch = compute_plan([String("tools/touch_cc.calx")])
+    assert(touch.run_ci and touch.run_rig_tests, "tools/touch_cc.calx is exercised by test_pick")
+    assert(not touch.run_score and not touch.need_java, "tools/touch_cc.calx needs no score or java")
+
+    let pyjson = compute_plan([String("tools/pyjson.calx")])
+    assert(pyjson.run_ci and pyjson.run_rig_tests and pyjson.run_score and pyjson.score_scope == "all", "tools/pyjson.calx reaches rig.runner.rig so score=all")
+
+    let datagen = compute_plan([String("oracle/datagen/convert.calx")])
+    assert(datagen.run_ci and datagen.run_oracle_tests and datagen.need_jar, "oracle/datagen should run oracle tests with jar")
+    assert(not datagen.run_packets and not datagen.need_java and not datagen.run_tests and not datagen.run_score, "oracle/datagen needs no packets, java, unit tests, or score")
+
+    let unicode = compute_plan([String("oracle/unicode/names.calx")])
+    assert(unicode.run_ci and unicode.run_oracle_tests and unicode.need_jar, "oracle/unicode should run oracle tests with jar")
+    assert(not unicode.run_packets and not unicode.need_java and not unicode.run_tests, "oracle/unicode needs no packets, java, or unit tests")
+}
+
+@test
+fn need_jar_and_need_wasmtime_reachability() {
+    let no_jar_no_wasm = compute_plan([String("src/test/box_center.calx")])
+    assert(not no_jar_no_wasm.need_jar, "test.box_center does not need the vanilla server jar")
+    assert(not no_jar_no_wasm.need_wasmtime, "test.box_center does not need wasmtime")
+
+    let via_registries = compute_plan([String("src/test/anvil.calx")])
+    assert(via_registries.need_jar, "test.anvil imports rig.registries so it needs the vanilla server jar")
+    assert(not via_registries.need_wasmtime, "test.anvil does not need wasmtime")
+
+    let needs_jar_only = compute_plan([String("src/test/recipes.calx")])
+    assert(needs_jar_only.need_jar, "test.recipes reads oracle/jars via pack.vanilla")
+    assert(not needs_jar_only.need_wasmtime, "test.recipes does not need wasmtime")
+
+    let needs_wasm = compute_plan([String("tools/wasmtime_sidecar.calx")])
+    assert(needs_wasm.need_wasmtime, "tools/wasmtime_sidecar.calx selects test.plugin_wasm which needs wasmtime")
+
+    let sidecar_src = compute_plan([String("src/plugin/wasm_sidecar.calx")])
+    assert(sidecar_src.need_wasmtime, "src/plugin/wasm_sidecar.calx reaches wasmtime tests")
+}
+
+fn run_git_ok(dir: String, args: List<String>) {
+    let out = Command.new("git").args(args.copy()).dir(dir).output()!
+    assert(out.status.success(), "git failed: {args}")
+}
+
+@test
+fn git_changed_files_keeps_both_paths_on_rename() {
+    let dir = temp_dir()!
+    run_git_ok(dir.copy(), [String("init"), String("-q")])
+    run_git_ok(dir.copy(), [String("config"), String("user.email"), String("test@example.com")])
+    run_git_ok(dir.copy(), [String("config"), String("user.name"), String("Test")])
+
+    let diff_dir = path.join(dir.copy(), "rig/differences")
+    let docs_dir = path.join(dir.copy(), "docs")
+    make_dir_all(diff_dir.copy())!
+    make_dir_all(docs_dir.copy())!
+    let old_file = path.join(diff_dir.copy(), "old.md")
+    write_text(old_file.copy(), String("---\ntitle: Old\nkind: feature\ncases:\n  - nbt:foo\n---\nbody line 1\nbody line 2\n"))!
+    run_git_ok(dir.copy(), [String("add"), String(".")])
+    run_git_ok(dir.copy(), [String("commit"), String("-q"), String("-m"), String("base")])
+
+    run_git_ok(dir.copy(), [String("mv"), String("rig/differences/old.md"), String("docs/old.md")])
+    run_git_ok(dir.copy(), [String("commit"), String("-q"), String("-m"), String("rename")])
+
+    let files = git_changed_files_in(dir.copy(), String("HEAD~1"), String("HEAD")) ?? List<String>()
+    assert(files.any(|f| f == "rig/differences/old.md"), "old path must be present on rename: {files}")
+    assert(files.any(|f| f == "docs/old.md"), "new path must be present on rename: {files}")
+    remove_dir_all(dir)!
+}
+
+@test
+fn difference_scoping_uses_explicit_base_and_head_revisions() {
+    let dir = temp_dir()!
+    run_git_ok(dir.copy(), [String("init"), String("-q")])
+    run_git_ok(dir.copy(), [String("config"), String("user.email"), String("test@example.com")])
+    run_git_ok(dir.copy(), [String("config"), String("user.name"), String("Test")])
+
+    let diff_dir = path.join(dir.copy(), "rig/differences")
+    make_dir_all(diff_dir.copy())!
+    let readme = path.join(diff_dir.copy(), "README.md")
+    write_text(readme, String("# Differences\n"))!
+    run_git_ok(dir.copy(), [String("add"), String(".")])
+    run_git_ok(dir.copy(), [String("commit"), String("-q"), String("-m"), String("c0")])
+    let c0 = Command.new("git").args(["rev-parse", "HEAD"]).dir(dir.copy()).output()!.text().trim().copy()
+
+    let item = path.join(diff_dir.copy(), "sample.md")
+    write_text(item.copy(), String("---\ntitle: Sample\nkind: feature\ncases:\n  - \"\"nbt:bin-byte\"\"\n---\nbody\n"))!
+    run_git_ok(dir.copy(), [String("add"), String(".")])
+    run_git_ok(dir.copy(), [String("commit"), String("-q"), String("-m"), String("c1")])
+    let c1 = Command.new("git").args(["rev-parse", "HEAD"]).dir(dir.copy()).output()!.text().trim().copy()
+
+    write_text(item.copy(), String("---\ntitle: Sample\nkind: feature\ncases:\n  - session:brand\n---\nbody\n"))!
+    run_git_ok(dir.copy(), [String("add"), String(".")])
+    run_git_ok(dir.copy(), [String("commit"), String("-q"), String("-m"), String("c2")])
+    let c2 = Command.new("git").args(["rev-parse", "HEAD"]).dir(dir.copy()).output()!.text().trim().copy()
+
+    // Newly added file (absent at c0, nbt at c1) scopes to nbt.
+    let added = compute_plan_with_revisions_in(dir.copy(), [String("rig/differences/sample.md")], false, c0.copy(), some(c1.copy()))
+    assert(added.run_score and added.score_scope == "subset" and added.score_probes == [String("nbt")], "added diff: {added.score_scope} {added.score_probes}")
+
+    // Forward diff (c1 nbt -> c2 session) preserves removed nbt probe.
+    let fwd = compute_plan_with_revisions_in(dir.copy(), [String("rig/differences/sample.md")], false, c1.copy(), some(c2.copy()))
+    assert(fwd.run_score and fwd.score_scope == "subset" and fwd.score_probes == [String("nbt")], "forward diff: {fwd.score_scope} {fwd.score_probes}")
+
+    // Reversed diff (base=c2 session -> head=c1 nbt) reads head=c1 from git even though worktree is at c2.
+    let rev = compute_plan_with_revisions_in(dir.copy(), [String("rig/differences/sample.md")], false, c2.copy(), some(c1.copy()))
+    assert(rev.run_score and rev.score_scope == "subset" and rev.score_probes == [String("nbt")], "reversed diff: {rev.score_scope} {rev.score_probes}")
+
+    // Missing base revision fails closed to score=all.
+    let no_base = compute_plan_with_revisions_in(dir.copy(), [String("rig/differences/sample.md")], false, String(""), some(c2.copy()))
+    assert(no_base.run_score and no_base.score_scope == "all", "missing base must fail closed: {no_base.score_scope}")
+
+    // Explicitly empty --head fails closed to score=all rather than falling back to the working tree.
+    let cf = path.join(dir.copy(), "changed.txt")
+    write_text(cf.copy(), String("rig/differences/brand.md\n"))!
+    let empty_head_cli = plan_from_args(Args {
+        resolve_calx: false,
+        releases_json: none,
+        calx_ref: none,
+        min_commit_file: none,
+        base: String("HEAD"),
+        head: some(String("")),
+        changed_file: some(cf.copy()),
+        full: false,
+        calx_changed: false,
+        github_output: none,
+        summary: none,
+        tests_out: none,
+    })
+    assert(empty_head_cli.run_score and empty_head_cli.score_scope == "all", "explicit empty --head must fail closed: {empty_head_cli.score_scope}")
+
+    // Non-revision path name in --head must not fall back to a git diff pathspec.
+    let bad_head = git_changed_files_in(dir.copy(), c1.copy(), String("rig"))
+    assert(bad_head == none, "non-revision --head must not be treated as a pathspec")
+
+    remove_dir_all(dir)!
+}
+
+@test
+fn calx_min_commit_parsing_is_strict() {
+    let good = String("7e57ca97ceabea70f4391f261e86f72aa4f88b8d")
+    assert(parse_calx_min_commit(none)! == none, "absent file means no floor")
+    assert(parse_calx_min_commit(some(String("")))! == none, "empty file means no floor")
+    assert(parse_calx_min_commit(some(good.copy()))! == some(good.copy()), "40-hex without newline")
+    assert(parse_calx_min_commit(some("{good}\n"))! == some(good.copy()), "40-hex with LF")
+    assert(parse_calx_min_commit(some("{good}\r\n"))! == some(good.copy()), "40-hex with CRLF")
+
+    let bad_cases = [
+        String("\n"),
+        String("\r\n"),
+        String("7e57ca97c\n"),
+        String("7E57CA97CEABEA70F4391F261E86F72AA4F88B8D\n"),
+        String("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n"),
+        String("# comment\n"),
+        "{good} # comment\n",
+        " {good}\n",
+        "{good} \n",
+        String("   \n"),
+        String("\n\n"),
+        "{good}\n\n",
+        "{good}\n345ee3e43a306faeacbdd03bb1761a971c4bbc80\n",
+    ]
+    for bad in bad_cases {
+        if let ok(v) = parse_calx_min_commit(some(bad.copy())) {
+            panic("expected malformed error for '{bad}', got {v}")
+        }
+    }
+}
+
+@test
+fn calx_default_resolution_branches_and_fail_loud() {
+    let rel_tag = String("v0.1.0-nightly.202612121502")
+    let rel_sha = String("7e57ca97ceabea70f4391f261e86f72aa4f88b8d")
+    let older_sha = String("345ee3e43a306faeacbdd03bb1761a971c4bbc80")
+    let newer_sha = String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+    // 1. No file -> newest complete release.
+    let no_file = decide_calx_default(CalxDefaultInput {
+        latest_release: some((rel_tag.copy(), rel_sha.copy())),
+        min_commit_text: none,
+        min_sha_lookup: none,
+        compare_status: none,
+        min_release_tag: none,
+        fallback_main_sha: none,
+    })!
+    assert(no_file.sha == rel_sha and no_file.release == rel_tag and no_file.version == "0.1.0-nightly.202612121502", "no file uses release")
+    assert(no_file.reason.contains(rel_tag) and no_file.reason.contains("no .github/calx-min-commit floor"), no_file.reason)
+
+    // 2. Floor contained in release (identical & ahead) -> uses release, retires floor.
+    for st in ["identical", "ahead"] {
+        let floor_sha = if st == "identical" { rel_sha.copy() } else { older_sha.copy() }
+        let contained = decide_calx_default(CalxDefaultInput {
+            latest_release: some((rel_tag.copy(), rel_sha.copy())),
+            min_commit_text: some("{floor_sha}\n"),
+            min_sha_lookup: some(ApiValue.Ok(floor_sha.copy())),
+            compare_status: some(ApiValue.Ok(String(st))),
+            min_release_tag: none,
+            fallback_main_sha: none,
+        })!
+        assert(contained.sha == rel_sha and contained.release == rel_tag, "compare {st} must use release")
+        assert(contained.reason.contains(rel_tag) and contained.reason.contains(floor_sha) and contained.reason.contains(st), contained.reason)
+    }
+
+    // 3. Floor NOT contained in release (behind & diverged) -> uses floor, builds from source.
+    for st in ["behind", "diverged"] {
+        let newer = decide_calx_default(CalxDefaultInput {
+            latest_release: some((rel_tag.copy(), rel_sha.copy())),
+            min_commit_text: some("{newer_sha}\n"),
+            min_sha_lookup: some(ApiValue.Ok(newer_sha.copy())),
+            compare_status: some(ApiValue.Ok(String(st))),
+            min_release_tag: none,
+            fallback_main_sha: none,
+        })!
+        assert(newer.sha == newer_sha and newer.release.is_empty() and newer.version.is_empty(), "compare {st} must choose floor SHA")
+        assert(newer.reason.contains(newer_sha) and newer.reason.contains(rel_tag) and newer.reason.contains(st), newer.reason)
+    }
+
+    // 4. Diverged floor that happens to have its own complete release reuses it.
+    let div_rel = decide_calx_default(CalxDefaultInput {
+        latest_release: some((rel_tag.copy(), rel_sha.copy())),
+        min_commit_text: some("{newer_sha}\n"),
+        min_sha_lookup: some(ApiValue.Ok(newer_sha.copy())),
+        compare_status: some(ApiValue.Ok(String("diverged"))),
+        min_release_tag: some(String("v0.1.0-nightly.202612129999")),
+        fallback_main_sha: none,
+    })!
+    assert(div_rel.sha == newer_sha and div_rel.release == "v0.1.0-nightly.202612129999", "diverged floor with complete release uses it")
+
+    // 5. Malformed floor fails loud.
+    assert(match decide_calx_default(CalxDefaultInput {
+        latest_release: some((rel_tag.copy(), rel_sha.copy())),
+        min_commit_text: some(String("not-a-sha\n")),
+        min_sha_lookup: none,
+        compare_status: none,
+        min_release_tag: none,
+        fallback_main_sha: none,
+    }) { err(_) => true, ok(_) => false }, "malformed .github/calx-min-commit must fail loud")
+
+    // 6. Non-existent SHA in ellipog/calx fails loud.
+    assert(match decide_calx_default(CalxDefaultInput {
+        latest_release: some((rel_tag.copy(), rel_sha.copy())),
+        min_commit_text: some("{newer_sha}\n"),
+        min_sha_lookup: some(ApiValue.Err(String("HTTP 404 Not Found"))),
+        compare_status: none,
+        min_release_tag: none,
+        fallback_main_sha: none,
+    }) { err(_) => true, ok(_) => false }, "non-existent floor SHA must fail loud")
+
+    // 7. Failed compare API call fails loud (never silently falls back to release).
+    assert(match decide_calx_default(CalxDefaultInput {
+        latest_release: some((rel_tag.copy(), rel_sha.copy())),
+        min_commit_text: some("{newer_sha}\n"),
+        min_sha_lookup: some(ApiValue.Ok(newer_sha.copy())),
+        compare_status: some(ApiValue.Err(String("HTTP 500 Internal Server Error"))),
+        min_release_tag: none,
+        fallback_main_sha: none,
+    }) { err(_) => true, ok(_) => false }, "failed compare API call must fail loud")
+
+    // 8. Unexpected compare status fails loud.
+    assert(match decide_calx_default(CalxDefaultInput {
+        latest_release: some((rel_tag.copy(), rel_sha.copy())),
+        min_commit_text: some("{newer_sha}\n"),
+        min_sha_lookup: some(ApiValue.Ok(newer_sha.copy())),
+        compare_status: some(ApiValue.Ok(String("mystery"))),
+        min_release_tag: none,
+        fallback_main_sha: none,
+    }) { err(_) => true, ok(_) => false }, "unexpected compare status must fail loud")
+
+    // 9. No complete release published: floor wins if present, else fallback main SHA.
+    let no_rel_floor = decide_calx_default(CalxDefaultInput {
+        latest_release: none,
+        min_commit_text: some("{newer_sha}\n"),
+        min_sha_lookup: some(ApiValue.Ok(newer_sha.copy())),
+        compare_status: none,
+        min_release_tag: none,
+        fallback_main_sha: none,
+    })!
+    assert(no_rel_floor.sha == newer_sha and no_rel_floor.release.is_empty(), "floor wins when no release exists")
+
+    let no_rel_main = decide_calx_default(CalxDefaultInput {
+        latest_release: none,
+        min_commit_text: none,
+        min_sha_lookup: none,
+        compare_status: none,
+        min_release_tag: none,
+        fallback_main_sha: some(ApiValue.Ok(rel_sha.copy())),
+    })!
+    assert(no_rel_main.sha == rel_sha and no_rel_main.release.is_empty(), "main fallback when no release and no floor")
+
+    // 10. Unexpectedly resolved floor SHA, malformed release SHA, failed main fallback, and failed dispatch lookup all fail loud.
+    assert(match decide_calx_default(CalxDefaultInput {
+        latest_release: some((rel_tag.copy(), rel_sha.copy())),
+        min_commit_text: some("{newer_sha}\n"),
+        min_sha_lookup: some(ApiValue.Ok(older_sha.copy())),
+        compare_status: none,
+        min_release_tag: none,
+        fallback_main_sha: none,
+    }) { err(_) => true, ok(_) => false }, "mismatched floor SHA lookup must fail loud")
+
+    assert(match decide_calx_default(CalxDefaultInput {
+        latest_release: some((rel_tag.copy(), String("not-a-sha"))),
+        min_commit_text: none,
+        min_sha_lookup: none,
+        compare_status: none,
+        min_release_tag: none,
+        fallback_main_sha: none,
+    }) { err(_) => true, ok(_) => false }, "malformed release SHA must fail loud")
+
+    assert(match decide_calx_default(CalxDefaultInput {
+        latest_release: none,
+        min_commit_text: none,
+        min_sha_lookup: none,
+        compare_status: none,
+        min_release_tag: none,
+        fallback_main_sha: some(ApiValue.Err(String("HTTP 500"))),
+    }) { err(_) => true, ok(_) => false }, "failed main fallback lookup must fail loud")
+
+    // 11. Dispatch calx_ref validation & selection.
+    assert(match decide_calx_dispatch(String("../bad"), ApiValue.Ok(rel_sha.copy()), none) { err(_) => true, ok(_) => false }, ".. rejected in calx_ref")
+    assert(match decide_calx_dispatch(String("-flag"), ApiValue.Ok(rel_sha.copy()), none) { err(_) => true, ok(_) => false }, "leading - rejected in calx_ref")
+    assert(match decide_calx_dispatch(String("nonexistent"), ApiValue.Err(String("HTTP 404")), none) { err(_) => true, ok(_) => false }, "failed dispatch lookup must fail loud")
+    let disp_src = decide_calx_dispatch(String("main"), ApiValue.Ok(newer_sha.copy()), none)!
+    assert(disp_src.sha == newer_sha and disp_src.release.is_empty(), "dispatch ref without release builds from source")
+    let disp_rel = decide_calx_dispatch(rel_tag.copy(), ApiValue.Ok(rel_sha.copy()), some(rel_tag.copy()))!
+    assert(disp_rel.sha == rel_sha and disp_rel.release == rel_tag, "dispatch ref matching complete release reuses it")
+}
+
+@test
+fn complete_releases_json_filters_drafts_and_incomplete_assets() {
+    let raw = String(#"
+      [
+        {"tag_name":"v0.1.0-draft","draft":true,"target_commitish":"1111111111111111111111111111111111111111","assets":[
+          {"name":"calx-0.1.0-draft-linux-x64.tar.gz"},{"name":"calx-0.1.0-draft-linux-x64.tar.gz.sha256"},
+          {"name":"calx-0.1.0-draft-windows-x64.zip"},{"name":"calx-0.1.0-draft-windows-x64.zip.sha256"}
+        ]},
+        {"tag_name":"v0.1.0-linux-only","draft":false,"target_commitish":"2222222222222222222222222222222222222222","assets":[
+          {"name":"calx-0.1.0-linux-only-linux-x64.tar.gz"},{"name":"calx-0.1.0-linux-only-linux-x64.tar.gz.sha256"}
+        ]},
+        {"tag_name":"nightly-not-v","draft":false,"target_commitish":"3333333333333333333333333333333333333333","assets":[]},
+        {"tag_name":"v0.1.0-nightly.202612121502","draft":false,"target_commitish":"7e57ca97ceabea70f4391f261e86f72aa4f88b8d","assets":[
+          {"name":"calx-0.1.0-nightly.202612121502-linux-x64.tar.gz"},{"name":"calx-0.1.0-nightly.202612121502-linux-x64.tar.gz.sha256"},
+          {"name":"calx-0.1.0-nightly.202612121502-windows-x64.zip"},{"name":"calx-0.1.0-nightly.202612121502-windows-x64.zip.sha256"}
+        ]}
+      ]
+    "#)
+    let rels = complete_releases_from_json(raw)!
+    assert(rels.len() == 1, "expected 1 complete release, got {rels.len()}")
+    assert(rels[0].tag == "v0.1.0-nightly.202612121502" and rels[0].version == "0.1.0-nightly.202612121502", rels[0].tag)
+    assert(match complete_releases_from_json(String(#"{not json"#)) { err(_) => true, ok(_) => false }, "malformed JSON must fail loud")
+
+    // Changing .github/calx-min-commit triggers a full CI run.
+    let min_plan = compute_plan([String(".github/calx-min-commit")])
+    assert(min_plan.run_ci and min_plan.mode == "full", "editing .github/calx-min-commit must trigger mode=full: {min_plan.mode}")
+}
+
+@test
+fn read_calx_min_commit_file_handles_missing_valid_non_utf8_and_dir() {
+    let dir = temp_dir()!
+    let absent = path.join(dir.copy(), "calx-min-commit")
+    assert(read_calx_min_commit_file(absent.copy())! == none, "absent file returns none")
+
+    write_text(absent.copy(), String("7e57ca97ceabea70f4391f261e86f72aa4f88b8d\n"))!
+    assert(read_calx_min_commit_file(absent.copy())! == some(String("7e57ca97ceabea70f4391f261e86f72aa4f88b8d\n")), "valid file read")
+
+    let bad_utf8 = path.join(dir.copy(), "bad-utf8")
+    write(bad_utf8.copy(), [255u8, 254u8])!
+    assert(match read_calx_min_commit_file(bad_utf8) { err(_) => true, ok(_) => false }, "non-UTF-8 file must fail loud")
+
+    let sub = path.join(dir.copy(), "subdir")
+    make_dir_all(sub.copy())!
+    assert(match read_calx_min_commit_file(sub) { err(_) => true, ok(_) => false }, "directory at min-commit path must fail loud")
+
+    // Lookup errors (embedded NUL on every OS, plus ENAMETOOLONG on Unix) must fail loud,
+    // never silently treat the floor as absent.
+    let bad_path = "{dir}/bad\0name"
+    assert(match read_calx_min_commit_file(bad_path) { err(_) => true, ok(_) => false }, "kind() lookup error must fail loud, not treat floor as absent")
+
+    // Non-regular files (symlinks, including dangling symlinks) and ENAMETOOLONG must fail loud.
+    if os() != "windows" {
+        var long_name = String()
+        for _ in 0..300 {
+            long_name.push_str("a")
+        }
+        let too_long = path.join(dir.copy(), long_name)
+        assert(match read_calx_min_commit_file(too_long) { err(_) => true, ok(_) => false }, "ENAMETOOLONG must fail loud, not treat floor as absent")
+
+        let valid_link = path.join(dir.copy(), "link-to-file")
+        if let ok(o) = Command.new("ln").args(["-s", absent.copy(), valid_link.copy()]).output() {
+            if o.status.success() {
+                assert(match read_calx_min_commit_file(valid_link) { err(_) => true, ok(_) => false }, "symlink at min-commit path must fail loud")
+            }
+        }
+        let dangling_link = path.join(dir.copy(), "dangling-link")
+        if let ok(o) = Command.new("ln").args(["-s", path.join(dir.copy(), "does-not-exist"), dangling_link.copy()]).output() {
+            if o.status.success() {
+                assert(match read_calx_min_commit_file(dangling_link) { err(_) => true, ok(_) => false }, "dangling symlink must fail loud")
+            }
+        }
+    } else {
+        let junction = path.join(dir.copy(), "junction-link")
+        if let ok(o) = Command.new("cmd").args(["/c", "mklink", "/J", junction.copy(), sub.copy()]).output() {
+            if o.status.success() {
+                assert(match read_calx_min_commit_file(junction) { err(_) => true, ok(_) => false }, "junction at min-commit path must fail loud")
+            }
+        }
+    }
+
+    remove_dir_all(dir)!
 }

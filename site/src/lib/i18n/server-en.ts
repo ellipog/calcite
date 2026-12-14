@@ -13,6 +13,16 @@ export interface ServerDict {
 		benchmarks: { title: string; description: string };
 		plugins: { title: string; description: string };
 		download: { title: string; description: string };
+		profile: {
+			title: string;
+			description: string;
+			/** The section on the card of a profile link that shows no numbers. */
+			kicker: string;
+			/** A link to a private profile: its numbers are for whoever opens it first. */
+			private: { title: string; description: string };
+			/** A link to an expired or deleted profile. */
+			gone: { title: string; description: string };
+		};
 		docs: { title: string; kicker: string; docsLabel: string };
 	};
 	footer: {
@@ -236,6 +246,19 @@ export const SERVER_EN: ServerDict = {
 		download: {
 			title: 'Download',
 			description: 'Nightly builds for Windows, Linux, and macOS.',
+		},
+		profile: {
+			title: 'Profiler',
+			description: 'Inspect Calcite tick timelines, flamegraphs, entity and block entity hotspots, chunk heatmaps, and lag spikes.',
+			kicker: 'Profile',
+			private: {
+				title: 'Private profile',
+				description: 'A Calcite server profile, private to the browser that opens it first and deleted when that tab closes. Its maker can share it for 24 hours.',
+			},
+			gone: {
+				title: 'Profile gone',
+				description: 'This Calcite server profile expired or was deleted. Shared profiles last 24 hours, and private ones go when their tab closes.',
+			},
 		},
 		docs: {
 			title: 'Docs: running a server',
