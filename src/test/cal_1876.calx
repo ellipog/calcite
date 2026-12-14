@@ -3,8 +3,12 @@
 /// writes, and recovery through the store gives the bytes an uninterrupted save leaves, for an
 /// instance that batches and one that doesn't. Recovery itself is cut off at each point, and the
 /// next start's recovery reaches the bytes an uninterrupted one does. A store that fails a write
-/// keeps the journal for the next start, nothing put back, and the server doesn't start; one that
-/// can't open leaves the world and the journal as they were.
+/// keeps the journal for the next start, nothing put back, and the server doesn't start, as do a
+/// store that drops its saves, a flush or a close that fails, and a journal that can't be moved.
+/// A store that can't open or be had, a provider that's missing and a store of the wrong kind
+/// leave the world and the journal as they were. A start that can't apply a journal an earlier
+/// start began applying sets nothing aside and doesn't start the server, and a stale copy's
+/// `.part` isn't kept.
 module test.cal_1876
 
 import java.uuid.{Uuid}
@@ -14,13 +18,14 @@ import server.entity_io.{EntityJobs}
 import server.i18n.{Locale}
 import server.log.{Entry}
 import std.env.{variable}
+import std.path
 import std.fs.{append_text, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, temp_dir, walk, write}
 import std.net.{Event, Net}
 import std.process.{Command, current_exe, exit}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, RECOVERING, Recovery, RecoveryStores, dimension_of, journal_files, recover_through, spatial_key}
-import storage.store.{DimensionStores, InstanceRead, RecordKind, RecordStore, StorageInstance, StoreId, StoreOwners}
+import storage.rescue.{Journal, JournalSetup, RECOVERING, Recovery, RecoveryStores, StoreFor, dimension_of, journal_files, recover_through, spatial_key}
+import storage.store.{DimensionStores, InstanceRead, RecordKind, StorageInstance, StoreId, StoreOwners}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
 
@@ -77,17 +82,21 @@ fn pos_at(x: i32) -> ChunkPos {
 // An instance that keeps each record as a file of its NBT, `<kind>/<x>.<z>.nbt` in `dir`, written
 // beside it and renamed into place, so it holds a record's old bytes or its new ones. Each call
 // that changes something, a record at a time, is added to the file `log`; the `die_at`th ends
-// the process before it's done, as a crash there would, and the `fail_at`th save or delete fails.
-// With `refuses`, it can't open.
+// the process before it's done, as a crash there would, the `fail_at`th save or delete fails,
+// and the `flush_fail_at`th flush. With `refuses`, it can't open; with `drops`, it says it's
+// saved what it's handed and keeps none of it.
 struct FileInstance {
     dir: String
     log: String
     batch: bool
     die_at: u32 = 0
     fail_at: u32 = 0
+    flush_fail_at: u32 = 0
     refuses: bool = false
+    drops: bool = false
     calls: u32 = 0
     writes: u32 = 0
+    flushes: u32 = 0
 }
 
 impl FileInstance {
@@ -144,6 +153,10 @@ impl StorageInstance for FileInstance {
                 out.push(some(String("no room left")))
                 continue
             }
+            if self.drops {
+                out.push(none)
+                continue
+            }
             let file = self.file_of(kind, pos)
             make_dir_all("{self.dir}/{kind.folder()}")!
             write("{file}.tmp", nbt.copy())!
@@ -177,6 +190,10 @@ impl StorageInstance for FileInstance {
 
     fn flush(mut self) -> String? {
         self.call(String("flush"))
+        self.flushes += 1
+        if self.flushes == self.flush_fail_at {
+            return some(String("the provider's disk is full"))
+        }
         return none
     }
 
@@ -186,15 +203,28 @@ impl StorageInstance for FileInstance {
 }
 
 // The stores a provider's world gives recovery: a `FileInstance` for each dimension, in `root`,
-// the first the Overworld's, `root/0`. The `die_at`th change recovery makes ends the process
-// before it's made.
+// the first the Overworld's, `root/0`, made with `fail_at`, `flush_fail_at`, `refuses` and
+// `drops`. The `die_at`th change recovery makes ends the process before it's made, and before
+// the `block_at`th a folder is made at each path in `block`, with a file in it, so nothing can
+// be moved there. With `missing`, the provider isn't there to give a store; with `errs`, it
+// can't say which store a folder has; with `swaps`, each folder is given its dimension's store of
+// the other kind; with `lone`, recovery's are the only kinds of the instance held, so it's
+// flushed and closed as recovery closes them.
 struct InstanceStores {
     root: String
     log: String
     batch: bool
     fail_at: u32 = 0
+    flush_fail_at: u32 = 0
     refuses: bool = false
+    drops: bool = false
+    missing: bool = false
+    errs: bool = false
+    swaps: bool = false
+    lone: bool = false
     die_at: u32 = 0
+    block_at: u32 = 0
+    block: List<String> = List<String>()
     steps: u32 = 0
     owners: StoreOwners
     ids: List<String>
@@ -214,7 +244,13 @@ impl InstanceStores {
 }
 
 impl RecoveryStores for InstanceStores {
-    fn store(mut self, folder: String, kind: RecordKind) -> RecordStore? ! String {
+    fn store(mut self, folder: String, kind: RecordKind) -> StoreFor ! String {
+        if self.missing {
+            return StoreFor.Missing(String("the provider isn't loaded"))
+        }
+        if self.errs {
+            fail "the provider's registry can't be read"
+        }
         let dimension = dimension_of(folder.copy())
         var found = self.ids.len()
         for i in 0..self.ids.len() {
@@ -223,19 +259,35 @@ impl RecoveryStores for InstanceStores {
             }
         }
         if found == self.ids.len() {
-            let instance = FileInstance { dir: "{self.root}/{found}", log: self.log.copy(), batch: self.batch, fail_at: self.fail_at, refuses: self.refuses }
-            let stores = try self.owners.open_instance(StoreId { world: String("world"), dimension: dimension.copy() }, instance)
+            let instance = FileInstance { dir: "{self.root}/{found}", log: self.log.copy(), batch: self.batch, fail_at: self.fail_at, flush_fail_at: self.flush_fail_at, refuses: self.refuses, drops: self.drops }
+            var stores = try self.owners.open_instance(StoreId { world: String("world"), dimension: dimension.copy() }, instance)
+            if self.lone {
+                var poi = stores.take(RecordKind.Poi) else fail "no POI store"
+                if let why = poi.close() {
+                    fail "the POI store didn't let go: {why}"
+                }
+            }
             self.ids.push(dimension)
             self.opened.push(stores)
         }
-        let store = self.opened[found].take(kind) else fail "the {kind.folder()} store of {folder} was taken already"
-        return some(store)
+        var given = kind
+        if self.swaps {
+            given = if kind == RecordKind.Chunk { RecordKind.Entities } else { RecordKind.Chunk }
+        }
+        let store = self.opened[found].take(given) else fail "the {given.folder()} store of {folder} was taken already"
+        return StoreFor.Pinned(store)
     }
 
     fn before_change(mut self) {
         self.steps += 1
         if self.steps == self.die_at {
             exit(KILLED)
+        }
+        if self.steps == self.block_at {
+            for p in self.block {
+                make_dir_all(p.copy())!
+                write("{p}/in-the-way", [1u8])!
+            }
         }
     }
 }
@@ -579,27 +631,180 @@ fn failing_store(dir: String, want: Recovered) {
     }
 }
 
-// A store that can't open: the world, the store and the rescue folder as they were, a line saying
-// the server doesn't start; then the next start, with it well, reaches the same bytes.
-fn store_wont_open(dir: String, want: Recovered) {
-    let case = "{dir}/unopened"
-    cut_world(case.copy())
+// `cut_world` in `case` recovered through `stores`, which fail before anything changes: a retry
+// whose why holds each of `says`, a line saying the server doesn't start, and the world, the store
+// and the rescue folder as they were; then the next start, with the stores well, reaches the same
+// bytes as `want`.
+fn retried_unchanged(case: String, stores: own InstanceStores, says: List<str>, want: Recovered, what: str) {
     let world = tree("{case}/world")
     let store = tree("{case}/store")
     let rescue = tree("{case}/rescue")
+    var given = stores
+    var lines = List<Entry>()
+    let r = recover_case(case.copy(), mut given, "2026-12-14_12-00-00", mut lines)
+    given.let_go()
+    let Recovery.Retry(why) = r else panic("cal_1876: {what}: not retried: {lines}")
+    for s in says {
+        check(why.contains(s), "{what}: why: {why}")
+    }
+    check(lines.len() > 0 and lines[lines.len() - 1].message.contains("couldn't be applied in full"), "{what}: the line: {lines}")
+    same_tree(tree("{case}/world"), world, "{what}: the world")
+    same_tree(tree("{case}/store"), store, "{what}: the store")
+    same_tree(tree("{case}/rescue"), rescue, "{what}: the rescue folder")
+    _ = recover_healthy(case.copy(), true, "2026-12-14_12-00-01", "{what}, then well")
+    same_as(case.copy(), want, "{what}, then well")
+    remove_dir_all(case)!
+}
+
+// A store that can't open; a provider that's missing, which recovery never takes for the world's
+// own region files; and stores of the wrong kind, which it never writes through: nothing changes.
+fn unopened_stores(dir: String, want: Recovered) {
+    var case = "{dir}/unopened"
+    cut_world(case.copy())
     var stores = stores_for(case.copy(), true)
     stores.refuses = true
+    retried_unchanged(case, stores, ["can't be opened", "the provider's disk is gone"], want, "a store that can't open")
+    case = "{dir}/missing"
+    cut_world(case.copy())
+    stores = stores_for(case.copy(), true)
+    stores.missing = true
+    retried_unchanged(case, stores, ["is missing", "the provider isn't loaded"], want, "a missing provider")
+    case = "{dir}/unasked"
+    cut_world(case.copy())
+    stores = stores_for(case.copy(), true)
+    stores.errs = true
+    retried_unchanged(case, stores, ["can't be opened", "the provider's registry can't be read"], want, "a store that can't be had")
+    case = "{dir}/swapped"
+    cut_world(case.copy())
+    stores = stores_for(case.copy(), true)
+    stores.swaps = true
+    retried_unchanged(case, stores, ["the store given for", "keeps minecraft:overworld's", "not minecraft:overworld's"], want, "a store of the wrong kind")
+}
+
+// `cut_world` in `case` recovered through `stores`, which fail once it's changed things: a retry
+// whose why holds each of `says`, a line saying the server doesn't start, and the journals kept;
+// then the next start, with the stores well and what's in `block` gone, reaches the same bytes as
+// `want`.
+fn retried_part_way(case: String, stores: own InstanceStores, says: List<str>, want: Recovered, what: str) {
+    var given = stores
     var lines = List<Entry>()
-    let r = recover_case(case.copy(), mut stores, "2026-12-14_12-00-00", mut lines)
-    stores.let_go()
-    let Recovery.Retry(why) = r else panic("cal_1876: a store that can't open: {lines}")
-    check(why.contains("can't be opened") and why.contains("the provider's disk is gone"), "a store that can't open: why: {why}")
-    check(lines.len() > 0 and lines[lines.len() - 1].message.contains("couldn't be applied in full"), "a store that can't open: the line: {lines}")
-    same_tree(tree("{case}/world"), world, String("a store that can't open: the world"))
-    same_tree(tree("{case}/store"), store, String("a store that can't open: the store"))
-    same_tree(tree("{case}/rescue"), rescue, String("a store that can't open: the rescue folder"))
-    _ = recover_healthy(case.copy(), true, "2026-12-14_12-00-01", String("a store that can't open, then well"))
-    same_as(case.copy(), want, String("a store that can't open, then well"))
+    let r = recover_case(case.copy(), mut given, "2026-12-14_13-00-00", mut lines)
+    given.let_go()
+    let Recovery.Retry(why) = r else panic("cal_1876: {what}: not retried: {lines}")
+    for s in says {
+        check(why.contains(s), "{what}: why: {why}")
+    }
+    check(lines.len() > 0 and lines[lines.len() - 1].message.contains("couldn't be applied in full"), "{what}: the line: {lines}")
+    let rescue = "{case}/rescue"
+    check(journal_files(rescue.copy(), String("journal")).len() == 1 and journal_files(rescue.copy(), String(LOG_PREFIX)).len() == 1, "{what}: the journals kept")
+    check(is_dir("{rescue}/{RECOVERING}"), "{what}: what it replaced kept")
+    for p in given.block {
+        remove_dir_all(p.copy())!
+    }
+    _ = recover_healthy(case.copy(), true, "2026-12-14_13-00-01", "{what}, then well")
+    same_as(case.copy(), want, "{what}, then well")
+    remove_dir_all(case)!
+}
+
+// Failures once recovery's changed things: a store that drops what it's handed, which only the
+// read-back finds; a flush that fails after the writes; a close that fails, the instance's last
+// flush; and a journal that can't be moved once all's applied.
+fn failing_late(dir: String, want: Recovered) {
+    var case = "{dir}/dropped"
+    cut_world(case.copy())
+    var stores = stores_for(case.copy(), true)
+    stores.drops = true
+    retried_part_way(case, stores, ["doesn't read back from its store as it was written"], want, "a store that drops its saves")
+    // The 1st and 2nd flushes open the region and entity stores, and the 3rd is the first after
+    // the writes.
+    case = "{dir}/unflushed"
+    cut_world(case.copy())
+    stores = stores_for(case.copy(), true)
+    stores.flush_fail_at = 3
+    retried_part_way(case, stores, ["can't flush", "the provider's disk is full"], want, "a flush that fails after the writes")
+    // The 5th, with nothing else holding the instance, is its last, as the entity store closes.
+    case = "{dir}/unclosed"
+    cut_world(case.copy())
+    stores = stores_for(case.copy(), true)
+    stores.lone = true
+    stores.flush_fail_at = 5
+    retried_part_way(case, stores, ["can't be closed", "the provider's disk is full"], want, "a close that fails")
+    // The journals are moved at the last changes but two: the rename of `recovering`, then the
+    // pruning of what's applied.
+    case = "{dir}/unmoved"
+    cut_world(case.copy())
+    stores = stores_for(case.copy(), true)
+    stores.block_at = want.steps - 3
+    for prefix in ["journal", LOG_PREFIX] {
+        for (_, file) in journal_files("{case}/rescue", String(prefix)) {
+            stores.block.push("{case}/rescue/{RECOVERING}/{path.file_name(file.copy()) ?? String(prefix)}")
+        }
+    }
+    retried_part_way(case, stores, ["can't be moved to"], want, "a journal that can't be moved")
+}
+
+// A start that began applying the journal and didn't finish, as a store failed its 2nd write;
+// then a start that can't apply it, its journal unreadable or the level renamed: it's not set
+// aside, nothing's changed or moved, and the server doesn't start, as the world is part way to
+// the journal's; then the start after, with that put right, reaches the same bytes as `want`.
+fn refused_part_way(dir: String, want: Recovered) {
+    for unreadable in [true, false] {
+        let what = if unreadable { "a journal unreadable after a half-applied start" } else { "a level renamed after a half-applied start" }
+        let case = "{dir}/half-{if unreadable { "unreadable" } else { "renamed" }}"
+        cut_world(case.copy())
+        var stores = stores_for(case.copy(), true)
+        stores.fail_at = 2
+        var lines = List<Entry>()
+        let first = recover_case(case.copy(), mut stores, "2026-12-14_14-00-00", mut lines)
+        stores.let_go()
+        let Recovery.Retry(_) = first else panic("cal_1876: {what}: the first start: {lines}")
+        check(read("{case}/world/level.dat")! == level(10), "{what}: the first start wrote level.dat")
+        let rescue = "{case}/rescue"
+        let journal = journal_files(rescue.copy(), String("journal"))[0].1.copy()
+        let journal_bytes = read(journal.copy())!
+        if unreadable {
+            remove_file(journal.copy())!
+            make_dir_all(journal.copy())!
+        }
+        let world = tree("{case}/world")
+        let store = tree("{case}/store")
+        let kept = tree(rescue.copy())
+        var again = stores_for(case.copy(), true)
+        lines = List<Entry>()
+        let r = recover_through(rescue.copy(), "{case}/world", String(if unreadable { "world" } else { "elsewhere" }), String("2026-12-14_14-00-01"), none, Locale.En, mut again, mut lines)
+        again.let_go()
+        let Recovery.Retry(why) = r else panic("cal_1876: {what}: not retried: {lines}")
+        check(why.contains(if unreadable { "can't be read" } else { "not elsewhere's" }), "{what}: why: {why}")
+        check(lines.len() > 0 and lines[lines.len() - 1].message.contains("didn't finish"), "{what}: the line: {lines}")
+        same_tree(tree("{case}/world"), world, "{what}: the world")
+        same_tree(tree("{case}/store"), store, "{what}: the store")
+        same_tree(tree(rescue.copy()), kept, "{what}: the rescue folder")
+        check(is_dir("{rescue}/{RECOVERING}"), "{what}: what it replaced kept")
+        if unreadable {
+            check(is_dir(journal.copy()), "{what}: the journal left where it was")
+            remove_dir_all(journal.copy())!
+            write(journal, journal_bytes)!
+        }
+        _ = recover_healthy(case.copy(), true, "2026-12-14_14-00-02", "{what}, then put right")
+        same_as(case.copy(), want, "{what}, then put right")
+        remove_dir_all(case)!
+    }
+}
+
+// A copy's `.part` a cut-off attempt left, longer than the copy: the copy kept is still the one
+// the file held, cut to its length.
+fn stale_part(dir: String, want: Recovered) {
+    let case = "{dir}/stale-part"
+    cut_world(case.copy())
+    let replaced = "{case}/rescue/{RECOVERING}/replaced"
+    make_dir_all(replaced.copy())!
+    var longer = level(0)
+    for _ in 0..64 {
+        longer.push(0xEEu8)
+    }
+    write("{replaced}/level.dat.part", longer)!
+    _ = recover_healthy(case.copy(), true, "2026-12-14_15-00-00", String("a stale part"))
+    same_as(case.copy(), want, String("a stale part"))
     remove_dir_all(case)!
 }
 
@@ -632,7 +837,10 @@ pub fn main() {
     let want = recovered_whole(dir.copy())
     recovery_cut_off(dir.copy(), want)
     failing_store(dir.copy(), want)
-    store_wont_open(dir.copy(), want)
+    unopened_stores(dir.copy(), want)
+    failing_late(dir.copy(), want)
+    refused_part_way(dir.copy(), want)
+    stale_part(dir.copy(), want)
     remove_dir_all(dir)!
     println("ok")
 }
