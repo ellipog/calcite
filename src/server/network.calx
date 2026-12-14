@@ -64,7 +64,8 @@ import std.plugin.{Stop}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, MOVE_CAUSE_WALK}
 import plugin.loader.{EventOutcome}
 import plugin.host.{InventoryChange, PLAYER_SLOTS, PlayerItems, player_slot_id}
-import plugin.host.{MobCall, MobView, mob_handle}
+import plugin.host.{MobBlocks, MobCall, MobView, mob_handle}
+import plugin.abi_v1.{BlockBox}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
 import plugin.services.{mix as seed_mix}
@@ -320,7 +321,7 @@ import world.path_finder.{Node as PathNode}
 import world.pos.{BlockPos, ChunkPos}
 import world.entity_facts.{CREATURE, MONSTER, PEACEFUL, SUMMON, living_types, types as type_facts}
 import world.environment.{Environment, creaking_active, cloud_alpha, cloud_height, Reading as AttributeReading, Value as AttributeValue, find as find_attribute, can_pillager_patrol_spawn, can_start_raid, eyeblossom_open, snow_golem_melts, baby_villager_activity, bed_rule, bees_stay_in_hive, fast_lava, increased_fire_burnout, monsters_burn, moon_phase, nether_portal_spawns_piglin, piglins_zombify, respawn_anchor_works, sun_angle, straw_bed_rule, surface_slime_spawn_chance, turtle_egg_hatch_chance, cat_waking_up_gift_chance, villager_activity, water_evaporates}
-import world.natural.{Natural, spawn_creaking, MobMaker, MobSettings, SpawnPlace, SpawnPlayerIndex, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in}
+import world.natural.{Natural, spawn_creaking, MobMaker, MobSettings, SpawnPlace, SpawnPlayerIndex, cats_spawn_in, SpawnState, spawn_box, spawn_box_free, spawner_mob_ok, spawner_rules, custom_spawn_ok, reinforce, summon_golem, summon_warden, spawn_for_chunk, spawn_for_chunk_span, spawn_patrol, spawn_phantoms, monster_spawn_rules, spawn_position_ok, spawn_for_generation, spawning_categories, spawns_in, category_mask, filter_categories_by_mask}
 import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
@@ -342,7 +343,66 @@ import world.stats.{PlayerStats, stat_ids}
 
 extern "C" fn cx_alloc_idle()
 
-const ALLOC_IDLE_TICKS: u32 = 60
+/// Quiet ticks with no active players and no pending async IO before the main thread runs
+/// `cx_alloc_idle()` (CAL-1575, CAL-1766).
+pub const ALLOC_IDLE_TICKS: u32 = 60
+
+/// Quiet-tick gate for main-thread `cx_alloc_idle()` trimming (CAL-1575, CAL-1766).
+/// Defers trimming while any player is joining or online, or while async IO/sending is in flight,
+/// and fires once after `ALLOC_IDLE_TICKS` truly idle ticks.
+pub struct AllocTrimGate {
+    dirty: bool = true
+    quiet_ticks: u32 = 0
+}
+
+impl AllocTrimGate {
+    pub fn new() -> AllocTrimGate {
+        return AllocTrimGate()
+    }
+
+    pub fn note_activity(mut self) {
+        self.dirty = true
+        self.quiet_ticks = 0
+    }
+
+    pub fn step(mut self, replaying: bool, busy: bool, active_players: bool) -> bool {
+        if replaying {
+            return false
+        }
+        if busy or active_players {
+            self.dirty = true
+            self.quiet_ticks = 0
+            return false
+        }
+        if not self.dirty {
+            return false
+        }
+        self.quiet_ticks += 1
+        if self.quiet_ticks >= ALLOC_IDLE_TICKS {
+            self.dirty = false
+            self.quiet_ticks = 0
+            return true
+        }
+        return false
+    }
+
+    pub fn try_trim_now(mut self, replaying: bool, busy: bool, active_players: bool) -> bool {
+        if replaying {
+            return false
+        }
+        if busy or active_players {
+            self.dirty = true
+            self.quiet_ticks = 0
+            return false
+        }
+        if not self.dirty {
+            return false
+        }
+        self.dirty = false
+        self.quiet_ticks = 0
+        return true
+    }
+}
 
 // A player on their way to another dimension: their entity, the dimension, by its place in the
 // world's, where in it they're going, and the source who sent them, if it's not they (CAL-69).
@@ -1016,7 +1076,53 @@ fn bind_mob_ai(host: mut PluginHost, frame: MobAiFrame, world: u64) {
     host.bindings.region_world = world
 }
 
+// The level of a world whose `mob_ai` calls read its blocks: its address at its place in the
+// network's list of levels, which the call reads in place, no copy made. It's only in a call's
+// bindings while the call runs on the tick thread, where nothing else runs to change or move the
+// level until it returns, however it returns (CAL-1832). It only reads: should `sense` calls ever
+// run on several threads at once, as their ABI doc allows, nothing may write the level meanwhile.
+struct LentLevel {
+    at: u64
+}
+
+impl LentLevel {
+    // The level `d` of `levels`, for the calls made before `levels` next changes.
+    fn of(levels: List<Level>, d: usize) -> LentLevel {
+        return LentLevel { at: unsafe { u64(levels.as_ptr().add(d).addr()) } }
+    }
+}
+
+impl MobBlocks for LentLevel {
+    fn state(self, x: i32, y: i32, z: i32) -> u32? {
+        let level = unsafe { level_at(self.at) }
+        let state = level.value.read_block(x, y, z)
+        unsafe { _ = level.into_ptr() }
+        return state
+    }
+
+    fn read(self, box: BlockBox, out: mut List<u8>) -> bool {
+        let level = unsafe { level_at(self.at) }
+        let whole = level.value.read_box(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z, mut out)
+        unsafe { _ = level.into_ptr() }
+        return whole
+    }
+
+    fn top(self, kind: i32, x: i32, z: i32) -> i32? {
+        let level = unsafe { level_at(self.at) }
+        let top = level.value.height_at(kind, x, z)
+        unsafe { _ = level.into_ptr() }
+        return top
+    }
+}
+
+// The level at `addr`, borrowed where it is, which the caller hands back with `into_ptr`.
+unsafe fn level_at(addr: u64) -> Box<Level> {
+    let cell: [u64; 1] = [addr]
+    return unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+}
+
 fn unbind_mob_ai(host: mut PluginHost) {
+    host.bindings.blocks = none
     host.bindings.mob = none
     host.bindings.region = 0
     host.bindings.region_world = 0
@@ -3912,8 +4018,8 @@ pub struct Network {
     tick_time_subscribers: List<usize> = List<usize>()
     last_tick_start: u64? = none
     last_tick_took: u64 = 0
-    alloc_dirty: bool = true
-    alloc_quiet_ticks: u32 = 0
+    alloc_trim: AllocTrimGate = AllocTrimGate()
+    alloc_trims: u32 = 0
     // With `rig-gate`, when the next tick began to wait for the players' acks, on the caller's
     // clock, and what the loop's to log of the last wait (CAL-539).
     gate_since: u64? = none
@@ -4555,6 +4661,8 @@ pub struct Network {
     force_unhoisted_spawning: bool = false
     record_spawn_state_for_test: bool = false
     saved_spawn_state_for_test: SpawnState? = none
+    saved_spawn_chunks_attempted_for_test: usize = 0
+    saved_spawn_chunks_total_for_test: usize = 0
     // Whether the levels' randoms are taped, `tape_levels`, those made after it too.
     taping_levels: bool = false
     // The vaults whose shared data a key changed, by their level and place, sent with their next
@@ -9231,8 +9339,18 @@ impl Network {
     }
 
     fn note_alloc_activity(mut self) {
-        self.alloc_dirty = true
-        self.alloc_quiet_ticks = 0
+        self.alloc_trim.note_activity()
+    }
+
+    fn has_active_players(self) -> bool {
+        for slot in 0..self.connections.len() {
+            if let c = self.connections[slot] {
+                if c.phase == Phase.Login or c.phase == Phase.Configuration or c.phase == Phase.Play {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     fn alloc_busy(self) -> bool {
@@ -9248,23 +9366,22 @@ impl Network {
     }
 
     fn maybe_trim_alloc(mut self) {
-        if self.link.replaying() {
-            return
-        }
-        if self.alloc_busy() {
-            self.alloc_dirty = true
-            self.alloc_quiet_ticks = 0
-            return
-        }
-        if not self.alloc_dirty {
-            return
-        }
-        self.alloc_quiet_ticks += 1
-        if self.alloc_quiet_ticks >= ALLOC_IDLE_TICKS {
+        if self.alloc_trim.step(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
             unsafe { cx_alloc_idle() }
-            self.alloc_dirty = false
-            self.alloc_quiet_ticks = 0
+            self.alloc_trims += 1
         }
+    }
+
+    fn trim_alloc_now(mut self) {
+        if self.alloc_trim.try_trim_now(self.link.replaying(), self.alloc_busy(), self.has_active_players()) {
+            unsafe { cx_alloc_idle() }
+            self.alloc_trims += 1
+        }
+    }
+
+    /// How many main-thread idle allocator trims have run.
+    pub fn alloc_trim_count(self) -> u32 {
+        return self.alloc_trims
     }
 
     // Waits for the saver to write what it's been handed, so a player's data is read once their
@@ -11061,9 +11178,9 @@ impl Network {
             self.autosave()
             // Use `cx_alloc_idle()` (`trim_all(0)`) instead of `std.memory.trim()` (`trim_all(1)`)
             // because `autosave()` just dispatched async saves and worker threads are still running
-            // (CLX-607, CAL-1508).
-            unsafe { cx_alloc_idle() }
-            self.note_alloc_activity()
+            // (CLX-607, CAL-1508). Route through `trim_alloc_now()` so connecting players, replay,
+            // and pending async IO defer the trim until quiet (CAL-1766).
+            self.trim_alloc_now()
         }
         return true
     }
@@ -16104,8 +16221,68 @@ impl Network {
         let speed = self.world.random_tick_speed
         let keep_ticking = ready and speed > 0
         let ticking = self.levels[d].block_ticking_chunks_shared()
+        var active_spawning = spawning.copy()
+        var active_masks = masks.copy()
+        var active_mask_bits = List<u32>()
+        var active_mask = 0u32
+        var eligible = List<bool>()
+        var eligible_count: usize = 0
         var extra = List<ChunkPos>()
-        if not spawning.is_empty() and ready {
+        if not self.force_unhoisted_spawning {
+            if not active_spawning.is_empty() and ready {
+                if let st = self.spawn_state {
+                    let local_mask = st.local_eligible_mask()
+                    active_spawning = filter_categories_by_mask(active_spawning, local_mask)
+                    if not active_masks.is_empty() {
+                        var filtered_masks = List<List<i32>>()
+                        filtered_masks.reserve(active_masks.len())
+                        active_mask_bits.reserve(active_masks.len())
+                        for m in active_masks {
+                            let fm = filter_categories_by_mask(m, local_mask)
+                            let bits = category_mask(fm)
+                            active_mask = active_mask | bits
+                            active_mask_bits.push(bits)
+                            filtered_masks.push(fm)
+                        }
+                        active_masks = filtered_masks
+                    } else {
+                        active_mask = category_mask(active_spawning)
+                    }
+                }
+            }
+            if active_mask != 0u32 and ready {
+                let b = self.world.dims[d].border
+                let min_x = b.min_x()
+                let max_x = b.max_x()
+                let min_z = b.min_z()
+                let max_z = b.max_z()
+                eligible.reserve(chunks.len())
+                for pos in chunks {
+                    if self.levels[d].entities_tick(pos.x, pos.z) {
+                        if not keep_ticking or not self.levels[d].in_entity_ticking_range(pos) {
+                            extra.push(pos)
+                        }
+                        let x0 = f64(pos.x * 16)
+                        let x1 = f64(pos.x * 16 + 15)
+                        let z0 = f64(pos.z * 16)
+                        let z1 = f64(pos.z * 16 + 15)
+                        let inside = x0 >= min_x and x0 < max_x and x1 >= min_x and x1 < max_x and z0 >= min_z and z0 < max_z and z1 >= min_z and z1 < max_z
+                        eligible.push(inside)
+                        if inside {
+                            eligible_count += 1
+                        }
+                    } else {
+                        eligible.push(false)
+                    }
+                }
+                if eligible_count > 0usize {
+                    place = some(self.spawn_place(d, players.copy(), spawning))
+                    self.making = some(self.level_making(d))
+                } else {
+                    extra.clear()
+                }
+            }
+        } else if not spawning.is_empty() and ready {
             for pos in chunks {
                 if self.levels[d].entities_tick(pos.x, pos.z) {
                     if not keep_ticking or not self.levels[d].in_entity_ticking_range(pos) {
@@ -16119,6 +16296,10 @@ impl Network {
         self.levels[d].keep_tick_light(keep_ticking, extra)
         let p_sp_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
         let can_thunder = self.world.dims[d].weathered and self.world.dims[d].weather.raining() and self.world.dims[d].weather.thundering()
+        if self.record_spawn_state_for_test {
+            self.saved_spawn_chunks_attempted_for_test = 0
+            self.saved_spawn_chunks_total_for_test = chunks.len()
+        }
         var ran_hoisted = false
         if not self.force_unhoisted_spawning {
             if let p = place {
@@ -16130,7 +16311,8 @@ impl Network {
                     let (n0, r0) = self.lend_spawning_state(d, mut maker)
                     var natural = n0
                     var random = r0
-                    for pos in chunks {
+                    for i in 0..chunks.len() {
+                        let pos = chunks[i]
                         let c0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
                         self.levels[d].inhabit(pos)
                         if can_thunder and self.levels[d].entity_ticking(pos) {
@@ -16143,45 +16325,71 @@ impl Network {
                                 random = r2
                             }
                         }
-                        var has_cats = false
-                        var mk_idx = 0usize
-                        if masks.is_empty() {
-                            has_cats = not spawning.is_empty()
-                        } else {
-                            let actor = self.regions.entity_owners.of(d, pos.x, pos.z)
-                            if let es = maker.entities {
-                                mk_idx = es.regions!.value.slot(actor)
-                            }
-                            has_cats = not masks[mk_idx].is_empty()
-                        }
-                        if has_cats and spawns_in(p, self.levels[d], pos.x, pos.z) {
-                            self.levels[d].cache_chunk_for_reads(pos.pack())
-                            var thrown: String? = none
-                            if masks.is_empty() {
-                                match spawn_for_chunk(natural, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, spawning, mut random) {
-                                    ok => {},
-                                    err(e) => thrown = some("{e.exception}: {e.message}"),
-                                }
+                        if active_mask != 0u32 and eligible[i] {
+                            var cats_bits = 0u32
+                            var mk_idx = 0usize
+                            if active_masks.is_empty() {
+                                cats_bits = active_mask
                             } else {
-                                match spawn_for_chunk(natural, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, masks[mk_idx], mut random) {
-                                    ok => {},
-                                    err(e) => thrown = some("{e.exception}: {e.message}"),
+                                let actor = self.regions.entity_owners.of(d, pos.x, pos.z)
+                                if let es = maker.entities {
+                                    mk_idx = es.regions!.value.slot(actor)
                                 }
+                                cats_bits = active_mask_bits[mk_idx]
                             }
-                            if let e = thrown {
-                                self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
-                            }
-                            if not maker.made.is_empty() or not maker.boarded.is_empty() or not maker.events.is_empty() {
-                                self.return_spawning_state(d, mut maker, natural, random)
-                                let made = maker.made
-                                maker.made = List<Mob>()
-                                self.seat_boarded(d, mut maker)
-                                for m in made {
-                                    self.add_mob(d, m.copy())
+                            if cats_bits != 0u32 {
+                                let (start, end) = state.local_span_for_chunk(mut self.levels[d], pos.x, pos.z)
+                                let chunk_local = state.local_eligible_mask_for_span(start, end)
+                                if (cats_bits & chunk_local) != 0u32 {
+                                    if self.record_spawn_state_for_test {
+                                        self.saved_spawn_chunks_attempted_for_test += 1
+                                    }
+                                    self.levels[d].cache_chunk_for_reads(pos.pack())
+                                    var thrown: String? = none
+                                    if active_masks.is_empty() {
+                                        match spawn_for_chunk_span(natural, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, start, end, active_spawning, chunk_local, mut random) {
+                                            ok => {},
+                                            err(e) => thrown = some("{e.exception}: {e.message}"),
+                                        }
+                                    } else {
+                                        match spawn_for_chunk_span(natural, self.world.mobs[d], p, mut self.levels[d], mut maker, mut state, pos.x, pos.z, start, end, active_masks[mk_idx], chunk_local, mut random) {
+                                            ok => {},
+                                            err(e) => thrown = some("{e.exception}: {e.message}"),
+                                        }
+                                    }
+                                    if let e = thrown {
+                                        self.logs.push(Entry.error("Natural spawning in {pos.x}, {pos.z} threw {e}"))
+                                    }
+                                    let now_mask = state.local_eligible_mask()
+                                    if (active_mask & now_mask) != active_mask {
+                                        if active_masks.is_empty() {
+                                            active_spawning = filter_categories_by_mask(active_spawning, now_mask)
+                                            active_mask = active_mask & now_mask
+                                        } else {
+                                            active_mask = 0u32
+                                            for k in 0..active_masks.len() {
+                                                let bits = active_mask_bits[k] & now_mask
+                                                if bits != active_mask_bits[k] {
+                                                    active_masks[k] = filter_categories_by_mask(active_masks[k], now_mask)
+                                                    active_mask_bits[k] = bits
+                                                }
+                                                active_mask = active_mask | bits
+                                            }
+                                        }
+                                    }
+                                    if not maker.made.is_empty() or not maker.boarded.is_empty() or not maker.events.is_empty() {
+                                        self.return_spawning_state(d, mut maker, natural, random)
+                                        let made = maker.made
+                                        maker.made = List<Mob>()
+                                        self.seat_boarded(d, mut maker)
+                                        for m in made {
+                                            self.add_mob(d, m.copy())
+                                        }
+                                        let (n2, r2) = self.lend_spawning_state(d, mut maker)
+                                        natural = n2
+                                        random = r2
+                                    }
                                 }
-                                let (n2, r2) = self.lend_spawning_state(d, mut maker)
-                                natural = n2
-                                random = r2
                             }
                         }
                         if self.profiler.active {
@@ -16882,6 +17090,10 @@ impl Network {
 
     pub fn last_spawn_state_for_test(self) -> SpawnState? {
         return self.saved_spawn_state_for_test.copy()
+    }
+
+    pub fn last_spawn_chunks_attempted_for_test(self) -> (usize, usize) {
+        return (self.saved_spawn_chunks_attempted_for_test, self.saved_spawn_chunks_total_for_test)
     }
 
     pub fn tick_chunks_for_test(mut self, d: usize) {
@@ -20478,8 +20690,10 @@ impl Network {
         var clocks = List<(i64, u8)>()
         let seed = u64.wrap(self.world.seed)
         let time = self.world.game_time
+        let lent = LentLevel.of(self.levels, d)
         if let dr = mut self.driver {
             bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
+            dr.host.bindings.blocks = some(lent)
             for k in 0..sensing.len() {
                 let at = sensing[k]
                 let (i, claim) = frame.claims[sights[at].species]
@@ -20540,8 +20754,10 @@ impl Network {
                     let seed = u64.wrap(self.world.seed)
                     let time = self.world.game_time
                     var clock = Clocked()
+                    let lent = LentLevel.of(self.levels, d)
                     if let dr = mut self.driver {
                         bind_mob_ai(mut dr.host, frame, AbiHandle.make(HANDLE_WORLD, u32.wrap(d), 1).raw)
+                        dr.host.bindings.blocks = some(lent)
                         dr.host.bindings.region = if let o = frame.owners { o.value.of(d, cx, cz) } else { GLOBAL }
                         dr.host.bindings.mob = some(MobCall { entity: live.entity, acting: true, live: live, owned: s.owned, strikes: s.strikes, seed: seed_mix(seed, "{dr.host.plugins[i].manifest.id}\0mob {id} {time} {PROVIDER_MOB_AI_OP_ACT}"), mobs: frame.mobs.copy(), index: frame.index.copy() })
                         _ = dr.host.take_clock(i)
