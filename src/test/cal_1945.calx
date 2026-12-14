@@ -14,18 +14,26 @@
 /// - `left_behind`: what the saver's journal says it leaves: nothing after a prune, a file before
 ///   that can't be removed, the file before where the new one can't be started, and why not
 ///   where its folder can't be listed.
+/// - `repeats`: the log holds E1 at 60, a full save asks it to write a repeat of a record of 80
+///   or before again while its prune waits, the saver snapshots E1 changed at 150, and E1 changed
+///   back unloads at 160: the log writes it again, so a crash brings E1 back as the world has it,
+///   where leaving the repeat out brings back the saver's snapshot.
+/// - `removed_at_a_stop`: a clean stop's removal of every journal keeps the entity logs where a
+///   file of the saver's stays, or the folder can't be listed, with a warning, and removes them
+///   all where none stays.
 ///
 /// Every state is checked and each failure listed.
 module test.cal_1945
 
 import nbt.tag.{Tag}
 import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale}
 import server.log.{Entry}
-import std.fs.{list, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.fs.{is_dir, list, make_dir_all, read, remove_dir_all, temp_dir, write}
 import std.path.{file_name}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, recover, spatial_key}
+import storage.rescue.{Journal, JournalSetup, Recovery, journal_files, recover, remove_journals, spatial_key}
 import storage.store.{RecordKind, RecordStore, StoreId}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
@@ -289,6 +297,98 @@ fn left_behind(dir: String, failures: mut List<String>) {
     saver.close()
 }
 
+// E1 as a crash brings it back after it changed and changed back over a full save whose prune
+// waits, the log told to write a repeat of a record of `AT` or before again with `repeat`.
+fn after_a_repeat(case: String, repeat: bool) -> String {
+    make_dir_all("{case}/world")!
+    write("{case}/world/level.dat", level(0))!
+    var lines = List<Entry>()
+    var saver = Journal.open(saver_setup("{case}/rescue"), "{case}/world", mut lines)
+    var log = Journal.open(log_setup("{case}/rescue"), String(), mut lines)
+    // E1 written at 60, as it unloaded.
+    thread_writes(case.copy(), mut log, 60, [(E1, "same")], mut lines)
+    // The full save at 100, whose saver's prune of 80 and before hasn't said yet: the log keeps
+    // its records, and, with `repeat`, writes a repeat of one of them again.
+    if repeat {
+        log.repeat_through(AT)
+    }
+    // E1 loaded again and changed, the saver snapshotting it at 150; then changed back to the
+    // same bytes and unloaded at 160.
+    saver.add(150, [(key(E1), 150u64, entities(E1, "changed"))], mut lines)
+    thread_writes(case.copy(), mut log, 160, [(E1, "same")], mut lines)
+    assert(lines.is_empty(), "cal_1945: repeats: the journals written: {lines}")
+    saver.close()
+    log.close()
+    let r = recover("{case}/rescue", "{case}/world", String("world"), String("2026-12-14_16-00-00"), none, mut lines)
+    return match r {
+        Recovery.Done(_) | Recovery.Matched | Recovery.Nothing => name_in(case, E1),
+        Recovery.Refused(why) => "refused: {why}",
+        Recovery.Retry(why) => "retry: {why}",
+    }
+}
+
+fn repeats(dir: String, failures: mut List<String>) {
+    let with = after_a_repeat("{dir}/repeat", true)
+    if with != "same" {
+        failures.push("repeats: with the log writing a repeat again, a crash brings E1 back as {with}, not same, as the world has it")
+    }
+    let without = after_a_repeat("{dir}/no-repeat", false)
+    if without != "changed" {
+        failures.push("repeats: with the repeat left out, a crash brings E1 back as {without}, not the saver's snapshot, changed: the case doesn't show what the repeat's for")
+    }
+}
+
+// A rescue folder at `folder` with a saver's journal and an entity log, `fault` added, then every
+// journal removed as a clean stop removes them: whether the log's still there, and whether a
+// warning says why.
+fn stop_removes(folder: String, fault: Fault) -> (bool, bool) {
+    var lines = List<Entry>()
+    var saver = Journal.open(saver_setup(folder.copy()), String(), mut lines)
+    var log = Journal.open(log_setup(folder.copy()), String(), mut lines)
+    saver.add(50, [(key(E1), 50u64, entities(E1, "saver-50"))], mut lines)
+    log.add(60, [(key(E1), 60u64, entities(E1, "log-60"))], mut lines)
+    saver.close()
+    log.close()
+    match fault {
+        Fault.None => {},
+        // A file of the saver's that can't be removed: a folder by its name.
+        Fault.Stays => make_dir_all("{folder}/journal-0.bin")!,
+        Fault.Blocked => {},
+    }
+    assert(lines.is_empty(), "cal_1945: removed_at_a_stop: the journals written: {lines}")
+    remove_journals(folder.copy(), Locale.En, mut lines)
+    let kept = not journal_files(folder, String(LOG_PREFIX)).is_empty()
+    var warned = false
+    for e in lines {
+        if e.message.contains("is still there") or e.message.contains("Couldn't list") {
+            warned = true
+        }
+    }
+    return (kept, warned)
+}
+
+fn removed_at_a_stop(dir: String, failures: mut List<String>) {
+    let (kept, warned) = stop_removes("{dir}/stop-clean", Fault.None)
+    if kept or warned {
+        failures.push("removed_at_a_stop: with every file removable, the log kept {kept} and a warning {warned}, not removed with none")
+    }
+    let (kept2, warned2) = stop_removes("{dir}/stop-stays", Fault.Stays)
+    if not kept2 or not warned2 {
+        failures.push("removed_at_a_stop: with a saver's file that stays, the log kept {kept2} and a warning {warned2}, not kept with one")
+    }
+    if not is_dir("{dir}/stop-stays/journal-0.bin") {
+        failures.push("removed_at_a_stop: the saver's file that can't be removed is gone")
+    }
+    // A folder that can't be listed: a file where it would be.
+    let folder = "{dir}/stop-file"
+    write(folder.copy(), [1u8])!
+    var lines = List<Entry>()
+    remove_journals(folder, Locale.En, mut lines)
+    if lines.len() != 1 or not lines[0].message.contains("Couldn't list") {
+        failures.push("removed_at_a_stop: with no folder to list, it said {lines}, not one warning")
+    }
+}
+
 pub fn main() {
     let dir = temp_dir()!
     var failures = List<String>()
@@ -296,6 +396,8 @@ pub fn main() {
     each_step(dir.copy(), f, mut failures)
     log_first(dir.copy(), f, mut failures)
     left_behind(dir.copy(), mut failures)
+    repeats(dir.copy(), mut failures)
+    removed_at_a_stop(dir.copy(), mut failures)
     remove_dir_all(dir)!
     for p in failures {
         eprintln("cal_1945: {p}")

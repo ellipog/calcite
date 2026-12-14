@@ -5655,7 +5655,7 @@ impl Network {
             let every = self.journal_sealed
             self.journal_sealed = 0
             if let setup = self.journal_setup.copy() {
-                remove_journals(setup.folder.copy())
+                remove_journals(setup.folder.copy(), setup.locale, mut self.logs)
                 self.open_journal(setup, every)
             }
         }
@@ -9126,11 +9126,12 @@ impl Network {
             }
             if all {
                 // The saver's journal first, the entity threads' logs only once it says no file
-                // of it holds what it let go of (CAL-1945, D2322). An entity chunk's last write in
-                // a log at `at` or before is never older than the saver's last snapshot of it
-                // then, as the entity thread wrote it at a full save or as it unloaded, after any
-                // snapshot of it: with the saver's let go first, a crash between them leaves no
-                // older record whose newer one is gone.
+                // of it holds what it let go of (CAL-1945, D2322): a log's write of a chunk can be
+                // newer than the saver's snapshot of it, which a recovery reading the snapshot
+                // without the write would put back. Till then, from here, each log writes a
+                // repeat of a record of `at` or before again, as it would with that record let
+                // go of, so the repeat's tick is never behind a snapshot taken since.
+                self.tell_entity_logs(at, false)
                 if let reply = saving.prune(at) {
                     self.journal_prune_logs = some((at, reply))
                 }
@@ -9156,6 +9157,12 @@ impl Network {
             some(false) => return,
             some(true) => {},
         }
+        self.tell_entity_logs(at, true)
+    }
+
+    // Each entity thread's log told to let go of its records of `at` and before, with `prune`, or
+    // else to write a repeat of one of them again (CAL-1945).
+    fn tell_entity_logs(mut self, at: u64, prune: bool) {
         for d in 0..self.entities.len() {
             if self.entities[d] == none {
                 continue
@@ -9163,7 +9170,11 @@ impl Network {
             var es = self.take_entities(d)
             if let j = es.jobs.take() {
                 var jobs = j
-                jobs.prune(at)
+                if prune {
+                    jobs.prune(at)
+                } else {
+                    jobs.repeat_through(at)
+                }
                 es.jobs = some(jobs)
             }
             self.put_entities(d, es)
@@ -9177,6 +9188,37 @@ impl Network {
             return some(at)
         }
         return none
+    }
+
+    /// The tick of the full save whose writes the chunk and entity threads were asked to say
+    /// they've done, and how many haven't said yet, those that have let go of: for tests
+    /// (CAL-1945). None where none were asked since the last full save took their answers.
+    pub fn journal_probes_left(mut self) -> (u64, usize)? {
+        let held = self.journal_probes.take() else return none
+        let (at, probes) = held
+        var left = List<Receiver<bool>>()
+        var all = probes
+        while let p = all.pop() {
+            var r = p
+            if r.next() == none {
+                left.push(r)
+            }
+        }
+        let n = left.len()
+        self.journal_probes = some((at, left))
+        return some((at, n))
+    }
+
+    /// The saver holds what it's handed from here till it's let go with `false`, as it does for a
+    /// hot restart's freeze: for tests (CAL-1945).
+    pub fn hold_saves(mut self, hold: bool) {
+        var saving = self.saving.take() else return
+        if hold {
+            saving.hold()
+        } else {
+            saving.release()
+        }
+        self.saving = some(saving)
     }
 
     /// Once a stopping server has written all it was handed, its rescue journal removed: the world

@@ -89,7 +89,7 @@ import json.tree.{Json, parse_object}
 import nbt.tag.{Accounter, Tag}
 import plugin.storage.{FOLDER as PLUGIN_FOLDER, file_problem as plugin_file_problem}
 import protocol.ids.{DATA_VERSION}
-import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed}
+import server.i18n.{Locale, log_rescue_apply_failed, log_rescue_empty, log_rescue_half_applied, log_rescue_matched, log_rescue_mkdir_failed, log_rescue_none, log_rescue_open_failed, log_rescue_other_level, log_rescue_prune_left, log_rescue_prune_unlisted, log_rescue_recovered, log_rescue_refused, log_rescue_start_failed, log_rescue_unfinished, log_rescue_unread, log_rescue_unreadable, log_rescue_write_failed}
 import server.log.{Entry}
 import std.bytes.{from_hex, hex, put_u16_le, put_u32_le, put_u64_le, u16_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
@@ -2389,6 +2389,9 @@ pub struct Journal {
     // un-pruned set itself exceeds `max_bytes` so `add()` doesn't rewrite the entire journal on
     // every batch.
     compact_at: u64 = 0
+    // The tick whose records and those before `add` writes again where the bytes repeat, as they
+    // would be with those records let go of (CAL-1945).
+    repeat_upto: u64? = none
 }
 
 impl Journal {
@@ -2519,8 +2522,9 @@ impl Journal {
 
     /// Adds `entries`, files and chunks of the world by their keys, ticks and bytes, as one batch
     /// of the tick `tick`, with one write and one sync. A key whose bytes are what the journal last
-    /// has for it is left out. If the journal can't be written, it's removed, so it's never
-    /// replayed with records missing, and started again with the next batch.
+    /// has for it is left out, unless that record is of the tick `repeat_through` was last given
+    /// or before. If the journal can't be written, it's removed, so it's never replayed with
+    /// records missing, and started again with the next batch.
     pub fn add(mut self, tick: u64, entries: List<(String, u64, List<u8>)>, lines: mut List<Entry>) {
         if self.file == none {
             self.start_file(Keep.Nothing, true, mut lines)
@@ -2531,7 +2535,7 @@ impl Journal {
             let len = bytes.len()
             if self.meta.contains(key) {
                 let prev = self.meta[key]
-                if prev.sum == sum and prev.len == len {
+                if prev.sum == sum and prev.len == len and not self.repeats(prev.tick) {
                     continue
                 }
             } else {
@@ -2589,6 +2593,26 @@ impl Journal {
         }
     }
 
+    /// From now on a record of `tick` or before is written again where its key's bytes repeat, not
+    /// left out: as it is once `prune(tick)` lets those records go, though they stay till it does
+    /// (CAL-1945). Another journal may hold a newer record of the key, which a recovery would put
+    /// over the repeat left out.
+    pub fn repeat_through(mut self, tick: u64) {
+        if let r = self.repeat_upto {
+            if r >= tick {
+                return
+            }
+        }
+        self.repeat_upto = some(tick)
+    }
+
+    fn repeats(self, tick: u64) -> bool {
+        if let r = self.repeat_upto {
+            return tick <= r
+        }
+        return false
+    }
+
     /// The files of its prefix in its folder other than the one it writes now, as a new file that
     /// couldn't be started, or one before that couldn't be removed, leaves them: a record a new
     /// file let go of is in no file a recovery reads only where there's none. Why not where the
@@ -2637,10 +2661,26 @@ impl Journal {
 }
 
 /// Every journal in `folder` removed, the entity threads' logs too: a clean stop's, once they've
-/// written all they were handed.
-pub fn remove_journals(folder: String) {
-    for (_, _, file) in all_journals(folder) {
+/// written all they were handed. The logs go only once no file of the saver's is left, as a
+/// recovery reading one without them would put a chunk's entities back to a snapshot older than
+/// their last write (CAL-1945); a warning says why they're kept.
+pub fn remove_journals(folder: String, loc: Locale, lines: mut List<Entry>) {
+    for (_, file) in journal_files(folder.copy(), String(SAVER)) {
         forget(file.copy())
+    }
+    match listed_journals(folder.copy()) {
+        ok(left) => {
+            for (prefix, _, file) in left {
+                if prefix == SAVER {
+                    lines.push(Entry.warn(log_rescue_prune_left(loc, file.copy())))
+                    return
+                }
+            }
+            for (_, _, file) in left {
+                forget(file.copy())
+            }
+        },
+        err(why) => lines.push(Entry.warn(log_rescue_prune_unlisted(loc, folder.copy(), why))),
     }
 }
 
