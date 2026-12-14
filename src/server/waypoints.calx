@@ -73,9 +73,11 @@ pub struct PeerView {
     pub view: i32
 }
 
-/// On-demand lookup of a default-range peer's position and chunk view by dimension and entity ID.
+/// On-demand lookup of a default-range peer's position, chunk view, and current icon metadata by
+/// dimension and entity ID.
 pub interface PeerLookup {
     fn peer(self, dim: usize, id: i32) -> PeerView?
+    fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)?
 }
 
 // A receiver's link to a source: its kind; where the source was last told at, a block, or a
@@ -153,14 +155,16 @@ impl Waypoints {
         return self.non_block_links
     }
 
-    fn src_non_block_count(self, id: i32) -> usize {
+    /// Number of outgoing non-block (`CHUNK` or `AZIMUTH`) links for source `id`.
+    pub fn src_non_block_count(self, id: i32) -> usize {
         if let v = self.src_non_block_at.find(id) {
             return v.len()
         }
         return 0usize
     }
 
-    fn rcv_non_block_count(self, id: i32) -> usize {
+    /// Number of incoming non-block (`CHUNK` or `AZIMUTH`) links for receiver `id`.
+    pub fn rcv_non_block_count(self, id: i32) -> usize {
         if let v = self.rcv_non_block_at.find(id) {
             return v.len()
         }
@@ -475,14 +479,14 @@ impl Waypoints {
         let (bx, by, bz) = block_of_view(me)
         let (cx, cz) = (bx >> 4, bz >> 4)
 
-        // Source-side updates (`id` is the moving source).
+        // Source-side updates (`id` is the moving source), strictly in source-link insertion order
+        // so receiver-side side effects (such as `stat_scores` broadcasts) cannot reorder. Only
+        // contiguous runs with the same shared payload are merged into one `ToldBatch`.
         if exp_rcvs > 0 {
             let skip_blocks = self.src_block_count(id) == 0 or self.source_block.get(id) == some((bx, by, bz))
-            var block_update_rcvs = List<i32>()
-            var block_track_rcvs = List<i32>()
-            var chunk_update_rcvs = List<i32>()
-            var chunk_track_rcvs = List<i32>()
-            var extra = List<ToldBatch>()
+            var cached_block_body: List<u8>? = none
+            var cached_chunk_body: List<u8>? = none
+            var last_tag = 0 // 0 = unique, 1 = block UPDATE, 2 = block TRACK, 3 = chunk UPDATE, 4 = chunk TRACK
             var all_seen = true
 
             if skip_blocks {
@@ -505,7 +509,7 @@ impl Waypoints {
                                 continue
                             },
                         }
-                        self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut block_update_rcvs, mut block_track_rcvs, mut chunk_update_rcvs, mut chunk_track_rcvs, mut extra)
+                        self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut out)
                     }
                 }
             } else {
@@ -546,9 +550,10 @@ impl Waypoints {
                             l.z = bz
                         }
                         if same_icon {
-                            block_update_rcvs.push(rcv_id)
+                            push_shared_block_batch(mut out, rcv_id, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
                         } else {
-                            extra.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: block_body(cur_uuid, cur_style, cur_color, bx, by, bz) })
+                            out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: block_body(cur_uuid, cur_style, cur_color, bx, by, bz) })
+                            last_tag = 0
                         }
                         continue
                     }
@@ -559,7 +564,7 @@ impl Waypoints {
                             continue
                         },
                     }
-                    self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut block_update_rcvs, mut block_track_rcvs, mut chunk_update_rcvs, mut chunk_track_rcvs, mut extra)
+                    self.step_source_link_fast(at, id, me, bx, by, bz, cx, cz, uuid, style, color, rcv_id, rcv, mut cached_block_body, mut cached_chunk_body, mut last_tag, mut out)
                 }
                 if all_seen {
                     if self.src_block_count(id) > 0 {
@@ -570,22 +575,6 @@ impl Waypoints {
                 } else {
                     _ = self.source_block.remove(id)
                 }
-            }
-
-            if not block_update_rcvs.is_empty() {
-                out.push(ToldBatch { receivers: block_update_rcvs, operation: UPDATE, body: block_body(uuid, style, color, bx, by, bz) })
-            }
-            if not block_track_rcvs.is_empty() {
-                out.push(ToldBatch { receivers: block_track_rcvs, operation: TRACK, body: block_body(uuid, style, color, bx, by, bz) })
-            }
-            if not chunk_update_rcvs.is_empty() {
-                out.push(ToldBatch { receivers: chunk_update_rcvs, operation: UPDATE, body: chunk_body(uuid, style, color, cx, cz) })
-            }
-            if not chunk_track_rcvs.is_empty() {
-                out.push(ToldBatch { receivers: chunk_track_rcvs, operation: TRACK, body: chunk_body(uuid, style, color, cx, cz) })
-            }
-            for e in extra {
-                out.push(e.copy())
             }
         }
 
@@ -637,11 +626,10 @@ impl Waypoints {
         color: i32?,
         rcv_id: i32,
         rcv: PeerView,
-        block_update_rcvs: mut List<i32>,
-        block_track_rcvs: mut List<i32>,
-        chunk_update_rcvs: mut List<i32>,
-        chunk_track_rcvs: mut List<i32>,
-        extra: mut List<ToldBatch>,
+        cached_block_body: mut List<u8>?,
+        cached_chunk_body: mut List<u8>?,
+        last_tag: mut i32,
+        out: mut List<ToldBatch>,
     ) {
         let cur = self.links[at].take() else return
         let cur_kind = cur.kind
@@ -654,9 +642,10 @@ impl Waypoints {
                     l.y = by
                     l.z = bz
                     if l.style == style and l.color == color {
-                        block_update_rcvs.push(rcv_id)
+                        push_shared_block_batch(mut out, rcv_id, UPDATE, 1, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
                     } else {
-                        extra.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: block_body(l.uuid, l.style, l.color, bx, by, bz) })
+                        out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: block_body(l.uuid, l.style, l.color, bx, by, bz) })
+                        last_tag = 0
                     }
                 }
                 self.links[at] = some(l)
@@ -670,9 +659,10 @@ impl Waypoints {
                     l.x = cx
                     l.z = cz
                     if l.style == style and l.color == color {
-                        chunk_update_rcvs.push(rcv_id)
+                        push_shared_chunk_batch(mut out, rcv_id, UPDATE, 3, mut last_tag, mut cached_chunk_body, uuid, style, color, cx, cz)
                     } else {
-                        extra.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: chunk_body(l.uuid, l.style, l.color, cx, cz) })
+                        out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: chunk_body(l.uuid, l.style, l.color, cx, cz) })
+                        last_tag = 0
                     }
                 }
                 self.links[at] = some(l)
@@ -684,7 +674,8 @@ impl Waypoints {
                 let angle = azimuth_view(src, rcv)
                 if (angle - l.angle).abs() > 0.008726646f32 {
                     l.angle = angle
-                    extra.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
+                    out.push(ToldBatch { receivers: [rcv_id], operation: UPDATE, body: azimuth_body(l.uuid, l.style, l.color, angle) })
+                    last_tag = 0
                 }
                 self.links[at] = some(l)
                 return
@@ -701,11 +692,12 @@ impl Waypoints {
         }
         self.sync_source_block_after_put(source, not new_non_block, (l.x, l.y, l.z))
         if l.kind == BLOCK {
-            block_track_rcvs.push(rcv_id)
+            push_shared_block_batch(mut out, rcv_id, TRACK, 2, mut last_tag, mut cached_block_body, uuid, style, color, bx, by, bz)
         } else if l.kind == CHUNK {
-            chunk_track_rcvs.push(rcv_id)
+            push_shared_chunk_batch(mut out, rcv_id, TRACK, 4, mut last_tag, mut cached_chunk_body, uuid, style, color, cx, cz)
         } else {
-            extra.push(ToldBatch { receivers: [rcv_id], operation: TRACK, body: azimuth_body(l.uuid, l.style, l.color, l.angle) })
+            out.push(ToldBatch { receivers: [rcv_id], operation: TRACK, body: azimuth_body(l.uuid, l.style, l.color, l.angle) })
+            last_tag = 0
         }
         self.links[at] = some(l)
     }
@@ -757,7 +749,11 @@ impl Waypoints {
                 self.links[at] = some(cur)
                 continue
             }
-            let l = make_link_fast(src_id, src, sbx, sby, sbz, scx, scz, cur.uuid, cur.style, cur.color, receiver, rcv)
+            let (suuid, sstyle, scolor) = match peers.peer_icon(dim, src_id) {
+                some(v) => v,
+                none => (cur.uuid, cur.style.copy(), cur.color),
+            }
+            let l = make_link_fast(src_id, src, sbx, sby, sbz, scx, scz, suuid, sstyle, scolor, receiver, rcv)
             if l.kind == BLOCK {
                 self.remove_non_block(receiver, src_id, at)
                 self.sync_source_block_after_put(src_id, true, (l.x, l.y, l.z))
@@ -1221,6 +1217,36 @@ fn remove_usize_map(m: mut Map<i32, List<usize>>, key: i32, val: usize) {
             m.insert(key, xs)
         }
     }
+}
+
+fn push_shared_block_batch(out: mut List<ToldBatch>, rcv_id: i32, op: i32, tag: i32, last_tag: mut i32, cached: mut List<u8>?, uuid: (i64, i64), style: String, color: i32?, bx: i32, by: i32, bz: i32) {
+    if last_tag == tag and not out.is_empty() {
+        let last = out.len() - 1
+        out[last].receivers.push(rcv_id)
+        return
+    }
+    if cached == none {
+        cached = some(block_body(uuid, style, color, bx, by, bz))
+    }
+    if let body = cached {
+        out.push(ToldBatch { receivers: [rcv_id], operation: op, body: body.copy() })
+    }
+    last_tag = tag
+}
+
+fn push_shared_chunk_batch(out: mut List<ToldBatch>, rcv_id: i32, op: i32, tag: i32, last_tag: mut i32, cached: mut List<u8>?, uuid: (i64, i64), style: String, color: i32?, cx: i32, cz: i32) {
+    if last_tag == tag and not out.is_empty() {
+        let last = out.len() - 1
+        out[last].receivers.push(rcv_id)
+        return
+    }
+    if cached == none {
+        cached = some(chunk_body(uuid, style, color, cx, cz))
+    }
+    if let body = cached {
+        out.push(ToldBatch { receivers: [rcv_id], operation: op, body: body.copy() })
+    }
+    last_tag = tag
 }
 
 fn block_of_view(v: PeerView) -> (i32, i32, i32) {

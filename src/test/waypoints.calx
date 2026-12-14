@@ -82,6 +82,18 @@ impl PeerLookup for TestPeers {
         }
         return none
     }
+
+    fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)? {
+        if dim != 0 {
+            return none
+        }
+        for b in self.beacons {
+            if b.id == id {
+                return some((b.uuid, b.style.copy(), b.color))
+            }
+        }
+        return none
+    }
 }
 
 fn view_of(b: Beacon) -> PeerView {
@@ -98,37 +110,15 @@ fn flatten_batches(batches: List<ToldBatch>) -> List<Told> {
     return out
 }
 
-// Compares two waypoint packet lists per receiver: every receiver must receive the exact same
-// sequence of `(operation, body)` packets in the exact same order, byte for byte.
-fn assert_per_receiver_equal(got: List<Told>, want: List<Told>, what: str) {
+// Compares two waypoint packet lists in exact global dispatch order: every `(receiver, operation,
+// body)` entry must match index-for-index, byte for byte, so receiver-side side effects such as
+// `stat_scores` broadcasts stay in exact vanilla order.
+fn assert_exact_told_equal(got: List<Told>, want: List<Told>, what: str) {
     expect(got.len() == want.len(), "{what}: total packets {got.len()} != {want.len()}")
-    var rcvs = Set<i32>()
-    for t in got {
-        rcvs.insert(t.receiver)
-    }
-    for t in want {
-        rcvs.insert(t.receiver)
-    }
-    for r in rcvs {
-        var g = List<(i32, List<u8>)>()
-        var w = List<(i32, List<u8>)>()
-        for t in got {
-            if t.receiver == r {
-                g.push((t.operation, t.body.copy()))
-            }
-        }
-        for t in want {
-            if t.receiver == r {
-                w.push((t.operation, t.body.copy()))
-            }
-        }
-        expect(g.len() == w.len(), "{what}: receiver {r} count {g.len()} != {w.len()}")
-        for i in 0..g.len() {
-            let (go, gb) = g[i]
-            let (wo, wb) = w[i]
-            expect(go == wo, "{what}: receiver {r} pkt {i} op {go} != {wo}")
-            expect(gb == wb, "{what}: receiver {r} pkt {i} bytes differ (len {gb.len()} vs {wb.len()})")
-        }
+    for i in 0..got.len() {
+        expect(got[i].receiver == want[i].receiver, "{what}: pkt {i} receiver {got[i].receiver} != {want[i].receiver}")
+        expect(got[i].operation == want[i].operation, "{what}: pkt {i} (receiver {got[i].receiver}) op {got[i].operation} != {want[i].operation}")
+        expect(got[i].body == want[i].body, "{what}: pkt {i} (receiver {got[i].receiver}) bytes differ (len {got[i].body.len()} vs {want[i].body.len()})")
     }
 }
 
@@ -209,7 +199,7 @@ fn run_parity_move(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beaco
         expect(done, "{label}: update_moved_fast should succeed for default-range players")
         fast_out = flatten_batches(batches)
     }
-    assert_per_receiver_equal(fast_out, ref_out, label)
+    assert_exact_told_equal(fast_out, ref_out, label)
     expect(fast.non_block_count() == reference.non_block_count(), "{label}: non_block_count {fast.non_block_count()} != {reference.non_block_count()}")
 }
 
@@ -229,7 +219,7 @@ fn run_parity_seek(fast: mut Waypoints, reference: mut Waypoints, bs: List<Beaco
         expect(done, "{label}: update_player_fast should succeed for default-range players")
         fast_out = flatten_batches(batches)
     }
-    assert_per_receiver_equal(fast_out, ref_out, label)
+    assert_exact_told_equal(fast_out, ref_out, label)
     expect(fast.non_block_count() == reference.non_block_count(), "{label}: non_block_count {fast.non_block_count()} != {reference.non_block_count()}")
 }
 
@@ -255,7 +245,7 @@ fn incremental_fast_path_parity_all_transitions() {
         fast.add_player(bs[i].id, sub, true, mut init_f)
         reference.add_player(bs[i].id, sub, true, mut init_r)
     }
-    assert_per_receiver_equal(init_f, init_r, "initial add_player")
+    assert_exact_told_equal(init_f, init_r, "initial add_player")
 
     // 1. Reverse-order BLOCK -> CHUNK transitions: move player 6 out first, then player 2 out,
     // so receiver 1's non-block links are created in descending slot order (6 then 2).
@@ -335,24 +325,25 @@ fn incremental_fast_path_parity_all_transitions() {
     }
     expect(fast.non_block_count() == 0, "all links back to BLOCK: {fast.non_block_count()}")
 
-    // Compaction parity: add 10 more players (some far -> non-block), remove 9 to trigger
-    // `maybe_compact` (>64 link slots with >50% tombstones), then keep running fast paths!
-    for i in 10..20 {
-        let x = if i % 2 == 0 { 400.5 + f64(i) } else { 4.5 + f64(i) }
+    // Compaction parity: add 12 more players (even IDs far -> AZIMUTH, 19 at CHUNK distance,
+    // remaining odd IDs near -> BLOCK), then remove 10..18 (leaving far AZIMUTH player 18 and
+    // CHUNK player 19 alive!) to trigger `maybe_compact` (>64 link slots with >50% tombstones).
+    for i in 10..22 {
+        let x = if i == 19 { 140.5 } else if i % 2 == 0 { 400.5 + f64(i) } else { 4.5 + f64(i) }
         let extra = player(i, x, 0.5, 4)
         bs.push(extra)
         var af = List<Told>()
         var ar = List<Told>()
         fast.add_player(i, bs, true, mut af)
         reference.add_player(i, bs, true, mut ar)
-        assert_per_receiver_equal(af, ar, "add player during compaction test")
+        assert_exact_told_equal(af, ar, "add player during compaction test")
     }
-    for i in 10..19 {
+    for i in 10..18 {
         var rf = List<Told>()
         var rr = List<Told>()
         fast.remove_player(i, mut rf)
         reference.remove_player(i, mut rr)
-        assert_per_receiver_equal(rf, rr, "remove player triggering compaction")
+        assert_exact_told_equal(rf, rr, "remove player triggering compaction")
         var k: usize = 0
         while k < bs.len() {
             if bs[k].id == i {
@@ -362,28 +353,136 @@ fn incremental_fast_path_parity_all_transitions() {
             }
         }
     }
+    // Remove 20 and 21 as well so >50% of slots are tombstoned while 18 (AZIMUTH) and 19 (CHUNK) stay.
+    for rem_id in [20, 21] {
+        var rf = List<Told>()
+        var rr = List<Told>()
+        fast.remove_player(rem_id, mut rf)
+        reference.remove_player(rem_id, mut rr)
+        assert_exact_told_equal(rf, rr, "remove player triggering compaction")
+        var k: usize = 0
+        while k < bs.len() {
+            if bs[k].id == rem_id {
+                _ = bs.remove(k)
+            } else {
+                k += 1
+            }
+        }
+    }
+    expect(fast.non_block_count() > 0, "non-block links must survive compaction: {fast.non_block_count()}")
     expect(fast.non_block_count() == reference.non_block_count(), "non_block_count matches after compaction")
+    expect(fast.src_non_block_count(18) > 0, "far player 18 keeps outgoing non-block index after compaction")
+    expect(fast.src_non_block_count(19) > 0, "chunk player 19 keeps outgoing non-block index after compaction")
+    expect(fast.rcv_non_block_count(1) >= 2, "player 1 keeps incoming non-block index for 18 and 19 after compaction")
 
-    // Move remaining players after compaction (including far player 19 -> AZIMUTH).
+    // Exercise BOTH source-side and receiver-side updates through rebuilt post-compaction indexes:
+    // 1. Source-side step of near player 1 (mixed BLOCK + CHUNK(19) + AZIMUTH(18) outgoing links).
     bs[0].x = bs[0].x + 1.0
     run_parity_move(mut fast, mut reference, bs, 0, "post-compaction step p1")
-    bs[bs.len() - 1].z = 40.5
-    bs[bs.len() - 1].center_z = 2
-    run_parity_move(mut fast, mut reference, bs, bs.len() - 1, "post-compaction azimuth p19")
-    run_parity_seek(mut fast, mut reference, bs, 0, "post-compaction seek p1")
+    // 2. Source-side azimuth move of retained far player 18 (AZIMUTH index rebuilt).
+    let idx18 = bs.len() - 2
+    let idx19 = bs.len() - 1
+    expect(bs[idx18].id == 18 and bs[idx19].id == 19, "retained players are 18 and 19")
+    bs[idx18].z = 40.5
+    bs[idx18].center_z = 2
+    run_parity_move(mut fast, mut reference, bs, idx18, "post-compaction azimuth p18")
+    // 3. Source-side chunk step of retained CHUNK player 19 (CHUNK index rebuilt).
+    bs[idx19].x = 156.5
+    bs[idx19].center_x = 9
+    run_parity_move(mut fast, mut reference, bs, idx19, "post-compaction chunk step p19")
+    // 4. Receiver-side seek bringing player 1 into view of player 19 (rebuilt rcv_non_block_at).
+    bs[0].x = 150.5
+    bs[0].center_x = 9
+    run_parity_seek(mut fast, mut reference, bs, 0, "post-compaction seek p1 -> p19 BLOCK")
+    run_parity_move(mut fast, mut reference, bs, 0, "post-compaction move p1 after seek")
 
     // `break_all` parity.
     var bf = List<Told>()
     var br = List<Told>()
     fast.break_all(mut bf)
     reference.break_all(mut br)
-    assert_per_receiver_equal(bf, br, "break_all parity")
+    assert_exact_told_equal(bf, br, "break_all parity")
     expect(fast.non_block_count() == 0, "non_block_count zero after break_all")
+}
+
+fn receiver_reconnect_picks_up_updated_source_icon() {
+    // Regression test for B1: source 2's icon changes (e.g. cross-dimension `/waypoint modify`)
+    // without re-tracking its existing CHUNK link to receiver 1. When receiver 1 moves into view
+    // and reconnects the broken CHUNK link -> BLOCK, the fast path must send source 2's CURRENT
+    // icon, matching vanilla `make_link`.
+    var fast = Waypoints()
+    var reference = Waypoints()
+    var p1 = player(1, 0.5, 0.5, 4)
+    var p2 = player(2, 140.5, 0.5, 4)
+    var init_f = List<Told>()
+    var init_r = List<Told>()
+    fast.add_player(1, [p1.copy()], true, mut init_f)
+    reference.add_player(1, [p1.copy()], true, mut init_r)
+    fast.add_player(2, [p1.copy(), p2.copy()], true, mut init_f)
+    reference.add_player(2, [p1.copy(), p2.copy()], true, mut init_r)
+    assert_exact_told_equal(init_f, init_r, "b1 initial add")
+    expect(fast.non_block_count() == 2, "1<->2 start as CHUNK")
+
+    // Mutate source 2's icon in place without re-tracking existing links.
+    p2.style = String("minecraft:bowtie")
+    p2.color = some(0x112233)
+
+    // Receiver 1 seeks into view of source 2 -> CHUNK breaks and reconnects as BLOCK with new icon.
+    p1.x = 135.5
+    p1.center_x = 8
+    let bs: List<Beacon> = [p1.copy(), p2.copy()]
+    run_parity_seek(mut fast, mut reference, bs, 0, "b1 receiver seek reconnect fresh icon")
+}
+
+fn source_move_preserves_interleaved_receiver_dispatch_order() {
+    // Regression test for B2: when a source's links in insertion order alternate BLOCK / CHUNK /
+    // BLOCK / AZIMUTH / BLOCK, `update_moved_fast` must dispatch receivers in exact insertion order
+    // (never regrouping non-adjacent BLOCK links ahead of CHUNK/AZIMUTH links), so receiver-side
+    // broadcasts such as `stat_scores` cannot reorder relative to waypoint packets.
+    var fast = Waypoints()
+    var reference = Waypoints()
+    var bs: List<Beacon> = [
+        player(1, 15.5, 0.5, 4), // moving source right on chunk 0/1 boundary
+        player(2, 16.5, 0.5, 4), // receiver 2: BLOCK
+        player(3, 160.5, 0.5, 4), // receiver 3: CHUNK
+        player(4, 18.5, 0.5, 4), // receiver 4: BLOCK
+        player(5, 400.5, 0.5, 4), // receiver 5: AZIMUTH
+        player(6, 20.5, 0.5, 4), // receiver 6: BLOCK
+    ]
+    var init_f = List<Told>()
+    var init_r = List<Told>()
+    for i in 0..bs.len() {
+        var sub = List<Beacon>()
+        for j in 0..(i + 1) {
+            sub.push(bs[j].copy())
+        }
+        fast.add_player(bs[i].id, sub, true, mut init_f)
+        reference.add_player(bs[i].id, sub, true, mut init_r)
+    }
+    assert_exact_told_equal(init_f, init_r, "b2 initial add")
+
+    // Step source 1 by Manhattan 1 across chunk boundary (x: 15.5 -> 16.5):
+    // 2 (BLOCK UPDATE), 3 (CHUNK UPDATE), 4 (BLOCK UPDATE), 6 (BLOCK UPDATE) MUST stay in order
+    // [2, 3, 4, 6], NOT regrouped as [2, 4, 6, 3].
+    bs[0].x = 16.5
+    bs[0].center_x = 1
+    run_parity_move(mut fast, mut reference, bs, 0, "b2 Manhattan-1 chunk-boundary order [2,3,4,6]")
+
+    // Jump source 1 laterally across a chunk boundary (x: 16.5 -> 32.5, z: 0.5 -> 25.5) so ALL
+    // five receivers fire in one move: 2 (BLOCK TRACK), 3 (CHUNK UPDATE), 4 (BLOCK TRACK),
+    // 5 (AZIMUTH UPDATE), 6 (BLOCK TRACK) MUST stay in exact order [2, 3, 4, 5, 6].
+    bs[0].x = 32.5
+    bs[0].z = 25.5
+    bs[0].center_x = 2
+    bs[0].center_z = 1
+    run_parity_move(mut fast, mut reference, bs, 0, "b2 mixed BLOCK/CHUNK/AZIMUTH order [2,3,4,5,6]")
 }
 
 pub fn main() {
     receivers_linked_at_different_blocks()
     fast_paths_survive_unrelated_non_block_links()
+    receiver_reconnect_picks_up_updated_source_icon()
+    source_move_preserves_interleaved_receiver_dispatch_order()
     incremental_fast_path_parity_all_transitions()
     let a = player(1, 0.5, 0.5, 10)
     var b = player(2, 2.5, 0.5, 10)

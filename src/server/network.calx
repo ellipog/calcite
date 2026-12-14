@@ -10617,6 +10617,21 @@ impl PeerLookup for Network {
         }
         return some(PeerView { x: c.player.x, y: c.player.y, z: c.player.z, center_x: c.player.center_x, center_z: c.player.center_z, view: c.player.view })
     }
+
+    fn peer_icon(self, dim: usize, id: i32) -> ((i64, i64), String, i32?)? {
+        let slot = self.slot_of_entity(id) else return none
+        let c = self.connections[slot] else return none
+        if c.player.dim != dim {
+            return none
+        }
+        let (style, given) = icon_of(c)
+        let color = if given != none { given } else { self.waypoint_color(c) }
+        let uuid = match c.profile {
+            some(p) => (p.id.most, p.id.least),
+            none => (0, 0),
+        }
+        return some((uuid, style, color))
+    }
 }
 
 impl WholeTick for Network {
@@ -13440,14 +13455,44 @@ impl Network {
     }
 
     // Sends pre-grouped waypoint batches while `con` is taken out of `self.connections`, encoding
-    // and pre-framing each shared payload once for all of its receivers (CAL-1768, CAL-1774).
+    // and pre-framing each distinct `(operation, body)` payload once while strictly preserving
+    // receiver dispatch order across non-adjacent runs (CAL-1768, CAL-1774).
     fn tell_waypoint_batches(mut self, batches: List<ToldBatch>, con: mut Connection) {
+        if batches.len() <= 1 {
+            for b in batches {
+                if b.receivers.is_empty() {
+                    continue
+                }
+                let packet = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
+                self.send_to_seen_with(b.receivers, packet, mut con)
+            }
+            return
+        }
+        var cache = List<(i32, List<u8>, List<u8>, Fanout)>()
         for b in batches {
             if b.receivers.is_empty() {
                 continue
             }
-            let packet = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
-            self.send_to_seen_with(b.receivers, packet, mut con)
+            var found: usize? = none
+            for i in 0..cache.len() {
+                if cache[i].0 == b.operation and cache[i].1 == b.body {
+                    found = some(i)
+                    break
+                }
+            }
+            if let idx = found {
+                let pkt = cache[idx].2.copy()
+                var fan = cache[idx].3.copy()
+                self.send_to_seen_with_fanout(b.receivers, mut fan, pkt, mut con)
+                cache[idx].3 = fan
+            } else {
+                let pkt = encode_play(ClientboundWaypoint { operation: b.operation, body: b.body.copy() })
+                var fan = self.fanout_of(pkt)
+                self.send_to_seen_with_fanout(b.receivers, mut fan, pkt, mut con)
+                if cache.len() < 8 {
+                    cache.push((b.operation, b.body.copy(), pkt, fan))
+                }
+            }
         }
     }
 
@@ -55421,6 +55466,10 @@ impl Network {
             return
         }
         var fan = self.fanout_of(packet)
+        self.send_to_seen_with_fanout(seen, mut fan, packet, mut con)
+    }
+
+    fn send_to_seen_with_fanout(mut self, seen: List<i32>, fan: mut Fanout, packet: List<u8>, con: mut Connection) {
         let me = con.player.entity_id
         for p in seen {
             if p == me {
