@@ -71,6 +71,7 @@ import plugin.host.{MobBlocks, MobCall, MobView, mob_handle}
 import plugin.abi_v1.{BlockBox}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked}
+import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_SUGGEST, slot_name as plugin_slot_name}
 import plugin.services.{mix as seed_mix}
 import world.entities.{MobSight}
 import plugin.abi_v1.{Abilities as PluginAbilities}
@@ -129,8 +130,8 @@ import server.functions.{Function, FunctionFiles, Unmade, exception_message, ins
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
 import server.log.{Entry, Log, Look}
 import server.pregen.{Choice, MOST_HELD, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
-import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
-import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_monitor_line_in, format_mspt_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
+import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, ServerSnapshot, start_upload}
+import server.profiler_ui.{format_chunks_lines_in, format_entities_lines_in, format_health_lines_in, format_health_plugins_in, format_monitor_line_in, format_mspt_lines_in, format_mspt_plugins_in, format_plugins_lines_in, format_profile_summary_in, format_spikes_lines_in, format_tps_lines_in, format_tps_plugins_in, format_upload_done_in, parse_start_options_in, parse_stop_options_in}
 import server.management.{Job, ToManagement}
 import server.regions.{Contents as RegionContents, GLOBAL, Owners, Regions, WholeTick}
 import server.rpc.{Admin, IpBan, Operator, Run as RpcRun, Setting, UserBan, Value as SettingValue, ip_ban_json, notification, operator_json, player_json, rule_json, run_request, runs_of, runs_text, status_json, text as rpc_text_of, user_ban_json}
@@ -4627,6 +4628,9 @@ pub struct Network {
     profile_uploads: List<(Source, i32?, ProfileUpload, String)> = List<(Source, i32?, ProfileUpload, String)>()
     perf_profile_owned: bool = false
     cli_profile_path: String? = none
+    // What plugins took between the last tick's close and this tick's start, which `tick_took`
+    // keeps apart from the tick's own (CAL-1733).
+    plugin_between: u64 = 0
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
     tracer: Trace? = none
     // The `fetchprofile` lookups waiting on Mojang's services (CAL-363).
@@ -5529,6 +5533,7 @@ impl Network {
         self.cli_profile_path = some(path)
         _ = self.profiler.sample_cpu()
         _ = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, ProfileOptions { limit_ns: 0, share: false, local_only: true, from_cli: true })
+        self.plugins_at_profile_start()
     }
 
     /// Finishes and writes any active CLI `--profile FILE` session, returning the saved path.
@@ -8201,9 +8206,14 @@ impl Network {
             Input.Tick(now) => {
                 let t0 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
                 self.tick(now)
+                // The plugins' tick closes as `tick_took` closes it live (CAL-1733).
+                let t1 = if self.profiler.active { self.profiler.clock_ns() } else { 0 }
+                let took = if t1 >= t0 { t1 - t0 } else { 0 }
+                let (plugin_ns, between, top) = self.close_plugin_tick(took)
                 if self.profiler.active and self.levels_ready {
-                    let t1 = self.profiler.clock_ns()
-                    _ = self.profiler.end_tick(if t1 >= t0 { t1 - t0 } else { 0 })
+                    _ = self.profiler.end_tick_with(took, plugin_ns, between, top)
+                } else {
+                    self.profiler.plugins_outside(plugin_ns + between)
                 }
             },
             Input.Sweep(now) => self.sweep(now),
@@ -10765,6 +10775,7 @@ impl Network {
     /// counts down. Then the levels settle, as vanilla's do while it waits for the next tick
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64) {
+        self.plugin_between = self.plugins_pending()
         if let d = mut self.driver {
             d.host.tick_time(now)
             d.host.new_tick()
@@ -11263,15 +11274,52 @@ impl Network {
         self.tick_rate.end_tick_work(now)
     }
 
+    // What plugins took of the tick that took `took`, and before it began since the tick before
+    // closed, each plugin's tick closed, and, where the profiler keeps a spike or a monitor line
+    // of it, the plugin that took most, which is only looked up then (CAL-1733).
+    fn close_plugin_tick(mut self, took: u64) -> (u64, u64, PluginTop?) {
+        let names = self.profiler.names_plugins(took)
+        var tick = PluginTick()
+        var id = String()
+        if let d = mut self.driver {
+            tick = d.host.close_tick()
+            if names and tick.top != NO_PLUGIN { id = d.host.id_at(tick.top) }
+        }
+        let between = self.plugin_between.min(tick.ns)
+        self.plugin_between = 0
+        if id.is_empty() {
+            return (tick.ns - between, between, none)
+        }
+        return (tick.ns - between, between, some(PluginTop { id: id, ns: tick.top_ns, handler: String(plugin_slot_name(tick.top_slot)), call_ns: tick.top_call_ns }))
+    }
+
+    // What plugins took since the last tick closed (CAL-1733).
+    fn plugins_pending(self) -> u64 {
+        return match self.driver {
+            some(d) => d.host.pending_ns(),
+            none => 0,
+        }
+    }
+
+    // Whether any plugin loaded, disabled or not (CAL-1733).
+    fn has_plugins(self) -> bool {
+        return match self.driver {
+            some(d) => not d.host.plugins.is_empty(),
+            none => false,
+        }
+    }
+
     /// The tick that ran took `took` nanoseconds, kept where it ran on past its autosave, as
     /// `tickServer` tallies it, by its count among the last 100 (CAL-360).
     pub fn tick_took(mut self, took: u64) {
         self.perf_took(took)
         self.last_tick_took = took
+        let (plugin_ns, between, top) = self.close_plugin_tick(took)
         if not self.levels_ready {
+            self.profiler.plugins_outside(plugin_ns + between)
             return
         }
-        if let (alert, skipped) = self.profiler.end_tick(took) {
+        if let (alert, skipped) = self.profiler.end_tick_with(took, plugin_ns, between, top) {
             if let (src, owner) = self.monitor_source {
                 if self.source_alive(src, owner) {
                     let mloc = self.source_locale(src)
@@ -21578,6 +21626,8 @@ impl Network {
         // (CAL-1737) is recorded, and a replay forces it: a host replacing another carries on
         // with its verdicts and its tape.
         var next = host
+        // Its plugins' loads ran before any tick, so they're no tick's (CAL-1733).
+        next.forget_tick()
         if let old = mut self.driver {
             if self.link.recording() {
                 self.link.keep_routes(old.host.take_routes())
@@ -21925,7 +21975,7 @@ impl Network {
             d.host.bindings.region_world = world
             d.host.bindings.region_player = session
             let scope = if call.global { SCOPE_GLOBAL } else { SCOPE_REGION }
-            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, PluginBudget.Tick, CALL_KIND_COMMAND, call.handle, call.input)
+            let out = d.host.call(owner, if suggesting { "command.suggest" } else { "command" }, scope, PluginBudget.Tick, CALL_KIND_COMMAND, call.handle, call.input, slot: if suggesting { SLOT_SUGGEST } else { SLOT_COMMAND })
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] } })
             }
@@ -22108,7 +22158,7 @@ impl Network {
                 if let f = forced {
                     if k < f.len() { dr.host.force_clock(i, some(Clocked { ms: f[k].0, fault: f[k].1 })) }
                 }
-                let out = dr.host.call(i, String("mob_ai.sense"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, mob_ai_input(PROVIDER_MOB_AI_OP_SENSE, snapshot.encode()))
+                let out = dr.host.call(i, String("mob_ai.sense"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, mob_ai_input(PROVIDER_MOB_AI_OP_SENSE, snapshot.encode()), slot: SLOT_MOB_SENSE)
                 let c = dr.host.take_clock(i)
                 clocks.push((c.ms, c.fault))
                 if out.fault == none and out.status != none and out.code() >= 0 {
@@ -22167,7 +22217,7 @@ impl Network {
                         if let f = forced {
                             if not f.is_empty() { dr.host.force_clock(i, some(Clocked { ms: f[0].0, fault: f[0].1 })) }
                         }
-                        let out = dr.host.call(i, String("mob_ai.act"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input)
+                        let out = dr.host.call(i, String("mob_ai.act"), SCOPE_REGION, PluginBudget.Tick, CALL_KIND_PROVIDER, claim, input, slot: SLOT_MOB_ACT)
                         clock = dr.host.take_clock(i)
                         if out.fault == none and out.status != none and out.code() >= 0 { orders = out.effects.orders.copy() }
                         unbind_mob_ai(mut dr.host)
@@ -93598,6 +93648,7 @@ impl Network {
             run.first_tick = self.ticks
             if not self.profiler.active {
                 self.perf_profile_owned = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, ProfileOptions { local_only: true })
+                if self.perf_profile_owned { self.plugins_at_profile_start() }
             }
         }
         run.ticks += 1
@@ -93744,6 +93795,68 @@ impl Network {
         return (dims, ent_counts, be_counts, chunk_e, chunk_be, be_names)
     }
 
+    // Each plugin's row as the screens show it, none without a host (CAL-1733).
+    fn plugin_rows(self) -> List<PluginRow> {
+        return match self.driver {
+            some(d) => d.host.rows(),
+            none => [],
+        }
+    }
+
+    // A profile started: each handler's peak starts again, and each plugin's row is kept for
+    // its end to compare with, beside what plugins took since the last tick closed, which the
+    // next close counts but the rows' difference won't (CAL-1733).
+    fn plugins_at_profile_start(mut self) {
+        if let d = mut self.driver {
+            d.host.reset_peaks()
+        }
+        let rows = self.plugin_rows()
+        let pending = self.plugins_pending()
+        self.profiler.plugins_at_start(rows, pending)
+    }
+
+    // The plugins loaded and disabled, and their summed budget hits, faults, worldgen stages'
+    // included, and heap, for `/health` (CAL-1733).
+    fn plugin_health(self) -> (usize, usize, u64, u64, u64) {
+        let rows = self.plugin_rows()
+        var disabled = 0usize
+        var hits = 0u64
+        var faults = 0u64
+        var heap = 0u64
+        for r in rows {
+            if not r.enabled {
+                disabled += 1
+            }
+            let t = r.total()
+            hits += t.budget_hits + r.stage_hits
+            faults += t.faults + r.stage_faults
+            heap += r.heap
+        }
+        return (rows.len(), disabled, hits, faults, heap)
+    }
+
+    /// The plugins enabled and what they took a tick over the last 100 ticks, for the console's
+    /// bar (CAL-1733).
+    pub fn plugins_shown(self) -> (usize, u64) {
+        return match self.driver {
+            some(d) => {
+                let (all, disabled) = d.host.counts()
+                (all - disabled, self.profiler.plugin_share(100).per_tick())
+            },
+            none => (0, 0),
+        }
+    }
+
+    /// The plugins a full query lists, as `Calcite <version>: <id> <version>; ...`, empty without
+    /// any enabled (CAL-1733).
+    pub fn query_plugins(self) -> String {
+        let tag = if BUILD_TAG.is_empty() { short_commit() } else { String(BUILD_TAG) }
+        return match self.driver {
+            some(d) => d.host.query_list("Calcite {tag}"),
+            none => String(),
+        }
+    }
+
     fn profile_snapshot(self) -> ServerSnapshot {
         let (dims, ent_counts, be_counts, chunk_e, chunk_be, be_names) = self.world_counts(true)
         return ServerSnapshot {
@@ -93763,6 +93876,8 @@ impl Network {
             be_counts: be_counts,
             chunk_entity_counts: chunk_e,
             chunk_be_counts: chunk_be,
+            plugins: self.plugin_rows(),
+            plugin_pending: self.plugins_pending(),
         }
     }
 
@@ -93782,6 +93897,10 @@ impl Network {
         for msg in format_tps_lines_in(t5, t10, t60, t300, t900, target, self.tick_rate.frozen, self.tick_rate.sprinting(), m10, cpu, rss, limit, loc) {
             self.success(source, msg.copy(), false)
         }
+        if self.has_plugins() {
+            let msg = format_tps_plugins_in(self.profiler.plugin_share(200), loc)
+            self.success(source, msg, false)
+        }
         return 1
     }
 
@@ -93795,6 +93914,19 @@ impl Network {
         let phases = self.profiler.recent_phases(100)
         for msg in format_mspt_lines_in(s10, s60, s300, phases, target, loc) {
             self.success(source, msg.copy(), false)
+        }
+        var rows = self.plugin_rows()
+        if not rows.is_empty() {
+            rows.sort_by(|a, b| b.recent_ns.cmp(a.recent_ns))
+            var top = List<(String, u64)>()
+            for r in rows {
+                if r.recent_ns > 0 and top.len() < 3 {
+                    top.push((r.id.copy(), r.recent_ns))
+                }
+            }
+            for msg in format_mspt_plugins_in(self.profiler.plugin_share(200), self.profiler.plugin_share(1200), self.profiler.plugin_share(6000), top, loc) {
+                self.success(source, msg.copy(), false)
+            }
         }
         return 1
     }
@@ -93814,7 +93946,13 @@ impl Network {
         let limit = unsafe { process_memory_limit() }
         let (dims, _, _, _, _, _) = self.world_counts(false)
         let spikes = self.profiler.spikes()
-        for msg in format_health_lines_in(t5, t60, t300, t900, target, m60, cpu, cpus, rss, limit, self.players_online(), self.max_players(), self.now / 1000000, dims, spikes.len(), self.profiler.total_spikes(), self.profiler.active, loc) {
+        var lines = format_health_lines_in(t5, t60, t300, t900, target, m60, cpu, cpus, rss, limit, self.players_online(), self.max_players(), self.now / 1000000, dims, spikes.len(), self.profiler.total_spikes(), self.profiler.active, loc)
+        let (loaded, disabled, hits, faults, heap) = self.plugin_health()
+        if loaded > 0 {
+            // Above the spikes line, which ends the screen.
+            lines.insert(lines.len() - 1, format_health_plugins_in(loaded, disabled, self.profiler.plugin_share(1200), hits, faults, heap, loc))
+        }
+        for msg in lines {
             self.success(source, msg.copy(), false)
         }
         return 1
@@ -93834,6 +93972,7 @@ impl Network {
                 }
                 _ = self.profiler.sample_cpu()
                 _ = self.profiler.start(self.now, self.clock.unix_ms, self.ticks, opts)
+                self.plugins_at_profile_start()
                 self.profile_source = some((source, self.source_owner(source)))
                 self.perf_profile_owned = false
                 let note = cmd_profile_started(loc, opts.limit_ns / 1000000000, opts.local_only, opts.share)
@@ -93889,6 +94028,18 @@ impl Network {
             ProfileAction.Chunks => {
                 let (_, _, _, chunk_e, chunk_be, _) = self.world_counts(true)
                 for msg in format_chunks_lines_in(chunk_e, chunk_be, loc) {
+                    self.success(source, msg.copy(), false)
+                }
+                return 1
+            },
+            ProfileAction.Plugins => {
+                // While a profile runs, each plugin's rows in it (CAL-1733).
+                let rows = self.plugin_rows()
+                let lines = match self.profiler.plugins_in_profile(rows.copy()) {
+                    some(since) => format_plugins_lines_in(since, true, loc),
+                    none => format_plugins_lines_in(rows, false, loc),
+                }
+                for msg in lines {
                     self.success(source, msg.copy(), false)
                 }
                 return 1
@@ -131740,6 +131891,10 @@ impl Admin for Network {
     fn rpc_set_rule(mut self, name: String, value: i32) {
         self.world.game_rules.set(name.copy(), value)
         self.rule_changed(name.copy(), value)
+    }
+
+    fn rpc_plugins(self) -> List<PluginRow> {
+        return self.plugin_rows()
     }
 }
 
