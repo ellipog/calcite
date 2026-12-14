@@ -1,0 +1,110 @@
+/// A block that pops off as a command takes its support drops its item, as vanilla's does,
+/// wherever the server's random sequences were left by the last level to tick (CAL-2099).
+module test.cal_2099
+
+import std.crypto.{RsaKey}
+import std.net.{Net}
+import test.support.hostile.{Rig, WORLDS, answer, load_vanilla_data, new_server, stopped}
+
+// How many item entities of `id` (any, where empty) are within 2.5 of the block's middle at
+// x, y, z, as `execute if entity` counts them, or 0.
+fn items(rig: mut Rig, id: str, x: i32, y: i32, z: i32) -> i32 {
+    let kind = if id.len() == 0 { String("") } else { ",nbt=\{Item:\{id:\"minecraft:{id}\"\}\}" }
+    let reply = answer(mut rig, "execute if entity @e[type=minecraft:item{kind},x={f64(x) + 0.5},y={f64(y) + 0.5},z={f64(z) + 0.5},distance=..2.5]")
+    if not reply.starts_with("Test passed") {
+        return 0
+    }
+    let words = reply.split_whitespace()
+    return i32.parse(words[words.len() - 1])!
+}
+
+fn is_air(rig: mut Rig, x: i32, y: i32, z: i32) -> bool {
+    return answer(mut rig, "execute if block {x} {y} {z} air").starts_with("Test passed")
+}
+
+// The block `block` set beside stone at x, y, z, at `ax`, `ay`, `az`, then the stone taken by
+// `how`, with `@X`, `@Y` and `@Z` the stone's place: the attached block gone, where `gone`, with
+// `want` of the item `item` dropped and `extra` other items.
+fn pop(rig: mut Rig, block: str, x: i32, y: i32, z: i32, a: (i32, i32, i32), how: str, item: str, want: i32, gone: bool = true, extra: i32 = 0) {
+    let (ax, ay, az) = a
+    rig.console("setblock {x} {y} {z} stone")
+    rig.console("setblock {ax} {ay} {az} {block}")
+    assert(not is_air(mut rig, ax, ay, az), "{block} wasn't placed")
+    // Typed into the console, which runs in the tick's barrier, once every level has ticked and
+    // the Nether, the last to tick, holds the random sequences (D432).
+    for part in String(how).replace("@X", "{x}").replace("@Y", "{y}").replace("@Z", "{z}").split(";") {
+        rig.server.command(part.copy())
+        rig.tick()
+    }
+    rig.tick_n(2)
+    assert(is_air(mut rig, ax, ay, az) == gone, "{block} by {how}: popped {not gone}")
+    let got = items(mut rig, item, ax, ay, az)
+    assert(got == want, "{block} by {how}: {got} {item}, expected {want}")
+    let any = items(mut rig, "", ax, ay, az)
+    assert(any == want + extra, "{block} by {how}: {any} items, expected {want + extra}")
+    rig.console("kill @e[type=minecraft:item]")
+}
+
+pub fn main() {
+    // No one online, as in the report: a player's packets lend the random sequences to its
+    // level, so with none the last level to tick, the Nether, holds them as the console's
+    // commands run.
+    let net = Net.new()!
+    let server = new_server(load_vanilla_data(), net, RsaKey.generate(1024), "{WORLDS}/cal2099")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.settle()
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("forceload add 0 0 159 63"))
+    // A chunk held in the End and the Nether, which ticks last, as a dedicated server's levels.
+    rig.console(String("execute in minecraft:the_nether run forceload add 0 0"))
+    rig.console(String("execute in minecraft:the_end run forceload add 0 0"))
+    rig.tick_n(4)
+    rig.console(String("fill 0 -41 0 159 -41 63 barrier"))
+    rig.tick_n(2)
+    let y = -36
+    let replace = "setblock @X @Y @Z air"
+    var x = 2
+    // Attached to the side.
+    for (block, item) in [("lever[face=wall,facing=east]", "lever"), ("stone_button[face=wall,facing=east]", "stone_button"), ("wall_torch[facing=east]", "torch"), ("redstone_wall_torch[facing=east]", "redstone_torch"), ("oak_wall_sign[facing=east]", "oak_sign"), ("tripwire_hook[facing=east]", "tripwire_hook"), ("white_wall_banner[facing=east]", "white_banner"), ("ladder[facing=east]", "ladder")] {
+        pop(mut rig, block, x, y, 2, (x + 1, y, 2), replace, item, 1)
+        x += 6
+    }
+    // Standing on it.
+    x = 2
+    for (block, item) in [("lever[face=floor,facing=north]", "lever"), ("torch", "torch"), ("stone_pressure_plate", "stone_pressure_plate"), ("rail", "rail"), ("redstone_wire", "redstone"), ("repeater", "repeater"), ("comparator", "comparator"), ("white_carpet", "white_carpet"), ("lantern", "lantern"), ("bell[attachment=floor,facing=north]", "bell"), ("white_banner", "white_banner"), ("oak_sign", "oak_sign")] {
+        pop(mut rig, block, x, y, 8, (x, y + 1, 8), replace, item, 1)
+        x += 6
+    }
+    // Hanging under it.
+    x = 2
+    for (block, item) in [("lever[face=ceiling,facing=north]", "lever"), ("lantern[hanging=true]", "lantern"), ("bell[attachment=ceiling,facing=north]", "bell"), ("oak_hanging_sign", "oak_hanging_sign")] {
+        pop(mut rig, block, x, y, 14, (x, y - 1, 14), replace, item, 1)
+        x += 6
+    }
+    // A grindstone survives anywhere, `GrindstoneBlock.canSurvive`: it stays, and nothing drops.
+    pop(mut rig, "grindstone[face=ceiling,facing=north]", x, y, 14, (x, y - 1, 14), replace, "grindstone", 0, false)
+    // The wall lever's stone taken each other way.
+    let lever = "lever[face=wall,facing=east]"
+    x = 2
+    // `destroy` drops the stone's cobblestone beside the lever too.
+    for (how, want, extra) in [("fill @X @Y @Z @X @Y @Z air", 1, 0), ("clone @X @Y @Z @X @Y @Z @X @Y 23 replace move", 1, 0), ("setblock @X @Y @Z air destroy", 1, 1), ("fill @X @Y @Z @X @Y @Z air destroy", 1, 1), ("gamerule block_drops false;setblock @X @Y @Z air;gamerule block_drops true", 0, 0)] {
+        pop(mut rig, lever, x, y, 20, (x + 1, y, 20), how, "lever", want, true, extra)
+        x += 6
+    }
+    // `strict` updates no shapes: the lever stays where it was, and nothing drops.
+    pop(mut rig, lever, x, y, 20, (x + 1, y, 20), "setblock @X @Y @Z air strict", "lever", 0, false)
+    // Moved to another level: the lever's item is in the world as the stone's cleared, before
+    // the destination's blocks are set, so a command after it in the same tick finds it.
+    x += 6
+    rig.console("setblock {x} {y} 20 stone")
+    rig.console("setblock {x + 1} {y} 20 {lever}")
+    rig.server.command("clone {x} {y} 20 {x} {y} 20 to minecraft:the_nether 0 100 0 replace move")
+    rig.server.command("execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:lever\"\}\},x={f64(x) + 1.5},y={f64(y) + 0.5},z=20.5,distance=..1.5] run setblock {x + 1} {y} 23 gold_block")
+    rig.tick()
+    rig.tick_n(2)
+    assert(answer(mut rig, "execute if block {x + 1} {y} 23 gold_block").starts_with("Test passed"), "clone to the Nether: the lever's item wasn't there in the same tick")
+    assert(items(mut rig, "lever", x + 1, y, 20) == 1, "clone to the Nether: no lever")
+    stopped(mut rig)
+    println("ok")
+}
